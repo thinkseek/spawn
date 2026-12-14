@@ -1,26 +1,8 @@
-//! Unified 3-layer decoupled authentication and credential subsystem.
-//!
-//! Decouples three orthogonal concerns using strict Sum / Product ADTs:
-//!
-//! ```text
-//! Engine (claude | codex | agy | opencode)
-//!   != AuthProfile (relay | native_login | cloud_iam | local)
-//!   != ModelTier (L1 | L2 | L3)
-//! ```
-//!
-//! Security & ADT guarantees:
-//! - Illegal combinations (`agy` under `relay`/`local`/`cloud_iam`, cross-cloud IAM fields)
-//!   are unrepresentable in Rust types and rejected fail-closed at parse boundaries.
-//! - Endpoint URLs strictly forbid `?` queries, `#` fragments, `;` path parameters,
-//!   backslashes, and `@` userinfo (zero secret leakage in config, JSON, or errors).
-//! - Validators never echo rejected credential arguments, URLs, or tokens back to callers.
-//! - `native_login` directories are strictly contained beneath the controlled `profiles_root`
-//!   with zero symlink traversal and zero `chmod` on pre-existing directories.
+//! Unified 3-layer decoupled authentication subsystem (`Engine != AuthProfile != ModelTier`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, DirBuilder};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,10 +11,18 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
 use crate::config;
-use crate::config_file::{SecretRef, SecretString};
+use crate::config_file::{SecretRef, SecretString, print_json};
+use crate::feature_inventory::write_text_atomic;
 use crate::toml_parser;
 
-/// CLI usage contract for `spawn auth`.
+macro_rules! ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(format!($($arg)+));
+        }
+    };
+}
+
 pub(crate) const USAGE: &str = "\
 usage: spawn auth list [--config <path>] [--json]
        spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]
@@ -42,72 +32,12 @@ usage: spawn auth list [--config <path>] [--json]
 const PLAINTEXT_ERR: &str = "plaintext API keys/tokens are forbidden in auth configuration and CLI flags; \
      use SecretRef { from_env = \"VAR\" } or { from_file = \"/abs/path\" } \
      (CLI: --key-env <VAR> or --key-file <PATH>)";
+const FORBIDDEN_FIELDS: &str = "key raw_key token access_token refresh_token bearer_token secret secret_key access_key client_secret password credentials_json";
+const FORBIDDEN_FLAGS: &str = "key api-key apikey token secret password raw-key auth-token";
+const FORBIDDEN_ROOTS: &str = "/ /bin /boot /dev /etc /home /lib /lib64 /opt /private /private/tmp /proc /root /run /sbin /srv /sys /tmp /usr /var /var/tmp";
+const FORBIDDEN_HOME_SUBDIRS: &str =
+    ".ssh .aws .config .gnupg .kube .azure .claude .gemini .codex .antigravity .agy";
 
-const FORBIDDEN_PLAINTEXT_FIELDS: &[&str] = &[
-    "key",
-    "raw_key",
-    "token",
-    "access_token",
-    "refresh_token",
-    "bearer_token",
-    "secret",
-    "secret_key",
-    "access_key",
-    "client_secret",
-    "password",
-    "credentials_json",
-];
-
-const FORBIDDEN_PLAINTEXT_FLAGS: &[&str] = &[
-    "key",
-    "api-key",
-    "apikey",
-    "token",
-    "secret",
-    "password",
-    "raw-key",
-    "auth-token",
-];
-
-const FORBIDDEN_BARE_ROOTS: &[&str] = &[
-    "/",
-    "/bin",
-    "/boot",
-    "/dev",
-    "/etc",
-    "/home",
-    "/lib",
-    "/lib64",
-    "/opt",
-    "/private",
-    "/private/tmp",
-    "/proc",
-    "/root",
-    "/run",
-    "/sbin",
-    "/srv",
-    "/sys",
-    "/tmp",
-    "/usr",
-    "/var",
-    "/var/tmp",
-];
-
-const FORBIDDEN_HOME_SUBDIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config",
-    ".gnupg",
-    ".kube",
-    ".azure",
-    ".claude",
-    ".gemini",
-    ".codex",
-    ".antigravity",
-    ".agy",
-];
-
-/// Supported coding-agent execution engines (layer 1: Engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Engine {
@@ -127,14 +57,12 @@ impl Engine {
         }
     }
 }
-
 impl fmt::Display for Engine {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
-/// Closed 3-variant engine subset valid for `relay` and `local` endpoints (`Agy` unrepresentable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum RelayEngine {
@@ -151,7 +79,6 @@ impl RelayEngine {
             Self::OpenCode => "opencode",
         }
     }
-
     pub(crate) const fn into_engine(self) -> Engine {
         match self {
             Self::Claude => Engine::Claude,
@@ -159,34 +86,22 @@ impl RelayEngine {
             Self::OpenCode => Engine::OpenCode,
         }
     }
-
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "opencode" => Ok(Self::OpenCode),
-            "agy" | "antigravity" => Err(
-                "engine `agy` only supports `native_login` (not allowed in `relay`, `local`, or `cloud_iam`)"
-                    .to_string(),
-            ),
-            other => Err(format!(
-                "unknown relay/local engine `{other}`: expected claude, codex, or opencode (`agy` only supports `native_login`)"
-            )),
+            "agy" | "antigravity" => Err("engine `agy` only supports `native_login` (not allowed in `relay`, `local`, or `cloud_iam`)".to_string()),
+            other => Err(format!("unknown relay/local engine `{other}`: expected claude, codex, or opencode (`agy` only supports `native_login`)")),
         }
     }
 }
-
 impl<'de> Deserialize<'de> for RelayEngine {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?).map_err(de::Error::custom)
     }
 }
 
-/// Closed 2-variant engine subset valid for Azure Cloud IAM (`Codex | OpenCode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum AzureEngine {
@@ -201,7 +116,6 @@ impl AzureEngine {
             Self::OpenCode => Engine::OpenCode,
         }
     }
-
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "codex" => Ok(Self::Codex),
@@ -216,7 +130,6 @@ impl AzureEngine {
     }
 }
 
-/// Logical capability/cost model tier (layer 3: ModelTier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum ModelTier {
     L1,
@@ -226,7 +139,6 @@ pub(crate) enum ModelTier {
 
 impl ModelTier {
     pub(crate) const ALL: [Self; 3] = [Self::L1, Self::L2, Self::L3];
-
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::L1 => "L1",
@@ -234,7 +146,6 @@ impl ModelTier {
             Self::L3 => "L3",
         }
     }
-
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "L1" => Ok(Self::L1),
@@ -247,7 +158,6 @@ impl ModelTier {
     }
 }
 
-/// Non-destructive readiness state of an auth profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProfileReadiness {
@@ -266,7 +176,6 @@ impl ProfileReadiness {
     }
 }
 
-/// Closed Sum Type for native OAuth / QR login engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NativeLoginProvider {
@@ -283,7 +192,6 @@ impl NativeLoginProvider {
             Self::CodexOauth => "codex_oauth",
         }
     }
-
     pub(crate) const fn engine(self) -> Engine {
         match self {
             Self::Agy => Engine::Agy,
@@ -291,7 +199,6 @@ impl NativeLoginProvider {
             Self::CodexOauth => Engine::Codex,
         }
     }
-
     pub(crate) const fn default_profile_name(self) -> &'static str {
         match self {
             Self::Agy => "agy-native",
@@ -299,7 +206,6 @@ impl NativeLoginProvider {
             Self::CodexOauth => "codex-native",
         }
     }
-
     pub(crate) fn parse_provider(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "agy" | "antigravity" | "agy_oauth" => Ok(Self::Agy),
@@ -310,7 +216,6 @@ impl NativeLoginProvider {
             )),
         }
     }
-
     fn credential_candidates(self) -> &'static [&'static str] {
         match self {
             Self::ClaudeOauth => &[
@@ -331,7 +236,6 @@ impl NativeLoginProvider {
     }
 }
 
-/// Passwordless local OpenAI-compatible inference backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LocalProvider {
@@ -348,7 +252,6 @@ impl LocalProvider {
             Self::Sglang => "sglang",
         }
     }
-
     pub(crate) const fn default_base_url(self) -> &'static str {
         match self {
             Self::Ollama => "http://127.0.0.1:11434/v1",
@@ -358,7 +261,6 @@ impl LocalProvider {
     }
 }
 
-/// Relay / API gateway profile backed strictly by a non-plaintext [`SecretRef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelayProfile {
     pub(crate) base_url: String,
@@ -366,14 +268,12 @@ pub(crate) struct RelayProfile {
     pub(crate) engines: BTreeSet<RelayEngine>,
 }
 
-/// Isolated native OAuth / QR login profile with strict containment under `profiles_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeLoginProfile {
     pub(crate) provider: NativeLoginProvider,
     pub(crate) profile_dir: PathBuf,
 }
 
-/// Strict 3-variant Sum Type for passwordless cloud IAM providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CloudIamProfile {
     Vertex {
@@ -404,7 +304,6 @@ impl CloudIamProfile {
             Self::Azure { .. } => "azure",
         }
     }
-
     pub(crate) const fn region(&self) -> &str {
         match self {
             Self::Vertex { region, .. }
@@ -412,7 +311,6 @@ impl CloudIamProfile {
             | Self::Azure { region, .. } => region.as_str(),
         }
     }
-
     pub(crate) fn endpoint(&self) -> Option<&str> {
         match self {
             Self::Vertex { endpoint, .. }
@@ -420,7 +318,6 @@ impl CloudIamProfile {
             | Self::Azure { endpoint, .. } => endpoint.as_deref(),
         }
     }
-
     pub(crate) fn engines(&self) -> Vec<Engine> {
         match self {
             Self::Vertex { .. } | Self::Bedrock { .. } => vec![Engine::Claude],
@@ -429,7 +326,6 @@ impl CloudIamProfile {
     }
 }
 
-/// Passwordless local OpenAI-compatible inference endpoint (`auth = "none"` enforced on parse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LocalProfile {
     pub(crate) provider: LocalProvider,
@@ -437,7 +333,6 @@ pub(crate) struct LocalProfile {
     pub(crate) engines: BTreeSet<RelayEngine>,
 }
 
-/// Concrete authentication configuration variant (layer 2: AuthProfile).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthProfile {
     Relay(RelayProfile),
@@ -455,18 +350,16 @@ impl AuthProfile {
             Self::Local(_) => "local",
         }
     }
-
     pub(crate) fn engines(&self) -> Vec<Engine> {
         match self {
-            Self::Relay(relay) => relay.engines.iter().map(|e| e.into_engine()).collect(),
-            Self::NativeLogin(native) => vec![native.provider.engine()],
-            Self::CloudIam(cloud) => cloud.engines(),
-            Self::Local(local) => local.engines.iter().map(|e| e.into_engine()).collect(),
+            Self::Relay(r) => r.engines.iter().map(|e| e.into_engine()).collect(),
+            Self::NativeLogin(n) => vec![n.provider.engine()],
+            Self::CloudIam(c) => c.engines(),
+            Self::Local(l) => l.engines.iter().map(|e| e.into_engine()).collect(),
         }
     }
 }
 
-/// Origin of a loaded profile record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProfileSource {
@@ -474,7 +367,6 @@ pub(crate) enum ProfileSource {
     Default,
 }
 
-/// Named profile combining layer 2 (`AuthProfile`) and compatible layer 3 (`ModelTier`) values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NamedAuthProfile {
     pub(crate) name: String,
@@ -483,7 +375,6 @@ pub(crate) struct NamedAuthProfile {
     pub(crate) profile: AuthProfile,
 }
 
-/// Isolated subprocess environment delta produced for one engine execution.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(crate) struct EnvPlan {
     pub(crate) set: BTreeMap<String, String>,
@@ -492,50 +383,43 @@ pub(crate) struct EnvPlan {
 }
 
 impl EnvPlan {
-    fn set_public(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.set.insert(key.into(), value.into());
+    fn set_public(&mut self, k: impl Into<String>, v: impl Into<String>) {
+        self.set.insert(k.into(), v.into());
     }
-
-    fn set_secret(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        let key = key.into();
-        self.secret_keys.insert(key.clone());
-        self.set.insert(key, value.into());
+    fn set_secret(&mut self, k: impl Into<String>, v: impl Into<String>) {
+        let k = k.into();
+        self.secret_keys.insert(k.clone());
+        self.set.insert(k, v.into());
     }
-
-    fn push_unset(&mut self, key: impl Into<String>) {
-        let key = key.into();
-        if !self.unset.contains(&key) {
-            self.unset.push(key);
+    fn unset_all(&mut self, keys: &[&str]) {
+        for &k in keys {
+            if !self.unset.iter().any(|x| x == k) {
+                self.unset.push(k.to_string());
+            }
         }
     }
-
-    /// Return a map safe for logging/JSON with all sensitive values masked as `<redacted>`.
     pub(crate) fn masked_summary(&self) -> BTreeMap<String, String> {
         self.set
             .iter()
-            .map(|(key, value)| {
-                let upper = key.to_ascii_uppercase();
-                let sensitive = self.secret_keys.contains(key)
-                    || upper.contains("KEY")
-                    || upper.contains("TOKEN")
-                    || upper.contains("SECRET");
+            .map(|(k, v)| {
+                let up = k.to_ascii_uppercase();
+                let sens = self.secret_keys.contains(k)
+                    || ["KEY", "TOKEN", "SECRET"].iter().any(|n| up.contains(n));
                 (
-                    key.clone(),
-                    if sensitive && value != "not-required" {
+                    k.clone(),
+                    if sens && v != "not-required" {
                         "<redacted>".to_string()
                     } else {
-                        value.clone()
+                        v.clone()
                     },
                 )
             })
             .collect()
     }
 }
-
 impl fmt::Debug for EnvPlan {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("EnvPlan")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvPlan")
             .field("set", &self.masked_summary())
             .field("unset", &self.unset)
             .field("secret_keys", &self.secret_keys)
@@ -543,7 +427,6 @@ impl fmt::Debug for EnvPlan {
     }
 }
 
-/// Subprocess invocation plan for `spawn auth login <agy|claude|codex>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoginCommandPlan {
     pub(crate) profile: String,
@@ -555,54 +438,49 @@ pub(crate) struct LoginCommandPlan {
 }
 
 impl RelayProfile {
-    /// Translate a resolved relay secret into isolated environment variables for `engine`.
     pub(crate) fn translate_env(
         &self,
         engine: RelayEngine,
         secret: &str,
     ) -> Result<EnvPlan, String> {
-        if !self.engines.contains(&engine) {
-            return Err(format!(
-                "relay profile does not permit engine `{}`",
-                engine.as_str()
-            ));
-        }
-        if secret.trim().is_empty() {
-            return Err("resolved relay secret must not be empty".to_string());
-        }
-        if secret.contains(['\n', '\r', '\0']) {
-            return Err("resolved relay secret contains invalid newline or NUL byte".to_string());
-        }
-
+        ensure!(
+            self.engines.contains(&engine),
+            "relay profile does not permit engine `{}`",
+            engine.as_str()
+        );
+        ensure!(
+            !secret.trim().is_empty(),
+            "resolved relay secret must not be empty"
+        );
+        ensure!(
+            !secret.contains(['\n', '\r', '\0']),
+            "resolved relay secret contains invalid newline or NUL byte"
+        );
         let mut plan = EnvPlan::default();
-        match engine {
-            RelayEngine::Claude => {
-                plan.set_public("ANTHROPIC_BASE_URL", &self.base_url);
-                plan.set_secret("ANTHROPIC_API_KEY", secret);
-                plan.push_unset("CLAUDE_CODE_USE_BEDROCK");
-                plan.push_unset("CLAUDE_CODE_USE_VERTEX");
-                plan.push_unset("CLAUDE_CODE_USE_FOUNDRY");
-                plan.push_unset("ANTHROPIC_AUTH_TOKEN");
-            }
-            RelayEngine::Codex => {
-                plan.set_public("OPENAI_BASE_URL", &self.base_url);
-                plan.set_secret("OPENAI_API_KEY", secret);
-            }
-            RelayEngine::OpenCode => {
-                plan.set_public("OPENAI_BASE_URL", &self.base_url);
-                plan.set_secret("OPENAI_API_KEY", secret);
-                plan.set_public("ANTHROPIC_BASE_URL", &self.base_url);
-                plan.set_secret("ANTHROPIC_API_KEY", secret);
-            }
+        if matches!(engine, RelayEngine::Claude | RelayEngine::OpenCode) {
+            plan.set_public("ANTHROPIC_BASE_URL", &self.base_url);
+            plan.set_secret("ANTHROPIC_API_KEY", secret);
+        }
+        if matches!(engine, RelayEngine::Codex | RelayEngine::OpenCode) {
+            plan.set_public("OPENAI_BASE_URL", &self.base_url);
+            plan.set_secret("OPENAI_API_KEY", secret);
+        }
+        if engine == RelayEngine::Claude {
+            plan.unset_all(&[
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "ANTHROPIC_AUTH_TOKEN",
+            ]);
         }
         Ok(plan)
     }
 }
 
 impl NativeLoginProfile {
-    /// Build the isolated environment delta for this native login directory.
     pub(crate) fn translate_env(&self, profile_name: &str) -> EnvPlan {
         let mut env = EnvPlan::default();
+        let dir_str = self.profile_dir.display().to_string();
         env.set_public(
             "XDG_CONFIG_HOME",
             self.profile_dir.join("xdg-config").display().to_string(),
@@ -612,27 +490,24 @@ impl NativeLoginProfile {
             self.profile_dir.join("xdg-data").display().to_string(),
         );
         env.set_public("SPAWN_AUTH_PROFILE", profile_name);
-        env.set_public(
-            "SPAWN_AUTH_PROFILE_DIR",
-            self.profile_dir.display().to_string(),
-        );
+        env.set_public("SPAWN_AUTH_PROFILE_DIR", &dir_str);
         match self.provider {
             NativeLoginProvider::ClaudeOauth => {
-                env.set_public("CLAUDE_CONFIG_DIR", self.profile_dir.display().to_string());
-                env.push_unset("ANTHROPIC_API_KEY");
-                env.push_unset("ANTHROPIC_BASE_URL");
-                env.push_unset("ANTHROPIC_AUTH_TOKEN");
+                env.set_public("CLAUDE_CONFIG_DIR", dir_str);
+                env.unset_all(&[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_AUTH_TOKEN",
+                ]);
             }
             NativeLoginProvider::CodexOauth => {
-                env.set_public("CODEX_HOME", self.profile_dir.display().to_string());
-                env.push_unset("OPENAI_API_KEY");
-                env.push_unset("OPENAI_BASE_URL");
+                env.set_public("CODEX_HOME", dir_str);
+                env.unset_all(&["OPENAI_API_KEY", "OPENAI_BASE_URL"]);
             }
             NativeLoginProvider::Agy => {
-                env.set_public("AGY_HOME", self.profile_dir.display().to_string());
-                env.set_public("GEMINI_CLI_HOME", self.profile_dir.display().to_string());
-                env.push_unset("GEMINI_API_KEY");
-                env.push_unset("GOOGLE_API_KEY");
+                env.set_public("AGY_HOME", &dir_str);
+                env.set_public("GEMINI_CLI_HOME", dir_str);
+                env.unset_all(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
             }
         }
         env
@@ -640,18 +515,16 @@ impl NativeLoginProfile {
 }
 
 impl CloudIamProfile {
-    /// Translate passwordless cloud IAM metadata into isolated environment variables.
     pub(crate) fn translate_env(&self, engine: Engine) -> Result<EnvPlan, String> {
-        if engine == Engine::Agy {
-            return Err("engine `agy` only supports `native_login` (not `cloud_iam`)".to_string());
-        }
-        if !self.engines().contains(&engine) {
-            return Err(format!(
-                "cloud_iam provider `{}` does not permit engine `{engine}`",
-                self.provider_str()
-            ));
-        }
-
+        ensure!(
+            engine != Engine::Agy,
+            "engine `agy` only supports `native_login` (not `cloud_iam`)"
+        );
+        ensure!(
+            self.engines().contains(&engine),
+            "cloud_iam provider `{}` does not permit engine `{engine}`",
+            self.provider_str()
+        );
         let mut plan = EnvPlan::default();
         match self {
             Self::Vertex {
@@ -663,18 +536,17 @@ impl CloudIamProfile {
                 plan.set_public("CLAUDE_CODE_USE_VERTEX", "1");
                 plan.set_public("CLOUD_ML_REGION", region);
                 plan.set_public("GOOGLE_CLOUD_REGION", region);
-                if let Some(proj) = project {
-                    plan.set_public("ANTHROPIC_VERTEX_PROJECT_ID", proj);
-                    plan.set_public("GOOGLE_CLOUD_PROJECT", proj);
+                if let Some(p) = project {
+                    plan.set_public("ANTHROPIC_VERTEX_PROJECT_ID", p);
+                    plan.set_public("GOOGLE_CLOUD_PROJECT", p);
                 }
                 if let Some(sa) = service_account {
                     plan.set_public("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", sa);
                 }
-                if let Some(url) = endpoint {
-                    plan.set_public("ANTHROPIC_VERTEX_BASE_URL", url);
+                if let Some(u) = endpoint {
+                    plan.set_public("ANTHROPIC_VERTEX_BASE_URL", u);
                 }
-                plan.push_unset("ANTHROPIC_API_KEY");
-                plan.push_unset("ANTHROPIC_AUTH_TOKEN");
+                plan.unset_all(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
             }
             Self::Bedrock {
                 region,
@@ -684,14 +556,13 @@ impl CloudIamProfile {
                 plan.set_public("CLAUDE_CODE_USE_BEDROCK", "1");
                 plan.set_public("AWS_REGION", region);
                 plan.set_public("AWS_DEFAULT_REGION", region);
-                if let Some(profile) = aws_profile {
-                    plan.set_public("AWS_PROFILE", profile);
+                if let Some(p) = aws_profile {
+                    plan.set_public("AWS_PROFILE", p);
                 }
-                if let Some(url) = endpoint {
-                    plan.set_public("ANTHROPIC_BEDROCK_BASE_URL", url);
+                if let Some(u) = endpoint {
+                    plan.set_public("ANTHROPIC_BEDROCK_BASE_URL", u);
                 }
-                plan.push_unset("ANTHROPIC_API_KEY");
-                plan.push_unset("ANTHROPIC_AUTH_TOKEN");
+                plan.unset_all(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
             }
             Self::Azure {
                 region,
@@ -701,18 +572,17 @@ impl CloudIamProfile {
                 ..
             } => {
                 plan.set_public("AZURE_REGION", region);
-                if let Some(res) = resource {
-                    plan.set_public("AZURE_OPENAI_RESOURCE", res);
+                if let Some(r) = resource {
+                    plan.set_public("AZURE_OPENAI_RESOURCE", r);
                 }
-                if let Some(tenant) = tenant_id {
-                    plan.set_public("AZURE_TENANT_ID", tenant);
+                if let Some(t) = tenant_id {
+                    plan.set_public("AZURE_TENANT_ID", t);
                 }
-                if let Some(url) = endpoint {
-                    plan.set_public("AZURE_OPENAI_ENDPOINT", url);
-                    plan.set_public("OPENAI_BASE_URL", url);
+                if let Some(u) = endpoint {
+                    plan.set_public("AZURE_OPENAI_ENDPOINT", u);
+                    plan.set_public("OPENAI_BASE_URL", u);
                 }
-                plan.push_unset("OPENAI_API_KEY");
-                plan.push_unset("ANTHROPIC_API_KEY");
+                plan.unset_all(&["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]);
             }
         }
         Ok(plan)
@@ -720,197 +590,146 @@ impl CloudIamProfile {
 }
 
 impl LocalProfile {
-    /// Translate passwordless local inference settings into isolated environment variables.
     pub(crate) fn translate_env(&self, engine: RelayEngine) -> Result<EnvPlan, String> {
-        if !self.engines.contains(&engine) {
-            return Err(format!(
-                "local profile ({}) does not permit engine `{}`",
-                self.provider.as_str(),
-                engine.as_str()
-            ));
-        }
+        ensure!(
+            self.engines.contains(&engine),
+            "local profile ({}) does not permit engine `{}`",
+            self.provider.as_str(),
+            engine.as_str()
+        );
         let mut plan = EnvPlan::default();
         plan.set_public("SPAWN_LOCAL_PROVIDER", self.provider.as_str());
-        match engine {
-            RelayEngine::Claude => {
-                plan.set_public("ANTHROPIC_BASE_URL", &self.base_url);
-                plan.set_public("ANTHROPIC_API_KEY", "not-required");
-                plan.push_unset("CLAUDE_CODE_USE_BEDROCK");
-                plan.push_unset("CLAUDE_CODE_USE_VERTEX");
-            }
-            RelayEngine::Codex | RelayEngine::OpenCode => {
-                plan.set_public("OPENAI_BASE_URL", &self.base_url);
-                plan.set_public("OPENAI_API_KEY", "not-required");
-            }
+        if engine == RelayEngine::Claude {
+            plan.set_public("ANTHROPIC_BASE_URL", &self.base_url);
+            plan.set_public("ANTHROPIC_API_KEY", "not-required");
+            plan.unset_all(&["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]);
+        } else {
+            plan.set_public("OPENAI_BASE_URL", &self.base_url);
+            plan.set_public("OPENAI_API_KEY", "not-required");
         }
         Ok(plan)
     }
 }
 
-fn format_engine_list(engines: &[Engine]) -> String {
-    engines
-        .iter()
-        .map(|engine| engine.as_str())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Validate a profile name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`).
 pub(crate) fn validate_profile_name(name: &str) -> Result<String, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err(format!(
-            "profile name `{trimmed}` must be 1..=64 characters long"
-        ));
-    }
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return Err("profile name must not be empty".to_string());
-    };
-    if !first.is_ascii_alphanumeric() {
-        return Err(format!(
-            "profile name `{trimmed}` must start with an ASCII letter or digit"
-        ));
-    }
-    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
-        return Err(format!(
-            "profile name `{trimmed}` may only contain ASCII letters, digits, `-`, and `_`"
-        ));
-    }
-    Ok(trimmed.to_string())
+    let t = name.trim();
+    ensure!(
+        !t.is_empty() && t.len() <= 64,
+        "profile name `{t}` must be 1..=64 characters long"
+    );
+    let mut chars = t.chars();
+    ensure!(
+        chars.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        "profile name `{t}` must start with an ASCII letter or digit"
+    );
+    ensure!(
+        chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+        "profile name `{t}` may only contain ASCII letters, digits, `-`, and `_`"
+    );
+    Ok(t.to_string())
 }
 
-/// Validate an environment variable identifier without echoing invalid secret-like inputs.
 pub(crate) fn validate_env_var_name(name: &str) -> Result<String, String> {
-    let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    let valid_first = chars
+    let t = name.trim();
+    let mut chars = t.chars();
+    let ok = chars
         .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
-    if !valid_first || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-        return Err(
-            "invalid environment variable name: expected [A-Za-z_][A-Za-z0-9_]* (never pass a raw key to --key-env or from_env)"
-                .to_string(),
-        );
-    }
-    Ok(trimmed.to_string())
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ensure!(
+        ok,
+        "invalid environment variable name: expected [A-Za-z_][A-Za-z0-9_]* (never pass a raw key to --key-env or from_env)"
+    );
+    Ok(t.to_string())
 }
 
 fn validate_safe_identifier(field: &str, raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@' | ':'))
-    {
-        return Err(format!(
-            "`{field}` contains invalid characters or whitespace"
-        ));
-    }
-    Ok(trimmed.to_string())
+    let t = raw.trim();
+    let ok = !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':'));
+    ensure!(ok, "`{field}` contains invalid characters or whitespace");
+    Ok(t.to_string())
 }
 
-/// Strictly validate an `http://` or `https://` endpoint URL without echoing the raw URL.
-///
-/// Rejects case-insensitively non-http(s) schemes, `@` userinfo, `?`/`&` query syntax,
-/// `#` fragments, `;` path parameters, percent-encoded query/fragment/separator/userinfo
-/// sequences, backslashes, non-ASCII/zero-width characters, and whitespace/control chars.
 pub(crate) fn validate_endpoint_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("endpoint URL must be a single valid http:// or https:// URL".to_string());
-    }
-    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+    let t = raw.trim();
+    ensure!(
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()),
+        "endpoint URL must be a single valid http:// or https:// URL"
+    );
+    let Some((raw_scheme, rest)) = t.split_once("://") else {
         return Err("endpoint URL must start with https:// or http://".to_string());
     };
     let scheme = raw_scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err("endpoint URL must use https:// or http:// scheme".to_string());
+    ensure!(
+        scheme == "http" || scheme == "https",
+        "endpoint URL must use https:// or http:// scheme"
+    );
+    for (ch, msg) in [
+        ('\\', "endpoint URL must not contain backslashes"),
+        (
+            '?',
+            "endpoint URL must not contain query parameters (`?`); pass credentials via SecretRef",
+        ),
+        (
+            '&',
+            "endpoint URL must not contain query separators (`&`); pass credentials via SecretRef",
+        ),
+        (
+            '#',
+            "endpoint URL must not contain a fragment (`#`); pass credentials via SecretRef",
+        ),
+        (';', "endpoint URL must not contain path parameters (`;`)"),
+    ] {
+        ensure!(!rest.contains(ch), "{msg}");
     }
-    if rest.contains('\\') {
-        return Err("endpoint URL must not contain backslashes".to_string());
-    }
-    if rest.contains('?') {
-        return Err(
-            "endpoint URL must not contain query parameters (`?`); pass credentials via SecretRef"
-                .to_string(),
-        );
-    }
-    if rest.contains('&') {
-        return Err(
-            "endpoint URL must not contain query separators (`&`); pass credentials via SecretRef"
-                .to_string(),
-        );
-    }
-    if rest.contains('#') {
-        return Err(
-            "endpoint URL must not contain a fragment (`#`); pass credentials via SecretRef"
-                .to_string(),
-        );
-    }
-    if rest.contains(';') {
-        return Err("endpoint URL must not contain path parameters (`;`)".to_string());
-    }
-    let rest_lower = rest.to_ascii_lowercase();
-    if ["%3f", "%23", "%40", "%26", "%3b", "%5c"]
-        .iter()
-        .any(|enc| rest_lower.contains(enc))
-    {
-        return Err(
-            "endpoint URL must not contain percent-encoded query, fragment, separator, or userinfo characters; pass credentials via SecretRef"
-                .to_string(),
-        );
-    }
+    let lo = rest.to_ascii_lowercase();
+    ensure!(
+        !"%3f %23 %40 %26 %3b %5c"
+            .split_whitespace()
+            .any(|e| lo.contains(e)),
+        "endpoint URL must not contain percent-encoded query, fragment, separator, or userinfo characters; pass credentials via SecretRef"
+    );
     let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("endpoint URL is missing a host".to_string());
-    }
-    if authority.contains('@') {
-        return Err(
-            "endpoint URL must not embed userinfo or credentials (`@`); use SecretRef".to_string(),
-        );
-    }
+    ensure!(!authority.is_empty(), "endpoint URL is missing a host");
+    ensure!(
+        !authority.contains('@'),
+        "endpoint URL must not embed userinfo or credentials (`@`); use SecretRef"
+    );
     Ok(format!("{scheme}://{}", rest.trim_end_matches('/')))
 }
 
 fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute() {
-        return Err("path must be absolute".to_string());
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => normalized.push(Component::RootDir),
+    ensure!(path.is_absolute(), "path must be absolute");
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => out.push(Component::RootDir),
             Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(p) => out.push(p),
             Component::ParentDir => return Err("path must not contain `..` traversal".to_string()),
             Component::Prefix(_) => return Err("unsupported path prefix".to_string()),
         }
     }
-    Ok(normalized)
+    Ok(out)
 }
 
 fn normalize_secret_file_path(path: &Path) -> Result<PathBuf, String> {
-    normalize_lexical(path).map_err(|_| {
-        "secret file path must be an absolute path without `..` traversal (never pass a raw key to --key-file or from_file)"
-            .to_string()
-    })
+    normalize_lexical(path).map_err(|_| "secret file path must be an absolute path without `..` traversal (never pass a raw key to --key-file or from_file)".to_string())
 }
 
 fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
     }
-    let mut cur = path;
-    let mut tail = Vec::new();
+    let (mut cur, mut tail) = (path, Vec::new());
     while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
+        if let Some(n) = cur.file_name() {
+            tail.push(n.to_os_string());
         }
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
+        let Some(p) = cur.parent() else { break };
+        cur = p;
     }
     let mut resolved = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
     for part in tail.into_iter().rev() {
@@ -919,93 +738,51 @@ fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
     resolved
 }
 
-fn is_forbidden_bare_root(path: &Path) -> bool {
-    FORBIDDEN_BARE_ROOTS
-        .iter()
-        .any(|blocked| path == Path::new(blocked))
-}
-
-fn touches_forbidden_home_path(candidate: &Path, home: Option<&Path>) -> bool {
-    let Some(home_dir) = home else {
-        return false;
-    };
-    let mut home_roots = vec![home_dir.to_path_buf()];
-    if let Ok(canon) = fs::canonicalize(home_dir)
-        && canon != home_dir
+fn is_forbidden_dir(candidate: &Path, home: Option<&Path>) -> bool {
+    if FORBIDDEN_ROOTS
+        .split_whitespace()
+        .any(|b| candidate == Path::new(b))
     {
-        home_roots.push(canon);
+        return true;
     }
-    for root in home_roots {
-        if candidate == root {
-            return true;
-        }
-        for sub in FORBIDDEN_HOME_SUBDIRS {
-            let blocked = root.join(sub);
-            if candidate == blocked || candidate.starts_with(&blocked) {
-                return true;
-            }
-        }
+    let Some(hd) = home else { return false };
+    let mut roots = vec![hd.to_path_buf()];
+    if let Ok(c) = fs::canonicalize(hd)
+        && c != hd
+    {
+        roots.push(c);
     }
-    false
+    roots.iter().any(|r| {
+        candidate == r
+            || FORBIDDEN_HOME_SUBDIRS.split_whitespace().any(|sub| {
+                let b = r.join(sub);
+                candidate == b || candidate.starts_with(&b)
+            })
+    })
 }
 
-/// Validate that the controlled `profiles_root` itself is not a bare system/shared
-/// directory, `$HOME`, a sensitive host directory (`~/.ssh`, `~/.aws`, etc.), or symlink.
 pub(crate) fn validate_profiles_root_dir(
     root: &Path,
     home: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let normalized = normalize_lexical(root)?;
-    let canonical = resolve_through_existing_ancestor(&normalized);
-    if fs::symlink_metadata(&normalized)
-        .ok()
-        .is_some_and(|meta| meta.file_type().is_symlink())
-    {
-        return Err(format!(
-            "auth profiles root {} must not be a symlink",
-            root.display()
-        ));
-    }
-    if is_forbidden_bare_root(&normalized)
-        || is_forbidden_bare_root(&canonical)
-        || touches_forbidden_home_path(&normalized, home)
-        || touches_forbidden_home_path(&canonical, home)
-    {
-        return Err(format!(
-            "auth profiles root {} refuses shared/system/sensitive directory {}",
-            root.display(),
-            canonical.display()
-        ));
-    }
-    Ok(normalized)
+    let norm = normalize_lexical(root)?;
+    let canon = resolve_through_existing_ancestor(&norm);
+    ensure!(
+        !fs::symlink_metadata(&norm)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink()),
+        "auth profiles root {} must not be a symlink",
+        root.display()
+    );
+    ensure!(
+        !is_forbidden_dir(&norm, home) && !is_forbidden_dir(&canon, home),
+        "auth profiles root {} refuses shared/system/sensitive directory {}",
+        root.display(),
+        canon.display()
+    );
+    Ok(norm)
 }
 
-fn ensure_no_symlink_tail(root_norm: &Path, dir_norm: &Path) -> Result<(), String> {
-    let Ok(rel) = dir_norm.strip_prefix(root_norm) else {
-        return Err(format!(
-            "native_login profile_dir {} must live strictly inside controlled profiles root {}",
-            dir_norm.display(),
-            root_norm.display()
-        ));
-    };
-    let mut cur = root_norm.to_path_buf();
-    for component in rel.components() {
-        cur.push(component);
-        if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "native_login profile_dir {} contains symlink component {}",
-                dir_norm.display(),
-                cur.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Enforce strict whitelist containment: `dir` must be a proper non-symlink descendant of
-/// validated `profiles_root` (both lexically and canonically) and never touch host dirs.
 pub(crate) fn validate_isolated_profile_dir(
     dir: &Path,
     profiles_root: &Path,
@@ -1013,112 +790,56 @@ pub(crate) fn validate_isolated_profile_dir(
 ) -> Result<PathBuf, String> {
     let root_norm = validate_profiles_root_dir(profiles_root, home)?;
     let dir_norm = normalize_lexical(dir)?;
-    if dir_norm == root_norm || !dir_norm.starts_with(&root_norm) {
-        return Err(format!(
-            "native_login profile_dir {} must be a subdirectory strictly inside {}",
-            dir.display(),
-            root_norm.display()
-        ));
+    let rel = dir_norm
+        .strip_prefix(&root_norm)
+        .ok()
+        .filter(|r| !r.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "native_login profile_dir {} must be a subdirectory strictly inside {}",
+                dir.display(),
+                root_norm.display()
+            )
+        })?;
+    let mut cur = root_norm.clone();
+    for c in rel.components() {
+        cur.push(c);
+        ensure!(
+            !fs::symlink_metadata(&cur)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink()),
+            "native_login profile_dir {} contains symlink component {}",
+            dir_norm.display(),
+            cur.display()
+        );
     }
-    ensure_no_symlink_tail(&root_norm, &dir_norm)?;
-
-    let canon_root = resolve_through_existing_ancestor(&root_norm);
-    let canon_dir = resolve_through_existing_ancestor(&dir_norm);
-    if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
-        return Err(format!(
-            "native_login profile_dir {} escapes controlled profiles root {}",
-            dir.display(),
-            root_norm.display()
-        ));
-    }
-    if is_forbidden_bare_root(&dir_norm)
-        || is_forbidden_bare_root(&canon_dir)
-        || touches_forbidden_home_path(&dir_norm, home)
-        || touches_forbidden_home_path(&canon_dir, home)
-    {
-        return Err(format!(
-            "native_login profile_dir {} refuses forbidden host directory",
-            dir.display()
-        ));
-    }
+    let (canon_root, canon_dir) = (
+        resolve_through_existing_ancestor(&root_norm),
+        resolve_through_existing_ancestor(&dir_norm),
+    );
+    ensure!(
+        canon_dir != canon_root && canon_dir.starts_with(&canon_root),
+        "native_login profile_dir {} escapes controlled profiles root {}",
+        dir.display(),
+        root_norm.display()
+    );
+    ensure!(
+        !is_forbidden_dir(&dir_norm, home) && !is_forbidden_dir(&canon_dir, home),
+        "native_login profile_dir {} refuses forbidden host directory",
+        dir.display()
+    );
     Ok(dir_norm)
 }
 
 fn current_unix_secs() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    i64::try_from(secs).unwrap_or(i64::MAX)
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
+    .unwrap_or(i64::MAX)
 }
 
-enum SecretResolveError {
-    Missing(String),
-    Invalid(String),
-}
-
-fn resolve_secret_safely(
-    secret_ref: &SecretRef,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<(String, Vec<String>), SecretResolveError> {
-    match secret_ref {
-        SecretRef::FromEnv { from_env } => {
-            validate_env_var_name(from_env).map_err(SecretResolveError::Invalid)?;
-            let value = secret_ref
-                .resolve_secret_with(env_lookup)
-                .map(SecretString::into_inner)
-                .map_err(|_| {
-                    SecretResolveError::Missing(format!(
-                        "environment variable `{from_env}` is unset or empty"
-                    ))
-                })?;
-            Ok((value, Vec::new()))
-        }
-        SecretRef::FromFile { from_file } => {
-            let normalized =
-                normalize_secret_file_path(from_file).map_err(SecretResolveError::Invalid)?;
-            let meta = match fs::symlink_metadata(&normalized) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(SecretResolveError::Missing(format!(
-                        "secret file {} does not exist",
-                        normalized.display()
-                    )));
-                }
-                Err(error) => {
-                    return Err(SecretResolveError::Invalid(format!(
-                        "cannot stat secret file {}: {error}",
-                        normalized.display()
-                    )));
-                }
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(SecretResolveError::Invalid(format!(
-                    "secret file {} must be a regular non-symlink file",
-                    normalized.display()
-                )));
-            }
-            let mut warnings = Vec::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    warnings.push(format!(
-                        "secret file {} has permissions {mode:04o}; consider 0600",
-                        normalized.display()
-                    ));
-                }
-            }
-            let value = secret_ref
-                .resolve_secret_with(env_lookup)
-                .map(SecretString::into_inner)
-                .map_err(SecretResolveError::Invalid)?;
-            Ok((value, warnings))
-        }
-    }
-}
-
-/// Non-destructive probe result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbeOutcome {
     pub(crate) readiness: ProfileReadiness,
@@ -1126,18 +847,28 @@ pub(crate) struct ProbeOutcome {
     pub(crate) warnings: Vec<String>,
 }
 
+impl ProbeOutcome {
+    fn of(readiness: ProfileReadiness, detail: impl Into<String>, warnings: Vec<String>) -> Self {
+        Self {
+            readiness,
+            detail: detail.into(),
+            warnings,
+        }
+    }
+}
+
 fn parse_expiry_timestamp(value: &Value) -> Option<i64> {
     let secs = match value {
-        Value::Number(num) => num
+        Value::Number(n) => n
             .as_i64()
-            .or_else(|| num.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
             .or_else(|| {
                 #[expect(clippy::cast_possible_truncation)]
-                num.as_f64()
+                n.as_f64()
                     .filter(|f| f.is_finite() && *f >= 0.0)
                     .map(|f| f as i64)
             }),
-        Value::String(text) => text.trim().parse::<i64>().ok(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }?;
     Some(if secs > 10_000_000_000 {
@@ -1147,10 +878,10 @@ fn parse_expiry_timestamp(value: &Value) -> Option<i64> {
     })
 }
 
-fn inspect_oauth_json(doc: &Value, now_unix_secs: i64) -> Result<(), String> {
-    let Some(obj) = doc.as_object() else {
-        return Err("OAuth credential artifact must be a JSON object".to_string());
-    };
+fn inspect_oauth_json(doc: &Value, now: i64) -> Result<(), String> {
+    let obj = doc
+        .as_object()
+        .ok_or("OAuth credential artifact must be a JSON object")?;
     if obj
         .get("reauth_required")
         .and_then(Value::as_bool)
@@ -1159,13 +890,13 @@ fn inspect_oauth_json(doc: &Value, now_unix_secs: i64) -> Result<(), String> {
     {
         return Err("OAuth credential marker indicates reauth_required".to_string());
     }
-    if let Some(status) = obj.get("status").and_then(Value::as_str)
+    if let Some(st) = obj.get("status").and_then(Value::as_str)
         && matches!(
-            status.trim().to_ascii_lowercase().as_str(),
+            st.trim().to_ascii_lowercase().as_str(),
             "expired" | "revoked" | "reauth_required"
         )
     {
-        return Err(format!("OAuth session status is `{status}`"));
+        return Err(format!("OAuth session status is `{st}`"));
     }
     let containers = [
         Some(obj),
@@ -1175,9 +906,10 @@ fn inspect_oauth_json(doc: &Value, now_unix_secs: i64) -> Result<(), String> {
     ];
     for map in containers.into_iter().flatten() {
         for field in ["expires_at", "expiresAt", "expiry_date", "expiry"] {
-            if let Some(raw_exp) = map.get(field)
-                && let Some(exp_secs) = parse_expiry_timestamp(raw_exp)
-                && exp_secs <= now_unix_secs
+            if map
+                .get(field)
+                .and_then(parse_expiry_timestamp)
+                .is_some_and(|exp| exp <= now)
             {
                 return Err("OAuth session expired; run `spawn auth login`".to_string());
             }
@@ -1186,223 +918,226 @@ fn inspect_oauth_json(doc: &Value, now_unix_secs: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Non-destructively probe an isolated `native_login` directory without reading host files.
+fn warn_if_permissive(path: &Path, meta: &fs::Metadata, label: &str, warnings: &mut Vec<String>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            warnings.push(format!(
+                "{label}{} has permissions {mode:04o}; consider 0600",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta, label, warnings);
+}
+
 pub(crate) fn probe_native_login(
     dir: &Path,
     profiles_root: &Path,
     provider: NativeLoginProvider,
     home: Option<&Path>,
-    now_unix_secs: i64,
+    now: i64,
 ) -> ProbeOutcome {
     if let Err(reason) = validate_isolated_profile_dir(dir, profiles_root, home) {
-        return ProbeOutcome {
-            readiness: ProfileReadiness::ReauthRequired,
-            detail: reason,
-            warnings: Vec::new(),
-        };
+        return ProbeOutcome::of(ProfileReadiness::ReauthRequired, reason, Vec::new());
     }
     if !dir.is_dir() {
-        return ProbeOutcome {
-            readiness: ProfileReadiness::Missing,
-            detail: format!("isolated profile dir {} does not exist yet", dir.display()),
-            warnings: Vec::new(),
-        };
+        return ProbeOutcome::of(
+            ProfileReadiness::Missing,
+            format!("isolated profile dir {} does not exist yet", dir.display()),
+            Vec::new(),
+        );
     }
     for rel in provider.credential_candidates() {
-        let candidate = dir.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        let cand = dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return ProbeOutcome {
-                readiness: ProfileReadiness::ReauthRequired,
-                detail: format!(
+            return ProbeOutcome::of(
+                ProfileReadiness::ReauthRequired,
+                format!(
                     "credential artifact {rel} in {} must be a regular file",
                     dir.display()
                 ),
-                warnings: Vec::new(),
-            };
+                Vec::new(),
+            );
         }
         let mut warnings = Vec::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                warnings.push(format!(
-                    "{} has mode {mode:04o}; consider chmod 600",
-                    candidate.display()
-                ));
-            }
-        }
-        let Ok(raw) = fs::read_to_string(&candidate) else {
-            return ProbeOutcome {
-                readiness: ProfileReadiness::ReauthRequired,
-                detail: format!("credential artifact {rel} is unreadable or non-UTF-8"),
+        warn_if_permissive(&cand, &meta, "", &mut warnings);
+        let check = (|| -> Result<(), String> {
+            let raw = fs::read_to_string(&cand)
+                .map_err(|_| format!("credential artifact {rel} is unreadable or non-UTF-8"))?;
+            ensure!(!raw.trim().is_empty(), "credential artifact {rel} is empty");
+            let parsed = serde_json::from_str::<Value>(&raw)
+                .map_err(|_| format!("credential artifact {rel} is malformed JSON"))?;
+            inspect_oauth_json(&parsed, now)
+        })();
+        return match check {
+            Ok(()) => ProbeOutcome::of(
+                ProfileReadiness::Ready,
+                format!("verified isolated {} session ({rel})", provider.as_str()),
                 warnings,
-            };
-        };
-        if raw.trim().is_empty() {
-            return ProbeOutcome {
-                readiness: ProfileReadiness::ReauthRequired,
-                detail: format!("credential artifact {rel} is empty"),
-                warnings,
-            };
-        }
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            return ProbeOutcome {
-                readiness: ProfileReadiness::ReauthRequired,
-                detail: format!("credential artifact {rel} is malformed JSON"),
-                warnings,
-            };
-        };
-        if let Err(reason) = inspect_oauth_json(&parsed, now_unix_secs) {
-            return ProbeOutcome {
-                readiness: ProfileReadiness::ReauthRequired,
-                detail: reason,
-                warnings,
-            };
-        }
-        return ProbeOutcome {
-            readiness: ProfileReadiness::Ready,
-            detail: format!("verified isolated {} session ({rel})", provider.as_str()),
-            warnings,
+            ),
+            Err(reason) => ProbeOutcome::of(ProfileReadiness::ReauthRequired, reason, warnings),
         };
     }
-    ProbeOutcome {
-        readiness: ProfileReadiness::Missing,
-        detail: format!(
+    ProbeOutcome::of(
+        ProfileReadiness::Missing,
+        format!(
             "no {} credentials found in isolated dir {}",
             provider.as_str(),
             dir.display()
         ),
-        warnings: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
-fn probe_secret_ref_with(
-    secret: &SecretRef,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> ProbeOutcome {
-    match resolve_secret_safely(secret, env_lookup) {
-        Ok((_resolved_and_dropped, warnings)) => {
-            let detail = match secret {
-                SecretRef::FromEnv { from_env } => {
-                    format!("from_env:{from_env} is set (non-empty)")
-                }
-                SecretRef::FromFile { from_file } => {
-                    format!("from_file:{} readable", from_file.display())
-                }
-            };
-            ProbeOutcome {
-                readiness: ProfileReadiness::Ready,
-                detail,
-                warnings,
+fn probe_secret_ref_with(secret: &SecretRef, env: &dyn Fn(&str) -> Option<String>) -> ProbeOutcome {
+    match secret {
+        SecretRef::FromEnv { from_env } => {
+            if let Err(e) = validate_env_var_name(from_env) {
+                return ProbeOutcome::of(ProfileReadiness::ReauthRequired, e, Vec::new());
+            }
+            match secret
+                .resolve_secret_with(env)
+                .map(SecretString::into_inner)
+            {
+                Ok(_) => ProbeOutcome::of(
+                    ProfileReadiness::Ready,
+                    format!("from_env:{from_env} is set (non-empty)"),
+                    Vec::new(),
+                ),
+                Err(_) => ProbeOutcome::of(
+                    ProfileReadiness::Missing,
+                    format!("environment variable `{from_env}` is unset or empty"),
+                    Vec::new(),
+                ),
             }
         }
-        Err(SecretResolveError::Missing(detail)) => ProbeOutcome {
-            readiness: ProfileReadiness::Missing,
-            detail,
-            warnings: Vec::new(),
-        },
-        Err(SecretResolveError::Invalid(detail)) => ProbeOutcome {
-            readiness: ProfileReadiness::ReauthRequired,
-            detail,
-            warnings: Vec::new(),
-        },
+        SecretRef::FromFile { from_file } => {
+            let norm = match normalize_secret_file_path(from_file) {
+                Ok(p) => p,
+                Err(e) => return ProbeOutcome::of(ProfileReadiness::ReauthRequired, e, Vec::new()),
+            };
+            let meta = match fs::symlink_metadata(&norm) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return ProbeOutcome::of(
+                        ProfileReadiness::Missing,
+                        format!("secret file {} does not exist", norm.display()),
+                        Vec::new(),
+                    );
+                }
+                Err(e) => {
+                    return ProbeOutcome::of(
+                        ProfileReadiness::ReauthRequired,
+                        format!("cannot stat secret file {}: {e}", norm.display()),
+                        Vec::new(),
+                    );
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return ProbeOutcome::of(
+                    ProfileReadiness::ReauthRequired,
+                    format!(
+                        "secret file {} must be a regular non-symlink file",
+                        norm.display()
+                    ),
+                    Vec::new(),
+                );
+            }
+            let mut warnings = Vec::new();
+            warn_if_permissive(&norm, &meta, "secret file ", &mut warnings);
+            match secret
+                .resolve_secret_with(env)
+                .map(SecretString::into_inner)
+            {
+                Ok(_) => ProbeOutcome::of(
+                    ProfileReadiness::Ready,
+                    format!("from_file:{} readable", from_file.display()),
+                    warnings,
+                ),
+                Err(e) => ProbeOutcome::of(ProfileReadiness::ReauthRequired, e, Vec::new()),
+            }
+        }
     }
 }
 
 fn ini_has_section(contents: &str, expected: &str) -> bool {
-    contents.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed
+    contents.lines().any(|l| {
+        l.trim()
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|hdr| hdr.trim() == expected)
+            .is_some_and(|h| h.trim() == expected)
     })
 }
 
-fn aws_bedrock_credential_evidence(
+fn probe_bedrock_files(
     aws_profile: Option<&str>,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
     file_exists: &dyn Fn(&Path) -> bool,
     file_reader: &dyn Fn(&Path) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<&'static str> {
-    let has_env = |name: &str| env_lookup(name).is_some_and(|v| !v.trim().is_empty());
-    let env_file = |name: &str| {
-        env_lookup(name)
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from)
-    };
-
-    if env_file("AWS_WEB_IDENTITY_TOKEN_FILE").is_some_and(|p| file_exists(&p)) {
-        return Some("AWS_WEB_IDENTITY_TOKEN_FILE present");
-    }
-    if has_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
-        || has_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
-    {
-        return Some("AWS container credentials endpoint detected");
-    }
-    if has_env("AWS_ACCESS_KEY_ID") && has_env("AWS_SECRET_ACCESS_KEY") {
-        return Some("AWS access key env vars present");
-    }
-
-    let cred_path = env_file("AWS_SHARED_CREDENTIALS_FILE")
+    let env_file = |n: &str| env(n).filter(|p| !p.trim().is_empty()).map(PathBuf::from);
+    let cred = env_file("AWS_SHARED_CREDENTIALS_FILE")
         .or_else(|| home.map(|h| h.join(".aws/credentials")));
-    let cfg_path = env_file("AWS_CONFIG_FILE").or_else(|| home.map(|h| h.join(".aws/config")));
-    let active_profile = aws_profile
+    let cfg = env_file("AWS_CONFIG_FILE").or_else(|| home.map(|h| h.join(".aws/config")));
+    let prof = aws_profile
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| env_lookup("AWS_PROFILE").filter(|s| !s.trim().is_empty()));
-
-    if let Some(prof) = active_profile {
-        if let Some(p) = &cred_path
-            && file_reader(p).is_some_and(|raw| ini_has_section(&raw, &prof))
-        {
-            return Some("matching profile found in AWS credentials file");
-        }
-        let cfg_hdr = if prof == "default" {
+        .or_else(|| env("AWS_PROFILE").filter(|s| !s.trim().is_empty()));
+    if let Some(p) = prof {
+        let hdr = if p == "default" {
             "default".to_string()
         } else {
-            format!("profile {prof}")
+            format!("profile {p}")
         };
-        if let Some(p) = &cfg_path
-            && file_reader(p).is_some_and(|raw| ini_has_section(&raw, &cfg_hdr))
+        if cred
+            .as_ref()
+            .is_some_and(|f| file_reader(f).is_some_and(|r| ini_has_section(&r, &p)))
         {
-            return Some("matching profile found in AWS config file");
+            Some("matching profile found in AWS credentials file")
+        } else if cfg
+            .as_ref()
+            .is_some_and(|f| file_reader(f).is_some_and(|r| ini_has_section(&r, &hdr)))
+        {
+            Some("matching profile found in AWS config file")
+        } else {
+            None
         }
-        return None;
+    } else if cred.is_some_and(|p| file_exists(&p)) || cfg.is_some_and(|p| file_exists(&p)) {
+        Some("local AWS shared config/credentials file present")
+    } else {
+        None
     }
-
-    if cred_path.is_some_and(|p| file_exists(&p)) || cfg_path.is_some_and(|p| file_exists(&p)) {
-        return Some("local AWS shared config/credentials file present");
-    }
-    None
 }
 
-/// Non-destructively probe whether ambient passwordless Cloud IAM credentials exist.
 pub(crate) fn probe_cloud_iam_with(
     cloud: &CloudIamProfile,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
     file_exists: &dyn Fn(&Path) -> bool,
     file_reader: &dyn Fn(&Path) -> Option<String>,
     home: Option<&Path>,
 ) -> ProbeOutcome {
-    let has_env = |name: &str| env_lookup(name).is_some_and(|v| !v.trim().is_empty());
-    let env_file_exists = |name: &str| {
-        env_lookup(name).is_some_and(|p| !p.trim().is_empty() && file_exists(Path::new(&p)))
+    let has_env = |n: &str| env(n).is_some_and(|v| !v.trim().is_empty());
+    let env_exists = |n: &str| {
+        env(n)
+            .filter(|p| !p.trim().is_empty())
+            .is_some_and(|p| file_exists(Path::new(&p)))
     };
-
-    let detected: Option<&str> = match cloud {
+    let detected = match cloud {
         CloudIamProfile::Vertex { .. } => {
-            if env_file_exists("GOOGLE_APPLICATION_CREDENTIALS") {
+            if env_exists("GOOGLE_APPLICATION_CREDENTIALS") {
                 Some("GOOGLE_APPLICATION_CREDENTIALS file present")
             } else if has_env("CLOUDSDK_AUTH_ACCESS_TOKEN")
                 || has_env("GCE_METADATA_HOST")
-                || env_file_exists("GOOGLE_EXTERNAL_ACCOUNT_TOKEN_FILE")
+                || env_exists("GOOGLE_EXTERNAL_ACCOUNT_TOKEN_FILE")
             {
                 Some("ambient GCP workload identity / metadata env detected")
             } else if home.is_some_and(|h| {
@@ -1413,15 +1148,21 @@ pub(crate) fn probe_cloud_iam_with(
                 None
             }
         }
-        CloudIamProfile::Bedrock { aws_profile, .. } => aws_bedrock_credential_evidence(
-            aws_profile.as_deref(),
-            env_lookup,
-            file_exists,
-            file_reader,
-            home,
-        ),
+        CloudIamProfile::Bedrock { aws_profile, .. } => {
+            if env_exists("AWS_WEB_IDENTITY_TOKEN_FILE") {
+                Some("AWS_WEB_IDENTITY_TOKEN_FILE present")
+            } else if has_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+                || has_env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+            {
+                Some("AWS container credentials endpoint detected")
+            } else if has_env("AWS_ACCESS_KEY_ID") && has_env("AWS_SECRET_ACCESS_KEY") {
+                Some("AWS access key env vars present")
+            } else {
+                probe_bedrock_files(aws_profile.as_deref(), env, file_exists, file_reader, home)
+            }
+        }
         CloudIamProfile::Azure { .. } => {
-            if env_file_exists("AZURE_FEDERATED_TOKEN_FILE") {
+            if env_exists("AZURE_FEDERATED_TOKEN_FILE") {
                 Some("AZURE_FEDERATED_TOKEN_FILE present")
             } else if has_env("IDENTITY_ENDPOINT") || has_env("MSI_ENDPOINT") {
                 Some("Azure managed identity endpoint detected")
@@ -1435,64 +1176,28 @@ pub(crate) fn probe_cloud_iam_with(
             }
         }
     };
-
-    if let Some(evidence) = detected {
-        ProbeOutcome {
-            readiness: ProfileReadiness::Ready,
-            detail: format!(
-                "{} IAM chain ready (region={}, {evidence})",
+    match detected {
+        Some(ev) => ProbeOutcome::of(
+            ProfileReadiness::Ready,
+            format!(
+                "{} IAM chain ready (region={}, {ev})",
                 cloud.provider_str(),
                 cloud.region()
             ),
-            warnings: Vec::new(),
-        }
-    } else {
-        ProbeOutcome {
-            readiness: ProfileReadiness::Missing,
-            detail: format!(
+            Vec::new(),
+        ),
+        None => ProbeOutcome::of(
+            ProfileReadiness::Missing,
+            format!(
                 "no ambient {} IAM credentials detected (region={})",
                 cloud.provider_str(),
                 cloud.region()
             ),
-            warnings: Vec::new(),
-        }
-    }
-}
-
-fn probe_profile_with(
-    profile: &AuthProfile,
-    profiles_root: &Path,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
-    file_exists: &dyn Fn(&Path) -> bool,
-    file_reader: &dyn Fn(&Path) -> Option<String>,
-    home: Option<&Path>,
-    now_unix_secs: i64,
-) -> ProbeOutcome {
-    match profile {
-        AuthProfile::Relay(relay) => probe_secret_ref_with(&relay.api_key, env_lookup),
-        AuthProfile::NativeLogin(native) => probe_native_login(
-            &native.profile_dir,
-            profiles_root,
-            native.provider,
-            home,
-            now_unix_secs,
+            Vec::new(),
         ),
-        AuthProfile::CloudIam(cloud) => {
-            probe_cloud_iam_with(cloud, env_lookup, file_exists, file_reader, home)
-        }
-        AuthProfile::Local(local) => ProbeOutcome {
-            readiness: ProfileReadiness::Ready,
-            detail: format!(
-                "local {} endpoint {} (auth=none)",
-                local.provider.as_str(),
-                local.base_url
-            ),
-            warnings: Vec::new(),
-        },
     }
 }
 
-/// Build an isolated command/environment plan to run `spawn auth login <agy|claude|codex>`.
 pub(crate) fn plan_login_command(
     provider: NativeLoginProvider,
     profile_name: &str,
@@ -1501,45 +1206,34 @@ pub(crate) fn plan_login_command(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<LoginCommandPlan, String> {
-    let validated_name = validate_profile_name(profile_name)?;
+    let profile = validate_profile_name(profile_name)?;
     let validated_dir = validate_isolated_profile_dir(profile_dir, profiles_root, home)?;
-    let native = NativeLoginProfile {
+    let env = NativeLoginProfile {
         provider,
         profile_dir: validated_dir.clone(),
+    }
+    .translate_env(&profile);
+    let (var, bin, args): (&str, &str, &[&str]) = match provider {
+        NativeLoginProvider::ClaudeOauth => ("SPAWN_AUTH_CLAUDE_BIN", "claude", &["auth", "login"]),
+        NativeLoginProvider::CodexOauth => ("SPAWN_AUTH_CODEX_BIN", "codex", &["login"]),
+        NativeLoginProvider::Agy => ("SPAWN_AUTH_AGY_BIN", "agy", &["auth", "login"]),
     };
-    let env = native.translate_env(&validated_name);
-    let (env_var, default_bin, args) = match provider {
-        NativeLoginProvider::ClaudeOauth => (
-            "SPAWN_AUTH_CLAUDE_BIN",
-            "claude",
-            vec!["auth".to_string(), "login".to_string()],
-        ),
-        NativeLoginProvider::CodexOauth => {
-            ("SPAWN_AUTH_CODEX_BIN", "codex", vec!["login".to_string()])
-        }
-        NativeLoginProvider::Agy => (
-            "SPAWN_AUTH_AGY_BIN",
-            "agy",
-            vec!["auth".to_string(), "login".to_string()],
-        ),
-    };
-    let program = env_lookup(env_var)
+    let program = env_lookup(var)
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| default_bin.to_string());
-
+        .unwrap_or_else(|| bin.to_string());
     Ok(LoginCommandPlan {
-        profile: validated_name,
+        profile,
         engine: provider.engine(),
         profile_dir: validated_dir,
         program,
-        args,
+        args: args.iter().map(|s| (*s).to_string()).collect(),
         env,
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRelayProfile {
+struct RawRelay {
     mode: String,
     base_url: String,
     api_key: SecretRef,
@@ -1549,9 +1243,9 @@ struct RawRelayProfile {
     tiers: Vec<ModelTier>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawNativeLoginProfile {
+struct RawNative {
     mode: String,
     provider: String,
     profile_dir: Option<PathBuf>,
@@ -1559,39 +1253,15 @@ struct RawNativeLoginProfile {
     tiers: Vec<ModelTier>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawVertexIam {
+struct RawCloudIam {
     mode: String,
     provider: String,
     region: String,
     project: Option<String>,
     service_account: Option<String>,
-    endpoint: Option<String>,
-    engines: Option<Vec<String>>,
-    #[serde(default)]
-    tiers: Vec<ModelTier>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawBedrockIam {
-    mode: String,
-    provider: String,
-    region: String,
     aws_profile: Option<String>,
-    endpoint: Option<String>,
-    engines: Option<Vec<String>>,
-    #[serde(default)]
-    tiers: Vec<ModelTier>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAzureIam {
-    mode: String,
-    provider: String,
-    region: String,
     resource: Option<String>,
     tenant_id: Option<String>,
     endpoint: Option<String>,
@@ -1600,9 +1270,9 @@ struct RawAzureIam {
     tiers: Vec<ModelTier>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawLocalProfile {
+struct RawLocal {
     mode: String,
     provider: LocalProvider,
     base_url: Option<String>,
@@ -1614,40 +1284,36 @@ struct RawLocalProfile {
 }
 
 fn reject_plaintext_fields_in_json(profile_name: &str, value: &Value) -> Result<(), String> {
-    let Some(map) = value.as_object() else {
-        return Err(format!(
-            "[auth.profiles.{profile_name}] must be a TOML table"
-        ));
+    let map = value
+        .as_object()
+        .ok_or_else(|| format!("[auth.profiles.{profile_name}] must be a TOML table"))?;
+    let is_forbidden = |k: &str| {
+        FORBIDDEN_FIELDS
+            .split_whitespace()
+            .any(|w| w == k.to_ascii_lowercase())
     };
     for (k, v) in map {
-        let lower = k.to_ascii_lowercase();
-        if FORBIDDEN_PLAINTEXT_FIELDS.contains(&lower.as_str()) {
+        if is_forbidden(k) {
             return Err(format!(
                 "[auth.profiles.{profile_name}]: field `{k}` looks like an inline credential; {PLAINTEXT_ERR}"
             ));
         }
-        if lower == "api_key" {
-            let Some(sub) = v.as_object() else {
-                return Err(format!(
-                    "[auth.profiles.{profile_name}]: `api_key` must be a SecretRef table; {PLAINTEXT_ERR}"
-                ));
-            };
-            // Pre-validate `from_env`/`from_file` cleanly before SecretRef deserialization
-            // so mis-pasted plaintext secrets are never echoed in serde error text.
-            if let Some(Value::String(env_name)) = sub.get("from_env") {
-                validate_env_var_name(env_name)
-                    .map_err(|error| format!("[auth.profiles.{profile_name}]: {error}"))?;
+        if k.eq_ignore_ascii_case("api_key") {
+            let sub = v.as_object().ok_or_else(|| format!("[auth.profiles.{profile_name}]: `api_key` must be a SecretRef table; {PLAINTEXT_ERR}"))?;
+            if let Some(Value::String(e)) = sub.get("from_env") {
+                validate_env_var_name(e)
+                    .map_err(|err| format!("[auth.profiles.{profile_name}]: {err}"))?;
             }
-            if let Some(Value::String(file_path)) = sub.get("from_file") {
-                normalize_secret_file_path(Path::new(file_path))
-                    .map_err(|error| format!("[auth.profiles.{profile_name}]: {error}"))?;
+            if let Some(Value::String(p)) = sub.get("from_file") {
+                normalize_secret_file_path(Path::new(p))
+                    .map_err(|err| format!("[auth.profiles.{profile_name}]: {err}"))?;
             }
         }
         if let Some(sub) = v.as_object() {
-            for sub_key in sub.keys() {
-                if FORBIDDEN_PLAINTEXT_FIELDS.contains(&sub_key.to_ascii_lowercase().as_str()) {
+            for sk in sub.keys() {
+                if is_forbidden(sk) {
                     return Err(format!(
-                        "[auth.profiles.{profile_name}.{k}]: field `{sub_key}` looks like an inline credential; {PLAINTEXT_ERR}"
+                        "[auth.profiles.{profile_name}.{k}]: field `{sk}` looks like an inline credential; {PLAINTEXT_ERR}"
                     ));
                 }
             }
@@ -1670,332 +1336,280 @@ fn normalize_tiers(tiers: Vec<ModelTier>) -> Vec<ModelTier> {
     }
 }
 
-fn validate_claude_only_engines(
-    profile_name: &str,
-    provider: &str,
-    configured: Option<&[String]>,
-) -> Result<(), String> {
-    let Some(list) = configured else {
+fn validate_claude_only(name: &str, provider: &str, list: Option<&[String]>) -> Result<(), String> {
+    let Some(list) = list else {
         return Ok(());
     };
     if list.is_empty() {
         return Err(format!(
-            "[auth.profiles.{profile_name}]: `engines` must not be empty when specified"
+            "[auth.profiles.{name}]: `engines` must not be empty when specified"
         ));
     }
     for raw in list {
-        let norm = raw.trim().to_ascii_lowercase();
-        if matches!(norm.as_str(), "agy" | "antigravity") {
-            return Err(format!(
-                "[auth.profiles.{profile_name}]: engine `agy` only supports `native_login` (not `cloud_iam`)"
-            ));
-        }
-        if norm != "claude" {
-            return Err(format!(
-                "[auth.profiles.{profile_name}]: cloud_iam provider `{provider}` only permits [claude], got `{raw}`"
-            ));
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" => {}
+            "agy" | "antigravity" => {
+                return Err(format!(
+                    "[auth.profiles.{name}]: engine `agy` only supports `native_login` (not `cloud_iam`)"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "[auth.profiles.{name}]: cloud_iam provider `{provider}` only permits [claude], got `{raw}`"
+                ));
+            }
         }
     }
     Ok(())
 }
 
-fn parse_azure_engines(
-    profile_name: &str,
-    configured: Option<Vec<String>>,
-) -> Result<BTreeSet<AzureEngine>, String> {
-    let Some(list) = configured else {
-        return Ok([AzureEngine::Codex, AzureEngine::OpenCode]
-            .into_iter()
-            .collect());
+fn parse_cloud_iam(name: &str, value: Value) -> Result<(Vec<ModelTier>, AuthProfile), String> {
+    let ctx = |e: String| format!("[auth.profiles.{name}]: {e}");
+    let opt_id = |f: &str, v: Option<&str>| {
+        v.map(|s| validate_safe_identifier(f, s))
+            .transpose()
+            .map_err(ctx)
     };
-    if list.is_empty() {
-        return Err(format!(
-            "[auth.profiles.{profile_name}]: `engines` must not be empty when specified"
-        ));
+    let provider = value
+        .as_object()
+        .and_then(|m| m.get("provider"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ctx("cloud_iam requires `provider` (vertex | bedrock | azure)".to_string()))?
+        .trim()
+        .to_ascii_lowercase();
+    let extra = match provider.as_str() {
+        "vertex" => "project service_account",
+        "bedrock" => "aws_profile",
+        "azure" => "resource tenant_id",
+        o => {
+            return Err(ctx(format!(
+                "unknown cloud_iam provider `{o}`; expected vertex, bedrock, or azure"
+            )));
+        }
+    };
+    let ok_key = |k: &str| {
+        "mode provider region endpoint engines tiers"
+            .split_whitespace()
+            .chain(extra.split_whitespace())
+            .any(|w| w == k)
+    };
+    if let Some(bad) = value
+        .as_object()
+        .and_then(|m| m.keys().find(|k| !ok_key(k)))
+    {
+        return Err(ctx(format!(
+            "unknown field `{bad}` for cloud_iam provider `{provider}`"
+        )));
     }
-    list.into_iter()
-        .map(|raw| {
-            AzureEngine::parse(&raw)
-                .map_err(|error| format!("[auth.profiles.{profile_name}]: {error}"))
-        })
-        .collect()
+    let r: RawCloudIam = serde_json::from_value(value).map_err(|e| ctx(e.to_string()))?;
+    let _ = (r.mode, r.provider);
+    let region = validate_safe_identifier("region", &r.region).map_err(ctx)?;
+    let endpoint = r
+        .endpoint
+        .as_deref()
+        .map(validate_endpoint_url)
+        .transpose()
+        .map_err(|e| format!("[auth.profiles.{name}]: endpoint: {e}"))?;
+    let iam = match provider.as_str() {
+        "vertex" => {
+            validate_claude_only(name, "vertex", r.engines.as_deref())?;
+            CloudIamProfile::Vertex {
+                region,
+                project: opt_id("project", r.project.as_deref())?,
+                service_account: opt_id("service_account", r.service_account.as_deref())?,
+                endpoint,
+            }
+        }
+        "bedrock" => {
+            validate_claude_only(name, "bedrock", r.engines.as_deref())?;
+            CloudIamProfile::Bedrock {
+                region,
+                aws_profile: opt_id("aws_profile", r.aws_profile.as_deref())?,
+                endpoint,
+            }
+        }
+        _ => {
+            let engines: BTreeSet<AzureEngine> = match r.engines {
+                None => [AzureEngine::Codex, AzureEngine::OpenCode]
+                    .into_iter()
+                    .collect(),
+                Some(list) if list.is_empty() => {
+                    return Err(ctx("`engines` must not be empty when specified".to_string()));
+                }
+                Some(list) => list
+                    .into_iter()
+                    .map(|s| AzureEngine::parse(&s).map_err(ctx))
+                    .collect::<Result<_, _>>()?,
+            };
+            CloudIamProfile::Azure {
+                region,
+                resource: opt_id("resource", r.resource.as_deref())?,
+                tenant_id: opt_id("tenant_id", r.tenant_id.as_deref())?,
+                endpoint,
+                engines,
+            }
+        }
+    };
+    Ok((r.tiers, AuthProfile::CloudIam(iam)))
 }
 
 fn parse_single_profile(
     name: &str,
     value: Value,
-    default_profiles_root: &Path,
+    default_root: &Path,
     home: Option<&Path>,
 ) -> Result<NamedAuthProfile, String> {
-    let valid_name = validate_profile_name(name)?;
-    reject_plaintext_fields_in_json(&valid_name, &value)?;
-
+    let name = validate_profile_name(name)?;
+    reject_plaintext_fields_in_json(&name, &value)?;
+    let ctx = |e: String| format!("[auth.profiles.{name}]: {e}");
     let mode = value
         .as_object()
-        .and_then(|map| map.get("mode"))
+        .and_then(|m| m.get("mode"))
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            format!("[auth.profiles.{valid_name}]: `mode` is required (relay | native_login | cloud_iam | local)")
+            ctx("`mode` is required (relay | native_login | cloud_iam | local)".to_string())
         })?
         .trim()
         .to_ascii_lowercase();
-
-    match mode.as_str() {
-        "relay" => parse_relay_table(valid_name, value),
-        "native_login" => parse_native_login_table(valid_name, value, default_profiles_root, home),
-        "cloud_iam" => parse_cloud_iam_table(valid_name, value),
-        "local" => parse_local_table(valid_name, value),
-        other => Err(format!(
-            "[auth.profiles.{valid_name}]: unknown mode `{other}`; expected relay, native_login, cloud_iam, or local"
-        )),
-    }
-}
-
-fn parse_relay_table(name: String, value: Value) -> Result<NamedAuthProfile, String> {
-    let raw: RawRelayProfile = serde_json::from_value(value)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    let _ = raw.mode;
-    let base_url = validate_endpoint_url(&raw.base_url)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    if let SecretRef::FromEnv { ref from_env } = raw.api_key {
-        validate_env_var_name(from_env)
-            .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    } else if let SecretRef::FromFile { ref from_file } = raw.api_key {
-        normalize_secret_file_path(from_file)
-            .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    }
-    let engines: BTreeSet<RelayEngine> = raw.engines.into_iter().collect();
-    if engines.is_empty() {
-        return Err(format!(
-            "[auth.profiles.{name}]: `engines` must list at least one engine (claude, codex, opencode)"
-        ));
-    }
-    Ok(NamedAuthProfile {
-        name,
-        source: ProfileSource::Configured,
-        tiers: normalize_tiers(raw.tiers),
-        profile: AuthProfile::Relay(RelayProfile {
-            base_url,
-            api_key: raw.api_key,
-            engines,
-        }),
-    })
-}
-
-fn parse_native_login_table(
-    name: String,
-    value: Value,
-    default_profiles_root: &Path,
-    home: Option<&Path>,
-) -> Result<NamedAuthProfile, String> {
-    let raw: RawNativeLoginProfile = serde_json::from_value(value)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    let _ = raw.mode;
-    let provider = NativeLoginProvider::parse_provider(&raw.provider)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    let candidate_dir = raw
-        .profile_dir
-        .unwrap_or_else(|| default_profiles_root.join(&name));
-    let profile_dir = validate_isolated_profile_dir(&candidate_dir, default_profiles_root, home)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    Ok(NamedAuthProfile {
-        name,
-        source: ProfileSource::Configured,
-        tiers: normalize_tiers(raw.tiers),
-        profile: AuthProfile::NativeLogin(NativeLoginProfile {
-            provider,
-            profile_dir,
-        }),
-    })
-}
-
-fn opt_safe_id(name: &str, field: &str, val: Option<&str>) -> Result<Option<String>, String> {
-    val.map(|v| validate_safe_identifier(field, v))
-        .transpose()
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))
-}
-
-fn opt_endpoint(name: &str, val: Option<&str>) -> Result<Option<String>, String> {
-    val.map(validate_endpoint_url)
-        .transpose()
-        .map_err(|error| format!("[auth.profiles.{name}]: endpoint: {error}"))
-}
-
-fn parse_cloud_iam_table(name: String, value: Value) -> Result<NamedAuthProfile, String> {
-    let provider = value
-        .as_object()
-        .and_then(|map| map.get("provider"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            format!(
-                "[auth.profiles.{name}]: cloud_iam requires `provider` (vertex | bedrock | azure)"
+    let (tiers, profile) = match mode.as_str() {
+        "relay" => {
+            let r: RawRelay = serde_json::from_value(value).map_err(|e| ctx(e.to_string()))?;
+            let _ = r.mode;
+            let base_url = validate_endpoint_url(&r.base_url).map_err(ctx)?;
+            match &r.api_key {
+                SecretRef::FromEnv { from_env } => {
+                    validate_env_var_name(from_env).map_err(ctx)?;
+                }
+                SecretRef::FromFile { from_file } => {
+                    normalize_secret_file_path(from_file).map_err(ctx)?;
+                }
+            }
+            let engines: BTreeSet<RelayEngine> = r.engines.into_iter().collect();
+            ensure!(
+                !engines.is_empty(),
+                "{}",
+                ctx(
+                    "`engines` must list at least one engine (claude, codex, opencode)".to_string()
+                )
+            );
+            (
+                r.tiers,
+                AuthProfile::Relay(RelayProfile {
+                    base_url,
+                    api_key: r.api_key,
+                    engines,
+                }),
             )
-        })?
-        .trim()
-        .to_ascii_lowercase();
-
-    match provider.as_str() {
-        "vertex" => {
-            let raw: RawVertexIam = serde_json::from_value(value)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let _ = (raw.mode, raw.provider);
-            validate_claude_only_engines(&name, "vertex", raw.engines.as_deref())?;
-            let region = validate_safe_identifier("region", &raw.region)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let cloud = CloudIamProfile::Vertex {
-                region,
-                project: opt_safe_id(&name, "project", raw.project.as_deref())?,
-                service_account: opt_safe_id(
-                    &name,
-                    "service_account",
-                    raw.service_account.as_deref(),
-                )?,
-                endpoint: opt_endpoint(&name, raw.endpoint.as_deref())?,
-            };
-            Ok(NamedAuthProfile {
-                name,
-                source: ProfileSource::Configured,
-                tiers: normalize_tiers(raw.tiers),
-                profile: AuthProfile::CloudIam(cloud),
-            })
         }
-        "bedrock" => {
-            let raw: RawBedrockIam = serde_json::from_value(value)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let _ = (raw.mode, raw.provider);
-            validate_claude_only_engines(&name, "bedrock", raw.engines.as_deref())?;
-            let region = validate_safe_identifier("region", &raw.region)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let cloud = CloudIamProfile::Bedrock {
-                region,
-                aws_profile: opt_safe_id(&name, "aws_profile", raw.aws_profile.as_deref())?,
-                endpoint: opt_endpoint(&name, raw.endpoint.as_deref())?,
-            };
-            Ok(NamedAuthProfile {
-                name,
-                source: ProfileSource::Configured,
-                tiers: normalize_tiers(raw.tiers),
-                profile: AuthProfile::CloudIam(cloud),
-            })
+        "native_login" => {
+            let r: RawNative = serde_json::from_value(value).map_err(|e| ctx(e.to_string()))?;
+            let _ = r.mode;
+            let provider = NativeLoginProvider::parse_provider(&r.provider).map_err(ctx)?;
+            let cand = r.profile_dir.unwrap_or_else(|| default_root.join(&name));
+            let profile_dir =
+                validate_isolated_profile_dir(&cand, default_root, home).map_err(ctx)?;
+            (
+                r.tiers,
+                AuthProfile::NativeLogin(NativeLoginProfile {
+                    provider,
+                    profile_dir,
+                }),
+            )
         }
-        "azure" => {
-            let raw: RawAzureIam = serde_json::from_value(value)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let _ = (raw.mode, raw.provider);
-            let engines = parse_azure_engines(&name, raw.engines)?;
-            let region = validate_safe_identifier("region", &raw.region)
-                .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-            let cloud = CloudIamProfile::Azure {
-                region,
-                resource: opt_safe_id(&name, "resource", raw.resource.as_deref())?,
-                tenant_id: opt_safe_id(&name, "tenant_id", raw.tenant_id.as_deref())?,
-                endpoint: opt_endpoint(&name, raw.endpoint.as_deref())?,
-                engines,
-            };
-            Ok(NamedAuthProfile {
-                name,
-                source: ProfileSource::Configured,
-                tiers: normalize_tiers(raw.tiers),
-                profile: AuthProfile::CloudIam(cloud),
-            })
+        "cloud_iam" => parse_cloud_iam(&name, value)?,
+        "local" => {
+            let r: RawLocal = serde_json::from_value(value).map_err(|e| ctx(e.to_string()))?;
+            let _ = r.mode;
+            ensure!(
+                r.auth
+                    .as_deref()
+                    .is_none_or(|a| a.trim().eq_ignore_ascii_case("none")),
+                "{}",
+                ctx("local profile `auth` must be \"none\" (use `mode = \"relay\"` with SecretRef for keyed gateways)".to_string())
+            );
+            let base_url = validate_endpoint_url(
+                r.base_url
+                    .as_deref()
+                    .unwrap_or_else(|| r.provider.default_base_url()),
+            )
+            .map_err(ctx)?;
+            let mut engines: BTreeSet<RelayEngine> = r.engines.into_iter().collect();
+            if engines.is_empty() {
+                engines.extend([RelayEngine::Codex, RelayEngine::OpenCode]);
+            }
+            (
+                r.tiers,
+                AuthProfile::Local(LocalProfile {
+                    provider: r.provider,
+                    base_url,
+                    engines,
+                }),
+            )
         }
-        other => Err(format!(
-            "[auth.profiles.{name}]: unknown cloud_iam provider `{other}`; expected vertex, bedrock, or azure"
-        )),
-    }
-}
-
-fn parse_local_table(name: String, value: Value) -> Result<NamedAuthProfile, String> {
-    let raw: RawLocalProfile = serde_json::from_value(value)
-        .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    let _ = raw.mode;
-    if let Some(auth_val) = &raw.auth
-        && !auth_val.trim().eq_ignore_ascii_case("none")
-    {
-        // Never echo invalid `auth` value in case an operator pasted a raw token.
-        return Err(format!(
-            "[auth.profiles.{name}]: local profile `auth` must be \"none\" (use `mode = \"relay\"` with SecretRef for keyed gateways)"
-        ));
-    }
-    let base_url = validate_endpoint_url(
-        raw.base_url
-            .as_deref()
-            .unwrap_or_else(|| raw.provider.default_base_url()),
-    )
-    .map_err(|error| format!("[auth.profiles.{name}]: {error}"))?;
-    let mut engines: BTreeSet<RelayEngine> = raw.engines.into_iter().collect();
-    if engines.is_empty() {
-        engines.insert(RelayEngine::Codex);
-        engines.insert(RelayEngine::OpenCode);
-    }
+        o => {
+            return Err(ctx(format!(
+                "unknown mode `{o}`; expected relay, native_login, cloud_iam, or local"
+            )));
+        }
+    };
     Ok(NamedAuthProfile {
         name,
         source: ProfileSource::Configured,
-        tiers: normalize_tiers(raw.tiers),
-        profile: AuthProfile::Local(LocalProfile {
-            provider: raw.provider,
-            base_url,
-            engines,
-        }),
+        tiers: normalize_tiers(tiers),
+        profile,
     })
 }
 
-/// Parse `[auth.profiles.<name>]` entries from a TOML document (`auth.toml` or `spawn.toml`).
 pub(crate) fn parse_auth_profiles_toml(
     toml_str: &str,
-    default_profiles_root: &Path,
+    default_root: &Path,
     home: Option<&Path>,
 ) -> Result<BTreeMap<String, NamedAuthProfile>, String> {
     if toml_str.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let doc =
-        toml_parser::parse(toml_str).map_err(|error| format!("parse auth TOML failed: {error}"))?;
+    let doc = toml_parser::parse(toml_str).map_err(|e| format!("parse auth TOML failed: {e}"))?;
     let Some(auth_val) = doc.get("auth") else {
         return Ok(BTreeMap::new());
     };
-    let Some(auth_obj) = auth_val.as_object() else {
-        return Err("[auth] must be a TOML table".to_string());
-    };
-    let Some(profiles_val) = auth_obj.get("profiles") else {
+    let auth_obj = auth_val.as_object().ok_or("[auth] must be a TOML table")?;
+    let Some(prof_val) = auth_obj.get("profiles") else {
         return Ok(BTreeMap::new());
     };
-    let Some(profiles_obj) = profiles_val.as_object() else {
-        return Err("[auth.profiles] must be a TOML table".to_string());
-    };
+    let prof_obj = prof_val
+        .as_object()
+        .ok_or("[auth.profiles] must be a TOML table")?;
     let mut out = BTreeMap::new();
-    for (name, entry) in profiles_obj {
-        let parsed = parse_single_profile(name, entry.clone(), default_profiles_root, home)?;
-        out.insert(parsed.name.clone(), parsed);
+    for (name, entry) in prof_obj {
+        let p = parse_single_profile(name, entry.clone(), default_root, home)?;
+        out.insert(p.name.clone(), p);
     }
     Ok(out)
 }
 
-/// Merge configured profiles with built-in isolated `native_login` defaults.
 pub(crate) fn merge_with_default_profiles(
-    configured: BTreeMap<String, NamedAuthProfile>,
-    default_profiles_root: &Path,
+    mut configured: BTreeMap<String, NamedAuthProfile>,
+    default_root: &Path,
 ) -> Vec<NamedAuthProfile> {
-    let mut merged = configured;
     for provider in [
         NativeLoginProvider::Agy,
         NativeLoginProvider::ClaudeOauth,
         NativeLoginProvider::CodexOauth,
     ] {
         let name = provider.default_profile_name().to_string();
-        merged
+        configured
             .entry(name.clone())
             .or_insert_with(|| NamedAuthProfile {
                 profile: AuthProfile::NativeLogin(NativeLoginProfile {
                     provider,
-                    profile_dir: default_profiles_root.join(&name),
+                    profile_dir: default_root.join(&name),
                 }),
                 name,
                 source: ProfileSource::Default,
                 tiers: ModelTier::ALL.to_vec(),
             });
     }
-    merged.into_values().collect()
+    configured.into_values().collect()
 }
 
 fn toml_basic_string(raw: &str) -> String {
@@ -2018,33 +1632,26 @@ fn toml_basic_string(raw: &str) -> String {
     out
 }
 
-enum TomlHeader<'a> {
-    Table(&'a str),
-    ArrayOfTables,
-}
-
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut in_single = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
+    let (mut double_q, mut esc, mut single_q) = (false, false, false);
+    for (i, ch) in line.char_indices() {
+        if double_q {
+            if esc {
+                esc = false;
             } else if ch == '\\' {
-                escaped = true;
+                esc = true;
             } else if ch == '"' {
-                in_double = false;
+                double_q = false;
             }
-        } else if in_single {
+        } else if single_q {
             if ch == '\'' {
-                in_single = false;
+                single_q = false;
             }
         } else {
             match ch {
-                '#' => return &line[..idx],
-                '"' => in_double = true,
-                '\'' => in_single = true,
+                '#' => return &line[..i],
+                '"' => double_q = true,
+                '\'' => single_q = true,
                 _ => {}
             }
         }
@@ -2052,13 +1659,20 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_header(trimmed_line: &str) -> Option<TomlHeader<'_>> {
-    if !trimmed_line.starts_with('[') {
+enum TomlHeader<'a> {
+    Table(&'a str),
+    ArrayOfTables,
+}
+
+fn parse_toml_header(trimmed: &str) -> Option<TomlHeader<'_>> {
+    if !trimmed.starts_with('[') {
         return None;
     }
-    let code = strip_toml_comment(trimmed_line).trim_end();
-    if let Some(inner) = code.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
-        && !inner.trim().is_empty()
+    let code = strip_toml_comment(trimmed).trim_end();
+    if code
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .is_some_and(|i| !i.trim().is_empty())
     {
         return Some(TomlHeader::ArrayOfTables);
     }
@@ -2069,12 +1683,7 @@ fn parse_toml_header(trimmed_line: &str) -> Option<TomlHeader<'_>> {
         .map(TomlHeader::Table)
 }
 
-fn belongs_to_profile_section(section: &str, name: &str) -> bool {
-    let target = format!("auth.profiles.{name}");
-    section == target || section.starts_with(&format!("{target}."))
-}
-
-fn flush_pending_comments<'a>(kept: &mut Vec<&'a str>, pending: &mut Vec<&'a str>) {
+fn flush_pending<'a>(kept: &mut Vec<&'a str>, pending: &mut Vec<&'a str>) {
     if kept.is_empty() {
         while pending.first().is_some_and(|l| l.trim().is_empty()) {
             pending.remove(0);
@@ -2083,8 +1692,6 @@ fn flush_pending_comments<'a>(kept: &mut Vec<&'a str>, pending: &mut Vec<&'a str
     kept.append(pending);
 }
 
-/// Upsert `[auth.profiles.<name>]` in `existing` TOML while preserving all unrelated
-/// `[tables]`, `[[array.of.tables]]`, and comment blocks intact.
 pub(crate) fn upsert_relay_profile_toml(
     existing: &str,
     name: &str,
@@ -2095,56 +1702,47 @@ pub(crate) fn upsert_relay_profile_toml(
 ) -> Result<String, String> {
     let valid_name = validate_profile_name(name)?;
     let _ = validate_endpoint_url(&relay.base_url)?;
-    if relay.engines.is_empty() {
-        return Err("relay profile must target at least one engine".to_string());
-    }
-
-    let mut kept_lines: Vec<&str> = Vec::new();
-    let mut pending_comments: Vec<&str> = Vec::new();
-    let mut skip_section = false;
-
+    ensure!(
+        !relay.engines.is_empty(),
+        "relay profile must target at least one engine"
+    );
+    let target = format!("auth.profiles.{valid_name}");
+    let target_dot = format!("{target}.");
+    let (mut kept, mut pending, mut skip): (Vec<&str>, Vec<&str>, bool) =
+        (Vec::new(), Vec::new(), false);
     for line in existing.lines() {
-        let trimmed = line.trim();
-        if let Some(header) = parse_toml_header(trimmed) {
-            let is_target = match header {
-                TomlHeader::Table(section) => belongs_to_profile_section(section, &valid_name),
-                TomlHeader::ArrayOfTables => false,
-            };
-            if is_target {
-                pending_comments.clear();
-                skip_section = true;
+        let tr = line.trim();
+        if let Some(hdr) = parse_toml_header(tr) {
+            if matches!(hdr, TomlHeader::Table(s) if s == target || s.starts_with(&target_dot)) {
+                pending.clear();
+                skip = true;
                 continue;
             }
-            if skip_section {
-                skip_section = false;
-                flush_pending_comments(&mut kept_lines, &mut pending_comments);
+            if skip {
+                skip = false;
+                flush_pending(&mut kept, &mut pending);
             }
-            kept_lines.push(line);
-            continue;
-        }
-        if skip_section && trimmed.starts_with('[') {
-            skip_section = false;
-            flush_pending_comments(&mut kept_lines, &mut pending_comments);
-            kept_lines.push(line);
-            continue;
-        }
-        if skip_section {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                pending_comments.push(line);
+            kept.push(line);
+        } else if skip && tr.starts_with('[') {
+            skip = false;
+            flush_pending(&mut kept, &mut pending);
+            kept.push(line);
+        } else if skip {
+            if tr.is_empty() || tr.starts_with('#') {
+                pending.push(line);
             } else {
-                pending_comments.clear();
+                pending.clear();
             }
         } else {
-            kept_lines.push(line);
+            kept.push(line);
         }
     }
-    if skip_section && pending_comments.iter().any(|l| !l.trim().is_empty()) {
-        flush_pending_comments(&mut kept_lines, &mut pending_comments);
+    if skip && pending.iter().any(|l| !l.trim().is_empty()) {
+        flush_pending(&mut kept, &mut pending);
     }
-    while kept_lines.last().is_some_and(|line| line.trim().is_empty()) {
-        kept_lines.pop();
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
     }
-
     let engines = relay
         .engines
         .iter()
@@ -2158,154 +1756,27 @@ pub(crate) fn upsert_relay_profile_toml(
         .join(", ");
     let secret_line = match &relay.api_key {
         SecretRef::FromEnv { from_env } => format!("from_env = {}", toml_basic_string(from_env)),
-        SecretRef::FromFile { from_file } => {
-            format!(
-                "from_file = {}",
-                toml_basic_string(&from_file.display().to_string())
-            )
-        }
+        SecretRef::FromFile { from_file } => format!(
+            "from_file = {}",
+            toml_basic_string(&from_file.display().to_string())
+        ),
     };
-
-    let mut out = if kept_lines.is_empty() {
+    let mut out = if kept.is_empty() {
         String::new()
     } else {
-        let mut s = kept_lines.join("\n");
-        s.push_str("\n\n");
-        s
+        format!("{}\n\n", kept.join("\n"))
     };
     let _ = write!(
         &mut out,
         "[auth.profiles.{valid_name}]\nmode = \"relay\"\nbase_url = {}\nengines = [{engines}]\ntiers = [{tier_list}]\n\n[auth.profiles.{valid_name}.api_key]\n{secret_line}\n",
         toml_basic_string(&relay.base_url)
     );
-
-    parse_auth_profiles_toml(&out, profiles_root, home).map_err(|error| {
-        format!("upsert `{valid_name}` conflicts with existing TOML structure: {error}")
+    parse_auth_profiles_toml(&out, profiles_root, home).map_err(|e| {
+        format!("upsert `{valid_name}` conflicts with existing TOML structure: {e}")
     })?;
     Ok(out)
 }
 
-fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create auth config dir {}: {error}", parent.display()))?;
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("auth.toml");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-
-    let write_res = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|error| format!("create temp auth config {}: {error}", tmp_path.display()))?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| format!("write temp auth config {}: {error}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("sync temp auth config {}: {error}", tmp_path.display()))?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(|error| {
-            format!(
-                "rename temp auth config {} -> {}: {error}",
-                tmp_path.display(),
-                path.display()
-            )
-        })
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-/// Closed serde-tagged secret reference view (never contains plaintext secrets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum RedactedSecretSource {
-    FromEnv { var: String },
-    FromFile { path: String },
-}
-
-/// Closed serde-tagged Cloud IAM metadata view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "provider", rename_all = "snake_case")]
-pub(crate) enum RedactedCloudMeta {
-    Vertex {
-        region: String,
-        project: Option<String>,
-        service_account: Option<String>,
-    },
-    Bedrock {
-        region: String,
-        aws_profile: Option<String>,
-    },
-    Azure {
-        region: String,
-        resource: Option<String>,
-        tenant_id: Option<String>,
-    },
-}
-
-/// Closed serde-tagged mode-specific payload replacing loose `Option` bags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub(crate) enum RedactedProfileDetails {
-    Relay {
-        base_url: String,
-        secret_source: RedactedSecretSource,
-    },
-    NativeLogin {
-        provider: NativeLoginProvider,
-        isolated_dir: String,
-    },
-    CloudIam {
-        base_url: Option<String>,
-        cloud: RedactedCloudMeta,
-    },
-    Local {
-        local_provider: LocalProvider,
-        base_url: String,
-        local_auth: &'static str,
-    },
-}
-
-impl RedactedProfileDetails {
-    const fn mode_str(&self) -> &'static str {
-        match self {
-            Self::Relay { .. } => "relay",
-            Self::NativeLogin { .. } => "native_login",
-            Self::CloudIam { .. } => "cloud_iam",
-            Self::Local { .. } => "local",
-        }
-    }
-
-    fn isolated_dir(&self) -> Option<&str> {
-        match self {
-            Self::NativeLogin { isolated_dir, .. } => Some(isolated_dir.as_str()),
-            Self::Relay { .. } | Self::CloudIam { .. } | Self::Local { .. } => None,
-        }
-    }
-}
-
-/// Redacted metadata entry returned by `list` and `check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RedactedProfileView {
     pub(crate) name: String,
@@ -2316,11 +1787,10 @@ pub(crate) struct RedactedProfileView {
     pub(crate) detail: String,
     pub(crate) warnings: Vec<String>,
     #[serde(flatten)]
-    pub(crate) details: RedactedProfileDetails,
+    pub(crate) details: Value,
     pub(crate) env_preview: BTreeMap<&'static str, BTreeMap<String, String>>,
 }
 
-/// Summary counters for `list` and `check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct AuthSummary {
     pub(crate) total: usize,
@@ -2331,7 +1801,6 @@ pub(crate) struct AuthSummary {
     pub(crate) configured_ready: usize,
 }
 
-/// Full redacted inventory/preflight report for `spawn auth list` and `spawn auth check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct AuthReport {
     pub(crate) schema_version: u32,
@@ -2343,108 +1812,75 @@ pub(crate) struct AuthReport {
     pub(crate) profiles: Vec<RedactedProfileView>,
 }
 
-fn secret_source_redacted(secret: &SecretRef) -> RedactedSecretSource {
-    match secret {
-        SecretRef::FromEnv { from_env } => RedactedSecretSource::FromEnv {
-            var: from_env.clone(),
-        },
-        SecretRef::FromFile { from_file } => RedactedSecretSource::FromFile {
-            path: from_file.display().to_string(),
-        },
-    }
-}
-
-fn redacted_env_preview(
-    named: &NamedAuthProfile,
-) -> BTreeMap<&'static str, BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    match &named.profile {
-        AuthProfile::Relay(relay) => {
-            for &engine in &relay.engines {
-                if let Ok(plan) = relay.translate_env(engine, "<redacted>") {
-                    map.insert(engine.as_str(), plan.masked_summary());
-                }
-            }
+fn secret_source_json(s: &SecretRef) -> Value {
+    match s {
+        SecretRef::FromEnv { from_env } => json!({ "kind": "from_env", "var": from_env }),
+        SecretRef::FromFile { from_file } => {
+            json!({ "kind": "from_file", "path": from_file.display().to_string() })
         }
-        AuthProfile::NativeLogin(native) => {
-            map.insert(
-                native.provider.engine().as_str(),
-                native.translate_env(&named.name).masked_summary(),
-            );
-        }
-        AuthProfile::CloudIam(cloud) => {
-            for &engine in &cloud.engines() {
-                if let Ok(plan) = cloud.translate_env(engine) {
-                    map.insert(engine.as_str(), plan.masked_summary());
-                }
-            }
-        }
-        AuthProfile::Local(local) => {
-            for &engine in &local.engines {
-                if let Ok(plan) = local.translate_env(engine) {
-                    map.insert(engine.as_str(), plan.masked_summary());
-                }
-            }
-        }
-    }
-    map
-}
-
-fn redacted_cloud_meta(cloud: &CloudIamProfile) -> RedactedCloudMeta {
-    match cloud {
-        CloudIamProfile::Vertex {
-            region,
-            project,
-            service_account,
-            ..
-        } => RedactedCloudMeta::Vertex {
-            region: region.clone(),
-            project: project.clone(),
-            service_account: service_account.clone(),
-        },
-        CloudIamProfile::Bedrock {
-            region,
-            aws_profile,
-            ..
-        } => RedactedCloudMeta::Bedrock {
-            region: region.clone(),
-            aws_profile: aws_profile.clone(),
-        },
-        CloudIamProfile::Azure {
-            region,
-            resource,
-            tenant_id,
-            ..
-        } => RedactedCloudMeta::Azure {
-            region: region.clone(),
-            resource: resource.clone(),
-            tenant_id: tenant_id.clone(),
-        },
     }
 }
 
 fn redact_profile_view(named: &NamedAuthProfile, probe: ProbeOutcome) -> RedactedProfileView {
-    let env_preview = redacted_env_preview(named);
+    let mut env_preview = BTreeMap::new();
     let details = match &named.profile {
-        AuthProfile::Relay(relay) => RedactedProfileDetails::Relay {
-            base_url: relay.base_url.clone(),
-            secret_source: secret_source_redacted(&relay.api_key),
-        },
-        AuthProfile::NativeLogin(native) => RedactedProfileDetails::NativeLogin {
-            provider: native.provider,
-            isolated_dir: native.profile_dir.display().to_string(),
-        },
-        AuthProfile::CloudIam(cloud) => RedactedProfileDetails::CloudIam {
-            base_url: cloud.endpoint().map(str::to_string),
-            cloud: redacted_cloud_meta(cloud),
-        },
-        AuthProfile::Local(local) => RedactedProfileDetails::Local {
-            local_provider: local.provider,
-            base_url: local.base_url.clone(),
-            local_auth: "none",
-        },
+        AuthProfile::Relay(r) => {
+            for &e in &r.engines {
+                if let Ok(p) = r.translate_env(e, "<redacted>") {
+                    env_preview.insert(e.as_str(), p.masked_summary());
+                }
+            }
+            json!({ "mode": "relay", "base_url": r.base_url, "secret_source": secret_source_json(&r.api_key) })
+        }
+        AuthProfile::NativeLogin(n) => {
+            env_preview.insert(
+                n.provider.engine().as_str(),
+                n.translate_env(&named.name).masked_summary(),
+            );
+            json!({ "mode": "native_login", "provider": n.provider, "isolated_dir": n.profile_dir.display().to_string() })
+        }
+        AuthProfile::CloudIam(c) => {
+            for e in c.engines() {
+                if let Ok(p) = c.translate_env(e) {
+                    env_preview.insert(e.as_str(), p.masked_summary());
+                }
+            }
+            let cloud = match c {
+                CloudIamProfile::Vertex {
+                    region,
+                    project,
+                    service_account,
+                    ..
+                } => {
+                    json!({ "provider": "vertex", "region": region, "project": project, "service_account": service_account })
+                }
+                CloudIamProfile::Bedrock {
+                    region,
+                    aws_profile,
+                    ..
+                } => {
+                    json!({ "provider": "bedrock", "region": region, "aws_profile": aws_profile })
+                }
+                CloudIamProfile::Azure {
+                    region,
+                    resource,
+                    tenant_id,
+                    ..
+                } => {
+                    json!({ "provider": "azure", "region": region, "resource": resource, "tenant_id": tenant_id })
+                }
+            };
+            json!({ "mode": "cloud_iam", "base_url": c.endpoint(), "cloud": cloud })
+        }
+        AuthProfile::Local(l) => {
+            for &e in &l.engines {
+                if let Ok(p) = l.translate_env(e) {
+                    env_preview.insert(e.as_str(), p.masked_summary());
+                }
+            }
+            json!({ "mode": "local", "local_provider": l.provider, "base_url": l.base_url, "local_auth": "none" })
+        }
     };
-
     RedactedProfileView {
         name: named.name.clone(),
         source: named.source,
@@ -2458,63 +1894,72 @@ fn redact_profile_view(named: &NamedAuthProfile, probe: ProbeOutcome) -> Redacte
     }
 }
 
-/// Evaluate all configured and default profiles into a redacted [`AuthReport`].
+fn load_configured_profiles(
+    config_path: &Path,
+    profiles_root: &Path,
+    home: Option<&Path>,
+) -> Result<(bool, BTreeMap<String, NamedAuthProfile>), String> {
+    if !config_path.is_file() {
+        return Ok((false, BTreeMap::new()));
+    }
+    let raw = fs::read_to_string(config_path)
+        .map_err(|e| format!("read auth config {}: {e}", config_path.display()))?;
+    Ok((true, parse_auth_profiles_toml(&raw, profiles_root, home)?))
+}
+
 pub(crate) fn evaluate_profiles_report_with(
     config_path: &Path,
     profiles_root: &Path,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
     file_exists: &dyn Fn(&Path) -> bool,
     file_reader: &dyn Fn(&Path) -> Option<String>,
     home: Option<&Path>,
-    now_unix_secs: i64,
+    now: i64,
 ) -> Result<AuthReport, String> {
     let validated_root = validate_profiles_root_dir(profiles_root, home)?;
-    let config_exists = config_path.is_file();
-    let configured = if config_exists {
-        let raw = fs::read_to_string(config_path)
-            .map_err(|error| format!("read auth config {}: {error}", config_path.display()))?;
-        parse_auth_profiles_toml(&raw, &validated_root, home)?
-    } else {
-        BTreeMap::new()
-    };
-
-    let all_profiles = merge_with_default_profiles(configured, &validated_root);
-    let mut views = Vec::with_capacity(all_profiles.len());
-    let (mut ready, mut missing, mut reauth_required) = (0usize, 0usize, 0usize);
-    let (mut configured_count, mut configured_ready) = (0usize, 0usize);
-
-    for named in &all_profiles {
-        let probe = probe_profile_with(
-            &named.profile,
-            &validated_root,
-            env_lookup,
-            file_exists,
-            file_reader,
-            home,
-            now_unix_secs,
-        );
+    let (config_exists, configured) = load_configured_profiles(config_path, &validated_root, home)?;
+    let all = merge_with_default_profiles(configured, &validated_root);
+    let mut views = Vec::with_capacity(all.len());
+    let (mut ready, mut missing, mut reauth, mut cfg_n, mut cfg_ready) = (0, 0, 0, 0, 0);
+    for named in &all {
+        let probe = match &named.profile {
+            AuthProfile::Relay(r) => probe_secret_ref_with(&r.api_key, env),
+            AuthProfile::NativeLogin(n) => {
+                probe_native_login(&n.profile_dir, &validated_root, n.provider, home, now)
+            }
+            AuthProfile::CloudIam(c) => {
+                probe_cloud_iam_with(c, env, file_exists, file_reader, home)
+            }
+            AuthProfile::Local(l) => ProbeOutcome::of(
+                ProfileReadiness::Ready,
+                format!(
+                    "local {} endpoint {} (auth=none)",
+                    l.provider.as_str(),
+                    l.base_url
+                ),
+                Vec::new(),
+            ),
+        };
+        if named.source == ProfileSource::Configured {
+            cfg_n += 1;
+        }
         match probe.readiness {
             ProfileReadiness::Ready => {
                 ready += 1;
                 if named.source == ProfileSource::Configured {
-                    configured_ready += 1;
+                    cfg_ready += 1;
                 }
             }
             ProfileReadiness::Missing => missing += 1,
-            ProfileReadiness::ReauthRequired => reauth_required += 1,
-        }
-        if named.source == ProfileSource::Configured {
-            configured_count += 1;
+            ProfileReadiness::ReauthRequired => reauth += 1,
         }
         views.push(redact_profile_view(named, probe));
     }
-
-    let ok = if configured_count > 0 {
-        configured_ready == configured_count && reauth_required == 0
+    let ok = if cfg_n > 0 {
+        cfg_ready == cfg_n && reauth == 0
     } else {
-        ready > 0 && reauth_required == 0
+        ready > 0 && reauth == 0
     };
-
     Ok(AuthReport {
         schema_version: 1,
         config_path: config_path.display().to_string(),
@@ -2523,11 +1968,11 @@ pub(crate) fn evaluate_profiles_report_with(
         ok,
         summary: AuthSummary {
             total: views.len(),
-            configured: configured_count,
+            configured: cfg_n,
             ready,
             missing,
-            reauth_required,
-            configured_ready,
+            reauth_required: reauth,
+            configured_ready: cfg_ready,
         },
         profiles: views,
     })
@@ -2535,6 +1980,7 @@ pub(crate) fn evaluate_profiles_report_with(
 
 fn format_report_text(report: &AuthReport, heading: &str) -> String {
     let mut out = String::new();
+    let s = &report.summary;
     let _ = writeln!(
         &mut out,
         "{heading}: config={} (exists={}) profiles_root={}",
@@ -2543,46 +1989,43 @@ fn format_report_text(report: &AuthReport, heading: &str) -> String {
     let _ = writeln!(
         &mut out,
         "summary: total={} configured={} ready={} missing={} reauth_required={} ok={}",
-        report.summary.total,
-        report.summary.configured,
-        report.summary.ready,
-        report.summary.missing,
-        report.summary.reauth_required,
-        report.ok
+        s.total, s.configured, s.ready, s.missing, s.reauth_required, report.ok
     );
     for p in &report.profiles {
-        let engines = format_engine_list(&p.engines);
+        let engines = p
+            .engines
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let tiers = p
             .tiers
             .iter()
             .map(|t| t.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let isolated = p.details.isolated_dir().unwrap_or("-");
-        let src = match p.source {
-            ProfileSource::Configured => "configured",
-            ProfileSource::Default => "default",
+        let mode = p.details["mode"].as_str().unwrap_or("-");
+        let iso = p.details["isolated_dir"].as_str().unwrap_or("-");
+        let src = if p.source == ProfileSource::Configured {
+            "configured"
+        } else {
+            "default"
         };
         let _ = writeln!(
             &mut out,
-            "- {} [{}|{}] mode={} engines=[{}] tiers=[{}] isolated_dir={} — {}",
+            "- {} [{}|{src}] mode={mode} engines=[{engines}] tiers=[{tiers}] isolated_dir={iso} — {}",
             p.name,
             p.readiness.as_str(),
-            src,
-            p.details.mode_str(),
-            engines,
-            tiers,
-            isolated,
             p.detail
         );
-        for warning in &p.warnings {
-            let _ = writeln!(&mut out, "  warning: {warning}");
+        for w in &p.warnings {
+            let _ = writeln!(&mut out, "  warning: {w}");
         }
     }
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ParsedAuthArgs {
     positional: Option<String>,
     values: BTreeMap<String, String>,
@@ -2591,111 +2034,88 @@ struct ParsedAuthArgs {
 
 fn parse_auth_args(
     args: &[String],
-    positional_label: Option<&str>,
-    allowed_values: &[&str],
-    allowed_switches: &[&str],
+    pos_label: Option<&str>,
+    values_ok: &[&str],
+    switches_ok: &[&str],
 ) -> Result<ParsedAuthArgs, String> {
-    let mut parsed = ParsedAuthArgs::default();
-    let mut iter = args.iter().peekable();
-    while let Some(word) = iter.next() {
-        if let Some(flag_body) = word.strip_prefix("--") {
-            let (name, inline_val) = match flag_body.split_once('=') {
-                Some((n, v)) => (n, Some(v)),
-                None => (flag_body, None),
-            };
-            if FORBIDDEN_PLAINTEXT_FLAGS.contains(&name.to_ascii_lowercase().as_str()) {
+    let mut p = ParsedAuthArgs::default();
+    let mut it = args.iter();
+    while let Some(word) = it.next() {
+        if let Some(body) = word.strip_prefix("--") {
+            let (name, inline) = body
+                .split_once('=')
+                .map_or((body, None), |(n, v)| (n, Some(v)));
+            if FORBIDDEN_FLAGS
+                .split_whitespace()
+                .any(|f| f == name.to_ascii_lowercase())
+            {
                 return Err(format!("flag `--{name}` is forbidden: {PLAINTEXT_ERR}"));
             }
-            if allowed_switches.contains(&name) {
-                if inline_val.is_some() {
+            if switches_ok.contains(&name) {
+                if inline.is_some() {
                     return Err(format!("--{name} takes no value"));
                 }
-                parsed.switches.insert(name.to_string());
+                p.switches.insert(name.to_string());
                 continue;
             }
-            if !allowed_values.contains(&name) {
+            if !values_ok.contains(&name) {
                 return Err(format!("unknown flag --{name}"));
             }
-            let val = if let Some(v) = inline_val {
-                if v.is_empty() {
-                    return Err(format!("--{name} needs a value"));
+            let val = match inline {
+                Some("") => return Err(format!("--{name} needs a value")),
+                Some(v) => v.to_string(),
+                None => {
+                    let next = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                    if next.starts_with("--") {
+                        return Err(format!("--{name} needs a value, found {next}"));
+                    }
+                    next.clone()
                 }
-                v.to_string()
-            } else {
-                let Some(next) = iter.next() else {
-                    return Err(format!("--{name} needs a value"));
-                };
-                if next.starts_with("--") {
-                    return Err(format!("--{name} needs a value, found {next}"));
-                }
-                next.clone()
             };
-            if parsed.values.insert(name.to_string(), val).is_some() {
+            if p.values.insert(name.to_string(), val).is_some() {
                 return Err(format!("duplicate flag --{name}"));
             }
-            continue;
-        }
-        if word.starts_with('-') {
+        } else if word.starts_with('-') {
             return Err(format!("unknown flag {word}"));
-        }
-        if let Some(label) = positional_label {
-            if parsed.positional.is_some() {
+        } else if pos_label.is_some() {
+            if p.positional.replace(word.clone()).is_some() {
                 return Err(format!("unexpected extra argument `{word}`"));
             }
-            parsed.positional = Some(word.clone());
-            let _ = label;
         } else {
             return Err(format!("unexpected argument `{word}`"));
         }
     }
-    if let Some(label) = positional_label
-        && parsed.positional.is_none()
+    if let Some(label) = pos_label
+        && p.positional.is_none()
     {
         return Err(format!("missing required positional argument {label}"));
     }
-    Ok(parsed)
+    Ok(p)
 }
 
 fn parse_comma_items<T>(
     raw: Option<&str>,
-    parser: impl Fn(&str) -> Result<T, String>,
+    f: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Vec<T>, String> {
     let Some(text) = raw else {
         return Ok(Vec::new());
     };
-    let mut items = Vec::new();
-    for part in text.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            return Err("empty item in comma-separated list".to_string());
-        }
-        items.push(parser(trimmed)?);
-    }
-    Ok(items)
+    text.split(',')
+        .map(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                Err("empty item in comma-separated list".to_string())
+            } else {
+                f(t)
+            }
+        })
+        .collect()
 }
 
-fn effective_explicit_config(cli_config: Option<&str>, parsed: &ParsedAuthArgs) -> Option<PathBuf> {
-    parsed
-        .values
-        .get("config")
-        .map(PathBuf::from)
-        .or_else(|| cli_config.map(PathBuf::from))
-}
-
-fn process_home() -> Option<PathBuf> {
-    config::env_value("HOME").map(PathBuf::from)
-}
-
-fn read_optional_file(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok()
-}
-
-/// Dispatch `spawn auth <verb> ...` without global `--config` override.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     command_with_config(None, rest)
 }
 
-/// Dispatch `spawn auth <verb> ...`, honoring an optional leading `spawn --config <path>`.
 pub(crate) fn command_with_config(
     cli_config: Option<&str>,
     rest: &[String],
@@ -2708,8 +2128,15 @@ pub(crate) fn command_with_config(
         "check" => run_list_or_check(cli_config, tail, true),
         "add-relay" => run_add_relay(cli_config, tail),
         "login" => run_login(cli_config, tail),
-        other => Err(format!("unknown auth subcommand `{other}`\n{USAGE}")),
+        o => Err(format!("unknown auth subcommand `{o}`\n{USAGE}")),
     }
+}
+
+fn explicit_cfg(p: &ParsedAuthArgs, cli_config: Option<&str>) -> Option<PathBuf> {
+    p.values
+        .get("config")
+        .map(PathBuf::from)
+        .or_else(|| cli_config.map(PathBuf::from))
 }
 
 fn run_list_or_check(
@@ -2717,51 +2144,45 @@ fn run_list_or_check(
     args: &[String],
     fail_on_unready: bool,
 ) -> Result<i32, String> {
-    let parsed = parse_auth_args(args, None, &["config"], &["json"])?;
-    let explicit = effective_explicit_config(cli_config, &parsed);
-    let config_path = config::auth_config_read_path(explicit.as_deref());
-    let profiles_root = config::auth_profiles_root_dir()?;
-    let home = process_home();
+    let p = parse_auth_args(args, None, &["config"], &["json"])?;
+    let home = config::env_value("HOME").map(PathBuf::from);
     let report = evaluate_profiles_report_with(
-        &config_path,
-        &profiles_root,
-        &|name| config::env_value(name),
+        &config::auth_config_read_path(explicit_cfg(&p, cli_config).as_deref()),
+        &config::auth_profiles_root_dir()?,
+        &|k| config::env_value(k),
         &Path::exists,
-        &read_optional_file,
+        &|path| fs::read_to_string(path).ok(),
         home.as_deref(),
         current_unix_secs(),
     )?;
-
-    if parsed.switches.contains("json") {
-        let serialized = serde_json::to_string_pretty(&report)
-            .map_err(|error| format!("serialize auth JSON report: {error}"))?;
-        println!("{serialized}");
+    if p.switches.contains("json") {
+        print_json("auth JSON report", &report)?;
     } else {
-        let heading = if fail_on_unready {
-            "spawn auth check"
-        } else {
-            "spawn auth list"
-        };
-        print!("{}", format_report_text(&report, heading));
+        print!(
+            "{}",
+            format_report_text(
+                &report,
+                if fail_on_unready {
+                    "spawn auth check"
+                } else {
+                    "spawn auth list"
+                }
+            )
+        );
     }
     Ok(i32::from(fail_on_unready && !report.ok))
 }
 
 fn run_add_relay(cli_config: Option<&str>, args: &[String]) -> Result<i32, String> {
-    let parsed = parse_auth_args(
+    let p = parse_auth_args(
         args,
         Some("<name>"),
         &["url", "key-env", "key-file", "engines", "tiers", "config"],
         &["json"],
     )?;
-    let name = validate_profile_name(parsed.positional.as_deref().unwrap_or_default())?;
-    let url = parsed
-        .values
-        .get("url")
-        .ok_or_else(|| "--url is required".to_string())?;
-    let base_url = validate_endpoint_url(url)?;
-
-    let api_key = match (parsed.values.get("key-env"), parsed.values.get("key-file")) {
+    let name = validate_profile_name(p.positional.as_deref().unwrap_or_default())?;
+    let base_url = validate_endpoint_url(p.values.get("url").ok_or("--url is required")?)?;
+    let api_key = match (p.values.get("key-env"), p.values.get("key-file")) {
         (Some(_), Some(_)) => {
             return Err("specify either --key-env or --key-file, not both".to_string());
         }
@@ -2777,149 +2198,104 @@ fn run_add_relay(cli_config: Option<&str>, args: &[String]) -> Result<i32, Strin
             ));
         }
     };
-
-    let parsed_engines = parse_comma_items(
-        parsed.values.get("engines").map(String::as_str),
+    let pe = parse_comma_items(
+        p.values.get("engines").map(String::as_str),
         RelayEngine::parse,
     )?;
-    let engines: BTreeSet<RelayEngine> = if parsed_engines.is_empty() {
+    let engines: BTreeSet<RelayEngine> = if pe.is_empty() {
         [RelayEngine::Claude, RelayEngine::Codex]
             .into_iter()
             .collect()
     } else {
-        parsed_engines.into_iter().collect()
+        pe.into_iter().collect()
     };
     let tiers = normalize_tiers(parse_comma_items(
-        parsed.values.get("tiers").map(String::as_str),
+        p.values.get("tiers").map(String::as_str),
         ModelTier::parse,
     )?);
-
     let relay = RelayProfile {
         base_url,
-        api_key: api_key.clone(),
+        api_key,
         engines,
     };
-    let explicit = effective_explicit_config(cli_config, &parsed);
-    let target_path = config::auth_config_write_path(explicit.as_deref());
-    let existing = if target_path.exists() {
-        fs::read_to_string(&target_path).map_err(|error| {
-            format!(
-                "read existing auth config {}: {error}",
-                target_path.display()
-            )
-        })?
+    let target = config::auth_config_write_path(explicit_cfg(&p, cli_config).as_deref());
+    let existing = if target.exists() {
+        fs::read_to_string(&target)
+            .map_err(|e| format!("read existing auth config {}: {e}", target.display()))?
     } else {
         String::new()
     };
-    let profiles_root = config::auth_profiles_root_dir()?;
-    let home = process_home();
+    let home = config::env_value("HOME").map(PathBuf::from);
     let updated = upsert_relay_profile_toml(
         &existing,
         &name,
         &relay,
         &tiers,
-        &profiles_root,
+        &config::auth_profiles_root_dir()?,
         home.as_deref(),
     )?;
-    write_text_atomic(&target_path, &updated)?;
-    print_add_relay_output(
-        &name,
-        &target_path,
-        &relay,
-        &tiers,
-        parsed.switches.contains("json"),
-    )?;
-    Ok(0)
-}
-
-fn print_add_relay_output(
-    name: &str,
-    target_path: &Path,
-    relay: &RelayProfile,
-    tiers: &[ModelTier],
-    json_output: bool,
-) -> Result<(), String> {
-    if json_output {
+    write_text_atomic(&target, &updated, Some(0o600), "auth config")?;
+    if p.switches.contains("json") {
         let payload = json!({
-            "schema_version": 1,
-            "action": "add-relay",
-            "profile": name,
-            "mode": "relay",
-            "config_path": target_path.display().to_string(),
-            "base_url": relay.base_url,
-            "engines": relay.engines,
-            "tiers": tiers,
-            "secret_source": secret_source_redacted(&relay.api_key),
+            "schema_version": 1, "action": "add-relay", "profile": name, "mode": "relay",
+            "config_path": target.display().to_string(), "base_url": relay.base_url,
+            "engines": relay.engines, "tiers": tiers, "secret_source": secret_source_json(&relay.api_key),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload)
-                .map_err(|error| format!("serialize add-relay output: {error}"))?
-        );
+        print_json("add-relay output", &payload)?;
     } else {
-        let engine_names: Vec<&str> = relay.engines.iter().map(|e| e.as_str()).collect();
-        let source = match &relay.api_key {
+        let engs = relay
+            .engines
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = match &relay.api_key {
             SecretRef::FromEnv { from_env } => format!("from_env:{from_env}"),
             SecretRef::FromFile { from_file } => format!("from_file:{}", from_file.display()),
         };
         println!(
-            "saved relay auth profile `{name}` in {} (url={}, engines=[{}], secret={source})",
-            target_path.display(),
-            relay.base_url,
-            engine_names.join(",")
+            "saved relay auth profile `{name}` in {} (url={}, engines=[{engs}], secret={src})",
+            target.display(),
+            relay.base_url
         );
     }
-    Ok(())
+    Ok(0)
 }
 
 fn create_private_dir_only_if_new(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!(
-                    "isolated auth path {} exists as symlink or non-directory",
-                    path.display()
-                ));
-            }
-            // Never chmod pre-existing directories.
+    let check_existing = |m: fs::Metadata| {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            Err(format!(
+                "isolated auth path {} exists as symlink or non-directory",
+                path.display()
+            ))
+        } else {
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
+    };
+    match fs::symlink_metadata(path) {
+        Ok(m) => check_existing(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut b = DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+                b.mode(0o700);
             }
-            match builder.create(path) {
+            match b.create(path) {
                 Ok(()) => Ok(()),
-                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(path).map_err(|e| {
-                        format!("inspect isolated auth path {}: {e}", path.display())
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(format!(
-                            "isolated auth path {} exists as symlink or non-directory",
-                            path.display()
-                        ));
-                    }
-                    Ok(())
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    check_existing(fs::symlink_metadata(path).map_err(|e2| {
+                        format!("inspect isolated auth path {}: {e2}", path.display())
+                    })?)
                 }
-                Err(create_err) => Err(format!(
-                    "create isolated auth dir {}: {create_err}",
-                    path.display()
-                )),
+                Err(ce) => Err(format!("create isolated auth dir {}: {ce}", path.display())),
             }
         }
-        Err(error) => Err(format!(
-            "stat isolated auth path {}: {error}",
-            path.display()
-        )),
+        Err(e) => Err(format!("stat isolated auth path {}: {e}", path.display())),
     }
 }
 
-/// Create `profiles_root` -> `dir` -> `xdg-config`/`xdg-data` strictly inside `profiles_root`,
-/// setting `0o700` ONLY on newly created directories (never `chmod`ing existing dirs).
 pub(crate) fn ensure_isolated_dirs(
     dir: &Path,
     profiles_root: &Path,
@@ -2927,16 +2303,12 @@ pub(crate) fn ensure_isolated_dirs(
 ) -> Result<(), String> {
     let valid_dir = validate_isolated_profile_dir(dir, profiles_root, home)?;
     let valid_root = validate_profiles_root_dir(profiles_root, home)?;
-    if let Some(root_parent) = valid_root.parent()
-        && !root_parent.as_os_str().is_empty()
-        && !root_parent.exists()
+    if let Some(p) = valid_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && !p.exists())
     {
-        fs::create_dir_all(root_parent).map_err(|error| {
-            format!(
-                "create parent of auth profiles root {}: {error}",
-                root_parent.display()
-            )
-        })?;
+        fs::create_dir_all(p)
+            .map_err(|e| format!("create parent of auth profiles root {}: {e}", p.display()))?;
     }
     create_private_dir_only_if_new(&valid_root)?;
     let rel = valid_dir.strip_prefix(&valid_root).map_err(|_| {
@@ -2947,107 +2319,86 @@ pub(crate) fn ensure_isolated_dirs(
         )
     })?;
     let mut cur = valid_root;
-    for component in rel.components() {
-        cur.push(component);
+    for c in rel.components() {
+        cur.push(c);
         create_private_dir_only_if_new(&cur)?;
     }
     create_private_dir_only_if_new(&valid_dir.join("xdg-config"))?;
-    create_private_dir_only_if_new(&valid_dir.join("xdg-data"))?;
-    Ok(())
+    create_private_dir_only_if_new(&valid_dir.join("xdg-data"))
 }
 
 fn run_login(cli_config: Option<&str>, args: &[String]) -> Result<i32, String> {
-    let parsed = parse_auth_args(args, Some("<engine>"), &["profile", "config"], &[])?;
+    let p = parse_auth_args(args, Some("<engine>"), &["profile", "config"], &[])?;
     let provider =
-        NativeLoginProvider::parse_provider(parsed.positional.as_deref().unwrap_or_default())?;
-    let explicit = effective_explicit_config(cli_config, &parsed);
-    let config_path = config::auth_config_read_path(explicit.as_deref());
+        NativeLoginProvider::parse_provider(p.positional.as_deref().unwrap_or_default())?;
+    let config_path = config::auth_config_read_path(explicit_cfg(&p, cli_config).as_deref());
     let profiles_root = config::auth_profiles_root_dir()?;
-    let home = process_home();
-    let configured = if config_path.is_file() {
-        let raw = fs::read_to_string(&config_path)
-            .map_err(|error| format!("read auth config {}: {error}", config_path.display()))?;
-        parse_auth_profiles_toml(&raw, &profiles_root, home.as_deref())?
+    let home = config::env_value("HOME").map(PathBuf::from);
+    let (_, configured) = load_configured_profiles(&config_path, &profiles_root, home.as_deref())?;
+    let (profile_name, profile_dir) = if let Some(req) = p.values.get("profile") {
+        let vname = validate_profile_name(req)?;
+        if let Some(ex) = configured.get(&vname) {
+            match &ex.profile {
+                AuthProfile::NativeLogin(n) if n.provider == provider => {
+                    (ex.name.clone(), n.profile_dir.clone())
+                }
+                AuthProfile::NativeLogin(n) => {
+                    return Err(format!(
+                        "profile `{vname}` is configured for `{}`, not `{}`",
+                        n.provider.as_str(),
+                        provider.as_str()
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "profile `{vname}` uses mode `{}`; `spawn auth login` requires `native_login`",
+                        other.mode_str()
+                    ));
+                }
+            }
+        } else {
+            (vname.clone(), profiles_root.join(&vname))
+        }
+    } else if let Some(m) = configured
+        .values()
+        .find(|e| matches!(&e.profile, AuthProfile::NativeLogin(n) if n.provider == provider))
+        && let AuthProfile::NativeLogin(n) = &m.profile
+    {
+        (m.name.clone(), n.profile_dir.clone())
     } else {
-        BTreeMap::new()
+        let def = provider.default_profile_name();
+        (def.to_string(), profiles_root.join(def))
     };
-
-    let (profile_name, profile_dir) = resolve_login_target(
-        provider,
-        parsed.values.get("profile").map(String::as_str),
-        &configured,
-        &profiles_root,
-    )?;
     let plan = plan_login_command(
         provider,
         &profile_name,
         &profile_dir,
         &profiles_root,
         home.as_deref(),
-        &|name| config::env_value(name),
+        &|k| config::env_value(k),
     )?;
     ensure_isolated_dirs(&plan.profile_dir, &profiles_root, home.as_deref())?;
-
     println!(
         "launching isolated `{}` login for profile `{}` in {}",
         plan.engine,
         plan.profile,
         plan.profile_dir.display()
     );
-
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);
-    for key in &plan.env.unset {
-        cmd.env_remove(key);
+    for k in &plan.env.unset {
+        cmd.env_remove(k);
     }
-    for (key, value) in &plan.env.set {
-        cmd.env(key, value);
+    for (k, v) in &plan.env.set {
+        cmd.env(k, v);
     }
-    let status = cmd.status().map_err(|error| {
+    let status = cmd.status().map_err(|e| {
         format!(
-            "failed to start `{}` for isolated login (`{}`): {error}",
+            "failed to start `{}` for isolated login (`{}`): {e}",
             plan.program, plan.profile
         )
     })?;
     Ok(status.code().unwrap_or(1))
-}
-
-fn resolve_login_target(
-    provider: NativeLoginProvider,
-    requested_profile: Option<&str>,
-    configured: &BTreeMap<String, NamedAuthProfile>,
-    profiles_root: &Path,
-) -> Result<(String, PathBuf), String> {
-    if let Some(raw_name) = requested_profile {
-        let valid_name = validate_profile_name(raw_name)?;
-        if let Some(existing) = configured.get(&valid_name) {
-            return match &existing.profile {
-                AuthProfile::NativeLogin(native) if native.provider == provider => {
-                    Ok((existing.name.clone(), native.profile_dir.clone()))
-                }
-                AuthProfile::NativeLogin(native) => Err(format!(
-                    "profile `{valid_name}` is configured for `{}`, not `{}`",
-                    native.provider.as_str(),
-                    provider.as_str()
-                )),
-                other => Err(format!(
-                    "profile `{valid_name}` uses mode `{}`; `spawn auth login` requires `native_login`",
-                    other.mode_str()
-                )),
-            };
-        }
-        return Ok((valid_name.clone(), profiles_root.join(&valid_name)));
-    }
-
-    if let Some(matched) = configured.values().find(|entry| {
-        matches!(&entry.profile, AuthProfile::NativeLogin(native) if native.provider == provider)
-    }) && let AuthProfile::NativeLogin(native) = &matched.profile
-    {
-        return Ok((matched.name.clone(), native.profile_dir.clone()));
-    }
-
-    let default_name = provider.default_profile_name();
-    Ok((default_name.to_string(), profiles_root.join(default_name)))
 }
 
 #[cfg(test)]

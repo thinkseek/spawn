@@ -1,46 +1,454 @@
-//! The host's room, measured before a gate starts ([`Room`]): disk, memory
-//! and the test database.
+//! Gate environment, Postgres URL parsing, CPU/load policy, and pre-flight host room checks.
 
-use super::env::env_value;
-use super::pg_url::{server_of, without_password};
-use super::shortfall::{RoomFailure, Shortfall};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// The gate's floor when SPAWN_GATE_MIN_FREE_GB is unset (scripts/disk.sh).
+pub(crate) use super::decision::RoomFailure;
+use super::decision::Shortfall;
+
+pub(crate) const GATE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "SPAWN_TEST_DATABASE_URL",
+    "SPAWN_GATE_MIN_FREE_GB",
+    "SPAWN_GATE_JOBS",
+    "SPAWN_GATE_HOST_JOBS",
+    "SPAWN_GATE_BUILD_JOBS",
+    "SPAWN_GATE_PG_IMAGE",
+    "SPAWN_GATE_PG_BIN",
+    "SPAWN_GATE_BIN",
+    "SUPPLY_PA_DEPS",
+];
+pub(crate) const GATE_ENV_FILE: &str = "SPAWN_GATE_ENV_FILE";
 pub(super) const DEFAULT_MIN_FREE_GB: u64 = 10;
-
-/// The integrator's floor on available memory when
-/// SPAWN_GATE_MIN_FREE_MEMORY_MB is unset, in MiB.
 const DEFAULT_MIN_FREE_MEMORY_MB: u64 = 2048;
-
-/// How long the test database has to connect, and then to run the parallel
-/// query ([`Room`]).
 const DATABASE_PROBE_LIMIT: Duration = Duration::from_secs(10);
+const MAX_DEFAULT_JOBS: usize = 8;
 
-/// Free KiB of the filesystem holding a path, as this host reports it now.
+// --- Postgres URL ---
+
+fn split_authority_host_port(authority: &str) -> (&str, Option<&str>) {
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (!host.starts_with('[') || host.ends_with(']')) =>
+        {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    }
+}
+
+fn percent_decoded(text: &str) -> String {
+    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::with_capacity(text.len()), 0);
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push(u8::try_from(hi * 16 + lo).unwrap_or(b'?'));
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn server_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+            .map(percent_decoded)
+    };
+    let (raw_host, raw_port) = split_authority_host_port(authority);
+    let host = match percent_decoded(raw_host) {
+        h if h.is_empty() => param("host").unwrap_or_default(),
+        h => h,
+    };
+    let port = raw_port
+        .map(str::to_string)
+        .or_else(|| param("port"))
+        .unwrap_or_else(|| "5432".to_string());
+    let db = if path.is_empty() {
+        param("dbname").unwrap_or_default()
+    } else {
+        percent_decoded(path)
+    };
+    format!("{host}:{port}/{db}")
+}
+
+pub(crate) fn without_password(text: &str, url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let mut secrets = Vec::new();
+    if let Some((login, _)) = authority.rsplit_once('@')
+        && let Some((_, pw)) = login.split_once(':')
+    {
+        secrets.push(pw.to_string());
+    }
+    for pair in query.split('&') {
+        if let Some(pw) = pair.strip_prefix("password=") {
+            secrets.push(pw.to_string());
+        }
+    }
+    let decoded: Vec<String> = secrets.iter().map(|s| percent_decoded(s)).collect();
+    secrets.extend(decoded);
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = text.to_string();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        out = out.replace(secret.as_str(), "***");
+    }
+    out
+}
+
+fn cluster_of(url: &str) -> (String, String) {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = split_authority_host_port(authority);
+    let host = host.replace("%2F", "/").replace("%2f", "/");
+    let norm = match host.trim_start_matches('[').trim_end_matches(']') {
+        "localhost" | "::1" | "127.0.0.1" => "127.0.0.1".to_string(),
+        _ => host.trim_end_matches('/').to_string(),
+    };
+    (norm, port.unwrap_or("5432").to_string())
+}
+
+// --- Gate Env ---
+
+pub(crate) fn gate_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let owner = lookup("SPAWN_DATABASE_URL");
+    GATE_ENV
+        .iter()
+        .filter_map(|&name| {
+            lookup(name)
+                .filter(|v| !v.is_empty())
+                .map(|v| (name.to_string(), v))
+        })
+        .filter(|(name, value)| {
+            name != "SPAWN_TEST_DATABASE_URL"
+                || owner
+                    .as_deref()
+                    .is_none_or(|o| cluster_of(o) != cluster_of(value))
+        })
+        .collect()
+}
+
+pub(crate) fn write_gate_env(
+    path: &Path,
+    pid: u32,
+    env: &[(String, String)],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut records = format!("SPAWN_INTEGRATE_PID={pid}\0").into_bytes();
+    for (k, v) in env {
+        records.extend_from_slice(format!("{k}={v}\0").as_bytes());
+    }
+    let staged = path.with_file_name(format!(
+        ".{}.{pid}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("gate-env")
+    ));
+    let _ = std::fs::remove_file(&staged);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    let written = file.write_all(&records).and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&staged, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
+}
+
+pub(crate) fn withhold_owners_cluster(
+    env: &[(String, String)],
+    owner: Option<&str>,
+    identity: impl Fn(&str) -> Result<String, String>,
+) -> (Vec<(String, String)>, Option<String>) {
+    let Some((_, test)) = env.iter().find(|(k, _)| k == "SPAWN_TEST_DATABASE_URL") else {
+        return (env.to_vec(), None);
+    };
+    let reason = match owner {
+        None => Some(
+            "SPAWN_DATABASE_URL is unset, so the test server cannot be told apart from the owner's"
+                .to_string(),
+        ),
+        Some(owner) => match (identity(owner), identity(test)) {
+            (Ok(o), Ok(t)) if o != t => None,
+            (Ok(_), Ok(_)) => {
+                Some("SPAWN_TEST_DATABASE_URL reaches the owner's server".to_string())
+            }
+            (Err(e), _) => Some(format!("the owner's server has no readable identity: {e}")),
+            (_, Err(e)) => Some(format!("the test server has no readable identity: {e}")),
+        },
+    };
+    match reason {
+        None => (env.to_vec(), None),
+        Some(r) => (
+            env.iter()
+                .filter(|(k, _)| k != "SPAWN_TEST_DATABASE_URL")
+                .cloned()
+                .collect(),
+            Some(format!(
+                "{r}; the gate does not get SPAWN_TEST_DATABASE_URL"
+            )),
+        ),
+    }
+}
+
+pub(super) fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+// --- CPU & Load Policy ---
+
+pub(super) fn whole(text: &str) -> Option<usize> {
+    let t = text.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) || (t.len() > 1 && t.starts_with('0'))
+    {
+        return None;
+    }
+    t.parse().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cpu {
+    pub(crate) cores: usize,
+    pub(crate) reserved: usize,
+    pub(crate) jobs: Option<usize>,
+}
+
+impl Cpu {
+    pub(crate) fn from_env(
+        lookup: impl Fn(&str) -> Option<String>,
+        cores: usize,
+    ) -> Result<Self, String> {
+        let cores = cores.max(1);
+        let set = |n: &str| lookup(n).filter(|v| !v.trim().is_empty());
+        let jobs =
+            match set("SPAWN_GATE_JOBS") {
+                None => None,
+                Some(t) => Some(whole(&t).filter(|&j| j >= 1).ok_or_else(|| {
+                    format!("SPAWN_GATE_JOBS is a whole number from 1, not '{t}'")
+                })?),
+            };
+        let reserved = match set("SPAWN_GATE_WORKER_CORES") {
+            None => (cores / 4).max(1).min(cores - 1),
+            Some(t) => whole(&t).filter(|&k| k < cores).ok_or_else(|| {
+                format!(
+                    "SPAWN_GATE_WORKER_CORES is a whole number from 0 to {}, not '{t}'",
+                    cores - 1
+                )
+            })?,
+        };
+        Ok(Self {
+            cores,
+            reserved,
+            jobs,
+        })
+    }
+
+    pub(crate) fn jobs_for(&self, shared: bool, at_once: usize) -> usize {
+        if let Some(j) = self.jobs {
+            return j;
+        }
+        if shared {
+            return 1;
+        }
+        ((self.cores - self.reserved) / at_once.max(1)).clamp(1, MAX_DEFAULT_JOBS)
+    }
+
+    pub(crate) fn fits(&self, running: usize, jobs: usize) -> bool {
+        running == 0 || running + jobs + self.reserved <= self.cores
+    }
+
+    pub(crate) fn jobs_under_load(
+        &self,
+        shared: bool,
+        at_once: usize,
+        load_1m: f64,
+        ceiling: f64,
+    ) -> usize {
+        let base = self.jobs_for(shared, at_once);
+        if !load_1m.is_finite() || load_1m < 0.0 || !ceiling.is_finite() || ceiling <= 0.0 {
+            return base;
+        }
+        if load_1m >= ceiling {
+            1
+        } else if load_1m >= ceiling * 0.75 {
+            (base / 2).max(1)
+        } else {
+            base
+        }
+    }
+}
+
+pub(crate) fn parse_loadavg(text: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = text.split_whitespace();
+    let num = |raw: Option<&str>| {
+        raw?.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    Some((num(parts.next())?, num(parts.next())?, num(parts.next())?))
+}
+
+pub(super) fn measured_load_1m() -> Option<f64> {
+    parse_loadavg(&std::fs::read_to_string("/proc/loadavg").ok()?).map(|(one, ..)| one)
+}
+
+pub(super) fn host_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+pub(crate) fn parse_online_cpus(text: &str) -> Option<usize> {
+    let mut total = 0_usize;
+    for entry in text.split(',') {
+        let e = entry.trim();
+        if e.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = e.split_once('-') {
+            let (s, end) = (
+                a.trim().parse::<usize>().ok()?,
+                b.trim().parse::<usize>().ok()?,
+            );
+            if end < s {
+                return None;
+            }
+            total = total.checked_add(end - s + 1)?;
+        } else {
+            e.parse::<usize>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+pub(super) fn load_domain_cores() -> usize {
+    if let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        && let Some(n) = parse_online_cpus(&text)
+    {
+        return n;
+    }
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .map(|t| t.lines().filter(|l| l.starts_with("processor")).count())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(host_cores)
+}
+
+pub(crate) fn on_shared_server(env: &[(String, String)]) -> bool {
+    let set = |n: &str| env_value(env, n).is_some_and(|v| !v.is_empty());
+    set("SPAWN_TEST_DATABASE_URL") && !set("SPAWN_GATE_PG_IMAGE") && !set("SPAWN_GATE_PG_BIN")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LoadPolicy {
+    pub(super) max_load: Option<f64>,
+    pub(super) backoff_ms: u64,
+    pub(super) max_backoff_attempts: usize,
+    pub(super) max_load_retries: usize,
+}
+
+impl LoadPolicy {
+    pub(super) fn from_env(lookup: impl Fn(&str) -> Option<String>, load_cores: usize) -> Self {
+        let set = |n: &str| lookup(n).filter(|v| !v.trim().is_empty());
+        let f64_env = |n: &str| {
+            set(n).and_then(|r| {
+                r.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            })
+        };
+        let max_load = if let Some(abs) = f64_env("SPAWN_GATE_MAX_LOAD") {
+            (abs > 0.0).then_some(abs)
+        } else {
+            let ratio = f64_env("SPAWN_GATE_MAX_LOAD_PER_CORE").unwrap_or(2.0);
+            (ratio > 0.0)
+                .then(|| ratio * f64::from(u32::try_from(load_cores.max(1)).unwrap_or(u32::MAX)))
+        };
+        Self {
+            max_load,
+            backoff_ms: set("SPAWN_GATE_LOAD_BACKOFF_MS")
+                .and_then(|r| r.trim().parse::<u64>().ok())
+                .unwrap_or(2_000)
+                .min(30_000),
+            max_backoff_attempts: set("SPAWN_GATE_LOAD_BACKOFF_ATTEMPTS")
+                .and_then(|r| whole(&r))
+                .unwrap_or(3)
+                .min(5),
+            max_load_retries: set("SPAWN_GATE_LOAD_RETRIES")
+                .and_then(|r| whole(&r))
+                .unwrap_or(1)
+                .min(3),
+        }
+    }
+
+    pub(super) fn is_high(&self, load_1m: Option<f64>) -> bool {
+        matches!((self.max_load, load_1m), (Some(lim), Some(cur)) if cur.is_finite() && cur >= lim)
+    }
+}
+
+pub(super) struct GateRequest<'a> {
+    pub(super) gate: &'a Path,
+    pub(super) repo: &'a Path,
+    pub(super) base: &'a str,
+    pub(super) candidate: &'a str,
+    pub(super) scenarios: &'a Path,
+    pub(super) scenario: Option<&'a Path>,
+}
+
+pub(super) struct GateHost<'a> {
+    pub(super) parent: &'a Path,
+    pub(super) free_kb: &'a dyn Fn(&Path) -> Option<u64>,
+    pub(super) load_1m: &'a dyn Fn() -> Option<f64>,
+    pub(super) sleep: &'a dyn Fn(Duration),
+    pub(super) policy: LoadPolicy,
+}
+
+// --- Room Pre-Flight Checks ---
+
 pub(super) fn measured_free_kb(path: &Path) -> Option<u64> {
-    crate::disk::free_bytes(path).ok().map(|bytes| bytes / 1024)
+    crate::disk::free_bytes(path).ok().map(|b| b / 1024)
 }
 
-/// MiB of memory this host has available now: `MemAvailable` of
-/// /proc/meminfo.
-fn measured_available_mb() -> Option<u64> {
-    available_mb(&std::fs::read_to_string("/proc/meminfo").ok()?)
-}
-
-/// The `MemAvailable` line of a /proc/meminfo text, in whole MiB.
 pub(super) fn available_mb(meminfo: &str) -> Option<u64> {
-    let line = meminfo
+    let mut words = meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let mut words = line.split_whitespace();
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .split_whitespace();
     let kib: u64 = words.next()?.parse().ok()?;
     matches!(words.next(), None | Some("kB")).then_some(kib / 1024)
 }
 
-/// The test database's probe, as `spawn integrate` runs it.
+fn measured_available_mb() -> Option<u64> {
+    available_mb(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
 fn probed_database(url: &str) -> Result<(), spawn_postgres::ProbeFailure> {
     spawn_postgres::parallel_query_probe_with_passfile(
         url,
@@ -49,69 +457,34 @@ fn probed_database(url: &str) -> Result<(), spawn_postgres::ProbeFailure> {
     )
 }
 
-/// Free KiB of the filesystem holding a path ([`Room`]'s disk measure).
 pub(crate) type FreeKb = dyn Fn(&Path) -> Option<u64> + Send + Sync;
-/// Available MiB of memory ([`Room`]'s memory measure).
 pub(crate) type AvailableMb = dyn Fn() -> Option<u64> + Send + Sync;
-/// The test database's probe by URL ([`Room`]'s database measure).
 pub(crate) type DatabaseProbe =
     dyn Fn(&str) -> Result<(), spawn_postgres::ProbeFailure> + Send + Sync;
 
-/// What the integrator measures before it starts a gate, and against what
-/// (objective 018). At the start of each judging, after the candidate is
-/// built and before the gate starts, [`Room::check`] measures, in this
-/// order, stopping at the first that falls short:
-///
-/// 1. disk: the free KiB (`df`) of the gate's TMPDIR (the `TMPDIR` of the
-///    gate's environment, `/tmp` when unset) against
-///    SPAWN_GATE_MIN_FREE_GB (default 10), the floor `scripts/disk.sh`
-///    reads too: one floor, one meaning;
-/// 2. memory: `MemAvailable` in MiB against SPAWN_GATE_MIN_FREE_MEMORY_MB
-///    (default 2048), read by the integrator only;
-/// 3. database: when SPAWN_TEST_DATABASE_URL is set in the integrator's
-///    environment (whatever [`withhold_owners_cluster`](super::env::withhold_owners_cluster) later decides for
-///    the gate), a connection within 10 s, then a forced parallel query
-///    within 10 s ([`spawn_postgres::parallel_query_probe_with_passfile`]). Any error
-///    fails it. Not for a gate whose mission's owner said it needs no test
-///    database (`no-test-database`, [`Room::without_test_database`]): that
-///    gate never gets the URL, and a test server that is down must not hold
-///    back work that never reaches it.
-///
-/// A threshold of 0 disables its check; one that does not parse is an
-/// abort ([`RoomFailure::Bad`]), as a bad floor is to the gate (exit 3). A
-/// measure that cannot be read decides nothing: the gate runs, and checks
-/// its own floor. The three measures are seams for tests.
 #[derive(Clone)]
 pub(crate) struct Room {
-    /// SPAWN_GATE_MIN_FREE_MEMORY_MB as the integrator's environment sets it.
     min_free_memory_mb: Option<String>,
-    /// SPAWN_TEST_DATABASE_URL as the integrator's environment sets it.
     test_database_url: Option<String>,
-    /// The gate gets no test database (its mission's `no-test-database`),
-    /// so there is none to check.
     no_test_database: bool,
-    free_kb: std::sync::Arc<FreeKb>,
-    available_mb: std::sync::Arc<AvailableMb>,
-    probe: std::sync::Arc<DatabaseProbe>,
+    free_kb: Arc<FreeKb>,
+    available_mb: Arc<AvailableMb>,
+    probe: Arc<DatabaseProbe>,
 }
 
 impl Room {
-    /// The checks as the integrator's environment (`lookup`) sets them, on
-    /// this host's measures.
     pub(crate) fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let set = |name: &str| lookup(name).filter(|value| !value.is_empty());
+        let set = |n: &str| lookup(n).filter(|v| !v.is_empty());
         Self {
             min_free_memory_mb: set("SPAWN_GATE_MIN_FREE_MEMORY_MB"),
             test_database_url: set("SPAWN_TEST_DATABASE_URL"),
             no_test_database: false,
-            free_kb: std::sync::Arc::new(measured_free_kb),
-            available_mb: std::sync::Arc::new(measured_available_mb),
-            probe: std::sync::Arc::new(probed_database),
+            free_kb: Arc::new(measured_free_kb),
+            available_mb: Arc::new(measured_available_mb),
+            probe: Arc::new(probed_database),
         }
     }
 
-    /// These checks for a gate that gets no test database (its mission's
-    /// scenarios hold `no-test-database`): disk and memory only.
     pub(crate) fn without_test_database(&self) -> Self {
         Self {
             test_database_url: None,
@@ -120,7 +493,6 @@ impl Room {
         }
     }
 
-    /// These checks on other measures (tests).
     #[cfg(test)]
     pub(crate) fn measured_by(
         self,
@@ -129,35 +501,53 @@ impl Room {
         probe: impl Fn(&str) -> Result<(), spawn_postgres::ProbeFailure> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            free_kb: std::sync::Arc::new(free_kb),
-            available_mb: std::sync::Arc::new(available_mb),
-            probe: std::sync::Arc::new(probe),
+            free_kb: Arc::new(free_kb),
+            available_mb: Arc::new(available_mb),
+            probe: Arc::new(probe),
             ..self
         }
     }
 
-    /// Measure the host before a gate whose environment is `env`
-    /// ([`gate_env`](super::env::gate_env)): its TMPDIR and SPAWN_GATE_MIN_FREE_GB come from
-    /// there. `Ok` with the log of the checks made when the gate may run.
+    fn parse_floor(
+        name: &str,
+        text: Option<&str>,
+        def: u64,
+        unit: &str,
+    ) -> Result<u64, RoomFailure> {
+        let Some(t) = text else {
+            return Ok(def);
+        };
+        t.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| t.parse::<u64>().ok())
+            .flatten()
+            .ok_or_else(|| {
+                RoomFailure::Bad(format!(
+                    "{name} is a whole number of {unit}, not '{t}'; the gate did not run"
+                ))
+            })
+    }
+
+    fn short(s: Shortfall, mut log: String) -> Result<String, RoomFailure> {
+        let _ = writeln!(log, "{}: the gate did not run", s.line());
+        Err(RoomFailure::Short { short: s, log })
+    }
+
     pub(crate) fn check(&self, env: &[(String, String)]) -> Result<String, RoomFailure> {
-        let disk_floor_gb = threshold(
+        let disk_gb = Self::parse_floor(
             "SPAWN_GATE_MIN_FREE_GB",
             env_value(env, "SPAWN_GATE_MIN_FREE_GB"),
             DEFAULT_MIN_FREE_GB,
             "GiB",
         )?;
-        let memory_floor_mb = threshold(
+        let mem_mb = Self::parse_floor(
             "SPAWN_GATE_MIN_FREE_MEMORY_MB",
             self.min_free_memory_mb.as_deref(),
             DEFAULT_MIN_FREE_MEMORY_MB,
             "MiB",
         )?;
         let mut log = String::new();
-        let short = |short: Shortfall, mut log: String| {
-            let _ = writeln!(log, "{}: the gate did not run", short.line());
-            Err(RoomFailure::Short { short, log })
-        };
-        if disk_floor_gb == 0 {
+        if disk_gb == 0 {
             log.push_str("disk: SPAWN_GATE_MIN_FREE_GB=0, not checked\n");
         } else {
             let tmpdir = env_value(env, "TMPDIR").unwrap_or("/tmp");
@@ -165,42 +555,45 @@ impl Room {
                 None => {
                     let _ = writeln!(
                         log,
-                        "disk: the free space of {tmpdir} (TMPDIR) cannot be read; the gate \
-                         checks it itself"
+                        "disk: the free space of {tmpdir} (TMPDIR) cannot be read; the gate checks it itself"
                     );
                 }
-                Some(free_kb) if free_kb < disk_floor_gb.saturating_mul(1_048_576) => {
-                    let disk = Shortfall::Disk {
-                        free_kb,
-                        min_gb: disk_floor_gb,
-                        tmpdir: tmpdir.to_string(),
-                    };
-                    return short(disk, log);
+                Some(free_kb) if free_kb < disk_gb.saturating_mul(1_048_576) => {
+                    return Self::short(
+                        Shortfall::Disk {
+                            free_kb,
+                            min_gb: disk_gb,
+                            tmpdir: tmpdir.to_string(),
+                        },
+                        log,
+                    );
                 }
                 Some(free_kb) => {
                     let _ = writeln!(
                         log,
-                        "disk: {free_kb} KiB free in {tmpdir} (TMPDIR), SPAWN_GATE_MIN_FREE_GB={disk_floor_gb}: ok"
+                        "disk: {free_kb} KiB free in {tmpdir} (TMPDIR), SPAWN_GATE_MIN_FREE_GB={disk_gb}: ok"
                     );
                 }
             }
         }
-        if memory_floor_mb == 0 {
+        if mem_mb == 0 {
             log.push_str("memory: SPAWN_GATE_MIN_FREE_MEMORY_MB=0, not checked\n");
         } else {
             match (self.available_mb)() {
                 None => log.push_str("memory: MemAvailable cannot be read; not checked\n"),
-                Some(available_mb) if available_mb < memory_floor_mb => {
-                    let memory = Shortfall::Memory {
-                        available_mb,
-                        min_mb: memory_floor_mb,
-                    };
-                    return short(memory, log);
+                Some(available_mb) if available_mb < mem_mb => {
+                    return Self::short(
+                        Shortfall::Memory {
+                            available_mb,
+                            min_mb: mem_mb,
+                        },
+                        log,
+                    );
                 }
                 Some(available_mb) => {
                     let _ = writeln!(
                         log,
-                        "memory: {available_mb} MiB available, SPAWN_GATE_MIN_FREE_MEMORY_MB={memory_floor_mb}: ok"
+                        "memory: {available_mb} MiB available, SPAWN_GATE_MIN_FREE_MEMORY_MB={mem_mb}: ok"
                     );
                 }
             }
@@ -222,31 +615,14 @@ impl Room {
                 );
                 Ok(log)
             }
-            Err(failure) => {
-                let database = Shortfall::Database {
+            Err(f) => Self::short(
+                Shortfall::Database {
                     server,
-                    probe: without_password(&failure.probe, url),
-                    error: without_password(&failure.error, url),
-                };
-                short(database, log)
-            }
+                    probe: without_password(&f.probe, url),
+                    error: without_password(&f.error, url),
+                },
+                log,
+            ),
         }
     }
-}
-
-/// A threshold from its text (`None`: unset, the default): whole units, as
-/// `scripts/disk.sh` reads SPAWN_GATE_MIN_FREE_GB.
-fn threshold(name: &str, text: Option<&str>, default: u64, unit: &str) -> Result<u64, RoomFailure> {
-    let Some(text) = text else {
-        return Ok(default);
-    };
-    text.bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| text.parse::<u64>().ok())
-        .flatten()
-        .ok_or_else(|| {
-            RoomFailure::Bad(format!(
-                "{name} is a whole number of {unit}, not '{text}'; the gate did not run"
-            ))
-        })
 }

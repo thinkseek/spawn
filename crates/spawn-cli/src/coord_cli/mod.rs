@@ -1,30 +1,16 @@
-//! The commands of the shared context plane (`spawn_core::coord`): a
-//! task's contract (`spawn task assign --contract-file`, `spawn task
-//! contract`), a decision (`spawn decide`), any record by its digest
-//! (`spawn context show`), DB/CAS chain export (`spawn context
-//! export-chain`), stateless chain verification (`spawn context
-//! verify-chain`), and stateless DAG folds (`spawn context plan-waves`,
-//! `spawn context verify-dag`).
-//!
-//! The log is the truth: every record is written through its SQL function,
-//! which keeps it inline. The `context` namespace of the D6 store
-//! ([`crate::coord_store::cas`]) is how workers and nodes read a record by
-//! digest without the database; an open task's records are pinned there,
-//! and a record that was evicted is rebuilt from the log ([`show`]).
-//! Nothing here writes the D6 `tree` or `blob` namespaces directly (`export_chain`
-//! reads them read-only with `OnDamage::Keep`; missing `main` base hydration delegates to
-//! `crate::sources::hydrate_source_main_snapshot`).
+//! Shared context plane CLI (`spawn task contract|split`, `spawn decide`, `spawn context ...`).
 
-mod contracted;
 mod dag_cmd;
 mod decide;
 mod export_chain;
-mod input;
 mod preflight;
 mod revision;
-mod show;
 mod split;
-mod verify_chain;
+
+#[cfg(test)]
+use self as show;
+#[cfg(test)]
+use self::revision as input;
 
 #[cfg(test)]
 pub(crate) mod bundle_tests;
@@ -33,22 +19,29 @@ mod guard_tests;
 #[cfg(test)]
 mod tests;
 
-use serde_json::json;
-use spawn_core::coord::Invariant;
+use std::io::{Read, Write};
+use std::path::Path;
 
-pub(crate) use contracted::assign_contracted;
-pub(crate) use export_chain::{
+use serde::Serialize;
+use serde_json::{Value, json};
+use spawn_core::coord::{ChainBundle, Invariant, Sha256, TrustPolicy, verify_chain};
+use spawn_postgres::ContextRecord;
+
+pub(crate) use self::export_chain::{
     TaskChainVerifyError, configured_trust_policy, persist_verified_chain_bundle,
     verify_mission_chain_classified, verify_task_chain, verify_task_chain_classified,
 };
 #[cfg(test)]
-pub(crate) use export_chain::{
+pub(crate) use self::export_chain::{
     test_ed25519_public_key, test_ed25519_sign_b64u, with_test_trust_policy,
 };
-pub(crate) use revision::ContractFile;
-pub(crate) use split::task_split_command;
+pub(crate) use self::revision::{ContractFile, assign_contracted};
+pub(crate) use self::split::task_split_command;
+use crate::coord_store::cas::ContextCas;
+use crate::coord_store::keys::{load_trust_policy, verify_ed25519_raw};
 
-/// `spawn decide`'s usage.
+pub(crate) const MAX_CHAIN_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]
       (records a decision of the supervisor or the owner, decision.recorded: at most 2 KiB of
        text, about a mission or a task that exists, or the fleet; --supersedes names a recorded
@@ -57,7 +50,6 @@ pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|tas
        <SPAWN_WORKSPACE_ROOT>/.d6/cas). The same decision again is the record already made.
        Prints {digest, event})";
 
-/// `spawn context`'s usage.
 pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--cas-dir <dir>]
        spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
        spawn context verify-chain --trust-anchors <file> <file|->
@@ -79,12 +71,51 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        preflight: offline coordination, contract, ADR-013, and crate-impact check, exiting 0
        when clear or 1 on violations)";
 
-/// `spawn context ...`
+pub(crate) const VERIFY_CHAIN_USAGE: &str =
+    "usage: spawn context verify-chain --trust-anchors <file> <file|->
+      (checks a chain bundle JSON for continuity, Merkle diff & scope, signed Ed25519
+       attestation against --trust-anchors, proof integrity, split conservation, and
+       ADR-013 env hygiene; prints {ok, receipt|violations} and exits 0 when valid or 1
+       when refused)";
+
+// --- Shared IO & JSON Helpers ---
+
+pub(crate) fn read_capped(reader: impl Read, cap: usize, what: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {what}: {error}"))?;
+    if bytes.len() > cap {
+        return Err(format!("{what} is at most {cap} bytes"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_source_capped(source: &str, cap: usize, what: &str) -> Result<Vec<u8>, String> {
+    if source == "-" {
+        read_capped(std::io::stdin().lock(), cap, what)
+    } else {
+        let file =
+            std::fs::File::open(source).map_err(|error| format!("read {source}: {error}"))?;
+        read_capped(file, cap, what)
+    }
+}
+
+pub(super) fn print_json(value: &impl Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
+}
+
+// --- Command Entrypoints ---
+
 pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
     match rest.split_first() {
-        Some((verb, tail)) if verb == "show" => show::show(tail),
+        Some((verb, tail)) if verb == "show" => show_command(tail),
         Some((verb, tail)) if verb == "export-chain" => export_chain::command(tail),
-        Some((verb, tail)) if verb == "verify-chain" => verify_chain::command(tail),
+        Some((verb, tail)) if verb == "verify-chain" => verify_chain_command(tail),
         Some((verb, tail)) if verb == "plan-waves" => dag_cmd::plan_waves_command(tail),
         Some((verb, tail)) if verb == "verify-dag" => dag_cmd::verify_dag_command(tail),
         Some((verb, tail)) if verb == "preflight" => preflight::command(tail),
@@ -92,16 +123,10 @@ pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
     }
 }
 
-/// `spawn decide ...`
 pub(crate) fn decide_command(rest: &[String]) -> Result<i32, String> {
     decide::command(rest)
 }
 
-/// `spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]`:
-/// the task's latest contract, written back into the context store and
-/// pinned for the task; with `--contract-file`, its next revision written
-/// first (its source and base kept unless the file names its own, its
-/// context bundle folded again).
 pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
     let Some((word, tail)) = rest.split_first() else {
         return Err(
@@ -116,13 +141,13 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
     let flags = crate::Flags::parse(tail)?;
     let file = ContractFile::from_flags(&flags)?;
     let store = crate::open_store()?;
-    let cas = contracted::open_cas(&flags)?;
+    let cas = revision::open_cas(&flags)?;
     let held = store
         .task_contract_held(task)
         .map_err(|error| error.to_string())?;
     let answer = match (file, held) {
         (Some(file), held) => {
-            let (mission, revision, prior) = if let Some(held) = &held {
+            let (mission, rev, prior) = if let Some(held) = &held {
                 (
                     held.contract.mission,
                     held.revision
@@ -138,18 +163,16 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
                 (mission, 1, None)
             };
             let plan = revision::plan(&store, Some(cas.root()), mission, &file, prior)?;
-            let written = contracted::write_revision(&store, &cas, task, revision, &file, &plan)
+            let written = revision::write_revision(&store, &cas, task, rev, &file, &plan)
                 .map_err(revision::Refusal::message)?;
             json!({ "task": task, "contract": written.view() })
         }
         (None, Some(held)) => {
             let mut pinned = vec![cas.put(&held.contract)?, held.contract.context.bundle];
-            pinned.extend(held.contract.invariants.iter().filter_map(
-                |invariant| match invariant {
-                    Invariant::ProtectedPathsUntouched { list } => Some(*list),
-                    _ => None,
-                },
-            ));
+            pinned.extend(held.contract.invariants.iter().filter_map(|inv| match inv {
+                Invariant::ProtectedPathsUntouched { list } => Some(*list),
+                _ => None,
+            }));
             cas.pin_task(task, &pinned)?;
             json!({
                 "task": task,
@@ -160,9 +183,133 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
         }
         (None, None) => return Err(format!("task {task} has no contract")),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).unwrap_or_default()
-    );
+    print_json(&answer);
     Ok(0)
+}
+
+// --- `spawn context show` ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    Store,
+    Log { written_back: bool },
+}
+
+pub(crate) fn find(
+    digest: &Sha256,
+    cas: Option<&ContextCas>,
+    log: impl FnOnce() -> Result<Option<ContextRecord>, String>,
+) -> Result<(Vec<u8>, Found), String> {
+    let checked = |bytes: Vec<u8>| {
+        let actual = Sha256::of(&bytes);
+        if actual == *digest {
+            Ok(bytes)
+        } else {
+            Err(format!(
+                "the bytes found for {digest} hash to {actual}: refused"
+            ))
+        }
+    };
+    if let Some(cas) = cas
+        && let Some(bytes) = cas.get(digest)?
+    {
+        return checked(bytes).map(|b| (b, Found::Store));
+    }
+    let record = log()?.ok_or_else(|| {
+        format!("no object {digest} in the context store, and no record of it in the log")
+    })?;
+    let bytes = checked(record.encode().map_err(|error| error.to_string())?)?;
+    let written_back = match cas {
+        Some(cas) => cas.put_bytes(&bytes)? == *digest,
+        None => false,
+    };
+    Ok((bytes, Found::Log { written_back }))
+}
+
+fn show_command(rest: &[String]) -> Result<i32, String> {
+    let Some((word, tail)) = rest.split_first() else {
+        return Err(CONTEXT_USAGE.to_string());
+    };
+    let digest: Sha256 = word
+        .parse()
+        .map_err(|error| format!("{word}: {error}\n{CONTEXT_USAGE}"))?;
+    let flags = crate::Flags::parse(tail)?;
+    let cas =
+        ContextCas::locate(flags.get("cas-dir").as_deref()).and_then(|dir| ContextCas::open(&dir));
+    let missing = cas.as_ref().err().cloned();
+    let (bytes, found) = find(&digest, cas.as_ref().ok(), || {
+        crate::open_store()?
+            .context_record(&digest)
+            .map_err(|error| error.to_string())
+    })?;
+    match (found, missing) {
+        (Found::Log { .. }, Some(why)) => {
+            eprintln!("spawn: {digest} rebuilt from the log; not written back ({why})");
+        }
+        (Found::Log { written_back: true }, None) => {
+            eprintln!(
+                "spawn: {digest} rebuilt from the log and written back into the context store"
+            );
+        }
+        _ => {}
+    }
+    std::io::stdout()
+        .write_all(&bytes)
+        .map_err(|error| format!("write {digest}: {error}"))?;
+    Ok(0)
+}
+
+// --- `spawn context verify-chain` ---
+
+pub(crate) fn verify_bytes(bytes: &[u8], trust: &TrustPolicy) -> Result<(i32, Value), String> {
+    if bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
+        return Err(format!(
+            "a chain bundle is at most {MAX_CHAIN_BUNDLE_BYTES} bytes, not {}",
+            bytes.len()
+        ));
+    }
+    let bundle: ChainBundle = serde_json::from_slice(bytes)
+        .map_err(|error| format!("chain bundle JSON refused: {error}"))?;
+    match verify_chain(&bundle, trust, verify_ed25519_raw) {
+        Ok(receipt) => Ok((0, json!({ "ok": true, "receipt": receipt }))),
+        Err(violations) => Ok((1, json!({ "ok": false, "violations": violations }))),
+    }
+}
+
+fn verify_chain_command(rest: &[String]) -> Result<i32, String> {
+    let (mut trust_anchors, mut source): (Option<String>, Option<String>) = (None, None);
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        let anchor = if let Some(val) = arg.strip_prefix("--trust-anchors=") {
+            Some(val.to_string())
+        } else if arg == "--trust-anchors" {
+            Some(
+                iter.next()
+                    .ok_or_else(|| {
+                        format!("--trust-anchors requires a path\n{VERIFY_CHAIN_USAGE}")
+                    })?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        if let Some(val) = anchor {
+            if trust_anchors.replace(val).is_some() {
+                return Err(format!("duplicate --trust-anchors\n{VERIFY_CHAIN_USAGE}"));
+            }
+        } else if arg != "-" && arg.starts_with('-') {
+            return Err(format!("unknown flag {arg}\n{VERIFY_CHAIN_USAGE}"));
+        } else if source.replace(arg.clone()).is_some() {
+            return Err(VERIFY_CHAIN_USAGE.to_string());
+        }
+    }
+    let anchors = trust_anchors
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("--trust-anchors <file> is required\n{VERIFY_CHAIN_USAGE}"))?;
+    let input = source.ok_or_else(|| VERIFY_CHAIN_USAGE.to_string())?;
+    let trust = load_trust_policy(Path::new(&anchors))?;
+    let bytes = read_source_capped(&input, MAX_CHAIN_BUNDLE_BYTES, "a chain bundle")?;
+    let (code, answer) = verify_bytes(&bytes, &trust)?;
+    print_json(&answer);
+    Ok(code)
 }

@@ -1,48 +1,4 @@
-//! The supervisor session never ends.
-//!
-//! The supervisor is one Claude Code session, `session_supervisor`, for the
-//! life of the system (docs/fleet-architecture.md §3.1). This module is the
-//! liveness rule that keeps it: a control-layer rule over facts read from
-//! storage, with no model involved. Each loop step it decides one of:
-//!
-//! - nothing: a command is in flight, the engine is live, someone stopped it,
-//!   or a failed revival is backing off;
-//! - resume: the engine ended and a native session exists to resume;
-//! - start with a handoff: nothing to resume, or resuming failed three times.
-//!   The new native session gets the charter plus a summary rebuilt from the
-//!   log, because the log, not the context window, is its durable memory.
-//!
-//! Approved residents are kept by the same rule ([`keep_residents`]).
-//! Idempotency keys derive from the facts, so a restarted loop never submits
-//! the same revival twice.
-//!
-//! **The recovery owns every end it recorded.** Whether an agent comes back
-//! after its execution ends is one rule for every agent
-//! (`crate::recover`, docs/fleet-architecture.md §3.1): the end's cause is
-//! read from recorded facts, recorded once, and given its way back — a
-//! resume at once then on a doubling backoff, a handoff after three failed
-//! resumes, a wait until a model outage, an expired login, a database
-//! outage or a full disk clears, or nothing for a person's Stop. This
-//! module starts a session that has no execution yet (the supervisor's
-//! first start, a resident's), and keeps the charter and the handoff
-//! summary the recovery gives a new native session; a session whose latest
-//! execution the recovery has recorded an interruption of is left to it
-//! ([`revive`]). [`decide`] stays the rule for the ends it has not recorded
-//! — a host whose loop runs no recovery — and its schedule is the one the
-//! recovery implements.
-//!
-//! A new native session's start records the hash of the charter it gives
-//! ([`Charter`], the start's `charter`). A resume, a restarted loop or a
-//! compaction keeps the native session and the charter it holds: when that
-//! is not the charter this build writes, the dispatcher types the new one
-//! in at the supervisor's next idle prompt, once
-//! ([`crate::dispatch`]'s `charter`).
-//!
-//! A new native session's handoff and a resume prompt also carry the
-//! cluster's compute capacity as the nodes' last beats state it
-//! ([`cluster_capacity`]): read only, bounded to [`CAPACITY_MAX_BYTES`],
-//! never part of the charter (its hash names the build's text, not the
-//! fleet's weather).
+//! Liveness, charter, handoff, and cluster capacity summary for supervisor and residents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -61,57 +17,39 @@ use crate::config::spawn_program;
 use crate::deliver::{REPORT, Work, resident_role, task_prompt_with};
 use crate::env_or;
 
-/// Agent of the supervisor.
 pub(crate) const SUPERVISOR_AGENT: &str = "agent_supervisor";
-
-/// Session of the supervisor, for the life of the system.
 pub(crate) const SUPERVISOR_SESSION: &str = "session_supervisor";
-
-/// Principal (and database login) of the supervisor.
 pub(crate) const SUPERVISOR_PRINCIPAL: &str = "spawn_supervisor";
-
-/// Principal the liveness rule submits as.
 const REVIVER: &str = "spawn-liveness";
-
-/// What a resident's new native session is told of the one it replaces.
 const NEW_SESSION: &str = "\n\nYour previous native session could not be resumed, so this is a new \
 one; anything you learned before is in your workspace and its reports.";
-
-/// Failed resumes before the rule starts a new native session instead.
 const RESUME_ATTEMPTS: u32 = 3;
-
-/// Base pause after a failed revival; doubles per failure, capped.
 const BACKOFF_MS: i64 = 10_000;
 
-/// What the rule does this step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Revive {
-    /// Leave the session alone.
     Nothing,
-    /// Resume the recorded native session.
     Resume,
-    /// Start a new native session; `handoff` adds the summary from the log.
     Start { handoff: bool },
 }
 
-/// The liveness rule, as a pure function of the facts. A stop (or discard)
-/// command ends the session: only a person, the supervisor (for a resident)
-/// or delivery (for a retired resident) sends one. Any other end is an
-/// outage to repair.
+fn is_inactive_or_stopped(facts: &LivenessFacts) -> bool {
+    facts.recovered
+        || facts.command_state == SessionCommandState::Open
+        || facts.live
+        || matches!(facts.last_kind.as_deref(), Some("stop" | "discard"))
+}
+
 pub(crate) fn decide(facts: &LivenessFacts, now_ms: i64) -> Revive {
-    let stopped = matches!(facts.last_kind.as_deref(), Some("stop" | "discard"));
-    if facts.recovered || facts.command_state == SessionCommandState::Open || facts.live || stopped
-    {
+    if is_inactive_or_stopped(facts) {
         return Revive::Nothing;
     }
-    if facts.failures > 0 {
-        let pause = pause_ms(facts.failures);
-        if facts
+    if facts.failures > 0
+        && facts
             .last_failure_ms
-            .is_some_and(|failed| now_ms.saturating_sub(failed) < pause)
-        {
-            return Revive::Nothing;
-        }
+            .is_some_and(|f| now_ms.saturating_sub(f) < pause_ms(facts.failures))
+    {
+        return Revive::Nothing;
     }
     if facts.execution_id.is_none() && facts.failures == 0 {
         return Revive::Start { handoff: false };
@@ -122,68 +60,39 @@ pub(crate) fn decide(facts: &LivenessFacts, now_ms: i64) -> Revive {
     Revive::Start { handoff: true }
 }
 
-/// The pause after `failures` failed revivals: [`BACKOFF_MS`] doubled per
-/// failure, at most six doublings (the backoff [`decide`] applies).
 fn pause_ms(failures: u32) -> i64 {
     BACKOFF_MS.saturating_mul(1 << failures.min(6))
 }
 
-/// When the rule next acts on a session it leaves alone for now, from the
-/// facts it read: the end of the backoff after a failed revival, on the
-/// database's clock. `None` while the rule waits for no clock — a running
-/// session, one with a command in flight, one whose stop ended it, one that
-/// has never failed. A due time in the past is due now, never later; a
-/// revival the loop cannot date is due now.
 pub(crate) fn next_due(facts: &LivenessFacts, now_ms: i64) -> Option<i64> {
-    if facts.recovered
-        || matches!(facts.last_kind.as_deref(), Some("stop" | "discard"))
-        || facts.command_state == SessionCommandState::Open
-        || facts.live
-        || facts.failures == 0
-    {
+    if is_inactive_or_stopped(facts) || facts.failures == 0 {
         return None;
     }
-    let due = facts.last_failure_ms.map_or_else(
-        || now_ms,
-        |failed| failed.saturating_add(pause_ms(facts.failures)),
-    );
-    Some(due)
+    Some(
+        facts
+            .last_failure_ms
+            .map_or(now_ms, |f| f.saturating_add(pause_ms(facts.failures))),
+    )
 }
 
-/// The supervisor's charter as this build and its environment write it: the
-/// text a new native session is given, and its hash, which the start records
-/// (`CommandAction::Start`'s `charter`) and the dispatcher compares with the
-/// charter the running native session holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Charter {
-    /// The text, [`charter`].
     pub(crate) text: String,
-    /// FNV-1a of the text, 16 hex digits.
     pub(crate) hash: String,
 }
 
 impl Charter {
-    /// The charter this process gives: `spawn` names the program, and
-    /// `SPAWN_MISSION_FILE` the standing mission, as everywhere else.
     pub(crate) fn deployed(spawn: &str) -> Self {
         Self::of(charter(spawn, &env_or("SPAWN_MISSION_FILE", "mission.md")))
     }
 
-    /// The charter `text` and its hash.
     pub(crate) fn of(text: String) -> Self {
         let hash = format!("{:016x}", crate::sources::fnv(&text));
         Self { text, hash }
     }
 }
 
-/// The supervisor's standing instructions, given at every new native session.
-// The charter is one deployed prompt template: its source lines are the
-// instructions themselves, so the line count is the text's, not a function
-// that should be split.
-#[allow(clippy::too_many_lines)]
-fn charter(spawn: &str, mission: &str) -> String {
-    format!(
-        "You are the Spawn supervisor: one perpetual agent that turns missions into work done by \
+const CHARTER_TEMPLATE: &str = "You are the Spawn supervisor: one perpetual agent that turns missions into work done by \
 a fleet of coding agents, so that humans have to step in as rarely as possible.
 
 Your session never ends. If your engine restarts you will be resumed or handed this charter again; \
@@ -349,12 +258,12 @@ one.
 - `{spawn} alerts --once` (the alerts now) and `{spawn} alerts --follow` (each as it is recorded) — what Spawn raised on its own: a halted mission, an agent stuck by its judgement, an execution or a gate waiting to be admitted, a backup older than its schedule, a failed restore drill, an expired model login, a crash line in a database's log, low memory, /tmp filling. Each is recorded once, with its evidence, and cleared with what cleared it; there is no monitor of your own to run.
 - `{spawn} tail --session <id>` — one agent's judgement, recent events, judgements and commands.
 - `{spawn} submit --agent <agent> --session <session> --key <unique> --action \
-'{{\"type\":\"input\",\"text\":\"continue\"}}'` — a `continue` after a transient model API \
+'{\"type\":\"input\",\"text\":\"continue\"}'` — a `continue` after a transient model API \
 error, or a short nudge to a stalled worker; anything more goes through tasks. \
-`--action '{{\"type\":\"stop\"}}'` stops a worker if you must. An agent whose `fleet` \
+`--action '{\"type\":\"stop\"}'` stops a worker if you must. An agent whose `fleet` \
 attention says `end_stalled` has ended but its final checkpoint keeps failing: its workspace \
 stays mounted and holds work that is on no branch. Fix the cause if you can (a full disk); \
-`{{\"type\":\"discard\"}}` unmounts it and loses that work, which is deleting data: that is a \
+`{\"type\":\"discard\"}` unmounts it and loses that work, which is deleting data: that is a \
 \"For the owner:\" line, not yours to send.
 
 Boundaries:
@@ -365,25 +274,20 @@ plan to it.
 - No fixed fleet size: start what the mission needs, no more; idle residents cost little, idle \
 ephemeral workers should not exist.
 - Do not run git commands in your workspace; workers run in their own.
-"
-    )
+";
+
+fn charter(spawn: &str, mission: &str) -> String {
+    CHARTER_TEMPLATE
+        .replace("{spawn}", spawn)
+        .replace("{mission}", mission)
 }
 
-/// Summary of the log for a new native session: the bounded coordinator
-/// view ([`crate::coord_view`], at most 12 KiB, the same bytes for the same
-/// records), never unbounded dumps. The recovery's handoff gives the
-/// supervisor this and its charter ([`crate::recover`]).
 pub(crate) fn handoff(store: &PostgresStore) -> String {
     let mut text = handoff_text(crate::coord_view::CoordinatorView::read(store));
     text.push_str(&cluster_capacity(store));
     text
 }
 
-/// A resume prompt of `session`: the supervisor's ends with the cluster's
-/// capacity (`capacity`, called only then); any other session's is
-/// `prompt` as it is. The recovery's resumes (`crate::recover`, first
-/// attempt and retry) word it so; the liveness rule's resume, the
-/// supervisor's only, adds [`cluster_capacity`] itself.
 pub(crate) fn resume_with_capacity(
     session: &str,
     mut prompt: String,
@@ -395,42 +299,23 @@ pub(crate) fn resume_with_capacity(
     prompt
 }
 
-/// Most bytes the cluster capacity section adds to a supervisor prompt,
-/// whatever the number of nodes.
 pub(crate) const CAPACITY_MAX_BYTES: usize = 1024;
-
-/// Most entries of one list in the section (pools, reasons, build shas);
-/// the rest are counted.
 const CAPACITY_MAX_ITEMS: usize = 6;
-
-/// Fewest hex digits a build sha the section counts has.
 const MIN_SHA: usize = 7;
 
-/// The cluster's compute capacity for a supervisor prompt, from the v1
-/// nodes' ledger: read only (two `select`s, no change to any node), the
-/// same text for the same rows and clock, at most [`CAPACITY_MAX_BYTES`],
-/// with no key, token, address or error text in it. A ledger that cannot
-/// be read is one line, never a failed turn.
 pub(crate) fn cluster_capacity(store: &PostgresStore) -> String {
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
     let lost_after_ms = store
         .node_failover_policy()
-        .map_or(DEFAULT_NODE_LOST_MS, |policy| policy.lost_ms);
+        .map_or(DEFAULT_NODE_LOST_MS, |p| p.lost_ms);
     capacity_text(store.nodes_v1().ok().as_deref(), now, lost_after_ms)
 }
 
-/// Where one node stands for the supervisor: exactly one of four.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeHealth {
-    /// Enrolled, beating within the lost threshold, taking grants.
     Active,
-    /// Beating, but taking no grant: drained, degraded, unready, owing a
-    /// new spec, or the node's own beat says `draining`.
     Draining,
-    /// Enrolled, but its last beat is older than the lost threshold, or
-    /// there is no beat to read (never beat, or no beat object).
     Stale,
-    /// Not enrolled (`pending`) or `revoked`.
     Offline,
 }
 
@@ -441,7 +326,7 @@ impl NodeHealth {
         } else if node.beat_state.is_none()
             || node
                 .last_beat_ms
-                .is_none_or(|beat| now_ms.saturating_sub(beat) > lost_after_ms)
+                .is_none_or(|b| now_ms.saturating_sub(b) > lost_after_ms)
         {
             Self::Stale
         } else if node.drained
@@ -457,46 +342,32 @@ impl NodeHealth {
     }
 }
 
-/// The readiness reasons a node may give (spawn-node's closed
-/// `proto.UnreadyReason`); any other reads as [`OTHER_REASON`].
 const UNREADY_REASONS: [&str; 4] = [
     "disk_low_root",
     "disk_low_workdir",
     "executor_missing",
     "mem_low",
 ];
-
-/// What the section says for a reason it does not know: never the
-/// node's own text.
 const OTHER_REASON: &str = "other";
-
-/// The pool every `agent_*` pool no registered driver names is summed
-/// into: never the node's own key.
 const AGENT_OTHER: &str = "agent_other";
 
-/// A node's unready reasons as the section names them, sorted and
-/// distinct: known codes, the rest as [`OTHER_REASON`].
 fn unready(node: &NodeV1) -> BTreeSet<&'static str> {
     node.unready_reasons
         .iter()
-        .map(|reason| {
+        .map(|r| {
             UNREADY_REASONS
                 .iter()
                 .copied()
-                .find(|known| reason.as_str() == *known)
+                .find(|k| r.as_str() == *k)
                 .unwrap_or(OTHER_REASON)
         })
         .collect()
 }
 
-/// Whether the node's own beat says it takes no grant.
 fn self_draining(node: &NodeV1) -> bool {
     node.beat_state.as_deref() == Some("draining")
 }
 
-/// The name the section sums pool `key` under: `gate_sandbox`, an agent
-/// pool a registered driver (or the `ccr` route) names, [`AGENT_OTHER`]
-/// for any other `agent_*`, and nothing for the rest.
 fn pool_name(key: &str) -> Option<String> {
     if key == "gate_sandbox" {
         return Some(key.to_string());
@@ -505,15 +376,12 @@ fn pool_name(key: &str) -> Option<String> {
     if engine == "ccr" {
         return Some("agent_ccr".to_string());
     }
-    // The registry's id, never the node's text.
-    Some(spawn_core::driver::driver(engine).map_or_else(
-        || AGENT_OTHER.to_string(),
-        |driver| format!("agent_{}", driver.id()),
-    ))
+    Some(
+        spawn_core::driver::driver(engine)
+            .map_or_else(|| AGENT_OTHER.to_string(), |d| format!("agent_{}", d.id())),
+    )
 }
 
-/// `items` joined by `, `, at most [`CAPACITY_MAX_ITEMS`] of them, then
-/// how many more.
 fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
     let items: Vec<String> = items.into_iter().collect();
     let mut text = items
@@ -523,13 +391,11 @@ fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if items.len() > CAPACITY_MAX_ITEMS {
-        // Writing to a String never fails.
         let _ = write!(text, ", +{} more", items.len() - CAPACITY_MAX_ITEMS);
     }
     text
 }
 
-/// Free and total, summed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FreeTotal {
     free: u64,
@@ -543,20 +409,16 @@ impl FreeTotal {
     }
 }
 
-/// The section's text for `nodes` (`None`: the ledger could not be read),
-/// as of `now_ms`: [`cluster_capacity`] without the store.
 fn capacity_text(nodes: Option<&[NodeV1]>, now_ms: i64, lost_after_ms: i64) -> String {
     let Some(nodes) = nodes else {
-        return "\n\nCLUSTER CAPACITY: unavailable (the node ledger could not be read); \
-`spawn node list` shows it.\n"
-            .to_string();
+        return "\n\nCLUSTER CAPACITY: unavailable (the node ledger could not be read); `spawn node list` shows it.\n".to_string();
     };
     if nodes.is_empty() {
         return "\n\nCLUSTER CAPACITY: no remote nodes registered.\n".to_string();
     }
-    let health: Vec<(NodeHealth, &NodeV1)> = nodes
+    let health: Vec<_> = nodes
         .iter()
-        .map(|node| (NodeHealth::of(node, now_ms, lost_after_ms), node))
+        .map(|n| (NodeHealth::of(n, now_ms, lost_after_ms), n))
         .collect();
     let count = |want: NodeHealth| health.iter().filter(|(h, _)| *h == want).count();
     let mut lines = vec![format!(
@@ -567,14 +429,11 @@ fn capacity_text(nodes: Option<&[NodeV1]>, now_ms: i64, lost_after_ms: i64) -> S
         count(NodeHealth::Stale),
         count(NodeHealth::Offline)
     )];
-    let active: Vec<&NodeV1> = in_health(&health, &[NodeHealth::Active]);
-    lines.push(free_total_line(&active));
-    // Stale beats are old news: readiness, placement and builds are read
-    // from beating nodes only.
+    lines.push(free_total_line(&in_health(&health, &[NodeHealth::Active])));
     let beating = in_health(&health, &[NodeHealth::Active, NodeHealth::Draining]);
     let degraded = health
         .iter()
-        .filter(|(h, node)| *h != NodeHealth::Offline && node.degraded)
+        .filter(|(h, n)| *h != NodeHealth::Offline && n.degraded)
         .count();
     lines.extend(alerts_line(degraded, &beating));
     lines.extend(not_taking_grants_line(&health));
@@ -582,44 +441,44 @@ fn capacity_text(nodes: Option<&[NodeV1]>, now_ms: i64, lost_after_ms: i64) -> S
     bounded_section(&lines)
 }
 
-/// The nodes whose health is one of `wanted`, in ledger order.
 fn in_health<'a>(health: &[(NodeHealth, &'a NodeV1)], wanted: &[NodeHealth]) -> Vec<&'a NodeV1> {
     health
         .iter()
         .filter(|(h, _)| wanted.contains(h))
-        .map(|(_, node)| *node)
+        .map(|(_, n)| *n)
         .collect()
 }
 
-/// Free and total summed over the nodes that take grants: `gate_sandbox`,
-/// then the `agent_*` pools by name, then tmpfs and scratch MiB.
 fn free_total_line(active: &[&NodeV1]) -> String {
     if active.is_empty() {
         return "free/total: none (no node takes grants)".to_string();
     }
-    let mut pools: BTreeMap<String, FreeTotal> = BTreeMap::new();
-    let mut tmpfs: Option<FreeTotal> = None;
-    let mut scratch: Option<FreeTotal> = None;
+    let (mut pools, mut tmpfs, mut scratch) = (
+        BTreeMap::<String, FreeTotal>::new(),
+        None::<FreeTotal>,
+        None::<FreeTotal>,
+    );
     for node in active {
-        if let Some(map) = node.capacities.as_ref().and_then(|c| c.as_object()) {
-            for (key, pool) in map {
-                let Some(name) = pool_name(key) else {
-                    continue;
-                };
-                let (Some(free), Some(total)) = (
-                    pool.get("free").and_then(serde_json::Value::as_u64),
-                    pool.get("total").and_then(serde_json::Value::as_u64),
-                ) else {
-                    continue;
-                };
+        for (key, pool) in node
+            .capacities
+            .as_ref()
+            .and_then(|c| c.as_object())
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(name), Some(free), Some(total)) = (
+                pool_name(key),
+                pool.get("free").and_then(serde_json::Value::as_u64),
+                pool.get("total").and_then(serde_json::Value::as_u64),
+            ) {
                 pools.entry(name).or_default().add(free, total);
             }
         }
-        if let (Some(free), Some(total)) = (node.tmpfs_free_mb, node.tmpfs_total_mb) {
-            tmpfs.get_or_insert_default().add(free, total);
+        if let (Some(f), Some(t)) = (node.tmpfs_free_mb, node.tmpfs_total_mb) {
+            tmpfs.get_or_insert_default().add(f, t);
         }
-        if let (Some(free), Some(total)) = (node.scratch_free_mb, node.scratch_total_mb) {
-            scratch.get_or_insert_default().add(free, total);
+        if let (Some(f), Some(t)) = (node.scratch_free_mb, node.scratch_total_mb) {
+            scratch.get_or_insert_default().add(f, t);
         }
     }
     let mut parts: Vec<String> = pools
@@ -630,11 +489,11 @@ fn free_total_line(active: &[&NodeV1]) -> String {
     parts.push(bounded_list(
         pools
             .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "gate_sandbox" | AGENT_OTHER))
+            .filter(|(n, _)| !matches!(n.as_str(), "gate_sandbox" | AGENT_OTHER))
             .chain(pools.get_key_value(AGENT_OTHER))
-            .map(|(name, p)| format!("{name} {}/{}", p.free, p.total)),
+            .map(|(n, p)| format!("{n} {}/{}", p.free, p.total)),
     ));
-    parts.retain(|part| !part.is_empty());
+    parts.retain(|p| !p.is_empty());
     if let Some(p) = tmpfs {
         parts.push(format!("tmpfs_mb {}/{}", p.free, p.total));
     }
@@ -648,7 +507,6 @@ fn free_total_line(active: &[&NodeV1]) -> String {
     }
 }
 
-/// The alerts, each only when it is not zero; none at all, no line.
 fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     let mut alerts = Vec::new();
     if degraded > 0 {
@@ -656,10 +514,7 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     }
     let unready_nodes = beating.iter().filter(|n| !unready(n).is_empty()).count();
     if unready_nodes > 0 {
-        let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
-        for node in beating {
-            reasons.extend(unready(node));
-        }
+        let reasons: BTreeSet<_> = beating.iter().flat_map(|n| unready(n)).collect();
         alerts.push(format!(
             "unready {unready_nodes} ({})",
             bounded_list(reasons.into_iter().map(str::to_string))
@@ -669,18 +524,16 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     if misuse > 0 {
         alerts.push(format!("root_disk_misuse {misuse}"));
     }
-    // Builds are told apart by their full sha, and only counted: no
-    // node's sha text reaches the prompt.
     let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
     for node in beating {
-        if let Some(sha) = node.build_sha.as_deref().filter(|sha| {
-            (MIN_SHA..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        if let Some(sha) = node.build_sha.as_deref().filter(|s| {
+            (MIN_SHA..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
         }) {
             *builds.entry(sha).or_default() += 1;
         }
     }
     if builds.len() > 1 {
-        let mut counts: Vec<usize> = builds.into_values().collect();
+        let mut counts: Vec<_> = builds.into_values().collect();
         counts.sort_unstable();
         counts.reverse();
         alerts.push(format!(
@@ -692,8 +545,6 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     (!alerts.is_empty()).then(|| format!("alerts: {}", alerts.join("; ")))
 }
 
-/// How many nodes take no grant, and why, as counts only (never a node's
-/// name); none, no line. A draining node may count under several causes.
 fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
     let idle = health
         .iter()
@@ -702,27 +553,27 @@ fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
     if idle == 0 {
         return None;
     }
-    let draining = in_health(health, &[NodeHealth::Draining]);
+    let dr = in_health(health, &[NodeHealth::Draining]);
     let causes = [
-        ("drained", draining.iter().filter(|n| n.drained).count()),
-        ("degraded", draining.iter().filter(|n| n.degraded).count()),
+        ("drained", dr.iter().filter(|n| n.drained).count()),
+        ("degraded", dr.iter().filter(|n| n.degraded).count()),
         (
             "unready",
-            draining.iter().filter(|n| !unready(n).is_empty()).count(),
+            dr.iter().filter(|n| !unready(n).is_empty()).count(),
         ),
         (
             "self_draining",
-            draining.iter().filter(|n| self_draining(n)).count(),
+            dr.iter().filter(|n| self_draining(n)).count(),
         ),
         (
             "spec_pending",
-            draining.iter().filter(|n| !n.spec_matched).count(),
+            dr.iter().filter(|n| !n.spec_matched).count(),
         ),
     ];
-    let named: Vec<String> = causes
+    let named: Vec<_> = causes
         .iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(cause, count)| format!("{cause} {count}"))
+        .filter(|(_, c)| *c > 0)
+        .map(|(k, c)| format!("{k} {c}"))
         .collect();
     Some(if named.is_empty() {
         format!("not_taking_grants={idle}")
@@ -731,15 +582,12 @@ fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
     })
 }
 
-/// The section's heading and `lines`, cut at whole lines to
-/// [`CAPACITY_MAX_BYTES`] with a marker when any is left out.
 fn bounded_section(lines: &[String]) -> String {
     const HEAD: &str = "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n";
     const CUT: &str = "[cluster capacity truncated]\n";
     let mut text = HEAD.to_string();
-    for (index, line) in lines.iter().enumerate() {
-        let last = index + 1 == lines.len();
-        let room = CAPACITY_MAX_BYTES - (if last { 0 } else { CUT.len() });
+    for (i, line) in lines.iter().enumerate() {
+        let room = CAPACITY_MAX_BYTES - if i + 1 == lines.len() { 0 } else { CUT.len() };
         if text.len() + line.len() + 1 > room {
             text.push_str(CUT);
             return text;
@@ -750,8 +598,6 @@ fn bounded_section(lines: &[String]) -> String {
     text
 }
 
-/// The handoff's text around `view`, or what to run when it could not be
-/// read.
 pub(crate) fn handoff_text(view: Result<crate::coord_view::CoordinatorView, String>) -> String {
     match view {
         Ok(view) => format!(
@@ -770,35 +616,25 @@ one. The coordinator view could not be read ({error}): start with `spawn mission
     }
 }
 
-/// Resolve `(engine, model_label)` for a handoff or revival `Start`:
-/// trims both inputs, falls back to [`ENGINE`] (`"claude"`) when engine is
-/// absent or blank, and retains `model_label` only when the resolved engine
-/// is not [`ENGINE`] (matching `spawn_core::bridge::view::launched_label`).
 pub(crate) fn revival_engine(
     engine: Option<&str>,
     model_label: Option<&str>,
 ) -> (String, Option<String>) {
-    let engine = engine
+    let eng = engine
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .unwrap_or(ENGINE);
-    let model_label = if engine == ENGINE {
-        None
-    } else {
-        model_label
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    (engine.to_string(), model_label)
+    let label = (eng != ENGINE)
+        .then(|| {
+            model_label
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
+    (eng.to_string(), label)
 }
 
-/// One liveness step for one session: decide, and submit the revival.
-/// `resume` words the resume prompt from the facts; `start` builds the
-/// prompt of a new native session, given whether it is a handoff, with the
-/// hash of the charter it gives, if it gives one (recorded on the start).
-/// Returns a line for the loop's log when it acted, and when the rule next
-/// acts if it left the session alone for a timer ([`next_due`]).
 fn revive(
     store: &PostgresStore,
     agent: &str,
@@ -806,13 +642,11 @@ fn revive(
     resume: impl FnOnce(&LivenessFacts) -> Result<String, String>,
     start: impl FnOnce(bool) -> (String, Option<String>),
 ) -> Result<(Option<String>, Option<i64>), String> {
-    let error = |error: &dyn std::fmt::Display| error.to_string();
-    let session_id = SessionId::new(session).map_err(|e| error(&e))?;
-    // The recovery owns every end it recorded (crate::recover): this rule
-    // starts a session that never ran, and leaves the rest to it.
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let session_id = SessionId::new(session).map_err(|e| err(&e))?;
     let facts = store
         .liveness_facts(&session_id, REVIVER)
-        .map_err(|e| error(&e))?;
+        .map_err(|e| err(&e))?;
     if facts.recovered {
         return Ok((None, None));
     }
@@ -822,8 +656,6 @@ fn revive(
     let (action, key) = match decision {
         Revive::Nothing => return Ok((None, next_due(&facts, now))),
         Revive::Resume => (
-            // No profile named: a revived session keeps the one it last
-            // started with, so a resident keeps its models.
             CommandAction::Resume {
                 prompt: Some(resume(&facts)?),
                 model: None,
@@ -852,33 +684,25 @@ fn revive(
             )
         }
     };
-    // A worker holding a contracted task is revived under its contract as
-    // it is now, opened with its binding unless its text has one already
-    // (crate::deliver::under_held_contract), as the recovery revives it.
     let action = if session == SUPERVISOR_SESSION {
         action
     } else {
         crate::deliver::under_held_contract(store, session, action)?
     };
     let submission = Submission {
-        agent_id: AgentId::new(agent).map_err(|e| error(&e))?,
+        agent_id: AgentId::new(agent).map_err(|e| err(&e))?,
         session_id,
-        idempotency_key: IdempotencyKey::new(key.clone()).map_err(|e| error(&e))?,
+        idempotency_key: IdempotencyKey::new(key.clone()).map_err(|e| err(&e))?,
         action,
     };
-    let principal = Principal::new(REVIVER).map_err(|e| error(&e))?;
-    store
-        .submit(&principal, &submission)
-        .map_err(|e| error(&e))?;
+    let principal = Principal::new(REVIVER).map_err(|e| err(&e))?;
+    store.submit(&principal, &submission).map_err(|e| err(&e))?;
     Ok((
         Some(format!("liveness: {session} {decision:?} ({key})")),
         None,
     ))
 }
 
-/// Keep the supervisor alive. A new native session is given the deployed
-/// charter, and its start records the charter's hash. Returns the log line,
-/// and when the rule next acts if it waits for a backoff to end.
 pub(crate) fn keep_alive(store: &PostgresStore) -> Result<(Option<String>, Option<i64>), String> {
     let spawn = spawn_program();
     revive(
@@ -895,31 +719,22 @@ fleet` and continue supervising per your charter.{}",
             ))
         },
         |with_handoff| {
-            let Charter { text, hash } = Charter::deployed(&spawn);
-            let mut prompt = text;
+            let Charter { mut text, hash } = Charter::deployed(&spawn);
             if with_handoff {
-                prompt.push_str(&handoff(store));
+                text.push_str(&handoff(store));
             }
-            (prompt, Some(hash))
+            (text, Some(hash))
         },
     )
 }
 
-/// Where a resident runs (Phase 3): the one fact that decides whether this
-/// host keeps a terminal for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Placement {
-    /// A terminal on this host, in `session`: the liveness rule starts and
-    /// revives it ([`keep_residents`]).
     Local { session: String },
-    /// Work dispatched to nodes (an open mission names it its resident with
-    /// `objectives.placement` `remote`): its continuity is the dispatch's
-    /// and the integrator's, and no terminal here is started or expected.
     Remote,
 }
 
 impl Placement {
-    /// A kept resident's placement, as the store reads it.
     pub(crate) fn of(resident: &ResidentToKeep) -> Self {
         if resident.remote {
             Self::Remote
@@ -931,49 +746,32 @@ impl Placement {
     }
 }
 
-/// Keep every approved resident placed on this host alive
-/// ([`Placement::Local`]): resumed after an outage, given its charter (and
-/// its current task) when a new native session must start. A resident
-/// placed remotely is skipped: no terminal is started for it here. Returns
-/// the log lines, and the earliest time the rule waits for (a resident
-/// whose revival is backing off).
 pub(crate) fn keep_residents(store: &PostgresStore) -> Result<(Vec<String>, Option<i64>), String> {
-    let mut lines = Vec::new();
-    let mut due: Option<i64> = None;
-    for (agent, session, charter) in local_residents(
-        store
-            .residents_to_keep()
-            .map_err(|error| error.to_string())?,
-    ) {
+    let (mut lines, mut due) = (Vec::new(), None::<i64>);
+    for (agent, session, charter) in
+        local_residents(store.residents_to_keep().map_err(|e| e.to_string())?)
+    {
         let start = |_handoff: bool| {
-            let task = Work::load(store).ok().and_then(|work| {
-                work.tasks
+            let task = Work::load(store).ok().and_then(|w| {
+                w.tasks
                     .into_iter()
-                    .find(|task| task.session_id == session && task.state == TaskState::Delivered)
+                    .find(|t| t.session_id == session && t.state == TaskState::Delivered)
             });
-            // A contracted task's stub takes the note inside its bound, so a
-            // restart never stacks a second binding past it.
             let prompt = task.map_or_else(
                 || {
-                    let name = session.trim_start_matches("session_resident_");
                     format!(
                         "{}\n\nWait for your next task.{NEW_SESSION}",
-                        resident_role(name, &charter)
+                        resident_role(session.trim_start_matches("session_resident_"), &charter)
                     )
                 },
-                |task| task_prompt_with(&task, &[NEW_SESSION]),
+                |t| task_prompt_with(&t, &[NEW_SESSION]),
             );
-            // A resident's charter is the approved record, not Spawn's code:
-            // no charter hash to record (docs/fleet-architecture.md §3).
             (prompt, None)
         };
-        // A contracted task hands off through its contract's file, which
-        // the revival's header names; a brief-only one reports. Read lazily
-        // only when `Revive::Resume` runs so live residents pay zero queries.
         let resume = |facts: &LivenessFacts| {
             let contracted = store
                 .contracted_tasks_held(&session)
-                .map_err(|error| error.to_string())?
+                .map_err(|e| e.to_string())?
                 .len()
                 == 1;
             let finish = if contracted {
@@ -990,19 +788,17 @@ task; when it is finished, {finish}.",
         };
         let (line, next) = revive(store, &agent, &session, resume, start)?;
         lines.extend(line);
-        if let Some(next) = next {
-            due = Some(due.map_or(next, |known| known.min(next)));
+        if let Some(n) = next {
+            due = Some(due.map_or(n, |k| k.min(n)));
         }
     }
     Ok((lines, due))
 }
 
-/// The residents this host keeps a terminal for, as (agent, session,
-/// charter): those placed [`Placement::Local`], in the store's order.
 fn local_residents(kept: Vec<ResidentToKeep>) -> Vec<(String, String, String)> {
     kept.into_iter()
-        .filter_map(|resident| match Placement::of(&resident) {
-            Placement::Local { session } => Some((resident.agent_id, session, resident.charter)),
+        .filter_map(|r| match Placement::of(&r) {
+            Placement::Local { session } => Some((r.agent_id, session, r.charter)),
             Placement::Remote => None,
         })
         .collect()

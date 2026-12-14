@@ -212,7 +212,11 @@ test("copyText prefers clipboard API then execCommand fallback", async () => {
   assert.equal(p3.areas[0].removed, true);
 });
 
-const DIGEST = "Spawn dispatcher: 1 update for you. Check a worker with `/x/spawn tail --session <session>` before acting.\n- session_resident_supply — stalled: task #221 (mission #6) has not moved\n";
+const DIGEST = [
+  "Spawn dispatcher: 1 update for you. Check a worker with `/x/spawn tail --session <session>` before acting.",
+  "- session_resident_supply — stalled: task #221 (mission #6) has not moved",
+  "",
+].join("\n");
 test("command gist/words/folding", () => {
   assert.equal(commandGist(DIGEST), "session_resident_supply — stalled: task #221 (mission #6) has not moved");
   assert.equal(commandGist("Spawn dispatcher: 2 updates for you. Check.\n- a — one\n- b — two\n"), "a — one (+1 more)");

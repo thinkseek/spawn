@@ -5,16 +5,14 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=deploy/test-common.sh
+. "$here/deploy/test-common.sh"
 fetcher=$here/scripts/rsi/gate-fetch.sh
 real_manifest=$here/deploy/gate/pin-manifest.json
 [ -x "$fetcher" ] && [ -f "$real_manifest" ] && command -v python3 >/dev/null 2>&1 || exit 2
 
-passed=0; failures=0
-ok() { printf 'ok   %s\n' "$1"; passed=$((passed + 1)); }
-bad() { printf 'FAIL %s\n' "$1" >&2; failures=$((failures + 1)); }
-
 work=$(mktemp -d "${TMPDIR:-/tmp}/test-gate-fetch.XXXXXX")
-trap 'python3 -I -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$work" 2>/dev/null || true' EXIT INT TERM
+trap 'rm_tree "$work" 2>/dev/null || true' EXIT INT TERM
 
 tree=$work/tree; fx=$work/fixtures
 mkdir -p "$tree/scripts/rsi" "$tree/deploy/gate" "$fx"
@@ -54,9 +52,9 @@ while IFS='|' read -r lbl plat tool path want_rc want_err; do
   rc=0
   bash "$gf" --platform "$plat" --verify-file "$tool" "$path" >"$work/v.out" 2>"$work/v.err" || rc=$?
   if [ "$rc" = "$want_rc" ] && { [ -z "$want_err" ] || grep -Fq "$want_err" "$work/v.err"; }; then
-    ok "$lbl (rc=$rc)"
+    pass "$lbl (rc=$rc)"
   else
-    bad "$lbl: got rc=$rc (want $want_rc), err=$(cat "$work/v.err")"
+    fail "$lbl: got rc=$rc (want $want_rc), err=$(cat "$work/v.err")"
   fi
 done <<EOF
 x86 spawn-gate exact|linux-x86_64|spawn-gate|$x86_good|0|
@@ -73,9 +71,9 @@ EOF
 # 5. Static wiring check
 if grep -q 'os.O_RDONLY | os.O_NOFOLLOW' "$fetcher" && grep -q 'verify_file_fd "\$verify_path"' "$fetcher" \
    && grep -q 'os.fstat(fd)' "$fetcher" && grep -q 'os.read(fd' "$fetcher"; then
-  ok "gate-fetch routes --verify-file through single-fd O_NOFOLLOW + fstat/read"
+  pass "gate-fetch routes --verify-file through single-fd O_NOFOLLOW + fstat/read"
 else
-  bad "gate-fetch missing O_NOFOLLOW/fstat/read wiring"
+  fail "gate-fetch missing O_NOFOLLOW/fstat/read wiring"
 fi
 
 # 6. u64::MAX size domain parity
@@ -90,9 +88,9 @@ json.dump(doc, open(sys.argv[1], "w", encoding="utf-8"))
 PY
   rc=0; bash "$gf" --check-manifest >"$work/m.out" 2>"$work/m.err" || rc=$?
   if [ "$rc" = "$want_rc" ] && { [ -z "$want_err" ] || grep -Fq "$want_err" "$work/m.err"; }; then
-    ok "manifest size $lbl (rc=$rc)"
+    pass "manifest size $lbl (rc=$rc)"
   else
-    bad "manifest size $lbl: got rc=$rc (want $want_rc), err=$(cat "$work/m.err")"
+    fail "manifest size $lbl: got rc=$rc (want $want_rc), err=$(cat "$work/m.err")"
   fi
 done <<'EOF'
 2^64 refused|linux-x86_64|spawn-gate|u64_over|1|u64::MAX
@@ -100,6 +98,4 @@ u64::MAX accepted|linux-x86_64|spawn-gate|u64_max|0|
 10^30 refused|linux-aarch64|spawn-check|huge|1|
 EOF
 
-echo "test-gate-fetch: $passed passed, $failures failed"
-[ "$failures" = 0 ] && echo "test-gate-fetch: all cases pass"
-[ "$failures" = 0 ]
+finish_suite test-gate-fetch

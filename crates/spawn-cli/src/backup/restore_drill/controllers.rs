@@ -1,60 +1,4 @@
-//! `spawn backup restore-drill --only controllers` (objective 198): each
-//! live controller is its own commit's tree.
-//!
-//! A controller is the tree a mission's live system runs from (the gate,
-//! its scenarios, the backlog, the maintenance script): `git archive` of
-//! one commit of the mission's source, built by deploy/controller.sh as
-//! `$SPAWN_LIVE/controllers/<name>-<commit>`; a same-commit rebuild with a
-//! different packaged gate publishes the gap-free generation
-//! `<name>-<commit>-<gate8>` (first 8 hex of the gate's SHA-256), with a
-//! `.g<N>` collision fallback, leaving the previous tree intact. The
-//! symlinks `<name>` (current) and `<name>.prev` (the one before it) point
-//! at the active generation; every built tree carries a `.controller` file
-//! naming its full 40-hex commit.
-//!
-//! Which controllers: each open or active mission whose gate lies under
-//! `$SPAWN_LIVE/controllers/<name>/` (`SPAWN_LIVE`, else
-//! `~/.local/share/spawn-rsi`) names controller `<name>`, and its first
-//! source is the live repository the controller was built from. A mission
-//! with no gate, a gate elsewhere, under `<name>.prev` (the previous
-//! controller) or under a built tree (`<name>-<commit>` or a
-//! `<name>-<commit>-<gate8>[.g<N>]` generation, a real directory rather
-//! than the `<name>` link) is skipped and named. Missions that share a
-//! controller but name different sources fail it.
-//!
-//! LIVE, per controller, its current tree and its previous one (when its
-//! link is there): the live directory, held open while it is read (so a
-//! switch keeps it: deploy/controller.sh's /proc rule), equals `git archive`
-//! of the commit its `.controller` names, from the live source, extracted
-//! into the drill's scratch directory. Left out ([`LEFT_OUT`]): what
-//! deploy/controller.sh adds and git does not hold. Every file and symlink
-//! is compared by path: a file's executable bit and sha256, a symlink's
-//! target; a path on one side only, or a file on one side and a symlink on
-//! the other, differs. Directories are not entries. Nothing live is
-//! written.
-//!
-//! HELD (objective 199), per controller, its current tree and its previous
-//! one: the sources are first restored from the newest bundle chain, as
-//! `--only missions` restores them (decrypted in a pipe, the manifest and
-//! `repos/*` alone, never a transcript: [`super::restore_sources`]). X is
-//! the first commit of `git rev-list --topo-order <commit>` in the live
-//! source that the restored mirror holds (reachable from its refs); `git
-//! archive X` from the mirror equals `git archive X` from the live source,
-//! both extracted into scratch and compared as LIVE compares. The lag from
-//! X to the tree's commit (`lag_commits`: `X..commit`; `lag_hours`: whole
-//! hours by committer time) is recorded, never a failure: deploys are
-//! several a day and bundles one. What HELD proves: the same commit id pins
-//! the same tree, and objects that pass `fsck --full` give the same
-//! archive, so it adds that X extracts whole from the off-site copy into a
-//! usable tree. A tree fails also when its HELD trees differ, or when the
-//! mirror holds no commit of its history (its `held` null).
-//!
-//! One `backup.drilled.controllers` per controller (see [`record`]), naming
-//! the bundle; exit 0 only when every controller passed, 1 when one failed
-//! or no mission names a controller, 2 when the drill cannot run or a
-//! record is refused. A run that cannot restore the backup records one
-//! failed record of the drill record's fields alone (its reason "the backup
-//! cannot be restored: ...") and exits 1.
+//! `spawn backup restore-drill --only controllers` (objectives 198, 199): LIVE & HELD controller drills.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -66,35 +10,17 @@ use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
 use super::{
-    Bundle, DrillDir, Mirrors, NAMED, REASON_CHARS, elapsed_ms, git, restore_sources, run_git,
+    Bundle, DrillDir, Mirrors, NAMED, REASON_CHARS, elapsed_ms, git, git_dir_run, restore_sources,
+    run_git,
 };
 use crate::backup::{Settings, sha256_file};
 
-/// The three generated gate slots `deploy/controller.sh build` installs
-/// under a controller's `bin/`: the host-native legacy slot
-/// `bin/spawn-gate` (the fifth build argument, kept for older callers and
-/// host-native deploys) and the two pinned per-architecture slots
-/// `bin/spawn-gate-linux-x86_64` / `bin/spawn-gate-linux-aarch64` that the
-/// multi-arch controller generation carries. Every slot is a generated
-/// artifact git does not hold.
 pub(super) const GATE_SLOTS: [&str; 3] = [
     "bin/spawn-gate",
     "bin/spawn-gate-linux-x86_64",
     "bin/spawn-gate-linux-aarch64",
 ];
 
-/// What deploy/controller.sh adds to a controller and git does not hold:
-/// never compared (a directory's whole subtree). The three [`GATE_SLOTS`]
-/// are the generated gate binaries installed by `controller.sh build`;
-/// [`entries`] only skips each one when it is the regular non-symlink file
-/// with an execute bit that the installer creates (`install -m 0755`), so a
-/// non-executable regular file, a symlink, another special entry or a
-/// directory at any gate-slot path is still compared and reported as drift
-/// (Codex R3 P2a; the earlier R2 rule only excluded non-regular entries; the
-/// multi-arch gate change generalized the rule from the legacy slot to all
-/// three slots). The array order is serialized into drill records'
-/// `left_out` JSON and pinned by `rsi/scenarios/nightly/198.sh`.
-/// `.controller-slots` (#585) uses the regular-file check without an exec bit.
 pub(super) const LEFT_OUT: [&str; 7] = [
     ".controller",
     ".deps",
@@ -105,43 +31,9 @@ pub(super) const LEFT_OUT: [&str; 7] = [
     "bin/spawn-gate-linux-aarch64",
 ];
 
-/// `--only`'s value for this drill.
 pub(super) const CONTROLLERS: &str = "controllers";
-
-/// The record's type.
 const TYPE: &str = "backup.drilled.controllers";
 
-/// One entry of a tree: a file (its executable bit and sha256), a symlink
-/// (its target) or anything else (a fifo, a socket: never equal).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Entry {
-    File { executable: bool, sha256: String },
-    Link(PathBuf),
-    Other,
-}
-
-/// A controller its missions name.
-#[derive(Debug, Default)]
-struct Named {
-    missions: Vec<i64>,
-    sources: BTreeSet<String>,
-}
-
-/// Where a mission's gate lies.
-#[derive(Debug, PartialEq, Eq)]
-enum Gate {
-    /// Under the current link of this controller.
-    Controller(String),
-    /// Not a controller's: why.
-    Skipped(String),
-}
-
-/// Stable failure categories for a controllers drill leg (PR #523). The
-/// routed `drill_failed` alert carries the token in `failure_category` so
-/// the 2026-12-03 class of red (a stamped commit absent from the stale source
-/// repo, rc128 "not a tree object") is triaged by category instead of being
-/// lumped into a generic tree mismatch. The SQL wire contract bounds the
-/// record/tree `category` strings to at most 64 characters.
 const CATEGORY_SOURCE_MISSING_COMMIT: &str = "source_missing_commit";
 const CATEGORY_SOURCE_REPO_UNREADABLE: &str = "source_repo_unreadable";
 const CATEGORY_TREE_MISMATCH: &str = "tree_mismatch";
@@ -150,67 +42,68 @@ const CATEGORY_CONTROLLER_STAMP_INVALID: &str = "controller_stamp_invalid";
 const CATEGORY_SOURCE_CONFIGURATION: &str = "source_configuration";
 const CATEGORY_HELD_COVERAGE_FAILED: &str = "held_coverage_failed";
 const CATEGORY_HELD_TREE_MISMATCH: &str = "held_tree_mismatch";
-/// The controller-less run record when the backup chain itself cannot be
-/// restored (`restore_sources` failed).
 const CATEGORY_BACKUP_RESTORE_UNAVAILABLE: &str = "backup_restore_unavailable";
 
-/// The four diff facets behind a tree comparison. They are counters, not a
-/// partition: a path whose bytes and mode both differ adds to both
-/// `changed_bytes` and `mode_or_symlink`. The old record reported only
-/// `differing.len()` against `live.files`, where the difference set is the
-/// union of both sides and `files` is the live count — an archive-only path
-/// made the ratio look like "N of M live paths".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Entry {
+    File { executable: bool, sha256: String },
+    Link(PathBuf),
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct Named {
+    missions: Vec<i64>,
+    sources: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    Controller(String),
+    Skipped(String),
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct DiffCounts {
-    /// Paths present only on the live side.
     live_only: usize,
-    /// Paths present only in the archived commit tree.
     archive_only: usize,
-    /// File paths whose sha256 differs.
     changed_bytes: usize,
-    /// Paths whose executable bit, mode/kind or symlink target differs.
     mode_or_symlink: usize,
 }
 
 impl DiffCounts {
     fn json(&self) -> Value {
         json!({
-            "live_only": self.live_only,
-            "archive_only": self.archive_only,
-            "changed_bytes": self.changed_bytes,
-            "mode_or_symlink": self.mode_or_symlink,
+            "live_only": self.live_only, "archive_only": self.archive_only,
+            "changed_bytes": self.changed_bytes, "mode_or_symlink": self.mode_or_symlink,
         })
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "live-only {}, archive-only {}, changed bytes {}, mode/symlink {}",
+            self.live_only, self.archive_only, self.changed_bytes, self.mode_or_symlink
+        )
     }
 }
 
-/// A comparison's named difference lines (path order) plus the facet counts.
 #[derive(Debug, Default)]
 struct DiffReport {
     lines: Vec<String>,
     counts: DiffCounts,
 }
 
-/// One tree drilled (current or previous).
 struct Tree {
     commit: String,
     files: usize,
     differing: Vec<String>,
-    /// Stable category of the LIVE leg's failure, when it failed to compare
-    /// or found differences; None when the LIVE leg passed clean.
     category: Option<&'static str>,
-    /// Why it could not be compared, when it could not (persisted in the
-    /// serialized Tree; the old `json()` dropped it).
     error: Option<String>,
-    /// The four facets of the LIVE comparison.
     counts: DiffCounts,
-    /// HELD: the newest commit of its history the backup holds, compared.
     held: Option<Held>,
-    /// Why HELD failed (no commit held, a mirror that cannot be read), when
-    /// it did.
     held_error: Option<String>,
 }
 
-/// HELD for one tree (objective 199).
 struct Held {
     commit: String,
     lag_commits: u64,
@@ -221,13 +114,10 @@ struct Held {
 }
 
 impl Tree {
-    /// LIVE alone.
     fn live_ok(&self) -> bool {
         self.error.is_none() && self.differing.is_empty()
     }
 
-    /// A LIVE leg that could not be compared at all (a missing commit
-    /// object, an unreadable source or controller, a bad stamp).
     fn unread(commit: &str, category: &'static str, error: &str) -> Self {
         Self {
             commit: commit.to_string(),
@@ -241,13 +131,13 @@ impl Tree {
         }
     }
 
-    /// A LIVE comparison that ran and found differences.
-    fn mismatched(commit: String, files: usize, report: DiffReport) -> Self {
+    fn compared(commit: String, files: usize, report: DiffReport) -> Self {
+        let category = (!report.lines.is_empty()).then_some(CATEGORY_TREE_MISMATCH);
         Self {
             commit,
             files,
             differing: report.lines,
-            category: Some(CATEGORY_TREE_MISMATCH),
+            category,
             error: None,
             counts: report.counts,
             held: None,
@@ -255,64 +145,39 @@ impl Tree {
         }
     }
 
-    /// A LIVE comparison that ran and matched the commit's tree.
-    fn matched(commit: String, files: usize, counts: DiffCounts) -> Self {
-        Self {
-            commit,
-            files,
-            differing: Vec::new(),
-            category: None,
-            error: None,
-            counts,
-            held: None,
-            held_error: None,
-        }
-    }
-
     fn mismatches(&self) -> usize {
-        self.differing.len() + self.held.as_ref().map_or(0, |held| held.differing.len())
+        self.differing.len() + self.held.as_ref().map_or(0, |h| h.differing.len())
     }
 
-    /// The category the record's top-level `failure_category` carries for
-    /// this tree: the LIVE leg first (its archive/classification or its
-    /// mismatch), then the HELD leg. `None` when the whole tree passed.
     fn primary_category(&self) -> Option<&'static str> {
-        if let Some(category) = self.category {
-            return Some(category);
-        }
-        if self.held_error.is_some() {
-            return Some(CATEGORY_HELD_COVERAGE_FAILED);
-        }
-        if self
-            .held
-            .as_ref()
-            .is_some_and(|held| !held.differing.is_empty())
-        {
-            return Some(CATEGORY_HELD_TREE_MISMATCH);
-        }
-        None
+        self.category
+            .or_else(|| {
+                self.held_error
+                    .as_ref()
+                    .map(|_| CATEGORY_HELD_COVERAGE_FAILED)
+            })
+            .or_else(|| {
+                self.held
+                    .as_ref()
+                    .is_some_and(|h| !h.differing.is_empty())
+                    .then_some(CATEGORY_HELD_TREE_MISMATCH)
+            })
     }
 
     fn json(&self) -> Value {
-        let held = self.held.as_ref().map_or(Value::Null, |held| {
+        let held = self.held.as_ref().map_or(Value::Null, |h| {
             json!({
-                "commit": held.commit,
-                "lag_commits": held.lag_commits,
-                "lag_hours": held.lag_hours,
-                "ok": self.held_error.is_none() && held.differing.is_empty(),
-                "files": held.files,
-                "differing": held.differing.iter().take(NAMED).collect::<Vec<_>>(),
-                "counts": held.counts.json(),
+                "commit": h.commit, "lag_commits": h.lag_commits, "lag_hours": h.lag_hours,
+                "ok": self.held_error.is_none() && h.differing.is_empty(),
+                "files": h.files, "differing": h.differing.iter().take(NAMED).collect::<Vec<_>>(),
+                "counts": h.counts.json(),
             })
         });
         json!({
-            "commit": self.commit,
-            "category": self.category,
-            "error": self.error,
+            "commit": self.commit, "category": self.category, "error": self.error,
             "held_error": self.held_error,
             "live": {
-                "ok": self.live_ok(),
-                "files": self.files,
+                "ok": self.live_ok(), "files": self.files,
                 "differing": self.differing.iter().take(NAMED).collect::<Vec<_>>(),
                 "counts": self.counts.json(),
             },
@@ -320,25 +185,20 @@ impl Tree {
         })
     }
 
-    /// Why it failed, for the record's reason; None when it passed. The
-    /// category tag and the four facet counts make the reason self-describing
-    /// for the routed alert and the nightly logs.
     fn why(&self, which: &str) -> Option<String> {
         let mut why = Vec::new();
         if let Some(error) = &self.error {
-            let category = self.category.unwrap_or("unclassified");
-            why.push(format!("{which} [{category}]: {error}"));
+            why.push(format!(
+                "{which} [{}]: {error}",
+                self.category.unwrap_or("unclassified")
+            ));
         }
         if !self.differing.is_empty() {
             why.push(format!(
-                "{which} {} [{CATEGORY_TREE_MISMATCH}]: {} path(s) differ — live-only {}, \
-                 archive-only {}, changed bytes {}, mode/symlink {}; the first: {}",
+                "{which} {} [{CATEGORY_TREE_MISMATCH}]: {} path(s) differ — {}; the first: {}",
                 short(&self.commit),
                 self.differing.len(),
-                self.counts.live_only,
-                self.counts.archive_only,
-                self.counts.changed_bytes,
-                self.counts.mode_or_symlink,
+                self.counts.summary(),
                 self.differing.first().map_or("", String::as_str),
             ));
         }
@@ -347,43 +207,36 @@ impl Tree {
                 "{which} {} [{CATEGORY_HELD_COVERAGE_FAILED}]: {error}",
                 short(&self.commit)
             ));
-        } else if let Some(held) = &self.held
-            && !held.differing.is_empty()
+        } else if let Some(h) = &self.held
+            && !h.differing.is_empty()
         {
             why.push(format!(
-                "{which} {} [{CATEGORY_HELD_TREE_MISMATCH}]: held {}: {} path(s) differ \
-                 between git archive from the backup's mirror and from the live source — \
-                 live-only {}, archive-only {}, changed bytes {}, mode/symlink {}; the first: {}",
+                "{which} {} [{CATEGORY_HELD_TREE_MISMATCH}]: held {}: {} path(s) differ between git archive from the backup's mirror and from the live source — {}; the first: {}",
                 short(&self.commit),
-                short(&held.commit),
-                held.differing.len(),
-                held.counts.live_only,
-                held.counts.archive_only,
-                held.counts.changed_bytes,
-                held.counts.mode_or_symlink,
-                held.differing.first().map_or("", String::as_str),
+                short(&h.commit),
+                h.differing.len(),
+                h.counts.summary(),
+                h.differing.first().map_or("", String::as_str),
             ));
         }
         (!why.is_empty()).then(|| why.join("; "))
     }
 
-    /// HELD said for the console.
     fn held_said(&self) -> String {
-        match &self.held {
-            Some(held) => format!(
-                " (held {}, lag {} commit(s), {} h)",
-                short(&held.commit),
-                held.lag_commits,
-                held.lag_hours
-            ),
-            None => " (held: none)".to_string(),
-        }
+        self.held.as_ref().map_or_else(
+            || " (held: none)".to_string(),
+            |h| {
+                format!(
+                    " (held {}, lag {} commit(s), {} h)",
+                    short(&h.commit),
+                    h.lag_commits,
+                    h.lag_hours
+                )
+            },
+        )
     }
 }
 
-/// Keep a persisted tree error within the SQL wire contract's 1000-character
-/// bound for `error` / `held_error` (the strict `spawn_backup_record` shape
-/// check rejects longer strings).
 fn cap_error(text: &str) -> String {
     text.chars().take(1000).collect()
 }
@@ -392,8 +245,6 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
-/// The drill: `parent` is the scratch directory's resolved parent, `live`
-/// is `$SPAWN_LIVE`.
 pub(super) fn drill(
     store: &PostgresStore,
     settings: &Settings,
@@ -401,18 +252,14 @@ pub(super) fn drill(
     live: &Path,
 ) -> Result<i32, String> {
     println!(
-        "restore-drill: --only controllers: each controller an open or active mission's gate \
-         names, current and previous, compared with git archive of its commit from the live \
-         source; read only ({} left out); and the newest commit of its history the newest \
-         bundle chain holds, restored (manifest.json and repos/* alone, decrypted in a pipe), \
-         compared with the live source's",
+        "restore-drill: --only controllers: each controller an open or active mission's gate names, current and previous, compared with git archive of its commit from the live source; read only ({} left out); and the newest commit of its history the newest bundle chain holds, restored (manifest.json and repos/* alone, decrypted in a pipe), compared with the live source's",
         LEFT_OUT.join(", ")
     );
     let started = Instant::now();
-    let run = store.now_ms().map_err(|error| error.to_string())?;
+    let run = store.now_ms().map_err(|e| e.to_string())?;
     let listed = store
         .alert_mission_gates()
-        .map_err(|error| format!("the missions' gates: {error}"))?;
+        .map_err(|e| format!("the missions' gates: {e}"))?;
     let controllers = live.join("controllers");
     let named = named_controllers(&listed, &controllers);
     if named.is_empty() {
@@ -425,9 +272,9 @@ pub(super) fn drill(
     let scratch = DrillDir::create(parent)?;
     let sources: BTreeSet<String> = named
         .values()
-        .filter(|named| named.sources.len() == 1)
-        .flat_map(|named| named.sources.iter().cloned())
-        .filter(|source| !source.is_empty())
+        .filter(|n| n.sources.len() == 1)
+        .flat_map(|n| n.sources.iter().cloned())
+        .filter(|s| !s.is_empty())
         .collect();
     let (bundle, mirrors) = match restore_sources(store, settings, &sources, scratch.path()) {
         Ok(restored) => restored,
@@ -436,23 +283,14 @@ pub(super) fn drill(
             println!("restore-drill: FAILED: {reason}");
             scratch.remove()?;
             let record = json!({
-                "type": TYPE,
-                "ok": false,
+                "type": TYPE, "ok": false,
                 "reason": reason.chars().take(REASON_CHARS).collect::<String>(),
-                "bundle": bundle.key,
-                "bundle_event_id": bundle.event_id,
-                "mismatches": 0,
-                "duration_ms": elapsed_ms(started),
-                // R3: the run start orders overlapping runs in the alert
-                // fold's `after` run guard; the controller-less run record
-                // carries it like every per-controller record does.
-                "run": run,
-                // PR #523: the alert router classifies this controller-less
-                // run record as subject `controllers`; name the class.
+                "bundle": bundle.key, "bundle_event_id": bundle.event_id,
+                "mismatches": 0, "duration_ms": elapsed_ms(started), "run": run,
                 "failure_category": CATEGORY_BACKUP_RESTORE_UNAVAILABLE,
             });
-            if let Err(error) = store.backup_record(&record) {
-                eprintln!("spawn backup restore-drill: {TYPE} was not recorded: {error}");
+            if let Err(e) = store.backup_record(&record) {
+                eprintln!("spawn backup restore-drill: {TYPE} was not recorded: {e}");
                 return Ok(2);
             }
             return Ok(1);
@@ -464,19 +302,18 @@ pub(super) fn drill(
         bundle.key,
         bundle.event_id
     );
+    let drilled = Drilled {
+        controllers: &controllers,
+        scratch: scratch.path(),
+        mirrors: &mirrors,
+        bundle: &bundle,
+        run,
+        started,
+    };
     let mut records = Vec::new();
-    for (name, named) in &named {
-        let drilled = Drilled {
-            controllers: &controllers,
-            scratch: scratch.path(),
-            mirrors: &mirrors,
-            bundle: &bundle,
-            run,
-            started,
-        };
-        let (record, said) = drill_one(&drilled, name, named);
-        let ok = record["ok"].as_bool() == Some(true);
-        if ok {
+    for (name, entry) in &named {
+        let (record, said) = drill_one(&drilled, name, entry);
+        if record["ok"].as_bool() == Some(true) {
             println!("controllers: {name}: passed: {said}");
         } else {
             println!(
@@ -489,13 +326,13 @@ pub(super) fn drill(
     scratch.remove()?;
     let passed = records
         .iter()
-        .filter(|record| record["ok"].as_bool() == Some(true))
+        .filter(|r| r["ok"].as_bool() == Some(true))
         .count();
     let mut code = i32::from(passed != records.len());
     for record in &records {
-        if let Err(error) = store.backup_record(record) {
+        if let Err(e) = store.backup_record(record) {
             eprintln!(
-                "spawn backup restore-drill: {TYPE} of {} was not recorded: {error}",
+                "spawn backup restore-drill: {TYPE} of {} was not recorded: {e}",
                 record["controller"].as_str().unwrap_or_default()
             );
             code = 2;
@@ -508,8 +345,6 @@ pub(super) fn drill(
     Ok(code)
 }
 
-/// The controllers the missions' gates name (said: each mission skipped),
-/// by name.
 fn named_controllers(listed: &Value, controllers: &Path) -> BTreeMap<String, Named> {
     let resolved = controllers.canonicalize().ok();
     let mut named: BTreeMap<String, Named> = BTreeMap::new();
@@ -533,18 +368,15 @@ fn named_controllers(listed: &Value, controllers: &Path) -> BTreeMap<String, Nam
     named
 }
 
-/// Which controller a gate names: the first component under
-/// `controllers` (as given, or resolved) when that is a controller's
-/// current link (or a name whose link is not there).
 fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
-    let under = gate
+    let first = gate
         .strip_prefix(controllers)
         .ok()
-        .or_else(|| resolved.and_then(|resolved| gate.strip_prefix(resolved).ok()));
-    let first = under.and_then(|rest| match rest.components().next() {
-        Some(Component::Normal(name)) => name.to_str().map(str::to_string),
-        _ => None,
-    });
+        .or_else(|| resolved.and_then(|r| gate.strip_prefix(r).ok()))
+        .and_then(|rest| match rest.components().next() {
+            Some(Component::Normal(name)) => name.to_str().map(str::to_string),
+            _ => None,
+        });
     let Some(name) = first else {
         return Gate::Skipped(format!(
             "its gate {} is not under {}",
@@ -552,26 +384,23 @@ fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
             controllers.display()
         ));
     };
-    if name.strip_suffix(".prev").is_some() {
+    if Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("prev"))
+    {
         return Gate::Skipped(format!(
             "its gate {} is under {name}, the previous controller, not a current one",
             gate.display()
         ));
     }
-    // Dot-prefixed entries directly under `controllers/` are controller
-    // internal state, never a controller tree: `.pins/` holds the R4 P1 #1
-    // GC pin markers (`<generation>.<pin-pid>`) and `.<name>.lock` files are
-    // the per-name flock files. A gate path rooted there must be skipped, not
-    // classified as a built generation or a controller (Codex R4 P2a).
     if name.starts_with('.') {
         return Gate::Skipped(format!(
             "its gate {} is under {name}, controller-internal metadata (for example .pins/), not a controller",
             gate.display()
         ));
     }
-    let path = controllers.join(&name);
-    let built = match fs::symlink_metadata(&path) {
-        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+    let built = match fs::symlink_metadata(controllers.join(&name)) {
+        Ok(m) => !m.file_type().is_symlink() && m.is_dir(),
         Err(_) => is_built_name(&name),
     };
     if built {
@@ -583,37 +412,26 @@ fn gate_of(gate: &Path, controllers: &Path, resolved: Option<&Path>) -> Gate {
     Gate::Controller(name)
 }
 
-/// A built tree's name under `controllers/`, as deploy/controller.sh
-/// publishes it: the primary `<name>-<commit40>`, the content-addressed
-/// generation `<name>-<commit40>-<gate8>` (first 8 hex of the supplied
-/// gate's SHA-256) and its collision fallback
-/// `<name>-<commit40>-<gate8>.g<N>` (`N >= 2`). The commit is always the
-/// full 40-hex id; the suffixes are peeled off before validating it.
 fn is_built_name(name: &str) -> bool {
     let mut rest = name;
-    // Peel the collision fallback `.g<N>` (controller.sh allocates
-    // `.g2`..`.g12`; accept any non-zero decimal run).
     if let Some((head, suffix)) = rest.rsplit_once(".g")
         && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
         && suffix != "0"
+        && suffix.bytes().all(|b| b.is_ascii_digit())
     {
         rest = head;
     }
-    // Peel the optional 8-hex gate content suffix.
     if let Some((head, tail)) = rest.rsplit_once('-')
         && tail.len() == 8
         && tail.bytes().all(|b| b.is_ascii_hexdigit())
     {
         rest = head;
     }
-    // The remainder must be `<non-empty name>-<40 hex commit>`.
     rest.rsplit_once('-').is_some_and(|(stem, commit)| {
         !stem.is_empty() && commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
     })
 }
 
-/// What every controller of one run is drilled with.
 struct Drilled<'a> {
     controllers: &'a Path,
     scratch: &'a Path,
@@ -623,72 +441,62 @@ struct Drilled<'a> {
     started: Instant,
 }
 
-/// One controller drilled, as its record, and its trees said.
-#[allow(clippy::too_many_lines)] // one controller: source selection, LIVE/HELD legs, category and record assembly arm by arm
 fn drill_one(drilled: &Drilled<'_>, name: &str, named: &Named) -> (Value, String) {
-    let Drilled {
-        controllers,
-        scratch,
-        mirrors,
-        bundle,
-        run,
-        started,
-    } = *drilled;
-    let link = controllers.join(name);
+    let link = drilled.controllers.join(name);
     let source = if named.sources.len() == 1 {
         named.sources.iter().next().cloned().unwrap_or_default()
     } else {
         String::new()
     };
     let (current, prev, reason) = if named.sources.len() != 1 {
-        let reason = format!(
-            "its missions name {} sources, not one: {}",
-            named.sources.len(),
-            named
-                .sources
-                .iter()
-                .map(|source| format!("{source:?}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+        let joined = named
+            .sources
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let r = format!(
+            "its missions name {} sources, not one: {joined}",
+            named.sources.len()
         );
         (
-            Tree::unread("", CATEGORY_SOURCE_CONFIGURATION, &reason),
+            Tree::unread("", CATEGORY_SOURCE_CONFIGURATION, &r),
             None,
-            Some(reason),
+            Some(r),
         )
     } else if source.is_empty() {
-        let reason = "its missions name no source".to_string();
+        let r = "its missions name no source".to_string();
         (
-            Tree::unread("", CATEGORY_SOURCE_CONFIGURATION, &reason),
+            Tree::unread("", CATEGORY_SOURCE_CONFIGURATION, &r),
             None,
-            Some(reason),
+            Some(r),
         )
     } else if fs::symlink_metadata(&link).is_err() {
-        let reason = format!("{} is not there", link.display());
+        let r = format!("{} is not there", link.display());
         (
-            Tree::unread("", CATEGORY_CONTROLLER_UNREADABLE, &reason),
+            Tree::unread("", CATEGORY_CONTROLLER_UNREADABLE, &r),
             None,
-            Some(reason),
+            Some(r),
         )
     } else {
-        let mirror = match mirrors.get(&source) {
-            Some(Ok(mirror)) => Ok(mirror.as_path()),
-            Some(Err(error)) => Err(error.as_str()),
+        let mirror = match drilled.mirrors.get(&source) {
+            Some(Ok(m)) => Ok(m.as_path()),
+            Some(Err(e)) => Err(e.as_str()),
             None => Err("it was not restored"),
         };
         let current = drill_tree(
             &link,
             &source,
             mirror,
-            &scratch.join(format!("{name}.current")),
+            &drilled.scratch.join(format!("{name}.current")),
         );
-        let prev_link = controllers.join(format!("{name}.prev"));
+        let prev_link = drilled.controllers.join(format!("{name}.prev"));
         let prev = fs::symlink_metadata(&prev_link).is_ok().then(|| {
             drill_tree(
                 &prev_link,
                 &source,
                 mirror,
-                &scratch.join(format!("{name}.prev")),
+                &drilled.scratch.join(format!("{name}.prev")),
             )
         });
         let reasons: Vec<String> = [
@@ -698,123 +506,69 @@ fn drill_one(drilled: &Drilled<'_>, name: &str, named: &Named) -> (Value, String
         .into_iter()
         .flatten()
         .collect();
-        let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
-        (current, prev, reason)
+        (
+            current,
+            prev,
+            (!reasons.is_empty()).then(|| reasons.join("; ")),
+        )
     };
     let mismatches = current.mismatches() + prev.as_ref().map_or(0, Tree::mismatches);
     let said = format!(
         "current {}{}{}",
         current.commit,
         current.held_said(),
-        prev.as_ref().map_or_else(String::new, |prev| format!(
+        prev.as_ref().map_or_else(String::new, |p| format!(
             ", prev {}{}",
-            prev.commit,
-            prev.held_said()
+            p.commit,
+            p.held_said()
         ))
     );
-    let reason = reason.map_or_else(String::new, |reason| {
-        format!("{name}: {reason}")
-            .chars()
-            .take(REASON_CHARS)
-            .collect()
+    let reason = reason.map_or_else(String::new, |r| {
+        format!("{name}: {r}").chars().take(REASON_CHARS).collect()
     });
     let failure_category = current
         .primary_category()
         .or_else(|| prev.as_ref().and_then(Tree::primary_category));
-    let record = record(&Record {
-        controller: name,
-        missions: &named.missions,
-        source: &source,
-        reason: &reason,
-        bundle,
-        mismatches,
-        failure_category,
-        current: &current,
-        prev: prev.as_ref(),
-        run,
-        duration_ms: elapsed_ms(started),
+    let record = json!({
+        "type": TYPE, "ok": reason.is_empty(), "reason": reason,
+        "bundle": drilled.bundle.key, "bundle_event_id": drilled.bundle.event_id,
+        "mismatches": mismatches, "duration_ms": elapsed_ms(drilled.started),
+        "run": drilled.run, "controller": name, "missions": named.missions,
+        "source": source, "failure_category": failure_category,
+        "current": current.json(), "prev": prev.as_ref().map_or(Value::Null, Tree::json),
+        "left_out": LEFT_OUT,
     });
     (record, said)
 }
 
-/// What one record is made of.
-struct Record<'a> {
-    controller: &'a str,
-    missions: &'a [i64],
-    source: &'a str,
-    reason: &'a str,
-    bundle: &'a Bundle,
-    mismatches: usize,
-    /// The record-level classification the alert router carries; None for a
-    /// passing record.
-    failure_category: Option<&'static str>,
-    current: &'a Tree,
-    prev: Option<&'a Tree>,
-    run: i64,
-    duration_ms: i64,
-}
-
-/// A `backup.drilled.controllers` record: the drill record's fields (the
-/// bundle its sources were restored from), the run's start, the
-/// controller, its missions and source, its current tree and its previous
-/// one (null when there is none; each with `live` and `held`), what was
-/// left out, and the failure classification (PR #523).
-fn record(record: &Record<'_>) -> Value {
-    json!({
-        "type": TYPE,
-        "ok": record.reason.is_empty(),
-        "reason": record.reason,
-        "bundle": record.bundle.key,
-        "bundle_event_id": record.bundle.event_id,
-        "mismatches": record.mismatches,
-        "duration_ms": record.duration_ms,
-        "run": record.run,
-        "controller": record.controller,
-        "missions": record.missions,
-        "source": record.source,
-        "failure_category": record.failure_category,
-        "current": record.current.json(),
-        "prev": record.prev.map_or(Value::Null, Tree::json),
-        "left_out": LEFT_OUT,
-    })
-}
-
-/// The tree a link points at, compared with `git archive` of the commit
-/// its `.controller` names, extracted into `into` (LIVE); then HELD
-/// against `mirror`, the source restored from the backup (or why it could
-/// not be). The LIVE leg's failure is classified and persisted but never
-/// short-circuits HELD (PR #523): the record must always say what the
-/// backup holds of the stamped commit.
 fn drill_tree(link: &Path, source: &str, mirror: Result<&Path, &str>, into: &Path) -> Tree {
     let dir = match link.canonicalize() {
-        Ok(dir) => dir,
-        Err(error) => {
+        Ok(d) => d,
+        Err(e) => {
             return Tree::unread(
                 "",
                 CATEGORY_CONTROLLER_UNREADABLE,
-                &format!("{}: {error}", link.display()),
+                &format!("{}: {e}", link.display()),
             );
         }
     };
-    // Held open while it is read: deploy/controller.sh removes no
-    // controller a process has an open file in.
     let _held = match File::open(&dir) {
-        Ok(held) => held,
-        Err(error) => {
+        Ok(h) => h,
+        Err(e) => {
             return Tree::unread(
                 "",
                 CATEGORY_CONTROLLER_UNREADABLE,
-                &format!("{}: {error}", dir.display()),
+                &format!("{}: {e}", dir.display()),
             );
         }
     };
     let commit = match fs::read_to_string(dir.join(".controller")) {
-        Ok(text) => text.trim().to_string(),
-        Err(error) => {
+        Ok(t) => t.trim().to_string(),
+        Err(e) => {
             return Tree::unread(
                 "",
                 CATEGORY_CONTROLLER_UNREADABLE,
-                &format!("{}/.controller: {error}", dir.display()),
+                &format!("{}/.controller: {e}", dir.display()),
             );
         }
     };
@@ -825,125 +579,83 @@ fn drill_tree(link: &Path, source: &str, mirror: Result<&Path, &str>, into: &Pat
             &format!("{}/.controller does not name a commit", dir.display()),
         );
     }
-    // LIVE leg: archive the stamped commit from the live source and compare
-    // the extracted tree with the controller directory. An archive failure
-    // is classified (a missing commit object vs an unreadable repository)
-    // and carried on the Tree; execution then falls through to HELD.
     let mut tree = match archive(source, &commit, into) {
         Ok(()) => match (entries(&dir), entries(into)) {
             (Ok(live), Ok(archived)) => {
-                let report = compare_trees(&live, &archived);
-                if report.lines.is_empty() {
-                    Tree::matched(commit, live.len(), report.counts)
-                } else {
-                    Tree::mismatched(commit, live.len(), report)
-                }
+                Tree::compared(commit, live.len(), compare_trees(&live, &archived))
             }
-            (Err(error), _) | (_, Err(error)) => {
-                Tree::unread(&commit, CATEGORY_CONTROLLER_UNREADABLE, &error)
-            }
+            (Err(e), _) | (_, Err(e)) => Tree::unread(&commit, CATEGORY_CONTROLLER_UNREADABLE, &e),
         },
-        Err(error) => Tree::unread(
+        Err(e) => Tree::unread(
             &commit,
-            archive_failure_category(error.status, &error.stderr),
-            &error.message,
+            archive_failure_category(e.status, &e.stderr),
+            &e.message,
         ),
     };
-    // HELD always runs (or records why it could not), including after a
-    // LIVE archive/classification failure: the failed 2026-12-03 leg used
-    // to return here with `held: null` and no persisted archive error.
     match mirror {
-        Ok(mirror) => match held(source, mirror, &tree.commit, into) {
-            Ok(held) => tree.held = Some(held),
+        Ok(m) => match held(source, m, &tree.commit, into) {
+            Ok(h) => tree.held = Some(h),
             Err(Unheld::None(why)) => tree.held_error = Some(cap_error(&why)),
-            Err(Unheld::Failed(held, why)) => {
-                tree.held = Some(*held);
+            Err(Unheld::Failed(h, why)) => {
+                tree.held = Some(*h);
                 tree.held_error = Some(cap_error(&why));
             }
         },
-        Err(error) => {
+        Err(e) => {
             tree.held_error = Some(cap_error(&format!(
-                "the backup holds no commit of its history: {error}"
+                "the backup holds no commit of its history: {e}"
             )));
         }
     }
     tree
 }
 
-/// Why HELD failed.
 enum Unheld {
-    /// No commit compared (none held, or the histories cannot be read).
     None(String),
-    /// X found, but its trees could not be compared. `Held` is boxed so the
-    /// `Result<Held, Unheld>` error variant stays small for clippy's
-    /// `result_large_err` (the report carries the differing-line vector).
     Failed(Box<Held>, String),
 }
 
-/// HELD for `commit`: X, the first commit of its history in the live
-/// source (topological order) the restored `mirror` holds; `git archive X`
-/// from each extracted beside `into` and compared.
-#[allow(clippy::too_many_lines)] // sequential git discovery, lag math, two archives and the tree comparison, step by step
+fn git_c_run(source: &str, args: &[&str], what: &str) -> Result<String, Unheld> {
+    let mut cmd = git();
+    cmd.arg("-C").arg(source).args(args);
+    run_git(cmd, what).map_err(Unheld::None)
+}
+
 fn held(source: &str, mirror: &Path, commit: &str, into: &Path) -> Result<Held, Unheld> {
-    let mirror_text = mirror.display().to_string();
-    let listed = run_git(
-        {
-            let mut command = git();
-            command
-                .arg("--git-dir")
-                .arg(mirror)
-                .args(["rev-list", "--all"]);
-            command
-        },
+    let listed = git_dir_run(
+        mirror,
+        &["rev-list", "--all"],
         "git rev-list --all (the restored mirror)",
     )
     .map_err(Unheld::None)?;
     let holds: BTreeSet<&str> = listed.lines().collect();
-    let history = run_git(
-        {
-            let mut command = git();
-            command
-                .args(["-C", source, "rev-list", "--topo-order"])
-                .arg(commit);
-            command
-        },
+    let history = git_c_run(
+        source,
+        &["rev-list", "--topo-order", commit],
         "git rev-list --topo-order (the live source)",
-    )
-    .map_err(Unheld::None)?;
-    let Some(x) = history.lines().find(|line| holds.contains(line)) else {
+    )?;
+    let Some(x) = history.lines().find(|l| holds.contains(l)) else {
         return Err(Unheld::None(
-            "the backup holds no commit of its history".to_string(),
+            "the backup holds no commit of its history".into(),
         ));
     };
-    let lag_commits = run_git(
-        {
-            let mut command = git();
-            command
-                .args(["-C", source, "rev-list", "--count"])
-                .arg(format!("{x}..{commit}"));
-            command
-        },
+    let range = format!("{x}..{commit}");
+    let lag_commits = git_c_run(
+        source,
+        &["rev-list", "--count", &range],
         "git rev-list --count",
-    )
-    .map_err(Unheld::None)?
+    )?
     .trim()
     .parse::<u64>()
-    .map_err(|error| Unheld::None(format!("git rev-list --count: {error}")))?;
-    let times = run_git(
-        {
-            let mut command = git();
-            command
-                .args(["-C", source, "show", "-s", "--format=%ct"])
-                .args([commit, x]);
-            command
-        },
+    .map_err(|e| Unheld::None(format!("git rev-list --count: {e}")))?;
+    let times: Vec<i64> = git_c_run(
+        source,
+        &["show", "-s", "--format=%ct", commit, x],
         "git show --format=%ct",
-    )
-    .map_err(Unheld::None)?;
-    let times: Vec<i64> = times
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect();
+    )?
+    .lines()
+    .filter_map(|l| l.trim().parse().ok())
+    .collect();
     let lag_hours = match times.as_slice() {
         [at, held_at] => ((at - held_at) / 3600).max(0),
         _ => 0,
@@ -961,17 +673,15 @@ fn held(source: &str, mirror: &Path, commit: &str, into: &Path) -> Result<Held, 
         PathBuf::from(format!("{base}.held-backup")),
         PathBuf::from(format!("{base}.held-live")),
     );
-    if let Err(error) = archive(&mirror_text, x, &from_mirror) {
-        return Err(Unheld::Failed(
-            Box::new(held),
-            format!("held {}: {error}", short(x)),
-        ));
+    let mirror_text = mirror.display().to_string();
+    let fail = |h: Held, e: &dyn std::fmt::Display| {
+        Unheld::Failed(Box::new(h), format!("held {}: {e}", short(x)))
+    };
+    if let Err(e) = archive(&mirror_text, x, &from_mirror) {
+        return Err(fail(held, &e));
     }
-    if let Err(error) = archive(source, x, &from_source) {
-        return Err(Unheld::Failed(
-            Box::new(held),
-            format!("held {}: {error}", short(x)),
-        ));
+    if let Err(e) = archive(source, x, &from_source) {
+        return Err(fail(held, &e));
     }
     match (entries(&from_source), entries(&from_mirror)) {
         (Ok(live), Ok(backup)) => {
@@ -981,29 +691,25 @@ fn held(source: &str, mirror: &Path, commit: &str, into: &Path) -> Result<Held, 
             held.differing = report.lines;
             Ok(held)
         }
-        (Err(error), _) | (_, Err(error)) => Err(Unheld::Failed(
-            Box::new(held),
-            format!("held {}: {error}", short(x)),
-        )),
+        (Err(e), _) | (_, Err(e)) => Err(fail(held, &e)),
     }
 }
 
-/// Why a `git archive` / extraction failed, with the git process's exit
-/// status when the archive command itself failed. The classifier keys on
-/// rc128 plus the object wording; the status is preserved instead of
-/// flattening every archive failure to a string.
-///
-/// `stderr` is the raw captured git stderr (empty for OS/`tar` failures);
-/// classification uses it alone. `message` additionally embeds the formatted
-/// source path (`git archive <commit> from <source>: <stderr>`), so a path
-/// that itself contains words like "not a tree object" must not feed the
-/// classifier (R3 P2: a non-git directory under such a path was misread as
-/// `source_missing_commit`).
 #[derive(Debug)]
 struct ArchiveError {
     status: Option<i32>,
     message: String,
     stderr: String,
+}
+
+impl ArchiveError {
+    fn msg(message: String) -> Self {
+        Self {
+            status: None,
+            message,
+            stderr: String::new(),
+        }
+    }
 }
 
 impl std::fmt::Display for ArchiveError {
@@ -1012,51 +718,32 @@ impl std::fmt::Display for ArchiveError {
     }
 }
 
-/// Classify an archive failure from git's exit status and its stderr. The
-/// 2026-12-03 controllers red was a stamped commit (`bca3fafc` /
-/// `a36b6c10`) that never reached the stale source repository: git answers
-/// rc128 `fatal: not a tree object: <full sha>` for a missing full id and
-/// `fatal: not a valid object name` for a short one. A rc128 without that
-/// wording (for example `fatal: not a git repository`) and every other
-/// status mean the source repository itself is unreadable/unusable.
 fn archive_failure_category(status: Option<i32>, stderr: &str) -> &'static str {
-    let missing_object =
-        stderr.contains("not a tree object") || stderr.contains("not a valid object name");
-    if status == Some(128) && missing_object {
+    if status == Some(128)
+        && (stderr.contains("not a tree object") || stderr.contains("not a valid object name"))
+    {
         CATEGORY_SOURCE_MISSING_COMMIT
     } else {
         CATEGORY_SOURCE_REPO_UNREADABLE
     }
 }
 
-/// `git archive <commit>` of `source`, extracted into the new directory
-/// `into`.
 fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> {
     let what = format!("git archive {commit} from {source}");
-    fs::create_dir(into).map_err(|error| ArchiveError {
-        status: None,
-        message: format!("{}: {error}", into.display()),
-        stderr: String::new(),
-    })?;
-    let mut git = git();
-    git.arg("-C")
+    fs::create_dir(into).map_err(|e| ArchiveError::msg(format!("{}: {e}", into.display())))?;
+    let mut archiver = git()
+        .arg("-C")
         .arg(source)
         .args(["archive", "--format=tar", commit])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut archiver = git.spawn().map_err(|error| ArchiveError {
-        status: None,
-        message: format!("{what}: {error}"),
-        stderr: String::new(),
-    })?;
-    let Some(stream) = archiver.stdout.take() else {
-        return Err(ArchiveError {
-            status: None,
-            message: format!("{what}: no output"),
-            stderr: String::new(),
-        });
-    };
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ArchiveError::msg(format!("{what}: {e}")))?;
+    let stream = archiver
+        .stdout
+        .take()
+        .ok_or_else(|| ArchiveError::msg(format!("{what}: no output")))?;
     let tar = std::process::Command::new("tar")
         .args(["-x", "-p", "-f", "-", "-C"])
         .arg(into)
@@ -1064,16 +751,10 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|error| ArchiveError {
-            status: None,
-            message: format!("tar -x: {error}"),
-            stderr: String::new(),
-        })?;
-    let git_out = archiver.wait_with_output().map_err(|error| ArchiveError {
-        status: None,
-        message: format!("{what}: {error}"),
-        stderr: String::new(),
-    })?;
+        .map_err(|e| ArchiveError::msg(format!("tar -x: {e}")))?;
+    let git_out = archiver
+        .wait_with_output()
+        .map_err(|e| ArchiveError::msg(format!("{what}: {e}")))?;
     if !git_out.status.success() {
         let stderr = String::from_utf8_lossy(&git_out.stderr).trim().to_string();
         return Err(ArchiveError {
@@ -1083,29 +764,20 @@ fn archive(source: &str, commit: &str, into: &Path) -> Result<(), ArchiveError> 
         });
     }
     if !tar.status.success() {
-        return Err(ArchiveError {
-            status: None,
-            message: format!(
-                "{what}: tar -x: {}",
-                String::from_utf8_lossy(&tar.stderr).trim()
-            ),
-            stderr: String::new(),
-        });
+        return Err(ArchiveError::msg(format!(
+            "{what}: tar -x: {}",
+            String::from_utf8_lossy(&tar.stderr).trim()
+        )));
     }
     Ok(())
 }
 
-/// Whether `path` (relative) is left out of the compare by path alone.
 fn left_out(path: &str) -> bool {
-    LEFT_OUT.iter().any(|left| {
-        path == *left
-            || path
-                .strip_prefix(left)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    LEFT_OUT
+        .iter()
+        .any(|l| path == *l || path.strip_prefix(l).is_some_and(|r| r.starts_with('/')))
 }
 
-/// Strict generated `LEFT_OUT` paths `(path, require_exec)` allowed only as regular files.
 const STRICT_GENERATED: [(&str, bool); 4] = [
     (".controller-slots", false),
     (GATE_SLOTS[0], true),
@@ -1113,21 +785,11 @@ const STRICT_GENERATED: [(&str, bool); 4] = [
     (GATE_SLOTS[2], true),
 ];
 
-fn strict_exec(relative: &str) -> Option<bool> {
-    STRICT_GENERATED
-        .iter()
-        .find_map(|&(p, r)| (p == relative).then_some(r))
-}
-
-/// Every file, symlink and other non-directory under `root`, by its path
-/// relative to it, symlinks never followed; [`LEFT_OUT`] not read.
 fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
-    let mut found = BTreeMap::new();
-    let mut pending = vec![(root.to_path_buf(), String::new())];
+    let (mut found, mut pending) = (BTreeMap::new(), vec![(root.to_path_buf(), String::new())]);
     while let Some((dir, prefix)) = pending.pop() {
-        let listing = fs::read_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        for item in listing {
-            let item = item.map_err(|error| format!("{}: {error}", dir.display()))?;
+        for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
             let name = item.file_name();
             let name = name.to_string_lossy();
             let relative = if prefix.is_empty() {
@@ -1136,7 +798,9 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
                 format!("{prefix}/{name}")
             };
             let path = item.path();
-            let strict = strict_exec(&relative);
+            let strict = STRICT_GENERATED
+                .iter()
+                .find_map(|&(p, r)| (p == relative).then_some(r));
             let compare = strict.is_some_and(|req| {
                 fs::symlink_metadata(&path)
                     .is_ok_and(|m| !(m.file_type().is_file() && (!req || executable(&m))))
@@ -1144,20 +808,18 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
             if left_out(&relative) && !compare {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let kind = meta.file_type();
-            let entry = if kind.is_dir() {
-                // A directory at a strict generated path is drift; its subtree stays skipped.
+            if kind.is_dir() {
                 if strict.is_some() {
                     found.insert(relative.clone(), Entry::Other);
                 }
                 pending.push((path, relative));
                 continue;
-            } else if kind.is_symlink() {
-                Entry::Link(
-                    fs::read_link(&path).map_err(|error| format!("{}: {error}", path.display()))?,
-                )
+            }
+            let entry = if kind.is_symlink() {
+                Entry::Link(fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?)
             } else if kind.is_file() {
                 Entry::File {
                     executable: executable(&meta),
@@ -1172,41 +834,32 @@ fn entries(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
     Ok(found)
 }
 
-#[cfg(unix)]
 fn executable(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
-#[cfg(not(unix))]
-fn executable(_meta: &fs::Metadata) -> bool {
-    false
-}
-
-/// Which facet a difference line contributes to. A File/File change with
-/// both bytes and mode different contributes two facets.
-#[derive(Clone, Copy)]
-enum DiffFacet {
-    LiveOnly,
-    ArchiveOnly,
-    ChangedBytes,
-    ModeOrSymlink,
-}
-
-/// Every path whose entry differs between the live tree and the commit's,
-/// in path order, named with how, together with the four facet counters
-/// ([`DiffCounts`]). The difference wording is the stable contract the
-/// nightly 198/199 scenarios grep for.
 fn compare_trees(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry>) -> DiffReport {
     let paths: BTreeSet<&String> = live.keys().chain(archived.keys()).collect();
     let mut report = DiffReport::default();
     for path in paths {
-        let (how, facets) = match (live.get(path), archived.get(path)) {
-            (Some(_), None) => ("not in the commit".to_string(), vec![DiffFacet::LiveOnly]),
-            (None, Some(_)) => (
-                "not in the live tree".to_string(),
-                vec![DiffFacet::ArchiveOnly],
-            ),
+        let how = match (live.get(path), archived.get(path)) {
+            (Some(_), None) => {
+                report.counts.live_only += 1;
+                "not in the commit".to_string()
+            }
+            (None, Some(_)) => {
+                report.counts.archive_only += 1;
+                "not in the live tree".to_string()
+            }
             (Some(a), Some(b)) if a == b && *a != Entry::Other => continue,
             (
                 Some(Entry::File {
@@ -1218,50 +871,39 @@ fn compare_trees(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Ent
                     sha256: s2,
                 }),
             ) => {
-                let mut how = Vec::new();
-                let mut facets = Vec::new();
+                let mut parts = Vec::new();
                 if s1 != s2 {
-                    how.push("other bytes");
-                    facets.push(DiffFacet::ChangedBytes);
+                    report.counts.changed_bytes += 1;
+                    parts.push("other bytes");
                 }
                 if x1 != x2 {
-                    how.push("the executable bit differs");
-                    facets.push(DiffFacet::ModeOrSymlink);
+                    report.counts.mode_or_symlink += 1;
+                    parts.push("the executable bit differs");
                 }
-                (how.join(", "), facets)
+                parts.join(", ")
             }
-            (Some(Entry::Link(_)), Some(Entry::Link(_))) => (
-                "the symlink's target differs".to_string(),
-                vec![DiffFacet::ModeOrSymlink],
-            ),
-            (Some(Entry::File { .. }), Some(Entry::Link(_))) => (
-                "a file live, a symlink in the commit".to_string(),
-                vec![DiffFacet::ModeOrSymlink],
-            ),
-            (Some(Entry::Link(_)), Some(Entry::File { .. })) => (
-                "a symlink live, a file in the commit".to_string(),
-                vec![DiffFacet::ModeOrSymlink],
-            ),
-            _ => (
-                "neither a file nor a symlink".to_string(),
-                vec![DiffFacet::ModeOrSymlink],
-            ),
+            (Some(Entry::Link(_)), Some(Entry::Link(_))) => {
+                report.counts.mode_or_symlink += 1;
+                "the symlink's target differs".to_string()
+            }
+            (Some(Entry::File { .. }), Some(Entry::Link(_))) => {
+                report.counts.mode_or_symlink += 1;
+                "a file live, a symlink in the commit".to_string()
+            }
+            (Some(Entry::Link(_)), Some(Entry::File { .. })) => {
+                report.counts.mode_or_symlink += 1;
+                "a symlink live, a file in the commit".to_string()
+            }
+            _ => {
+                report.counts.mode_or_symlink += 1;
+                "neither a file nor a symlink".to_string()
+            }
         };
-        for facet in facets {
-            match facet {
-                DiffFacet::LiveOnly => report.counts.live_only += 1,
-                DiffFacet::ArchiveOnly => report.counts.archive_only += 1,
-                DiffFacet::ChangedBytes => report.counts.changed_bytes += 1,
-                DiffFacet::ModeOrSymlink => report.counts.mode_or_symlink += 1,
-            }
-        }
         report.lines.push(format!("{path}: {how}"));
     }
     report
 }
 
-/// Line-only view of [`compare_trees`] for the unit tests that assert the
-/// exact difference wording and ordering.
 #[cfg(test)]
 fn differences(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry>) -> Vec<String> {
     compare_trees(live, archived).lines

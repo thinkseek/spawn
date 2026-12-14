@@ -144,10 +144,18 @@ test("pairing URL encodes token into fragment and strips old params", () => {
   assert.deepEqual(takeUrlToken(buildDevicePairingUrl("https://spawn.example.com/#/fleet", token)), { token, href: "https://spawn.example.com/" });
 });
 
-const opSession = { authenticated: true, principal: "device_operator", role: "operator", can_mutate: true, persistent: true, expires_at_ms: null, cookie_bound: true, device: { id: "dev_1", label: "iPad Pro", role: "operator" } } as const;
+const opSession = {
+  authenticated: true, principal: "device_operator", role: "operator", can_mutate: true,
+  persistent: true, expires_at_ms: null, cookie_bound: true,
+  device: { id: "dev_1", label: "iPad Pro", role: "operator" },
+} as const;
 test("session roles map operator/viewer/fallback closedly", () => {
   assert.deepEqual(sessionRoleFromAuthSession(opSession as never, null, 1_700_000_000_000), { kind: "operator" });
-  const viewer = sessionRoleFromAuthSession({ ...opSession, principal: "device_viewer", role: "viewer", can_mutate: false, device: { id: "d2", label: "TV", role: "viewer" } } as never, null, 1_700_000_000_000);
+  const viewerSess = {
+    ...opSession, principal: "device_viewer", role: "viewer", can_mutate: false,
+    device: { id: "d2", label: "TV", role: "viewer" },
+  };
+  const viewer = sessionRoleFromAuthSession(viewerSess as never, null, 1_700_000_000_000);
   assert.equal(viewer.kind, "viewer");
   if (viewer.kind === "viewer") assert.ok(viewer.expiresAtMs > 1_700_000_000_000);
   assert.equal(normalizeAuthSession({ authenticated: true, role: "operator" }), null);
@@ -295,7 +303,8 @@ test("sameBuild compares short/full hex and rejects non-SHA", () => {
 const node = (name: string, build_sha: string, extra: Record<string, unknown> = {}) => ({ name, build_sha, ...extra });
 test("versionSkew alignment and behind/rolled_back/diverged classification", () => {
   const cur = { state: "current" as const, tag: "v0.1.21" };
-  assert.deepEqual(versionSkew(SERVER.slice(0, 12), upgrade({ server_build_sha: SERVER.slice(0, 12), nodes: ["desktop", "laptop", "nas"].map((n) => node(n, NODE_SHA, { node_version: "0.1.21", rollout: cur })) })), { kind: "aligned" });
+  const alignedNodes = ["desktop", "laptop", "nas"].map((n) => node(n, NODE_SHA, { node_version: "0.1.21", rollout: cur }));
+  assert.deepEqual(versionSkew(SERVER.slice(0, 12), upgrade({ server_build_sha: SERVER.slice(0, 12), nodes: alignedNodes })), { kind: "aligned" });
   assert.deepEqual(versionSkew(SERVER, upgrade({ nodes: [node("d", NODE_SHA, { node_version: "0.1.21", rollout: null })] })), { kind: "aligned" });
   assert.deepEqual(versionSkew(SERVER, upgrade({ nodes: [node("d", NODE_SHA)] })), { kind: "aligned" });
   // current + upgrading stay aligned; behind + rolled_back skew.
@@ -371,7 +380,8 @@ test("strict home reader parses upgrade variants and refuses unknown states", ()
   assert.deepEqual(parsed.upgrade?.last, rolledBack);
   assert.equal(parsed.upgrade?.nodes[1].node_version, null);
   assert.deepEqual(parsed.upgrade?.nodes[0].rollout, { state: "current", tag: "v0.1.21" });
-  assert.throws(() => normalizeHome({ ...base, upgrade: { server_build_sha: null, nodes: [], last: { kind: "exploded", update_id: "x" } } }), /upgrade\.last\.kind/);
-  assert.throws(() => normalizeHome({ ...base, upgrade: { server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "stalled", tag: "t" } }], last: null } }), /rollout\.state/);
-  assert.throws(() => normalizeHome({ ...base, upgrade: { server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "behind" } }], last: null } }), /rollout\.tag/);
+  const badUpgrade = (u: unknown) => () => normalizeHome({ ...base, upgrade: u });
+  assert.throws(badUpgrade({ server_build_sha: null, nodes: [], last: { kind: "exploded", update_id: "x" } }), /upgrade\.last\.kind/);
+  assert.throws(badUpgrade({ server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "stalled", tag: "t" } }], last: null }), /rollout\.state/);
+  assert.throws(badUpgrade({ server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "behind" } }], last: null }), /rollout\.tag/);
 });

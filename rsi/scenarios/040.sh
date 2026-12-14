@@ -32,23 +32,7 @@ SPAWN_SUPERVISOR=1 SPAWN_DISPATCH=0
 export SPAWN_SUPERVISOR SPAWN_DISPATCH
 : >"$WORK/engine.log"
 
-bb_engine >"$WORK/claude" <<'ENGINE'
-#!/usr/bin/env bash
-[ -n "${BB_PATH-}" ] && PATH=$BB_PATH && export PATH
-native=
-while [ $# -gt 0 ]; do
-  case "$1" in --resume | --session-id) native=$2 ;; esac
-  shift
-done
-dir=$BB_PROJECTS/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-mkdir -p "$dir"
-transcript=$dir/$native.jsonl
-count=0
-line() {
-  count=$((count + 1))
-  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-    "$SPAWN_EXECUTION_ID" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
-}
+bb_claude_engine >"$WORK/claude" <<'ENGINE'
 printf 'Welcome to Claude Code\n\n❯ '
 pending=0 first=
 while :; do

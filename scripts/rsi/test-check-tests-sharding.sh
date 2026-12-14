@@ -7,20 +7,15 @@
 set -u
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# shellcheck source=deploy/test-common.sh
+. "$REPO_ROOT/deploy/test-common.sh"
+set +e +o pipefail
 CHECK="$REPO_ROOT/rsi/scenarios/check-tests.sh"
 CARGO_BIN=${CARGO:-cargo}
 [ -f "$CHECK" ] && command -v python3 >/dev/null 2>&1 && command -v "$CARGO_BIN" >/dev/null 2>&1 || exit 2
 
-CHECKS=0; FAILS=0
-ok() { CHECKS=$((CHECKS + 1)); echo "  ok - $*"; }
-bad() { FAILS=$((FAILS + 1)); echo "  FAIL - $*" >&2; }
-assert_contains() {
-    if grep -Fq -- "$3" "$2" 2>/dev/null; then ok "$1"
-    else bad "$1: missing '$3' in $2"; fi
-}
-
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/test-check-tests-sharding.XXXXXX")
-trap 'python3 -I -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$TMP_ROOT" 2>/dev/null || true' EXIT INT TERM
+trap 'rm_tree "$TMP_ROOT" 2>/dev/null || true' EXIT INT TERM
 REAL_SHA_BEFORE=$(sha256sum "$CHECK" | cut -d' ' -f1)
 
 cat >"$TMP_ROOT/validate_plan.py" <<'PY'
@@ -61,14 +56,16 @@ validate_plan() { python3 -I "$TMP_ROOT/validate_plan.py" "$1" "$2" "$REPO_ROOT"
 # A. Partition contract
 for n in 1 2 4; do
     (cd "$REPO_ROOT" && sh "$CHECK" --print-plan "$n") >"$TMP_ROOT/plan-$n.tsv" 2>"$TMP_ROOT/plan-$n.err" \
-        && vout=$(validate_plan "$TMP_ROOT/plan-$n.tsv" "$n" 2>&1) && ok "n=$n: $vout" || bad "n=$n failed"
+        && vout=$(validate_plan "$TMP_ROOT/plan-$n.tsv" "$n" 2>&1) && pass "n=$n: $vout" || fail "n=$n failed"
 done
 (cd "$REPO_ROOT" && env -u SPAWN_CHECK_TESTS_SHARDS sh "$CHECK" --print-plan) >"$TMP_ROOT/plan-def.tsv" 2>&1 \
-    && vout=$(validate_plan "$TMP_ROOT/plan-def.tsv" 2 2>&1) && ok "default=2: $vout" || bad "default failed"
+    && vout=$(validate_plan "$TMP_ROOT/plan-def.tsv" 2 2>&1) && pass "default=2: $vout" || fail "default failed"
 cmp -s <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2) <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2) \
-    && ok "plan byte-deterministic" || bad "plan non-deterministic"
+    && pass "plan byte-deterministic" || fail "plan non-deterministic"
 
-for bad_case in "print-plan 0|--print-plan 0|" "print-plan abc|--print-plan abc|" "env shards=0||SPAWN_CHECK_TESTS_SHARDS=0" "missing DB url||UNSET_DB"; do
+for bad_case in \
+    "print-plan 0|--print-plan 0|" "print-plan abc|--print-plan abc|" \
+    "env shards=0||SPAWN_CHECK_TESTS_SHARDS=0" "missing DB url||UNSET_DB"; do
     IFS='|' read -r lbl arg envopt <<<"$bad_case"
     rc=0
     case "$envopt" in
@@ -78,7 +75,7 @@ for bad_case in "print-plan 0|--print-plan 0|" "print-plan abc|--print-plan abc|
             # shellcheck disable=SC2086
             (cd "$REPO_ROOT" && sh "$CHECK" $arg) >/dev/null 2>&1 || rc=$? ;;
     esac
-    [ "$rc" -eq 2 ] && ok "$lbl exits 2" || bad "$lbl rc=$rc (want 2)"
+    [ "$rc" -eq 2 ] && pass "$lbl exits 2" || fail "$lbl rc=$rc (want 2)"
 done
 
 # B. Failure aggregation
@@ -104,31 +101,36 @@ AssertionError: 0.71 not less than 0.7
 test result: FAILED. 0 passed; 1 failed
 EOF
 sh "$CHECK" --aggregate-failures "$TMP_ROOT/s1.log" "$TMP_ROOT/s2.log" >"$TMP_ROOT/agg.out" 2>&1 || true
-assert_contains "Rust panic FAILED line" "$TMP_ROOT/agg.out" 'FAILED foo::baz: crates/foo/tests/x.rs:42:9: assertion failed: left == right'
-assert_contains "Python FAILED line" "$TMP_ROOT/agg.out" 'FAILED relay_self_test: crates/spawn-cli/tests/model_relay.rs:17:5: FAIL: test_x (__main__.RelayTest.test_x): AssertionError: 0.71 not less than 0.7'
-assert_contains "CRASHED line" "$TMP_ROOT/agg.out" 'CRASHED -p a --lib: signal: 6, SIGABRT: process abort signal'
-cat <(awk -f "$REPO_ROOT/scripts/rsi/failed-tests.awk" "$TMP_ROOT/s1.log") <(awk -f "$REPO_ROOT/scripts/rsi/failed-tests.awk" "$TMP_ROOT/s2.log") >"$TMP_ROOT/agg-dir.out"
-cmp -s "$TMP_ROOT/agg.out" "$TMP_ROOT/agg-dir.out" && ok "--aggregate-failures equals direct awk union" || bad "awk mismatch"
+assert_grep "Rust panic FAILED line" 'FAILED foo::baz: crates/foo/tests/x.rs:42:9: assertion failed: left == right' "$TMP_ROOT/agg.out"
+assert_grep "Python FAILED line" \
+    'FAILED relay_self_test: crates/spawn-cli/tests/model_relay.rs:17:5: FAIL: test_x (__main__.RelayTest.test_x): AssertionError: 0.71 not less than 0.7' \
+    "$TMP_ROOT/agg.out"
+assert_grep "CRASHED line" 'CRASHED -p a --lib: signal: 6, SIGABRT: process abort signal' "$TMP_ROOT/agg.out"
+cat <(awk -f "$REPO_ROOT/scripts/rsi/failed-tests.awk" "$TMP_ROOT/s1.log") \
+    <(awk -f "$REPO_ROOT/scripts/rsi/failed-tests.awk" "$TMP_ROOT/s2.log") >"$TMP_ROOT/agg-dir.out"
+cmp -s "$TMP_ROOT/agg.out" "$TMP_ROOT/agg-dir.out" && pass "--aggregate-failures equals direct awk union" || fail "awk mismatch"
 
 # C. End-to-end exit codes with fake cargo & psql
 mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/e2e-tmp"
-cat >"$TMP_ROOT/bin/psql" <<'EOF'
+mk_exec "$TMP_ROOT/bin/psql" <<'EOF'
 #!/bin/sh
 case "$*" in *"create database"*) [ "${FAKE_PSQL_CREATE_FAIL-}" = 1 ] && { echo "fake db fail" >&2; exit 1; } ;; esac
 exit 0
 EOF
-cat >"$TMP_ROOT/bin/cargo" <<'EOF'
+mk_exec "$TMP_ROOT/bin/cargo" <<'EOF'
 #!/bin/sh
 case " $* " in *" --no-run "*) exit 0 ;; esac
 if [ "${FAKE_CARGO_MODE-}" = fail ]; then
     case " $* " in *" -p spawn-kdf "*) case " $* " in *" --lib "*)
         mkdir -p "$TMPDIR/fake-retained" 2>/dev/null || true
-        printf '%s\n' "---- fake_fail stdout ----" "thread 'fake_fail' panicked at crates/spawn-kdf/src/lib.rs:10:5:" "injected failure" "test fake_fail ... FAILED" "" "failures:" "    fake_fail" "" "test result: FAILED. 0 passed; 1 failed"
+        printf '%s\n' "---- fake_fail stdout ----" \
+            "thread 'fake_fail' panicked at crates/spawn-kdf/src/lib.rs:10:5:" "injected failure" \
+            "test fake_fail ... FAILED" "" "failures:" "    fake_fail" "" \
+            "test result: FAILED. 0 passed; 1 failed"
         exit 101 ;; esac ;; esac
 fi
 printf 'test fake_ok ... ok\ntest result: ok. 1 passed; 0 failed\n'
 EOF
-chmod 755 "$TMP_ROOT/bin/psql" "$TMP_ROOT/bin/cargo"
 
 run_e2e() {
     local lbl=$1 want_rc=$2 env_kv=$3 out_want=$4 err_want=$5
@@ -136,13 +138,13 @@ run_e2e() {
     (cd "$REPO_ROOT" && env PATH="$TMP_ROOT/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="$TMP_ROOT/e2e-tmp" \
         SPAWN_TEST_DATABASE_URL="postgres://u:p@127.0.0.1:59999/ct" ${env_kv:+"$env_kv"} \
         sh "$CHECK" >"$TMP_ROOT/e2e.out" 2>"$TMP_ROOT/e2e.err") || rc=$?
-    [ "$rc" -eq "$want_rc" ] && ok "e2e $lbl rc=$rc" || bad "e2e $lbl rc=$rc (want $want_rc)"
-    [ -n "$out_want" ] && assert_contains "e2e $lbl stdout" "$TMP_ROOT/e2e.out" "$out_want"
-    [ -n "$err_want" ] && assert_contains "e2e $lbl stderr" "$TMP_ROOT/e2e.err" "$err_want"
+    assert_eq "e2e $lbl rc" "$rc" "$want_rc"
+    [ -z "$out_want" ] || assert_grep "e2e $lbl stdout" "$out_want" "$TMP_ROOT/e2e.out"
+    [ -z "$err_want" ] || assert_grep "e2e $lbl stderr" "$err_want" "$TMP_ROOT/e2e.err"
 }
 run_e2e "green 2-shard" 0 "" 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
 run_e2e "injected fail" 1 "FAKE_CARGO_MODE=fail" 'FAILED fake_fail: crates/spawn-kdf/src/lib.rs:10:5: injected failure' ""
-! grep -q '^FAILED leftover-' "$TMP_ROOT/e2e.out" && ok "fail path omits leftover lines" || bad "unexpected leftover"
+! grep -q '^FAILED leftover-' "$TMP_ROOT/e2e.out" && pass "fail path omits leftover lines" || fail "unexpected leftover"
 run_e2e "db create fail" 2 "FAKE_PSQL_CREATE_FAIL=1" "" "cannot create the run's database"
 run_e2e "SHARDS=1 legacy" 0 "SPAWN_CHECK_TESTS_SHARDS=1" 'VERIFIED_TESTS fake_ok' 'unsharded run (SPAWN_CHECK_TESTS_SHARDS=1)'
 
@@ -164,11 +166,9 @@ assert hit == 1, f"expected 1 mutation, got {hit}"
 open(p, "w", encoding="utf-8").writelines(out)
 PY
     (cd "$REPO_ROOT" && sh "$mut" --print-plan 2) >"$TMP_ROOT/mut-$mode.tsv" 2>&1
-    if validate_plan "$TMP_ROOT/mut-$mode.tsv" 2 >/dev/null 2>&1; then bad "mutation $mode not caught"
-    else ok "mutation $mode caught RED by partition validator"; fi
+    if validate_plan "$TMP_ROOT/mut-$mode.tsv" 2 >/dev/null 2>&1; then fail "mutation $mode not caught"
+    else pass "mutation $mode caught RED by partition validator"; fi
 done
-[ "$REAL_SHA_BEFORE" = "$(sha256sum "$CHECK" | cut -d' ' -f1)" ] && ok "check-tests.sh untouched" || bad "sha changed"
+assert_eq "check-tests.sh untouched" "$(sha256sum "$CHECK" | cut -d' ' -f1)" "$REAL_SHA_BEFORE"
 
-echo "test-check-tests-sharding: $CHECKS checks, $FAILS failures"
-[ "$FAILS" -eq 0 ] && echo "test-check-tests-sharding: ALL CHECKS PASSED"
-[ "$FAILS" -eq 0 ]
+finish_suite test-check-tests-sharding

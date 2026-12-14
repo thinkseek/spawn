@@ -1,19 +1,8 @@
-//! **A check the gate cannot run.** An objective whose feature's
-//! `verification.check` names a script its mission's gate lacks
-//! ([`gate_gap`]: `<name>.sh`, `check-<name>.sh`, `check-tests.sh`) could
-//! never land: the gate's attestation would lack the evidence on every run,
-//! each a host fault until the aborts halt the mission (`langlogic`'s
-//! objectives 103 to 107, 2026-12). So it is never assigned ([`hold`]), its
-//! task in flight yields, counted as no failed attempt and no halt
-//! ([`yields`]), one already reported is sent back unjudged by the
-//! integrator ([`contract_gap`]), and the frontier planner repairs it
-//! (`frontier::executable`). `spawn features check --gate` refuses such a
-//! backlog before it lands ([`problem`]).
+//! Gate-gap detection: hold/yield objectives whose verification check script is absent from the mission gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use spawn_core::coord::Acceptance;
 use spawn_core::feature_coverage::FeatureRegistry;
 use spawn_core::mission::TaskState;
 use spawn_postgres::PostgresStore;
@@ -23,35 +12,30 @@ use super::{
     load_feature_registry_bytes,
 };
 
-/// The gate script `task`'s feature's `verification.check` needs that the
-/// gate directory `gate` lacks ([`crate::gate::missing_script`]): none for
-/// an objective without a feature or a verification, which no gate judges
-/// by contract.
 pub(crate) fn gate_gap(task: &Task, registry: &FeatureRegistry, gate: &Path) -> Option<String> {
-    let feature = task.feature.as_deref()?.trim();
-    let node = registry.features.iter().find(|node| node.id == feature)?;
-    let acceptance = acceptance_from_feature_check(&node.verification()?.check).ok()?;
-    crate::gate::missing_script(gate, &acceptance)
+    let fid = task.feature.as_deref()?.trim();
+    let node = registry.features.iter().find(|n| n.id == fid)?;
+    crate::gate::missing_script(
+        gate,
+        &acceptance_from_feature_check(&node.verification()?.check).ok()?,
+    )
 }
 
-/// The gate script task `task`'s held contract accepts on that the gate
-/// directory `gate` lacks: the integrator sends such a task back unjudged.
-/// None for a task with no contract.
 pub(crate) fn contract_gap(
     store: &PostgresStore,
     task: i64,
     gate: &Path,
 ) -> Result<Option<String>, String> {
-    let held = store
-        .task_contract_held(task)
-        .map_err(|error| error.to_string())?;
-    let acceptance = held.map(|held| held.contract.acceptance.into_inner());
-    let missing = |item: &Acceptance| crate::gate::missing_script(gate, item);
-    Ok(acceptance.and_then(|items| items.iter().find_map(missing)))
+    let held = store.task_contract_held(task).map_err(|e| e.to_string())?;
+    Ok(held.and_then(|h| {
+        h.contract
+            .acceptance
+            .into_inner()
+            .iter()
+            .find_map(|a| crate::gate::missing_script(gate, a))
+    }))
 }
 
-/// `backlog_problems`' problem for `task` given a `gate`: the script its
-/// check needs, and the scripts the gate holds.
 pub(super) fn problem(
     task: &Task,
     registry: &FeatureRegistry,
@@ -60,41 +44,39 @@ pub(super) fn problem(
     let gate = gate?;
     let script = gate_gap(task, registry, gate)?;
     let held = crate::gate::scenario_names(gate).unwrap_or_default();
-    let held = if held.is_empty() {
+    let list = if held.is_empty() {
         "none".to_string()
     } else {
         held.join(" ")
     };
     Some(format!(
-        "its feature's `verification.check` needs gate script {script}, which gate {} lacks \
-         (it holds: {held})",
+        "its feature's `verification.check` needs gate script {script}, which gate {} lacks (it holds: {list})",
         gate.display()
     ))
 }
 
-/// The objectives of `backlog` the fleet may be given whose check
-/// `mission`'s gate lacks ([`gate_gap`], against the registry at the
-/// source's main), each with the missing script.
 pub(super) fn of(
     mission: &Mission,
     root: Option<&Path>,
     backlog: &[Task],
 ) -> BTreeMap<u32, String> {
-    let featured = backlog.iter().any(|task| task.feature.is_some());
-    let registry = mission.source.as_deref().filter(|_| featured);
-    let registry = registry.and_then(|source| load_feature_registry_bytes(source, root).ok());
-    let registry = registry.and_then(|(bytes, _)| serde_json::from_slice(&bytes).ok());
-    let Some(registry) = registry else {
+    let reg = mission
+        .source
+        .as_deref()
+        .filter(|_| backlog.iter().any(|t| t.feature.is_some()))
+        .and_then(|s| load_feature_registry_bytes(s, root).ok())
+        .and_then(|(b, _)| serde_json::from_slice::<FeatureRegistry>(&b).ok());
+    let Some(reg) = reg else {
         return BTreeMap::new();
     };
     let gate = Path::new(&mission.gate);
-    let gap = |task: &Task| Some((task.id, gate_gap(task, &registry, gate)?));
-    let fleets = backlog.iter().filter(|task| !task.owner_judged);
-    fleets.filter_map(gap).collect()
+    backlog
+        .iter()
+        .filter(|t| !t.owner_judged)
+        .filter_map(|t| Some((t.id, gate_gap(t, &reg, gate)?)))
+        .collect()
 }
 
-/// Whether `task` is being worked (assigned, delivered, or sent back to
-/// revise) and not in `settled`: a task that may yield its slot.
 pub(super) fn worked(task: &crate::integrate::Task, settled: &BTreeSet<i64>) -> bool {
     matches!(
         task.state,
@@ -102,48 +84,38 @@ pub(super) fn worked(task: &crate::integrate::Task, settled: &BTreeSet<i64>) -> 
     ) && !settled.contains(&task.id)
 }
 
-/// The yields of a pass: each task being worked ([`worked`]) whose
-/// objective is in `gaps`, whatever its attempts (no gate run could accept
-/// it), then the attempts' yields (`by_attempts`) of the other tasks.
 pub(super) fn yields(
     mission: &Mission,
     gaps: &BTreeMap<u32, String>,
     settled: &BTreeSet<i64>,
     by_attempts: Vec<Yield>,
 ) -> Vec<Yield> {
-    let gap = |task: &crate::integrate::Task| {
-        let objective = task.objective?;
-        let script = gaps.get(&objective)?.clone();
-        let (failures, rejections) = (Vec::new(), None);
-        Some(Yield {
-            task: task.id,
-            objective,
-            failures,
-            rejections,
-            gate_missing: Some(script),
+    let mut slots: Vec<Yield> = mission
+        .tasks
+        .iter()
+        .filter(|t| worked(t, settled))
+        .filter_map(|t| {
+            let obj = t.objective?;
+            Some(Yield {
+                task: t.id,
+                objective: obj,
+                failures: Vec::new(),
+                rejections: None,
+                gate_missing: Some(gaps.get(&obj)?.clone()),
+            })
         })
-    };
-    let worked = mission.tasks.iter().filter(|task| worked(task, settled));
-    let mut slots: Vec<Yield> = worked.filter_map(gap).collect();
-    let gated: BTreeSet<i64> = slots.iter().map(|slot| slot.task).collect();
-    slots.extend(
-        by_attempts
-            .into_iter()
-            .filter(|slot| !gated.contains(&slot.task)),
-    );
+        .collect();
+    let gated: BTreeSet<i64> = slots.iter().map(|s| s.task).collect();
+    slots.extend(by_attempts.into_iter().filter(|s| !gated.contains(&s.task)));
     slots
 }
 
-/// The yield's line for a task whose objective's check the gate lacks.
 pub(super) fn reason(objective: u32, task: i64, script: &str) -> String {
     format!(
-        "objective {objective}'s check needs gate script {script}, which the mission's gate \
-         lacks: task #{task} yields its slot until the frontier planner repairs the objective, \
-         its work set aside"
+        "objective {objective}'s check needs gate script {script}, which the mission's gate lacks: task #{task} yields its slot until the frontier planner repairs the objective, its work set aside"
     )
 }
 
-/// Hold the objectives in `gaps` (never assigned), saying which open ones.
 pub(super) fn hold(
     mission: &Mission,
     gaps: &BTreeMap<u32, String>,
@@ -151,12 +123,14 @@ pub(super) fn hold(
     landings: &[Landing],
     held: &mut BTreeSet<u32>,
 ) {
-    let open = |id: &u32| {
-        backlog
-            .iter()
-            .any(|t| t.id == *id && assignable(t, landings))
-    };
-    let open: Vec<_> = gaps.iter().filter(|(id, _)| open(id)).collect();
+    let open: Vec<_> = gaps
+        .iter()
+        .filter(|&(&id, _)| {
+            backlog
+                .iter()
+                .any(|t| t.id == id && assignable(t, landings))
+        })
+        .collect();
     if !open.is_empty() {
         println!(
             "integrate: mission {}: objectives held, their check missing from gate {}: {open:?}",

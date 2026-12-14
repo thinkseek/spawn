@@ -1004,9 +1004,11 @@ impl<'de> Deserialize<'de> for NodeV1 {
             )
         }
         let mut m = serde_json::Map::<String, Value>::deserialize(deserializer)?;
-        let status: NodeStatus = req(&mut m, "status")?;
-        let node_id: Option<String> = def(&mut m, "node_id")?;
-        let host_fault_strikes: i32 = req(&mut m, "host_fault_strikes")?;
+        let (status, node_id, host_fault_strikes): (NodeStatus, Option<String>, i32) = (
+            req(&mut m, "status")?,
+            def(&mut m, "node_id")?,
+            req(&mut m, "host_fault_strikes")?,
+        );
         if status == NodeStatus::Active && node_id.is_none() {
             return Err(Error::custom("active node missing node_id"));
         }
@@ -1018,41 +1020,19 @@ impl<'de> Deserialize<'de> for NodeV1 {
                 "node host_fault_strikes {host_fault_strikes} must be non-negative"
             )));
         }
-        Ok(Self {
-            name: req(&mut m, "name")?,
-            node_id,
-            cell_id: req(&mut m, "cell_id")?,
-            status,
-            drained: req(&mut m, "drained")?,
-            degraded: req(&mut m, "degraded")?,
-            lost_recorded: req(&mut m, "lost_recorded")?,
-            host_fault_strikes,
-            boot_id: def(&mut m, "boot_id")?,
-            beat_seq: req(&mut m, "beat_seq")?,
-            last_beat_ms: def(&mut m, "last_beat_ms")?,
-            spec_sha256: def(&mut m, "spec_sha256")?,
-            spec: def(&mut m, "spec")?,
-            warm_bases: req(&mut m, "warm_bases")?,
-            power: def(&mut m, "power")?,
-            build_sha: def(&mut m, "build_sha")?,
-            node_version: def(&mut m, "node_version")?,
-            load1_milli: def(&mut m, "load1_milli")?,
-            mem_available_mb: def(&mut m, "mem_available_mb")?,
-            mem_total_bytes: def(&mut m, "mem_total_bytes")?,
-            mem_avail_bytes: def(&mut m, "mem_avail_bytes")?,
-            tmpfs_free_mb: def(&mut m, "tmpfs_free_mb")?,
-            tmpfs_total_mb: def(&mut m, "tmpfs_total_mb")?,
-            capacities: def(&mut m, "capacities")?,
-            spec_matched: def(&mut m, "spec_matched")?,
-            beat_state: def(&mut m, "beat_state")?,
-            unready_reasons: def(&mut m, "unready_reasons")?,
-            root_disk_misuse: def(&mut m, "root_disk_misuse")?,
-            scratch_free_mb: def(&mut m, "scratch_free_mb")?,
-            scratch_total_mb: def(&mut m, "scratch_total_mb")?,
-            ephemeral_ram_budget_bytes: def(&mut m, "ephemeral_ram_budget_bytes")?,
-            disks: def(&mut m, "disks")?,
-            upgrade: def(&mut m, "upgrade")?,
-        })
+        macro_rules! fields {
+            (req: $($r:ident),*; def: $($d:ident),*) => {
+                Ok(Self { status, node_id, host_fault_strikes, $($r: req(&mut m, stringify!($r))?,)* $($d: def(&mut m, stringify!($d))?,)* })
+            };
+        }
+        fields!(
+            req: name, cell_id, drained, degraded, lost_recorded, beat_seq, warm_bases;
+            def: boot_id, last_beat_ms, spec_sha256, spec, power, build_sha, node_version,
+                 load1_milli, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
+                 tmpfs_total_mb, capacities, spec_matched, beat_state, unready_reasons,
+                 root_disk_misuse, scratch_free_mb, scratch_total_mb, ephemeral_ram_budget_bytes,
+                 disks, upgrade
+        )
     }
 }
 
@@ -1087,109 +1067,40 @@ macro_rules! beat_u18 {
 
 const NODE_V1_BEAT_FIELDS: &str = concat!(
     "jsonb_build_object(
-        'power', case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
-        'build_sha', case when jsonb_typeof(n.beat -> 'build_sha') = 'string' and n.beat ->> 'build_sha' ~ '^[0-9a-f]{7,64}$' then n.beat -> 'build_sha' end,
-        'node_version', case when jsonb_typeof(n.beat -> 'node_version') = 'string' and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$' then n.beat -> 'node_version' end, ",
-    beat_u18!("load1_milli"), ", ",
-    beat_u18!("mem_available_mb"), ", ",
-    beat_u18!("mem_total_bytes"), ", ",
-    beat_u18!("mem_avail_bytes"), ", ",
-    beat_u18!("ephemeral_ram_budget_bytes"), ", ",
-    beat_u18!("tmpfs_free_mb", "{tmpfs_budget_mb,free}"), ", ",
-    beat_u18!("tmpfs_total_mb", "{tmpfs_budget_mb,total}"), ", ",
-    "'capacities', case when jsonb_typeof(n.beat -> 'capacities') = 'object' then n.beat -> 'capacities' end)
-     || jsonb_build_object(",
-    beat_u18!("scratch_free_mb", "{scratch_budget_mb,free}"), ", ",
-    beat_u18!("scratch_total_mb", "{scratch_budget_mb,total}"), ", ",
-    "'disks',
-        case when jsonb_typeof(n.beat -> 'disks') = 'array'
-             then coalesce(
-                    (select jsonb_agg(
-                              jsonb_build_object(
-                                'mount_point', e.elem -> 'mount_point',
-                                'fs_type', e.elem -> 'fs_type',
-                                'role', e.elem -> 'role',
-                                'read_only', coalesce(
-                                    jsonb_typeof(e.elem -> 'read_only') = 'boolean'
-                                    and (e.elem ->> 'read_only') = 'true',
-                                    false
-                                ),
-                                'total_bytes', e.elem -> 'total_bytes',
-                                'avail_bytes', e.elem -> 'avail_bytes',
-                                'used_pct', e.elem -> 'used_pct'
-                              )
-                              order by e.ord)
-                       from jsonb_array_elements(n.beat -> 'disks') with ordinality as e(elem, ord)
-                      where jsonb_typeof(e.elem) = 'object'
-                        and jsonb_typeof(e.elem -> 'mount_point') = 'string'
-                        and (e.elem ->> 'mount_point') ~ '^/'
-                        and length(e.elem ->> 'mount_point') <= 256
-                        and jsonb_typeof(e.elem -> 'fs_type') = 'string'
-                        and (e.elem ->> 'fs_type') ~ '^[A-Za-z0-9._-]{1,32}$'
-                        and jsonb_typeof(e.elem -> 'role') = 'string'
-                        and (e.elem ->> 'role') in ('root', 'data', 'memory', 'other')
-                        and case when jsonb_typeof(e.elem -> 'total_bytes') = 'number'
-                                      and jsonb_typeof(e.elem -> 'avail_bytes') = 'number'
-                                      and (e.elem ->> 'total_bytes') ~ '^[0-9]{1,18}$'
-                                      and (e.elem ->> 'avail_bytes') ~ '^[0-9]{1,18}$'
-                                 then (e.elem ->> 'avail_bytes')::bigint <= (e.elem ->> 'total_bytes')::bigint
-                                 else false end
-                        and case when jsonb_typeof(e.elem -> 'used_pct') = 'number'
-                                      and (e.elem ->> 'used_pct') ~ '^[0-9]{1,3}$'
-                                 then (e.elem ->> 'used_pct')::int <= 100
-                                 else false end),
-                    '[]'::jsonb)
-             else '[]'::jsonb end,
-        'spec_matched',
-        coalesce(jsonb_typeof(n.beat) = 'object'
-                 and n.spec_sha256 is not distinct from (n.beat ->> 'spec_sha256'),
-                 false),
-        'beat_state',
-        case when jsonb_typeof(n.beat) = 'object'
-             then case when jsonb_typeof(n.beat -> 'state') = 'string'
-                            and n.beat ->> 'state' ~ '^[a-z][a-z0-9_]{0,31}$'
-                       then n.beat -> 'state'
-                       else to_jsonb('unknown'::text) end end,
-        'unready_reasons',
-        case when jsonb_typeof(n.beat -> 'unready_reasons') = 'array'
-             then coalesce(
-                    (select jsonb_agg(r.reason order by r.reason)
-                       from (select distinct e.elem #>> '{}' as reason
-                               from jsonb_array_elements(n.beat -> 'unready_reasons') as e(elem)
-                              where jsonb_typeof(e.elem) = 'string'
-                                and (e.elem #>> '{}') ~ '^[a-z][a-z0-9_]{0,31}$') as r),
-                    '[]'::jsonb)
-             else '[]'::jsonb end,
-        'root_disk_misuse',
-        coalesce(jsonb_typeof(n.beat -> 'root_disk_misuse') = 'object', false)
-    )
-    || jsonb_build_object(
-        'upgrade',
-        case when jsonb_typeof(n.beat -> 'upgrade') = 'object'
-              and jsonb_typeof(n.beat -> 'upgrade' -> 'seq') = 'number'
-              and (n.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
-              and ((n.beat -> 'upgrade' ->> 'seq')::numeric between 1 and 9007199254740991)
-              and jsonb_typeof(n.beat -> 'upgrade' -> 'state') = 'string'
-              and (n.beat -> 'upgrade' ->> 'state') in ('upgrading', 'rolled_back')
-              and jsonb_typeof(n.beat -> 'upgrade' -> 'build_sha') = 'string'
-              and (n.beat -> 'upgrade' ->> 'build_sha') ~ '^[0-9a-f]{7,64}$'
-              and ((n.beat -> 'upgrade' ->> 'state') = 'upgrading'
-                   or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
-                       and (n.beat -> 'upgrade' ->> 'reason')
-                           in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
-              and (n.beat -> 'upgrade' -> 'reason' is null
-                   or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
-                       and (n.beat -> 'upgrade' ->> 'reason')
-                           in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
-           then jsonb_build_object(
-                  'seq', (n.beat -> 'upgrade' ->> 'seq')::bigint,
-                  'state', n.beat -> 'upgrade' -> 'state',
-                  'build_sha', n.beat -> 'upgrade' -> 'build_sha',
-                  'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string'
-                                    and (n.beat -> 'upgrade' ->> 'reason')
-                                        in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')
-                               then n.beat -> 'upgrade' -> 'reason' end)
-        end)"
+      'power', case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
+      'build_sha', case when jsonb_typeof(n.beat -> 'build_sha') = 'string' and n.beat ->> 'build_sha' ~ '^[0-9a-f]{7,64}$' then n.beat -> 'build_sha' end,
+      'node_version', case when jsonb_typeof(n.beat -> 'node_version') = 'string' and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$' then n.beat -> 'node_version' end, ",
+    beat_u18!("load1_milli"), ", ", beat_u18!("mem_available_mb"), ", ", beat_u18!("mem_total_bytes"), ", ",
+    beat_u18!("mem_avail_bytes"), ", ", beat_u18!("ephemeral_ram_budget_bytes"), ", ",
+    beat_u18!("tmpfs_free_mb", "{tmpfs_budget_mb,free}"), ", ", beat_u18!("tmpfs_total_mb", "{tmpfs_budget_mb,total}"), ", ",
+    "'capacities', case when jsonb_typeof(n.beat -> 'capacities') = 'object' then n.beat -> 'capacities' end) || jsonb_build_object(",
+    beat_u18!("scratch_free_mb", "{scratch_budget_mb,free}"), ", ", beat_u18!("scratch_total_mb", "{scratch_budget_mb,total}"), ", ",
+    "'disks', case when jsonb_typeof(n.beat -> 'disks') = 'array' then coalesce((
+        select jsonb_agg(jsonb_build_object('mount_point', e.elem -> 'mount_point', 'fs_type', e.elem -> 'fs_type', 'role', e.elem -> 'role',
+          'read_only', coalesce(jsonb_typeof(e.elem -> 'read_only') = 'boolean' and (e.elem ->> 'read_only') = 'true', false),
+          'total_bytes', e.elem -> 'total_bytes', 'avail_bytes', e.elem -> 'avail_bytes', 'used_pct', e.elem -> 'used_pct') order by e.ord)
+        from jsonb_array_elements(n.beat -> 'disks') with ordinality as e(elem, ord)
+        where jsonb_typeof(e.elem) = 'object' and jsonb_typeof(e.elem -> 'mount_point') = 'string' and (e.elem ->> 'mount_point') ~ '^/' and length(e.elem ->> 'mount_point') <= 256
+          and jsonb_typeof(e.elem -> 'fs_type') = 'string' and (e.elem ->> 'fs_type') ~ '^[A-Za-z0-9._-]{1,32}$'
+          and jsonb_typeof(e.elem -> 'role') = 'string' and (e.elem ->> 'role') in ('root', 'data', 'memory', 'other')
+          and case when jsonb_typeof(e.elem -> 'total_bytes') = 'number' and jsonb_typeof(e.elem -> 'avail_bytes') = 'number'
+                        and (e.elem ->> 'total_bytes') ~ '^[0-9]{1,18}$' and (e.elem ->> 'avail_bytes') ~ '^[0-9]{1,18}$'
+                   then (e.elem ->> 'avail_bytes')::bigint <= (e.elem ->> 'total_bytes')::bigint else false end
+          and case when jsonb_typeof(e.elem -> 'used_pct') = 'number' and (e.elem ->> 'used_pct') ~ '^[0-9]{1,3}$'
+                   then (e.elem ->> 'used_pct')::int <= 100 else false end), '[]'::jsonb) else '[]'::jsonb end,
+      'spec_matched', coalesce(jsonb_typeof(n.beat) = 'object' and n.spec_sha256 is not distinct from (n.beat ->> 'spec_sha256'), false),
+      'beat_state', case when jsonb_typeof(n.beat) = 'object' then case when jsonb_typeof(n.beat -> 'state') = 'string' and n.beat ->> 'state' ~ '^[a-z][a-z0-9_]{0,31}$' then n.beat -> 'state' else to_jsonb('unknown'::text) end end,
+      'unready_reasons', case when jsonb_typeof(n.beat -> 'unready_reasons') = 'array' then coalesce((select jsonb_agg(r.reason order by r.reason) from (select distinct e.elem #>> '{}' as reason from jsonb_array_elements(n.beat -> 'unready_reasons') as e(elem) where jsonb_typeof(e.elem) = 'string' and (e.elem #>> '{}') ~ '^[a-z][a-z0-9_]{0,31}$') as r), '[]'::jsonb) else '[]'::jsonb end,
+      'root_disk_misuse', coalesce(jsonb_typeof(n.beat -> 'root_disk_misuse') = 'object', false))
+    || jsonb_build_object('upgrade', case when jsonb_typeof(n.beat -> 'upgrade') = 'object'
+        and jsonb_typeof(n.beat -> 'upgrade' -> 'seq') = 'number' and (n.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+        and ((n.beat -> 'upgrade' ->> 'seq')::numeric between 1 and 9007199254740991)
+        and jsonb_typeof(n.beat -> 'upgrade' -> 'state') = 'string' and (n.beat -> 'upgrade' ->> 'state') in ('upgrading', 'rolled_back')
+        and jsonb_typeof(n.beat -> 'upgrade' -> 'build_sha') = 'string' and (n.beat -> 'upgrade' ->> 'build_sha') ~ '^[0-9a-f]{7,64}$'
+        and ((n.beat -> 'upgrade' ->> 'state') = 'upgrading' or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
+        and (n.beat -> 'upgrade' -> 'reason' is null or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
+      then jsonb_build_object('seq', (n.beat -> 'upgrade' ->> 'seq')::bigint, 'state', n.beat -> 'upgrade' -> 'state', 'build_sha', n.beat -> 'upgrade' -> 'build_sha',
+        'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat') then n.beat -> 'upgrade' -> 'reason' end) end)"
 );
 
 /// Arguments for `POST /node/v1/enroll`.
@@ -1500,8 +1411,7 @@ fn validate_node_release_inputs(
 }
 
 /// Closed outcome of judging a completed remote job as a host fault.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "RawFaultOutcome")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultOutcome {
     /// Job was not completed at that lease epoch or already judged.
     NotApplied,
@@ -1541,48 +1451,56 @@ impl FaultOutcome {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFaultOutcome {
-    ok: bool,
-    #[serde(default)]
-    next: Option<FaultNext>,
-    #[serde(default)]
-    poison: Option<bool>,
-    #[serde(default)]
-    strikes: Option<i32>,
-    #[serde(default)]
-    degraded: Option<bool>,
-}
-
-impl TryFrom<RawFaultOutcome> for FaultOutcome {
-    type Error = String;
-    fn try_from(r: RawFaultOutcome) -> Result<Self, String> {
-        if !r.ok {
-            if r.next.is_some() || r.poison.is_some() || r.strikes.is_some() || r.degraded.is_some()
-            {
-                return Err(
-                    "fault outcome ok=false must not carry next, poison, strikes, or degraded"
-                        .to_string(),
-                );
-            }
-            return Ok(Self::NotApplied);
+impl<'de> Deserialize<'de> for FaultOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{DeserializeOwned, Error};
+        const ALLOWED: &[&str] = &["ok", "next", "poison", "strikes", "degraded"];
+        fn opt<T: DeserializeOwned, E: Error>(
+            m: &mut serde_json::Map<String, Value>,
+            k: &str,
+        ) -> Result<Option<T>, E> {
+            m.remove(k)
+                .map(|v| serde_json::from_value::<Option<T>>(v).map_err(E::custom))
+                .transpose()
+                .map(Option::flatten)
         }
-        let next = r
-            .next
-            .ok_or_else(|| "fault outcome ok=true missing next".to_string())?;
-        let poison = r
-            .poison
-            .ok_or_else(|| "fault outcome ok=true missing poison".to_string())?;
-        let degraded = r
-            .degraded
-            .ok_or_else(|| "fault outcome ok=true missing degraded".to_string())?;
+        let mut m = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        if let Some(unknown) = m.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
+            return Err(Error::unknown_field(unknown, ALLOWED));
+        }
+        let ok: bool =
+            serde_json::from_value(m.remove("ok").ok_or_else(|| Error::missing_field("ok"))?)
+                .map_err(Error::custom)?;
+        let (next, poison, strikes, degraded) = (
+            opt::<FaultNext, _>(&mut m, "next")?,
+            opt::<bool, _>(&mut m, "poison")?,
+            opt::<i32, _>(&mut m, "strikes")?,
+            opt::<bool, _>(&mut m, "degraded")?,
+        );
+        if !ok {
+            return if next.is_some() || poison.is_some() || strikes.is_some() || degraded.is_some()
+            {
+                Err(Error::custom(
+                    "fault outcome ok=false must not carry next, poison, strikes, or degraded",
+                ))
+            } else {
+                Ok(Self::NotApplied)
+            };
+        }
+        let next = next.ok_or_else(|| Error::custom("fault outcome ok=true missing next"))?;
+        let poison = poison.ok_or_else(|| Error::custom("fault outcome ok=true missing poison"))?;
+        let degraded =
+            degraded.ok_or_else(|| Error::custom("fault outcome ok=true missing degraded"))?;
         if poison {
             if next == FaultNext::Queued {
-                return Err("poison fault outcome must not transition to queued".to_string());
+                return Err(Error::custom(
+                    "poison fault outcome must not transition to queued",
+                ));
             }
-            if r.strikes.is_some() || degraded {
-                return Err("poison fault outcome must not carry strikes or degraded".to_string());
+            if strikes.is_some() || degraded {
+                return Err(Error::custom(
+                    "poison fault outcome must not carry strikes or degraded",
+                ));
             }
             return Ok(Self::Applied {
                 next,
@@ -1590,28 +1508,32 @@ impl TryFrom<RawFaultOutcome> for FaultOutcome {
                 strike: None,
             });
         }
-        if let Some(count) = r.strikes {
-            let strike = FaultStrike::new(count)
-                .ok_or_else(|| format!("applied fault outcome strikes {count} must be positive"))?;
-            if degraded != strike.degraded() {
-                return Err(format!(
-                    "fault outcome degraded={degraded} inconsistent with strikes={count}"
+        let strike = match strikes {
+            Some(count) => {
+                let s = FaultStrike::new(count).ok_or_else(|| {
+                    Error::custom(format!(
+                        "applied fault outcome strikes {count} must be positive"
+                    ))
+                })?;
+                if degraded != s.degraded() {
+                    return Err(Error::custom(format!(
+                        "fault outcome degraded={degraded} inconsistent with strikes={count}"
+                    )));
+                }
+                Some(s)
+            }
+            None if degraded => {
+                return Err(Error::custom(
+                    "applied fault outcome without strikes must not report degraded=true",
                 ));
             }
-            Ok(Self::Applied {
-                next,
-                poison: false,
-                strike: Some(strike),
-            })
-        } else if degraded {
-            Err("applied fault outcome without strikes must not report degraded=true".to_string())
-        } else {
-            Ok(Self::Applied {
-                next,
-                poison: false,
-                strike: None,
-            })
-        }
+            None => None,
+        };
+        Ok(Self::Applied {
+            next,
+            poison: false,
+            strike,
+        })
     }
 }
 
@@ -1636,80 +1558,43 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError>
     serde_json::from_value(value).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
-const HOME_REMOTE_AGENTS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-           'job_id', j.job_id,
-           'state', j.state,
-           'vouch', l.vouch,
-           'as_of_ms', (extract(epoch from statement_timestamp()) * 1000)::bigint,
-           'session_id', coalesce(nullif(mt.session_id, ''), j.spec ->> 'session_id'),
-           'agent_id', coalesce(nullif(mt.agent_id, ''), j.spec ->> 'agent_id'),
-           'node', n.name,
-           'node_id', j.node_id,
-           'engine', jsonb_extract_path_text(j.spec, 'inputs', 'engine'),
-           'model', jsonb_extract_path_text(j.spec, 'inputs', 'model'),
-           'leased_at_ms', j.leased_at_ms,
-           'enqueued_at_ms', j.enqueued_at_ms,
-           'lease_expires_ms', j.lease_expires_ms,
-           'queue_deadline_ms', j.queue_deadline_ms,
-           'mission_id', j.mission_id,
-           'task_id', j.task_id,
-           'task_kind', mt.kind,
-           'task_state', mt.state,
-           'task_brief', mt.brief,
-           'task_objective', mt.objective,
-           'mission_text', mm.text,
-           'mission_sources', mm.sources,
-           'resident_name', mr.name
-       ) order by j.state, coalesce(j.leased_at_ms, j.enqueued_at_ms), j.job_id), '[]'::jsonb)
+const HOME_REMOTE_AGENTS: &str = r"select coalesce(jsonb_agg(jsonb_build_object(
+  'job_id', j.job_id, 'state', j.state, 'vouch', l.vouch,
+  'as_of_ms', (extract(epoch from statement_timestamp()) * 1000)::bigint,
+  'session_id', coalesce(nullif(mt.session_id, ''), j.spec ->> 'session_id'),
+  'agent_id', coalesce(nullif(mt.agent_id, ''), j.spec ->> 'agent_id'),
+  'node', n.name, 'node_id', j.node_id, 'engine', jsonb_extract_path_text(j.spec, 'inputs', 'engine'),
+  'model', jsonb_extract_path_text(j.spec, 'inputs', 'model'), 'leased_at_ms', j.leased_at_ms,
+  'enqueued_at_ms', j.enqueued_at_ms, 'lease_expires_ms', j.lease_expires_ms, 'queue_deadline_ms', j.queue_deadline_ms,
+  'mission_id', j.mission_id, 'task_id', j.task_id, 'task_kind', mt.kind, 'task_state', mt.state,
+  'task_brief', mt.brief, 'task_objective', mt.objective, 'mission_text', mm.text, 'mission_sources', mm.sources,
+  'resident_name', mr.name) order by j.state, coalesce(j.leased_at_ms, j.enqueued_at_ms), j.job_id), '[]'::jsonb)
   from spawn_remote_jobs j
   left join spawn_agent_leases l on l.job_id = j.job_id
   left join spawn_node_state n on n.node_id = j.node_id
   left join mission_tasks mt on mt.id = j.task_id
   left join mission_missions mm on mm.id = j.mission_id
-  left join mission_residents mr
-    on mr.agent_id = coalesce(nullif(mt.agent_id, ''), nullif(j.spec ->> 'agent_id', ''))
- where j.kind = 'agent'
-   and (j.state = 'leased'
-        or exists (select 1 from spawn_remote_queue q
-                    where q.job_id = j.job_id and q.cancelled_reason is null))";
+  left join mission_residents mr on mr.agent_id = coalesce(nullif(mt.agent_id, ''), nullif(j.spec ->> 'agent_id', ''))
+ where j.kind = 'agent' and (j.state = 'leased' or exists (select 1 from spawn_remote_queue q where q.job_id = j.job_id and q.cancelled_reason is null))";
 
-const HOME_TASK_JOBS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-         'task', r.task, 'kind', r.kind, 'job', r.job,
-         'state', r.job_state, 'attempts', r.attempts, 'max_attempts', r.max_attempts,
-         'node', r.node, 'enqueued_at_ms', r.enqueued_at_ms,
-         'leased_at_ms', r.leased_at_ms, 'lease_expires_ms', r.lease_expires_ms,
-         'grace_until_ms', r.grace_until_ms, 'queue_deadline_ms', r.queue_deadline_ms,
-         'finished_at_ms', r.finished_at_ms, 'timeout_ms', r.timeout_ms)
-       order by r.task, r.kind), '[]'::jsonb)
-  from (
-      select k.id as task, 'agent' as kind, j.job_id as job, j.state as job_state,
-             j.attempts, j.max_attempts, coalesce(n.name, j.node_id) as node,
-             j.enqueued_at_ms, j.leased_at_ms, j.lease_expires_ms, j.grace_until_ms,
-             j.queue_deadline_ms, j.finished_at_ms,
-             case when jsonb_typeof(j.spec -> 'timeout_s') = 'number'
-                  then (j.spec ->> 'timeout_s')::bigint * 1000 end as timeout_ms
-        from mission_tasks k
-        cross join lateral (select spawn_task_remote_job(k.id) as job_id) c
-        join spawn_remote_jobs j on j.job_id = c.job_id and j.kind = 'agent'
-        left join spawn_node_state n on n.node_id = j.node_id
-       where k.state not in ('landed', 'cancelled')
-      union all
-      select k.id, 'gate', g.job_id, g.state,
-             g.attempts, g.max_attempts, coalesce(n.name, g.node_id),
-             g.enqueued_at_ms, g.leased_at_ms, g.lease_expires_ms, g.grace_until_ms,
-             g.queue_deadline_ms, g.finished_at_ms,
-             case when jsonb_typeof(g.spec -> 'timeout_s') = 'number'
-                  then (g.spec ->> 'timeout_s')::bigint * 1000 end
-        from mission_tasks k
-        cross join lateral (
-            select j.* from spawn_remote_jobs j
-             where j.task_id = k.id and j.kind in ('gate', 'gate_shadow')
-             order by j.enqueued_at_ms desc, j.job_id desc limit 1) g
-        left join spawn_node_state n on n.node_id = g.node_id
-       where k.state not in ('landed', 'cancelled')
-  ) r";
+const HOME_TASK_JOBS: &str = r"select coalesce(jsonb_agg(jsonb_build_object(
+  'task', r.task, 'kind', r.kind, 'job', r.job, 'state', r.job_state, 'attempts', r.attempts, 'max_attempts', r.max_attempts,
+  'node', r.node, 'enqueued_at_ms', r.enqueued_at_ms, 'leased_at_ms', r.leased_at_ms, 'lease_expires_ms', r.lease_expires_ms,
+  'grace_until_ms', r.grace_until_ms, 'queue_deadline_ms', r.queue_deadline_ms, 'finished_at_ms', r.finished_at_ms, 'timeout_ms', r.timeout_ms)
+  order by r.task, r.kind), '[]'::jsonb) from (
+  select k.id as task, 'agent' as kind, j.job_id as job, j.state as job_state, j.attempts, j.max_attempts, coalesce(n.name, j.node_id) as node,
+         j.enqueued_at_ms, j.leased_at_ms, j.lease_expires_ms, j.grace_until_ms, j.queue_deadline_ms, j.finished_at_ms,
+         case when jsonb_typeof(j.spec -> 'timeout_s') = 'number' then (j.spec ->> 'timeout_s')::bigint * 1000 end as timeout_ms
+    from mission_tasks k cross join lateral (select spawn_task_remote_job(k.id) as job_id) c
+    join spawn_remote_jobs j on j.job_id = c.job_id and j.kind = 'agent' left join spawn_node_state n on n.node_id = j.node_id
+   where k.state not in ('landed', 'cancelled')
+  union all
+  select k.id, 'gate', g.job_id, g.state, g.attempts, g.max_attempts, coalesce(n.name, g.node_id),
+         g.enqueued_at_ms, g.leased_at_ms, g.lease_expires_ms, g.grace_until_ms, g.queue_deadline_ms, g.finished_at_ms,
+         case when jsonb_typeof(g.spec -> 'timeout_s') = 'number' then (g.spec ->> 'timeout_s')::bigint * 1000 end
+    from mission_tasks k cross join lateral (select j.* from spawn_remote_jobs j where j.task_id = k.id and j.kind in ('gate', 'gate_shadow') order by j.enqueued_at_ms desc, j.job_id desc limit 1) g
+    left join spawn_node_state n on n.node_id = g.node_id
+   where k.state not in ('landed', 'cancelled')) r";
 macro_rules! gw_methods {
     ($(
         $(#[$meta:meta])*
@@ -2093,55 +1978,21 @@ impl PostgresStore {
     /// Open remote-agent alerts no longer describing a live wait.
     pub fn stale_dead_letter_alerts(&self) -> Result<Vec<DeadLetterAlert>, StoreError> {
         self.query_map(
-            "select a.key, a.kind, a.subject, a.evidence
-               from spawn_alerts a
-              where a.state = 'open'
-                and (
-                  (
-                    a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported')
-                    and jsonb_typeof(a.evidence -> 'task') = 'number'
-                    and (
-                      not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered')
-                      or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
-                         is distinct from coalesce(
-                           nullif(a.evidence ->> 'job_id', ''),
-                           case a.kind
-                             when 'remote_agent_dead_letter' then substring(a.key from '^remote_agent_dead:(.+)$')
-                             else substring(a.key from '^remote_agent_unreported:(.+)$')
-                           end
-                         )
-                    )
-                  )
-                  or (
-                    a.kind = 'remote_queue_admission_blocked'
-                    and (
-                      not exists (select 1 from spawn_remote_jobs j where j.job_id = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) and j.kind = 'agent' and j.state = 'queued' and j.attempts = 0)
-                      or (
-                        jsonb_typeof(a.evidence -> 'task') = 'number'
-                        and (
-                          not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered')
-                          or spawn_task_remote_job((a.evidence ->> 'task')::bigint)
-                             is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):'))
-                        )
-                      )
-                      or not exists (
-                        select 1 from jsonb_array_elements(spawn_remote_queue_blockers()) b
-                         where b ->> 'job_id' = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):'))
-                           and b -> 'blocker' is not null and b -> 'blocker' <> 'null'::jsonb
-                           and b -> 'blocker' ->> 'kind' is distinct from 'ready'
-                           and (a.evidence -> 'blocker' is null or b -> 'blocker' = a.evidence -> 'blocker')
-                      )
-                    )
-                  )
-                )
-              order by a.key",
+            "select a.key, a.kind, a.subject, a.evidence from spawn_alerts a where a.state = 'open' and (\
+              (a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported') and jsonb_typeof(a.evidence -> 'task') = 'number' \
+                and (not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered') \
+                  or spawn_task_remote_job((a.evidence ->> 'task')::bigint) is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), \
+                    case a.kind when 'remote_agent_dead_letter' then substring(a.key from '^remote_agent_dead:(.+)$') else substring(a.key from '^remote_agent_unreported:(.+)$') end))) \
+              or (a.kind = 'remote_queue_admission_blocked' and (\
+                not exists (select 1 from spawn_remote_jobs j where j.job_id = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) and j.kind = 'agent' and j.state = 'queued' and j.attempts = 0) \
+                or (jsonb_typeof(a.evidence -> 'task') = 'number' and (not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered') \
+                  or spawn_task_remote_job((a.evidence ->> 'task')::bigint) is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')))) \
+                or not exists (select 1 from jsonb_array_elements(spawn_remote_queue_blockers()) b \
+                  where b ->> 'job_id' = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) \
+                    and b -> 'blocker' is not null and b -> 'blocker' <> 'null'::jsonb and b -> 'blocker' ->> 'kind' is distinct from 'ready' \
+                    and (a.evidence -> 'blocker' is null or b -> 'blocker' = a.evidence -> 'blocker'))))) order by a.key",
             &[],
-            |row| DeadLetterAlert {
-                key: row.get(0),
-                kind: row.get(1),
-                subject: row.get(2),
-                evidence: row.get::<_, Value>(3),
-            },
+            |row| DeadLetterAlert { key: row.get(0), kind: row.get(1), subject: row.get(2), evidence: row.get(3) },
         )
     }
 

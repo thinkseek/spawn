@@ -1,70 +1,51 @@
-//! `spawn context plan-waves <file|->` and `spawn context verify-dag <file|->`:
-//! stateless folds of a serialized [`DagPlan`] and its event log.
-//!
-//! Both read at most [`MAX_DAG_INPUT_BYTES`], call the frozen Layer 2 fold
-//! (`plan_waves`, `fold_dag_events`), and print a JSON response. A plan the
-//! fold accepts exits 0; a plan the fold refuses exits 1 with its
-//! [`DagErrorResponse`]. A byte cap or unreadable JSON is an error string,
-//! not a response.
+//! `spawn context plan-waves <file|->` and `spawn context verify-dag <file|->`.
 
+use serde::Serialize;
 use serde_json::Value;
 use spawn_core::coord::dag::{
     DAG_SCHEMA_VERSION, DagError, DagErrorResponse, DagPlan, DagVerifyOkResponse, DagVerifyRequest,
     WavePlanOkResponse, fold_dag_events, plan_waves,
 };
 
-use super::input::read_capped;
+use super::{print_json, read_source_capped};
 
-/// Maximum serialized plan or verify request accepted on the CLI (16 MiB).
 const MAX_DAG_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Usage text for `spawn context plan-waves`.
 pub(crate) const PLAN_WAVES_USAGE: &str = "usage: spawn context plan-waves <file|->
       (folds a dag plan JSON into waves; prints {ok, schema_version, plan_id,
        node_count, wave_count, max_wave_width, critical_path_len, waves} and exits 0
        when the plan folds, or {ok:false, error_code, message} and exits 1 when refused)";
 
-/// Usage text for `spawn context verify-dag`.
 pub(crate) const VERIFY_DAG_USAGE: &str = "usage: spawn context verify-dag <file|->
       (folds a dag verify request JSON — schema_version, plan, events — against its
        event log; prints {ok, schema_version, plan_id, processed_events, verified_nodes,
        rollup_digest, nodes} and exits 0 when the log folds, or {ok:false, error_code,
        message} and exits 1 when refused)";
 
-/// Parse a JSON [`DagPlan`] and fold it into waves without touching disk, DB, or env.
-pub(crate) fn plan_waves_bytes(bytes: &[u8]) -> Result<(i32, Value), String> {
+fn dag_response<T: Serialize>(code: i32, resp: &T) -> Result<(i32, Value), String> {
+    Ok((code, serde_json::to_value(resp).map_err(|e| e.to_string())?))
+}
+
+fn parse_dag_json<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, String> {
     if bytes.len() > MAX_DAG_INPUT_BYTES {
         return Err(format!(
-            "a dag plan is at most {MAX_DAG_INPUT_BYTES} bytes, not {}",
+            "a {what} is at most {MAX_DAG_INPUT_BYTES} bytes, not {}",
             bytes.len()
         ));
     }
-    let plan: DagPlan =
-        serde_json::from_slice(bytes).map_err(|error| format!("dag plan JSON refused: {error}"))?;
+    serde_json::from_slice(bytes).map_err(|error| format!("{what} JSON refused: {error}"))
+}
+
+pub(crate) fn plan_waves_bytes(bytes: &[u8]) -> Result<(i32, Value), String> {
+    let plan: DagPlan = parse_dag_json(bytes, "dag plan")?;
     match plan_waves(&plan) {
-        Ok(schedule) => {
-            let response = WavePlanOkResponse::from_schedule(schedule);
-            let value = serde_json::to_value(response).map_err(|error| error.to_string())?;
-            Ok((0, value))
-        }
-        Err(err) => {
-            let response = DagErrorResponse::from_error(&err);
-            let value = serde_json::to_value(response).map_err(|error| error.to_string())?;
-            Ok((1, value))
-        }
+        Ok(schedule) => dag_response(0, &WavePlanOkResponse::from_schedule(schedule)),
+        Err(err) => dag_response(1, &DagErrorResponse::from_error(&err)),
     }
 }
 
-/// Parse a JSON [`DagVerifyRequest`] and fold its event log.
 pub(crate) fn verify_dag_bytes(bytes: &[u8]) -> Result<(i32, Value), String> {
-    if bytes.len() > MAX_DAG_INPUT_BYTES {
-        return Err(format!(
-            "a dag verify request is at most {MAX_DAG_INPUT_BYTES} bytes, not {}",
-            bytes.len()
-        ));
-    }
-    let request: DagVerifyRequest = serde_json::from_slice(bytes)
-        .map_err(|error| format!("dag verify request JSON refused: {error}"))?;
+    let request: DagVerifyRequest = parse_dag_json(bytes, "dag verify request")?;
     if request.schema_version != DAG_SCHEMA_VERSION {
         let err = DagError::InvalidInput {
             what: "schema_version",
@@ -73,66 +54,45 @@ pub(crate) fn verify_dag_bytes(bytes: &[u8]) -> Result<(i32, Value), String> {
                 request.schema_version
             ),
         };
-        let response = DagErrorResponse::from_error(&err);
-        let value = serde_json::to_value(response).map_err(|error| error.to_string())?;
-        return Ok((1, value));
+        return dag_response(1, &DagErrorResponse::from_error(&err));
     }
     match fold_dag_events(request.plan, &request.events) {
-        Ok(summary) => {
-            let response = DagVerifyOkResponse::from_outcomes(
+        Ok(summary) => dag_response(
+            0,
+            &DagVerifyOkResponse::from_outcomes(
                 &summary.ledger.plan().plan_id,
                 summary.processed_events,
                 summary.rollup_digest,
                 summary.ledger.outcomes(),
-            );
-            let value = serde_json::to_value(response).map_err(|error| error.to_string())?;
-            Ok((0, value))
-        }
-        Err(err) => {
-            let response = DagErrorResponse::from_error(&err);
-            let value = serde_json::to_value(response).map_err(|error| error.to_string())?;
-            Ok((1, value))
-        }
+            ),
+        ),
+        Err(err) => dag_response(1, &DagErrorResponse::from_error(&err)),
     }
 }
 
-/// Execute `spawn context plan-waves <file|->`.
+type DagEval = fn(&[u8]) -> Result<(i32, Value), String>;
+
+fn run_dag_cmd(rest: &[String], usage: &str, what: &str, eval: DagEval) -> Result<i32, String> {
+    let [source] = rest else {
+        return Err(usage.to_string());
+    };
+    let bytes = read_source_capped(source, MAX_DAG_INPUT_BYTES, what)?;
+    let (code, answer) = eval(&bytes)?;
+    print_json(&answer);
+    Ok(code)
+}
+
 pub(crate) fn plan_waves_command(rest: &[String]) -> Result<i32, String> {
-    let [source] = rest else {
-        return Err(PLAN_WAVES_USAGE.to_string());
-    };
-    let bytes = read_source(source, "a dag plan")?;
-    let (code, answer) = plan_waves_bytes(&bytes)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).unwrap_or_default()
-    );
-    Ok(code)
+    run_dag_cmd(rest, PLAN_WAVES_USAGE, "a dag plan", plan_waves_bytes)
 }
 
-/// Execute `spawn context verify-dag <file|->`.
 pub(crate) fn verify_dag_command(rest: &[String]) -> Result<i32, String> {
-    let [source] = rest else {
-        return Err(VERIFY_DAG_USAGE.to_string());
-    };
-    let bytes = read_source(source, "a dag verify request")?;
-    let (code, answer) = verify_dag_bytes(&bytes)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).unwrap_or_default()
-    );
-    Ok(code)
-}
-
-/// The bytes of `source`: stdin when it is `-`, else the file it names.
-fn read_source(source: &str, what: &str) -> Result<Vec<u8>, String> {
-    if source == "-" {
-        read_capped(std::io::stdin().lock(), MAX_DAG_INPUT_BYTES, what)
-    } else {
-        let file =
-            std::fs::File::open(source).map_err(|error| format!("read {source}: {error}"))?;
-        read_capped(file, MAX_DAG_INPUT_BYTES, what)
-    }
+    run_dag_cmd(
+        rest,
+        VERIFY_DAG_USAGE,
+        "a dag verify request",
+        verify_dag_bytes,
+    )
 }
 
 #[cfg(test)]

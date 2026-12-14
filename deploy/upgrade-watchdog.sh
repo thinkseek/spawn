@@ -75,35 +75,29 @@ main_watchdog() {
   local failure_threshold=${SPAWN_WATCHDOG_FAILURE_THRESHOLD:-3}
   local always_watch=${SPAWN_WATCHDOG_ALWAYS:-0} role_override="" truth_url=${SPAWN_WATCHDOG_TRUTH_URL:-}
 
-  need_val() { [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"; }
+  local -A vf=(
+    [--rsi-dir]=rsi_dir [--failure-threshold]=failure_threshold [--role]=role_override
+    [--serve-url]=serve_url [--serve-expect-codes]=serve_expect_codes [--gateway-url]=gateway_url
+    [--gateway-expect-codes]=gateway_expect_codes [--truth-url]=truth_url [--serve-token-file]=serve_token_file
+    [--probe-timeout]=probe_timeout [--probe-retries]=probe_retries [--probe-interval]=probe_interval
+    [--systemctl]=systemctl_cmd [--curl]=curl_cmd
+  )
   while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --rsi-dir) need_val "$@"; rsi_dir=$2; shift ;;
-      --failure-threshold) need_val "$@"; failure_threshold=$2; shift ;;
-      --always-watch) always_watch=1 ;;
-      --role) need_val "$@"; role_override=$2; shift ;;
-      --units) need_val "$@"; units_csv=$2; units_set=1; shift ;;
-      --serve-url) need_val "$@"; serve_url=$2; shift ;;
-      --serve-expect-codes) need_val "$@"; serve_expect_codes=$2; shift ;;
-      --gateway-url) need_val "$@"; gateway_url=$2; shift ;;
-      --gateway-expect-codes) need_val "$@"; gateway_expect_codes=$2; shift ;;
-      --truth-url) need_val "$@"; truth_url=$2; shift ;;
-      --serve-token-file) need_val "$@"; serve_token_file=$2; shift ;;
-      --probe-timeout) need_val "$@"; probe_timeout=$2; shift ;;
-      --probe-retries) need_val "$@"; probe_retries=$2; shift ;;
-      --probe-interval) need_val "$@"; probe_interval=$2; shift ;;
-      --systemctl) need_val "$@"; systemctl_cmd=$2; shift ;;
-      --curl) need_val "$@"; curl_cmd=$2; shift ;;
-      -h | --help) watchdog_usage ;;
-      *) die_usage "unknown argument: $1" ;;
-    esac
+    if [ -n "${vf[$1]+x}" ]; then
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"
+      printf -v "${vf[$1]}" '%s' "$2"; shift
+    elif [ "$1" = --always-watch ]; then always_watch=1
+    elif [ "$1" = --units ]; then [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"; units_csv=$2; units_set=1; shift
+    elif [ "$1" = -h ] || [ "$1" = --help ]; then watchdog_usage
+    else die_usage "unknown argument: $1"
+    fi
     shift
   done
-
-  require_nonneg_int "--failure-threshold" "$failure_threshold" 1
-  require_nonneg_int "--probe-timeout" "$probe_timeout" 1
-  require_nonneg_int "--probe-retries" "$probe_retries" 1
-  require_nonneg_int "--probe-interval" "$probe_interval" 0
+  local spec f v m
+  for spec in "--failure-threshold:$failure_threshold:1" "--probe-timeout:$probe_timeout:1" \
+    "--probe-retries:$probe_retries:1" "--probe-interval:$probe_interval:0"; do
+    IFS=':' read -r f v m <<<"$spec"; require_nonneg_int "$f" "$v" "$m"
+  done
   if [ -z "$serve_token_file" ] && [ -n "${SPAWN_WATCHDOG_SERVE_TOKEN_FILE:-}" ]; then
     serve_token_file=${SPAWN_WATCHDOG_SERVE_TOKEN_FILE}
   fi

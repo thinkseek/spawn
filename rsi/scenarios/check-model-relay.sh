@@ -4,20 +4,12 @@
 # pre-event stream retries, mid-stream overloaded_error, 413 body cap, and
 # non-fatal invalid MODEL_RELAY_EVERY_MODEL_AS. Exit: 0 pass, 1 fail, 2 harness.
 set -eu
-base=${SPAWN_BASELINE_TREE-}
-if [ -n "$base" ] && [ -d "$base" ]; then
-    same=1
-    for path in scripts/model-relay.py scripts/model-relay-test.py deploy/systemd/spawn-model-relay.service \
-        rsi/scenarios/check-model-relay.sh; do
-        if [ -e "$path" ] || [ -e "$base/$path" ]; then
-            diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || { same=""; echo "changed against the base: $path"; }
-        fi
-    done
-    if [ -n "$same" ]; then
-        echo "check-model-relay: the relay and its unit are the base's: not run"
-        exit 0
-    fi
-fi
+controller=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=scripts/blackbox/assertions.sh
+. "$controller/scripts/blackbox/assertions.sh"
+bb_skip_if_unchanged "check-model-relay: the relay and its unit are the base's: not run" \
+    scripts/model-relay.py scripts/model-relay-test.py deploy/systemd/spawn-model-relay.service \
+    rsi/scenarios/check-model-relay.sh
 relay=$PWD/scripts/model-relay.py
 [ -f "$relay" ] || { echo "check-model-relay: harness: no $relay" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "check-model-relay: harness: python3 is not installed" >&2; exit 2; }

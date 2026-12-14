@@ -31,7 +31,6 @@ import {
   type SkillGrade,
   type TopDownTierId,
 } from "../../grading.ts";
-import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
 import { Badge } from "../ui/badge";
 import {
@@ -45,7 +44,7 @@ import {
   PageShell,
   SelectFilter,
   ShowMoreButton,
-  tr,
+  trKey,
   useLocale,
 } from "../ui";
 import { SystemFrictionPanel } from "../scorecard/SystemFriction";
@@ -113,11 +112,6 @@ const QUOTA_LABELS = {
   exhausted: ["额度耗尽", "Quota exhausted"],
 } as const;
 
-const labelOf = <K extends string>(
-  locale: Locale,
-  table: Record<K, readonly [string, string]>,
-  key: K,
-) => tr(locale, table[key][0], table[key][1]);
 const formatQuantiles = (
   q: { p50_secs: number; p90_secs: number; p95_secs: number } | null,
 ): string => (q ? `p50 ${q.p50_secs}s · p90 ${q.p90_secs}s · p95 ${q.p95_secs}s` : "—");
@@ -281,7 +275,7 @@ export function GradingView({
                                       {p.preset_id}
                                     </span>
                                     <Badge tone={presetStateTone(p.state)}>
-                                      {labelOf(locale, PRESET_STATE_LABELS, p.state)}
+                                      {trKey(locale, PRESET_STATE_LABELS, p.state)}
                                     </Badge>
                                     {p.routing_grade === null && (
                                       <Badge tone="neutral">{t("不参与路由", "not routed")}</Badge>
@@ -470,7 +464,7 @@ function EpisodesTimelineSection(p: {
                 onChange={(v) => setOutcomeFilter(v as EpisodeOutcome | "all")}
                 options={[
                   { value: "all", label: t("全部", "All") },
-                  ...EPISODE_OUTCOMES.map((out) => ({ value: out, label: labelOf(locale, OUTCOME_LABELS, out) })),
+                  ...EPISODE_OUTCOMES.map((out) => ({ value: out, label: trKey(locale, OUTCOME_LABELS, out) })),
                 ]}
               />
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground">
@@ -577,7 +571,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
         >
           M#{episode.mission_id}
         </a>
-        <Badge tone={outcomeTone(episode.outcome)}>{labelOf(locale, OUTCOME_LABELS, episode.outcome)}</Badge>
+        <Badge tone={outcomeTone(episode.outcome)}>{trKey(locale, OUTCOME_LABELS, episode.outcome)}</Badge>
         {episode.state !== episode.outcome && <Badge tone="neutral">{episode.state}</Badge>}
         <Badge tone={gradeTone(episode.difficulty)}>{episode.difficulty}</Badge>
         {episode.preset_id && (
@@ -614,33 +608,29 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
             className="space-y-1 border-l-2 border-surface-border pl-3"
           >
             {syncPoints.map((item) => {
-              if (item.kind === "review") {
-                const sp = item.sync;
-                return (
-                  <li key={`review-${sp.event_seq}`} className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground">
-                    <Badge tone={sp.accepted ? "success" : "warning"} icon={sp.accepted ? <Check size={10} /> : undefined}>
-                      {sp.accepted ? t("评审通过", "review accepted") : t("评审要求修改", "review: revise")}
-                    </Badge>
-                    <span className="font-mono text-faint-foreground">rev {sp.revision}</span>
-                    {sp.note && <span className="min-w-0 break-words text-foreground/85">{sp.note}</span>}
-                  </li>
-                );
-              }
-              const gv = item.sync;
-              const tone =
-                gv.verdict === "accepted"
+              const rev = item.kind === "review";
+              const sp = item.sync;
+              const tone = rev
+                ? item.sync.accepted ? "success" : "warning"
+                : item.sync.verdict === "accepted"
                   ? "success"
-                  : gv.verdict === "rejected" || gv.verdict === "aborted"
+                  : item.sync.verdict === "rejected" || item.sync.verdict === "aborted"
                     ? "danger"
                     : "warning";
               return (
-                <li key={`gate-${gv.event_seq}`} className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground">
-                  <Badge tone={tone}>{t(`闸门 ${gv.verdict}`, `gate ${gv.verdict}`)}</Badge>
+                <li key={`${item.kind}-${sp.event_seq}`} className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground">
+                  <Badge tone={tone} icon={rev && item.sync.accepted ? <Check size={10} /> : undefined}>
+                    {rev
+                      ? item.sync.accepted
+                        ? t("评审通过", "review accepted")
+                        : t("评审要求修改", "review: revise")
+                      : t(`闸门 ${item.sync.verdict}`, `gate ${item.sync.verdict}`)}
+                  </Badge>
                   <span className="font-mono text-faint-foreground">
-                    rev {gv.revision}
-                    {gv.class ? ` · ${gv.class}` : ""}
+                    rev {sp.revision}
+                    {!rev && item.sync.class ? ` · ${item.sync.class}` : ""}
                   </span>
-                  {gv.note && <span className="min-w-0 break-words text-foreground/85">{gv.note}</span>}
+                  {sp.note && <span className="min-w-0 break-words text-foreground/85">{sp.note}</span>}
                 </li>
               );
             })}
@@ -661,7 +651,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
   const selected = decision?.selected ?? null;
   const quotaText =
     selected && selected.quota_status !== "not_applicable"
-      ? labelOf(locale, QUOTA_LABELS, selected.quota_status)
+      ? trKey(locale, QUOTA_LABELS, selected.quota_status)
       : null;
   const selectedMetrics = selected
     ? [
@@ -755,7 +745,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
             label={t("路由策略", "Routing policy")}
             value={policy}
             onChange={setPolicy}
-            options={ROUTING_POLICIES.map((id) => ({ id, label: labelOf(locale, POLICY_LABELS, id) }))}
+            options={ROUTING_POLICIES.map((id) => ({ id, label: trKey(locale, POLICY_LABELS, id) }))}
           />
           <FilterChips
             label={t("任务难度", "Task difficulty")}
@@ -779,7 +769,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                   <Badge tone="neutral">{selected.node_name}</Badge>
                   <Badge tone={gradeTone(selected.routing_grade)}>{selected.routing_grade}</Badge>
                   <Badge tone={selected.billing_mode === "subscription" ? "info" : "neutral"}>
-                    {labelOf(locale, BILLING_LABELS, selected.billing_mode)}
+                    {trKey(locale, BILLING_LABELS, selected.billing_mode)}
                   </Badge>
                   {quotaText && (
                     <Badge tone={selected.quota_status === "fresh" ? "success" : "warning"}>{quotaText}</Badge>

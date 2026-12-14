@@ -5,18 +5,11 @@
 # Exit codes: 0 synced/current, 1 refused, 2 usage, 3 rolled back, 4 rollback failed.
 set -euo pipefail
 
-if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "fleet-sync-node: bash >= 4.4 is required" >&2
-  exit 1
-fi
-
 prog=fleet-sync-node
-say() { printf '%s: %s\n' "$prog" "$*"; }
-warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
-die() { warn "refused: $*"; exit 1; }
-die_usage() { warn "$*"; exit 2; }
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-rmtree() { python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$1"; }
+# shellcheck source=scripts/lib-common.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/lib-common.sh"
+require_bash44 "$prog"
+rmtree() { rm_tree "$@"; }
 
 dry_run=0 mode=node manifest="" checksums="" artifacts="" source_dir="" spawn_sha="" node_sha=""
 bin_dir="${SPAWN_SYNC_BIN_DIR:-$HOME/.local/share/spawn-rsi/bin}" web_dir="" units="" units_set=0
@@ -73,10 +66,7 @@ shown() {
   fi
   printf '%s' "$s"
 }
-if command -v sha256sum >/dev/null 2>&1; then sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
-elif command -v shasum >/dev/null 2>&1; then sha256_of() { shasum -a 256 -- "$1" | cut -d' ' -f1; }
-else die "neither sha256sum nor shasum is installed"
-fi
+init_sha256_tools
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-sync-node.XXXXXX")
 lock_dir=""

@@ -1,74 +1,30 @@
-//! `/api/interventions?window=24h|7d[&until=<RFC 3339>]` (objective 049;
-//! docs/fleet-architecture.md §0): the north star, human interventions per
-//! agent-hour, over `[until − window, until)`, with the interventions behind
-//! it. A person's command refused and sent again is one intervention (an
-//! intent, `spawn_human_intents`); the commands beyond each intent's first
-//! are `retries`, left out of the count. The interventions are the
-//! experience views' (`spawn_interventions`), which the scorecard's autonomy
-//! counts the same; each command's outcome is as it stood before `until`.
-//! Hours and the ratio to 3 decimals, rounded as the scorecard rounds.
-//!
-//! When the ranges file names the queue (objective 156), lead-mac's posts
-//! in it within the window are the owner's interventions too, kinds
-//! `owner_decision` and `steering` (`queue_posts`), placed by the wall clock
-//! among the store's items, newest first.
+//! `/api/interventions?window=24h|7d[&until=<RFC 3339>]`.
 
 use serde_json::{Map, Value, json};
 use spawn_postgres::PostgresStore;
 
-use super::Failure;
 use super::measure::{Number, Window, ratio_milli};
 use super::queue_posts;
-use super::time::{DAY_MS, HOUR_MS, parse_rfc3339};
+use super::time::{DAY_MS, HOUR_MS};
+use super::{Failure, named_window};
 
-/// The windows this answer knows, by name.
 pub(crate) const WINDOWS: [(&str, i64); 2] = [("24h", DAY_MS), ("7d", 7 * DAY_MS)];
-
-/// The kinds of intervention, as the scorecard names them.
-const KINDS: [&str; 4] = ["command", "resume", "owner_task", "cancel_reassign"];
-
-/// The kinds of the owner's posts in the queue, said when it is named.
+pub(super) const KINDS: [&str; 4] = ["command", "resume", "owner_task", "cancel_reassign"];
 const QUEUE_KINDS: [&str; 2] = ["owner_decision", "steering"];
 
-/// The window `window` (24h when absent) ending at `until` (an RFC 3339
-/// instant; `now` when absent). Any other window, or an `until` that is no
-/// time, is the caller's mistake.
 pub(crate) fn window_of(
     window: Option<&str>,
     until: Option<&str>,
     now: impl FnOnce() -> Result<i64, Failure>,
 ) -> Result<(&'static str, Window), Failure> {
-    let asked = window.unwrap_or("24h");
-    let (name, length) = WINDOWS
-        .iter()
-        .find(|(name, _)| *name == asked)
-        .copied()
-        .ok_or_else(|| Failure::Request(format!("window {asked}: not one of 24h, 7d")))?;
-    let until = match until {
-        Some(text) => parse_rfc3339(text).ok_or_else(|| {
-            Failure::Request(format!(
-                "until {text}: not an RFC 3339 time (2026-10-31T00:00:00Z)"
-            ))
-        })?,
-        None => now()?,
-    };
-    Ok((
-        name,
-        Window {
-            since: until.saturating_sub(length),
-            until,
-        },
-    ))
+    named_window(&WINDOWS, window, until, now)
 }
 
-fn milli(numerator: i64, denominator: i64) -> Value {
+pub(super) fn milli(numerator: i64, denominator: i64) -> Value {
     ratio_milli(i128::from(numerator), i128::from(denominator))
-        .map_or(Value::Null, |value| Number::Milli(value).json())
+        .map_or(Value::Null, |v| Number::Milli(v).json())
 }
 
-/// Interventions per agent-hour: `total` over `agent_ms`, to 3 decimals
-/// rounded half up; null with no agent time. The one ratio the Home card,
-/// the Fleet strip and the guardrail say (objective 158).
 pub(crate) fn per_agent_hour(total: i64, agent_ms: i64) -> Value {
     if agent_ms > 0 {
         milli(total.saturating_mul(HOUR_MS), agent_ms)
@@ -77,10 +33,6 @@ pub(crate) fn per_agent_hour(total: i64, agent_ms: i64) -> Value {
     }
 }
 
-/// The owner's posts in the queue the ranges file names (objective 156)
-/// within `[since, until)`, placed by the wall clock as the Home card places
-/// them; `None` when the file names no queue (objective 158: the Fleet
-/// strip and the scorecard count them as the card does).
 pub(crate) fn queue_posts_between(since: i64, until: i64) -> Option<Vec<Value>> {
     let settings = crate::serve::core_lines::queue_settings()?;
     Some(queue_posts::read(
@@ -90,41 +42,34 @@ pub(crate) fn queue_posts_between(since: i64, until: i64) -> Option<Vec<Value>> 
     ))
 }
 
-/// The answer for `window` (named `name`) from the store.
 pub(crate) fn measure(store: &PostgresStore, name: &str, window: Window) -> Result<Value, Failure> {
     let mut read = store
         .interventions_window(window.since, window.until)
-        .map_err(|error| Failure::Record(error.to_string()))?;
+        .map_err(|e| Failure::Record(e.to_string()))?;
     let Some(settings) = crate::serve::core_lines::queue_settings() else {
         return Ok(answer(&read, name, window));
     };
-    let posts = queue_posts::read(&settings, window, crate::verify::now_ms());
-    with_posts(&mut read, posts);
-    let mut answer = answer(&read, name, window);
-    if let Some(by_kind) = answer["by_kind"].as_object_mut() {
-        for kind in QUEUE_KINDS {
-            by_kind.entry(kind).or_insert(json!(0));
+    let mut items = read["items"].as_array().cloned().unwrap_or_default();
+    items.extend(queue_posts::read(
+        &settings,
+        window,
+        crate::verify::now_ms(),
+    ));
+    items.sort_by_key(|i| std::cmp::Reverse(i["at_ms"].as_i64().unwrap_or(i64::MIN)));
+    read["items"] = Value::Array(items);
+    let mut out = answer(&read, name, window);
+    if let Some(by_kind) = out["by_kind"].as_object_mut() {
+        for k in QUEUE_KINDS {
+            by_kind.entry(k).or_insert(json!(0));
         }
     }
-    Ok(answer)
+    Ok(out)
 }
 
-/// The queue's posts added to the store's items, all newest first (the
-/// store's order kept on ties, its items before the posts).
-fn with_posts(read: &mut Value, posts: Vec<Value>) {
-    let mut items: Vec<Value> = read["items"].as_array().cloned().unwrap_or_default();
-    items.extend(posts);
-    items.sort_by_key(|item| std::cmp::Reverse(item["at_ms"].as_i64().unwrap_or(i64::MIN)));
-    read["items"] = Value::Array(items);
-}
-
-/// The answer from the store's read of `window`: `{agent_ms, items}`.
 pub(crate) fn answer(read: &Value, name: &str, window: Window) -> Value {
-    let items: Vec<Value> = read["items"].as_array().cloned().unwrap_or_default();
-    let mut by_kind: Map<String, Value> = KINDS
-        .iter()
-        .map(|kind| ((*kind).to_string(), json!(0)))
-        .collect();
+    let items = read["items"].as_array().cloned().unwrap_or_default();
+    let mut by_kind: Map<String, Value> =
+        KINDS.iter().map(|k| ((*k).to_string(), json!(0))).collect();
     let mut retries = 0_i64;
     for item in &items {
         let kind = item["kind"].as_str().unwrap_or_default();

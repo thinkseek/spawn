@@ -4,19 +4,17 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=deploy/test-common.sh
+. "$here/../../deploy/test-common.sh"
 check=$here/credential-health.sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/test-cred-health.XXXXXX") || exit 2
 case $scratch in "$HOME"|"$HOME"/.config*|/run/keep*) echo "refusing scratch $scratch"; exit 2 ;; esac
 uds_dir="" uds_pid=""
 cleanup() {
   [ -n "${uds_pid-}" ] && { kill "$uds_pid" >/dev/null 2>&1 || true; wait "$uds_pid" 2>/dev/null || true; }
-  python3 -I -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:] if p]' "$uds_dir" "$scratch"
+  rm_tree "$uds_dir" "$scratch"
 }
 trap cleanup EXIT
-
-fails=0; passed=0
-pass() { printf 'ok   %s\n' "$1"; passed=$((passed + 1)); }
-fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 
 bin=$scratch/bin; mkdir -p "$bin" "$scratch/keep" "$scratch/units" "$scratch/home"
 cat >"$bin/systemctl" <<'EOF'
@@ -177,8 +175,9 @@ printf '[Service]\nEnvironmentFile=-%%h/.config/spawn/node-edge.env\n' >"$audit_
 printf '[Service]\nEnvironment=BAD_DATABASE_URL=postgres://leak\n' >"$audit_sys/spawn-node-edge.service.d/bad.conf"
 printf '[Service]\nEnvironment=ALL_PROXY=http://127.0.0.1:10801\n' >"$audit_sys/spawn-proxy-bad.service"
 rc=0; syn_json=$(HOME="$audit_home" CH_DEPLOY_SYSTEMD_DIR="$audit_sys" CH_UNIT_DIR="$audit_sys" bash "$check" --audit-keep-migration --json 2>/dev/null) || rc=$?
-[ "$rc" -ne 0 ] && ! grep -q "audit-canary-9941" <<<"$syn_json" && jq -e '.go_units_pg_isolation.ok == false and .proxy_topology.ok == false and (.proxy_topology.records | length) >= 1' <<<"$syn_json" >/dev/null \
-  && pass "synthetic audit fails closed on PG leak & 10801 proxy, leaks no canary" || fail "synthetic audit ($rc)"
+[ "$rc" -ne 0 ] && ! grep -q "audit-canary-9941" <<<"$syn_json" &&
+  jq -e '.go_units_pg_isolation.ok == false and .proxy_topology.ok == false and (.proxy_topology.records | length) >= 1' \
+    <<<"$syn_json" >/dev/null &&
+  pass "synthetic audit fails closed on PG leak & 10801 proxy, leaks no canary" || fail "synthetic audit ($rc)"
 
-echo "test-credential-health: $passed ok, $fails failed"
-[ "$fails" -eq 0 ]
+finish_suite "test-credential-health"

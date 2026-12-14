@@ -1,62 +1,29 @@
-//! Unfinished reports: a `.spawn/report.md` that is still a draft is not
-//! taken as its task's report ([`super::collect_reports`]).
-//!
-//! A worker that writes its report as a template early, and whose turn
-//! stops while its validation still runs, leaves a file the turn's end would
-//! otherwise make the task's report. Before a report is taken, its text is
-//! read for the marks of a draft ([`markers`]):
-//!
-//! - a template placeholder: `PENDING_` followed by a capital, as a word of
-//!   its own (`PENDING_RESULTS`, not `ORDER_PENDING_PAYMENT`);
-//! - a line that is only `(pending)`, `TBD` or `TODO` (in any case, in
-//!   parentheses or brackets, as a list item, or as the value of a labelled
-//!   line such as `**Results.** (pending)` or `Open issues: TBD`), which a
-//!   section whose whole body is the placeholder has too;
-//! - an Outcome that says the report is a draft or the work in progress:
-//!   the `## Outcome` heading itself (`## Outcome (draft)`), the first line
-//!   of its body, or a line labelled `Outcome:` or `Status:`, that begins
-//!   with `draft`, `in progress`, `work in progress` or `WIP`, or carries
-//!   `(draft)` or `(in progress)`.
-//!
-//! Code is quoted, not written: lines inside fenced blocks and text inside
-//! backticks are not read, so a report may name a marker (`` `TODO` ``) or
-//! show a file that holds one. A word in a sentence is never a marker: "the
-//! pending payout" or "the draft contract is written" are taken.
+//! Unfinished report detection: rejects draft `.spawn/report.md` files before collection.
 
 use serde_json::{Value, json};
 
-/// What makes a report's line a mark of a draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// A template placeholder (`PENDING_RESULTS`).
     Placeholder(String),
-    /// A line, or a labelled line's value, that is only a placeholder word
-    /// (`(pending)`, `TBD`, `TODO`), as written.
     Pending(String),
-    /// The Outcome says the report is a draft or the work in progress.
     Draft,
 }
 
-/// One mark of a draft in a report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Marker {
-    /// The line it is on, from 1.
     pub(crate) line: usize,
     pub(crate) kind: Kind,
-    /// The line, on one line and cut short.
     pub(crate) text: String,
 }
 
-/// The most of a line a marker quotes.
 const QUOTED: usize = 120;
 
 impl Marker {
-    /// What the worker is told about it: the line, and what is unfinished.
     pub(crate) fn describe(&self) -> String {
         let line = self.line;
         match &self.kind {
-            Kind::Placeholder(token) => {
-                format!("line {line}: the placeholder {token} («{}»)", self.text)
+            Kind::Placeholder(tok) => {
+                format!("line {line}: the placeholder {tok} («{}»)", self.text)
             }
             Kind::Pending(word) => format!("line {line}: «{}» is only {word}", self.text),
             Kind::Draft => format!(
@@ -66,10 +33,9 @@ impl Marker {
         }
     }
 
-    /// The marker in its record (`task.report_unfinished`'s `markers`).
     pub(crate) fn record(&self) -> Value {
         let (kind, marker) = match &self.kind {
-            Kind::Placeholder(token) => ("placeholder", token.as_str()),
+            Kind::Placeholder(tok) => ("placeholder", tok.as_str()),
             Kind::Pending(word) => ("pending", word.as_str()),
             Kind::Draft => ("draft", "draft"),
         };
@@ -77,13 +43,8 @@ impl Marker {
     }
 }
 
-/// Every mark of a draft in `report`, in line order (see the module's
-/// documentation); none for a finished report.
 pub(crate) fn markers(report: &str) -> Vec<Marker> {
-    let mut found = Vec::new();
-    let mut fence: Option<String> = None;
-    // Inside an Outcome section whose first body line is not read yet.
-    let mut outcome_first_line = false;
+    let (mut found, mut fence, mut outcome_first) = (Vec::new(), None::<String>, false);
     for (index, raw) in report.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = index + 1;
         let mut push = |kind: Kind| {
@@ -94,7 +55,9 @@ pub(crate) fn markers(report: &str) -> Vec<Marker> {
             });
         };
         if let Some(open) = &fence {
-            if closes_fence(raw, open) {
+            let trimmed = raw.trim();
+            let mark = open.chars().next().unwrap_or('`');
+            if trimmed.len() >= open.len() && trimmed.chars().all(|c| c == mark) {
                 fence = None;
             }
             continue;
@@ -109,9 +72,9 @@ pub(crate) fn markers(report: &str) -> Vec<Marker> {
         }
         if let Some(title) = heading(&text) {
             let title = unemphasized(plain(title));
-            outcome_first_line = false;
+            outcome_first = false;
             if let Some(rest) = after_word(&title.to_lowercase(), "outcome") {
-                outcome_first_line = true;
+                outcome_first = true;
                 if says_draft(rest) {
                     push(Kind::Draft);
                 }
@@ -122,16 +85,16 @@ pub(crate) fn markers(report: &str) -> Vec<Marker> {
         if body.is_empty() {
             continue;
         }
-        let labelled = labelled(body);
-        let first_of_outcome = std::mem::take(&mut outcome_first_line);
-        let labelled_outcome = labelled.is_some_and(|(label, value)| {
-            matches!(label.to_lowercase().as_str(), "outcome" | "status") && says_draft(value)
+        let lbl = labelled(body);
+        let first_of_outcome = std::mem::take(&mut outcome_first);
+        let labelled_outcome = lbl.is_some_and(|(l, v)| {
+            matches!(l.to_lowercase().as_str(), "outcome" | "status") && says_draft(v)
         });
         if (first_of_outcome && says_draft(body)) || labelled_outcome {
             push(Kind::Draft);
         }
-        if let Some(word) = only_placeholder(body)
-            .or_else(|| labelled.and_then(|(_, value)| only_placeholder(value)))
+        if let Some(word) =
+            only_placeholder(body).or_else(|| lbl.and_then(|(_, v)| only_placeholder(v)))
         {
             push(Kind::Pending(word.to_string()));
         }
@@ -139,8 +102,6 @@ pub(crate) fn markers(report: &str) -> Vec<Marker> {
     found
 }
 
-/// The fence a line opens (three or more backticks or tildes, after up to
-/// three spaces), as written.
 fn opens_fence(line: &str) -> Option<String> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
@@ -151,19 +112,8 @@ fn opens_fence(line: &str) -> Option<String> {
     (run >= 3).then(|| mark.to_string().repeat(run))
 }
 
-/// Whether `line` closes the fence `open`: at least as many of its marks,
-/// and nothing else.
-fn closes_fence(line: &str, open: &str) -> bool {
-    let trimmed = line.trim();
-    let mark = open.chars().next().unwrap_or('`');
-    trimmed.len() >= open.len() && trimmed.chars().all(|c| c == mark)
-}
-
-/// `line` with every backtick code span blanked out; an unmatched backtick
-/// stays as written.
 fn without_code_spans(line: &str) -> String {
-    let mut out = String::new();
-    let mut rest = line;
+    let (mut out, mut rest) = (String::new(), line);
     while let Some(start) = rest.find('`') {
         out.push_str(&rest[..start]);
         let from = &rest[start..];
@@ -181,33 +131,32 @@ fn without_code_spans(line: &str) -> String {
     out
 }
 
-/// The template placeholders on a line: `PENDING_` and a capital, not
-/// inside a longer word, up to the end of its capitals, digits and
-/// underscores. Each once.
 fn placeholders(line: &str) -> Vec<String> {
     const PREFIX: &str = "PENDING_";
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens = Vec::new();
     for (at, _) in line.match_indices(PREFIX) {
-        let before = line[..at].chars().next_back();
-        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        if line[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
             continue;
         }
         let tail = &line[at + PREFIX.len()..];
         if !tail.starts_with(|c: char| c.is_ascii_uppercase()) {
             continue;
         }
-        let length = tail
+        let len = tail
             .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
             .unwrap_or(tail.len());
-        let token = format!("{PREFIX}{}", &tail[..length]);
-        if !tokens.contains(&token) {
-            tokens.push(token);
+        let tok = format!("{PREFIX}{}", &tail[..len]);
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
         }
     }
     tokens
 }
 
-/// The title of an ATX heading (`## Outcome`), without its closing hashes.
 fn heading(line: &str) -> Option<&str> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
@@ -215,15 +164,10 @@ fn heading(line: &str) -> Option<&str> {
     }
     let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
     let rest = &trimmed[hashes..];
-    if !(1..=6).contains(&hashes) || !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
-        return None;
-    }
-    Some(rest.trim().trim_end_matches('#').trim_end())
+    ((1..=6).contains(&hashes) && (rest.is_empty() || rest.starts_with([' ', '\t'])))
+        .then(|| rest.trim().trim_end_matches('#').trim_end())
 }
 
-/// A line's words without what only frames them: a quote's `>`, a list
-/// item's bullet or number, a checkbox. Emphasis stays: it may mark a label
-/// (`**Results.**`, [`labelled`]).
 fn plain(line: &str) -> &str {
     let mut text = line.trim();
     loop {
@@ -233,11 +177,12 @@ fn plain(line: &str) -> &str {
             text = text.strip_prefix(bullet).unwrap_or(text).trim_start();
         }
         let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if digits > 0 {
-            let rest = &text[digits..];
-            if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-                text = after.trim_start();
-            }
+        if digits > 0
+            && let Some(after) = text[digits..]
+                .strip_prefix(". ")
+                .or_else(|| text[digits..].strip_prefix(") "))
+        {
+            text = after.trim_start();
         }
         if text == before {
             break;
@@ -246,73 +191,55 @@ fn plain(line: &str) -> &str {
     text
 }
 
-/// `text` without the emphasis (`*`, `_`) and spaces around it.
 fn unemphasized(text: &str) -> &str {
     text.trim_matches(|c: char| c == '*' || c == '_' || c.is_whitespace())
 }
 
-/// A labelled line's label and value: `**Label.** value`, `**Label:**
-/// value`, `**Label**: value`, or `Label: value` with a short label of
-/// words (letters, digits, spaces, `-`, `/`).
 fn labelled(line: &str) -> Option<(&str, &str)> {
-    let punctuation = |c: char| c == ':' || c == '.' || c.is_whitespace();
+    let punct = |c: char| c == ':' || c == '.' || c.is_whitespace();
     for strong in ["**", "__"] {
         if let Some(inner) = line.strip_prefix(strong)
             && let Some(end) = inner.find(strong)
         {
-            let label = inner[..end].trim_end_matches(punctuation);
-            let value = inner[end + strong.len()..].trim_start_matches(punctuation);
+            let label = inner[..end].trim_end_matches(punct);
+            let value = inner[end + strong.len()..].trim_start_matches(punct);
             return (!label.is_empty()).then_some((label, value));
         }
     }
     let (label, value) = line.split_once(':')?;
     let words = label
         .chars()
-        .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '/' || c == '*' || c == '_');
+        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '/' | '*' | '_'));
     let label = unemphasized(label);
     (words && !label.is_empty() && label.chars().count() <= 40)
-        .then_some((label, value.trim_start_matches(punctuation)))
+        .then_some((label, value.trim_start_matches(punct)))
 }
 
-/// The placeholder word `text` is only, as written: `(pending)`, `TBD` or
-/// `TODO`, in any case, bare or in parentheses or brackets (`pending` only
-/// in them: a bare one is a state, "Payout 3: pending"), with emphasis and
-/// a closing `.`, `:` or `!` around it.
 fn only_placeholder(text: &str) -> Option<&str> {
     let word = unemphasized(unemphasized(text).trim_end_matches(['.', ':', '!']));
     let inner = word
         .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))
-        .or_else(|| {
-            word.strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix(']'))
-        })
+        .and_then(|r| r.strip_suffix(')'))
+        .or_else(|| word.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
         .map(str::trim);
-    let bare = word.to_lowercase();
     let matched = match inner.map(str::to_lowercase) {
         Some(inner) => matches!(inner.as_str(), "pending" | "tbd" | "todo"),
-        None => matches!(bare.as_str(), "tbd" | "todo"),
+        None => matches!(word.to_lowercase().as_str(), "tbd" | "todo"),
     };
     matched.then_some(word)
 }
 
-/// The rest of `text` (lowercase) after `word` at its start as a whole
-/// word.
 fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let rest = text.strip_prefix(word)?;
     (!rest.starts_with(|c: char| c.is_alphanumeric())).then_some(rest)
 }
 
-/// Whether an Outcome's words say the report is a draft or the work in
-/// progress: they begin with `draft`, `in progress`, `work in progress`,
-/// `still in progress` or `WIP` (after punctuation), or carry one of them
-/// in parentheses or brackets.
 fn says_draft(text: &str) -> bool {
     let lower = text.to_lowercase();
     let start = lower.trim_start_matches(|c: char| !c.is_alphanumeric());
     let begins = ["draft", "wip"]
         .iter()
-        .any(|word| after_word(start, word).is_some())
+        .any(|w| after_word(start, w).is_some())
         || [
             "in progress",
             "in-progress",
@@ -320,7 +247,7 @@ fn says_draft(text: &str) -> bool {
             "still in progress",
         ]
         .iter()
-        .any(|words| start.starts_with(words));
+        .any(|w| start.starts_with(w));
     let tagged = [
         "draft",
         "wip",
@@ -329,7 +256,7 @@ fn says_draft(text: &str) -> bool {
         "work in progress",
     ]
     .iter()
-    .any(|words| lower.contains(&format!("({words})")) || lower.contains(&format!("[{words}]")));
+    .any(|w| lower.contains(&format!("({w})")) || lower.contains(&format!("[{w}]")));
     begins || tagged
 }
 

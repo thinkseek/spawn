@@ -1,137 +1,97 @@
 //! Scorecard fact snapshots and incremental in-process caching over `spawn_events` and `spawn_commands`.
 
 use std::collections::BTreeMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use serde_json::Value;
 use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
 
-const UNDEPLOYED_MISSIONS: &str = r"
-select coalesce(jsonb_agg(m.id order by m.id), '[]'::jsonb) from mission_missions m
- where jsonb_typeof(m.sources) = 'array' and jsonb_array_length(m.sources) > 0
-   and not exists (select 1 from jsonb_array_elements(m.sources) s(source)
-                    where jsonb_typeof(s.source) = 'string'
-                      and right(s.source #>> '{}', 19) = '/missions/spawn.git')";
+const UNDEPLOYED_MISSIONS: &str = "select coalesce(jsonb_agg(m.id order by m.id), '[]'::jsonb) from mission_missions m \
+ where jsonb_typeof(m.sources) = 'array' and jsonb_array_length(m.sources) > 0 \
+   and not exists (select 1 from jsonb_array_elements(m.sources) s(source) \
+                    where jsonb_typeof(s.source) = 'string' and right(s.source #>> '{}', 19) = '/missions/spawn.git')";
 
-const FACTS: &str = r"
-with h as materialized (
-  select u.id, i.intent, i.at_ms from spawn_human_intents i
-   cross join lateral unnest(i.commands) as u(id) where i.at_ms < $1)
-select jsonb_build_object(
-  'mark', (select jsonb_build_object('id', m.id, 'at', m.recorded_at_ms,
-                                     'session', m.session_id, 'seq', m.session_seq)
-             from spawn_events m order by m.commit_xid desc, m.id desc limit 1),
-  'control', (
-    select coalesce(jsonb_agg(q.o order by q.seq), '[]'::jsonb)
-      from (
-    select e.session_seq as seq, jsonb_strip_nulls(jsonb_build_object(
-             'seq', e.session_seq, 'at', e.recorded_at_ms, 'type', x.r ->> 'type',
-             'id', coalesce(x.r -> 'id', x.r -> 'row' -> 'id'),
-             'mission_id', coalesce(x.r -> 'mission_id', x.r -> 'row' -> 'mission_id'),
-             'agent_id', coalesce(x.r -> 'agent_id', x.r -> 'row' -> 'agent_id'),
-             'session_id', coalesce(x.r -> 'session_id', x.r -> 'row' -> 'session_id'),
-             'created_by', coalesce(x.r -> 'created_by', x.r -> 'row' -> 'created_by'),
-             'objective', coalesce(x.r -> 'objective', x.r -> 'row' -> 'objective'),
-             'brief', to_jsonb(md5(coalesce(x.r ->> 'brief', x.r -> 'row' ->> 'brief'))),
-             'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted',
-             'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind',
-             'ok', x.r -> 'ok', 'by', x.r -> 'by',
-             'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'),
-             'accept', coalesce(x.r -> 'accept', x.r -> 'row' -> 'accept'),
-             'gate_ms', case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then x.r -> 'gate_ms' end,
-             'mission', case when jsonb_typeof(x.r -> 'mission') = 'number' then x.r -> 'mission' end,
-             'stage_ms', (select to_jsonb((s.m[1])::bigint)
-                            from regexp_matches(x.r ->> 'log',
-                                   '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$',
-                                   'gn') with ordinality as s(m, i)
-                           order by s.i desc limit 1),
-             'table', x.r -> 'table', 'state', x.r -> 'row' -> 'state',
-             'created_at_ms', x.r -> 'row' -> 'created_at_ms',
-             'updated_at_ms', x.r -> 'row' -> 'updated_at_ms',
-             'delivered_at_ms', x.r -> 'row' -> 'delivered_at_ms')) as o
-      from spawn_events e
-     cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x
-     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-       and e.recorded_at_ms < $1
-       and x.r ->> 'type' in ('mission.added', 'mission.configured', 'mission.resumed',
-                              'task.assigned', 'task.delivered', 'task.gated', 'task.landed',
-                              'task.reviewed', 'task.cancelled', 'task.aborted',
-                              'task.over_budget', 'legacy.imported',
-                              'source.moved', 'source.push_refused',
-                              'task.reported', 'deploy.finished')
-    offset 0) q),
-  'commands', (
-    select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
-             'id', c.id, 'principal', c.principal, 'key', c.idempotency_key,
-             'session_id', c.session_id, 'action', c.action ->> 'type',
-             'created_at_ms', c.created_at_ms, 'finished_at_ms', r.finished_at_ms,
-             'succeeded', r.succeeded,
-             'error', case when r.succeeded is false and c.principal = 'spawn-dispatch'
-                                and c.idempotency_key like 'deliver-%' then c.error end,
-             'stalls', t.stalls, 'intent', h.intent, 'intent_at_ms', h.at_ms))
-             order by c.id), '[]'::jsonb)
-      from spawn_commands c
-     cross join lateral (
-       select case when c.finished_at_ms < $1 then c.finished_at_ms end as finished_at_ms,
-              case when c.finished_at_ms < $1 then c.succeeded end as succeeded) r
-     cross join lateral (
-       select case when c.principal = 'spawn-dispatch' and c.action ->> 'type' = 'input'
-                        and jsonb_typeof(c.action -> 'tags') = 'array'
-                   then (select jsonb_agg(g.tag order by g.n)
-                           from jsonb_array_elements_text(c.action -> 'tags')
-                                with ordinality as g(tag, n)
-                          where g.tag ~ '(^| )stall-[0-9]+-[a-z_]+-[0-9]+$') end as stalls) t
-     left join h on h.id = c.id
-     where c.created_at_ms < $1
-       and (c.principal in ('human', 'spawn') or r.succeeded is false
-            or (c.principal = 'spawn-dispatch'
-                and (c.idempotency_key like 'deliver-%' or t.stalls is not null)))))";
+macro_rules! facts_sql {
+    ($still:literal, $ctrl_join:literal, $ctrl_extra:literal, $cmd_extra:literal) => {
+        concat!(
+            "with h as materialized (select u.id, i.intent, i.at_ms from spawn_human_intents i \
+              cross join lateral unnest(i.commands) as u(id) where i.at_ms < $1) \
+             select jsonb_build_object(",
+            $still,
+            "'mark', (select jsonb_build_object('id', m.id, 'at', m.recorded_at_ms, 'session', m.session_id, 'seq', m.session_seq) \
+                        from spawn_events m order by m.commit_xid desc, m.id desc limit 1), \
+              'control', (select coalesce(jsonb_agg(q.o order by q.seq), '[]'::jsonb) from ( \
+                select e.session_seq as seq, jsonb_strip_nulls(jsonb_build_object( \
+                         'seq', e.session_seq, 'at', e.recorded_at_ms, 'type', x.r ->> 'type', \
+                         'id', coalesce(x.r -> 'id', x.r -> 'row' -> 'id'), \
+                         'mission_id', coalesce(x.r -> 'mission_id', x.r -> 'row' -> 'mission_id'), \
+                         'agent_id', coalesce(x.r -> 'agent_id', x.r -> 'row' -> 'agent_id'), \
+                         'session_id', coalesce(x.r -> 'session_id', x.r -> 'row' -> 'session_id'), \
+                         'created_by', coalesce(x.r -> 'created_by', x.r -> 'row' -> 'created_by'), \
+                         'objective', coalesce(x.r -> 'objective', x.r -> 'row' -> 'objective'), \
+                         'brief', to_jsonb(md5(coalesce(x.r ->> 'brief', x.r -> 'row' ->> 'brief'))), \
+                         'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted', \
+                         'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', 'ok', x.r -> 'ok', 'by', x.r -> 'by', \
+                         'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'), \
+                         'accept', coalesce(x.r -> 'accept', x.r -> 'row' -> 'accept'), \
+                         'gate_ms', case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then x.r -> 'gate_ms' end, \
+                         'mission', case when jsonb_typeof(x.r -> 'mission') = 'number' then x.r -> 'mission' end, \
+                         'stage_ms', (select to_jsonb((s.m[1])::bigint) from regexp_matches(x.r ->> 'log', \
+                                        '^[ \\t]*\\| stage gate [^ \\t\\n]+ ([0-9]{1,15})ms total[ \\t\\r]*$', 'gn') \
+                                        with ordinality as s(m, i) order by s.i desc limit 1), \
+                         'table', x.r -> 'table', 'state', x.r -> 'row' -> 'state', \
+                         'created_at_ms', x.r -> 'row' -> 'created_at_ms', \
+                         'updated_at_ms', x.r -> 'row' -> 'updated_at_ms', \
+                         'delivered_at_ms', x.r -> 'row' -> 'delivered_at_ms')) as o \
+                  from spawn_events e ",
+            $ctrl_join,
+            "cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x \
+                 where ",
+            $ctrl_extra,
+            "e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms < $1 \
+                   and x.r ->> 'type' in ('mission.added', 'mission.configured', 'mission.resumed', 'task.assigned', \
+                     'task.delivered', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
+                     'task.over_budget', 'legacy.imported', 'source.moved', 'source.push_refused', 'task.reported', 'deploy.finished') \
+                offset 0) q), \
+              'commands', (select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object( \
+                         'id', c.id, 'principal', c.principal, 'key', c.idempotency_key, 'session_id', c.session_id, \
+                         'action', c.action ->> 'type', 'created_at_ms', c.created_at_ms, \
+                         'finished_at_ms', r.finished_at_ms, 'succeeded', r.succeeded, \
+                         'error', case when r.succeeded is false and c.principal = 'spawn-dispatch' \
+                                            and c.idempotency_key like 'deliver-%' then c.error end, \
+                         'stalls', t.stalls, 'intent', h.intent, 'intent_at_ms', h.at_ms)) order by c.id), '[]'::jsonb) \
+                  from spawn_commands c \
+                 cross join lateral (select case when c.finished_at_ms < $1 then c.finished_at_ms end as finished_at_ms, \
+                                            case when c.finished_at_ms < $1 then c.succeeded end as succeeded) r \
+                 cross join lateral (select case when c.principal = 'spawn-dispatch' and c.action ->> 'type' = 'input' \
+                                                      and jsonb_typeof(c.action -> 'tags') = 'array' \
+                                                 then (select jsonb_agg(g.tag order by g.n) from jsonb_array_elements_text(c.action -> 'tags') \
+                                                              with ordinality as g(tag, n) where g.tag ~ '(^| )stall-[0-9]+-[a-z_]+-[0-9]+$') end as stalls) t \
+                 left join h on h.id = c.id \
+                 where c.created_at_ms < $1",
+            $cmd_extra,
+            " and (c.principal in ('human', 'spawn') or r.succeeded is false \
+                   or (c.principal = 'spawn-dispatch' and (c.idempotency_key like 'deliver-%' or t.stalls is not null)))))"
+        )
+    };
+}
 
-const OWNER_RUNS_FROM: &str = r"
-select min(e.recorded_at_ms) from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and x.r ->> 'type' in ('source.moved', 'source.push_refused')
-   and jsonb_typeof(x.r -> 'gate_ms') = 'number'";
+const FACTS: &str = facts_sql!("", "", "", "");
 
-static FACTS_SINCE: LazyLock<String> = LazyLock::new(|| {
-    let control = "      from spawn_events e\n";
-    let commands = "     where c.created_at_ms < $1\n";
-    let control_where =
-        "     where e.session_id = 'session_control' and e.event_name = 'control.recorded'\n";
-    let mark = "  'mark', (select";
-    assert!(
-        FACTS.matches(control).count() == 1
-            && FACTS.matches(control_where).count() == 1
-            && FACTS.matches(commands).count() == 1
-            && FACTS.matches(mark).count() == 1
-    );
-    FACTS
-        .replace(
-            mark,
-            "  'still', exists (select 1 from spawn_events s \
-                where s.id = $5 and s.recorded_at_ms = $6 \
-                  and s.session_id = $7 and s.session_seq = $8),\n  'mark', (select",
-        )
-        .replace(
-            control,
-            "      from spawn_events e\n     cross join (select array( \
-              select s.id from spawn_events s where s.session_id = 'session_control' \
-                and s.session_seq > $3 and s.recorded_at_ms < $1 union \
-              select s.id from spawn_events s where s.event_name = 'control.recorded' \
-                and s.recorded_at_ms >= $2 and s.recorded_at_ms < $1) as ids) w\n",
-        )
-        .replace(
-            control_where,
-            "     where e.id = any(w.ids) and e.session_id = 'session_control' and e.event_name = 'control.recorded'\n",
-        )
-        .replace(
-            commands,
-            "     where c.created_at_ms < $1 and (c.id > $4 or c.created_at_ms >= $2 or c.finished_at_ms >= $2)\n",
-        )
-});
+const FACTS_SINCE: &str = facts_sql!(
+    "'still', exists (select 1 from spawn_events s where s.id = $5 and s.recorded_at_ms = $6 and s.session_id = $7 and s.session_seq = $8), ",
+    "cross join (select array(select s.id from spawn_events s where s.session_id = 'session_control' and s.session_seq > $3 and s.recorded_at_ms < $1 \
+      union select s.id from spawn_events s where s.event_name = 'control.recorded' and s.recorded_at_ms >= $2 and s.recorded_at_ms < $1) as ids) w ",
+    "e.id = any(w.ids) and ",
+    " and (c.id > $4 or c.created_at_ms >= $2 or c.finished_at_ms >= $2)"
+);
+
+const OWNER_RUNS_FROM: &str = "select min(e.recorded_at_ms) from spawn_events e \
+ cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x \
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+   and x.r ->> 'type' in ('source.moved', 'source.push_refused') and jsonb_typeof(x.r -> 'gate_ms') = 'number'";
 
 const OVERLAP: i64 = 256;
 const FULL_EVERY_MS: i64 = 3_600_000;
@@ -249,7 +209,7 @@ impl PostgresStore {
                     .next_back()
                     .map_or(i64::MIN, |id| id - overlap);
                 let read = self.query_json(
-                    &FACTS_SINCE,
+                    FACTS_SINCE,
                     &[
                         &until_ms,
                         &kept.until,
@@ -308,7 +268,7 @@ impl PostgresStore {
 
     /// Incremental scorecard SQL statement (`FACTS_SINCE`), exposed for plan/timing tests.
     pub fn scorecard_facts_since_statement() -> &'static str {
-        &FACTS_SINCE
+        FACTS_SINCE
     }
 
     fn facts_whole(&self, until_ms: i64) -> Result<(Value, Kept), StoreError> {

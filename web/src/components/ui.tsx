@@ -18,6 +18,7 @@ import {
   subscribeLocale,
   syncDocumentLocale,
   tr,
+  trKey,
   type Locale,
 } from "../i18n";
 import {
@@ -31,7 +32,7 @@ import {
 } from "../linkHealth";
 import { Skeleton } from "./ui/skeleton";
 
-export { sinceText, tr, type Locale };
+export { sinceText, tr, trKey, type Locale };
 
 export function useLocale(): {
   locale: Locale;

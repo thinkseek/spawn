@@ -1,127 +1,4 @@
-//! Resident one-shot follow-up requests from a DB-blind pane
-//! (issue #419, epic #426; P2 hardening #435/#440/#442), modeled on
-//! [`crate::ack`].
-//!
-//! A resident agent works in its own workspace with no database login. It
-//! asks for a follow-up by writing one JSON request file under
-//! `<workspace>/.spawn/follow-ups/`; the dispatcher's pass scans the pane
-//! directory through [`spawn_host::agent_files`] and records each request
-//! through the same validated ledger the owner CLI
-//! ([`crate::follow_up_cli`]) uses: [`spawn_core::follow_up::Request`]
-//! parsed with `deny_unknown_fields`, validated against a fresh database
-//! clock and the session's open count, then
-//! [`spawn_postgres::PostgresStore::follow_up_set`].
-//!
-//! ## Scan first, ledger only when there is work
-//!
-//! The pass first lists every named agent's pane and keeps only candidate
-//! request names (non-dot `*.json`). When no candidate exists the collector
-//! returns no lines and issues no ledger query at all, so an idle
-//! dispatcher pass pays nothing here (issue #440). Only when at least one
-//! candidate is found does it read the open-ledger snapshot that fixes the
-//! per-session counts for the pass's Rust cap check and feeds the exact
-//! replay rescue; each file then samples a fresh database clock
-//! immediately before its own validation, shrinking the gap between the Rust
-//! lead check and the SQL function's clock sampled under the advisory lock
-//! (issue #442 P2-3).
-//!
-//! Validation goes through
-//! [`Request::validate_with_open_replay`], the same rescue the owner CLI
-//! uses: when ordinary validation stops at the cap or the lead window, an
-//! exact four-field match against the pass's open snapshot (same session,
-//! verbatim key, unbounded `At` due, redacted note) reaches the SQL
-//! idempotency SELECT and returns the existing id. A resident `{"at"}` file
-//! left behind after a successful commit (for example because its unlink
-//! failed) is therefore settled and removed on a later pass even after its
-//! fixed due has aged past the 60 s window or the session is at 32 open
-//! rows; every non-matching request stays fail-closed (R2 P2-1).
-//!
-//! The file never names a session: the request shape has no `session_id`
-//! field and an unknown field is rejected. The target session is derived
-//! strictly from the dispatch facts that own the workspace directory named
-//! after the agent ([`crate::deliver::Mounts::dir`]: the workspace under
-//! the loop root first, then the D6 L1 root — the same
-//! [`crate::deliver::Mounts`] the enclosing `dispatch::step` already built).
-//! With exactly one facts row for the agent that row is the owner (a
-//! resident's stable session across executions); with several rows the
-//! unique live one owns it; zero rows, several live rows, or an invalid
-//! session id fail closed and the files are left for a later pass.
-//!
-//! ## Disposition: settle-and-remove versus keep-for-a-later-pass
-//!
-//! Every entry ends in one closed [`FileOutcome`]:
-//!
-//! * [`FileOutcome::Accepted`] — recorded or idempotently matched; the
-//!   regular request file is unlinked and the line names the new/existing id.
-//! * [`FileOutcome::Refused`] — a permanent verdict the entry can never
-//!   satisfy (an oversize or non-regular/unsafe entry, a JSON data/syntax
-//!   error, a key/note/time [`spawn_core::follow_up::Refusal`], or a SQL
-//!   `23505`/`23514`/shape `22023`). The entry is removed after the verdict;
-//!   if the unlink itself fails (for example a directory named `dir.json`,
-//!   where `unlinkat` returns `EISDIR`), the log says so honestly and the
-//!   entry is left in place for manual cleanup instead of claiming
-//!   "refused and removed" (issue #442 P2-1).
-//! * [`FileOutcome::Retained`] — a condition that may clear on the next
-//!   pass: a truncated JSON document (`serde_json::Error::is_eof`, often a
-//!   file observed mid-write), an
-//!   [`spawn_host::agent_files::AgentFileError::Failed`] host IO failure, a
-//!   `StoreError::Rejected` carrying SQLSTATE `42501` (a role/privilege
-//!   condition), the lead-window `22023` raised after a
-//!   validation-to-commit stall longer than the 5 s grace, or any
-//!   unreachable/unclassified store fault. The entry is never removed.
-//! * [`FileOutcome::Gone`] — the entry vanished between scan and read.
-//!
-//! Removal is always attempted through the same descriptor-walking safe
-//! layer and its result is appended to the one log line, so a line never
-//! claims a removal that did not happen.
-//!
-//! ## Log safety
-//!
-//! Parse failures are logged as `JSON <category> error at line L column C`
-//! (`serde_json::Error::classify` plus the serde location), never as the raw
-//! serde message, which can echo request field values (issue #442 P2-5).
-//! Every dynamic fragment — agent and file names, refusal and store error
-//! text, the session id in the accepted line — passes through [`log_safe`],
-//! which runs the credential redactor ([`spawn_core::redact::redact`]) and
-//! single-line-escapes control characters, so a crafted name or message
-//! cannot break the log line or smuggle a secret into it. Outcome detail
-//! strings that describe a path-independent condition (oversized entry,
-//! vanished entry) are static: the sanitized file name already sits in the
-//! line prefix, and the raw [`TreePath`] / resident-controlled name is never
-//! interpolated into a detail (R2 P1-1). The raw note is never logged:
-//! validation messages and store errors are static or redacted, and the note
-//! itself is only persisted.
-//!
-//! ## Writer convention and retry semantics (issue #442 P2-8)
-//!
-//! A resident should publish a request atomically: write the JSON to a
-//! dot-temp name in the same pane directory (a name starting with `.`,
-//! which the scanner ignores), fsync it, then `rename` it to the final
-//! non-dot `*.json` name. A file appearing at the final name is then a
-//! complete document; a non-atomic writer that leaves a partial final file
-//! is retained on the EOF classification and retried on a later pass.
-//!
-//! `{"at": <epoch-ms>}` requests carry an absolute due and are therefore
-//! stable across retries: a repeated identical file matches the SQL
-//! idempotency identity `(session, key, due_ms, note)` and settles to the
-//! same row. `{"in": <delay-ms>}` is relative to each pass's clock, so a
-//! file that survives a pass and is re-read later resolves a different due;
-//! if a row with the same `(session, key)` already exists with another due,
-//! the SQL definer raises `23505` (a field clash, not an idempotent match).
-//! That verdict is permanent for the file: the conflicting leftover is
-//! removed and the ledger still holds exactly the one original row.
-//!
-//! ## Where the pane lives relative to checkpoints and backups
-//!
-//! The pane is `<workspace>/.spawn/follow-ups/`. The workspace checkpoint
-//! Merkle walk excludes the root-level `.spawn` build-output directory by
-//! name ([`spawn_host::cas_merkle::BUILD_OUTPUT`], which lists `"target"`
-//! and `".spawn"`), so request files are not part of D6 workspace
-//! checkpoints unless explicitly tracked. `spawn backup` backs up the
-//! database/control state (`pg_dump`) and git bundles rather than walking
-//! agent workspaces, so these pane files are not backup content either.
-//! Both exclusions are properties of those specific mechanisms, not a
-//! blanket guarantee for every tool that reads the workspace.
+//! Resident one-shot follow-up requests collected from `<workspace>/.spawn/follow-ups/`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -138,34 +15,18 @@ use spawn_postgres::PostgresStore;
 use crate::deliver::Mounts;
 use crate::dispatch::Facts;
 
-/// Where a resident's follow-up requests wait, relative to its workspace.
-///
-/// The `.spawn` component is the same root-level build-output directory the
-/// checkpoint walk excludes via [`spawn_host::cas_merkle::BUILD_OUTPUT`];
-/// see the module docs for the transitive checkpoint/backup wording.
 pub(crate) const FOLLOW_UPS: &str = ".spawn/follow-ups";
-
-/// The most of one request file the loop reads. Requests are bounded by the
-/// same 1024-byte note and 240-byte key limits the ADT enforces.
 const REQUEST_LIMIT: u64 = 64 * 1024;
 
-/// The closed set of reasons the workspace's owning session cannot be
-/// derived uniquely. Each is a control-plane state rather than a defect in
-/// a request file, so the files are kept and retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ownership {
-    /// No dispatch-facts row carries the agent id.
     UnknownAgent,
-    /// Rows carry the agent but none is a live pane.
     Inactive,
-    /// More than one live facts row claims the same agent.
     Ambiguous,
-    /// The chosen row's session id fails the `session_*` label contract.
     InvalidSession,
 }
 
 impl Ownership {
-    /// The stable, log-safe explanation of the ownership failure.
     fn note(self) -> &'static str {
         match self {
             Self::UnknownAgent => "no dispatch facts row names this agent",
@@ -176,103 +37,63 @@ impl Ownership {
     }
 }
 
-/// One agent pane that held at least one candidate `*.json` entry during
-/// the scan phase. `names` stays in deterministic name order.
 struct PendingPane<'a> {
     agent: &'a str,
     workspace: PathBuf,
     names: Vec<Vec<u8>>,
 }
 
-/// The closed disposition of one scanned request entry after the collector
-/// has read and (possibly) recorded it. The collect loop owns the removal
-/// and appends the honest removal result to the line.
 enum FileOutcome {
-    /// The request was recorded or idempotently matched; the entry is a
-    /// regular file and is unlinked after the verdict line. The payload is
-    /// the accepted message without the `follow-up: agent: name:` prefix.
     Accepted(String),
-    /// A permanent verdict the entry can never satisfy; the entry is
-    /// removed when the safe layer can unlink it. The payload is the
-    /// refusal reason without the line prefix.
     Refused(String),
-    /// A condition that may clear on a later pass; the entry is left in
-    /// place and the payload explains why.
     Retained(String),
-    /// The entry disappeared between the scan and the read; informational
-    /// only, nothing to remove.
     Gone(String),
 }
 
-/// Read and record the follow-up requests waiting in each agent's
-/// `.spawn/follow-ups/` under the already-built `mounts` (the same mounts
-/// `dispatch::step` uses: loop root first, then the D6 L1 root), in
-/// deterministic name order. Panes are scanned first; when no `*.json`
-/// candidate exists the function returns no lines and reads no ledger.
-/// Settled files are removed with the removal result reported on the line;
-/// one the store or the file host could not take definitively stays for the
-/// next pass. Returns log lines.
 pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut agents: Vec<&str> = rows.iter().map(|facts| facts.agent_id.as_str()).collect();
+    let mut agents: Vec<&str> = rows.iter().map(|f| f.agent_id.as_str()).collect();
     agents.sort_unstable();
     agents.dedup();
     if agents.is_empty() {
         return lines;
     }
     let pane_dir = TreePath::from(FOLLOW_UPS);
-
-    // Phase 1 — scan every named agent's pane through the safe file layer
-    // and collect the candidate entries. This is pure filesystem work and
-    // happens before any database read, so an idle pass (no request files
-    // anywhere) costs zero SQL statements.
     let mut pending: Vec<PendingPane<'_>> = Vec::new();
     for agent in agents {
-        // The agent id is dispatch-facts data and is resident-influenced in
-        // principle; sanitize it for every log line while the raw `agent`
-        // stays the lookup key for `Mounts` and ownership.
-        let safe_agent = log_safe(agent);
         let Some(workspace) = mounts.dir(agent) else {
             continue;
         };
         let mut names = match agent_files::list(&workspace, &pane_dir) {
-            Ok(names) => names,
-            Err(error) => {
+            Ok(n) => n,
+            Err(e) => {
                 lines.push(format!(
-                    "follow-up: {safe_agent}: {}",
-                    log_safe(&error.to_string())
+                    "follow-up: {}: {}",
+                    log_safe(agent),
+                    log_safe(&e.to_string())
                 ));
                 continue;
             }
         };
-        // Only regular request names: dotfiles (including temporary writes)
-        // and anything not ending `.json` are left untouched.
-        names.retain(|name| !name.starts_with(b".") && name.ends_with(b".json"));
+        names.retain(|n| !n.starts_with(b".") && n.ends_with(b".json"));
         names.sort();
-        if names.is_empty() {
-            continue;
+        if !names.is_empty() {
+            pending.push(PendingPane {
+                agent,
+                workspace,
+                names,
+            });
         }
-        pending.push(PendingPane {
-            agent,
-            workspace,
-            names,
-        });
     }
     if pending.is_empty() {
         return lines;
     }
-
-    // Phase 2 — one open-ledger snapshot for the whole pass's per-session
-    // Rust cap counts. The pass's own inserts are not folded into these
-    // counts; the SQL cap is the backstop for a burst past 32 and its
-    // `23514` is a permanent refusal for the excess file. A snapshot read
-    // failure keeps every candidate for the next pass, exactly as before.
-    let (_snapshot_now, open) = match store.open_follow_ups() {
-        Ok(ledger) => ledger,
-        Err(error) => {
+    let (_, open) = match store.open_follow_ups() {
+        Ok(l) => l,
+        Err(e) => {
             lines.push(format!(
                 "follow-up: ledger read failed ({}); request files kept for the next pass",
-                log_safe(&error.to_string())
+                log_safe(&e.to_string())
             ));
             return lines;
         }
@@ -281,13 +102,10 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
     for row in &open {
         *open_count.entry(row.session_id().as_str()).or_insert(0) += 1;
     }
-
-    // Phase 3 — resolve ownership per pane, then settle each entry.
     for pane in pending {
-        let agent = pane.agent;
-        let safe_agent = log_safe(agent);
-        let session = match owning_session(agent, rows) {
-            Ok(session) => session,
+        let safe_agent = log_safe(pane.agent);
+        let session = match owning_session(pane.agent, rows) {
+            Ok(s) => s,
             Err(reason) => {
                 lines.push(format!(
                     "follow-up: {safe_agent}: {}; {} request file(s) kept for a later pass",
@@ -300,18 +118,15 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
         let count = open_count.get(session.as_str()).copied().unwrap_or(0);
         for name_bytes in pane.names {
             let Ok(name) = String::from_utf8(name_bytes) else {
-                // A non-UTF-8 name cannot be addressed as a `TreePath`;
-                // leave it exactly as ack does.
                 continue;
             };
-            let safe_name = log_safe(&name);
             let path = TreePath::from(format!("{FOLLOW_UPS}/{name}").as_str());
             let outcome = settle_one(store, &pane.workspace, &path, count, &session, &open);
             lines.push(report_outcome(
                 &pane.workspace,
                 &path,
                 &safe_agent,
-                &safe_name,
+                &log_safe(&name),
                 outcome,
             ));
         }
@@ -319,10 +134,6 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
     lines
 }
 
-/// Render one settlement outcome as its log line and perform the removal
-/// the disposition calls for. `Accepted`/`Refused` entries are unlinked;
-/// a removal failure is folded into the line honestly (the entry stays for
-/// a later pass or manual cleanup). `Retained`/`Gone` are reported only.
 fn report_outcome(
     workspace: &Path,
     path: &TreePath,
@@ -330,108 +141,61 @@ fn report_outcome(
     safe_name: &str,
     outcome: FileOutcome,
 ) -> String {
+    let prefix = format!("follow-up: {agent}: {safe_name}:");
     match outcome {
         FileOutcome::Accepted(detail) => {
-            let mut line = format!("follow-up: {agent}: {safe_name}: {detail}");
-            if let Err(error) = agent_files::remove(workspace, path) {
+            let mut line = format!("{prefix} {detail}");
+            if let Err(e) = agent_files::remove(workspace, path) {
                 let _ = write!(
                     &mut line,
                     "; accepted but the file could not be removed: {}; left in place for a later idempotent pass",
-                    log_safe(&error.to_string())
+                    log_safe(&e.to_string())
                 );
             }
             line
         }
         FileOutcome::Refused(detail) => {
-            let mut line = format!("follow-up: {agent}: {safe_name}: {detail}");
+            let mut line = format!("{prefix} {detail}");
             match agent_files::remove(workspace, path) {
                 Ok(()) => line.push_str("; refused and removed"),
-                Err(error) => {
+                Err(e) => {
                     let _ = write!(
                         &mut line,
                         "; refused but the entry could not be removed: {}; left in place for manual cleanup",
-                        log_safe(&error.to_string())
+                        log_safe(&e.to_string())
                     );
                 }
             }
             line
         }
-        FileOutcome::Retained(detail) | FileOutcome::Gone(detail) => {
-            format!("follow-up: {agent}: {safe_name}: {detail}")
-        }
+        FileOutcome::Retained(detail) | FileOutcome::Gone(detail) => format!("{prefix} {detail}"),
     }
 }
 
-/// Sanitize one dynamic fragment for a single log line.
-///
-/// The pipeline is deliberately three stages (R4, Codex CR R3):
-///
-/// 1. Run the shared `spawn_core::redact::redact` to a fixed point (at most
-///    four passes, stopping as soon as a pass changes nothing) on the raw
-///    text. The global redactor owns the structured shapes — credential
-///    headers (including an `X-…-token` name), bearer tokens, assignments
-///    and JSON keys — and its boundary semantics are shared with the data
-///    path (`FollowUpNote` decoding and `Request::replay_match`), so they
-///    must not be tightened for log rendering.
-/// 2. Apply the module-local [`scrub_separator_prefixed_keys`], which closes
-///    the glued-separator class (`req_ghp_…`, `req-ghp_…`,
-///    `req_AKIA…_1`, `session_ghp_…`) with stricter `_`/`-` boundaries.
-///    Keeping this scan local to the log renderer means ordinary names such
-///    as `model-sk-learn-feature-import.json` and header names such as
-///    `X-sk-service-account-token` keep exactly the global redactor's
-///    behavior everywhere else.
-/// 3. Run the shared redactor once more over the local scrub result, then
-///    render every character with `char::escape_default` so control bytes
-///    (including a raw newline in a resident-controlled file name) become
-///    literal escape sequences and the fragment can never forge another
-///    log line. Redaction happens on raw text; escaping only makes the
-///    result single-line.
 fn log_safe(text: &str) -> String {
-    let mut scrubbed = text.to_owned();
+    let mut s = text.to_owned();
     for _ in 0..4 {
-        let next = redact(&scrubbed);
-        if next == scrubbed {
+        let next = redact(&s);
+        if next == s {
             break;
         }
-        scrubbed = next;
+        s = next;
     }
-    let scrubbed = scrub_separator_prefixed_keys(&scrubbed);
-    let scrubbed = redact(&scrubbed);
-    scrubbed.chars().flat_map(char::escape_default).collect()
+    redact(&scrub_separator_prefixed_keys(&s))
+        .chars()
+        .flat_map(char::escape_default)
+        .collect()
 }
 
-/// Scan `text` for prefixed credentials glued to surrounding text through a
-/// `_` or `-` separator and replace each match with [`REDACTED`].
-///
-/// This is the log-rendering-only counterpart of the shared redactor's
-/// `prefixed_keys` scan with a stricter boundary: at the prefix start (and
-/// at an AKIA key's trailing edge) `_` and `-` count as separators, so a
-/// resident-controlled name like `req_ghp_<token>.json` or
-/// `req_AKIA…EXAMPLE_1.json` is still scrubbed. Inside a matched token the
-/// body still uses [`separator_key_body_byte`] (which treats `_`/`-` as
-/// word bytes), so a token that itself contains separators
-/// (`sk-ant-api03-…`, `github_pat_…_…`) is consumed in full.
-///
-/// The caller runs the shared redactor first, so structured credential
-/// values are already gone before this name-oriented scan runs.
 fn scrub_separator_prefixed_keys(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    let mut at = 0usize;
+    let (mut out, mut cursor, mut at) = (String::with_capacity(text.len()), 0, 0);
     while at < bytes.len() {
         let boundary = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
-        let length = if boundary {
-            separator_prefixed_match_len(&bytes[at..])
-        } else {
-            None
-        };
-        if let Some(length) = length {
-            // Every match starts at an ASCII prefix byte and ends after an
-            // ASCII run, so `at..at + length` are char boundaries of `text`.
+        if boundary && let Some(len) = separator_prefixed_match_len(&bytes[at..]) {
             out.push_str(&text[cursor..at]);
             out.push_str(REDACTED);
-            cursor = at + length;
+            cursor = at + len;
             at = cursor;
         } else {
             at += 1;
@@ -441,9 +205,6 @@ fn scrub_separator_prefixed_keys(text: &str) -> String {
     out
 }
 
-/// Length of a separator-glued prefixed credential beginning at `bytes[0]`,
-/// or `None` when no credential shape matches. The leading/trailing boundary
-/// is the caller's responsibility (it applies the strict alphanumeric rule).
 fn separator_prefixed_match_len(bytes: &[u8]) -> Option<usize> {
     const PREFIXES: [(&str, usize); 7] = [
         ("github_pat_", 20),
@@ -454,57 +215,34 @@ fn separator_prefixed_match_len(bytes: &[u8]) -> Option<usize> {
         ("ghr_", 20),
         ("sk-", 16),
     ];
-    let prefix_length = PREFIXES.iter().find_map(|(prefix, least)| {
-        let rest = bytes.strip_prefix(prefix.as_bytes())?;
-        let body = rest
+    let prefix_len = PREFIXES.iter().find_map(|&(p, least)| {
+        let body = bytes
+            .strip_prefix(p.as_bytes())?
             .iter()
-            .take_while(|byte| separator_key_body_byte(**byte))
+            .take_while(|b| body_byte(**b))
             .count();
-        (body >= *least).then_some(prefix.len() + body)
+        (body >= least).then_some(p.len() + body)
     });
-    // An AWS access key id: `AKIA` plus 16 upper-case letters or digits,
-    // with a strict alphanumeric trailing boundary so `AKIA…EXAMPLE_1`
-    // ends the key while `AKIA…EXAMPLE1` (one more alphanumeric) is not a
-    // key.
-    let aws_length = bytes
+    let aws_len = bytes
         .get(..20)
-        .is_some_and(|key| {
-            key.starts_with(b"AKIA")
-                && key[4..]
+        .is_some_and(|k| {
+            k.starts_with(b"AKIA")
+                && k[4..]
                     .iter()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-                && bytes
-                    .get(20)
-                    .is_none_or(|next| !next.is_ascii_alphanumeric())
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && bytes.get(20).is_none_or(|n| !n.is_ascii_alphanumeric())
         })
         .then_some(20);
-    // Same priority as the shared scanner: elided `sk-` form first, then a
-    // full prefix body, then an AWS key id.
-    elided_separator_sk_key_len(bytes)
-        .or(prefix_length)
-        .or(aws_length)
+    elided_sk_len(bytes).or(prefix_len).or(aws_len)
 }
 
-/// Word byte for a credential-token BODY scan: ASCII alphanumeric plus `_`
-/// and `-`. This deliberately matches the shared redactor's `word_byte` so
-/// separator-bearing token bodies are consumed whole; the strict separator
-/// rule applies only at match boundaries.
-fn separator_key_body_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+fn body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Length of an elided `sk-` key at the start of `bytes` for the local glue
-/// scan: `sk-`, then nothing or token bytes ending in `-` (`ant-`,
-/// `proj-`), `...` or `…`, then at least 4 tail bytes
-/// (`sk-ant-...AbCd1234`). The head must end in `-`, so a word such as
-/// `sk-learn...done` stays intact. Semantics mirror the shared redactor's
-/// private `elided_sk_key_len`.
-fn elided_separator_sk_key_len(bytes: &[u8]) -> Option<usize> {
+fn elided_sk_len(bytes: &[u8]) -> Option<usize> {
     let rest = bytes.strip_prefix(b"sk-")?;
-    let head = rest
-        .iter()
-        .take_while(|byte| separator_key_body_byte(**byte))
-        .count();
+    let head = rest.iter().take_while(|b| body_byte(**b)).count();
     if head != 0 && rest[head - 1] != b'-' {
         return None;
     }
@@ -518,54 +256,32 @@ fn elided_separator_sk_key_len(bytes: &[u8]) -> Option<usize> {
     };
     let tail = after[dots..]
         .iter()
-        .take_while(|byte| elided_separator_tail_byte(**byte))
+        .take_while(|b| b.is_ascii_graphic() && !b"'\"`,;)]}>".contains(b))
         .count();
     (tail >= 4).then_some(3 + head + dots + tail)
 }
 
-/// A byte of an elided key's tail: printable, non-space ASCII that does not
-/// close or enclose what holds the key (a quote, `,`, `;`, a closing
-/// bracket, `>`). Mirrors the shared redactor's `elided_tail_byte`.
-fn elided_separator_tail_byte(byte: u8) -> bool {
-    byte.is_ascii_graphic() && !b"'\"`,;)]}>".contains(&byte)
-}
-
-/// Render a serde JSON parse failure without its raw message: the closed
-/// category (`io`/`syntax`/`data`/`eof`) plus the 1-based location. The raw
-/// serde text can echo a rejected field's value (for example the
-/// `session_id` an unknown-field request carried), so it never reaches the
-/// log (issue #442 P2-5).
 fn json_error_detail(error: &serde_json::Error) -> String {
-    let category = match error.classify() {
-        serde_json::error::Category::Io => "io",
-        serde_json::error::Category::Syntax => "syntax",
-        serde_json::error::Category::Data => "data",
-        serde_json::error::Category::Eof => "eof",
+    use serde_json::error::Category;
+    let cat = match error.classify() {
+        Category::Io => "io",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "eof",
     };
     format!(
-        "JSON {category} error at line {} column {}",
+        "JSON {cat} error at line {} column {}",
         error.line(),
         error.column()
     )
 }
 
-/// Derive the session a request in `agent`'s workspace belongs to from the
-/// dispatch facts. The workspace is named after the agent, never after a
-/// session the file claims.
-///
-/// With one facts row for the agent it is the owner (a resident keeps one
-/// stable session across executions, and hand-built snapshots carry the
-/// single row); with several rows the unique live one is the current pane.
-/// Zero rows, no live row among several, or several live rows fail closed.
 fn owning_session(agent: &str, rows: &[Facts]) -> Result<SessionId, Ownership> {
-    let mine: Vec<&Facts> = rows
-        .iter()
-        .filter(|facts| facts.agent_id == agent)
-        .collect();
+    let mine: Vec<&Facts> = rows.iter().filter(|f| f.agent_id == agent).collect();
     if mine.is_empty() {
         return Err(Ownership::UnknownAgent);
     }
-    let live: Vec<&Facts> = mine.iter().copied().filter(|facts| facts.live).collect();
+    let live: Vec<&Facts> = mine.iter().copied().filter(|f| f.live).collect();
     let chosen = match live.len() {
         1 => live[0],
         0 if mine.len() == 1 => mine[0],
@@ -575,16 +291,6 @@ fn owning_session(agent: &str, rows: &[Facts]) -> Result<SessionId, Ownership> {
     SessionId::new(chosen.session_id.clone()).map_err(|_| Ownership::InvalidSession)
 }
 
-/// Read, validate and record one request entry, returning its closed
-/// [`FileOutcome`]. The caller performs the removal the outcome implies and
-/// appends the honest removal result to the line.
-///
-/// `open_count` is the pass snapshot's per-session count and `open` is the
-/// same snapshot's rows, used by [`Request::validate_with_open_replay`] so a
-/// leftover exact replay (an aged `At` file or a cap-bound retry) reaches
-/// SQL idempotency exactly as the owner CLI does (R2 P2-1). The validation
-/// clock is sampled fresh here so a file processed late in a long pass is
-/// not checked against a stale instant (issue #442 P2-3).
 fn settle_one(
     store: &PostgresStore,
     workspace: &Path,
@@ -595,92 +301,65 @@ fn settle_one(
 ) -> FileOutcome {
     let bytes = match agent_files::read_regular(workspace, path, REQUEST_LIMIT) {
         Ok(Some((bytes, _, false))) => bytes,
-        // The bounded read reports `more` when the file exceeds the limit;
-        // the truncated bytes are never parsed as a request. Permanent: the
-        // writer must shrink the request. The detail is static: the
-        // sanitized file name is already the line prefix, and interpolating
-        // the raw `TreePath` here would let a crafted name inject log lines
-        // (R2 P1-1).
         Ok(Some((_, _, true))) => {
             return FileOutcome::Refused(format!(
                 "request entry is larger than {REQUEST_LIMIT} bytes"
             ));
         }
-        // The entry vanished between the scan and the read; static detail
-        // for the same log-injection reason (R2 P1-1).
         Ok(None) => {
             return FileOutcome::Gone("the request entry vanished before it was read".to_owned());
         }
-        // A symlink, a non-regular entry (including a directory named
-        // `dir.json`) or an unsafe path is a permanent property of this
-        // path: the safe read refused it and the collect loop removes the
-        // entry itself (never its target). A host `Failed` IO error is not a
-        // verdict on the entry, so it is retained for a later pass (P2-2).
         Err(
-            error @ (agent_files::AgentFileError::NotRegular(_)
+            e @ (agent_files::AgentFileError::NotRegular(_)
             | agent_files::AgentFileError::Unsafe(_)),
         ) => {
-            return FileOutcome::Refused(log_safe(&error.to_string()));
+            return FileOutcome::Refused(log_safe(&e.to_string()));
         }
-        Err(error) => {
+        Err(e) => {
             return FileOutcome::Retained(format!(
                 "could not read the request file: {}; kept for a later pass",
-                log_safe(&error.to_string())
+                log_safe(&e.to_string())
             ));
         }
     };
-    // `deny_unknown_fields` makes a `session_id` or any extra field a
-    // parse error; invalid UTF-8 and malformed JSON land here too. The log
-    // carries only the category and location (P2-5), never the raw serde
-    // message that could echo a rejected value.
     let request = match serde_json::from_slice::<Request>(&bytes) {
-        Ok(request) => request,
-        Err(error) => {
-            let detail = json_error_detail(&error);
-            if error.is_eof() {
-                // A truncated document is what a non-atomic writer leaves at
-                // the final name mid-write; the next pass re-reads the
-                // completed file. Retain rather than destroy (P2-4).
-                return FileOutcome::Retained(format!(
-                    "is not a complete follow-up request ({detail}); the file may still be written; kept for a later pass"
-                ));
-            }
-            return FileOutcome::Refused(format!("is not a follow-up request ({detail})"));
+        Ok(r) => r,
+        Err(e) => {
+            let d = json_error_detail(&e);
+            return if e.is_eof() {
+                FileOutcome::Retained(format!(
+                    "is not a complete follow-up request ({d}); the file may still be written; kept for a later pass"
+                ))
+            } else {
+                FileOutcome::Refused(format!("is not a follow-up request ({d})"))
+            };
         }
     };
     let now = match store.follow_up_now_ms() {
-        Ok(now) => now,
-        Err(error) => {
+        Ok(n) => n,
+        Err(e) => {
             return FileOutcome::Retained(format!(
                 "database clock read failed: {}; kept for a later pass",
-                log_safe(&error.to_string())
+                log_safe(&e.to_string())
             ));
         }
     };
     let validated = match request.validate_with_open_replay(now, open_count, session, open) {
-        Ok(validated) => validated,
-        Err(refusal) => {
-            return FileOutcome::Refused(log_safe(&refusal.to_string()));
-        }
+        Ok(v) => v,
+        Err(r) => return FileOutcome::Refused(log_safe(&r.to_string())),
     };
     let id = match store.follow_up_set(session, &validated) {
         Ok(id) => id,
-        Err(error) => {
-            if retryable_store_error(&error) {
-                return FileOutcome::Retained(format!(
-                    "store could not record the request: {}; kept for a later pass",
-                    log_safe(&error.to_string())
-                ));
-            }
-            return FileOutcome::Refused(format!(
-                "store refused: {}",
-                log_safe(&error.to_string())
+        Err(e) if retryable_store_error(&e) => {
+            return FileOutcome::Retained(format!(
+                "store could not record the request: {}; kept for a later pass",
+                log_safe(&e.to_string())
             ));
         }
+        Err(e) => {
+            return FileOutcome::Refused(format!("store refused: {}", log_safe(&e.to_string())));
+        }
     };
-    // The SQL function returns the existing id on an idempotent key match,
-    // so this line covers both a fresh record and a repeated file (including
-    // the snapshot replay rescue). Every dynamic fragment is sanitized.
     FileOutcome::Accepted(format!(
         "accepted as follow-up #{} for session {} (key {})",
         id.as_i64(),
@@ -689,60 +368,20 @@ fn settle_one(
     ))
 }
 
-/// Whether a store failure should leave the request file for another pass.
-///
-/// A definitive verdict on this request — a non-privilege
-/// [`StoreError::Rejected`], or a SQLSTATE the `spawn_follow_up_set`
-/// definer raises for a permanent validation/constraint failure — settles
-/// the file as a refusal and the caller removes it. Two timing/role cases
-/// are deliberately retryable:
-///
-/// * `StoreError::Rejected` carrying `(42501)` is an insufficient-privilege
-///   role condition (the restricted login lacks EXECUTE or table rights);
-///   a later pass as the owner can record the file (P2-6). Other
-///   `Rejected` verdicts (hand-built messages, `23P01` exclusion) stay
-///   permanent, preserving the classifier's closed contract.
-/// * the lead-window `22023` whose message names the `55000..7776000000`
-///   window is the validation-to-commit stall case: the Rust check used a
-///   clock sampled just before the SQL function's lock-held clock, and a
-///   stall over the 5 s grace turns an exact `{"in":60000}` into this
-///   state. Re-reading the file with a fresh clock next pass accepts it
-///   (P2-3). Every other `22023` (shape/session/key/note) is permanent.
-///
-/// Every other failure (the database unreachable, a deadlock or
-/// serialization state, a lease or corruption fault, or an unclassified
-/// backend state) is not a verdict on the file's contents: keeping the file
-/// never loses a resident's request.
 fn retryable_store_error(error: &StoreError) -> bool {
     match error {
-        StoreError::Rejected(message) => message.contains("(42501)"),
-        // A lost lease or corrupt stored data is not a verdict on the
-        // request file either; keeping it is the fail-safe choice.
+        StoreError::Rejected(msg) => msg.contains("(42501)"),
         StoreError::Unreachable(_) | StoreError::Corrupt(_) | StoreError::LeaseLost { .. } => true,
-        StoreError::Backend(message) => {
-            if is_lead_window_22023(message) {
-                true
-            } else {
-                !is_permanent_sql_verdict(message)
-            }
-        }
+        StoreError::Backend(msg) => is_lead_window_22023(msg) || !is_permanent_sql_verdict(msg),
     }
 }
 
-/// The SQLSTATEs that are permanent verdicts on a request, embedded by
-/// `spawn-postgres`'s `backend()` as `"<message> (<code>) <detail>"`:
-/// `22023` invalid parameter value (the function's own shape/time
-/// validation), `23505` unique violation (an idempotency-key or identity
-/// clash), and `23514` check violation (the per-session open cap).
 fn is_permanent_sql_verdict(message: &str) -> bool {
-    const PERMANENT_STATES: &[&str] = &["(22023)", "(23505)", "(23514)"];
-    PERMANENT_STATES.iter().any(|code| message.contains(code))
+    ["(22023)", "(23505)", "(23514)"]
+        .iter()
+        .any(|c| message.contains(c))
 }
 
-/// Whether a `(22023)` backend message is specifically the lead-window
-/// rejection (`follow-up due time must be within 55000..7776000000 ms
-/// ahead of the database clock ...`), i.e. the transit-stall case that must
-/// retain the file rather than settle it (issue #442 P2-3).
 fn is_lead_window_22023(message: &str) -> bool {
     message.contains("(22023)") && message.contains("55000..7776000000")
 }

@@ -21,6 +21,12 @@ export function tr(locale: Locale, zh: string, en: string): string {
   return locale === "zh" ? zh : en;
 }
 
+export const trKey = <K extends string>(
+  locale: Locale,
+  table: Record<K, readonly [string, string]>,
+  key: K,
+): string => tr(locale, table[key][0], table[key][1]);
+
 export function getLocale(): Locale {
   return (currentLocale ??= normalizeLocale(readStoredText(browserStorage(), LOCALE_KEY), DEFAULT_LOCALE));
 }

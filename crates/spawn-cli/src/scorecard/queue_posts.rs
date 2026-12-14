@@ -1,21 +1,4 @@
-//! The owner's interventions through the queue (objective 156): lead-mac's
-//! headings in sync/queue.md, counted by `/api/interventions` beside what
-//! the owner did through Spawn, when the ranges file names the queue
-//! (`{"observability": {"queue_file": <absolute path>,
-//! "queue_utc_offset_minutes": <minutes east of UTC>}}`).
-//!
-//! qpost writes each heading as `## <who> HH:MM — <text>`, stamped by its
-//! host's local clock, with no date. A heading's day is read back from the
-//! end of the file: the newest is on the local date of now (the day before
-//! when its time is more than 5 minutes later than now's), and each earlier
-//! heading more than 12 h later than the heading after it is a day before
-//! it; each earlier heading more than 23 h 30 min earlier than the heading
-//! after it is the day after it (a stamp up to half an hour out of order
-//! across midnight: lead-mac's 00:10 above the lead's 23:50); otherwise the
-//! same day (headings minutes out of order are no midnight). The price: a
-//! gap of more than 23 h 30 min within one local day (a silence of nearly a
-//! day starting right after midnight) is read as the next day. Only lead-mac's headings count: the lead relays what lead-mac
-//! posted, and a reviewer's post is no intervention.
+//! Owner interventions parsed from `sync/queue.md` headings (`## lead-mac HH:MM — ...`).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -27,45 +10,32 @@ use serde_json::{Value, json};
 use super::measure::Window;
 use super::time::DAY_MS;
 
-/// The only author whose headings count.
 const OWNER_HOST: &str = "lead-mac";
-/// How much of the file is read: its last 4 MiB, from the first whole line.
 const CAP: u64 = 4 * 1024 * 1024;
-/// The largest offset from UTC a clock has (14 h); beyond it, UTC.
 const MAX_OFFSET_MINUTES: i64 = 14 * 60;
-/// A newest heading later than now by more than this is yesterday's.
 const NEWEST_SLACK_MINUTES: i64 = 5;
-/// An earlier heading later than the one after it by more than this is a
-/// day before it.
 const WRAP_MINUTES: i64 = 12 * 60;
-/// An earlier heading earlier than the one after it by more than this is
-/// the day after it: a stamp up to half an hour out of order across midnight.
 const BACK_ACROSS_MIDNIGHT_MINUTES: i64 = 23 * 60 + 30;
-/// A line's length, in characters, before "…".
 const LINE_CHARS: usize = 120;
 const MINUTE_MS: i64 = 60_000;
 
-/// The queue the ranges file names, and its clock's offset from UTC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) path: PathBuf,
     pub(crate) offset_minutes: i64,
 }
 
-/// The settings in the ranges file's text: none without a file, a broken
-/// one, no `observability.queue_file` or a relative one. The offset is 0
-/// when absent, not a whole number, or beyond 14 h.
 pub(crate) fn settings(ranges: Option<&str>) -> Option<Settings> {
     let value: Value = serde_json::from_str(ranges?).ok()?;
-    let observability = value.get("observability")?;
-    let path = PathBuf::from(observability.get("queue_file")?.as_str()?);
+    let obs = value.get("observability")?;
+    let path = PathBuf::from(obs.get("queue_file")?.as_str()?);
     if !path.is_absolute() {
         return None;
     }
-    let offset_minutes = observability
+    let offset_minutes = obs
         .get("queue_utc_offset_minutes")
         .and_then(Value::as_i64)
-        .filter(|minutes| minutes.abs() <= MAX_OFFSET_MINUTES)
+        .filter(|m| m.abs() <= MAX_OFFSET_MINUTES)
         .unwrap_or(0);
     Some(Settings {
         path,
@@ -73,63 +43,50 @@ pub(crate) fn settings(ranges: Option<&str>) -> Option<Settings> {
     })
 }
 
-/// A heading: its author, its minute of the day, its text.
-#[derive(Debug, PartialEq, Eq)]
 struct Heading<'a> {
     who: &'a str,
     minute: i64,
     text: &'a str,
 }
 
-/// `H:MM` or `HH:MM`, a time of day, as its minute.
 fn minute_of(token: &str) -> Option<i64> {
-    let (hours, minutes) = token.split_once(':')?;
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    if !(1..=2).contains(&hours.len()) || minutes.len() != 2 || !digits(hours) || !digits(minutes) {
+    let (h, m) = token.split_once(':')?;
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if !(1..=2).contains(&h.len()) || m.len() != 2 || !digits(h) || !digits(m) {
         return None;
     }
-    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
-    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
-/// `## <who> <H:MM or HH:MM> <text>`, the text with its leading dash and
-/// spaces trimmed; any other line is none.
 fn heading(line: &str) -> Option<Heading<'_>> {
-    let rest = line.strip_prefix("## ")?.trim_start();
-    let (who, rest) = rest.split_once(char::is_whitespace)?;
+    let (who, rest) = line
+        .strip_prefix("## ")?
+        .trim_start()
+        .split_once(char::is_whitespace)?;
     let rest = rest.trim_start();
     let (time, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let minute = minute_of(time)?;
-    let text = text.trim_start();
-    let text = text
+    let t = text.trim_start();
+    let text = t
         .strip_prefix('—')
-        .or_else(|| text.strip_prefix('-'))
-        .unwrap_or(text)
+        .or_else(|| t.strip_prefix('-'))
+        .unwrap_or(t)
         .trim();
     Some(Heading { who, minute, text })
 }
 
-/// The word "owner", in any case, in `text`: "ownership" is not the word.
-fn names_the_owner(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.to_lowercase() == "owner")
-}
-
-/// The text as an item's line: control characters dropped, cut at 120
-/// characters with "…" after.
 fn line_of(text: &str) -> String {
     let kept: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
     if kept.len() > LINE_CHARS {
-        let mut line: String = kept[..LINE_CHARS].iter().collect();
-        line.push('…');
-        line
+        let mut s: String = kept[..LINE_CHARS].iter().collect();
+        s.push('…');
+        s
     } else {
         kept.into_iter().collect()
     }
 }
 
-/// lead-mac's posts in `text` within `[since, until)`, as the store's items
-/// are shaped, newest first, each placed against `now_ms`.
 pub(crate) fn posts(text: &str, offset_minutes: i64, window: Window, now_ms: i64) -> Vec<Value> {
     let offset_ms = offset_minutes * MINUTE_MS;
     let local_now = now_ms + offset_ms;
@@ -137,33 +94,32 @@ pub(crate) fn posts(text: &str, offset_minutes: i64, window: Window, now_ms: i64
     let now_minute = local_now.rem_euclid(DAY_MS) / MINUTE_MS;
     let mut after: Option<i64> = None;
     let mut items = Vec::new();
-    for heading in text.lines().rev().filter_map(heading) {
+    for h in text.lines().rev().filter_map(heading) {
         match after {
-            None if heading.minute - now_minute > NEWEST_SLACK_MINUTES => day -= 1,
-            Some(later) if heading.minute - later > WRAP_MINUTES => day -= 1,
-            Some(later) if later - heading.minute > BACK_ACROSS_MIDNIGHT_MINUTES => day += 1,
+            None if h.minute - now_minute > NEWEST_SLACK_MINUTES => day -= 1,
+            Some(later) if h.minute - later > WRAP_MINUTES => day -= 1,
+            Some(later) if later - h.minute > BACK_ACROSS_MIDNIGHT_MINUTES => day += 1,
             _ => {}
         }
-        after = Some(heading.minute);
-        if heading.who != OWNER_HOST {
+        after = Some(h.minute);
+        if h.who != OWNER_HOST {
             continue;
         }
-        let at_ms = day * DAY_MS + heading.minute * MINUTE_MS - offset_ms;
+        let at_ms = day * DAY_MS + h.minute * MINUTE_MS - offset_ms;
         if at_ms < window.since || at_ms >= window.until {
             continue;
         }
-        let kind = if names_the_owner(heading.text) {
-            "owner_decision"
-        } else {
-            "steering"
-        };
+        let owner = h
+            .text
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.to_lowercase() == "owner");
         items.push(json!({
-            "kind": kind,
+            "kind": if owner { "owner_decision" } else { "steering" },
             "at_ms": at_ms,
             "principal": OWNER_HOST,
             "agent": null,
             "session": null,
-            "line": line_of(heading.text),
+            "line": line_of(h.text),
             "commands": [],
             "attempts": null,
             "outcome": null,
@@ -173,7 +129,6 @@ pub(crate) fn posts(text: &str, offset_minutes: i64, window: Window, now_ms: i64
     items
 }
 
-/// The text kept from the last read, and what the file was then.
 struct Kept {
     path: PathBuf,
     len: u64,
@@ -183,8 +138,6 @@ struct Kept {
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// The file read whole up to 4 MiB, beyond that its last 4 MiB from the
-/// first whole line.
 fn read_tail(path: &Path, len: u64, cap: u64) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
@@ -193,8 +146,8 @@ fn read_tail(path: &Path, len: u64, cap: u64) -> std::io::Result<String> {
         file.take(cap).read_to_end(&mut bytes)?;
         let start = bytes
             .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |at| at + 1);
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
         bytes.drain(..start);
     } else {
         file.read_to_end(&mut bytes)?;
@@ -202,8 +155,6 @@ fn read_tail(path: &Path, len: u64, cap: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The queue's text, read again only when its length or modification time
-/// changed since the last read.
 pub(crate) fn text(path: &Path) -> std::io::Result<std::sync::Arc<str>> {
     text_capped(path, CAP)
 }
@@ -214,12 +165,12 @@ fn text_capped(path: &Path, cap: u64) -> std::io::Result<std::sync::Arc<str>> {
     let mut kept = KEPT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(kept) = kept.as_ref()
-        && kept.path == path
-        && kept.len == len
-        && kept.modified == modified
+    if let Some(k) = kept.as_ref()
+        && k.path == path
+        && k.len == len
+        && k.modified == modified
     {
-        return Ok(kept.text.clone());
+        return Ok(k.text.clone());
     }
     let text: std::sync::Arc<str> = read_tail(path, len, cap)?.into();
     *kept = Some(Kept {
@@ -231,16 +182,11 @@ fn text_capped(path: &Path, cap: u64) -> std::io::Result<std::sync::Arc<str>> {
     Ok(text)
 }
 
-/// The posts of the queue `settings` names within `window`, placed by the
-/// wall clock; none when the file cannot be read (said on stderr).
 pub(crate) fn read(settings: &Settings, window: Window, now_ms: i64) -> Vec<Value> {
     match text(&settings.path) {
-        Ok(text) => posts(&text, settings.offset_minutes, window, now_ms),
-        Err(error) => {
-            eprintln!(
-                "interventions: the queue {}: {error}",
-                settings.path.display()
-            );
+        Ok(t) => posts(&t, settings.offset_minutes, window, now_ms),
+        Err(e) => {
+            eprintln!("interventions: the queue {}: {e}", settings.path.display());
             Vec::new()
         }
     }

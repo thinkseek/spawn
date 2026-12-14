@@ -1,43 +1,5 @@
-//! The Git walker of `spawn prov index` (PV2): it reads a source's history
-//! and the event log, and records what it finds through
-//! `spawn_prov_record_change` (docs/provenance.md).
-//!
-//! What it walks, in this order, oldest first:
-//! 1. every first-parent commit of `main`. A commit with a `Spawn-Task`
-//!    trailer is a landing: a `land` Change. A checkpoint on the
-//!    first-parent line (a fast-forward) is an `edit` revision. Any other
-//!    commit is an `import` (`attributed = 'imported'`). Before a merge's
-//!    own Change, every `spawn checkpoint <execution_id>` commit its second
-//!    parents bring in (`git rev-list <P2> ^<P1>`) is recorded: one `edit`
-//!    revision each, under the landing's task;
-//! 2. then every `spawn/*` branch, for its checkpoints `main` does not hold.
-//!
-//! Identity (decisions B2, binding): a `change_id` is derived from the
-//! domain and a key ([`change_id`]); a revision is `max(rev) + 1` of its
-//! Change for each commit not yet recorded. A commit already recorded in
-//! the domain (its `result`, read through `spawn_commit_now`) is never
-//! recorded again, so a second run records nothing and a run killed midway
-//! is completed by the next one: every Change is written atomically, and a
-//! landing's checkpoints are written before the landing.
-//!
-//! Attribution comes from the event log and the mission layer, never from
-//! text an agent wrote: `host` when the execution named by the checkpoint's
-//! subject is in the log, `inferred` when only the subject names it,
-//! `imported` for a first-parent commit with no `Spawn-Task`. A landing's
-//! trailers are the integrator's own (`landing_message` indents every line
-//! of a report that could read as one), and only the last paragraph of a
-//! message is read as trailers.
-//!
-//! PV4 adds two things to a landing's `land` Change, the same in the
-//! indexer and the landing hook (which runs this walk):
-//! - `supersedes` edges from the dispatcher's brief of the landing's task
-//!   (its `task.assigned` record, never agent text): `reverts: task N`,
-//!   `fixes: task N`, `supersedes: task N (<reason>)` ([`directives`],
-//!   [`supersedes`]);
-//! - with a workspace root, the files over the cap the task's workspace
-//!   left out (`<root>/.oversized/<agent>`, decision D6), as `content`
-//!   entries with their `sha256:` digest and size, for the landing that is
-//!   main's newest commit ([`oversized_entries`]).
+//! Git provenance walker (`spawn prov index`): walks `main` first-parents and `spawn/*` branches,
+//! recording `edit`/`land`/`import` Changes, entries, `includes`/`supersedes` edges, and D6 oversized files.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -57,50 +19,39 @@ use spawn_postgres::provenance::{
     ProvEdgeInput, ProvEdgeKind, ProvEntryClass, ProvEntryInput, ProvTaskFacts,
 };
 
-/// git's empty tree: the base of a root commit.
 pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// Entries one Change holds at most before they fold into one `tree` row
-/// per top-level directory.
 pub(crate) const FOLD_OVER: usize = 10_000;
-
-/// The paths that are `generated` unless `spawn-prov` says otherwise: a
-/// `Cargo.lock` at any depth, and the feature registry.
 const GENERATED_FILES: [&str; 1] = ["docs/feature-map/registry.json"];
-
-/// The agent of a Change no record names.
 pub(crate) const UNKNOWN_AGENT: &str = "unknown";
-
-/// The agent of an imported Change.
 pub(crate) const IMPORTED_AGENT: &str = "imported";
-
-/// The ref the walk starts from.
 pub(crate) const MAIN: &str = "refs/heads/main";
-
-/// Where the unlanded branches are.
 pub(crate) const BRANCHES: &str = "refs/heads/spawn/";
 
-/// A Change's `change_id` (B2): `c` and the first 26 characters of the
-/// lowercase base32 of `sha256("spawn-change-v1" ‖ 0x00 ‖ domain ‖ 0x00 ‖
-/// key)`.
+pub(crate) const REASON_DEFECT: &str = "defect";
+pub(crate) const EVIDENCE_LEVEL1: &str = "level1_revert";
+pub(crate) const EVIDENCE_LEVEL2: &str = "level2_bisect";
+pub(crate) const EVIDENCE_UNVERIFIED: &str = "unverified_revert";
+pub(crate) const EVIDENCE_FIXES: &str = "dispatcher_fixes";
+pub(crate) const EVIDENCE_SUPERSEDES: &str = "dispatcher_supersedes";
+
 pub(crate) fn change_id(domain: &str, key: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"spawn-change-v1");
-    hash.update([0]);
-    hash.update(domain.as_bytes());
-    hash.update([0]);
-    hash.update(key.as_bytes());
-    let mut id = String::from("c");
-    id.push_str(&base32(&hash.finalize())[..26]);
-    id
+    for part in [
+        b"spawn-change-v1".as_slice(),
+        &[0],
+        domain.as_bytes(),
+        &[0],
+        key.as_bytes(),
+    ] {
+        hash.update(part);
+    }
+    format!("c{}", &base32(&hash.finalize())[..26])
 }
 
-/// RFC 4648 base32 in lowercase, without padding.
 pub(crate) fn base32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut out = String::with_capacity(bytes.len().div_ceil(5) * 8);
-    let mut buffer: u32 = 0;
-    let mut bits = 0;
+    let (mut out, mut buffer, mut bits) =
+        (String::with_capacity(bytes.len().div_ceil(5) * 8), 0u32, 0);
     for &byte in bytes {
         buffer = (buffer << 8) | u32::from(byte);
         bits += 8;
@@ -115,41 +66,25 @@ pub(crate) fn base32(bytes: &[u8]) -> String {
     out
 }
 
-/// The domain of a Git source: `git:<source>`, the source as missions name
-/// it.
 pub(crate) fn domain_of(source: &str) -> String {
     format!("git:{source}")
 }
-
-/// The key of a task's `edit` Change.
 pub(crate) fn edit_task_key(task: i64) -> String {
     format!("edit:task:{task}")
 }
-
-/// The key of the `edit` Change of a branch with no task.
 pub(crate) fn edit_branch_key(branch: &str, merge_base: &str) -> String {
     format!("edit:branch:{branch}:{merge_base}")
 }
-
-/// The key of a landing's `land` Change.
 pub(crate) fn land_key(task: i64, head: &str) -> String {
     format!("land:{task}:{head}")
 }
-
-/// The key of an imported commit's Change.
 pub(crate) fn import_key(commit: &str) -> String {
     format!("import:{commit}")
 }
-
-/// A git object as a digest: `git1:<oid>`.
 pub(crate) fn git1(oid: &str) -> String {
     format!("git1:{oid}")
 }
 
-/// A path as provenance stores it: as git holds it when it is UTF-8 with no
-/// control character and does not begin with `"`; otherwise quoted as git
-/// quotes it (`"`, `\\`, `\"`, `\t`, `\n`, and octal escapes for every
-/// other control byte and every byte that is not UTF-8).
 pub(crate) fn stored_path(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes)
         && !text.starts_with('"')
@@ -157,24 +92,23 @@ pub(crate) fn stored_path(bytes: &[u8]) -> String {
     {
         return text.to_string();
     }
-    let mut out = String::from("\"");
-    let mut rest = bytes;
+    let (mut out, mut rest) = (String::from("\""), bytes);
     while !rest.is_empty() {
         let (good, bad) = match std::str::from_utf8(rest) {
-            Ok(text) => (text, &[][..]),
-            Err(error) => {
-                let (good, bad) = rest.split_at(error.valid_up_to());
-                (std::str::from_utf8(good).unwrap_or_default(), bad)
+            Ok(t) => (t, &[][..]),
+            Err(e) => {
+                let (g, b) = rest.split_at(e.valid_up_to());
+                (std::str::from_utf8(g).unwrap_or_default(), b)
             }
         };
-        for character in good.chars() {
-            match character {
+        for c in good.chars() {
+            match c {
                 '"' => out.push_str("\\\""),
                 '\\' => out.push_str("\\\\"),
                 '\t' => out.push_str("\\t"),
                 '\n' => out.push_str("\\n"),
-                control if control.is_control() && u32::from(control) < 0x100 => {
-                    let _ = write!(out, "\\{:03o}", u32::from(control));
+                c if c.is_control() && u32::from(c) < 0x100 => {
+                    let _ = write!(out, "\\{:03o}", u32::from(c));
                 }
                 other => out.push(other),
             }
@@ -191,41 +125,35 @@ pub(crate) fn stored_path(bytes: &[u8]) -> String {
     out
 }
 
-/// A checkpoint commit, as its subject says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Checkpoint {
-    /// The execution it names (`None`: a bare `spawn checkpoint`).
     pub(crate) execution: Option<String>,
 }
 
-/// The checkpoint `message`'s subject makes of its commit, `None` for a
-/// commit that is no checkpoint.
 pub(crate) fn checkpoint_execution(message: &str) -> Option<Checkpoint> {
     let subject = message.lines().next().unwrap_or_default().trim_end();
     if subject == "spawn checkpoint" {
         return Some(Checkpoint { execution: None });
     }
-    let rest = subject.strip_prefix("spawn checkpoint ")?;
-    let execution = rest.split_whitespace().next()?;
+    let execution = subject
+        .strip_prefix("spawn checkpoint ")?
+        .split_whitespace()
+        .next()?;
     Some(Checkpoint {
         execution: Some(execution.to_string()),
     })
 }
 
-/// The integrator's trailers of a message: `Spawn-Task` and `Spawn-Head`,
-/// read from its last paragraph only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Trailers {
     pub(crate) task: Option<i64>,
     pub(crate) head: Option<String>,
 }
 
-/// [`Trailers`] of `message`.
 pub(crate) fn trailers(message: &str) -> Trailers {
     let text = message.trim_end();
     let last = text.rsplit("\n\n").next().unwrap_or_default();
     if last.len() == text.len() {
-        // A message of one paragraph is a subject, never trailers.
         return Trailers::default();
     }
     let mut found = Trailers::default();
@@ -233,27 +161,22 @@ pub(crate) fn trailers(message: &str) -> Trailers {
         if let Some(task) = line.strip_prefix("Spawn-Task: ") {
             found.task = task.trim().parse().ok();
         } else if let Some(head) = line.strip_prefix("Spawn-Head: ") {
-            let head = head.trim();
-            if head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                found.head = Some(head.to_ascii_lowercase());
+            let h = head.trim();
+            if h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                found.head = Some(h.to_ascii_lowercase());
             }
         }
     }
     found
 }
 
-/// What a dispatcher's directive line says of an earlier task (PV4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DirectiveKind {
-    /// `reverts: task N`: this task undoes task N.
     Reverts,
-    /// `fixes: task N`: this task fixes task N (reported, never scored).
     Fixes,
-    /// `supersedes: task N (<reason>)`, a reason that is no defect.
     Supersedes(SupersedeReason),
 }
 
-/// The reasons a `supersedes:` line may give: none is a defect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SupersedeReason {
     Refactor,
@@ -283,53 +206,22 @@ impl SupersedeReason {
     }
 }
 
-/// One directive of a dispatcher's brief.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Directive {
     pub(crate) kind: DirectiveKind,
     pub(crate) task: i64,
 }
 
-/// The `defect` reason of a `supersedes` edge.
-pub(crate) const REASON_DEFECT: &str = "defect";
-
-/// Evidence of level 1 (decisions B6, item 2): the dispatcher's `reverts:`
-/// landing restores the paths of the task it names to their `before`.
-pub(crate) const EVIDENCE_LEVEL1: &str = "level1_revert";
-
-/// Evidence of level 2: a regression test bisected to the landing. No
-/// writer yet; `spawn prov durability` counts it when one exists.
-pub(crate) const EVIDENCE_LEVEL2: &str = "level2_bisect";
-
-/// A `reverts:` whose landing does not restore those paths.
-pub(crate) const EVIDENCE_UNVERIFIED: &str = "unverified_revert";
-
-/// A dispatcher's `fixes:`: reported, never scored.
-pub(crate) const EVIDENCE_FIXES: &str = "dispatcher_fixes";
-
-/// A dispatcher's `supersedes: task N (<reason>)`.
-pub(crate) const EVIDENCE_SUPERSEDES: &str = "dispatcher_supersedes";
-
-/// The directives of a dispatcher's brief, in order, each once: every line
-/// that is, whole, `reverts: task N`, `fixes: task N` or `supersedes: task
-/// N (refactor|format|planned|requirement)`, any case, with optional
-/// spaces, an optional `#` before N, an optional list marker (`-`, `*`)
-/// and an optional final `.`. Anything else on the line (quotes, words
-/// around it) makes it no directive, so prose that mentions one is none.
 pub(crate) fn directives(brief: &str) -> Vec<Directive> {
-    let mut found: Vec<Directive> = Vec::new();
-    for line in brief.lines() {
-        let Some(directive) = directive(line) else {
-            continue;
-        };
-        if !found.contains(&directive) {
-            found.push(directive);
+    let mut found = Vec::new();
+    for d in brief.lines().filter_map(directive) {
+        if !found.contains(&d) {
+            found.push(d);
         }
     }
     found
 }
 
-/// One line as a [`Directive`], if it is one.
 fn directive(line: &str) -> Option<Directive> {
     let mut text = line.trim();
     if let Some(rest) = text.strip_prefix(['-', '*'])
@@ -341,8 +233,7 @@ fn directive(line: &str) -> Option<Directive> {
     let (word, rest) = text.split_once(':')?;
     let word = word.trim().to_ascii_lowercase();
     let rest = rest.trim_start();
-    let task_word = rest.get(..4)?;
-    if !task_word.eq_ignore_ascii_case("task") {
+    if !rest.get(..4)?.eq_ignore_ascii_case("task") {
         return None;
     }
     let rest = rest[4..].trim_start();
@@ -351,46 +242,43 @@ fn directive(line: &str) -> Option<Directive> {
     if digits == 0 || (digits < rest.len() && !rest[digits..].starts_with([' ', '\t', '('])) {
         return None;
     }
-    let task: i64 = rest[..digits].parse().ok().filter(|task| *task > 0)?;
+    let task: i64 = rest[..digits].parse().ok().filter(|t| *t > 0)?;
     let tail = rest[digits..].trim();
     let kind = match word.as_str() {
         "reverts" if tail.is_empty() => DirectiveKind::Reverts,
         "fixes" if tail.is_empty() => DirectiveKind::Fixes,
-        "supersedes" => {
-            let reason = tail.strip_prefix('(')?.strip_suffix(')')?.trim();
-            DirectiveKind::Supersedes(SupersedeReason::parse(reason)?)
-        }
+        "supersedes" => DirectiveKind::Supersedes(SupersedeReason::parse(
+            tail.strip_prefix('(')?.strip_suffix(')')?.trim(),
+        )?),
         _ => return None,
     };
     Some(Directive { kind, task })
 }
 
-/// One path of `git diff-tree -r -z --no-renames`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawDiff {
     pub(crate) path: Vec<u8>,
     pub(crate) old_mode: String,
     pub(crate) new_mode: String,
-    /// `None`: absent (an addition).
     pub(crate) old: Option<String>,
-    /// `None`: absent (a deletion).
     pub(crate) new: Option<String>,
 }
 
-/// The paths of a `-z` raw diff (`:<old mode> <new mode> <old> <new>
-/// <status>\0<path>\0`, repeated).
 pub(crate) fn parse_raw(listing: &[u8]) -> Result<Vec<RawDiff>, String> {
-    let mut fields = listing.split(|&byte| byte == 0);
-    let mut diffs = Vec::new();
+    let (mut fields, mut diffs) = (listing.split(|&b| b == 0), Vec::new());
     while let Some(header) = fields.next() {
         if header.is_empty() {
             continue;
         }
         let header = std::str::from_utf8(header)
-            .map_err(|_| "a diff header that is not text".to_string())?;
-        let header = header
+            .map_err(|_| "a diff header that is not text".to_string())?
             .strip_prefix(':')
-            .ok_or_else(|| format!("a diff header without its colon: {header:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "a diff header without its colon: {:?}",
+                    String::from_utf8_lossy(header)
+                )
+            })?;
         let parts: Vec<&str> = header.split(' ').collect();
         let [old_mode, new_mode, old, new, _status] = parts[..] else {
             return Err(format!("a diff header of {} fields", parts.len()));
@@ -398,21 +286,18 @@ pub(crate) fn parse_raw(listing: &[u8]) -> Result<Vec<RawDiff>, String> {
         let path = fields
             .next()
             .ok_or_else(|| "a diff header without its path".to_string())?;
-        let absent = |oid: &str| oid.bytes().all(|byte| byte == b'0');
+        let oid = |s: &str| (!s.bytes().all(|b| b == b'0')).then(|| s.to_string());
         diffs.push(RawDiff {
             path: path.to_vec(),
             old_mode: old_mode.to_string(),
             new_mode: new_mode.to_string(),
-            old: (!absent(old)).then(|| old.to_string()),
-            new: (!absent(new)).then(|| new.to_string()),
+            old: oid(old),
+            new: oid(new),
         });
     }
     Ok(diffs)
 }
 
-/// The class of one path's change: `spawn-prov`'s value when it is a class
-/// (`attribute`), else `mechanical` for a change of mode alone, else
-/// `generated` for the built-in list, else `content`.
 pub(crate) fn classify(diff: &RawDiff, attribute: Option<&str>) -> ProvEntryClass {
     match attribute {
         Some("generated") => return ProvEntryClass::Generated,
@@ -424,31 +309,27 @@ pub(crate) fn classify(diff: &RawDiff, attribute: Option<&str>) -> ProvEntryClas
         return ProvEntryClass::Mechanical;
     }
     let path = diff.path.as_slice();
-    let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
-    if name == b"Cargo.lock" || GENERATED_FILES.iter().any(|file| file.as_bytes() == path) {
-        return ProvEntryClass::Generated;
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    if name == b"Cargo.lock" || GENERATED_FILES.iter().any(|f| f.as_bytes() == path) {
+        ProvEntryClass::Generated
+    } else {
+        ProvEntryClass::Content
     }
-    ProvEntryClass::Content
 }
 
-/// One commit as the walker reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitInfo {
     pub(crate) id: String,
     pub(crate) parents: Vec<String>,
     pub(crate) tree: String,
-    /// The committer's time, in ms.
     pub(crate) at_ms: i64,
     pub(crate) message: String,
 }
 
-/// A commit object's text as [`CommitInfo`].
 pub(crate) fn parse_commit(id: &str, body: &[u8]) -> Result<CommitInfo, String> {
     let text = String::from_utf8_lossy(body);
     let (headers, message) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut parents = Vec::new();
-    let mut tree = None;
-    let mut at_ms = None;
+    let (mut parents, mut tree, mut at_ms) = (Vec::new(), None, None);
     for line in headers.lines() {
         if let Some(oid) = line.strip_prefix("tree ") {
             tree = Some(oid.to_string());
@@ -459,8 +340,8 @@ pub(crate) fn parse_commit(id: &str, body: &[u8]) -> Result<CommitInfo, String> 
             let _zone = words.next();
             at_ms = words
                 .next()
-                .and_then(|seconds| seconds.parse::<i64>().ok())
-                .map(|seconds| seconds.saturating_mul(1000));
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|s| s.saturating_mul(1000));
         }
     }
     Ok(CommitInfo {
@@ -472,30 +353,23 @@ pub(crate) fn parse_commit(id: &str, body: &[u8]) -> Result<CommitInfo, String> 
     })
 }
 
-/// One header line of `git cat-file --batch-command`: `<oid> <type>
-/// <size>`, or `<object> missing` / `<object> ambiguous` (`None`). The
-/// object named may hold spaces (`<commit>:<a dir>`), so the answer is read
-/// from its end: the last word says missing or ambiguous before anything
-/// else.
 pub(crate) fn parse_header(line: &str) -> Result<Option<(String, String, u64)>, String> {
     let line = line.trim_end_matches(['\n', '\r']);
     if line.ends_with(" missing") || line.ends_with(" ambiguous") {
         return Ok(None);
     }
+    let bad = || format!("git cat-file answered {line:?}");
     let mut words = line.rsplitn(3, ' ');
     let (Some(size), Some(kind), Some(oid)) = (words.next(), words.next(), words.next()) else {
-        return Err(format!("git cat-file answered {line:?}"));
+        return Err(bad());
     };
     if oid.is_empty() || oid.contains(' ') {
-        return Err(format!("git cat-file answered {line:?}"));
+        return Err(bad());
     }
-    let size = size
-        .parse()
-        .map_err(|_| format!("git cat-file answered {line:?}"))?;
+    let size = size.parse().map_err(|_| bad())?;
     Ok(Some((oid.to_string(), kind.to_string(), size)))
 }
 
-/// A read of one object by a long-lived `git cat-file --batch-command`.
 pub(crate) struct Objects {
     child: Child,
     input: ChildStdin,
@@ -510,7 +384,7 @@ impl Objects {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("run git cat-file: {error}"))?;
+            .map_err(|e| format!("run git cat-file: {e}"))?;
         let input = child.stdin.take().ok_or("git cat-file has no stdin")?;
         let output = BufReader::new(child.stdout.take().ok_or("git cat-file has no stdout")?);
         Ok(Self {
@@ -520,28 +394,24 @@ impl Objects {
         })
     }
 
-    /// The header of the answer to `command`: `(oid, type, size)`, `None`
-    /// for a missing object.
     fn ask(&mut self, command: &str) -> Result<Option<(String, String, u64)>, String> {
         if command.contains('\n') {
             return Ok(None);
         }
         writeln!(self.input, "{command}")
             .and_then(|()| self.input.flush())
-            .map_err(|error| format!("ask git cat-file: {error}"))?;
+            .map_err(|e| format!("ask git cat-file: {e}"))?;
         let mut line = String::new();
         self.output
             .read_line(&mut line)
-            .map_err(|error| format!("read git cat-file: {error}"))?;
+            .map_err(|e| format!("read git cat-file: {e}"))?;
         parse_header(&line)
     }
 
-    /// The type and size of `object`, `None` when missing.
     pub(crate) fn info(&mut self, object: &str) -> Result<Option<(String, String, u64)>, String> {
         self.ask(&format!("info {object}"))
     }
 
-    /// The bytes of `object`, `None` when missing.
     pub(crate) fn contents(&mut self, object: &str) -> Result<Option<Vec<u8>>, String> {
         let Some((_, _, size)) = self.ask(&format!("contents {object}"))? else {
             return Ok(None);
@@ -550,7 +420,7 @@ impl Objects {
         let mut body = vec![0; size + 1];
         self.output
             .read_exact(&mut body)
-            .map_err(|error| format!("read git cat-file: {error}"))?;
+            .map_err(|e| format!("read git cat-file: {e}"))?;
         body.pop();
         Ok(Some(body))
     }
@@ -563,7 +433,6 @@ impl Drop for Objects {
     }
 }
 
-/// A source's repository, read with git alone.
 pub(crate) struct Repo {
     git_dir: String,
     objects: Objects,
@@ -576,37 +445,34 @@ impl Repo {
             objects: Objects::start(git_dir)?,
         };
         repo.git(&["rev-parse", "--git-dir"])
-            .map_err(|error| format!("{git_dir} is no git repository: {error}"))?;
+            .map_err(|e| format!("{git_dir} is no git repository: {e}"))?;
         Ok(repo)
     }
 
-    /// git's stdout, bytes and all, or its failure.
-    pub(crate) fn git(&self, arguments: &[&str]) -> Result<Vec<u8>, String> {
-        let output = crate::sources::controller_git()
+    pub(crate) fn git(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let out = crate::sources::controller_git()
             .args(["--git-dir", &self.git_dir])
-            .args(arguments)
+            .args(args)
             .output()
-            .map_err(|error| format!("run git: {error}"))?;
-        if !output.status.success() {
+            .map_err(|e| format!("run git: {e}"))?;
+        if !out.status.success() {
             return Err(format!(
                 "git {}: {}",
-                arguments.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr).trim()
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        Ok(output.stdout)
+        Ok(out.stdout)
     }
 
-    /// git's stdout as text lines.
-    fn lines(&self, arguments: &[&str]) -> Result<Vec<String>, String> {
-        Ok(String::from_utf8_lossy(&self.git(arguments)?)
+    fn lines(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        Ok(String::from_utf8_lossy(&self.git(args)?)
             .lines()
+            .filter(|l| !l.is_empty())
             .map(str::to_string)
-            .filter(|line| !line.is_empty())
             .collect())
     }
 
-    /// The commit `name` names, `None` when it names none.
     pub(crate) fn resolve(&self, name: &str) -> Option<String> {
         self.lines(&[
             "rev-parse",
@@ -614,11 +480,11 @@ impl Repo {
             "--quiet",
             &format!("{name}^{{commit}}"),
         ])
-        .ok()
-        .and_then(|lines| lines.into_iter().next())
+        .ok()?
+        .into_iter()
+        .next()
     }
 
-    /// One commit.
     pub(crate) fn commit(&mut self, id: &str) -> Result<CommitInfo, String> {
         let body = self
             .objects
@@ -627,13 +493,10 @@ impl Repo {
         parse_commit(id, &body)
     }
 
-    /// `main`'s first-parent commits, oldest first.
     pub(crate) fn first_parents(&self, main: &str) -> Result<Vec<String>, String> {
         self.lines(&["rev-list", "--first-parent", "--reverse", main, "--"])
     }
 
-    /// The commits `tip` holds and `exclude` does not, parents before
-    /// children.
     pub(crate) fn only_in(&self, tip: &str, exclude: &str) -> Result<Vec<String>, String> {
         self.lines(&[
             "rev-list",
@@ -645,21 +508,16 @@ impl Repo {
         ])
     }
 
-    /// The best common ancestor of `a` and `b`, if any.
     pub(crate) fn merge_base(&self, a: &str, b: &str) -> Option<String> {
-        self.lines(&["merge-base", a, b])
-            .ok()
-            .and_then(|lines| lines.into_iter().next())
+        self.lines(&["merge-base", a, b]).ok()?.into_iter().next()
     }
 
-    /// Every branch under `prefix`: its name without `refs/heads/` and its
-    /// commit, by name.
     pub(crate) fn branches(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
         let mut found: Vec<(String, String)> = self
             .lines(&["for-each-ref", "--format=%(objectname) %(refname)", prefix])?
             .into_iter()
-            .filter_map(|line| {
-                let (oid, name) = line.split_once(' ')?;
+            .filter_map(|l| {
+                let (oid, name) = l.split_once(' ')?;
                 Some((
                     name.strip_prefix("refs/heads/")?.to_string(),
                     oid.to_string(),
@@ -670,14 +528,10 @@ impl Repo {
         Ok(found)
     }
 
-    /// The paths that differ from `from` (a commit or tree) to `to`.
     pub(crate) fn diff(&self, from: &str, to: &str) -> Result<Vec<RawDiff>, String> {
         parse_raw(&self.git(&["diff-tree", "-r", "-z", "--no-renames", from, to])?)
     }
 
-    /// `spawn-prov`'s value for each of `paths` in `commit`, read when the
-    /// commit's tree has a `.gitattributes` at its top: every path whose
-    /// value is set to a word.
     pub(crate) fn attributes(
         &mut self,
         commit: &str,
@@ -699,36 +553,34 @@ impl Repo {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("run git check-attr: {error}"))?;
+            .map_err(|e| format!("run git check-attr: {e}"))?;
         let mut input = Vec::new();
-        for path in paths {
-            input.extend_from_slice(path);
+        for p in paths {
+            input.extend_from_slice(p);
             input.push(0);
         }
         let mut stdin = child.stdin.take().ok_or("git check-attr has no stdin")?;
         let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let output = child
+        let out = child
             .wait_with_output()
-            .map_err(|error| format!("run git check-attr: {error}"))?;
+            .map_err(|e| format!("run git check-attr: {e}"))?;
         let _ = writer.join();
-        if !output.status.success() {
+        if !out.status.success() {
             return Err(format!(
                 "git check-attr: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let fields: Vec<&[u8]> = output.stdout.split(|&byte| byte == 0).collect();
+        let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
         Ok(fields
             .chunks_exact(3)
-            .filter_map(|triple| {
-                let value = String::from_utf8_lossy(triple[2]).into_owned();
-                (!matches!(value.as_str(), "unspecified" | "unset" | "set"))
-                    .then(|| (triple[0].to_vec(), value))
+            .filter_map(|t| {
+                let v = String::from_utf8_lossy(t[2]).into_owned();
+                (!matches!(v.as_str(), "unspecified" | "unset" | "set")).then(|| (t[0].to_vec(), v))
             })
             .collect())
     }
 
-    /// The size of blob `oid`, `None` for anything that is no blob.
     pub(crate) fn blob_size(&mut self, oid: &str) -> Result<Option<i64>, String> {
         Ok(match self.objects.info(oid)? {
             Some((_, kind, size)) if kind == "blob" => i64::try_from(size).ok(),
@@ -736,8 +588,6 @@ impl Repo {
         })
     }
 
-    /// The object `commit` holds at `path` (a blob, a tree, a submodule's
-    /// commit), `None` when it holds nothing there.
     pub(crate) fn object_at(&mut self, commit: &str, path: &str) -> Result<Option<String>, String> {
         if path.is_empty() || path.starts_with('"') {
             return Ok(None);
@@ -745,10 +595,9 @@ impl Repo {
         Ok(self
             .objects
             .info(&format!("{commit}:{path}"))?
-            .map(|(oid, _, _)| oid))
+            .map(|(oid, ..)| oid))
     }
 
-    /// The tree `commit` holds at the top-level directory `name`, if any.
     pub(crate) fn subtree(&mut self, commit: &str, name: &str) -> Result<Option<String>, String> {
         Ok(match self.objects.info(&format!("{commit}:{name}"))? {
             Some((oid, kind, _)) if kind == "tree" => Some(oid),
@@ -757,10 +606,17 @@ impl Repo {
     }
 }
 
-/// A Change's entries from `base` to `result` (both commits; `base`
-/// `None`: a root commit), only the paths where `result` differs from every
-/// commit of `also` (the other parents of a merge: what came from them is
-/// not this Change's), classed, sized, and folded past [`FOLD_OVER`].
+fn diff_entry(diff: &RawDiff, size: Option<i64>, attr: Option<&str>) -> ProvEntryInput {
+    ProvEntryInput {
+        path: stored_path(&diff.path),
+        before: diff.old.as_deref().map(git1),
+        after: diff.new.as_deref().map(git1),
+        size,
+        class: classify(diff, attr),
+        origin: None,
+    }
+}
+
 pub(crate) fn entries(
     repo: &mut Repo,
     base: Option<&str>,
@@ -772,72 +628,51 @@ pub(crate) fn entries(
         let differs: HashSet<Vec<u8>> = repo
             .diff(other, result)?
             .into_iter()
-            .map(|diff| diff.path)
+            .map(|d| d.path)
             .collect();
-        diffs.retain(|diff| differs.contains(&diff.path));
+        diffs.retain(|d| differs.contains(&d.path));
     }
     if diffs.len() > FOLD_OVER {
         return fold(repo, base, result, &diffs);
     }
-    let paths: Vec<&[u8]> = diffs.iter().map(|diff| diff.path.as_slice()).collect();
-    let attributes = repo.attributes(result, &paths)?;
+    let paths: Vec<&[u8]> = diffs.iter().map(|d| d.path.as_slice()).collect();
+    let attrs = repo.attributes(result, &paths)?;
     let mut out = Vec::with_capacity(diffs.len());
-    for diff in &diffs {
-        let size = match &diff.new {
-            Some(oid) if diff.new_mode != "160000" => repo.blob_size(oid)?,
+    for d in &diffs {
+        let size = match &d.new {
+            Some(oid) if d.new_mode != "160000" => repo.blob_size(oid)?,
             _ => None,
         };
-        out.push(ProvEntryInput {
-            path: stored_path(&diff.path),
-            before: diff.old.as_deref().map(git1),
-            after: diff.new.as_deref().map(git1),
-            size,
-            class: classify(diff, attributes.get(&diff.path).map(String::as_str)),
-            origin: None,
-        });
+        out.push(diff_entry(d, size, attrs.get(&d.path).map(String::as_str)));
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-/// [`entries`] folded: a path at the top stays a row of its own; every
-/// other path folds into one `tree` row of its top-level directory, whose
-/// digests are that directory's trees.
 fn fold(
     repo: &mut Repo,
     base: Option<&str>,
     result: &str,
     diffs: &[RawDiff],
 ) -> Result<Vec<ProvEntryInput>, String> {
-    let mut out = Vec::new();
-    let mut directories: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for diff in diffs {
-        match diff.path.iter().position(|&byte| byte == b'/') {
+    let (mut out, mut dirs) = (Vec::new(), BTreeSet::new());
+    for d in diffs {
+        match d.path.iter().position(|&b| b == b'/') {
             Some(at) => {
-                directories.insert(diff.path[..at].to_vec());
+                dirs.insert(d.path[..at].to_vec());
             }
-            None => out.push(ProvEntryInput {
-                path: stored_path(&diff.path),
-                before: diff.old.as_deref().map(git1),
-                after: diff.new.as_deref().map(git1),
-                size: None,
-                class: classify(diff, None),
-                origin: None,
-            }),
+            None => out.push(diff_entry(d, None, None)),
         }
     }
-    for directory in directories {
-        let name = String::from_utf8_lossy(&directory).into_owned();
-        let before = match base {
-            Some(base) => repo.subtree(base, &name)?,
-            None => None,
-        };
+    for dir in dirs {
+        let name = String::from_utf8_lossy(&dir).into_owned();
+        let before = base.map(|b| repo.subtree(b, &name)).transpose()?.flatten();
         let after = repo.subtree(result, &name)?;
         if before.is_some() && before == after {
             continue;
         }
         out.push(ProvEntryInput {
-            path: stored_path(&directory),
+            path: stored_path(&dir),
             before: before.as_deref().map(git1),
             after: after.as_deref().map(git1),
             size: None,
@@ -849,26 +684,21 @@ fn fold(
     Ok(out)
 }
 
-/// Where a checkpoint was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Found {
-    /// Brought in by the merge `merge` on main: under its task when it is a
-    /// landing; else the agent's task at the time, or the branch.
     Merge {
         merge: String,
         trailer_task: Option<i64>,
         merge_base: String,
     },
-    /// On main's first-parent line.
     FirstParent,
-    /// On the unlanded branch `branch` (`spawn/<agent>`).
-    Branch { branch: String, merge_base: String },
+    Branch {
+        branch: String,
+        merge_base: String,
+    },
 }
 
 impl Found {
-    /// Landing task authoritative for this found location: for a merge on
-    /// `main`, V2 structured `CommitOrigin::Land` metadata overrides any
-    /// legacy `Spawn-Task` trailer on that merge commit.
     fn landing_task(&self, v2_commits: &HashMap<String, (CasDigest, CommitV2)>) -> Option<i64> {
         match self {
             Self::Merge {
@@ -881,10 +711,6 @@ impl Found {
     }
 }
 
-/// Authoritative landing task of a first-parent `main` commit:
-/// when the commit is a `CommitV2`, only its structured `CommitOrigin::Land`
-/// `intent.task_id` applies (ignoring any forged Git trailers); otherwise fall
-/// back to the legacy `Spawn-Task` trailer.
 fn main_landing_task(
     v2_commits: &HashMap<String, (CasDigest, CommitV2)>,
     commit_id: &str,
@@ -899,7 +725,6 @@ fn main_landing_task(
     }
 }
 
-/// One thing to record, in the walk's order.
 #[derive(Debug, Clone)]
 enum Item {
     Checkpoint {
@@ -910,19 +735,15 @@ enum Item {
     Main {
         commit: CommitInfo,
         trailers: Trailers,
-        /// Every checkpoint its second parents bring in, recorded or not,
-        /// parents first.
         checkpoints: Vec<String>,
     },
 }
 
-/// What one run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(crate) edits: usize,
     pub(crate) lands: usize,
     pub(crate) imports: usize,
-    /// First-parent commits of main already recorded.
     pub(crate) known: usize,
 }
 
@@ -932,30 +753,18 @@ impl Summary {
     }
 }
 
-/// What the domain holds already, kept up to date as the run records.
+#[derive(Default)]
 struct Known {
-    /// Each recorded `result` (as it is now) and its change's row id.
     results: HashMap<String, i64>,
-    /// Each Change's highest revision.
     revs: HashMap<String, i32>,
-    /// Each recorded row's `change_id`.
     change_ids: HashMap<i64, String>,
-    /// The entries `(path, after)` of rows recorded by this run.
     entries: HashMap<i64, Vec<(String, Option<String>)>>,
 }
 
 impl Known {
     fn load(store: &PostgresStore, domain: &str) -> Result<Self, String> {
-        let mut known = Self {
-            results: HashMap::new(),
-            revs: HashMap::new(),
-            change_ids: HashMap::new(),
-            entries: HashMap::new(),
-        };
-        for row in store
-            .prov_recorded(domain)
-            .map_err(|error| error.to_string())?
-        {
+        let mut known = Self::default();
+        for row in store.prov_recorded(domain).map_err(|e| e.to_string())? {
             if let Some(result) = row.result_now {
                 known.results.entry(result).or_insert(row.id);
             }
@@ -982,19 +791,17 @@ impl Known {
             id,
             entries
                 .iter()
-                .map(|entry| (entry.path.clone(), entry.after.clone()))
+                .map(|e| (e.path.clone(), e.after.clone()))
                 .collect(),
         );
     }
 }
 
-/// The walk's plan: everything not yet recorded, in order.
 fn plan(repo: &mut Repo, known: &Known, summary: &mut Summary) -> Result<Vec<Item>, String> {
-    let mut items = Vec::new();
-    let Some(main) = repo.resolve(MAIN) else {
-        return Err(format!("the repository has no {MAIN}"));
-    };
-    let mut planned: HashSet<String> = HashSet::new();
+    let main = repo
+        .resolve(MAIN)
+        .ok_or_else(|| format!("the repository has no {MAIN}"))?;
+    let (mut items, mut planned) = (Vec::new(), HashSet::new());
     for id in repo.first_parents(&main)? {
         if known.holds(&id) {
             summary.known += 1;
@@ -1010,7 +817,7 @@ fn plan(repo: &mut Repo, known: &Known, summary: &mut Summary) -> Result<Vec<Ite
             });
             continue;
         }
-        let trailers = trailers(&commit.message);
+        let tr = trailers(&commit.message);
         let mut checkpoints = Vec::new();
         if let [first, others @ ..] = commit.parents.as_slice() {
             for other in others {
@@ -1029,7 +836,7 @@ fn plan(repo: &mut Repo, known: &Known, summary: &mut Summary) -> Result<Vec<Ite
                         execution,
                         found: Found::Merge {
                             merge: commit.id.clone(),
-                            trailer_task: trailers.task,
+                            trailer_task: tr.task,
                             merge_base: merge_base.clone(),
                         },
                     });
@@ -1038,7 +845,7 @@ fn plan(repo: &mut Repo, known: &Known, summary: &mut Summary) -> Result<Vec<Ite
         }
         items.push(Item::Main {
             commit,
-            trailers,
+            trailers: tr,
             checkpoints,
         });
     }
@@ -1070,15 +877,16 @@ fn plan(repo: &mut Repo, known: &Known, summary: &mut Summary) -> Result<Vec<Ite
     Ok(items)
 }
 
-/// The event log's and the mission layer's facts the plan needs, read in
-/// three statements.
+fn sort_dedup<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort();
+    v.dedup();
+    v
+}
+
 struct Facts {
-    /// Each execution's agent.
     executions: HashMap<String, String>,
-    /// Each agent's tasks: `(created_at_ms, task)`, oldest first.
     agent_tasks: HashMap<String, Vec<(i64, i64)>>,
     tasks: HashMap<i64, ProvTaskFacts>,
-    /// The dispatcher's brief of each landing's task (PV4).
     briefs: HashMap<i64, String>,
 }
 
@@ -1088,17 +896,17 @@ impl Facts {
         v2_commits: &HashMap<String, (CasDigest, CommitV2)>,
         items: &[Item],
     ) -> Result<Self, String> {
-        let error = |error: spawn_core::port::StoreError| error.to_string();
-        let mut executions: Vec<String> = items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Checkpoint { execution, .. } => execution.clone(),
-                Item::Main { .. } => None,
-            })
-            .collect();
-        executions.sort();
-        executions.dedup();
-        let executions = store.prov_execution_agents(&executions).map_err(error)?;
+        let err = |e: spawn_core::port::StoreError| e.to_string();
+        let exec_ids = sort_dedup(
+            items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Checkpoint { execution, .. } => execution.clone(),
+                    Item::Main { .. } => None,
+                })
+                .collect(),
+        );
+        let executions = store.prov_execution_agents(&exec_ids).map_err(err)?;
         let mut agents: Vec<String> = executions.values().cloned().collect();
         for item in items {
             if let Item::Checkpoint {
@@ -1109,26 +917,20 @@ impl Facts {
                 agents.push(branch_agent(branch).to_string());
             }
         }
-        agents.sort();
-        agents.dedup();
         let mut agent_tasks: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
-        for (agent, task, at) in store.prov_agent_tasks(&agents).map_err(error)? {
+        for (agent, task, at) in store.prov_agent_tasks(&sort_dedup(agents)).map_err(err)? {
             agent_tasks.entry(agent).or_default().push((at, task));
         }
-        let mut tasks: Vec<i64> = agent_tasks
-            .values()
-            .flatten()
-            .map(|(_, task)| *task)
-            .collect();
-        let mut landed: Vec<i64> = Vec::new();
+        let mut tasks: Vec<i64> = agent_tasks.values().flatten().map(|(_, t)| *t).collect();
+        let mut landed = Vec::new();
         for item in items {
             match item {
                 Item::Main {
                     commit, trailers, ..
                 } => {
-                    if let Some(task) = main_landing_task(v2_commits, &commit.id, trailers.task) {
-                        tasks.push(task);
-                        landed.push(task);
+                    if let Some(t) = main_landing_task(v2_commits, &commit.id, trailers.task) {
+                        tasks.push(t);
+                        landed.push(t);
                     }
                 }
                 Item::Checkpoint { commit, found, .. } => {
@@ -1140,37 +942,28 @@ impl Facts {
                 }
             }
         }
-        tasks.sort_unstable();
-        tasks.dedup();
-        landed.sort_unstable();
-        landed.dedup();
-        let briefs = store.prov_task_briefs(&landed).map_err(error)?;
-        let tasks = store.prov_task_facts(&tasks).map_err(error)?;
         Ok(Self {
             executions,
             agent_tasks,
-            tasks,
-            briefs,
+            briefs: store.prov_task_briefs(&sort_dedup(landed)).map_err(err)?,
+            tasks: store.prov_task_facts(&sort_dedup(tasks)).map_err(err)?,
         })
     }
 
-    /// `agent`'s task at `at_ms`: its latest task created at or before it.
     fn task_at(&self, agent: &str, at_ms: i64) -> Option<i64> {
         self.agent_tasks
             .get(agent)?
             .iter()
             .rev()
             .find(|(created, _)| *created <= at_ms)
-            .map(|(_, task)| *task)
+            .map(|(_, t)| *t)
     }
 }
 
-/// The agent a `spawn/<agent>` branch belongs to.
 fn branch_agent(branch: &str) -> &str {
     branch.strip_prefix("spawn/").unwrap_or(branch)
 }
 
-/// A checkpoint's Change, as [`index`] records it.
 fn checkpoint_change(
     domain: &str,
     known: &Known,
@@ -1180,50 +973,52 @@ fn checkpoint_change(
     execution: Option<&String>,
     found: &Found,
 ) -> ProvChangeInput {
-    let logged = execution.and_then(|execution| facts.executions.get(execution));
+    let logged = execution.and_then(|e| facts.executions.get(e));
     let landing_task = found.landing_task(v2_commits);
-    let fallback_agent = match found {
+    let fallback = match found {
         Found::Branch { branch, .. } => Some(branch_agent(branch).to_string()),
         _ => landing_task
-            .and_then(|task| facts.tasks.get(&task))
-            .map(|task| task.agent_id.clone()),
+            .and_then(|t| facts.tasks.get(&t))
+            .map(|t| t.agent_id.clone()),
     };
-    let (agent, attributed) = match logged {
-        Some(agent) => (agent.clone(), ProvAttributionSource::Host),
-        None => (
-            fallback_agent.unwrap_or_else(|| UNKNOWN_AGENT.to_string()),
-            ProvAttributionSource::Inferred,
-        ),
-    };
+    let (agent, attributed) = logged.map_or_else(
+        || {
+            (
+                fallback.unwrap_or_else(|| UNKNOWN_AGENT.to_string()),
+                ProvAttributionSource::Inferred,
+            )
+        },
+        |a| (a.clone(), ProvAttributionSource::Host),
+    );
     let task = landing_task.or_else(|| facts.task_at(&agent, commit.at_ms));
     let key = match (task, found) {
-        (Some(task), _) => edit_task_key(task),
+        (Some(t), _) => edit_task_key(t),
         (None, Found::Branch { branch, merge_base }) => edit_branch_key(branch, merge_base),
-        (None, Found::Merge { merge_base, .. }) => {
-            let branch = if agent == UNKNOWN_AGENT {
+        (None, Found::Merge { merge_base, .. }) => edit_branch_key(
+            &if agent == UNKNOWN_AGENT {
                 UNKNOWN_AGENT.to_string()
             } else {
                 format!("spawn/{agent}")
-            };
-            edit_branch_key(&branch, merge_base)
-        }
+            },
+            merge_base,
+        ),
         (None, Found::FirstParent) => edit_branch_key(
             "main",
             commit.parents.first().map_or(EMPTY_TREE, String::as_str),
         ),
     };
-    let change_id = change_id(domain, &key);
-    let facts_of_task = task.and_then(|task| facts.tasks.get(&task));
+    let cid = change_id(domain, &key);
+    let tf = task.and_then(|t| facts.tasks.get(&t));
     ProvChangeInput {
-        rev: known.next_rev(&change_id),
-        change_id,
+        rev: known.next_rev(&cid),
+        change_id: cid,
         kind: ProvChangeKind::Edit,
         domain: domain.to_string(),
         agent_id: agent,
         execution_id: execution.cloned(),
         task_id: task,
-        preset_id: facts_of_task.and_then(|task| task.preset_id.clone()),
-        model_label: facts_of_task.and_then(|task| task.model_label.clone()),
+        preset_id: tf.and_then(|t| t.preset_id.clone()),
+        model_label: tf.and_then(|t| t.model_label.clone()),
         transcript_ref: None,
         attributed,
         base: git1(commit.parents.first().map_or(EMPTY_TREE, String::as_str)),
@@ -1233,31 +1028,30 @@ fn checkpoint_change(
     }
 }
 
-/// A first-parent commit's Change: a landing's `land`, else an `import`.
 fn main_change(
     domain: &str,
     known: &Known,
     facts: &Facts,
     commit: &CommitInfo,
-    trailers: &Trailers,
+    tr: &Trailers,
 ) -> ProvChangeInput {
     let base = git1(commit.parents.first().map_or(EMPTY_TREE, String::as_str));
-    let (kind, key, agent, attributed, boundary) = match trailers.task {
+    let (kind, key, agent, attributed, boundary) = match tr.task {
         Some(task) => {
-            let head = trailers
+            let head = tr
                 .head
                 .clone()
                 .or_else(|| commit.parents.get(1).cloned())
                 .unwrap_or_else(|| commit.id.clone());
-            let (agent, attributed) = match facts.tasks.get(&task) {
-                Some(facts) => (facts.agent_id.clone(), ProvAttributionSource::Host),
-                None => (UNKNOWN_AGENT.to_string(), ProvAttributionSource::Inferred),
-            };
+            let (agent, attr) = facts.tasks.get(&task).map_or_else(
+                || (UNKNOWN_AGENT.to_string(), ProvAttributionSource::Inferred),
+                |f| (f.agent_id.clone(), ProvAttributionSource::Host),
+            );
             (
                 ProvChangeKind::Land,
                 land_key(task, &head),
                 agent,
-                attributed,
+                attr,
                 ProvBoundary::Land,
             )
         }
@@ -1269,18 +1063,18 @@ fn main_change(
             ProvBoundary::Backfill,
         ),
     };
-    let change_id = change_id(domain, &key);
-    let task = trailers.task.and_then(|task| facts.tasks.get(&task));
+    let cid = change_id(domain, &key);
+    let tf = tr.task.and_then(|t| facts.tasks.get(&t));
     ProvChangeInput {
-        rev: known.next_rev(&change_id),
-        change_id,
+        rev: known.next_rev(&cid),
+        change_id: cid,
         kind,
         domain: domain.to_string(),
         agent_id: agent,
         execution_id: None,
-        task_id: trailers.task,
-        preset_id: task.and_then(|task| task.preset_id.clone()),
-        model_label: task.and_then(|task| task.model_label.clone()),
+        task_id: tr.task,
+        preset_id: tf.and_then(|t| t.preset_id.clone()),
+        model_label: tf.and_then(|t| t.model_label.clone()),
         transcript_ref: None,
         attributed,
         base,
@@ -1290,8 +1084,6 @@ fn main_change(
     }
 }
 
-/// Structured provenance fields deterministically extracted from a canonical [`CommitV2`]
-/// without any message or trailer text parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommitV2ProvenanceFacts {
     pub(crate) kind: ProvChangeKind,
@@ -1306,23 +1098,21 @@ pub(crate) struct CommitV2ProvenanceFacts {
     pub(crate) at_ms: i64,
 }
 
-fn project_commit_v2_origin(
-    origin: CommitOrigin,
-) -> (ProvChangeKind, ProvBoundary, ProvAttributionSource) {
-    match origin {
-        CommitOrigin::Work { change, boundary } => {
-            let kind = match change {
+pub(crate) fn project_commit_v2_facts(commit: &CommitV2) -> CommitV2ProvenanceFacts {
+    let (kind, boundary, attributed) = match commit.intent.origin {
+        CommitOrigin::Work { change, boundary } => (
+            match change {
                 WorkChange::Edit => ProvChangeKind::Edit,
                 WorkChange::Derive => ProvChangeKind::Derive,
                 WorkChange::Revert => ProvChangeKind::Revert,
-            };
-            let prov_boundary = match boundary {
+            },
+            match boundary {
                 WorkBoundary::Checkpoint => ProvBoundary::Checkpoint,
                 WorkBoundary::Submit => ProvBoundary::Submit,
                 WorkBoundary::Job => ProvBoundary::Job,
-            };
-            (kind, prov_boundary, ProvAttributionSource::Host)
-        }
+            },
+            ProvAttributionSource::Host,
+        ),
         CommitOrigin::Land {} => (
             ProvChangeKind::Land,
             ProvBoundary::Land,
@@ -1333,13 +1123,7 @@ fn project_commit_v2_origin(
             ProvBoundary::Backfill,
             ProvAttributionSource::Imported,
         ),
-    }
-}
-
-/// Purely project a canonical [`CommitV2`] into [`CommitV2ProvenanceFacts`], matching all
-/// 11 [`CommitOrigin`] variants and all 3 [`CommitActor`] variants with zero text scraping.
-pub(crate) fn project_commit_v2_facts(commit: &CommitV2) -> CommitV2ProvenanceFacts {
-    let (kind, boundary, attributed) = project_commit_v2_origin(commit.intent.origin);
+    };
     let (agent_id, execution_id, model_label, preset_id) = match &commit.actor {
         CommitActor::Agent {
             id,
@@ -1368,17 +1152,16 @@ pub(crate) fn project_commit_v2_facts(commit: &CommitV2) -> CommitV2ProvenanceFa
     }
 }
 
-/// Derive a deterministic `change_id` solely from structured [`CommitV2`] fields.
 pub(crate) fn commit_v2_change_id(
     domain: &str,
     commit_digest: &CasDigest,
     commit: &CommitV2,
 ) -> String {
     let key = match (commit.intent.origin, commit.intent.task_id) {
-        (CommitOrigin::Land {}, Some(task)) => {
-            let head = commit.parents.get(1).unwrap_or(commit_digest).to_string();
-            land_key(task, &head)
-        }
+        (CommitOrigin::Land {}, Some(task)) => land_key(
+            task,
+            &commit.parents.get(1).unwrap_or(commit_digest).to_string(),
+        ),
         (CommitOrigin::Import {}, _) => import_key(&commit_digest.to_string()),
         (
             CommitOrigin::Work {
@@ -1402,8 +1185,6 @@ pub(crate) fn commit_v2_change_id(
     change_id(domain, &key)
 }
 
-/// Purely construct a [`ProvChangeInput`] from `(commit_digest, commit)` with optional
-/// `base_override` / `result_override` identifiers (e.g. `git1(...)` on Git-border paths).
 pub(crate) fn project_commit_v2_change(
     domain: &str,
     commit_digest: &CasDigest,
@@ -1412,8 +1193,7 @@ pub(crate) fn project_commit_v2_change(
     base_override: Option<&str>,
     result_override: Option<&str>,
 ) -> ProvChangeInput {
-    let facts = project_commit_v2_facts(commit);
-    let cid = commit_v2_change_id(domain, commit_digest, commit);
+    let f = project_commit_v2_facts(commit);
     let base = base_override.map_or_else(
         || {
             commit
@@ -1427,45 +1207,42 @@ pub(crate) fn project_commit_v2_change(
     );
     let result = result_override.map_or_else(|| commit_digest.to_string(), str::to_string);
     ProvChangeInput {
-        change_id: cid,
+        change_id: commit_v2_change_id(domain, commit_digest, commit),
         rev,
-        kind: facts.kind,
+        kind: f.kind,
         domain: domain.to_string(),
-        agent_id: facts.agent_id,
-        execution_id: facts.execution_id,
-        task_id: facts.task_id,
-        preset_id: facts.preset_id,
-        model_label: facts.model_label,
-        transcript_ref: facts.transcript_ref,
-        attributed: facts.attributed,
+        agent_id: f.agent_id,
+        execution_id: f.execution_id,
+        task_id: f.task_id,
+        preset_id: f.preset_id,
+        model_label: f.model_label,
+        transcript_ref: f.transcript_ref,
+        attributed: f.attributed,
         base,
         result,
-        boundary: facts.boundary,
-        at_ms: facts.at_ms,
+        boundary: f.boundary,
+        at_ms: f.at_ms,
     }
 }
 
 fn open_existing_d6_cas(path: &Path) -> Result<Option<CasStore>, String> {
     match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(format!("inspect D6 CAS at {}: {err}", path.display()));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect D6 CAS at {}: {e}", path.display())),
+        Ok(m) if !m.is_dir() => {
+            return Err(format!("D6 CAS path {} is not a directory", path.display()));
         }
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return Err(format!("D6 CAS path {} is not a directory", path.display()));
-            }
-        }
+        Ok(_) => {}
     }
     let marker = path.join(CAS_MARKER);
     match std::fs::symlink_metadata(&marker) {
-        Err(err) => {
+        Err(e) => {
             return Err(format!(
-                "invalid D6 CAS store at {} (missing or unreadable {CAS_MARKER}: {err})",
+                "invalid D6 CAS store at {} (missing or unreadable {CAS_MARKER}: {e})",
                 path.display()
             ));
         }
-        Ok(meta) if !meta.is_file() => {
+        Ok(m) if !m.is_file() => {
             return Err(format!(
                 "invalid D6 CAS marker at {}: not a regular file",
                 marker.display()
@@ -1475,21 +1252,7 @@ fn open_existing_d6_cas(path: &Path) -> Result<Option<CasStore>, String> {
     }
     CasStore::open(path)
         .map(Some)
-        .map_err(|err| format!("open D6 CAS at {}: {err}", path.display()))
-}
-
-fn resolve_d6_cas_dir_for_index(
-    root: Option<&Path>,
-    d6_cfg: &crate::config::D6RuntimeConfig,
-    configured: crate::config::WorkspaceBackend,
-) -> Option<std::path::PathBuf> {
-    if let Some(dir) = &d6_cfg.cas_dir {
-        return Some(dir.clone());
-    }
-    let root = root?;
-    match configured {
-        crate::config::WorkspaceBackend::D6 => Some(d6_cfg.effective_cas_dir(root)),
-    }
+        .map_err(|e| format!("open D6 CAS at {}: {e}", path.display()))
 }
 
 fn open_d6_cas_with_config(
@@ -1497,24 +1260,14 @@ fn open_d6_cas_with_config(
     d6_cfg: &crate::config::D6RuntimeConfig,
     configured: crate::config::WorkspaceBackend,
 ) -> Result<Option<CasStore>, String> {
-    let Some(cas_dir) = resolve_d6_cas_dir_for_index(root, d6_cfg, configured) else {
-        return Ok(None);
+    let cas_dir = if let Some(dir) = &d6_cfg.cas_dir {
+        Some(dir.clone())
+    } else {
+        root.map(|r| match configured {
+            crate::config::WorkspaceBackend::D6 => d6_cfg.effective_cas_dir(r),
+        })
     };
-    open_existing_d6_cas(&cas_dir)
-}
-
-fn env_d6_resolution() -> Result<
-    (
-        crate::config::D6RuntimeConfig,
-        crate::config::WorkspaceBackend,
-    ),
-    String,
-> {
-    let d6_cfg = crate::config::D6RuntimeConfig::from_env()?;
-    let configured = crate::config::workspace_backend(
-        crate::config::env_value("SPAWN_WORKSPACE_BACKEND").as_deref(),
-    )?;
-    Ok((d6_cfg, configured))
+    cas_dir.map_or(Ok(None), |d| open_existing_d6_cas(&d))
 }
 
 fn lookup_commit_v2(
@@ -1524,27 +1277,27 @@ fn lookup_commit_v2(
 ) -> Result<Option<(CasDigest, CommitV2)>, String> {
     let Some(row) = store
         .get_snapshot_by_oid(git_oid)
-        .map_err(|error| format!("lookup D6 snapshot for commit {git_oid}: {error}"))?
+        .map_err(|e| format!("lookup D6 snapshot for commit {git_oid}: {e}"))?
     else {
         return Ok(None);
     };
-    let Some(cas) = cas else {
-        return Err(format!(
+    let cas = cas.ok_or_else(|| {
+        format!(
             "D6 snapshot {} exists for commit {git_oid}, but D6 CAS is unavailable (pass --root or set SPAWN_D6_CAS_DIR)",
             row.id
-        ));
-    };
-    let digest = CasDigest::parse(&row.id).map_err(|error| {
+        )
+    })?;
+    let digest = CasDigest::parse(&row.id).map_err(|e| {
         format!(
-            "invalid D6 snapshot digest {:?} for commit {git_oid}: {error}",
+            "invalid D6 snapshot digest {:?} for commit {git_oid}: {e}",
             row.id
         )
     })?;
     match cas
         .get_commit_object(&digest)
-        .map_err(|error| format!("read D6 commit object {digest} for commit {git_oid}: {error}"))?
+        .map_err(|e| format!("read D6 commit object {digest} for commit {git_oid}: {e}"))?
     {
-        CommitObject::V2(commit) => Ok(Some((digest, commit))),
+        CommitObject::V2(c) => Ok(Some((digest, c))),
         CommitObject::V1(_) => Ok(None),
     }
 }
@@ -1554,8 +1307,7 @@ fn load_commit_v2_map(
     cas: Option<&CasStore>,
     items: &[Item],
 ) -> Result<HashMap<String, (CasDigest, CommitV2)>, String> {
-    let mut out = HashMap::new();
-    let mut seen: HashSet<&str> = HashSet::new();
+    let (mut out, mut seen) = (HashMap::new(), HashSet::new());
     for item in items {
         let (commit_oid, merge_oid) = match item {
             Item::Checkpoint {
@@ -1585,8 +1337,7 @@ fn commit_v2_for_item(
     commit: &CommitInfo,
 ) -> Option<ProvChangeInput> {
     let (digest, v2) = v2_commits.get(&commit.id)?;
-    let cid = commit_v2_change_id(domain, digest, v2);
-    let rev = known.next_rev(&cid);
+    let rev = known.next_rev(&commit_v2_change_id(domain, digest, v2));
     let base = git1(commit.parents.first().map_or(EMPTY_TREE, String::as_str));
     let result = git1(&commit.id);
     Some(project_commit_v2_change(
@@ -1599,10 +1350,6 @@ fn commit_v2_for_item(
     ))
 }
 
-/// A merge's `includes` edges and its entries' origins: one edge for each
-/// Change that holds one of its `checkpoints`, and for each entry the last
-/// of those checkpoints (in the walk's order) whose entry for the path has
-/// the same `after`.
 fn includes(
     store: &PostgresStore,
     known: &mut Known,
@@ -1611,72 +1358,51 @@ fn includes(
 ) -> Result<Vec<ProvEdgeInput>, String> {
     let rows: Vec<i64> = checkpoints
         .iter()
-        .filter_map(|commit| known.results.get(&git1(commit)).copied())
+        .filter_map(|c| known.results.get(&git1(c)).copied())
         .collect();
     let missing: Vec<i64> = rows
         .iter()
         .copied()
-        .filter(|row| !known.entries.contains_key(row))
+        .filter(|r| !known.entries.contains_key(r))
         .collect();
     if !missing.is_empty() {
-        for entry in store
-            .prov_entries_of(&missing)
-            .map_err(|error| error.to_string())?
-        {
+        for e in store.prov_entries_of(&missing).map_err(|e| e.to_string())? {
             known
                 .entries
-                .entry(entry.change)
+                .entry(e.change)
                 .or_default()
-                .push((entry.path, entry.after));
+                .push((e.path, e.after));
         }
-        for row in missing {
-            known.entries.entry(row).or_default();
+        for r in missing {
+            known.entries.entry(r).or_default();
         }
     }
     let mut origin: HashMap<(&str, Option<&str>), i64> = HashMap::new();
-    for row in &rows {
-        for (path, after) in &known.entries[row] {
-            origin.insert((path.as_str(), after.as_deref()), *row);
+    for r in &rows {
+        for (p, after) in &known.entries[r] {
+            origin.insert((p.as_str(), after.as_deref()), *r);
         }
     }
-    for entry in entries.iter_mut() {
-        if entry.after.is_some() && entry.class != ProvEntryClass::Tree {
-            entry.origin = origin
-                .get(&(entry.path.as_str(), entry.after.as_deref()))
-                .copied();
+    for e in entries.iter_mut() {
+        if e.after.is_some() && e.class != ProvEntryClass::Tree {
+            e.origin = origin.get(&(e.path.as_str(), e.after.as_deref())).copied();
         }
     }
-    let change_ids: BTreeSet<&String> = rows
+    let cids: BTreeSet<&String> = rows
         .iter()
-        .filter_map(|row| known.change_ids.get(row))
+        .filter_map(|r| known.change_ids.get(r))
         .collect();
-    Ok(change_ids
+    Ok(cids
         .into_iter()
-        .map(|change_id| ProvEdgeInput {
+        .map(|cid| ProvEdgeInput {
             kind: ProvEdgeKind::Includes,
-            dst: change_id.clone(),
+            dst: cid.clone(),
             detail: json!({"select": "all"}),
             at_ms: None,
         })
         .collect())
 }
 
-/// The `supersedes` edges of task `task`'s landing `commit` (PV4), from the
-/// directives of the dispatcher's brief of `task` ([`directives`]), never
-/// from anything an agent wrote. One edge for each `land` Change of the
-/// task a directive names in `domain` (its `change_id`), with the detail
-/// `{reason, evidence, target_task}`:
-/// - `reverts: task N`: `reason: "defect"`, evidence [`EVIDENCE_LEVEL1`]
-///   when the landing restores N's paths ([`restores`]), else
-///   [`EVIDENCE_UNVERIFIED`];
-/// - `fixes: task N`: `reason: "defect"`, evidence [`EVIDENCE_FIXES`];
-/// - `supersedes: task N (<reason>)`: that reason, evidence
-///   [`EVIDENCE_SUPERSEDES`].
-///
-/// A directive that names the task itself, or a task with no `land`
-/// Change in the domain, writes nothing. The edges depend on the store's
-/// rows of earlier landings and on the repository alone, so the hook and
-/// the indexer write the same.
 fn supersedes(
     store: &PostgresStore,
     repo: &mut Repo,
@@ -1686,7 +1412,6 @@ fn supersedes(
     commit: &str,
     entries: &[ProvEntryInput],
 ) -> Result<Vec<ProvEdgeInput>, String> {
-    let error = |error: spawn_core::port::StoreError| error.to_string();
     let Some(brief) = facts.briefs.get(&task) else {
         return Ok(Vec::new());
     };
@@ -1697,33 +1422,30 @@ fn supersedes(
         }
         let lands: Vec<ProvChangeRecord> = store
             .prov_changes_for_task(target)
-            .map_err(error)?
+            .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|change| change.kind == ProvChangeKind::Land && change.domain == domain)
+            .filter(|c| c.kind == ProvChangeKind::Land && c.domain == domain)
             .collect();
         if lands.is_empty() {
             continue;
         }
         let (reason, evidence) = match kind {
-            DirectiveKind::Reverts => {
-                let restored = restores(store, repo, &lands, commit, entries)?;
-                (
-                    REASON_DEFECT,
-                    if restored {
-                        EVIDENCE_LEVEL1
-                    } else {
-                        EVIDENCE_UNVERIFIED
-                    },
-                )
-            }
+            DirectiveKind::Reverts => (
+                REASON_DEFECT,
+                if restores(store, repo, &lands, commit, entries)? {
+                    EVIDENCE_LEVEL1
+                } else {
+                    EVIDENCE_UNVERIFIED
+                },
+            ),
             DirectiveKind::Fixes => (REASON_DEFECT, EVIDENCE_FIXES),
-            DirectiveKind::Supersedes(reason) => (reason.as_str(), EVIDENCE_SUPERSEDES),
+            DirectiveKind::Supersedes(r) => (r.as_str(), EVIDENCE_SUPERSEDES),
         };
-        let change_ids: BTreeSet<&str> = lands.iter().map(|land| land.change_id.as_str()).collect();
-        for change_id in change_ids {
+        let cids: BTreeSet<&str> = lands.iter().map(|l| l.change_id.as_str()).collect();
+        for cid in cids {
             edges.push(ProvEdgeInput {
                 kind: ProvEdgeKind::Supersedes,
-                dst: change_id.to_string(),
+                dst: cid.to_string(),
                 detail: json!({"reason": reason, "evidence": evidence, "target_task": target}),
                 at_ms: None,
             });
@@ -1732,14 +1454,6 @@ fn supersedes(
     Ok(edges)
 }
 
-/// Whether the landing `commit` (its `entries`) restores the paths the
-/// `land` Changes `lands` of one task landed to their `before` digests
-/// (decisions B6, item 2, level 1): for every `content`, `mechanical` or
-/// `tree` path they touched, `commit` holds what the earliest of them found
-/// there (absent where it was absent), and the landing touched at least
-/// one of them. `generated` paths (`Cargo.lock`, the registry) are not
-/// asked: they are made again, not restored. A path stored quoted cannot
-/// be read back, and makes it unverified.
 fn restores(
     store: &PostgresStore,
     repo: &mut Repo,
@@ -1747,87 +1461,57 @@ fn restores(
     commit: &str,
     entries: &[ProvEntryInput],
 ) -> Result<bool, String> {
-    let mut ids: Vec<i64> = lands.iter().map(|land| land.id).collect();
+    let mut ids: Vec<i64> = lands.iter().map(|l| l.id).collect();
     ids.sort_unstable();
     let mut before: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for entry in store
-        .prov_entries_of(&ids)
-        .map_err(|error| error.to_string())?
-    {
-        if entry.class == ProvEntryClass::Generated {
-            continue;
+    for e in store.prov_entries_of(&ids).map_err(|e| e.to_string())? {
+        if e.class != ProvEntryClass::Generated {
+            before.entry(e.path).or_insert(e.before);
         }
-        // `prov_entries_of` is by change, so the earliest land comes first.
-        before.entry(entry.path).or_insert(entry.before);
     }
-    if before.is_empty() {
-        return Ok(false);
-    }
-    let touched: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    if !touches_any(before.keys().map(String::as_str), &touched) {
+    let touched: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    if before.is_empty() || !touches_any(before.keys().map(String::as_str), &touched) {
         return Ok(false);
     }
     for (path, digest) in &before {
-        if path.starts_with('"') {
-            return Ok(false);
-        }
-        let now = repo.object_at(commit, path)?.map(|oid| git1(&oid));
-        if &now != digest {
+        if path.starts_with('"') || &repo.object_at(commit, path)?.map(|o| git1(&o)) != digest {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Whether one of the paths `landed` (a task's entries) is one of the
-/// paths `touched` (a landing's entries), where either side may be folded
-/// (a `tree` row is a top-level directory, [`FOLD_OVER`]): the same path;
-/// a landed file under a folded touched directory; or a landed folded
-/// directory over a touched file. Folding is by top-level directory only,
-/// so comparing each path's top-level directory is exact.
 pub(crate) fn touches_any<'a>(landed: impl IntoIterator<Item = &'a str>, touched: &[&str]) -> bool {
-    fn top(path: &str) -> &str {
-        path.split_once('/').map_or(path, |(top, _)| top)
-    }
+    let top = |p: &'a str| p.split_once('/').map_or(p, |(t, _)| t);
     let paths: HashSet<&str> = touched.iter().copied().collect();
     let tops: HashSet<&str> = touched
         .iter()
-        .filter(|path| path.contains('/'))
-        .map(|path| top(path))
+        .filter(|p| p.contains('/'))
+        .map(|p| p.split_once('/').map_or(*p, |(t, _)| t))
         .collect();
-    landed.into_iter().any(|path| {
-        paths.contains(path)
-            || (path.contains('/') && paths.contains(top(path)))
-            || (!path.contains('/') && tops.contains(path))
+    landed.into_iter().any(|p| {
+        paths.contains(p)
+            || (p.contains('/') && paths.contains(top(p)))
+            || (!p.contains('/') && tops.contains(p))
     })
 }
 
-/// The entries of the files over the cap (decision D6) that the workspace
-/// of `agent` left out, as `<root>/.oversized/<agent>` records them
-/// ([`spawn_host::workspace_rules::oversized_record`]): one `content` entry for each
-/// file recorded with its digest, `after` its `sha256:` digest, `size` its
-/// bytes, no `before` (git never held it) and no origin. A path the
-/// landing's own entries hold, or one recorded without a digest (a record
-/// written before PV4), is left out.
 pub(crate) fn oversized_entries(
     root: &Path,
     agent: &str,
     entries: &[ProvEntryInput],
 ) -> Vec<ProvEntryInput> {
-    let taken: HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    let taken: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     spawn_host::workspace_rules::oversized_record(root, agent)
         .into_iter()
-        .filter_map(|file| {
-            let digest = file.digest?;
-            let path = stored_path(file.path.as_bytes());
-            if taken.contains(path.as_str()) {
-                return None;
-            }
-            Some(ProvEntryInput {
+        .filter_map(|f| {
+            let digest = f.digest?;
+            let path = stored_path(f.path.as_bytes());
+            (!taken.contains(path.as_str())).then(|| ProvEntryInput {
                 path,
                 before: None,
                 after: Some(digest),
-                size: i64::try_from(file.size).ok(),
+                size: i64::try_from(f.size).ok(),
                 class: ProvEntryClass::Content,
                 origin: None,
             })
@@ -1835,9 +1519,6 @@ pub(crate) fn oversized_entries(
         .collect()
 }
 
-/// Index `repo`'s history into `domain`: everything not recorded yet, in
-/// the walk's order (module doc), with no workspace root
-/// ([`index_with`]). Returns what it recorded.
 #[cfg(test)]
 pub(crate) fn index(
     store: &PostgresStore,
@@ -1847,17 +1528,16 @@ pub(crate) fn index(
     index_with(store, repo, domain, None)
 }
 
-/// [`index`], with the workspace root `root` whose `.oversized` records
-/// add the files over the cap to the landing that is main's newest commit
-/// ([`oversized_entries`]): the record is the workspace as it is now, so it
-/// is true of that landing alone. `None`: no such entries.
 pub(crate) fn index_with(
     store: &PostgresStore,
     repo: &mut Repo,
     domain: &str,
     root: Option<&Path>,
 ) -> Result<Summary, String> {
-    let (d6_cfg, configured) = env_d6_resolution()?;
+    let d6_cfg = crate::config::D6RuntimeConfig::from_env()?;
+    let configured = crate::config::workspace_backend(
+        crate::config::env_value("SPAWN_WORKSPACE_BACKEND").as_deref(),
+    )?;
     index_with_d6_config(store, repo, domain, root, &d6_cfg, configured)
 }
 
@@ -1927,7 +1607,7 @@ fn index_with_d6_config(
                     )?);
                     if let Some(root) = root
                         && tip.as_deref() == Some(commit.id.as_str())
-                        && let Some(agent) = facts.tasks.get(&task).map(|task| &task.agent_id)
+                        && let Some(agent) = facts.tasks.get(&task).map(|t| &t.agent_id)
                     {
                         let more = oversized_entries(root, agent, &entries);
                         if !more.is_empty() {
@@ -1945,9 +1625,9 @@ fn index_with_d6_config(
         };
         let id = store
             .record_change(&change, &entries, &edges)
-            .map_err(|error| {
+            .map_err(|e| {
                 format!(
-                    "record {} rev {} ({}): {error}",
+                    "record {} rev {} ({}): {e}",
                     change.change_id, change.rev, change.result
                 )
             })?;

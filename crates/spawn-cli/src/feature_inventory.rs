@@ -1,19 +1,14 @@
-//! IO adapter, CLI subcommand (`spawn features`), and HTTP payload builders
-//! for feature-map file coverage and one-click unassociated-file ("野文件")
-//! scanning, and the read-only code graph (`spawn features graph`) that
-//! checks the registry's `depends_on` against the code.
-//!
-//! All pure coverage/consistency logic lives in
-//! [`spawn_core::feature_coverage`]. This module performs bounded filesystem
-//! walking, git index querying, and atomic registry persistence.
+//! IO adapter, CLI subcommand (`spawn features`), HTTP payload builders for
+//! feature-map coverage/unassociated-file scanning, and read-only code graph.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
     AssociationUpdate, BoundaryPolicy, CompiledBoundary, FeatureKind, FeatureNode,
@@ -23,40 +18,14 @@ use spawn_core::feature_coverage::{
 };
 use spawn_core::feature_deps::{
     self, CodeGraph, Diagnostic, DiagnosticCode, FeatureEdge, FeatureIndex, FileEdge, Finding,
-    PurityReport, Scope, TruthCounts, TruthPolicy, TruthReport,
+    PurityReport, Scope, TruthCounts, TruthPolicy,
 };
 use spawn_core::server_error::now_ms;
 
-/// Default registry path relative to the project root.
-pub const DEFAULT_REGISTRY_REL: &str = "docs/feature-map/registry.json";
-
-/// Resolve the default project root from `SPAWN_FEATURE_ROOT` or current
-/// working directory.
-pub fn default_root() -> PathBuf {
-    if let Some(root) = crate::config::feature_root_override() {
-        return root;
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-/// Resolve the default registry path from `SPAWN_FEATURE_REGISTRY` or
-/// `<root>/docs/feature-map/registry.json`.
-pub fn default_registry_path(root: &Path) -> PathBuf {
-    if let Some(registry) = crate::config::feature_registry_override() {
-        return registry;
-    }
-    root.join(DEFAULT_REGISTRY_REL)
-}
-
-/// `path` with its `.` and `..` segments resolved lexically (a `..` drops
-/// the segment before it; one past the root stays at the root; a relative
-/// path keeps its leading `..`). An empty result is `.`. Only for a path
-/// nothing of which exists ([`real_registry_path`]): on disk a `..` after a
-/// symlink leaves the link's target, not the link's directory.
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
+    for c in path.components() {
+        match c {
             Component::CurDir => {}
             Component::ParentDir => match normal.components().next_back() {
                 Some(Component::Normal(_)) => {
@@ -75,745 +44,26 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     }
 }
 
-/// Where `registry` really is: the filesystem's canonical path when it
-/// exists, else its canonical parent joined with its file name, else (when
-/// neither exists) its lexical normalization. Only for finding the project
-/// root: the registry itself is always opened and saved at the path as
-/// configured.
-fn real_registry_path(registry: &Path) -> PathBuf {
-    if let Ok(real) = fs::canonicalize(registry) {
-        return real;
-    }
-    if let (Some(parent), Some(name)) = (registry.parent(), registry.file_name()) {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(real) = fs::canonicalize(parent) {
-            return real.join(name);
+macro_rules! ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(format!($($arg)+));
         }
-    }
-    normalize_lexically(registry)
-}
-
-/// The project root a mission's `--features` registry file belongs to,
-/// from where the file really is ([`real_registry_path`]): the directory
-/// holding `docs/feature-map/registry.json` when the file sits at that
-/// conventional place, else the nearest ancestor that is a repository root
-/// (holds `.git`), else the registry's own directory.
-pub fn project_root_for_registry(registry: &Path) -> PathBuf {
-    let registry = real_registry_path(registry);
-    let registry = registry.as_path();
-    let conventional: PathBuf = DEFAULT_REGISTRY_REL.split('/').collect();
-    if registry.ends_with(&conventional) {
-        let depth = conventional.components().count();
-        if let Some(root) = registry.ancestors().nth(depth) {
-            return if root.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                root.to_path_buf()
-            };
-        }
-    }
-    let parent = registry
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    parent
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(parent)
-        .to_path_buf()
-}
-
-/// Load and parse a [`FeatureRegistry`] JSON file.
-pub fn load_registry(path: &Path) -> Result<FeatureRegistry, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|error| format!("read feature registry {}: {error}", path.display()))?;
-    let registry: FeatureRegistry = serde_json::from_str(&raw)
-        .map_err(|error| format!("parse feature registry {}: {error}", path.display()))?;
-    if registry.schema_version != SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported feature registry schema_version {} in {} (expected {SCHEMA_VERSION})",
-            registry.schema_version,
-            path.display()
-        ));
-    }
-    Ok(registry)
-}
-
-fn write_text_atomic(
-    path: &Path,
-    payload: &str,
-    unix_mode: Option<u32>,
-    kind: &str,
-) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create {kind} dir {}: {error}", parent.display()))?;
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-
-    let write_res = (|| -> Result<(), String> {
-        let mut file = File::create(&tmp_path)
-            .map_err(|error| format!("create temp {kind} {}: {error}", tmp_path.display()))?;
-        file.write_all(payload.as_bytes())
-            .map_err(|error| format!("write temp {kind} {}: {error}", tmp_path.display()))?;
-        if let Some(mode) = unix_mode {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(mode))
-                    .map_err(|error| {
-                        format!("chmod temp {kind} {}: {error}", tmp_path.display())
-                    })?;
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-        }
-        file.sync_all()
-            .map_err(|error| format!("sync temp {kind} {}: {error}", tmp_path.display()))?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(|error| {
-            format!(
-                "rename temp {kind} {} -> {}: {error}",
-                tmp_path.display(),
-                path.display()
-            )
-        })
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-/// Atomically persist a [`FeatureRegistry`] via sibling temp file + `sync_all`
-/// + `rename`.
-pub fn save_registry_atomic(path: &Path, registry: &FeatureRegistry) -> Result<(), String> {
-    let mut payload = serde_json::to_string_pretty(registry)
-        .map_err(|error| format!("serialize feature registry: {error}"))?;
-    payload.push('\n');
-    write_text_atomic(path, &payload, None, "registry")
-}
-
-/// Whether the feature registry can be saved in place by
-/// [`save_registry_atomic`], probed against the real filesystem.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistryWritability {
-    /// `true` when both the registry file (if present) and the directory that
-    /// holds it accept writes.
-    pub writable: bool,
-    /// Human-readable explanation when `writable` is `false`.
-    pub read_only_reason: Option<String>,
-}
-
-/// Probe whether `registry_path` can be atomically rewritten.
-///
-/// An atomic save creates a sibling temp file and renames it over the
-/// registry, so the parent directory must accept new files; the registry
-/// file itself must also be writable (a deployed controller tree is made
-/// read-only with `chmod a-w` on every file and directory). The probe opens
-/// the registry for writing without truncating it and creates then removes a
-/// uniquely named probe file beside it: it never changes the registry.
-pub fn probe_registry_writable(registry_path: &Path) -> RegistryWritability {
-    let read_only = |reason: String| RegistryWritability {
-        writable: false,
-        read_only_reason: Some(reason),
     };
-    if registry_path.exists()
-        && let Err(error) = OpenOptions::new().write(true).open(registry_path)
-    {
-        return read_only(format!(
-            "the feature registry {} is read-only ({}); this looks like a deployed controller \
-             tree, so associations cannot be saved here: associate files in a writable \
-             checkout and deploy again",
-            registry_path.display(),
-            error.kind()
-        ));
-    }
-    // The nearest existing directory that will hold the registry (a save
-    // creates missing parents first).
-    let mut dir = match registry_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    while !dir.is_dir() {
-        match dir.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => dir = parent.to_path_buf(),
-            _ => {
-                dir = PathBuf::from(".");
-                break;
-            }
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let probe = dir.join(format!(
-        // `.tmp` keeps a concurrent scan from ever listing it as a wild file.
-        ".registry-write-probe.{}.{nanos}.tmp",
-        std::process::id()
-    ));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            RegistryWritability {
-                writable: true,
-                read_only_reason: None,
-            }
-        }
-        Err(error) => read_only(format!(
-            "the directory {} holding the feature registry is read-only ({}), and an atomic \
-             save needs to create a temp file beside the registry; this looks like a deployed \
-             controller tree, so associations cannot be saved here: associate files in a \
-             writable checkout and deploy again",
-            dir.display(),
-            error.kind()
-        )),
-    }
 }
 
-/// Query git-tracked files inside `root`, if `root` is inside a git working
-/// tree. Non-git fixture directories (and git-archive exports) return an empty
-/// tracked set without panicking.
-fn git_tracked_files(root: &Path) -> BTreeSet<String> {
-    let output = crate::sources::controller_git()
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z"])
-        .output();
-    let Ok(output) = output else {
-        return BTreeSet::new();
-    };
-    if !output.status.success() {
-        return BTreeSet::new();
-    }
-    output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|slice| !slice.is_empty())
-        .filter_map(|slice| std::str::from_utf8(slice).ok())
-        .map(|s| s.replace('\\', "/"))
-        .collect()
-}
-
-/// Walk ONLY inside `root` without following symlinks, refusing any symlink
-/// that escapes `root`, and never reading contents of excluded or secret files.
-pub fn collect_inventory(
-    root: &Path,
-    boundary: &BoundaryPolicy,
-) -> Result<Vec<InventoryEntry>, String> {
-    let canonical_root = fs::canonicalize(root)
-        .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
-    if !canonical_root.is_dir() {
-        return Err(format!(
-            "project root {} is not a directory",
-            canonical_root.display()
-        ));
-    }
-
-    let tracked = git_tracked_files(&canonical_root);
-    let compiled_boundary = CompiledBoundary::new(boundary);
-    let mut entries = Vec::new();
-    walk_dir(
-        &canonical_root,
-        &canonical_root,
-        "",
-        &compiled_boundary,
-        &tracked,
-        &mut entries,
-    )?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
-}
-
-fn walk_dir(
-    canonical_root: &Path,
-    dir: &Path,
-    rel_prefix: &str,
-    boundary: &CompiledBoundary<'_>,
-    tracked: &BTreeSet<String>,
-    out: &mut Vec<InventoryEntry>,
-) -> Result<(), String> {
-    let read_dir =
-        fs::read_dir(dir).map_err(|error| format!("read directory {}: {error}", dir.display()))?;
-
-    let mut children: Vec<PathBuf> = Vec::new();
-    for item in read_dir {
-        let item = item.map_err(|error| format!("read entry in {}: {error}", dir.display()))?;
-        children.push(item.path());
-    }
-    children.sort();
-
-    for child_path in children {
-        let Some(name_os) = child_path.file_name() else {
-            continue;
-        };
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        let rel = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
-
-        let Ok(meta) = fs::symlink_metadata(&child_path) else {
-            continue;
-        };
-        let file_type = meta.file_type();
-
-        if file_type.is_symlink() {
-            // Never follow symlinks escaping the project root, and never crawl
-            // symlinked directories.
-            match fs::canonicalize(&child_path) {
-                Ok(resolved) => {
-                    if !resolved.starts_with(canonical_root) {
-                        continue;
-                    }
-                    if resolved.is_file() {
-                        let is_excluded = boundary.match_exclusion(&rel).is_some();
-                        out.push(InventoryEntry {
-                            path: rel.clone(),
-                            tracked: !is_excluded && tracked.contains(&rel),
-                            size_bytes: if is_excluded { 0 } else { meta.len() },
-                            sha256: None,
-                        });
-                    }
-                }
-                Err(_) => {
-                    // Broken symlink: record only if git-tracked (never traversed).
-                    if tracked.contains(&rel) {
-                        let is_excluded = boundary.match_exclusion(&rel).is_some();
-                        out.push(InventoryEntry {
-                            path: rel,
-                            tracked: !is_excluded,
-                            size_bytes: if is_excluded { 0 } else { meta.len() },
-                            sha256: None,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-
-        if file_type.is_dir() {
-            if boundary.match_directory_exclusion(&rel).is_some() {
-                // Report excluded subtrees (e.g. .git/, target/, node_modules/,
-                // secrets/, rsi/.gate-owner/) once without ever calling read_dir inside.
-                out.push(InventoryEntry {
-                    path: format!("{rel}/"),
-                    tracked: false,
-                    size_bytes: 0,
-                    sha256: None,
-                });
-                continue;
-            }
-            walk_dir(canonical_root, &child_path, &rel, boundary, tracked, out)?;
-            continue;
-        }
-
-        if file_type.is_file() {
-            let is_excluded = boundary.match_exclusion(&rel).is_some();
-            out.push(InventoryEntry {
-                path: rel.clone(),
-                tracked: !is_excluded && tracked.contains(&rel),
-                size_bytes: if is_excluded { 0 } else { meta.len() },
-                sha256: None,
-            });
-        }
-    }
-
-    Ok(())
-}
-
-/// Scan `root` against `registry` and return a complete [`ScanReport`].
-pub fn scan_project_root(root: &Path, registry: &FeatureRegistry) -> Result<ScanReport, String> {
-    let inventory = collect_inventory(root, &registry.boundary)?;
-    Ok(scan_coverage(registry, &inventory, now_ms()))
-}
-
-/// Associate `path` with `feature_ids`, save the updated registry atomically,
-/// and return both the [`AssociationUpdate`] and refreshed [`ScanReport`].
-pub fn associate_and_save(
-    root: &Path,
-    registry_path: &Path,
-    path: &str,
-    feature_ids: &[String],
-) -> Result<(AssociationUpdate, ScanReport), String> {
-    let mut registry = load_registry(registry_path)?;
-    let inventory = collect_inventory(root, &registry.boundary)?;
-    let update = associate_file(&mut registry, path, feature_ids, &inventory)?;
-    save_registry_atomic(registry_path, &registry)?;
-    let report = scan_coverage(&registry, &inventory, now_ms());
-    Ok((update, report))
-}
-
-/// Human-readable reason surfaced when serving a precomputed coverage snapshot.
+/// Default registry path relative to the project root.
+pub const DEFAULT_REGISTRY_REL: &str = "docs/feature-map/registry.json";
 pub(crate) const PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON: &str = "precomputed feature coverage \
     snapshot is read-only (control plane without local source checkout)";
-
-/// Maximum accepted size (16 MiB) for a precomputed coverage snapshot file.
 const MAX_COVERAGE_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+const CATCHALL_WORDS: &str = "misc miscellaneous other others catchall unclassified uncategorized unsorted leftover leftovers everything grabbag";
+const COMPANION_DIRS: &str =
+    "docs doc tests test rsi deploy scripts evals examples benches fixtures .github";
+const GRAPH_USAGE: &str = "usage: spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]";
+const PLAN_WAVES_USAGE: &str =
+    "usage: spawn features plan-waves [--root <dir>] [--registry <file>] [--json]";
 
-/// Serialized feature entry inside [`ApiCoveragePayload`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ApiCoverageFeature {
-    pub id: String,
-    pub title: String,
-    pub kind: FeatureKind,
-    pub parent: Option<String>,
-    pub summary: String,
-    pub status_note: Option<String>,
-    pub file_count: usize,
-    #[serde(default)]
-    pub relations: Vec<FeatureRelation>,
-    #[serde(default)]
-    pub provenance: FeatureProvenance,
-}
-
-/// Full JSON payload returned by `GET /api/features/coverage`,
-/// `POST /api/features/scan`, and `spawn features scan --snapshot`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ApiCoveragePayload {
-    pub root: String,
-    pub registry_path: String,
-    pub registry_writable: bool,
-    pub read_only_reason: Option<String>,
-    pub report: ScanReport,
-    pub features: Vec<ApiCoverageFeature>,
-    /// The release commit the snapshot was built from. Always present on
-    /// release snapshots built inside a git worktree; `None` for live
-    /// non-snapshot payloads and for snapshots built in a non-git scratch
-    /// directory. Skipped in serialization when `None`, so the live
-    /// `/api/features/coverage` byte shape is unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_head: Option<String>,
-    /// Lowercase 64-hex SHA-256 of the exact registry file bytes the
-    /// snapshot was scanned against. Always present on snapshots; `None`
-    /// on live payloads. Skipped when `None` for byte-shape stability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry_sha256: Option<String>,
-}
-
-/// Build the JSON payload served by `GET /api/features/coverage` and
-/// `POST /api/features/scan`.
-pub fn api_coverage_payload(root: &Path, registry_path: &Path) -> Result<Value, String> {
-    let registry = load_registry(registry_path)?;
-    let report = scan_project_root(root, &registry)?;
-    serialize_api_payload(&build_api_payload_struct(
-        &registry,
-        &report,
-        root,
-        registry_path,
-        probe_registry_writable(registry_path),
-    ))
-}
-
-/// Build a read-only precomputed [`ApiCoveragePayload`] directly from a live
-/// repo scan for release packaging (`spawn features scan --snapshot`).
-///
-/// The snapshot is bound to the exact registry bytes (their SHA-256) and,
-/// when `root` is a git worktree, to its HEAD commit. The release build
-/// writes the same two values into `feature-landings.json`, and the map
-/// refuses to read either artifact when the bindings disagree.
-pub fn api_coverage_snapshot_payload(
-    root: &Path,
-    registry_path: &Path,
-) -> Result<ApiCoveragePayload, String> {
-    let registry = load_registry(registry_path)?;
-    let report = scan_project_root(root, &registry)?;
-    let mut payload = build_api_payload_struct(
-        &registry,
-        &report,
-        root,
-        registry_path,
-        RegistryWritability {
-            writable: false,
-            read_only_reason: Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string()),
-        },
-    );
-    payload.registry_sha256 = Some(crate::feature_landings::sha256_file_hex(registry_path)?);
-    payload.snapshot_head = snapshot_head_for_root(root)?;
-    Ok(payload)
-}
-
-/// The HEAD commit of `root` when it is a git worktree, as a 40/64-hex id.
-/// Returns `Ok(None)` for a directory that is not inside a git repository
-/// (scratch unit-test fixtures); fails closed when git reports the
-/// directory is a worktree but HEAD cannot be read or is malformed.
-pub fn snapshot_head_for_root(root: &Path) -> Result<Option<String>, String> {
-    let head_output = crate::sources::controller_git()
-        .arg("-C")
-        .arg(root)
-        .arg("rev-parse")
-        .arg("HEAD")
-        .output()
-        .map_err(|error| format!("git rev-parse HEAD in {}: {error}", root.display()))?;
-    if head_output.status.success() {
-        let head = String::from_utf8_lossy(&head_output.stdout)
-            .trim()
-            .to_string();
-        if !crate::feature_landings::is_commit_id(&head) {
-            return Err(format!(
-                "git rev-parse HEAD in {} printed {head:?} where a commit id belongs",
-                root.display()
-            ));
-        }
-        return Ok(Some(head));
-    }
-    let inside_output = crate::sources::controller_git()
-        .arg("-C")
-        .arg(root)
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
-        .output()
-        .map_err(|error| {
-            format!(
-                "git rev-parse --is-inside-work-tree in {}: {error}",
-                root.display()
-            )
-        })?;
-    if inside_output.status.success()
-        && String::from_utf8_lossy(&inside_output.stdout).trim() == "true"
-    {
-        return Err(format!(
-            "git rev-parse HEAD in {} failed inside a git worktree: {}",
-            root.display(),
-            String::from_utf8_lossy(&head_output.stderr).trim()
-        ));
-    }
-    Ok(None)
-}
-
-/// Read and strictly validate an immutable precomputed coverage snapshot JSON
-/// from an already-opened file descriptor, without walking any source
-/// directory. Unconditionally marks the payload as non-writable.
-///
-/// `snapshot_path` is the logical path used in error messages; `file` is the
-/// descriptor the caller opened (the release binding opens the sibling
-/// through a pinned directory with `O_NOFOLLOW`). The exact metadata,
-/// 16 MiB cap, UTF-8 and schema/binding validation of [`load_coverage_snapshot`]
-/// is preserved here.
-pub(crate) fn load_coverage_snapshot_from_file(
-    file: File,
-    snapshot_path: &Path,
-) -> Result<ApiCoveragePayload, String> {
-    use std::io::Read as _;
-
-    let meta = file.metadata().map_err(|error| {
-        format!(
-            "stat coverage snapshot {}: {error}",
-            snapshot_path.display()
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(format!(
-            "coverage snapshot {} is not a regular file",
-            snapshot_path.display()
-        ));
-    }
-    if meta.len() == 0 {
-        return Err(format!(
-            "coverage snapshot {} is empty",
-            snapshot_path.display()
-        ));
-    }
-    if meta.len() > MAX_COVERAGE_SNAPSHOT_BYTES {
-        return Err(format!(
-            "coverage snapshot {} is {} bytes; maximum allowed is {MAX_COVERAGE_SNAPSHOT_BYTES}",
-            snapshot_path.display(),
-            meta.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_COVERAGE_SNAPSHOT_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            format!(
-                "read coverage snapshot {}: {error}",
-                snapshot_path.display()
-            )
-        })?;
-    if bytes.is_empty() {
-        return Err(format!(
-            "coverage snapshot {} is empty",
-            snapshot_path.display()
-        ));
-    }
-    if bytes.len() as u64 > MAX_COVERAGE_SNAPSHOT_BYTES {
-        return Err(format!(
-            "coverage snapshot {} exceeds {MAX_COVERAGE_SNAPSHOT_BYTES} bytes",
-            snapshot_path.display()
-        ));
-    }
-    let raw = String::from_utf8(bytes).map_err(|error| {
-        format!(
-            "coverage snapshot {} is not valid UTF-8: {error}",
-            snapshot_path.display()
-        )
-    })?;
-    let mut payload: ApiCoveragePayload = serde_json::from_str(&raw).map_err(|error| {
-        format!(
-            "parse coverage snapshot {}: {error}",
-            snapshot_path.display()
-        )
-    })?;
-    if payload.report.schema_version != SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported coverage snapshot schema_version {} in {} (expected {SCHEMA_VERSION})",
-            payload.report.schema_version,
-            snapshot_path.display()
-        ));
-    }
-    // The release binding fields, when present, must be well-formed digests;
-    // cross-artifact equality with feature-landings.json is enforced by
-    // `MainLandings::of`.
-    if let Some(head) = payload.snapshot_head.as_deref()
-        && !crate::feature_landings::is_commit_id(head)
-    {
-        return Err(format!(
-            "coverage snapshot {} has invalid snapshot_head {head:?} \
-             (expected a 40- or 64-character lowercase hex commit id)",
-            snapshot_path.display()
-        ));
-    }
-    if let Some(sha) = payload.registry_sha256.as_deref()
-        && !crate::feature_landings::is_sha256_hex(sha)
-    {
-        return Err(format!(
-            "coverage snapshot {} has invalid registry_sha256 {sha:?} \
-             (expected 64 lowercase hex characters)",
-            snapshot_path.display()
-        ));
-    }
-    let was_writable = payload.registry_writable;
-    payload.registry_writable = false;
-    let has_reason = payload
-        .read_only_reason
-        .as_deref()
-        .is_some_and(|reason| !reason.trim().is_empty());
-    if was_writable || !has_reason {
-        payload.read_only_reason = Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string());
-    }
-    Ok(payload)
-}
-
-/// Open `snapshot_path` and validate it via
-/// [`load_coverage_snapshot_from_file`].
-pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload, String> {
-    let file = File::open(snapshot_path).map_err(|error| {
-        format!(
-            "read coverage snapshot {}: {error}",
-            snapshot_path.display()
-        )
-    })?;
-    load_coverage_snapshot_from_file(file, snapshot_path)
-}
-
-/// Serve feature coverage from either a live local repository or an immutable
-/// precomputed snapshot (closed sum type [`crate::config::FeatureCoverageSource`]).
-pub(crate) fn api_coverage_payload_from_source(
-    source: &crate::config::FeatureCoverageSource,
-) -> Result<Value, String> {
-    match source {
-        crate::config::FeatureCoverageSource::LiveRepo { root, registry } => {
-            api_coverage_payload(root, registry)
-        }
-        crate::config::FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } => {
-            let payload = load_coverage_snapshot(snapshot_path)?;
-            serialize_api_payload(&payload)
-        }
-    }
-}
-
-/// Build the JSON payload served by `POST /api/features/associate`.
-pub fn api_associate_payload(
-    root: &Path,
-    registry_path: &Path,
-    path: &str,
-    feature_ids: &[String],
-) -> Result<Value, String> {
-    let (update, report) = associate_and_save(root, registry_path, path, feature_ids)?;
-    let registry = load_registry(registry_path)?;
-    let mut payload = serialize_api_payload(&build_api_payload_struct(
-        &registry,
-        &report,
-        root,
-        registry_path,
-        probe_registry_writable(registry_path),
-    ))?;
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("update".to_string(), json!(update));
-    }
-    Ok(payload)
-}
-
-fn serialize_api_payload(payload: &ApiCoveragePayload) -> Result<Value, String> {
-    serde_json::to_value(payload).map_err(|error| format!("serialize coverage payload: {error}"))
-}
-
-fn build_api_payload_struct(
-    registry: &FeatureRegistry,
-    report: &ScanReport,
-    root: &Path,
-    registry_path: &Path,
-    writability: RegistryWritability,
-) -> ApiCoveragePayload {
-    let features = registry
-        .features
-        .iter()
-        .map(|node| {
-            let active_files = report
-                .bidirectional_index
-                .feature_to_files
-                .get(&node.id)
-                .map_or(0, Vec::len);
-            ApiCoverageFeature {
-                id: node.id.clone(),
-                title: node.title.clone(),
-                kind: node.kind,
-                parent: node.parent.clone(),
-                summary: node.summary.clone(),
-                status_note: node.status_note.clone(),
-                file_count: active_files,
-                relations: node.relations.clone(),
-                provenance: node.provenance.clone(),
-            }
-        })
-        .collect();
-    ApiCoveragePayload {
-        root: root.display().to_string(),
-        registry_path: registry_path.display().to_string(),
-        registry_writable: writability.writable,
-        read_only_reason: writability.read_only_reason,
-        report: report.clone(),
-        features,
-        // Live and associate payloads carry no release binding; the
-        // snapshot builder fills both fields after construction.
-        snapshot_head: None,
-        registry_sha256: None,
-    }
-}
-
-/// The usage of `spawn features`, the only copy (main's help reads it).
-/// Note lines after each `spawn features ...` synopsis explain flags and
-/// extra subcommands while keeping `main.rs`'s `MORE_USAGE` contract exact.
 pub(crate) const USAGE: &str = "\
 usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        scan options: [--snapshot] [--out <file>]
@@ -830,7 +80,610 @@ usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
          observe --mission <id> --commit <40-hex> (--scenario <name> | --file <path> | --route <path>) --status <healthy|red> --source <name> [--detail <text>] [--ttl-secs <secs>]  (record an attributable online runtime probe)
        spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]";
 
-/// Entrypoint for `spawn features <scan|check|associate|graph|plan-waves|generate|sync|landings|truth>`.
+pub fn default_root() -> PathBuf {
+    crate::config::feature_root_override()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn default_registry_path(root: &Path) -> PathBuf {
+    crate::config::feature_registry_override().unwrap_or_else(|| root.join(DEFAULT_REGISTRY_REL))
+}
+
+fn real_registry_path(registry: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(registry) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (registry.parent(), registry.file_name()) {
+        let p = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(real) = fs::canonicalize(p) {
+            return real.join(name);
+        }
+    }
+    normalize_lexically(registry)
+}
+
+pub fn project_root_for_registry(registry: &Path) -> PathBuf {
+    let real = real_registry_path(registry);
+    let conv: PathBuf = DEFAULT_REGISTRY_REL.split('/').collect();
+    if real.ends_with(&conv)
+        && let Some(root) = real.ancestors().nth(conv.components().count())
+    {
+        return if root.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            root.to_path_buf()
+        };
+    }
+    let parent = real
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(parent)
+        .to_path_buf()
+}
+
+pub fn load_registry(path: &Path) -> Result<FeatureRegistry, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("read feature registry {}: {e}", path.display()))?;
+    let reg: FeatureRegistry = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse feature registry {}: {e}", path.display()))?;
+    if reg.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported feature registry schema_version {} in {} (expected {SCHEMA_VERSION})",
+            reg.schema_version,
+            path.display()
+        ));
+    }
+    Ok(reg)
+}
+
+fn epoch_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+pub(crate) fn write_text_atomic(
+    path: &Path,
+    payload: &str,
+    unix_mode: Option<u32>,
+    kind: &str,
+) -> Result<(), String> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p).map_err(|e| format!("create {kind} dir {}: {e}", p.display()))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.json");
+    let tmp = parent.join(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        epoch_nanos()
+    ));
+    let res = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(mode);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create temp {kind} {}: {e}", tmp.display()))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("write temp {kind} {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt as _;
+            f.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod temp {kind} {}: {e}", tmp.display()))?;
+        }
+        f.sync_all()
+            .map_err(|e| format!("sync temp {kind} {}: {e}", tmp.display()))?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| {
+            format!(
+                "rename temp {kind} {} -> {}: {e}",
+                tmp.display(),
+                path.display()
+            )
+        })
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+pub fn save_registry_atomic(path: &Path, registry: &FeatureRegistry) -> Result<(), String> {
+    let mut payload = serde_json::to_string_pretty(registry)
+        .map_err(|e| format!("serialize feature registry: {e}"))?;
+    payload.push('\n');
+    write_text_atomic(path, &payload, None, "registry")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryWritability {
+    pub writable: bool,
+    pub read_only_reason: Option<String>,
+}
+
+pub fn probe_registry_writable(registry_path: &Path) -> RegistryWritability {
+    let ro = |reason: String| RegistryWritability {
+        writable: false,
+        read_only_reason: Some(reason),
+    };
+    if registry_path.exists()
+        && let Err(e) = OpenOptions::new().write(true).open(registry_path)
+    {
+        return ro(format!(
+            "the feature registry {} is read-only ({}); this looks like a deployed controller tree, \
+             so associations cannot be saved here: associate files in a writable checkout and deploy again",
+            registry_path.display(),
+            e.kind()
+        ));
+    }
+    let mut dir = registry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    while !dir.is_dir() {
+        if let Some(p) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dir = p.to_path_buf();
+        } else {
+            dir = PathBuf::from(".");
+            break;
+        }
+    }
+    let probe = dir.join(format!(
+        ".registry-write-probe.{}.{}.tmp",
+        std::process::id(),
+        epoch_nanos()
+    ));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            RegistryWritability {
+                writable: true,
+                read_only_reason: None,
+            }
+        }
+        Err(e) => ro(format!(
+            "the directory {} holding the feature registry is read-only ({}), and an atomic save needs to create \
+             a temp file beside the registry; this looks like a deployed controller tree, so associations cannot \
+             be saved here: associate files in a writable checkout and deploy again",
+            dir.display(),
+            e.kind()
+        )),
+    }
+}
+
+fn git_tracked_files(root: &Path) -> BTreeSet<String> {
+    let Ok(out) = crate::sources::controller_git()
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+    else {
+        return BTreeSet::new();
+    };
+    if !out.status.success() {
+        return BTreeSet::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(|s| s.replace('\\', "/"))
+        .collect()
+}
+
+pub fn collect_inventory(
+    root: &Path,
+    boundary: &BoundaryPolicy,
+) -> Result<Vec<InventoryEntry>, String> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("resolve project root {}: {e}", root.display()))?;
+    if !canonical_root.is_dir() {
+        return Err(format!(
+            "project root {} is not a directory",
+            canonical_root.display()
+        ));
+    }
+    let tracked = git_tracked_files(&canonical_root);
+    let compiled = CompiledBoundary::new(boundary);
+    let mut entries = Vec::new();
+    walk_dir(
+        &canonical_root,
+        &canonical_root,
+        "",
+        &compiled,
+        &tracked,
+        &mut entries,
+    )?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+fn walk_dir(
+    canonical_root: &Path,
+    dir: &Path,
+    rel_prefix: &str,
+    boundary: &CompiledBoundary<'_>,
+    tracked: &BTreeSet<String>,
+    out: &mut Vec<InventoryEntry>,
+) -> Result<(), String> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("read directory {}: {e}", dir.display()))?
+        .map(|item| {
+            item.map(|e| e.path())
+                .map_err(|e| format!("read entry in {}: {e}", dir.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    children.sort();
+    let mk_file = |rel: String, is_tracked: bool, len: u64| {
+        let excl = boundary.match_exclusion(&rel).is_some();
+        InventoryEntry {
+            path: rel,
+            tracked: !excl && is_tracked,
+            size_bytes: if excl { 0 } else { len },
+            sha256: None,
+        }
+    };
+    for child in children {
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            match fs::canonicalize(&child) {
+                Ok(res) if res.starts_with(canonical_root) && res.is_file() => {
+                    let tr = tracked.contains(&rel);
+                    out.push(mk_file(rel, tr, meta.len()));
+                }
+                Err(_) if tracked.contains(&rel) => out.push(mk_file(rel, true, meta.len())),
+                _ => {}
+            }
+        } else if ft.is_dir() {
+            if boundary.match_directory_exclusion(&rel).is_some() {
+                out.push(InventoryEntry {
+                    path: format!("{rel}/"),
+                    tracked: false,
+                    size_bytes: 0,
+                    sha256: None,
+                });
+            } else {
+                walk_dir(canonical_root, &child, &rel, boundary, tracked, out)?;
+            }
+        } else if ft.is_file() {
+            let tr = tracked.contains(&rel);
+            out.push(mk_file(rel, tr, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+pub fn scan_project_root(root: &Path, registry: &FeatureRegistry) -> Result<ScanReport, String> {
+    Ok(scan_coverage(
+        registry,
+        &collect_inventory(root, &registry.boundary)?,
+        now_ms(),
+    ))
+}
+
+pub fn associate_and_save(
+    root: &Path,
+    registry_path: &Path,
+    path: &str,
+    feature_ids: &[String],
+) -> Result<(AssociationUpdate, ScanReport), String> {
+    let mut reg = load_registry(registry_path)?;
+    let inv = collect_inventory(root, &reg.boundary)?;
+    let update = associate_file(&mut reg, path, feature_ids, &inv)?;
+    save_registry_atomic(registry_path, &reg)?;
+    Ok((update, scan_coverage(&reg, &inv, now_ms())))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApiCoverageFeature {
+    pub id: String,
+    pub title: String,
+    pub kind: FeatureKind,
+    pub parent: Option<String>,
+    pub summary: String,
+    pub status_note: Option<String>,
+    pub file_count: usize,
+    #[serde(default)]
+    pub relations: Vec<FeatureRelation>,
+    #[serde(default)]
+    pub provenance: FeatureProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApiCoveragePayload {
+    pub root: String,
+    pub registry_path: String,
+    pub registry_writable: bool,
+    pub read_only_reason: Option<String>,
+    pub report: ScanReport,
+    pub features: Vec<ApiCoverageFeature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_sha256: Option<String>,
+}
+
+pub fn api_coverage_payload(root: &Path, registry_path: &Path) -> Result<Value, String> {
+    let reg = load_registry(registry_path)?;
+    let report = scan_project_root(root, &reg)?;
+    serialize_api_payload(&build_api_payload_struct(
+        &reg,
+        &report,
+        root,
+        registry_path,
+        probe_registry_writable(registry_path),
+    ))
+}
+
+pub fn api_coverage_snapshot_payload(
+    root: &Path,
+    registry_path: &Path,
+) -> Result<ApiCoveragePayload, String> {
+    let reg = load_registry(registry_path)?;
+    let report = scan_project_root(root, &reg)?;
+    let mut payload = build_api_payload_struct(
+        &reg,
+        &report,
+        root,
+        registry_path,
+        RegistryWritability {
+            writable: false,
+            read_only_reason: Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string()),
+        },
+    );
+    payload.registry_sha256 = Some(crate::feature_landings::sha256_file_hex(registry_path)?);
+    payload.snapshot_head = snapshot_head_for_root(root)?;
+    Ok(payload)
+}
+
+pub fn snapshot_head_for_root(root: &Path) -> Result<Option<String>, String> {
+    let run = |args: &[&str]| {
+        crate::sources::controller_git()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|e| format!("git {} in {}: {e}", args.join(" "), root.display()))
+    };
+    let head_out = run(&["rev-parse", "HEAD"])?;
+    if head_out.status.success() {
+        let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        if !crate::feature_landings::is_commit_id(&head) {
+            return Err(format!(
+                "git rev-parse HEAD in {} printed {head:?} where a commit id belongs",
+                root.display()
+            ));
+        }
+        return Ok(Some(head));
+    }
+    let inside = run(&["rev-parse", "--is-inside-work-tree"])?;
+    if inside.status.success() && String::from_utf8_lossy(&inside.stdout).trim() == "true" {
+        return Err(format!(
+            "git rev-parse HEAD in {} failed inside a git worktree: {}",
+            root.display(),
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        ));
+    }
+    Ok(None)
+}
+
+pub(crate) fn load_coverage_snapshot_from_file(
+    file: File,
+    path: &Path,
+) -> Result<ApiCoveragePayload, String> {
+    let disp = path.display();
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat coverage snapshot {disp}: {e}"))?;
+    ensure!(
+        meta.is_file(),
+        "coverage snapshot {disp} is not a regular file"
+    );
+    ensure!(meta.len() > 0, "coverage snapshot {disp} is empty");
+    ensure!(
+        meta.len() <= MAX_COVERAGE_SNAPSHOT_BYTES,
+        "coverage snapshot {disp} is {} bytes; maximum allowed is {MAX_COVERAGE_SNAPSHOT_BYTES}",
+        meta.len()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_COVERAGE_SNAPSHOT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read coverage snapshot {disp}: {e}"))?;
+    ensure!(!bytes.is_empty(), "coverage snapshot {disp} is empty");
+    ensure!(
+        bytes.len() as u64 <= MAX_COVERAGE_SNAPSHOT_BYTES,
+        "coverage snapshot {disp} exceeds {MAX_COVERAGE_SNAPSHOT_BYTES} bytes"
+    );
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| format!("coverage snapshot {disp} is not valid UTF-8: {e}"))?;
+    let mut payload: ApiCoveragePayload =
+        serde_json::from_str(&raw).map_err(|e| format!("parse coverage snapshot {disp}: {e}"))?;
+    ensure!(
+        payload.report.schema_version == SCHEMA_VERSION,
+        "unsupported coverage snapshot schema_version {} in {disp} (expected {SCHEMA_VERSION})",
+        payload.report.schema_version
+    );
+    if let Some(h) = payload.snapshot_head.as_deref() {
+        ensure!(
+            crate::feature_landings::is_commit_id(h),
+            "coverage snapshot {disp} has invalid snapshot_head {h:?} (expected a 40- or 64-character lowercase hex commit id)"
+        );
+    }
+    if let Some(s) = payload.registry_sha256.as_deref() {
+        ensure!(
+            crate::feature_landings::is_sha256_hex(s),
+            "coverage snapshot {disp} has invalid registry_sha256 {s:?} (expected 64 lowercase hex characters)"
+        );
+    }
+    let was_writable = std::mem::replace(&mut payload.registry_writable, false);
+    if was_writable
+        || payload
+            .read_only_reason
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
+    {
+        payload.read_only_reason = Some(PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON.to_string());
+    }
+    Ok(payload)
+}
+
+pub fn load_coverage_snapshot(snapshot_path: &Path) -> Result<ApiCoveragePayload, String> {
+    let file = File::open(snapshot_path)
+        .map_err(|e| format!("read coverage snapshot {}: {e}", snapshot_path.display()))?;
+    load_coverage_snapshot_from_file(file, snapshot_path)
+}
+
+pub(crate) fn api_coverage_payload_from_source(
+    source: &crate::config::FeatureCoverageSource,
+) -> Result<Value, String> {
+    match source {
+        crate::config::FeatureCoverageSource::LiveRepo { root, registry } => {
+            api_coverage_payload(root, registry)
+        }
+        crate::config::FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } => {
+            serialize_api_payload(&load_coverage_snapshot(snapshot_path)?)
+        }
+    }
+}
+
+pub fn api_associate_payload(
+    root: &Path,
+    registry_path: &Path,
+    path: &str,
+    feature_ids: &[String],
+) -> Result<Value, String> {
+    let (update, report) = associate_and_save(root, registry_path, path, feature_ids)?;
+    let reg = load_registry(registry_path)?;
+    let mut payload = serialize_api_payload(&build_api_payload_struct(
+        &reg,
+        &report,
+        root,
+        registry_path,
+        probe_registry_writable(registry_path),
+    ))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("update".to_string(), json!(update));
+    }
+    Ok(payload)
+}
+
+fn serialize_api_payload(payload: &ApiCoveragePayload) -> Result<Value, String> {
+    serde_json::to_value(payload).map_err(|e| format!("serialize coverage payload: {e}"))
+}
+
+fn build_api_payload_struct(
+    registry: &FeatureRegistry,
+    report: &ScanReport,
+    root: &Path,
+    registry_path: &Path,
+    writability: RegistryWritability,
+) -> ApiCoveragePayload {
+    let features = registry
+        .features
+        .iter()
+        .map(|n| ApiCoverageFeature {
+            id: n.id.clone(),
+            title: n.title.clone(),
+            kind: n.kind,
+            parent: n.parent.clone(),
+            summary: n.summary.clone(),
+            status_note: n.status_note.clone(),
+            file_count: report
+                .bidirectional_index
+                .feature_to_files
+                .get(&n.id)
+                .map_or(0, Vec::len),
+            relations: n.relations.clone(),
+            provenance: n.provenance.clone(),
+        })
+        .collect();
+    ApiCoveragePayload {
+        root: root.display().to_string(),
+        registry_path: registry_path.display().to_string(),
+        registry_writable: writability.writable,
+        read_only_reason: writability.read_only_reason,
+        report: report.clone(),
+        features,
+        snapshot_head: None,
+        registry_sha256: None,
+    }
+}
+
+fn parse_sub_flags(
+    args: &[String],
+    switches: &[&str],
+    allowed: &[&str],
+    usage: Option<&str>,
+) -> Result<(crate::Flags, PathBuf, PathBuf), String> {
+    let fmt_err = |e: String| match usage {
+        Some(u) => format!("{e}\n{u}"),
+        None => e,
+    };
+    let flags = crate::Flags::parse_with_switches(args, switches).map_err(fmt_err)?;
+    if let Some(u) = flags.names().find(|n| !allowed.contains(n)) {
+        return Err(fmt_err(format!("unexpected flag --{u}")));
+    }
+    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
+    let registry = flags
+        .get("registry")
+        .map_or_else(|| default_registry_path(&root), PathBuf::from);
+    Ok((flags, root, registry))
+}
+
+fn emit_json(
+    label: &str,
+    value: &impl Serialize,
+    out: Option<&Path>,
+    pretty: bool,
+    kind: &str,
+) -> Result<(), String> {
+    let mut text = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+    .map_err(|e| format!("serialize {label}: {e}"))?;
+    text.push('\n');
+    if let Some(p) = out {
+        write_text_atomic(p, &text, Some(0o644), kind)
+    } else {
+        print!("{text}");
+        Ok(())
+    }
+}
+
 pub fn command(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
@@ -853,74 +706,23 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// `spawn features landings`: write `feature-landings.json`
-/// ([`crate::feature_landings`]) for the release built from `--root`'s
-/// HEAD, to `--out` (mode 0644, atomically) or standard output.
 fn cmd_landings(args: &[String]) -> Result<i32, String> {
-    let mut root: Option<PathBuf> = None;
-    let mut registry: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let slot = match flag.as_str() {
-            "--root" => &mut root,
-            "--registry" => &mut registry,
-            "--out" => &mut out,
-            other => return Err(format!("unexpected argument {other:?}")),
-        };
-        let value = rest
-            .next()
-            .ok_or_else(|| format!("{flag} requires a path"))?;
-        *slot = Some(PathBuf::from(value));
-    }
-    let root = root.unwrap_or_else(default_root);
-    let registry = registry.unwrap_or_else(|| default_registry_path(&root));
-    let registry_doc = load_registry(&registry)?;
-    let landings = crate::feature_landings::build(&root, &registry, &registry_doc)?;
-    let mut text = serde_json::to_string(&landings)
-        .map_err(|error| format!("serialize feature landings: {error}"))?;
-    text.push('\n');
-    match out {
-        Some(out) => write_text_atomic(&out, &text, Some(0o644), "feature landings")?,
-        None => print!("{text}"),
-    }
+    let (flags, root, registry) = parse_sub_flags(args, &[], &["root", "registry", "out"], None)?;
+    let landings = crate::feature_landings::build(&root, &registry, &load_registry(&registry)?)?;
+    let out = flags.get("out").map(PathBuf::from);
+    emit_json(
+        "feature landings",
+        &landings,
+        out.as_deref(),
+        false,
+        "feature landings",
+    )?;
     Ok(0)
 }
 
-/// `spawn features truth`: build the exact `GET /api/features/truth`
-/// payload for a release checkout and write it as `feature-truth.json`
-/// (mode 0644, atomically) or print it to standard output.
-///
-/// The payload is the same builder the serve route uses
-/// ([`crate::serve::feature_map::build_truth_payload`]), so the staged
-/// artifact preserves the route schema exactly. Two release-binding fields
-/// are added at the top level: `snapshot_head` (the 40-lowercase-hex HEAD
-/// commit of `--root`, required) and `registry_sha256` (SHA-256 of the
-/// exact `--registry` bytes). The control-plane serve loads the sibling
-/// `feature-truth.json` only when both bindings match `feature-coverage.json`
-/// and the pinned `registry.json`; any mismatch is a fail-closed 503.
 fn cmd_truth(args: &[String]) -> Result<i32, String> {
-    let mut root: Option<PathBuf> = None;
-    let mut registry: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut rest = args.iter();
-    while let Some(flag) = rest.next() {
-        let slot = match flag.as_str() {
-            "--root" => &mut root,
-            "--registry" => &mut registry,
-            "--out" => &mut out,
-            // `--json` is accepted for symmetry with the other features
-            // subcommands; stdout is always the JSON payload.
-            "--json" => continue,
-            other => return Err(format!("unexpected argument {other:?}")),
-        };
-        let value = rest
-            .next()
-            .ok_or_else(|| format!("{flag} requires a path"))?;
-        *slot = Some(PathBuf::from(value));
-    }
-    let root = root.unwrap_or_else(default_root);
-    let registry = registry.unwrap_or_else(|| default_registry_path(&root));
+    let (flags, root, registry) =
+        parse_sub_flags(args, &["json"], &["root", "registry", "out"], None)?;
     let head = snapshot_head_for_root(&root)?.ok_or_else(|| {
         format!(
             "spawn features truth requires {} to be a git checkout with a HEAD commit",
@@ -930,30 +732,34 @@ fn cmd_truth(args: &[String]) -> Result<i32, String> {
     if head.len() != 40
         || !head
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
         return Err(format!(
             "spawn features truth requires a 40-character lowercase hex HEAD commit, got {head:?}"
         ));
     }
-    let today = utc_today();
-    let mut payload =
-        crate::serve::feature_map::build_truth_payload(&root, &registry, Some(&head), &today)?;
-    let object = payload
+    let mut payload = crate::serve::feature_map::build_truth_payload(
+        &root,
+        &registry,
+        Some(&head),
+        &utc_today(),
+    )?;
+    let obj = payload
         .as_object_mut()
         .ok_or_else(|| "feature truth payload is not a JSON object".to_string())?;
-    object.insert("snapshot_head".to_string(), json!(head));
-    object.insert(
+    obj.insert("snapshot_head".to_string(), json!(head));
+    obj.insert(
         "registry_sha256".to_string(),
         json!(crate::feature_landings::sha256_file_hex(&registry)?),
     );
-    let mut text = serde_json::to_string_pretty(&payload)
-        .map_err(|error| format!("serialize feature truth: {error}"))?;
-    text.push('\n');
-    match out {
-        Some(out) => write_text_atomic(&out, &text, Some(0o644), "feature truth")?,
-        None => print!("{text}"),
-    }
+    let out = flags.get("out").map(PathBuf::from);
+    emit_json(
+        "feature truth",
+        &payload,
+        out.as_deref(),
+        true,
+        "feature truth",
+    )?;
     Ok(0)
 }
 
@@ -963,7 +769,6 @@ enum GateMode {
     Report,
     Enforce,
 }
-
 impl GateMode {
     const fn as_str(self) -> &'static str {
         match self {
@@ -972,234 +777,163 @@ impl GateMode {
             Self::Enforce => "enforce",
         }
     }
-}
-
-fn parse_gate_mode(flag: &str, value: Option<&str>) -> Result<GateMode, String> {
-    match value {
-        None => Ok(GateMode::Off),
-        Some("report") => Ok(GateMode::Report),
-        Some("enforce") => Ok(GateMode::Enforce),
-        Some(other) => Err(format!("--{flag} {other:?} is not report or enforce")),
-    }
-}
-
-struct ScanOpts {
-    root: PathBuf,
-    registry: PathBuf,
-    json: bool,
-    snapshot: bool,
-    out: Option<PathBuf>,
-}
-
-fn parse_scan_opts(args: &[String]) -> Result<ScanOpts, String> {
-    let mut root: Option<PathBuf> = None;
-    let mut registry: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut json_out = false;
-    let mut snapshot = false;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--root" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--root requires a directory path".to_string())?;
-                root = Some(PathBuf::from(value));
-            }
-            "--registry" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--registry requires a file path".to_string())?;
-                registry = Some(PathBuf::from(value));
-            }
-            "--out" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--out requires a file path".to_string())?;
-                out = Some(PathBuf::from(value));
-            }
-            "--json" => json_out = true,
-            "--snapshot" => snapshot = true,
-            other => return Err(format!("unexpected argument {other:?}")),
+    fn parse(flag: &str, v: Option<&str>) -> Result<Self, String> {
+        match v {
+            None => Ok(Self::Off),
+            Some("report") => Ok(Self::Report),
+            Some("enforce") => Ok(Self::Enforce),
+            Some(o) => Err(format!("--{flag} {o:?} is not report or enforce")),
         }
-        idx += 1;
     }
-    if out.is_some() && !snapshot && !json_out {
-        return Err("--out requires --snapshot or --json".to_string());
-    }
-    let root = root.unwrap_or_else(default_root);
-    let registry = registry.unwrap_or_else(|| default_registry_path(&root));
-    Ok(ScanOpts {
-        root,
-        registry,
-        json: json_out,
-        snapshot,
-        out,
-    })
 }
 
 fn cmd_scan(args: &[String]) -> Result<i32, String> {
-    let opts = parse_scan_opts(args)?;
-    let rendered = if opts.snapshot {
-        let payload = api_coverage_snapshot_payload(&opts.root, &opts.registry)?;
-        Some(
-            serde_json::to_string_pretty(&payload)
-                .map_err(|error| format!("serialize coverage snapshot: {error}"))?,
-        )
-    } else if opts.json {
-        let registry = load_registry(&opts.registry)?;
-        let report = scan_project_root(&opts.root, &registry)?;
-        Some(
-            serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("serialize scan report: {error}"))?,
-        )
+    let (flags, root, registry) = parse_sub_flags(
+        args,
+        &["json", "snapshot"],
+        &["root", "registry", "out"],
+        None,
+    )?;
+    let (json_out, snapshot, out) = (
+        flags.switch("json"),
+        flags.switch("snapshot"),
+        flags.get("out").map(PathBuf::from),
+    );
+    if out.is_some() && !snapshot && !json_out {
+        return Err("--out requires --snapshot or --json".to_string());
+    }
+    if snapshot {
+        emit_json(
+            "coverage snapshot",
+            &api_coverage_snapshot_payload(&root, &registry)?,
+            out.as_deref(),
+            true,
+            "coverage output",
+        )?;
     } else {
-        let registry = load_registry(&opts.registry)?;
-        let report = scan_project_root(&opts.root, &registry)?;
-        print_human_report(&report);
-        None
-    };
-
-    if let Some(mut text) = rendered {
-        if let Some(out_path) = opts.out.as_deref() {
-            text.push('\n');
-            write_text_atomic(out_path, &text, Some(0o644), "coverage output")?;
+        let report = scan_project_root(&root, &load_registry(&registry)?)?;
+        if json_out {
+            emit_json(
+                "scan report",
+                &report,
+                out.as_deref(),
+                true,
+                "coverage output",
+            )?;
         } else {
-            println!("{text}");
+            print_human_report(&report);
         }
     }
     Ok(0)
 }
 
-struct CheckOpts {
-    root: PathBuf,
-    registry: PathBuf,
-    deps: GateMode,
-    purity: GateMode,
-    policy: Option<PathBuf>,
-    /// The gate directory (`--gate`, else `SPAWN_GATE_SCENARIOS`) whose
-    /// scripts every backlog objective's check must name.
-    gate: Option<PathBuf>,
-    json: bool,
-}
-
-fn parse_check_opts(args: &[String]) -> Result<CheckOpts, String> {
-    const CHECK_FLAGS: [&str; 6] = ["root", "registry", "deps", "purity", "policy", "gate"];
-    let flags = crate::Flags::parse_with_switches(args, &["json"])?;
-    if let Some(unknown) = flags.names().find(|name| !CHECK_FLAGS.contains(name)) {
-        return Err(format!("unexpected flag --{unknown}"));
-    }
-    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
-    let registry = flags
-        .get("registry")
-        .map_or_else(|| default_registry_path(&root), PathBuf::from);
-    let deps = parse_gate_mode("deps", flags.get("deps").as_deref())?;
-    let purity = parse_gate_mode("purity", flags.get("purity").as_deref())?;
-    let policy = flags.get("policy").map(PathBuf::from);
-    let gate = flags.get("gate");
-    let gate = gate.or_else(|| crate::config::env_value("SPAWN_GATE_SCENARIOS"));
-    let gate = gate.map(PathBuf::from);
-    if let Some(gate) = gate.as_deref().filter(|gate| !gate.is_dir()) {
-        return Err(format!("gate {} is not a directory", gate.display()));
-    }
-    Ok(CheckOpts {
-        root,
-        registry,
-        deps,
-        purity,
-        policy,
-        gate,
-        json: flags.switch("json"),
-    })
-}
-
 fn load_optional_truth_policy(path: Option<&Path>) -> Result<TruthPolicy, String> {
-    let Some(path) = path else {
+    let Some(p) = path else {
         return Ok(TruthPolicy::default());
     };
-    let raw = fs::read_to_string(path)
-        .map_err(|error| format!("read truth policy {}: {error}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|error| format!("parse truth policy {}: {error}", path.display()))
+    let raw =
+        fs::read_to_string(p).map_err(|e| format!("read truth policy {}: {e}", p.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse truth policy {}: {e}", p.display()))
 }
 
 fn print_purity_summary(purity: &PurityReport, mode: GateMode) {
+    let g = |k| purity.counts.by_code.get(k).copied().unwrap_or(0);
     println!(
         "semantic purity ({}) — errors={} warnings={} domain_direct_files={} glob_catch_all={} catch_all_bucket={} unrelated_directory_span={}",
         mode.as_str(),
         purity.counts.error,
         purity.counts.warn,
-        purity
-            .counts
-            .by_code
-            .get("domain_direct_files")
-            .copied()
-            .unwrap_or(0),
-        purity
-            .counts
-            .by_code
-            .get("glob_catch_all")
-            .copied()
-            .unwrap_or(0),
-        purity
-            .counts
-            .by_code
-            .get("catch_all_bucket")
-            .copied()
-            .unwrap_or(0),
-        purity
-            .counts
-            .by_code
-            .get("unrelated_directory_span")
-            .copied()
-            .unwrap_or(0),
+        g("domain_direct_files"),
+        g("glob_catch_all"),
+        g("catch_all_bucket"),
+        g("unrelated_directory_span"),
     );
-    for finding in &purity.findings {
-        let samples = if finding.sample_paths.is_empty() {
+    for f in &purity.findings {
+        let samples = if f.sample_paths.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", finding.sample_paths.join(", "))
+            format!(" [{}]", f.sample_paths.join(", "))
         };
         println!(
             "  {} {:?} {}: {}{samples}",
-            finding.code.as_str(),
-            finding.severity,
-            finding.feature_id,
-            finding.detail
+            f.code.as_str(),
+            f.severity,
+            f.feature_id,
+            f.detail
         );
     }
 }
 
-fn cmd_check(args: &[String]) -> Result<i32, String> {
-    let opts = parse_check_opts(args)?;
-    let registry = load_registry(&opts.registry)?;
-    let inventory = collect_inventory(&opts.root, &registry.boundary)?;
-    let report = scan_coverage(&registry, &inventory, now_ms());
-    // A planned backlog the integrator could not contract, or whose checks
-    // the gate (when given) cannot run, fails the check.
-    let backlog = crate::objectives::backlog_problems(&opts.root, &registry, opts.gate.as_deref());
-    for problem in &backlog {
-        eprintln!("backlog: {problem}");
+fn print_truth_summary(label: &str, truth: &Value, enforced: Option<usize>) {
+    let bc = &truth["counts"]["by_code"];
+    if let Some(n) = enforced {
+        println!(
+            "dependency truth ({label}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} waived={} enforced_violations={n}",
+            count(bc, "under_declared"),
+            count(bc, "implied_only"),
+            count(bc, "test_only_undeclared"),
+            count(bc, "ghost"),
+            count(bc, "inverted"),
+            count(bc, "unverifiable"),
+            count(bc, "static_cycle"),
+            count(&truth["counts"], "waived"),
+        );
+    } else {
+        println!(
+            "dependency truth ({label}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} roles={} waived={}",
+            count(bc, "under_declared"),
+            count(bc, "implied_only"),
+            count(bc, "test_only_undeclared"),
+            count(bc, "ghost"),
+            count(bc, "inverted"),
+            count(bc, "unverifiable"),
+            count(bc, "static_cycle"),
+            count(bc, "kernel_leak") + count(bc, "entrypoint_imported"),
+            count(&truth["counts"], "waived"),
+        );
     }
-    // Rule ①: root intent <-> capability `derives_from` continuity.
+    print_findings(truth, &|v| serde_json::from_value(v.clone()).ok());
+}
+
+fn cmd_check(args: &[String]) -> Result<i32, String> {
+    let (flags, root, registry_path) = parse_sub_flags(
+        args,
+        &["json"],
+        &["root", "registry", "deps", "purity", "policy", "gate"],
+        None,
+    )?;
+    let deps = GateMode::parse("deps", flags.get("deps").as_deref())?;
+    let purity_mode = GateMode::parse("purity", flags.get("purity").as_deref())?;
+    let policy_path = flags.get("policy").map(PathBuf::from);
+    let gate = flags
+        .get("gate")
+        .or_else(|| crate::config::env_value("SPAWN_GATE_SCENARIOS"))
+        .map(PathBuf::from);
+    if let Some(g) = gate.as_deref() {
+        ensure!(g.is_dir(), "gate {} is not a directory", g.display());
+    }
+    let json_out = flags.switch("json");
+    let registry = load_registry(&registry_path)?;
+    let inventory = collect_inventory(&root, &registry.boundary)?;
+    let report = scan_coverage(&registry, &inventory, now_ms());
+    let backlog = crate::objectives::backlog_problems(&root, &registry, gate.as_deref());
+    for p in &backlog {
+        eprintln!("backlog: {p}");
+    }
     let intent = spawn_core::feature_coverage::intent_problems(&registry);
-    for problem in &intent {
-        eprintln!("intent: {problem}");
+    for p in &intent {
+        eprintln!("intent: {p}");
     }
     let mut payload =
-        serde_json::to_value(&report).map_err(|error| format!("serialize scan report: {error}"))?;
-    if let (false, Some(obj)) = (intent.is_empty(), payload.as_object_mut()) {
+        serde_json::to_value(&report).map_err(|e| format!("serialize scan report: {e}"))?;
+    if !intent.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
         obj.insert("intent_problems".to_string(), json!(intent));
     }
-
-    if opts.deps == GateMode::Off && opts.purity == GateMode::Off {
-        if opts.json {
-            let text = serde_json::to_string_pretty(&payload)
-                .map_err(|error| format!("serialize scan report: {error}"))?;
-            println!("{text}");
+    if deps == GateMode::Off && purity_mode == GateMode::Off {
+        if json_out {
+            emit_json("scan report", &payload, None, true, "")?;
         } else {
             print_human_report(&report);
         }
@@ -1207,140 +941,100 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             !report.is_clean() || !backlog.is_empty() || !intent.is_empty(),
         ));
     }
-
-    let policy = load_optional_truth_policy(opts.policy.as_deref())?;
-    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
-    let truth = (opts.deps != GateMode::Off)
+    let policy = load_optional_truth_policy(policy_path.as_deref())?;
+    let (graph, _) = build_code_graph_from_inventory(&root, &registry.boundary, &inventory)?;
+    let truth = (deps != GateMode::Off)
         .then(|| feature_deps::truth(&graph, &registry, &policy, &utc_today()));
     let enforced: Vec<&Finding> = truth
         .as_ref()
         .map_or_else(Vec::new, feature_deps::enforced_truth_violations);
     let purity =
-        (opts.purity != GateMode::Off).then(|| feature_deps::check_purity(&registry, Some(&graph)));
-
-    if opts.json {
+        (purity_mode != GateMode::Off).then(|| feature_deps::check_purity(&registry, Some(&graph)));
+    if json_out {
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(truth_report) = &truth {
-                obj.insert("deps_mode".to_string(), json!(opts.deps.as_str()));
-                obj.insert("deps_truth".to_string(), json!(truth_report));
+            if let Some(tr) = &truth {
+                obj.insert("deps_mode".to_string(), json!(deps.as_str()));
+                obj.insert("deps_truth".to_string(), json!(tr));
                 obj.insert("deps_enforced_violations".to_string(), json!(enforced));
             }
-            if let Some(purity_report) = &purity {
-                obj.insert("purity_mode".to_string(), json!(opts.purity.as_str()));
-                // Mirror the `/api/features/truth` purity object: the
-                // serialized report plus the derived `clean` verdict the
-                // release gates assert on.
-                let mut purity_json = serde_json::to_value(purity_report)
-                    .map_err(|error| format!("serialize purity report: {error}"))?;
-                if let Some(purity_object) = purity_json.as_object_mut() {
-                    purity_object.insert("clean".to_string(), json!(purity_report.is_clean()));
+            if let Some(pr) = &purity {
+                obj.insert("purity_mode".to_string(), json!(purity_mode.as_str()));
+                let mut pj = serde_json::to_value(pr)
+                    .map_err(|e| format!("serialize purity report: {e}"))?;
+                if let Some(po) = pj.as_object_mut() {
+                    po.insert("clean".to_string(), json!(pr.is_clean()));
                 }
-                obj.insert("purity".to_string(), purity_json);
+                obj.insert("purity".to_string(), pj);
             }
-            // The same production dependency tree the `/api/features/truth`
-            // payload carries, so release gates can assert the production
-            // projection (and its excluded test edges) from `features check`.
-            let production_tree =
-                spawn_core::feature_deps::production_dependency_tree(&graph, &registry);
-            obj.insert("production_tree".to_string(), json!(production_tree));
+            obj.insert(
+                "production_tree".to_string(),
+                json!(feature_deps::production_dependency_tree(&graph, &registry)),
+            );
         }
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|error| format!("serialize check report: {error}"))?;
-        println!("{text}");
+        emit_json("check report", &payload, None, true, "")?;
     } else {
         print_human_report(&report);
-        if let Some(truth_report) = &truth {
-            let by_code = &truth_report.counts.by_code;
-            println!(
-                "dependency truth ({}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} waived={} enforced_violations={}",
-                opts.deps.as_str(),
-                by_code.get("under_declared").copied().unwrap_or(0),
-                by_code.get("implied_only").copied().unwrap_or(0),
-                by_code.get("test_only_undeclared").copied().unwrap_or(0),
-                by_code.get("ghost").copied().unwrap_or(0),
-                by_code.get("inverted").copied().unwrap_or(0),
-                by_code.get("unverifiable").copied().unwrap_or(0),
-                by_code.get("static_cycle").copied().unwrap_or(0),
-                truth_report.counts.waived,
-                enforced.len(),
-            );
-            let truth_json = json!(truth_report);
-            print_findings(&truth_json, &|v| serde_json::from_value(v.clone()).ok());
+        if let Some(tr) = &truth {
+            print_truth_summary(deps.as_str(), &json!(tr), Some(enforced.len()));
         }
-        if let Some(purity_report) = &purity {
-            print_purity_summary(purity_report, opts.purity);
+        if let Some(pr) = &purity {
+            print_purity_summary(pr, purity_mode);
         }
     }
-
-    let deps_fail = opts.deps == GateMode::Enforce && !enforced.is_empty();
-    let purity_fail =
-        opts.purity == GateMode::Enforce && purity.as_ref().is_some_and(|p| !p.is_clean());
-    if !report.is_clean() || !backlog.is_empty() || !intent.is_empty() || deps_fail || purity_fail {
-        Ok(1)
-    } else {
-        Ok(0)
-    }
+    let fail = !report.is_clean()
+        || !backlog.is_empty()
+        || !intent.is_empty()
+        || (deps == GateMode::Enforce && !enforced.is_empty())
+        || (purity_mode == GateMode::Enforce && purity.as_ref().is_some_and(|p| !p.is_clean()));
+    Ok(i32::from(fail))
 }
 
 fn cmd_associate(args: &[String]) -> Result<i32, String> {
-    let mut root: Option<PathBuf> = None;
-    let mut registry: Option<PathBuf> = None;
-    let mut path: Option<String> = None;
-    let mut features: Vec<String> = Vec::new();
-    let mut json_out = false;
-
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let (mut root, mut registry, mut path, mut features, mut json_out) =
+        (None, None, None, Vec::new(), false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
             "--root" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--root requires a directory path".to_string())?;
-                root = Some(PathBuf::from(value));
+                root = Some(PathBuf::from(
+                    it.next().ok_or("--root requires a directory path")?,
+                ));
             }
             "--registry" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--registry requires a file path".to_string())?;
-                registry = Some(PathBuf::from(value));
+                registry = Some(PathBuf::from(
+                    it.next().ok_or("--registry requires a file path")?,
+                ));
             }
             "--path" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--path requires a repository-relative path".to_string())?;
-                path = Some(value.clone());
+                path = Some(
+                    it.next()
+                        .ok_or("--path requires a repository-relative path")?
+                        .clone(),
+                );
             }
             "--feature" => {
-                idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or_else(|| "--feature requires a feature id".to_string())?;
-                features.push(value.clone());
+                features.push(it.next().ok_or("--feature requires a feature id")?.clone());
             }
             "--json" => json_out = true,
-            other => return Err(format!("unexpected argument {other:?}")),
+            o => return Err(format!("unexpected argument {o:?}")),
         }
-        idx += 1;
     }
-
-    let path = path.ok_or_else(|| "spawn features associate requires --path <file>".to_string())?;
-    if features.is_empty() {
-        return Err("spawn features associate requires at least one --feature <id>".to_string());
-    }
+    let path = path.ok_or("spawn features associate requires --path <file>")?;
+    ensure!(
+        !features.is_empty(),
+        "spawn features associate requires at least one --feature <id>"
+    );
     let root = root.unwrap_or_else(default_root);
     let registry_path = registry.unwrap_or_else(|| default_registry_path(&root));
     let (update, report) = associate_and_save(&root, &registry_path, &path, &features)?;
-
     if json_out {
-        let text = serde_json::to_string_pretty(&json!({
-            "update": update,
-            "counts": report.counts,
-        }))
-        .map_err(|error| format!("serialize associate output: {error}"))?;
-        println!("{text}");
+        emit_json(
+            "associate output",
+            &json!({ "update": update, "counts": report.counts }),
+            None,
+            true,
+            "",
+        )?;
     } else {
         println!(
             "associated {} -> [{}] (added: [{}]; remaining wild files: {})",
@@ -1372,60 +1066,43 @@ fn print_human_report(report: &ScanReport) {
             "unassociated (wild) files ({}):",
             report.unassociated_files.len()
         );
-        for finding in &report.unassociated_files {
-            println!("  - {} ({})", finding.path, finding.reason);
+        for f in &report.unassociated_files {
+            println!("  - {} ({})", f.path, f.reason);
         }
     }
     if !report.stale_references.is_empty() {
         println!("stale references ({}):", report.stale_references.len());
-        for stale in &report.stale_references {
+        for s in &report.stale_references {
             println!(
                 "  - {} referenced by [{}]",
-                stale.path,
-                stale.referencing_features.join(", ")
+                s.path,
+                s.referencing_features.join(", ")
             );
         }
     }
     if !report.consistency.is_clean() {
-        for err in &report.consistency.duplicate_feature_ids {
-            println!("  ! duplicate feature id: {err}");
-        }
-        for err in &report.consistency.dangling_relations {
-            println!("  ! dangling relation: {err}");
-        }
-        for err in &report.consistency.self_links {
-            println!("  ! self link: {err}");
-        }
-        for err in &report.consistency.cycle_errors {
-            println!("  ! cycle: {err}");
-        }
-        for err in &report.consistency.orphan_features {
-            println!("  ! orphan feature: {err}");
-        }
-        for err in &report.consistency.invalid_paths {
-            println!("  ! invalid path: {err}");
+        let cs = &report.consistency;
+        for (label, list) in [
+            ("duplicate feature id", &cs.duplicate_feature_ids),
+            ("dangling relation", &cs.dangling_relations),
+            ("self link", &cs.self_links),
+            ("cycle", &cs.cycle_errors),
+            ("orphan feature", &cs.orphan_features),
+            ("invalid path", &cs.invalid_paths),
+        ] {
+            for err in list {
+                println!("  ! {label}: {err}");
+            }
         }
     }
 }
 
-/// The usage of `spawn features graph`.
-const GRAPH_USAGE: &str = "usage: spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]";
-
-/// The value flags `spawn features graph` takes (`--json` is a switch).
-const GRAPH_FLAGS: [&str; 6] = ["root", "registry", "level", "from", "to", "feature"];
-
-/// What `spawn features graph` shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GraphLevel {
-    /// File edges.
     File,
-    /// Edges between package units, against their manifests.
     Unit,
-    /// File edges projected onto the registry's features, with the
-    /// dependency-truth findings.
     Feature,
 }
-
 impl GraphLevel {
     const fn as_str(self) -> &'static str {
         match self {
@@ -1448,25 +1125,22 @@ struct GraphOpts {
 }
 
 fn parse_graph_opts(args: &[String]) -> Result<GraphOpts, String> {
-    let flags = crate::Flags::parse_with_switches(args, &["json"])
-        .map_err(|error| format!("{error}\n{GRAPH_USAGE}"))?;
-    if let Some(unknown) = flags.names().find(|name| !GRAPH_FLAGS.contains(name)) {
-        return Err(format!("unexpected flag --{unknown}\n{GRAPH_USAGE}"));
-    }
+    let (flags, root, registry) = parse_sub_flags(
+        args,
+        &["json"],
+        &["root", "registry", "level", "from", "to", "feature"],
+        Some(GRAPH_USAGE),
+    )?;
     let level = match flags.get("level").as_deref() {
         None | Some("feature") => GraphLevel::Feature,
         Some("file") => GraphLevel::File,
         Some("unit") => GraphLevel::Unit,
-        Some(other) => {
+        Some(o) => {
             return Err(format!(
-                "--level {other:?} is not file, unit or feature\n{GRAPH_USAGE}"
+                "--level {o:?} is not file, unit or feature\n{GRAPH_USAGE}"
             ));
         }
     };
-    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
-    let registry = flags
-        .get("registry")
-        .map_or_else(|| default_registry_path(&root), PathBuf::from);
     Ok(GraphOpts {
         root,
         registry,
@@ -1478,100 +1152,77 @@ fn parse_graph_opts(args: &[String]) -> Result<GraphOpts, String> {
     })
 }
 
-/// Today's UTC date, `YYYY-MM-DD`: when a waiver stops applying.
 fn utc_today() -> String {
-    let stamp = crate::backup::Stamp::at(now_ms()).text();
-    format!("{}-{}-{}", &stamp[0..4], &stamp[4..6], &stamp[6..8])
+    let s = crate::backup::Stamp::at(now_ms()).text();
+    format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8])
 }
 
-/// The code graph of `root`'s in-scope files under `boundary`, and how
-/// long building it took. Only the in-scope files
-/// [`spawn_codegraph::wants`] accepts are read (Rust sources and
-/// `Cargo.toml`; TypeScript / JavaScript sources and `package.json`,
-/// `tsconfig*.json`, `jsconfig*.json`; Python `.py`/`.pyi` sources and
-/// `pyproject.toml`; Go `.go` sources and `go.mod`), each at most
-/// [`spawn_codegraph::MAX_SOURCE_BYTES`]; a file not read is listed as
-/// `skipped`. Every in-scope path, read or not, is passed as the inventory
-/// references may resolve to (assets, `.vue` files listed `unsupported`).
 pub fn build_code_graph(
     root: &Path,
     boundary: &BoundaryPolicy,
 ) -> Result<(CodeGraph, u128), String> {
-    let inventory = collect_inventory(root, boundary)?;
-    build_code_graph_from_inventory(root, boundary, &inventory)
+    build_code_graph_from_inventory(root, boundary, &collect_inventory(root, boundary)?)
 }
 
-/// Build the workspace [`CodeGraph`] reusing an already-collected
-/// inventory slice so callers do not walk and run `git ls-files` twice.
 fn build_code_graph_from_inventory(
     root: &Path,
     boundary: &BoundaryPolicy,
     inventory: &[InventoryEntry],
 ) -> Result<(CodeGraph, u128), String> {
     let canonical_root = fs::canonicalize(root)
-        .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
-    let compiled_boundary = CompiledBoundary::new(boundary);
+        .map_err(|e| format!("resolve project root {}: {e}", root.display()))?;
+    let compiled = CompiledBoundary::new(boundary);
     let mut in_scope = BTreeSet::new();
-    let mut wanted: Vec<String> = Vec::new();
-    for entry in inventory {
-        if entry.path.ends_with('/') || compiled_boundary.match_exclusion(&entry.path).is_some() {
+    let mut wanted = Vec::new();
+    for e in inventory {
+        if e.path.ends_with('/') || compiled.match_exclusion(&e.path).is_some() {
             continue;
         }
-        in_scope.insert(entry.path.clone());
-        if spawn_codegraph::wants(&entry.path) {
-            wanted.push(entry.path.clone());
+        in_scope.insert(e.path.clone());
+        if spawn_codegraph::wants(&e.path) {
+            wanted.push(e.path.clone());
         }
     }
-
-    // Verify each unique parent directory's canonical path once instead of
-    // calling `fs::canonicalize` for every single file.
-    let mut parent_ok: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    let mut parent_ok: HashMap<PathBuf, bool> = HashMap::new();
     for rel in &wanted {
-        let full = canonical_root.join(rel);
-        if let Some(parent) = full.parent()
-            && !parent_ok.contains_key(parent)
+        if let Some(p) = canonical_root.join(rel).parent()
+            && !parent_ok.contains_key(p)
         {
-            let ok = fs::canonicalize(parent).ok().as_deref() == Some(parent);
-            parent_ok.insert(parent.to_path_buf(), ok);
+            parent_ok.insert(
+                p.to_path_buf(),
+                fs::canonicalize(p).ok().as_deref() == Some(p),
+            );
         }
     }
-
-    let worker_count = std::thread::available_parallelism()
+    let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 8)
         .min(wanted.len().max(1));
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let canonical_root = &canonical_root;
-            let wanted = &wanted;
-            let parent_ok = &parent_ok;
-            let next_idx = &next_idx;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(rel) = wanted.get(idx) else {
-                        break;
-                    };
-                    let res = read_source_with_parents(canonical_root, rel, Some(parent_ok));
-                    local.push((idx, res));
-                }
-                local
-            }));
-        }
-        let mut merged = Vec::with_capacity(wanted.len());
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                merged.extend(local);
-            }
-        }
-        merged
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(usize, Result<String, String>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(rel) = wanted.get(idx) else {
+                            break;
+                        };
+                        local.push((
+                            idx,
+                            read_source_with_parents(&canonical_root, rel, &parent_ok),
+                        ));
+                    }
+                    local
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
     });
-
-    let mut sources = BTreeMap::new();
-    let mut skipped = Vec::new();
+    let (mut sources, mut skipped) = (BTreeMap::new(), Vec::new());
     for (idx, res) in results {
         let rel = &wanted[idx];
         match res {
@@ -1597,49 +1248,42 @@ fn build_code_graph_from_inventory(
 fn read_source_with_parents(
     canonical_root: &Path,
     rel: &str,
-    verified_parents: Option<&std::collections::HashMap<PathBuf, bool>>,
+    verified_parents: &HashMap<PathBuf, bool>,
 ) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::fd::OwnedFd;
-
     use rustix::fs::{Mode, OFlags};
-
     let limit = spawn_codegraph::MAX_SOURCE_BYTES;
     let path = canonical_root.join(rel);
-    let meta =
-        fs::symlink_metadata(&path).map_err(|error| format!("not read ({})", error.kind()))?;
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("not read ({})", e.kind()))?;
     if meta.file_type().is_symlink() {
         return Err("a symlink: not followed".to_string());
     }
-    let parent_is_canonical = match (verified_parents, path.parent()) {
-        (Some(map), Some(parent)) => map.get(parent).copied().unwrap_or(false),
-        _ => fs::canonicalize(&path).ok().as_deref() == Some(path.as_path()),
-    };
-    if !parent_is_canonical {
+    if !path
+        .parent()
+        .is_some_and(|p| verified_parents.get(p).copied().unwrap_or(false))
+    {
         return Err("a directory on its path is a symlink: not followed".to_string());
     }
-    let descriptor: OwnedFd = rustix::fs::open(
+    let fd = rustix::fs::open(
         &path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|error| format!("not opened ({error}): not followed"))?;
-    let file = File::from(descriptor);
+    .map_err(|e| format!("not opened ({e}): not followed"))?;
+    let file = File::from(fd);
     let opened = file
         .metadata()
-        .map_err(|error| format!("not read ({})", error.kind()))?;
+        .map_err(|e| format!("not read ({})", e.kind()))?;
     if !opened.is_file() {
         return Err("not a regular file".to_string());
     }
-    let over = |bytes: u64| format!("{bytes} bytes, over the {limit} byte limit");
+    let over = |b: u64| format!("{b} bytes, over the {limit} byte limit");
     if opened.len() > limit {
         return Err(over(opened.len()));
     }
-    let capacity = usize::try_from(opened.len()).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
     file.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("not read ({})", error.kind()))?;
+        .map_err(|e| format!("not read ({})", e.kind()))?;
     let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if read > limit {
         return Err(over(read));
@@ -1647,65 +1291,58 @@ fn read_source_with_parents(
     String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())
 }
 
-/// The numbers of a code graph. No wall-clock figure: two runs on an
-/// unchanged tree print the same bytes.
 fn graph_summary(graph: &CodeGraph) -> Value {
     let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_scope: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut by_precision: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut languages: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut by_prec: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut langs: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for info in graph.files.values() {
-        languages.entry(info.language.as_str()).or_default().0 += 1;
+        langs.entry(info.language.as_str()).or_default().0 += 1;
     }
-    for edge in &graph.edges {
-        *by_kind.entry(edge.kind.as_str()).or_default() += 1;
-        *by_scope.entry(edge.scope.as_str()).or_default() += 1;
-        *by_precision.entry(edge.precision.as_str()).or_default() += 1;
-        if let Some(info) = graph.files.get(&edge.from) {
-            languages.entry(info.language.as_str()).or_default().1 += 1;
+    for e in &graph.edges {
+        *by_kind.entry(e.kind.as_str()).or_default() += 1;
+        *by_scope.entry(e.scope.as_str()).or_default() += 1;
+        *by_prec.entry(e.precision.as_str()).or_default() += 1;
+        if let Some(info) = graph.files.get(&e.from) {
+            langs.entry(info.language.as_str()).or_default().1 += 1;
         }
     }
-    let mut diagnostic_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for diagnostic in &graph.diagnostics {
-        let code = serde_json::to_value(diagnostic.code)
+    let mut diag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for d in &graph.diagnostics {
+        let code = serde_json::to_value(d.code)
             .ok()
-            .and_then(|code| code.as_str().map(str::to_string))
+            .and_then(|c| c.as_str().map(str::to_string))
             .unwrap_or_default();
-        *diagnostic_counts.entry(code).or_default() += 1;
+        *diag_counts.entry(code).or_default() += 1;
     }
     let structural = graph
         .edges
         .iter()
-        .filter(|edge| edge.kind.is_structural())
+        .filter(|e| e.kind.is_structural())
         .count();
+    let dg = |k| diag_counts.get(k).copied().unwrap_or(0);
     json!({
         "files_analyzed": graph.files.len(),
-        "files_parsed": graph.files.values().filter(|info| info.parsed).count(),
+        "files_parsed": graph.files.values().filter(|i| i.parsed).count(),
         "edges": graph.edges.len(),
         "structural_edges": structural,
         "dependency_edges": graph.edges.len() - structural,
         "external_imports": graph.external_imports,
-        "unresolved": diagnostic_counts.get("unresolved").copied().unwrap_or(0),
-        "unresolved_items": diagnostic_counts.get("unresolved_item").copied().unwrap_or(0),
-        "reexport_too_deep": diagnostic_counts.get("reexport_too_deep").copied().unwrap_or(0),
-        // Edges to a module whose macro call only mentions the name.
-        "macro_guesses": by_precision.get("macro").copied().unwrap_or(0),
+        "unresolved": dg("unresolved"),
+        "unresolved_items": dg("unresolved_item"),
+        "reexport_too_deep": dg("reexport_too_deep"),
+        "macro_guesses": by_prec.get("macro").copied().unwrap_or(0),
         "by_kind": by_kind,
         "by_scope": by_scope,
-        "by_precision": by_precision,
-        "languages": languages
-            .iter()
-            .map(|(language, (files, edges))| (*language, json!({ "files": files, "edges": edges })))
-            .collect::<BTreeMap<_, _>>(),
+        "by_precision": by_prec,
+        "languages": langs.iter().map(|(l, (f, e))| (*l, json!({ "files": f, "edges": e }))).collect::<BTreeMap<_, _>>(),
         "units": graph.units,
-        "diagnostic_counts": diagnostic_counts,
+        "diagnostic_counts": diag_counts,
         "diagnostics": graph.diagnostics,
         "limits": spawn_codegraph::LIMITS,
     })
 }
 
-/// Whether one end of an edge matches a `--from` / `--to` value: a feature
-/// id (any of `owners` in its subtree), else a path or a directory prefix.
 fn end_matches(
     spec: Option<&str>,
     owners: &BTreeSet<String>,
@@ -1715,96 +1352,47 @@ fn end_matches(
     let Some(spec) = spec else {
         return true;
     };
-    if let Some(index) = index
-        && index.contains(spec)
+    if let Some(idx) = index
+        && idx.contains(spec)
     {
-        let subtree = index.subtree(spec);
-        return owners.iter().any(|owner| subtree.contains(owner));
+        let sub = idx.subtree(spec);
+        return owners.iter().any(|o| sub.contains(o));
     }
-    let spec = spec.trim_end_matches('/');
-    path == spec || path.starts_with(&format!("{spec}/"))
+    let s = spec.trim_end_matches('/');
+    path == s || path.starts_with(&format!("{s}/"))
 }
 
-/// One line for a file edge: `from:line -> to (kind, scope[, via X])`.
-fn edge_line(edge: &FileEdge) -> String {
-    let via = edge
+fn edge_line(e: &FileEdge) -> String {
+    let via = e
         .via
         .as_deref()
-        .map_or_else(String::new, |via| format!(", via {via}"));
+        .map_or_else(String::new, |v| format!(", via {v}"));
     format!(
         "{}:{} -> {} ({}, {}{via})",
-        edge.from,
-        edge.line,
-        edge.to,
-        edge.kind.as_str(),
-        edge.scope.as_str()
+        e.from,
+        e.line,
+        e.to,
+        e.kind.as_str(),
+        e.scope.as_str()
     )
 }
 
-/// The feature level: feature edges and findings, filtered by `--from`,
-/// `--to` and `--feature`.
-struct FeatureView {
-    edges: Vec<FeatureEdge>,
-    truth: TruthReport,
-}
-
-fn feature_view(opts: &GraphOpts, graph: &CodeGraph, registry: &FeatureRegistry) -> FeatureView {
-    let index = FeatureIndex::new(registry);
-    let projected = feature_deps::project(graph, registry);
-    let mut truth = feature_deps::truth(graph, registry, &TruthPolicy::default(), &utc_today());
-    let focus = opts.feature.as_ref().map(|id| index.subtree(id));
-    let touches = |ids: &[&Vec<String>]| {
-        focus.as_ref().is_none_or(|focus| {
-            ids.iter()
-                .any(|side| side.iter().any(|id| focus.contains(id)))
-        })
-    };
-    let mut edges = Vec::new();
-    for mut edge in projected.edges {
-        if !touches(&[&edge.from_any_of, &edge.to_any_of]) {
-            continue;
-        }
-        let from_owners: BTreeSet<String> = edge.from_any_of.iter().cloned().collect();
-        let to_owners: BTreeSet<String> = edge.to_any_of.iter().cloned().collect();
-        edge.evidence.retain(|file_edge| {
-            end_matches(
-                opts.from.as_deref(),
-                &from_owners,
-                &file_edge.from,
-                Some(&index),
-            ) && end_matches(opts.to.as_deref(), &to_owners, &file_edge.to, Some(&index))
-        });
-        if !edge.evidence.is_empty() {
-            edges.push(edge);
-        }
-    }
-    truth
-        .findings
-        .retain(|finding| touches(&[&finding.from_any_of, &finding.to_any_of, &finding.features]));
-    // The counts describe the findings shown.
-    truth.counts = TruthCounts::of(&truth.findings);
-    FeatureView { edges, truth }
-}
-
-/// Edges between package units, each with whether the source unit's
-/// manifest declares the target.
 fn unit_edges(graph: &CodeGraph) -> Vec<Value> {
-    let declared: BTreeMap<&str, &Vec<String>> = graph
+    let decl: BTreeMap<&str, &Vec<String>> = graph
         .units
         .iter()
-        .map(|unit| (unit.id.as_str(), &unit.declared_units))
+        .map(|u| (u.id.as_str(), &u.declared_units))
         .collect();
-    let unit_of = |path: &str| graph.files.get(path).and_then(|info| info.unit.as_deref());
+    let unit_of = |p: &str| graph.files.get(p).and_then(|i| i.unit.as_deref());
     let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
-    for edge in graph.edges.iter().filter(|edge| !edge.kind.is_structural()) {
-        let (Some(from), Some(to)) = (unit_of(&edge.from), unit_of(&edge.to)) else {
-            continue;
-        };
-        if from != to {
-            let count = counts.entry((from, to)).or_default();
-            count.0 += 1;
-            if edge.scope == Scope::Prod {
-                count.1 += 1;
+    for e in graph.edges.iter().filter(|e| !e.kind.is_structural()) {
+        if let (Some(f), Some(t)) = (unit_of(&e.from), unit_of(&e.to))
+            && f != t
+        {
+            let c = counts.entry((f, t)).or_default();
+            c.0 += 1;
+            if e.scope == Scope::Prod {
+                c.1 += 1;
             }
         }
     }
@@ -1812,53 +1400,37 @@ fn unit_edges(graph: &CodeGraph) -> Vec<Value> {
         .into_iter()
         .map(|((from, to), (edges, prod_edges))| {
             json!({
-                "from": from,
-                "to": to,
-                "edges": edges,
-                "prod_edges": prod_edges,
-                "declared": declared.get(from).is_some_and(|units| units.iter().any(|unit| unit == to)),
+                "from": from, "to": to, "edges": edges, "prod_edges": prod_edges,
+                "declared": decl.get(from).is_some_and(|u| u.iter().any(|x| x == to)),
             })
         })
         .collect()
 }
 
-/// The registry `graph` reads: required at the feature level, optional
-/// (for its boundary and owners) at the file and unit levels.
-fn graph_registry(opts: &GraphOpts) -> Result<Option<FeatureRegistry>, String> {
-    if opts.level == GraphLevel::Feature || opts.registry.exists() {
-        load_registry(&opts.registry).map(Some)
-    } else {
-        Ok(None)
-    }
-}
-
-/// The boundary when no registry gives one: the generic boundary named
-/// after the root directory.
 fn generic_boundary(root: &Path) -> BoundaryPolicy {
     let name = fs::canonicalize(root)
         .ok()
-        .and_then(|real| {
-            real.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
+        .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "project".to_string());
     BoundaryPolicy::default_generic_boundary(&name)
 }
 
-/// The JSON `spawn features graph --json` prints, and how long building
-/// the graph took (shown only by the human form).
 fn graph_payload(opts: &GraphOpts) -> Result<(Value, u128), String> {
-    let registry = graph_registry(opts)?;
-    if let Some(feature) = &opts.feature {
-        let Some(registry) = &registry else {
+    let registry = if opts.level == GraphLevel::Feature || opts.registry.exists() {
+        Some(load_registry(&opts.registry)?)
+    } else {
+        None
+    };
+    if let Some(f) = &opts.feature {
+        let Some(reg) = &registry else {
             return Err(format!(
-                "--feature {feature} needs a registry; {} does not exist",
+                "--feature {f} needs a registry; {} does not exist",
                 opts.registry.display()
             ));
         };
-        if !FeatureIndex::new(registry).contains(feature) {
+        if !FeatureIndex::new(reg).contains(f) {
             return Err(format!(
-                "--feature {feature:?} names no feature of {}",
+                "--feature {f:?} names no feature of {}",
                 opts.registry.display()
             ));
         }
@@ -1875,88 +1447,85 @@ fn graph_payload(opts: &GraphOpts) -> Result<(Value, u128), String> {
         "feature": opts.feature,
         "graph": graph_summary(&graph),
     });
-    let Some(object) = payload.as_object_mut() else {
+    let Some(obj) = payload.as_object_mut() else {
         return Ok((payload, build_ms));
     };
     match opts.level {
         GraphLevel::File => {
-            let index = registry.as_ref().map(FeatureIndex::new);
-            let owners = |path: &str| {
-                index
-                    .as_ref()
-                    .map(|index| index.owners(path))
-                    .unwrap_or_default()
-            };
+            let idx = registry.as_ref().map(FeatureIndex::new);
+            let ow = |p: &str| idx.as_ref().map(|i| i.owners(p)).unwrap_or_default();
             let edges: Vec<&FileEdge> = graph
                 .edges
                 .iter()
-                .filter(|edge| {
-                    end_matches(
-                        opts.from.as_deref(),
-                        &owners(&edge.from),
-                        &edge.from,
-                        index.as_ref(),
-                    ) && end_matches(
-                        opts.to.as_deref(),
-                        &owners(&edge.to),
-                        &edge.to,
-                        index.as_ref(),
-                    )
+                .filter(|e| {
+                    end_matches(opts.from.as_deref(), &ow(&e.from), &e.from, idx.as_ref())
+                        && end_matches(opts.to.as_deref(), &ow(&e.to), &e.to, idx.as_ref())
                 })
                 .collect();
-            object.insert("edges".to_string(), json!(edges));
+            obj.insert("edges".to_string(), json!(edges));
         }
         GraphLevel::Unit => {
-            object.insert("unit_edges".to_string(), json!(unit_edges(&graph)));
+            obj.insert("unit_edges".to_string(), json!(unit_edges(&graph)));
         }
         GraphLevel::Feature => {
-            let registry =
-                registry.ok_or_else(|| "the feature level needs a registry".to_string())?;
-            let view = feature_view(opts, &graph, &registry);
-            let projection = feature_deps::project(&graph, &registry).summary;
-            object.insert("projection".to_string(), json!(projection));
-            object.insert(
+            let reg = registry.ok_or_else(|| "the feature level needs a registry".to_string())?;
+            let index = FeatureIndex::new(&reg);
+            let projected = feature_deps::project(&graph, &reg);
+            let mut truth =
+                feature_deps::truth(&graph, &reg, &TruthPolicy::default(), &utc_today());
+            let focus = opts.feature.as_ref().map(|id| index.subtree(id));
+            let touches = |ids: &[&Vec<String>]| {
+                focus
+                    .as_ref()
+                    .is_none_or(|fc| ids.iter().any(|s| s.iter().any(|id| fc.contains(id))))
+            };
+            let mut edges: Vec<FeatureEdge> = Vec::new();
+            for mut e in projected.edges {
+                if !touches(&[&e.from_any_of, &e.to_any_of]) {
+                    continue;
+                }
+                let (fo, to): (BTreeSet<String>, BTreeSet<String>) = (
+                    e.from_any_of.iter().cloned().collect(),
+                    e.to_any_of.iter().cloned().collect(),
+                );
+                e.evidence.retain(|fe| {
+                    end_matches(opts.from.as_deref(), &fo, &fe.from, Some(&index))
+                        && end_matches(opts.to.as_deref(), &to, &fe.to, Some(&index))
+                });
+                if !e.evidence.is_empty() {
+                    edges.push(e);
+                }
+            }
+            truth
+                .findings
+                .retain(|f| touches(&[&f.from_any_of, &f.to_any_of, &f.features]));
+            truth.counts = TruthCounts::of(&truth.findings);
+            obj.insert("projection".to_string(), json!(projected.summary));
+            obj.insert(
                 "feature_edges".to_string(),
-                json!(
-                    view.edges
-                        .iter()
-                        .map(|edge| json!({
-                            "from_any_of": edge.from_any_of,
-                            "to_any_of": edge.to_any_of,
-                            "status": edge.status,
-                            "prod_edges": edge.prod_edges,
-                            "other_edges": edge.other_edges,
-                            "evidence_total": edge.evidence.len(),
-                            "evidence": edge.evidence,
-                        }))
-                        .collect::<Vec<_>>()
-                ),
+                json!(edges.iter().map(|e| json!({
+                "from_any_of": e.from_any_of, "to_any_of": e.to_any_of, "status": e.status,
+                "prod_edges": e.prod_edges, "other_edges": e.other_edges,
+                "evidence_total": e.evidence.len(), "evidence": e.evidence,
+            })).collect::<Vec<_>>()),
             );
-            object.insert("truth".to_string(), json!(view.truth));
-            object.insert("mode".to_string(), json!("report"));
+            obj.insert("truth".to_string(), json!(truth));
+            obj.insert("mode".to_string(), json!("report"));
         }
     }
     Ok((payload, build_ms))
 }
 
-/// `spawn features graph`: read-only. The code graph of the project's
-/// in-scope Rust, TypeScript and JavaScript files, at file, unit or feature level, and why the tool
-/// says one feature depends on another, down to `file:line`.
 fn cmd_graph(args: &[String]) -> Result<i32, String> {
     let opts = parse_graph_opts(args)?;
     let (payload, build_ms) = graph_payload(&opts)?;
     if opts.json {
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|error| format!("serialize graph: {error}"))?;
-        println!("{text}");
+        emit_json("graph", &payload, None, true, "")?;
     } else {
         print_graph_human(&opts, &payload, build_ms);
     }
     Ok(0)
 }
-
-const PLAN_WAVES_USAGE: &str =
-    "usage: spawn features plan-waves [--root <dir>] [--registry <file>] [--json]";
 
 fn dag_metrics_for_production_tree(
     registry: &FeatureRegistry,
@@ -1967,74 +1536,79 @@ fn dag_metrics_for_production_tree(
         MAX_DAG_REWORK, NodeKind, NodeSpec, plan_waves,
     };
     use spawn_core::id::CommitId;
-
     if !tree.cycle_nodes.is_empty()
         || registry.features.is_empty()
         || registry.features.len() + 1 > MAX_DAG_NODES
     {
         return (None, None);
     }
-    let Ok(base_commit) = CommitId::new("0000000000000000000000000000000000000000") else {
+    let Ok(base) = CommitId::new("0000000000000000000000000000000000000000") else {
         return (None, None);
     };
-    let mut deps_map: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for edge in &tree.edges {
-        deps_map
-            .entry(edge.from.as_str())
-            .or_default()
-            .push(edge.to.clone());
+    let mut deps: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for e in &tree.edges {
+        deps.entry(e.from.as_str()).or_default().push(e.to.clone());
     }
-    let feature_nodes: Vec<NodeSpec> = registry
+    let mk = |id: String,
+              parent: Option<String>,
+              layer: u32,
+              kind: NodeKind,
+              depends_on: Vec<String>| NodeSpec {
+        id,
+        parent,
+        layer,
+        kind,
+        depends_on,
+        leases: Vec::new(),
+        base_commit: base.clone(),
+    };
+    let feat_nodes: Vec<NodeSpec> = registry
         .features
         .iter()
-        .map(|feat| NodeSpec {
-            id: feat.id.clone(),
-            parent: Some("feature-root".to_string()),
-            layer: 1,
-            kind: NodeKind::LeafUnit,
-            depends_on: deps_map.remove(feat.id.as_str()).unwrap_or_default(),
-            leases: Vec::new(),
-            base_commit: base_commit.clone(),
+        .map(|f| {
+            mk(
+                f.id.clone(),
+                Some("feature-root".to_string()),
+                1,
+                NodeKind::LeafUnit,
+                deps.remove(f.id.as_str()).unwrap_or_default(),
+            )
         })
         .collect();
-    let mut nodes = vec![NodeSpec {
-        id: "feature-root".to_string(),
-        parent: None,
-        layer: 0,
-        kind: NodeKind::ContractRoot,
-        depends_on: Vec::new(),
-        leases: Vec::new(),
-        base_commit: base_commit.clone(),
-    }];
-    if feature_nodes.len() <= MAX_DAG_FANOUT {
-        nodes.extend(feature_nodes);
+    let mut nodes = vec![mk(
+        "feature-root".to_string(),
+        None,
+        0,
+        NodeKind::ContractRoot,
+        Vec::new(),
+    )];
+    if feat_nodes.len() <= MAX_DAG_FANOUT {
+        nodes.extend(feat_nodes);
     } else {
-        let shard_count = feature_nodes.len().div_ceil(MAX_DAG_FANOUT);
-        if 1 + shard_count + feature_nodes.len() > MAX_DAG_NODES {
+        let shards = feat_nodes.len().div_ceil(MAX_DAG_FANOUT);
+        if 1 + shards + feat_nodes.len() > MAX_DAG_NODES {
             return (None, None);
         }
-        for (idx, chunk) in feature_nodes.chunks(MAX_DAG_FANOUT).enumerate() {
-            let shard_id = format!("shard-{idx:03}");
-            nodes.push(NodeSpec {
-                id: shard_id.clone(),
-                parent: Some("feature-root".to_string()),
-                layer: 1,
-                kind: NodeKind::DomainCore,
-                depends_on: Vec::new(),
-                leases: Vec::new(),
-                base_commit: base_commit.clone(),
-            });
-            for mut node in chunk.iter().cloned() {
-                node.parent = Some(shard_id.clone());
-                node.layer = 2;
-                nodes.push(node);
+        for (idx, chunk) in feat_nodes.chunks(MAX_DAG_FANOUT).enumerate() {
+            let sid = format!("shard-{idx:03}");
+            nodes.push(mk(
+                sid.clone(),
+                Some("feature-root".to_string()),
+                1,
+                NodeKind::DomainCore,
+                Vec::new(),
+            ));
+            for mut n in chunk.iter().cloned() {
+                n.parent = Some(sid.clone());
+                n.layer = 2;
+                nodes.push(n);
             }
         }
     }
     let plan = DagPlan {
         schema_version: DAG_SCHEMA_VERSION.to_string(),
         plan_id: "feature-map-waves".to_string(),
-        root_base: base_commit,
+        root_base: base,
         budget: DagBudget {
             max_depth: MAX_DAG_DEPTH,
             max_fanout: MAX_DAG_FANOUT,
@@ -2044,50 +1618,31 @@ fn dag_metrics_for_production_tree(
         nodes,
     };
     match plan_waves(&plan) {
-        Ok(schedule) => (Some(schedule.wave_count), Some(schedule.critical_path_len)),
+        Ok(s) => (Some(s.wave_count), Some(s.critical_path_len)),
         Err(_) => (None, None),
     }
 }
 
-/// `spawn features plan-waves`: compute bottom-up verification waves over
-/// `ProductionOnly` feature dependencies (excluding all test-only edges).
 fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
-    let flags = crate::Flags::parse_with_switches(args, &["json"])
-        .map_err(|error| format!("{error}\n{PLAN_WAVES_USAGE}"))?;
-    if let Some(unknown) = flags
-        .names()
-        .find(|name| !["root", "registry"].contains(name))
-    {
-        return Err(format!("unexpected flag --{unknown}\n{PLAN_WAVES_USAGE}"));
-    }
-    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
-    let registry_path = flags
-        .get("registry")
-        .map_or_else(|| default_registry_path(&root), PathBuf::from);
-    let json_out = flags.switch("json");
+    let (flags, root, registry_path) = parse_sub_flags(
+        args,
+        &["json"],
+        &["root", "registry"],
+        Some(PLAN_WAVES_USAGE),
+    )?;
     let registry = load_registry(&registry_path)?;
     let (code_graph, _) = build_code_graph(&root, &registry.boundary)?;
     let tree = feature_deps::production_dependency_tree(&code_graph, &registry);
-    let (dag_wave_count, dag_critical_path_len) = dag_metrics_for_production_tree(&registry, &tree);
-
+    let (dag_waves, dag_cp) = dag_metrics_for_production_tree(&registry, &tree);
     let payload = json!({
-        "schema_version": 1,
-        "project": registry.boundary.project_name,
-        "root": root.display().to_string(),
-        "registry_path": registry_path.display().to_string(),
-        "feature_count": registry.features.len(),
-        "excluded_test_edges": tree.excluded_test_edges,
-        "production_edges": tree.edges,
-        "waves": tree.waves,
-        "cycle_nodes": tree.cycle_nodes,
-        "dag_wave_count": dag_wave_count,
-        "dag_critical_path_len": dag_critical_path_len,
+        "schema_version": 1, "project": registry.boundary.project_name,
+        "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
+        "feature_count": registry.features.len(), "excluded_test_edges": tree.excluded_test_edges,
+        "production_edges": tree.edges, "waves": tree.waves, "cycle_nodes": tree.cycle_nodes,
+        "dag_wave_count": dag_waves, "dag_critical_path_len": dag_cp,
     });
-    if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+    if flags.switch("json") {
+        emit_json("plan-waves", &payload, None, true, "")?;
     } else {
         println!(
             "production feature waves ({}) — features={} prod_edges={} excluded_test_edges={} waves={} cycles={}",
@@ -2098,138 +1653,19 @@ fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
             tree.waves.len(),
             tree.cycle_nodes.len(),
         );
-        for (idx, wave) in tree.waves.iter().enumerate() {
-            println!("  wave {idx}: {}", wave.join(", "));
+        for (i, w) in tree.waves.iter().enumerate() {
+            println!("  wave {i}: {}", w.join(", "));
         }
     }
     Ok(0)
 }
 
-fn count(value: &Value, key: &str) -> u64 {
-    value[key].as_u64().unwrap_or(0)
+fn count(v: &Value, k: &str) -> u64 {
+    v[k].as_u64().unwrap_or(0)
 }
 
-fn print_graph_human(opts: &GraphOpts, payload: &Value, build_ms: u128) {
-    let graph = &payload["graph"];
-    println!(
-        "code graph ({}) — files={} parsed={} edges={} dependency={} structural={} units={} external_imports={} unresolved={} unresolved_items={} macro_guesses={} diagnostics={} build_ms={build_ms}",
-        opts.level.as_str(),
-        count(graph, "files_analyzed"),
-        count(graph, "files_parsed"),
-        count(graph, "edges"),
-        count(graph, "dependency_edges"),
-        count(graph, "structural_edges"),
-        graph["units"].as_array().map_or(0, Vec::len),
-        count(graph, "external_imports"),
-        count(graph, "unresolved"),
-        count(graph, "unresolved_items"),
-        count(graph, "macro_guesses"),
-        graph["diagnostics"].as_array().map_or(0, Vec::len),
-    );
-    let focused = opts.from.is_some() || opts.to.is_some() || opts.feature.is_some();
-    let parse_edge = |value: &Value| serde_json::from_value::<FileEdge>(value.clone()).ok();
-    match opts.level {
-        GraphLevel::File => {
-            for edge in payload["edges"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(parse_edge)
-            {
-                println!("  {}", edge_line(&edge));
-            }
-        }
-        GraphLevel::Unit => {
-            for edge in payload["unit_edges"].as_array().into_iter().flatten() {
-                println!(
-                    "  {} -> {} edges={} prod={} [{}]",
-                    edge["from"].as_str().unwrap_or(""),
-                    edge["to"].as_str().unwrap_or(""),
-                    count(edge, "edges"),
-                    count(edge, "prod_edges"),
-                    if edge["declared"].as_bool() == Some(true) {
-                        "declared"
-                    } else {
-                        "undeclared"
-                    }
-                );
-            }
-        }
-        GraphLevel::Feature => print_feature_level(payload, focused, parse_edge),
-    }
-}
-
-fn print_feature_level(
-    payload: &Value,
-    focused: bool,
-    parse_edge: impl Fn(&Value) -> Option<FileEdge>,
-) {
-    let projection = &payload["projection"];
-    println!(
-        "projection — internal={} hierarchy={} unowned={} declared={} implied={} undeclared={}",
-        count(projection, "internal"),
-        count(projection, "hierarchy"),
-        count(projection, "unowned"),
-        count(projection, "declared"),
-        count(projection, "implied"),
-        count(projection, "undeclared"),
-    );
-    let edges = payload["feature_edges"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    println!("feature edges ({}):", edges.len());
-    let ids = id_list;
-    for edge in &edges {
-        println!(
-            "  {} -> {} [{}] prod={} other={}",
-            ids(&edge["from_any_of"]),
-            ids(&edge["to_any_of"]),
-            edge["status"].as_str().unwrap_or(""),
-            count(edge, "prod_edges"),
-            count(edge, "other_edges"),
-        );
-        let evidence: Vec<FileEdge> = edge["evidence"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(&parse_edge)
-            .collect();
-        let shown = if focused { evidence.len() } else { 3 };
-        for file_edge in evidence.iter().take(shown) {
-            println!("      {}", edge_line(file_edge));
-        }
-        if evidence.len() > shown {
-            println!(
-                "      ... {} more: spawn features graph --from {} --to {}",
-                evidence.len() - shown,
-                edge["from_any_of"][0].as_str().unwrap_or(""),
-                edge["to_any_of"][0].as_str().unwrap_or("")
-            );
-        }
-    }
-    let truth = &payload["truth"];
-    let by_code = &truth["counts"]["by_code"];
-    let roles = count(by_code, "kernel_leak") + count(by_code, "entrypoint_imported");
-    println!(
-        "dependency truth (report) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} roles={} waived={}",
-        count(by_code, "under_declared"),
-        count(by_code, "implied_only"),
-        count(by_code, "test_only_undeclared"),
-        count(by_code, "ghost"),
-        count(by_code, "inverted"),
-        count(by_code, "unverifiable"),
-        count(by_code, "static_cycle"),
-        roles,
-        count(&truth["counts"], "waived"),
-    );
-    print_findings(truth, &parse_edge);
-}
-
-/// `a|b|c` for a JSON list of ids.
-fn id_list(value: &Value) -> String {
-    value
-        .as_array()
+fn id_list(v: &Value) -> String {
+    v.as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -2237,81 +1673,146 @@ fn id_list(value: &Value) -> String {
         .join("|")
 }
 
-/// One line per finding, with its first evidence edge and, on a cycle, how
-/// many undeclarable pairs it keeps out of `under_declared`.
+fn print_graph_human(opts: &GraphOpts, payload: &Value, build_ms: u128) {
+    let g = &payload["graph"];
+    println!(
+        "code graph ({}) — files={} parsed={} edges={} dependency={} structural={} units={} external_imports={} unresolved={} unresolved_items={} macro_guesses={} diagnostics={} build_ms={build_ms}",
+        opts.level.as_str(),
+        count(g, "files_analyzed"),
+        count(g, "files_parsed"),
+        count(g, "edges"),
+        count(g, "dependency_edges"),
+        count(g, "structural_edges"),
+        g["units"].as_array().map_or(0, Vec::len),
+        count(g, "external_imports"),
+        count(g, "unresolved"),
+        count(g, "unresolved_items"),
+        count(g, "macro_guesses"),
+        g["diagnostics"].as_array().map_or(0, Vec::len),
+    );
+    let focused = opts.from.is_some() || opts.to.is_some() || opts.feature.is_some();
+    let parse_edge = |v: &Value| serde_json::from_value::<FileEdge>(v.clone()).ok();
+    match opts.level {
+        GraphLevel::File => {
+            for e in payload["edges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(parse_edge)
+            {
+                println!("  {}", edge_line(&e));
+            }
+        }
+        GraphLevel::Unit => {
+            for e in payload["unit_edges"].as_array().into_iter().flatten() {
+                println!(
+                    "  {} -> {} edges={} prod={} [{}]",
+                    e["from"].as_str().unwrap_or(""),
+                    e["to"].as_str().unwrap_or(""),
+                    count(e, "edges"),
+                    count(e, "prod_edges"),
+                    if e["declared"].as_bool() == Some(true) {
+                        "declared"
+                    } else {
+                        "undeclared"
+                    },
+                );
+            }
+        }
+        GraphLevel::Feature => {
+            let p = &payload["projection"];
+            println!(
+                "projection — internal={} hierarchy={} unowned={} declared={} implied={} undeclared={}",
+                count(p, "internal"),
+                count(p, "hierarchy"),
+                count(p, "unowned"),
+                count(p, "declared"),
+                count(p, "implied"),
+                count(p, "undeclared"),
+            );
+            let edges = payload["feature_edges"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            println!("feature edges ({}):", edges.len());
+            for e in &edges {
+                println!(
+                    "  {} -> {} [{}] prod={} other={}",
+                    id_list(&e["from_any_of"]),
+                    id_list(&e["to_any_of"]),
+                    e["status"].as_str().unwrap_or(""),
+                    count(e, "prod_edges"),
+                    count(e, "other_edges"),
+                );
+                let ev: Vec<FileEdge> = e["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(&parse_edge)
+                    .collect();
+                let shown = if focused { ev.len() } else { 3 };
+                for fe in ev.iter().take(shown) {
+                    println!("      {}", edge_line(fe));
+                }
+                if ev.len() > shown {
+                    println!(
+                        "      ... {} more: spawn features graph --from {} --to {}",
+                        ev.len() - shown,
+                        e["from_any_of"][0].as_str().unwrap_or(""),
+                        e["to_any_of"][0].as_str().unwrap_or("")
+                    );
+                }
+            }
+            print_truth_summary("report", &payload["truth"], None);
+        }
+    }
+}
+
 fn print_findings(truth: &Value, parse_edge: &impl Fn(&Value) -> Option<FileEdge>) {
-    let ids = id_list;
-    for finding in truth["findings"].as_array().into_iter().flatten() {
-        let names = if finding["features"]
-            .as_array()
-            .is_some_and(|f| !f.is_empty())
-        {
-            ids(&finding["features"])
+    for f in truth["findings"].as_array().into_iter().flatten() {
+        let names = if f["features"].as_array().is_some_and(|a| !a.is_empty()) {
+            id_list(&f["features"])
         } else {
             format!(
                 "{} -> {}",
-                ids(&finding["from_any_of"]),
-                ids(&finding["to_any_of"])
+                id_list(&f["from_any_of"]),
+                id_list(&f["to_any_of"])
             )
         };
-        let first = finding["evidence"]
+        let mut detail = f["evidence"]
             .as_array()
-            .and_then(|evidence| evidence.first())
+            .and_then(|a| a.first())
             .and_then(&parse_edge)
-            .map_or_else(String::new, |edge| format!(": {}", edge_line(&edge)));
-        let suppressed = &finding["suppressed"];
-        let first = if suppressed.is_object() {
-            format!(
-                "{first} [suppressed {} undeclarable pairs, {} file edges]",
-                count(suppressed, "total"),
-                count(suppressed, "file_edges")
-            )
-        } else {
-            first
-        };
+            .map_or_else(String::new, |e| format!(": {}", edge_line(&e)));
+        if f["suppressed"].is_object() {
+            detail = format!(
+                "{detail} [suppressed {} undeclarable pairs, {} file edges]",
+                count(&f["suppressed"], "total"),
+                count(&f["suppressed"], "file_edges")
+            );
+        }
         println!(
-            "  {} {} {}{first} (edges={})",
-            finding["severity"].as_str().unwrap_or(""),
-            finding["code"].as_str().unwrap_or(""),
-            names,
-            count(finding, "evidence_total"),
+            "  {} {} {names}{detail} (edges={})",
+            f["severity"].as_str().unwrap_or(""),
+            f["code"].as_str().unwrap_or(""),
+            count(f, "evidence_total"),
         );
     }
 }
 
-const CATCHALL_WORDS: [&str; 12] = [
-    "misc",
-    "miscellaneous",
-    "other",
-    "others",
-    "catchall",
-    "unclassified",
-    "uncategorized",
-    "unsorted",
-    "leftover",
-    "leftovers",
-    "everything",
-    "grabbag",
-];
-
-const COMPANION_DIRS: [&str; 12] = [
-    "docs", "doc", "tests", "test", "rsi", "deploy", "scripts", "evals", "examples", "benches",
-    "fixtures", ".github",
-];
-
 fn slugify_safe_token(raw: &str, fallback: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for part in raw
+    let parts: Vec<String> = raw
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
-    {
-        let lower = part.to_ascii_lowercase();
-        if CATCHALL_WORDS.contains(&lower.as_str()) {
-            parts.push("component".to_string());
-        } else {
-            parts.push(lower);
-        }
-    }
+        .map(|p| {
+            let lo = p.to_ascii_lowercase();
+            if CATCHALL_WORDS.split_whitespace().any(|w| w == lo) {
+                "component".to_string()
+            } else {
+                lo
+            }
+        })
+        .collect();
     if parts.is_empty() {
         fallback.to_string()
     } else {
@@ -2320,67 +1821,15 @@ fn slugify_safe_token(raw: &str, fallback: &str) -> String {
 }
 
 fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+    path.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
-fn repo_relative_if_inside(
-    canonical_root: &Path,
-    target: &Path,
-    boundary: &BoundaryPolicy,
-) -> Option<String> {
-    let real_target = real_registry_path(target);
-    let rel = real_target.strip_prefix(canonical_root).ok()?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let norm = normalize_repo_path(&rel_str).ok()?;
-    match_exclusion(boundary, &norm).is_none().then_some(norm)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WriteMode {
-    DryRun,
-    Apply { force: bool },
-}
-
-impl WriteMode {
-    const fn is_apply(self) -> bool {
-        matches!(self, Self::Apply { .. })
-    }
-
-    const fn is_force(self) -> bool {
-        matches!(self, Self::Apply { force: true })
-    }
-}
-
-struct GenerateOpts {
-    root: PathBuf,
-    registry: PathBuf,
-    mode: WriteMode,
-    json: bool,
-}
-
-fn parse_generate_opts(args: &[String]) -> Result<GenerateOpts, String> {
-    const GEN_FLAGS: [&str; 2] = ["root", "registry"];
-    let flags = crate::Flags::parse_with_switches(args, &["apply", "force", "json"])?;
-    if let Some(unknown) = flags.names().find(|name| !GEN_FLAGS.contains(name)) {
-        return Err(format!("unexpected flag --{unknown}"));
-    }
-    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
-    let registry = flags
-        .get("registry")
-        .map_or_else(|| default_registry_path(&root), PathBuf::from);
-    let mode = if flags.switch("apply") {
-        WriteMode::Apply {
-            force: flags.switch("force"),
-        }
-    } else {
-        WriteMode::DryRun
-    };
-    Ok(GenerateOpts {
-        root,
-        registry,
-        mode,
-        json: flags.switch("json"),
-    })
+fn in_scope_paths(inventory: &[InventoryEntry], boundary: &BoundaryPolicy) -> BTreeSet<String> {
+    inventory
+        .iter()
+        .filter(|e| !e.path.ends_with('/') && match_exclusion(boundary, &e.path).is_none())
+        .filter_map(|e| normalize_repo_path(&e.path).ok())
+        .collect()
 }
 
 struct GenCluster {
@@ -2391,88 +1840,25 @@ struct GenCluster {
 }
 
 fn unit_id_seed_and_title(unit_id: &str) -> (String, String) {
-    let raw = unit_id
-        .strip_prefix("cargo:")
-        .or_else(|| unit_id.strip_prefix("npm:"))
-        .or_else(|| unit_id.strip_prefix("py:"))
-        .or_else(|| unit_id.strip_prefix("go:"))
+    let raw = ["cargo:", "npm:", "py:", "go:"]
+        .iter()
+        .find_map(|p| unit_id.strip_prefix(p))
         .unwrap_or(unit_id);
     let clean = raw.trim_start_matches('@').replace('/', "-");
-    let seed = slugify_safe_token(&clean, "unit");
-    let title = format!("{clean} component");
-    (seed, title)
+    (
+        slugify_safe_token(&clean, "unit"),
+        format!("{clean} component"),
+    )
 }
 
-fn assign_remaining_file_cluster(
-    path: &str,
-    src_subdirs: &BTreeSet<String>,
-    root_unit_key: Option<&str>,
+fn insert_cluster(
     clusters: &mut BTreeMap<String, GenCluster>,
+    key: String,
+    seed: String,
+    title: String,
+    summary: String,
+    path: String,
 ) {
-    if let Some(rest) = path.strip_prefix("src/")
-        && src_subdirs.len() >= 2
-        && let Some((sub, _)) = rest.split_once('/')
-    {
-        let key = format!("src:{sub}");
-        let seed = slugify_safe_token(sub, "module");
-        clusters
-            .entry(key)
-            .or_insert_with(|| GenCluster {
-                id_seed: seed,
-                title: format!("{sub} module"),
-                summary: format!("Module capabilities under src/{sub}/."),
-                files: BTreeSet::new(),
-            })
-            .files
-            .insert(path.to_string());
-        return;
-    }
-
-    if !path.contains('/') {
-        if src_subdirs.len() < 2
-            && let Some(root_key) = root_unit_key
-            && let Some(cluster) = clusters.get_mut(root_key)
-        {
-            cluster.files.insert(path.to_string());
-            return;
-        }
-        clusters
-            .entry("root:workspace".to_string())
-            .or_insert_with(|| GenCluster {
-                id_seed: "workspace-config".to_string(),
-                title: "Workspace configuration".to_string(),
-                summary: "Repository root manifests, build configuration, and top-level docs."
-                    .to_string(),
-                files: BTreeSet::new(),
-            })
-            .files
-            .insert(path.to_string());
-        return;
-    }
-
-    let (top, tail) = path.split_once('/').expect("checked contains('/')");
-    let container = matches!(
-        top,
-        "crates" | "packages" | "apps" | "services" | "libs" | "modules" | "scripts"
-    );
-    let (key, seed, title, summary) = if container && let Some((sub, _)) = tail.split_once('/') {
-        let seed = slugify_safe_token(&format!("{top}-{sub}"), "module");
-        (
-            format!("dir:{top}/{sub}"),
-            seed,
-            format!("{top}/{sub} module"),
-            format!("Files and automation under {top}/{sub}/."),
-        )
-    } else {
-        let label = if top == "docs" { "documentation" } else { top };
-        let seed = slugify_safe_token(label, "module");
-        (
-            format!("dir:{top}"),
-            seed,
-            format!("{top} module"),
-            format!("Cohesive files under {top}/."),
-        )
-    };
     clusters
         .entry(key)
         .or_insert_with(|| GenCluster {
@@ -2482,86 +1868,148 @@ fn assign_remaining_file_cluster(
             files: BTreeSet::new(),
         })
         .files
-        .insert(path.to_string());
+        .insert(path);
 }
 
-fn attach_affinity_files(
+fn cluster_remaining_paths(
+    remaining: Vec<String>,
+    src_subdirs: &BTreeSet<String>,
+    root_key: Option<&str>,
+    clusters: &mut BTreeMap<String, GenCluster>,
+) {
+    for path in remaining {
+        if let Some(rest) = path.strip_prefix("src/")
+            && src_subdirs.len() >= 2
+            && let Some((sub, _)) = rest.split_once('/')
+        {
+            insert_cluster(
+                clusters,
+                format!("src:{sub}"),
+                slugify_safe_token(sub, "module"),
+                format!("{sub} module"),
+                format!("Module capabilities under src/{sub}/."),
+                path,
+            );
+        } else if !path.contains('/') {
+            if src_subdirs.len() < 2
+                && let Some(rk) = root_key
+                && let Some(c) = clusters.get_mut(rk)
+            {
+                c.files.insert(path);
+            } else {
+                insert_cluster(
+                    clusters,
+                    "root:workspace".to_string(),
+                    "workspace-config".to_string(),
+                    "Workspace configuration".to_string(),
+                    "Repository root manifests, build configuration, and top-level docs."
+                        .to_string(),
+                    path,
+                );
+            }
+        } else {
+            let (top, tail) = path.split_once('/').expect("contains /");
+            let container = matches!(
+                top,
+                "crates" | "packages" | "apps" | "services" | "libs" | "modules" | "scripts"
+            );
+            if container && let Some((sub, _)) = tail.split_once('/') {
+                insert_cluster(
+                    clusters,
+                    format!("dir:{top}/{sub}"),
+                    slugify_safe_token(&format!("{top}-{sub}"), "module"),
+                    format!("{top}/{sub} module"),
+                    format!("Files and automation under {top}/{sub}/."),
+                    path,
+                );
+            } else {
+                let label = if top == "docs" { "documentation" } else { top };
+                insert_cluster(
+                    clusters,
+                    format!("dir:{top}"),
+                    slugify_safe_token(label, "module"),
+                    format!("{top} module"),
+                    format!("Cohesive files under {top}/."),
+                    path,
+                );
+            }
+        }
+    }
+}
+
+fn attach_by_affinity(
     unassigned: Vec<String>,
     graph: &CodeGraph,
     clusters: &mut BTreeMap<String, GenCluster>,
     file_to_cluster: &mut BTreeMap<String, String>,
 ) -> Vec<String> {
-    let mut still_unassigned = Vec::new();
+    let mut remaining = Vec::new();
     for path in unassigned {
-        let mut affinity: BTreeMap<String, usize> = BTreeMap::new();
-        for edge in &graph.edges {
-            let neighbor = if edge.from == path {
-                &edge.to
-            } else if edge.to == path {
-                &edge.from
+        let mut aff: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &graph.edges {
+            let nb = if e.from == path {
+                &e.to
+            } else if e.to == path {
+                &e.from
             } else {
                 continue;
             };
-            if let Some(key) = file_to_cluster.get(neighbor) {
-                let w = if edge.scope == Scope::Prod { 3 } else { 1 };
-                *affinity.entry(key.clone()).or_default() += w;
+            if let Some(k) = file_to_cluster.get(nb) {
+                *aff.entry(k.clone()).or_default() += if e.scope == Scope::Prod { 3 } else { 1 };
             }
         }
-        let top_dir = path.split_once('/').map(|(top, _)| top);
-        let is_companion_or_root = top_dir.is_none_or(|d| COMPANION_DIRS.contains(&d));
-        let chosen = affinity
+        let top = path.split_once('/').map(|(t, _)| t);
+        let companion = top.is_none_or(|d| COMPANION_DIRS.split_whitespace().any(|w| w == d));
+        let chosen = aff
             .into_iter()
-            .filter(|(key, _)| {
-                is_companion_or_root
-                    || clusters.get(key).is_some_and(|c| {
-                        let existing_top: BTreeSet<&str> = c
+            .filter(|(k, _)| {
+                companion
+                    || clusters.get(k).is_some_and(|c| {
+                        let tops: BTreeSet<&str> = c
                             .files
                             .iter()
                             .filter_map(|f| f.split_once('/').map(|(t, _)| t))
                             .collect();
-                        top_dir.is_none_or(|t| existing_top.contains(t) || existing_top.len() < 2)
+                        top.is_none_or(|t| tops.contains(t) || tops.len() < 2)
                     })
             })
             .max_by(|(k1, s1), (k2, s2)| s1.cmp(s2).then_with(|| k2.cmp(k1)))
             .map(|(k, _)| k);
-
-        if let Some(key) = chosen
-            && let Some(cluster) = clusters.get_mut(&key)
+        if let Some(k) = chosen
+            && let Some(c) = clusters.get_mut(&k)
         {
-            cluster.files.insert(path.clone());
-            file_to_cluster.insert(path, key);
+            c.files.insert(path.clone());
+            file_to_cluster.insert(path, k);
         } else {
-            still_unassigned.push(path);
+            remaining.push(path);
         }
     }
-    still_unassigned
+    remaining
 }
 
 fn cluster_files_for_generate(in_scope: &BTreeSet<String>, graph: &CodeGraph) -> Vec<GenCluster> {
     let mut clusters: BTreeMap<String, GenCluster> = BTreeMap::new();
-    let mut non_root_units: Vec<&spawn_core::feature_deps::Unit> =
+    let mut non_root: Vec<&spawn_core::feature_deps::Unit> =
         graph.units.iter().filter(|u| !u.root.is_empty()).collect();
-    non_root_units.sort_by(|a, b| {
+    non_root.sort_by(|a, b| {
         Reverse(a.root.len())
             .cmp(&Reverse(b.root.len()))
             .then_with(|| a.root.cmp(&b.root))
     });
-
     let root_unit = graph.units.iter().find(|u| u.root.is_empty());
     let src_subdirs: BTreeSet<String> = in_scope
         .iter()
         .filter_map(|p| {
-            p.strip_prefix("src/")
-                .and_then(|rest| rest.split_once('/'))
-                .map(|(sub, _)| sub.to_string())
+            p.strip_prefix("src/")?
+                .split_once('/')
+                .map(|(s, _)| s.to_string())
         })
         .collect();
-
-    let root_unit_key = root_unit.map(|u| format!("unit:{}", u.id));
-    if let (Some(ru), Some(key)) = (root_unit, root_unit_key.as_deref()) {
+    let root_key = root_unit.map(|u| format!("unit:{}", u.id));
+    if let (Some(ru), Some(k)) = (root_unit, root_key.as_deref()) {
         let (seed, title) = unit_id_seed_and_title(&ru.id);
         clusters.insert(
-            key.to_string(),
+            k.to_string(),
             GenCluster {
                 id_seed: seed,
                 title,
@@ -2570,67 +2018,55 @@ fn cluster_files_for_generate(in_scope: &BTreeSet<String>, graph: &CodeGraph) ->
             },
         );
     }
-
-    let mut file_to_cluster: BTreeMap<String, String> = BTreeMap::new();
-    let mut unassigned: Vec<String> = Vec::new();
+    let (mut file_to_cluster, mut unassigned) = (BTreeMap::new(), Vec::new());
     for path in in_scope {
-        if let Some(unit) = non_root_units
+        if let Some(u) = non_root
             .iter()
             .find(|u| path == &u.root || path.starts_with(&format!("{}/", u.root)))
         {
-            let key = format!("unit:{}", unit.id);
-            let (seed, title) = unit_id_seed_and_title(&unit.id);
-            clusters
-                .entry(key.clone())
-                .or_insert_with(|| GenCluster {
-                    id_seed: seed,
-                    title,
-                    summary: format!("Code unit {} ({}/).", unit.id, unit.root),
-                    files: BTreeSet::new(),
-                })
-                .files
-                .insert(path.clone());
+            let key = format!("unit:{}", u.id);
+            let (seed, title) = unit_id_seed_and_title(&u.id);
+            insert_cluster(
+                &mut clusters,
+                key.clone(),
+                seed,
+                title,
+                format!("Code unit {} ({}/).", u.id, u.root),
+                path.clone(),
+            );
             file_to_cluster.insert(path.clone(), key);
-        } else if let Some(info) = graph.files.get(path)
-            && info.unit.as_deref() == root_unit.map(|u| u.id.as_str())
+        } else if graph.files.get(path).and_then(|i| i.unit.as_deref())
+            == root_unit.map(|u| u.id.as_str())
             && !(path.starts_with("src/") && src_subdirs.len() >= 2)
-            && let Some(key) = root_unit_key.as_deref()
+            && let Some(k) = root_key.as_deref()
         {
             clusters
-                .get_mut(key)
-                .expect("root unit cluster")
+                .get_mut(k)
+                .expect("root unit")
                 .files
                 .insert(path.clone());
-            file_to_cluster.insert(path.clone(), key.to_string());
+            file_to_cluster.insert(path.clone(), k.to_string());
         } else {
             unassigned.push(path.clone());
         }
     }
-
-    let still_unassigned =
-        attach_affinity_files(unassigned, graph, &mut clusters, &mut file_to_cluster);
-    for path in still_unassigned {
-        assign_remaining_file_cluster(&path, &src_subdirs, root_unit_key.as_deref(), &mut clusters);
-    }
-
+    let remaining = attach_by_affinity(unassigned, graph, &mut clusters, &mut file_to_cluster);
+    cluster_remaining_paths(remaining, &src_subdirs, root_key.as_deref(), &mut clusters);
     clusters
         .into_values()
-        .filter(|cluster| !cluster.files.is_empty())
+        .filter(|c| !c.files.is_empty())
         .collect()
 }
 
 fn reaches_in_adj(start: &str, goal: &str, adj: &BTreeMap<String, BTreeSet<String>>) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::from([start]);
-    while let Some(cur) = queue.pop_front() {
+    let (mut seen, mut q) = (BTreeSet::new(), VecDeque::from([start]));
+    while let Some(cur) = q.pop_front() {
         if cur == goal {
             return true;
         }
-        if let Some(neighbors) = adj.get(cur) {
-            for next in neighbors {
-                if seen.insert(next.as_str()) {
-                    queue.push_back(next.as_str());
-                }
+        for next in adj.get(cur).into_iter().flatten() {
+            if seen.insert(next.as_str()) {
+                q.push_back(next.as_str());
             }
         }
     }
@@ -2638,39 +2074,40 @@ fn reaches_in_adj(start: &str, goal: &str, adj: &BTreeMap<String, BTreeSet<Strin
 }
 
 fn infer_acyclic_depends(graph: &CodeGraph, registry: &mut FeatureRegistry) {
-    let projected = feature_deps::project(graph, registry);
-    let mut candidates: Vec<(usize, String, String)> = projected
+    let mut cands: Vec<(usize, String, String)> = feature_deps::project(graph, registry)
         .edges
         .into_iter()
-        .filter_map(|edge| {
-            let ([from], [to]) = (edge.from_any_of.as_slice(), edge.to_any_of.as_slice()) else {
-                return None;
-            };
-            (edge.prod_edges > 0 && from != to).then(|| (edge.prod_edges, from.clone(), to.clone()))
-        })
+        .filter_map(
+            |e| match (e.from_any_of.as_slice(), e.to_any_of.as_slice()) {
+                ([from], [to]) if e.prod_edges > 0 && from != to => {
+                    Some((e.prod_edges, from.clone(), to.clone()))
+                }
+                _ => None,
+            },
+        )
         .collect();
-    candidates.sort_by(|a, b| {
+    cands.sort_by(|a, b| {
         Reverse(a.0)
             .cmp(&Reverse(b.0))
             .then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2)))
     });
-
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut depends_for: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (_, from, to) in candidates {
+    let (mut adj, mut deps_for): (
+        BTreeMap<String, BTreeSet<String>>,
+        BTreeMap<String, BTreeSet<String>>,
+    ) = Default::default();
+    for (_, from, to) in cands {
         if !reaches_in_adj(&to, &from, &adj) {
             adj.entry(from.clone()).or_default().insert(to.clone());
-            depends_for.entry(from).or_default().insert(to);
+            deps_for.entry(from).or_default().insert(to);
         }
     }
-
-    for node in &mut registry.features {
-        if let Some(targets) = depends_for.get(&node.id) {
-            node.relations = targets
+    for n in &mut registry.features {
+        if let Some(tgts) = deps_for.get(&n.id) {
+            n.relations = tgts
                 .iter()
-                .map(|target| FeatureRelation {
+                .map(|t| FeatureRelation {
                     kind: RelationKind::DependsOn,
-                    target: target.clone(),
+                    target: t.clone(),
                     note: None,
                 })
                 .collect();
@@ -2686,25 +2123,19 @@ fn build_generated_registry(
     let boundary = generic_boundary(root);
     let initiative_id = slugify_safe_token(&boundary.project_name, "project");
     let canonical_root = fs::canonicalize(root)
-        .map_err(|error| format!("resolve project root {}: {error}", root.display()))?;
-    let inventory = collect_inventory(root, &boundary)?;
-    let (graph, _) = build_code_graph_from_inventory(root, &boundary, &inventory)?;
-
-    let mut in_scope: BTreeSet<String> = inventory
-        .iter()
-        .filter(|e| !e.path.ends_with('/') && match_exclusion(&boundary, &e.path).is_none())
-        .filter_map(|e| normalize_repo_path(&e.path).ok())
-        .collect();
+        .map_err(|e| format!("resolve project root {}: {e}", root.display()))?;
+    let inv = collect_inventory(root, &boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(root, &boundary, &inv)?;
+    let mut in_scope = in_scope_paths(&inv, &boundary);
     if include_registry_file
-        && let Some(rel_reg) = repo_relative_if_inside(&canonical_root, registry_path, &boundary)
+        && let Ok(rel) = real_registry_path(registry_path).strip_prefix(&canonical_root)
+        && let Ok(norm) = normalize_repo_path(&rel.to_string_lossy().replace('\\', "/"))
+        && match_exclusion(&boundary, &norm).is_none()
     {
-        in_scope.insert(rel_reg);
+        in_scope.insert(norm);
     }
-
     let domain_id = format!("domain-{initiative_id}");
-    let mut used_ids: BTreeSet<String> = BTreeSet::from([domain_id.clone()]);
-    let clusters = cluster_files_for_generate(&in_scope, &graph);
-
+    let mut used = BTreeSet::from([domain_id.clone()]);
     let mut features = vec![FeatureNode {
         id: domain_id.clone(),
         title: format!("{} domain", boundary.project_name),
@@ -2719,31 +2150,30 @@ fn build_generated_registry(
         relations: Vec::new(),
         provenance: FeatureProvenance::default(),
     }];
-
-    let mut capabilities: Vec<FeatureNode> = Vec::with_capacity(clusters.len());
-    for cluster in clusters {
-        let base_id = format!("cap-{}", cluster.id_seed);
-        let mut id = base_id.clone();
-        let mut suffix = 2usize;
-        while !used_ids.insert(id.clone()) {
-            id = format!("{base_id}-{suffix}");
-            suffix += 1;
-        }
-        capabilities.push(FeatureNode {
-            id,
-            title: cluster.title,
-            kind: FeatureKind::Capability,
-            parent: Some(domain_id.clone()),
-            summary: cluster.summary,
-            status_note: None,
-            files: cluster.files.into_iter().collect(),
-            relations: Vec::new(),
-            provenance: FeatureProvenance::default(),
-        });
-    }
-    capabilities.sort_by(|a, b| a.id.cmp(&b.id));
-    features.extend(capabilities);
-
+    let mut caps: Vec<FeatureNode> = cluster_files_for_generate(&in_scope, &graph)
+        .into_iter()
+        .map(|c| {
+            let base = format!("cap-{}", c.id_seed);
+            let (mut id, mut n) = (base.clone(), 2usize);
+            while !used.insert(id.clone()) {
+                id = format!("{base}-{n}");
+                n += 1;
+            }
+            FeatureNode {
+                id,
+                title: c.title,
+                kind: FeatureKind::Capability,
+                parent: Some(domain_id.clone()),
+                summary: c.summary,
+                status_note: None,
+                files: c.files.into_iter().collect(),
+                relations: Vec::new(),
+                provenance: FeatureProvenance::default(),
+            }
+        })
+        .collect();
+    caps.sort_by(|a, b| a.id.cmp(&b.id));
+    features.extend(caps);
     let mut registry = FeatureRegistry {
         schema_version: SCHEMA_VERSION,
         initiative_id,
@@ -2762,45 +2192,49 @@ fn build_generated_registry(
 }
 
 fn cmd_generate(args: &[String]) -> Result<i32, String> {
-    let opts = parse_generate_opts(args)?;
-    let apply = opts.mode.is_apply();
-    if apply && opts.registry.exists() && !opts.mode.is_force() {
+    let (flags, root, registry_path) = parse_sub_flags(
+        args,
+        &["apply", "force", "json"],
+        &["root", "registry"],
+        None,
+    )?;
+    let (apply, force, json_out) = (
+        flags.switch("apply"),
+        flags.switch("force"),
+        flags.switch("json"),
+    );
+    if apply && registry_path.exists() && !force {
         return Err(format!(
             "registry {} already exists; re-run with --force to overwrite",
-            opts.registry.display()
+            registry_path.display()
         ));
     }
-    let (registry, graph) = build_generated_registry(&opts.root, &opts.registry, apply)?;
+    let (registry, graph) = build_generated_registry(&root, &registry_path, apply)?;
     let truth = feature_deps::truth(&graph, &registry, &TruthPolicy::default(), &utc_today());
     let purity = feature_deps::check_purity(&registry, Some(&graph));
     let total_files: usize = registry.features.iter().map(|f| f.files.len()).sum();
-
     if apply {
-        save_registry_atomic(&opts.registry, &registry)?;
+        save_registry_atomic(&registry_path, &registry)?;
     }
-
-    if opts.json || !apply {
-        let payload = json!({
-            "schema_version": 1,
-            "applied": apply,
-            "dry_run": !apply,
-            "root": opts.root.display().to_string(),
-            "registry_path": opts.registry.display().to_string(),
-            "feature_count": registry.features.len(),
-            "covered_files": total_files,
-            "truth_counts": truth.counts,
-            "purity": purity,
-            "registry": registry,
-        });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|error| format!("serialize generate output: {error}"))?;
-        println!("{text}");
+    if json_out || !apply {
+        emit_json(
+            "generate output",
+            &json!({
+                "schema_version": 1, "applied": apply, "dry_run": !apply,
+                "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
+                "feature_count": registry.features.len(), "covered_files": total_files,
+                "truth_counts": truth.counts, "purity": purity, "registry": registry,
+            }),
+            None,
+            true,
+            "",
+        )?;
     } else {
         println!(
             "generated {} feature(s) covering {} file(s) at {} (purity errors: {}, truth errors: {})",
             registry.features.len(),
             total_files,
-            opts.registry.display(),
+            registry_path.display(),
             purity.counts.error,
             truth.counts.error,
         );
@@ -2808,170 +2242,87 @@ fn cmd_generate(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-struct SyncOpts {
-    root: PathBuf,
-    registry: PathBuf,
-    policy: Option<PathBuf>,
-    apply: bool,
-    json: bool,
-}
-
-fn parse_sync_opts(args: &[String]) -> Result<SyncOpts, String> {
-    const SYNC_FLAGS: [&str; 3] = ["root", "registry", "policy"];
-    let flags = crate::Flags::parse_with_switches(args, &["apply", "json"])?;
-    if let Some(unknown) = flags.names().find(|name| !SYNC_FLAGS.contains(name)) {
-        return Err(format!("unexpected flag --{unknown}"));
-    }
-    let root = flags.get("root").map_or_else(default_root, PathBuf::from);
-    let registry = flags
-        .get("registry")
-        .map_or_else(|| default_registry_path(&root), PathBuf::from);
-    let policy = flags.get("policy").map(PathBuf::from);
-    Ok(SyncOpts {
-        root,
-        registry,
-        policy,
-        apply: flags.switch("apply"),
-        json: flags.switch("json"),
-    })
-}
-
-fn strip_stale_references(
-    registry: &mut FeatureRegistry,
-    in_scope: &BTreeSet<String>,
-) -> (Vec<Value>, Vec<Value>) {
-    let mut stale_files = Vec::new();
-    let mut stale_provenance = Vec::new();
-    for node in &mut registry.features {
-        let mut kept_files = Vec::with_capacity(node.files.len());
-        for raw in &node.files {
-            if normalize_repo_path(raw)
-                .ok()
-                .is_some_and(|norm| in_scope.contains(&norm))
-            {
-                kept_files.push(raw.clone());
-            } else {
-                stale_files.push(json!({ "feature_id": node.id, "path": raw }));
-            }
-        }
-        node.files = kept_files;
-
-        for (field, list) in [
-            ("tests", &mut node.provenance.tests),
-            ("artifacts", &mut node.provenance.artifacts),
-        ] {
-            let mut kept = Vec::with_capacity(list.len());
-            for raw in list.iter() {
-                let keep = !looks_like_repo_path(raw)
-                    || normalize_repo_path(raw)
-                        .ok()
-                        .is_some_and(|norm| in_scope.contains(&norm));
-                if keep {
-                    kept.push(raw.clone());
-                } else {
-                    stale_provenance.push(json!({
-                        "feature_id": node.id,
-                        "field": field,
-                        "path": raw,
-                    }));
-                }
-            }
-            *list = kept;
-        }
-    }
-    (stale_files, stale_provenance)
-}
-
 fn path_tokens(path: &str) -> BTreeSet<String> {
     path.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| tok.len() >= 2)
+        .filter(|t| t.len() >= 2)
         .map(str::to_ascii_lowercase)
         .collect()
 }
 
 fn dir_cohesion_key(wild: &str, feature: &FeatureNode) -> (bool, usize, usize, usize, usize, bool) {
     let wild_dir = dir_of(wild);
-    let wild_segs: Vec<&str> = wild_dir.split('/').filter(|s| !s.is_empty()).collect();
-    let mut same_dir_hits = 0usize;
-    let mut max_prefix_segs = 0usize;
-    let mut max_prefix_hits = 0usize;
-
-    for existing in &feature.files {
-        let ex_dir = dir_of(existing);
-        if ex_dir == wild_dir {
-            same_dir_hits += 1;
+    let wsegs: Vec<&str> = wild_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let (mut same, mut max_seg, mut max_hits) = (0usize, 0usize, 0usize);
+    for ex in &feature.files {
+        let ed = dir_of(ex);
+        if ed == wild_dir {
+            same += 1;
         }
-        let shared = ex_dir
+        let sh = ed
             .split('/')
             .filter(|s| !s.is_empty())
-            .zip(wild_segs.iter().copied())
+            .zip(wsegs.iter().copied())
             .take_while(|(a, b)| a == b)
             .count();
-        if shared > max_prefix_segs {
-            max_prefix_segs = shared;
-            max_prefix_hits = 1;
-        } else if shared == max_prefix_segs && shared > 0 {
-            max_prefix_hits += 1;
+        if sh > max_seg {
+            max_seg = sh;
+            max_hits = 1;
+        } else if sh == max_seg && sh > 0 {
+            max_hits += 1;
         }
     }
-
-    let wild_toks = path_tokens(wild);
-    let mut feature_toks = path_tokens(&feature.id);
-    feature_toks.extend(path_tokens(&feature.title));
-    let stem_hits = wild_toks.intersection(&feature_toks).count();
-    let non_root = !feature.kind.may_be_root();
-
+    let wt = path_tokens(wild);
+    let mut ft = path_tokens(&feature.id);
+    ft.extend(path_tokens(&feature.title));
     (
-        same_dir_hits > 0,
-        max_prefix_segs,
-        stem_hits,
-        same_dir_hits,
-        max_prefix_hits,
-        non_root,
+        same > 0,
+        max_seg,
+        wt.intersection(&ft).count(),
+        same,
+        max_hits,
+        !feature.kind.may_be_root(),
     )
 }
 
 fn best_affinity_for_wild(
     wild: &str,
-    eligible_indices: &[usize],
+    eligible: &[usize],
     features: &[FeatureNode],
     file_to_features: &BTreeMap<String, BTreeSet<usize>>,
     graph: &CodeGraph,
 ) -> Option<(usize, usize, Vec<String>)> {
     let mut scores: BTreeMap<usize, (usize, Vec<String>)> = BTreeMap::new();
-    for edge in &graph.edges {
-        let neighbor = if edge.from == wild {
-            &edge.to
-        } else if edge.to == wild {
-            &edge.from
+    for e in &graph.edges {
+        let nb = if e.from == wild {
+            &e.to
+        } else if e.to == wild {
+            &e.from
         } else {
             continue;
         };
-        let Some(owners) = file_to_features.get(neighbor) else {
+        let Some(owners) = file_to_features.get(nb) else {
             continue;
         };
-        let owner_count = owners.len().max(1);
-        let base = if edge.scope == Scope::Prod && !edge.kind.is_structural() {
-            30usize
-        } else if edge.kind.is_structural() {
+        let base = if e.scope == Scope::Prod && !e.kind.is_structural() {
+            30
+        } else if e.kind.is_structural() {
             20
         } else {
             10
         };
-        let weight = ((base * 10) / owner_count).max(1);
-        let desc = format!("{}:{} -> {}", edge.from, edge.line, edge.to);
-        for &owner_idx in owners {
-            let entry = scores.entry(owner_idx).or_insert_with(|| (0, Vec::new()));
-            entry.0 += weight;
-            if entry.1.len() < feature_deps::EVIDENCE_LIMIT {
-                entry.1.push(desc.clone());
+        let w = ((base * 10) / owners.len().max(1)).max(1);
+        let desc = format!("{}:{} -> {}", e.from, e.line, e.to);
+        for &oi in owners {
+            let ent = scores.entry(oi).or_insert_with(|| (0, Vec::new()));
+            ent.0 += w;
+            if ent.1.len() < feature_deps::EVIDENCE_LIMIT {
+                ent.1.push(desc.clone());
             }
         }
     }
-
-    eligible_indices
+    eligible
         .iter()
-        .filter_map(|&idx| scores.remove(&idx).map(|(score, ev)| (idx, score, ev)))
+        .filter_map(|&idx| scores.remove(&idx).map(|(s, ev)| (idx, s, ev)))
         .max_by(|(i1, s1, _), (i2, s2, _)| {
             s1.cmp(s2)
                 .then_with(|| {
@@ -2980,59 +2331,6 @@ fn best_affinity_for_wild(
                 })
                 .then_with(|| features[*i2].id.cmp(&features[*i1].id))
         })
-}
-
-fn assign_pass_code_affinity(
-    registry: &mut FeatureRegistry,
-    eligible: &[usize],
-    remaining: &mut Vec<String>,
-    file_to_features: &mut BTreeMap<String, BTreeSet<usize>>,
-    touched_features: &mut BTreeSet<usize>,
-    graph: &CodeGraph,
-) -> Vec<Value> {
-    let mut assigned = Vec::new();
-    loop {
-        let mut best_global: Option<(usize, usize, usize, Vec<String>)> = None;
-        for (pos, wild) in remaining.iter().enumerate() {
-            if let Some((feat_idx, score, ev)) =
-                best_affinity_for_wild(wild, eligible, &registry.features, file_to_features, graph)
-            {
-                let candidate_key = (score, dir_cohesion_key(wild, &registry.features[feat_idx]));
-                let replace = match &best_global {
-                    None => true,
-                    Some((prev_pos, prev_feat, prev_score, _)) => {
-                        let prev_key = (
-                            *prev_score,
-                            dir_cohesion_key(&remaining[*prev_pos], &registry.features[*prev_feat]),
-                        );
-                        candidate_key > prev_key
-                            || (candidate_key == prev_key && wild < &remaining[*prev_pos])
-                    }
-                };
-                if replace {
-                    best_global = Some((pos, feat_idx, score, ev));
-                }
-            }
-        }
-        let Some((pos, feat_idx, score, evidence)) = best_global else {
-            break;
-        };
-        let path = remaining.remove(pos);
-        registry.features[feat_idx].files.push(path.clone());
-        file_to_features
-            .entry(path.clone())
-            .or_default()
-            .insert(feat_idx);
-        touched_features.insert(feat_idx);
-        assigned.push(json!({
-            "path": path,
-            "feature_id": registry.features[feat_idx].id,
-            "strategy": "code_graph_affinity",
-            "score": score,
-            "evidence": evidence,
-        }));
-    }
-    assigned
 }
 
 fn assign_wild_files_sync(
@@ -3047,181 +2345,196 @@ fn assign_wild_files_sync(
         .features
         .iter()
         .enumerate()
-        .filter_map(|(idx, f)| (f.kind != FeatureKind::Domain).then_some(idx))
+        .filter_map(|(i, f)| (f.kind != FeatureKind::Domain).then_some(i))
         .collect();
     if eligible.is_empty() {
         return Err("registry has no non-domain feature node to receive wild files".to_string());
     }
-
-    let mut file_to_features: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    for &idx in &eligible {
-        for path in &registry.features[idx].files {
-            if let Ok(norm) = normalize_repo_path(path) {
-                file_to_features.entry(norm).or_default().insert(idx);
+    let mut f2f: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for &i in &eligible {
+        for p in &registry.features[i].files {
+            if let Ok(norm) = normalize_repo_path(p) {
+                f2f.entry(norm).or_default().insert(i);
             }
         }
     }
-
-    let mut remaining: Vec<String> = wild_paths.to_vec();
-    let mut touched_features: BTreeSet<usize> = BTreeSet::new();
-    let mut assigned = assign_pass_code_affinity(
-        registry,
-        &eligible,
-        &mut remaining,
-        &mut file_to_features,
-        &mut touched_features,
-        graph,
-    );
-
-    // Pass 2: directory cohesion fallback for remaining files.
+    let (mut remaining, mut touched, mut assigned) =
+        (wild_paths.to_vec(), BTreeSet::new(), Vec::new());
+    loop {
+        let mut best: Option<(usize, usize, usize, Vec<String>)> = None;
+        for (pos, wild) in remaining.iter().enumerate() {
+            if let Some((fi, sc, ev)) =
+                best_affinity_for_wild(wild, &eligible, &registry.features, &f2f, graph)
+            {
+                let ck = (sc, dir_cohesion_key(wild, &registry.features[fi]));
+                let better = best.as_ref().is_none_or(|(pp, pf, ps, _)| {
+                    let pk = (
+                        *ps,
+                        dir_cohesion_key(&remaining[*pp], &registry.features[*pf]),
+                    );
+                    ck > pk || (ck == pk && wild < &remaining[*pp])
+                });
+                if better {
+                    best = Some((pos, fi, sc, ev));
+                }
+            }
+        }
+        let Some((pos, fi, score, evidence)) = best else {
+            break;
+        };
+        let path = remaining.remove(pos);
+        registry.features[fi].files.push(path.clone());
+        f2f.entry(path.clone()).or_default().insert(fi);
+        touched.insert(fi);
+        assigned.push(json!({ "path": path, "feature_id": registry.features[fi].id, "strategy": "code_graph_affinity", "score": score, "evidence": evidence }));
+    }
     for path in remaining {
-        let feat_idx = *eligible
+        let fi = *eligible
             .iter()
-            .max_by(|&&i1, &&i2| {
-                dir_cohesion_key(&path, &registry.features[i1])
-                    .cmp(&dir_cohesion_key(&path, &registry.features[i2]))
-                    .then_with(|| registry.features[i2].id.cmp(&registry.features[i1].id))
+            .max_by(|&&a, &&b| {
+                dir_cohesion_key(&path, &registry.features[a])
+                    .cmp(&dir_cohesion_key(&path, &registry.features[b]))
+                    .then_with(|| registry.features[b].id.cmp(&registry.features[a].id))
             })
             .expect("eligible non-empty");
-        let cohesion = dir_cohesion_key(&path, &registry.features[feat_idx]);
-        let strategy = if cohesion.1 > 0 || cohesion.2 > 0 {
-            "directory_cohesion"
-        } else {
-            "fallback_cohesion"
-        };
-        registry.features[feat_idx].files.push(path.clone());
-        touched_features.insert(feat_idx);
+        let coh = dir_cohesion_key(&path, &registry.features[fi]);
+        registry.features[fi].files.push(path.clone());
+        touched.insert(fi);
         assigned.push(json!({
-            "path": path,
-            "feature_id": registry.features[feat_idx].id,
-            "strategy": strategy,
-            "shared_dir_segments": cohesion.1,
-            "token_hits": cohesion.2,
+            "path": path, "feature_id": registry.features[fi].id,
+            "strategy": if coh.1 > 0 || coh.2 > 0 { "directory_cohesion" } else { "fallback_cohesion" },
+            "shared_dir_segments": coh.1, "token_hits": coh.2,
         }));
     }
-
-    for idx in touched_features {
-        registry.features[idx].files.sort();
-        registry.features[idx].files.dedup();
+    for i in touched {
+        registry.features[i].files.sort();
+        registry.features[i].files.dedup();
     }
     Ok(assigned)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct FindingKey<'a> {
-    code: &'static str,
-    waived: bool,
-    from: &'a [String],
-    to: &'a [String],
-    features: &'a [String],
+fn finding_key(f: &Finding) -> (&'static str, bool, &[String], &[String], &[String]) {
+    (
+        f.code.as_str(),
+        f.waived,
+        f.from_any_of.as_slice(),
+        f.to_any_of.as_slice(),
+        f.features.as_slice(),
+    )
 }
 
-fn finding_key(f: &Finding) -> FindingKey<'_> {
-    FindingKey {
-        code: f.code.as_str(),
-        waived: f.waived,
-        from: &f.from_any_of,
-        to: &f.to_any_of,
-        features: &f.features,
+fn prune_stale_refs(
+    updated: &mut FeatureRegistry,
+    in_scope: &BTreeSet<String>,
+) -> (Vec<Value>, Vec<Value>) {
+    let (mut stale_files, mut stale_prov) = (Vec::new(), Vec::new());
+    for n in &mut updated.features {
+        n.files.retain(|raw| {
+            let keep = normalize_repo_path(raw)
+                .ok()
+                .is_some_and(|norm| in_scope.contains(&norm));
+            if !keep {
+                stale_files.push(json!({ "feature_id": n.id, "path": raw }));
+            }
+            keep
+        });
+        for (field, list) in [
+            ("tests", &mut n.provenance.tests),
+            ("artifacts", &mut n.provenance.artifacts),
+        ] {
+            list.retain(|raw| {
+                let keep = !looks_like_repo_path(raw)
+                    || normalize_repo_path(raw)
+                        .ok()
+                        .is_some_and(|norm| in_scope.contains(&norm));
+                if !keep {
+                    stale_prov.push(json!({ "feature_id": n.id, "field": field, "path": raw }));
+                }
+                keep
+            });
+        }
     }
-}
-
-fn compute_truth_deltas(before: &TruthReport, after: &TruthReport) -> Value {
-    let before_keys: BTreeSet<FindingKey<'_>> = before.findings.iter().map(finding_key).collect();
-    let after_keys: BTreeSet<FindingKey<'_>> = after.findings.iter().map(finding_key).collect();
-    let added: Vec<&Finding> = after
-        .findings
-        .iter()
-        .filter(|f| !before_keys.contains(&finding_key(f)))
-        .collect();
-    let resolved: Vec<&Finding> = before
-        .findings
-        .iter()
-        .filter(|f| !after_keys.contains(&finding_key(f)))
-        .collect();
-    json!({
-        "before_counts": before.counts,
-        "after_counts": after.counts,
-        "added_count": added.len(),
-        "resolved_count": resolved.len(),
-        "added_findings": added,
-        "resolved_findings": resolved,
-    })
+    (stale_files, stale_prov)
 }
 
 fn cmd_sync(args: &[String]) -> Result<i32, String> {
-    let opts = parse_sync_opts(args)?;
-    let registry = load_registry(&opts.registry)?;
-    let policy = load_optional_truth_policy(opts.policy.as_deref())?;
-    let inventory = collect_inventory(&opts.root, &registry.boundary)?;
-    let (graph, _) = build_code_graph_from_inventory(&opts.root, &registry.boundary, &inventory)?;
+    let (flags, root, registry_path) = parse_sub_flags(
+        args,
+        &["apply", "json"],
+        &["root", "registry", "policy"],
+        None,
+    )?;
+    let (apply, json_out) = (flags.switch("apply"), flags.switch("json"));
+    let registry = load_registry(&registry_path)?;
+    let policy = load_optional_truth_policy(flags.get("policy").map(PathBuf::from).as_deref())?;
+    let inv = collect_inventory(&root, &registry.boundary)?;
+    let (graph, _) = build_code_graph_from_inventory(&root, &registry.boundary, &inv)?;
     let today = utc_today();
-
-    let before_scan = scan_coverage(&registry, &inventory, now_ms());
+    let before_scan = scan_coverage(&registry, &inv, now_ms());
     let before_truth = feature_deps::truth(&graph, &registry, &policy, &today);
-    let in_scope: BTreeSet<String> = inventory
-        .iter()
-        .filter(|e| {
-            !e.path.ends_with('/') && match_exclusion(&registry.boundary, &e.path).is_none()
-        })
-        .filter_map(|e| normalize_repo_path(&e.path).ok())
-        .collect();
-
     let mut updated = registry.clone();
-    let (stale_removed, stale_provenance_removed) = strip_stale_references(&mut updated, &in_scope);
-    let wild_paths: Vec<String> = before_scan
+    let (stale_files, stale_prov) =
+        prune_stale_refs(&mut updated, &in_scope_paths(&inv, &registry.boundary));
+    let wilds: Vec<String> = before_scan
         .unassociated_files
         .iter()
         .map(|w| w.path.clone())
         .collect();
-    let wild_assigned = assign_wild_files_sync(&mut updated, &wild_paths, &graph)?;
-
+    let wild_assigned = assign_wild_files_sync(&mut updated, &wilds, &graph)?;
     let consistency = validate_registry(&updated);
-    if !consistency.is_clean() {
-        return Err(format!(
-            "synced registry failed validation: {consistency:?}"
-        ));
-    }
-    let after_scan = scan_coverage(&updated, &inventory, now_ms());
+    ensure!(
+        consistency.is_clean(),
+        "synced registry failed validation: {consistency:?}"
+    );
+    let after_scan = scan_coverage(&updated, &inv, now_ms());
     let after_truth = feature_deps::truth(&graph, &updated, &policy, &today);
     let purity = feature_deps::check_purity(&updated, Some(&graph));
-    let truth_deltas = compute_truth_deltas(&before_truth, &after_truth);
+    let bkeys: BTreeSet<_> = before_truth.findings.iter().map(finding_key).collect();
+    let akeys: BTreeSet<_> = after_truth.findings.iter().map(finding_key).collect();
+    let added: Vec<&Finding> = after_truth
+        .findings
+        .iter()
+        .filter(|f| !bkeys.contains(&finding_key(f)))
+        .collect();
+    let resolved: Vec<&Finding> = before_truth
+        .findings
+        .iter()
+        .filter(|f| !akeys.contains(&finding_key(f)))
+        .collect();
+    let truth_deltas = json!({
+        "before_counts": before_truth.counts, "after_counts": after_truth.counts,
+        "added_count": added.len(), "resolved_count": resolved.len(),
+        "added_findings": added, "resolved_findings": resolved,
+    });
     let changed = updated != registry;
-
-    if opts.apply && changed {
-        save_registry_atomic(&opts.registry, &updated)?;
+    if apply && changed {
+        save_registry_atomic(&registry_path, &updated)?;
     }
-
-    if opts.json {
-        let payload = json!({
-            "schema_version": 1,
-            "applied": opts.apply && changed,
-            "dry_run": !opts.apply,
-            "changed": changed,
-            "root": opts.root.display().to_string(),
-            "registry_path": opts.registry.display().to_string(),
-            "counts_before": before_scan.counts,
-            "counts_after": after_scan.counts,
-            "stale_removed": stale_removed,
-            "stale_provenance_removed": stale_provenance_removed,
-            "wild_assigned": wild_assigned,
-            "truth_deltas": truth_deltas,
-            "purity": purity,
-        });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|error| format!("serialize sync report: {error}"))?;
-        println!("{text}");
+    if json_out {
+        emit_json(
+            "sync report",
+            &json!({
+                "schema_version": 1, "applied": apply && changed, "dry_run": !apply, "changed": changed,
+                "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
+                "counts_before": before_scan.counts, "counts_after": after_scan.counts,
+                "stale_removed": stale_files, "stale_provenance_removed": stale_prov,
+                "wild_assigned": wild_assigned, "truth_deltas": truth_deltas, "purity": purity,
+            }),
+            None,
+            true,
+            "",
+        )?;
     } else {
         println!(
             "features sync ({}) — changed={} stale_removed={} wild_assigned={} after_wild={} after_stale={} truth_added={} truth_resolved={} purity_errors={}",
-            if opts.apply { "apply" } else { "dry-run" },
+            if apply { "apply" } else { "dry-run" },
             changed,
-            stale_removed.len() + stale_provenance_removed.len(),
+            stale_files.len() + stale_prov.len(),
             wild_assigned.len(),
             after_scan.counts.unassociated_wild,
             after_scan.counts.stale_references,
-            truth_deltas["added_count"].as_u64().unwrap_or(0),
-            truth_deltas["resolved_count"].as_u64().unwrap_or(0),
+            added.len(),
+            resolved.len(),
             purity.counts.error,
         );
     }

@@ -1,33 +1,4 @@
-//! `spawn project up --source <S> [--gate <G>] [--placement local|remote]`
-//! (Phase 3): one objective mission and one resident per FeatureMap domain
-//! of a source, from the source's own feature registry.
-//!
-//! The registry is read at the source's `main`, from its mirror under the
-//! workspace root (`docs/feature-map/registry.json`, through
-//! [`crate::sources::main_blob`]), never from a checkout on this host. For
-//! each `domain` node, in the registry's order:
-//!
-//! - a resident named `<project>_<domain>` ([`resident_name`]: always
-//!   `^[a-z][a-z0-9_]{0,30}$`, as `mission_residents.name` requires), proposed
-//!   and approved as the owner once, here (never per pass);
-//! - an objective mission on the source (`accept = gate`, the `--gate`
-//!   directory) whose backlog is the source's
-//!   `docs/feature-map/backlog/<domain>/` at main
-//!   ([`super::BacklogAt::Mirror`], [`backlog_dir`]: a path the gate's
-//!   `rsi/scenarios/protected` leaves to a candidate, which `rsi/` is not),
-//!   its resident that one, and its `placement` as given (`local` unless
-//!   `--placement remote`, [`crate::supervise::Placement`]);
-//! - no first task: the frontier planner ([`super::frontier`]) plans the
-//!   backlog once the domain stalls, or `spawn project plan` by hand.
-//!
-//! Running it again changes nothing that is already there: a resident
-//! that exists is kept (a proposal is approved), a mission whose resident
-//! is the domain's (or an unconfigured one with the domain's text, both on
-//! this source) is kept. Every check that can refuse runs before the
-//! first write, for every domain: the source is an absolute directory, no
-//! resident of this plan already works another source, each domain has a
-//! mission or a `--gate`, and its backlog at main can be read. Prints
-//! what it did as one JSON object.
+//! `spawn project up|plan`: provision one objective mission and resident per FeatureMap domain.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,33 +10,26 @@ use spawn_postgres::PostgresStore;
 use crate::feature_inventory::DEFAULT_REGISTRY_REL;
 use crate::sources::main_blobs;
 
-/// `spawn project`'s usage.
 pub(crate) const USAGE: &str = "usage: spawn project up --source <dir> [--gate <dir>] \
-                                [--placement local|remote] [--root <dir>]\n       \
-                                spawn project plan --mission <N> [--dry-run]";
+    [--placement local|remote] [--root <dir>]\n       \
+    spawn project plan --mission <N> [--dry-run]";
 
-/// The longest resident name `mission_residents.name` takes.
 const NAME_MAX: usize = 31;
-
-/// Missions of the board read to find a domain's mission again.
 const BOARD_LIMIT: i64 = 1000;
 
-/// Where a domain's resident runs (`objectives.placement`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlacementFlag {
     Local,
     Remote,
 }
-
 impl PlacementFlag {
     fn parse(text: Option<&str>) -> Result<Self, String> {
         match text {
             None | Some("local") => Ok(Self::Local),
             Some("remote") => Ok(Self::Remote),
-            Some(other) => Err(format!("--placement is local or remote, not {other}")),
+            Some(o) => Err(format!("--placement is local or remote, not {o}")),
         }
     }
-
     const fn word(self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -74,19 +38,14 @@ impl PlacementFlag {
     }
 }
 
-/// One FeatureMap domain, planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DomainPlan {
-    /// The domain node's id.
     pub(crate) id: String,
     pub(crate) title: String,
-    /// Its resident's name ([`resident_name`]).
     pub(crate) resident: String,
-    /// Its backlog: a directory of the source's main.
     pub(crate) backlog: String,
 }
 
-/// `spawn project <verb> ...`.
 pub(crate) fn command(
     rest: &[String],
     read_map: super::frontier::MapReader,
@@ -96,10 +55,16 @@ pub(crate) fn command(
     };
     if verb == "plan" {
         let flags = crate::Flags::parse_with_switches(tail, &["dry-run"])?;
-        let mission = flags.get("mission").and_then(|text| text.parse().ok());
-        let (store, dry_run) = (crate::open_store()?, flags.switch("dry-run"));
-        let answer =
-            super::frontier::plan_mission(&store, mission.ok_or(USAGE)?, dry_run, read_map)?;
+        let mission = flags
+            .get("mission")
+            .and_then(|t| t.parse().ok())
+            .ok_or(USAGE)?;
+        let answer = super::frontier::plan_mission(
+            &crate::open_store()?,
+            mission,
+            flags.switch("dry-run"),
+            read_map,
+        )?;
         println!("{answer:#}");
         return Ok(0);
     }
@@ -113,10 +78,10 @@ pub(crate) fn command(
     check_source(&source)?;
     let placement = PlacementFlag::parse(flags.get("placement").as_deref())?;
     let gate = flags.get("gate");
-    if let Some(gate) = &gate
-        && !Path::new(gate).is_absolute()
+    if let Some(g) = &gate
+        && !Path::new(g).is_absolute()
     {
-        return Err(format!("--gate is an absolute directory, not {gate}"));
+        return Err(format!("--gate is an absolute directory, not {g}"));
     }
     let root = crate::config::workspace_root(&flags)
         .map(PathBuf::from)
@@ -128,12 +93,11 @@ pub(crate) fn command(
     let text = crate::sources::main_blob(&mirror, DEFAULT_REGISTRY_REL)?
         .ok_or_else(|| format!("{source}'s main holds no {DEFAULT_REGISTRY_REL}"))?;
     let registry: FeatureRegistry = serde_json::from_str(&text)
-        .map_err(|error| format!("parse main:{DEFAULT_REGISTRY_REL}: {error}"))?;
+        .map_err(|e| format!("parse main:{DEFAULT_REGISTRY_REL}: {e}"))?;
     let project = project_name(&registry, &source);
     let plans = plan(&registry, &project)?;
-    let store = crate::open_store()?;
     let report = up(
-        &store,
+        &crate::open_store()?,
         &Up {
             source: &source,
             gate: gate.as_deref(),
@@ -145,12 +109,11 @@ pub(crate) fn command(
     )?;
     println!(
         "{}",
-        serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     );
     Ok(0)
 }
 
-/// What `project up` acts on, besides the plans.
 struct Up<'a> {
     source: &'a str,
     gate: Option<&'a str>,
@@ -159,11 +122,6 @@ struct Up<'a> {
     project: &'a str,
 }
 
-/// A source `project up` takes: an absolute path on this host. The source
-/// is the key every later pass matches a mission by ([`mission_of`]) and
-/// the workspace every resident of the plan is mounted from, so it is one
-/// unambiguous text; a URL (or a relative path) is refused here, not
-/// halfway through the writes.
 fn check_source(source: &str) -> Result<(), String> {
     if source.starts_with('/') {
         Ok(())
@@ -174,11 +132,9 @@ fn check_source(source: &str) -> Result<(), String> {
     }
 }
 
-/// The project's name: the registry's `boundary.project_name`, else the
-/// source's last path segment (without `.git`).
 pub(crate) fn project_name(registry: &FeatureRegistry, source: &str) -> String {
-    let named = registry.boundary.project_name.trim();
-    if named.is_empty() {
+    let n = registry.boundary.project_name.trim();
+    if n.is_empty() {
         source
             .trim_end_matches('/')
             .trim_end_matches(".git")
@@ -187,34 +143,29 @@ pub(crate) fn project_name(registry: &FeatureRegistry, source: &str) -> String {
             .unwrap_or_default()
             .to_string()
     } else {
-        named.to_string()
+        n.to_string()
     }
 }
 
-/// The resident of `domain` (a registry node id) of `project`:
-/// `<project>_<domain>` without a leading `domain-`, lowercased, `-` (and
-/// any other separator) as `_`, every other character dropped, starting
-/// with a letter (`p` put first when it would not); longer than 31
-/// characters, cut and ended with `_` and six hex digits of the whole
-/// unshortened text's hash, so two long names that share their first
-/// characters stay two. Always matches `^[a-z][a-z0-9_]{0,30}$`.
 pub(crate) fn resident_name(project: &str, domain: &str) -> String {
-    let domain = domain.strip_prefix("domain-").unwrap_or(domain);
-    let whole = format!("{project}_{domain}");
+    let whole = format!(
+        "{project}_{}",
+        domain.strip_prefix("domain-").unwrap_or(domain)
+    );
     let mut name: String = whole
         .chars()
-        .filter_map(|character| {
-            let character = character.to_ascii_lowercase();
-            if character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_' {
-                Some(character)
-            } else if matches!(character, '-' | '.' | ' ' | '/') {
+        .filter_map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+                Some(c)
+            } else if matches!(c, '-' | '.' | ' ' | '/') {
                 Some('_')
             } else {
                 None
             }
         })
         .collect();
-    if !name.starts_with(|first: char| first.is_ascii_lowercase()) {
+    if !name.starts_with(|c: char| c.is_ascii_lowercase()) {
         name.insert(0, 'p');
     }
     if name.len() > NAME_MAX {
@@ -225,64 +176,45 @@ pub(crate) fn resident_name(project: &str, domain: &str) -> String {
     name
 }
 
-/// A domain's backlog directory in the source:
-/// `docs/feature-map/backlog/<domain>`, the domain's id without a leading
-/// `domain-`. It sits beside the feature registry the backlog is planned
-/// from, and under a path the gate leaves to a candidate: a planner is a
-/// candidate like any other, and `rsi/` (the gate's own backlog and
-/// scenarios) is protected from one by `rsi/scenarios/protected`.
 pub(crate) fn backlog_dir(domain: &str) -> Result<String, String> {
-    let short = domain.strip_prefix("domain-").unwrap_or(domain);
-    super::mirror_directory(&format!("docs/feature-map/backlog/{short}"))
-}
-
-/// Rule ① of the feature map, before anything is planned or written: the
-/// registry's root intent clauses and its features' `derives_from` links
-/// must be continuous in both directions (mirrors `spawn features check`).
-/// A registry that cannot state which intent a capability serves would
-/// create residents and missions for a plan nobody can trace, so `project
-/// up` refuses it before its first write.
-fn check_intent(registry: &FeatureRegistry) -> Result<(), String> {
-    let problems = spawn_core::feature_coverage::intent_problems(registry);
-    if problems.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "the feature registry's root intent is discontinuous:\n  {}",
-        problems.join("\n  ")
+    super::mirror_directory(&format!(
+        "docs/feature-map/backlog/{}",
+        domain.strip_prefix("domain-").unwrap_or(domain)
     ))
 }
 
-/// Every FeatureMap domain of `registry`, in its order, planned for
-/// `project`. Refused: broken root-intent continuity ([`check_intent`]), a
-/// registry with no domain, two domains whose residents would share a
-/// name, `depends_on` edges that no plan can order ([`check_edges`]).
 pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<DomainPlan>, String> {
-    check_intent(registry)?;
+    let problems = spawn_core::feature_coverage::intent_problems(registry);
+    if !problems.is_empty() {
+        return Err(format!(
+            "the feature registry's root intent is discontinuous:\n  {}",
+            problems.join("\n  ")
+        ));
+    }
     let nodes: BTreeMap<&str, &FeatureNode> = registry
         .features
         .iter()
-        .map(|node| (node.id.as_str(), node))
+        .map(|n| (n.id.as_str(), n))
         .collect();
     check_edges(&nodes)?;
     let mut plans: Vec<DomainPlan> = Vec::new();
-    for domain in registry
+    for d in registry
         .features
         .iter()
-        .filter(|node| node.kind == FeatureKind::Domain)
+        .filter(|n| n.kind == FeatureKind::Domain)
     {
-        let resident = resident_name(project, &domain.id);
-        if let Some(other) = plans.iter().find(|plan| plan.resident == resident) {
+        let resident = resident_name(project, &d.id);
+        if let Some(o) = plans.iter().find(|p| p.resident == resident) {
             return Err(format!(
                 "domains {} and {} would share the resident {resident}: rename one",
-                other.id, domain.id
+                o.id, d.id
             ));
         }
         plans.push(DomainPlan {
-            id: domain.id.clone(),
-            title: domain.title.clone(),
+            id: d.id.clone(),
+            title: d.title.clone(),
             resident,
-            backlog: backlog_dir(&domain.id)?,
+            backlog: backlog_dir(&d.id)?,
         });
     }
     if plans.is_empty() {
@@ -291,79 +223,63 @@ pub(crate) fn plan(registry: &FeatureRegistry, project: &str) -> Result<Vec<Doma
     Ok(plans)
 }
 
-/// The `depends_on` targets of the node `at`, in its own order.
 fn depends_on<'a>(nodes: &BTreeMap<&str, &'a FeatureNode>, at: &str) -> Vec<&'a str> {
     nodes
         .get(at)
         .into_iter()
-        .flat_map(|node| {
-            node.relations
+        .flat_map(|n| {
+            n.relations
                 .iter()
-                .filter(|relation| relation.kind == RelationKind::DependsOn)
-                .map(|relation| relation.target.as_str())
+                .filter(|r| r.kind == RelationKind::DependsOn)
+                .map(|r| r.target.as_str())
         })
         .collect()
 }
 
-/// Where a node stands in the depth-first walk of [`check_edges`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    /// On the path being walked.
-    Open,
-    /// Walked, with no cycle through it.
-    Done,
-}
-
-/// Every `depends_on` edge of the registry is one a backlog can order: its
-/// target is a node the registry holds, never the node itself, and the
-/// edges hold no cycle (a three-colour depth-first search; the error names
-/// the cycle). A plan of unorderable edges is a backlog whose objectives
-/// wait for each other for ever, so `project up` refuses the registry
-/// instead of writing it.
 fn check_edges(nodes: &BTreeMap<&str, &FeatureNode>) -> Result<(), String> {
-    for node in nodes.values() {
-        for target in depends_on(nodes, node.id.as_str()) {
-            if target == node.id {
-                return Err(format!("{} depends on itself", node.id));
+    for n in nodes.values() {
+        for t in depends_on(nodes, n.id.as_str()) {
+            if t == n.id {
+                return Err(format!("{} depends on itself", n.id));
             }
-            if !nodes.contains_key(target) {
+            if !nodes.contains_key(t) {
                 return Err(format!(
-                    "{} depends on {target}, which the feature registry does not hold",
-                    node.id
+                    "{} depends on {t}, which the feature registry does not hold",
+                    n.id
                 ));
             }
         }
     }
-    let mut marks: BTreeMap<&str, Mark> = BTreeMap::new();
-    for start in nodes.keys().copied() {
+    let mut marks: BTreeMap<&str, bool> = BTreeMap::new(); // false = Open, true = Done
+    for &start in nodes.keys() {
         if marks.contains_key(start) {
             continue;
         }
-        marks.insert(start, Mark::Open);
-        let mut path: Vec<(&str, usize)> = vec![(start, 0)];
+        marks.insert(start, false);
+        let mut path = vec![(start, 0usize)];
         while let Some((at, next)) = path.pop() {
             let edges = depends_on(nodes, at);
-            let Some(target) = edges.get(next).copied() else {
-                marks.insert(at, Mark::Done);
+            let Some(&target) = edges.get(next) else {
+                marks.insert(at, true);
                 continue;
             };
             path.push((at, next + 1));
             match marks.get(target) {
-                Some(Mark::Done) => {}
-                Some(Mark::Open) => {
-                    let mut cycle: Vec<&str> = path
+                Some(true) => {}
+                Some(false) => {
+                    let mut cyc: Vec<&str> = path
                         .iter()
-                        .map(|(id, _)| *id)
-                        .skip_while(|id| *id != target)
+                        .map(|&(id, _)| id)
+                        .skip_while(|&id| id != target)
                         .collect();
-                    cycle.push(target);
+                    cyc.push(target);
                     return Err(format!(
                         "the feature registry's depends_on edges hold a cycle: {}",
-                        cycle.join(" -> ")
+                        cyc.join(" -> ")
                     ));
                 }
                 None => {
-                    marks.insert(target, Mark::Open);
+                    marks.insert(target, false);
                     path.push((target, 0));
                 }
             }
@@ -372,271 +288,164 @@ fn check_edges(nodes: &BTreeMap<&str, &FeatureNode>) -> Result<(), String> {
     Ok(())
 }
 
-/// The charter of a domain's resident.
-fn charter(plan: &DomainPlan, project: &str) -> String {
-    format!(
-        "You are the resident of {project}'s FeatureMap domain `{}` ({}). You own its \
-         objective mission: you land the objectives in `{}/` of the source through the gate, \
-         one task at a time, keeping each capability's work inside its files.",
-        plan.id, plan.title, plan.backlog
-    )
+fn open(m: &Value) -> bool {
+    matches!(m["state"].as_str(), Some("open" | "active"))
 }
 
-/// What one domain's step found or did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Resident {
-    Proposed,
-    Approved,
-    Kept,
-}
-
-/// Whether `mission` is a board mission still taking work.
-fn open(mission: &Value) -> bool {
-    matches!(mission["state"].as_str(), Some("open" | "active"))
-}
-
-/// The board's open mission of `plan` **on `source`**: the one whose
-/// resident is the domain's, else an unconfigured one with the domain's
-/// text (a run that stopped between adding and configuring it). Both ask
-/// for `sources[0]`, so a domain's mission on another source is never
-/// taken for this one: it would be reconfigured onto a backlog its own
-/// source does not hold.
 fn mission_of<'a>(
     missions: &'a [Value],
     plan: &DomainPlan,
     text: &str,
     source: &str,
 ) -> Option<&'a Value> {
-    let here = |mission: &&Value| {
-        open(mission) && mission.pointer("/sources/0").and_then(Value::as_str) == Some(source)
-    };
+    let here =
+        |m: &&Value| open(m) && m.pointer("/sources/0").and_then(Value::as_str) == Some(source);
     missions
         .iter()
         .filter(here)
-        .find(|mission| {
-            mission
-                .pointer("/objectives/resident")
-                .and_then(Value::as_str)
+        .find(|m| {
+            m.pointer("/objectives/resident").and_then(Value::as_str)
                 == Some(plan.resident.as_str())
         })
         .or_else(|| {
             missions
                 .iter()
                 .filter(here)
-                .find(|mission| mission["objectives"].is_null() && mission["text"] == text)
+                .find(|m| m["objectives"].is_null() && m["text"] == text)
         })
 }
 
-/// The mission text of a domain.
 fn mission_text(plan: &DomainPlan, project: &str) -> String {
     format!("{project}: {} (FeatureMap domain {})", plan.title, plan.id)
 }
-
-/// The mission's objectives setting for a domain.
-fn objectives_setting(plan: &DomainPlan, placement: PlacementFlag) -> Value {
-    json!({
-        "backlog": plan.backlog,
-        "resident": plan.resident,
-        "workers": 1,
-        "placement": placement.word(),
-    })
+fn obj_setting(plan: &DomainPlan, p: PlacementFlag) -> Value {
+    json!({ "backlog": plan.backlog, "resident": plan.resident, "workers": 1, "placement": p.word() })
 }
-
-/// The roster's row of `plan`'s resident, if it is on the roster.
-fn resident_row<'a>(roster: &'a [Value], plan: &DomainPlan) -> Option<&'a Value> {
+fn res_row<'a>(roster: &'a [Value], plan: &DomainPlan) -> Option<&'a Value> {
     roster
         .iter()
-        .find(|row| row["name"].as_str() == Some(plan.resident.as_str()))
+        .find(|r| r["name"].as_str() == Some(plan.resident.as_str()))
 }
 
-/// The roster's state of `plan`'s resident, if it is on the roster.
-fn resident_state<'a>(roster: &'a [Value], plan: &DomainPlan) -> Option<&'a str> {
-    resident_row(roster, plan).and_then(|row| row["state"].as_str())
-}
-
-/// What `project up` reads before it writes: the resident roster and the
-/// board's missions.
-struct Found {
-    roster: Vec<Value>,
-    missions: Vec<Value>,
-}
-
-/// Every refusal `project up` can make, before its first write: the source
-/// is an absolute directory ([`check_source`]); a retired resident is never
-/// brought back; a resident of this plan already works another source,
-/// either by an open mission of its own or by where its agent's workspace
-/// came from, so `project up` never moves one between projects; and a
-/// domain with no configured mission needs `--gate`.
-fn check(
+fn validate_up_plans(
     store: &PostgresStore,
-    found: &Found,
     at: &Up<'_>,
     plans: &[DomainPlan],
+    roster: &[Value],
+    missions: &[Value],
 ) -> Result<(), String> {
     check_source(at.source)?;
-    for plan in plans {
-        if resident_state(&found.roster, plan) == Some("retired") {
+    for p in plans {
+        let row = res_row(roster, p);
+        if row.and_then(|r| r["state"].as_str()) == Some("retired") {
             return Err(format!(
                 "resident {} of domain {} is retired: not brought back",
-                plan.resident, plan.id
+                p.resident, p.id
             ));
         }
-        if let Some(other) = found
-            .missions
+        if let Some(other) = missions
             .iter()
-            .filter(|mission| {
-                open(mission)
-                    && mission
-                        .pointer("/objectives/resident")
-                        .and_then(Value::as_str)
-                        == Some(plan.resident.as_str())
+            .filter(|m| {
+                open(m)
+                    && m.pointer("/objectives/resident").and_then(Value::as_str)
+                        == Some(p.resident.as_str())
             })
-            .find_map(|mission| {
-                mission
-                    .pointer("/sources/0")
+            .find_map(|m| {
+                m.pointer("/sources/0")
                     .and_then(Value::as_str)
-                    .filter(|source| *source != at.source)
+                    .filter(|&s| s != at.source)
             })
         {
             return Err(format!(
-                "resident {} of domain {} already has an open mission on {other}, not {}: give \
-                 that source, or rename the project",
-                plan.resident, plan.id, at.source
+                "resident {} of domain {} already has an open mission on {other}, not {}: give that source, or rename the project",
+                p.resident, p.id, at.source
             ));
         }
-        let agent = resident_row(&found.roster, plan).and_then(|row| row["agent_id"].as_str());
-        if let Some(agent) = agent
-            && let Some(Some(other)) = store
-                .agent_source(agent)
-                .map_err(|error| error.to_string())?
+        if let Some(agent) = row.and_then(|r| r["agent_id"].as_str())
+            && let Some(Some(other)) = store.agent_source(agent).map_err(|e| e.to_string())?
             && other != at.source
         {
             return Err(format!(
-                "resident {} of domain {} works {other}, not {}: its workspace never moves \
-                 between sources",
-                plan.resident, plan.id, at.source
+                "resident {} of domain {} works {other}, not {}: its workspace never moves between sources",
+                p.resident, p.id, at.source
             ));
         }
-        let text = mission_text(plan, at.project);
-        let configured = mission_of(&found.missions, plan, &text, at.source)
-            .is_some_and(|mission| !mission["objectives"].is_null());
+        let configured = mission_of(missions, p, &mission_text(p, at.project), at.source)
+            .is_some_and(|m| !m["objectives"].is_null());
         if !configured && at.gate.is_none() {
             return Err(format!(
                 "domain {} has no mission yet, and one needs --gate\n{USAGE}",
-                plan.id
+                p.id
             ));
         }
     }
     Ok(())
 }
 
-/// Every domain's resident and mission, made once: [`check`] and each
-/// backlog read at main first, for every domain, then the writes, domain by
-/// domain. The report: `{project, source, placement, domains: [{domain,
-/// resident, resident_step, mission, mission_step, backlog, backlog_objectives}]}`.
 fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value, String> {
-    let roster = match store.resident_roster().map_err(|error| error.to_string())? {
+    let roster = match store.resident_roster().map_err(|e| e.to_string())? {
         Value::Array(rows) => rows,
         _ => Vec::new(),
     };
     let board = store
         .mission_board(BOARD_LIMIT)
-        .map_err(|error| error.to_string())?;
-    let found = Found {
-        roster,
-        missions: board["missions"].as_array().cloned().unwrap_or_default(),
-    };
-    check(store, &found, at, plans)?;
-    let ready = plans
+        .map_err(|e| e.to_string())?;
+    let missions = board["missions"].as_array().cloned().unwrap_or_default();
+    validate_up_plans(store, at, plans, &roster, &missions)?;
+    let ready: Vec<(&DomainPlan, usize)> = plans
         .iter()
-        .map(|plan| Ok((plan, main_blobs(at.mirror, &plan.backlog, ".json")?.len())))
-        .collect::<Result<Vec<_>, String>>()?;
-    let domains = ready
-        .iter()
-        .map(|ready| domain_up(store, at, &found, ready))
-        .collect::<Result<Vec<Value>, String>>()?;
-    Ok(json!({
-        "project": at.project,
-        "source": at.source,
-        "placement": at.placement.word(),
-        "domains": domains,
-    }))
-}
-
-/// One domain's resident and mission ([`up`]), its backlog holding `held`.
-fn domain_up(
-    store: &PostgresStore,
-    at: &Up<'_>,
-    found: &Found,
-    &(plan, held): &(&DomainPlan, usize),
-) -> Result<Value, String> {
-    let error = |error: spawn_core::port::StoreError| error.to_string();
-    let resident = match resident_state(&found.roster, plan) {
-        None => {
+        .map(|p| Ok((p, main_blobs(at.mirror, &p.backlog, ".json")?.len())))
+        .collect::<Result<_, String>>()?;
+    let err = |e: spawn_core::port::StoreError| e.to_string();
+    let mut domains = Vec::with_capacity(ready.len());
+    for (p, held) in ready {
+        let charter = format!(
+            "You are the resident of {}'s FeatureMap domain `{}` ({}). You own its objective mission: you land the objectives in `{}/` of the source through the gate, one task at a time, keeping each capability's work inside its files.",
+            at.project, p.id, p.title, p.backlog
+        );
+        let resident_step = match res_row(&roster, p).and_then(|r| r["state"].as_str()) {
+            None => {
+                store.resident_propose(&p.resident, &charter).map_err(err)?;
+                store.resident_approve(&p.resident).map_err(err)?;
+                "proposed_and_approved"
+            }
+            Some("proposed") => {
+                store.resident_approve(&p.resident).map_err(err)?;
+                "approved"
+            }
+            Some(_) => "kept",
+        };
+        let text = mission_text(p, at.project);
+        let existing = mission_of(&missions, p, &text, at.source);
+        let configured = existing.is_some_and(|m| !m["objectives"].is_null());
+        let setting = obj_setting(p, at.placement);
+        let (mission, added) = match existing.and_then(|m| m["id"].as_i64()) {
+            Some(id) => (id, false),
+            None => (
+                store
+                    .mission_add_configured(
+                        &text,
+                        &json!([at.source]),
+                        &json!({ "gate": at.gate, "accept": "gate", "objectives": setting }),
+                    )
+                    .map_err(err)?,
+                true,
+            ),
+        };
+        if !added && !configured {
             store
-                .resident_propose(&plan.resident, &charter(plan, at.project))
-                .map_err(error)?;
-            store.resident_approve(&plan.resident).map_err(error)?;
-            Resident::Proposed
+                .mission_configure(mission, at.gate, "gate", None, Some(&setting), &[])
+                .map_err(err)?;
         }
-        Some("proposed") => {
-            store.resident_approve(&plan.resident).map_err(error)?;
-            Resident::Approved
-        }
-        Some(_) => Resident::Kept,
-    };
-    let text = mission_text(plan, at.project);
-    let existing = mission_of(&found.missions, plan, &text, at.source);
-    let configured = existing.is_some_and(|mission| !mission["objectives"].is_null());
-    let (mission, added) = match existing.and_then(|mission| mission["id"].as_i64()) {
-        Some(id) => (id, false),
-        None => (
-            store
-                .mission_add_configured(
-                    &text,
-                    &json!([at.source]),
-                    &json!({
-                        "gate": at.gate, "accept": "gate",
-                        "objectives": objectives_setting(plan, at.placement),
-                    }),
-                )
-                .map_err(error)?,
-            true,
-        ),
-    };
-    if !added && !configured {
-        store
-            .mission_configure(
-                mission,
-                at.gate,
-                "gate",
-                None,
-                Some(&objectives_setting(plan, at.placement)),
-                &[],
-            )
-            .map_err(error)?;
+        domains.push(json!({
+            "domain": p.id, "resident": p.resident, "resident_step": resident_step,
+            "mission": mission, "mission_step": if added { "added" } else if configured { "kept" } else { "configured" },
+            "backlog": p.backlog, "backlog_objectives": held,
+        }));
     }
-    let resident_step = match resident {
-        Resident::Proposed => "proposed_and_approved",
-        Resident::Approved => "approved",
-        Resident::Kept => "kept",
-    };
-    let mission_step = if added {
-        "added"
-    } else if configured {
-        "kept"
-    } else {
-        "configured"
-    };
-    Ok(json!({
-        "domain": plan.id,
-        "resident": plan.resident,
-        "resident_step": resident_step,
-        "mission": mission,
-        "mission_step": mission_step,
-        "backlog": plan.backlog,
-        "backlog_objectives": held,
-    }))
+    Ok(
+        json!({ "project": at.project, "source": at.source, "placement": at.placement.word(), "domains": domains }),
+    )
 }
 
 #[cfg(test)]

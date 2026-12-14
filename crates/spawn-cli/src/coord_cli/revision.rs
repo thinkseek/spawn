@@ -1,28 +1,151 @@
-//! A contract revision's parts that come before its record: the contract
-//! file ([`ContractFile`]), what the revision is written from
-//! ([`Plan`]), its records kept before it is recorded, after the
-//! credential check ([`stage`], [`keep_checked`]), and its own bytes kept
-//! after ([`publish`]). [`super::contracted`] writes revisions with them.
+//! Contract inputs, feature-derived contracts, revision planning, staging, and publishing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+use serde_json::{Value, json};
 use spawn_core::coord::{
-    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, Invariant, LeaseMode, LeasePath,
-    RepoPath, Sha256, TaskContract, Text,
+    Acceptance, BaseRef, Canonical, ContextRef, ContractSplitRef, FileLockLease, Invariant,
+    LeaseMode, LeasePath, NonEmpty, RECORD_CAP, RepoPath, Sha256, TaskContract, Text,
 };
 use spawn_core::feature_coverage::{FeatureCheck, FeatureRegistry, FeatureVerificationSpec};
 use spawn_core::id::CommitId;
 use spawn_core::path_role::classify_path;
 use spawn_core::port::StoreError;
-use spawn_postgres::{PostgresStore, credential_free};
+use spawn_host::tree_path::TreePath;
+use spawn_postgres::{Assignment, PostgresStore, credential_free};
 
-use super::input::{Binding, ContractInput, ProtectedBytes};
+#[cfg(test)]
+pub(crate) use super::read_capped;
 use crate::Flags;
 use crate::coord_store::bundle::Folded;
 use crate::coord_store::cas::ContextCas;
+use crate::coord_store::protected::ProtectedList;
 
-/// Truncate `text` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+// --- Contract Input & Protected Lists ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContractInput {
+    pub(crate) goal: Text<4096>,
+    #[serde(default)]
+    pub(crate) source: Option<Text<200>>,
+    #[serde(default)]
+    pub(crate) base: Option<BaseRef>,
+    #[serde(default)]
+    pub(crate) non_goals: Vec<Text<200>>,
+    #[serde(default)]
+    pub(crate) leases: BTreeSet<FileLockLease>,
+    #[serde(default)]
+    pub(crate) invariants: BTreeSet<Invariant>,
+    #[serde(default)]
+    pub(crate) protected: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) acceptance: Vec<Acceptance>,
+    #[serde(default)]
+    pub(crate) split_from: Option<ContractSplitRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProtectedBytes {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) digest: Sha256,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub(crate) task: i64,
+    pub(crate) revision: u32,
+    pub(crate) mission: i64,
+    pub(crate) source: Text<200>,
+    pub(crate) base: BaseRef,
+    pub(crate) context: ContextRef,
+}
+
+pub(crate) fn read_protected_bytes(dir: &Path, path: &Path) -> Result<ProtectedBytes, String> {
+    let shown = path.display();
+    let relative = path
+        .to_str()
+        .ok_or_else(|| format!("the protected list {shown} is not a UTF-8 path"))?;
+    let limit = u64::try_from(RECORD_CAP).unwrap_or(u64::MAX);
+    let (bytes, _, more) =
+        spawn_host::agent_files::read_regular(dir, &TreePath::from(relative), limit)
+            .map_err(|error| format!("the protected list {shown}: {error}"))?
+            .ok_or_else(|| format!("the protected list {shown} is not there"))?;
+    if more {
+        return Err(format!(
+            "the protected list {shown} is over {RECORD_CAP} bytes"
+        ));
+    }
+    ProtectedList::parse(&bytes).map_err(|error| format!("{shown}: {error}"))?;
+    let digest = Sha256::of(&bytes);
+    Ok(ProtectedBytes { bytes, digest })
+}
+
+impl ContractInput {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        let bytes = super::read_capped(file, RECORD_CAP, "a contract file")
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > RECORD_CAP {
+            return Err(format!(
+                "a contract file is at most {RECORD_CAP} bytes, not {}",
+                bytes.len()
+            ));
+        }
+        serde_json::from_slice(bytes).map_err(|error| format!("not a contract file: {error}"))
+    }
+
+    pub(crate) fn protected_bytes(&self, dir: &Path) -> Result<Option<ProtectedBytes>, String> {
+        self.protected
+            .as_deref()
+            .map(|path| read_protected_bytes(dir, path))
+            .transpose()
+    }
+
+    pub(crate) fn invariants(&self, protected: Option<&ProtectedBytes>) -> BTreeSet<Invariant> {
+        let mut invariants = self.invariants.clone();
+        if let Some(list) = protected {
+            invariants.insert(Invariant::ProtectedPathsUntouched { list: list.digest });
+        }
+        invariants
+    }
+
+    pub(crate) fn contract(
+        &self,
+        binding: Binding,
+        invariants: BTreeSet<Invariant>,
+    ) -> Result<TaskContract, String> {
+        let acceptance = if self.acceptance.is_empty() {
+            vec![Acceptance::Review {}]
+        } else {
+            self.acceptance.clone()
+        };
+        Ok(TaskContract {
+            task: binding.task,
+            revision: binding.revision,
+            mission: binding.mission,
+            source: binding.source,
+            base: binding.base,
+            goal: self.goal.clone(),
+            non_goals: self.non_goals.clone(),
+            leases: self.leases.clone(),
+            invariants,
+            acceptance: NonEmpty::new(acceptance).map_err(|error| error.to_string())?,
+            context: binding.context,
+            split_from: self.split_from.clone(),
+        })
+    }
+}
+
+// --- Contract File & Feature Derivation ---
+
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -37,15 +160,13 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, String> {
     match check {
         FeatureCheck::Scenario { name } => Ok(Acceptance::Scenario {
-            name: Text::new(name)
-                .map_err(|error| format!("verification check scenario: {error}"))?,
+            name: Text::new(name).map_err(|e| format!("verification check scenario: {e}"))?,
         }),
         FeatureCheck::Check { name } => Ok(Acceptance::Check {
-            name: Text::new(name).map_err(|error| format!("verification check name: {error}"))?,
+            name: Text::new(name).map_err(|e| format!("verification check name: {e}"))?,
         }),
         FeatureCheck::Test { command } => Ok(Acceptance::Test {
-            name: Text::new(command)
-                .map_err(|error| format!("verification check test: {error}"))?,
+            name: Text::new(command).map_err(|e| format!("verification check test: {e}"))?,
         }),
         FeatureCheck::Review {} => Ok(Acceptance::Review {}),
     }
@@ -54,30 +175,22 @@ fn acceptance_from_feature_check(check: &FeatureCheck) -> Result<Acceptance, Str
 fn invariants_from_verification(
     spec: &FeatureVerificationSpec,
 ) -> Result<BTreeSet<Invariant>, String> {
-    let mut out = BTreeSet::new();
-    for raw in &spec.invariants {
-        let invariant = match raw.trim() {
-            "leases_respected" => Invariant::LeasesRespected {},
-            "registry_covers_files" => Invariant::RegistryCoversFiles {},
-            "base_tests_kept" => Invariant::BaseTestsKept {},
-            "no_build_time_code" => Invariant::NoBuildTimeCode {},
-            "protected_paths_untouched" => {
-                return Err(
-                    "invariant `protected_paths_untouched` requires a digest-bound protected list file"
-                        .to_string(),
-                );
-            }
-            other => {
-                return Err(format!("unknown verification invariant {other:?}"));
-            }
-        };
-        out.insert(invariant);
-    }
-    Ok(out)
+    spec.invariants
+        .iter()
+        .map(|raw| match raw.trim() {
+            "leases_respected" => Ok(Invariant::LeasesRespected {}),
+            "registry_covers_files" => Ok(Invariant::RegistryCoversFiles {}),
+            "base_tests_kept" => Ok(Invariant::BaseTestsKept {}),
+            "no_build_time_code" => Ok(Invariant::NoBuildTimeCode {}),
+            "protected_paths_untouched" => Err(
+                "invariant `protected_paths_untouched` requires a digest-bound protected list file"
+                    .to_string(),
+            ),
+            other => Err(format!("unknown verification invariant {other:?}")),
+        })
+        .collect()
 }
 
-/// Resolve the feature-map registry path from `--registry`, `SPAWN_FEATURE_REGISTRY`,
-/// `SPAWN_FEATURE_ROOT`, or `<cwd>/docs/feature-map/registry.json`.
 fn resolve_feature_registry_path(registry_override: Option<&str>) -> Result<PathBuf, String> {
     if let Some(raw) = registry_override {
         let trimmed = raw.trim();
@@ -94,7 +207,12 @@ fn resolve_feature_registry_path(registry_override: Option<&str>) -> Result<Path
     Ok(root.join(crate::feature_inventory::DEFAULT_REGISTRY_REL))
 }
 
-/// A contract file and the directory its relative paths are read from.
+fn parent_or_dot(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
 pub(crate) struct ContractFile {
     pub(super) input: ContractInput,
     dir: PathBuf,
@@ -102,58 +220,44 @@ pub(crate) struct ContractFile {
 }
 
 impl ContractFile {
-    /// A contract file's JSON built in code (`crate::objectives::frontier`).
-    pub(crate) fn of(contract: &serde_json::Value) -> Result<Self, String> {
-        let input = ContractInput::parse(contract.to_string().as_bytes())?;
-        let (dir, feature) = (PathBuf::from("."), None);
+    pub(crate) fn of(contract: &Value) -> Result<Self, String> {
         Ok(Self {
-            input,
-            dir,
-            feature,
+            input: ContractInput::parse(contract.to_string().as_bytes())?,
+            dir: PathBuf::from("."),
+            feature: None,
         })
     }
 
-    /// The `--contract-file` of `flags`, read and checked; none without one.
     pub(crate) fn from_flags(flags: &Flags) -> Result<Option<Self>, String> {
         let Some(path) = flags.get("contract-file") else {
             return Ok(None);
         };
         let path = PathBuf::from(path);
-        let input = ContractInput::read(&path)?;
-        let dir = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Some(Self {
-            input,
-            dir,
+            input: ContractInput::read(&path)?,
+            dir: parent_or_dot(&path),
             feature: None,
         }))
     }
 
-    /// Resolve a `spawn task assign` contract from either `--contract-file`
-    /// or `--feature <id> [--registry <path>]` (mutually exclusive).
     #[cfg(test)]
     pub(crate) fn from_assign_flags(flags: &Flags) -> Result<Option<Self>, String> {
-        let (has_contract_file, feature_flag, registry_flag) = Self::validate_assign_flags(flags)?;
-        if has_contract_file {
+        let (has_file, feature_flag, registry_flag) = Self::validate_assign_flags(flags)?;
+        if has_file {
             return Self::from_flags(flags);
         }
-        let Some(feature_id) = feature_flag else {
-            return Ok(None);
-        };
-        Self::from_feature(&feature_id, registry_flag.as_deref()).map(Some)
+        feature_flag
+            .as_deref()
+            .map(|id| Self::from_feature(id, registry_flag.as_deref()))
+            .transpose()
     }
 
-    /// Resolve a `spawn task assign` contract, falling back to `--mission`'s
-    /// configured source repository when no explicit registry path or local
-    /// checkout registry file exists.
     pub(crate) fn from_assign_flags_with_store(
         store: &PostgresStore,
         flags: &Flags,
     ) -> Result<Option<Self>, String> {
-        let (has_contract_file, feature_flag, registry_flag) = Self::validate_assign_flags(flags)?;
-        if has_contract_file {
+        let (has_file, feature_flag, registry_flag) = Self::validate_assign_flags(flags)?;
+        if has_file {
             return Self::from_flags(flags);
         }
         let Some(feature_id) = feature_flag else {
@@ -175,21 +279,15 @@ impl ContractFile {
             && let Ok(Some(src)) = store.mission_source(mission_id)
         {
             let src_path = Path::new(&src);
-            let direct = src_path.join(crate::feature_inventory::DEFAULT_REGISTRY_REL);
+            let rel = crate::feature_inventory::DEFAULT_REGISTRY_REL;
+            let direct = src_path.join(rel);
             if direct.is_file() {
                 return Self::from_feature_path(&feature_id, &direct).map(Some);
             }
             if src_path.is_dir()
-                && let Ok(Some(text)) = crate::sources::main_blob(
-                    src_path,
-                    crate::feature_inventory::DEFAULT_REGISTRY_REL,
-                )
+                && let Ok(Some(text)) = crate::sources::main_blob(src_path, rel)
             {
-                let label = format!(
-                    "{}:{}",
-                    src_path.display(),
-                    crate::feature_inventory::DEFAULT_REGISTRY_REL
-                );
+                let label = format!("{}:{rel}", src_path.display());
                 return Self::from_feature_bytes(
                     &feature_id,
                     text.as_bytes(),
@@ -205,39 +303,40 @@ impl ContractFile {
     fn validate_assign_flags(
         flags: &Flags,
     ) -> Result<(bool, Option<String>, Option<String>), String> {
-        let has_contract_file = flags.get("contract-file").is_some();
-        let feature_flag = flags.get("feature");
-        let registry_flag = flags.get("registry");
-        if has_contract_file && feature_flag.is_some() {
+        let (has_file, feature, registry) = (
+            flags.get("contract-file").is_some(),
+            flags.get("feature"),
+            flags.get("registry"),
+        );
+        if has_file && feature.is_some() {
             return Err("cannot combine --contract-file with --feature".to_string());
         }
-        if registry_flag.is_some() && feature_flag.is_none() {
+        if registry.is_some() && feature.is_none() {
             return Err("--registry requires --feature".to_string());
         }
-        Ok((has_contract_file, feature_flag, registry_flag))
+        Ok((has_file, feature, registry))
     }
 
-    /// Auto-derive a task contract from feature node `feature_id` in the
-    /// feature-map registry. Fails closed if the feature is missing or has no
-    /// `verification` proposition.
     pub(crate) fn from_feature(
         feature_id: &str,
         registry_override: Option<&str>,
     ) -> Result<Self, String> {
-        let registry_path = resolve_feature_registry_path(registry_override)?;
-        Self::from_feature_path(feature_id, &registry_path)
+        Self::from_feature_path(
+            feature_id,
+            &resolve_feature_registry_path(registry_override)?,
+        )
     }
 
     fn from_feature_path(feature_id: &str, registry_path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(registry_path).map_err(|error| {
             format!("read feature registry {}: {error}", registry_path.display())
         })?;
-        let dir = registry_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let label = registry_path.display().to_string();
-        Self::from_feature_bytes(feature_id, &bytes, &label, dir)
+        Self::from_feature_bytes(
+            feature_id,
+            &bytes,
+            &registry_path.display().to_string(),
+            parent_or_dot(registry_path),
+        )
     }
 
     fn from_feature_bytes(
@@ -260,19 +359,17 @@ impl ContractFile {
         let verification = node.verification().ok_or_else(|| {
             format!("undefined feature `{feature_id}`: no verification spec in {source_label}")
         })?;
-
         let mut owner_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for feat in &registry.features {
-            let unique_paths: BTreeSet<&str> = feat
+            for path in feat
                 .files
                 .iter()
-                .map(|raw| raw.trim().trim_start_matches("./"))
-                .collect();
-            for path in unique_paths {
+                .map(|r| r.trim().trim_start_matches("./"))
+                .collect::<BTreeSet<_>>()
+            {
                 *owner_counts.entry(path).or_default() += 1;
             }
         }
-
         let mut leases = BTreeSet::new();
         for raw_path in &node.files {
             let norm = raw_path.trim().trim_start_matches("./");
@@ -307,17 +404,14 @@ impl ContractFile {
                 "feature `{feature_id}` has no production files to lease"
             ));
         }
-
         let mut invariants = invariants_from_verification(verification)?;
         invariants.insert(Invariant::LeasesRespected {});
-        let acceptance = vec![acceptance_from_feature_check(&verification.check)?];
         let raw_goal = format!(
             "Deliver verified feature `{feature_id}`: {}",
             node.title.trim()
         );
         let goal = Text::new(truncate_utf8_bytes(&raw_goal, 4096))
             .map_err(|error| format!("feature `{feature_id}` goal: {error}"))?;
-
         Ok(Self {
             input: ContractInput {
                 goal,
@@ -327,7 +421,7 @@ impl ContractFile {
                 leases,
                 invariants,
                 protected: None,
-                acceptance,
+                acceptance: vec![acceptance_from_feature_check(&verification.check)?],
                 split_from: None,
             },
             dir,
@@ -336,12 +430,10 @@ impl ContractFile {
     }
 }
 
-/// Why a revision was not written.
+// --- Planning, Staging, Publishing & Contracted Assignment ---
+
 pub(crate) enum Refusal {
-    /// A lease collides with one another open task holds (`23P01`); the
-    /// store's message names the holders.
     Collision(String),
-    /// Anything else.
     Other(String),
 }
 
@@ -354,8 +446,8 @@ impl From<String> for Refusal {
 impl From<StoreError> for Refusal {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::Rejected(message) if message.contains(" collide with those task ") => {
-                Self::Collision(message)
+            StoreError::Rejected(msg) if msg.contains(" collide with those task ") => {
+                Self::Collision(msg)
             }
             other => Self::Other(other.to_string()),
         }
@@ -371,9 +463,6 @@ impl Refusal {
     }
 }
 
-/// What a revision is written from that does not need its task: the
-/// source, the base and the protected list. Settled before a task is
-/// assigned.
 pub(crate) struct Plan {
     mission: i64,
     source: Text<200>,
@@ -381,8 +470,6 @@ pub(crate) struct Plan {
     protected: Option<ProtectedBytes>,
 }
 
-/// The [`Plan`] of a revision in `mission` from `file`, after `prior`
-/// (whose source and base stand unless the file names its own).
 pub(crate) fn plan(
     store: &PostgresStore,
     cas_dir: Option<&Path>,
@@ -420,8 +507,6 @@ pub(crate) fn plan(
     })
 }
 
-/// A revision's records kept before it is recorded: its bundle, folded
-/// for its task, and its protected list, both in the context store.
 pub(crate) struct Staged {
     pub(super) bundle: Sha256,
     through_event: i64,
@@ -430,33 +515,31 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Revision `revision` of task `task`'s contract from `file`.
-    pub(super) fn contract(
+    fn contract(
         &self,
         file: &ContractFile,
         plan: &Plan,
         task: i64,
         revision: u32,
     ) -> Result<TaskContract, String> {
-        let binding = Binding {
-            task,
-            revision,
-            mission: plan.mission,
-            source: plan.source.clone(),
-            base: plan.base.clone(),
-            context: ContextRef {
-                bundle: self.bundle,
-                through_event: self.through_event,
+        file.input.contract(
+            Binding {
+                task,
+                revision,
+                mission: plan.mission,
+                source: plan.source.clone(),
+                base: plan.base.clone(),
+                context: ContextRef {
+                    bundle: self.bundle,
+                    through_event: self.through_event,
+                },
             },
-        };
-        file.input.contract(binding, self.invariants.clone())
+            self.invariants.clone(),
+        )
     }
 }
 
-/// Fold the bundle of task `task` (0: one not assigned yet, which holds
-/// nothing yet), check what will be recorded ([`keep_checked`]) and keep
-/// the bundle and the protected list in `cas`.
-pub(super) fn stage(
+fn stage(
     store: &PostgresStore,
     cas: &ContextCas,
     task: i64,
@@ -488,10 +571,6 @@ pub(super) fn stage(
     Ok(staged)
 }
 
-/// Refuse `contract` and the protected list when either holds
-/// credential-shaped text, before anything is kept; then keep the bundle,
-/// the facts it names and the list in `cas`. Returns their digests, the
-/// bundle's first.
 pub(crate) fn keep_checked(
     cas: &ContextCas,
     contract: &TaskContract,
@@ -509,9 +588,6 @@ pub(crate) fn keep_checked(
     Ok(kept)
 }
 
-/// After `contract` is recorded: its bytes kept in `cas` and pinned for
-/// its task with `kept`. Why they were not, if they were not: a failure
-/// here never undoes the record.
 pub(crate) fn publish(
     cas: &ContextCas,
     contract: &TaskContract,
@@ -526,8 +602,6 @@ pub(crate) fn publish(
         .err()
 }
 
-/// The base of a task on `source` with no base named: the source's main
-/// now, and the D6 snapshot that holds it.
 pub(super) fn main_base(
     store: &PostgresStore,
     cas_dir: Option<&Path>,
@@ -545,4 +619,116 @@ pub(super) fn main_base(
         commit: CommitId::new(main).map_err(|error| error.to_string())?,
         snapshot: snapshot.id.parse().map_err(|error| format!("{error}"))?,
     })
+}
+
+pub(crate) struct Written {
+    pub(crate) contract: TaskContract,
+    pub(crate) digest: Sha256,
+    pub(crate) bundle: Sha256,
+    pub(crate) event: i64,
+    pub(crate) unkept: Option<String>,
+}
+
+impl Written {
+    pub(crate) fn view(&self) -> Value {
+        let mut view = json!({
+            "revision": self.contract.revision,
+            "digest": self.digest.to_string(),
+            "bundle": self.bundle.to_string(),
+            "base": self.contract.base.commit.as_str(),
+            "event": self.event,
+        });
+        if let Some(why) = &self.unkept {
+            view["context_store"] = json!(format!(
+                "not kept ({why}); run `spawn task contract {}` to put and pin it again",
+                self.contract.task
+            ));
+        }
+        view
+    }
+}
+
+pub(crate) fn open_cas(flags: &Flags) -> Result<ContextCas, String> {
+    ContextCas::open(&ContextCas::locate(flags.get("cas-dir").as_deref())?)
+}
+
+pub(crate) fn write_revision(
+    store: &PostgresStore,
+    cas: &ContextCas,
+    task: i64,
+    revision: u32,
+    file: &ContractFile,
+    plan: &Plan,
+) -> Result<Written, Refusal> {
+    let staged = stage(store, cas, task, file, plan)?;
+    let contract = staged.contract(file, plan, task, revision)?;
+    let event = store.task_contract(&contract)?;
+    let digest = contract.digest().map_err(|error| error.to_string())?;
+    let unkept = publish(cas, &contract, &staged.kept);
+    Ok(Written {
+        contract,
+        digest,
+        bundle: staged.bundle,
+        event,
+        unkept,
+    })
+}
+
+pub(crate) fn assign_contracted(
+    store: &PostgresStore,
+    tail: &[String],
+    flags: Flags,
+    file: &ContractFile,
+    assign: impl FnOnce(
+        &Flags,
+        &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
+    ) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mission = flags
+        .get("mission")
+        .and_then(|text| text.parse::<i64>().ok())
+        .ok_or("--mission N is required")?;
+    let cas = open_cas(&flags)?;
+    let plan = plan(store, Some(cas.root()), mission, file, None)?;
+    let staged = stage(store, &cas, 0, file, &plan).map_err(Refusal::message)?;
+    let flags = if flags.get("brief").is_some() || flags.get("brief-file").is_some() {
+        flags
+    } else {
+        let mut words = tail.to_vec();
+        words.extend(["--brief".to_string(), file.input.goal.as_str().to_string()]);
+        Flags::parse_with_switches(&words, &["again", "pin"])?
+    };
+    let mut recorded = None;
+    let mut answer = assign(&flags, &mut |assignment| {
+        let contracted = store
+            .task_assign_contracted(assignment, |task| staged.contract(file, &plan, task, 1))?;
+        let task = contracted.task;
+        recorded = Some(contracted);
+        Ok(task)
+    })
+    .map_err(|error| {
+        if error.contains(" collide with those task ") {
+            format!("no task assigned: lease conflict (23P01): {error}")
+        } else {
+            error
+        }
+    })?;
+    let contracted = recorded.ok_or("task assign answered without assigning")?;
+    let digest = contracted
+        .contract
+        .digest()
+        .map_err(|error| error.to_string())?;
+    let unkept = publish(&cas, &contracted.contract, &staged.kept);
+    answer["contract"] = Written {
+        contract: contracted.contract,
+        digest,
+        bundle: staged.bundle,
+        event: contracted.event,
+        unkept,
+    }
+    .view();
+    if let Some(feature_id) = &file.feature {
+        answer["feature"] = json!(feature_id);
+    }
+    Ok(answer)
 }

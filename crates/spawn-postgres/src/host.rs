@@ -124,32 +124,15 @@ const TEST_DATABASE_SIZE: &str = concat!(
     ")"
 );
 
-const TEST_SCHEMAS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
-         'name', n.nspname,
-         'comment', obj_description(n.oid, 'pg_namespace'),
-         'held', exists (select 1 from pg_stat_activity a where a.application_name = n.nspname::text))
-       order by n.nspname), '[]'::jsonb)
-  from pg_namespace n
- where n.nspname not like 'pg\_%' and n.nspname not in ('information_schema', 'public')";
+const TEST_SCHEMAS: &str = "select coalesce(jsonb_agg(jsonb_build_object('name', n.nspname, 'comment', obj_description(n.oid, 'pg_namespace'), 'held', exists (select 1 from pg_stat_activity a where a.application_name = n.nspname::text)) order by n.nspname), '[]'::jsonb) \
+ from pg_namespace n where n.nspname not like 'pg\\_%' and n.nspname not in ('information_schema', 'public')";
 
-pub(crate) const BACKUP_RECORDS: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object('event_id', x.id, 'at_ms', x.recorded_at_ms, 'record', x.record) order by x.id), '[]'::jsonb)
-  from (select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record
-          from spawn_events e
-         where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-           and e.kind -> 'detail' -> 'record' ->> 'type' = $1 and e.recorded_at_ms >= $2
-         order by e.id limit $3) x";
+pub(crate) const BACKUP_RECORDS: &str = "select coalesce(jsonb_agg(jsonb_build_object('event_id', x.id, 'at_ms', x.recorded_at_ms, 'record', x.record) order by x.id), '[]'::jsonb) \
+ from (select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 and e.recorded_at_ms >= $2 order by e.id limit $3) x";
 
 macro_rules! newest_backup_sub {
     ($ty:literal) => {
-        concat!(
-            "(select jsonb_build_object('at_ms', x.recorded_at_ms, 'key', x.record -> 'keys' ->> 0, 'bytes', x.record -> 'bytes') \
-                from (select e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record \
-                        from spawn_events e where ",
-            ctrl_type!($ty),
-            " order by e.id desc limit 1) x)"
-        )
+        concat!("(select jsonb_build_object('at_ms', x.recorded_at_ms, 'key', x.record -> 'keys' ->> 0, 'bytes', x.record -> 'bytes') from (select e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record from spawn_events e where ", ctrl_type!($ty), " order by e.id desc limit 1) x)")
     };
 }
 
@@ -161,33 +144,16 @@ pub(crate) const NEWEST_BACKUPS: &str = concat!(
     ")"
 );
 
-pub(crate) const NEWEST_PASSED: &str = r"
-select e.recorded_at_ms from spawn_events e
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.kind -> 'detail' -> 'record' ->> 'type' = $1
-   and e.kind -> 'detail' -> 'record' -> 'ok' = 'true'::jsonb
- order by e.recorded_at_ms desc, e.id desc limit 1";
+pub(crate) const NEWEST_PASSED: &str = "select e.recorded_at_ms from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 and e.kind -> 'detail' -> 'record' -> 'ok' = 'true'::jsonb order by e.recorded_at_ms desc, e.id desc limit 1";
 
-pub(crate) const DRILL_OF_TYPE: &str = r"
-with newest as (
-  select e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' as record
-    from spawn_events e
-   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-     and e.kind -> 'detail' -> 'record' ->> 'type' = $1
-   order by e.recorded_at_ms desc, e.id desc limit 1)
-select jsonb_build_object('at_ms', n.at_ms, 'record', n.record,
-  'passed_at_ms', case when n.record -> 'ok' = 'true'::jsonb then n.at_ms
-                       else (select e.recorded_at_ms from spawn_events e
-                              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                                and e.kind -> 'detail' -> 'record' ->> 'type' = $1
-                                and e.kind -> 'detail' -> 'record' -> 'ok' = 'true'::jsonb
-                              order by e.recorded_at_ms desc, e.id desc limit 1) end)
-  from newest n";
+pub(crate) const DRILL_OF_TYPE: &str = concat!(
+    "with newest as (select e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' as record from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 order by e.recorded_at_ms desc, e.id desc limit 1) \
+     select jsonb_build_object('at_ms', n.at_ms, 'record', n.record, 'passed_at_ms', case when n.record -> 'ok' = 'true'::jsonb then n.at_ms else (",
+    "select e.recorded_at_ms from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 and e.kind -> 'detail' -> 'record' -> 'ok' = 'true'::jsonb order by e.recorded_at_ms desc, e.id desc limit 1",
+    ") end) from newest n"
+);
 
-pub(crate) const SOURCES: &str = r"
-select coalesce(jsonb_agg(distinct s.source order by s.source), '[]'::jsonb)
-  from mission_missions m
- cross join lateral jsonb_array_elements_text(coalesce(m.sources, '[]'::jsonb)) s(source)";
+pub(crate) const SOURCES: &str = "select coalesce(jsonb_agg(distinct s.source order by s.source), '[]'::jsonb) from mission_missions m cross join lateral jsonb_array_elements_text(coalesce(m.sources, '[]'::jsonb)) s(source)";
 
 const TEST_DATABASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 

@@ -1,16 +1,4 @@
-//! The continuous frontier planner. A domain mission whose backlog holds no
-//! executable open objective ([`executable`]: none, or each one's check
-//! missing from the gate, [`super::gaps`]) while a capability of its
-//! domain is `undefined` or `unproven` gets one stateless `planner` task:
-//! ephemeral, strictly `l3`, no objective (no forked or prior work),
-//! briefed with a bounded [`snapshot`], which names the broken objectives
-//! for it to repair. Guards, in [`ready`] and [`plan_stalled`]: (1) a
-//! backlog under [`FEATURE_BACKLOGS`]; (2) not halted or paused; (3)
-//! nothing in flight on the source; (4) no planner task at main's head yet;
-//! (5) not [`stuck`]; (6) that stall; (7) a gate holding
-//! `check-features.sh`. (5) and (7) alert once, cleared ([`clear_resolved`])
-//! when resolved or the mission closes; `spawn project plan`
-//! ([`plan_mission`]) skips (5, 6).
+//! Continuous frontier planner for domain missions without executable open objectives.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -33,16 +21,9 @@ const GATE_CHECK: &str = "check-features.sh";
 const ALERT_KIND: &str = "frontier_planner_stuck";
 
 type Answer = Result<Value, String>;
-
-/// The feature map read (`serve::feature_map::read_map`), injected by the
-/// entrypoint so mission dispatch does not depend on the HTTP API.
 pub(crate) type MapReader = fn(&PostgresStore, Option<i64>, usize) -> Answer;
-
-/// `source:mission:head`s settled (an empty frontier, or stuck): not read
-/// again until main moves, `read_map` being no per-pass read.
 static SETTLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// A mission past guards (1) to (4), its backlog at main and its landings.
 struct Planned<'a> {
     mission: &'a Value,
     id: i64,
@@ -50,53 +31,44 @@ struct Planned<'a> {
     backlog: String,
     tasks: Vec<Task>,
     landings: Vec<Landing>,
-    /// The registry's root intent clauses at main (Rule ①), if declared.
     intent: Vec<IntentClause>,
-    /// The open objectives the fleet may be given whose check the gate
-    /// lacks, each with the missing script ([`gate_gap`]).
     gaps: BTreeMap<u32, String>,
 }
 
-/// Plan each due mission (`spawn integrate`, after the feature sync), and
-/// the errors it logged. A source planned this pass is busy for the rest:
-/// the board read is stale, a sibling's planner would collide on its leases.
 pub(crate) fn plan_due(
     store: &PostgresStore,
     cas: Option<&str>,
     read_map: MapReader,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut log = |error: String| {
-        eprintln!("integrate: frontier planner: {error}");
-        errors.push(error);
+    let mut log = |e: String| {
+        eprintln!("integrate: frontier planner: {e}");
+        errors.push(e);
     };
-    let (missions, blockers) = match board(store) {
-        Ok(board) => board,
-        Err(error) => {
-            log(error);
-            return errors;
-        }
+    let Ok((missions, blockers)) = board(store).map_err(&mut log) else {
+        return errors;
     };
     clear_resolved(store, &missions, &mut log);
     let mut busy_sources = BTreeSet::new();
-    for mission in &missions {
-        let source = str_of(&mission["sources"][0]).to_string();
-        if !source.is_empty() && busy_sources.contains(&source) {
+    for m in &missions {
+        let src = str_of(&m["sources"][0]).to_string();
+        if !src.is_empty() && busy_sources.contains(&src) {
             continue;
         }
-        let Ok(at) = ready(store, &missions, &blockers, mission) else {
+        let Ok(at) = ready(store, &missions, &blockers, m) else {
             continue;
         };
         match plan_stalled(store, &at, cas, read_map) {
-            Ok(true) => _ = busy_sources.insert(source),
+            Ok(true) => {
+                busy_sources.insert(src);
+            }
             Ok(false) => {}
-            Err(error) => log(format!("mission {}: {error}", at.id)),
+            Err(e) => log(format!("mission {}: {e}", at.id)),
         }
     }
     errors
 }
 
-/// `spawn project plan --mission N [--dry-run]`: a dry run writes nothing.
 pub(crate) fn plan_mission(
     store: &PostgresStore,
     id: i64,
@@ -104,30 +76,36 @@ pub(crate) fn plan_mission(
     read_map: MapReader,
 ) -> Answer {
     let (missions, blockers) = board(store)?;
-    let mission = missions.iter().find(|mission| mission["id"] == id);
-    let mission = mission.ok_or("no such open mission")?;
-    let at = ready(store, &missions, &blockers, mission)?;
-    gate_missing(at.mission).map_or(Ok(()), Err)?;
+    let m = missions
+        .iter()
+        .find(|m| m["id"] == id)
+        .ok_or("no such open mission")?;
+    let at = ready(store, &missions, &blockers, m)?;
+    if let Some(e) = gate_missing(at.mission) {
+        return Err(e);
+    }
     let brief = snapshot(&at, &frontier(store, &at, read_map)?, &outcomes(store, id)?);
     if dry_run {
-        let (head, contract) = (&at.head, contract(&at));
-        return Ok(json!({"mission": id, "head": head, "snapshot": brief, "contract": contract}));
+        return Ok(
+            json!({"mission": id, "head": at.head, "snapshot": brief, "contract": contract(&at)}),
+        );
     }
     dispatch(store, &at, &brief, None)
 }
 
-fn text(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
-
-fn str_of(value: &Value) -> &str {
-    value.as_str().unwrap_or_default()
+fn str_of(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
 }
 
 fn board(store: &PostgresStore) -> Result<(Vec<Value>, Value), String> {
-    let missions = store.feature_missions().map_err(text)?;
-    let blockers = store.mission_blockers().map_err(text)?;
-    Ok((missions.as_array().cloned().unwrap_or_default(), blockers))
+    let ms = store.feature_missions().map_err(text)?;
+    Ok((arr(&ms).to_vec(), store.mission_blockers().map_err(text)?))
 }
 
 fn ready<'a>(
@@ -141,30 +119,39 @@ fn ready<'a>(
     if Path::new(&backlog).parent() != Some(Path::new(FEATURE_BACKLOGS)) {
         return Err(format!("backlog {backlog} is not in {FEATURE_BACKLOGS}"));
     }
-    let blocked = |b: &Value| b["id"] == id && (b["halt"].is_object() || b["paused"].is_object());
-    if blockers.as_array().into_iter().flatten().any(blocked) {
+    if arr(blockers)
+        .iter()
+        .any(|b| b["id"] == id && (b["halt"].is_object() || b["paused"].is_object()))
+    {
         return Err(format!("mission {id} is halted or paused"));
     }
     let source = str_of(&mission["sources"][0]);
-    let busy = |o: &Value| o["sources"][0] == source && tasks(o).any(|t| in_flight(t, o));
-    if missions.iter().any(busy) {
+    if missions
+        .iter()
+        .any(|o| o["sources"][0] == source && tasks(o).any(|t| in_flight(t, o)))
+    {
         return Err(format!("a task on {source} is in flight"));
     }
     let head = crate::dispatch::digest::read_local_main(source)?.ok_or("no local main")?;
-    if tasks(mission).any(|task| planner(task) && task["chain"]["base_commit"] == head.as_str()) {
+    if tasks(mission).any(|t| planner(t) && t["chain"]["base_commit"] == head.as_str()) {
         return Err(format!("mission {id} was planned at {head} already"));
     }
-    let blobs = crate::sources::main_blobs(Path::new(source), &backlog, ".json")?;
-    let tasks = blobs.iter().map(|(path, text)| task_of(text, path));
-    let tasks: Vec<Task> = tasks.collect::<Result<_, _>>()?;
-    let landings = store.objective_landings(id).map_err(text)?;
-    let landings: Vec<Landing> = serde_json::from_value(landings).map_err(text)?;
-    let registry = crate::sources::main_blob(Path::new(source), REGISTRY)?;
-    let registry = registry.and_then(|text| serde_json::from_str::<FeatureRegistry>(&text).ok());
+    let src_path = Path::new(source);
+    let tasks: Vec<Task> = crate::sources::main_blobs(src_path, &backlog, ".json")?
+        .iter()
+        .map(|(p, t)| task_of(t, p))
+        .collect::<Result<_, _>>()?;
+    let landings: Vec<Landing> =
+        serde_json::from_value(store.objective_landings(id).map_err(text)?).map_err(text)?;
+    let reg = crate::sources::main_blob(src_path, REGISTRY)?
+        .and_then(|t| serde_json::from_str::<FeatureRegistry>(&t).ok());
     let gate = Path::new(str_of(&mission["gate"]));
-    let gap = |task: &Task| Some((task.id, gate_gap(task, registry.as_ref()?, gate)?));
-    let open = tasks.iter().filter(|task| assignable(task, &landings));
-    let gaps = open.filter_map(gap).collect();
+    let gaps = tasks
+        .iter()
+        .filter(|t| assignable(t, &landings))
+        .filter_map(|t| Some((t.id, gate_gap(t, reg.as_ref()?, gate)?)))
+        .collect();
+    let intent = reg.map(|r| r.intent).unwrap_or_default();
     Ok(Planned {
         mission,
         id,
@@ -172,12 +159,11 @@ fn ready<'a>(
         backlog,
         tasks,
         landings,
-        intent: registry.map(|registry| registry.intent).unwrap_or_default(),
+        intent,
         gaps,
     })
 }
 
-/// Guards (5) to (7), then the planner task: whether one was assigned.
 fn plan_stalled(
     store: &PostgresStore,
     at: &Planned<'_>,
@@ -185,24 +171,26 @@ fn plan_stalled(
     read_map: MapReader,
 ) -> Result<bool, String> {
     let (id, head) = (at.id, &at.head);
-    let settled = format!("{}:{id}:{head}", str_of(&at.mission["sources"][0]));
+    let key = format!("{}:{id}:{head}", str_of(&at.mission["sources"][0]));
     let mut seen = SETTLED.lock().map_err(text)?;
-    if seen.contains(&settled) || executable(at) {
+    if seen.contains(&key) || executable(at) {
         return Ok(false);
     }
     let features = frontier(store, at, read_map)?;
-    let (stalled, stuck) = (features.iter().any(open), stuck(at.mission));
-    if !stalled || stuck {
-        seen.insert(settled);
+    let (stalled, is_stuck) = (features.iter().any(open), stuck(at.mission));
+    if !stalled || is_stuck {
+        seen.insert(key);
     }
     drop(seen);
     if !stalled {
         return Ok(false);
     }
-    let stuck = stuck.then(|| (format!("stuck at {head}"), head.clone()));
-    let gate = || gate_missing(at.mission).map(|why| (why, "gate".to_string()));
-    if let Some((why, tag)) = stuck.or_else(gate) {
-        return fire_alert(store, id, &tag, &why).map(|_| false);
+    if let Some((why, tag)) = if is_stuck {
+        Some((format!("stuck at {head}"), head.as_str()))
+    } else {
+        gate_missing(at.mission).map(|w| (w, "gate"))
+    } {
+        return fire_alert(store, id, tag, &why).map(|_| false);
     }
     let brief = snapshot(at, &features, &outcomes(store, id)?);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
@@ -211,280 +199,274 @@ fn plan_stalled(
     Ok(true)
 }
 
-/// Fire mission `id`'s alert `tag` unless one is open: a cleared key never
-/// fires again, so a recurrence is `<key>:<n>`. Whether it fired.
 fn fire_alert(store: &PostgresStore, id: i64, tag: &str, why: &str) -> Result<bool, String> {
     let prefix = format!("frontier_planner:{id}:{tag}");
     let rows = store.alert_rows_of(&[ALERT_KIND]).map_err(text)?;
-    let ours = |row: &&Value| {
-        let rest = str_of(&row["key"]).strip_prefix(&prefix);
-        rest.is_some_and(|n| n.is_empty() || n.starts_with(':'))
-    };
-    let ours: Vec<&Value> = rows.iter().filter(ours).collect();
-    if ours.iter().any(|row| row["state"] == "open") {
+    let ours: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            str_of(&r["key"])
+                .strip_prefix(&prefix)
+                .is_some_and(|n| n.is_empty() || n.starts_with(':'))
+        })
+        .collect();
+    if ours.iter().any(|r| r["state"] == "open") {
         return Ok(false);
     }
-    let key = match ours.len() {
-        0 => prefix,
-        prior => format!("{prefix}:{}", prior + 1),
+    let key = if ours.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}:{}", ours.len() + 1)
     };
-    let alert = json!({"type": "alert.fired", "kind": "frontier_planner_stuck", "key": key,
-        "subject": format!("mission #{id}"), "text": format!("mission {id}: frontier planner: {why}")});
+    let alert = json!({"type": "alert.fired", "kind": ALERT_KIND, "key": key, "subject": format!("mission #{id}"), "text": format!("mission {id}: frontier planner: {why}")});
     match store.alert_record(&alert).map_err(text) {
         Ok(_) => Ok(true),
-        Err(error) if error.contains("was already fired") => Ok(false),
-        Err(error) => Err(error),
+        Err(e) if e.contains("was already fired") => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-/// What a `frontier_planner_stuck` alert is about: the gate, or main's head.
 #[derive(Clone, Copy)]
 enum StuckAlert<'a> {
     Gate,
     Head(&'a str),
 }
 
-/// `frontier_planner:<id>:<gate|head>[:<n>]`'s mission and subject.
 fn parse_alert_key(key: &str) -> Option<(i64, StuckAlert<'_>)> {
     let mut parts = key.strip_prefix("frontier_planner:")?.split(':');
     let id = parts.next()?.parse().ok()?;
-    let tag = parts.next().filter(|tag| !tag.is_empty())?;
-    let nth = parts.next().is_none_or(|n| n.parse::<u32>().is_ok()) && parts.next().is_none();
-    let kind = match tag {
-        "gate" => StuckAlert::Gate,
-        head => StuckAlert::Head(head),
+    let tag = parts.next().filter(|t| !t.is_empty())?;
+    let ok = parts.next().is_none_or(|n| n.parse::<u32>().is_ok()) && parts.next().is_none();
+    let kind = if tag == "gate" {
+        StuckAlert::Gate
+    } else {
+        StuckAlert::Head(tag)
     };
-    nth.then_some((id, kind))
+    ok.then_some((id, kind))
 }
 
-/// Guard (1) alone, as [`ready`] reads it.
-fn is_domain_backlog(mission: &Value) -> bool {
-    let backlog = super::mirror_directory(str_of(&mission["objectives"]["backlog"]));
-    backlog.is_ok_and(|b| Path::new(&b).parent() == Some(Path::new(FEATURE_BACKLOGS)))
-}
-
-/// Why mission `id`'s open alert is resolved (`mission` being `None` once
-/// closed), and its evidence; `None` while its cause holds.
 fn clear_reason(
     id: i64,
     kind: StuckAlert<'_>,
     mission: Option<&Value>,
 ) -> Option<(&'static str, Value)> {
-    let Some(mission) = mission else {
+    let Some(m) = mission else {
         return Some(("mission closed", json!({"mission": id})));
     };
-    if !is_domain_backlog(mission) {
+    let is_dom = super::mirror_directory(str_of(&m["objectives"]["backlog"]))
+        .is_ok_and(|b| Path::new(&b).parent() == Some(Path::new(FEATURE_BACKLOGS)));
+    if !is_dom {
         return Some(("not a domain backlog", json!({})));
     }
     let StuckAlert::Head(alert_head) = kind else {
-        let (held, gate) = (gate_missing(mission).is_none(), &mission["gate"]);
-        return held.then_some(("gate check present", json!({"gate": gate})));
+        return gate_missing(m)
+            .is_none()
+            .then_some(("gate check present", json!({"gate": &m["gate"]})));
     };
-    let source = str_of(&mission["sources"][0]);
+    let source = str_of(&m["sources"][0]);
     let cur = crate::dispatch::digest::read_local_main(source).unwrap_or_default();
-    if cur.as_deref().is_some_and(|head| head != alert_head) {
+    if cur.as_deref().is_some_and(|h| h != alert_head) {
         return Some(("main moved", json!({"head": cur})));
     }
-    if stuck(mission) {
+    if stuck(m) {
         return None;
     }
-    let mut seen = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
-    seen.remove(&format!("{source}:{id}:{alert_head}"));
+    SETTLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&format!("{source}:{id}:{alert_head}"));
     Some(("no longer stuck", json!({})))
 }
 
-/// Clear each open alert whose cause is gone, before any mission is planned.
 fn clear_resolved(store: &PostgresStore, missions: &[Value], log: &mut impl FnMut(String)) {
-    let rows = match store.open_alert_rows_of(&[ALERT_KIND]) {
-        Ok(rows) => rows,
-        Err(error) => return log(format!("open alerts: {error}")),
+    let Ok(rows) = store
+        .open_alert_rows_of(&[ALERT_KIND])
+        .map_err(|e| log(format!("open alerts: {e}")))
+    else {
+        return;
     };
-    let mission = |id: i64| missions.iter().find(|mission| mission["id"] == id);
     for row in &rows {
         let (key, subject) = (str_of(&row["key"]), str_of(&row["subject"]));
-        let resolved =
-            parse_alert_key(key).and_then(|(id, kind)| clear_reason(id, kind, mission(id)));
-        let Some((reason, mut evidence)) = resolved else {
+        let Some((reason, mut ev)) = parse_alert_key(key)
+            .and_then(|(id, k)| clear_reason(id, k, missions.iter().find(|m| m["id"] == id)))
+        else {
             continue;
         };
-        evidence["reason"] = json!(reason);
-        let record = json!({"type": "alert.cleared", "key": key, "kind": ALERT_KIND,
-            "subject": subject, "evidence": evidence});
-        match store.alert_record(&record) {
+        ev["reason"] = json!(reason);
+        let rec = json!({"type": "alert.cleared", "key": key, "kind": ALERT_KIND, "subject": subject, "evidence": ev});
+        match store.alert_record(&rec) {
             Ok(_) => println!("integrate: frontier planner: cleared {key} ({reason})"),
-            Err(error) if error.to_string().contains("is not open") => {}
-            Err(error) => log(format!("clear {key}: {error}")),
+            Err(e) if e.to_string().contains("is not open") => {}
+            Err(e) => log(format!("clear {key}: {e}")),
         }
     }
 }
 
-/// Guard (6)'s open work: an objective the dispatcher can assign, its check
-/// held by the gate and not after one whose check is missing (however far
-/// down the `after` chain): one the fleet could land.
 fn executable(at: &Planned<'_>) -> bool {
     let mut blocked: BTreeSet<u32> = at.gaps.keys().copied().collect();
     loop {
-        let waits = |task: &&Task| task.after.iter().any(|before| blocked.contains(before));
-        let more: Vec<u32> = at.tasks.iter().filter(waits).map(|task| task.id).collect();
         let before = blocked.len();
-        blocked.extend(more);
+        for t in &at.tasks {
+            if t.after.iter().any(|b| blocked.contains(b)) {
+                blocked.insert(t.id);
+            }
+        }
         if blocked.len() == before {
             break;
         }
     }
-    let free = |task: &&Task| assignable(task, &at.landings) && !blocked.contains(&task.id);
-    at.tasks.iter().any(|task| free(&task))
+    at.tasks
+        .iter()
+        .any(|t| assignable(t, &at.landings) && !blocked.contains(&t.id))
 }
 
-/// The mission's tasks, newest first.
-fn tasks(mission: &Value) -> impl Iterator<Item = &Value> {
-    mission["tasks"].as_array().into_iter().flatten()
+fn tasks(m: &Value) -> impl Iterator<Item = &Value> {
+    arr(&m["tasks"]).iter()
+}
+fn planner(t: &Value) -> bool {
+    str_of(&t["agent_id"]).starts_with(AGENT)
 }
 
-/// In flight until landed or cancelled (accepted work until a gate lands it).
-fn in_flight(task: &Value, mission: &Value) -> bool {
-    match task["state"].as_str() {
+fn in_flight(t: &Value, m: &Value) -> bool {
+    match t["state"].as_str() {
         Some("landed" | "cancelled") | None => false,
-        Some("accepted") => !mission["gate"].is_null(),
+        Some("accepted") => !m["gate"].is_null(),
         Some(_) => true,
     }
 }
 
-fn planner(task: &Value) -> bool {
-    str_of(&task["agent_id"]).starts_with(AGENT)
-}
-
-/// Guard (5): the last closed task is a landed planner task that still left
-/// no open objective, or the last [`STUCK_AFTER`] are failed planner tasks.
-fn stuck(mission: &Value) -> bool {
-    let closed = tasks(mission).filter(|task| !in_flight(task, mission));
-    let last: Vec<&Value> = closed.take(STUCK_AFTER).collect();
-    let failed = |task: &&Value| planner(task) && task["state"] != "landed";
-    let empty = matches!(last.first(), Some(task) if planner(task) && !failed(task));
-    empty || last.len() == STUCK_AFTER && last.iter().all(failed)
-}
-
-/// Guard (7): why the gate cannot judge a planned backlog.
-fn gate_missing(mission: &Value) -> Option<String> {
-    let gate = str_of(&mission["gate"]);
-    let names = crate::gate::scenario_names(Path::new(gate)).unwrap_or_default();
-    let held = names.iter().any(|name| name == GATE_CHECK);
-    (!held).then(|| format!("gate {gate:?} has no {GATE_CHECK}"))
-}
-
-/// The sorted `Gate checks/scenarios:` line naming the mission gate's
-/// scripts without `.sh`, clipped to stay bounded.
-fn gate_checks(mission: &Value) -> String {
-    let gate = Path::new(str_of(&mission["gate"]));
-    let names = crate::gate::scenario_names(gate).unwrap_or_default();
-    let mut line = String::new();
-    for name in names.iter().filter_map(|name| name.strip_suffix(".sh")) {
-        if line.len() + name.len() > 600 {
-            line.push_str(" ...");
-            break;
-        }
-        line.push(' ');
-        line.push_str(name);
-    }
-    let line = if line.is_empty() { " none" } else { &line };
-    format!("Gate checks/scenarios:{line}\n")
-}
-
-/// The `Broken objectives:` line (each id and the gate script its check
-/// needs and the gate lacks) and the repair rule, both empty with none.
-fn repair(gaps: &BTreeMap<u32, String>) -> (String, String) {
-    if gaps.is_empty() {
-        return (String::new(), String::new());
-    }
-    let broken: Vec<String> = gaps
-        .iter()
-        .map(|(id, script)| format!("{id} ({script})"))
+fn stuck(m: &Value) -> bool {
+    let last: Vec<_> = tasks(m)
+        .filter(|t| !in_flight(t, m))
+        .take(STUCK_AFTER)
         .collect();
-    let line = format!(
-        "Broken objectives (check missing from the gate): {}\n",
-        clip(&broken.join(" "), 300)
-    );
-    let rule = format!(
-        "- repair first: rebind each broken objective's feature `verification.check` in \
-         {REGISTRY} to a gate check listed above (you may also edit that unlanded objective's \
-         prompt); never touch a landed objective or a `domain`.\n"
-    );
-    (line, rule)
+    let failed = |t: &&Value| planner(t) && t["state"] != "landed";
+    matches!(last.first(), Some(t) if planner(t) && !failed(t))
+        || (last.len() == STUCK_AFTER && last.iter().all(failed))
+}
+
+fn gate_missing(m: &Value) -> Option<String> {
+    let gate = str_of(&m["gate"]);
+    let held = crate::gate::scenario_names(Path::new(gate))
+        .unwrap_or_default()
+        .iter()
+        .any(|n| n == GATE_CHECK);
+    (!held).then(|| format!("gate {gate:?} has no {GATE_CHECK}"))
 }
 
 fn outcomes(store: &PostgresStore, id: i64) -> Result<Vec<Outcome>, String> {
     serde_json::from_value(store.objective_outcomes(id).map_err(text)?).map_err(text)
 }
 
-/// The domain's capabilities (by `parent` or `contains`, never through
-/// another domain), with the single truth `/api/features` derives.
 fn frontier(
     store: &PostgresStore,
     at: &Planned<'_>,
     read_map: MapReader,
 ) -> Result<Vec<Value>, String> {
     let map = read_map(store, Some(at.id), 1)?;
-    let nodes = map["missions"][0]["features"].as_array().cloned();
-    let nodes = nodes.unwrap_or_default();
-    let ours = |id: &&str| super::project::backlog_dir(id).is_ok_and(|dir| dir == at.backlog);
-    let domains = nodes.iter().filter(|node| node["kind"] == "domain");
-    let mut queue: Vec<&str> = domains.map(|node| str_of(&node["id"])).collect();
-    queue.retain(ours);
+    let nodes = arr(&map["missions"][0]["features"]);
+    let mut queue: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n["kind"] == "domain")
+        .map(|n| str_of(&n["id"]))
+        .filter(|id| super::project::backlog_dir(id).is_ok_and(|d| d == at.backlog))
+        .collect();
     let mut held = BTreeSet::new();
     while let Some(parent) = queue.pop() {
-        let outer = nodes.iter().find(|node| node["id"] == parent);
-        let relations = outer.and_then(|node| node["relations"].as_array());
-        let relations = relations.into_iter().flatten();
-        let contained = relations
+        let rels = nodes
+            .iter()
+            .find(|n| n["id"] == parent)
+            .map_or(&[][..], |n| arr(&n["relations"]));
+        let contained: Vec<_> = rels
+            .iter()
             .filter(|r| r["kind"] == "contains")
-            .map(|r| &r["target"]);
-        let contained: Vec<&Value> = contained.collect();
-        for node in nodes.iter().filter(|node| node["kind"] != "domain") {
-            let inside = node["parent"] == parent || contained.contains(&&node["id"]);
-            if inside && held.insert(str_of(&node["id"])) {
-                queue.push(str_of(&node["id"]));
+            .map(|r| &r["target"])
+            .collect();
+        for n in nodes.iter().filter(|n| n["kind"] != "domain") {
+            let nid = str_of(&n["id"]);
+            if (n["parent"] == parent || contained.contains(&&n["id"])) && held.insert(nid) {
+                queue.push(nid);
             }
         }
     }
-    let inside = |node: &&Value| held.contains(str_of(&node["id"]));
-    Ok(nodes.iter().filter(inside).cloned().collect())
+    Ok(nodes
+        .iter()
+        .filter(|n| held.contains(str_of(&n["id"])))
+        .cloned()
+        .collect())
 }
 
-fn truth(feature: &Value) -> &str {
-    str_of(&feature["single_truth"]["kind"])
+fn truth(f: &Value) -> &str {
+    str_of(&f["single_truth"]["kind"])
+}
+fn open(f: &Value) -> bool {
+    matches!(truth(f), "undefined" | "unproven")
+}
+fn clip(t: &str, chars: usize) -> String {
+    t.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(chars)
+        .collect()
 }
 
-fn open(feature: &Value) -> bool {
-    matches!(truth(feature), "undefined" | "unproven")
+fn gate_checks_line(gate: &str) -> String {
+    let mut line = String::new();
+    for n in crate::gate::scenario_names(Path::new(gate))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.strip_suffix(".sh"))
+    {
+        if line.len() + n.len() > 600 {
+            line.push_str(" ...");
+            break;
+        }
+        line.push(' ');
+        line.push_str(n);
+    }
+    format!(
+        "Gate checks/scenarios:{}\n",
+        if line.is_empty() { " none" } else { &line }
+    )
 }
 
-fn clip(text: &str, chars: usize) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words.join(" ").chars().take(chars).collect()
-}
-
-/// The planner's brief, at most [`SNAPSHOT_MAX`] bytes: the mission's intent,
-/// rules, truth counts, the frontier by truth and id, closed objectives and
-/// latest rejections.
 fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> String {
     let (id, dir, head) = (at.id, &at.backlog, &at.head);
-    let landed = at.landings.iter().map(|landing| landing.objective);
-    let ids = at.tasks.iter().map(|task| task.id).chain(landed);
-    let next = ids.max().unwrap_or(0) + 1;
+    let next = at
+        .tasks
+        .iter()
+        .map(|t| t.id)
+        .chain(at.landings.iter().map(|l| l.objective))
+        .max()
+        .unwrap_or(0)
+        + 1;
     let mut counts = BTreeMap::new();
-    for truth in features.iter().map(truth) {
-        *counts.entry(truth).or_insert(0) += 1;
+    for tr in features.iter().map(truth) {
+        *counts.entry(tr).or_insert(0) += 1;
     }
-    let counts = json!(counts);
-    let intent = clip(str_of(&at.mission["text"]), 240);
-    let intent = if intent.is_empty() {
-        intent
+    let intent_txt = clip(str_of(&at.mission["text"]), 240);
+    let intent = if intent_txt.is_empty() {
+        intent_txt
     } else {
-        format!("Intent: {intent}\n")
+        format!("Intent: {intent_txt}\n")
     };
     let (anchor, derives) = root_intent(&at.intent);
-    let gate = gate_checks(at.mission);
-    let (broken, fix) = repair(&at.gaps);
+    let gate = gate_checks_line(str_of(&at.mission["gate"]));
+    let (broken, fix) = if at.gaps.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let br: Vec<_> = at.gaps.iter().map(|(i, s)| format!("{i} ({s})")).collect();
+        (
+            format!(
+                "Broken objectives (check missing from the gate): {}\n",
+                clip(&br.join(" "), 300)
+            ),
+            format!(
+                "- repair first: rebind each broken objective's feature `verification.check` in {REGISTRY} to a gate check listed above (you may also edit that unlanded objective's prompt); never touch a landed objective or a `domain`.\n"
+            ),
+        )
+    };
     let kind = if at.gaps.is_empty() { "" } else { " (repair)" };
     let text = format!(
         "Frontier planner{kind}: mission {id}, main {head}.\n{intent}{anchor}{gate}{broken}Append this domain's next \
@@ -497,28 +479,41 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
          `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
          each `verification.check` names a gate check/scenario listed above (or \
          `{{\"kind\":\"test\",\"command\":\"<test>\"}}` when `check-tests` is listed, proven by its \
-         `VERIFIED_TESTS <test>` line); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {counts}"
+         `VERIFIED_TESTS <test>` line); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {}",
+        json!(counts)
     );
-    let closed = at.tasks.iter().filter(|task| !is_open(task, &at.landings));
-    let closed: Vec<String> = closed.map(|task| task.id.to_string()).collect();
+    let closed: Vec<_> = at
+        .tasks
+        .iter()
+        .filter(|t| !is_open(t, &at.landings))
+        .map(|t| t.id.to_string())
+        .collect();
     let mut tail = format!("\nClosed objectives: {}\n", clip(&closed.join(" "), 400));
-    let rejected = outcomes.iter().filter(|o| o.failure().is_some());
-    for outcome in rejected.rev().take(5) {
-        let (objective, task) = (outcome.objective, outcome.task);
-        let reason = clip(outcome.reason.as_deref().unwrap_or("-"), 60);
-        let _ = writeln!(tail, "Rejected #{task} (objective {objective}): {reason}");
+    for o in outcomes
+        .iter()
+        .filter(|o| o.failure().is_some())
+        .rev()
+        .take(5)
+    {
+        let _ = writeln!(
+            tail,
+            "Rejected #{} (objective {}): {}",
+            o.task,
+            o.objective,
+            clip(o.reason.as_deref().unwrap_or("-"), 60)
+        );
     }
-    let mut frontier: Vec<&Value> = features.iter().filter(|feature| open(feature)).collect();
-    frontier.sort_by_key(|f| (truth(f).to_string(), str_of(&f["id"]).to_string()));
+    let mut fr: Vec<_> = features.iter().filter(|f| open(f)).collect();
+    fr.sort_by_key(|f| (truth(f).to_string(), str_of(&f["id"]).to_string()));
     let room = SNAPSHOT_MAX.saturating_sub(text.len() + tail.len() + 40);
     let mut lines = String::new();
-    for (shown, feature) in frontier.iter().enumerate() {
-        let (truth, id) = (truth(feature), str_of(&feature["id"]));
-        let reason = feature["single_truth"]["reason"].as_str();
-        let why = reason.map(|why| format!(": {}", clip(why, 80)));
-        let line = format!("\n- {truth} {id}{}", why.unwrap_or_default());
+    for (shown, f) in fr.iter().enumerate() {
+        let why = f["single_truth"]["reason"]
+            .as_str()
+            .map_or_else(String::new, |w| format!(": {}", clip(w, 80)));
+        let line = format!("\n- {} {}{why}", truth(f), str_of(&f["id"]));
         if lines.len() + line.len() > room {
-            let _ = write!(lines, "\n({} more not shown)", frontier.len() - shown);
+            let _ = write!(lines, "\n({} more not shown)", fr.len() - shown);
             break;
         }
         lines.push_str(&line);
@@ -526,24 +521,18 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
     text + &lines + &tail
 }
 
-/// The bounded `Root intent:` section and its `derives_from` rule bullet,
-/// both empty when the registry declares no intent.
 fn root_intent(intent: &[IntentClause]) -> (String, &'static str) {
     if intent.is_empty() {
         return (String::new(), "");
     }
     let mut root = "Root intent:".to_string();
-    for (shown, clause) in intent.iter().enumerate() {
-        let mut line = format!(
-            "\n- {}: {}",
-            clip(&clause.id, 40),
-            clip(&clause.statement, 160)
-        );
-        if !clause.counterexamples.is_empty() {
+    for (shown, cl) in intent.iter().enumerate() {
+        let mut line = format!("\n- {}: {}", clip(&cl.id, 40), clip(&cl.statement, 160));
+        if !cl.counterexamples.is_empty() {
             let _ = write!(
                 line,
                 " (not: {})",
-                clip(&clause.counterexamples.join("; "), 120)
+                clip(&cl.counterexamples.join("; "), 120)
             );
         }
         if root.len() + line.len() > ROOT_INTENT_MAX {
@@ -553,30 +542,33 @@ fn root_intent(intent: &[IntentClause]) -> (String, &'static str) {
         root.push_str(&line);
     }
     root.push('\n');
-    let rule = "- each capability's `derives_from` names root intent ids (every id covered).\n";
-    (root, rule)
+    (
+        root,
+        "- each capability's `derives_from` names root intent ids (every id covered).\n",
+    )
 }
 
-/// The planner's contract file: registry and backlog leased, `features` check.
 fn contract(at: &Planned<'_>) -> Value {
     json!({"goal": format!("Plan the next objectives of `{}` from the feature map", at.backlog),
-        "leases": [{"path": {"file": REGISTRY}, "mode": "exclusive"},
-                   {"path": {"dir": at.backlog}, "mode": "exclusive"}],
+        "leases": [{"path": {"file": REGISTRY}, "mode": "exclusive"}, {"path": {"dir": at.backlog}, "mode": "exclusive"}],
         "invariants": [{"type": "leases_respected"}, {"type": "registry_covers_files"}],
         "acceptance": [{"type": "check", "name": "features"}]})
 }
 
-/// Assign the planner task: ephemeral, no objective, strictly `l3`.
 fn dispatch(store: &PostgresStore, at: &Planned, brief: &str, cas: Option<&str>) -> Answer {
     let file = crate::coord_cli::ContractFile::of(&contract(at))?;
-    let cas = cas.map_or(String::new(), |dir| format!(" --cas-dir {dir}"));
-    let id = at.id;
-    let spec = format!("--mission {id} --kind ephemeral --worker planner --difficulty l3{cas}");
-    let mut words: Vec<String> = spec.split(' ').map(str::to_string).collect();
+    let cas = cas.map_or(String::new(), |d| format!(" --cas-dir {d}"));
+    let mut words: Vec<String> = format!(
+        "--mission {} --kind ephemeral --worker planner --difficulty l3{cas}",
+        at.id
+    )
+    .split(' ')
+    .map(str::to_string)
+    .collect();
     words.extend(["--brief".to_string(), brief.to_string()]);
     let flags = crate::Flags::parse_with_switches(&words, &["again", "pin"])?;
-    crate::coord_cli::assign_contracted(store, &words, flags, &file, |flags, place| {
-        crate::missions::assign_placing(store, flags, place)
+    crate::coord_cli::assign_contracted(store, &words, flags, &file, |fl, pl| {
+        crate::missions::assign_placing(store, fl, pl)
     })
 }
 #[cfg(test)]

@@ -1,17 +1,4 @@
-//! Which first-parent commits of main touched each feature-map card: the
-//! release-built `feature-landings.json` ([`Landings`]).
-//!
-//! `spawn features landings` reads the first-parent history of the release
-//! commit (`git log --first-parent HEAD`, each merge seen as its diff
-//! against main) and lists, for every card of the registry, the commits
-//! that touched its deliverable files ([`deliverable_files`]), newest first,
-//! each with its time on main and the pull request it merged. The release
-//! ships the file beside `feature-coverage.json`, and the feature map reads
-//! it there: a merge on main is a landing even on a control plane that holds
-//! neither the factory's ledger of it nor the mission's source repository.
-//!
-//! The file holds facts about main, never a state: which cards those
-//! commits implement is the feature map's rule.
+//! Release-built `feature-landings.json` mapping registry cards to first-parent main commits.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -22,187 +9,106 @@ use serde::{Deserialize, Serialize};
 use spawn_core::feature_coverage::FeatureRegistry;
 pub(crate) use spawn_core::node_proto::codec::sha256_hex;
 
-/// The format this build writes and reads.
 pub(crate) const LANDINGS_SCHEMA_VERSION: u32 = 1;
-
-/// The largest file read. An entry is about 75 bytes; 50 cards over 1,232
-/// first-parent commits wrote 0.4 MB.
 #[cfg(test)]
 const MAX_LANDINGS_BYTES: u64 = 16 * 1024 * 1024;
-
-/// The `git log` format [`parse_log`] reads: a record separator, then the
-/// commit, its committer time (seconds) and its subject, unit-separated.
 const LOG_FORMAT: &str = "--format=%x1e%H%x1f%ct%x1f%s";
 
-/// One first-parent commit of main that touched a card's deliverable files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainCommit {
-    /// The commit id.
     pub(crate) sha: String,
-    /// When it landed on main: its committer time, in milliseconds.
     pub(crate) at_ms: i64,
-    /// The pull request it merged, when its subject names one
-    /// ([`pull_request_of`]).
     pub(crate) pr: Option<u64>,
 }
 
-/// A release's landings: the commit whose first-parent history was read,
-/// and every card of the registry with the commits that touched its
-/// deliverable files, newest on main first (none when no commit did).
-///
-/// `registry_sha256` binds this file to the exact bytes of the release's
-/// `registry.json`, and `deliverables` is the canonical per-card file set
-/// the runtime binds a local mission card to before it inherits this card's
-/// main history. Both are required: a landings file without the binding is
-/// not a release artifact this build trusts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Landings {
     pub(crate) schema_version: u32,
     pub(crate) head: String,
-    /// Lowercase 64-hex SHA-256 of the exact `registry.json` bytes.
     pub(crate) registry_sha256: String,
-    /// Canonical normalized deliverable paths per card id, 1:1 with
-    /// [`Landings::cards`]; each list is strictly sorted and deduplicated.
     pub(crate) deliverables: BTreeMap<String, Vec<String>>,
     pub(crate) cards: BTreeMap<String, Vec<MainCommit>>,
 }
 
-/// One first-parent commit as `git log` printed it, with the paths it
-/// touched against its first parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoggedCommit {
     pub(crate) commit: MainCommit,
     pub(crate) paths: Vec<String>,
 }
 
-/// Documentation: a `docs/` tree, Markdown or plain text.
 pub(crate) fn is_documentation_path(path: &str) -> bool {
     path.starts_with("docs/")
         || Path::new(path)
             .extension()
-            .is_some_and(|extension| extension == "md" || extension == "txt")
+            .is_some_and(|e| e == "md" || e == "txt")
 }
 
-/// The files a card delivers, a change to any of which is a landing of it:
-/// its code, configuration and scripts. Its documentation counts only when
-/// documentation is all it lists: a documentation card delivers its
-/// documents, while a doc beside code ships none of the code.
-///
-/// Every declared path is already a strict canonical repository path — the
-/// same grammar [`is_canonical_relative_path`] enforces and
-/// `spawn_core::feature_coverage::normalize_repo_path` implements — so the
-/// strings are exactly the repository paths Git prints for tracked files.
-/// Leading `./` is NOT accepted here: a registry carrying one is refused by
-/// [`validate_registry_deliverable_paths`] before any history scan, which
-/// keeps the landings grammar 1:1 with the coverage scanner's.
 pub(crate) fn deliverable_files(files: &[String]) -> Vec<&str> {
     let canonical: Vec<&str> = files.iter().map(String::as_str).collect();
     let code: Vec<&str> = canonical
         .iter()
         .copied()
-        .filter(|path| !is_documentation_path(path))
+        .filter(|p| !is_documentation_path(p))
         .collect();
     if code.is_empty() { canonical } else { code }
 }
 
-/// The canonical deliverable set of a card's declared files: the same
-/// [`deliverable_files`] rule (code wins; docs only when no code exists),
-/// applied to paths that already satisfy the strict canonical grammar, then
-/// sorted and deduplicated.
-///
-/// This is the exact set the release stores in `landings.deliverables`, the
-/// exact set it matches `git log` paths against while scanning history, and
-/// the exact set the runtime compares a local mission card's active files
-/// against before the card may inherit the release's main history. An empty
-/// input (or a card with no files) yields an empty list; an empty list is a
-/// valid binding for a file-less card.
 pub(crate) fn normalized_deliverables(files: &[String]) -> Vec<String> {
-    let canonical: BTreeSet<String> = deliverable_files(files)
+    deliverable_files(files)
         .into_iter()
-        .filter(|path| !path.is_empty())
+        .filter(|p| !p.is_empty())
         .map(str::to_string)
-        .collect();
-    canonical.into_iter().collect()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
-/// SHA-256 of the exact bytes at `path`.
 pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     Ok(sha256_hex(&bytes))
 }
 
-/// A lowercase 64-hex SHA-256 digest.
-pub(crate) fn is_sha256_hex(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A canonical deliverable path stored in a landings file or declared in a
-/// registry must be a clean relative repository path. This is the exact
-/// string-segment rule the packager's `jq` predicates enforce in
-/// `scripts/fleet-build-manifest.sh` (`is_clean_rel_path`), kept 1:1 with
-/// it and with `spawn_core::feature_coverage::normalize_repo_path` (this
-/// copy additionally refuses backslashes, which the core normalizer maps to
-/// `/`):
-///
-/// * non-empty;
-/// * no control characters (tab, newline, NUL, …);
-/// * no leading `/` (an absolute path);
-/// * no trailing `/` and no repeated `//` (an empty `/`-segment);
-/// * no Windows drive prefix `^[A-Za-z]:`;
-/// * no backslash (a Windows separator that is a legal but non-portable
-///   filename on the release builders);
-/// * no `/`-split segment equal to `.` or `..` — including a leading
-///   `./`, which the coverage scanner already rejects as a `.` segment.
+pub(crate) fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && is_lower_hex(text)
+}
+
+pub(crate) fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && is_lower_hex(text)
+}
+
 pub(crate) fn is_canonical_relative_path(path: &str) -> bool {
-    if path.is_empty() || path.contains('\\') {
-        return false;
-    }
-    if path.chars().any(char::is_control) {
-        return false;
-    }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+    let b = path.as_bytes();
+    if path.is_empty()
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+    {
         return false;
     }
     path.split('/')
-        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        .all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
-/// The GitHub pull request a first-parent commit merged: the `(#N)` a
-/// squash merge ends its subject with, or the `N` of `Merge pull request #N
-/// from ...`. An issue named elsewhere in the subject (`Part of #263`) or a
-/// mission task (`Merge Task #598`) is not one.
 pub(crate) fn pull_request_of(subject: &str) -> Option<u64> {
-    let subject = subject.trim_end();
-    let digits = if let Some(rest) = subject.strip_prefix("Merge pull request #") {
+    let s = subject.trim_end();
+    let digits = if let Some(rest) = s.strip_prefix("Merge pull request #") {
         rest.split(|c: char| !c.is_ascii_digit()).next()?
     } else {
-        let inner = subject.strip_suffix(')')?;
+        let inner = s.strip_suffix(')')?;
         &inner[inner.rfind("(#")? + 2..]
     };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok().filter(|number| *number > 0)
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<u64>().ok().filter(|&n| n > 0))
+        .flatten()
 }
 
-/// A full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
-pub(crate) fn is_commit_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64)
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// The commits of `git log -z --name-only` output in [`LOG_FORMAT`], in its
-/// order. Each record is a header token (`\x1e<sha>\x1f<seconds>\x1f<subject>`)
-/// and the NUL-terminated paths after it, the first of which git begins on
-/// a new line.
 pub(crate) fn parse_log(text: &str) -> Result<Vec<LoggedCommit>, String> {
     let mut commits: Vec<LoggedCommit> = Vec::new();
     for token in text.split('\0') {
@@ -213,7 +119,7 @@ pub(crate) fn parse_log(text: &str) -> Result<Vec<LoggedCommit>, String> {
             });
             continue;
         }
-        let Some(current) = commits.last_mut() else {
+        let Some(cur) = commits.last_mut() else {
             if token.trim().is_empty() {
                 continue;
             }
@@ -221,13 +127,13 @@ pub(crate) fn parse_log(text: &str) -> Result<Vec<LoggedCommit>, String> {
                 "git log printed a path before any commit: {token:?}"
             ));
         };
-        let path = if current.paths.is_empty() {
+        let path = if cur.paths.is_empty() {
             token.strip_prefix('\n').unwrap_or(token)
         } else {
             token
         };
         if !path.is_empty() {
-            current.paths.push(path.to_string());
+            cur.paths.push(path.to_string());
         }
     }
     Ok(commits)
@@ -235,8 +141,7 @@ pub(crate) fn parse_log(text: &str) -> Result<Vec<LoggedCommit>, String> {
 
 fn parse_header(header: &str) -> Result<MainCommit, String> {
     let mut parts = header.splitn(3, '\x1f');
-    let (Some(sha), Some(seconds), Some(subject)) = (parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(sha), Some(secs), Some(subject)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(format!(
             "git log printed a malformed commit header: {header:?}"
         ));
@@ -244,9 +149,9 @@ fn parse_header(header: &str) -> Result<MainCommit, String> {
     if !is_commit_id(sha) {
         return Err(format!("git log printed {sha:?} where a commit id belongs"));
     }
-    let seconds: i64 = seconds
+    let seconds: i64 = secs
         .parse()
-        .map_err(|_| format!("git log printed the time {seconds:?} for {sha}"))?;
+        .map_err(|_| format!("git log printed the time {secs:?} for {sha}"))?;
     Ok(MainCommit {
         sha: sha.to_string(),
         at_ms: seconds.saturating_mul(1000),
@@ -254,34 +159,20 @@ fn parse_header(header: &str) -> Result<MainCommit, String> {
     })
 }
 
-/// Every card of `registry` with the commits of `log` (main's first-parent
-/// history of `head`, newest first) that touched its deliverable files, plus
-/// the canonical deliverable set of every card and the registry digest the
-/// whole file is bound to.
 pub(crate) fn landings_of(
     head: &str,
     log: &[LoggedCommit],
     registry: &FeatureRegistry,
     registry_sha256: &str,
 ) -> Landings {
-    let mut cards = BTreeMap::new();
-    let mut deliverables = BTreeMap::new();
+    let (mut cards, mut deliverables) = (BTreeMap::new(), BTreeMap::new());
     for card in &registry.features {
-        // One canonical set serves both the stored binding and the history
-        // match: registry paths are validated as strict canonical repository
-        // paths up front, so they are exactly the paths Git prints, or the
-        // card would silently lose its whole main history.
         let canonical = normalized_deliverables(&card.files);
         let files: BTreeSet<&str> = canonical.iter().map(String::as_str).collect();
         let commits = log
             .iter()
-            .filter(|logged| {
-                logged
-                    .paths
-                    .iter()
-                    .any(|path| files.contains(path.as_str()))
-            })
-            .map(|logged| logged.commit.clone())
+            .filter(|l| l.paths.iter().any(|p| files.contains(p.as_str())))
+            .map(|l| l.commit.clone())
             .collect();
         cards.insert(card.id.clone(), commits);
         deliverables.insert(card.id.clone(), canonical);
@@ -295,34 +186,25 @@ pub(crate) fn landings_of(
     }
 }
 
-/// Validate every registry card's raw declared files against the same strict
-/// segment rules the reader ([`is_canonical_relative_path`]) and the
-/// packager's `jq` enforce, and reject duplicate feature ids. Every path is
-/// checked exactly as written — no `./` stripping or other canonicalization:
-/// the registry is the build-time source of truth and its `files` strings
-/// must already be the exact repository paths Git prints. A leading `./`, a
-/// repeated `//`, a control character or a `.`/`..` segment fails the build
-/// (and the runtime release binding) rather than shipping a landings file the
-/// reader or packager must reject.
 pub(crate) fn validate_registry_deliverable_paths(
     registry: &FeatureRegistry,
 ) -> Result<(), String> {
     let mut seen_ids = BTreeSet::new();
-    for feature in &registry.features {
-        if !seen_ids.insert(feature.id.as_str()) {
+    for f in &registry.features {
+        if !seen_ids.insert(f.id.as_str()) {
             return Err(format!(
                 "registry has duplicate feature id {:?}; feature ids must be unique",
-                feature.id
+                f.id
             ));
         }
-        for declared in &feature.files {
+        for declared in &f.files {
             if !is_canonical_relative_path(declared) {
                 return Err(format!(
                     "registry feature {} declares deliverable {declared:?}; it is not a clean \
                      strict canonical repository-relative path (reject control characters, empty, \
                      leading or trailing '/', repeated '//', '.'/'..' segments including a leading \
                      './', Windows drive prefix and backslash)",
-                    feature.id
+                    f.id
                 ));
             }
         }
@@ -330,11 +212,6 @@ pub(crate) fn validate_registry_deliverable_paths(
     Ok(())
 }
 
-/// The landings of `registry`'s cards in the first-parent history of
-/// `root`'s HEAD (the release commit). `registry_path` is the exact registry
-/// file whose bytes are digested into the binding. A shallow clone is
-/// refused: its history stops at the graft, whose diff lists every file, so
-/// every card would seem to have landed there.
 pub(crate) fn build(
     root: &Path,
     registry_path: &Path,
@@ -375,63 +252,48 @@ pub(crate) fn build(
     Ok(landings_of(&head, &log, registry, &registry_sha256))
 }
 
-/// `git -C <root> <args>`'s standard output.
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = crate::sources::controller_git()
+    let out = crate::sources::controller_git()
         .arg("-C")
         .arg(root)
         .args(args)
         .output()
-        .map_err(|error| format!("git: {error}"))?;
-    if !output.status.success() {
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
         return Err(format!(
             "git {} in {} failed: {}",
             args.first().copied().unwrap_or_default(),
             root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Read and check a landings document from an already-opened file.
-/// `display_path` names the file in error messages (it may be a logical
-/// release path while `file` is a pinned `O_NOFOLLOW` descriptor). The
-/// descriptor is fstat-checked to be a regular file, the bytes are read at
-/// most once under the 16 MiB cap, and the parsed document goes through
-/// [`checked`].
 #[cfg(test)]
 pub(crate) fn read_from_file(file: std::fs::File, display_path: &Path) -> Result<Landings, String> {
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("stat {}: {error}", display_path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!("{} is not a regular file", display_path.display()));
+    let shown = display_path.display();
+    let meta = file.metadata().map_err(|e| format!("stat {shown}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{shown} is not a regular file"));
     }
     let mut text = String::new();
     file.take(MAX_LANDINGS_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|error| format!("read {}: {error}", display_path.display()))?;
+        .map_err(|e| format!("read {shown}: {e}"))?;
     if text.len() as u64 > MAX_LANDINGS_BYTES {
-        return Err(format!(
-            "{} is larger than {MAX_LANDINGS_BYTES} bytes",
-            display_path.display()
-        ));
+        return Err(format!("{shown} is larger than {MAX_LANDINGS_BYTES} bytes"));
     }
-    let landings: Landings = serde_json::from_str(&text)
-        .map_err(|error| format!("{}: {error}", display_path.display()))?;
-    checked(landings).map_err(|error| format!("{}: {error}", display_path.display()))
+    let landings: Landings = serde_json::from_str(&text).map_err(|e| format!("{shown}: {e}"))?;
+    checked(landings).map_err(|e| format!("{shown}: {e}"))
 }
 
-/// The landings at `path`, checked: this build's schema, and a commit id
-/// for the head and for every commit. Production callers read through the
-/// pinned release directory with [`read_from_file`]; this path-based wrapper
-/// remains for the in-module unit tests.
 #[cfg(test)]
 pub(crate) fn read(path: &Path) -> Result<Landings, String> {
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    read_from_file(file, path)
+    read_from_file(
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?,
+        path,
+    )
 }
 
 #[cfg(test)]
@@ -452,42 +314,29 @@ fn checked(landings: Landings) -> Result<Landings, String> {
         ));
     }
     for (card, commits) in &landings.cards {
-        if let Some(bad) = commits.iter().find(|commit| !is_commit_id(&commit.sha)) {
+        if let Some(bad) = commits.iter().find(|c| !is_commit_id(&c.sha)) {
             return Err(format!("card {card}: {:?} is not a commit id", bad.sha));
         }
     }
-    // The deliverables map is the per-card binding the runtime checks
-    // against the local mission's active files; its keys must be exactly
-    // the cards' keys, one canonical list per card.
     let card_ids: BTreeSet<&str> = landings.cards.keys().map(String::as_str).collect();
-    let deliverable_ids: BTreeSet<&str> =
-        landings.deliverables.keys().map(String::as_str).collect();
-    if card_ids != deliverable_ids {
-        let missing: Vec<&str> = card_ids.difference(&deliverable_ids).copied().collect();
-        let extra: Vec<&str> = deliverable_ids.difference(&card_ids).copied().collect();
+    let deliv_ids: BTreeSet<&str> = landings.deliverables.keys().map(String::as_str).collect();
+    if card_ids != deliv_ids {
+        let missing: Vec<_> = card_ids.difference(&deliv_ids).copied().collect();
+        let extra: Vec<_> = deliv_ids.difference(&card_ids).copied().collect();
         return Err(format!(
             "deliverables keys do not match cards keys (missing: {missing:?}; extra: {extra:?})"
         ));
     }
     for (card, paths) in &landings.deliverables {
-        for path in paths {
-            if !is_canonical_relative_path(path) {
-                return Err(format!(
-                    "card {card}: deliverable {path:?} is not a clean relative repository path"
-                ));
-            }
+        if let Some(p) = paths.iter().find(|p| !is_canonical_relative_path(p)) {
+            return Err(format!(
+                "card {card}: deliverable {p:?} is not a clean relative repository path"
+            ));
         }
-        // Strictly sorted and deduplicated: the builder writes the BTreeSet
-        // order; a hand-edited or stale file must be refused rather than
-        // silently compared under a different canonicalization.
-        for pair in paths.windows(2) {
-            if pair[0] >= pair[1] {
-                return Err(format!(
-                    "card {card}: deliverables are not strictly sorted and deduplicated \
-                     at {:?} followed by {:?}",
-                    pair[0], pair[1]
-                ));
-            }
+        if let Some([first, second, ..]) = paths.windows(2).find(|w| w[0] >= w[1]) {
+            return Err(format!(
+                "card {card}: deliverables are not strictly sorted and deduplicated at {first:?} followed by {second:?}"
+            ));
         }
     }
     Ok(landings)

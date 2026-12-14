@@ -31,49 +31,19 @@ pub struct ReportAnswer {
     pub report: String,
 }
 
-const ACK_TARGET: &str = r"
-select c.agent_id, c.session_id,
-       c.action ->> 'type' = 'input'
-         or (c.action ->> 'type' in ('start', 'resume') and coalesce(c.action ->> 'prompt', '') <> '') as types_text,
-       c.idempotency_key like 'deliver-%'
-         or exists (select 1 from spawn_events e
-                     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                       and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-                       and e.kind -> 'detail' -> 'record' ->> 'command_id' = c.id::text) as delivery,
-       exists (
-           select 1
-             from jsonb_array_elements_text(
-                      case when jsonb_typeof(c.action -> 'tags') = 'array'
-                           then c.action -> 'tags' else '[]'::jsonb end) as t(tag)
-             join spawn_alerts a on a.state = 'open'
-              and a.fired_event_id = substring(t.tag from '^host op-alert-([0-9]+)-')::bigint
-            where t.tag ~ '^host op-alert-[0-9]+-[0-9a-f]+$') as has_open_op_alert
+const ACK_TARGET: &str = "select c.agent_id, c.session_id, \
+  c.action ->> 'type' = 'input' or (c.action ->> 'type' in ('start', 'resume') and coalesce(c.action ->> 'prompt', '') <> '') as types_text, \
+  c.idempotency_key like 'deliver-%' or exists (select 1 from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered' and e.kind -> 'detail' -> 'record' ->> 'command_id' = c.id::text) as delivery, \
+  exists (select 1 from jsonb_array_elements_text(case when jsonb_typeof(c.action -> 'tags') = 'array' then c.action -> 'tags' else '[]'::jsonb end) as t(tag) join spawn_alerts a on a.state = 'open' and a.fired_event_id = substring(t.tag from '^host op-alert-([0-9]+)-')::bigint where t.tag ~ '^host op-alert-[0-9]+-[0-9a-f]+$') as has_open_op_alert \
   from spawn_commands c where c.id = $1";
 
-const REPORT_ANSWERS: &str = r"
-select (r.kind -> 'detail' -> 'record' ->> 'id')::bigint as task,
-       d.command_id,
-       coalesce(r.kind -> 'detail' -> 'record' ->> 'report', '') as report
-  from spawn_events r
-  cross join lateral (
-    select (e.kind -> 'detail' -> 'record' ->> 'command_id')::bigint as command_id
-      from spawn_events e
-     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-       and e.kind -> 'detail' -> 'record' ->> 'id' = r.kind -> 'detail' -> 'record' ->> 'id'
-       and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-       and e.session_seq < r.session_seq
-       and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'command_id') = 'number'
-     order by e.session_seq desc limit 1) d
-  join spawn_commands c on c.id = d.command_id
- where r.session_id = 'session_control' and r.event_name = 'control.recorded'
-   and r.recorded_at_ms >= $1
-   and r.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
-   and exists (select 1 from spawn_events m
-                where m.session_id = c.session_id and m.source = 'bridge'
-                  and m.source_event_id = 'cmd_' || c.id || ':message')
-   and not exists (select 1 from spawn_events a
-                    where a.session_id = c.session_id and a.source = 'bridge'
-                      and a.source_event_id = c.id || ':acted')
+const REPORT_ANSWERS: &str = "select (r.kind -> 'detail' -> 'record' ->> 'id')::bigint as task, d.command_id, coalesce(r.kind -> 'detail' -> 'record' ->> 'report', '') as report \
+  from spawn_events r \
+  cross join lateral (select (e.kind -> 'detail' -> 'record' ->> 'command_id')::bigint as command_id from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'id' = r.kind -> 'detail' -> 'record' ->> 'id' and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered' and e.session_seq < r.session_seq and jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'command_id') = 'number' order by e.session_seq desc limit 1) d \
+  join spawn_commands c on c.id = d.command_id \
+ where r.session_id = 'session_control' and r.event_name = 'control.recorded' and r.recorded_at_ms >= $1 and r.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported' \
+   and exists (select 1 from spawn_events m where m.session_id = c.session_id and m.source = 'bridge' and m.source_event_id = 'cmd_' || c.id || ':message') \
+   and not exists (select 1 from spawn_events a where a.session_id = c.session_id and a.source = 'bridge' and a.source_event_id = c.id || ':acted') \
  order by r.session_seq";
 
 impl PostgresStore {

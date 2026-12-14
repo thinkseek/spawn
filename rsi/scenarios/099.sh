@@ -19,28 +19,8 @@ bb_init_loop_world 099 bb_099_runs bb-099 diag_099 psql git jq od bash sed grep 
 bb_require_web_tree
 [ -f "$tree/web/src/home.ts" ] || harness "no web/src/home.ts under $tree"
 
-bb_engine >"$WORK/claude" <<'ENGINE'
-#!/usr/bin/env bash
-[ -n "${BB_PATH-}" ] && PATH=$BB_PATH && export PATH
-native=
-start=new
-while [ $# -gt 0 ]; do
-  case "$1" in
-  --resume) native=$2 start=resume ;;
-  --session-id) native=$2 ;;
-  esac
-  shift
-done
-dir=$BB_PROJECTS/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
-mkdir -p "$dir"
-transcript=$dir/$native.jsonl
+bb_claude_engine >"$WORK/claude" <<'ENGINE'
 name=${SPAWN_SESSION_ID#session_resident_}
-count=0
-line() {
-  count=$((count + 1))
-  printf '{"uuid":"%s-%s","timestamp":"%s","sessionId":"%s",%s}\n' \
-    "$SPAWN_EXECUTION_ID" "$count" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$native" "$1" >>"$transcript"
-}
 tool() {
   id="toolu_${SPAWN_EXECUTION_ID}_$1"
   shift
@@ -95,12 +75,9 @@ objective_assign() {
         -c "select spawn_objective_assign($1, $2, '$WORK/ctl/scenarios/$2.sh', 'Objective $2 of 099 mission $1', null)" \
         2>"$WORK/assign.err" | head -n 1 || true
 }
-task_state() { q "select state from mission_tasks where id = $1"; }
+task_state() { bb_task_state "$1"; }
 delivered() { [ "$(task_state "$1")" = delivered ]; }
-cancel() {
-    capture "$SPAWN_BIN" task cancel --id "$1"
-    [ "$status" -eq 0 ] || harness "spawn task cancel --id $1 failed: $(err)"
-}
+cancel() { bb_must_spawn task cancel --id "$1"; }
 records_of() {
     sql "select (kind -> 'detail' -> 'record')::text from spawn_events
           where event_name = 'control.recorded'
@@ -132,10 +109,8 @@ bbone_restarted() { [ "$(engine_lines bbone | wc -l | tr -d ' ')" -gt "$starts_b
 
 mission_no=0
 for name in bbone bbtwo bbthree bbfour; do
-    capture "$SPAWN_BIN" resident propose --name "$name" --charter "Owns the 099 $name work."
-    [ "$status" -eq 0 ] || harness "resident propose $name failed: $(err)"
-    capture "$SPAWN_BIN" resident approve --name "$name"
-    [ "$status" -eq 0 ] || harness "resident approve $name failed: $(err)"
+    bb_must_spawn resident propose --name "$name" --charter "Owns the 099 $name work."
+    bb_must_spawn resident approve --name "$name"
     mission_no=$((mission_no + 1))
     record "{\"type\":\"mission.added\",\"id\":$mission_no,\"text\":\"099 mission $mission_no\",\"origin\":\"human\",\"sources\":[]}" >/dev/null
     record "{\"type\":\"mission.configured\",\"id\":$mission_no,\"accept\":\"gate\",\"gate\":\"$WORK/ctl/scenarios\",""$(

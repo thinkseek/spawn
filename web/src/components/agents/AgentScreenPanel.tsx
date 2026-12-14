@@ -23,7 +23,7 @@ import type { TerminalInputWriter } from "../../terminalInput.ts";
 import { hashFor } from "../../navigation.ts";
 import { relativeTime } from "../../format";
 import type { Locale } from "../../i18n.ts";
-import { Card, FOCUS_RING, cx, tr } from "../ui";
+import { Card, FOCUS_RING, cx, tr, trKey } from "../ui";
 import { Badge } from "../ui/badge";
 import {
   DARK_BTN,
@@ -57,7 +57,7 @@ const ATTACH_LABELS: Record<Exclude<AttachConnectionState["kind"], "reconnecting
 const attachBadgeLabel = (state: AttachConnectionState, locale: Locale): string =>
   state.kind === "reconnecting"
     ? tr(locale, `重连 ${state.attempt}/${state.maxAttempts}`, `Reconnect ${state.attempt}/${state.maxAttempts}`)
-    : tr(locale, ATTACH_LABELS[state.kind][0], ATTACH_LABELS[state.kind][1]);
+    : trKey(locale, ATTACH_LABELS, state.kind);
 
 export interface AgentScreenPanelProps {
   selectedAddress: string;

@@ -72,103 +72,45 @@ pub(crate) const WATERMARK_RACE_ATTEMPTS: usize = 5;
 macro_rules! commit_watermark_cte {
     () => {
         "snap as materialized (
-                    select pg_current_snapshot() as s,
-                           (select oid from pg_database where datname = current_database()) as db_oid,
-                           (select relnamespace from pg_class where oid = 'spawn_events'::regclass) as ns_oid
-                 ), locks as materialized (
-                    select l.locktype, l.mode, l.granted, l.database, l.relation,
-                           l.classid, l.objid, l.objsubid, l.transactionid, l.virtualtransaction
-                      from snap, pg_locks l
-                     where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
-                       and (
-                           (l.locktype = 'transactionid' and l.mode = 'ExclusiveLock' and l.granted)
-                           or (l.locktype = 'relation' and l.mode <> 'AccessShareLock')
-                           or (l.locktype = 'advisory'
-                               and l.database = snap.db_oid
-                               and l.classid = 1399957400::oid
-                               and l.objsubid = 2)
-                       )
-                 ), xip as materialized (
-                    select x,
-                           (select tl.virtualtransaction
-                              from locks tl
-                             where tl.locktype = 'transactionid'
-                               and tl.transactionid = ((x::text::numeric % 4294967296)::bigint::text)::xid
-                             limit 1) as vtx
-                      from snap,
-                           lateral pg_snapshot_xip(snap.s) as x
-                     where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
-                 ), wm as materialized (
-                    select
-                        case
-                            when pg_snapshot_xmin(snap.s) = pg_snapshot_xmax(snap.s) then pg_snapshot_xmax(snap.s)
-                            else coalesce(
-                                (select min(xip.x)
-                                   from xip, snap
-                                  where xip.vtx is null
-                                     or exists (
-                                            select 1
-                                              from locks rl
-                                              join pg_class c on c.oid = rl.relation
-                                             where rl.virtualtransaction = xip.vtx
-                                               and rl.locktype = 'relation'
-                                               and rl.database = snap.db_oid
-                                               and c.relnamespace = snap.ns_oid
-                                        )
-                                     or exists (
-                                            select 1
-                                              from locks al
-                                             where al.virtualtransaction = xip.vtx
-                                               and al.locktype = 'advisory'
-                                               and al.database = snap.db_oid
-                                               and al.classid = 1399957400::oid
-                                               and al.objsubid = 2
-                                               and al.objid = snap.ns_oid
-                                        )
-                                     or not exists (
-                                            select 1
-                                              from locks rl
-                                              left join pg_class c
-                                                on rl.locktype = 'relation'
-                                               and rl.database = snap.db_oid
-                                               and c.oid = rl.relation
-                                              left join pg_namespace n
-                                                on n.oid = c.relnamespace
-                                             where rl.virtualtransaction = xip.vtx
-                                               and rl.granted
-                                               and (
-                                                   (
-                                                       rl.locktype = 'relation'
-                                                       and rl.database is not null
-                                                       and rl.database <> 0::oid
-                                                       and rl.database <> snap.db_oid
-                                                   )
-                                                   or (
-                                                       rl.locktype = 'relation'
-                                                       and rl.database = snap.db_oid
-                                                       and c.oid is not null
-                                                       and c.relnamespace <> snap.ns_oid
-                                                       and n.nspname not in ('pg_catalog', 'information_schema')
-                                                       and left(n.nspname, 8) <> 'pg_temp_'
-                                                       and left(n.nspname, 14) <> 'pg_toast_temp_'
-                                                   )
-                                                   or (
-                                                       rl.locktype = 'advisory'
-                                                       and rl.database = snap.db_oid
-                                                       and rl.classid = 1399957400::oid
-                                                       and rl.objsubid = 2
-                                                       and rl.objid <> snap.ns_oid
-                                                       and rl.mode = 'ExclusiveLock'
-                                                   )
-                                               )
-                                        )),
-                                pg_snapshot_xmax(snap.s)
-                            )
-                        end as safe_xid,
-                        (pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
-                         and exists (select 1 from xip where vtx is null)) as wm_raced
-                      from snap
-                 )"
+  select pg_current_snapshot() as s,
+         (select oid from pg_database where datname = current_database()) as db_oid,
+         (select relnamespace from pg_class where oid = 'spawn_events'::regclass) as ns_oid
+), locks as materialized (
+  select l.locktype, l.mode, l.granted, l.database, l.relation, l.classid, l.objid, l.objsubid, l.transactionid, l.virtualtransaction
+    from snap, pg_locks l
+   where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
+     and ((l.locktype = 'transactionid' and l.mode = 'ExclusiveLock' and l.granted)
+          or (l.locktype = 'relation' and l.mode <> 'AccessShareLock')
+          or (l.locktype = 'advisory' and l.database = snap.db_oid and l.classid = 1399957400::oid and l.objsubid = 2))
+), xip as materialized (
+  select x, (select tl.virtualtransaction from locks tl
+              where tl.locktype = 'transactionid'
+                and tl.transactionid = ((x::text::numeric % 4294967296)::bigint::text)::xid limit 1) as vtx
+    from snap, lateral pg_snapshot_xip(snap.s) as x
+   where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
+), wm as materialized (
+  select case when pg_snapshot_xmin(snap.s) = pg_snapshot_xmax(snap.s) then pg_snapshot_xmax(snap.s)
+    else coalesce((select min(xip.x) from xip, snap
+      where xip.vtx is null
+         or exists (select 1 from locks rl join pg_class c on c.oid = rl.relation
+                     where rl.virtualtransaction = xip.vtx and rl.locktype = 'relation'
+                       and rl.database = snap.db_oid and c.relnamespace = snap.ns_oid)
+         or exists (select 1 from locks al
+                     where al.virtualtransaction = xip.vtx and al.locktype = 'advisory'
+                       and al.database = snap.db_oid and al.classid = 1399957400::oid and al.objsubid = 2 and al.objid = snap.ns_oid)
+         or not exists (select 1 from locks rl
+                         left join pg_class c on rl.locktype = 'relation' and rl.database = snap.db_oid and c.oid = rl.relation
+                         left join pg_namespace n on n.oid = c.relnamespace
+                        where rl.virtualtransaction = xip.vtx and rl.granted
+                          and ((rl.locktype = 'relation' and rl.database is not null and rl.database <> 0::oid and rl.database <> snap.db_oid)
+                               or (rl.locktype = 'relation' and rl.database = snap.db_oid and c.oid is not null
+                                   and c.relnamespace <> snap.ns_oid and n.nspname not in ('pg_catalog', 'information_schema')
+                                   and left(n.nspname, 8) <> 'pg_temp_' and left(n.nspname, 14) <> 'pg_toast_temp_')
+                               or (rl.locktype = 'advisory' and rl.database = snap.db_oid and rl.classid = 1399957400::oid
+                                   and rl.objsubid = 2 and rl.objid <> snap.ns_oid and rl.mode = 'ExclusiveLock')))),
+      pg_snapshot_xmax(snap.s)) end as safe_xid,
+    (pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s) and exists (select 1 from xip where vtx is null)) as wm_raced
+  from snap)"
     };
 }
 
@@ -1576,35 +1518,22 @@ impl PostgresStore {
 
 /// SQL block that creates test `schema` (recording `made_at_ms`) and names the session after it.
 pub fn made_schema_sql(schema: &str) -> String {
-    let lit = schema.replace('\'', "''");
-    let ident = quote_pg_ident(schema);
+    let (lit, ident) = (schema.replace('\'', "''"), quote_pg_ident(schema));
     format!(
-        "do $named$ begin \
-           if current_setting('application_name') = '' then \
-             perform set_config('application_name', '{lit}', false); \
-           end if; \
-         end $named$; \
-         do $made$ \
-         declare \
-           v_ns_oid bigint; \
-           v_ns_key integer; \
-         begin \
-           begin \
-             if not exists (select 1 from pg_namespace where nspname = '{lit}') then \
-               create schema {ident}; \
-               v_ns_oid := (quote_ident('{lit}')::regnamespace)::oid::bigint; \
-               v_ns_key := (v_ns_oid - case when v_ns_oid >= 2147483648 then 4294967296 else 0 end)::integer; \
-               perform pg_advisory_xact_lock(1399957400, v_ns_key); \
-               execute format('comment on schema %I is %L', '{lit}', \
-                 jsonb_build_object('made_at_ms', \
-                   floor(extract(epoch from clock_timestamp()) * 1000)::bigint)::text); \
-             end if; \
-           exception when duplicate_schema then null; \
-           end; \
+        "do $named$ begin if current_setting('application_name') = '' then \
+         perform set_config('application_name', '{lit}', false); end if; end $named$; \
+         do $made$ declare v_ns_oid bigint; v_ns_key integer; begin \
+         begin if not exists (select 1 from pg_namespace where nspname = '{lit}') then \
+           create schema {ident}; \
            v_ns_oid := (quote_ident('{lit}')::regnamespace)::oid::bigint; \
            v_ns_key := (v_ns_oid - case when v_ns_oid >= 2147483648 then 4294967296 else 0 end)::integer; \
            perform pg_advisory_xact_lock(1399957400, v_ns_key); \
-         end $made$"
+           execute format('comment on schema %I is %L', '{lit}', \
+             jsonb_build_object('made_at_ms', floor(extract(epoch from clock_timestamp()) * 1000)::bigint)::text); \
+         end if; exception when duplicate_schema then null; end; \
+         v_ns_oid := (quote_ident('{lit}')::regnamespace)::oid::bigint; \
+         v_ns_key := (v_ns_oid - case when v_ns_oid >= 2147483648 then 4294967296 else 0 end)::integer; \
+         perform pg_advisory_xact_lock(1399957400, v_ns_key); end $made$"
     )
 }
 

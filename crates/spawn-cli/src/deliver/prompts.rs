@@ -1,16 +1,138 @@
-//! The texts a worker is given: a task's prompt, a resident's role, a
-//! revision, a restart, and the report contract. A contracted task's
-//! prompt is a bounded stub that names its contract instead
-//! ([`super::stub`]), a restart's included.
+//! Worker prompt text, report contract, and bounded contracted-task stubs.
 
 use spawn_postgres::HeldContract;
 
 use super::REPORT;
-pub(crate) use super::lines::{CREDENTIALS_LINE, PROCESSES_LINE, one_line};
-use super::rows::{Restart, TaskRow};
-use super::stub::{HANDOFF, stub};
+use super::state::{Restart, TaskRow};
+pub(crate) use crate::text_util::one_line;
 
-/// How every task asks to be reported on.
+pub(crate) const CREDENTIALS_LINE: &str = "Your test database is $SPAWN_TEST_DATABASE_URL; never \
+read any credential file, never put a URL on a command line, never print or echo it. A command \
+that prints the whole environment, lists processes with their arguments, reads a credential file \
+or holds a URL with its password is refused: the variable is already in your environment; name it \
+($SPAWN_TEST_DATABASE_URL), never expand or print it; find a process with `pgrep -f` (pids only) \
+or `ps -p <pid>`, in a command of its own.";
+
+pub(crate) const PROCESSES_LINE: &str =
+    "Never kill a process you did not start; stop your own background jobs by their id.";
+
+pub(crate) const STUB_CAP: usize = 2 * 1024;
+pub(crate) const CONTRACT_FILE: &str = ".spawn/context/contract.json";
+pub(crate) const CONTEXT_DIR: &str = ".spawn/context";
+pub(crate) const HANDOFF: &str = spawn_core::coord::handoff::HANDOFF_PATH;
+
+const BINDING_MARK: &str = ") has a contract, revision ";
+const SEPARATOR: &str = "\n\n";
+const GOAL: &str = "Goal (cut; the contract has it whole): ";
+const OPENING_RESERVE: usize = 200;
+
+#[cfg(test)]
+pub(crate) fn record_file(digest: &spawn_core::coord::Sha256) -> String {
+    format!(
+        "{CONTEXT_DIR}/{}",
+        super::context_pack::record_entry(digest)
+    )
+}
+
+pub(crate) fn binding(task: i64, mission: i64, held: &HeldContract) -> String {
+    format!(
+        "Task #{task} (mission #{mission}{BINDING_MARK}{}: {}.",
+        held.revision, held.digest
+    )
+}
+
+pub(crate) fn claimed_binding(prompt: &str) -> Option<&str> {
+    let line = prompt.split('\n').next()?;
+    (line.starts_with("Task #") && line.contains(BINDING_MARK)).then_some(line)
+}
+
+fn delta(held: &HeldContract) -> String {
+    let bundle = held.contract.context.bundle;
+    match held.prior_bundle {
+        None => format!("{bundle}, the first this session holds"),
+        Some(prior) if prior == bundle => format!("{bundle}, unchanged since you held it"),
+        Some(prior) => format!("{bundle}, new since {prior}, the one you held: read its record"),
+    }
+}
+
+fn cut(text: &str, room: usize) -> String {
+    let flat = one_line(text, usize::MAX);
+    if flat.len() <= room {
+        return flat;
+    }
+    let Some(keep) = room.checked_sub('…'.len_utf8()) else {
+        return String::new();
+    };
+    let mut end = keep;
+    while !flat.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &flat[..end])
+}
+
+fn fit(room: &mut usize, label: &str, text: &str) -> Option<String> {
+    let part = cut(text, room.saturating_sub(SEPARATOR.len() + label.len()));
+    if part.is_empty() {
+        return None;
+    }
+    let part = format!("{label}{part}");
+    *room = room.saturating_sub(SEPARATOR.len() + part.len());
+    Some(part)
+}
+
+pub(crate) fn stub(
+    opening: &str,
+    task: i64,
+    mission: i64,
+    held: &HeldContract,
+    notes: &[&str],
+) -> String {
+    let binding = binding(task, mission, held);
+    let intro = format!(
+        "Read `{CONTRACT_FILE}` first (its sha256 is that digest): its goal, non-goals, leases \
+(the only paths you may change), invariants and acceptance are the task. Records it names are in \
+`{CONTEXT_DIR}/records/<hex>.json`. Context bundle: {} (through event {}).",
+        delta(held),
+        held.contract.context.through_event,
+    );
+    let tail = format!(
+        "{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\nWhen done or blocked, write `{HANDOFF}` once: \
+JSON {{\"contract\":\"<digest>\",\"outcome\":{{\"type\":\"done\"}}|\
+{{\"type\":\"blocked\",\"on\":[...]}}|{{\"type\":\"failed\",\"failure\":...}},\
+\"summary\":\"...\",\"facts\":[{{\"claim\":\"...\",\"evidence\":{{\"type\":\"blob\",\
+\"path\":\"<file>\"}}|{{\"type\":\"test\",\"name\":\"...\",\"passed\":true}}|\
+{{\"type\":\"check\",\"name\":\"...\",\"passed\":true}}}}],\"artifacts\":[\"<file>\"],\
+\"open\":[]}}. Spawn seals it before any gate. Stop and wait."
+    );
+    let mut room =
+        STUB_CAP.saturating_sub(binding.len() + intro.len() + tail.len() + 2 * SEPARATOR.len());
+    let reserve = if opening.is_empty() {
+        0
+    } else {
+        (SEPARATOR.len() + opening.len())
+            .min(OPENING_RESERVE)
+            .min(room)
+    };
+    let mut notes_room = room - reserve;
+    let mut kept = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
+        let share = notes_room / (notes.len() - index);
+        let mut left = share;
+        kept.extend(fit(&mut left, "", note));
+        notes_room -= share - left;
+    }
+    room = notes_room + reserve;
+    let opening = fit(&mut room, "", opening);
+    let goal = fit(&mut room, GOAL, held.contract.goal.as_str());
+    let mut parts = vec![binding];
+    parts.extend(opening);
+    parts.push(intro);
+    parts.extend(goal);
+    parts.extend(kept);
+    parts.push(tail);
+    parts.join(SEPARATOR)
+}
+
 pub(super) fn report_contract() -> String {
     format!(
         "When the task is finished, or you cannot go on, write `{REPORT}` \
@@ -24,7 +146,6 @@ and wait. Do not start other work. If a person must decide something, say so in 
     )
 }
 
-/// Who a resident is, for every prompt that starts its session.
 pub(crate) fn resident_role(name: &str, charter: &str) -> String {
     format!(
         "You are `{name}`, a long-lived resident worker of Spawn. Your charter:\n{charter}\n\n\
@@ -32,7 +153,6 @@ Tasks inside your charter arrive one at a time; keep what you learn about your d
     )
 }
 
-/// Who the worker of `task` is, for a prompt that starts its session.
 fn role(task: &TaskRow) -> String {
     match (&task.resident, &task.charter) {
         (Some(name), Some(charter)) => resident_role(name, charter),
@@ -40,21 +160,19 @@ fn role(task: &TaskRow) -> String {
     }
 }
 
-/// How a contracted task's text reaches its worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
-    /// The first prompt of a new session.
     Start,
-    /// The prompt of a resumed session.
     Resume,
-    /// Typed into a live worker.
     Typed,
 }
 
-/// The text that delivers the contracted `task` under `held` by
-/// `delivery`, within the stub's bound ([`stub`]): who the worker is (or
-/// what is typed), a revision's review, and `notes` (what a fork or a
-/// merge of main did) after it.
+fn revision_header(task: i64) -> String {
+    format!(
+        "[Review of your report on task #{task} — this is not an answer to any question you asked]"
+    )
+}
+
 pub(crate) fn contracted(
     task: &TaskRow,
     held: &HeldContract,
@@ -79,15 +197,13 @@ pub(crate) fn contracted(
     stub(&opening, task.id, task.mission_id, held, &all)
 }
 
-/// The full prompt that starts a task in a new or resumed session: a
-/// contracted task's is its stub ([`contracted`]).
 pub(crate) fn task_prompt(task: &TaskRow) -> String {
     if let Some(held) = &task.contract {
         return contracted(task, held, Delivery::Start, &[]);
     }
-    let role = role(task);
     format!(
-        "{role}\n\nMission #{}: {}\n\nTask #{}:\n{}\n\n{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\n{}",
+        "{}\n\nMission #{}: {}\n\nTask #{}:\n{}\n\n{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\n{}",
+        role(task),
         task.mission_id,
         task.mission_text,
         task.id,
@@ -96,10 +212,6 @@ pub(crate) fn task_prompt(task: &TaskRow) -> String {
     )
 }
 
-/// [`task_prompt`] with `notes` after it (what a new native session is told
-/// of the session it replaces): a contracted task's go inside its stub's
-/// bound, as its notes, so the start stays within [`super::stub::STUB_CAP`]
-/// and opens with one binding; a brief-only task's follow its prompt.
 pub(crate) fn task_prompt_with(task: &TaskRow, notes: &[&str]) -> String {
     if let Some(held) = &task.contract {
         return contracted(task, held, Delivery::Start, notes);
@@ -111,9 +223,6 @@ pub(crate) fn task_prompt_with(task: &TaskRow, notes: &[&str]) -> String {
     prompt
 }
 
-/// What a live worker gets typed for a task: a new task, or a revision. A
-/// revision opens with a header no one can read as the answer to a question
-/// the worker left open (it may be typed at a BLOCKED worker's prompt).
 pub(super) fn typed(task: &TaskRow) -> String {
     if let Some(held) = &task.contract {
         return contracted(task, held, Delivery::Typed, &[]);
@@ -138,15 +247,6 @@ pub(super) fn typed(task: &TaskRow) -> String {
     }
 }
 
-/// The first line of every typed revision.
-fn revision_header(task: i64) -> String {
-    format!(
-        "[Review of your report on task #{task} — this is not an answer to any question you asked]"
-    )
-}
-
-/// The prompt that resumes a session for a task; a revision also carries
-/// the reviewer's note.
 pub(super) fn resume_prompt(task: &TaskRow) -> String {
     if let Some(held) = &task.contract {
         return contracted(task, held, Delivery::Resume, &[]);
@@ -159,17 +259,12 @@ pub(super) fn resume_prompt(task: &TaskRow) -> String {
     }
 }
 
-/// What a restarted worker is told when its session is resumed: the
-/// restart, who asked and why, and that its workspace is as it left it. A
-/// contracted task's is its stub with the restart as its note ([`stub`]):
-/// bounded, naming the contract it was rendered under, and asking for the
-/// handoff, never a prose report.
 pub(crate) fn restart_prompt(task: &TaskRow, restart: &Restart) -> String {
     let by = restart.by.as_deref().unwrap_or("the owner");
     let reason = restart
         .reason
         .as_deref()
-        .map_or_else(|| "no reason given".to_string(), |text| one_line(text, 500));
+        .map_or_else(|| "no reason given".to_string(), |t| one_line(t, 500));
     let header = format!(
         "[Task #{} restarted — this is the same task, not a new one]",
         task.id

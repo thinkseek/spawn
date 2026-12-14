@@ -1,22 +1,10 @@
 //! `spawn backup cas`: recoverable content-addressed storage (`fm-cas/v1`).
-//!
-//! Strictly additive, safe-Rust content-addressed storage engine that preserves
-//! full restore metadata and feature-map/file/feature relationships without
-//! touching existing `spawn backup` (`postgres/`, `bundles/`, `transcripts/`,
-//! `sessions/`) or `spawn store` v2 layouts.
-//!
-//! Layout strictly under `<store_root>/fm-cas/v1/`:
-//! - `blobs/<aa>/<digest>` (regular file blobs `<= chunk_size`)
-//! - `blobs/sym/<aa>/<digest>` (UTF-8 symlink target blobs)
-//! - `chunks/<aa>/<digest>` (fixed-size chunks for files `> chunk_size`)
-//! - `graphs/<aa>/<digest>.json` (canonical `FmGraphSnapshot` objects)
-//! - `snapshots/<aa>/<digest>.json` (immutable `SnapshotManifest` objects)
-//! - `staging/.tmp-<pid>-<seq>` (transient write staging, ignored by readers)
-//! - `.cas.lock` (advisory lock for `snapshots.json` updates)
-//! - `snapshots.json` (append-only snapshot index, updated via atomic rename)
+//! Layout under `<store_root>/fm-cas/v1/`: `blobs/<aa>/<digest>`, `blobs/sym/<aa>/<digest>`,
+//! `chunks/<aa>/<digest>`, `graphs/<aa>/<digest>.json`, `snapshots/<aa>/<digest>.json`,
+//! `staging/.tmp-<pid>-<seq>`, `.cas.lock`, `snapshots.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -24,15 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::Flags;
 
-/// Explicit schema and algorithm version embedded in every key and manifest.
 pub(crate) const SCHEMA_VERSION: &str = "fm-cas/v1";
-
-/// Default fixed chunk size for files larger than 4 MiB.
 pub(crate) const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 const DOMAIN_BLOB: &[u8] = b"spawn.cas.v1.blob\0";
@@ -49,8 +36,6 @@ const PREFIX_LOGICAL: &str = "fm-cas/v1/logical/sha256/";
 const PREFIX_FM_GRAPH: &str = "fm-cas/v1/fm-graph/sha256/";
 const PREFIX_SNAPSHOT: &str = "fm-cas/v1/snapshot/sha256/";
 
-/// The usage of `spawn backup cas`, the only copy (main's help reads it
-/// as [`super::CAS_USAGE`]).
 pub(super) const CAS_USAGE: &str = "\
 usage: spawn backup cas snapshot --source <dir> --store <dir> [--fm-graph <file>] [--parent <snapshot-key>] [--json]
        spawn backup cas restore --store <dir> --snapshot <snapshot-key> --into <dir> [--restore-fm <file>] [--json]
@@ -59,7 +44,14 @@ usage: spawn backup cas snapshot --source <dir> --store <dir> [--fm-graph <file>
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Structured errors returned by the recoverable CAS engine.
+macro_rules! ensure {
+    ($cond:expr, $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CasError {
     InvalidPath {
@@ -111,23 +103,104 @@ pub(crate) enum CasError {
     },
 }
 
+impl CasError {
+    fn invalid_path(path: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::InvalidPath {
+            path: path.into(),
+            reason: reason.into(),
+        }
+    }
+    fn invalid_key(key: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::InvalidKey {
+            key: key.into(),
+            reason: reason.into(),
+        }
+    }
+    fn missing(key: impl Into<String>, affected: &[String]) -> Self {
+        Self::MissingObject {
+            key: key.into(),
+            affected_paths: affected.to_vec(),
+        }
+    }
+    fn corrupted(
+        key: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        affected: &[String],
+    ) -> Self {
+        Self::CorruptedObject {
+            key: key.into(),
+            expected_digest: expected.into(),
+            actual_digest: actual.into(),
+            affected_paths: affected.to_vec(),
+        }
+    }
+    fn size_mismatch(
+        key: impl Into<String>,
+        expected: u64,
+        actual: u64,
+        affected: &[String],
+    ) -> Self {
+        Self::SizeMismatch {
+            key: key.into(),
+            expected,
+            actual,
+            affected_paths: affected.to_vec(),
+        }
+    }
+    fn manifest(snapshot_key: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::ManifestIntegrity {
+            snapshot_key: snapshot_key.into(),
+            reason: reason.into(),
+        }
+    }
+    fn fm_graph(fm_graph_key: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::FmGraphIntegrity {
+            fm_graph_key: fm_graph_key.into(),
+            reason: reason.into(),
+        }
+    }
+    fn fm_consistency(reason: impl Into<String>) -> Self {
+        Self::FmGraphConsistency {
+            reason: reason.into(),
+        }
+    }
+    fn unsafe_target(path: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::UnsafeRestoreTarget {
+            path: path.into(),
+            reason: reason.into(),
+        }
+    }
+    fn json(context: impl Into<String>, err: &serde_json::Error) -> Self {
+        Self::Json {
+            context: context.into(),
+            message: err.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for CasError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let aff = |p: &[String]| {
+            if p.is_empty() {
+                "<none>".to_string()
+            } else {
+                p.join(", ")
+            }
+        };
         match self {
-            Self::InvalidPath { path, reason } => {
-                write!(f, "invalid path {path:?}: {reason}")
-            }
-            Self::InvalidKey { key, reason } => {
-                write!(f, "invalid key {key:?}: {reason}")
-            }
+            Self::InvalidPath { path, reason } => write!(f, "invalid path {path:?}: {reason}"),
+            Self::InvalidKey { key, reason } => write!(f, "invalid key {key:?}: {reason}"),
             Self::MissingObject {
                 key,
                 affected_paths,
-            } => write!(
-                f,
-                "missing object {key} (affected paths: {})",
-                format_affected(affected_paths)
-            ),
+            } => {
+                write!(
+                    f,
+                    "missing object {key} (affected paths: {})",
+                    aff(affected_paths)
+                )
+            }
             Self::CorruptedObject {
                 key,
                 expected_digest,
@@ -136,7 +209,7 @@ impl fmt::Display for CasError {
             } => write!(
                 f,
                 "corrupted object {key}: expected digest {expected_digest}, actual {actual_digest} (affected paths: {})",
-                format_affected(affected_paths)
+                aff(affected_paths)
             ),
             Self::SizeMismatch {
                 key,
@@ -146,16 +219,20 @@ impl fmt::Display for CasError {
             } => write!(
                 f,
                 "size mismatch for {key}: expected {expected} bytes, actual {actual} bytes (affected paths: {})",
-                format_affected(affected_paths)
+                aff(affected_paths)
             ),
             Self::ManifestIntegrity {
                 snapshot_key,
                 reason,
-            } => write!(f, "manifest integrity failure for {snapshot_key}: {reason}"),
+            } => {
+                write!(f, "manifest integrity failure for {snapshot_key}: {reason}")
+            }
             Self::FmGraphIntegrity {
                 fm_graph_key,
                 reason,
-            } => write!(f, "fm-graph integrity failure for {fm_graph_key}: {reason}"),
+            } => {
+                write!(f, "fm-graph integrity failure for {fm_graph_key}: {reason}")
+            }
             Self::FmGraphConsistency { reason } => {
                 write!(f, "fm-graph consistency failure: {reason}")
             }
@@ -170,14 +247,6 @@ impl fmt::Display for CasError {
 
 impl std::error::Error for CasError {}
 
-fn format_affected(paths: &[String]) -> String {
-    if paths.is_empty() {
-        "<none>".to_string()
-    } else {
-        paths.join(", ")
-    }
-}
-
 fn io_err(context: impl Into<String>, error: &io::Error) -> CasError {
     CasError::Io {
         context: context.into(),
@@ -185,54 +254,49 @@ fn io_err(context: impl Into<String>, error: &io::Error) -> CasError {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+fn io_path(op: &str, path: &Path, error: &io::Error) -> CasError {
+    io_err(format!("{op} {}", path.display()), error)
 }
 
-fn is_valid_sha256_hex(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+trait IoCtx<T> {
+    fn io(self, op: &str, path: &Path) -> Result<T, CasError>;
+}
+
+impl<T> IoCtx<T> for io::Result<T> {
+    fn io(self, op: &str, path: &Path) -> Result<T, CasError> {
+        self.map_err(|e| io_path(op, path, &e))
+    }
 }
 
 fn parse_key_digest<'a>(key: &'a str, prefix: &str) -> Result<&'a str, CasError> {
-    let Some(digest) = key.strip_prefix(prefix) else {
-        return Err(CasError::InvalidKey {
-            key: key.to_string(),
-            reason: format!("expected prefix {prefix}"),
-        });
-    };
-    if !is_valid_sha256_hex(digest) {
-        return Err(CasError::InvalidKey {
-            key: key.to_string(),
-            reason: "digest must be 64 lowercase hex characters".to_string(),
-        });
-    }
+    let digest = key
+        .strip_prefix(prefix)
+        .ok_or_else(|| CasError::invalid_key(key, format!("expected prefix {prefix}")))?;
+    ensure!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        CasError::invalid_key(key, "digest must be 64 lowercase hex characters")
+    );
     Ok(digest)
 }
 
 fn sha256_len_prefixed(domain: &[u8], bytes: &[u8]) -> String {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let mut hasher = Sha256::new();
     hasher.update(domain);
-    hasher.update(len.to_be_bytes());
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
     hasher.update(bytes);
-    encode_hex(&hasher.finalize())
+    super::hex(&hasher.finalize())
 }
 
 fn sha256_domain(domain: &[u8], bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(bytes);
-    encode_hex(&hasher.finalize())
+    super::hex(&hasher.finalize())
 }
 
-/// Deterministic content key for a regular file's full raw byte payload.
 pub(crate) fn blob_key(raw_bytes: &[u8]) -> String {
     format!(
         "{PREFIX_BLOB}{}",
@@ -240,7 +304,6 @@ pub(crate) fn blob_key(raw_bytes: &[u8]) -> String {
     )
 }
 
-/// Deterministic content key for a fixed-size file chunk.
 pub(crate) fn chunk_key(chunk_bytes: &[u8]) -> String {
     format!(
         "{PREFIX_CHUNK}{}",
@@ -248,7 +311,6 @@ pub(crate) fn chunk_key(chunk_bytes: &[u8]) -> String {
     )
 }
 
-/// Deterministic content key for a UTF-8 symlink target string.
 pub(crate) fn symlink_blob_key(target: &str) -> String {
     format!(
         "{PREFIX_SYMLINK}{}",
@@ -256,49 +318,34 @@ pub(crate) fn symlink_blob_key(target: &str) -> String {
     )
 }
 
-/// Validate and canonicalize a repo-relative POSIX path.
-///
-/// Rejects empty paths, leading/trailing slashes, empty segments (`a//b`),
-/// `.` / `..` components, NUL bytes, and `.git` components.
 pub(crate) fn canonicalize_posix_path(raw: &str) -> Result<String, CasError> {
-    if raw.is_empty() {
-        return Err(CasError::InvalidPath {
-            path: raw.to_string(),
-            reason: "path must not be empty".to_string(),
-        });
-    }
-    if raw.contains('\0') {
-        return Err(CasError::InvalidPath {
-            path: raw.to_string(),
-            reason: "path must not contain NUL bytes".to_string(),
-        });
-    }
-    if raw.starts_with('/') || raw.ends_with('/') {
-        return Err(CasError::InvalidPath {
-            path: raw.to_string(),
-            reason: "path must be relative with no leading or trailing '/'".to_string(),
-        });
-    }
+    ensure!(
+        !raw.is_empty(),
+        CasError::invalid_path(raw, "path must not be empty")
+    );
+    ensure!(
+        !raw.contains('\0'),
+        CasError::invalid_path(raw, "path must not contain NUL bytes")
+    );
+    ensure!(
+        !raw.starts_with('/') && !raw.ends_with('/'),
+        CasError::invalid_path(raw, "path must be relative with no leading or trailing '/'")
+    );
     let mut segments = Vec::new();
     for part in raw.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(CasError::InvalidPath {
-                path: raw.to_string(),
-                reason: format!("disallowed path component {part:?}"),
-            });
-        }
-        if part == ".git" {
-            return Err(CasError::InvalidPath {
-                path: raw.to_string(),
-                reason: "disallowed '.git' path component".to_string(),
-            });
-        }
+        ensure!(
+            !part.is_empty() && part != "." && part != "..",
+            CasError::invalid_path(raw, format!("disallowed path component {part:?}"))
+        );
+        ensure!(
+            part != ".git",
+            CasError::invalid_path(raw, "disallowed '.git' path component")
+        );
         segments.push(part);
     }
     Ok(segments.join("/"))
 }
 
-/// Deterministic logical path/file identity, distinct from blob identity.
 pub(crate) fn logical_file_id(canonical_posix_path: &str) -> Result<String, CasError> {
     let canonical = canonicalize_posix_path(canonical_posix_path)?;
     Ok(format!(
@@ -307,13 +354,9 @@ pub(crate) fn logical_file_id(canonical_posix_path: &str) -> Result<String, CasE
     ))
 }
 
-/// Recursively serialize any serde value to canonical compact UTF-8 JSON bytes
-/// with lexicographically sorted object keys.
 pub(crate) fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CasError> {
-    let raw = serde_json::to_value(value).map_err(|error| CasError::Json {
-        context: "convert to json value".to_string(),
-        message: error.to_string(),
-    })?;
+    let raw =
+        serde_json::to_value(value).map_err(|e| CasError::json("convert to json value", &e))?;
     let mut buf = Vec::new();
     write_canonical_value(&raw, &mut buf)?;
     Ok(buf)
@@ -322,26 +365,16 @@ pub(crate) fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, C
 fn write_canonical_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CasError> {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(flag) => {
-            if *flag {
-                out.extend_from_slice(b"true");
-            } else {
-                out.extend_from_slice(b"false");
-            }
-        }
-        Value::Number(num) => {
-            out.extend_from_slice(num.to_string().as_bytes());
-        }
+        Value::Bool(flag) => out.extend_from_slice(if *flag { b"true" } else { b"false" }),
+        Value::Number(num) => out.extend_from_slice(num.to_string().as_bytes()),
         Value::String(text) => {
-            serde_json::to_writer(&mut *out, text).map_err(|error| CasError::Json {
-                context: "encode json string".to_string(),
-                message: error.to_string(),
-            })?;
+            serde_json::to_writer(&mut *out, text)
+                .map_err(|e| CasError::json("encode json string", &e))?;
         }
         Value::Array(items) => {
             out.push(b'[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
                     out.push(b',');
                 }
                 write_canonical_value(item, out)?;
@@ -351,14 +384,12 @@ fn write_canonical_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CasErro
         Value::Object(map) => {
             let sorted: BTreeMap<&String, &Value> = map.iter().collect();
             out.push(b'{');
-            for (index, (k, v)) in sorted.iter().enumerate() {
-                if index > 0 {
+            for (i, (k, v)) in sorted.iter().enumerate() {
+                if i > 0 {
                     out.push(b',');
                 }
-                serde_json::to_writer(&mut *out, k).map_err(|error| CasError::Json {
-                    context: "encode json object key".to_string(),
-                    message: error.to_string(),
-                })?;
+                serde_json::to_writer(&mut *out, k)
+                    .map_err(|e| CasError::json("encode json object key", &e))?;
                 out.push(b':');
                 write_canonical_value(v, out)?;
             }
@@ -368,7 +399,11 @@ fn write_canonical_value(value: &Value, out: &mut Vec<u8>) -> Result<(), CasErro
     Ok(())
 }
 
-/// Entry kind preserved in a snapshot manifest.
+fn sort_dedup<T: Ord>(items: &mut Vec<T>) {
+    items.sort();
+    items.dedup();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EntryKind {
@@ -377,7 +412,6 @@ pub(crate) enum EntryKind {
     Symlink,
 }
 
-/// Ordered fixed-size chunk reference for files exceeding `chunk_size`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChunkRef {
@@ -387,8 +421,6 @@ pub(crate) struct ChunkRef {
     pub(crate) chunk_key: String,
 }
 
-/// Canonical entry record binding logical identity, content identity, restore
-/// metadata, rename lineage, and feature-map associations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotEntry {
@@ -412,7 +444,6 @@ pub(crate) struct SnapshotEntry {
     pub(crate) feature_ids: Vec<String>,
 }
 
-/// Special filesystem entry explicitly skipped during snapshot capture.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SkippedSpecial {
@@ -420,8 +451,6 @@ pub(crate) struct SkippedSpecial {
     pub(crate) kind: String,
 }
 
-/// Explicitly declared unsupported POSIX/filesystem semantics recorded in
-/// every snapshot manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UnsupportedSemantics {
@@ -446,8 +475,6 @@ impl UnsupportedSemantics {
     }
 }
 
-/// Compatibility declaration binding `fm-cas/v1` as strictly additive alongside
-/// legacy backup/store areas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompatibilityMetadata {
@@ -459,13 +486,16 @@ impl CompatibilityMetadata {
     pub(crate) fn v1_defaults() -> Self {
         Self {
             namespace: SCHEMA_VERSION.to_string(),
-            legacy_areas_untouched: vec![
-                ".backup-sync-manifest.json".to_string(),
-                "bundles/".to_string(),
-                "postgres/".to_string(),
-                "sessions/".to_string(),
-                "transcripts/".to_string(),
-            ],
+            legacy_areas_untouched: [
+                ".backup-sync-manifest.json",
+                "bundles/",
+                "postgres/",
+                "sessions/",
+                "transcripts/",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         }
     }
 }
@@ -474,7 +504,6 @@ fn default_schema_version() -> String {
     SCHEMA_VERSION.to_string()
 }
 
-/// Status of a file referenced by a feature in the feature-map graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FileAssocStatus {
@@ -487,7 +516,6 @@ fn default_file_assoc_status() -> FileAssocStatus {
     FileAssocStatus::Present
 }
 
-/// Bidirectional file-to-feature association entry inside `FmFeature`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FmFileAssoc {
@@ -496,7 +524,6 @@ pub(crate) struct FmFileAssoc {
     pub(crate) status: FileAssocStatus,
 }
 
-/// Typed directed relation between two features in the FM graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RelationKind {
@@ -515,7 +542,6 @@ pub(crate) struct FmRelation {
     pub(crate) kind: RelationKind,
 }
 
-/// Boundary / exclusion rules captured alongside the FM graph.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FmBoundaries {
@@ -525,7 +551,6 @@ pub(crate) struct FmBoundaries {
     pub(crate) exclude_globs: Vec<String>,
 }
 
-/// Provenance reference linking a feature to objectives, PRs, issues, or requests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FmProvenanceRef {
@@ -537,7 +562,6 @@ pub(crate) struct FmProvenanceRef {
     pub(crate) url: Option<String>,
 }
 
-/// Single feature node in the content-addressed FM graph snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FmFeature {
@@ -553,7 +577,6 @@ pub(crate) struct FmFeature {
     pub(crate) provenance: Vec<FmProvenanceRef>,
 }
 
-/// Content-addressed Feature-Map graph snapshot object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FmGraphSnapshot {
@@ -566,185 +589,157 @@ pub(crate) struct FmGraphSnapshot {
     pub(crate) boundaries: FmBoundaries,
 }
 
+fn validate_non_present_assoc_path(path: &str) -> Result<(), CasError> {
+    ensure!(
+        !path.is_empty() && !path.contains('\0'),
+        CasError::invalid_path(
+            path,
+            "file association path must not be empty or contain NUL"
+        )
+    );
+    Ok(())
+}
+
 impl FmGraphSnapshot {
-    /// Normalize paths and deterministically sort all nested collections so
-    /// identical graphs always yield identical canonical JSON bytes.
+    fn check_schema(&self) -> Result<(), CasError> {
+        ensure!(
+            self.schema_version == SCHEMA_VERSION,
+            CasError::fm_consistency(format!(
+                "unsupported fm-graph schema_version {:?} (expected {SCHEMA_VERSION:?})",
+                self.schema_version
+            ))
+        );
+        Ok(())
+    }
+
     pub(crate) fn canonicalized(&self) -> Result<Self, CasError> {
         let mut graph = self.clone();
-        if graph.schema_version != SCHEMA_VERSION {
-            return Err(CasError::FmGraphConsistency {
-                reason: format!(
-                    "unsupported fm-graph schema_version {:?} (expected {SCHEMA_VERSION:?})",
-                    graph.schema_version
-                ),
-            });
-        }
+        graph.check_schema()?;
         for feature in &mut graph.features {
             for assoc in &mut feature.files {
                 match assoc.status {
-                    FileAssocStatus::Present => {
-                        assoc.path = canonicalize_posix_path(&assoc.path)?;
-                    }
+                    FileAssocStatus::Present => assoc.path = canonicalize_posix_path(&assoc.path)?,
                     FileAssocStatus::External | FileAssocStatus::Missing => {
-                        if assoc.path.is_empty() || assoc.path.contains('\0') {
-                            return Err(CasError::InvalidPath {
-                                path: assoc.path.clone(),
-                                reason: "file association path must not be empty or contain NUL"
-                                    .to_string(),
-                            });
-                        }
+                        validate_non_present_assoc_path(&assoc.path)?;
                     }
                 }
             }
-            feature.files.sort();
-            feature.files.dedup();
-            feature.provenance.sort();
-            feature.provenance.dedup();
+            sort_dedup(&mut feature.files);
+            sort_dedup(&mut feature.provenance);
         }
         graph.features.sort_by(|a, b| a.id.cmp(&b.id));
-        graph.relations.sort();
-        graph.relations.dedup();
-        graph.boundaries.include_roots.sort();
-        graph.boundaries.include_roots.dedup();
-        graph.boundaries.exclude_globs.sort();
-        graph.boundaries.exclude_globs.dedup();
+        sort_dedup(&mut graph.relations);
+        sort_dedup(&mut graph.boundaries.include_roots);
+        sort_dedup(&mut graph.boundaries.exclude_globs);
         Ok(graph)
     }
 
-    /// Validate structural invariants of the FM graph (unique ids, no dangling
-    /// relations, no self-loops, no parent/`depends_on` cycles, and no
-    /// conflicting file association statuses).
     pub(crate) fn validate_structure(&self) -> Result<(), CasError> {
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(CasError::FmGraphConsistency {
-                reason: format!(
-                    "unsupported fm-graph schema_version {:?} (expected {SCHEMA_VERSION:?})",
-                    self.schema_version
-                ),
-            });
-        }
+        self.check_schema()?;
         let mut feature_ids = BTreeSet::new();
-        for feature in &self.features {
-            if feature.id.trim().is_empty() {
-                return Err(CasError::FmGraphConsistency {
-                    reason: "feature id must not be empty".to_string(),
-                });
-            }
-            if !feature_ids.insert(feature.id.clone()) {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!("duplicate feature id {:?}", feature.id),
-                });
-            }
-            validate_feature_files(feature)?;
+        for f in &self.features {
+            ensure!(
+                !f.id.trim().is_empty(),
+                CasError::fm_consistency("feature id must not be empty")
+            );
+            ensure!(
+                feature_ids.insert(f.id.clone()),
+                CasError::fm_consistency(format!("duplicate feature id {:?}", f.id))
+            );
+            validate_feature_files(f)?;
         }
 
-        let mut parent_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut depends_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-
-        for feature in &self.features {
-            if let Some(parent) = &feature.parent_id {
-                if parent == &feature.id {
-                    return Err(CasError::FmGraphConsistency {
-                        reason: format!("feature {:?} cannot be its own parent", feature.id),
-                    });
-                }
-                if !feature_ids.contains(parent) {
-                    return Err(CasError::FmGraphConsistency {
-                        reason: format!(
-                            "feature {:?} references missing parent {:?}",
-                            feature.id, parent
-                        ),
-                    });
-                }
+        let (mut parent_edges, mut depends_edges): (EdgeMap<'_>, EdgeMap<'_>) = Default::default();
+        for f in &self.features {
+            if let Some(parent) = &f.parent_id {
+                ensure!(
+                    parent != &f.id,
+                    CasError::fm_consistency(format!(
+                        "feature {:?} cannot be its own parent",
+                        f.id
+                    ))
+                );
+                ensure!(
+                    feature_ids.contains(parent),
+                    CasError::fm_consistency(format!(
+                        "feature {:?} references missing parent {:?}",
+                        f.id, parent
+                    ))
+                );
                 parent_edges
                     .entry(parent.as_str())
                     .or_default()
-                    .insert(feature.id.as_str());
+                    .insert(f.id.as_str());
             }
         }
-
-        for relation in &self.relations {
-            if !feature_ids.contains(&relation.from) {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "dangling relation source {:?} (target {:?})",
-                        relation.from, relation.to
-                    ),
-                });
-            }
-            if !feature_ids.contains(&relation.to) {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "dangling relation target {:?} (source {:?})",
-                        relation.to, relation.from
-                    ),
-                });
-            }
-            if relation.from == relation.to {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "self-loop relation on feature {:?} ({:?})",
-                        relation.from, relation.kind
-                    ),
-                });
-            }
-            match relation.kind {
+        for r in &self.relations {
+            ensure!(
+                feature_ids.contains(&r.from),
+                CasError::fm_consistency(format!(
+                    "dangling relation source {:?} (target {:?})",
+                    r.from, r.to
+                ))
+            );
+            ensure!(
+                feature_ids.contains(&r.to),
+                CasError::fm_consistency(format!(
+                    "dangling relation target {:?} (source {:?})",
+                    r.to, r.from
+                ))
+            );
+            ensure!(
+                r.from != r.to,
+                CasError::fm_consistency(format!(
+                    "self-loop relation on feature {:?} ({:?})",
+                    r.from, r.kind
+                ))
+            );
+            match r.kind {
                 RelationKind::ParentOf => {
                     parent_edges
-                        .entry(relation.from.as_str())
+                        .entry(r.from.as_str())
                         .or_default()
-                        .insert(relation.to.as_str());
+                        .insert(r.to.as_str());
                 }
                 RelationKind::DependsOn => {
                     depends_edges
-                        .entry(relation.from.as_str())
+                        .entry(r.from.as_str())
                         .or_default()
-                        .insert(relation.to.as_str());
+                        .insert(r.to.as_str());
                 }
                 RelationKind::Implements | RelationKind::Verifies | RelationKind::RelatedTo => {}
             }
         }
-
         check_acyclic("parent", &feature_ids, &parent_edges)?;
-        check_acyclic("depends_on", &feature_ids, &depends_edges)?;
-        Ok(())
+        check_acyclic("depends_on", &feature_ids, &depends_edges)
     }
 }
 
+type EdgeMap<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+
 fn validate_feature_files(feature: &FmFeature) -> Result<(), CasError> {
-    let mut seen_file_statuses: BTreeMap<&str, FileAssocStatus> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, FileAssocStatus> = BTreeMap::new();
     for assoc in &feature.files {
         match assoc.status {
-            FileAssocStatus::Present => {
-                let canonical = canonicalize_posix_path(&assoc.path)?;
-                if canonical != assoc.path {
-                    return Err(CasError::FmGraphConsistency {
-                        reason: format!(
-                            "feature {:?} has non-canonical present path {:?}",
-                            feature.id, assoc.path
-                        ),
-                    });
-                }
-            }
+            FileAssocStatus::Present => ensure!(
+                canonicalize_posix_path(&assoc.path)? == assoc.path,
+                CasError::fm_consistency(format!(
+                    "feature {:?} has non-canonical present path {:?}",
+                    feature.id, assoc.path
+                ))
+            ),
             FileAssocStatus::External | FileAssocStatus::Missing => {
-                if assoc.path.is_empty() || assoc.path.contains('\0') {
-                    return Err(CasError::InvalidPath {
-                        path: assoc.path.clone(),
-                        reason: "file association path must not be empty or contain NUL"
-                            .to_string(),
-                    });
-                }
+                validate_non_present_assoc_path(&assoc.path)?;
             }
         }
-        if let Some(prev_status) = seen_file_statuses.insert(assoc.path.as_str(), assoc.status)
-            && prev_status != assoc.status
-        {
-            return Err(CasError::FmGraphConsistency {
-                reason: format!(
-                    "feature {:?} lists path {:?} with conflicting statuses ({prev_status:?} vs {:?})",
+        if let Some(prev) = seen.insert(assoc.path.as_str(), assoc.status) {
+            ensure!(
+                prev == assoc.status,
+                CasError::fm_consistency(format!(
+                    "feature {:?} lists path {:?} with conflicting statuses ({prev:?} vs {:?})",
                     feature.id, assoc.path, assoc.status
-                ),
-            });
+                ))
+            );
         }
     }
     Ok(())
@@ -753,14 +748,12 @@ fn validate_feature_files(feature: &FmFeature) -> Result<(), CasError> {
 fn check_acyclic(
     label: &str,
     nodes: &BTreeSet<String>,
-    edges: &BTreeMap<&str, BTreeSet<&str>>,
+    edges: &EdgeMap<'_>,
 ) -> Result<(), CasError> {
-    // 0 = unvisited, 1 = visiting, 2 = visited
     let mut state: BTreeMap<&str, u8> = BTreeMap::new();
     for node in nodes {
-        let key = node.as_str();
-        if state.get(key).copied().unwrap_or(0) == 0 {
-            dfs_cycle(label, key, edges, &mut state)?;
+        if state.get(node.as_str()).copied().unwrap_or(0) == 0 {
+            dfs_cycle(label, node.as_str(), edges, &mut state)?;
         }
     }
     Ok(())
@@ -769,118 +762,90 @@ fn check_acyclic(
 fn dfs_cycle<'a>(
     label: &str,
     node: &'a str,
-    edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    edges: &EdgeMap<'a>,
     state: &mut BTreeMap<&'a str, u8>,
 ) -> Result<(), CasError> {
     state.insert(node, 1);
-    if let Some(neighbors) = edges.get(node) {
-        for &next in neighbors {
-            match state.get(next).copied().unwrap_or(0) {
-                1 => {
-                    return Err(CasError::FmGraphConsistency {
-                        reason: format!(
-                            "cycle detected in {label} edges involving {node:?} -> {next:?}"
-                        ),
-                    });
-                }
-                0 => dfs_cycle(label, next, edges, state)?,
-                _ => {}
+    for &next in edges.get(node).into_iter().flatten() {
+        match state.get(next).copied().unwrap_or(0) {
+            1 => {
+                return Err(CasError::fm_consistency(format!(
+                    "cycle detected in {label} edges involving {node:?} -> {next:?}"
+                )));
             }
+            0 => dfs_cycle(label, next, edges, state)?,
+            _ => {}
         }
     }
     state.insert(node, 2);
     Ok(())
 }
 
-/// Deterministic canonical key for an `FmGraphSnapshot`.
 pub(crate) fn fm_graph_key(graph: &FmGraphSnapshot) -> Result<String, CasError> {
-    let canonical = graph.canonicalized()?;
-    let bytes = canonical_json_bytes(&canonical)?;
+    let bytes = canonical_json_bytes(&graph.canonicalized()?)?;
     Ok(format!(
         "{PREFIX_FM_GRAPH}{}",
         sha256_domain(DOMAIN_FM_GRAPH, &bytes)
     ))
 }
 
-/// Deterministic manifest body hashed to produce `snapshot_key`.
-///
-/// Intentionally excludes wall-clock timestamps so identical source trees,
-/// metadata, parent, and FM graphs always hash to the exact same `snapshot_key`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SnapshotManifestBody {
-    pub(crate) schema_version: String,
-    pub(crate) chunk_size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) parent_snapshot_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fm_graph_key: Option<String>,
-    pub(crate) entries: Vec<SnapshotEntry>,
-    #[serde(default)]
-    pub(crate) skipped_specials: Vec<SkippedSpecial>,
-    pub(crate) unsupported_semantics: UnsupportedSemantics,
-    pub(crate) compatibility: CompatibilityMetadata,
+macro_rules! define_manifest_struct {
+    ($name:ident $(, $extra:ident : $ety:ty )?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct $name {
+            $( pub(crate) $extra: $ety, )?
+            pub(crate) schema_version: String,
+            pub(crate) chunk_size: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) parent_snapshot_key: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub(crate) fm_graph_key: Option<String>,
+            pub(crate) entries: Vec<SnapshotEntry>,
+            #[serde(default)]
+            pub(crate) skipped_specials: Vec<SkippedSpecial>,
+            pub(crate) unsupported_semantics: UnsupportedSemantics,
+            pub(crate) compatibility: CompatibilityMetadata,
+        }
+    };
 }
+
+define_manifest_struct!(SnapshotManifestBody);
+define_manifest_struct!(SnapshotManifest, snapshot_key: String);
 
 impl SnapshotManifestBody {
     pub(crate) fn canonicalized(&self) -> Self {
         let mut body = self.clone();
         for entry in &mut body.entries {
-            entry.feature_ids.sort();
-            entry.feature_ids.dedup();
+            sort_dedup(&mut entry.feature_ids);
         }
         body.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        body.skipped_specials.sort();
-        body.skipped_specials.dedup();
-        body.compatibility.legacy_areas_untouched.sort();
-        body.compatibility.legacy_areas_untouched.dedup();
+        sort_dedup(&mut body.skipped_specials);
+        sort_dedup(&mut body.compatibility.legacy_areas_untouched);
         body
     }
 }
 
-/// Deterministic key for a `SnapshotManifestBody`.
 pub(crate) fn snapshot_key(body: &SnapshotManifestBody) -> Result<String, CasError> {
-    let canonical = body.canonicalized();
-    let bytes = canonical_json_bytes(&canonical)?;
+    let bytes = canonical_json_bytes(&body.canonicalized())?;
     Ok(format!(
         "{PREFIX_SNAPSHOT}{}",
         sha256_domain(DOMAIN_SNAPSHOT, &bytes)
     ))
 }
 
-/// Stored immutable snapshot manifest object.
-///
-/// Uses explicit fields (rather than `#[serde(flatten)]`) so `i128`
-/// nanosecond timestamps round-trip directly through `serde_json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SnapshotManifest {
-    pub(crate) snapshot_key: String,
-    pub(crate) schema_version: String,
-    pub(crate) chunk_size: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) parent_snapshot_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fm_graph_key: Option<String>,
-    pub(crate) entries: Vec<SnapshotEntry>,
-    #[serde(default)]
-    pub(crate) skipped_specials: Vec<SkippedSpecial>,
-    pub(crate) unsupported_semantics: UnsupportedSemantics,
-    pub(crate) compatibility: CompatibilityMetadata,
-}
-
 impl SnapshotManifest {
-    pub(crate) fn from_body(snapshot_key: String, body: SnapshotManifestBody) -> Self {
+    pub(crate) fn from_body(snapshot_key: String, b: SnapshotManifestBody) -> Self {
         Self {
             snapshot_key,
-            schema_version: body.schema_version,
-            chunk_size: body.chunk_size,
-            parent_snapshot_key: body.parent_snapshot_key,
-            fm_graph_key: body.fm_graph_key,
-            entries: body.entries,
-            skipped_specials: body.skipped_specials,
-            unsupported_semantics: body.unsupported_semantics,
-            compatibility: body.compatibility,
+            schema_version: b.schema_version,
+            chunk_size: b.chunk_size,
+            parent_snapshot_key: b.parent_snapshot_key,
+            fm_graph_key: b.fm_graph_key,
+            entries: b.entries,
+            skipped_specials: b.skipped_specials,
+            unsupported_semantics: b.unsupported_semantics,
+            compatibility: b.compatibility,
         }
     }
 
@@ -898,7 +863,6 @@ impl SnapshotManifest {
     }
 }
 
-/// Mutable index entry stored in `<store>/fm-cas/v1/snapshots.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotIndexEntry {
@@ -928,7 +892,6 @@ impl Default for SnapshotIndex {
     }
 }
 
-/// Summary returned by [`CasStore::create_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SnapshotSummary {
     pub(crate) schema_version: String,
@@ -945,7 +908,6 @@ pub(crate) struct SnapshotSummary {
     pub(crate) skipped_specials: Vec<SkippedSpecial>,
 }
 
-/// Summary returned by [`CasStore::verify_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct VerifySummary {
     pub(crate) schema_version: String,
@@ -958,7 +920,6 @@ pub(crate) struct VerifySummary {
     pub(crate) features_verified: usize,
 }
 
-/// Summary returned by [`CasStore::restore_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RestoreSummary {
     pub(crate) schema_version: String,
@@ -969,7 +930,6 @@ pub(crate) struct RestoreSummary {
     pub(crate) fm_graph_restored_to: Option<String>,
 }
 
-/// Result returned by [`inspect_key_of`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KeyOfReport {
     pub(crate) schema_version: String,
@@ -989,27 +949,15 @@ pub(crate) struct KeyOfReport {
     pub(crate) logical_file_id: Option<String>,
 }
 
-/// Write outcome for idempotent content-addressed objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteOutcome {
     Written,
     Deduplicated,
 }
 
-/// Guard that cleans up a staging temp file on error/drop unless committed.
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for TempFileGuard {
@@ -1020,33 +968,68 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Exclusive advisory lock on `<store>/fm-cas/v1/.cas.lock`.
-struct CasLock {
-    file: File,
-}
+struct CasLock(File);
 
 impl CasLock {
     fn acquire(cas_root: &Path) -> Result<Self, CasError> {
-        let lock_path = cas_root.join(".cas.lock");
+        let p = cas_root.join(".cas.lock");
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&lock_path)
-            .map_err(|error| io_err(format!("open {}", lock_path.display()), &error))?;
-        file.lock()
-            .map_err(|error| io_err(format!("lock {}", lock_path.display()), &error))?;
-        Ok(Self { file })
+            .open(&p)
+            .io("open", &p)?;
+        file.lock().io("lock", &p)?;
+        Ok(Self(file))
     }
 }
 
 impl Drop for CasLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = self.0.unlock();
     }
 }
 
-/// Content-addressed recoverable store rooted at `<store_root>/fm-cas/v1/`.
+#[derive(Clone, Copy)]
+enum ObjKind {
+    Blob,
+    Chunk,
+    Symlink,
+    FmGraph,
+    Snapshot,
+}
+
+impl ObjKind {
+    const fn meta(self) -> (&'static str, &'static [u8], &'static str, bool) {
+        match self {
+            Self::Blob => (PREFIX_BLOB, DOMAIN_BLOB, "blobs", false),
+            Self::Chunk => (PREFIX_CHUNK, DOMAIN_CHUNK, "chunks", false),
+            Self::Symlink => (PREFIX_SYMLINK, DOMAIN_SYMLINK, "blobs/sym", false),
+            Self::FmGraph => (PREFIX_FM_GRAPH, DOMAIN_FM_GRAPH, "graphs", true),
+            Self::Snapshot => (PREFIX_SNAPSHOT, DOMAIN_SNAPSHOT, "snapshots", true),
+        }
+    }
+
+    const fn prefix(self) -> &'static str {
+        self.meta().0
+    }
+
+    const fn domain(self) -> &'static [u8] {
+        self.meta().1
+    }
+
+    fn path(self, cas_root: &Path, key: &str) -> Result<PathBuf, CasError> {
+        let (prefix, _, sub, is_json) = self.meta();
+        let digest = parse_key_digest(key, prefix)?;
+        let leaf = if is_json {
+            format!("{digest}.json")
+        } else {
+            digest.to_string()
+        };
+        Ok(cas_root.join(sub).join(&digest[..2]).join(leaf))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CasStore {
     cas_root: PathBuf,
@@ -1054,16 +1037,10 @@ pub(crate) struct CasStore {
 }
 
 impl CasStore {
-    /// Open or initialize a `fm-cas/v1` store with the default 4 MiB chunk size.
     pub(crate) fn open(store_root: &Path) -> Result<Self, CasError> {
         Self::open_with_chunk_size(store_root, DEFAULT_CHUNK_SIZE)
     }
 
-    /// Open an existing `fm-cas/v1` store in strictly read-only mode without
-    /// creating any directories or mutating `store_root`.
-    ///
-    /// Suitable for `verify` and `restore` against read-only backup mounts or
-    /// immutable storage directories.
     pub(crate) fn open_read_only(store_root: &Path) -> Self {
         Self {
             cas_root: store_root.join("fm-cas").join("v1"),
@@ -1071,23 +1048,18 @@ impl CasStore {
         }
     }
 
-    /// Open or initialize a `fm-cas/v1` store with a custom chunk size (useful
-    /// in tests to exercise multi-chunk logic cleanly on small payloads).
     pub(crate) fn open_with_chunk_size(
         store_root: &Path,
         chunk_size: usize,
     ) -> Result<Self, CasError> {
-        if chunk_size == 0 {
-            return Err(CasError::InvalidKey {
-                key: "chunk_size".to_string(),
-                reason: "chunk_size must be greater than zero".to_string(),
-            });
-        }
+        ensure!(
+            chunk_size > 0,
+            CasError::invalid_key("chunk_size", "chunk_size must be greater than zero")
+        );
         let cas_root = store_root.join("fm-cas").join("v1");
         for sub in ["blobs", "chunks", "graphs", "snapshots", "staging"] {
             let dir = cas_root.join(sub);
-            fs::create_dir_all(&dir)
-                .map_err(|error| io_err(format!("create {}", dir.display()), &error))?;
+            fs::create_dir_all(&dir).io("create", &dir)?;
         }
         Ok(Self {
             cas_root,
@@ -1095,42 +1067,22 @@ impl CasStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn blob_path(&self, key: &str) -> Result<PathBuf, CasError> {
-        let digest = parse_key_digest(key, PREFIX_BLOB)?;
-        Ok(self.cas_root.join("blobs").join(&digest[..2]).join(digest))
+        ObjKind::Blob.path(&self.cas_root, key)
     }
 
-    pub(crate) fn symlink_blob_path(&self, key: &str) -> Result<PathBuf, CasError> {
-        let digest = parse_key_digest(key, PREFIX_SYMLINK)?;
-        Ok(self
-            .cas_root
-            .join("blobs")
-            .join("sym")
-            .join(&digest[..2])
-            .join(digest))
-    }
-
+    #[cfg(test)]
     pub(crate) fn chunk_path(&self, key: &str) -> Result<PathBuf, CasError> {
-        let digest = parse_key_digest(key, PREFIX_CHUNK)?;
-        Ok(self.cas_root.join("chunks").join(&digest[..2]).join(digest))
+        ObjKind::Chunk.path(&self.cas_root, key)
     }
 
     pub(crate) fn fm_graph_path(&self, key: &str) -> Result<PathBuf, CasError> {
-        let digest = parse_key_digest(key, PREFIX_FM_GRAPH)?;
-        Ok(self
-            .cas_root
-            .join("graphs")
-            .join(&digest[..2])
-            .join(format!("{digest}.json")))
+        ObjKind::FmGraph.path(&self.cas_root, key)
     }
 
     pub(crate) fn snapshot_path(&self, key: &str) -> Result<PathBuf, CasError> {
-        let digest = parse_key_digest(key, PREFIX_SNAPSHOT)?;
-        Ok(self
-            .cas_root
-            .join("snapshots")
-            .join(&digest[..2])
-            .join(format!("{digest}.json")))
+        ObjKind::Snapshot.path(&self.cas_root, key)
     }
 
     pub(crate) fn index_path(&self) -> PathBuf {
@@ -1141,113 +1093,74 @@ impl CasStore {
         self.cas_root.join("staging")
     }
 
-    /// Safely sweep stray `.tmp-*` files only inside `fm-cas/v1/staging/`.
-    ///
-    /// Never follows symlinks and skips staging files whose owning `<pid>`
-    /// is still running on this host so concurrent active writers are never
-    /// disturbed.
     pub(crate) fn sweep_staging(&self) -> Result<usize, CasError> {
         let staging = self.staging_dir();
         match fs::symlink_metadata(&staging) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Ok(0),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(io_err(format!("lstat {}", staging.display()), &error)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(io_path("lstat", &staging, &e)),
         }
         let mut removed = 0usize;
-        let entries = fs::read_dir(&staging)
-            .map_err(|error| io_err(format!("read_dir {}", staging.display()), &error))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|error| io_err(format!("dir entry {}", staging.display()), &error))?;
-            let file_type = match entry.file_type() {
+        for entry in fs::read_dir(&staging).io("read_dir", &staging)? {
+            let entry = entry.io("dir entry", &staging)?;
+            let ft = match entry.file_type() {
                 Ok(ft) => ft,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(io_err(
-                        format!("file_type {}", entry.path().display()),
-                        &error,
-                    ));
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_path("file_type", &entry.path(), &e)),
             };
-            if !file_type.is_file() {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            let Some(rest) = name.strip_prefix(".tmp-") else {
+            let name = entry.file_name();
+            let Some(rest) = ft
+                .is_file()
+                .then(|| name.to_string_lossy())
+                .and_then(|s| s.strip_prefix(".tmp-").map(str::to_string))
+            else {
                 continue;
             };
-            if let Some((pid_str, _seq)) = rest.split_once('-')
-                && let Ok(pid) = pid_str.parse::<u32>()
-                && is_process_alive(pid)
+            if rest
+                .split_once('-')
+                .and_then(|(p, _)| p.parse::<u32>().ok())
+                .is_some_and(sys::is_process_alive)
             {
                 continue;
             }
             match fs::remove_file(entry.path()) {
                 Ok(()) => removed += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(io_err(format!("remove {}", entry.path().display()), &error));
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_path("remove", &entry.path(), &e)),
             }
         }
         Ok(removed)
     }
 
-    /// Create an immutable content-addressed snapshot of `source_dir`.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn create_snapshot(
         &self,
         source_dir: &Path,
         fm_graph: Option<&FmGraphSnapshot>,
         parent_snapshot_key: Option<&str>,
     ) -> Result<SnapshotSummary, CasError> {
-        let source_meta = fs::symlink_metadata(source_dir)
-            .map_err(|error| io_err(format!("stat {}", source_dir.display()), &error))?;
-        if !source_meta.is_dir() {
-            return Err(CasError::InvalidPath {
-                path: source_dir.display().to_string(),
-                reason: "source must be a directory".to_string(),
-            });
-        }
-
-        let parent_manifest = match parent_snapshot_key {
-            Some(parent_key) => Some(self.load_and_verify_manifest(parent_key)?),
-            None => None,
-        };
-
-        let canonical_graph = match fm_graph {
-            Some(graph) => {
-                let canonical = graph.canonicalized()?;
-                canonical.validate_structure()?;
-                Some(canonical)
-            }
-            None => None,
-        };
-
-        let mut file_to_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(graph) = &canonical_graph {
-            for feature in &graph.features {
-                for assoc in &feature.files {
-                    if assoc.status == FileAssocStatus::Present {
-                        file_to_features
-                            .entry(assoc.path.clone())
-                            .or_default()
-                            .push(feature.id.clone());
-                    }
-                }
-            }
-            for ids in file_to_features.values_mut() {
-                ids.sort();
-                ids.dedup();
-            }
-        }
-
-        let mut entries = Vec::new();
-        let mut skipped_specials = Vec::new();
-        let mut stats = SnapshotWriteStats::default();
-
+        ensure!(
+            fs::symlink_metadata(source_dir)
+                .io("stat", source_dir)?
+                .is_dir(),
+            CasError::invalid_path(
+                source_dir.display().to_string(),
+                "source must be a directory"
+            )
+        );
+        let parent_manifest = parent_snapshot_key
+            .map(|k| self.load_and_verify_manifest(k))
+            .transpose()?;
+        let canonical_graph = fm_graph
+            .map(|g| {
+                let c = g.canonicalized()?;
+                c.validate_structure()?;
+                Ok::<_, CasError>(c)
+            })
+            .transpose()?;
+        let file_to_features = build_file_to_features(canonical_graph.as_ref());
+        let (mut entries, mut skipped_specials, mut stats) =
+            (Vec::new(), Vec::new(), SnapshotWriteStats::default());
         self.walk_source(
             source_dir,
             source_dir,
@@ -1256,37 +1169,19 @@ impl CasStore {
             &mut skipped_specials,
             &mut stats,
         )?;
-
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        skipped_specials.sort();
-        skipped_specials.dedup();
+        sort_dedup(&mut skipped_specials);
 
-        // Detect renames against parent snapshot when logical_file_id changes
-        // while content identity (blob_key / symlink_blob_key) stays identical.
-        let renamed_count = if let Some(parent) = &parent_manifest {
-            apply_rename_detection(&parent.entries, &mut entries)
-        } else {
-            0
-        };
-
-        // Verify FM graph consistency against the collected entries BEFORE
-        // writing the manifest so an inconsistent graph never commits.
+        let renamed_count = parent_manifest
+            .as_ref()
+            .map_or(0, |p| apply_rename_detection(&p.entries, &mut entries));
         if let Some(graph) = &canonical_graph {
             validate_fm_graph_against_entries(graph, &entries)?;
         }
-
-        let stored_fm_graph_key = if let Some(graph) = &canonical_graph {
-            let key = fm_graph_key(graph)?;
-            let bytes = canonical_json_bytes(graph)?;
-            let dest = self.fm_graph_path(&key)?;
-            let digest = parse_key_digest(&key, PREFIX_FM_GRAPH)?;
-            self.write_object_once(&dest, &bytes, &key, digest, |disk_bytes| {
-                sha256_domain(DOMAIN_FM_GRAPH, disk_bytes)
-            })?;
-            Some(key)
-        } else {
-            None
-        };
+        let stored_fm_graph_key = canonical_graph
+            .as_ref()
+            .map(|g| self.write_fm_graph(g))
+            .transpose()?;
 
         let body = SnapshotManifestBody {
             schema_version: SCHEMA_VERSION.to_string(),
@@ -1299,35 +1194,7 @@ impl CasStore {
             compatibility: CompatibilityMetadata::v1_defaults(),
         }
         .canonicalized();
-
-        let key = snapshot_key(&body)?;
-        let manifest = SnapshotManifest::from_body(key.clone(), body);
-        let manifest_bytes = canonical_json_bytes(&manifest)?;
-        let manifest_dest = self.snapshot_path(&key)?;
-        let expected_manifest_bytes_digest = sha256_domain(DOMAIN_SNAPSHOT, &manifest_bytes);
-        self.write_object_once(
-            &manifest_dest,
-            &manifest_bytes,
-            &key,
-            &expected_manifest_bytes_digest,
-            |disk_bytes| sha256_domain(DOMAIN_SNAPSHOT, disk_bytes),
-        )?;
-
-        let total_bytes: u64 = manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == EntryKind::Regular)
-            .map(|entry| entry.size)
-            .sum();
-
-        self.record_snapshot_index(&SnapshotIndexEntry {
-            snapshot_key: key.clone(),
-            parent_snapshot_key: manifest.parent_snapshot_key.clone(),
-            fm_graph_key: stored_fm_graph_key.clone(),
-            entry_count: manifest.entries.len(),
-            total_bytes,
-            recorded_at_ms: now_unix_ms(),
-        })?;
+        let (key, manifest, total_bytes) = self.write_manifest_and_index(body)?;
 
         Ok(SnapshotSummary {
             schema_version: SCHEMA_VERSION.to_string(),
@@ -1345,250 +1212,109 @@ impl CasStore {
         })
     }
 
-    /// Load and verify a snapshot manifest, its FM graph (if present), and
-    /// every referenced blob, chunk, and symlink payload.
-    pub(crate) fn verify_snapshot(&self, snap_key: &str) -> Result<VerifySummary, CasError> {
-        let (manifest, graph, summary) = self.verify_snapshot_internal(snap_key)?;
-        let _ = (manifest, graph);
-        Ok(summary)
+    fn write_fm_graph(&self, graph: &FmGraphSnapshot) -> Result<String, CasError> {
+        let (key, bytes) = (fm_graph_key(graph)?, canonical_json_bytes(graph)?);
+        let (dest, digest) = (
+            self.fm_graph_path(&key)?,
+            parse_key_digest(&key, PREFIX_FM_GRAPH)?,
+        );
+        self.write_object_once(&dest, &bytes, &key, digest, |b| {
+            sha256_domain(DOMAIN_FM_GRAPH, b)
+        })?;
+        Ok(key)
     }
 
-    /// Restore a verified snapshot into an isolated empty directory `into_dir`.
-    ///
-    /// Performs full pre-flight verification (manifest, FM graph, every blob
-    /// and chunk, every path / symlink-chain safety rule, and `--restore-fm`
-    /// target checks) before writing any output files. If any mid-restore
-    /// error occurs, rolls back partial output so no half-restored tree is
-    /// left behind.
-    #[allow(clippy::too_many_lines)]
+    fn write_manifest_and_index(
+        &self,
+        body: SnapshotManifestBody,
+    ) -> Result<(String, SnapshotManifest, u64), CasError> {
+        let key = snapshot_key(&body)?;
+        let manifest = SnapshotManifest::from_body(key.clone(), body);
+        let bytes = canonical_json_bytes(&manifest)?;
+        let dest = self.snapshot_path(&key)?;
+        let digest = sha256_domain(DOMAIN_SNAPSHOT, &bytes);
+        self.write_object_once(&dest, &bytes, &key, &digest, |b| {
+            sha256_domain(DOMAIN_SNAPSHOT, b)
+        })?;
+        let total_bytes: u64 = manifest
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Regular)
+            .map(|e| e.size)
+            .sum();
+        self.record_snapshot_index(&SnapshotIndexEntry {
+            snapshot_key: key.clone(),
+            parent_snapshot_key: manifest.parent_snapshot_key.clone(),
+            fm_graph_key: manifest.fm_graph_key.clone(),
+            entry_count: manifest.entries.len(),
+            total_bytes,
+            recorded_at_ms: now_unix_ms(),
+        })?;
+        Ok((key, manifest, total_bytes))
+    }
+
+    pub(crate) fn verify_snapshot(&self, snap_key: &str) -> Result<VerifySummary, CasError> {
+        Ok(self.verify_snapshot_internal(snap_key)?.2)
+    }
+
     pub(crate) fn restore_snapshot(
         &self,
         snap_key: &str,
         into_dir: &Path,
         restore_fm_path: Option<&Path>,
     ) -> Result<RestoreSummary, CasError> {
-        let (manifest, fm_graph, _verify_summary) = self.verify_snapshot_internal(snap_key)?;
-
-        // Pre-flight safety validation of every entry path and symlink chain.
+        let (manifest, fm_graph, _) = self.verify_snapshot_internal(snap_key)?;
         for entry in &manifest.entries {
             let _ = canonicalize_posix_path(&entry.path)?;
         }
         validate_all_symlink_targets(&manifest.entries)?;
-
-        // Pre-flight validation of optional `--restore-fm` output path BEFORE
-        // creating `into_dir` or writing any files.
         if let Some(fm_out) = restore_fm_path {
-            if fm_graph.is_none() {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "--restore-fm requested ({}) but snapshot {snap_key} has no fm_graph_key",
-                        fm_out.display()
-                    ),
-                });
-            }
-            match fs::symlink_metadata(fm_out) {
-                Ok(_) => {
-                    return Err(CasError::UnsafeRestoreTarget {
-                        path: fm_out.display().to_string(),
-                        reason: "refusing to overwrite existing FM graph output file".to_string(),
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(io_err(format!("lstat {}", fm_out.display()), &error));
-                }
-            }
-            if paths_overlap(into_dir, fm_out) {
-                return Err(CasError::UnsafeRestoreTarget {
-                    path: fm_out.display().to_string(),
-                    reason: "refusing to place --restore-fm output inside --into restore directory"
-                        .to_string(),
-                });
-            }
+            preflight_restore_fm(snap_key, into_dir, fm_out, fm_graph.is_some())?;
         }
-
-        // Prepare and verify isolated empty destination directory.
         let created_root = prepare_empty_restore_dir(into_dir)?;
         let mut rollback = RestoreRollbackGuard::new(into_dir.to_path_buf(), created_root);
 
-        // 1. Create all directories (sorted shallow-to-deep).
         let mut dirs: Vec<&SnapshotEntry> = manifest
             .entries
             .iter()
-            .filter(|entry| entry.kind == EntryKind::Directory)
+            .filter(|e| e.kind == EntryKind::Directory)
             .collect();
-        dirs.sort_by(|a, b| {
-            a.path
-                .matches('/')
-                .count()
-                .cmp(&b.path.matches('/').count())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        for dir_entry in &dirs {
-            let dest = safe_join(into_dir, &dir_entry.path)?;
-            fs::create_dir_all(&dest)
-                .map_err(|error| io_err(format!("mkdir {}", dest.display()), &error))?;
+        dirs.sort_by(|a, b| dir_depth_key(a).cmp(&dir_depth_key(b)));
+        for d in &dirs {
+            let dest = safe_join(into_dir, &d.path)?;
+            fs::create_dir_all(&dest).io("mkdir", &dest)?;
         }
-
-        // 2. Restore regular files (single-blob or multi-chunk reassembly).
-        for entry in manifest
+        for e in manifest
             .entries
             .iter()
-            .filter(|entry| entry.kind == EntryKind::Regular)
+            .filter(|e| e.kind == EntryKind::Regular)
         {
-            let dest = safe_join(into_dir, &entry.path)?;
-            if let Some(parent) = dest.parent() {
-                ensure_no_symlink_components(into_dir, parent)?;
-                fs::create_dir_all(parent)
-                    .map_err(|error| io_err(format!("mkdir {}", parent.display()), &error))?;
-            }
-            let mut out_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-                .map_err(|error| io_err(format!("create {}", dest.display()), &error))?;
-
-            if entry.chunks.is_empty() {
-                let key = entry
-                    .blob_key
-                    .as_deref()
-                    .ok_or_else(|| CasError::ManifestIntegrity {
-                        snapshot_key: snap_key.to_string(),
-                        reason: format!("regular entry {:?} missing blob_key", entry.path),
-                    })?;
-                let bytes =
-                    self.read_verified_blob(key, entry.size, std::slice::from_ref(&entry.path))?;
-                out_file
-                    .write_all(&bytes)
-                    .map_err(|error| io_err(format!("write {}", dest.display()), &error))?;
-            } else {
-                let whole_key =
-                    entry
-                        .blob_key
-                        .as_deref()
-                        .ok_or_else(|| CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!("chunked entry {:?} missing blob_key", entry.path),
-                        })?;
-                let expected_whole_digest = parse_key_digest(whole_key, PREFIX_BLOB)?;
-                let mut whole_hasher = Sha256::new();
-                whole_hasher.update(DOMAIN_BLOB);
-                whole_hasher.update(entry.size.to_be_bytes());
-                let mut written = 0u64;
-                for chunk in &entry.chunks {
-                    let chunk_bytes = self.read_verified_chunk(
-                        &chunk.chunk_key,
-                        chunk.length,
-                        std::slice::from_ref(&entry.path),
-                    )?;
-                    whole_hasher.update(&chunk_bytes);
-                    out_file
-                        .write_all(&chunk_bytes)
-                        .map_err(|error| io_err(format!("write {}", dest.display()), &error))?;
-                    written = written.saturating_add(chunk.length);
-                }
-                if written != entry.size {
-                    return Err(CasError::SizeMismatch {
-                        key: whole_key.to_string(),
-                        expected: entry.size,
-                        actual: written,
-                        affected_paths: vec![entry.path.clone()],
-                    });
-                }
-                let actual_whole_digest = encode_hex(&whole_hasher.finalize());
-                if actual_whole_digest != expected_whole_digest {
-                    return Err(CasError::CorruptedObject {
-                        key: whole_key.to_string(),
-                        expected_digest: expected_whole_digest.to_string(),
-                        actual_digest: actual_whole_digest,
-                        affected_paths: vec![entry.path.clone()],
-                    });
-                }
-            }
-
-            out_file
-                .sync_all()
-                .map_err(|error| io_err(format!("sync {}", dest.display()), &error))?;
-            // Set mtime before restricting permissions (e.g. 0o444).
-            set_file_mtime(&out_file, entry.mtime_ns, &dest)?;
-            set_file_mode(&dest, entry.mode)?;
+            self.restore_regular_entry(snap_key, into_dir, e)?;
         }
-
-        // 3. Restore symlinks after regular files so no file write can ever
-        // traverse a newly created symlink.
-        for entry in manifest
+        for e in manifest
             .entries
             .iter()
-            .filter(|entry| entry.kind == EntryKind::Symlink)
+            .filter(|e| e.kind == EntryKind::Symlink)
         {
-            let dest = safe_join(into_dir, &entry.path)?;
-            if let Some(parent) = dest.parent() {
-                ensure_no_symlink_components(into_dir, parent)?;
-                fs::create_dir_all(parent)
-                    .map_err(|error| io_err(format!("mkdir {}", parent.display()), &error))?;
-            }
-            let target =
-                entry
-                    .symlink_target
-                    .as_deref()
-                    .ok_or_else(|| CasError::ManifestIntegrity {
-                        snapshot_key: snap_key.to_string(),
-                        reason: format!("symlink entry {:?} missing target", entry.path),
-                    })?;
+            let dest = prepare_restore_parent(into_dir, &e.path)?;
+            let target = e.symlink_target.as_deref().ok_or_else(|| {
+                CasError::manifest(
+                    snap_key,
+                    format!("symlink entry {:?} missing target", e.path),
+                )
+            })?;
             create_symlink(target, &dest)?;
-            set_path_mtime_nofollow(&dest, entry.mtime_ns)?;
+            set_path_mtime_nofollow(&dest, e.mtime_ns)?;
         }
-
-        // 4. Apply directory mtimes and modes in reverse depth order so child
-        // creation does not clobber mtimes and restrictive modes (e.g. 0o555)
-        // do not block creating children or updating timestamps.
-        dirs.sort_by(|a, b| {
-            b.path
-                .matches('/')
-                .count()
-                .cmp(&a.path.matches('/').count())
-                .then_with(|| b.path.cmp(&a.path))
-        });
-        for dir_entry in &dirs {
-            let dest = safe_join(into_dir, &dir_entry.path)?;
-            set_path_mtime_nofollow(&dest, dir_entry.mtime_ns)?;
-            set_file_mode(&dest, dir_entry.mode)?;
+        for d in dirs.iter().rev() {
+            let dest = safe_join(into_dir, &d.path)?;
+            set_path_mtime_nofollow(&dest, d.mtime_ns)?;
+            set_file_mode(&dest, d.mode)?;
         }
-
-        // 5. Optionally restore the FM graph snapshot JSON alongside files.
-        let fm_graph_restored_to = if let Some(fm_out) = restore_fm_path {
-            let Some(graph) = fm_graph else {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "--restore-fm requested ({}) but snapshot {snap_key} has no fm_graph_key",
-                        fm_out.display()
-                    ),
-                });
-            };
-            if let Some(parent) = fm_out.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)
-                    .map_err(|error| io_err(format!("mkdir {}", parent.display()), &error))?;
-            }
-            let bytes = canonical_json_bytes(&graph)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(fm_out)
-                .map_err(|error| io_err(format!("create {}", fm_out.display()), &error))?;
-            rollback.track_fm_file(fm_out.to_path_buf());
-            file.write_all(&bytes)
-                .map_err(|error| io_err(format!("write {}", fm_out.display()), &error))?;
-            file.sync_all()
-                .map_err(|error| io_err(format!("sync {}", fm_out.display()), &error))?;
-            Some(fm_out.display().to_string())
-        } else {
-            None
-        };
-
+        let fm_graph_restored_to = restore_fm_path
+            .map(|fm_out| write_restored_fm(snap_key, fm_out, fm_graph.as_ref(), &mut rollback))
+            .transpose()?;
         rollback.disarm();
-
         Ok(RestoreSummary {
             schema_version: SCHEMA_VERSION.to_string(),
             snapshot_key: manifest.snapshot_key,
@@ -1599,175 +1325,164 @@ impl CasStore {
         })
     }
 
-    /// Read the snapshot index (`fm-cas/v1/snapshots.json`).
+    fn restore_regular_entry(
+        &self,
+        snap_key: &str,
+        into_dir: &Path,
+        entry: &SnapshotEntry,
+    ) -> Result<(), CasError> {
+        let dest = prepare_restore_parent(into_dir, &entry.path)?;
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .io("create", &dest)?;
+        let whole_key = entry.blob_key.as_deref().ok_or_else(|| {
+            let label = if entry.chunks.is_empty() {
+                "regular"
+            } else {
+                "chunked"
+            };
+            CasError::manifest(
+                snap_key,
+                format!("{label} entry {:?} missing blob_key", entry.path),
+            )
+        })?;
+        let affected = std::slice::from_ref(&entry.path);
+        if entry.chunks.is_empty() {
+            let bytes = self.read_verified(ObjKind::Blob, whole_key, entry.size, affected)?;
+            out_file.write_all(&bytes).io("write", &dest)?;
+        } else {
+            self.stream_verified_chunks(snap_key, entry, whole_key, affected, None, |_, bytes| {
+                out_file.write_all(bytes).io("write", &dest)
+            })?;
+        }
+        out_file.sync_all().io("sync", &dest)?;
+        set_file_mtime(&out_file, entry.mtime_ns, &dest)?;
+        set_file_mode(&dest, entry.mode)
+    }
+
     pub(crate) fn read_index(&self) -> Result<SnapshotIndex, CasError> {
         let path = self.index_path();
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => {}
             Ok(_) => {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: "snapshots.json".to_string(),
-                    reason: format!("index path {} is not a regular file", path.display()),
-                });
+                return Err(CasError::manifest(
+                    "snapshots.json",
+                    format!("index path {} is not a regular file", path.display()),
+                ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(SnapshotIndex::default());
-            }
-            Err(error) => return Err(io_err(format!("lstat {}", path.display()), &error)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SnapshotIndex::default()),
+            Err(e) => return Err(io_path("lstat", &path, &e)),
         }
-        let bytes =
-            fs::read(&path).map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-        let index: SnapshotIndex =
-            serde_json::from_slice(&bytes).map_err(|error| CasError::Json {
-                context: format!("parse {}", path.display()),
-                message: error.to_string(),
-            })?;
-        if index.schema_version != SCHEMA_VERSION {
-            return Err(CasError::ManifestIntegrity {
-                snapshot_key: "snapshots.json".to_string(),
-                reason: format!(
+        let bytes = fs::read(&path).io("read", &path)?;
+        let index: SnapshotIndex = serde_json::from_slice(&bytes)
+            .map_err(|e| CasError::json(format!("parse {}", path.display()), &e))?;
+        ensure!(
+            index.schema_version == SCHEMA_VERSION,
+            CasError::manifest(
+                "snapshots.json",
+                format!(
                     "unexpected index schema_version {:?} (expected {SCHEMA_VERSION:?})",
                     index.schema_version
-                ),
-            });
-        }
+                )
+            )
+        );
         Ok(index)
     }
 
-    /// Load a manifest and verify its self-hash and exact canonical bytes
-    /// against `snap_key`.
     pub(crate) fn load_and_verify_manifest(
         &self,
         snap_key: &str,
     ) -> Result<SnapshotManifest, CasError> {
         let expected_digest = parse_key_digest(snap_key, PREFIX_SNAPSHOT)?;
         let path = self.snapshot_path(snap_key)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: format!("manifest path {} is not a regular file", path.display()),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(CasError::MissingObject {
-                    key: snap_key.to_string(),
-                    affected_paths: Vec::new(),
-                });
-            }
-            Err(error) => return Err(io_err(format!("lstat {}", path.display()), &error)),
-        }
-        let bytes =
-            fs::read(&path).map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-        let manifest: SnapshotManifest =
-            serde_json::from_slice(&bytes).map_err(|error| CasError::ManifestIntegrity {
-                snapshot_key: snap_key.to_string(),
-                reason: format!("invalid manifest json: {error}"),
-            })?;
-        if manifest.schema_version != SCHEMA_VERSION {
-            return Err(CasError::ManifestIntegrity {
-                snapshot_key: snap_key.to_string(),
-                reason: format!("unexpected schema_version {:?}", manifest.schema_version),
-            });
-        }
-        if manifest.chunk_size == 0 {
-            return Err(CasError::ManifestIntegrity {
-                snapshot_key: snap_key.to_string(),
-                reason: "manifest chunk_size must be greater than zero".to_string(),
-            });
-        }
-        if manifest.snapshot_key != snap_key {
-            return Err(CasError::ManifestIntegrity {
-                snapshot_key: snap_key.to_string(),
-                reason: format!(
+        let bytes = read_regular_object(&path, snap_key, |p| {
+            CasError::manifest(
+                snap_key,
+                format!("manifest path {} is not a regular file", p.display()),
+            )
+        })?;
+        let manifest: SnapshotManifest = serde_json::from_slice(&bytes)
+            .map_err(|e| CasError::manifest(snap_key, format!("invalid manifest json: {e}")))?;
+        ensure!(
+            manifest.schema_version == SCHEMA_VERSION,
+            CasError::manifest(
+                snap_key,
+                format!("unexpected schema_version {:?}", manifest.schema_version)
+            )
+        );
+        ensure!(
+            manifest.chunk_size > 0,
+            CasError::manifest(snap_key, "manifest chunk_size must be greater than zero")
+        );
+        ensure!(
+            manifest.snapshot_key == snap_key,
+            CasError::manifest(
+                snap_key,
+                format!(
                     "manifest snapshot_key field {:?} does not match requested key",
                     manifest.snapshot_key
-                ),
-            });
-        }
+                )
+            )
+        );
         let canonical_body = manifest.body().canonicalized();
         let recomputed = snapshot_key(&canonical_body)?;
         let actual_digest = parse_key_digest(&recomputed, PREFIX_SNAPSHOT)?;
-        if actual_digest != expected_digest {
-            return Err(CasError::CorruptedObject {
-                key: snap_key.to_string(),
-                expected_digest: expected_digest.to_string(),
-                actual_digest: actual_digest.to_string(),
-                affected_paths: Vec::new(),
-            });
-        }
-        let canonical_manifest = SnapshotManifest::from_body(snap_key.to_string(), canonical_body);
-        let expected_canonical_bytes = canonical_json_bytes(&canonical_manifest)?;
-        if bytes != expected_canonical_bytes {
-            return Err(CasError::ManifestIntegrity {
-                snapshot_key: snap_key.to_string(),
-                reason: "manifest bytes on disk are not canonical (tampered formatting, unsorted collections, or duplicate entries)".to_string(),
-            });
-        }
+        ensure!(
+            actual_digest == expected_digest,
+            CasError::corrupted(snap_key, expected_digest, actual_digest, &[])
+        );
+        let expected_bytes = canonical_json_bytes(&SnapshotManifest::from_body(
+            snap_key.to_string(),
+            canonical_body,
+        ))?;
+        ensure!(
+            bytes == expected_bytes,
+            CasError::manifest(
+                snap_key,
+                "manifest bytes on disk are not canonical (tampered formatting, unsorted collections, or duplicate entries)"
+            )
+        );
         Ok(manifest)
     }
 
-    /// Load an FM graph snapshot and verify its self-hash and exact canonical
-    /// bytes against `graph_key`.
     pub(crate) fn load_and_verify_fm_graph(
         &self,
         graph_key: &str,
     ) -> Result<FmGraphSnapshot, CasError> {
         let expected_digest = parse_key_digest(graph_key, PREFIX_FM_GRAPH)?;
         let path = self.fm_graph_path(graph_key)?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(CasError::FmGraphIntegrity {
-                    fm_graph_key: graph_key.to_string(),
-                    reason: format!("fm-graph path {} is not a regular file", path.display()),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(CasError::MissingObject {
-                    key: graph_key.to_string(),
-                    affected_paths: Vec::new(),
-                });
-            }
-            Err(error) => return Err(io_err(format!("lstat {}", path.display()), &error)),
-        }
-        let bytes =
-            fs::read(&path).map_err(|error| io_err(format!("read {}", path.display()), &error))?;
+        let bytes = read_regular_object(&path, graph_key, |p| {
+            CasError::fm_graph(
+                graph_key,
+                format!("fm-graph path {} is not a regular file", p.display()),
+            )
+        })?;
         let raw_digest = sha256_domain(DOMAIN_FM_GRAPH, &bytes);
-        if raw_digest != expected_digest {
-            return Err(CasError::CorruptedObject {
-                key: graph_key.to_string(),
-                expected_digest: expected_digest.to_string(),
-                actual_digest: raw_digest,
-                affected_paths: Vec::new(),
-            });
-        }
-        let graph: FmGraphSnapshot =
-            serde_json::from_slice(&bytes).map_err(|error| CasError::FmGraphIntegrity {
-                fm_graph_key: graph_key.to_string(),
-                reason: format!("invalid fm-graph json: {error}"),
-            })?;
+        ensure!(
+            raw_digest == expected_digest,
+            CasError::corrupted(graph_key, expected_digest, raw_digest, &[])
+        );
+        let graph: FmGraphSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| CasError::fm_graph(graph_key, format!("invalid fm-graph json: {e}")))?;
         let canonical = graph.canonicalized()?;
-        let expected_canonical_bytes = canonical_json_bytes(&canonical)?;
-        if bytes != expected_canonical_bytes {
-            return Err(CasError::FmGraphIntegrity {
-                fm_graph_key: graph_key.to_string(),
-                reason: "fm-graph bytes on disk are not canonical".to_string(),
-            });
-        }
+        ensure!(
+            bytes == canonical_json_bytes(&canonical)?,
+            CasError::fm_graph(graph_key, "fm-graph bytes on disk are not canonical")
+        );
         let recomputed = fm_graph_key(&canonical)?;
-        if recomputed != graph_key {
-            return Err(CasError::FmGraphIntegrity {
-                fm_graph_key: graph_key.to_string(),
-                reason: format!("recomputed canonical key {recomputed} differs from {graph_key}"),
-            });
-        }
+        ensure!(
+            recomputed == graph_key,
+            CasError::fm_graph(
+                graph_key,
+                format!("recomputed canonical key {recomputed} differs from {graph_key}")
+            )
+        );
         canonical.validate_structure()?;
         Ok(canonical)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn verify_snapshot_internal(
         &self,
         snap_key: &str,
@@ -1775,447 +1490,339 @@ impl CasStore {
         let manifest = self.load_and_verify_manifest(snap_key)?;
         if let Some(parent_key) = &manifest.parent_snapshot_key {
             let _ = parse_key_digest(parent_key, PREFIX_SNAPSHOT)?;
-            if parent_key == snap_key {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: "snapshot cannot declare itself as parent_snapshot_key".to_string(),
-                });
-            }
+            ensure!(
+                parent_key != snap_key,
+                CasError::manifest(
+                    snap_key,
+                    "snapshot cannot declare itself as parent_snapshot_key"
+                )
+            );
         }
-        let fm_graph = match &manifest.fm_graph_key {
-            Some(graph_key) => Some(self.load_and_verify_fm_graph(graph_key)?),
-            None => None,
-        };
-
+        let fm_graph = manifest
+            .fm_graph_key
+            .as_deref()
+            .map(|k| self.load_and_verify_fm_graph(k))
+            .transpose()?;
         if let Some(graph) = &fm_graph {
             validate_fm_graph_against_entries(graph, &manifest.entries)?;
-        } else {
-            for entry in &manifest.entries {
-                if !entry.feature_ids.is_empty() {
-                    return Err(CasError::FmGraphConsistency {
-                        reason: format!(
-                            "entry {:?} references feature_ids {:?} without an fm_graph_key",
-                            entry.path, entry.feature_ids
-                        ),
-                    });
-                }
-            }
+        } else if let Some(e) = manifest.entries.iter().find(|e| !e.feature_ids.is_empty()) {
+            return Err(CasError::fm_consistency(format!(
+                "entry {:?} references feature_ids {:?} without an fm_graph_key",
+                e.path, e.feature_ids
+            )));
         }
-
-        // Map each blob/chunk key to all affected logical paths so any missing
-        // or corrupted object error names every affected logical path.
-        let mut blob_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut chunk_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut entry_kinds: BTreeMap<&str, EntryKind> = BTreeMap::new();
-
+        let (blob_paths, chunk_paths) = validate_manifest_entries(snap_key, &manifest.entries)?;
+        let mut ctx = VerifyState {
+            snap_key,
+            chunk_size: manifest.chunk_size,
+            blob_paths,
+            chunk_paths,
+            verified_blobs: BTreeMap::new(),
+            verified_chunks: BTreeSet::new(),
+            symlinks_verified: 0,
+        };
         for entry in &manifest.entries {
-            let canonical = canonicalize_posix_path(&entry.path)?;
-            if canonical != entry.path {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: format!("non-canonical path {:?}", entry.path),
-                });
-            }
-            if entry_kinds
-                .insert(entry.path.as_str(), entry.kind)
-                .is_some()
-            {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: format!("duplicate entry path {:?}", entry.path),
-                });
-            }
-            if entry.mode & !0o777 != 0 {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: format!(
-                        "entry {:?} has mode {:#o} outside allowed 0o777 mask",
-                        entry.path, entry.mode
-                    ),
-                });
-            }
-            let expected_logical = logical_file_id(&entry.path)?;
-            if entry.logical_file_id != expected_logical {
-                return Err(CasError::ManifestIntegrity {
-                    snapshot_key: snap_key.to_string(),
-                    reason: format!(
-                        "logical_file_id mismatch for {:?}: expected {expected_logical}, found {}",
-                        entry.path, entry.logical_file_id
-                    ),
-                });
-            }
-            if let Some(renamed_from) = &entry.renamed_from {
-                if entry.kind == EntryKind::Directory {
-                    return Err(CasError::ManifestIntegrity {
-                        snapshot_key: snap_key.to_string(),
-                        reason: format!(
-                            "directory entry {:?} must not carry renamed_from",
-                            entry.path
-                        ),
-                    });
-                }
-                let canonical_old = canonicalize_posix_path(renamed_from)?;
-                if canonical_old != *renamed_from || renamed_from == &entry.path {
-                    return Err(CasError::ManifestIntegrity {
-                        snapshot_key: snap_key.to_string(),
-                        reason: format!(
-                            "invalid renamed_from {:?} for entry {:?}",
-                            renamed_from, entry.path
-                        ),
-                    });
-                }
-            }
-            if entry.kind == EntryKind::Regular {
-                if let Some(key) = &entry.blob_key {
-                    blob_paths
-                        .entry(key.clone())
-                        .or_default()
-                        .push(entry.path.clone());
-                }
-                for chunk in &entry.chunks {
-                    chunk_paths
-                        .entry(chunk.chunk_key.clone())
-                        .or_default()
-                        .push(entry.path.clone());
-                }
-            }
+            self.verify_manifest_entry(entry, &mut ctx)?;
         }
-
-        // Reject path hierarchy collisions (e.g. regular file or symlink at "a"
-        // alongside a descendant entry at "a/b").
-        for entry in &manifest.entries {
-            let mut prefix_end = 0usize;
-            while let Some(rel_slash) = entry.path[prefix_end..].find('/') {
-                let slash_idx = prefix_end + rel_slash;
-                let ancestor = &entry.path[..slash_idx];
-                if let Some(kind) = entry_kinds.get(ancestor)
-                    && *kind != EntryKind::Directory
-                {
-                    return Err(CasError::ManifestIntegrity {
-                        snapshot_key: snap_key.to_string(),
-                        reason: format!(
-                            "path hierarchy conflict: {:?} has non-directory ancestor {:?} ({kind:?})",
-                            entry.path, ancestor
-                        ),
-                    });
-                }
-                prefix_end = slash_idx + 1;
-            }
-        }
-
-        let mut verified_blobs: BTreeMap<String, u64> = BTreeMap::new();
-        let mut verified_chunks = BTreeSet::new();
-        let mut symlinks_verified = 0usize;
-
-        for entry in &manifest.entries {
-            match entry.kind {
-                EntryKind::Directory => {
-                    if entry.size != 0
-                        || entry.blob_key.is_some()
-                        || !entry.chunks.is_empty()
-                        || entry.symlink_blob_key.is_some()
-                        || entry.symlink_target.is_some()
-                    {
-                        return Err(CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "directory entry {:?} has unexpected payload fields",
-                                entry.path
-                            ),
-                        });
-                    }
-                }
-                EntryKind::Symlink => {
-                    if entry.blob_key.is_some() || !entry.chunks.is_empty() {
-                        return Err(CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "symlink entry {:?} must not carry blob_key or chunks",
-                                entry.path
-                            ),
-                        });
-                    }
-                    let sym_key = entry.symlink_blob_key.as_deref().ok_or_else(|| {
-                        CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "symlink entry {:?} missing symlink_blob_key",
-                                entry.path
-                            ),
-                        }
-                    })?;
-                    let target = entry.symlink_target.as_deref().ok_or_else(|| {
-                        CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "symlink entry {:?} missing symlink_target",
-                                entry.path
-                            ),
-                        }
-                    })?;
-                    let target_len = u64::try_from(target.len()).unwrap_or(u64::MAX);
-                    if entry.size != target_len {
-                        return Err(CasError::SizeMismatch {
-                            key: sym_key.to_string(),
-                            expected: entry.size,
-                            actual: target_len,
-                            affected_paths: vec![entry.path.clone()],
-                        });
-                    }
-                    let raw = self.read_verified_symlink_blob(
-                        sym_key,
-                        entry.size,
-                        std::slice::from_ref(&entry.path),
-                    )?;
-                    let disk_target =
-                        String::from_utf8(raw).map_err(|_| CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!("symlink blob {sym_key} is not valid UTF-8"),
-                        })?;
-                    if disk_target != target {
-                        return Err(CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "symlink target mismatch for {:?}: manifest has {target:?}, blob has {disk_target:?}",
-                                entry.path
-                            ),
-                        });
-                    }
-                    symlinks_verified += 1;
-                }
-                EntryKind::Regular => {
-                    if entry.symlink_blob_key.is_some() || entry.symlink_target.is_some() {
-                        return Err(CasError::ManifestIntegrity {
-                            snapshot_key: snap_key.to_string(),
-                            reason: format!(
-                                "regular entry {:?} must not carry symlink fields",
-                                entry.path
-                            ),
-                        });
-                    }
-                    let whole_key =
-                        entry
-                            .blob_key
-                            .as_deref()
-                            .ok_or_else(|| CasError::ManifestIntegrity {
-                                snapshot_key: snap_key.to_string(),
-                                reason: format!("regular entry {:?} missing blob_key", entry.path),
-                            })?;
-                    let affected = blob_paths
-                        .get(whole_key)
-                        .cloned()
-                        .unwrap_or_else(|| vec![entry.path.clone()]);
-                    if entry.chunks.is_empty() {
-                        if entry.size > manifest.chunk_size {
-                            return Err(CasError::ManifestIntegrity {
-                                snapshot_key: snap_key.to_string(),
-                                reason: format!(
-                                    "regular entry {:?} exceeds manifest chunk_size ({}) without chunks",
-                                    entry.path, manifest.chunk_size
-                                ),
-                            });
-                        }
-                        if let Some(&verified_size) = verified_blobs.get(whole_key) {
-                            if verified_size != entry.size {
-                                return Err(CasError::SizeMismatch {
-                                    key: whole_key.to_string(),
-                                    expected: entry.size,
-                                    actual: verified_size,
-                                    affected_paths: affected,
-                                });
-                            }
-                        } else {
-                            let _ = self.read_verified_blob(whole_key, entry.size, &affected)?;
-                            verified_blobs.insert(whole_key.to_string(), entry.size);
-                        }
-                    } else {
-                        if entry.size == 0 {
-                            return Err(CasError::ManifestIntegrity {
-                                snapshot_key: snap_key.to_string(),
-                                reason: format!(
-                                    "zero-byte entry {:?} must not carry chunks",
-                                    entry.path
-                                ),
-                            });
-                        }
-                        let expected_whole_digest = parse_key_digest(whole_key, PREFIX_BLOB)?;
-                        let mut whole_hasher = Sha256::new();
-                        whole_hasher.update(DOMAIN_BLOB);
-                        whole_hasher.update(entry.size.to_be_bytes());
-                        let mut expected_offset = 0u64;
-                        for (idx, chunk) in entry.chunks.iter().enumerate() {
-                            let expected_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-                            if chunk.index != expected_idx || chunk.offset != expected_offset {
-                                return Err(CasError::ManifestIntegrity {
-                                    snapshot_key: snap_key.to_string(),
-                                    reason: format!(
-                                        "non-contiguous chunk sequence for {:?} at index {}",
-                                        entry.path, chunk.index
-                                    ),
-                                });
-                            }
-                            if chunk.length == 0 || chunk.length > manifest.chunk_size {
-                                return Err(CasError::ManifestIntegrity {
-                                    snapshot_key: snap_key.to_string(),
-                                    reason: format!(
-                                        "invalid chunk length {} for {:?} at index {} (chunk_size {})",
-                                        chunk.length, entry.path, chunk.index, manifest.chunk_size
-                                    ),
-                                });
-                            }
-                            let c_affected = chunk_paths
-                                .get(&chunk.chunk_key)
-                                .cloned()
-                                .unwrap_or_else(|| vec![entry.path.clone()]);
-                            let bytes = self.read_verified_chunk(
-                                &chunk.chunk_key,
-                                chunk.length,
-                                &c_affected,
-                            )?;
-                            verified_chunks.insert(chunk.chunk_key.clone());
-                            whole_hasher.update(&bytes);
-                            expected_offset = expected_offset.saturating_add(chunk.length);
-                        }
-                        if expected_offset != entry.size {
-                            return Err(CasError::SizeMismatch {
-                                key: whole_key.to_string(),
-                                expected: entry.size,
-                                actual: expected_offset,
-                                affected_paths: affected,
-                            });
-                        }
-                        let actual_whole_digest = encode_hex(&whole_hasher.finalize());
-                        if actual_whole_digest != expected_whole_digest {
-                            return Err(CasError::CorruptedObject {
-                                key: whole_key.to_string(),
-                                expected_digest: expected_whole_digest.to_string(),
-                                actual_digest: actual_whole_digest,
-                                affected_paths: affected,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         let summary = VerifySummary {
             schema_version: SCHEMA_VERSION.to_string(),
             snapshot_key: manifest.snapshot_key.clone(),
             fm_graph_key: manifest.fm_graph_key.clone(),
             entries_verified: manifest.entries.len(),
-            blobs_verified: verified_blobs.len(),
-            chunks_verified: verified_chunks.len(),
-            symlinks_verified,
-            features_verified: fm_graph.as_ref().map_or(0, |graph| graph.features.len()),
+            blobs_verified: ctx.verified_blobs.len(),
+            chunks_verified: ctx.verified_chunks.len(),
+            symlinks_verified: ctx.symlinks_verified,
+            features_verified: fm_graph.as_ref().map_or(0, |g| g.features.len()),
         };
-
         Ok((manifest, fm_graph, summary))
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn verify_manifest_entry(
+        &self,
+        entry: &SnapshotEntry,
+        ctx: &mut VerifyState<'_>,
+    ) -> Result<(), CasError> {
+        match entry.kind {
+            EntryKind::Directory => {
+                ensure!(
+                    entry.size == 0
+                        && entry.blob_key.is_none()
+                        && entry.chunks.is_empty()
+                        && entry.symlink_blob_key.is_none()
+                        && entry.symlink_target.is_none(),
+                    CasError::manifest(
+                        ctx.snap_key,
+                        format!(
+                            "directory entry {:?} has unexpected payload fields",
+                            entry.path
+                        )
+                    )
+                );
+                Ok(())
+            }
+            EntryKind::Symlink => self.verify_symlink_entry(entry, ctx),
+            EntryKind::Regular => self.verify_regular_entry(entry, ctx),
+        }
+    }
+
+    fn verify_symlink_entry(
+        &self,
+        entry: &SnapshotEntry,
+        ctx: &mut VerifyState<'_>,
+    ) -> Result<(), CasError> {
+        let sk = ctx.snap_key;
+        ensure!(
+            entry.blob_key.is_none() && entry.chunks.is_empty(),
+            CasError::manifest(
+                sk,
+                format!(
+                    "symlink entry {:?} must not carry blob_key or chunks",
+                    entry.path
+                )
+            )
+        );
+        let sym_key = entry.symlink_blob_key.as_deref().ok_or_else(|| {
+            CasError::manifest(
+                sk,
+                format!("symlink entry {:?} missing symlink_blob_key", entry.path),
+            )
+        })?;
+        let target = entry.symlink_target.as_deref().ok_or_else(|| {
+            CasError::manifest(
+                sk,
+                format!("symlink entry {:?} missing symlink_target", entry.path),
+            )
+        })?;
+        let target_len = u64::try_from(target.len()).unwrap_or(u64::MAX);
+        let affected = std::slice::from_ref(&entry.path);
+        ensure!(
+            entry.size == target_len,
+            CasError::size_mismatch(sym_key, entry.size, target_len, affected)
+        );
+        let raw = self.read_verified(ObjKind::Symlink, sym_key, entry.size, affected)?;
+        let disk_target = String::from_utf8(raw).map_err(|_| {
+            CasError::manifest(sk, format!("symlink blob {sym_key} is not valid UTF-8"))
+        })?;
+        ensure!(
+            disk_target == target,
+            CasError::manifest(
+                sk,
+                format!(
+                    "symlink target mismatch for {:?}: manifest has {target:?}, blob has {disk_target:?}",
+                    entry.path
+                )
+            )
+        );
+        ctx.symlinks_verified += 1;
+        Ok(())
+    }
+
+    fn verify_regular_entry(
+        &self,
+        entry: &SnapshotEntry,
+        ctx: &mut VerifyState<'_>,
+    ) -> Result<(), CasError> {
+        let sk = ctx.snap_key;
+        ensure!(
+            entry.symlink_blob_key.is_none() && entry.symlink_target.is_none(),
+            CasError::manifest(
+                sk,
+                format!(
+                    "regular entry {:?} must not carry symlink fields",
+                    entry.path
+                )
+            )
+        );
+        let whole_key = entry.blob_key.as_deref().ok_or_else(|| {
+            CasError::manifest(
+                sk,
+                format!("regular entry {:?} missing blob_key", entry.path),
+            )
+        })?;
+        let fallback = [entry.path.clone()];
+        let affected = ctx
+            .blob_paths
+            .get(whole_key)
+            .map_or(&fallback[..], Vec::as_slice);
+        if entry.chunks.is_empty() {
+            ensure!(
+                entry.size <= ctx.chunk_size,
+                CasError::manifest(
+                    sk,
+                    format!(
+                        "regular entry {:?} exceeds manifest chunk_size ({}) without chunks",
+                        entry.path, ctx.chunk_size
+                    )
+                )
+            );
+            if let Some(&verified_size) = ctx.verified_blobs.get(whole_key) {
+                ensure!(
+                    verified_size == entry.size,
+                    CasError::size_mismatch(whole_key, entry.size, verified_size, affected)
+                );
+            } else {
+                let _ = self.read_verified(ObjKind::Blob, whole_key, entry.size, affected)?;
+                ctx.verified_blobs.insert(whole_key.to_string(), entry.size);
+            }
+        } else {
+            ensure!(
+                entry.size > 0,
+                CasError::manifest(
+                    sk,
+                    format!("zero-byte entry {:?} must not carry chunks", entry.path)
+                )
+            );
+            self.stream_verified_chunks(
+                sk,
+                entry,
+                whole_key,
+                affected,
+                Some((ctx.chunk_size, &ctx.chunk_paths)),
+                |chunk, _| {
+                    ctx.verified_chunks.insert(chunk.chunk_key.clone());
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn stream_verified_chunks<F>(
+        &self,
+        snap_key: &str,
+        entry: &SnapshotEntry,
+        whole_key: &str,
+        affected: &[String],
+        verify_meta: Option<(u64, &PathIndex)>,
+        mut on_chunk: F,
+    ) -> Result<(), CasError>
+    where
+        F: FnMut(&ChunkRef, &[u8]) -> Result<(), CasError>,
+    {
+        let expected_whole_digest = parse_key_digest(whole_key, PREFIX_BLOB)?;
+        let mut whole_hasher = Sha256::new();
+        whole_hasher.update(DOMAIN_BLOB);
+        whole_hasher.update(entry.size.to_be_bytes());
+        let mut offset = 0u64;
+        let single_path = std::slice::from_ref(&entry.path);
+        for (idx, chunk) in entry.chunks.iter().enumerate() {
+            let chunk_affected = if let Some((chunk_size, chunk_paths)) = verify_meta {
+                ensure!(
+                    chunk.index == u32::try_from(idx).unwrap_or(u32::MAX) && chunk.offset == offset,
+                    CasError::manifest(
+                        snap_key,
+                        format!(
+                            "non-contiguous chunk sequence for {:?} at index {}",
+                            entry.path, chunk.index
+                        )
+                    )
+                );
+                ensure!(
+                    chunk.length > 0 && chunk.length <= chunk_size,
+                    CasError::manifest(
+                        snap_key,
+                        format!(
+                            "invalid chunk length {} for {:?} at index {} (chunk_size {chunk_size})",
+                            chunk.length, entry.path, chunk.index
+                        )
+                    )
+                );
+                chunk_paths
+                    .get(&chunk.chunk_key)
+                    .map_or(single_path, Vec::as_slice)
+            } else {
+                single_path
+            };
+            let bytes = self.read_verified(
+                ObjKind::Chunk,
+                &chunk.chunk_key,
+                chunk.length,
+                chunk_affected,
+            )?;
+            whole_hasher.update(&bytes);
+            on_chunk(chunk, &bytes)?;
+            offset = offset.saturating_add(chunk.length);
+        }
+        ensure!(
+            offset == entry.size,
+            CasError::size_mismatch(whole_key, entry.size, offset, affected)
+        );
+        let actual_digest = super::hex(&whole_hasher.finalize());
+        ensure!(
+            actual_digest == expected_whole_digest,
+            CasError::corrupted(whole_key, expected_whole_digest, actual_digest, affected)
+        );
+        Ok(())
+    }
+
     fn walk_source(
         &self,
         root: &Path,
         dir: &Path,
-        file_to_features: &BTreeMap<String, Vec<String>>,
+        file_to_features: &PathIndex,
         entries: &mut Vec<SnapshotEntry>,
         skipped_specials: &mut Vec<SkippedSpecial>,
         stats: &mut SnapshotWriteStats,
     ) -> Result<(), CasError> {
         let mut children: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|error| io_err(format!("read_dir {}", dir.display()), &error))?
+            .io("read_dir", dir)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| io_err(format!("dir entry {}", dir.display()), &error))?
+            .io("dir entry", dir)?
             .into_iter()
-            .map(|entry| entry.path())
+            .map(|e| e.path())
             .collect();
         children.sort();
-
         for child in children {
-            let rel = child
-                .strip_prefix(root)
-                .map_err(|_| CasError::InvalidPath {
-                    path: child.display().to_string(),
-                    reason: "failed to compute relative path".to_string(),
-                })?;
-            // Skip `.git` directory if snapshotting inside a git repository.
-            if rel.components().any(|comp| comp.as_os_str() == ".git") {
+            let rel = child.strip_prefix(root).map_err(|_| {
+                CasError::invalid_path(
+                    child.display().to_string(),
+                    "failed to compute relative path",
+                )
+            })?;
+            if rel.components().any(|c| c.as_os_str() == ".git") {
                 continue;
             }
             let rel_posix = path_to_canonical_posix(rel)?;
-            let meta = fs::symlink_metadata(&child)
-                .map_err(|error| io_err(format!("lstat {}", child.display()), &error))?;
-            let file_type = meta.file_type();
-
-            if let Some(special_kind) = detect_special_file(file_type) {
+            let meta = fs::symlink_metadata(&child).io("lstat", &child)?;
+            let ft = meta.file_type();
+            if let Some(kind) = sys::detect_special_file(ft) {
                 skipped_specials.push(SkippedSpecial {
                     path: rel_posix,
-                    kind: special_kind.to_string(),
+                    kind: kind.to_string(),
                 });
                 continue;
             }
-
-            let logical_id = logical_file_id(&rel_posix)?;
-            let feature_ids = file_to_features
-                .get(&rel_posix)
-                .cloned()
-                .unwrap_or_default();
-            let mode = extract_mode(&meta);
-            let mtime_ns = extract_mtime_ns(&meta)?;
-
-            if file_type.is_symlink() {
-                let target_os = fs::read_link(&child)
-                    .map_err(|error| io_err(format!("read_link {}", child.display()), &error))?;
-                let target = target_os
-                    .to_str()
-                    .ok_or_else(|| CasError::InvalidPath {
-                        path: rel_posix.clone(),
-                        reason: "symlink target is not valid UTF-8".to_string(),
-                    })?
-                    .to_string();
+            let mut entry = SnapshotEntry {
+                logical_file_id: logical_file_id(&rel_posix)?,
+                feature_ids: file_to_features
+                    .get(&rel_posix)
+                    .cloned()
+                    .unwrap_or_default(),
+                path: rel_posix,
+                kind: EntryKind::Directory,
+                mode: extract_mode(&meta),
+                mtime_ns: extract_mtime_ns(&meta)?,
+                size: 0,
+                blob_key: None,
+                chunks: Vec::new(),
+                symlink_blob_key: None,
+                symlink_target: None,
+                renamed_from: None,
+            };
+            if ft.is_symlink() {
+                let target = read_symlink_utf8(&child, &entry.path)?;
                 let sym_key = symlink_blob_key(&target);
-                let digest = parse_key_digest(&sym_key, PREFIX_SYMLINK)?;
-                let dest = self.symlink_blob_path(&sym_key)?;
-                let outcome = self.write_object_once(
-                    &dest,
-                    target.as_bytes(),
-                    &sym_key,
-                    digest,
-                    |disk_bytes| sha256_len_prefixed(DOMAIN_SYMLINK, disk_bytes),
-                )?;
-                match outcome {
-                    WriteOutcome::Written => stats.blobs_written += 1,
-                    WriteOutcome::Deduplicated => stats.blobs_deduplicated += 1,
-                }
-                entries.push(SnapshotEntry {
-                    path: rel_posix,
-                    logical_file_id: logical_id,
-                    kind: EntryKind::Symlink,
-                    mode,
-                    mtime_ns,
-                    size: u64::try_from(target.len()).unwrap_or(u64::MAX),
-                    blob_key: None,
-                    chunks: Vec::new(),
-                    symlink_blob_key: Some(sym_key),
-                    symlink_target: Some(target),
-                    renamed_from: None,
-                    feature_ids,
-                });
-            } else if file_type.is_dir() {
-                entries.push(SnapshotEntry {
-                    path: rel_posix,
-                    logical_file_id: logical_id,
-                    kind: EntryKind::Directory,
-                    mode,
-                    mtime_ns,
-                    size: 0,
-                    blob_key: None,
-                    chunks: Vec::new(),
-                    symlink_blob_key: None,
-                    symlink_target: None,
-                    renamed_from: None,
-                    feature_ids,
-                });
+                stats.record(
+                    true,
+                    self.write_len_prefixed_object(ObjKind::Symlink, &sym_key, target.as_bytes())?,
+                );
+                entry.kind = EntryKind::Symlink;
+                entry.size = u64::try_from(target.len()).unwrap_or(u64::MAX);
+                entry.symlink_blob_key = Some(sym_key);
+                entry.symlink_target = Some(target);
+                entries.push(entry);
+            } else if ft.is_dir() {
+                entries.push(entry);
                 self.walk_source(
                     root,
                     &child,
@@ -2224,25 +1831,19 @@ impl CasStore {
                     skipped_specials,
                     stats,
                 )?;
-            } else if file_type.is_file() {
+            } else if ft.is_file() {
                 let stored = self.store_regular_file(&child, stats)?;
-                entries.push(SnapshotEntry {
-                    path: rel_posix,
-                    logical_file_id: logical_id,
-                    kind: EntryKind::Regular,
-                    mode: stored.mode,
-                    mtime_ns: stored.mtime_ns,
-                    size: stored.size,
-                    blob_key: Some(stored.whole_key),
-                    chunks: stored.chunks,
-                    symlink_blob_key: None,
-                    symlink_target: None,
-                    renamed_from: None,
-                    feature_ids,
-                });
+                (entry.kind, entry.mode, entry.mtime_ns, entry.size) = (
+                    EntryKind::Regular,
+                    stored.mode,
+                    stored.mtime_ns,
+                    stored.size,
+                );
+                (entry.blob_key, entry.chunks) = (Some(stored.whole_key), stored.chunks);
+                entries.push(entry);
             } else {
                 skipped_specials.push(SkippedSpecial {
-                    path: rel_posix,
+                    path: entry.path,
                     kind: "other".to_string(),
                 });
             }
@@ -2254,172 +1855,65 @@ impl CasStore {
         &self,
         path: &Path,
         stats: &mut SnapshotWriteStats,
-    ) -> Result<StoredRegularFile, CasError> {
-        let mut file = open_regular_nofollow(path)?;
-        let meta = file
-            .metadata()
-            .map_err(|error| io_err(format!("fstat {}", path.display()), &error))?;
-        if !meta.file_type().is_file() {
-            return Err(CasError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "path changed to non-regular file during snapshot".to_string(),
-            });
-        }
-        let expected_size = meta.len();
-        let mode = extract_mode(&meta);
-        let mtime_ns = extract_mtime_ns(&meta)?;
-        let chunk_limit = u64::try_from(self.chunk_size).unwrap_or(u64::MAX);
+    ) -> Result<HashedRegularFile, CasError> {
+        hash_regular_file(
+            path,
+            self.chunk_size,
+            "path changed to non-regular file during snapshot",
+            |kind, key, bytes| {
+                let outcome = self.write_len_prefixed_object(kind, key, bytes)?;
+                stats.record(matches!(kind, ObjKind::Blob | ObjKind::Symlink), outcome);
+                Ok(())
+            },
+        )
+    }
 
-        if expected_size <= chunk_limit {
-            let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-            file.read_to_end(&mut bytes)
-                .map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-            let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            if actual_size != expected_size {
-                return Err(CasError::SizeMismatch {
-                    key: path.display().to_string(),
-                    expected: expected_size,
-                    actual: actual_size,
-                    affected_paths: vec![path.display().to_string()],
-                });
-            }
-            let key = blob_key(&bytes);
-            let digest = parse_key_digest(&key, PREFIX_BLOB)?;
-            let dest = self.blob_path(&key)?;
-            let outcome = self.write_object_once(&dest, &bytes, &key, digest, |disk_bytes| {
-                sha256_len_prefixed(DOMAIN_BLOB, disk_bytes)
-            })?;
-            match outcome {
-                WriteOutcome::Written => stats.blobs_written += 1,
-                WriteOutcome::Deduplicated => stats.blobs_deduplicated += 1,
-            }
-            return Ok(StoredRegularFile {
-                whole_key: key,
-                size: actual_size,
-                mode,
-                mtime_ns,
-                chunks: Vec::new(),
-            });
-        }
-
-        // Multi-chunk deterministic streaming path for files > chunk_size.
-        let mut whole_hasher = Sha256::new();
-        whole_hasher.update(DOMAIN_BLOB);
-        whole_hasher.update(expected_size.to_be_bytes());
-
-        let mut chunks = Vec::new();
-        let mut offset = 0u64;
-        let mut index = 0u32;
-        let mut buf = vec![0u8; self.chunk_size];
-
-        loop {
-            let read_len = read_full_chunk(&mut file, &mut buf, path)?;
-            if read_len == 0 {
-                break;
-            }
-            let slice = &buf[..read_len];
-            whole_hasher.update(slice);
-            let c_key = chunk_key(slice);
-            let c_digest = parse_key_digest(&c_key, PREFIX_CHUNK)?;
-            let c_dest = self.chunk_path(&c_key)?;
-            let outcome =
-                self.write_object_once(&c_dest, slice, &c_key, c_digest, |disk_bytes| {
-                    sha256_len_prefixed(DOMAIN_CHUNK, disk_bytes)
-                })?;
-            match outcome {
-                WriteOutcome::Written => stats.chunks_written += 1,
-                WriteOutcome::Deduplicated => stats.chunks_deduplicated += 1,
-            }
-            let len_u64 = u64::try_from(read_len).unwrap_or(u64::MAX);
-            chunks.push(ChunkRef {
-                index,
-                offset,
-                length: len_u64,
-                chunk_key: c_key,
-            });
-            offset = offset.saturating_add(len_u64);
-            index = index.saturating_add(1);
-        }
-
-        if offset != expected_size {
-            return Err(CasError::SizeMismatch {
-                key: path.display().to_string(),
-                expected: expected_size,
-                actual: offset,
-                affected_paths: vec![path.display().to_string()],
-            });
-        }
-
-        let whole_key = format!("{PREFIX_BLOB}{}", encode_hex(&whole_hasher.finalize()));
-        Ok(StoredRegularFile {
-            whole_key,
-            size: offset,
-            mode,
-            mtime_ns,
-            chunks,
+    fn write_len_prefixed_object(
+        &self,
+        kind: ObjKind,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<WriteOutcome, CasError> {
+        let (digest, dest) = (
+            parse_key_digest(key, kind.prefix())?,
+            kind.path(&self.cas_root, key)?,
+        );
+        self.write_object_once(&dest, bytes, key, digest, |b| {
+            sha256_len_prefixed(kind.domain(), b)
         })
     }
 
-    fn read_verified_blob(
+    fn read_verified(
         &self,
+        kind: ObjKind,
         key: &str,
         expected_size: u64,
-        affected_paths: &[String],
+        affected: &[String],
     ) -> Result<Vec<u8>, CasError> {
-        let expected_digest = parse_key_digest(key, PREFIX_BLOB)?;
-        let path = self.blob_path(key)?;
-        read_and_verify_object(
-            &path,
-            key,
-            expected_digest,
-            expected_size,
-            affected_paths,
-            |bytes| sha256_len_prefixed(DOMAIN_BLOB, bytes),
-        )
+        let (expected_digest, path) = (
+            parse_key_digest(key, kind.prefix())?,
+            kind.path(&self.cas_root, key)?,
+        );
+        let bytes = read_regular_object(&path, key, |_| {
+            CasError::corrupted(key, expected_digest, "<non-regular-file>", affected)
+        })
+        .map_err(|e| match e {
+            CasError::MissingObject { key, .. } => CasError::missing(key, affected),
+            other => other,
+        })?;
+        let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        ensure!(
+            actual_size == expected_size,
+            CasError::size_mismatch(key, expected_size, actual_size, affected)
+        );
+        let actual_digest = sha256_len_prefixed(kind.domain(), &bytes);
+        ensure!(
+            actual_digest == expected_digest,
+            CasError::corrupted(key, expected_digest, actual_digest, affected)
+        );
+        Ok(bytes)
     }
 
-    fn read_verified_chunk(
-        &self,
-        key: &str,
-        expected_size: u64,
-        affected_paths: &[String],
-    ) -> Result<Vec<u8>, CasError> {
-        let expected_digest = parse_key_digest(key, PREFIX_CHUNK)?;
-        let path = self.chunk_path(key)?;
-        read_and_verify_object(
-            &path,
-            key,
-            expected_digest,
-            expected_size,
-            affected_paths,
-            |bytes| sha256_len_prefixed(DOMAIN_CHUNK, bytes),
-        )
-    }
-
-    fn read_verified_symlink_blob(
-        &self,
-        key: &str,
-        expected_size: u64,
-        affected_paths: &[String],
-    ) -> Result<Vec<u8>, CasError> {
-        let expected_digest = parse_key_digest(key, PREFIX_SYMLINK)?;
-        let path = self.symlink_blob_path(key)?;
-        read_and_verify_object(
-            &path,
-            key,
-            expected_digest,
-            expected_size,
-            affected_paths,
-            |bytes| sha256_len_prefixed(DOMAIN_SYMLINK, bytes),
-        )
-    }
-
-    /// Atomic, idempotent write-once commit for immutable CAS objects.
-    ///
-    /// Writes to `<store>/fm-cas/v1/staging/.tmp-<pid>-<seq>`, fsyncs, and
-    /// commits with hard-link write-once semantics followed by a parent
-    /// directory fsync. If the destination already exists, verifies the
-    /// on-disk object's recomputed hash rather than blindly trusting it.
     fn write_object_once<F>(
         &self,
         dest: &Path,
@@ -2437,102 +1931,83 @@ impl CasStore {
                 return Ok(WriteOutcome::Deduplicated);
             }
             Ok(_) => {
-                return Err(CasError::CorruptedObject {
-                    key: object_key.to_string(),
-                    expected_digest: expected_digest.to_string(),
-                    actual_digest: "<non-regular-file>".to_string(),
-                    affected_paths: Vec::new(),
-                });
+                return Err(CasError::corrupted(
+                    object_key,
+                    expected_digest,
+                    "<non-regular-file>",
+                    &[],
+                ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_err(format!("lstat {}", dest.display()), &error)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_path("lstat", dest, &e)),
         }
-
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| io_err(format!("create {}", parent.display()), &error))?;
+            fs::create_dir_all(parent).io("create", parent)?;
         }
-
-        let (tmp_path, mut tmp_file) = self.create_staging_file()?;
-        let mut guard = TempFileGuard::new(tmp_path.clone());
-        tmp_file
-            .write_all(bytes)
-            .map_err(|error| io_err(format!("write {}", tmp_path.display()), &error))?;
-        tmp_file
-            .sync_all()
-            .map_err(|error| io_err(format!("sync {}", tmp_path.display()), &error))?;
-        drop(tmp_file);
-
+        let (tmp_path, mut guard) = self.stage_bytes(bytes)?;
         match fs::hard_link(&tmp_path, dest) {
             Ok(()) => {
-                sync_parent_dir(dest)?;
-                // Keep guard armed so the staging hard-link is removed cleanly.
+                sys::sync_parent_dir(dest)?;
                 Ok(WriteOutcome::Written)
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 verify_existing_on_disk(dest, object_key, expected_digest, &digest_fn)?;
                 Ok(WriteOutcome::Deduplicated)
             }
-            Err(error) if is_hardlink_unsupported(&error) => {
-                // Fallback for filesystems without hard links: re-check for
-                // existing object before atomic rename so we never silently
-                // overwrite corrupt on-disk data.
+            Err(e) if sys::is_hardlink_unsupported(&e) => {
                 if let Ok(meta) = fs::symlink_metadata(dest) {
-                    if !meta.file_type().is_file() {
-                        return Err(CasError::CorruptedObject {
-                            key: object_key.to_string(),
-                            expected_digest: expected_digest.to_string(),
-                            actual_digest: "<non-regular-file>".to_string(),
-                            affected_paths: Vec::new(),
-                        });
-                    }
+                    ensure!(
+                        meta.file_type().is_file(),
+                        CasError::corrupted(object_key, expected_digest, "<non-regular-file>", &[])
+                    );
                     verify_existing_on_disk(dest, object_key, expected_digest, &digest_fn)?;
                     return Ok(WriteOutcome::Deduplicated);
                 }
-                fs::rename(&tmp_path, dest).map_err(|rename_err| {
+                fs::rename(&tmp_path, dest).map_err(|re| {
                     io_err(
                         format!("rename {} -> {}", tmp_path.display(), dest.display()),
-                        &rename_err,
+                        &re,
                     )
                 })?;
-                guard.disarm();
-                sync_parent_dir(dest)?;
+                guard.armed = false;
+                sys::sync_parent_dir(dest)?;
                 Ok(WriteOutcome::Written)
             }
-            Err(error) => Err(io_err(
+            Err(e) => Err(io_err(
                 format!("hard_link {} -> {}", tmp_path.display(), dest.display()),
-                &error,
+                &e,
             )),
         }
     }
 
-    fn create_staging_file(&self) -> Result<(PathBuf, File), CasError> {
+    fn stage_bytes(&self, bytes: &[u8]) -> Result<(PathBuf, TempFileGuard), CasError> {
         let staging = self.staging_dir();
-        fs::create_dir_all(&staging)
-            .map_err(|error| io_err(format!("create {}", staging.display()), &error))?;
+        fs::create_dir_all(&staging).io("create", &staging)?;
         let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = staging.join(format!(".tmp-{pid}-{seq}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => return Ok((candidate, file)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(io_err(
-                        format!("create staging {}", candidate.display()),
-                        &error,
-                    ));
+        let (tmp_path, mut tmp_file) = (0..64)
+            .find_map(|_| {
+                let p = staging.join(format!(
+                    ".tmp-{pid}-{}",
+                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                match OpenOptions::new().write(true).create_new(true).open(&p) {
+                    Ok(f) => Some(Ok((p, f))),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(e) => Some(Err(io_path("create staging", &p, &e))),
                 }
-            }
-        }
-        Err(CasError::Io {
-            context: "create staging file".to_string(),
-            message: "exhausted unique staging file attempts".to_string(),
-        })
+            })
+            .transpose()?
+            .ok_or_else(|| CasError::Io {
+                context: "create staging file".to_string(),
+                message: "exhausted unique staging file attempts".to_string(),
+            })?;
+        let guard = TempFileGuard {
+            path: tmp_path.clone(),
+            armed: true,
+        };
+        tmp_file.write_all(bytes).io("write", &tmp_path)?;
+        tmp_file.sync_all().io("sync", &tmp_path)?;
+        Ok((tmp_path, guard))
     }
 
     fn record_snapshot_index(&self, entry: &SnapshotIndexEntry) -> Result<(), CasError> {
@@ -2541,34 +2016,34 @@ impl CasStore {
         if !index
             .snapshots
             .iter()
-            .any(|existing| existing.snapshot_key == entry.snapshot_key)
+            .any(|e| e.snapshot_key == entry.snapshot_key)
         {
             index.snapshots.push(entry.clone());
         }
-        let bytes = canonical_json_bytes(&index)?;
-        let (tmp_path, mut tmp_file) = self.create_staging_file()?;
-        let mut guard = TempFileGuard::new(tmp_path.clone());
-        tmp_file
-            .write_all(&bytes)
-            .map_err(|error| io_err(format!("write {}", tmp_path.display()), &error))?;
-        tmp_file
-            .sync_all()
-            .map_err(|error| io_err(format!("sync {}", tmp_path.display()), &error))?;
-        drop(tmp_file);
+        let (tmp_path, mut guard) = self.stage_bytes(&canonical_json_bytes(&index)?)?;
         let dest = self.index_path();
-        fs::rename(&tmp_path, &dest).map_err(|error| {
+        fs::rename(&tmp_path, &dest).map_err(|e| {
             io_err(
                 format!("rename {} -> {}", tmp_path.display(), dest.display()),
-                &error,
+                &e,
             )
         })?;
-        guard.disarm();
-        sync_parent_dir(&dest)?;
-        Ok(())
+        guard.armed = false;
+        sys::sync_parent_dir(&dest)
     }
 }
 
-struct StoredRegularFile {
+struct VerifyState<'a> {
+    snap_key: &'a str,
+    chunk_size: u64,
+    blob_paths: PathIndex,
+    chunk_paths: PathIndex,
+    verified_blobs: BTreeMap<String, u64>,
+    verified_chunks: BTreeSet<String>,
+    symlinks_verified: usize,
+}
+
+struct HashedRegularFile {
     whole_key: String,
     size: u64,
     mode: u32,
@@ -2584,6 +2059,305 @@ struct SnapshotWriteStats {
     chunks_deduplicated: usize,
 }
 
+impl SnapshotWriteStats {
+    fn record(&mut self, is_blob: bool, outcome: WriteOutcome) {
+        let slot = match (is_blob, outcome) {
+            (true, WriteOutcome::Written) => &mut self.blobs_written,
+            (true, WriteOutcome::Deduplicated) => &mut self.blobs_deduplicated,
+            (false, WriteOutcome::Written) => &mut self.chunks_written,
+            (false, WriteOutcome::Deduplicated) => &mut self.chunks_deduplicated,
+        };
+        *slot += 1;
+    }
+}
+
+fn dir_depth_key(entry: &SnapshotEntry) -> (usize, &str) {
+    (entry.path.matches('/').count(), entry.path.as_str())
+}
+
+fn read_symlink_utf8(path: &Path, err_path: &str) -> Result<String, CasError> {
+    fs::read_link(path)
+        .io("read_link", path)?
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| CasError::invalid_path(err_path, "symlink target is not valid UTF-8"))
+}
+
+fn read_regular_object(
+    path: &Path,
+    key: &str,
+    non_regular_err: impl FnOnce(&Path) -> CasError,
+) -> Result<Vec<u8>, CasError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(non_regular_err(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(CasError::missing(key, &[])),
+        Err(e) => return Err(io_path("lstat", path, &e)),
+    }
+    fs::read(path).io("read", path)
+}
+
+fn build_file_to_features(graph: Option<&FmGraphSnapshot>) -> PathIndex {
+    let mut map: PathIndex = BTreeMap::new();
+    for f in graph.into_iter().flat_map(|g| &g.features) {
+        for a in f
+            .files
+            .iter()
+            .filter(|a| a.status == FileAssocStatus::Present)
+        {
+            map.entry(a.path.clone()).or_default().push(f.id.clone());
+        }
+    }
+    map.values_mut().for_each(sort_dedup);
+    map
+}
+
+fn preflight_restore_fm(
+    snap_key: &str,
+    into_dir: &Path,
+    fm_out: &Path,
+    has_graph: bool,
+) -> Result<(), CasError> {
+    ensure!(
+        has_graph,
+        CasError::fm_consistency(format!(
+            "--restore-fm requested ({}) but snapshot {snap_key} has no fm_graph_key",
+            fm_out.display()
+        ))
+    );
+    match fs::symlink_metadata(fm_out) {
+        Ok(_) => {
+            return Err(CasError::unsafe_target(
+                fm_out.display().to_string(),
+                "refusing to overwrite existing FM graph output file",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_path("lstat", fm_out, &e)),
+    }
+    ensure!(
+        !paths_overlap(into_dir, fm_out),
+        CasError::unsafe_target(
+            fm_out.display().to_string(),
+            "refusing to place --restore-fm output inside --into restore directory"
+        )
+    );
+    Ok(())
+}
+
+fn prepare_restore_parent(into_dir: &Path, rel: &str) -> Result<PathBuf, CasError> {
+    let dest = safe_join(into_dir, rel)?;
+    if let Some(parent) = dest.parent() {
+        ensure_no_symlink_components(into_dir, parent)?;
+        fs::create_dir_all(parent).io("mkdir", parent)?;
+    }
+    Ok(dest)
+}
+
+fn write_restored_fm(
+    snap_key: &str,
+    fm_out: &Path,
+    fm_graph: Option<&FmGraphSnapshot>,
+    rollback: &mut RestoreRollbackGuard,
+) -> Result<String, CasError> {
+    let graph = fm_graph.ok_or_else(|| {
+        CasError::fm_consistency(format!(
+            "--restore-fm requested ({}) but snapshot {snap_key} has no fm_graph_key",
+            fm_out.display()
+        ))
+    })?;
+    if let Some(parent) = fm_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).io("mkdir", parent)?;
+    }
+    let bytes = canonical_json_bytes(graph)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(fm_out)
+        .io("create", fm_out)?;
+    rollback.fm_file = Some(fm_out.to_path_buf());
+    file.write_all(&bytes).io("write", fm_out)?;
+    file.sync_all().io("sync", fm_out)?;
+    Ok(fm_out.display().to_string())
+}
+
+type PathIndex = BTreeMap<String, Vec<String>>;
+
+fn validate_manifest_entries(
+    snap_key: &str,
+    entries: &[SnapshotEntry],
+) -> Result<(PathIndex, PathIndex), CasError> {
+    let (mut blob_paths, mut chunk_paths): (PathIndex, PathIndex) = Default::default();
+    let mut entry_kinds: BTreeMap<&str, EntryKind> = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            canonicalize_posix_path(&entry.path)? == entry.path,
+            CasError::manifest(snap_key, format!("non-canonical path {:?}", entry.path))
+        );
+        ensure!(
+            entry_kinds
+                .insert(entry.path.as_str(), entry.kind)
+                .is_none(),
+            CasError::manifest(snap_key, format!("duplicate entry path {:?}", entry.path))
+        );
+        ensure!(
+            entry.mode & !0o777 == 0,
+            CasError::manifest(
+                snap_key,
+                format!(
+                    "entry {:?} has mode {:#o} outside allowed 0o777 mask",
+                    entry.path, entry.mode
+                )
+            )
+        );
+        let expected_logical = logical_file_id(&entry.path)?;
+        ensure!(
+            entry.logical_file_id == expected_logical,
+            CasError::manifest(
+                snap_key,
+                format!(
+                    "logical_file_id mismatch for {:?}: expected {expected_logical}, found {}",
+                    entry.path, entry.logical_file_id
+                )
+            )
+        );
+        if let Some(rf) = &entry.renamed_from {
+            ensure!(
+                entry.kind != EntryKind::Directory,
+                CasError::manifest(
+                    snap_key,
+                    format!(
+                        "directory entry {:?} must not carry renamed_from",
+                        entry.path
+                    )
+                )
+            );
+            ensure!(
+                canonicalize_posix_path(rf)? == *rf && rf != &entry.path,
+                CasError::manifest(
+                    snap_key,
+                    format!("invalid renamed_from {rf:?} for entry {:?}", entry.path)
+                )
+            );
+        }
+        if entry.kind == EntryKind::Regular {
+            if let Some(key) = &entry.blob_key {
+                blob_paths
+                    .entry(key.clone())
+                    .or_default()
+                    .push(entry.path.clone());
+            }
+            for chunk in &entry.chunks {
+                chunk_paths
+                    .entry(chunk.chunk_key.clone())
+                    .or_default()
+                    .push(entry.path.clone());
+            }
+        }
+    }
+    for entry in entries {
+        let mut prefix_end = 0usize;
+        while let Some(rel_slash) = entry.path[prefix_end..].find('/') {
+            let slash_idx = prefix_end + rel_slash;
+            let ancestor = &entry.path[..slash_idx];
+            if let Some(kind) = entry_kinds.get(ancestor) {
+                ensure!(
+                    *kind == EntryKind::Directory,
+                    CasError::manifest(
+                        snap_key,
+                        format!(
+                            "path hierarchy conflict: {:?} has non-directory ancestor {ancestor:?} ({kind:?})",
+                            entry.path
+                        )
+                    )
+                );
+            }
+            prefix_end = slash_idx + 1;
+        }
+    }
+    Ok((blob_paths, chunk_paths))
+}
+
+fn hash_regular_file(
+    path: &Path,
+    chunk_size: usize,
+    non_regular_reason: &str,
+    mut on_obj: impl FnMut(ObjKind, &str, &[u8]) -> Result<(), CasError>,
+) -> Result<HashedRegularFile, CasError> {
+    let mut file = sys::open_regular_nofollow(path)?;
+    let meta = file.metadata().io("fstat", path)?;
+    let path_str = path.display().to_string();
+    ensure!(
+        meta.file_type().is_file(),
+        CasError::invalid_path(&path_str, non_regular_reason)
+    );
+    let (expected_size, mode, mtime_ns) =
+        (meta.len(), extract_mode(&meta), extract_mtime_ns(&meta)?);
+    if expected_size <= u64::try_from(chunk_size).unwrap_or(u64::MAX) {
+        let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
+        file.read_to_end(&mut bytes).io("read", path)?;
+        let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        ensure!(
+            actual_size == expected_size,
+            CasError::size_mismatch(
+                &path_str,
+                expected_size,
+                actual_size,
+                std::slice::from_ref(&path_str)
+            )
+        );
+        let key = blob_key(&bytes);
+        on_obj(ObjKind::Blob, &key, &bytes)?;
+        return Ok(HashedRegularFile {
+            whole_key: key,
+            size: actual_size,
+            mode,
+            mtime_ns,
+            chunks: Vec::new(),
+        });
+    }
+    let mut whole_hasher = Sha256::new();
+    whole_hasher.update(DOMAIN_BLOB);
+    whole_hasher.update(expected_size.to_be_bytes());
+    let (mut chunks, mut offset, mut index, mut buf) =
+        (Vec::new(), 0u64, 0u32, vec![0u8; chunk_size]);
+    loop {
+        let n = read_full_chunk(&mut file, &mut buf, path)?;
+        if n == 0 {
+            break;
+        }
+        let slice = &buf[..n];
+        whole_hasher.update(slice);
+        let c_key = chunk_key(slice);
+        on_obj(ObjKind::Chunk, &c_key, slice)?;
+        let len_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        chunks.push(ChunkRef {
+            index,
+            offset,
+            length: len_u64,
+            chunk_key: c_key,
+        });
+        offset = offset.saturating_add(len_u64);
+        index = index.saturating_add(1);
+    }
+    ensure!(
+        offset == expected_size,
+        CasError::size_mismatch(
+            &path_str,
+            expected_size,
+            offset,
+            std::slice::from_ref(&path_str)
+        )
+    );
+    Ok(HashedRegularFile {
+        whole_key: format!("{PREFIX_BLOB}{}", super::hex(&whole_hasher.finalize())),
+        size: offset,
+        mode,
+        mtime_ns,
+        chunks,
+    })
+}
+
 fn verify_existing_on_disk<F>(
     path: &Path,
     object_key: &str,
@@ -2593,78 +2367,18 @@ fn verify_existing_on_disk<F>(
 where
     F: Fn(&[u8]) -> String,
 {
-    let disk_bytes =
-        fs::read(path).map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-    let actual_digest = digest_fn(&disk_bytes);
-    if actual_digest != expected_digest {
-        return Err(CasError::CorruptedObject {
-            key: object_key.to_string(),
-            expected_digest: expected_digest.to_string(),
-            actual_digest,
-            affected_paths: Vec::new(),
-        });
-    }
+    let actual_digest = digest_fn(&fs::read(path).io("read", path)?);
+    ensure!(
+        actual_digest == expected_digest,
+        CasError::corrupted(object_key, expected_digest, actual_digest, &[])
+    );
     Ok(())
-}
-
-fn read_and_verify_object<F>(
-    path: &Path,
-    key: &str,
-    expected_digest: &str,
-    expected_size: u64,
-    affected_paths: &[String],
-    digest_fn: F,
-) -> Result<Vec<u8>, CasError>
-where
-    F: Fn(&[u8]) -> String,
-{
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(CasError::CorruptedObject {
-                key: key.to_string(),
-                expected_digest: expected_digest.to_string(),
-                actual_digest: "<non-regular-file>".to_string(),
-                affected_paths: affected_paths.to_vec(),
-            });
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(CasError::MissingObject {
-                key: key.to_string(),
-                affected_paths: affected_paths.to_vec(),
-            });
-        }
-        Err(error) => return Err(io_err(format!("lstat {}", path.display()), &error)),
-    }
-    let bytes =
-        fs::read(path).map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-    let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if actual_size != expected_size {
-        return Err(CasError::SizeMismatch {
-            key: key.to_string(),
-            expected: expected_size,
-            actual: actual_size,
-            affected_paths: affected_paths.to_vec(),
-        });
-    }
-    let actual_digest = digest_fn(&bytes);
-    if actual_digest != expected_digest {
-        return Err(CasError::CorruptedObject {
-            key: key.to_string(),
-            expected_digest: expected_digest.to_string(),
-            actual_digest,
-            affected_paths: affected_paths.to_vec(),
-        });
-    }
-    Ok(bytes)
 }
 
 fn read_full_chunk(file: &mut File, buf: &mut [u8], path: &Path) -> Result<usize, CasError> {
     let mut filled = 0usize;
     while filled < buf.len() {
-        let n = file
-            .read(&mut buf[filled..])
-            .map_err(|error| io_err(format!("read {}", path.display()), &error))?;
+        let n = file.read(&mut buf[filled..]).io("read", path)?;
         if n == 0 {
             break;
         }
@@ -2677,46 +2391,40 @@ fn apply_rename_detection(
     parent_entries: &[SnapshotEntry],
     current_entries: &mut [SnapshotEntry],
 ) -> usize {
-    let parent_logical_ids: BTreeSet<&str> = parent_entries
+    let parent_ids: BTreeSet<&str> = parent_entries
         .iter()
-        .map(|entry| entry.logical_file_id.as_str())
+        .map(|e| e.logical_file_id.as_str())
         .collect();
-    let current_logical_ids: BTreeSet<String> = current_entries
+    let current_ids: BTreeSet<String> = current_entries
         .iter()
-        .map(|entry| entry.logical_file_id.clone())
+        .map(|e| e.logical_file_id.clone())
         .collect();
-
-    let mut disappeared_by_content: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut disappeared: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for entry in parent_entries {
-        if !current_logical_ids.contains(&entry.logical_file_id)
-            && let Some(content_key) = entry
+        if !current_ids.contains(&entry.logical_file_id)
+            && let Some(key) = entry
                 .blob_key
                 .as_deref()
                 .or(entry.symlink_blob_key.as_deref())
         {
-            disappeared_by_content
-                .entry(content_key)
+            disappeared
+                .entry(key)
                 .or_default()
                 .push(entry.path.as_str());
         }
     }
-    for paths in disappeared_by_content.values_mut() {
+    for paths in disappeared.values_mut() {
         paths.sort_unstable();
-        paths.reverse(); // so `.pop()` yields lexicographically smallest path first
+        paths.reverse();
     }
-
     let mut renamed = 0usize;
     for entry in current_entries.iter_mut() {
-        if parent_logical_ids.contains(entry.logical_file_id.as_str()) {
-            continue;
-        }
-        let content_key = entry
-            .blob_key
-            .as_deref()
-            .or(entry.symlink_blob_key.as_deref());
-        if let Some(key) = content_key
-            && let Some(candidates) = disappeared_by_content.get_mut(key)
-            && let Some(old_path) = candidates.pop()
+        if !parent_ids.contains(entry.logical_file_id.as_str())
+            && let Some(key) = entry
+                .blob_key
+                .as_deref()
+                .or(entry.symlink_blob_key.as_deref())
+            && let Some(old_path) = disappeared.get_mut(key).and_then(Vec::pop)
         {
             entry.renamed_from = Some(old_path.to_string());
             renamed += 1;
@@ -2730,62 +2438,49 @@ fn validate_fm_graph_against_entries(
     entries: &[SnapshotEntry],
 ) -> Result<(), CasError> {
     graph.validate_structure()?;
-
-    let entry_map: BTreeMap<&str, &SnapshotEntry> = entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), entry))
-        .collect();
-    let mut feature_files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-
-    for feature in &graph.features {
-        let files_set = feature_files.entry(feature.id.as_str()).or_default();
-        for assoc in &feature.files {
-            match assoc.status {
-                FileAssocStatus::Present => {
-                    let Some(entry) = entry_map.get(assoc.path.as_str()) else {
-                        return Err(CasError::FmGraphConsistency {
-                            reason: format!(
-                                "feature {:?} references missing file {:?} (not marked external or missing)",
-                                feature.id, assoc.path
-                            ),
-                        });
-                    };
-                    if !entry.feature_ids.iter().any(|id| id == &feature.id) {
-                        return Err(CasError::FmGraphConsistency {
-                            reason: format!(
-                                "bidirectional mismatch: feature {:?} references {:?}, but entry does not list feature",
-                                feature.id, assoc.path
-                            ),
-                        });
-                    }
-                    files_set.insert(assoc.path.as_str());
-                }
-                FileAssocStatus::External | FileAssocStatus::Missing => {}
-            }
+    let entry_map: BTreeMap<&str, &SnapshotEntry> =
+        entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let mut feature_files: EdgeMap<'_> = BTreeMap::new();
+    for f in &graph.features {
+        let files_set = feature_files.entry(f.id.as_str()).or_default();
+        for a in f
+            .files
+            .iter()
+            .filter(|a| a.status == FileAssocStatus::Present)
+        {
+            let entry = entry_map.get(a.path.as_str()).ok_or_else(|| {
+                CasError::fm_consistency(format!(
+                    "feature {:?} references missing file {:?} (not marked external or missing)",
+                    f.id, a.path
+                ))
+            })?;
+            ensure!(
+                entry.feature_ids.iter().any(|id| id == &f.id),
+                CasError::fm_consistency(format!(
+                    "bidirectional mismatch: feature {:?} references {:?}, but entry does not list feature",
+                    f.id, a.path
+                ))
+            );
+            files_set.insert(a.path.as_str());
         }
     }
-
     for entry in entries {
         for fid in &entry.feature_ids {
-            let Some(files_set) = feature_files.get(fid.as_str()) else {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "entry {:?} references unknown feature {:?}",
-                        entry.path, fid
-                    ),
-                });
-            };
-            if !files_set.contains(entry.path.as_str()) {
-                return Err(CasError::FmGraphConsistency {
-                    reason: format!(
-                        "bidirectional mismatch: entry {:?} lists feature {:?}, but feature does not reference path",
-                        entry.path, fid
-                    ),
-                });
-            }
+            let files_set = feature_files.get(fid.as_str()).ok_or_else(|| {
+                CasError::fm_consistency(format!(
+                    "entry {:?} references unknown feature {fid:?}",
+                    entry.path
+                ))
+            })?;
+            ensure!(
+                files_set.contains(entry.path.as_str()),
+                CasError::fm_consistency(format!(
+                    "bidirectional mismatch: entry {:?} lists feature {fid:?}, but feature does not reference path",
+                    entry.path
+                ))
+            );
         }
     }
-
     Ok(())
 }
 
@@ -2793,18 +2488,14 @@ fn path_to_canonical_posix(rel: &Path) -> Result<String, CasError> {
     let mut parts = Vec::new();
     for component in rel.components() {
         match component {
-            Component::Normal(seg) => {
-                let text = seg.to_str().ok_or_else(|| CasError::InvalidPath {
-                    path: rel.display().to_string(),
-                    reason: "non-UTF-8 path component".to_string(),
-                })?;
-                parts.push(text);
-            }
+            Component::Normal(seg) => parts.push(seg.to_str().ok_or_else(|| {
+                CasError::invalid_path(rel.display().to_string(), "non-UTF-8 path component")
+            })?),
             _ => {
-                return Err(CasError::InvalidPath {
-                    path: rel.display().to_string(),
-                    reason: "non-normal path component in relative path".to_string(),
-                });
+                return Err(CasError::invalid_path(
+                    rel.display().to_string(),
+                    "non-normal path component in relative path",
+                ));
             }
         }
     }
@@ -2812,56 +2503,51 @@ fn path_to_canonical_posix(rel: &Path) -> Result<String, CasError> {
 }
 
 fn safe_join(root: &Path, canonical_rel: &str) -> Result<PathBuf, CasError> {
-    let verified = canonicalize_posix_path(canonical_rel)?;
-    let mut out = root.to_path_buf();
-    for seg in verified.split('/') {
-        out.push(seg);
-    }
-    Ok(out)
+    Ok(canonicalize_posix_path(canonical_rel)?
+        .split('/')
+        .fold(root.to_path_buf(), |mut acc, s| {
+            acc.push(s);
+            acc
+        }))
 }
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
 fn validate_symlink_target(entry_path: &str, target: &str) -> Result<(), CasError> {
-    if target.is_empty() {
-        return Err(CasError::UnsafeRestoreTarget {
-            path: entry_path.to_string(),
-            reason: "symlink target must not be empty".to_string(),
-        });
-    }
-    if target.contains('\0') {
-        return Err(CasError::UnsafeRestoreTarget {
-            path: entry_path.to_string(),
-            reason: "symlink target contains NUL byte".to_string(),
-        });
-    }
-    if target.starts_with('/') {
-        return Err(CasError::UnsafeRestoreTarget {
-            path: entry_path.to_string(),
-            reason: format!("absolute symlink target {target:?} is refused on restore"),
-        });
-    }
-    // Simulate resolving `target` relative to `entry_path`'s parent directory
-    // and ensure depth never drops below the restore root (0).
-    let mut depth: i64 =
-        i64::try_from(entry_path.split('/').count().saturating_sub(1)).unwrap_or(0);
+    ensure!(
+        !target.is_empty(),
+        CasError::unsafe_target(entry_path, "symlink target must not be empty")
+    );
+    ensure!(
+        !target.contains('\0'),
+        CasError::unsafe_target(entry_path, "symlink target contains NUL byte")
+    );
+    ensure!(
+        !target.starts_with('/'),
+        CasError::unsafe_target(
+            entry_path,
+            format!("absolute symlink target {target:?} is refused on restore")
+        )
+    );
+    let mut depth = i64::try_from(entry_path.split('/').count().saturating_sub(1)).unwrap_or(0);
     for part in target.split('/') {
         match part {
             "" | "." => {}
             ".." => {
                 depth -= 1;
-                if depth < 0 {
-                    return Err(CasError::UnsafeRestoreTarget {
-                        path: entry_path.to_string(),
-                        reason: format!("symlink target {target:?} escapes restore root via '..'"),
-                    });
-                }
+                ensure!(
+                    depth >= 0,
+                    CasError::unsafe_target(
+                        entry_path,
+                        format!("symlink target {target:?} escapes restore root via '..'")
+                    )
+                );
             }
             ".git" => {
-                return Err(CasError::UnsafeRestoreTarget {
-                    path: entry_path.to_string(),
-                    reason: format!("symlink target {target:?} references '.git'"),
-                });
+                return Err(CasError::unsafe_target(
+                    entry_path,
+                    format!("symlink target {target:?} references '.git'"),
+                ));
             }
             _ => depth += 1,
         }
@@ -2869,109 +2555,91 @@ fn validate_symlink_target(entry_path: &str, target: &str) -> Result<(), CasErro
     Ok(())
 }
 
-/// Validate all symlinks in a manifest, including multi-hop symlink chains
-/// (e.g. `a/b/jump -> ../..` followed by `a/b/escape -> jump/../../etc/passwd`)
-/// and symlink loops (> `MAX_SYMLINK_HOPS`).
+fn push_target_segments(queue: &mut Vec<String>, target: &str) {
+    let parts: Vec<String> = target
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string)
+        .collect();
+    queue.extend(parts.into_iter().rev());
+}
+
 fn validate_all_symlink_targets(entries: &[SnapshotEntry]) -> Result<(), CasError> {
     let mut symlinks: BTreeMap<&str, &str> = BTreeMap::new();
-    for entry in entries {
-        if entry.kind == EntryKind::Symlink {
-            let target =
-                entry
-                    .symlink_target
-                    .as_deref()
-                    .ok_or_else(|| CasError::UnsafeRestoreTarget {
-                        path: entry.path.clone(),
-                        reason: "symlink entry missing target".to_string(),
-                    })?;
-            validate_symlink_target(&entry.path, target)?;
-            symlinks.insert(entry.path.as_str(), target);
-        }
+    for entry in entries.iter().filter(|e| e.kind == EntryKind::Symlink) {
+        let target = entry
+            .symlink_target
+            .as_deref()
+            .ok_or_else(|| CasError::unsafe_target(&entry.path, "symlink entry missing target"))?;
+        validate_symlink_target(&entry.path, target)?;
+        symlinks.insert(entry.path.as_str(), target);
     }
-
     for (&sym_path, &target) in &symlinks {
         let mut cwd: Vec<String> = sym_path.split('/').map(str::to_string).collect();
-        let _ = cwd.pop(); // parent directory of `sym_path`
-        let mut queue: Vec<String> = target
-            .split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-            .map(str::to_string)
-            .rev()
-            .collect();
-        let mut hops = 0usize;
-
+        let _ = cwd.pop();
+        let (mut queue, mut hops) = (Vec::new(), 0usize);
+        push_target_segments(&mut queue, target);
         while let Some(part) = queue.pop() {
             if part == ".." {
-                if cwd.pop().is_none() {
-                    return Err(CasError::UnsafeRestoreTarget {
-                        path: sym_path.to_string(),
-                        reason: format!(
-                            "symlink chain from {target:?} escapes restore root via '..'"
-                        ),
-                    });
-                }
+                ensure!(
+                    cwd.pop().is_some(),
+                    CasError::unsafe_target(
+                        sym_path,
+                        format!("symlink chain from {target:?} escapes restore root via '..'")
+                    )
+                );
                 continue;
             }
-            if part == ".git" {
-                return Err(CasError::UnsafeRestoreTarget {
-                    path: sym_path.to_string(),
-                    reason: format!("symlink chain from {target:?} references '.git'"),
-                });
-            }
+            ensure!(
+                part != ".git",
+                CasError::unsafe_target(
+                    sym_path,
+                    format!("symlink chain from {target:?} references '.git'")
+                )
+            );
             cwd.push(part);
-            let candidate = cwd.join("/");
-            if let Some(&next_target) = symlinks.get(candidate.as_str()) {
+            if let Some(&next_target) = symlinks.get(cwd.join("/").as_str()) {
                 hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    return Err(CasError::UnsafeRestoreTarget {
-                        path: sym_path.to_string(),
-                        reason: format!(
+                ensure!(
+                    hops <= MAX_SYMLINK_HOPS,
+                    CasError::unsafe_target(
+                        sym_path,
+                        format!(
                             "symlink chain from {target:?} exceeds maximum hop depth ({MAX_SYMLINK_HOPS}; possible symlink loop)"
-                        ),
-                    });
-                }
-                // Resolve `next_target` relative to `candidate`'s parent directory.
+                        )
+                    )
+                );
                 let _ = cwd.pop();
-                let next_parts: Vec<String> = next_target
-                    .split('/')
-                    .filter(|seg| !seg.is_empty() && *seg != ".")
-                    .map(str::to_string)
-                    .collect();
-                for seg in next_parts.into_iter().rev() {
-                    queue.push(seg);
-                }
+                push_target_segments(&mut queue, next_target);
             }
         }
     }
     Ok(())
 }
 
-/// Returns `true` if `candidate` equals or lies inside `root` (comparing
-/// lexically normalized paths and, where parents exist, canonicalized paths).
 fn paths_overlap(root: &Path, candidate: &Path) -> bool {
-    let norm_root = normalize_lexical_path(root);
-    let norm_cand = normalize_lexical_path(candidate);
+    let (norm_root, norm_cand) = (
+        normalize_lexical_path(root),
+        normalize_lexical_path(candidate),
+    );
     if norm_cand == norm_root || norm_cand.starts_with(&norm_root) {
         return true;
     }
     if let (Ok(can_root), Some(cand_parent)) = (fs::canonicalize(root), candidate.parent())
         && let Ok(can_parent) = fs::canonicalize(cand_parent)
     {
-        let can_cand = match candidate.file_name() {
-            Some(name) => can_parent.join(name),
-            None => can_parent,
-        };
-        if can_cand == can_root || can_cand.starts_with(&can_root) {
-            return true;
-        }
+        let can_cand = candidate
+            .file_name()
+            .map_or(can_parent.clone(), |name| can_parent.join(name));
+        return can_cand == can_root || can_cand.starts_with(&can_root);
     }
     false
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
+    for c in path.components() {
+        match c {
             Component::CurDir => {}
             Component::ParentDir => {
                 let _ = out.pop();
@@ -2982,39 +2650,36 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Prepares an empty restore directory and returns `true` if this call created
-/// `into_dir` (so rollback knows whether to remove the root directory itself or
-/// only its contents).
 fn prepare_empty_restore_dir(into_dir: &Path) -> Result<bool, CasError> {
     match fs::symlink_metadata(into_dir) {
         Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(CasError::UnsafeRestoreTarget {
-                    path: into_dir.display().to_string(),
-                    reason: "restore destination exists and is not a directory".to_string(),
-                });
-            }
-            let mut iter = fs::read_dir(into_dir)
-                .map_err(|error| io_err(format!("read_dir {}", into_dir.display()), &error))?;
-            if iter.next().is_some() {
-                return Err(CasError::UnsafeRestoreTarget {
-                    path: into_dir.display().to_string(),
-                    reason: "refusing to restore into non-empty directory".to_string(),
-                });
-            }
+            ensure!(
+                meta.file_type().is_dir(),
+                CasError::unsafe_target(
+                    into_dir.display().to_string(),
+                    "restore destination exists and is not a directory"
+                )
+            );
+            ensure!(
+                fs::read_dir(into_dir)
+                    .io("read_dir", into_dir)?
+                    .next()
+                    .is_none(),
+                CasError::unsafe_target(
+                    into_dir.display().to_string(),
+                    "refusing to restore into non-empty directory"
+                )
+            );
             Ok(false)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(into_dir).map_err(|create_err| {
-                io_err(format!("create {}", into_dir.display()), &create_err)
-            })?;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(into_dir).io("create", into_dir)?;
             Ok(true)
         }
-        Err(error) => Err(io_err(format!("lstat {}", into_dir.display()), &error)),
+        Err(e) => Err(io_path("lstat", into_dir, &e)),
     }
 }
 
-/// Cleans up partial restore output if `restore_snapshot` fails mid-flight.
 struct RestoreRollbackGuard {
     into_dir: PathBuf,
     created_root: bool,
@@ -3031,11 +2696,6 @@ impl RestoreRollbackGuard {
             armed: true,
         }
     }
-
-    fn track_fm_file(&mut self, path: PathBuf) {
-        self.fm_file = Some(path);
-    }
-
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -3054,115 +2714,77 @@ impl Drop for RestoreRollbackGuard {
             let _ = fs::remove_dir_all(&self.into_dir);
         } else if let Ok(entries) = fs::read_dir(&self.into_dir) {
             for entry in entries.flatten() {
-                let path = entry.path();
+                let p = entry.path();
                 if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    let _ = fs::remove_dir_all(&path);
+                    let _ = fs::remove_dir_all(&p);
                 } else {
-                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(&p);
                 }
             }
         }
-    }
-}
-
-fn make_tree_writable_best_effort(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(dir)
-            && meta.file_type().is_dir()
-        {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        make_tree_writable_best_effort(&entry.path());
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
     }
 }
 
 fn ensure_no_symlink_components(root: &Path, candidate: &Path) -> Result<(), CasError> {
-    let rel = candidate
-        .strip_prefix(root)
-        .map_err(|_| CasError::UnsafeRestoreTarget {
-            path: candidate.display().to_string(),
-            reason: "path escapes restore destination root".to_string(),
-        })?;
+    let rel = candidate.strip_prefix(root).map_err(|_| {
+        CasError::unsafe_target(
+            candidate.display().to_string(),
+            "path escapes restore destination root",
+        )
+    })?;
     let mut current = root.to_path_buf();
     for component in rel.components() {
         current.push(component);
         match fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CasError::UnsafeRestoreTarget {
-                        path: current.display().to_string(),
-                        reason: "refusing to traverse symlink component inside restore target"
-                            .to_string(),
-                    });
-                }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CasError::unsafe_target(
+                    current.display().to_string(),
+                    "refusing to traverse symlink component inside restore target",
+                ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_err(format!("lstat {}", current.display()), &error)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_path("lstat", &current, &e)),
         }
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn open_regular_nofollow(path: &Path) -> Result<File, CasError> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()).map_err(
-        |errno| {
-            io_err(
-                format!("open(O_NOFOLLOW) {}", path.display()),
-                &errno.into(),
-            )
-        },
-    )?;
-    Ok(File::from(fd))
-}
+mod sys {
+    use super::{CasError, File, IoCtx, Path, fs, io, io_err, io_path};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-#[cfg(not(unix))]
-fn open_regular_nofollow(path: &Path) -> Result<File, CasError> {
-    File::open(path).map_err(|error| io_err(format!("open {}", path.display()), &error))
-}
-
-#[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> Result<(), CasError> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
+    pub(super) fn make_tree_writable(dir: &Path) {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    make_tree_writable(&entry.path());
+                }
+            }
+        }
     }
-    let dir = File::open(parent)
-        .map_err(|error| io_err(format!("open dir {}", parent.display()), &error))?;
-    dir.sync_all()
-        .map_err(|error| io_err(format!("sync dir {}", parent.display()), &error))
-}
-
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> Result<(), CasError> {
-    Ok(())
-}
-
-fn is_hardlink_unsupported(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
-    ) {
-        return true;
+    pub(super) fn open_regular_nofollow(path: &Path) -> Result<File, CasError> {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
+            .map(File::from)
+            .map_err(|errno| io_path("open(O_NOFOLLOW)", path, &errno.into()))
     }
-    #[cfg(unix)]
-    {
-        error.raw_os_error().is_some_and(|code| {
+    pub(super) fn sync_parent_dir(path: &Path) -> Result<(), CasError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            File::open(parent)
+                .io("open dir", parent)?
+                .sync_all()
+                .io("sync dir", parent)?;
+        }
+        Ok(())
+    }
+    pub(super) fn is_hardlink_unsupported(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+        ) || error.raw_os_error().is_some_and(|code| {
             matches!(
                 rustix::io::Errno::from_raw_os_error(code),
                 rustix::io::Errno::OPNOTSUPP
@@ -3172,158 +2794,143 @@ fn is_hardlink_unsupported(error: &io::Error) -> bool {
             )
         })
     }
-    #[cfg(not(unix))]
-    {
+    pub(super) fn is_process_alive(pid: u32) -> bool {
+        i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .is_some_and(|p| {
+                matches!(
+                    rustix::process::test_kill_process(p),
+                    Ok(()) | Err(rustix::io::Errno::PERM)
+                )
+            })
+    }
+    pub(super) fn detect_special_file(ft: fs::FileType) -> Option<&'static str> {
+        if ft.is_fifo() {
+            Some("fifo")
+        } else if ft.is_socket() {
+            Some("socket")
+        } else if ft.is_block_device() {
+            Some("block_device")
+        } else if ft.is_char_device() {
+            Some("char_device")
+        } else {
+            None
+        }
+    }
+    pub(super) fn extract_mode(meta: &fs::Metadata) -> u32 {
+        meta.permissions().mode() & 0o777
+    }
+    pub(super) fn set_file_mode(path: &Path, mode: u32) -> Result<(), CasError> {
+        let masked = mode & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(masked))
+            .map_err(|e| io_err(format!("chmod {masked:o} {}", path.display()), &e))
+    }
+    pub(super) fn create_symlink(target: &str, dest: &Path) -> Result<(), CasError> {
+        std::os::unix::fs::symlink(target, dest)
+            .map_err(|e| io_err(format!("symlink {} -> {target}", dest.display()), &e))
+    }
+    pub(super) fn set_path_mtime_nofollow(path: &Path, mtime_ns: i128) -> Result<(), CasError> {
+        use rustix::fs::{AtFlags, CWD, Nsecs, Secs, Timespec, Timestamps, UTIME_OMIT, utimensat};
+        let secs = Secs::try_from(mtime_ns.div_euclid(1_000_000_000)).map_err(|_| {
+            CasError::invalid_key(
+                mtime_ns.to_string(),
+                "mtime seconds out of POSIX timespec range",
+            )
+        })?;
+        let nsecs = Nsecs::try_from(mtime_ns.rem_euclid(1_000_000_000)).map_err(|_| {
+            CasError::invalid_key(
+                mtime_ns.to_string(),
+                "mtime nanoseconds out of POSIX timespec range",
+            )
+        })?;
+        let times = Timestamps {
+            last_access: Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            last_modification: Timespec {
+                tv_sec: secs,
+                tv_nsec: nsecs,
+            },
+        };
+        utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|errno| io_path("utimensat", path, &errno.into()))
+    }
+    pub(super) fn owned_by_me(meta: &fs::Metadata) -> bool {
+        meta.uid() == rustix::process::geteuid().as_raw()
+    }
+}
+
+#[cfg(not(unix))]
+mod sys {
+    use super::{CasError, File, IoCtx, Path, fs, io};
+    pub(super) fn make_tree_writable(_: &Path) {}
+    pub(super) fn open_regular_nofollow(path: &Path) -> Result<File, CasError> {
+        File::open(path).io("open", path)
+    }
+    pub(super) fn sync_parent_dir(_: &Path) -> Result<(), CasError> {
+        Ok(())
+    }
+    pub(super) fn is_hardlink_unsupported(e: &io::Error) -> bool {
+        matches!(
+            e.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+        )
+    }
+    pub(super) fn is_process_alive(_: u32) -> bool {
+        false
+    }
+    pub(super) fn detect_special_file(_: fs::FileType) -> Option<&'static str> {
+        None
+    }
+    pub(super) fn extract_mode(_: &fs::Metadata) -> u32 {
+        0o644
+    }
+    pub(super) fn set_file_mode(_: &Path, _: u32) -> Result<(), CasError> {
+        Ok(())
+    }
+    pub(super) fn create_symlink(_: &str, dest: &Path) -> Result<(), CasError> {
+        Err(CasError::unsafe_target(
+            dest.display().to_string(),
+            "symlinks are not supported on this platform",
+        ))
+    }
+    pub(super) fn set_path_mtime_nofollow(_: &Path, _: i128) -> Result<(), CasError> {
+        Ok(())
+    }
+    pub(super) fn owned_by_me(_: &fs::Metadata) -> bool {
         false
     }
 }
 
-#[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return false;
-    };
-    let Some(typed_pid) = rustix::process::Pid::from_raw(raw_pid) else {
-        return false;
-    };
-    match rustix::process::test_kill_process(typed_pid) {
-        Ok(()) => true,
-        Err(errno) => errno == rustix::io::Errno::PERM,
-    }
-}
-
-#[cfg(not(unix))]
-fn is_process_alive(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn detect_special_file(file_type: fs::FileType) -> Option<&'static str> {
-    use std::os::unix::fs::FileTypeExt;
-    if file_type.is_fifo() {
-        Some("fifo")
-    } else if file_type.is_socket() {
-        Some("socket")
-    } else if file_type.is_block_device() {
-        Some("block_device")
-    } else if file_type.is_char_device() {
-        Some("char_device")
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn detect_special_file(_file_type: fs::FileType) -> Option<&'static str> {
-    None
-}
-
-#[cfg(unix)]
-fn extract_mode(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o777
-}
-
-#[cfg(not(unix))]
-fn extract_mode(_meta: &fs::Metadata) -> u32 {
-    0o644
-}
-
-#[cfg(unix)]
-fn set_file_mode(path: &Path, mode: u32) -> Result<(), CasError> {
-    use std::os::unix::fs::PermissionsExt;
-    let masked = mode & 0o777;
-    fs::set_permissions(path, fs::Permissions::from_mode(masked))
-        .map_err(|error| io_err(format!("chmod {masked:o} {}", path.display()), &error))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), CasError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &str, dest: &Path) -> Result<(), CasError> {
-    std::os::unix::fs::symlink(target, dest)
-        .map_err(|error| io_err(format!("symlink {} -> {target}", dest.display()), &error))
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_target: &str, dest: &Path) -> Result<(), CasError> {
-    Err(CasError::UnsafeRestoreTarget {
-        path: dest.display().to_string(),
-        reason: "symlinks are not supported on this platform".to_string(),
-    })
-}
+use sys::{
+    create_symlink, extract_mode, make_tree_writable as make_tree_writable_best_effort,
+    set_file_mode, set_path_mtime_nofollow,
+};
 
 fn extract_mtime_ns(meta: &fs::Metadata) -> Result<i128, CasError> {
-    let modified = meta
-        .modified()
-        .map_err(|error| io_err("read mtime", &error))?;
-    match modified.duration_since(UNIX_EPOCH) {
-        Ok(dur) => Ok(i128::from(dur.as_secs()) * 1_000_000_000 + i128::from(dur.subsec_nanos())),
-        Err(err) => {
-            let dur = err.duration();
-            Ok(-(i128::from(dur.as_secs()) * 1_000_000_000 + i128::from(dur.subsec_nanos())))
-        }
-    }
-}
-
-fn mtime_ns_to_system_time(mtime_ns: i128) -> Result<SystemTime, CasError> {
-    let abs = mtime_ns.unsigned_abs();
-    let secs = u64::try_from(abs / 1_000_000_000).map_err(|_| CasError::InvalidKey {
-        key: mtime_ns.to_string(),
-        reason: "mtime seconds out of range".to_string(),
-    })?;
-    let nanos = u32::try_from(abs % 1_000_000_000).unwrap_or(0);
-    let dur = Duration::new(secs, nanos);
-    let time = if mtime_ns >= 0 {
-        UNIX_EPOCH.checked_add(dur)
-    } else {
-        UNIX_EPOCH.checked_sub(dur)
-    };
-    time.ok_or_else(|| CasError::InvalidKey {
-        key: mtime_ns.to_string(),
-        reason: "mtime out of SystemTime range".to_string(),
+    let modified = meta.modified().map_err(|e| io_err("read mtime", &e))?;
+    let to_ns =
+        |d: Duration| i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos());
+    Ok(match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => to_ns(d),
+        Err(err) => -to_ns(err.duration()),
     })
 }
 
 fn set_file_mtime(file: &File, mtime_ns: i128, path: &Path) -> Result<(), CasError> {
-    let time = mtime_ns_to_system_time(mtime_ns)?;
-    file.set_modified(time)
-        .map_err(|error| io_err(format!("set_modified {}", path.display()), &error))
-}
-
-#[cfg(unix)]
-fn set_path_mtime_nofollow(path: &Path, mtime_ns: i128) -> Result<(), CasError> {
-    use rustix::fs::{AtFlags, CWD, Nsecs, Secs, Timespec, Timestamps, UTIME_OMIT, utimensat};
-    let secs =
-        Secs::try_from(mtime_ns.div_euclid(1_000_000_000)).map_err(|_| CasError::InvalidKey {
-            key: mtime_ns.to_string(),
-            reason: "mtime seconds out of POSIX timespec range".to_string(),
-        })?;
-    let nsecs =
-        Nsecs::try_from(mtime_ns.rem_euclid(1_000_000_000)).map_err(|_| CasError::InvalidKey {
-            key: mtime_ns.to_string(),
-            reason: "mtime nanoseconds out of POSIX timespec range".to_string(),
-        })?;
-    let times = Timestamps {
-        last_access: Timespec {
-            tv_sec: 0,
-            tv_nsec: UTIME_OMIT,
-        },
-        last_modification: Timespec {
-            tv_sec: secs,
-            tv_nsec: nsecs,
-        },
-    };
-    utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|errno| io_err(format!("utimensat {}", path.display()), &errno.into()))
-}
-
-#[cfg(not(unix))]
-fn set_path_mtime_nofollow(_path: &Path, _mtime_ns: i128) -> Result<(), CasError> {
-    Ok(())
+    let abs = mtime_ns.unsigned_abs();
+    let secs = u64::try_from(abs / 1_000_000_000)
+        .map_err(|_| CasError::invalid_key(mtime_ns.to_string(), "mtime seconds out of range"))?;
+    let dur = Duration::new(secs, u32::try_from(abs % 1_000_000_000).unwrap_or(0));
+    let time = if mtime_ns >= 0 {
+        UNIX_EPOCH.checked_add(dur)
+    } else {
+        UNIX_EPOCH.checked_sub(dur)
+    }
+    .ok_or_else(|| CasError::invalid_key(mtime_ns.to_string(), "mtime out of SystemTime range"))?;
+    file.set_modified(time).io("set_modified", path)
 }
 
 fn now_unix_ms() -> i64 {
@@ -3333,166 +2940,72 @@ fn now_unix_ms() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
-/// Inspect deterministic keys for a single file or symlink on disk.
 pub(crate) fn inspect_key_of(
     path: &Path,
     logical_path: Option<&str>,
     chunk_size: usize,
 ) -> Result<KeyOfReport, CasError> {
-    if chunk_size == 0 {
-        return Err(CasError::InvalidKey {
-            key: "chunk_size".to_string(),
-            reason: "chunk_size must be greater than zero".to_string(),
-        });
-    }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|error| io_err(format!("lstat {}", path.display()), &error))?;
-    let (canonical_logical, logical_id) = match logical_path {
+    ensure!(
+        chunk_size > 0,
+        CasError::invalid_key("chunk_size", "chunk_size must be greater than zero")
+    );
+    let meta = fs::symlink_metadata(path).io("lstat", path)?;
+    let (logical_path, logical_file_id) = match logical_path {
         Some(rel) => {
-            let canonical = canonicalize_posix_path(rel)?;
-            let id = logical_file_id(&canonical)?;
-            (Some(canonical), Some(id))
+            let c = canonicalize_posix_path(rel)?;
+            let id = logical_file_id(&c)?;
+            (Some(c), Some(id))
         }
         None => (None, None),
     };
-
-    if meta.file_type().is_symlink() {
-        let target_os = fs::read_link(path)
-            .map_err(|error| io_err(format!("read_link {}", path.display()), &error))?;
-        let target = target_os
-            .to_str()
-            .ok_or_else(|| CasError::InvalidPath {
-                path: path.display().to_string(),
-                reason: "symlink target is not valid UTF-8".to_string(),
-            })?
-            .to_string();
-        let sym_key = symlink_blob_key(&target);
-        return Ok(KeyOfReport {
-            schema_version: SCHEMA_VERSION.to_string(),
-            kind: EntryKind::Symlink,
-            size: u64::try_from(target.len()).unwrap_or(u64::MAX),
-            blob_key: None,
-            symlink_blob_key: Some(sym_key),
-            symlink_target: Some(target),
-            chunks: Vec::new(),
-            logical_path: canonical_logical,
-            logical_file_id: logical_id,
-        });
-    }
-
-    if !meta.file_type().is_file() {
-        return Err(CasError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "key-of requires a regular file or symlink".to_string(),
-        });
-    }
-
-    inspect_regular_file_keys(path, chunk_size, canonical_logical, logical_id)
-}
-
-fn inspect_regular_file_keys(
-    path: &Path,
-    chunk_size: usize,
-    canonical_logical: Option<String>,
-    logical_id: Option<String>,
-) -> Result<KeyOfReport, CasError> {
-    let mut file = open_regular_nofollow(path)?;
-    let fd_meta = file
-        .metadata()
-        .map_err(|error| io_err(format!("fstat {}", path.display()), &error))?;
-    if !fd_meta.file_type().is_file() {
-        return Err(CasError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "key-of requires a regular file or symlink".to_string(),
-        });
-    }
-    let expected_size = fd_meta.len();
-    let chunk_limit = u64::try_from(chunk_size).unwrap_or(u64::MAX);
-    if expected_size <= chunk_limit {
-        let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-        file.read_to_end(&mut bytes)
-            .map_err(|error| io_err(format!("read {}", path.display()), &error))?;
-        let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if actual_size != expected_size {
-            return Err(CasError::SizeMismatch {
-                key: path.display().to_string(),
-                expected: expected_size,
-                actual: actual_size,
-                affected_paths: vec![path.display().to_string()],
-            });
-        }
-        let key = blob_key(&bytes);
-        return Ok(KeyOfReport {
-            schema_version: SCHEMA_VERSION.to_string(),
-            kind: EntryKind::Regular,
-            size: actual_size,
-            blob_key: Some(key),
-            symlink_blob_key: None,
-            symlink_target: None,
-            chunks: Vec::new(),
-            logical_path: canonical_logical,
-            logical_file_id: logical_id,
-        });
-    }
-
-    let mut whole_hasher = Sha256::new();
-    whole_hasher.update(DOMAIN_BLOB);
-    whole_hasher.update(expected_size.to_be_bytes());
-    let mut chunks = Vec::new();
-    let mut offset = 0u64;
-    let mut index = 0u32;
-    let mut buf = vec![0u8; chunk_size];
-
-    loop {
-        let n = read_full_chunk(&mut file, &mut buf, path)?;
-        if n == 0 {
-            break;
-        }
-        let slice = &buf[..n];
-        whole_hasher.update(slice);
-        let c_key = chunk_key(slice);
-        let len_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-        chunks.push(ChunkRef {
-            index,
-            offset,
-            length: len_u64,
-            chunk_key: c_key,
-        });
-        offset = offset.saturating_add(len_u64);
-        index = index.saturating_add(1);
-    }
-
-    if offset != expected_size {
-        return Err(CasError::SizeMismatch {
-            key: path.display().to_string(),
-            expected: expected_size,
-            actual: offset,
-            affected_paths: vec![path.display().to_string()],
-        });
-    }
-
-    let whole_key = format!("{PREFIX_BLOB}{}", encode_hex(&whole_hasher.finalize()));
-    Ok(KeyOfReport {
+    let base = KeyOfReport {
         schema_version: SCHEMA_VERSION.to_string(),
         kind: EntryKind::Regular,
-        size: offset,
-        blob_key: Some(whole_key),
+        size: 0,
+        blob_key: None,
         symlink_blob_key: None,
         symlink_target: None,
-        chunks,
-        logical_path: canonical_logical,
-        logical_file_id: logical_id,
+        chunks: Vec::new(),
+        logical_path,
+        logical_file_id,
+    };
+    if meta.file_type().is_symlink() {
+        let target = read_symlink_utf8(path, &path.display().to_string())?;
+        return Ok(KeyOfReport {
+            kind: EntryKind::Symlink,
+            size: u64::try_from(target.len()).unwrap_or(u64::MAX),
+            symlink_blob_key: Some(symlink_blob_key(&target)),
+            symlink_target: Some(target),
+            ..base
+        });
+    }
+    ensure!(
+        meta.file_type().is_file(),
+        CasError::invalid_path(
+            path.display().to_string(),
+            "key-of requires a regular file or symlink"
+        )
+    );
+    let hashed = hash_regular_file(
+        path,
+        chunk_size,
+        "key-of requires a regular file or symlink",
+        |_, _, _| Ok(()),
+    )?;
+    Ok(KeyOfReport {
+        size: hashed.size,
+        blob_key: Some(hashed.whole_key),
+        chunks: hashed.chunks,
+        ..base
     })
 }
 
-/// CLI entrypoint for `spawn backup cas <snapshot|restore|verify|key-of>`.
 pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
     let Some(subcommand) = arguments.first() else {
         return Err(CAS_USAGE.to_string());
     };
     let flags = Flags::parse_with_switches(&arguments[1..], &["json"])
-        .map_err(|error| format!("{error}\n{CAS_USAGE}"))?;
-
+        .map_err(|e| format!("{e}\n{CAS_USAGE}"))?;
     match subcommand.as_str() {
         "snapshot" => cmd_snapshot(&flags),
         "restore" => cmd_restore(&flags),
@@ -3503,177 +3016,153 @@ pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
 }
 
 fn reject_unknown_flags(flags: &Flags, allowed: &[&str]) -> Result<(), String> {
-    for name in flags.names() {
-        if !allowed.contains(&name) {
-            return Err(format!("unknown flag --{name}\n{CAS_USAGE}"));
-        }
+    if let Some(name) = flags.names().into_iter().find(|n| !allowed.contains(n)) {
+        return Err(format!("unknown flag --{name}\n{CAS_USAGE}"));
     }
     Ok(())
 }
 
+fn print_pretty_json(value: &impl Serialize) -> Result<i32, String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
+    );
+    Ok(0)
+}
+
 fn cmd_snapshot(flags: &Flags) -> Result<i32, String> {
     reject_unknown_flags(flags, &["source", "store", "fm-graph", "parent"])?;
-    let source = PathBuf::from(flags.required("source")?);
-    let store_root = PathBuf::from(flags.required("store")?);
-    let fm_graph_opt = match flags.get("fm-graph") {
-        Some(path) => {
-            let bytes = fs::read(&path).map_err(|error| format!("read {path}: {error}"))?;
-            let graph: FmGraphSnapshot = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("parse fm-graph {path}: {error}"))?;
-            Some(graph)
-        }
-        None => None,
-    };
-    let parent = flags.get("parent");
-
-    let store = CasStore::open(&store_root).map_err(|error| error.to_string())?;
-    // First, so what a killed earlier run left is reclaimed whether or not
-    // this snapshot succeeds; this run's own staging files are removed by
-    // their guards on every return.
-    if let Err(error) = store.sweep_staging() {
-        eprintln!("spawn backup cas: staging sweep: {error}");
+    let (source, store_root) = (
+        PathBuf::from(flags.required("source")?),
+        PathBuf::from(flags.required("store")?),
+    );
+    let fm_graph_opt = flags
+        .get("fm-graph")
+        .map(|p| {
+            let bytes = fs::read(&p).map_err(|e| format!("read {p}: {e}"))?;
+            serde_json::from_slice::<FmGraphSnapshot>(&bytes)
+                .map_err(|e| format!("parse fm-graph {p}: {e}"))
+        })
+        .transpose()?;
+    let store = CasStore::open(&store_root).map_err(|e| e.to_string())?;
+    if let Err(e) = store.sweep_staging() {
+        eprintln!("spawn backup cas: staging sweep: {e}");
     }
-    let summary = store
-        .create_snapshot(&source, fm_graph_opt.as_ref(), parent.as_deref())
-        .map_err(|error| error.to_string())?;
-
+    let s = store
+        .create_snapshot(
+            &source,
+            fm_graph_opt.as_ref(),
+            flags.get("parent").as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
     if flags.switch("json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?
-        );
-    } else {
-        println!("snapshot_key: {}", summary.snapshot_key);
-        if let Some(fg) = &summary.fm_graph_key {
-            println!("fm_graph_key: {fg}");
-        }
-        println!(
-            "entries: {} bytes: {} blobs: +{} ({} dedup) chunks: +{} ({} dedup) renamed: {}",
-            summary.entry_count,
-            summary.total_bytes,
-            summary.blobs_written,
-            summary.blobs_deduplicated,
-            summary.chunks_written,
-            summary.chunks_deduplicated,
-            summary.renamed_count
-        );
+        return print_pretty_json(&s);
     }
+    println!("snapshot_key: {}", s.snapshot_key);
+    if let Some(fg) = &s.fm_graph_key {
+        println!("fm_graph_key: {fg}");
+    }
+    println!(
+        "entries: {} bytes: {} blobs: +{} ({} dedup) chunks: +{} ({} dedup) renamed: {}",
+        s.entry_count,
+        s.total_bytes,
+        s.blobs_written,
+        s.blobs_deduplicated,
+        s.chunks_written,
+        s.chunks_deduplicated,
+        s.renamed_count
+    );
     Ok(0)
 }
 
 fn cmd_restore(flags: &Flags) -> Result<i32, String> {
     reject_unknown_flags(flags, &["store", "snapshot", "into", "restore-fm"])?;
-    let store_root = PathBuf::from(flags.required("store")?);
-    let snap_key = flags.required("snapshot")?;
-    let into_dir = PathBuf::from(flags.required("into")?);
+    let store = CasStore::open_read_only(Path::new(&flags.required("store")?));
     let restore_fm = flags.get("restore-fm").map(PathBuf::from);
-
-    let store = CasStore::open_read_only(&store_root);
-    let summary = store
-        .restore_snapshot(&snap_key, &into_dir, restore_fm.as_deref())
-        .map_err(|error| error.to_string())?;
-
+    let s = store
+        .restore_snapshot(
+            &flags.required("snapshot")?,
+            Path::new(&flags.required("into")?),
+            restore_fm.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
     if flags.switch("json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?
-        );
-    } else {
-        println!(
-            "restored {} ({} entries) into {}",
-            summary.snapshot_key, summary.entries_restored, summary.into
-        );
-        if let Some(fm_path) = &summary.fm_graph_restored_to {
-            println!("fm_graph_restored_to: {fm_path}");
-        }
+        return print_pretty_json(&s);
+    }
+    println!(
+        "restored {} ({} entries) into {}",
+        s.snapshot_key, s.entries_restored, s.into
+    );
+    if let Some(fm) = &s.fm_graph_restored_to {
+        println!("fm_graph_restored_to: {fm}");
     }
     Ok(0)
 }
 
+#[derive(Serialize)]
+struct VerifyJson<'a> {
+    verified: bool,
+    #[serde(flatten)]
+    summary: &'a VerifySummary,
+}
+
 fn cmd_verify(flags: &Flags) -> Result<i32, String> {
     reject_unknown_flags(flags, &["store", "snapshot"])?;
-    let store_root = PathBuf::from(flags.required("store")?);
-    let snap_key = flags.required("snapshot")?;
-
-    let store = CasStore::open_read_only(&store_root);
-    let summary = store
-        .verify_snapshot(&snap_key)
-        .map_err(|error| error.to_string())?;
-
+    let store = CasStore::open_read_only(Path::new(&flags.required("store")?));
+    let s = store
+        .verify_snapshot(&flags.required("snapshot")?)
+        .map_err(|e| e.to_string())?;
     if flags.switch("json") {
-        let payload = json!({
-            "verified": true,
-            "schema_version": summary.schema_version,
-            "snapshot_key": summary.snapshot_key,
-            "fm_graph_key": summary.fm_graph_key,
-            "entries_verified": summary.entries_verified,
-            "blobs_verified": summary.blobs_verified,
-            "chunks_verified": summary.chunks_verified,
-            "symlinks_verified": summary.symlinks_verified,
-            "features_verified": summary.features_verified,
+        return print_pretty_json(&VerifyJson {
+            verified: true,
+            summary: &s,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())?
-        );
-    } else {
-        println!(
-            "verified {} (entries: {}, blobs: {}, chunks: {}, symlinks: {}, features: {})",
-            summary.snapshot_key,
-            summary.entries_verified,
-            summary.blobs_verified,
-            summary.chunks_verified,
-            summary.symlinks_verified,
-            summary.features_verified
-        );
     }
+    println!(
+        "verified {} (entries: {}, blobs: {}, chunks: {}, symlinks: {}, features: {})",
+        s.snapshot_key,
+        s.entries_verified,
+        s.blobs_verified,
+        s.chunks_verified,
+        s.symlinks_verified,
+        s.features_verified
+    );
     Ok(0)
 }
 
 fn cmd_key_of(flags: &Flags) -> Result<i32, String> {
     reject_unknown_flags(flags, &["file", "logical-path"])?;
-    let file_path = PathBuf::from(flags.required("file")?);
-    let logical_path = flags.get("logical-path");
-
-    let report = inspect_key_of(&file_path, logical_path.as_deref(), DEFAULT_CHUNK_SIZE)
-        .map_err(|error| error.to_string())?;
-
+    let r = inspect_key_of(
+        Path::new(&flags.required("file")?),
+        flags.get("logical-path").as_deref(),
+        DEFAULT_CHUNK_SIZE,
+    )
+    .map_err(|e| e.to_string())?;
     if flags.switch("json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
-        );
-    } else {
-        if let Some(key) = &report.blob_key {
-            println!("blob_key: {key}");
-        }
-        if let Some(key) = &report.symlink_blob_key {
-            println!("symlink_blob_key: {key}");
-        }
-        if let Some(id) = &report.logical_file_id {
-            println!("logical_file_id: {id}");
-        }
-        println!("size: {}", report.size);
+        return print_pretty_json(&r);
     }
+    for (label, val) in [
+        ("blob_key", &r.blob_key),
+        ("symlink_blob_key", &r.symlink_blob_key),
+        ("logical_file_id", &r.logical_file_id),
+    ] {
+        if let Some(v) = val {
+            println!("{label}: {v}");
+        }
+    }
+    println!("size: {}", r.size);
     Ok(0)
 }
 
-/// A scratch directory `<parent>/spawn-<label>-<pid>-<seq>` for one D6
-/// export, removed when dropped. It holds an exclusive advisory lock on its
-/// [`EXPORT_LOCK`] for its whole life, so a process killed before its drop
-/// (an OOM kill on a small host) leaves a directory the next export can
-/// tell from a live one ([`reclaim_stale_exports`]).
+const EXPORT_LOCK: &str = ".spawn-export.lock";
+
 struct TempExportDir {
     path: PathBuf,
     _lock: File,
 }
 
-/// The lock file inside a [`TempExportDir`].
-const EXPORT_LOCK: &str = ".spawn-export.lock";
-
 impl TempExportDir {
     fn create(parent: Option<&Path>, label: &str) -> Result<Self, String> {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let base = parent.map_or_else(std::env::temp_dir, Path::to_path_buf);
         let reclaim = reclaim_stale_exports(&base, label);
         if reclaim.removed > 0 {
@@ -3686,15 +3175,18 @@ impl TempExportDir {
         for error in &reclaim.errors {
             eprintln!("spawn backup: stale D6 export dir: {error}");
         }
-        let path = base.join(format!("spawn-{label}-{}-{seq}", std::process::id()));
+        let path = base.join(format!(
+            "spawn-{label}-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).map_err(|error| {
-            format!("create temporary D6 export dir {}: {error}", path.display())
-        })?;
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("create temporary D6 export dir {}: {e}", path.display()))?;
         let lock_path = path.join(EXPORT_LOCK);
         let lock = File::create(&lock_path)
-            .and_then(|file| file.lock().map(|()| file))
-            .map_err(|error| format!("lock {}: {error}", lock_path.display()))?;
+            .and_then(|f| f.lock().map(|()| f))
+            .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
         Ok(Self { path, _lock: lock })
     }
 }
@@ -3705,307 +3197,100 @@ impl Drop for TempExportDir {
     }
 }
 
-/// What [`reclaim_stale_exports`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Reclaimed {
     removed: usize,
     errors: Vec<String>,
 }
 
-/// Remove the [`TempExportDir`]s of `label` under `base` that no process
-/// owns any more. A directory is taken only when every one of these holds,
-/// so an active export is never touched: its name is
-/// `spawn-<label>-<pid>-<seq>`; it is a real directory (a symlink is never
-/// followed) owned by this user; its `<pid>` runs no process here; and its
-/// [`EXPORT_LOCK`], when it has one, is held by nobody (a live export in
-/// another PID namespace sharing `base` still holds it). Off Unix nothing is
-/// taken: liveness cannot be told there.
 fn reclaim_stale_exports(base: &Path, label: &str) -> Reclaimed {
     let mut reclaimed = Reclaimed::default();
-    if !cfg!(unix) {
-        return reclaimed;
-    }
-    let Ok(entries) = fs::read_dir(base) else {
+    let Ok(entries) = (cfg!(unix))
+        .then(|| fs::read_dir(base))
+        .transpose()
+        .ok()
+        .flatten()
+        .ok_or(())
+    else {
         return reclaimed;
     };
     let prefix = format!("spawn-{label}-");
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        let Some(pid) = name
+        let Some(pid) = entry
+            .file_name()
             .to_str()
-            .and_then(|name| name.strip_prefix(&prefix))
-            .and_then(|rest| rest.split_once('-'))
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|r| r.split_once('-'))
             .filter(|(_, seq)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|(pid, _)| pid.parse::<u32>().ok())
         else {
             continue;
         };
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_dir() || !owned_by_me(&meta) || is_process_alive(pid) {
-            continue;
-        }
-        if let Ok(lock) = File::open(path.join(EXPORT_LOCK))
-            && lock.try_lock().is_err()
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && sys::owned_by_me(&m))
+            || sys::is_process_alive(pid)
+            || File::open(path.join(EXPORT_LOCK)).is_ok_and(|f| f.try_lock().is_err())
         {
             continue;
         }
         match fs::remove_dir_all(&path) {
             Ok(()) => reclaimed.removed += 1,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => reclaimed
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => reclaimed
                 .errors
-                .push(format!("remove {}: {error}", path.display())),
+                .push(format!("remove {}: {e}", path.display())),
         }
     }
     reclaimed
 }
 
-#[cfg(unix)]
-fn owned_by_me(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.uid() == rustix::process::geteuid().as_raw()
-}
-
-#[cfg(not(unix))]
-fn owned_by_me(_meta: &fs::Metadata) -> bool {
-    false
-}
-
+/// Read-only view over [`crate::sources::BorrowedPgRefLedger`] for backup export.
 struct BorrowedPgRefLedger<'a>(&'a spawn_postgres::PostgresStore);
 
-fn pg_kind_to_d6(kind: spawn_postgres::RefKind) -> spawn_host::D6RefKind {
-    match kind {
-        spawn_postgres::RefKind::Main => spawn_host::D6RefKind::Main,
-        spawn_postgres::RefKind::Branch => spawn_host::D6RefKind::Branch,
-        spawn_postgres::RefKind::Wip => spawn_host::D6RefKind::Wip,
-        spawn_postgres::RefKind::Tag => spawn_host::D6RefKind::Tag,
+impl BorrowedPgRefLedger<'_> {
+    fn inner(&self) -> crate::sources::BorrowedPgRefLedger<'_> {
+        crate::sources::BorrowedPgRefLedger::new(self.0)
     }
-}
-
-fn pg_snapshot_to_ledger(
-    row: spawn_postgres::SnapshotRow,
-) -> Result<spawn_host::LedgerSnapshot, spawn_host::D6StoreError> {
-    let parents = row
-        .parents
-        .iter()
-        .map(|parent| spawn_cas::Digest::parse(parent))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(spawn_host::LedgerSnapshot {
-        id: spawn_cas::Digest::parse(&row.id)?,
-        git_oid: spawn_cas::GitOid::parse_hex(&row.git_oid)?,
-        tree: spawn_cas::Digest::parse(&row.tree)?,
-        parents,
-        project: row.project,
-        created_at_ms: row.created_at_ms,
-    })
-}
-
-impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
-    fn record_snapshot(
-        &self,
-        _id: &spawn_cas::Digest,
-        _git_oid: &spawn_cas::GitOid,
-        _tree: &spawn_cas::Digest,
-        _parents: &[spawn_cas::Digest],
-        _project: &str,
-        _created_at_ms: i64,
-    ) -> Result<spawn_cas::Digest, spawn_host::D6StoreError> {
+    fn ro<T>() -> Result<T, spawn_host::D6StoreError> {
         Err(spawn_host::D6StoreError::Ledger(
-            "backup export ledger is read-only".to_string(),
-        ))
-    }
-
-    fn record_snapshots(
-        &self,
-        _rows: &[spawn_host::SnapshotRecord],
-    ) -> Result<Vec<spawn_cas::Digest>, spawn_host::D6StoreError> {
-        Err(spawn_host::D6StoreError::Ledger(
-            "backup export ledger is read-only".to_string(),
-        ))
-    }
-
-    fn get_snapshot(
-        &self,
-        id: &spawn_cas::Digest,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-        self.0
-            .get_snapshot(&id.to_string())
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .map(pg_snapshot_to_ledger)
-            .transpose()
-    }
-
-    fn get_snapshot_by_oid(
-        &self,
-        git_oid: &spawn_cas::GitOid,
-    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
-        self.0
-            .get_snapshot_by_oid(&git_oid.to_hex())
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .map(pg_snapshot_to_ledger)
-            .transpose()
-    }
-
-    fn recorded_snapshots(
-        &self,
-        git_oids: &[spawn_cas::GitOid],
-    ) -> Result<
-        std::collections::HashMap<spawn_cas::GitOid, spawn_host::LedgerSnapshot>,
-        spawn_host::D6StoreError,
-    > {
-        let oids: Vec<String> = git_oids.iter().map(spawn_cas::GitOid::to_hex).collect();
-        self.0
-            .snapshots_by_oids(&oids)
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .into_iter()
-            .map(|row| {
-                let oid = spawn_cas::GitOid::parse_hex(&row.git_oid)?;
-                Ok((oid, pg_snapshot_to_ledger(row)?))
-            })
-            .collect()
-    }
-
-    fn snapshots_by_ids(
-        &self,
-        ids: &[spawn_cas::Digest],
-    ) -> Result<
-        std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
-        spawn_host::D6StoreError,
-    > {
-        let ids: Vec<String> = ids.iter().map(spawn_cas::Digest::to_string).collect();
-        self.0
-            .snapshots_by_ids(&ids)
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .into_iter()
-            .map(|row| {
-                Ok((
-                    spawn_cas::Digest::parse(&row.id)?,
-                    pg_snapshot_to_ledger(row)?,
-                ))
-            })
-            .collect()
-    }
-
-    fn snapshot_reaches(
-        &self,
-        roots: &[spawn_cas::Digest],
-        target: &spawn_cas::Digest,
-    ) -> Result<bool, spawn_host::D6StoreError> {
-        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
-        self.0
-            .snapshot_reaches(&roots, &target.to_string())
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
-    }
-
-    fn reachable_snapshots(
-        &self,
-        roots: &[spawn_cas::Digest],
-    ) -> Result<std::collections::HashSet<spawn_cas::Digest>, spawn_host::D6StoreError> {
-        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
-        self.0
-            .reachable_snapshots(&roots)
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .into_iter()
-            .map(|id| {
-                spawn_cas::Digest::parse(&id)
-                    .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
-            })
-            .collect()
-    }
-
-    fn reachable_snapshot_rows(
-        &self,
-        roots: &[spawn_cas::Digest],
-    ) -> Result<
-        std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
-        spawn_host::D6StoreError,
-    > {
-        let roots: Vec<String> = roots.iter().map(spawn_cas::Digest::to_string).collect();
-        self.0
-            .reachable_snapshot_rows(&roots)
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
-            .into_iter()
-            .map(|row| {
-                Ok((
-                    spawn_cas::Digest::parse(&row.id)?,
-                    pg_snapshot_to_ledger(row)?,
-                ))
-            })
-            .collect()
-    }
-
-    fn cas_ref(
-        &self,
-        _project: &str,
-        _name: &str,
-        _kind: spawn_host::D6RefKind,
-        _expected: Option<&spawn_cas::Digest>,
-        _new_snapshot: &spawn_cas::Digest,
-        _reason: &str,
-    ) -> Result<u64, spawn_host::D6StoreError> {
-        Err(spawn_host::D6StoreError::Ledger(
-            "backup export ledger is read-only".to_string(),
-        ))
-    }
-
-    fn land_main_ref(
-        &self,
-        _project: &str,
-        _name: &str,
-        _expected_base: Option<&spawn_cas::Digest>,
-        _new_snapshot: &spawn_cas::Digest,
-        _task_id: Option<i64>,
-        _reason: &str,
-    ) -> Result<u64, spawn_host::D6StoreError> {
-        Err(spawn_host::D6StoreError::Ledger(
-            "backup export ledger is read-only".to_string(),
-        ))
-    }
-
-    fn list_refs(
-        &self,
-        project: Option<&str>,
-    ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
-        let rows = self
-            .0
-            .list_refs(project)
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(spawn_host::LedgerRef {
-                    project: row.project,
-                    name: row.name,
-                    kind: pg_kind_to_d6(row.kind),
-                    snapshot: spawn_cas::Digest::parse(&row.snapshot)?,
-                    updated_at_ms: row.updated_at_ms,
-                })
-            })
-            .collect()
-    }
-
-    fn list_projects(&self) -> Result<Vec<String>, spawn_host::D6StoreError> {
-        self.0
-            .list_d6_projects()
-            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))
-    }
-
-    fn retire_project_refs(
-        &self,
-        _project: &str,
-        _reason: &str,
-    ) -> Result<usize, spawn_host::D6StoreError> {
-        Err(spawn_host::D6StoreError::Ledger(
-            "backup export ledger is read-only".to_string(),
+            "backup export ledger is read-only".into(),
         ))
     }
 }
 
-/// Prepared repository path ready for `heads_of` / `git bundle create` / live
-/// restore-drill comparison, backed either directly by the on-disk Git source
-/// or by a temporary `GitBorderAdapter::export_project` materialization in D6 mode.
+macro_rules! ro_ledger_methods {
+    (
+        ro: [ $( $rfn:ident ( $($rty:ty),* ) -> $rret:ty ),* $(,)? ]
+        fwd: [ $( $ffn:ident ( $($farg:ident : $fty:ty),* ) -> $fret:ty ),* $(,)? ]
+    ) => {
+        impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
+            $( fn $rfn(&self, $(_: $rty),*) -> Result<$rret, spawn_host::D6StoreError> { Self::ro() } )*
+            $( fn $ffn(&self, $($farg: $fty),*) -> Result<$fret, spawn_host::D6StoreError> { self.inner().$ffn($($farg),*) } )*
+        }
+    };
+}
+
+ro_ledger_methods! {
+    ro: [
+        record_snapshot(&spawn_cas::Digest, &spawn_cas::GitOid, &spawn_cas::Digest, &[spawn_cas::Digest], &str, i64) -> spawn_cas::Digest,
+        record_snapshots(&[spawn_host::SnapshotRecord]) -> Vec<spawn_cas::Digest>,
+        cas_ref(&str, &str, spawn_host::D6RefKind, Option<&spawn_cas::Digest>, &spawn_cas::Digest, &str) -> u64,
+        land_main_ref(&str, &str, Option<&spawn_cas::Digest>, &spawn_cas::Digest, Option<i64>, &str) -> u64,
+        retire_project_refs(&str, &str) -> usize,
+    ]
+    fwd: [
+        get_snapshot(id: &spawn_cas::Digest) -> Option<spawn_host::LedgerSnapshot>,
+        get_snapshot_by_oid(git_oid: &spawn_cas::GitOid) -> Option<spawn_host::LedgerSnapshot>,
+        recorded_snapshots(git_oids: &[spawn_cas::GitOid]) -> std::collections::HashMap<spawn_cas::GitOid, spawn_host::LedgerSnapshot>,
+        snapshots_by_ids(ids: &[spawn_cas::Digest]) -> std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
+        snapshot_reaches(roots: &[spawn_cas::Digest], target: &spawn_cas::Digest) -> bool,
+        reachable_snapshots(roots: &[spawn_cas::Digest]) -> std::collections::HashSet<spawn_cas::Digest>,
+        reachable_snapshot_rows(roots: &[spawn_cas::Digest]) -> std::collections::HashMap<spawn_cas::Digest, spawn_host::LedgerSnapshot>,
+        list_refs(project: Option<&str>) -> Vec<spawn_host::LedgerRef>,
+        list_projects() -> Vec<String>,
+    ]
+}
+
 pub(super) struct PreparedBundleSource {
     git_dir: String,
     d6_exported: bool,
@@ -4016,30 +3301,28 @@ impl PreparedBundleSource {
     pub(super) fn git_dir(&self) -> &str {
         &self.git_dir
     }
-
     pub(super) const fn is_d6(&self) -> bool {
         self.d6_exported
     }
 }
 
-fn push_unique_candidate(candidates: &mut Vec<String>, value: &str) {
+fn push_unique(candidates: &mut Vec<String>, value: &str) {
     if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
         candidates.push(value.to_string());
     }
 }
 
 fn push_path_candidates(candidates: &mut Vec<String>, path: &Path) {
-    push_unique_candidate(candidates, &path.to_string_lossy());
+    push_unique(candidates, &path.to_string_lossy());
     if let Ok(canonical) = fs::canonicalize(path) {
-        push_unique_candidate(candidates, &canonical.to_string_lossy());
+        push_unique(candidates, &canonical.to_string_lossy());
     }
 }
 
 fn d6_source_project_candidates(root: &Path, source: &str) -> Vec<String> {
     let mut candidates = Vec::new();
-    push_unique_candidate(&mut candidates, source);
-    let trimmed = source.trim_end_matches('/');
-    push_unique_candidate(&mut candidates, trimmed);
+    push_unique(&mut candidates, source);
+    push_unique(&mut candidates, source.trim_end_matches('/'));
     if source.starts_with('/') && !source.contains("://") {
         let src_path = Path::new(source);
         push_path_candidates(&mut candidates, src_path);
@@ -4062,13 +3345,13 @@ fn find_live_non_wip_d6_project(
     for project in d6_source_project_candidates(root, source) {
         let rows = store
             .list_refs(Some(&project))
-            .map_err(|error| format!("list D6 refs for {project}: {error}"))?;
-        let live_non_wip = rows
+            .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
+        let live = rows
             .iter()
-            .filter(|row| !matches!(row.kind, spawn_postgres::RefKind::Wip))
+            .filter(|r| !matches!(r.kind, spawn_postgres::RefKind::Wip))
             .count();
-        if live_non_wip > 0 {
-            return Ok(Some((project, live_non_wip)));
+        if live > 0 {
+            return Ok(Some((project, live)));
         }
     }
     Ok(None)
@@ -4088,7 +3371,6 @@ fn prepare_source_for_bundle_with_cas(
             _scratch: None,
         });
     };
-
     let cas_dir = match cas_dir_override {
         Some(dir) => dir.to_path_buf(),
         None => crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root),
@@ -4099,17 +3381,16 @@ fn prepare_source_for_bundle_with_cas(
             cas_dir.display()
         ));
     }
-
     let cas = spawn_host::CasMerkleStore::open(&cas_dir)
-        .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
+        .map_err(|e| format!("open D6 CAS store at {}: {e}", cas_dir.display()))?;
     let scratch = TempExportDir::create(export_parent, "backup-d6-export")?;
     let export_dir = scratch.path.join("repo.git");
     let ledger = BorrowedPgRefLedger(store);
     spawn_host::GitBorderAdapter::new()
         .export_project(&cas, &ledger, &project, &export_dir)
-        .map_err(|error| {
+        .map_err(|e| {
             format!(
-                "export D6 project {project} from CAS at {} via Git border adapter: {error}",
+                "export D6 project {project} from CAS at {} via Git border adapter: {e}",
                 cas_dir.display()
             )
         })?;
@@ -4120,11 +3401,6 @@ fn prepare_source_for_bundle_with_cas(
     })
 }
 
-/// Prepare `source` for Git-based bundling or live drill comparison: when
-/// Postgres holds live non-WIP D6 refs for `source`, materialize a scratch bare
-/// repository via [`spawn_host::GitBorderAdapter::export_project`] from CAS,
-/// failing closed if CAS is missing or cannot be exported; otherwise pass `source`
-/// through unchanged for Git mode.
 pub(super) fn prepare_source_for_bundle(
     store: &spawn_postgres::PostgresStore,
     root: &Path,

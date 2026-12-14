@@ -4,17 +4,18 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
+# shellcheck source=deploy/test-common.sh
+. "$repo/deploy/test-common.sh"
 module=$here/secret-values.py
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/test-secret-values.XXXXXX")
 case $scratch in "$HOME"|"$HOME"/.config*|/run/keep*) echo "refusing scratch $scratch"; exit 2 ;; esac
-trap 'python3 -I -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$scratch"' EXIT
+trap 'rm_tree "$scratch"' EXIT
 
-fails=0
 set +e; out=$(python3 -I "$module" 2>&1); st=$?; set -e
-if [ "$st" = 2 ] && [[ $out == *"is a module"* ]]; then echo "ok   run as a command: exit 2, it is a module"
-else echo "FAIL run as a command ($st)"; fails=1; fi
+if [ "$st" = 2 ] && [[ $out == *"is a module"* ]]; then pass "run as a command: exit 2, it is a module"
+else fail "run as a command ($st)"; fi
 
-python3 -I -B - "$module" "$scratch" "$repo/scripts/keep/credentials.manifest" <<'PY' || fails=$((fails + 1))
+python3 -I -B - "$module" "$scratch" "$repo/scripts/keep/credentials.manifest" <<'PY' || failures=$((failures + 1))
 import importlib.util, os, shutil, sys
 
 module, scratch, manifest = sys.argv[1:4]
@@ -78,7 +79,12 @@ case("read_named tags Keep path", sv.read_named(home, root)[0].get(KV) == {KEEP}
 wh = sv.locate(home, root)
 pl = [e for e in wh["entries"] if e["path"] == os.path.join(root, KEEP.lstrip("/"))]
 case("locate() spans Keep & accepts plain without value leak", len(pl) == 1 and pl[0]["span"] == [0, len(KV)] and os.path.join(home, PLAIN) in wh["accepted_paths"] and KV not in repr(wh))
-case("WHOLE_ABSOLUTE & MOVED_TO_KEEP shape", sv.WHOLE_ABSOLUTE[-len(sv.KEEP):] == [sv.KEEP_DIR + "/" + k for k in sv.KEEP] and sv.MOVED_TO_KEEP == {r: sv.KEEP_DIR + "/" + k for k, r in sv.KEEP.items() if r} and callable(sv.credential_name))
+case(
+    "WHOLE_ABSOLUTE & MOVED_TO_KEEP shape",
+    sv.WHOLE_ABSOLUTE[-len(sv.KEEP):] == [sv.KEEP_DIR + "/" + k for k in sv.KEEP]
+    and sv.MOVED_TO_KEEP == {r: sv.KEEP_DIR + "/" + k for k, r in sv.KEEP.items() if r}
+    and callable(sv.credential_name),
+)
 
 # DeepSeek KEEP pair
 setup(keep=KV); w(os.path.join(root, DS_K.lstrip("/")), DS_KV)
@@ -128,8 +134,19 @@ w(os.path.join(home, BK_P), "syn-bk-leg-0214\n")
 v, m, _, a = sv.read(home, root)
 case("K2b both present reads Keep + legacy", m == [] and not set(K2B_P) & set(a) and all(l in v and k in v for _, _, l, _, k in K2B.values()) and {BK_K1, BK_K2} <= v)
 fleet(); wh = sv.locate(home, root); srcs = {s["path"] for s in wh["sources"]}
-case("K2b locate() places Keep files & leaks no values", all(os.path.join(root, k.lstrip("/")) in srcs for k in K2B_K) and all(os.path.join(home, r) in wh["accepted_paths"] for r in K2B_P) and all(k not in repr(wh) for *_, k in K2B.values()) and BK_K1 not in repr(wh))
-case("K2b static lists under KEEP_DIR", all(p.startswith(sv.KEEP_DIR + "/") for ps in list(sv.KEEP_STATIC_KV.values()) + list(sv.KEEP_STATIC_WHOLE.values()) for p in ps) and set(sv.KEEP_STATIC_KV) <= set(sv.KV) and set(sv.KEEP_STATIC_WHOLE) <= set(sv.WHOLE))
+case(
+    "K2b locate() places Keep files & leaks no values",
+    all(os.path.join(root, k.lstrip("/")) in srcs for k in K2B_K)
+    and all(os.path.join(home, r) in wh["accepted_paths"] for r in K2B_P)
+    and all(k not in repr(wh) for *_, k in K2B.values())
+    and BK_K1 not in repr(wh),
+)
+case(
+    "K2b static lists under KEEP_DIR",
+    all(p.startswith(sv.KEEP_DIR + "/") for ps in list(sv.KEEP_STATIC_KV.values()) + list(sv.KEEP_STATIC_WHOLE.values()) for p in ps)
+    and set(sv.KEEP_STATIC_KV) <= set(sv.KV)
+    and set(sv.KEEP_STATIC_WHOLE) <= set(sv.WHOLE),
+)
 
 # NOT_SECRET + manifest parity
 setup(keep=KV); w(os.path.join(home, ".local/share/spawn-rsi/spawn.env"), "SPAWN_WORKSPACE_BACKEND=syn-eng-3\nSPAWN_SYNTHETIC_OTHER=syn-oth-4\n")
@@ -143,14 +160,13 @@ PY
 
 emitter=$here/emit-locations.py
 if [ -f "$emitter" ] && emit_out=$(python3 -I -B "$emitter" --home "$scratch/home" --root "$scratch/root" 2>&1); then
-  python3 -I -B - "$emit_out" <<'PY' || fails=$((fails + 1))
+  python3 -I -B - "$emit_out" <<'PY' && passed=$((passed + 1)) || failures=$((failures + 1))
 import json, sys
 d = json.loads(sys.argv[1])
 assert all(k in d for k in ("sources", "entries", "accepted_paths", "watch", "probe"))
 assert "synthetic-keep-value-0001" not in sys.argv[1] and "synthetic-plain-value-0002" not in sys.argv[1]
 print("ok   emit-locations.py prints metadata/spans JSON without values")
 PY
-else echo "FAIL emit-locations.py"; fails=$((fails + 1)); fi
+else fail "emit-locations.py"; fi
 
-echo "$fails failed"
-[ "$fails" -eq 0 ]
+finish_suite test-secret-values

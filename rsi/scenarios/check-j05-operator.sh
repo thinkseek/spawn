@@ -112,7 +112,7 @@ assert_counts() { # <cmds> <events> <label>
     assert_eq "$(scalar 'select count(*) from spawn_events')" "$2" "$3 events"
 }
 assert_empty_store() { assert_counts 0 0 "$1"; }
-spawn_ok() { capture "$SPAWN_BIN" "$@"; [ "$status" -eq 0 ] || harness "spawn $*: exit $status: $(err)"; }
+spawn_ok() { bb_must_spawn "$@"; }
 doctor_run() { # <label> <jq_expr> [env_args...]
     dr_label=$1 dr_jq=$2
     shift 2
@@ -127,15 +127,7 @@ assert_no_leak() {
         ! printf '%s\n%s\n' "$(out)" "$(err)" | grep -qF "$leaked" || fail "doctor --json leaked synthetic credential marker $leaked"
     done
 }
-poll_http() { # <url> <out-file> -> sets code
-    code="" i=0
-    while [ "$i" -lt 50 ]; do
-        i=$((i + 1))
-        code=$(curl -s -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || code=""
-        [ -n "$code" ] && [ "$code" != 000 ] && break
-        sleep 0.1
-    done
-}
+poll_http() { bb_poll_http "$1" "$2"; }
 check_http() { # <label> <want_code> <url> <out-file> [curl-args...]
     ch_label=$1 ch_want=$2 ch_url=$3 ch_out=$4
     shift 4

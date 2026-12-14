@@ -54,7 +54,10 @@ function harness(over: Partial<AgentAttachPorts> = {}) {
   const tickets: string[] = [];
   const ports: AgentAttachPorts = {
     location: { protocol: "http:", host: "console.test" },
-    mintTicket: async (address) => { tickets.push(address); return { ticket: `ticket-${tickets.length}`, subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30 }; },
+    mintTicket: async (address) => {
+      tickets.push(address);
+      return { ticket: `ticket-${tickets.length}`, subprotocol: ATTACH_WS_PROTOCOL, protocol: "spawn-attach-ticket", mode: "observe", expires_in_secs: 30 };
+    },
     createWebSocket: (u, p) => new FakeWS(u, p),
     setTimer: timers.setTimer, clearTimer: timers.clearTimer, random: () => 0,
     isDocumentHidden: () => hidden.v,

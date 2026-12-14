@@ -42,12 +42,15 @@ import {
 const pkcs8Dir = new URL("./fixtures/pkcs8-ed25519-v2/", import.meta.url);
 const e2eDir = new URL("./fixtures/spawn-e2e-v2/", import.meta.url);
 const canonicalTestdataDir = new URL("../../crates/spawn-node-proto/testdata/", import.meta.url);
-
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 const readBytes = (dir: URL, name: string): Uint8Array =>
   new Uint8Array(readFileSync(new URL(name, dir)));
-
 const readJson = <T>(dir: URL, name: string): T =>
   JSON.parse(readFileSync(new URL(name, dir), "utf8")) as T;
+const isE2ECode = (code: string) => (err: unknown) => err instanceof E2EError && err.code === code;
+const rejectsCode = (fn: () => Promise<unknown>, code: string, msg?: string) =>
+  assert.rejects(fn, isE2ECode(code), msg);
 
 interface Pkcs8Vectors {
   schema: string;
@@ -64,11 +67,6 @@ interface Pkcs8Vectors {
     der_b64u: string;
     sha256_hex: string;
   }>;
-}
-
-interface Pkcs8Reject {
-  case: string;
-  der_b64u: string;
 }
 
 interface E2EVectors {
@@ -111,7 +109,7 @@ test("pkcs8-ed25519-v2 golden fixtures (v1, v2_ring, v2_rfc8410, SPKI) import an
   assert.equal(vec.schema, "pkcs8-ed25519-v2");
 
   const seed = hexToBytes(vec.seed_hex);
-  const message = new TextEncoder().encode(vec.message);
+  const message = enc.encode(vec.message);
   const spkiFile = readBytes(pkcs8Dir, "key.spki.der");
   assert.equal(encodeBase64Url(spkiFile), vec.spki_der_b64u);
   const rawPubFromSpki = parseEd25519Spki(spkiFile);
@@ -153,25 +151,16 @@ test("pkcs8-ed25519-v2 golden fixtures (v1, v2_ring, v2_rfc8410, SPKI) import an
 });
 
 test("pkcs8-ed25519-v2 rejects all malformed DER fixtures and mismatched embedded public keys", async () => {
-  const rejects = readJson<Pkcs8Reject[]>(pkcs8Dir, "reject.json");
+  const rejects = readJson<Array<{ case: string; der_b64u: string }>>(pkcs8Dir, "reject.json");
   assert.ok(rejects.length >= 4);
   for (const item of rejects) {
     const der = decodeBase64Url(item.der_b64u);
-    await assert.rejects(
-      () => importEd25519Pkcs8(der),
-      (err: unknown) => err instanceof E2EError && err.code === "invalid_pkcs8",
-      `expected invalid_pkcs8 rejection for ${item.case}`,
-    );
+    await rejectsCode(() => importEd25519Pkcs8(der), "invalid_pkcs8", item.case);
   }
-
   for (const name of ["key.v2-ring.der", "key.v2-rfc8410.der"]) {
     const mutated = readBytes(pkcs8Dir, name);
     mutated[mutated.length - 1]! ^= 0x01;
-    await assert.rejects(
-      () => importEd25519Pkcs8(mutated),
-      (err: unknown) => err instanceof E2EError && err.code === "invalid_pkcs8",
-      `expected embedded pubkey mismatch rejection for ${name}`,
-    );
+    await rejectsCode(() => importEd25519Pkcs8(mutated), "invalid_pkcs8", name);
   }
 });
 
@@ -213,7 +202,7 @@ test("spawn-e2e-v2 golden request and reply vectors match WebCrypto byte-for-byt
     epoch: vec.request_envelope.epoch,
     channelId: vec.request_envelope.channel_id,
     atMs: vec.request_envelope.at_ms,
-    plaintext: new TextEncoder().encode(vec.request_plaintext),
+    plaintext: enc.encode(vec.request_plaintext),
     ephemeralSeed: ephSeed,
     reqNonce: decodeBase64Url(vec.request_envelope.req_nonce, 12),
     salt: decodeBase64Url(vec.request_envelope.salt, 32),
@@ -225,7 +214,7 @@ test("spawn-e2e-v2 golden request and reply vectors match WebCrypto byte-for-byt
     nowMs: vec.request_envelope.at_ms,
     responderId: vec.responder_id,
   });
-  assert.equal(new TextDecoder().decode(openedReq.plaintext), vec.request_plaintext);
+  assert.equal(dec.decode(openedReq.plaintext), vec.request_plaintext);
   assert.equal(bytesToHex(openedReq.sharedSecret), vec.shared_secret_hex);
 
   assert.equal(
@@ -244,7 +233,7 @@ test("spawn-e2e-v2 golden request and reply vectors match WebCrypto byte-for-byt
   const sealedReply = await sealReply(
     vec.request_envelope,
     openedReq.sharedSecret,
-    new TextEncoder().encode(vec.reply_plaintext),
+    enc.encode(vec.reply_plaintext),
     {
       replyNonce: decodeBase64Url(vec.reply_envelope.reply_nonce, 12),
       replySalt: decodeBase64Url(vec.reply_envelope.reply_salt, 32),
@@ -257,7 +246,7 @@ test("spawn-e2e-v2 golden request and reply vectors match WebCrypto byte-for-byt
     sealedReply,
     sealedReq.sharedSecret,
   );
-  assert.equal(new TextDecoder().decode(openedReply), vec.reply_plaintext);
+  assert.equal(dec.decode(openedReply), vec.reply_plaintext);
 });
 
 test("spawn-e2e-v2 rejects 100% of reject.json vectors (low-order, tampered ct/sig/aad, impostor)", async () => {
@@ -269,11 +258,7 @@ test("spawn-e2e-v2 rejects 100% of reject.json vectors (low-order, tampered ct/s
   for (const item of rejects) {
     if ("x25519_pub_b64u" in item) {
       const lowOrderPub = decodeBase64Url(item.x25519_pub_b64u, 32);
-      await assert.rejects(
-        () => x25519Agree(responderX25519.privateKey, lowOrderPub),
-        (err: unknown) => err instanceof E2EError && err.code === "low_order_point",
-        `expected low_order_point for ${item.case}`,
-      );
+      await rejectsCode(() => x25519Agree(responderX25519.privateKey, lowOrderPub), "low_order_point", item.case);
       continue;
     }
 
@@ -284,70 +269,44 @@ test("spawn-e2e-v2 rejects 100% of reject.json vectors (low-order, tampered ct/s
           ? "untrusted_sender"
           : "bad_signature";
 
-    await assert.rejects(
+    await rejectsCode(
       () => openRequest(item.envelope, responderX25519, { nowMs: item.envelope.at_ms }),
-      (err: unknown) => err instanceof E2EError && err.code === expectedCode,
-      `expected ${expectedCode} for ${item.case}`,
+      expectedCode,
+      item.case,
     );
   }
 });
 
 test("spawn-e2e-v2 enforces strict unpadded base64url, clock skew, replay cache, allowlist, and round-trip", async () => {
-  // 1. Strict base64url rejections (empty, padded, standard b64, non-zero trailing bits)
   for (const bad of ["", "AQ==", "AQ=", "A+B/", "a", "AB", "AAB"]) {
-    assert.throws(
-      () => decodeBase64Url(bad),
-      (err: unknown) => err instanceof E2EError && err.code === "invalid_envelope",
-      `expected rejection for base64url ${JSON.stringify(bad)}`,
-    );
+    assert.throws(() => decodeBase64Url(bad), isE2ECode("invalid_envelope"), JSON.stringify(bad));
   }
 
   const vec = readJson<E2EVectors>(e2eDir, "vectors.json");
   const responderX25519 = await importX25519PrivateKey(hexToBytes(vec.responder_x25519_seed_hex));
   const atMs = vec.request_envelope.at_ms;
 
-  // 2. Clock skew bounds (±120_000 ms accepted; ±120_001 ms rejected)
-  await openRequest(vec.request_envelope, responderX25519, {
-    nowMs: atMs + DEFAULT_MAX_SKEW_MS,
-  });
-  await openRequest(vec.request_envelope, responderX25519, {
-    nowMs: atMs - DEFAULT_MAX_SKEW_MS,
-  });
+  for (const delta of [DEFAULT_MAX_SKEW_MS, -DEFAULT_MAX_SKEW_MS]) {
+    await openRequest(vec.request_envelope, responderX25519, { nowMs: atMs + delta });
+  }
   for (const delta of [DEFAULT_MAX_SKEW_MS + 1, -(DEFAULT_MAX_SKEW_MS + 1)]) {
-    await assert.rejects(
-      () => openRequest(vec.request_envelope, responderX25519, { nowMs: atMs + delta }),
-      (err: unknown) => err instanceof E2EError && err.code === "clock_skew",
-    );
+    await rejectsCode(() => openRequest(vec.request_envelope, responderX25519, { nowMs: atMs + delta }), "clock_skew");
   }
 
-  // 3. Replay cache rejects duplicates inside window and prunes expired entries
   const replay = new ReplayCache();
   await openRequest(vec.request_envelope, responderX25519, { nowMs: atMs, replay });
-  await assert.rejects(
-    () => openRequest(vec.request_envelope, responderX25519, { nowMs: atMs + 1000, replay }),
-    (err: unknown) => err instanceof E2EError && err.code === "replay",
-  );
-  // Expiry prunes previous entry once `nowMs - DEFAULT_MAX_SKEW_MS > seenAt`
+  await rejectsCode(() => openRequest(vec.request_envelope, responderX25519, { nowMs: atMs + 1000, replay }), "replay");
   const cache = new ReplayCache();
   cache.checkAndInsert("sender-a", "nonce-1", 1000, 5000);
-  assert.throws(
-    () => cache.checkAndInsert("sender-a", "nonce-1", 6000, 5000),
-    (err: unknown) => err instanceof E2EError && err.code === "replay",
-  );
+  assert.throws(() => cache.checkAndInsert("sender-a", "nonce-1", 6000, 5000), isE2ECode("replay"));
   cache.checkAndInsert("sender-a", "nonce-1", 6001, 5000);
   assert.equal(cache.size, 1);
 
-  // 4. Sender allowlist refusal
-  await assert.rejects(
-    () =>
-      openRequest(vec.request_envelope, responderX25519, {
-        nowMs: atMs,
-        allowSender: () => false,
-      }),
-    (err: unknown) => err instanceof E2EError && err.code === "untrusted_sender",
+  await rejectsCode(
+    () => openRequest(vec.request_envelope, responderX25519, { nowMs: atMs, allowSender: () => false }),
+    "untrusted_sender",
   );
 
-  // 5. Full randomized round-trip + reply tampering checks
   const sender = await importEd25519Pkcs8(readBytes(pkcs8Dir, "key.v2-rfc8410.der"));
   const freshResponder = await importX25519PrivateKey(hexToBytes(vec.responder_x25519_seed_hex), {
     extractable: false,
@@ -360,31 +319,21 @@ test("spawn-e2e-v2 enforces strict unpadded base64url, clock skew, replay cache,
     epoch: 42,
     channelId: "chan-live",
     atMs: now,
-    plaintext: new TextEncoder().encode("{\"op\":\"ping\"}"),
+    plaintext: enc.encode('{"op":"ping"}'),
   });
   const opened = await openRequest(reqOut.envelope, freshResponder, {
     nowMs: now + 50,
     responderId: vec.responder_id,
     replay,
   });
-  assert.equal(new TextDecoder().decode(opened.plaintext), "{\"op\":\"ping\"}");
-  const replyOut = await sealReply(
-    reqOut.envelope,
-    opened.sharedSecret,
-    new TextEncoder().encode("{\"pong\":42}"),
-  );
+  assert.equal(dec.decode(opened.plaintext), '{"op":"ping"}');
+  const replyOut = await sealReply(reqOut.envelope, opened.sharedSecret, enc.encode('{"pong":42}'));
   const replyPlain = await openReply(reqOut.envelope, replyOut, reqOut.sharedSecret);
-  assert.equal(new TextDecoder().decode(replyPlain), "{\"pong\":42}");
+  assert.equal(dec.decode(replyPlain), '{"pong":42}');
 
-  // Mutated channel binding on reply must fail
-  await assert.rejects(
-    () =>
-      openReply(
-        reqOut.envelope,
-        { ...replyOut, channel_id: "chan-other" },
-        reqOut.sharedSecret,
-      ),
-    (err: unknown) => err instanceof E2EError && err.code === "invalid_envelope",
+  await rejectsCode(
+    () => openReply(reqOut.envelope, { ...replyOut, channel_id: "chan-other" }, reqOut.sharedSecret),
+    "invalid_envelope",
   );
 });
 

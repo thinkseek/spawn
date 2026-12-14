@@ -5,22 +5,17 @@
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=deploy/test-common.sh
+. "$here/deploy/test-common.sh"
+set +e
 check_py=$here/scripts/rsi/check-credential-prints.py
-fails=0; oks=0
-
-ok() { echo "ok   $1"; oks=$((oks + 1)); }
-bad() { echo "FAIL $1"; fails=$((fails + 1)); }
-assert() { if "$@"; then ok "$DESC"; else bad "$DESC"; fi; }
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/test-check-credential-prints.XXXXXX")
 real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
 export HOME=$scratch/home
-case $HOME/ in "${real_home:-/nonexistent}"/*)
-  echo "test-check-credential-prints: refused: HOME $HOME is in real home" >&2
-  rmdir "$scratch"; exit 2 ;;
-esac
+guard_scratch_home "$scratch" "$real_home" HOME
 mkdir -p "$HOME" "$scratch/cases"
-trap 'python3 -I -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$scratch" 2>/dev/null || true' EXIT
+trap 'rm_tree "$scratch" 2>/dev/null || true' EXIT
 
 cat >"$scratch/collector.py" <<'PY'
 import re
@@ -49,7 +44,7 @@ case_file() { local f=$scratch/cases/$1.sh; { echo '#!/usr/bin/env bash'; cat; }
 while IFS='|' read -r name line; do
   f=$(printf '%s\n' "$line" | case_file "bad-$name")
   run "$f"
-  if [ "$rc" = 1 ] && [ "$(grep -c "^$f:2: " <<<"$out")" = 1 ]; then ok "finding: $name"; else bad "finding: $name (rc=$rc out=$out)"; fi
+  if [ "$rc" = 1 ] && [ "$(grep -c "^$f:2: " <<<"$out")" = 1 ]; then pass "finding: $name"; else fail "finding: $name (rc=$rc out=$out)"; fi
 done <<'CASES'
 grep-lines|grep -rn 'SPAWN_BACKUP_KEY_FILE\|SPAWN_BACKUP_SEAL_KEY' ~/.config/systemd/user ~/.local/share/spawn-rsi/spawn.env
 cat|cat ~/.config/spawn/backup.key
@@ -85,16 +80,16 @@ env-grep-word|env | grep -i token
 CASES
 
 f=$(printf 'grep \\\n  KEY ~/.hermes/.env\n' | case_file bad-continued); run "$f"
-[ "$rc" = 1 ] && grep -q "^$f:2: grep: shows .hermes/.env" <<<"$out" && ok "continued line finding" || bad "continued line"
+[ "$rc" = 1 ] && grep -q "^$f:2: grep: shows .hermes/.env" <<<"$out" && pass "continued line finding" || fail "continued line"
 
 f=$(printf 'cat ~/.config/spawn/backup.key; echo hunter174hunter174\n' | case_file bad-value); run "$f"
-[ "$rc" = 1 ] && grep -q ": cat: shows backup.key$" <<<"$out" && ! grep -q hunter174 <<<"$out$err" && ok "finding omits secret value" || bad "finding value leak"
+[ "$rc" = 1 ] && grep -q ": cat: shows backup.key$" <<<"$out" && ! grep -q hunter174 <<<"$out$err" && pass "finding omits secret value" || fail "finding value leak"
 
 # 2. Single-line non-findings
 while IFS='|' read -r name line; do
   f=$(printf '%s\n' "$line" | case_file "good-$name")
   run "$f"
-  if [ "$rc" = 0 ] && [ -z "$out" ]; then ok "clean: $name"; else bad "clean: $name (rc=$rc out=$out)"; fi
+  if [ "$rc" = 0 ] && [ -z "$out" ]; then pass "clean: $name"; else fail "clean: $name (rc=$rc out=$out)"; fi
 done <<'CASES'
 grep-count|grep -c 'SPAWN_BACKUP_SEAL_KEY' ~/.local/share/spawn-rsi/spawn.env
 grep-count-files|grep -rc 'SPAWN_BACKUP_KEY_FILE\|SPAWN_BACKUP_SEAL_KEY' ~/.config/systemd/user ~/.local/share/spawn-rsi/spawn.env | grep -v ':0$'
@@ -125,12 +120,12 @@ CASES
 finding() {
   local f; f=$(case_file "ml-$1"); run "$f"
   if [ "$rc" = 1 ] && [ "$(grep -c . <<<"$out")" = 1 ] && grep -qF -- "$f:$2: " <<<"$out" && grep -qF -- ": shows $3" <<<"$out"; then
-    ok "multiline finding: $1"
-  else bad "multiline finding: $1 (rc=$rc out=$out)"; fi
+    pass "multiline finding: $1"
+  else fail "multiline finding: $1 (rc=$rc out=$out)"; fi
 }
 clean_ml() {
   local f; f=$(case_file "mlg-$1"); run "$f"
-  if [ "$rc" = 0 ] && [ -z "$out" ]; then ok "multiline clean: $1"; else bad "multiline clean: $1 (rc=$rc out=$out)"; fi
+  if [ "$rc" = 0 ] && [ -z "$out" ]; then pass "multiline clean: $1"; else fail "multiline clean: $1 (rc=$rc out=$out)"; fi
 }
 
 finding arith-shift 3 r2.env <<<$'x=$((1 << SHIFT))\ncat ~/.config/spawn/r2.env'
@@ -146,12 +141,12 @@ clean_ml quoted-body <<<$'cat <<\'EOF\'\nkey: $API_TOKEN $(cat ~/.config/spawn/b
 clean_ml escaped-body <<<$'cat <<EOF\nkey: \\$API_TOKEN and \\$PWD/verdict.json\nEOF'
 clean_ml heredoc-psql <<<$'psql <<EOF\nselect \'$API_TOKEN\';\nEOF'
 clean_ml written-accepted <<<$'cat >"$scratch/spawn.env" <<EOF\nSPAWN_R2_SECRET=made-up\nEOF\n# credential-print: ok made-up\ncat "$scratch/backup.key"'
-grep -q "0 finding(s), 1 accepted" <<<"$err" && ok "accepted count reported" || bad "accepted count"
+grep -q "0 finding(s), 1 accepted" <<<"$err" && pass "accepted count reported" || fail "accepted count"
 
 f=$(printf 'echo start\ncat <<EOF\nnever ended\n' | case_file open-hd); run "$f"
-[ "$rc" = 2 ] && grep -qF "$f:3: a heredoc with no delimiter line: refused" <<<"$err" && ok "open heredoc refused" || bad "open heredoc"
+[ "$rc" = 2 ] && grep -qF "$f:3: a heredoc with no delimiter line: refused" <<<"$err" && pass "open heredoc refused" || fail "open heredoc"
 f=$(printf 'cat <<EOF\none\ntwo\nEOF\n' | case_file counted); run "$f"
-grep -q "(5 line(s), 2 of them heredoc bodies)" <<<"$err" && ok "heredoc line summary" || bad "heredoc line summary"
+grep -q "(5 line(s), 2 of them heredoc bodies)" <<<"$err" && pass "heredoc line summary" || fail "heredoc line summary"
 
 # 4. Tree scan & collector validation
 mkdir -p "$scratch/tree/deploy" "$scratch/tree/tools"
@@ -162,8 +157,8 @@ printf 'echo "$SPAWN_DATABASE_URL"\n' >"$scratch/tree/deploy/a.sh"
 printf '#!/bin/dash\nlogger "$SPAWN_DATABASE_URL"\n' >"$scratch/tree/tools/dash-script"
 run "$scratch/tree"
 if [ "$rc" = 1 ] && [ "$(grep -c . <<<"$out")" = 3 ] && grep -q "^check-credential-prints: 3 script(s)" <<<"$err"; then
-  ok "tree scan reads sh/dash/.sh only"
-else bad "tree scan (rc=$rc out=$out err=$err)"; fi
+  pass "tree scan reads sh/dash/.sh only"
+else fail "tree scan (rc=$rc out=$out err=$err)"; fi
 
 good=$scratch/cases/good-stat.sh
 printf 'raise SystemExit(3)\n' >"$scratch/broken.py"
@@ -174,25 +169,30 @@ for row in \
   "partial collector|$scratch/partial.py|has no MIXED"; do
   IFS='|' read -r lbl col msg <<<"$row"
   SPAWN_SECRET_VALUES=$col run "$good"
-  [ "$rc" = 2 ] && grep -q "$msg" <<<"$err" && ok "$lbl refused (2)" || bad "$lbl (rc=$rc err=$err)"
+  [ "$rc" = 2 ] && grep -q "$msg" <<<"$err" && pass "$lbl refused (2)" || fail "$lbl (rc=$rc err=$err)"
 done
-{ cat "$scratch/collector.py"; printf 'def credential_name(n):\n    w=[x.upper() for x in NAME_WORDS.split(n) if x]\n    return any(x in CREDENTIAL_WORDS or x.endswith(CREDENTIAL_ENDINGS) for x in w)\n'; } >"$scratch/older.py"
+{
+  cat "$scratch/collector.py"
+  printf 'def credential_name(n):\n    w=[x.upper() for x in NAME_WORDS.split(n) if x]\n'
+  printf '    return any(x in CREDENTIAL_WORDS or x.endswith(CREDENTIAL_ENDINGS) for x in w)\n'
+} >"$scratch/older.py"
 SPAWN_SECRET_VALUES=$scratch/older.py run "$scratch/cases/bad-echo-var.sh"
-[ "$rc" = 0 ] && ok "name rule comes solely from collector" || bad "collector name rule"
+[ "$rc" = 0 ] && pass "name rule comes solely from collector" || fail "collector name rule"
 run "$scratch/no-such-root"
-[ "$rc" = 2 ] && ok "missing root refused (2)" || bad "missing root"
+[ "$rc" = 2 ] && pass "missing root refused (2)" || fail "missing root"
 
 # 5. Repository collector & host collector cleanliness
 own=$here/scripts/redact/secret-values.py
 if [ -f "$own" ]; then
-  SPAWN_SECRET_VALUES=$own python3 -I -B "$check_py" "$here/scripts" "$here/deploy" >/dev/null 2>"$scratch/err"
-  [ $? = 0 ] && ok "repo secret-values.py: scripts/ and deploy/ clean" || bad "repo collector failed: $(cat "$scratch/err")"
+  if SPAWN_SECRET_VALUES=$own python3 -I -B "$check_py" "$here/scripts" "$here/deploy" >/dev/null 2>"$scratch/err"; then
+    pass "repo secret-values.py: scripts/ and deploy/ clean"
+  else fail "repo collector failed: $(cat "$scratch/err")"; fi
 fi
 default=/usr/local/lib/spawn/redact/secret-values.py
 if [ -f "$default" ] && grep -q '^def credential_name(' "$default"; then
-  env -u SPAWN_SECRET_VALUES python3 -I "$check_py" "$here/scripts" "$here/deploy" >/dev/null 2>"$scratch/err"
-  [ $? = 0 ] && ok "host collector: scripts/ and deploy/ clean" || bad "host collector failed"
+  if env -u SPAWN_SECRET_VALUES python3 -I "$check_py" "$here/scripts" "$here/deploy" >/dev/null 2>"$scratch/err"; then
+    pass "host collector: scripts/ and deploy/ clean"
+  else fail "host collector failed"; fi
 fi
 
-echo "test-check-credential-prints: $oks ok, $fails FAIL"
-[ "$fails" = 0 ]
+finish_suite test-check-credential-prints
