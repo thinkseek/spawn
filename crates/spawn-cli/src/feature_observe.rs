@@ -1,7 +1,4 @@
-//! `spawn features observe`: record one attributable online runtime probe
-//! observation (`scenario`, `file`, or `route`) for a deployed/baseline commit
-//! in `mission_feature_runtime_probes`. Never substitutes for cryptographic
-//! verification and never fabricates missing observations.
+//! `spawn features observe`: record one online runtime probe observation in `mission_feature_runtime_probes`.
 
 use std::collections::BTreeMap;
 
@@ -31,10 +28,10 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
     let mut flags = BTreeMap::<&str, String>::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
-        let Some(value) = rest.next().filter(|_| FLAGS.split(' ').any(|f| f == flag)) else {
+        let Some(val) = rest.next().filter(|_| FLAGS.split(' ').any(|f| f == flag)) else {
             return Err(USAGE.to_string());
         };
-        flags.insert(flag.as_str(), value.clone());
+        flags.insert(flag.as_str(), val.clone());
     }
     let mission_id = flags
         .get("--mission")
@@ -51,12 +48,12 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
         ("--route", "route"),
     ]
     .into_iter()
-    .filter_map(|(flag, kind)| {
+    .filter_map(|(f, k)| {
         flags
-            .get(flag)
+            .get(f)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .map(|v| (kind, v))
+            .map(|v| (k, v))
     })
     .collect();
     if targets.len() != 1 {
@@ -67,12 +64,7 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
     let (target_kind, raw_target) = targets.into_iter().next().expect("checked len == 1");
     let target = match target_kind {
         "file" => raw_target.trim_start_matches("./").to_string(),
-        "route" => {
-            if !raw_target.starts_with('/') {
-                return Err("--route must start with '/'".into());
-            }
-            raw_target
-        }
+        "route" if !raw_target.starts_with('/') => return Err("--route must start with '/'".into()),
         _ => raw_target,
     };
     let status = match flags.get("--status").map(String::as_str) {
@@ -89,21 +81,19 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
         .get("--detail")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let ttl_secs = match flags.get("--ttl-secs") {
-        Some(raw) => raw
-            .parse::<i64>()
-            .map_err(|_| format!("invalid --ttl-secs {raw:?}\n{USAGE}"))?,
-        None => DEFAULT_TTL_SECS,
+    let opt_i64 = |flag: &str, default: i64| -> Result<i64, String> {
+        match flags.get(flag) {
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| format!("invalid {flag} {raw:?}\n{USAGE}")),
+            None => Ok(default),
+        }
     };
+    let ttl_secs = opt_i64("--ttl-secs", DEFAULT_TTL_SECS)?;
     if !(1..=MAX_TTL_SECS).contains(&ttl_secs) {
         return Err(format!("--ttl-secs must be within 1..={MAX_TTL_SECS}"));
     }
-    let observed_at_ms = match flags.get("--observed-at-ms") {
-        Some(raw) => raw
-            .parse::<i64>()
-            .map_err(|_| format!("invalid --observed-at-ms {raw:?}\n{USAGE}"))?,
-        None => clock_ms,
-    };
+    let observed_at_ms = opt_i64("--observed-at-ms", clock_ms)?;
     if observed_at_ms <= 0 {
         return Err("--observed-at-ms must be positive".into());
     }
@@ -124,34 +114,26 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
 }
 
 pub(crate) fn cmd_observe(args: &[String]) -> Result<i32, String> {
-    let parsed = parse_args(args, crate::serve::now_ms())?;
-    let store = crate::config::open_store()?;
-    let probe = FeatureRuntimeProbe {
-        mission_id: parsed.mission_id,
-        target_kind: parsed.target_kind,
-        target: &parsed.target,
-        commit: &parsed.commit,
-        status: parsed.status,
-        source: &parsed.source,
-        detail: parsed.detail.as_deref(),
-        observed_at_ms: parsed.observed_at_ms,
-        expires_at_ms: parsed.expires_at_ms,
-    };
-    store
-        .feature_runtime_probe_upsert(&probe)
+    let p = parse_args(args, crate::serve::now_ms())?;
+    crate::config::open_store()?
+        .feature_runtime_probe_upsert(&FeatureRuntimeProbe {
+            mission_id: p.mission_id,
+            target_kind: p.target_kind,
+            target: &p.target,
+            commit: &p.commit,
+            status: p.status,
+            source: &p.source,
+            detail: p.detail.as_deref(),
+            observed_at_ms: p.observed_at_ms,
+            expires_at_ms: p.expires_at_ms,
+        })
         .map_err(|e| e.to_string())?;
     println!(
         "{}",
         json!({
-            "mission_id": parsed.mission_id,
-            "commit": parsed.commit,
-            "target_kind": parsed.target_kind,
-            "target": parsed.target,
-            "status": parsed.status,
-            "source": parsed.source,
-            "detail": parsed.detail,
-            "observed_at_ms": parsed.observed_at_ms,
-            "expires_at_ms": parsed.expires_at_ms,
+            "mission_id": p.mission_id, "commit": p.commit, "target_kind": p.target_kind,
+            "target": p.target, "status": p.status, "source": p.source, "detail": p.detail,
+            "observed_at_ms": p.observed_at_ms, "expires_at_ms": p.expires_at_ms,
         })
     );
     Ok(0)
@@ -166,9 +148,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_route_and_file_probes() {
+    fn parses_valid_probes_and_refuses_invalid_inputs() {
         let sha = "a".repeat(40);
-        let parsed = parse_args(
+        let r = parse_args(
             &args(&[
                 "--mission",
                 "4",
@@ -187,13 +169,13 @@ mod tests {
             ]),
             1_000_000,
         )
-        .expect("valid route probe");
-        assert_eq!(parsed.target_kind, "route");
-        assert_eq!(parsed.target, "/api/features");
-        assert_eq!(parsed.status, "healthy");
-        assert_eq!(parsed.expires_at_ms, 1_600_000);
+        .unwrap();
+        assert_eq!(
+            (r.target_kind, r.target.as_str(), r.status, r.expires_at_ms),
+            ("route", "/api/features", "healthy", 1_600_000)
+        );
 
-        let file = parse_args(
+        let f = parse_args(
             &args(&[
                 "--mission",
                 "4",
@@ -208,15 +190,13 @@ mod tests {
             ]),
             5_000,
         )
-        .expect("valid file probe");
-        assert_eq!(file.target_kind, "file");
-        assert_eq!(file.target, "crates/a/lib.rs");
-    }
+        .unwrap();
+        assert_eq!(
+            (f.target_kind, f.target.as_str()),
+            ("file", "crates/a/lib.rs")
+        );
 
-    #[test]
-    fn refuses_ambiguous_or_invalid_observe_inputs() {
-        let sha = "a".repeat(40);
-        let bad_cases = [
+        for case in [
             vec![
                 "--mission",
                 "4",
@@ -267,8 +247,7 @@ mod tests {
                 "--source",
                 "p",
             ],
-        ];
-        for case in bad_cases {
+        ] {
             assert!(parse_args(&args(&case), 1_000).is_err(), "{case:?}");
         }
     }

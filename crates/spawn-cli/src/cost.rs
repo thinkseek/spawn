@@ -1,19 +1,4 @@
-//! What the fleet's model calls cost (objective 041; docs/fleet-architecture.md
-//! §3.5).
-//!
-//! The Bridge appends one `model.usage` event per assistant message it reads
-//! from an execution's transcript (crate spawn-core, `ingest::claude_usage`).
-//! The loop's cost step ([`record`]) folds them into `spawn_cost_messages`:
-//! once per message id, its largest usage, at its earliest line's time,
-//! under its model, for the execution, its agent, the task the agent held
-//! then and that task's mission, and prices it there and then by
-//! [`Prices`]: a later price change rewrites no past cost, and a restarted
-//! loop counts no message twice. `GET /api/cost` ([`window`]) answers the
-//! totals of the last 24 h or 7 d; the alerts step reads each budgeted
-//! mission's spend of the UTC day (crate::alerts, `cost_budget`).
-//! Each time the loop starts, [`archive`] counts what only the transcript
-//! archive holds (objective 048), and the answer says `counted_since_ms`,
-//! the time of the earliest message the record holds.
+//! Fleet model-call cost accounting, CLI subcommands, and `/api/cost` window builder.
 
 use serde_json::{Value, json};
 use spawn_core::cost_reconcile::{
@@ -27,18 +12,19 @@ pub(crate) use crate::model_prices::Prices;
 pub(crate) mod archive;
 pub(crate) mod sessions;
 
-/// The loop's cost step: fold what the Bridge recorded since, priced now.
-/// A line for the loop's log when it recorded anything.
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+const WINDOWS: [(&str, i64); 2] = [("24h", DAY_MS), ("7d", 7 * DAY_MS)];
+
+pub(crate) const USAGE: &str = "usage: spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path>)";
+
 pub(crate) fn record(store: &PostgresStore, prices: &Prices) -> Result<Option<String>, String> {
     let count = store
         .cost_record(prices.as_value())
-        .map_err(|error| format!("cost: {error}"))?;
+        .map_err(|e| format!("cost: {e}"))?;
     Ok((count > 0).then(|| format!("cost: recorded {count} model call{}", plural(count))))
 }
 
-/// The one-time startup backfill of rows the fleet's newer names left
-/// unpriced (`spawn_cost_backfill_unpriced`): never rewrites a priced row.
-/// A line for the loop's log when it backfilled any row.
 pub(crate) fn backfill_unpriced(
     store: &PostgresStore,
     prices: &Prices,
@@ -48,7 +34,7 @@ pub(crate) fn backfill_unpriced(
         .map_err(|e| e.to_string())?;
     let count = store
         .cost_backfill_unpriced(prices.as_value())
-        .map_err(|error| format!("cost backfill: {error}"))?;
+        .map_err(|e| format!("cost backfill: {e}"))?;
     Ok((count > 0).then(|| {
         format!(
             "cost: backfilled {count} unpriced model call{}",
@@ -57,27 +43,21 @@ pub(crate) fn backfill_unpriced(
     }))
 }
 
-pub(crate) const USAGE: &str = "usage: spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path>)";
-
 pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     match args {
-        [price, set, model, rest @ ..] if price == "price" && set == "set" => {
-            price_set_command(model, rest)
-        }
-        [bill, import, rest @ ..] if bill == "bill" && import == "import" => {
-            bill_import_command(rest)
-        }
-        [bill, rollback, source, document_id] if bill == "bill" && rollback == "rollback" => {
+        [p, s, model, rest @ ..] if p == "price" && s == "set" => price_set_command(model, rest),
+        [b, i, rest @ ..] if b == "bill" && i == "import" => bill_import_command(rest),
+        [b, r, source, document_id] if b == "bill" && r == "rollback" => {
             let result = crate::open_store()?
                 .cost_bill_rollback(source, document_id)
                 .map_err(|e| e.to_string())?;
             println!("{}", json!(result));
             Ok(0)
         }
-        [fx, set, currency, rate, rest @ ..] if fx == "fx" && set == "set" => {
+        [f, s, currency, rate, rest @ ..] if f == "fx" && s == "set" => {
             fx_set_command(currency, rate, rest)
         }
-        [attest, rest @ ..] if attest == "attest" => attest_command(rest),
+        [a, rest @ ..] if a == "attest" => attest_command(rest),
         _ => Err(USAGE.into()),
     }
 }
@@ -127,7 +107,7 @@ fn price_set_command(model: &str, rest: &[String]) -> Result<i32, String> {
     let (_, count) = crate::open_store()?
         .cost_price(Prices::from_env()?.as_value(), model, &declaration, None)
         .map_err(|e| e.to_string())?;
-    println!("{}", json!({"model":model, "backfilled":count}));
+    println!("{}", json!({"model": model, "backfilled": count}));
     Ok(0)
 }
 
@@ -189,12 +169,55 @@ fn plural(count: i64) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-/// The windows `/api/cost` answers, and their length.
-const WINDOWS: [(&str, i64); 2] = [("24h", 86_400_000), ("7d", 7 * 86_400_000)];
+pub(super) fn spawn_worker(
+    thread_name: &str,
+    log_name: &'static str,
+    nice_19: bool,
+    repeat: Option<std::time::Duration>,
+    mut pass: impl FnMut(&PostgresStore) -> Vec<String> + Send + 'static,
+) {
+    let max_wait = std::time::Duration::from_mins(5);
+    let spawned = std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            if nice_19 {
+                let tid = std::fs::read_link("/proc/thread-self")
+                    .ok()
+                    .and_then(|l| l.file_name()?.to_str()?.parse::<i32>().ok())
+                    .and_then(rustix::process::Pid::from_raw);
+                if let Err(e) = rustix::process::setpriority_process(tid, 19) {
+                    eprintln!("spawn loop: {log_name}: nice 19: {e}");
+                }
+            }
+            let mut wait = std::time::Duration::from_secs(5);
+            loop {
+                match crate::config::open_store() {
+                    Ok(store) => {
+                        wait = std::time::Duration::from_secs(5);
+                        for line in pass(&store) {
+                            println!("{line}");
+                        }
+                        let Some(every) = repeat else { return };
+                        std::thread::sleep(every);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "spawn loop: {log_name}: {e}; trying again in {} s",
+                            wait.as_secs()
+                        );
+                        std::thread::sleep(wait);
+                        wait = (wait * 2).min(max_wait);
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("spawn loop: {log_name}: cannot start its thread: {e}");
+    }
+}
 
-/// The window a request names (`24h` when it names none), and its length.
 pub(crate) fn window_of(asked: Option<&str>) -> Result<(&'static str, i64), String> {
-    let asked = asked.filter(|text| !text.is_empty()).unwrap_or("24h");
+    let asked = asked.filter(|t| !t.is_empty()).unwrap_or("24h");
     WINDOWS
         .iter()
         .find(|(name, _)| *name == asked)
@@ -202,94 +225,69 @@ pub(crate) fn window_of(asked: Option<&str>) -> Result<(&'static str, i64), Stri
         .ok_or_else(|| format!("window is 24h or 7d, not {asked}"))
 }
 
-const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 86_400_000;
-
-/// The step of a window's trend: an hour in a day's window, a day in a
-/// longer one.
 fn trend_step(length_ms: i64) -> i64 {
     if length_ms <= DAY_MS { HOUR_MS } else { DAY_MS }
 }
 
-/// `GET /api/cost?window=`: the cost of the messages timed in [now minus
-/// the window, now), on the database's clock. For the page's dashboard
-/// (GitHub #64) it also says: `previous`, the window of equal length just
-/// before it, as [`summary`] gives it (`total`, `landed`,
-/// `usd_per_landing`, `since_ms`, `until_ms`); `trend`, the window in steps
-/// of an hour (24h) or a day (7d) ([`PostgresStore::cost_trend`]); and
-/// `budgets`, each mission with a daily budget and its spend of the UTC day
-/// so far, the very reading the `cost_budget` alert takes
-/// ([`PostgresStore::cost_budgets`]). And `sessions`: the other Claude Code
-/// sessions on this host in the same window, KEPT APART from every figure
-/// above (`{total, rows (one per project directory), counted_since_ms}`,
-/// [`PostgresStore::cost_sessions`]; counted by [`sessions`]). And
-/// `coverage` (GitHub #728): every remote agent job that finished in the
-/// window, joined by execution id to those same cost messages
-/// ([`PostgresStore::cost_coverage`]). Plus `reconciliation` (GitHub #733):
-/// derived model-attestation, bill-reconciliation, reversible allocation,
-/// and attempt-chain duplicate-charge audit ([`PostgresStore::cost_reconciliation`]).
 pub(crate) fn window(
     store: &PostgresStore,
     name: &str,
     length_ms: i64,
     query: &ReconciliationQuery,
 ) -> Result<Value, String> {
-    let mission_id = query.mission_id;
-    let until_ms = store.database_now_ms().map_err(|error| error.to_string())?;
+    let mid = query.mission_id;
+    let until_ms = store.database_now_ms().map_err(|e| e.to_string())?;
     let since_ms = until_ms.saturating_sub(length_ms);
     let mut answer = store
-        .cost_window_for_mission(since_ms, until_ms, mission_id)
-        .map_err(|error| error.to_string())?;
-    if let Value::Object(map) = &mut answer {
-        map.insert("window".to_string(), json!(name));
-        map.insert("since_ms".to_string(), json!(since_ms));
-        map.insert("until_ms".to_string(), json!(until_ms));
-        if let Some(mid) = mission_id {
-            map.insert("mission".to_string(), json!(mid));
-        }
-    }
-    let previous_since = since_ms.saturating_sub(length_ms);
+        .cost_window_for_mission(since_ms, until_ms, mid)
+        .map_err(|e| e.to_string())?;
+    let prev_since = since_ms.saturating_sub(length_ms);
     let mut previous = store
-        .cost_summary_for_mission(previous_since, since_ms, mission_id)
-        .map_err(|error| error.to_string())?;
+        .cost_summary_for_mission(prev_since, since_ms, mid)
+        .map_err(|e| e.to_string())?;
     if let Value::Object(map) = &mut previous {
-        map.insert("since_ms".to_string(), json!(previous_since));
-        map.insert("until_ms".to_string(), json!(since_ms));
+        map.insert("since_ms".into(), json!(prev_since));
+        map.insert("until_ms".into(), json!(since_ms));
     }
+    let step = trend_step(length_ms);
     let trend = store
-        .cost_trend_for_mission(since_ms, until_ms, trend_step(length_ms), mission_id)
-        .map_err(|error| error.to_string())?;
+        .cost_trend_for_mission(since_ms, until_ms, step, mid)
+        .map_err(|e| e.to_string())?;
     let day_start = until_ms - until_ms.rem_euclid(DAY_MS);
     let budgets = store
-        .cost_budgets_for_mission(day_start, until_ms.saturating_add(1), mission_id)
-        .map_err(|error| error.to_string())?;
+        .cost_budgets_for_mission(day_start, until_ms.saturating_add(1), mid)
+        .map_err(|e| e.to_string())?;
     let sessions = store
         .cost_sessions(since_ms, until_ms)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     let coverage = store
-        .cost_coverage_for_mission(since_ms, until_ms, mission_id)
-        .map_err(|error| error.to_string())?;
+        .cost_coverage_for_mission(since_ms, until_ms, mid)
+        .map_err(|e| e.to_string())?;
     let (rec_since, rec_until) = match query.watermark_ms {
-        Some(wm_ms) => (wm_ms.saturating_sub(length_ms), wm_ms.saturating_add(1)),
+        Some(wm) => (wm.saturating_sub(length_ms), wm.saturating_add(1)),
         None => (since_ms, until_ms),
     };
     let reconciliation = store
         .cost_reconciliation(rec_since, rec_until, query)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if let Value::Object(map) = &mut answer {
-        map.insert("previous".to_string(), previous);
-        map.insert("trend_step_ms".to_string(), json!(trend_step(length_ms)));
-        map.insert("trend".to_string(), trend);
-        map.insert("budgets".to_string(), budgets);
-        map.insert("sessions".to_string(), sessions);
-        map.insert("coverage".to_string(), coverage);
-        map.insert("reconciliation".to_string(), reconciliation);
+        map.insert("window".into(), json!(name));
+        map.insert("since_ms".into(), json!(since_ms));
+        map.insert("until_ms".into(), json!(until_ms));
+        if let Some(m) = mid {
+            map.insert("mission".into(), json!(m));
+        }
+        map.insert("previous".into(), previous);
+        map.insert("trend_step_ms".into(), json!(step));
+        map.insert("trend".into(), trend);
+        map.insert("budgets".into(), budgets);
+        map.insert("sessions".into(), sessions);
+        map.insert("coverage".into(), coverage);
+        map.insert("reconciliation".into(), reconciliation);
     }
     Ok(answer)
 }
 
-/// Parse optional `allocation`, `mission`, `task`, `watermark_event_id`, and
-/// `watermark_ms` parameters for `/api/cost`.
 pub(crate) fn reconciliation_query(
     allocation: Option<&str>,
     mission: Option<&str>,
@@ -309,11 +307,9 @@ pub(crate) fn reconciliation_query(
     };
     let mission_id = opt_i64("mission", mission)?
         .map(|id| {
-            if id > 0 {
-                Ok(id)
-            } else {
-                Err(format!("mission must be a positive integer, not {id}"))
-            }
+            (id > 0)
+                .then_some(id)
+                .ok_or_else(|| format!("mission must be a positive integer, not {id}"))
         })
         .transpose()?;
     Ok(ReconciliationQuery {
@@ -326,33 +322,20 @@ pub(crate) fn reconciliation_query(
     })
 }
 
-/// The same window's `total`, `landed` and `usd_per_landing` alone
-/// ([`PostgresStore::cost_summary`]), for the Core lines card.
 pub(crate) fn summary(store: &PostgresStore, name: &str, length_ms: i64) -> Result<Value, String> {
-    timed(store, name, length_ms, PostgresStore::cost_summary)
-}
-
-/// `read` over [now minus `length_ms`, now) on the database's clock, the
-/// window's name and bounds added.
-fn timed(
-    store: &PostgresStore,
-    name: &str,
-    length_ms: i64,
-    read: fn(&PostgresStore, i64, i64) -> Result<Value, spawn_core::port::StoreError>,
-) -> Result<Value, String> {
-    let until_ms = store.database_now_ms().map_err(|error| error.to_string())?;
+    let until_ms = store.database_now_ms().map_err(|e| e.to_string())?;
     let since_ms = until_ms.saturating_sub(length_ms);
-    let mut answer = read(store, since_ms, until_ms).map_err(|error| error.to_string())?;
+    let mut answer = store
+        .cost_summary(since_ms, until_ms)
+        .map_err(|e| e.to_string())?;
     if let Value::Object(map) = &mut answer {
-        map.insert("window".to_string(), json!(name));
-        map.insert("since_ms".to_string(), json!(since_ms));
-        map.insert("until_ms".to_string(), json!(until_ms));
+        map.insert("window".into(), json!(name));
+        map.insert("since_ms".into(), json!(since_ms));
+        map.insert("until_ms".into(), json!(until_ms));
     }
     Ok(answer)
 }
 
-/// An amount in dollars as the alert's text says it: to the cent, and a
-/// cost that is not zero never as $0.00.
 pub(crate) fn dollars(usd: f64) -> String {
     let cents = (usd * 100.0).round() / 100.0;
     if usd > 0.0 && cents == 0.0 {
@@ -364,40 +347,44 @@ pub(crate) fn dollars(usd: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{dollars, window_of};
+    use super::{dollars, reconciliation_query, trend_step, window_of};
 
     #[test]
-    fn a_days_trend_steps_by_the_hour_and_a_weeks_by_the_day() {
-        assert_eq!(super::trend_step(86_400_000), 3_600_000);
-        assert_eq!(super::trend_step(7 * 86_400_000), 86_400_000);
-    }
-
-    #[test]
-    fn the_window_is_24h_by_default_or_7d_and_nothing_else() {
+    fn cost_windows_trend_dollars_and_reconciliation_query_contract() {
+        assert_eq!(
+            (trend_step(86_400_000), trend_step(7 * 86_400_000)),
+            (3_600_000, 86_400_000)
+        );
         assert_eq!(window_of(None), Ok(("24h", 86_400_000)));
         assert_eq!(window_of(Some("")), Ok(("24h", 86_400_000)));
         assert_eq!(window_of(Some("7d")), Ok(("7d", 604_800_000)));
         assert!(window_of(Some("30d")).is_err());
-    }
 
-    #[test]
-    fn an_amount_reads_to_the_cent_and_never_zero_when_it_is_not() {
-        assert_eq!(dollars(0.9355), "$0.94");
-        assert_eq!(dollars(0.5), "$0.50");
-        assert_eq!(dollars(0.001), "<$0.01");
-        assert_eq!(dollars(0.0), "$0.00");
-    }
+        for (v, s) in [
+            (0.9355, "$0.94"),
+            (0.5, "$0.50"),
+            (0.001, "<$0.01"),
+            (0.0, "$0.00"),
+        ] {
+            assert_eq!(dollars(v), s);
+        }
 
-    #[test]
-    fn mission_filter_requires_a_positive_integer() {
-        let parsed = super::reconciliation_query(None, Some("42"), None, None, None).expect("ok");
-        assert_eq!(parsed.mission_id, Some(42));
-        let empty = super::reconciliation_query(None, Some(""), None, None, None).expect("empty");
-        assert_eq!(empty.mission_id, None);
+        assert_eq!(
+            reconciliation_query(None, Some("42"), None, None, None)
+                .unwrap()
+                .mission_id,
+            Some(42)
+        );
+        assert_eq!(
+            reconciliation_query(None, Some(""), None, None, None)
+                .unwrap()
+                .mission_id,
+            None
+        );
         for bad in ["0", "-3", "abc", "1.5"] {
             assert!(
-                super::reconciliation_query(None, Some(bad), None, None, None).is_err(),
-                "{bad} must be rejected"
+                reconciliation_query(None, Some(bad), None, None, None).is_err(),
+                "{bad}"
             );
         }
     }

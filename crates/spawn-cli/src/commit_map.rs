@@ -1,32 +1,15 @@
-//! The commit map of a history rewrite (objective 173): `spawn commit-map
-//! load <file> --source <git dir>` loads git filter-repo's commit-map once,
-//! owner only, through `spawn_commit_map_load`. The event log keeps the old
-//! ids; every reader that compares a recorded id with git reads it through
-//! the map (`spawn_commit_now`), and the integrator refuses an owner's
-//! request that would bring a commit from before the rewrite onto main
-//! (`integrate/owner.rs`, `pre_rewrite`).
-//!
-//! filter-repo's file (`.git/filter-repo/commit-map`) is a header line
-//! (`old new`, optional here) and then one `old new` pair per line, each 40
-//! hex characters; a new of forty zeros is a commit the rewrite dropped.
-//! Every new commit must be a commit of the source before anything is
-//! loaded: a map of another repository is refused whole.
+//! `spawn commit-map load <file> --source <git dir>` for post-rewrite commit mapping (objective 173).
 
 use std::io::Write as _;
 use std::process::Stdio;
 
 use crate::Flags;
 
-/// The usage of `spawn commit-map`, the only copy (main's help reads it).
 pub(crate) const USAGE: &str = "usage: spawn commit-map load <file> --source <git dir>";
-
-/// The new commit filter-repo writes for a commit the rewrite dropped.
 const DROPPED: &str = "0000000000000000000000000000000000000000";
 
-/// One pair of the map: the old commit and the new one (`None`: dropped).
 pub(crate) type Pair = (String, Option<String>);
 
-/// `spawn commit-map load <file> --source <git dir>`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let (Some(verb), Some(file)) = (rest.first(), rest.get(1)) else {
         return Err(USAGE.to_string());
@@ -34,23 +17,20 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     if verb != "load" || file.starts_with("--") {
         return Err(USAGE.to_string());
     }
-    let flags = Flags::parse(&rest[2..])?;
-    let source = flags.required("source")?;
-    let text = std::fs::read_to_string(file)
-        .map_err(|error| format!("read the commit map {file}: {error}"))?;
-    let pairs = read(&text).map_err(|error| format!("the commit map {file}: {error}"))?;
+    let source = Flags::parse(&rest[2..])?.required("source")?;
+    let text =
+        std::fs::read_to_string(file).map_err(|e| format!("read the commit map {file}: {e}"))?;
+    let pairs = read(&text).map_err(|e| format!("the commit map {file}: {e}"))?;
     let missing = not_commits(&source, &pairs)?;
     if let Some(first) = missing.first() {
         return Err(format!(
-            "{} new commit(s) of the map are not commits of {source} (the first: {first}): nothing \
-             loaded",
+            "{} new commit(s) of the map are not commits of {source} (the first: {first}): nothing loaded",
             missing.len()
         ));
     }
-    let store = crate::open_store()?;
-    let (count, loaded) = store
+    let (count, loaded) = crate::open_store()?
         .commit_map_load(&pairs)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     if loaded {
         let dropped = pairs.iter().filter(|(_, new)| new.is_none()).count();
         println!("commit map: {count} pair(s) loaded ({dropped} dropped commit(s))");
@@ -60,24 +40,16 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Whether `word` is a full commit id: 40 hex characters.
 fn full(word: &str) -> bool {
-    word.len() == 40 && word.bytes().all(|byte| byte.is_ascii_hexdigit())
+    word.len() == 40 && word.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// filter-repo's commit-map as pairs, lower case: the header (`old new`)
-/// first when there is one, then one `old new` pair per line (blank lines
-/// skipped), a new of forty zeros read as `None` (dropped). An error names
-/// the line (from 1).
 pub(crate) fn read(text: &str) -> Result<Vec<Pair>, String> {
     let mut pairs = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
-            continue;
-        }
-        if index == 0 && fields == ["old", "new"] {
+        if fields.is_empty() || (index == 0 && fields == ["old", "new"]) {
             continue;
         }
         let [old, new] = fields[..] else {
@@ -101,8 +73,6 @@ pub(crate) fn read(text: &str) -> Result<Vec<Pair>, String> {
     Ok(pairs)
 }
 
-/// The new commits of `pairs` that are not commits of `source`, in the
-/// map's order, read with one `git cat-file --batch-check`.
 fn not_commits(source: &str, pairs: &[Pair]) -> Result<Vec<String>, String> {
     let news: Vec<&str> = pairs.iter().filter_map(|(_, new)| new.as_deref()).collect();
     if news.is_empty() {
@@ -119,14 +89,14 @@ fn not_commits(source: &str, pairs: &[Pair]) -> Result<Vec<String>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("run git cat-file: {error}"))?;
+        .map_err(|e| format!("run git cat-file: {e}"))?;
     let mut input = news.join("\n");
     input.push('\n');
     let mut stdin = child.stdin.take().ok_or("git cat-file has no stdin")?;
     let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let output = child
         .wait_with_output()
-        .map_err(|error| format!("run git cat-file: {error}"))?;
+        .map_err(|e| format!("run git cat-file: {e}"))?;
     let _ = writer.join();
     if !output.status.success() {
         return Err(format!(
@@ -146,8 +116,8 @@ fn not_commits(source: &str, pairs: &[Pair]) -> Result<Vec<String>, String> {
     Ok(news
         .iter()
         .zip(answers)
-        .filter(|(_, answer)| *answer != "commit")
-        .map(|(new, _)| (*new).to_string())
+        .filter(|(_, a)| *a != "commit")
+        .map(|(n, _)| (*n).to_string())
         .collect())
 }
 
@@ -157,29 +127,33 @@ mod tests {
 
     #[test]
     fn a_filter_repo_commit_map_is_read_as_pairs_and_its_dropped_commits_as_none() {
-        let a = "a".repeat(40);
-        let b = "B".repeat(40);
-        let c = "c".repeat(40);
-        let zeros = "0".repeat(40);
-        let text =
-            format!("old                                      new\n{a} {b}\n\n{c} {zeros}\n");
-        assert_eq!(
-            read(&text),
-            Ok(vec![(a.clone(), Some("b".repeat(40))), (c.clone(), None),])
+        let (a, b, c, zeros) = (
+            "a".repeat(40),
+            "B".repeat(40),
+            "c".repeat(40),
+            "0".repeat(40),
         );
-        // The header is optional.
+        assert_eq!(
+            read(&format!(
+                "old                                      new\n{a} {b}\n\n{c} {zeros}\n"
+            )),
+            Ok(vec![(a.clone(), Some("b".repeat(40))), (c, None)])
+        );
         assert_eq!(
             read(&format!("{a} {a}\n")),
             Ok(vec![(a.clone(), Some(a.clone()))])
         );
-        // An error names the line.
-        let error = read(&format!("old new\n{a} {b}\n{a}\n")).unwrap_err();
-        assert!(error.contains("line 3"), "{error}");
-        let error = read(&format!("{a} xyz\n")).unwrap_err();
-        assert!(error.contains("line 1"), "{error}");
-        // A header anywhere but the first line is no pair.
-        let error = read(&format!("{a} {b}\nold new\n")).unwrap_err();
-        assert!(error.contains("line 2"), "{error}");
-        assert!(read("old new\n").is_err(), "no pair");
+        assert!(
+            read(&format!("old new\n{a} {b}\n{a}\n"))
+                .unwrap_err()
+                .contains("line 3")
+        );
+        assert!(read(&format!("{a} xyz\n")).unwrap_err().contains("line 1"));
+        assert!(
+            read(&format!("{a} {b}\nold new\n"))
+                .unwrap_err()
+                .contains("line 2")
+        );
+        assert!(read("old new\n").is_err());
     }
 }

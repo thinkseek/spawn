@@ -1,7 +1,5 @@
-//! The feature sync against a real store and real bare sources: one sync
-//! task per head and per source, the loop guards (I1–I8), the relative
-//! backlog's snapshot, and the fail-closed landing of an ungated review
-//! mission's registry change, never a gated one's nor over a newer main.
+//! Feature sync tests against real PG and bare sources (I1-I8 guards,
+//! relative backlog snapshots, and fail-closed ungated registry landing).
 
 use std::path::PathBuf;
 
@@ -12,7 +10,6 @@ use spawn_postgres::testing::TestSchema;
 use super::{REGISTRY, sync_source};
 use crate::sources::test_git;
 
-/// A bare source and a work tree that pushes to it.
 struct Repo {
     dir: PathBuf,
     work: String,
@@ -24,90 +21,93 @@ impl Repo {
         let dir =
             std::env::temp_dir().join(format!("spawn-feature-sync-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let work = dir.join("work").display().to_string();
-        let bare = dir.join("source.git").display().to_string();
-        test_git(&["init", "-q", "-b", "main", &work]).expect("a work tree");
-        test_git(&["init", "-q", "--bare", "-b", "main", &bare]).expect("a bare source");
+        let (work, bare) = (
+            dir.join("work").display().to_string(),
+            dir.join("source.git").display().to_string(),
+        );
+        test_git(&["init", "-q", "-b", "main", &work]).unwrap();
+        test_git(&["init", "-q", "--bare", "-b", "main", &bare]).unwrap();
         Self { dir, work, bare }
     }
-
-    /// Commit `files` on the work tree and push it to `refs/heads/<to>`.
     fn commit(&self, files: &[(&str, &str)], to: &str) -> String {
         for (path, text) in files {
-            let path = PathBuf::from(&self.work).join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            let p = PathBuf::from(&self.work).join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
         }
         test_git(&["-C", &self.work, "add", "-A"]).unwrap();
         test_git(&["-C", &self.work, "commit", "-q", "-m", "change"]).unwrap();
-        let target = format!("HEAD:refs/heads/{to}");
-        test_git(&["-C", &self.work, "push", "-q", &self.bare, &target]).unwrap();
+        test_git(&[
+            "-C",
+            &self.work,
+            "push",
+            "-q",
+            &self.bare,
+            &format!("HEAD:refs/heads/{to}"),
+        ])
+        .unwrap();
         test_git(&["-C", &self.work, "rev-parse", "HEAD"]).unwrap()
     }
-
+    fn reset(&self, rev: &str) {
+        test_git(&["-C", &self.work, "reset", "-q", "--hard", rev]).unwrap();
+    }
     fn main(&self) -> String {
         test_git(&["--git-dir", &self.bare, "rev-parse", "refs/heads/main"]).unwrap()
     }
 }
-
 impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// A registry whose one domain owns `files`.
 fn registry(files: &[&str]) -> String {
-    json!({"schema_version": 1, "initiative_id": "demo",
-           "boundary": {"project_name": "demo", "description": "all", "included_categories": [],
-                        "exclusions": []},
-           "features": [{"id": "domain-core", "title": "Core", "kind": "domain", "parent": null,
-                         "summary": "the core", "files": files, "relations": [],
-                         "provenance": {"objectives": [], "tasks": [], "agents": [],
-                                        "commits": [], "tests": [], "deploys": [],
-                                        "artifacts": [], "discussions": []}}]})
+    json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "demo", "description": "all", "included_categories": [], "exclusions": []},
+        "features": [{"id": "domain-core", "title": "Core", "kind": "domain", "parent": null,
+            "summary": "the core", "files": files, "relations": [],
+            "provenance": {"objectives": [], "tasks": [], "agents": [], "commits": [], "tests": [], "deploys": [], "artifacts": [], "discussions": []}}]
+    })
     .to_string()
 }
 
 fn mission(store: &PostgresStore, id: i64) -> Value {
-    let missions = store.feature_missions().unwrap();
-    let mut rows = missions.as_array().unwrap().iter();
-    rows.find(|m| m["id"] == id).cloned().expect("the mission")
+    store
+        .feature_missions()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id)
+        .cloned()
+        .unwrap()
 }
-
 fn row(store: &PostgresStore, id: i64) -> Value {
     store.feature_map_rows().unwrap()[id.to_string()].clone()
 }
-
 fn tasks(store: &PostgresStore, id: i64) -> usize {
     mission(store, id)["tasks"].as_array().unwrap().len()
 }
-
-fn sync(store: &PostgresStore, repo: &Repo, mission: &Value, row: &Value, blocked: bool) {
-    let members = [(mission.clone(), row.clone(), blocked)];
-    sync_source(store, &repo.bare, &members).expect("synced");
+fn sync(store: &PostgresStore, repo: &Repo, m: &Value, r: &Value, blocked: bool) {
+    sync_source(store, &repo.bare, &[(m.clone(), r.clone(), blocked)]).unwrap();
 }
-
-/// A connection to the test schema, for what no store read names.
 fn admin(schema: &TestSchema) -> postgres::Client {
-    let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
-    client
-        .batch_execute(&format!("set search_path to {}", schema.name()))
+    let mut c = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+    c.batch_execute(&format!("set search_path to {}", schema.name()))
         .unwrap();
-    client
+    c
 }
-
-/// `mission` with a gate, as the integrator reads a gated one.
-fn gated(store: &PostgresStore, id: i64) -> Value {
+fn pending(
+    store: &PostgresStore,
+    id: i64,
+    agent: &str,
+    gate: Value,
+    base: &str,
+    at: &str,
+) -> (Value, Value) {
     let mut m = mission(store, id);
-    m["gate"] = json!("/g");
-    m
-}
-
-/// `mission` with its accepted sync task 7 by `agent`, its snapshot at
-/// `base` naming it as dispatched at `at`.
-fn pending(store: &PostgresStore, id: i64, agent: &str, base: &str, at: &str) -> (Value, Value) {
-    let mut m = mission(store, id);
+    m["gate"] = gate;
     m["tasks"] = json!([{"id": 7, "state": "accepted", "agent_id": agent}]);
     store
         .feature_map_upsert(id, base, REGISTRY, None, &json!({}), false, None)
@@ -118,11 +118,8 @@ fn pending(store: &PostgresStore, id: i64, agent: &str, base: &str, at: &str) ->
     (m, row(store, id))
 }
 
-/// A code repository with no registry yet gets one sync task for its head,
-/// none again at that head (steady, I1) or beside it in flight (I2); the
-/// stuck cap alerts instead (I4), and a clean registry resets it (I3).
 #[test]
-fn a_new_code_repo_gets_one_sync_task_per_head_and_the_guards_hold() {
+fn dispatch_guards_and_empty_or_blocked_contract() {
     let schema = TestSchema::new("feature_sync_dispatch");
     let store = schema.store();
     let repo = Repo::new("dispatch");
@@ -132,16 +129,30 @@ fn a_new_code_repo_gets_one_sync_task_per_head_and_the_guards_hold() {
         .unwrap();
     sync(&store, &repo, &mission(&store, id), &Value::Null, false);
     let synced = row(&store, id);
-    assert_eq!(synced["head_commit"], first, "{synced}");
-    assert_eq!(synced["registry"], Value::Null);
-    assert_eq!(synced["counts"]["in_scope"], 1, "the new repo is in scope");
-    assert_eq!(synced["counts"]["unassociated_wild"], 1);
-    assert_eq!(synced["sync_commit"], first);
-    assert_eq!(synced["sync_attempts"], 1);
-    let task = synced["sync_task"].as_i64().expect("a sync task");
+    assert_eq!(
+        (
+            &synced["head_commit"],
+            &synced["registry"],
+            &synced["counts"]["in_scope"],
+            &synced["counts"]["unassociated_wild"],
+            &synced["sync_commit"],
+            &synced["sync_attempts"]
+        ),
+        (
+            &json!(first),
+            &Value::Null,
+            &json!(1),
+            &json!(1),
+            &json!(first),
+            &json!(1)
+        )
+    );
+    let task = synced["sync_task"].as_i64().unwrap();
     let assigned = mission(&store, id);
-    assert_eq!(assigned["tasks"][0]["id"], task);
-    assert_eq!(assigned["tasks"][0]["kind"], "ephemeral");
+    assert_eq!(
+        (&assigned["tasks"][0]["id"], &assigned["tasks"][0]["kind"]),
+        (&json!(task), &json!("ephemeral"))
+    );
     assert!(
         assigned["tasks"][0]["brief"]
             .as_str()
@@ -149,20 +160,27 @@ fn a_new_code_repo_gets_one_sync_task_per_head_and_the_guards_hold() {
             .contains(REGISTRY)
     );
 
-    // Steady: the same head reads nothing again.
+    // Steady (I1), in-flight move (I2), already-dispatched head (I1), stuck cap alert (I4), clean reset (I3).
     sync(&store, &repo, &assigned, &synced, false);
     assert_eq!(tasks(&store, id), 1);
-    // I2: main moves while the task is in flight: snapshot only.
     let second = repo.commit(&[("src/b.rs", "pub fn b() {}\n")], "main");
     sync(&store, &repo, &assigned, &synced, false);
+    assert_eq!(
+        (
+            tasks(&store, id),
+            &row(&store, id)["head_commit"],
+            &row(&store, id)["counts"]["unassociated_wild"]
+        ),
+        (1, &json!(second), &json!(2))
+    );
+    sync(
+        &store,
+        &repo,
+        &assigned,
+        &json!({"head_commit": first, "sync_commit": second, "sync_attempts": 1}),
+        false,
+    );
     assert_eq!(tasks(&store, id), 1);
-    assert_eq!(row(&store, id)["head_commit"], second);
-    assert_eq!(row(&store, id)["counts"]["unassociated_wild"], 2);
-    // I1: a head a task was dispatched for is not dispatched again.
-    let at_head = json!({"head_commit": first, "sync_commit": second, "sync_attempts": 1});
-    sync(&store, &repo, &assigned, &at_head, false);
-    assert_eq!(tasks(&store, id), 1);
-    // I4: past the cap, an alert and no task.
     let stuck = json!({"head_commit": first, "sync_commit": first, "sync_attempts": 3});
     sync(&store, &repo, &assigned, &stuck, false);
     sync(&store, &repo, &assigned, &stuck, false);
@@ -174,54 +192,67 @@ fn a_new_code_repo_gets_one_sync_task_per_head_and_the_guards_hold() {
         )
         .unwrap()
         .get(0);
-    assert_eq!(alerts, 1, "one alert per stuck run");
-    // I3: a clean registry resets the attempts and dispatches nothing.
+    assert_eq!(alerts, 1);
+
     store
         .feature_map_sync_mark(id, Some(&second), None, 3)
         .unwrap();
-    let files = ["src/lib.rs", "src/b.rs", REGISTRY];
-    let clean = repo.commit(&[(REGISTRY, &registry(&files))], "main");
+    let clean = repo.commit(
+        &[(REGISTRY, &registry(&["src/lib.rs", "src/b.rs", REGISTRY]))],
+        "main",
+    );
     sync(&store, &repo, &assigned, &row(&store, id), false);
     let reset = row(&store, id);
-    assert_eq!(reset["head_commit"], clean);
-    assert_eq!(reset["sync_attempts"], 0, "{reset}");
-    assert_eq!(reset["counts"]["unassociated_wild"], 0);
+    assert_eq!(
+        (
+            &reset["head_commit"],
+            &reset["sync_attempts"],
+            &reset["counts"]["unassociated_wild"],
+            tasks(&store, id)
+        ),
+        (&json!(clean), &json!(0), &json!(0), 1)
+    );
     assert!(reset["registry"].as_str().unwrap().contains("domain-core"));
-    assert_eq!(tasks(&store, id), 1);
 }
 
-/// Nothing in scope (I5) and a halted or paused mission (I6) dispatch
-/// nothing, though the snapshot is still read.
 #[test]
-fn nothing_in_scope_or_a_blocked_mission_dispatches_nothing() {
+fn empty_or_blocked_mission_snapshots_without_dispatching() {
     let schema = TestSchema::new("feature_sync_guards");
     let store = schema.store();
+    // I5 (nothing in scope) and I6 (blocked mission) snapshot without dispatching.
     let empty = Repo::new("empty");
     let head = empty.commit(&[("target/out.bin", "built")], "main");
-    let id = store
+    let eid = store
         .mission_add("empty", &json!([empty.bare]), "human")
         .unwrap();
-    sync(&store, &empty, &mission(&store, id), &Value::Null, false);
-    assert_eq!(row(&store, id)["head_commit"], head);
-    assert_eq!(row(&store, id)["counts"]["in_scope"], 0);
-    assert_eq!(tasks(&store, id), 0);
+    sync(&store, &empty, &mission(&store, eid), &Value::Null, false);
+    assert_eq!(
+        (
+            &row(&store, eid)["head_commit"],
+            &row(&store, eid)["counts"]["in_scope"],
+            tasks(&store, eid)
+        ),
+        (&json!(head), &json!(0), 0)
+    );
 
     let code = Repo::new("blocked");
     code.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
-    let id = store
+    let bid = store
         .mission_add("blocked", &json!([code.bare]), "human")
         .unwrap();
-    sync(&store, &code, &mission(&store, id), &Value::Null, true);
-    assert_eq!(row(&store, id)["counts"]["unassociated_wild"], 1);
-    assert_eq!(row(&store, id)["sync_task"], Value::Null);
-    assert_eq!(tasks(&store, id), 0);
+    sync(&store, &code, &mission(&store, bid), &Value::Null, true);
+    assert_eq!(
+        (
+            &row(&store, bid)["counts"]["unassociated_wild"],
+            &row(&store, bid)["sync_task"],
+            tasks(&store, bid)
+        ),
+        (&json!(1), &Value::Null, 0)
+    );
 }
 
-/// An accepted sync task of a mission without a gate lands only when its
-/// branch changes the registry alone and the registry parses; a gated
-/// mission's never lands here and stays pending for its gate.
 #[test]
-fn only_an_ungated_review_task_changing_the_registry_alone_lands() {
+fn ungated_landing_and_source_moved_contract() {
     let schema = TestSchema::new("feature_sync_land");
     let store = schema.store();
     let repo = Repo::new("land");
@@ -229,90 +260,103 @@ fn only_an_ungated_review_task_changing_the_registry_alone_lands() {
     let id = store
         .mission_add("review", &json!([repo.bare]), "human")
         .unwrap();
-    let pending = |agent: &str, gate: Value| {
-        let mut m = mission(&store, id);
-        m["gate"] = gate;
-        m["tasks"] = json!([{"id": 7, "state": "accepted", "agent_id": agent}]);
-        m
-    };
-    let arm = |store: &PostgresStore| {
-        store
-            .feature_map_upsert(id, &base, REGISTRY, None, &json!({}), false, None)
-            .unwrap();
-        store
-            .feature_map_sync_mark(id, Some(&base), Some(7), 1)
-            .unwrap();
-    };
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "update mission_missions set baseline = $1 where id = $2",
+            &[&base, &id],
+        )
+        .unwrap();
     let good = registry(&["src/lib.rs", REGISTRY]);
 
-    // A branch that also touches code: refused, main unmoved, task cleared.
+    // Branch touching code too -> refused, task cleared.
     repo.commit(
         &[(REGISTRY, &good), ("src/lib.rs", "pub fn x() {}\n")],
         "spawn/wide",
     );
-    arm(&store);
-    sync(
-        &store,
-        &repo,
-        &pending("wide", Value::Null),
-        &row(&store, id),
-        false,
+    let (m, r) = pending(&store, id, "wide", Value::Null, &base, &base);
+    sync(&store, &repo, &m, &r, false);
+    assert_eq!(
+        (repo.main(), row(&store, id)["sync_task"].clone()),
+        (base.clone(), Value::Null)
     );
-    assert_eq!(repo.main(), base);
-    assert_eq!(row(&store, id)["sync_task"], Value::Null);
 
-    // An unparsable registry alone: refused.
-    test_git(&["-C", &repo.work, "reset", "-q", "--hard", &base]).unwrap();
+    // Unparsable registry -> refused.
+    repo.reset(&base);
     repo.commit(&[(REGISTRY, "{not json")], "spawn/broken");
-    arm(&store);
-    sync(
-        &store,
-        &repo,
-        &pending("broken", Value::Null),
-        &row(&store, id),
-        false,
-    );
+    let (m, r) = pending(&store, id, "broken", Value::Null, &base, &base);
+    sync(&store, &repo, &m, &r, false);
     assert_eq!(repo.main(), base);
 
-    // A gated mission's accepted task waits for its gate: nothing lands.
-    test_git(&["-C", &repo.work, "reset", "-q", "--hard", &base]).unwrap();
+    // Gated mission stays pending for its gate.
+    repo.reset(&base);
     let branch = repo.commit(&[(REGISTRY, &good)], "spawn/narrow");
-    arm(&store);
-    sync(
-        &store,
-        &repo,
-        &pending("narrow", json!("/g")),
-        &row(&store, id),
-        false,
+    let (m, r) = pending(&store, id, "narrow", json!("/g"), &base, &base);
+    sync(&store, &repo, &m, &r, false);
+    assert_eq!(
+        (repo.main(), row(&store, id)["sync_task"].clone()),
+        (base.clone(), json!(7))
     );
-    assert_eq!(repo.main(), base);
-    assert_eq!(row(&store, id)["sync_task"], 7, "still pending its gate");
 
-    // The registry alone, without a gate: one merge on main.
-    sync(
-        &store,
-        &repo,
-        &pending("narrow", Value::Null),
-        &row(&store, id),
-        false,
-    );
+    // Ungated registry-only branch lands, records source.moved, and advances baseline without halt.
+    let mut ungated = m;
+    ungated["gate"] = Value::Null;
+    sync(&store, &repo, &ungated, &row(&store, id), false);
     let landed = repo.main();
     assert_ne!(landed, base);
-    let parents = test_git(&["--git-dir", &repo.bare, "rev-parse", &format!("{landed}^@")]);
-    assert_eq!(parents.unwrap(), format!("{base}\n{branch}"));
+    assert_eq!(
+        test_git(&["--git-dir", &repo.bare, "rev-parse", &format!("{landed}^@")]).unwrap(),
+        format!("{base}\n{branch}")
+    );
     let after = row(&store, id);
-    assert_eq!(after["head_commit"], landed);
-    assert_eq!(after["sync_task"], Value::Null);
-    assert_eq!(after["counts"]["unassociated_wild"], 0, "{after}");
-    assert_eq!(after["sync_attempts"], 0);
+    assert_eq!(
+        (
+            &after["head_commit"],
+            &after["sync_task"],
+            &after["counts"]["unassociated_wild"],
+            &after["sync_attempts"]
+        ),
+        (&json!(landed), &Value::Null, &json!(0), &json!(0))
+    );
+    let moved: Vec<Value> = client
+        .query("select kind -> 'detail' -> 'record' from spawn_events where session_id = 'session_control' and kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'", &[])
+        .unwrap()
+        .iter()
+        .map(|rec| rec.get(0))
+        .collect();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        (
+            &moved[0]["source"],
+            &moved[0]["from"],
+            &moved[0]["to"],
+            &moved[0]["missions"]
+        ),
+        (
+            &json!(repo.bare),
+            &json!(base),
+            &json!(landed),
+            &json!([id.to_string()])
+        )
+    );
+    let now = client
+        .query_one(
+            "select baseline, halted from mission_missions where id = $1",
+            &[&id],
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            now.get::<_, Option<String>>(0),
+            now.get::<_, Option<String>>(1)
+        ),
+        (Some(landed), None)
+    );
 }
 
-/// Missions sharing a source share one sync owner (I8): with a gated one
-/// among them only it is dispatched for, never the ungated sibling, not
-/// even while the gated one is blocked; both snapshots follow main.
 #[test]
-fn a_shared_source_dispatches_one_task_owned_by_its_gated_mission() {
-    let schema = TestSchema::new("feature_sync_shared");
+fn shared_source_and_stale_sync_contract() {
+    let schema = TestSchema::new("feature_sync_shared_stale");
     let store = schema.store();
     let repo = Repo::new("shared");
     let head = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
@@ -322,138 +366,93 @@ fn a_shared_source_dispatches_one_task_owned_by_its_gated_mission() {
     let gate = store
         .mission_add("gate", &json!([repo.bare]), "human")
         .unwrap();
-    let both = |store: &PostgresStore, gate_blocked: bool| {
-        let members = [
-            (mission(store, review), row(store, review), false),
-            (gated(store, gate), row(store, gate), gate_blocked),
-        ];
-        sync_source(store, &repo.bare, &members).expect("synced");
+    let both = |gate_blocked: bool| {
+        let mut gm = mission(&store, gate);
+        gm["gate"] = json!("/g");
+        sync_source(
+            &store,
+            &repo.bare,
+            &[
+                (mission(&store, review), row(&store, review), false),
+                (gm, row(&store, gate), gate_blocked),
+            ],
+        )
+        .unwrap();
     };
-
-    both(&store, true);
-    assert_eq!((tasks(&store, review), tasks(&store, gate)), (0, 0));
-    assert_eq!(row(&store, review)["head_commit"], head);
-    assert_eq!(row(&store, gate)["head_commit"], head);
-    // Unblocked, the next pass that reads main dispatches for the gate.
-    let behind = "0".repeat(40);
+    both(true);
+    assert_eq!(
+        (
+            tasks(&store, review),
+            tasks(&store, gate),
+            &row(&store, review)["head_commit"],
+            &row(&store, gate)["head_commit"]
+        ),
+        (0, 0, &json!(head), &json!(head))
+    );
     store
-        .feature_map_upsert(gate, &behind, REGISTRY, None, &json!({}), false, None)
+        .feature_map_upsert(
+            gate,
+            &"0".repeat(40),
+            REGISTRY,
+            None,
+            &json!({}),
+            false,
+            None,
+        )
         .unwrap();
-    both(&store, false);
+    both(false);
     assert_eq!((tasks(&store, review), tasks(&store, gate)), (0, 1));
-    assert!(row(&store, gate)["sync_task"].is_i64());
-    assert_eq!(row(&store, review)["sync_task"], Value::Null);
-    // In flight on the source: nothing more, whoever's row moves.
+    assert!(
+        row(&store, gate)["sync_task"].is_i64() && row(&store, review)["sync_task"] == Value::Null
+    );
     let next = repo.commit(&[("src/b.rs", "pub fn b() {}\n")], "main");
-    both(&store, false);
-    assert_eq!((tasks(&store, review), tasks(&store, gate)), (0, 1));
-    assert_eq!(row(&store, review)["head_commit"], next);
-}
+    both(false);
+    assert_eq!(
+        (
+            tasks(&store, review),
+            tasks(&store, gate),
+            &row(&store, review)["head_commit"]
+        ),
+        (0, 1, &json!(next))
+    );
 
-/// A sync task dispatched at an older main never overwrites a newer one:
-/// not when main moved past its base, not when its branch lacks main, and
-/// not when main is already clean (that is skipped, main left as it is).
-#[test]
-fn a_stale_sync_task_never_clobbers_a_newer_main() {
-    let schema = TestSchema::new("feature_sync_stale");
-    let store = schema.store();
-    let repo = Repo::new("stale");
-    let base = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
-    let id = store
-        .mission_add("review", &json!([repo.bare]), "human")
+    // Stale sync branch never clobbers a newer or already-clean main.
+    let srepo = Repo::new("stale");
+    let base = srepo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
+    let sid = store
+        .mission_add("stale", &json!([srepo.bare]), "human")
         .unwrap();
-    repo.commit(
+    srepo.commit(
         &[(REGISTRY, &registry(&["src/lib.rs", REGISTRY]))],
         "spawn/late",
     );
-    test_git(&["-C", &repo.work, "reset", "-q", "--hard", &base]).unwrap();
-    let moved = repo.commit(&[("src/b.rs", "pub fn b() {}\n")], "main");
+    srepo.reset(&base);
+    let moved = srepo.commit(&[("src/b.rs", "pub fn b() {}\n")], "main");
 
-    // Dispatched at base, main moved since.
-    let (m, r) = pending(&store, id, "late", &base, &base);
-    sync(&store, &repo, &m, &r, false);
-    assert_eq!(repo.main(), moved);
-    let settled = row(&store, id);
-    assert_ne!(settled["sync_task"], 7, "settled, not landed: {settled}");
-    assert_eq!(
-        settled["sync_commit"], moved,
-        "synced again at the newer main"
+    let (m, r) = pending(&store, sid, "late", Value::Null, &base, &base);
+    sync(&store, &srepo, &m, &r, false);
+    assert_eq!(srepo.main(), moved);
+    assert!(row(&store, sid)["sync_task"] != 7 && row(&store, sid)["sync_commit"] == moved);
+
+    let (m, r) = pending(&store, sid, "late", Value::Null, &moved, &moved);
+    sync(&store, &srepo, &m, &r, false);
+    assert_eq!(srepo.main(), moved);
+
+    let clean = srepo.commit(
+        &[(REGISTRY, &registry(&["src/lib.rs", "src/b.rs", REGISTRY]))],
+        "main",
     );
-    // Dispatched at the moved main, but its branch does not hold it.
-    let (m, r) = pending(&store, id, "late", &moved, &moved);
-    sync(&store, &repo, &m, &r, false);
-    assert_eq!(repo.main(), moved);
-    // Main made clean by someone else: the late branch is skipped.
-    let files = ["src/lib.rs", "src/b.rs", REGISTRY];
-    let clean = repo.commit(&[(REGISTRY, &registry(&files))], "main");
-    let (m, r) = pending(&store, id, "late", &clean, &clean);
-    sync(&store, &repo, &m, &r, false);
-    assert_eq!(repo.main(), clean);
-    assert_eq!(row(&store, id)["sync_task"], Value::Null);
+    let (m, r) = pending(&store, sid, "late", Value::Null, &clean, &clean);
+    sync(&store, &srepo, &m, &r, false);
+    assert_eq!(
+        (srepo.main(), row(&store, sid)["sync_task"].clone()),
+        (clean, Value::Null)
+    );
 }
 
-/// An ungated landing is the source's recorded move: `source.moved` names
-/// both commits and the mission, whose baseline follows main, so the
-/// integrator's reading of main finds no unexplained move to halt on.
 #[test]
-fn an_ungated_landing_records_the_source_moved() {
-    let schema = TestSchema::new("feature_sync_moved");
-    let store = schema.store();
-    let repo = Repo::new("moved");
-    let base = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
-    let id = store
-        .mission_add("review", &json!([repo.bare]), "human")
-        .unwrap();
-    let mut client = admin(&schema);
-    let set = "update mission_missions set baseline = $1 where id = $2";
-    client.execute(set, &[&base, &id]).unwrap();
-    repo.commit(
-        &[(REGISTRY, &registry(&["src/lib.rs", REGISTRY]))],
-        "spawn/narrow",
-    );
-    let (m, r) = pending(&store, id, "narrow", &base, &base);
-    sync(&store, &repo, &m, &r, false);
-    let landed = repo.main();
-    assert_ne!(landed, base);
-    let moved: Vec<Value> = client
-        .query(
-            "select kind -> 'detail' -> 'record' from spawn_events
-              where session_id = 'session_control'
-                and kind -> 'detail' -> 'record' ->> 'type' = 'source.moved'",
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|record| record.get(0))
-        .collect();
-    assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(
-        (&moved[0]["source"], &moved[0]["from"], &moved[0]["to"]),
-        (&json!(repo.bare), &json!(base), &json!(landed))
-    );
-    assert_eq!(moved[0]["missions"], json!([id.to_string()]));
-    let now = client
-        .query_one(
-            "select baseline, halted from mission_missions where id = $1",
-            &[&id],
-        )
-        .unwrap();
-    assert_eq!(
-        now.get::<_, Option<String>>(0),
-        Some(landed),
-        "the baseline follows"
-    );
-    assert_eq!(now.get::<_, Option<String>>(1), None, "no halt");
-}
-
-/// Only a mission whose backlog is a directory of the source reads the
-/// source's registry as its feature map (docs/feature-map.md): a mission
-/// pursuing an absolute backlog elsewhere gets the snapshot but no sync task
-/// (e2e: the objective mission was left with its objective's task and a sync
-/// task beside it), and a source-relative one owns the source's one sync.
-#[test]
-fn only_a_source_relative_backlog_mission_owns_the_registry_sync() {
-    let schema = TestSchema::new("feature_sync_objective_owner");
+fn relative_backlog_owner_and_snapshot_contract() {
+    let schema = TestSchema::new("feature_sync_backlog");
     let store = schema.store();
     let repo = Repo::new("objective-owner");
     let head = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
@@ -465,75 +464,69 @@ fn only_a_source_relative_backlog_mission_owns_the_registry_sync() {
     rsi["objectives"] = json!({"backlog": "/controller/backlog", "resident": "improver"});
     sync(&store, &repo, &rsi, &Value::Null, false);
     assert_eq!(
-        tasks(&store, external),
-        0,
-        "an absolute backlog's mission never gets the source's sync task"
+        (
+            tasks(&store, external),
+            &row(&store, external)["head_commit"],
+            &row(&store, external)["sync_task"]
+        ),
+        (0, &json!(head), &Value::Null)
     );
-    let snapped = row(&store, external);
-    assert_eq!(
-        snapped["head_commit"], head,
-        "its snapshot still follows main"
-    );
-    assert_eq!(snapped["sync_task"], Value::Null);
 
-    // A mission whose backlog is its own directory owns the source's sync,
-    // even beside the external one.
     let project = store
         .mission_add("project", &json!([repo.bare]), "human")
         .unwrap();
     let mut core = mission(&store, project);
     core["objectives"] = json!({"backlog": "docs/feature-map/backlog/core/", "resident": "core"});
-    let members = [
-        (rsi, row(&store, external), false),
-        (core, row(&store, project), false),
-    ];
-    sync_source(&store, &repo.bare, &members).expect("synced");
-    assert_eq!(tasks(&store, external), 0);
-    assert_eq!(
-        tasks(&store, project),
-        1,
-        "the source-relative backlog owns the sync"
-    );
+    sync_source(
+        &store,
+        &repo.bare,
+        &[
+            (rsi, row(&store, external), false),
+            (core, row(&store, project), false),
+        ],
+    )
+    .unwrap();
+    assert_eq!((tasks(&store, external), tasks(&store, project)), (0, 1));
     assert!(row(&store, project)["sync_task"].is_i64());
-}
 
-/// A relative backlog is snapshotted from main on the first pass that finds
-/// none, even with the snapshot already at main's head, and not again.
-#[test]
-fn a_relative_backlog_is_snapshotted_though_the_head_did_not_move() {
-    let schema = TestSchema::new("feature_sync_backlog");
-    let store = schema.store();
-    let repo = Repo::new("backlog");
-    let objective = r#"{"id": 1, "prompt": "do it"}"#;
-    let head = repo.commit(
+    // Relative backlog snapshotted once even when head did not move.
+    let brepo = Repo::new("backlog");
+    let obj = r#"{"id": 1, "prompt": "do it"}"#;
+    let bhead = brepo.commit(
         &[
             ("src/lib.rs", "pub fn a() {}\n"),
-            ("rsi/backlog/001.json", objective),
+            ("rsi/backlog/001.json", obj),
             ("rsi/backlog/notes.md", "not a task"),
         ],
         "main",
     );
-    let id = store
-        .mission_add("objective", &json!([repo.bare]), "human")
+    let bid = store
+        .mission_add("objective", &json!([brepo.bare]), "human")
         .unwrap();
-    let mut m = mission(&store, id);
-    m["objectives"] = json!({"backlog": "rsi/backlog/"});
+    let mut bm = mission(&store, bid);
+    bm["objectives"] = json!({"backlog": "rsi/backlog/"});
     store
-        .feature_map_upsert(id, &head, REGISTRY, None, &json!({}), false, None)
+        .feature_map_upsert(bid, &bhead, REGISTRY, None, &json!({}), false, None)
         .unwrap();
     store
-        .feature_map_sync_mark(id, Some(&head), None, 1)
+        .feature_map_sync_mark(bid, Some(&bhead), None, 1)
         .unwrap();
-    sync(&store, &repo, &m, &row(&store, id), false);
-    let snapped = row(&store, id);
+    sync(&store, &brepo, &bm, &row(&store, bid), false);
+    let snapped = row(&store, bid);
     assert_eq!(
         snapped["backlog"],
-        json!({"path": "rsi/backlog",
-               "files": [{"path": "rsi/backlog/001.json", "text": objective}]})
+        json!({"path": "rsi/backlog", "files": [{"path": "rsi/backlog/001.json", "text": obj}]})
     );
-    assert_eq!(snapped["head_commit"], head);
-    assert_eq!(tasks(&store, id), 0, "the head was synced already (I1)");
-    let metadata = store.feature_sync_rows().unwrap();
-    sync(&store, &repo, &m, &metadata[id.to_string()], false);
-    assert_eq!(row(&store, id)["updated_at_ms"], snapped["updated_at_ms"]);
+    assert_eq!(
+        (&snapped["head_commit"], tasks(&store, bid)),
+        (&json!(bhead), 0)
+    );
+    sync(
+        &store,
+        &brepo,
+        &bm,
+        &store.feature_sync_rows().unwrap()[bid.to_string()],
+        false,
+    );
+    assert_eq!(row(&store, bid)["updated_at_ms"], snapped["updated_at_ms"]);
 }

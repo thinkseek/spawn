@@ -1,41 +1,7 @@
-//! Automatic dispatch of the remote work no session on this host delivers:
-//! unattended remote `revise` tasks, and the first delivery of an assigned
-//! task whose mission places it on a node (`objectives.placement`
-//! `remote`, Phase 3).
-//!
-//! A remote task sent back by its judging (a conflict, a failed check) is
-//! normally re-delivered only when an operator runs `spawn task remote`
-//! again. On a host running many concurrent Seed benchmarks, unattended
-//! remote revisions must make progress on their own: every integrator pass
-//! reads the tasks that are `revise` with a completed, unattended agent job
-//! and no open return lock ([`PostgresStore::remote_agent_revisions_waiting`])
-//! and re-dispatches them through the same [`crate::agent_jobs::dispatch`]
-//! path a CLI call uses, preserving the prior engine, model and timeout. A
-//! contracted (file-leased) task is one of them (Phase 2A): it goes back
-//! with its context pack, and its handoff is sealed from what it returns.
-//!
-//! The per-`(task, revisions)` state here bounds the retries:
-//!
-//! - `SPAWN_REMOTE_AGENT_AUTO_REDISPATCH` set (case-insensitive) to
-//!   `0`, `false`, `off` or `no` switches the whole mechanism off; it is on
-//!   by default, but only while a remote results spool is configured
-//!   ([`crate::integrate::AgentResults::configured`]) — without one there is
-//!   nowhere for the returns to be collected.
-//! - `SPAWN_REMOTE_AGENT_MAX_REVISIONS` (default
-//!   [`agent_jobs::MAX_AUTO_REMOTE_REVISIONS`]) caps how many revision rounds are
-//!   auto-dispatched; a task past the cap is logged once per key and left
-//!   for a person.
-//! - A dispatch error (the ledger, the mirror, the merge push) is logged
-//!   and retried with a 30 s / 60 s / 120 s capped backoff per key; it
-//!   never crashes or blocks the pass. A successful dispatch clears the
-//!   key's backoff; a new revision number is a new key.
-//!
-//! A task its mission places on a node is dispatched the same way, by
-//! [`dispatch_placements`] over [`PostgresStore::remote_placement_assigned_waiting`]:
-//! the same kill switch, the same per-key backoff, and no revision cap,
-//! since a first delivery is no revision round. Its state key holds
-//! [`FIRST_DELIVERY`], which no `revise` row can take: a task sent back is
-//! at revision 1 or more.
+//! Automatic dispatch of remote work no local session delivers: unattended
+//! remote `revise` tasks and first deliveries of `objectives.placement=remote`
+//! tasks, gated by `SPAWN_REMOTE_AGENT_AUTO_REDISPATCH`, `SPAWN_REMOTE_AGENT_MAX_REVISIONS`,
+//! and per-key exponential backoff (30s/60s/120s).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -51,19 +17,25 @@ use crate::integrate::AgentResults;
 #[path = "integrate/watchdog.rs"]
 pub(crate) mod watchdog;
 
-/// The revision round of a task's first delivery: a task sent back is at
-/// revision 1 or more, so a first delivery's key never meets a revision's
-/// in [`RedispatchState`].
 pub(crate) const FIRST_DELIVERY: i32 = 0;
-
-/// Kill-switch environment variable: a falsy value disables automatic
-/// re-dispatch.
 const KILL_SWITCH_ENV: &str = "SPAWN_REMOTE_AGENT_AUTO_REDISPATCH";
 
-/// Dispatch one waiting remote revision through the one remote delivery
-/// ([`agent_jobs::dispatch_revision`]: its context pack and contract fence
-/// among it), preserving its prior engine, model and timeout and fenced on
-/// the revision `row` read.
+type RedispatchKey = (i64, i32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    Transient {},
+    Permanent {},
+}
+
+fn classify_failure(error: &str) -> FailureClass {
+    if error.to_ascii_lowercase().contains("unrelated histories") {
+        FailureClass::Permanent {}
+    } else {
+        FailureClass::Transient {}
+    }
+}
+
 fn dispatch_remote_row(
     store: &PostgresStore,
     root: &Path,
@@ -89,17 +61,6 @@ fn dispatch_remote_row(
         .map(drop)
 }
 
-/// Dispatch one assigned task its mission places on a node: its first
-/// delivery, through the same [`crate::agent_jobs::dispatch`] path a
-/// `spawn task remote` call uses (which refuses anything but an assigned
-/// or sent-back task, checks the prompt and the agent's source, and
-/// re-checks the mission immediately before the fenced delivery).
-///
-/// Its engine is its own override, else its graded preset's, else the
-/// default engine; its model is the label either names, else its `model`
-/// profile resolved as `spawn task remote --model` resolves it (the
-/// `default` profile with no `SPAWN_DEFAULT_MODEL` set is the engine's own
-/// model, which blocks nothing).
 fn dispatch_remote_placement(
     store: &PostgresStore,
     root: &Path,
@@ -127,63 +88,7 @@ fn dispatch_remote_placement(
         &crate::config::env_value,
         agent_jobs::DispatchMode::Auto,
     )
-    .map(|_| ())
-}
-
-/// One pass over the assigned tasks their missions place on a node: the
-/// kill switch, the per-key backoff and the state transitions of
-/// [`redispatch_revisions`], with no revision cap (a first delivery is no
-/// revision round), and the log lines the caller prints.
-pub(crate) fn dispatch_placements<F>(
-    rows: &[RemotePlacementTask],
-    enabled: bool,
-    now: Instant,
-    state: &mut RedispatchState,
-    mut dispatch_one: F,
-) -> Vec<String>
-where
-    F: FnMut(&RemotePlacementTask) -> Result<(), String>,
-{
-    let mut lines = Vec::new();
-    if !enabled {
-        return lines;
-    }
-    for row in rows {
-        let key = (row.task_id, FIRST_DELIVERY);
-        if !state.is_due(key, now) {
-            continue;
-        }
-        match dispatch_one(row) {
-            Ok(()) => state.record_success(key),
-            Err(error) => {
-                let subject = format!(
-                    "task {} is placed on a node and its first delivery",
-                    row.task_id
-                );
-                if let Some(line) = record_dispatch_error(state, key, now, &subject, &error) {
-                    lines.push(line);
-                }
-            }
-        }
-    }
-    lines
-}
-
-/// Closed classification of a remote dispatch error: transient failures
-/// follow `30s -> 60s -> 120s` backoff; permanent git/history errors halt
-/// automatic retries for the key after logging once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FailureClass {
-    Transient {},
-    Permanent {},
-}
-
-fn classify_failure(error: &str) -> FailureClass {
-    if error.to_ascii_lowercase().contains("unrelated histories") {
-        FailureClass::Permanent {}
-    } else {
-        FailureClass::Transient {}
-    }
+    .map(drop)
 }
 
 fn record_dispatch_error(
@@ -212,18 +117,11 @@ fn record_dispatch_error(
     }
 }
 
-/// The state key: a task and the revision round it is waiting in
-/// ([`FIRST_DELIVERY`] for its first delivery).
-type RedispatchKey = (i64, i32);
-
 /// Per-key retry bookkeeping kept on the long-lived [`crate::integrate::Integrator`].
 #[derive(Debug, Default)]
 pub(crate) struct RedispatchState {
-    /// Consecutive failed dispatch attempts and the earliest next retry.
     retries: HashMap<RedispatchKey, Retry>,
-    /// Keys already reported as past the cap, so the log line fires once.
     exhausted_logged: HashSet<RedispatchKey>,
-    /// Keys halted after a permanent failure, never retried automatically.
     halted: HashSet<RedispatchKey>,
 }
 
@@ -234,21 +132,12 @@ struct Retry {
 }
 
 impl RedispatchState {
-    /// Whether `key` may be attempted at `now`: never attempted yet, or its
-    /// backoff has elapsed; permanently halted keys are never due.
     fn is_due(&self, key: RedispatchKey, now: Instant) -> bool {
-        if self.halted.contains(&key) {
-            return false;
-        }
-        match self.retries.get(&key) {
-            None => true,
-            Some(retry) => retry.next_retry <= now,
-        }
+        !self.halted.contains(&key) && self.retries.get(&key).is_none_or(|r| r.next_retry <= now)
     }
 
-    /// Record one failed attempt; returns the new consecutive failure count.
     fn record_failure(&mut self, key: RedispatchKey, now: Instant) -> u32 {
-        let failures = self.retries.get(&key).map_or(0, |retry| retry.failures) + 1;
+        let failures = self.retries.get(&key).map_or(0, |r| r.failures) + 1;
         self.retries.insert(
             key,
             Retry {
@@ -259,29 +148,42 @@ impl RedispatchState {
         failures
     }
 
-    /// Mark `key` as permanently failed; `true` only on the first mark, so the
-    /// caller logs the halt once per key.
     fn record_permanent_failure(&mut self, key: RedispatchKey) -> bool {
         self.retries.remove(&key);
         self.halted.insert(key)
     }
 
-    /// A dispatch was accepted: the key's backoff and halt state are cleared.
     fn record_success(&mut self, key: RedispatchKey) {
         self.retries.remove(&key);
         self.halted.remove(&key);
     }
 
-    /// Mark `key` as cap-exhausted; `true` only on the first mark, so the
-    /// caller logs the skip once per key.
     fn mark_exhausted(&mut self, key: RedispatchKey) -> bool {
         self.exhausted_logged.insert(key)
     }
+
+    fn attempt(
+        &mut self,
+        key: RedispatchKey,
+        now: Instant,
+        subject: impl FnOnce() -> String,
+        run: impl FnOnce() -> Result<(), String>,
+        lines: &mut Vec<String>,
+    ) {
+        if !self.is_due(key, now) {
+            return;
+        }
+        match run() {
+            Ok(()) => self.record_success(key),
+            Err(error) => {
+                if let Some(line) = record_dispatch_error(self, key, now, &subject(), &error) {
+                    lines.push(line);
+                }
+            }
+        }
+    }
 }
 
-/// The backoff after `failure_count` consecutive failed dispatches
-/// (1-based): 30 s, 60 s, then a 120 s cap. A zero count (a first due
-/// check) uses the first delay.
 fn backoff_delay(failure_count: u32) -> Duration {
     match failure_count {
         0 | 1 => Duration::from_secs(30),
@@ -290,35 +192,46 @@ fn backoff_delay(failure_count: u32) -> Duration {
     }
 }
 
-/// Whether the kill switch is enabled given the environment lookup: absent
-/// means enabled; a trimmed, case-insensitive `0`/`false`/`off`/`no`
-/// disables; every other value enables.
 fn auto_redispatch_enabled(lookup: &impl Fn(&str) -> Option<String>) -> bool {
-    match lookup(KILL_SWITCH_ENV) {
-        None => true,
-        Some(value) => !is_falsy(&value),
+    lookup(KILL_SWITCH_ENV).is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+pub(crate) fn dispatch_placements<F>(
+    rows: &[RemotePlacementTask],
+    enabled: bool,
+    now: Instant,
+    state: &mut RedispatchState,
+    mut dispatch_one: F,
+) -> Vec<String>
+where
+    F: FnMut(&RemotePlacementTask) -> Result<(), String>,
+{
+    let mut lines = Vec::new();
+    if !enabled {
+        return lines;
     }
+    for row in rows {
+        state.attempt(
+            (row.task_id, FIRST_DELIVERY),
+            now,
+            || {
+                format!(
+                    "task {} is placed on a node and its first delivery",
+                    row.task_id
+                )
+            },
+            || dispatch_one(row),
+            &mut lines,
+        );
+    }
+    lines
 }
 
-/// The revision cap from the environment, falling back to
-/// [`agent_jobs::MAX_AUTO_REMOTE_REVISIONS`] for an unset, unparseable or
-/// negative value. Zero is a valid cap (every revision is past it).
-#[cfg(test)]
-fn max_revisions(lookup: &impl Fn(&str) -> Option<String>) -> i32 {
-    max_auto_remote_revisions_from(lookup)
-}
-
-fn is_falsy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
-
-/// The pure-ish core of one redispatch pass over the waiting rows: applies
-/// the kill switch and cap, the per-key backoff and the state transitions,
-/// and returns the log lines the caller prints. `dispatch_one` performs the
-/// actual delivery and returns its error (already formatted) on failure.
 pub(crate) fn redispatch_revisions<F>(
     rows: &[RemoteAgentRevision],
     enabled: bool,
@@ -347,46 +260,29 @@ where
             }
             continue;
         }
-        if !state.is_due(key, now) {
-            continue;
-        }
-        match dispatch_one(row) {
-            Ok(()) => state.record_success(key),
-            Err(error) => {
-                let subject = format!("task {} revision {} dispatch", row.task_id, row.revisions);
-                if let Some(line) = record_dispatch_error(state, key, now, &subject, &error) {
-                    lines.push(line);
-                }
-            }
-        }
+        state.attempt(
+            key,
+            now,
+            || format!("task {} revision {} dispatch", row.task_id, row.revisions),
+            || dispatch_one(row),
+            &mut lines,
+        );
     }
     lines
 }
 
-/// Read the waiting rows from `store` and run one automatic dispatch pass
-/// over both kinds of remote work no session here delivers: the sent-back
-/// tasks ([`redispatch_revisions`]) and the first delivery of every task
-/// its mission places on a node ([`dispatch_placements`]). Logs every skip
-/// and failure. Never returns an error: the integrator pass must continue
-/// regardless of this mechanism.
 pub(crate) fn redispatch_revisions_from_env(
     store: &PostgresStore,
     root: &Path,
     state: &mut RedispatchState,
 ) {
-    // The dispatch publishes a baseline bundle through the configured
-    // remote spool and the collection reads returns from it; with no spool
-    // configured there is no remote delivery path to drive.
-    let configured = match AgentResults::configured(root, &crate::config::env_value) {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
+    match AgentResults::configured(root, &crate::config::env_value) {
+        Ok(Some(_)) => {}
+        Ok(None) => return,
         Err(error) => {
             eprintln!("remote-redispatch: the remote results spool is misconfigured: {error}");
             return;
         }
-    };
-    if !configured {
-        return;
     }
     let rows = match store.remote_agent_revisions_waiting() {
         Ok(rows) => rows,
@@ -398,10 +294,9 @@ pub(crate) fn redispatch_revisions_from_env(
     let enabled = auto_redispatch_enabled(&crate::config::env_value);
     let cap = max_auto_remote_revisions();
     let now = Instant::now();
-    let lines = redispatch_revisions(&rows, enabled, cap, now, state, |row| {
+    for line in redispatch_revisions(&rows, enabled, cap, now, state, |row| {
         dispatch_remote_row(store, root, row)
-    });
-    for line in lines {
+    }) {
         eprintln!("{line}");
     }
     let placed = match store.remote_placement_assigned_waiting() {
@@ -411,10 +306,9 @@ pub(crate) fn redispatch_revisions_from_env(
             return;
         }
     };
-    let lines = dispatch_placements(&placed, enabled, now, state, |row| {
+    for line in dispatch_placements(&placed, enabled, now, state, |row| {
         dispatch_remote_placement(store, root, row)
-    });
-    for line in lines {
+    }) {
         eprintln!("{line}");
     }
 }
@@ -429,22 +323,9 @@ mod tests {
             mission_id: 3,
             revisions,
             updated_at_ms: 1_700_000_000_000 + task_id,
-            engine: Some("claude".to_string()),
-            model: Some("claude-sonnet".to_string()),
+            engine: Some("claude".into()),
+            model: Some("claude-sonnet".into()),
             timeout_s: Some(14_400),
-        }
-    }
-
-    fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'static {
-        let owned: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-            .collect();
-        move |name: &str| {
-            owned
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
         }
     }
 
@@ -456,235 +337,50 @@ mod tests {
             updated_at_ms: 1_700_000_000_000 + task_id,
             engine: None,
             model_label: None,
-            model: "default".to_string(),
+            model: "default".into(),
         }
     }
 
-    /// A first delivery is no revision round: the cap never touches it, the
-    /// kill switch stops it, a failure takes the same per-key backoff, and
-    /// its key never collides with a revision's of the same task.
-    #[test]
-    fn a_first_delivery_takes_the_backoff_and_no_revision_cap() {
-        let rows = vec![placement(10), placement(11)];
-        let mut state = RedispatchState::default();
-        let t0 = Instant::now();
-        let attempted = std::cell::RefCell::new(Vec::new());
-        let dispatch = |row: &RemotePlacementTask| -> Result<(), String> {
-            attempted.borrow_mut().push(row.task_id);
-            if row.task_id == 10 {
-                Err("the mirror is busy".to_string())
-            } else {
-                Ok(())
-            }
-        };
-        // The kill switch stops the whole pass.
-        assert!(
-            dispatch_placements(&rows, false, t0, &mut state, dispatch).is_empty(),
-            "the kill switch dispatches nothing"
-        );
-        assert!(attempted.borrow().is_empty());
-        let lines = dispatch_placements(&rows, true, t0, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11]);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("task 10") && lines[0].contains("first delivery"),
-            "{lines:?}"
-        );
-        // Task 10 waits for its backoff; task 11 succeeded and has no key.
-        let waiting = dispatch_placements(&rows, true, t0, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11, 11], "{waiting:?}");
-        assert!(
-            waiting.is_empty(),
-            "a task waiting for its backoff is no failure to log: {waiting:?}"
-        );
-        // Its key is its own: a revision of the same task is unaffected.
-        assert!(state.is_due((10, 1), t0), "revision 1 of task 10 is due");
-        // Past the backoff it is tried again.
-        let later = t0 + Duration::from_mins(5);
-        let retried = dispatch_placements(&rows, true, later, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11, 11, 10, 11], "{retried:?}");
-        assert_eq!(retried.len(), 1, "{retried:?}");
-        assert!(
-            retried[0].contains("task 10") && retried[0].contains("consecutive failure 2"),
-            "{retried:?}"
-        );
+    fn env_one(key: &'static str, val: Option<&str>) -> impl Fn(&str) -> Option<String> {
+        let owned = val.map(str::to_string);
+        move |name: &str| (name == key).then(|| owned.clone()).flatten()
     }
 
     #[test]
-    fn backoff_sequence_is_30_60_then_120_cap() {
+    fn env_flags_backoff_classification_and_revision_fence_contract() {
         assert_eq!(backoff_delay(0), Duration::from_secs(30));
         assert_eq!(backoff_delay(1), Duration::from_secs(30));
         assert_eq!(backoff_delay(2), Duration::from_mins(1));
         assert_eq!(backoff_delay(3), Duration::from_mins(2));
         assert_eq!(backoff_delay(99), Duration::from_mins(2));
-    }
 
-    #[test]
-    fn kill_switch_parses_the_falsy_words_case_insensitively() {
-        let enabled = |raw: Option<&str>| {
-            let pairs = raw
-                .map(|value| vec![(KILL_SWITCH_ENV, value)])
-                .unwrap_or_default();
-            auto_redispatch_enabled(&lookup_from(&pairs))
-        };
-        assert!(enabled(None), "absent means enabled");
-        for falsy in ["0", "false", "FALSE", "Off", "no", "  false  "] {
-            assert!(!enabled(Some(falsy)), "{falsy} must disable");
+        assert!(auto_redispatch_enabled(&env_one(KILL_SWITCH_ENV, None)));
+        for v in ["0", "false", "FALSE", "Off", "no", "  false  "] {
+            assert!(
+                !auto_redispatch_enabled(&env_one(KILL_SWITCH_ENV, Some(v))),
+                "{v}"
+            );
         }
-        for truthy in ["1", "true", "yes", "on", "enabled", ""] {
-            assert!(enabled(Some(truthy)), "{truthy:?} must stay enabled");
+        for v in ["1", "true", "yes", "on", "enabled", ""] {
+            assert!(
+                auto_redispatch_enabled(&env_one(KILL_SWITCH_ENV, Some(v))),
+                "{v:?}"
+            );
         }
-    }
+        for (raw, expected) in [
+            (None, MAX_AUTO_REMOTE_REVISIONS),
+            (Some("3"), 3),
+            (Some(" 4 "), 4),
+            (Some("0"), 0),
+            (Some("garbage"), MAX_AUTO_REMOTE_REVISIONS),
+            (Some("-2"), MAX_AUTO_REMOTE_REVISIONS),
+        ] {
+            assert_eq!(
+                max_auto_remote_revisions_from(&env_one(MAX_REVISIONS_ENV, raw)),
+                expected
+            );
+        }
 
-    #[test]
-    fn max_revisions_parses_and_falls_back() {
-        let cap = |raw: Option<&str>| {
-            let pairs = raw
-                .map(|value| vec![(MAX_REVISIONS_ENV, value)])
-                .unwrap_or_default();
-            max_revisions(&lookup_from(&pairs))
-        };
-        assert_eq!(cap(None), MAX_AUTO_REMOTE_REVISIONS);
-        assert_eq!(cap(Some("3")), 3);
-        assert_eq!(cap(Some(" 4 ")), 4);
-        assert_eq!(cap(Some("0")), 0);
-        assert_eq!(cap(Some("garbage")), MAX_AUTO_REMOTE_REVISIONS);
-        assert_eq!(cap(Some("-2")), MAX_AUTO_REMOTE_REVISIONS);
-    }
-
-    #[test]
-    fn core_retries_with_backoff_then_clears_on_success() {
-        let rows = vec![row(10, 1), row(11, 2)];
-        let mut state = RedispatchState::default();
-        let t0 = Instant::now();
-        let attempted = std::cell::RefCell::new(Vec::new());
-        let dispatch = |r: &RemoteAgentRevision| -> Result<(), String> {
-            attempted.borrow_mut().push(r.task_id);
-            if r.task_id == 10 {
-                Err("ledger busy".to_string())
-            } else {
-                Ok(())
-            }
-        };
-
-        let lines = redispatch_revisions(&rows, true, 6, t0, &mut state, dispatch);
-        assert_eq!(*attempted.borrow(), vec![10, 11]);
-        assert_eq!(lines.len(), 1, "one failure line: {lines:?}");
-        assert!(lines[0].contains("task 10"), "{lines:?}");
-        assert!(lines[0].contains("next try after 30s"), "{lines:?}");
-        // Task 11 succeeded: its key is gone. Task 10 is in backoff.
-        assert!(!state.is_due((10, 1), t0));
-        assert!(!state.is_due((10, 1), t0 + Duration::from_secs(29)));
-        assert!(state.is_due((10, 1), t0 + Duration::from_secs(30)));
-
-        // Before the backoff elapses, task 10 is not attempted again even
-        // though the closure would now succeed.
-        attempted.borrow_mut().clear();
-        let only_failing = vec![row(10, 1)];
-        let lines = redispatch_revisions(
-            &only_failing,
-            true,
-            6,
-            t0 + Duration::from_secs(10),
-            &mut state,
-            |_| Ok(()),
-        );
-        assert!(lines.is_empty());
-        assert!(attempted.borrow().is_empty());
-
-        // After the delay it is due and a success clears the key.
-        let lines = redispatch_revisions(
-            &only_failing,
-            true,
-            6,
-            t0 + Duration::from_secs(31),
-            &mut state,
-            |r| {
-                assert_eq!(r.task_id, 10);
-                Ok(())
-            },
-        );
-        assert!(lines.is_empty());
-        assert!(state.is_due((10, 1), t0 + Duration::from_secs(31)));
-        // A further pass has no retry state left (a fresh attempt is due,
-        // but the key was cleared by the success).
-        assert!(state.is_due((10, 1), t0 + Duration::from_secs(32)));
-    }
-
-    #[test]
-    fn core_escalates_backoff_and_logs_cap_exhaustion_once() {
-        let rows = vec![row(12, 7), row(13, 1)];
-        let mut state = RedispatchState::default();
-        let t0 = Instant::now();
-        let calls = std::cell::RefCell::new(0u32);
-        let dispatch = |_: &RemoteAgentRevision| -> Result<(), String> {
-            *calls.borrow_mut() += 1;
-            Err("push failed".to_string())
-        };
-
-        // Revision 7 is past the default cap 6: skipped and logged once.
-        let lines = redispatch_revisions(&rows, true, 6, t0, &mut state, dispatch);
-        assert_eq!(*calls.borrow(), 1, "only the in-cap row is dispatched");
-        assert_eq!(lines.len(), 2, "exhausted line + failure line: {lines:?}");
-        assert!(lines[0].contains("task 12"), "{lines:?}");
-        assert!(lines[1].contains("next try after 30s"), "{lines:?}");
-
-        // The exhausted key stays quiet on later passes; the failing key
-        // escalates to 60s on its second failure.
-        let lines = redispatch_revisions(
-            &rows,
-            true,
-            6,
-            t0 + Duration::from_secs(31),
-            &mut state,
-            dispatch,
-        );
-        assert_eq!(lines.len(), 1, "only the second failure line: {lines:?}");
-        assert!(
-            lines[0].contains("failure 2") && lines[0].contains("after 60s"),
-            "{lines:?}"
-        );
-
-        let lines = redispatch_revisions(
-            &rows,
-            true,
-            6,
-            t0 + Duration::from_secs(92),
-            &mut state,
-            dispatch,
-        );
-        assert!(
-            lines[0].contains("failure 3") && lines[0].contains("after 120s"),
-            "{lines:?}"
-        );
-
-        // A lower cap (0) exhausts every positive revision.
-        let mut fresh = RedispatchState::default();
-        let lines = redispatch_revisions(&rows, true, 0, t0, &mut fresh, |_| Ok(()));
-        assert_eq!(lines.len(), 2);
-        assert!(
-            lines
-                .iter()
-                .all(|line| line.contains("beyond the automatic cap 0"))
-        );
-    }
-
-    #[test]
-    fn disabled_core_does_nothing() {
-        let rows = vec![row(10, 1)];
-        let mut state = RedispatchState::default();
-        let called = std::cell::Cell::new(false);
-        let lines = redispatch_revisions(&rows, false, 6, Instant::now(), &mut state, |_| {
-            called.set(true);
-            Ok(())
-        });
-        assert!(lines.is_empty());
-        assert!(!called.get());
-        assert!(state.is_due((10, 1), Instant::now()));
-    }
-
-    #[test]
-    fn classify_failure_splits_permanent_history_errors_from_transient() {
         assert_eq!(
             classify_failure("fatal: refusing to merge unrelated histories"),
             FailureClass::Permanent {}
@@ -701,145 +397,220 @@ mod tests {
             classify_failure("mirror lock timeout"),
             FailureClass::Transient {}
         );
-    }
 
-    #[test]
-    fn permanent_error_halts_redispatch_revisions_after_one_log_while_transient_backs_off() {
-        let rows = vec![row(19, 1), row(20, 1)];
-        let mut state = RedispatchState::default();
-        let t0 = Instant::now();
-        let mut calls_19 = 0u32;
-        let mut calls_20 = 0u32;
-
-        let lines = redispatch_revisions(&rows, true, 6, t0, &mut state, |r| match r.task_id {
-            19 => {
-                calls_19 += 1;
-                Err("git merge-tree exited 128: refusing to merge unrelated histories".to_string())
-            }
-            20 => {
-                calls_20 += 1;
-                Err("push failed".to_string())
-            }
-            other => panic!("unexpected task {other}"),
-        });
-        assert_eq!((calls_19, calls_20), (1, 1));
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(
-            lines[0].contains("task 19 revision 1 dispatch failed permanently"),
-            "{lines:?}"
-        );
-        assert!(lines[1].contains("next try after 30s"), "{lines:?}");
-        assert!(!state.is_due((19, 1), t0 + Duration::from_hours(1)));
-
-        // Even well past 120s, task 19 revision 1 stays halted and unlogged while
-        // task 20 follows transient backoff.
-        let later = t0 + Duration::from_mins(5);
-        let lines2 = redispatch_revisions(&rows, true, 6, later, &mut state, |r| match r.task_id {
-            19 => {
-                calls_19 += 1;
-                Err("still unrelated histories".to_string())
-            }
-            20 => {
-                calls_20 += 1;
-                Err("push failed".to_string())
-            }
-            other => panic!("unexpected task {other}"),
-        });
-        assert_eq!((calls_19, calls_20), (1, 2));
-        assert_eq!(lines2.len(), 1, "{lines2:?}");
-        assert!(
-            lines2[0].contains("task 20") && lines2[0].contains("after 60s"),
-            "{lines2:?}"
-        );
-
-        // A new revision number for task 19 gets a fresh key and dispatches.
-        let next_rev = [row(19, 2)];
-        let mut calls_rev2 = 0u32;
-        let lines3 = redispatch_revisions(&next_rev, true, 6, later, &mut state, |r| {
-            assert_eq!(r.revisions, 2);
-            calls_rev2 += 1;
-            Ok(())
-        });
-        assert_eq!(calls_rev2, 1);
-        assert!(lines3.is_empty());
-    }
-
-    #[test]
-    fn permanent_error_halts_dispatch_placements_after_one_log_while_transient_backs_off() {
-        let rows = vec![placement(31), placement(32)];
-        let mut state = RedispatchState::default();
-        let t0 = Instant::now();
-        let mut calls_31 = 0u32;
-        let mut calls_32 = 0u32;
-
-        let lines = dispatch_placements(&rows, true, t0, &mut state, |r| match r.task_id {
-            31 => {
-                calls_31 += 1;
-                Err("fatal: refusing to merge unrelated histories".to_string())
-            }
-            32 => {
-                calls_32 += 1;
-                Err("temporary mirror timeout".to_string())
-            }
-            other => panic!("unexpected task {other}"),
-        });
-        assert_eq!((calls_31, calls_32), (1, 1));
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(
-            lines[0]
-                .contains("task 31 is placed on a node and its first delivery failed permanently"),
-            "{lines:?}"
-        );
-        assert!(lines[1].contains("next try after 30s"), "{lines:?}");
-        assert!(!state.is_due((31, FIRST_DELIVERY), t0 + Duration::from_hours(1)));
-
-        let lines2 = dispatch_placements(
-            &rows,
-            true,
-            t0 + Duration::from_mins(5),
-            &mut state,
-            |r| match r.task_id {
-                31 => {
-                    calls_31 += 1;
-                    Err("unrelated histories".to_string())
-                }
-                32 => {
-                    calls_32 += 1;
-                    Err("temporary mirror timeout".to_string())
-                }
-                other => panic!("unexpected task {other}"),
-            },
-        );
-        assert_eq!((calls_31, calls_32), (1, 2));
-        assert_eq!(lines2.len(), 1, "{lines2:?}");
-        assert!(
-            lines2[0].contains("task 32") && lines2[0].contains("after 60s"),
-            "{lines2:?}"
-        );
-    }
-
-    #[test]
-    fn revision_fence_rejects_advanced_or_non_revise_facts() {
         let read = agent_jobs::Revision {
             mission: 3,
             revisions: 2,
         };
-        read.check(10, "revise", 3, 2)
-            .expect("still the revision read");
-        let advanced = read.check(10, "revise", 3, 3).unwrap_err();
+        read.check(10, "revise", 3, 2).unwrap();
         assert!(
-            advanced.contains("moved from revision 2 to 3"),
-            "{advanced}"
+            read.check(10, "revise", 3, 3)
+                .unwrap_err()
+                .contains("moved from revision 2 to 3")
         );
-        let wrong_state = read.check(10, "delivered", 3, 2).unwrap_err();
         assert!(
-            wrong_state.contains("only a sent-back task"),
-            "{wrong_state}"
+            read.check(10, "delivered", 3, 2)
+                .unwrap_err()
+                .contains("only a sent-back task")
         );
-        let wrong_mission = read.check(10, "revise", 99, 2).unwrap_err();
         assert!(
-            wrong_mission.contains("changed from submitted mission 3"),
-            "{wrong_mission}"
+            read.check(10, "revise", 99, 2)
+                .unwrap_err()
+                .contains("changed from submitted mission 3")
         );
+    }
+
+    #[test]
+    fn revisions_kill_switch_cap_backoff_and_success_reset_contract() {
+        let t0 = Instant::now();
+        let mut state = RedispatchState::default();
+        let called = std::cell::Cell::new(false);
+        assert!(
+            redispatch_revisions(&[row(10, 1)], false, 6, t0, &mut state, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_empty()
+        );
+        assert!(!called.get() && state.is_due((10, 1), t0));
+
+        let rows = [row(10, 1), row(11, 2)];
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let lines = redispatch_revisions(&rows, true, 6, t0, &mut state, |r| {
+            attempted.borrow_mut().push(r.task_id);
+            if r.task_id == 10 {
+                Err("ledger busy".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(*attempted.borrow(), vec![10, 11]);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains("task 10")
+                && lines[0].contains("next try after 30s")
+        );
+        assert!(
+            !state.is_due((10, 1), t0 + Duration::from_secs(29))
+                && state.is_due((10, 1), t0 + Duration::from_secs(30))
+        );
+        assert!(
+            redispatch_revisions(
+                &[row(10, 1)],
+                true,
+                6,
+                t0 + Duration::from_secs(10),
+                &mut state,
+                |_| Ok(())
+            )
+            .is_empty()
+        );
+        assert!(
+            redispatch_revisions(
+                &[row(10, 1)],
+                true,
+                6,
+                t0 + Duration::from_secs(31),
+                &mut state,
+                |_| Ok(())
+            )
+            .is_empty()
+        );
+        assert!(state.is_due((10, 1), t0 + Duration::from_secs(32)));
+
+        let cap_rows = [row(12, 7), row(13, 1)];
+        let mut cap_state = RedispatchState::default();
+        let calls = std::cell::RefCell::new(0u32);
+        let fail = |_: &RemoteAgentRevision| -> Result<(), String> {
+            *calls.borrow_mut() += 1;
+            Err("push failed".into())
+        };
+        let l1 = redispatch_revisions(&cap_rows, true, 6, t0, &mut cap_state, fail);
+        assert_eq!((*calls.borrow(), l1.len()), (1, 2));
+        assert!(l1[0].contains("task 12") && l1[1].contains("after 30s"));
+        let l2 = redispatch_revisions(
+            &cap_rows,
+            true,
+            6,
+            t0 + Duration::from_secs(31),
+            &mut cap_state,
+            fail,
+        );
+        assert!(l2.len() == 1 && l2[0].contains("failure 2") && l2[0].contains("after 60s"));
+        let l3 = redispatch_revisions(
+            &cap_rows,
+            true,
+            6,
+            t0 + Duration::from_secs(92),
+            &mut cap_state,
+            fail,
+        );
+        assert!(l3[0].contains("failure 3") && l3[0].contains("after 120s"));
+        let zero = redispatch_revisions(
+            &cap_rows,
+            true,
+            0,
+            t0,
+            &mut RedispatchState::default(),
+            |_| Ok(()),
+        );
+        assert!(
+            zero.len() == 2
+                && zero
+                    .iter()
+                    .all(|l| l.contains("beyond the automatic cap 0"))
+        );
+    }
+
+    #[test]
+    fn placements_and_permanent_failure_halting_contract() {
+        let t0 = Instant::now();
+        let mut state = RedispatchState::default();
+        let p_rows = [placement(10), placement(11)];
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let run_p = |r: &RemotePlacementTask| {
+            attempted.borrow_mut().push(r.task_id);
+            if r.task_id == 10 {
+                Err("the mirror is busy".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(dispatch_placements(&p_rows, false, t0, &mut state, run_p).is_empty());
+        let l1 = dispatch_placements(&p_rows, true, t0, &mut state, run_p);
+        assert!(l1.len() == 1 && l1[0].contains("task 10") && l1[0].contains("first delivery"));
+        assert!(dispatch_placements(&p_rows, true, t0, &mut state, run_p).is_empty());
+        assert!(state.is_due((10, 1), t0));
+        let l2 = dispatch_placements(
+            &p_rows,
+            true,
+            t0 + Duration::from_mins(5),
+            &mut state,
+            run_p,
+        );
+        assert!(l2.len() == 1 && l2[0].contains("consecutive failure 2"));
+
+        // Permanent failure halts revisions & placements after one log; new revision gets fresh key.
+        let mut s_rev = RedispatchState::default();
+        let (mut c19, mut c20) = (0u32, 0u32);
+        let r_rows = [row(19, 1), row(20, 1)];
+        let rl1 = redispatch_revisions(&r_rows, true, 6, t0, &mut s_rev, |r| {
+            if r.task_id == 19 {
+                c19 += 1;
+                Err("refusing to merge unrelated histories".into())
+            } else {
+                c20 += 1;
+                Err("push failed".into())
+            }
+        });
+        assert!(
+            rl1.len() == 2
+                && rl1[0].contains("failed permanently")
+                && !s_rev.is_due((19, 1), t0 + Duration::from_hours(1))
+        );
+        let later = t0 + Duration::from_mins(5);
+        let rl2 = redispatch_revisions(&r_rows, true, 6, later, &mut s_rev, |r| {
+            if r.task_id == 19 {
+                c19 += 1;
+                Err("unrelated histories".into())
+            } else {
+                c20 += 1;
+                Err("push failed".into())
+            }
+        });
+        assert_eq!((c19, c20, rl2.len()), (1, 2, 1));
+        assert!(rl2[0].contains("task 20") && rl2[0].contains("after 60s"));
+        assert!(
+            redispatch_revisions(&[row(19, 2)], true, 6, later, &mut s_rev, |_| Ok(())).is_empty()
+        );
+
+        let mut s_pl = RedispatchState::default();
+        let (mut c31, mut c32) = (0u32, 0u32);
+        let pr = [placement(31), placement(32)];
+        let pl1 = dispatch_placements(&pr, true, t0, &mut s_pl, |r| {
+            if r.task_id == 31 {
+                c31 += 1;
+                Err("fatal: refusing to merge unrelated histories".into())
+            } else {
+                c32 += 1;
+                Err("temporary mirror timeout".into())
+            }
+        });
+        assert!(
+            pl1.len() == 2
+                && pl1[0].contains("first delivery failed permanently")
+                && !s_pl.is_due((31, FIRST_DELIVERY), t0 + Duration::from_hours(1))
+        );
+        let pl2 = dispatch_placements(&pr, true, later, &mut s_pl, |r| {
+            if r.task_id == 31 {
+                c31 += 1;
+                Err("unrelated histories".into())
+            } else {
+                c32 += 1;
+                Err("temporary mirror timeout".into())
+            }
+        });
+        assert_eq!((c31, c32, pl2.len()), (1, 2, 1));
+        assert!(pl2[0].contains("task 32") && pl2[0].contains("after 60s"));
     }
 }

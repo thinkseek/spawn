@@ -43,7 +43,7 @@ impl ScratchDir {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("scratch dir");
+        fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
 }
@@ -61,10 +61,15 @@ fn schema_url(s: &TestSchema) -> String {
         s.name()
     )
 }
-
 fn repo_root() -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::canonicalize(&p).unwrap_or(p)
+}
+fn pstr(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+fn json_out(o: &Output) -> Value {
+    serde_json::from_slice(&o.stdout).unwrap()
 }
 
 fn git_cmd(args: &[&str]) -> String {
@@ -75,7 +80,7 @@ fn git_cmd(args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "w2-e2e")
         .env("GIT_COMMITTER_EMAIL", "w2@example.invalid")
         .output()
-        .expect("git");
+        .unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -85,7 +90,7 @@ fn git_cmd(args: &[&str]) -> String {
 }
 
 fn commit_all(repo: &Path, msg: &str) -> String {
-    let r = repo.to_string_lossy();
+    let r = pstr(repo);
     git_cmd(&["-C", &r, "add", "-A"]);
     git_cmd(&[
         "-C",
@@ -101,12 +106,7 @@ fn commit_all(repo: &Path, msg: &str) -> String {
 }
 
 fn source_main_oid(src: &Path) -> String {
-    git_cmd(&[
-        "--git-dir",
-        &src.to_string_lossy(),
-        "rev-parse",
-        "refs/heads/main",
-    ])
+    git_cmd(&["--git-dir", &pstr(src), "rev-parse", "refs/heads/main"])
 }
 
 fn le(e: impl std::fmt::Display) -> D6StoreError {
@@ -135,18 +135,24 @@ impl TestPgRefLedger {
         }
     }
     fn parse(r: SnapshotRow) -> Result<LedgerSnapshot, D6StoreError> {
+        let parents = r
+            .parents
+            .iter()
+            .map(|s| Digest::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(LedgerSnapshot {
             id: Digest::parse(&r.id)?,
             git_oid: GitOid::parse_hex(&r.git_oid)?,
             tree: Digest::parse(&r.tree)?,
-            parents: r
-                .parents
-                .iter()
-                .map(|s| Digest::parse(s))
-                .collect::<Result<Vec<_>, _>>()?,
+            parents,
             project: r.project,
             created_at_ms: r.created_at_ms,
         })
+    }
+    fn map_rows(rows: Vec<SnapshotRow>) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
+        rows.into_iter()
+            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
+            .collect()
     }
 }
 impl RefLedger for TestPgRefLedger {
@@ -156,21 +162,16 @@ impl RefLedger for TestPgRefLedger {
         oid: &GitOid,
         tree: &Digest,
         parents: &[Digest],
-        project: &str,
+        proj: &str,
         ms: i64,
     ) -> Result<Digest, D6StoreError> {
-        let c = self
-            .0
-            .record_snapshot(
-                &id.to_string(),
-                &oid.to_hex(),
-                &tree.to_string(),
-                &ds(parents),
-                project,
-                ms,
-            )
-            .map_err(le)?;
-        Ok(Digest::parse(&c)?)
+        let (is, os, ts, ps) = (id.to_string(), oid.to_hex(), tree.to_string(), ds(parents));
+        Ok(Digest::parse(
+            &self
+                .0
+                .record_snapshot(&is, &os, &ts, &ps, proj, ms)
+                .map_err(le)?,
+        )?)
     }
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
         self.0
@@ -190,12 +191,7 @@ impl RefLedger for TestPgRefLedger {
         &self,
         ids: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.0
-            .snapshots_by_ids(&ds(ids))
-            .map_err(le)?
-            .into_iter()
-            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
-            .collect()
+        Self::map_rows(self.0.snapshots_by_ids(&ds(ids)).map_err(le)?)
     }
     fn snapshot_reaches(&self, roots: &[Digest], target: &Digest) -> Result<bool, D6StoreError> {
         self.0
@@ -214,12 +210,7 @@ impl RefLedger for TestPgRefLedger {
         &self,
         roots: &[Digest],
     ) -> Result<HashMap<Digest, LedgerSnapshot>, D6StoreError> {
-        self.0
-            .reachable_snapshot_rows(&ds(roots))
-            .map_err(le)?
-            .into_iter()
-            .map(|r| Self::parse(r).map(|s| (s.id.clone(), s)))
-            .collect()
+        Self::map_rows(self.0.reachable_snapshot_rows(&ds(roots)).map_err(le)?)
     }
     fn cas_ref(
         &self,
@@ -230,17 +221,10 @@ impl RefLedger for TestPgRefLedger {
         new_s: &Digest,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        let e = exp.map(Digest::to_string);
+        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
         u64::try_from(
             self.0
-                .cas_ref(
-                    proj,
-                    name,
-                    Self::to_pg(kind),
-                    e.as_deref(),
-                    &new_s.to_string(),
-                    reason,
-                )
+                .cas_ref(proj, name, Self::to_pg(kind), e.as_deref(), &ns, reason)
                 .map_err(le)?,
         )
         .map_err(|_| le("neg"))
@@ -254,10 +238,10 @@ impl RefLedger for TestPgRefLedger {
         task: Option<i64>,
         reason: &str,
     ) -> Result<u64, D6StoreError> {
-        let e = exp.map(Digest::to_string);
+        let (e, ns) = (exp.map(Digest::to_string), new_s.to_string());
         u64::try_from(
             self.0
-                .land_main_ref(proj, name, e.as_deref(), &new_s.to_string(), task, reason)
+                .land_main_ref(proj, name, e.as_deref(), &ns, task, reason)
                 .map_err(le)?,
         )
         .map_err(|_| le("neg"))
@@ -316,12 +300,7 @@ struct TruthE2eEnv {
 fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
     let seed = base_dir.join("seed");
     fs::create_dir_all(&seed).unwrap();
-    git_cmd(&[
-        "init",
-        "-q",
-        "--initial-branch=main",
-        &seed.to_string_lossy(),
-    ]);
+    git_cmd(&["init", "-q", "--initial-branch=main", &pstr(&seed)]);
     for (rel, body) in [
         (".github/workflows/docs-check.yml", "name: docs\n"),
         (".gitignore", "/target\n"),
@@ -354,20 +333,13 @@ fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
     }
     commit_all(&seed, "w2 base");
     let source_git = base_dir.join("source.git");
-    git_cmd(&[
-        "clone",
-        "-q",
-        "--bare",
-        &seed.to_string_lossy(),
-        &source_git.to_string_lossy(),
-    ]);
+    git_cmd(&["clone", "-q", "--bare", &pstr(&seed), &pstr(&source_git)]);
     source_git
 }
 
 impl TruthE2eEnv {
     fn new(tag: &str) -> Self {
-        let scratch = ScratchDir::new(tag);
-        let schema = TestSchema::new(tag);
+        let (scratch, schema) = (ScratchDir::new(tag), TestSchema::new(tag));
         let db_url = schema_url(&schema);
         let store = Arc::new(
             PostgresStore::connect_in_schema_with_options(
@@ -375,23 +347,22 @@ impl TruthE2eEnv {
                 &schema,
                 &test_connect_options(),
             )
-            .expect("pg"),
+            .unwrap(),
         );
         let base_dir = scratch.0.clone();
-        let ws_root = base_dir.join("ws");
-        let thin_ws_root = base_dir.join("thin-empty");
+        let (ws_root, thin_ws_root) = (base_dir.join("ws"), base_dir.join("thin-empty"));
         let cas_dir = ws_root.join(".d6/cas");
         fs::create_dir_all(&cas_dir).unwrap();
         fs::create_dir_all(&thin_ws_root).unwrap();
         Store::open(&cas_dir).unwrap();
         let cas_merkle = CasMerkleStore::open(&cas_dir).unwrap();
-        let ident = store.database_identity().unwrap();
+        let id = store.database_identity().unwrap();
         bind_store_gc_fence(
             &cas_merkle,
             &GcFenceBinding {
-                db_system_id: ident.db_system_id,
-                db_oid: ident.db_oid,
-                schema_name: ident.schema_name,
+                db_system_id: id.db_system_id,
+                db_oid: id.db_oid,
+                schema_name: id.schema_name,
             },
         )
         .unwrap();
@@ -406,20 +377,28 @@ impl TruthE2eEnv {
         fs::create_dir_all(&backlog).unwrap();
         let reg = repo_root().join("docs/feature-map/registry.json");
         let mission_id = store
-            .mission_add(
-                "Wave 2 E2E",
-                &json!([source_git.to_string_lossy()]),
-                "human",
+            .mission_add("Wave 2 E2E", &json!([pstr(&source_git)]), "human")
+            .unwrap();
+        store
+            .mission_configure(
+                mission_id,
+                Some("/bin/true"),
+                "gate",
+                None,
+                Some(
+                    &json!({"backlog": pstr(&backlog), "resident": "rsi", "features": pstr(&reg)}),
+                ),
+                &[],
             )
             .unwrap();
-        store.mission_configure(mission_id, Some("/bin/true"), "gate", None, Some(&json!({"backlog": backlog.to_string_lossy(), "resident": "rsi", "features": reg.to_string_lossy()})), &[]).unwrap();
 
-        let gate_key = SigningKey::from_seed(&[71u8; 32]).unwrap();
-        let verifier = "gate-w2-e2e";
-        let verifier_digest = Sha256::of(b"w2-gate-runner-v1");
+        let (gate_key, verifier, verifier_digest) = (
+            SigningKey::from_seed(&[71u8; 32]).unwrap(),
+            "gate-w2-e2e",
+            Sha256::of(b"w2-gate-runner-v1"),
+        );
         let anchors_path = base_dir.join("trust-anchors.json");
         fs::write(&anchors_path, serde_json::to_vec(&json!({"gate_keys": {verifier: gate_key.public_key().to_b64u()}, "gate_verifier_digests": {verifier: [verifier_digest.to_string()]}, "review_keys": {}, "producer_keys": {}})).unwrap()).unwrap();
-
         Self {
             _scratch: scratch,
             _schema: schema,
@@ -500,32 +479,51 @@ impl TruthE2eEnv {
     }
 
     fn deploy(&self, head: &str) -> i64 {
-        self.store
-            .deploy_record(&json!({"type": "deploy.finished", "ok": true, "head": head, "by": "landing", "reason": ""}))
-            .unwrap()
+        self.store.deploy_record(&json!({"type": "deploy.finished", "ok": true, "head": head, "by": "landing", "reason": ""})).unwrap()
     }
 
     fn admin(&self) -> postgres::Client {
         postgres::Client::connect(&self.db_url, postgres::NoTls).unwrap()
     }
 
+    fn push_main(&self, tag: &str, rel: &str, body: &str) -> String {
+        let dir = self.base_dir.join(tag);
+        git_cmd(&["clone", "-q", &pstr(&self.source_git), &pstr(&dir)]);
+        let p = dir.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(&p, body).unwrap();
+        let sha = commit_all(&dir, tag);
+        git_cmd(&[
+            "-C",
+            &pstr(&dir),
+            "push",
+            "-q",
+            "origin",
+            "HEAD:refs/heads/main",
+        ]);
+        sha
+    }
+
     fn assign_parent(&self, worker: &str, leases: &Value) -> i64 {
         let p = self.base_dir.join(format!("parent-{worker}.json"));
         fs::write(&p, serde_json::to_vec(&json!({"goal": "Parent", "leases": leases, "invariants": [{"type": "leases_respected"}, {"type": "no_build_time_code"}], "acceptance": [{"type": "check", "name": "clippy"}]})).unwrap()).unwrap();
+        let (ms, ps, cas) = (self.mission_id.to_string(), pstr(&p), pstr(&self.cas_dir));
         let out = self.run_spawn(
             &[
                 "task",
                 "assign",
                 "--mission",
-                &self.mission_id.to_string(),
+                &ms,
                 "--kind",
                 "ephemeral",
                 "--worker",
                 worker,
                 "--contract-file",
-                &p.to_string_lossy(),
+                &ps,
                 "--cas-dir",
-                &self.cas_dir.to_string_lossy(),
+                &cas,
                 "--again",
             ],
             None,
@@ -536,24 +534,15 @@ impl TruthE2eEnv {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()["task"]
-            .as_i64()
-            .unwrap()
+        json_out(&out)["task"].as_i64().unwrap()
     }
 
     fn split(&self, parent: i64, spec: &Value, tag: &str) -> Output {
         let p = self.base_dir.join(format!("split-{tag}.json"));
         fs::write(&p, serde_json::to_vec(spec).unwrap()).unwrap();
+        let (id, ps, cas) = (parent.to_string(), pstr(&p), pstr(&self.cas_dir));
         self.run_spawn(
-            &[
-                "task",
-                "split",
-                &parent.to_string(),
-                "--split-file",
-                &p.to_string_lossy(),
-                "--cas-dir",
-                &self.cas_dir.to_string_lossy(),
-            ],
+            &["task", "split", &id, "--split-file", &ps, "--cas-dir", &cas],
             None,
             &[],
         )
@@ -573,23 +562,20 @@ impl TruthE2eEnv {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let b: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let b = json_out(&out);
         (
             pid,
             b["children"][0]["task"].as_i64().unwrap(),
             b["children"][1]["task"].as_i64().unwrap(),
-            b["parent_contract"].as_str().unwrap().to_string(),
+            b["parent_contract"].as_str().unwrap().into(),
         )
     }
 
     fn assign_feature_ok(&self, worker: &str, feature: &str, default_reg: bool) -> (i64, Value) {
         let (ms, cas, reg) = (
             self.mission_id.to_string(),
-            self.cas_dir.to_string_lossy().into_owned(),
-            repo_root()
-                .join("docs/feature-map/registry.json")
-                .to_string_lossy()
-                .into_owned(),
+            pstr(&self.cas_dir),
+            pstr(&repo_root().join("docs/feature-map/registry.json")),
         );
         let mut args = vec![
             "task",
@@ -620,7 +606,7 @@ impl TruthE2eEnv {
             "assign {feature}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let body = json_out(&out);
         (body["task"].as_i64().unwrap(), body)
     }
 
@@ -638,7 +624,7 @@ impl TruthE2eEnv {
             .unwrap()["agent_id"]
             .as_str()
             .unwrap()
-            .to_string()
+            .into()
     }
 
     fn produce_commit_at(
@@ -651,14 +637,10 @@ impl TruthE2eEnv {
     ) -> String {
         let agent = self.task_agent_id(task_id);
         let dir = self.base_dir.join(format!("work-t{task_id}-{tag}"));
-        git_cmd(&[
-            "clone",
-            "-q",
-            &self.source_git.to_string_lossy(),
-            &dir.to_string_lossy(),
-        ]);
+        let ds = pstr(&dir);
+        git_cmd(&["clone", "-q", &pstr(&self.source_git), &ds]);
         if let Some(b) = base {
-            git_cmd(&["-C", &dir.to_string_lossy(), "checkout", "-q", b]);
+            git_cmd(&["-C", &ds, "checkout", "-q", b]);
         }
         let t = dir.join(rel_file);
         if let Some(p) = t.parent() {
@@ -668,7 +650,7 @@ impl TruthE2eEnv {
         let sha = commit_all(&dir, &format!("{agent} edits {rel_file}"));
         git_cmd(&[
             "-C",
-            &dir.to_string_lossy(),
+            &ds,
             "push",
             "-q",
             "origin",
@@ -680,22 +662,22 @@ impl TruthE2eEnv {
     }
 
     fn produce_commit(&self, task_id: i64, rel_file: &str, content: &str) -> String {
-        let ag = self.task_agent_id(task_id);
-        self.produce_commit_at(task_id, None, rel_file, content, &ag)
+        self.produce_commit_at(
+            task_id,
+            None,
+            rel_file,
+            content,
+            &self.task_agent_id(task_id),
+        )
     }
 
     fn merge(&self, tid: i64, base: &str, hsha: &str, tag: &str) -> String {
-        let dir = self.base_dir.join(format!("merge-{tid}-{tag}"));
-        git_cmd(&[
-            "clone",
-            "-q",
-            &self.source_git.to_string_lossy(),
-            &dir.to_string_lossy(),
-        ]);
-        git_cmd(&["-C", &dir.to_string_lossy(), "checkout", "-q", base]);
+        let ds = pstr(&self.base_dir.join(format!("merge-{tid}-{tag}")));
+        git_cmd(&["clone", "-q", &pstr(&self.source_git), &ds]);
+        git_cmd(&["-C", &ds, "checkout", "-q", base]);
         git_cmd(&[
             "-C",
-            &dir.to_string_lossy(),
+            &ds,
             "-c",
             "commit.gpgsign=false",
             "merge",
@@ -705,10 +687,10 @@ impl TruthE2eEnv {
             "reconverge",
             hsha,
         ]);
-        let m = git_cmd(&["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"]);
+        let m = git_cmd(&["-C", &ds, "rev-parse", "HEAD"]);
         git_cmd(&[
             "-C",
-            &dir.to_string_lossy(),
+            &ds,
             "push",
             "-q",
             "origin",
@@ -746,24 +728,22 @@ impl TruthE2eEnv {
                 "--tasks",
                 &joined,
                 "--cas-dir",
-                &self.cas_dir.to_string_lossy(),
+                &pstr(&self.cas_dir),
             ],
             None,
             &[],
         )
     }
-
     fn export_chain(&self, task_id: i64) -> Output {
         self.export_chain_many(&[task_id])
     }
-
     fn verify_chain_stdin(&self, bytes: &[u8]) -> Output {
         self.run_spawn(
             &[
                 "context",
                 "verify-chain",
                 "--trust-anchors",
-                &self.anchors_path.to_string_lossy(),
+                &pstr(&self.anchors_path),
                 "-",
             ],
             Some(bytes),
@@ -833,19 +813,13 @@ impl TruthE2eEnv {
 
     fn record_gate_verdict(
         &self,
-        task_id: i64,
-        base_sha: &str,
-        cand_sha: &str,
-        handoff_digest: Sha256,
+        tid: i64,
+        base: &str,
+        cand: &str,
+        hdig: Sha256,
         mode: GateSigningMode<'_>,
     ) {
-        self.sign_and_record_gate(
-            task_id,
-            (base_sha, cand_sha, cand_sha),
-            handoff_digest,
-            false,
-            mode,
-        );
+        self.sign_and_record_gate(tid, (base, cand, cand), hdig, false, mode);
     }
 
     fn execute_candidate_and_gate(
@@ -866,16 +840,16 @@ impl TruthE2eEnv {
         (tid, base, cand)
     }
 
-    fn task_land(&self, task_id: i64) -> Output {
+    fn task_land(&self, tid: i64) -> Output {
         self.run_spawn(
             &[
                 "task",
                 "land",
                 "--id",
-                &task_id.to_string(),
+                &tid.to_string(),
                 "--ff-only",
                 "--root",
-                &self.ws_root.to_string_lossy(),
+                &pstr(&self.ws_root),
             ],
             None,
             &[],
@@ -898,7 +872,7 @@ impl TruthE2eEnv {
     fn land_merged(&self, tid: i64, from: &str, to: &str, multi: &ChainBundle, idx: usize) {
         git_cmd(&[
             "--git-dir",
-            &self.source_git.to_string_lossy(),
+            &pstr(&self.source_git),
             "update-ref",
             "refs/heads/main",
             to,
@@ -918,9 +892,7 @@ impl TruthE2eEnv {
             protected_lists: multi.protected_lists.clone(),
         };
         let val = serde_json::to_value(&single).unwrap();
-        let v: Value =
-            serde_json::from_slice(&self.verify_chain_stdin(val.to_string().as_bytes()).stdout)
-                .unwrap();
+        let v = json_out(&self.verify_chain_stdin(val.to_string().as_bytes()));
         let dig: Sha256 = serde_json::from_value(v["receipt"]["chain_digest"].clone()).unwrap();
         self.store
             .save_chain_bundle(tid, &dig.to_string(), &val)
@@ -949,8 +921,7 @@ impl TruthE2eEnv {
         let exp = self.export_chain_many(&[c2, c1]);
         assert!(exp.status.success());
         let bundle: ChainBundle = serde_json::from_slice(&exp.stdout).unwrap();
-        let vj: Value =
-            serde_json::from_slice(&self.verify_chain_stdin(&exp.stdout).stdout).unwrap();
+        let vj = json_out(&self.verify_chain_stdin(&exp.stdout));
         assert_eq!(
             (
                 &vj["ok"],
@@ -964,27 +935,25 @@ impl TruthE2eEnv {
     }
 
     fn serve(&self, thin: bool) -> ServeProcess {
-        if thin {
-            ServeProcess::start(
-                "SPAWN_DATABASE_URL",
-                &self.db_url,
-                &self.thin_ws_root,
-                None,
-                &self.anchors_path,
-                &self.base_dir,
-                "thin",
-            )
+        let (var, ws, cas, tag) = if thin {
+            ("SPAWN_DATABASE_URL", &self.thin_ws_root, None, "thin")
         } else {
-            ServeProcess::start(
+            (
                 "SPAWN_SERVE_DATABASE_URL",
-                &self.db_url,
                 &self.ws_root,
-                Some(&self.cas_dir),
-                &self.anchors_path,
-                &self.base_dir,
+                Some(self.cas_dir.as_path()),
                 "full",
             )
-        }
+        };
+        ServeProcess::start(
+            var,
+            &self.db_url,
+            ws,
+            cas,
+            &self.anchors_path,
+            &self.base_dir,
+            tag,
+        )
     }
 
     fn fetch(&self, srv: &mut ServeProcess) -> Value {
@@ -992,22 +961,11 @@ impl TruthE2eEnv {
         assert_eq!(st, 200, "body={body}");
         serde_json::from_str(&body).unwrap()
     }
-
-    fn fetch_api_features(&self, thin_ws: Option<&Path>) -> Value {
-        let mut srv = if let Some(w) = thin_ws {
-            ServeProcess::start(
-                "SPAWN_DATABASE_URL",
-                &self.db_url,
-                w,
-                None,
-                &self.anchors_path,
-                &self.base_dir,
-                "thin",
-            )
-        } else {
-            self.serve(false)
-        };
-        self.fetch(&mut srv)
+    fn fetch_api(&self, thin: bool) -> Value {
+        self.fetch(&mut self.serve(thin))
+    }
+    fn truth(&self, thin: bool, id: &str) -> Value {
+        feature_row(&self.fetch_api(thin), id)["single_truth"].clone()
     }
 }
 
@@ -1018,6 +976,12 @@ fn feature_row<'a>(api: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|r| r["id"] == id)
         .unwrap()
+}
+
+fn synth_undef_registry(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, json!({"schema_version": 1, "initiative_id": "d", "boundary": {"project_name": "D", "description": "", "included_categories": [], "exclusions": []}, "features": [{"id": "cap-undef", "title": "U", "kind": "capability", "summary": "", "files": ["clippy.toml"]}]}).to_string()).unwrap();
+    p
 }
 
 struct ServeProcess {
@@ -1069,7 +1033,7 @@ impl ServeProcess {
         }
     }
     fn get(&mut self, pq: &str) -> (u16, String) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let dl = Instant::now() + Duration::from_secs(30);
         let port = loop {
             if let Ok(Some(st)) = self.child.try_wait() {
                 panic!(
@@ -1079,20 +1043,15 @@ impl ServeProcess {
             }
             if let Ok(txt) = fs::read_to_string(&self.log_path)
                 && let Some(i) = txt.find("serve: http://127.0.0.1:")
-            {
-                let d: String = txt[i + 24..]
+                && let Ok(p) = txt[i + 24..]
                     .chars()
                     .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(p) = d.parse::<u16>() {
-                    break p;
-                }
+                    .collect::<String>()
+                    .parse::<u16>()
+            {
+                break p;
             }
-            assert!(
-                Instant::now() < deadline,
-                "serve timeout: {}",
-                fs::read_to_string(&self.log_path).unwrap_or_default()
-            );
+            assert!(Instant::now() < dl, "serve timeout");
             std::thread::sleep(Duration::from_millis(40));
         };
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -1155,7 +1114,6 @@ impl Drop for ServeProcess {
 #[test]
 fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
     let env = TruthE2eEnv::new("s1_5_7");
-    // Step 1: Dependent `cap-dual-arch-release-pipeline` lands first -> unproven (missing dependency `cap-workspace-toolchain`).
     let (t_rel, _, c_rel) = env.execute_candidate_and_gate(
         "w-rel",
         "cap-dual-arch-release-pipeline",
@@ -1164,15 +1122,18 @@ fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
         GateSigningMode::Valid,
         false,
     );
-    assert_eq!(env.task_land(t_rel).status.code(), Some(0));
-    assert_eq!(source_main_oid(&env.source_git), c_rel);
-    let mid = env.fetch_api_features(None);
     assert_eq!(
-        feature_row(&mid, "cap-dual-arch-release-pipeline")["single_truth"]["unverified_dependencies"],
+        (
+            env.task_land(t_rel).status.code(),
+            source_main_oid(&env.source_git)
+        ),
+        (Some(0), c_rel.clone())
+    );
+    assert_eq!(
+        feature_row(&env.fetch_api(false), "cap-dual-arch-release-pipeline")["single_truth"]["unverified_dependencies"],
         json!(["cap-workspace-toolchain"])
     );
 
-    // Step 2: Dependency `cap-workspace-toolchain` (via default repo registry) verifies + lands -> both verified.
     let (t_tool, _, c_tool) = env.execute_candidate_and_gate(
         "w-tool",
         "cap-workspace-toolchain",
@@ -1181,41 +1142,34 @@ fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
         GateSigningMode::Valid,
         true,
     );
-    let exp = env.export_chain(t_tool);
     assert_eq!(
-        serde_json::from_slice::<Value>(&env.verify_chain_stdin(&exp.stdout).stdout).unwrap()["ok"],
+        json_out(&env.verify_chain_stdin(&env.export_chain(t_tool).stdout))["ok"],
         true
     );
-    assert_eq!(env.task_land(t_tool).status.code(), Some(0));
-    assert_eq!(source_main_oid(&env.source_git), c_tool);
+    assert_eq!(
+        (
+            env.task_land(t_tool).status.code(),
+            source_main_oid(&env.source_git)
+        ),
+        (Some(0), c_tool.clone())
+    );
 
-    let full = env.fetch_api_features(None);
+    let full = env.fetch_api(false);
     for (cap, sha) in [
         ("cap-workspace-toolchain", &c_tool),
         ("cap-dual-arch-release-pipeline", &c_rel),
     ] {
-        let r = feature_row(&full, cap);
+        let st = &feature_row(&full, cap)["single_truth"];
         assert_eq!(
-            (&r["single_truth"]["kind"], &r["single_truth"]["commit"]),
+            (&st["kind"], &st["commit"]),
             (&json!("verified"), &json!(sha))
         );
-        assert!(
-            r["single_truth"]["proof_hash"]
-                .as_str()
-                .unwrap()
-                .starts_with("sha256:")
-        );
+        assert!(st["proof_hash"].as_str().unwrap().starts_with("sha256:"));
     }
 
-    // Step 3: Thin control plane (empty ws, no .d6/cas) verifies persisted ChainBundle, rejects tamper, promotes to live.
-    let thin_ws = env.base_dir.join("thin-empty");
-    fs::create_dir_all(&thin_ws).unwrap();
     let (dig, saved) = env.store.get_chain_bundle(t_tool).unwrap().unwrap();
     assert_eq!(
-        feature_row(
-            &env.fetch_api_features(Some(&thin_ws)),
-            "cap-workspace-toolchain"
-        )["single_truth"]["kind"],
+        feature_row(&env.fetch_api(true), "cap-workspace-toolchain")["single_truth"]["kind"],
         "verified"
     );
 
@@ -1224,38 +1178,29 @@ fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
     env.store
         .save_chain_bundle(t_tool, &dig, &tampered)
         .unwrap();
-    let bad_api = env.fetch_api_features(Some(&thin_ws));
-    let bad = feature_row(&bad_api, "cap-workspace-toolchain");
-    assert_eq!(bad["single_truth"]["kind"], "unproven");
+    let bad = env.truth(true, "cap-workspace-toolchain");
     assert!(
-        bad["single_truth"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("verify_chain refused")
+        bad["kind"] == "unproven"
+            && bad["reason"]
+                .as_str()
+                .unwrap()
+                .contains("verify_chain refused")
     );
 
     env.store.save_chain_bundle(t_tool, &dig, &saved).unwrap();
-    let dep = env.store.deploy_record(&json!({"type": "deploy.finished", "ok": true, "head": c_tool, "by": "landing", "reason": ""})).unwrap();
-    let live_api = env.fetch_api_features(Some(&thin_ws));
-    let live = feature_row(&live_api, "cap-workspace-toolchain");
+    let dep = env.deploy(&c_tool);
+    let live = env.truth(true, "cap-workspace-toolchain");
     assert_eq!(
-        (
-            &live["single_truth"]["kind"],
-            &live["single_truth"]["deploy_event"]
-        ),
+        (&live["kind"], &live["deploy_event"]),
         (&json!("live"), &json!(dep))
     );
 
     env.store
         .save_chain_bundle(t_tool, &dig, &tampered)
         .unwrap();
-    let drift_api = env.fetch_api_features(Some(&thin_ws));
-    let drift = feature_row(&drift_api, "cap-workspace-toolchain");
+    let drift = env.truth(true, "cap-workspace-toolchain");
     assert_eq!(
-        (
-            &drift["single_truth"]["kind"],
-            &drift["single_truth"]["deploy_event"]
-        ),
+        (&drift["kind"], &drift["deploy_event"]),
         (&json!("unverified_live_drift"), &json!(dep))
     );
 }
@@ -1263,14 +1208,14 @@ fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
 #[test]
 fn scenarios_2_3_negative_undefined_and_out_of_lease_enforcement() {
     let env = TruthE2eEnv::new("s2_3");
-    let synth = env.base_dir.join("undef.json");
-    fs::write(&synth, json!({"schema_version": 1, "initiative_id": "d", "boundary": {"project_name": "D", "description": "", "included_categories": [], "exclusions": []}, "features": [{"id": "cap-undef", "title": "U", "kind": "capability", "summary": "", "files": ["clippy.toml"]}]}).to_string()).unwrap();
+    let synth = synth_undef_registry(&env.base_dir, "undef.json");
+    let (ms, cas, ss) = (env.mission_id.to_string(), pstr(&env.cas_dir), pstr(&synth));
     let out = env.run_spawn(
         &[
             "task",
             "assign",
             "--mission",
-            &env.mission_id.to_string(),
+            &ms,
             "--kind",
             "ephemeral",
             "--worker",
@@ -1278,10 +1223,10 @@ fn scenarios_2_3_negative_undefined_and_out_of_lease_enforcement() {
             "--feature",
             "cap-undef",
             "--cas-dir",
-            &env.cas_dir.to_string_lossy(),
+            &cas,
             "--again",
             "--registry",
-            &synth.to_string_lossy(),
+            &ss,
         ],
         None,
         &[],
@@ -1299,11 +1244,7 @@ fn scenarios_2_3_negative_undefined_and_out_of_lease_enforcement() {
         false,
     );
     assert!(!env.task_land(t_oob).status.success() && source_main_oid(&env.source_git) == base);
-    let vj: Value = serde_json::from_slice(
-        &env.verify_chain_stdin(&env.export_chain(t_oob).stdout)
-            .stdout,
-    )
-    .unwrap();
+    let vj = json_out(&env.verify_chain_stdin(&env.export_chain(t_oob).stdout));
     assert!(
         vj["violations"]
             .as_array()
@@ -1337,10 +1278,10 @@ fn scenario_4_negative_signatures_and_unverified_live_drift() {
     );
     let r_err = String::from_utf8_lossy(&env_s4.task_land(t_rogue).stderr).into_owned();
     assert!(
-        r_err.contains("invalid_attestation_signature")
-            || r_err.contains("untrusted_attestation_signer")
+        (r_err.contains("invalid_attestation_signature")
+            || r_err.contains("untrusted_attestation_signer"))
+            && source_main_oid(&env_s4.source_git) == b4
     );
-    assert_eq!(source_main_oid(&env_s4.source_git), b4);
 
     let env_bad = TruthE2eEnv::new("s4_bad");
     let b_bad = source_main_oid(&env_bad.source_git);
@@ -1355,13 +1296,13 @@ fn scenario_4_negative_signatures_and_unverified_live_drift() {
     assert!(
         String::from_utf8_lossy(&env_bad.task_land(t_bad).stderr)
             .contains("invalid_attestation_signature")
+            && source_main_oid(&env_bad.source_git) == b_bad
     );
-    assert_eq!(source_main_oid(&env_bad.source_git), b_bad);
     env_bad
         .store
         .integrator_record(&json!({"type": "task.landed", "id": t_bad, "from": b_bad, "to": c_bad}))
         .unwrap();
-    let src_s = env_bad.source_git.to_string_lossy().into_owned();
+    let src_s = pstr(&env_bad.source_git);
     let req = env_bad
         .store
         .source_push_request(
@@ -1373,18 +1314,15 @@ fn scenario_4_negative_signatures_and_unverified_live_drift() {
         .unwrap();
     env_bad.store.integrator_record(&json!({"type": "source.moved", "source": src_s, "from": b_bad, "to": c_bad, "request": req, "by": "human"})).unwrap();
     let dep = env_bad.deploy(&c_bad);
-    let api = env_bad.fetch_api_features(None);
-    let drift = feature_row(&api, "cap-workspace-toolchain");
+    let api = env_bad.fetch_api(false);
+    let drift = &feature_row(&api, "cap-workspace-toolchain")["single_truth"];
     assert_eq!(
         (
-            &drift["single_truth"]["kind"],
-            &drift["single_truth"]["deploy_event"]
+            &drift["kind"],
+            &drift["deploy_event"],
+            &api["missions"][0]["graph"]["single_truth_counts"]["unverified_live_drift"]
         ),
-        (&json!("unverified_live_drift"), &json!(dep))
-    );
-    assert_eq!(
-        api["missions"][0]["graph"]["single_truth_counts"]["unverified_live_drift"],
-        1
+        (&json!("unverified_live_drift"), &json!(dep), &json!(1))
     );
 }
 
@@ -1399,7 +1337,7 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
         GateSigningMode::Valid,
         false,
     );
-    let src_s = env.source_git.to_string_lossy().into_owned();
+    let src_s = pstr(&env.source_git);
     let lock = env.store.source_hold_lock(&src_s).unwrap();
     let hid = env
         .store
@@ -1410,40 +1348,18 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
     drop(lock);
     assert!(env.store.task_held(tid, hid, &src_s).unwrap().is_some());
 
-    let mut c = postgres::Client::connect(&env.db_url, postgres::NoTls).unwrap();
+    let mut c = env.admin();
     c.batch_execute("select pg_advisory_lock(1399957337)")
         .unwrap();
-    let blocked = env.run_spawn(
-        &[
-            "task",
-            "abort-landing",
-            "--id",
-            &tid.to_string(),
-            "--reason",
-            "op",
-        ],
-        None,
-        &[],
-    );
-    assert!(!blocked.status.success());
+    let ts = tid.to_string();
+    let abort = ["task", "abort-landing", "--id", &ts, "--reason", "op"];
+    assert!(!env.run_spawn(&abort, None, &[]).status.success());
     let _: bool = c
         .query_one("select pg_advisory_unlock(1399957337)", &[])
         .unwrap()
         .get(0);
-    let ok = env.run_spawn(
-        &[
-            "task",
-            "abort-landing",
-            "--id",
-            &tid.to_string(),
-            "--reason",
-            "op",
-        ],
-        None,
-        &[],
-    );
     assert_eq!(
-        serde_json::from_slice::<Value>(&ok.stdout).unwrap()["aborted_landing"],
+        json_out(&env.run_spawn(&abort, None, &[]))["aborted_landing"],
         true
     );
     let leases: i64 = c
@@ -1458,8 +1374,11 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
         .unwrap()
         .get(0);
     assert_eq!((leases, aborts), (0, 0));
-    let (next_id, _) = env.assign_feature_ok("w-after", "cap-workspace-toolchain", false);
-    assert_ne!(next_id, tid);
+    assert_ne!(
+        env.assign_feature_ok("w-after", "cap-workspace-toolchain", false)
+            .0,
+        tid
+    );
 }
 
 #[test]
@@ -1470,35 +1389,17 @@ fn external_main_auto_hydration_and_unmarked_cas_fail_closed() {
         .get_snapshot_by_oid(&source_main_oid(&e2.source_git))
         .unwrap()
         .unwrap();
-    let push_ext = |tag: &str, body: &str| {
-        let dir = e2.base_dir.join(tag);
-        git_cmd(&[
-            "clone",
-            "-q",
-            &e2.source_git.to_string_lossy(),
-            &dir.to_string_lossy(),
-        ]);
-        fs::write(dir.join("README-ext.md"), body).unwrap();
-        let sha = commit_all(&dir, tag);
-        git_cmd(&[
-            "-C",
-            &dir.to_string_lossy(),
-            "push",
-            "-q",
-            "origin",
-            "HEAD:refs/heads/main",
-        ]);
-        sha
-    };
-    let c2 = push_ext("ext-c2", "v2\n");
+    let c2 = e2.push_main("ext-c2", "README-ext.md", "v2\n");
     assert!(e2.store.get_snapshot_by_oid(&c2).unwrap().is_none());
+    let reg = pstr(&repo_root().join("docs/feature-map/registry.json"));
+    let ms = e2.mission_id.to_string();
     let min_assign = |cas: &Path, w: &str, feat: &str| {
         Command::new(SPAWN_BIN)
             .args([
                 "task",
                 "assign",
                 "--mission",
-                &e2.mission_id.to_string(),
+                &ms,
                 "--kind",
                 "ephemeral",
                 "--worker",
@@ -1506,11 +1407,9 @@ fn external_main_auto_hydration_and_unmarked_cas_fail_closed() {
                 "--feature",
                 feat,
                 "--registry",
-                &repo_root()
-                    .join("docs/feature-map/registry.json")
-                    .to_string_lossy(),
+                &reg,
                 "--cas-dir",
-                &cas.to_string_lossy(),
+                &pstr(cas),
                 "--brief",
                 "b",
             ])
@@ -1527,11 +1426,11 @@ fn external_main_auto_hydration_and_unmarked_cas_fail_closed() {
         "{}",
         String::from_utf8_lossy(&a1.stderr)
     );
-    let t1 = serde_json::from_slice::<Value>(&a1.stdout).unwrap()["task"]
-        .as_i64()
-        .unwrap();
-    let snap_2 = e2.store.get_snapshot_by_oid(&c2).unwrap().unwrap();
-    assert_eq!(snap_2.parents, vec![snap_1.id]);
+    let t1 = json_out(&a1)["task"].as_i64().unwrap();
+    assert_eq!(
+        e2.store.get_snapshot_by_oid(&c2).unwrap().unwrap().parents,
+        vec![snap_1.id]
+    );
 
     let cand = e2.produce_commit(t1, "clippy.toml", "msrv = \"1.95\"\n# h\n");
     let hd = e2.deliver_and_seal_handoff(t1, &cand, "clippy.toml");
@@ -1542,7 +1441,7 @@ fn external_main_auto_hydration_and_unmarked_cas_fail_closed() {
             .success()
     );
 
-    let c3 = push_ext("ext-c3", "v3\n");
+    let c3 = e2.push_main("ext-c3", "README-ext.md", "v3\n");
     let unmarked = e2.base_dir.join("unmarked-cas");
     fs::create_dir_all(&unmarked).unwrap();
     assert!(
@@ -1574,7 +1473,7 @@ fn scenarios_8_9b_fork_reconvergence_and_warm_thin_cache_invalidation() {
 
     let (s1, s2) = env.land_fork_out_of_order(c1, c2, &s0);
     for thin in [false, true] {
-        let api = env.fetch(&mut env.serve(thin));
+        let api = env.fetch_api(thin);
         assert_eq!(
             (
                 &feature_row(&api, "cap-workspace-toolchain")["single_truth"]["kind"],
@@ -1611,6 +1510,7 @@ fn scenarios_8_9b_fork_reconvergence_and_warm_thin_cache_invalidation() {
         feature_row(&env.fetch(&mut thin_srv), "cap-dual-arch-release-pipeline")["single_truth"]["kind"],
         "live"
     );
+
     let (cdig, mut cb) = env.store.get_chain_bundle(c1).unwrap().unwrap();
     cb["links"][0]["attestation"]["signature"] = json!("B".repeat(86));
     env.store.save_chain_bundle(c1, &cdig, &cb).unwrap();
@@ -1648,27 +1548,11 @@ fn scenario_9a_unverified_gap_commits_fail_closed_on_full_and_thin() {
         env.record_gate_verdict(c2, &s0, &s1, hd2, GateSigningMode::Valid);
         env.land_direct(c2, &s0, &s1);
 
-        let gdir = env.base_dir.join("gap");
-        git_cmd(&[
-            "clone",
-            "-q",
-            &env.source_git.to_string_lossy(),
-            &gdir.to_string_lossy(),
-        ]);
-        fs::write(
-            gdir.join("crates/other/outside.rs"),
+        let sx = env.push_main(
+            "gap",
+            "crates/other/outside.rs",
             "pub fn outside() -> i32 { 77 }\n",
-        )
-        .unwrap();
-        let sx = commit_all(&gdir, "gap");
-        git_cmd(&[
-            "-C",
-            &gdir.to_string_lossy(),
-            "push",
-            "-q",
-            "origin",
-            "HEAD:refs/heads/main",
-        ]);
+        );
         env.import_d6("gap");
         if as_task {
             let gid = env
@@ -1688,25 +1572,16 @@ fn scenario_9a_unverified_gap_commits_fail_closed_on_full_and_thin() {
         env.land_merged(c1, &sx, &s2, &cb, 0);
 
         for thin in [false, true] {
-            let api = env.fetch(&mut env.serve(thin));
-            let brk = feature_row(&api, "cap-dual-arch-release-pipeline");
-            assert_eq!(brk["single_truth"]["kind"], "unproven");
+            let brk = env.truth(thin, "cap-dual-arch-release-pipeline");
             assert!(
-                brk["single_truth"]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains(needle),
+                brk["kind"] == "unproven" && brk["reason"].as_str().unwrap().contains(needle),
                 "{brk}"
             );
         }
         let dep = env.deploy(&s2);
-        let api = env.fetch(&mut env.serve(true));
-        let dr = feature_row(&api, "cap-dual-arch-release-pipeline");
+        let dr = env.truth(true, "cap-dual-arch-release-pipeline");
         assert_eq!(
-            (
-                &dr["single_truth"]["kind"],
-                &dr["single_truth"]["deploy_event"]
-            ),
+            (&dr["kind"], &dr["deploy_event"]),
             (&json!("unverified_live_drift"), &json!(dep))
         );
     }
@@ -1737,8 +1612,8 @@ fn scenario_9c_axiom2_negative_enforcement() {
             "{tag} must fail"
         );
     }
-    let d1 = serde_json::from_slice::<Value>(&env.split(pid, &json!({"parent_budget": 100, "children": [{"goal": "s", "leases": [{"path": {"dir": "scripts"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 60}, {"goal": "c", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 40}]}), "d1").stdout).unwrap()["children"][0]["task"].as_i64().unwrap();
-    let d2 = serde_json::from_slice::<Value>(&env.split(d1, &json!({"children": [{"goal": "r", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}, {"goal": "m", "leases": [{"path": {"file": "scripts/fleet-build-manifest.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}]}), "d2").stdout).unwrap()["children"][0]["task"].as_i64().unwrap();
+    let d1 = json_out(&env.split(pid, &json!({"parent_budget": 100, "children": [{"goal": "s", "leases": [{"path": {"dir": "scripts"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 60}, {"goal": "c", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 40}]}), "d1"))["children"][0]["task"].as_i64().unwrap();
+    let d2 = json_out(&env.split(d1, &json!({"children": [{"goal": "r", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}, {"goal": "m", "leases": [{"path": {"file": "scripts/fleet-build-manifest.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}]}), "d2"))["children"][0]["task"].as_i64().unwrap();
     let d3 = env.split(d2, &json!({"children": [{"goal": "too-deep", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 10}]}), "d3");
     assert!(
         !d3.status.success()
@@ -1760,22 +1635,18 @@ fn scenario_10_integrate_fanout_defined_and_undefined_features() {
             fs::write(sc.join(c), "#!/bin/sh\n").unwrap();
         }
         fs::write(e.base_dir.join("backlog/001.json"), obj.to_string()).unwrap();
-        e.store.mission_configure(e.mission_id, Some(&sc.to_string_lossy()), "gate", None, Some(&json!({"backlog": e.base_dir.join("backlog").to_string_lossy(), "resident": "rsi", "workers": 4})), &[]).unwrap();
+        e.store.mission_configure(e.mission_id, Some(&pstr(&sc)), "gate", None, Some(&json!({"backlog": pstr(&e.base_dir.join("backlog")), "resident": "rsi", "workers": 4})), &[]).unwrap();
         let gate = e.base_dir.join("gate.sh");
         fs::write(&gate, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        let (ws, gs, rs) = (pstr(&e.ws_root), pstr(&gate), pstr(reg));
         let out = e.run_spawn(
-            &[
-                "integrate",
-                "--once",
-                "--root",
-                &e.ws_root.to_string_lossy(),
-            ],
+            &["integrate", "--once", "--root", &ws],
             None,
             &[
-                ("SPAWN_GATE", &gate.to_string_lossy()),
+                ("SPAWN_GATE", &gs),
                 ("SPAWN_INTEGRATE_WARM", "0"),
                 ("SPAWN_FEATURE_SYNC", "0"),
-                ("SPAWN_FEATURE_REGISTRY", &reg.to_string_lossy()),
+                ("SPAWN_FEATURE_REGISTRY", &rs),
             ],
         );
         (e, out)
@@ -1815,8 +1686,7 @@ fn scenario_10_integrate_fanout_defined_and_undefined_features() {
         mode: LeaseMode::Exclusive
     }));
 
-    let synth = e_ok.base_dir.join("synth-undef.json");
-    fs::write(&synth, json!({"schema_version": 1, "initiative_id": "d", "boundary": {"project_name": "D", "description": "", "included_categories": [], "exclusions": []}, "features": [{"id": "cap-undef", "title": "U", "kind": "capability", "summary": "", "files": ["clippy.toml"]}]}).to_string()).unwrap();
+    let synth = synth_undef_registry(&e_ok.base_dir, "synth-undef.json");
     let (e_bad, out_bad) = run_int(
         "s10_undef",
         json!({"id": 1, "title": "U", "prompt": "p", "feature": "cap-undef"}),

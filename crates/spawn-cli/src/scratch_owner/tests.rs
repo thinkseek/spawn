@@ -1,54 +1,53 @@
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 use super::{Claim, OWNER_FILE, Parsed, build_path_ok, change, claim, claim_in};
 
 const HOUR_MS: i64 = 3_600_000;
 
-/// A scratch directory, resolved, removed when the test ends.
 struct Scratch(PathBuf);
-
 impl Scratch {
     fn new(tag: &str) -> Self {
         let root = crate::storage::tests::scratch(tag);
-        std::fs::create_dir_all(&root).expect("mkdir");
-        Scratch(std::fs::canonicalize(&root).expect("resolve"))
+        std::fs::create_dir_all(&root).unwrap();
+        Self(std::fs::canonicalize(&root).unwrap())
     }
 }
-
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn flags(words: &[&str]) -> Parsed {
-    Parsed::of(&words.iter().map(ToString::to_string).collect::<Vec<_>>()).expect("flags")
-}
-
 fn claimed(dir: &Path, words: &[&str], now: i64) -> Result<Claim, String> {
-    claim(dir, &flags(words), now)
-}
-
-fn sample() -> Claim {
-    Claim {
-        agent: "rev-e.96_x".to_string(),
-        objective: "4/140".to_string(),
-        created_ms: 1_000,
-        lease_until_ms: 1_000 + 24 * HOUR_MS,
-        build: vec!["target".to_string(), "a/b/target".to_string()],
-    }
+    let owned: Vec<String> = words.iter().map(ToString::to_string).collect();
+    claim(dir, &Parsed::of(&owned).unwrap(), now)
 }
 
 #[test]
-fn an_owner_file_reads_back_its_five_fields_and_nothing_else() {
-    let claim = sample();
-    let line = claim.line();
-    assert!(!line.contains('\n'));
-    assert_eq!(Claim::parse(&line), Some(claim.clone()));
-    assert_eq!(Claim::parse(&format!("{line}\n")), Some(claim.clone()));
-    let value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
-    let mut keys: Vec<&String> = value.as_object().expect("an object").keys().collect();
-    keys.sort();
+fn claim_schema_and_build_path_validation_contract() {
+    let sample = Claim {
+        agent: "rev-e.96_x".into(),
+        objective: "4/140".into(),
+        created_ms: 1_000,
+        lease_until_ms: 1_000 + 24 * HOUR_MS,
+        build: vec!["target".into(), "a/b/target".into()],
+    };
+    let line = sample.line();
+    assert!(
+        !line.contains('\n')
+            && Claim::parse(&line) == Some(sample.clone())
+            && Claim::parse(&format!("{line}\n")) == Some(sample.clone())
+    );
+    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
     assert_eq!(
         keys,
         [
@@ -59,36 +58,31 @@ fn an_owner_file_reads_back_its_five_fields_and_nothing_else() {
             "objective"
         ]
     );
-    let with = |field: &str, to: serde_json::Value| {
+    for (field, bad) in [
+        ("extra", json!(1)),
+        ("agent", json!("")),
+        ("agent", json!("a b")),
+        ("agent", json!("x".repeat(65))),
+        ("objective", json!("4/14")),
+        ("objective", json!("0/140")),
+        ("build", json!(["src"])),
+        ("created_ms", json!("1")),
+    ] {
         let mut changed = value.clone();
-        changed[field] = to;
-        Claim::parse(&changed.to_string())
-    };
-    assert_eq!(with("extra", serde_json::json!(1)), None, "a field more");
-    assert_eq!(with("agent", serde_json::json!("")), None);
-    assert_eq!(with("agent", serde_json::json!("a b")), None);
-    assert_eq!(with("agent", serde_json::json!("x".repeat(65))), None);
+        changed[field] = bad;
+        assert_eq!(Claim::parse(&changed.to_string()), None, "{field}");
+    }
+    let mut without = value;
+    without.as_object_mut().unwrap().remove("build");
     assert_eq!(
-        with("objective", serde_json::json!("4/14")),
-        None,
-        "not <mission>/<NNN>"
+        (
+            Claim::parse(&without.to_string()),
+            Claim::parse("4242 123456"),
+            sample.pair()
+        ),
+        (None, None, Some((4, 140)))
     );
-    assert_eq!(with("objective", serde_json::json!("0/140")), None);
-    assert_eq!(with("build", serde_json::json!(["src"])), None);
-    assert_eq!(with("created_ms", serde_json::json!("1")), None);
-    let mut without = value.clone();
-    without.as_object_mut().expect("an object").remove("build");
-    assert_eq!(Claim::parse(&without.to_string()), None, "a field fewer");
-    assert_eq!(
-        Claim::parse("4242 123456"),
-        None,
-        "094's pid marker is no claim"
-    );
-    assert_eq!(claim.pair(), Some((4, 140)));
-}
 
-#[test]
-fn a_build_path_is_relative_plain_parts_ending_in_target() {
     for good in ["target", "t/target", "a/b-c/target"] {
         assert!(build_path_ok(good), "{good}");
     }
@@ -108,49 +102,45 @@ fn a_build_path_is_relative_plain_parts_ending_in_target() {
 }
 
 #[test]
-fn a_claim_is_refused_with_nothing_written() {
-    let scratch = Scratch::new("claim-refused");
-    let dir = scratch.0.join("c");
-    std::fs::create_dir_all(dir.join("t")).expect("mkdir");
-    let outside = scratch.0.join("outside");
-    std::fs::create_dir_all(outside.join("target")).expect("mkdir");
-    std::os::unix::fs::symlink(&outside, dir.join("link")).expect("symlink");
-    std::fs::write(dir.join("file"), "x").expect("write");
-    std::os::unix::fs::symlink(&dir, scratch.0.join("alias")).expect("symlink");
+fn claim_refusal_lease_lifecycle_symlink_safety_and_gone_contract() {
+    let sc = Scratch::new("claim-all");
+    let (dir, outside) = (sc.0.join("c"), sc.0.join("outside"));
+    std::fs::create_dir_all(dir.join("t")).unwrap();
+    std::fs::create_dir_all(outside.join("target")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+    std::fs::write(dir.join("file"), "x").unwrap();
+    std::os::unix::fs::symlink(&dir, sc.0.join("alias")).unwrap();
     let base = ["--agent", "rev-e", "--objective", "1/7"];
-    let refused = |dir: &Path, more: &[&str], holds: &str| {
+    for (target, more, holds) in [
+        (PathBuf::from("relative/c"), &[][..], "absolute"),
+        (sc.0.join("alias"), &[], "a symlink"),
+        (dir.clone(), &["--build", "link/target"], "a symlink"),
+        (dir.clone(), &["--build", "file/target"], "not a directory"),
+        (dir.clone(), &["--build", "t"], "ending in target"),
+        (dir.clone(), &["--lease-hours", "0"], "--lease-hours"),
+        (dir.clone(), &["--lease-hours", "169"], "--lease-hours"),
+    ] {
         let words: Vec<&str> = base.iter().chain(more).copied().collect();
-        let error = claimed(dir, &words, 5).expect_err("refused");
-        assert!(error.contains(holds), "{error} holds {holds}");
-    };
-    refused(Path::new("relative/c"), &[], "absolute");
-    refused(&scratch.0.join("alias"), &[], "a symlink");
-    refused(&dir, &["--build", "link/target"], "a symlink");
-    refused(&dir, &["--build", "file/target"], "not a directory");
-    refused(&dir, &["--build", "t"], "ending in target");
-    refused(&dir, &["--lease-hours", "0"], "--lease-hours");
-    refused(&dir, &["--lease-hours", "169"], "--lease-hours");
+        assert!(claimed(&target, &words, 5).unwrap_err().contains(holds));
+    }
+    assert!(std::fs::symlink_metadata(dir.join(OWNER_FILE)).is_err());
+    std::fs::write(dir.join(OWNER_FILE), "4242 123456\n").unwrap();
     assert!(
-        std::fs::symlink_metadata(dir.join(OWNER_FILE)).is_err(),
-        "nothing written"
+        claimed(&dir, &base, 5)
+            .unwrap_err()
+            .contains("does not hold a claim")
     );
-    // An owner file that holds no claim (094's marker) is not taken over.
-    std::fs::write(dir.join(OWNER_FILE), "4242 123456\n").expect("marker");
-    refused(&dir, &[], "does not hold a claim");
     assert_eq!(
-        std::fs::read_to_string(dir.join(OWNER_FILE)).expect("marker"),
+        std::fs::read_to_string(dir.join(OWNER_FILE)).unwrap(),
         "4242 123456\n"
     );
-}
 
-#[test]
-fn a_claim_is_written_renewed_released_and_never_taken_over_while_it_runs() {
-    let scratch = Scratch::new("claim-lease");
-    let dir = scratch.0.join("a");
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    // Claim, renew, release, takeover, no temp leftovers.
+    let a = sc.0.join("a");
+    std::fs::create_dir_all(&a).unwrap();
     let now = 1_000_000;
     let made = claimed(
-        &dir,
+        &a,
         &[
             "--agent",
             "rev-e",
@@ -163,91 +153,93 @@ fn a_claim_is_written_renewed_released_and_never_taken_over_while_it_runs() {
         ],
         now,
     )
-    .expect("claimed");
-    assert_eq!(made.objective, "1/007");
-    assert_eq!(made.lease_until_ms, now + 24 * HOUR_MS);
-    assert_eq!(made.build, ["t/target", "base/target"]);
-    assert_eq!(claim_in(&dir), Some(made.clone()));
+    .unwrap();
     assert_eq!(
-        std::fs::read_to_string(dir.join(OWNER_FILE)).expect("the file"),
+        (
+            made.objective.as_str(),
+            made.lease_until_ms,
+            made.build.as_slice()
+        ),
+        (
+            "1/007",
+            now + 24 * HOUR_MS,
+            &["t/target".into(), "base/target".into()][..]
+        )
+    );
+    assert_eq!(claim_in(&a), Some(made.clone()));
+    assert_eq!(
+        std::fs::read_to_string(a.join(OWNER_FILE)).unwrap(),
         format!("{}\n", made.line())
     );
-    let error =
-        claimed(&dir, &["--agent", "rev-b", "--objective", "1/8"], now + 1).expect_err("runs");
-    assert!(error.contains("renew or release"), "{error}");
-    let renewed = change(&dir, |claim| claim.lease_until_ms = now + 5 * HOUR_MS).expect("renewed");
-    assert_eq!(renewed.created_ms, now);
+    assert!(
+        claimed(&a, &["--agent", "rev-b", "--objective", "1/8"], now + 1)
+            .unwrap_err()
+            .contains("renew or release")
+    );
+    let renewed = change(&a, |c| c.lease_until_ms = now + 5 * HOUR_MS).unwrap();
     assert_eq!(
-        claim_in(&dir).map(|claim| claim.lease_until_ms),
-        Some(now + 5 * HOUR_MS)
+        (renewed.created_ms, claim_in(&a).map(|c| c.lease_until_ms)),
+        (now, Some(now + 5 * HOUR_MS))
     );
-    change(&dir, |claim| claim.lease_until_ms = now + 2).expect("released");
-    let taken = claimed(&dir, &["--agent", "rev-b", "--objective", "1/8"], now + 3)
-        .expect("its lease ended");
-    assert_eq!(taken.agent, "rev-b");
-    let bare = scratch.0.join("bare");
-    std::fs::create_dir_all(&bare).expect("mkdir");
-    let error = change(&bare, |_| {}).expect_err("no claim");
-    assert!(error.contains("no claim"), "{error}");
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read")
-        .flatten()
-        .map(|entry| entry.file_name())
-        .collect();
-    assert_eq!(leftovers, [OWNER_FILE], "no temporary file is left");
+    change(&a, |c| c.lease_until_ms = now + 2).unwrap();
+    assert_eq!(
+        claimed(&a, &["--agent", "rev-b", "--objective", "1/8"], now + 3)
+            .unwrap()
+            .agent,
+        "rev-b"
+    );
+    let unclaimed = sc.0.join("bare");
+    std::fs::create_dir_all(&unclaimed).unwrap();
+    assert!(change(&unclaimed, |_| {}).unwrap_err().contains("no claim"));
+    assert_eq!(
+        std::fs::read_dir(&a)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>(),
+        [OWNER_FILE]
+    );
 }
 
-/// The owner file's temporary file is made new (objective 145's (7)): a
-/// symlink at its name is never followed, nor what it names overwritten.
 #[test]
-fn the_temporary_owner_file_is_never_followed() {
-    let scratch = Scratch::new("owner-create-new");
-    let dir = scratch.0.join("dir");
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let elsewhere = scratch.0.join("elsewhere");
-    std::fs::write(&elsewhere, "kept").expect("write");
-    let temporary = dir.join(format!("{OWNER_FILE}.{}.tmp", std::process::id()));
-    std::os::unix::fs::symlink(&elsewhere, &temporary).expect("symlink");
-    assert!(claimed(&dir, &["--agent", "a", "--objective", "4/145"], 1_000).is_err());
-    assert_eq!(std::fs::read_to_string(&elsewhere).expect("read"), "kept");
-    assert!(!dir.join(OWNER_FILE).exists());
-    std::fs::remove_file(&temporary).expect("rm");
-    assert!(claimed(&dir, &["--agent", "a", "--objective", "4/145"], 1_000).is_ok());
-}
+fn owner_temp_symlink_safety_and_gone_detection_contract() {
+    let sc = Scratch::new("claim-gone");
+    // Temp file symlink is never followed.
+    let td = sc.0.join("tmp-guard");
+    std::fs::create_dir_all(&td).unwrap();
+    let elsewhere = sc.0.join("elsewhere");
+    std::fs::write(&elsewhere, "kept").unwrap();
+    let tmp = td.join(format!("{OWNER_FILE}.{}.tmp", std::process::id()));
+    std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+    assert!(claimed(&td, &["--agent", "a", "--objective", "4/145"], 1_000).is_err());
+    assert!(
+        std::fs::read_to_string(&elsewhere).unwrap() == "kept" && !td.join(OWNER_FILE).exists()
+    );
+    std::fs::remove_file(&tmp).unwrap();
+    assert!(claimed(&td, &["--agent", "a", "--objective", "4/145"], 1_000).is_ok());
 
-/// Objective 220: a claimed folder removed whole, and one whose parent was
-/// removed, are gone; a relative name, a name with `..`, a folder still
-/// there, a missing folder under a symlink or under a file are not; renew of
-/// the gone folder fails as before.
-#[test]
-fn a_release_finds_a_removed_folder_gone_and_nothing_else() {
-    let scratch = Scratch::new("scratch_gone");
-    let root = &scratch.0;
-    let folder = root.join("g");
-    std::fs::create_dir_all(&folder).expect("mkdir");
-    claimed(&folder, &["--agent", "a", "--objective", "4/220"], 1_000).expect("claimed");
-    std::fs::remove_dir_all(&folder).expect("rm -rf");
-    assert!(super::gone(&folder), "removed whole");
-    assert!(super::gone(&root.join("p").join("q")), "its parent removed");
-    let renewed = change(&folder, |claim| claim.lease_until_ms = 0).expect_err("renew");
-    assert!(renewed.contains("No such file"), "{renewed}");
-
-    assert!(!super::gone(Path::new("relative/g")), "relative");
+    // Gone detection.
+    let g = sc.0.join("g");
+    std::fs::create_dir_all(&g).unwrap();
+    claimed(&g, &["--agent", "a", "--objective", "4/220"], 1_000).unwrap();
+    std::fs::remove_dir_all(&g).unwrap();
+    assert!(super::gone(&g) && super::gone(&sc.0.join("p/q")));
     assert!(
-        !super::gone(&root.join("x").join("..").join("g")),
-        "a .. part"
+        change(&g, |c| c.lease_until_ms = 0)
+            .unwrap_err()
+            .contains("No such file")
     );
-    assert!(
-        !super::gone(Path::new(&format!("{}/./g", root.display()))),
-        "a . part"
-    );
-    assert!(!super::gone(root), "a folder still there");
-    std::fs::create_dir_all(root.join("real")).expect("mkdir");
-    std::os::unix::fs::symlink(root.join("real"), root.join("link")).expect("symlink");
-    assert!(
-        !super::gone(&root.join("link").join("g")),
-        "under a symlink"
-    );
-    std::fs::write(root.join("file"), "x").expect("a file");
-    assert!(!super::gone(&root.join("file").join("g")), "under a file");
+    std::fs::create_dir_all(sc.0.join("real")).unwrap();
+    std::os::unix::fs::symlink(sc.0.join("real"), sc.0.join("link")).unwrap();
+    std::fs::write(sc.0.join("plain"), "x").unwrap();
+    for not_gone in [
+        PathBuf::from("relative/g"),
+        sc.0.join("x").join("..").join("g"),
+        PathBuf::from(format!("{}/./g", sc.0.display())),
+        sc.0.clone(),
+        sc.0.join("link/g"),
+        sc.0.join("plain/g"),
+    ] {
+        assert!(!super::gone(&not_gone), "{}", not_gone.display());
+    }
 }
