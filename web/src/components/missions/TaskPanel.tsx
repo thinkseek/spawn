@@ -1,12 +1,23 @@
-import { Check, CheckCircle2, Copy, Crosshair, FileText, GitBranch, Layers, RotateCcw, ShieldCheck, SquareTerminal, X } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Crosshair,
+  FileText,
+  GitBranch,
+  Layers,
+  RotateCcw,
+  ShieldCheck,
+  SquareTerminal,
+  X,
+} from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { copyText } from "../../clipboard";
 import { clockTime, formatDuration, relativeTime, stageDuration } from "../../format";
 import { openMasterWithContext } from "../../masterContext";
-import { PHASE_LABEL } from "../../missionTimeline";
-import type { Lane, TaskBar } from "../../missionTimeline";
+import { PHASE_LABEL, type Lane, type TaskBar } from "../../missionTimeline";
 import {
   formatTaskGrading,
   isReviewable,
@@ -16,34 +27,44 @@ import {
 } from "../../missions";
 import { handleHashLinkClick, withRouteContext } from "../../navigation";
 import { taskTitle } from "../../ordering";
-import { VerdictBadge } from "../rsi/Phase";
-import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import { taskLiveness } from "../../taskActivity";
-import { taskRemoteLine } from "../../taskRemote";
 import {
   attemptOutcomeLabel,
   handlerDisplay,
   recoveryToneClass,
   type TaskRecoveryView,
 } from "../../taskRecovery";
-import { TaskText, useTaskTexts } from "./TaskTexts";
-import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
+import { taskRemoteLine } from "../../taskRemote";
+import { VerdictBadge } from "../rsi/Phase";
+import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import { TaskActivityLine } from "./TaskActivity";
 import { TaskCheckpoints } from "./TaskCheckpoints";
 import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
+import { TaskText, useTaskTexts } from "./TaskTexts";
+import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
 import { PHASE_COLOR, verdictColor } from "./timelineStyle";
 
 const OUTCOME_LABEL: Record<TaskBar["outcome"], { zh: string; en: string; tone: string }> = {
   landed: { zh: "已合入", en: "landed", tone: "bg-ok-tint text-success ring-success/25" },
   accepted: { zh: "已接受", en: "accepted", tone: "bg-ok-tint text-success ring-success/25" },
-  cancelled: { zh: "已取消", en: "cancelled", tone: "bg-muted text-muted-foreground ring-surface-border" },
-  aborted: { zh: "已中止（超预算）", en: "aborted (over budget)", tone: "bg-fail-tint text-destructive ring-destructive/25" },
+  cancelled: {
+    zh: "已取消",
+    en: "cancelled",
+    tone: "bg-muted text-muted-foreground ring-surface-border",
+  },
+  aborted: {
+    zh: "已中止（超预算）",
+    en: "aborted (over budget)",
+    tone: "bg-fail-tint text-destructive ring-destructive/25",
+  },
   open: { zh: "进行中", en: "in flight", tone: "bg-info-tint text-info ring-info/25" },
 };
 
-/** The selected task beside the timeline: what it came to, its stages and
- * verdicts, then its texts; the rest (gate logs, grading, candidate, review
- * commands) folds away until asked for. */
+const INSET_LINK = cx(
+  "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
+  FOCUS_RING,
+);
+
 export function TaskPanel({
   bar,
   lane,
@@ -59,11 +80,15 @@ export function TaskPanel({
   bar: TaskBar;
   lane: Lane;
   now: number;
-  /** Its mission's halt guards, for an objective mission. */
   guards: HaltGuards | null;
   reduceMotion: boolean;
   readOnly?: boolean;
-  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
+  resolveTakeoverHash?: (
+    sessionId: string,
+    missionId: number | null,
+    taskId: number | null,
+    from: string,
+  ) => string;
   onNavigateHash?: (hash: string) => void;
   onClose: () => void;
   onZoom: () => void;
@@ -74,14 +99,15 @@ export function TaskPanel({
   const grading = formatTaskGrading(task);
   const terminal = task.state === "landed" || task.state === "cancelled";
   const reviewCommands = isReviewable(task) ? taskReviewCommands(task.id, locale) : [];
-  // Opened, the task's texts are read in full (the board sends their first
-  // lines).
   const texts = useTaskTexts(task, true);
-  const lastVerdict = [...bar.verdicts].reverse().find((verdict) => verdict.by === "gated") ?? null;
+  const lastVerdict = [...bar.verdicts].reverse().find((v) => v.by === "gated") ?? null;
   const reason = lastVerdict?.reason ?? task.last_gate?.reason ?? null;
   const total = (bar.end ?? now) - bar.start;
   const outcome = OUTCOME_LABEL[bar.outcome];
-  const title = task.label ?? taskTitle(task, { missionName: lane.name }) ?? tr(locale, "未命名任务", "Untitled task");
+  const title =
+    task.label ??
+    taskTitle(task, { missionName: lane.name }) ??
+    tr(locale, "未命名任务", "Untitled task");
   const hasDetails = Boolean(task.candidate || task.metric || task.model === "cheap" || grading);
   const remoteLine = taskRemoteLine(task.remote, now, locale, task.raw_state ?? task.state);
   const hasReport = task.report !== null || (task.report_bytes ?? 0) > 0;
@@ -89,27 +115,16 @@ export function TaskPanel({
     missionId: lane.mission.id,
     taskId: task.id,
   });
+  const ctx = { missionId: lane.mission.id, taskId: task.id, from: returnHash };
   const takeoverHash = task.session_id
     ? resolveTakeoverHash
       ? resolveTakeoverHash(task.session_id, lane.mission.id, task.id, returnHash)
-      : withRouteContext(`#/fleet/${encodeURIComponent(task.session_id)}`, {
-          missionId: lane.mission.id,
-          taskId: task.id,
-          from: returnHash,
-        })
+      : withRouteContext(`#/fleet/${encodeURIComponent(task.session_id)}`, ctx)
     : null;
   const traceHash = task.session_id
-    ? withRouteContext(`#/sessions/${encodeURIComponent(task.session_id)}`, {
-        missionId: lane.mission.id,
-        taskId: task.id,
-        from: returnHash,
-      })
+    ? withRouteContext(`#/sessions/${encodeURIComponent(task.session_id)}`, ctx)
     : null;
-  const gradingHash = withRouteContext("#/grading", {
-    missionId: lane.mission.id,
-    taskId: task.id,
-    from: returnHash,
-  });
+  const gradingHash = withRouteContext("#/grading", ctx);
   const evidenceHash = withRouteContext("#/features", {
     missionId: lane.mission.id,
     from: returnHash,
@@ -130,7 +145,10 @@ export function TaskPanel({
             {lane.name}
           </div>
           {title && (
-            <h3 className="mt-1 line-clamp-2 text-title-sm font-semibold text-foreground" title={title}>
+            <h3
+              className="mt-1 line-clamp-2 text-title-sm font-semibold text-foreground"
+              title={title}
+            >
               {title}
             </h3>
           )}
@@ -211,16 +229,21 @@ export function TaskPanel({
             {tr(locale, `分配于 ${clockTime(bar.start)}`, `assigned ${clockTime(bar.start)}`)}
           </span>
           {bar.attempts > 1 && (
-            <span className="tnum">{tr(locale, `第 ${bar.attempts} 轮`, `round ${bar.attempts}`)}</span>
+            <span className="tnum">
+              {tr(locale, `第 ${bar.attempts} 轮`, `round ${bar.attempts}`)}
+            </span>
           )}
         </div>
 
-        <section aria-label={tr(locale, "操作与交付物", "Actions and deliverables")} className="flex flex-wrap items-center gap-1.5">
+        <section
+          aria-label={tr(locale, "操作与交付物", "Actions and deliverables")}
+          className="flex flex-wrap items-center gap-1.5"
+        >
           {!readOnly && takeoverHash && !terminal && (
             <a
               href={takeoverHash}
               data-testid="task-takeover"
-              onClick={(event) => handleHashLinkClick(event, takeoverHash, onNavigateHash)}
+              onClick={(e) => handleHashLinkClick(e, takeoverHash, onNavigateHash)}
               className={cx(
                 "inline-flex h-8 items-center gap-1.5 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-10",
                 FOCUS_RING,
@@ -242,7 +265,9 @@ export function TaskPanel({
                 })
               }
               className={cx(
-                "inline-flex h-8 items-center gap-1.5 rounded-control bg-ok-tint px-3 text-caption font-semibold text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover pointer-coarse:h-10",
+                "inline-flex h-8 items-center gap-1.5 rounded-control bg-ok-tint px-3 text-caption " +
+                  "font-semibold text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover " +
+                  "pointer-coarse:h-10",
                 FOCUS_RING,
               )}
             >
@@ -254,11 +279,10 @@ export function TaskPanel({
             <button
               type="button"
               data-testid="task-open-deliverable"
-              onClick={() => reportRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
-              className={cx(
-                "inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
-                FOCUS_RING,
-              )}
+              onClick={() =>
+                reportRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+              }
+              className={cx(INSET_LINK, "gap-1.5")}
             >
               <FileText size={13} aria-hidden="true" />
               {tr(locale, "打开成果", "Deliverable")}
@@ -267,11 +291,8 @@ export function TaskPanel({
           <a
             href={evidenceHash}
             data-testid="task-open-evidence"
-            onClick={(event) => handleHashLinkClick(event, evidenceHash, onNavigateHash)}
-            className={cx(
-              "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
-              FOCUS_RING,
-            )}
+            onClick={(e) => handleHashLinkClick(e, evidenceHash, onNavigateHash)}
+            className={INSET_LINK}
           >
             <ShieldCheck size={13} aria-hidden="true" />
             {tr(locale, "验证证据", "Evidence")}
@@ -280,11 +301,8 @@ export function TaskPanel({
             <a
               href={traceHash}
               data-testid="task-open-trace"
-              onClick={(event) => handleHashLinkClick(event, traceHash, onNavigateHash)}
-              className={cx(
-                "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
-                FOCUS_RING,
-              )}
+              onClick={(e) => handleHashLinkClick(e, traceHash, onNavigateHash)}
+              className={INSET_LINK}
             >
               <GitBranch size={13} aria-hidden="true" />
               {tr(locale, "调用链", "Call chain")}
@@ -293,11 +311,8 @@ export function TaskPanel({
           <a
             href={gradingHash}
             data-testid="task-open-grading"
-            onClick={(event) => handleHashLinkClick(event, gradingHash, onNavigateHash)}
-            className={cx(
-              "inline-flex h-8 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-10",
-              FOCUS_RING,
-            )}
+            onClick={(e) => handleHashLinkClick(e, gradingHash, onNavigateHash)}
+            className={INSET_LINK}
           >
             <Layers size={13} aria-hidden="true" />
             {tr(locale, "评级", "Grading")}
@@ -305,15 +320,19 @@ export function TaskPanel({
         </section>
 
         {!terminal && <HaltGuardChips guards={guards} />}
-
-        {task.recovery && <TaskRecoverySection recovery={task.recovery} now={now} locale={locale} />}
+        {task.recovery && (
+          <TaskRecoverySection recovery={task.recovery} now={now} locale={locale} />
+        )}
 
         {lastVerdict && (
           <section>
             <Label>{tr(locale, "最近门禁结论", "Last verdict")}</Label>
             <div className="mt-1.5 flex items-center gap-2">
               <VerdictBadge verdict={lastVerdict.verdict} />
-              <span className="tnum text-caption text-faint-foreground" title={clockTime(lastVerdict.at)}>
+              <span
+                className="tnum text-caption text-faint-foreground"
+                title={clockTime(lastVerdict.at)}
+              >
                 {relativeTime(lastVerdict.at, locale)}
               </span>
             </div>
@@ -341,54 +360,67 @@ export function TaskPanel({
         <section>
           <Label>{tr(locale, "阶段", "Stages")}</Label>
           <ol className="mt-1.5 space-y-0.5">
-            {bar.segments.map((segment, index) => (
-              <li key={index} className="flex items-center gap-2 text-label">
+            {bar.segments.map((seg, i) => (
+              <li key={i} className="flex items-center gap-2 text-label">
                 <span
                   aria-hidden="true"
                   className="h-2 w-3 shrink-0 rounded-full"
-                  style={{ background: PHASE_COLOR[segment.phase] }}
+                  style={{ background: PHASE_COLOR[seg.phase] }}
                 />
-                <span className="text-foreground">{PHASE_LABEL[segment.phase][locale]}</span>
+                <span className="text-foreground">{PHASE_LABEL[seg.phase][locale]}</span>
                 {bar.attempts > 1 && (
                   <span className="text-caption text-faint-foreground">
-                    {tr(locale, `第 ${segment.attempt} 轮`, `try ${segment.attempt}`)}
+                    {tr(locale, `第 ${seg.attempt} 轮`, `try ${seg.attempt}`)}
                   </span>
                 )}
                 <span className="tnum ml-auto text-caption text-muted-foreground">
-                  {clockTime(segment.start)}
+                  {clockTime(seg.start)}
                 </span>
                 <span className="tnum w-16 text-right text-caption text-foreground/80">
-                  {segment.end === null ? tr(locale, "至今", "now") : formatDuration(segment.end - segment.start)}
+                  {seg.end === null
+                    ? tr(locale, "至今", "now")
+                    : formatDuration(seg.end - seg.start)}
                 </span>
               </li>
             ))}
           </ol>
           {bar.verdicts.length > 0 && (
             <ol className="mt-2.5 space-y-1">
-              {bar.verdicts.map((verdict, index) => (
-                <li key={index} className="flex min-w-0 items-start gap-2 text-label">
+              {bar.verdicts.map((v, i) => (
+                <li key={i} className="flex min-w-0 items-start gap-2 text-label">
                   <span
                     aria-hidden="true"
                     className="mt-1.5 size-2 shrink-0 rounded-full"
-                    style={{ background: verdictColor(verdict.verdict) }}
+                    style={{ background: verdictColor(v.verdict) }}
                   />
                   <span className="min-w-0 flex-1">
                     <span className="text-foreground">
-                      {verdict.by === "reviewed" ? tr(locale, "评审", "review") : tr(locale, "门禁", "gate")}{" "}
-                      {verdict.verdict}
+                      {v.by === "reviewed"
+                        ? tr(locale, "评审", "review")
+                        : tr(locale, "门禁", "gate")}{" "}
+                      {v.verdict}
                     </span>
-                    {verdict.sentBack && <span className="text-warning">{tr(locale, " · 已退回", " · sent back")}</span>}
-                    {verdict.verdict === "host_fault" && (
-                      <span className="text-info">{tr(locale, " · 主机故障，非任务问题", " · the host's, not the work's")}</span>
+                    {v.sentBack && (
+                      <span className="text-warning">
+                        {tr(locale, " · 已退回", " · sent back")}
+                      </span>
                     )}
-                    {verdict.reason && (
-                      <span className="block truncate text-caption text-muted-foreground" title={verdict.reason}>
-                        {verdict.reason}
+                    {v.verdict === "host_fault" && (
+                      <span className="text-info">
+                        {tr(locale, " · 主机故障，非任务问题", " · the host's, not the work's")}
+                      </span>
+                    )}
+                    {v.reason && (
+                      <span
+                        className="block truncate text-caption text-muted-foreground"
+                        title={v.reason}
+                      >
+                        {v.reason}
                       </span>
                     )}
                   </span>
                   <span className="tnum shrink-0 text-caption text-muted-foreground">
-                    {clockTime(verdict.at)}
+                    {clockTime(v.at)}
                   </span>
                 </li>
               ))}
@@ -396,20 +428,27 @@ export function TaskPanel({
           )}
         </section>
 
-        {lane.mission.gate && task.id !== null && <TaskGateChecks task={task.id} settled={terminal} />}
+        {lane.mission.gate && task.id !== null && (
+          <TaskGateChecks task={task.id} settled={terminal} />
+        )}
         {task.id !== null && (
-          <TaskCheckpoints taskId={task.id} settled={terminal} initialSync={task.sync} readOnly={readOnly} />
+          <TaskCheckpoints
+            taskId={task.id}
+            settled={terminal}
+            initialSync={task.sync}
+            readOnly={readOnly}
+          />
         )}
 
         {task.stages.length > 0 && (
           <Collapsible label={tr(locale, "原始记录", "Records")}>
             <ol className="space-y-0.5 font-mono text-micro">
-              {task.stages.map((stage, index) => (
-                <li key={index} className="flex gap-3">
-                  <span className="text-foreground/85">{stageStep(stage).label}</span>
-                  <span className="ml-auto text-faint-foreground">{clockTime(stage.at_ms)}</span>
+              {task.stages.map((s, i) => (
+                <li key={i} className="flex gap-3">
+                  <span className="text-foreground/85">{stageStep(s).label}</span>
+                  <span className="ml-auto text-faint-foreground">{clockTime(s.at_ms)}</span>
                   <span className="w-14 text-right text-muted-foreground">
-                    {stageDuration(stage.took_ms)}
+                    {stageDuration(s.took_ms)}
                   </span>
                 </li>
               ))}
@@ -432,7 +471,11 @@ export function TaskPanel({
                   <span className="font-mono text-caption">{task.metric}</span>
                 </Field>
               )}
-              {task.model === "cheap" && <Field label={tr(locale, "模型", "Model")}>{tr(locale, "低成本模型", "Low-cost model")}</Field>}
+              {task.model === "cheap" && (
+                <Field label={tr(locale, "模型", "Model")}>
+                  {tr(locale, "低成本模型", "Low-cost model")}
+                </Field>
+              )}
               {grading && <TaskGradingDetails grading={grading} />}
             </dl>
           </Collapsible>
@@ -469,9 +512,13 @@ export function TaskPanel({
   );
 }
 
-/** The review and dry-run land commands of a task still waiting to land
- * ("Review & land CLI"); copied, never run by the page. */
-function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskReviewCommand[]; locale: Locale }) {
+function TaskReviewCliPanel({
+  commands,
+  locale,
+}: {
+  commands: readonly TaskReviewCommand[];
+  locale: Locale;
+}) {
   const [feedback, setFeedback] = useState<{ command: string; state: "copied" | "failed" } | null>(
     null,
   );
@@ -490,17 +537,14 @@ function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskRevie
   if (commands.length === 0) return null;
 
   const copyCommand = (command: string) => {
-    const show = (state: "copied" | "failed") => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-      setFeedback({ command, state });
+    void copyText(command).then((ok) => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      setFeedback({ command, state: ok ? "copied" : "failed" });
       timerRef.current = window.setTimeout(() => {
         setFeedback(null);
         timerRef.current = null;
       }, 1_500);
-    };
-    void copyText(command).then((ok) => show(ok ? "copied" : "failed"));
+    });
   };
 
   return (
@@ -520,7 +564,11 @@ function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskRevie
                   onClick={() => copyCommand(item.command)}
                   title={
                     state === "failed"
-                      ? tr(locale, `复制失败，请手动选择：${item.command}`, `Could not copy; select command: ${item.command}`)
+                      ? tr(
+                          locale,
+                          `复制失败，请手动选择：${item.command}`,
+                          `Could not copy; select command: ${item.command}`,
+                        )
                       : tr(locale, `复制命令：${item.command}`, `Copy command: ${item.command}`)
                   }
                   aria-label={`Copy ${item.command}`}
@@ -561,7 +609,26 @@ function TaskRecoverySection({
   locale: Locale;
 }) {
   const disp = handlerDisplay(recovery.handler, locale, now);
-  const badgeTone = recoveryToneClass(disp.tone);
+  const phaseMsg =
+    recovery.phase.kind === "needs_verification"
+      ? tr(
+          locale,
+          `副作用状态不明（作业 ${recovery.phase.job_id}）：已停止自动重放，请先核对后再决定是否续办。`,
+          `Unknown side-effect state (job ${recovery.phase.job_id}): blind replay stopped; verify before continuing.`,
+        )
+      : recovery.phase.kind === "reauth_required"
+        ? tr(
+            locale,
+            `额度池 ${recovery.phase.pool_id} 需要重新认证：${recovery.phase.reason}`,
+            `Quota pool ${recovery.phase.pool_id} requires re-authentication: ${recovery.phase.reason}`,
+          )
+        : recovery.phase.kind === "escalated"
+          ? tr(
+              locale,
+              `自动重试已达上限 (${recovery.phase.attempts}/${recovery.phase.max_attempts})：${recovery.phase.reason}`,
+              `Automatic retry cap reached (${recovery.phase.attempts}/${recovery.phase.max_attempts}): ${recovery.phase.reason}`,
+            )
+          : null;
 
   return (
     <section className="space-y-2 rounded-md border border-surface-border bg-inset/25 px-3 py-2.5">
@@ -570,43 +637,15 @@ function TaskRecoverySection({
         <span
           className={cx(
             "inline-flex h-5 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
-            badgeTone,
+            recoveryToneClass(disp.tone),
           )}
         >
           {disp.label}
         </span>
       </div>
-
-      {recovery.phase.kind === "needs_verification" && (
-        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
-          {tr(
-            locale,
-            `副作用状态不明（作业 ${recovery.phase.job_id}）：已停止自动重放，请先核对后再决定是否续办。`,
-            `Unknown side-effect state (job ${recovery.phase.job_id}): blind replay stopped; verify before continuing.`,
-          )}
-        </p>
+      {phaseMsg && (
+        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">{phaseMsg}</p>
       )}
-
-      {recovery.phase.kind === "reauth_required" && (
-        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
-          {tr(
-            locale,
-            `额度池 ${recovery.phase.pool_id} 需要重新认证：${recovery.phase.reason}`,
-            `Quota pool ${recovery.phase.pool_id} requires re-authentication: ${recovery.phase.reason}`,
-          )}
-        </p>
-      )}
-
-      {recovery.phase.kind === "escalated" && (
-        <p className="rounded bg-fail-tint px-2 py-1.5 text-caption text-destructive">
-          {tr(
-            locale,
-            `自动重试已达上限 (${recovery.phase.attempts}/${recovery.phase.max_attempts})：${recovery.phase.reason}`,
-            `Automatic retry cap reached (${recovery.phase.attempts}/${recovery.phase.max_attempts}): ${recovery.phase.reason}`,
-          )}
-        </p>
-      )}
-
       {recovery.billing_reconciliation && (
         <div className="rounded border border-warning/30 bg-wait-tint px-2.5 py-2 text-caption">
           <div className="font-medium text-warning">
@@ -617,49 +656,51 @@ function TaskRecoverySection({
             )}
           </div>
           <ul className="mt-1 space-y-0.5 font-mono text-micro text-foreground/85">
-            {recovery.billing_reconciliation.preserved_bills.map((bill) => (
-              <li key={`${bill.execution_id}:${bill.message_id}`} className="flex justify-between gap-2">
+            {recovery.billing_reconciliation.preserved_bills.map((b) => (
+              <li key={`${b.execution_id}:${b.message_id}`} className="flex justify-between gap-2">
                 <span className="truncate">
-                  {bill.execution_id} · {bill.message_id} ({bill.model})
+                  {b.execution_id} · {b.message_id} ({b.model})
                 </span>
-                <span className="tnum shrink-0">${bill.usd}</span>
+                <span className="tnum shrink-0">${b.usd}</span>
               </li>
             ))}
           </ul>
         </div>
       )}
-
       {recovery.attempts.length > 0 && (
         <ol className="space-y-1">
-          {recovery.attempts.map((attempt, idx) => (
-            <li key={`${attempt.job_id}-${idx}`} className="flex items-start gap-2 text-caption">
+          {recovery.attempts.map((a, i) => (
+            <li key={`${a.job_id}-${i}`} className="flex items-start gap-2 text-caption">
               <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
-                #{attempt.attempt}
+                #{a.attempt}
               </span>
               <span className="min-w-0 flex-1">
                 <span className="font-medium text-foreground">
-                  {attemptOutcomeLabel(attempt.outcome.kind, locale)}
+                  {attemptOutcomeLabel(a.outcome.kind, locale)}
                 </span>
-                {attempt.preset_id && (
+                {a.preset_id && (
                   <span className="ml-1.5 font-mono text-micro text-muted-foreground">
-                    {attempt.preset_id}
-                    {attempt.quota_pool ? ` (${attempt.quota_pool})` : ""}
+                    {a.preset_id}
+                    {a.quota_pool ? ` (${a.quota_pool})` : ""}
                   </span>
                 )}
-                {attempt.fallback_to_preset && (
+                {a.fallback_to_preset && (
                   <span className="ml-1 font-mono text-micro text-info">
-                    → {attempt.fallback_to_preset}
-                    {attempt.fallback_to_pool ? ` (${attempt.fallback_to_pool})` : ""}
+                    → {a.fallback_to_preset}
+                    {a.fallback_to_pool ? ` (${a.fallback_to_pool})` : ""}
                   </span>
                 )}
-                {attempt.reason && (
-                  <span className="block truncate text-micro text-muted-foreground" title={attempt.reason}>
-                    {attempt.reason}
+                {a.reason && (
+                  <span
+                    className="block truncate text-micro text-muted-foreground"
+                    title={a.reason}
+                  >
+                    {a.reason}
                   </span>
                 )}
               </span>
               <span className="tnum shrink-0 text-micro text-faint-foreground">
-                {clockTime(attempt.at_ms)}
+                {clockTime(a.at_ms)}
               </span>
             </li>
           ))}

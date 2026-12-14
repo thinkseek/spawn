@@ -103,7 +103,11 @@ export function triageReducer(state: TriageState, action: TriageAction): TriageS
       return { ...state, expanded };
     }
     case "arm":
-      return { ...state, armed: { itemKey: action.itemKey, verdict: action.verdict }, copiedKey: null };
+      return {
+        ...state,
+        armed: { itemKey: action.itemKey, verdict: action.verdict },
+        copiedKey: null,
+      };
     case "disarm":
       return state.armed === null ? state : { ...state, armed: null };
     case "markCopied":
@@ -149,39 +153,6 @@ export function shellQuoteArg(arg: string): string {
  * `spawn alert judge <alert_key> right|false`. */
 export function judgeCommand(alertKey: string, verdict: TriageVerdict): string {
   return `spawn alert judge ${shellQuoteArg(alertKey)} ${TRIAGE_CLI_VERDICT[verdict]}`;
-}
-
-/** The keyboard intent mapped onto a concrete reducer action for the active
- * item. Returns null when the intent needs no state change (e.g. confirm
- * without an arm, or a movement with an empty queue). The React layer
- * handles side effects (clipboard, scroll) around the confirm action. */
-export function triageIntentAction(
-  intent: TriageIntent,
-  state: TriageState,
-  activeItemKey: string | null,
-  queueCount: number,
-): TriageAction | null {
-  if (!intent) return null;
-  switch (intent.kind) {
-    case "next":
-      return { type: "move", delta: 1, count: queueCount };
-    case "prev":
-      return { type: "move", delta: -1, count: queueCount };
-    case "togglePreview":
-      return activeItemKey ? { type: "toggle", itemKey: activeItemKey } : null;
-    case "armRight":
-      return activeItemKey ? { type: "arm", itemKey: activeItemKey, verdict: "right" } : null;
-    case "armWrong":
-      return activeItemKey ? { type: "arm", itemKey: activeItemKey, verdict: "wrong" } : null;
-    case "cancel":
-      return { type: "disarm" };
-    case "confirm":
-      // Confirm is only meaningful with a live arm on the active card; the
-      // hook performs the clipboard copy and dispatches markCopied.
-      return state.armed && state.armed.itemKey === activeItemKey
-        ? { type: "markCopied", itemKey: state.armed.itemKey }
-        : null;
-  }
 }
 
 /** Build the `TriagePress` from a DOM keydown event plus focus facts, kept

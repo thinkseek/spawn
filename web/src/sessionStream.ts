@@ -1,23 +1,7 @@
-/**
- * Sequential Step-Stream derivation for Agent Sessions.
- *
- * Groups raw `/api/sessions/<id>` timeline events into chronological Turns and
- * ordered, numbered evaluation Steps (file edits, file reads, shell commands,
- * thinking/assistant blocks when collected, checkpoints, background jobs, and
- * failures) with per-step durations, slow-step highlights, and consecutive-loop
- * detection so long-horizon execution bottlenecks are easy to inspect.
- *
- * Pure module (no React/DOM imports) so `node --test` tests it directly.
- */
-
+// Pure sequential Step-Stream derivation from `/api/sessions/<id>` timeline events.
 import type { TimelineEvent } from "./api.ts";
 import { commandSummary } from "./commands.ts";
-import {
-  deriveTrace,
-  type KnownCommand,
-  type KnownExecution,
-  type Span,
-} from "./trace.ts";
+import { deriveTrace, type KnownCommand, type KnownExecution, type Span } from "./trace.ts";
 
 export type StreamStepKind =
   | "prompt"
@@ -31,7 +15,6 @@ export type StreamStepKind =
   | "job"
   | "error"
   | "system";
-
 export type StreamFilter = "all" | "key" | "issues";
 export type RepeatPattern = "consecutive" | "alternating";
 
@@ -66,7 +49,6 @@ export interface StreamTurn {
   outputTokens: number;
   cacheReadTokens: number;
   steps: StreamStep[];
-  /** True when the turn only captured coarse boundaries (no tool/thinking/message/checkpoint steps). */
   coarseOnly: boolean;
 }
 
@@ -106,7 +88,6 @@ const FILE_EDIT_TOOLS = new Set([
   "write_to_file",
   "apply_patch",
 ]);
-
 const FILE_READ_TOOLS = new Set([
   "read",
   "glob",
@@ -120,7 +101,6 @@ const FILE_READ_TOOLS = new Set([
   "find_by_name",
   "list_dir",
 ]);
-
 const SHELL_TOOLS = new Set([
   "bash",
   "run_command",
@@ -130,8 +110,26 @@ const SHELL_TOOLS = new Set([
   "shell_command",
   "command_status",
 ]);
+const FINE_STEP_KINDS = new Set<StreamStepKind>([
+  "thinking",
+  "assistant",
+  "file_edit",
+  "file_read",
+  "shell",
+  "tool",
+  "checkpoint",
+  "job",
+]);
+const KEY_STEP_KINDS = new Set<StreamStepKind>([
+  "prompt",
+  "thinking",
+  "assistant",
+  "file_edit",
+  "shell",
+  "checkpoint",
+  "error",
+]);
 
-/** Classify a normalized/native tool name into high-level engineering actions. */
 export function classifyToolCategory(
   toolName: string,
 ): "file_edit" | "file_read" | "shell" | "tool" {
@@ -142,52 +140,46 @@ export function classifyToolCategory(
   return "tool";
 }
 
-function detailObj(detail: unknown): Record<string, unknown> | null {
-  return detail && typeof detail === "object" && !Array.isArray(detail)
-    ? (detail as Record<string, unknown>)
-    : null;
-}
+const detailObj = (d: unknown): Record<string, unknown> | null =>
+  d && typeof d === "object" && !Array.isArray(d) ? (d as Record<string, unknown>) : null;
 
 function strField(detail: unknown, ...keys: string[]): string | null {
   const obj = detailObj(detail);
   if (!obj) return null;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === "string" && val.trim() !== "") return val.trim();
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
   }
   return null;
 }
 
 function numField(detail: unknown, key: string): number {
-  const obj = detailObj(detail);
-  if (!obj) return 0;
-  const val = obj[key];
+  const val = detailObj(detail)?.[key];
   return typeof val === "number" && Number.isFinite(val) ? val : 0;
 }
 
 function firstLine(text: string | null, maxLen = 140): string | null {
-  if (!text) return null;
-  const trimmed = text.trim();
+  const trimmed = text?.trim();
   if (!trimmed) return null;
   const line = trimmed.split(/\r?\n/, 1)[0] ?? trimmed;
   return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line;
 }
 
-function extractBody(event: TimelineEvent | null): string | null {
-  if (!event) return null;
-  return strField(
-    event.detail,
-    "output_preview",
-    "thinking",
-    "reasoning",
-    "content",
-    "text",
-    "prompt",
-    "message",
-    "error",
-    "reason",
-  );
-}
+const extractBody = (event: TimelineEvent | null): string | null =>
+  event
+    ? strField(
+        event.detail,
+        "output_preview",
+        "thinking",
+        "reasoning",
+        "content",
+        "text",
+        "prompt",
+        "message",
+        "error",
+        "reason",
+      )
+    : null;
 
 interface RawStep {
   id: string;
@@ -204,6 +196,30 @@ interface RawStep {
   seq: number;
 }
 
+const pointStep = (
+  event: TimelineEvent,
+  kind: StreamStepKind,
+  title: string,
+  summary: string | null,
+  body: string | null,
+  status: "ok" | "failed" = "ok",
+  outcome: string | null = null,
+  id = `ev:${event.event_id}`,
+): RawStep => ({
+  id,
+  kind,
+  title,
+  summary,
+  body,
+  startMs: event.recorded_at_ms,
+  endMs: event.recorded_at_ms,
+  durationMs: null,
+  status,
+  outcome,
+  events: [event],
+  seq: event.session_seq,
+});
+
 function markerToStep(
   event: TimelineEvent,
   commands: ReadonlyMap<string, KnownCommand>,
@@ -213,65 +229,25 @@ function markerToStep(
     case "screen.observed":
     case "message.typed":
     case "message.taken":
-      // Token accounting goes to turn totals; typing/observation telemetry doesn't clutter steps.
       return null;
     case "agent.thinking":
     case "thinking":
     case "reasoning": {
       const body = extractBody(event);
-      return {
-        id: `ev:${event.event_id}`,
-        kind: "thinking",
-        title: "Thinking",
-        summary: firstLine(body),
-        body,
-        startMs: event.recorded_at_ms,
-        endMs: event.recorded_at_ms,
-        durationMs: null,
-        status: "ok",
-        outcome: null,
-        events: [event],
-        seq: event.session_seq,
-      };
+      return pointStep(event, "thinking", "Thinking", firstLine(body), body);
     }
     case "agent.message":
     case "assistant.message": {
       const body = extractBody(event);
-      return {
-        id: `ev:${event.event_id}`,
-        kind: "assistant",
-        title: "Assistant",
-        summary: firstLine(body),
-        body,
-        startMs: event.recorded_at_ms,
-        endMs: event.recorded_at_ms,
-        durationMs: null,
-        status: "ok",
-        outcome: null,
-        events: [event],
-        seq: event.session_seq,
-      };
+      return pointStep(event, "assistant", "Assistant", firstLine(body), body);
     }
     case "artifact.committed": {
       const reason = strField(event.detail, "reason");
       const branch = strField(event.detail, "branch");
       const commit = strField(event.detail, "commit");
-      const shortSha = commit ? commit.slice(0, 7) : null;
-      const summary = [branch, shortSha, reason].filter(Boolean).join(" · ") || null;
-      return {
-        id: `ev:${event.event_id}`,
-        kind: "checkpoint",
-        title: "Checkpoint",
-        summary,
-        body: null,
-        startMs: event.recorded_at_ms,
-        endMs: event.recorded_at_ms,
-        durationMs: null,
-        status: "ok",
-        outcome: reason,
-        events: [event],
-        seq: event.session_seq,
-      };
+      const summary =
+        [branch, commit ? commit.slice(0, 7) : null, reason].filter(Boolean).join(" · ") || null;
+      return pointStep(event, "checkpoint", "Checkpoint", summary, null, "ok", reason);
     }
     case "job.started":
     case "job.ended": {
@@ -279,82 +255,58 @@ function markerToStep(
       const jobId = strField(event.detail, "job_id") ?? "";
       const how = strField(event.detail, "how");
       const failed = how === "failed" || how === "killed";
-      return {
-        id: `ev:${event.event_id}`,
-        kind: "job",
-        title: event.event_name === "job.started" ? `Background ${jobKind}` : `Job ${how ?? "ended"}`,
-        summary: jobId || null,
-        body: strField(event.detail, "summary", "error"),
-        startMs: event.recorded_at_ms,
-        endMs: event.recorded_at_ms,
-        durationMs: null,
-        status: failed ? "failed" : "ok",
-        outcome: how,
-        events: [event],
-        seq: event.session_seq,
-      };
+      return pointStep(
+        event,
+        "job",
+        event.event_name === "job.started" ? `Background ${jobKind}` : `Job ${how ?? "ended"}`,
+        jobId || null,
+        strField(event.detail, "summary", "error"),
+        failed ? "failed" : "ok",
+        how,
+      );
     }
     case "command.accepted": {
       const id = strField(event.detail, "command_id");
       const known = id ? commands.get(id) : undefined;
       const body = known?.text ?? strField(event.detail, "text", "prompt");
-      return {
-        id: `ev:${event.event_id}`,
-        kind: "prompt",
-        title: known ? `${known.principal} · ${known.action}` : `Command ${id ?? ""}`.trim(),
-        summary: known ? commandSummary(known.action, known.text) : firstLine(body),
+      return pointStep(
+        event,
+        "prompt",
+        known ? `${known.principal} · ${known.action}` : `Command ${id ?? ""}`.trim(),
+        known ? commandSummary(known.action, known.text) : firstLine(body),
         body,
-        startMs: event.recorded_at_ms,
-        endMs: event.recorded_at_ms,
-        durationMs: null,
-        status: "ok",
-        outcome: null,
-        events: [event],
-        seq: event.session_seq,
-      };
+      );
     }
     default: {
-      const failed = /fail|error|lost|crash|conflict/i.test(event.event_name)
-        || (event.event_name === "execution.ended" && strField(event.detail, "cause") === "lost");
-      if (failed) {
-        const errBody = strField(event.detail, "error", "reason", "cause", "message");
-        return {
-          id: `ev:${event.event_id}`,
-          kind: "error",
-          title: event.event_name,
-          summary: firstLine(errBody),
-          body: errBody,
-          startMs: event.recorded_at_ms,
-          endMs: event.recorded_at_ms,
-          durationMs: null,
-          status: "failed",
-          outcome: strField(event.detail, "cause", "error_kind") ?? "failed",
-          events: [event],
-          seq: event.session_seq,
-        };
-      }
-      return null;
+      const failed =
+        /fail|error|lost|crash|conflict/i.test(event.event_name) ||
+        (event.event_name === "execution.ended" && strField(event.detail, "cause") === "lost");
+      if (!failed) return null;
+      const errBody = strField(event.detail, "error", "reason", "cause", "message");
+      return pointStep(
+        event,
+        "error",
+        event.event_name,
+        firstLine(errBody),
+        errBody,
+        "failed",
+        strField(event.detail, "cause", "error_kind") ?? "failed",
+      );
     }
   }
 }
 
 function toolSpanToRawStep(span: Span, now: number): RawStep {
-  const events: TimelineEvent[] = [];
-  if (span.startEvent) events.push(span.startEvent);
-  for (const m of span.markers) events.push(m.event);
-  if (span.endEvent) events.push(span.endEvent);
-  events.sort((a, b) => a.session_seq - b.session_seq || a.event_id - b.event_id);
-
+  const events = [
+    ...(span.startEvent ? [span.startEvent] : []),
+    ...span.markers.map((m) => m.event),
+    ...(span.endEvent ? [span.endEvent] : []),
+  ].sort((a, b) => a.session_seq - b.session_seq || a.event_id - b.event_id);
   const endMs = span.end;
   const computedDuration =
     numField(span.endEvent?.detail, "duration_ms") ||
     (endMs !== null ? Math.max(0, endMs - span.start) : Math.max(0, now - span.start));
-
-  const body =
-    extractBody(span.endEvent) ??
-    extractBody(span.startEvent) ??
-    (span.summary && span.summary.length > 0 ? span.summary : null);
-
+  const body = extractBody(span.endEvent) ?? extractBody(span.startEvent) ?? (span.summary || null);
   return {
     id: span.id,
     kind: classifyToolCategory(span.label),
@@ -371,32 +323,63 @@ function toolSpanToRawStep(span: Span, now: number): RawStep {
   };
 }
 
-function isFineStepKind(kind: StreamStepKind): boolean {
-  return (
-    kind === "thinking" ||
-    kind === "assistant" ||
-    kind === "file_edit" ||
-    kind === "file_read" ||
-    kind === "shell" ||
-    kind === "tool" ||
-    kind === "checkpoint" ||
-    kind === "job"
-  );
-}
-
-function compareBySeqThenTime(
+const compareBySeqThenTime = (
   a: { seq: number; startMs: number },
   b: { seq: number; startMs: number },
-): number {
-  if (a.seq > 0 && b.seq > 0 && a.seq !== b.seq) {
-    return a.seq - b.seq;
+): number =>
+  a.seq > 0 && b.seq > 0 && a.seq !== b.seq
+    ? a.seq - b.seq
+    : a.startMs - b.startMs || a.seq - b.seq;
+
+function detectRepeats(steps: readonly RawStep[]): {
+  counts: number[];
+  patterns: Array<RepeatPattern | null>;
+} {
+  const sigKey = (s: RawStep) => (s.summary ? `${s.kind}\u0000${s.title}\u0000${s.summary}` : null);
+  const counts = new Array<number>(steps.length).fill(1);
+  const patterns = new Array<RepeatPattern | null>(steps.length).fill(null);
+
+  for (let start = 0; start < steps.length; ) {
+    const k = sigKey(steps[start]);
+    let end = start + 1;
+    if (k !== null) while (end < steps.length && sigKey(steps[end]) === k) end += 1;
+    if (end - start > 1) {
+      for (let i = start; i < end; i += 1) {
+        counts[i] = end - start;
+        patterns[i] = "consecutive";
+      }
+    }
+    start = end;
   }
-  return a.startMs - b.startMs || a.seq - b.seq;
+
+  for (let start = 0; start + 3 < steps.length; ) {
+    const kA = sigKey(steps[start]);
+    const kB = sigKey(steps[start + 1]);
+    if (
+      kA !== null &&
+      kB !== null &&
+      kA !== kB &&
+      sigKey(steps[start + 2]) === kA &&
+      sigKey(steps[start + 3]) === kB
+    ) {
+      let end = start + 4;
+      while (end < steps.length && sigKey(steps[end]) === ((end - start) % 2 === 0 ? kA : kB))
+        end += 1;
+      const cycles = Math.floor((end - start) / 2);
+      for (let i = start; i < end; i += 1) {
+        if (cycles > counts[i]) {
+          counts[i] = cycles;
+          patterns[i] = "alternating";
+        } else if (patterns[i] === null) patterns[i] = "alternating";
+      }
+      start = end;
+      continue;
+    }
+    start += 1;
+  }
+  return { counts, patterns };
 }
 
-/**
- * Transform session timeline events, executions, and commands into sequential Turns and Steps.
- */
 export function buildSessionStream(
   events: TimelineEvent[],
   now: number,
@@ -406,13 +389,11 @@ export function buildSessionStream(
 ): SessionStreamModel {
   const trace = deriveTrace(events, now, executions, commands, to);
   const byId = trace.byId;
-
-  const turnSpans = trace.spans.filter((span) => span.kind === "turn");
+  const turnSpans = trace.spans.filter((s) => s.kind === "turn");
   const orphanTools = trace.spans.filter(
-    (span) => span.kind === "tool" && (!span.parentId || byId.get(span.parentId)?.kind !== "turn"),
+    (s) => s.kind === "tool" && (!s.parentId || byId.get(s.parentId)?.kind !== "turn"),
   );
 
-  // Collect raw turns (one per turn span, plus one synthetic fallback turn if orphan tool calls exist).
   interface RawTurn {
     id: string;
     executionId: string | null;
@@ -426,76 +407,69 @@ export function buildSessionStream(
     rawSteps: RawStep[];
     seq: number;
   }
-
   const rawTurns: RawTurn[] = [];
+  const collectMarkers = (
+    markers: readonly { event: TimelineEvent }[],
+    steps: RawStep[],
+    usage: { in: number; out: number; cache: number },
+  ) => {
+    for (const { event } of markers) {
+      if (event.event_name === "model.usage") {
+        usage.in += numField(event.detail, "input_tokens");
+        usage.out += numField(event.detail, "output_tokens");
+        usage.cache += numField(event.detail, "cache_read_tokens");
+      } else {
+        const step = markerToStep(event, commands);
+        if (step) steps.push(step);
+      }
+    }
+  };
 
   for (const turn of turnSpans) {
-    const prompt = strField(turn.startEvent?.detail, "text", "prompt", "content");
-    let inputTokens = numField(turn.endEvent?.detail, "input_tokens");
-    let outputTokens = numField(turn.endEvent?.detail, "output_tokens");
-    let cacheReadTokens = numField(turn.endEvent?.detail, "cache_read_tokens");
-
+    const usage = {
+      in: numField(turn.endEvent?.detail, "input_tokens"),
+      out: numField(turn.endEvent?.detail, "output_tokens"),
+      cache: numField(turn.endEvent?.detail, "cache_read_tokens"),
+    };
     const rawSteps: RawStep[] = [];
-
     for (const childId of turn.childIds) {
       const child = byId.get(childId);
-      if (child && child.kind === "tool") {
-        rawSteps.push(toolSpanToRawStep(child, now));
-      }
+      if (child?.kind === "tool") rawSteps.push(toolSpanToRawStep(child, now));
     }
-
-    for (const marker of turn.markers) {
-      if (marker.event.event_name === "model.usage") {
-        inputTokens += numField(marker.event.detail, "input_tokens");
-        outputTokens += numField(marker.event.detail, "output_tokens");
-        cacheReadTokens += numField(marker.event.detail, "cache_read_tokens");
-        continue;
-      }
-      const step = markerToStep(marker.event, commands);
-      if (step) rawSteps.push(step);
-    }
-
+    collectMarkers(turn.markers, rawSteps, usage);
     if (turn.failed && turn.endEvent) {
       const errMsg = strField(turn.endEvent.detail, "error", "reason");
-      rawSteps.push({
-        id: `turn-err:${turn.endEvent.event_id}`,
-        kind: "error",
-        title: turn.endEvent.event_name,
-        summary: firstLine(errMsg) ?? turn.outcome,
-        body: errMsg,
-        startMs: turn.endEvent.recorded_at_ms,
-        endMs: turn.endEvent.recorded_at_ms,
-        durationMs: null,
-        status: "failed",
-        outcome: turn.outcome,
-        events: [turn.endEvent],
-        seq: turn.endEvent.session_seq,
-      });
+      rawSteps.push(
+        pointStep(
+          turn.endEvent,
+          "error",
+          turn.endEvent.event_name,
+          firstLine(errMsg) ?? turn.outcome,
+          errMsg,
+          "failed",
+          turn.outcome,
+          `turn-err:${turn.endEvent.event_id}`,
+        ),
+      );
     }
-
     rawSteps.sort(compareBySeqThenTime);
-
     rawTurns.push({
       id: turn.id,
       executionId: turn.executionId,
       startMs: turn.start,
       endMs: turn.end,
       status: turn.failed ? "failed" : turn.state === "open" ? "running" : "ok",
-      prompt,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
+      prompt: strField(turn.startEvent?.detail, "text", "prompt", "content"),
+      inputTokens: usage.in,
+      outputTokens: usage.out,
+      cacheReadTokens: usage.cache,
       rawSteps,
       seq: (turn.startEvent ?? turn.endEvent)?.session_seq ?? 0,
     });
   }
 
-  // Group non-turn execution usage/commands/tool spans if any exist outside turns.
   const outsideSteps: RawStep[] = orphanTools.map((tool) => toolSpanToRawStep(tool, now));
-  let extraInput = 0;
-  let extraOutput = 0;
-  let extraCache = 0;
-
+  const extra = { in: 0, out: 0, cache: 0 };
   for (const span of trace.spans) {
     if (span.kind !== "execution" && span.kind !== "command") continue;
     if (span.kind === "command") {
@@ -513,40 +487,16 @@ export function buildSessionStream(
         events: [span.startEvent, span.endEvent].filter((e): e is TimelineEvent => e !== null),
         seq: (span.startEvent ?? span.endEvent)?.session_seq ?? 0,
       };
-      // Attach command prompt to the matching turn if this command was its parent, else keep as outside step.
       const childTurn = rawTurns.find((t) => {
         const turnSpan = byId.get(t.id);
         return turnSpan?.parentId && byId.get(turnSpan.parentId)?.parentId === span.id;
       });
-      if (childTurn && !childTurn.prompt && cmdStep.body) {
-        childTurn.prompt = cmdStep.body;
-      } else if (!childTurn && cmdStep.summary) {
-        outsideSteps.push(cmdStep);
-      }
+      if (childTurn && !childTurn.prompt && cmdStep.body) childTurn.prompt = cmdStep.body;
+      else if (!childTurn && cmdStep.summary) outsideSteps.push(cmdStep);
     }
-
-    for (const marker of span.markers) {
-      if (marker.event.event_name === "model.usage") {
-        extraInput += numField(marker.event.detail, "input_tokens");
-        extraOutput += numField(marker.event.detail, "output_tokens");
-        extraCache += numField(marker.event.detail, "cache_read_tokens");
-        continue;
-      }
-      const step = markerToStep(marker.event, commands);
-      if (step) outsideSteps.push(step);
-    }
+    collectMarkers(span.markers, outsideSteps, extra);
   }
-
-  for (const marker of trace.markers) {
-    if (marker.event.event_name === "model.usage") {
-      extraInput += numField(marker.event.detail, "input_tokens");
-      extraOutput += numField(marker.event.detail, "output_tokens");
-      extraCache += numField(marker.event.detail, "cache_read_tokens");
-      continue;
-    }
-    const step = markerToStep(marker.event, commands);
-    if (step) outsideSteps.push(step);
-  }
+  collectMarkers(trace.markers, outsideSteps, extra);
 
   if (outsideSteps.length > 0 && rawTurns.length === 0) {
     outsideSteps.sort(compareBySeqThenTime);
@@ -561,122 +511,59 @@ export function buildSessionStream(
       endMs: hasRunning ? null : (last.endMs ?? last.startMs),
       status: hasFailed ? "failed" : hasRunning ? "running" : "ok",
       prompt: null,
-      inputTokens: extraInput,
-      outputTokens: extraOutput,
-      cacheReadTokens: extraCache,
+      inputTokens: extra.in,
+      outputTokens: extra.out,
+      cacheReadTokens: extra.cache,
       rawSteps: outsideSteps,
       seq: first.seq,
     });
-    extraInput = 0;
-    extraOutput = 0;
-    extraCache = 0;
+    extra.in = extra.out = extra.cache = 0;
   } else if (rawTurns.length > 0 && outsideSteps.length > 0) {
-    // Merge remaining non-turn checkpoints/errors into preceding turn by authoritative seq (falling back to timestamps).
     rawTurns.sort(compareBySeqThenTime);
     for (const step of outsideSteps) {
       let target = rawTurns[0];
-      for (const candidate of rawTurns) {
-        const precedes =
-          candidate.seq > 0 && step.seq > 0
-            ? candidate.seq <= step.seq
-            : candidate.startMs <= step.startMs;
-        if (precedes) target = candidate;
+      for (const cand of rawTurns) {
+        if (cand.seq > 0 && step.seq > 0 ? cand.seq <= step.seq : cand.startMs <= step.startMs)
+          target = cand;
       }
       target.rawSteps.push(step);
       target.rawSteps.sort(compareBySeqThenTime);
     }
   }
-
   rawTurns.sort(compareBySeqThenTime);
 
-  // Number steps sequentially across the session and compute repeat/slow diagnostics.
+  const summary: StreamSummary = {
+    totalTurns: rawTurns.length,
+    totalSteps: 0,
+    fileEdits: 0,
+    fileReads: 0,
+    shellRuns: 0,
+    toolCalls: 0,
+    failedSteps: 0,
+    slowSteps: 0,
+    repeatedSteps: 0,
+    coarseTurns: 0,
+    totalDurationMs: 0,
+    inputTokens: extra.in,
+    outputTokens: extra.out,
+    cacheReadTokens: extra.cache,
+  };
   let stepIndex = 0;
-  let totalSteps = 0;
-  let fileEdits = 0;
-  let fileReads = 0;
-  let shellRuns = 0;
-  let toolCalls = 0;
-  let failedSteps = 0;
-  let slowSteps = 0;
-  let repeatedSteps = 0;
-  let coarseTurns = 0;
-  let totalDurationMs = 0;
-  let inputTokens = extraInput;
-  let outputTokens = extraOutput;
-  let cacheReadTokens = extraCache;
 
   const turns: StreamTurn[] = rawTurns.map((raw, turnIdx) => {
-    const sigKey = (step: RawStep) =>
-      step.summary ? `${step.kind}\u0000${step.title}\u0000${step.summary}` : null;
-
-    // 1) Consecutive identical steps (A, A, ...)
-    const counts = new Array<number>(raw.rawSteps.length).fill(1);
-    const repeatPatterns = new Array<RepeatPattern | null>(raw.rawSteps.length).fill(null);
-    let runStart = 0;
-    while (runStart < raw.rawSteps.length) {
-      const k = sigKey(raw.rawSteps[runStart]);
-      let runEnd = runStart + 1;
-      if (k !== null) {
-        while (runEnd < raw.rawSteps.length && sigKey(raw.rawSteps[runEnd]) === k) {
-          runEnd += 1;
-        }
-      }
-      const len = runEnd - runStart;
-      if (len > 1) {
-        for (let i = runStart; i < runEnd; i += 1) {
-          counts[i] = len;
-          repeatPatterns[i] = "consecutive";
-        }
-      }
-      runStart = runEnd;
-    }
-
-    // 2) Two-step alternating loops (A -> B -> A -> B, at least 2 full (A, B) cycles)
-    let altStart = 0;
-    while (altStart + 3 < raw.rawSteps.length) {
-      const kA = sigKey(raw.rawSteps[altStart]);
-      const kB = sigKey(raw.rawSteps[altStart + 1]);
-      if (
-        kA !== null &&
-        kB !== null &&
-        kA !== kB &&
-        sigKey(raw.rawSteps[altStart + 2]) === kA &&
-        sigKey(raw.rawSteps[altStart + 3]) === kB
-      ) {
-        let altEnd = altStart + 4;
-        while (altEnd < raw.rawSteps.length) {
-          const expected = (altEnd - altStart) % 2 === 0 ? kA : kB;
-          if (sigKey(raw.rawSteps[altEnd]) !== expected) break;
-          altEnd += 1;
-        }
-        const cycles = Math.floor((altEnd - altStart) / 2);
-        for (let i = altStart; i < altEnd; i += 1) {
-          if (cycles > counts[i]) {
-            counts[i] = cycles;
-            repeatPatterns[i] = "alternating";
-          } else if (repeatPatterns[i] === null) {
-            repeatPatterns[i] = "alternating";
-          }
-        }
-        altStart = altEnd;
-        continue;
-      }
-      altStart += 1;
-    }
-
+    const { counts, patterns } = detectRepeats(raw.rawSteps);
     const steps: StreamStep[] = raw.rawSteps.map((step, i) => {
       stepIndex += 1;
-      totalSteps += 1;
+      summary.totalSteps += 1;
       const slow = step.durationMs !== null && step.durationMs >= SLOW_STEP_MS;
       const repeatedCount = counts[i];
-      if (step.kind === "file_edit") fileEdits += 1;
-      else if (step.kind === "file_read") fileReads += 1;
-      else if (step.kind === "shell") shellRuns += 1;
-      else if (step.kind === "tool") toolCalls += 1;
-      if (step.status === "failed") failedSteps += 1;
-      if (slow) slowSteps += 1;
-      if (repeatedCount >= 2) repeatedSteps += 1;
-
+      if (step.kind === "file_edit") summary.fileEdits += 1;
+      else if (step.kind === "file_read") summary.fileReads += 1;
+      else if (step.kind === "shell") summary.shellRuns += 1;
+      else if (step.kind === "tool") summary.toolCalls += 1;
+      if (step.status === "failed") summary.failedSteps += 1;
+      if (slow) summary.slowSteps += 1;
+      if (repeatedCount >= 2) summary.repeatedSteps += 1;
       return {
         id: step.id,
         index: stepIndex,
@@ -691,30 +578,25 @@ export function buildSessionStream(
         outcome: step.outcome,
         slow,
         repeatedCount,
-        repeatPattern: repeatPatterns[i],
+        repeatPattern: patterns[i],
         events: step.events,
       };
     });
-
-    const coarseOnly = !steps.some((step) => isFineStepKind(step.kind));
-    if (coarseOnly) coarseTurns += 1;
-
-    const turnDuration =
-      raw.endMs !== null
-        ? Math.max(0, raw.endMs - raw.startMs)
-        : Math.max(0, now - raw.startMs);
-    totalDurationMs += turnDuration;
-    inputTokens += raw.inputTokens;
-    outputTokens += raw.outputTokens;
-    cacheReadTokens += raw.cacheReadTokens;
-
+    const coarseOnly = !steps.some((s) => FINE_STEP_KINDS.has(s.kind));
+    if (coarseOnly) summary.coarseTurns += 1;
+    const durationMs =
+      raw.endMs !== null ? Math.max(0, raw.endMs - raw.startMs) : Math.max(0, now - raw.startMs);
+    summary.totalDurationMs += durationMs;
+    summary.inputTokens += raw.inputTokens;
+    summary.outputTokens += raw.outputTokens;
+    summary.cacheReadTokens += raw.cacheReadTokens;
     return {
       id: raw.id,
       turnNumber: turnIdx + 1,
       executionId: raw.executionId,
       startMs: raw.startMs,
       endMs: raw.endMs,
-      durationMs: turnDuration,
+      durationMs,
       status: raw.status,
       prompt: raw.prompt,
       inputTokens: raw.inputTokens,
@@ -725,45 +607,14 @@ export function buildSessionStream(
     };
   });
 
-  return {
-    turns,
-    summary: {
-      totalTurns: turns.length,
-      totalSteps,
-      fileEdits,
-      fileReads,
-      shellRuns,
-      toolCalls,
-      failedSteps,
-      slowSteps,
-      repeatedSteps,
-      coarseTurns,
-      totalDurationMs,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-    },
-  };
+  return { turns, summary };
 }
 
-const KEY_STEP_KINDS = new Set<StreamStepKind>([
-  "prompt",
-  "thinking",
-  "assistant",
-  "file_edit",
-  "shell",
-  "checkpoint",
-  "error",
-]);
-
-/** Filter a turn's sequential steps by view mode (`all` | `key` | `issues`). */
 export function filterStreamSteps(
   steps: readonly StreamStep[],
   filter: StreamFilter,
 ): StreamStep[] {
   if (filter === "all") return [...steps];
-  if (filter === "key") return steps.filter((step) => KEY_STEP_KINDS.has(step.kind));
-  return steps.filter(
-    (step) => step.status === "failed" || step.slow || step.repeatedCount >= 2,
-  );
+  if (filter === "key") return steps.filter((s) => KEY_STEP_KINDS.has(s.kind));
+  return steps.filter((s) => s.status === "failed" || s.slow || s.repeatedCount >= 2);
 }

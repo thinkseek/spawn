@@ -96,7 +96,7 @@
     "scripts/rsi/gate.sh": 5444,
     "scripts/rsi/test-gate-bin.sh": 2167,
     "scripts/rsi/test-gate.sh": 5819,
-    "web/src/components/agents/AgentsConsoleView.tsx": 2080
+    "web/src/components/agents/AgentsConsoleView.tsx": 2063
   },
   "rust_ratchets": {
     "dead_or_unused": 0,

@@ -1,4 +1,11 @@
-import { ArrowLeft, CheckCircle2, Lock, MessageSquarePlus, SendHorizontal, ShieldCheck } from "lucide-react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Lock,
+  MessageSquarePlus,
+  SendHorizontal,
+  ShieldCheck,
+} from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { postMaster } from "../api";
@@ -26,8 +33,6 @@ export interface SubnavTab {
   onSelect: () => void;
 }
 
-/** Compact contextual sub-navigation strip shared by Projects, Chat, and
- * Settings. Wraps cleanly on narrow viewports with zero horizontal overflow. */
 export function WorkspaceSubnav({
   label,
   tabs,
@@ -45,7 +50,7 @@ export function WorkspaceSubnav({
             key={tab.id}
             href={tab.href}
             aria-current={tab.active ? "page" : undefined}
-            onClick={(event) => handleHashLinkClick(event, tab.href, () => tab.onSelect())}
+            onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
               "inline-flex h-8 items-center rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
               tab.active
@@ -58,14 +63,13 @@ export function WorkspaceSubnav({
           </a>
         ))}
       </nav>
-      {trailing && <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">{trailing}</div>}
+      {trailing && (
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">{trailing}</div>
+      )}
     </div>
   );
 }
 
-/** Return-path breadcrumb shown when a user jumps from a project/task into
- * Chat, Session Trace, Grading, or Cost so context and back navigation stay
- * one click/tap away alongside browser Back. */
 export function ProjectContextBar({
   context,
   missions,
@@ -78,9 +82,7 @@ export function ProjectContextBar({
   const { locale } = useLocale();
   if (context.missionId === null && context.from === null) return null;
   const mission =
-    context.missionId !== null
-      ? (missions.find((entry) => entry.id === context.missionId) ?? null)
-      : null;
+    context.missionId !== null ? (missions.find((e) => e.id === context.missionId) ?? null) : null;
   const projectLabel = mission
     ? missionName(mission)
     : context.missionId !== null
@@ -99,7 +101,7 @@ export function ProjectContextBar({
     >
       <a
         href={backHash}
-        onClick={(event) => handleHashLinkClick(event, backHash, onNavigateHash)}
+        onClick={(e) => handleHashLinkClick(e, backHash, onNavigateHash)}
         className={cx(
           "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-8",
           FOCUS_RING,
@@ -114,17 +116,13 @@ export function ProjectContextBar({
       </a>
       {context.taskId !== null && (
         <span className="tnum rounded-chip bg-surface px-2 py-0.5 text-micro text-muted-foreground shadow-hairline">
-          {tr(locale, `关联任务`, `Linked task`)}
+          {tr(locale, "关联任务", "Linked task")}
         </span>
       )}
     </div>
   );
 }
 
-/** New Chat drawer: shows the read-only inherited project policy (loading the
- * real `/api/grading` catalog so routable presets display reliably) and
- * dispatches strictly through real `POST /api/master/message` parameters
- * (`context`, `mode`, `text`). */
 export function NewChatDialog({
   missions,
   initialMissionId,
@@ -158,14 +156,14 @@ export function NewChatDialog({
   }, [catalog]);
 
   const selectable = useMemo(
-    () => missions.filter((entry): entry is Mission & { id: number } => entry.id !== null),
+    () => missions.filter((e): e is Mission & { id: number } => e.id !== null),
     [missions],
   );
   const [selectedMissionId, setSelectedMissionId] = useState<number | null>(
     () => initialMissionId ?? selectable[0]?.id ?? null,
   );
   const activeMission = useMemo(
-    () => selectable.find((entry) => entry.id === selectedMissionId) ?? null,
+    () => selectable.find((e) => e.id === selectedMissionId) ?? null,
     [selectable, selectedMissionId],
   );
   const inherited = useMemo(
@@ -189,10 +187,9 @@ export function NewChatDialog({
     setBusy(true);
     setSubmitError(null);
     const payload = composeNewChatDispatch(prompt, inherited, deliveryMode);
-    const key = newKey();
     try {
       const reply = await postMaster(
-        masterBody(payload.text, payload.mode, key, payload.context),
+        masterBody(payload.text, payload.mode, newKey(), payload.context),
       );
       const verdict = masterVerdict(reply.status, reply.body);
       if (verdict.state === "sent") {
@@ -228,15 +225,17 @@ export function NewChatDialog({
     >
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
         <div className="space-y-1.5">
-          <label htmlFor="new-chat-project" className="block text-caption font-medium text-foreground">
+          <label
+            htmlFor="new-chat-project"
+            className="block text-caption font-medium text-foreground"
+          >
             {tr(locale, "所属项目", "Project")}
           </label>
           <select
             id="new-chat-project"
             value={selectedMissionId ?? ""}
-            onChange={(event) => {
-              const raw = event.target.value;
-              setSelectedMissionId(raw ? Number(raw) : null);
+            onChange={(e) => {
+              setSelectedMissionId(e.target.value ? Number(e.target.value) : null);
               setDelivered(null);
             }}
             className={cx(
@@ -244,10 +243,12 @@ export function NewChatDialog({
               FOCUS_RING,
             )}
           >
-            <option value="">{tr(locale, "未绑定项目（使用全局默认策略）", "No project (global defaults)")}</option>
-            {selectable.map((mission) => (
-              <option key={mission.id} value={mission.id}>
-                {missionName(mission)}
+            <option value="">
+              {tr(locale, "未绑定项目（使用全局默认策略）", "No project (global defaults)")}
+            </option>
+            {selectable.map((m) => (
+              <option key={m.id} value={m.id}>
+                {missionName(m)}
               </option>
             ))}
           </select>
@@ -258,14 +259,16 @@ export function NewChatDialog({
           data-testid="inherited-policy-card"
           className="space-y-2 rounded-card border border-surface-border bg-inset p-3.5 text-caption"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
-              <ShieldCheck size={14} className="shrink-0 text-success" aria-hidden="true" />
-              {inherited.projectName
-                ? tr(locale, `已默认继承「${inherited.projectName}」策略`, `Inherits policy from "${inherited.projectName}"`)
-                : tr(locale, "使用全局默认策略", "Using global default policy")}
-            </span>
-          </div>
+          <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+            <ShieldCheck size={14} className="shrink-0 text-success" aria-hidden="true" />
+            {inherited.projectName
+              ? tr(
+                  locale,
+                  `已默认继承「${inherited.projectName}」策略`,
+                  `Inherits policy from "${inherited.projectName}"`,
+                )
+              : tr(locale, "使用全局默认策略", "Using global default policy")}
+          </span>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
             <dt className="text-faint-foreground">{tr(locale, "验收策略", "Acceptance")}</dt>
             <dd className="text-foreground">{acceptPolicyLabel(inherited.acceptMode, locale)}</dd>
@@ -289,18 +292,27 @@ export function NewChatDialog({
                 <dd className="text-foreground">{inherited.resident}</dd>
               </>
             )}
-            <dt className="text-faint-foreground">{tr(locale, "可用路由预设", "Routable presets")}</dt>
+            <dt className="text-faint-foreground">
+              {tr(locale, "可用路由预设", "Routable presets")}
+            </dt>
             <dd className="min-w-0 break-words font-mono text-micro text-foreground">
               {inherited.routablePresets.length > 0
                 ? inherited.routablePresets.join(", ")
-                : tr(locale, "自动路由（评级目录加载中或暂无预设）", "Automatic routing (catalog loading or empty)")}
+                : tr(
+                    locale,
+                    "自动路由（评级目录加载中或暂无预设）",
+                    "Automatic routing (catalog loading or empty)",
+                  )}
             </dd>
           </dl>
-
           {!canSubmit && (
             <p className="flex items-center gap-1.5 text-micro text-muted-foreground">
               <Lock size={12} aria-hidden="true" />
-              {tr(locale, "只读模式：可查看策略，不能发起新对话。", "Read-only mode: policy is visible, submission is disabled.")}
+              {tr(
+                locale,
+                "只读模式：可查看策略，不能发起新对话。",
+                "Read-only mode: policy is visible, submission is disabled.",
+              )}
             </p>
           )}
         </section>
@@ -308,20 +320,23 @@ export function NewChatDialog({
         {canSubmit && (
           <div className="space-y-3">
             <div className="space-y-1">
-              <label htmlFor="new-chat-delivery" className="block text-caption font-medium text-foreground">
+              <label
+                htmlFor="new-chat-delivery"
+                className="block text-caption font-medium text-foreground"
+              >
                 {tr(locale, "投递方式", "Delivery mode")}
               </label>
               <select
                 id="new-chat-delivery"
                 data-testid="new-chat-delivery"
                 value={deliveryMode}
-                onChange={(event) => setDeliveryMode(event.target.value as MasterMode)}
+                onChange={(e) => setDeliveryMode(e.target.value as MasterMode)}
                 className={cx(
                   "h-9 w-full rounded-control border border-surface-border bg-surface px-3 text-caption text-foreground pointer-coarse:h-11",
                   FOCUS_RING,
                 )}
               >
-                {MASTER_MODES.filter((mode) => mode !== "restart").map((mode) => (
+                {MASTER_MODES.filter((m) => m !== "restart").map((mode) => (
                   <option key={mode} value={mode}>
                     {modeText(mode, locale).label} — {modeText(mode, locale).hint}
                   </option>
@@ -329,20 +344,23 @@ export function NewChatDialog({
               </select>
             </div>
             <div className="space-y-1.5">
-              <label htmlFor="new-chat-prompt" className="block text-caption font-medium text-foreground">
+              <label
+                htmlFor="new-chat-prompt"
+                className="block text-caption font-medium text-foreground"
+              >
                 {tr(locale, "目标或指令", "Task or message")}
               </label>
               <textarea
                 id="new-chat-prompt"
                 rows={4}
                 value={prompt}
-                onChange={(event) => {
-                  setPrompt(event.target.value);
+                onChange={(e) => {
+                  setPrompt(e.target.value);
                   if (submitError) setSubmitError(null);
                 }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
                     void submit();
                   }
                 }}
@@ -371,8 +389,16 @@ export function NewChatDialog({
                 <CheckCircle2 size={14} className="shrink-0" aria-hidden="true" />
                 <span>
                   {delivered.woke
-                    ? tr(locale, "已唤醒主控并带着项目上下文送达。", "Woke Master and delivered with project context.")
-                    : tr(locale, "已带着项目上下文送达，可在项目或对话中跟进。", "Delivered with project context; track progress in Projects or Chat.")}
+                    ? tr(
+                        locale,
+                        "已唤醒主控并带着项目上下文送达。",
+                        "Woke Master and delivered with project context.",
+                      )
+                    : tr(
+                        locale,
+                        "已带着项目上下文送达，可在项目或对话中跟进。",
+                        "Delivered with project context; track progress in Projects or Chat.",
+                      )}
                 </span>
               </div>
             )}
@@ -393,14 +419,14 @@ export function NewChatDialog({
                 disabled={busy || prompt.trim() === ""}
                 onClick={() => void submit()}
                 className={cx(
-                  "inline-flex h-9 items-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
+                  "inline-flex h-9 items-center gap-1.5 rounded-control bg-primary px-4 text-caption " +
+                    "font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 " +
+                    "disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
                   FOCUS_RING,
                 )}
               >
                 <SendHorizontal size={13} aria-hidden="true" />
-                {busy
-                  ? tr(locale, "发送中…", "Sending…")
-                  : tr(locale, "发起对话", "Start chat")}
+                {busy ? tr(locale, "发送中…", "Sending…") : tr(locale, "发起对话", "Start chat")}
               </button>
             </div>
           </div>

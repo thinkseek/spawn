@@ -1,10 +1,16 @@
 import { CircleAlert, Copy, RefreshCw, WifiOff, X } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { copyText } from "../clipboard";
-
 import { absoluteTitle, relativeTime, sinceText } from "../format";
+import {
+  getLocale,
+  setLocale,
+  subscribeLocale,
+  syncDocumentLocale,
+  tr,
+  type Locale,
+} from "../i18n";
 import {
   deriveLinkTone,
   getLinkHealth,
@@ -15,18 +21,9 @@ import {
   type LinkHealthSnapshot,
 } from "../linkHealth";
 import { Skeleton } from "./ui/skeleton";
-import {
-  getLocale,
-  setLocale,
-  subscribeLocale,
-  syncDocumentLocale,
-  tr,
-  type Locale,
-} from "../i18n";
 
-export { tr, type Locale };
+export { sinceText, tr, type Locale };
 
-/** Subscribe to the bilingual UI locale (`"zh"` | `"en"`) and sync `<html lang>`. */
 export function useLocale(): { locale: Locale; setLocale: (next: Locale) => void } {
   const locale = useSyncExternalStore(subscribeLocale, getLocale, getLocale);
   useEffect(() => {
@@ -35,7 +32,6 @@ export function useLocale(): { locale: Locale; setLocale: (next: Locale) => void
   return { locale, setLocale };
 }
 
-/** Wall clock that re-renders its caller every `intervalMs`. */
 export function useNow(intervalMs = 1_000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -45,25 +41,13 @@ export function useNow(intervalMs = 1_000): number {
   return now;
 }
 
-/** Join class names, skipping falsy ones. */
 export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function Card({
-  className,
-  children,
-}: {
-  className?: string;
-  children: ReactNode;
-}) {
+export function Card({ className, children }: { className?: string; children: ReactNode }) {
   return (
-    <section
-      className={cx(
-        "min-w-0 rounded-card bg-surface shadow-card",
-        className,
-      )}
-    >
+    <section className={cx("min-w-0 rounded-card bg-surface shadow-card", className)}>
       {children}
     </section>
   );
@@ -88,12 +72,8 @@ export function CardHeader({
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        {icon && (
-          <span className="flex shrink-0 text-faint-foreground">{icon}</span>
-        )}
-        <h2 className="min-w-0 break-words text-label font-semibold text-foreground">
-          {title}
-        </h2>
+        {icon && <span className="flex shrink-0 text-faint-foreground">{icon}</span>}
+        <h2 className="min-w-0 break-words text-label font-semibold text-foreground">{title}</h2>
       </div>
       {meta && (
         <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground">
@@ -111,27 +91,31 @@ export function PageHeader({
   children,
 }: {
   title: ReactNode;
-  /** The title only repeats the page's nav label: below `md` the mobile
-   * header already says it, so it is not said twice. */
   repeatsNav?: boolean;
-  /** Primary controls anchored on the leading side so late-arriving
-   * trailing status pills cannot shift them horizontally. */
   leading?: ReactNode;
   children?: ReactNode;
 }) {
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
-      <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>{title}</div>
+      <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>
+        {title}
+      </div>
       {leading}
-      <div className={cx("flex min-w-0 flex-wrap items-center gap-2", leading ? "md:ml-auto" : "ml-auto")}>
+      <div
+        className={cx(
+          "flex min-w-0 flex-wrap items-center gap-2",
+          leading ? "md:ml-auto" : "ml-auto",
+        )}
+      >
         {children}
       </div>
     </header>
   );
 }
 
-/** Connection status of a poll: a calm pulsing dot when live/fresh, static
- * amber/red when aging or frozen, red badge on poll error. */
+const STATUS_BADGE =
+  "inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset";
+
 export function LiveStatus({
   error,
   label,
@@ -147,12 +131,11 @@ export function LiveStatus({
     const safeError = sanitizeLinkError(error) ?? "transport error";
     const failure = pollFailure(error, sseState);
     if (failure === "read") {
-      // The live stream is up: this board's read alone failed (issue #622).
       return (
         <span
           role="status"
           title={safeError}
-          className="inline-flex h-6 items-center gap-1.5 rounded-md bg-wait-tint px-2 text-caption font-medium text-warning ring-1 ring-warning/25 ring-inset"
+          className={cx(STATUS_BADGE, "bg-wait-tint text-warning ring-warning/25")}
         >
           <CircleAlert size={12} aria-hidden="true" />
           {tr(locale, `读取失败（${safeError}）`, `Read failed (${safeError})`)}
@@ -162,35 +145,42 @@ export function LiveStatus({
     return (
       <span
         title={safeError}
-        className="inline-flex h-6 items-center gap-1.5 rounded-md bg-fail-tint px-2 text-caption font-medium text-destructive ring-1 ring-destructive/25 ring-inset"
+        className={cx(STATUS_BADGE, "bg-fail-tint text-destructive ring-destructive/25")}
       >
         <WifiOff size={12} />
-        {failure === "auth" ? tr(locale, "需要令牌", "Token needed") : tr(locale, "连接断开", "Disconnected")}
+        {failure === "auth"
+          ? tr(locale, "需要令牌", "Token needed")
+          : tr(locale, "连接断开", "Disconnected")}
       </span>
     );
   }
-  if (freshness === "frozen") {
+  if (freshness === "frozen" || freshness === "aging") {
+    const frozen = freshness === "frozen";
     return (
       <span
-        title={tr(
-          locale,
-          "控制面快照已冻结，请勿仅凭旧快照重派或判断进展",
-          "Control-plane snapshot is frozen; avoid dispatching from stale state",
+        title={
+          frozen
+            ? tr(
+                locale,
+                "控制面快照已冻结，请勿仅凭旧快照重派或判断进展",
+                "Control-plane snapshot is frozen; avoid dispatching from stale state",
+              )
+            : tr(locale, "快照超过 3 分钟未刷新", "Snapshot has not refreshed in over 3 minutes")
+        }
+        className={cx(
+          STATUS_BADGE,
+          frozen
+            ? "bg-fail-tint text-destructive ring-destructive/25"
+            : "bg-wait-tint text-warning ring-warning/25",
         )}
-        className="inline-flex h-6 items-center gap-1.5 rounded-md bg-fail-tint px-2 text-caption font-medium text-destructive ring-1 ring-destructive/25 ring-inset"
       >
-        <span aria-hidden="true" className="inline-flex size-2 rounded-full bg-destructive" />
-        <span className="tnum">{label}</span>
-      </span>
-    );
-  }
-  if (freshness === "aging") {
-    return (
-      <span
-        title={tr(locale, "快照超过 3 分钟未刷新", "Snapshot has not refreshed in over 3 minutes")}
-        className="inline-flex h-6 items-center gap-1.5 rounded-md bg-wait-tint px-2 text-caption font-medium text-warning ring-1 ring-warning/25 ring-inset"
-      >
-        <span aria-hidden="true" className="inline-flex size-2 rounded-full bg-warning" />
+        <span
+          aria-hidden="true"
+          className={cx(
+            "inline-flex size-2 rounded-full",
+            frozen ? "bg-destructive" : "bg-warning",
+          )}
+        />
         <span className="tnum">{label}</span>
       </span>
     );
@@ -206,13 +196,10 @@ export function LiveStatus({
   );
 }
 
-/** Subscribe to live SSE/HTTP transport telemetry from `linkHealth.ts`. */
 export function useLinkHealth(): LinkHealthSnapshot {
   return useSyncExternalStore(subscribeLinkHealth, getLinkHealth, getLinkHealth);
 }
 
-/** Compact transport telemetry pill: shows SSE state, HTTP latency, in-flight
- * sync indicator, and rich diagnostics on hover. */
 export function LinkHealthBadge({
   compact = false,
   className,
@@ -223,12 +210,10 @@ export function LinkHealthBadge({
   const { locale } = useLocale();
   const health = useLinkHealth();
   const tone = deriveLinkTone(health);
-  const label = linkStatusLabel(health, locale);
-
   const safeSseError = sanitizeLinkError(health.sseError);
   const safeLastError = sanitizeLinkError(health.lastError);
 
-  const tooltipLines: string[] = [
+  const tooltipLines = [
     tr(
       locale,
       `实时通道：${health.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
@@ -244,14 +229,12 @@ export function LinkHealthBadge({
       ),
     );
   }
-  if (health.inFlight > 0) {
+  if (health.inFlight > 0)
     tooltipLines.push(
       tr(locale, `并发请求中：${health.inFlight}`, `In-flight requests: ${health.inFlight}`),
     );
-  }
-  if (safeLastError) {
+  if (safeLastError)
     tooltipLines.push(tr(locale, `最近错误：${safeLastError}`, `Last error: ${safeLastError}`));
-  }
 
   const toneClass =
     tone === "offline"
@@ -259,7 +242,6 @@ export function LinkHealthBadge({
       : tone === "reconnecting" || tone === "slow"
         ? "bg-wait-tint text-warning ring-warning/25"
         : "bg-ok-tint text-success ring-success/25";
-
   const dotClass =
     tone === "offline"
       ? "bg-destructive"
@@ -272,11 +254,7 @@ export function LinkHealthBadge({
       data-testid="link-health-badge"
       data-link-tone={tone}
       title={tooltipLines.join("\n")}
-      className={cx(
-        "tnum inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset",
-        toneClass,
-        className,
-      )}
+      className={cx("tnum shrink-0", STATUS_BADGE, toneClass, className)}
     >
       {tone === "offline" ? (
         <WifiOff size={12} aria-hidden="true" />
@@ -288,7 +266,7 @@ export function LinkHealthBadge({
           <span className={cx("relative inline-flex size-2 rounded-full", dotClass)} />
         </span>
       )}
-      <span>{label}</span>
+      <span>{linkStatusLabel(health, locale)}</span>
       {!compact && health.inFlight > 0 && (
         <RefreshCw size={11} aria-hidden="true" className="animate-spin opacity-75" />
       )}
@@ -313,7 +291,11 @@ export function Button({
       onClick={onClick}
       title={title}
       className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-caption font-medium text-muted-foreground shadow-hairline transition-[color,box-shadow,background-color] hover:bg-surface-hover hover:text-foreground hover:shadow-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 " +
+          "text-caption font-medium text-muted-foreground shadow-hairline " +
+          "transition-[color,box-shadow,background-color] hover:bg-surface-hover " +
+          "hover:text-foreground hover:shadow-raised focus-visible:outline-2 " +
+          "focus-visible:outline-offset-1 focus-visible:outline-ring",
         className,
       )}
     >
@@ -342,24 +324,14 @@ export function EmptyState({
     >
       {icon && <span className="mb-1 text-faint-foreground">{icon}</span>}
       <p className="text-label font-medium text-muted-foreground">{title}</p>
-      {hint && (
-        <p className="max-w-sm text-caption text-faint-foreground">{hint}</p>
-      )}
+      {hint && <p className="max-w-sm text-caption text-faint-foreground">{hint}</p>}
     </div>
   );
 }
 
-/** The height of a drawer's control row (actions, `esc`, Close). A header
- * with more than one row puts its first row in this class, so the title
- * row and the controls share one line. */
 export const DRAWER_ROW = "flex min-h-8 items-center pointer-coarse:min-h-11";
-
-/** How many drawer frames stand in for a drawer whose chunk is loading:
- * the drawer that replaces one does not slide in a second time. */
 let drawerFramesShowing = 0;
 
-/** Right-hand slide-over with a backdrop; Escape closes it. `actions` sit
- * in the control row, on the title row's line, before `esc` and Close. */
 export function Drawer({
   onClose,
   header,
@@ -373,11 +345,10 @@ export function Drawer({
   children: ReactNode;
   width?: string;
 }) {
-  // Rendered while its loading frame still shows: the frame already slid in.
   const [slideIn] = useState(() => drawerFramesShowing === 0);
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -399,8 +370,6 @@ export function Drawer({
           width,
         )}
       >
-        {/* Only the title wrapper clips. The header bar itself must not, or it
-            would cut off the Close button's focus ring. */}
         <header className="flex min-h-14 shrink-0 items-start gap-2.5 border-b border-surface-border px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:gap-3 sm:px-5">
           <div className={cx(DRAWER_ROW, "min-w-0 flex-1 gap-2 overflow-hidden sm:gap-2.5")}>
             {header}
@@ -429,8 +398,6 @@ export function Drawer({
   );
 }
 
-/** A drawer's frame while its chunk loads: the backdrop, the panel, its
- * title and Close show on the click's frame, the body as placeholders. */
 export function DrawerFrame({
   title,
   width,
@@ -461,12 +428,13 @@ export function DrawerFrame({
   );
 }
 
-/** A view's page while its chunk loads: a header bar and card-shaped
- * placeholders where the view will be, so a click changes the page at once. */
 export function PageFrame({ title }: { title: ReactNode }) {
   return (
     <div aria-busy="true" className="flex min-h-0 flex-1 flex-col bg-page-canvas">
-      <PageHeader title={<h1 className="text-title-sm font-semibold text-foreground">{title}</h1>} repeatsNav />
+      <PageHeader
+        title={<h1 className="text-title-sm font-semibold text-foreground">{title}</h1>}
+        repeatsNav
+      />
       <div className="grid min-h-0 flex-1 content-start gap-3 overflow-hidden p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-3">
         <Skeleton height={112} radius={12} />
         <Skeleton height={112} radius={12} />
@@ -477,10 +445,6 @@ export function PageFrame({ title }: { title: ReactNode }) {
   );
 }
 
-/** A filter chip: a pill with a hairline, the chosen one on the neutral
- * selected fill. One style for every row of filters (missions, the
- * scorecard's window, the RSI mission, the Show's speed): content is the
- * colour on the page, the chips are not. */
 export function chip(on: boolean): string {
   return cx(
     "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow]",
@@ -490,18 +454,11 @@ export function chip(on: boolean): string {
   );
 }
 
-/** The focus ring every interactive element shows on keyboard focus.
- * `outline-solid`, never `outline-none` beside it: in Tailwind 4,
- * `outline-none` sets the style variable `outline-2` reads to none. */
 export const FOCUS_RING =
   "focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring";
-
-/** The same ring drawn inside, for full-width rows a scroll box would clip. */
 export const FOCUS_RING_INSET =
   "focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-/** A relative time ("12m ago") that carries the absolute local time, and
- * UTC, in its tooltip. */
 export function Ago({
   ms,
   className,
@@ -524,11 +481,6 @@ export function Ago({
   );
 }
 
-export { sinceText };
-
-/** A path that truncates at its start, so the trailing filename stays in
- * view: the box runs right-to-left to put the ellipsis on the left, and the
- * `<bdi>` keeps the path itself reading left-to-right. */
 export function StartTruncatedPath({ path, className }: { path: string; className?: string }) {
   return (
     <span dir="rtl" className={cx("block min-w-0 truncate text-left", className)} title={path}>
@@ -537,8 +489,6 @@ export function StartTruncatedPath({ path, className }: { path: string; classNam
   );
 }
 
-/** An objective's ADT contract: its summary, the types it introduces and the
- * invariants the work must preserve. Nothing renders without a contract. */
 export function AdtContractCard({
   contract,
 }: {
@@ -551,14 +501,16 @@ export function AdtContractCard({
       <div className="text-micro font-medium text-faint-foreground">
         {tr(locale, "ADT 关键细节", "ADT contract")}
       </div>
-      <p className="whitespace-pre-wrap break-words text-caption text-foreground">{contract.summary}</p>
+      <p className="whitespace-pre-wrap break-words text-caption text-foreground">
+        {contract.summary}
+      </p>
       {contract.types.length > 0 && (
         <div className="flex flex-col gap-1">
           <div className="text-micro text-faint-foreground">{tr(locale, "类型", "Types")}</div>
           <ul className="flex flex-wrap gap-1">
-            {contract.types.map((item, index) => (
+            {contract.types.map((item, i) => (
               <li
-                key={`${index}:${item}`}
+                key={`${i}:${item}`}
                 className="rounded-chip bg-surface px-1.5 py-px font-mono text-micro text-muted-foreground"
               >
                 {item}
@@ -569,10 +521,12 @@ export function AdtContractCard({
       )}
       {contract.invariants.length > 0 && (
         <div className="flex flex-col gap-1">
-          <div className="text-micro text-faint-foreground">{tr(locale, "不变量", "Invariants")}</div>
+          <div className="text-micro text-faint-foreground">
+            {tr(locale, "不变量", "Invariants")}
+          </div>
           <ul className="list-disc space-y-1 pl-4 text-caption text-muted-foreground">
-            {contract.invariants.map((item, index) => (
-              <li key={`${index}:${item}`}>{item}</li>
+            {contract.invariants.map((item, i) => (
+              <li key={`${i}:${item}`}>{item}</li>
             ))}
           </ul>
         </div>
@@ -593,15 +547,11 @@ export function CopyTextButton({
   dataAttr?: string;
 }) {
   const [copied, setCopied] = useState<"idle" | "ok" | "fail">("idle");
-  const handleCopy = async () => {
-    const ok = await copyText(text);
-    setCopied(ok ? "ok" : "fail");
-  };
   return (
     <button
       type="button"
       {...(dataAttr ? { [dataAttr]: "" } : {})}
-      onClick={() => void handleCopy()}
+      onClick={() => void copyText(text).then((ok) => setCopied(ok ? "ok" : "fail"))}
       className={cx(
         "inline-flex shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover",
         FOCUS_RING,
@@ -621,11 +571,9 @@ export function blockedDeliveryLabel(
   locale: Locale,
   kind: "auth_changed" | "target_changed" | "blocked_auth" | "blocked_target" | "refused",
 ): string {
-  if (kind === "auth_changed" || kind === "blocked_auth") {
+  if (kind === "auth_changed" || kind === "blocked_auth")
     return tr(locale, "授权已变，已阻止发送", "Authorization changed — blocked");
-  }
-  if (kind === "target_changed" || kind === "blocked_target") {
+  if (kind === "target_changed" || kind === "blocked_target")
     return tr(locale, "目标已变，已阻止发送", "Target changed — blocked");
-  }
   return tr(locale, "未送达，可找回原文", "Not sent — recover text");
 }

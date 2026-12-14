@@ -46,31 +46,46 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
     id: "home",
     defaultView: "fleet",
     views: ["fleet"],
-    description: { zh: "系统状态、待处理事项与活跃执行总览", en: "System health, pending decisions and live fleet overview" },
+    description: {
+      zh: "系统状态、待处理事项与活跃执行总览",
+      en: "System health, pending decisions and live fleet overview",
+    },
   },
   {
     id: "projects",
     defaultView: "missions",
     views: ["missions", "features"],
-    description: { zh: "项目进度、交付物、能力拓扑与验证证据", en: "Project progress, deliverables, capabilities and verification evidence" },
+    description: {
+      zh: "项目进度、交付物、能力拓扑与验证证据",
+      en: "Project progress, deliverables, capabilities and verification evidence",
+    },
   },
   {
     id: "chat",
     defaultView: "agents",
     views: ["agents", "sessions", "terminal"],
-    description: { zh: "实时 Agent 对话、交互终端与会话调用链", en: "Live agent conversations, interactive terminal and session traces" },
+    description: {
+      zh: "实时 Agent 对话、交互终端与会话调用链",
+      en: "Live agent conversations, interactive terminal and session traces",
+    },
   },
   {
     id: "automation",
     defaultView: "automation",
     views: ["automation"],
-    description: { zh: "运行中的任务线、常驻循环与执行记录", en: "Active task lines, resident loops and execution records" },
+    description: {
+      zh: "运行中的任务线、常驻循环与执行记录",
+      en: "Active task lines, resident loops and execution records",
+    },
   },
   {
     id: "settings",
     defaultView: "settings",
     views: ["settings", "cost", "hardware", "scorecard", "grading"],
-    description: { zh: "订阅、策略、费用、硬件与系统诊断", en: "Subscriptions, policies, cost, hardware and diagnostics" },
+    description: {
+      zh: "订阅、策略、费用、硬件与系统诊断",
+      en: "Subscriptions, policies, cost, hardware and diagnostics",
+    },
   },
 ];
 
@@ -86,11 +101,6 @@ export function primaryEntryOf(view: NavView): PrimaryEntryId | null {
   return hit ? hit.id : null;
 }
 
-/** Engineering diagnostics reachable from detail views and Settings. */
-export const DIAGNOSTIC_VIEWS: readonly NavView[] = ["scorecard", "grading"];
-
-const DIAGNOSTIC_SET = new Set<NavView>(DIAGNOSTIC_VIEWS);
-
 /** All navigable views listed in CommandPalette, derived directly from FIVE_ENTRIES. */
 export const ALL_NAV_VIEWS: readonly NavView[] = FIVE_ENTRIES.flatMap((entry) =>
   entry.views.filter((view) => view !== "terminal"),
@@ -99,24 +109,21 @@ export const ALL_NAV_VIEWS: readonly NavView[] = FIVE_ENTRIES.flatMap((entry) =>
 /** A retired route's hash and the live view (and sub-path) that answers it
  * now; `#/rsi` lives on in Missions, `#/coverage` in the Feature Map's
  * Coverage tab, `#/alerts` on Home, `#/storage` in Hardware. */
-export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail: string | null }> = [
-  { hash: "#/rsi", view: "missions", detail: null },
-  { hash: "#/coverage", view: "features", detail: "coverage" },
-  { hash: "#/alerts", view: "fleet", detail: null },
-  { hash: "#/storage", view: "hardware", detail: null },
-];
+export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail: string | null }> =
+  [
+    { hash: "#/rsi", view: "missions", detail: null },
+    { hash: "#/coverage", view: "features", detail: "coverage" },
+    { hash: "#/alerts", view: "fleet", detail: null },
+    { hash: "#/storage", view: "hardware", detail: null },
+  ];
 
 /** The live route a retired hash answers to, or null for any other hash. */
 export function retiredRoute(hash: string): { view: NavView; detail: string | null } | null {
   const hit = RETIRED_ROUTES.find(
-    (entry) => hash === entry.hash || hash.startsWith(`${entry.hash}/`) || hash.startsWith(`${entry.hash}?`),
+    (entry) =>
+      hash === entry.hash || hash.startsWith(`${entry.hash}/`) || hash.startsWith(`${entry.hash}?`),
   );
   return hit ? { view: hit.view, detail: hit.detail } : null;
-}
-
-/** Returns true when `view` is a diagnostic view (Scorecard / Grading). */
-export function isDiagnosticView(view: NavView): boolean {
-  return DIAGNOSTIC_SET.has(view);
 }
 
 /** Where the page is: a view and its sub-path (the agent open on Overview,
@@ -211,7 +218,15 @@ export function handleHashLinkClick(
   hash: string,
   onNavigate?: (hash: string) => void,
 ): void {
-  if (!onNavigate || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  if (
+    !onNavigate ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey ||
+    event.button !== 0
+  )
+    return;
   event.preventDefault();
   onNavigate(hash);
 }
@@ -301,7 +316,10 @@ export function hashFor(route: Route, current = ""): string {
     case "show":
       return current.startsWith("#/show") ? current : "#/show";
     case "hardware":
-      base = route.detail === null ? "#/hardware" : `#/hardware?node=${encodeURIComponent(route.detail)}`;
+      base =
+        route.detail === null
+          ? "#/hardware"
+          : `#/hardware?node=${encodeURIComponent(route.detail)}`;
       break;
     case "fleet":
     case "agents":
@@ -309,7 +327,10 @@ export function hashFor(route: Route, current = ""): string {
     case "terminal":
     case "features":
     case "settings":
-      base = route.detail === null ? `#/${route.view}` : `#/${route.view}/${encodeURIComponent(route.detail)}`;
+      base =
+        route.detail === null
+          ? `#/${route.view}`
+          : `#/${route.view}/${encodeURIComponent(route.detail)}`;
       break;
     case "missions":
     case "automation":

@@ -23,13 +23,6 @@ import {
 } from "../../featureCoverage";
 import { Card, CardHeader, FOCUS_RING, cx, tr, useLocale } from "../ui";
 
-interface DependencyTruthPanelProps {
-  data: FeatureTruthResponse | null;
-  loading: boolean;
-  error: string | null;
-  onRetry?: () => void;
-}
-
 const TRUTH_CODES = [
   "under_declared",
   "implied_only",
@@ -45,33 +38,36 @@ const TRUTH_CODES = [
 ] as const;
 
 const SEVERITIES: Array<"all" | TruthSeverity> = ["all", "error", "warn", "info"];
+const SEV_CLS: Record<TruthSeverity, string> = {
+  error: "bg-fail-tint text-destructive",
+  warn: "bg-wait-tint text-warning",
+  info: "bg-info-tint text-info",
+};
 
-/** The Coverage tab's dependency checks (`/api/features/truth`): one line of
- * verdicts, then the findings and purity issues, each only when present. */
 export function DependencyTruthPanel({
   data,
   loading,
   error,
   onRetry,
-}: DependencyTruthPanelProps) {
+}: {
+  data: FeatureTruthResponse | null;
+  loading: boolean;
+  error: string | null;
+  onRetry?: () => void;
+}) {
   const { locale } = useLocale();
   const [severity, setSeverity] = useState<"all" | TruthSeverity>("all");
-  const [code, setCode] = useState<string>("all");
-  const [query, setQuery] = useState<string>("");
-  const [includeWaived, setIncludeWaived] = useState<boolean>(true);
+  const [code, setCode] = useState("all");
+  const [query, setQuery] = useState("");
+  const [includeWaived, setIncludeWaived] = useState(true);
 
   const filteredFindings = useMemo(
     () =>
-      data
-        ? filterTruthFindings(data.findings, { code, severity, includeWaived, query })
-        : [],
+      data ? filterTruthFindings(data.findings, { code, severity, includeWaived, query }) : [],
     [data, code, severity, includeWaived, query],
   );
   const filteredPurity = useMemo(
-    () =>
-      data
-        ? filterPurityFindings(data.purity.findings, { severity, query })
-        : [],
+    () => (data ? filterPurityFindings(data.purity.findings, { severity, query }) : []),
     [data, severity, query],
   );
 
@@ -85,7 +81,11 @@ export function DependencyTruthPanel({
               {loading
                 ? tr(locale, "正在读取依赖校验…", "Loading dependency checks…")
                 : error
-                  ? tr(locale, `依赖校验不可用：${error}`, `Dependency checks unavailable: ${error}`)
+                  ? tr(
+                      locale,
+                      `依赖校验不可用：${error}`,
+                      `Dependency checks unavailable: ${error}`,
+                    )
                   : tr(locale, "依赖校验尚未读取。", "Dependency checks have not loaded yet.")}
             </span>
           </div>
@@ -109,7 +109,7 @@ export function DependencyTruthPanel({
 
   const { counts, purity, projection, graph } = data;
   const verdict = truthVerdict(data);
-  const presentCodes = TRUTH_CODES.filter((known) => (counts.by_code[known] ?? 0) > 0);
+  const presentCodes = TRUTH_CODES.filter((k) => (counts.by_code[k] ?? 0) > 0);
 
   return (
     <div className="flex flex-col gap-3" data-testid="dependency-truth-panel">
@@ -139,9 +139,17 @@ export function DependencyTruthPanel({
               <ShieldCheck size={12} />
             )}
             {verdict.kind === "violations"
-              ? tr(locale, `${verdict.count} 项强制违规`, `${verdict.count} enforced violation${verdict.count === 1 ? "" : "s"}`)
+              ? tr(
+                  locale,
+                  `${verdict.count} 项强制违规`,
+                  `${verdict.count} enforced violation${verdict.count === 1 ? "" : "s"}`,
+                )
               : verdict.kind === "warnings"
-                ? tr(locale, `${verdict.count} 项警告`, `${verdict.count} warning${verdict.count === 1 ? "" : "s"}`)
+                ? tr(
+                    locale,
+                    `${verdict.count} 项警告`,
+                    `${verdict.count} warning${verdict.count === 1 ? "" : "s"}`,
+                  )
                 : verdict.kind === "unchecked"
                   ? tr(locale, "未校验：分析了 0 个代码单元", "Not checked: 0 code units analysed")
                   : tr(locale, "依赖声明一致", "Dependencies match")}
@@ -156,7 +164,11 @@ export function DependencyTruthPanel({
             {purity.clean ? <CheckCircle2 size={12} /> : <ShieldAlert size={12} />}
             {purity.clean
               ? tr(locale, "语义纯净", "Purity clean")
-              : tr(locale, `纯净度：${purity.counts.error} 错误 / ${purity.counts.warn} 警告`, `Purity: ${purity.counts.error} err / ${purity.counts.warn} warn`)}
+              : tr(
+                  locale,
+                  `纯净度：${purity.counts.error} 错误 / ${purity.counts.warn} 警告`,
+                  `Purity: ${purity.counts.error} err / ${purity.counts.warn} warn`,
+                )}
           </span>
           <span className="tnum text-caption text-muted-foreground">
             {tr(
@@ -179,7 +191,11 @@ export function DependencyTruthPanel({
             }
           />
           <div className="flex flex-wrap items-center gap-2 border-b border-surface-border px-4 py-2.5">
-            <div className="flex items-center gap-1" role="group" aria-label={tr(locale, "按严重度筛选", "Filter by severity")}>
+            <div
+              className="flex items-center gap-1"
+              role="group"
+              aria-label={tr(locale, "按严重度筛选", "Filter by severity")}
+            >
               {SEVERITIES.map((item) => (
                 <button
                   key={item}
@@ -198,61 +214,61 @@ export function DependencyTruthPanel({
                 </button>
               ))}
             </div>
-
             {presentCodes.length > 1 && (
               <select
                 aria-label={tr(locale, "按问题类型筛选", "Filter by finding code")}
                 value={code}
-                onChange={(event) => setCode(event.target.value)}
+                onChange={(e) => setCode(e.target.value)}
                 className={cx(
                   "h-7 rounded-control border border-surface-border bg-surface px-2 text-micro text-foreground",
                   FOCUS_RING,
                 )}
               >
                 <option value="all">{tr(locale, "全部类型", "All codes")}</option>
-                {presentCodes.map((known) => (
-                  <option key={known} value={known}>
-                    {truthCodeLabel(known)} ({counts.by_code[known] ?? 0})
+                {presentCodes.map((k) => (
+                  <option key={k} value={k}>
+                    {truthCodeLabel(k)} ({counts.by_code[k] ?? 0})
                   </option>
                 ))}
               </select>
             )}
-
             <input
               type="search"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={tr(locale, "按能力、类型或路径筛选…", "Filter by feature, code or path…")}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={tr(
+                locale,
+                "按能力、类型或路径筛选…",
+                "Filter by feature, code or path…",
+              )}
               aria-label={tr(locale, "搜索依赖与纯度问题", "Search dependency and purity findings")}
               className={cx(
                 "h-7 min-w-0 flex-1 basis-48 rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground placeholder:text-faint-foreground",
                 FOCUS_RING,
               )}
             />
-
             {counts.waived > 0 && (
               <label className="inline-flex cursor-pointer items-center gap-1.5 text-micro text-muted-foreground">
                 <input
                   type="checkbox"
                   checked={includeWaived}
-                  onChange={(event) => setIncludeWaived(event.target.checked)}
+                  onChange={(e) => setIncludeWaived(e.target.checked)}
                   className="accent-foreground"
                 />
                 {tr(locale, `显示已豁免（${counts.waived}）`, `Show waived (${counts.waived})`)}
               </label>
             )}
           </div>
-
           {filteredFindings.length === 0 ? (
             <p className="px-4 py-3 text-caption text-muted-foreground">
               {tr(locale, "没有符合筛选条件的发现。", "No findings match the current filter.")}
             </p>
           ) : (
             <ul className="divide-y divide-surface-border">
-              {filteredFindings.map((finding, index) => (
+              {filteredFindings.map((f, idx) => (
                 <TruthFindingRow
-                  key={`${finding.code}:${finding.from_any_of.join(",")}:${finding.to_any_of.join(",")}:${finding.features.join(",")}:${index}`}
-                  finding={finding}
+                  key={`${f.code}:${f.from_any_of.join(",")}:${f.to_any_of.join(",")}:${f.features.join(",")}:${idx}`}
+                  finding={f}
                 />
               ))}
             </ul>
@@ -273,12 +289,16 @@ export function DependencyTruthPanel({
           />
           {filteredPurity.length === 0 ? (
             <p className="px-4 py-3 text-caption text-muted-foreground">
-              {tr(locale, "没有符合筛选条件的纯净度问题。", "No purity findings match the current filter.")}
+              {tr(
+                locale,
+                "没有符合筛选条件的纯净度问题。",
+                "No purity findings match the current filter.",
+              )}
             </p>
           ) : (
             <ul className="divide-y divide-surface-border">
-              {filteredPurity.map((finding, index) => (
-                <PurityFindingRow key={`${finding.code}:${finding.feature_id}:${index}`} finding={finding} />
+              {filteredPurity.map((f, idx) => (
+                <PurityFindingRow key={`${f.code}:${f.feature_id}:${idx}`} finding={f} />
               ))}
             </ul>
           )}
@@ -288,31 +308,18 @@ export function DependencyTruthPanel({
   );
 }
 
-function severityPillClass(severity: TruthSeverity): string {
-  switch (severity) {
-    case "error":
-      return "bg-fail-tint text-destructive";
-    case "warn":
-      return "bg-wait-tint text-warning";
-    case "info":
-      return "bg-info-tint text-info";
-  }
-}
-
 function TruthFindingRow({ finding }: { finding: TruthFinding }) {
-  const enforced = isEnforcedTruthFinding(finding);
   const subject =
-    finding.from_any_of.length > 0 || finding.to_any_of.length > 0
+    finding.from_any_of.length || finding.to_any_of.length
       ? `${finding.from_any_of.join(" | ")} → ${finding.to_any_of.join(" | ")}`
       : finding.features.join(" ↔ ");
-
   return (
     <li className="space-y-1.5 px-4 py-3">
       <div className="flex flex-wrap items-center gap-1.5">
         <span
           className={cx(
             "rounded-chip px-1.5 py-px text-micro font-medium",
-            severityPillClass(finding.severity),
+            SEV_CLS[finding.severity],
           )}
         >
           {finding.severity}
@@ -320,7 +327,7 @@ function TruthFindingRow({ finding }: { finding: TruthFinding }) {
         <span className="rounded-chip bg-muted px-1.5 py-px font-mono text-micro text-foreground">
           {finding.code}
         </span>
-        {enforced && (
+        {isEnforcedTruthFinding(finding) && (
           <span className="rounded-chip bg-fail-tint px-1.5 py-px text-micro font-medium text-destructive">
             enforced
           </span>
@@ -336,25 +343,23 @@ function TruthFindingRow({ finding }: { finding: TruthFinding }) {
           </span>
         )}
       </div>
-
       {finding.fix && <p className="text-caption text-muted-foreground">{finding.fix}</p>}
-
       {finding.evidence.length > 0 && (
         <ul className="space-y-1 rounded-control border border-surface-border bg-page-canvas px-3 py-2 font-mono text-micro">
-          {finding.evidence.map((edge, idx) => (
+          {finding.evidence.map((e, i) => (
             <li
-              key={`${edge.from}:${edge.line}:${edge.to}:${idx}`}
+              key={`${e.from}:${e.line}:${e.to}:${i}`}
               className="flex flex-wrap items-baseline gap-1.5 text-muted-foreground"
             >
               <span className="text-foreground">
-                {edge.from}:{edge.line}
+                {e.from}:{e.line}
               </span>
               <span>→</span>
-              <span className="text-foreground">{edge.to}</span>
+              <span className="text-foreground">{e.to}</span>
               <span className="rounded bg-muted px-1 py-px text-faint-foreground">
-                {edge.kind} · {edge.scope}
+                {e.kind} · {e.scope}
               </span>
-              {edge.via && <span className="text-faint-foreground">(via {edge.via})</span>}
+              {e.via && <span className="text-faint-foreground">(via {e.via})</span>}
             </li>
           ))}
           {finding.evidence_total > finding.evidence.length && (
@@ -365,7 +370,6 @@ function TruthFindingRow({ finding }: { finding: TruthFinding }) {
           )}
         </ul>
       )}
-
       {finding.suppressed && finding.suppressed.pairs.length > 0 && (
         <p className="text-micro text-faint-foreground">
           Suppressed within cycle: {finding.suppressed.total} edge group
@@ -384,7 +388,7 @@ function PurityFindingRow({ finding }: { finding: PurityFinding }) {
         <span
           className={cx(
             "rounded-chip px-1.5 py-px text-micro font-medium",
-            severityPillClass(finding.severity),
+            SEV_CLS[finding.severity],
           )}
         >
           {finding.severity}
@@ -399,12 +403,12 @@ function PurityFindingRow({ finding }: { finding: PurityFinding }) {
       <p className="text-caption text-muted-foreground">{finding.detail}</p>
       {finding.sample_paths.length > 0 && (
         <div className="flex flex-wrap gap-1 font-mono text-micro">
-          {finding.sample_paths.map((sample) => (
+          {finding.sample_paths.map((s) => (
             <span
-              key={sample}
+              key={s}
               className="rounded bg-page-canvas px-1.5 py-0.5 text-muted-foreground ring-1 ring-surface-border"
             >
-              {sample}
+              {s}
             </span>
           ))}
         </div>

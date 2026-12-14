@@ -40,10 +40,7 @@ export function textProblem(text: string): string | null {
 }
 
 /** Whether this page may write, by the probe's answer. */
-export type Writable =
-  | { state: "checking" }
-  | { state: "yes" }
-  | { state: "no"; reason: string };
+export type Writable = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
 
 function errorText(body: unknown): string | null {
   const error = object(body).error;
@@ -106,11 +103,7 @@ export type MoveAnswer =
 
 export function moveAnswer(status: number | null, body: unknown): MoveAnswer {
   const answer = object(body);
-  if (
-    status === 202 &&
-    typeof answer.task === "number" &&
-    typeof answer.session_id === "string"
-  ) {
+  if (status === 202 && typeof answer.task === "number" && typeof answer.session_id === "string") {
     return { ok: true, task: answer.task, session_id: answer.session_id };
   }
   return { ok: false, error: refusal(status, body), status };
@@ -166,7 +159,9 @@ export function progress(sent: Sent, commands: readonly CommandState[] | null): 
       ? { stage: "typed", command_id: id, at_ms: command.finished_at_ms }
       : { stage: "failed", command_id: id, error: command.error ?? "failed" };
   }
-  return command.waiting ? { stage: "waiting", command_id: id } : { stage: "queued", command_id: id };
+  return command.waiting
+    ? { stage: "waiting", command_id: id }
+    : { stage: "queued", command_id: id };
 }
 
 /** Whether nothing more will happen to it. */
@@ -225,24 +220,6 @@ export function serialPoll<T>(
   };
 }
 
-/** `sent` with `entry` first: a resend (the same key) replaces its earlier
- * try; at most `keep` are kept. */
 export function withSent(sent: readonly Sent[], entry: Sent, keep = 3): Sent[] {
   return [entry, ...sent.filter((other) => other.key !== entry.key)].slice(0, keep);
-}
-
-/** Normalize one entry of `/api/sessions/<id>/commands` to what [`progress`]
- * reads (an older server lists no `waiting`). */
-export function commandState(value: unknown): CommandState {
-  const raw = object(value);
-  const number = (field: unknown) =>
-    typeof field === "number" && Number.isFinite(field) ? field : null;
-  return {
-    command_id: number(raw.command_id),
-    state: typeof raw.state === "string" ? raw.state : null,
-    succeeded: typeof raw.succeeded === "boolean" ? raw.succeeded : null,
-    error: typeof raw.error === "string" ? raw.error : null,
-    finished_at_ms: number(raw.finished_at_ms),
-    waiting: raw.waiting === true,
-  };
 }

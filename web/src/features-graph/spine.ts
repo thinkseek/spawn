@@ -1,5 +1,3 @@
-// Active-spine work model: signals, dependencies, and localized labels.
-
 import {
   STATE_INFO,
   type Feature,
@@ -8,7 +6,7 @@ import {
   type FeatureState,
 } from "../features.ts";
 import { firstLine, objectiveOrderKey } from "./edges.ts";
-import { type MindMapTreeNode, type RelationIndex } from "./types.ts";
+import type { MindMapTreeNode, RelationIndex } from "./types.ts";
 
 export type SpineWorkSignal =
   | {
@@ -131,111 +129,81 @@ const TERMINAL_TASK_STATES = new Set([
   "failed",
 ]);
 
-function signalSessionId(signal: SpineWorkSignal): string | null {
-  switch (signal.kind) {
-    case "blocked":
-    case "active_owner":
-    case "active_tasks":
-    case "recent_owner":
-      return signal.sessionId;
-    case "unowned":
-    case "idle":
-      return null;
-  }
-}
+const signalSessionId = (s: SpineWorkSignal): string | null =>
+  s.kind === "unowned" || s.kind === "idle" ? null : s.sessionId;
 
-function sessionForTask(
-  feature: Feature,
-  taskId: number | null,
-  directSessionId: string | null,
-): string | null {
-  if (directSessionId !== null) return directSessionId;
-  if (taskId === null) return null;
-  const matched = feature.evidence.tasks.find((task) => task.id === taskId);
-  return matched?.session_id ?? null;
-}
+const sessionForTask = (f: Feature, taskId: number | null, direct: string | null): string | null =>
+  direct ??
+  (taskId === null ? null : (f.evidence.tasks.find((t) => t.id === taskId)?.session_id ?? null));
 
-function deriveSpineWorkSignal(feature: Feature): SpineWorkSignal {
-  const sortedTasks = [...feature.evidence.tasks].sort(
-    (a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0),
-  );
-  const activeTasks = sortedTasks.filter(
-    (task) => !TERMINAL_TASK_STATES.has(task.state.trim().toLowerCase()),
-  );
-  const newestActive = activeTasks[0] ?? null;
-
-  if (feature.blocked !== null) {
+function deriveSpineWorkSignal(f: Feature): SpineWorkSignal {
+  const active = [...f.evidence.tasks]
+    .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0))
+    .filter((t) => !TERMINAL_TASK_STATES.has(t.state.trim().toLowerCase()));
+  if (f.blocked) {
     return {
       kind: "blocked",
-      blockerKind: feature.blocked.kind,
-      reason: feature.blocked.reason,
-      taskId: feature.blocked.task,
-      agentId: feature.blocked.agent_id,
-      sessionId: sessionForTask(feature, feature.blocked.task, feature.blocked.session_id),
+      blockerKind: f.blocked.kind,
+      reason: f.blocked.reason,
+      taskId: f.blocked.task,
+      agentId: f.blocked.agent_id,
+      sessionId: sessionForTask(f, f.blocked.task, f.blocked.session_id),
     };
   }
-  if (feature.owner !== null) {
+  if (f.owner) {
     return {
       kind: "active_owner",
-      taskId: feature.owner.task,
-      agentId: feature.owner.agent_id,
-      sessionId: sessionForTask(feature, feature.owner.task, feature.owner.session_id),
-      taskState: feature.owner.state,
-      activeTaskCount: Math.max(1, activeTasks.length),
+      taskId: f.owner.task,
+      agentId: f.owner.agent_id,
+      sessionId: sessionForTask(f, f.owner.task, f.owner.session_id),
+      taskState: f.owner.state,
+      activeTaskCount: Math.max(1, active.length),
     };
   }
-  if (activeTasks.length > 0 && newestActive) {
+  if (active[0]) {
     return {
       kind: "active_tasks",
-      taskId: newestActive.id,
-      agentId: newestActive.agent_id,
-      sessionId: newestActive.session_id ?? null,
-      taskState: newestActive.state,
-      activeTaskCount: activeTasks.length,
+      taskId: active[0].id,
+      agentId: active[0].agent_id,
+      sessionId: active[0].session_id ?? null,
+      taskState: active[0].state,
+      activeTaskCount: active.length,
     };
   }
-  if (feature.last_owner !== null) {
+  if (f.last_owner) {
     return {
       kind: "recent_owner",
-      taskId: feature.last_owner.task,
-      agentId: feature.last_owner.agent_id,
-      sessionId: sessionForTask(feature, feature.last_owner.task, feature.last_owner.session_id),
-      taskState: feature.last_owner.state,
+      taskId: f.last_owner.task,
+      agentId: f.last_owner.agent_id,
+      sessionId: sessionForTask(f, f.last_owner.task, f.last_owner.session_id),
+      taskState: f.last_owner.state,
     };
   }
-  if (feature.unowned) {
-    return { kind: "unowned" };
-  }
-  return { kind: "idle" };
+  return f.unowned ? { kind: "unowned" } : { kind: "idle" };
 }
 
-function isLiveFeature(feature: Pick<Feature, "state" | "single_truth">): boolean {
-  if (feature.single_truth.kind === "unverified_live_drift") return false;
-  return feature.state === "live" || feature.single_truth.kind === "live";
+const isLiveFeature = (f: Pick<Feature, "state" | "single_truth">): boolean =>
+  f.single_truth.kind !== "unverified_live_drift" &&
+  (f.state === "live" || f.single_truth.kind === "live");
+
+function spinePriorityRank(f: Feature, s: SpineWorkSignal): number {
+  if (s.kind === "blocked") return 0;
+  if (f.single_truth.kind === "unverified_live_drift") return 1;
+  if (s.kind === "active_owner") return 2;
+  if (s.kind === "active_tasks") return 3;
+  if (f.state === "verified" || f.single_truth.kind === "verified") return 4;
+  if (f.state === "implemented") return 5;
+  return f.state === "planned" ? 6 : 7;
 }
 
-function spinePriorityRank(feature: Feature, signal: SpineWorkSignal): number {
-  if (signal.kind === "blocked") return 0;
-  if (feature.single_truth.kind === "unverified_live_drift") return 1;
-  if (signal.kind === "active_owner") return 2;
-  if (signal.kind === "active_tasks") return 3;
-  if (feature.state === "verified" || feature.single_truth.kind === "verified") return 4;
-  if (feature.state === "implemented") return 5;
-  if (feature.state === "planned") return 6;
-  return 7;
-}
-
-function isInFlightFeature(feature: Feature, signal: SpineWorkSignal): boolean {
-  return (
-    feature.blocked !== null ||
-    feature.owner !== null ||
-    signal.kind === "active_tasks" ||
-    feature.single_truth.kind === "unverified_live_drift" ||
-    feature.single_truth.kind === "verified" ||
-    feature.state === "implemented" ||
-    feature.state === "verified"
-  );
-}
+const isInFlightFeature = (f: Feature, s: SpineWorkSignal): boolean =>
+  f.blocked !== null ||
+  f.owner !== null ||
+  s.kind === "active_tasks" ||
+  f.single_truth.kind === "unverified_live_drift" ||
+  f.single_truth.kind === "verified" ||
+  f.state === "implemented" ||
+  f.state === "verified";
 
 interface RawSpineNeighbor {
   nextId: string;
@@ -246,58 +214,48 @@ interface RawSpineNeighbor {
 
 function directNeighbors(
   featureId: string,
-  direction: "upstream" | "downstream",
-  relationIndex: RelationIndex,
+  dir: "upstream" | "downstream",
+  relIdx: RelationIndex,
   byId: ReadonlyMap<string, Feature>,
 ): RawSpineNeighbor[] {
   const edges: RawSpineNeighbor[] = [];
-  const outgoing = relationIndex.outgoing[featureId] ?? [];
-  const incoming = relationIndex.incoming[featureId] ?? [];
-
-  if (direction === "upstream") {
-    for (const rel of outgoing) {
-      if (rel.kind === "depends_on" && byId.has(rel.target)) {
+  const out = relIdx.outgoing[featureId] ?? [];
+  const inc = relIdx.incoming[featureId] ?? [];
+  if (dir === "upstream") {
+    for (const r of out)
+      if (r.kind === "depends_on" && byId.has(r.target))
         edges.push({
-          nextId: rel.target,
+          nextId: r.target,
           edgeKind: "depends_on",
           viaFeatureId: featureId,
-          label: rel.label,
+          label: r.label,
         });
-      }
-    }
-    for (const rel of incoming) {
-      if (rel.kind === "blocks" && byId.has(rel.source)) {
+    for (const r of inc)
+      if (r.kind === "blocks" && byId.has(r.source))
         edges.push({
-          nextId: rel.source,
+          nextId: r.source,
           edgeKind: "blocked_by",
           viaFeatureId: featureId,
-          label: rel.label,
+          label: r.label,
         });
-      }
-    }
   } else {
-    for (const rel of incoming) {
-      if (rel.kind === "depends_on" && byId.has(rel.source)) {
+    for (const r of inc)
+      if (r.kind === "depends_on" && byId.has(r.source))
         edges.push({
-          nextId: rel.source,
+          nextId: r.source,
           edgeKind: "required_by",
           viaFeatureId: featureId,
-          label: rel.label,
+          label: r.label,
         });
-      }
-    }
-    for (const rel of outgoing) {
-      if (rel.kind === "blocks" && byId.has(rel.target)) {
+    for (const r of out)
+      if (r.kind === "blocks" && byId.has(r.target))
         edges.push({
-          nextId: rel.target,
+          nextId: r.target,
           edgeKind: "blocks",
           viaFeatureId: featureId,
-          label: rel.label,
+          label: r.label,
         });
-      }
-    }
   }
-
   return edges.sort(
     (a, b) =>
       a.nextId.localeCompare(b.nextId) ||
@@ -306,124 +264,83 @@ function directNeighbors(
   );
 }
 
-function uniqueNeighborFeatureCount(
-  featureId: string,
-  direction: "upstream" | "downstream",
-  relationIndex: RelationIndex,
-  byId: ReadonlyMap<string, Feature>,
-): number {
-  const unique = new Set<string>();
-  for (const edge of directNeighbors(featureId, direction, relationIndex, byId)) {
-    if (edge.nextId !== featureId) {
-      unique.add(edge.nextId);
-    }
-  }
-  return unique.size;
-}
-
 function countReachableCycleEdges(
-  spineIds: ReadonlyArray<string>,
-  direction: "upstream" | "downstream",
-  relationIndex: RelationIndex,
+  spineIds: readonly string[],
+  dir: "upstream" | "downstream",
+  relIdx: RelationIndex,
   byId: ReadonlyMap<string, Feature>,
 ): number {
-  const color = new Map<string, 1 | 2>(); // 1 = visiting (on active recursion stack), 2 = visited
+  const color = new Map<string, 1 | 2>();
   let backEdges = 0;
-
-  function dfs(nodeId: string): void {
-    color.set(nodeId, 1);
-    for (const edge of directNeighbors(nodeId, direction, relationIndex, byId)) {
-      const nextColor = color.get(edge.nextId);
-      if (nextColor === 1) {
-        // Real back-edge into an active ancestor on the DFS stack (including self-loops).
-        backEdges += 1;
-      } else if (nextColor === undefined) {
-        dfs(edge.nextId);
-      }
-      // `nextColor === 2` is a DAG cross/forward edge — never a cycle.
+  const dfs = (id: string) => {
+    color.set(id, 1);
+    for (const e of directNeighbors(id, dir, relIdx, byId)) {
+      const c = color.get(e.nextId);
+      if (c === 1) backEdges += 1;
+      else if (c === undefined) dfs(e.nextId);
     }
-    color.set(nodeId, 2);
-  }
-
-  for (const rootId of spineIds) {
-    if (color.get(rootId) === undefined) {
-      dfs(rootId);
-    }
-  }
+    color.set(id, 2);
+  };
+  for (const id of spineIds) if (color.get(id) === undefined) dfs(id);
   return backEdges;
 }
 
 function collectSpineDependencies(
-  spineIds: ReadonlyArray<string>,
-  direction: "upstream" | "downstream",
-  relationIndex: RelationIndex,
+  spineIds: readonly string[],
+  dir: "upstream" | "downstream",
+  relIdx: RelationIndex,
   byId: ReadonlyMap<string, Feature>,
-  signalsById: ReadonlyMap<string, SpineWorkSignal>,
+  signals: ReadonlyMap<string, SpineWorkSignal>,
 ): { nodes: SpineDependencyNode[]; cycleGuardedEdges: number } {
   const spineSet = new Set(spineIds);
   const visitedDepth = new Map<string, number>();
   const linksById = new Map<string, SpineDependencyLink[]>();
-  const queue: Array<{ id: string; depth: number }> = [];
-
-  for (const id of spineIds) {
+  const queue = spineIds.map((id) => {
     visitedDepth.set(id, 0);
-    queue.push({ id, depth: 0 });
-  }
+    return { id, depth: 0 };
+  });
 
-  for (let head = 0; head < queue.length; head += 1) {
-    const { id: currId, depth } = queue[head];
-    const neighbors = directNeighbors(currId, direction, relationIndex, byId);
-    for (const edge of neighbors) {
-      const nextId = edge.nextId;
-      if (nextId === currId || spineSet.has(nextId)) {
-        continue;
-      }
-
+  for (let i = 0; i < queue.length; i += 1) {
+    const { id: cur, depth } = queue[i];
+    for (const e of directNeighbors(cur, dir, relIdx, byId)) {
+      if (e.nextId === cur || spineSet.has(e.nextId)) continue;
       const nextDepth = depth + 1;
       const link: SpineDependencyLink = {
-        viaFeatureId: edge.viaFeatureId,
-        edgeKind: edge.edgeKind,
-        label: edge.label,
+        viaFeatureId: e.viaFeatureId,
+        edgeKind: e.edgeKind,
+        label: e.label,
       };
-
-      const prevDepth = visitedDepth.get(nextId);
-      if (prevDepth !== undefined) {
-        if (prevDepth === nextDepth) {
-          const existing = linksById.get(nextId) ?? [];
-          const duplicate = existing.some(
-            (item) =>
-              item.viaFeatureId === link.viaFeatureId &&
-              item.edgeKind === link.edgeKind &&
-              item.label === link.label,
-          );
-          if (!duplicate) {
-            existing.push(link);
-            linksById.set(nextId, existing);
+      const prev = visitedDepth.get(e.nextId);
+      if (prev !== undefined) {
+        if (prev === nextDepth) {
+          const arr = linksById.get(e.nextId) ?? [];
+          if (
+            !arr.some(
+              (x) =>
+                x.viaFeatureId === link.viaFeatureId &&
+                x.edgeKind === link.edgeKind &&
+                x.label === link.label,
+            )
+          ) {
+            arr.push(link);
+            linksById.set(e.nextId, arr);
           }
         }
         continue;
       }
-
-      visitedDepth.set(nextId, nextDepth);
-      linksById.set(nextId, [link]);
-      queue.push({ id: nextId, depth: nextDepth });
+      visitedDepth.set(e.nextId, nextDepth);
+      linksById.set(e.nextId, [link]);
+      queue.push({ id: e.nextId, depth: nextDepth });
     }
   }
 
-  const cycleGuardedEdges = countReachableCycleEdges(
-    spineIds,
-    direction,
-    relationIndex,
-    byId,
-  );
-
-  const collected: SpineDependencyNode[] = [];
-  for (const [id, depth] of visitedDepth.entries()) {
+  const nodes: SpineDependencyNode[] = [];
+  for (const [id, depth] of visitedDepth) {
     if (spineSet.has(id) || depth <= 0) continue;
     const feature = byId.get(id);
     if (!feature) continue;
-    const workSignal = signalsById.get(id) ?? deriveSpineWorkSignal(feature);
-    collected.push({
+    const workSignal = signals.get(id) ?? deriveSpineWorkSignal(feature);
+    nodes.push({
       feature,
       depth,
       proximity: depth === 1 ? "direct" : "transitive",
@@ -432,36 +349,25 @@ function collectSpineDependencies(
       sessionId: signalSessionId(workSignal),
     });
   }
-
-  collected.sort((a, b) => {
-    if (a.depth !== b.depth) return a.depth - b.depth;
-    const rankDiff =
-      spinePriorityRank(a.feature, a.workSignal) -
-      spinePriorityRank(b.feature, b.workSignal);
-    if (rankDiff !== 0) return rankDiff;
-    const objDiff = objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature);
-    if (objDiff !== 0) return objDiff;
-    return (
+  nodes.sort(
+    (a, b) =>
+      a.depth - b.depth ||
+      spinePriorityRank(a.feature, a.workSignal) - spinePriorityRank(b.feature, b.workSignal) ||
+      objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature) ||
       a.feature.title.localeCompare(b.feature.title) ||
-      a.feature.id.localeCompare(b.feature.id)
-    );
-  });
-
-  return { nodes: collected, cycleGuardedEdges };
+      a.feature.id.localeCompare(b.feature.id),
+  );
+  return { nodes, cycleGuardedEdges: countReachableCycleEdges(spineIds, dir, relIdx, byId) };
 }
 
-/** Derive the closed Active-Spine tri-column projection for a mission without
- * ever recomputing or mutating server-owned feature state booleans. */
 export function buildActiveSpineModel(
   mission: FeatureMission,
   relationIndex: RelationIndex,
   focusId: string | null = null,
 ): ActiveSpineModel {
-  const byId = new Map<string, Feature>(mission.features.map((f) => [f.id, f]));
+  const byId = new Map(mission.features.map((f) => [f.id, f]));
   const totalFeatures = mission.features.length;
   const liveCount = mission.features.filter(isLiveFeature).length;
-  const nonLiveCount = totalFeatures - liveCount;
-
   if (totalFeatures === 0) {
     return {
       kind: "empty",
@@ -484,146 +390,113 @@ export function buildActiveSpineModel(
     };
   }
 
-  const signalsById = new Map<string, SpineWorkSignal>();
-  for (const feature of mission.features) {
-    signalsById.set(feature.id, deriveSpineWorkSignal(feature));
-  }
-
-  const focusedFeature = focusId !== null ? (byId.get(focusId) ?? null) : null;
+  const signals = new Map(mission.features.map((f) => [f.id, deriveSpineWorkSignal(f)]));
+  const focused = focusId !== null ? (byId.get(focusId) ?? null) : null;
   let kind: "focused" | "active_work" | "all_live";
   let role: ActiveSpineNode["role"];
-  let seedFeatures: Feature[];
+  let seeds: Feature[];
 
-  if (focusedFeature !== null) {
+  if (focused) {
     kind = "focused";
     role = "focused";
-    seedFeatures = [focusedFeature];
+    seeds = [focused];
   } else {
     const nonLive = mission.features.filter((f) => !isLiveFeature(f));
     if (nonLive.length === 0) {
       kind = "all_live";
       role = "live_reference";
-      const leafLive = mission.features.filter((f) => f.kind !== "domain");
-      seedFeatures = leafLive.length > 0 ? leafLive : mission.features;
+      const leaves = mission.features.filter((f) => f.kind !== "domain");
+      seeds = leaves.length ? leaves : mission.features;
     } else {
       kind = "active_work";
-      const leafNonLive = nonLive.filter((f) => f.kind !== "domain");
-      const candidates = leafNonLive.length > 0 ? leafNonLive : nonLive;
-      const inFlight = candidates.filter((f) =>
-        isInFlightFeature(f, signalsById.get(f.id) ?? deriveSpineWorkSignal(f)),
-      );
-      if (inFlight.length > 0) {
-        role = "in_flight";
-        seedFeatures = inFlight;
-      } else {
-        role = "non_live";
-        seedFeatures = candidates;
-      }
+      const leaves = nonLive.filter((f) => f.kind !== "domain");
+      const candidates = leaves.length ? leaves : nonLive;
+      const inFlight = candidates.filter((f) => isInFlightFeature(f, signals.get(f.id)!));
+      role = inFlight.length ? "in_flight" : "non_live";
+      seeds = inFlight.length ? inFlight : candidates;
     }
   }
 
-  const spineNodes: ActiveSpineNode[] = seedFeatures.map((feature) => {
-    const workSignal = signalsById.get(feature.id) ?? deriveSpineWorkSignal(feature);
-    return {
-      feature,
-      role,
-      workSignal,
-      sessionId: signalSessionId(workSignal),
-      directUpstreamCount: uniqueNeighborFeatureCount(feature.id, "upstream", relationIndex, byId),
-      directDownstreamCount: uniqueNeighborFeatureCount(
-        feature.id,
-        "downstream",
-        relationIndex,
-        byId,
-      ),
-    };
-  });
+  const countUnique = (id: string, dir: "upstream" | "downstream") =>
+    new Set(
+      directNeighbors(id, dir, relationIndex, byId)
+        .map((e) => e.nextId)
+        .filter((n) => n !== id),
+    ).size;
 
-  spineNodes.sort((a, b) => {
-    const rankDiff =
-      spinePriorityRank(a.feature, a.workSignal) -
-      spinePriorityRank(b.feature, b.workSignal);
-    if (rankDiff !== 0) return rankDiff;
-    if (a.directDownstreamCount !== b.directDownstreamCount) {
-      return b.directDownstreamCount - a.directDownstreamCount;
-    }
-    const objDiff = objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature);
-    if (objDiff !== 0) return objDiff;
-    return (
-      a.feature.title.localeCompare(b.feature.title) ||
-      a.feature.id.localeCompare(b.feature.id)
+  const spine: ActiveSpineNode[] = seeds
+    .map((feature) => {
+      const workSignal = signals.get(feature.id)!;
+      return {
+        feature,
+        role,
+        workSignal,
+        sessionId: signalSessionId(workSignal),
+        directUpstreamCount: countUnique(feature.id, "upstream"),
+        directDownstreamCount: countUnique(feature.id, "downstream"),
+      };
+    })
+    .sort(
+      (a, b) =>
+        spinePriorityRank(a.feature, a.workSignal) - spinePriorityRank(b.feature, b.workSignal) ||
+        b.directDownstreamCount - a.directDownstreamCount ||
+        objectiveOrderKey(a.feature) - objectiveOrderKey(b.feature) ||
+        a.feature.title.localeCompare(b.feature.title) ||
+        a.feature.id.localeCompare(b.feature.id),
     );
-  });
 
-  const spineIds = spineNodes.map((node) => node.feature.id);
-  const upstreamResult = collectSpineDependencies(
-    spineIds,
-    "upstream",
-    relationIndex,
-    byId,
-    signalsById,
-  );
-  const downstreamResult = collectSpineDependencies(
-    spineIds,
-    "downstream",
-    relationIndex,
-    byId,
-    signalsById,
-  );
-
+  const spineIds = spine.map((n) => n.feature.id);
+  const up = collectSpineDependencies(spineIds, "upstream", relationIndex, byId, signals);
+  const down = collectSpineDependencies(spineIds, "downstream", relationIndex, byId, signals);
   const summary: ActiveSpineSummary = {
     totalFeatures,
     liveCount,
-    nonLiveCount,
-    spineCount: spineNodes.length,
-    upstreamCount: upstreamResult.nodes.length,
-    downstreamCount: downstreamResult.nodes.length,
-    directUpstreamCount: upstreamResult.nodes.filter((n) => n.proximity === "direct").length,
-    directDownstreamCount: downstreamResult.nodes.filter((n) => n.proximity === "direct").length,
-    cycleGuardedEdges: upstreamResult.cycleGuardedEdges + downstreamResult.cycleGuardedEdges,
+    nonLiveCount: totalFeatures - liveCount,
+    spineCount: spine.length,
+    upstreamCount: up.nodes.length,
+    downstreamCount: down.nodes.length,
+    directUpstreamCount: up.nodes.filter((n) => n.proximity === "direct").length,
+    directDownstreamCount: down.nodes.filter((n) => n.proximity === "direct").length,
+    cycleGuardedEdges: up.cycleGuardedEdges + down.cycleGuardedEdges,
   };
 
-  if (kind === "focused" && focusedFeature !== null) {
+  if (kind === "focused" && focused) {
     return {
-      kind: "focused",
+      kind,
       missionId: mission.id,
-      focusId: focusedFeature.id,
-      spine: spineNodes,
-      upstream: upstreamResult.nodes,
-      downstream: downstreamResult.nodes,
-      summary,
-    };
-  }
-  if (kind === "all_live") {
-    return {
-      kind: "all_live",
-      missionId: mission.id,
-      focusId: null,
-      spine: spineNodes,
-      upstream: upstreamResult.nodes,
-      downstream: downstreamResult.nodes,
+      focusId: focused.id,
+      spine,
+      upstream: up.nodes,
+      downstream: down.nodes,
       summary,
     };
   }
   return {
-    kind: "active_work",
+    kind: kind === "all_live" ? "all_live" : "active_work",
     missionId: mission.id,
     focusId: null,
-    spine: spineNodes,
-    upstream: upstreamResult.nodes,
-    downstream: downstreamResult.nodes,
+    spine,
+    upstream: up.nodes,
+    downstream: down.nodes,
     summary,
   };
 }
 
-/** A dependency chip on an Active Spine card, in words a person can read: the
- * relation from the card's capability to `viaFeatureId`, named by the via
- * capability's localized title. `title` keeps the raw id for tooltips. */
+const EDGE_LABELS: Record<DependencyEdgeKind, [zh: string, en: string]> = {
+  depends_on: ["前置依赖", "prerequisite of"],
+  blocked_by: ["阻塞", "blocks"],
+  blocks: ["被其阻塞", "blocked by"],
+  required_by: ["解锁自", "unlocked by"],
+};
+
+export const spineEdgeLabel = (kind: DependencyEdgeKind, locale: FeatureLocale): string =>
+  EDGE_LABELS[kind][locale === "zh" ? 0 : 1];
+
 export function spineLinkText(
   link: SpineDependencyLink,
   featuresById: ReadonlyMap<string, Pick<Feature, "title" | "title_zh">>,
   locale: FeatureLocale,
-): { relation: string; target: string; text: string; title: string } {
+) {
   const relation = spineEdgeLabel(link.edgeKind, locale);
   const via = featuresById.get(link.viaFeatureId);
   const target = via
@@ -641,23 +514,6 @@ export function spineLinkText(
   return { relation, target, text: `${relation} · ${target}`, title };
 }
 
-/** The relation a card's capability holds to the spine capability it reaches
- * through: upstream cards are prerequisites of (or block) it, downstream cards
- * are unlocked (or blocked) by it. */
-export function spineEdgeLabel(kind: DependencyEdgeKind, locale: FeatureLocale): string {
-  switch (kind) {
-    case "depends_on":
-      return locale === "zh" ? "前置依赖" : "prerequisite of";
-    case "blocked_by":
-      return locale === "zh" ? "阻塞" : "blocks";
-    case "blocks":
-      return locale === "zh" ? "被其阻塞" : "blocked by";
-    case "required_by":
-      return locale === "zh" ? "解锁自" : "unlocked by";
-  }
-}
-
-/** A spine card's work signal in one localized line (tone stays in the view). */
 const TASK_STATE_ZH: Record<string, string> = {
   assigned: "待执行",
   delivered: "执行中",
@@ -669,33 +525,25 @@ const TASK_STATE_ZH: Record<string, string> = {
   cancelled: "已取消",
 };
 
-const BLOCKER_KIND_ZH: Record<string, string> = {
-  mission_halted: "任务阻断",
-  mission_paused: "任务暂停",
-  main_red: "主干变红",
-  sent_back: "已打回",
-  cancelled: "已取消",
-  accepted_without_landing: "未经门禁验收",
-};
-
-const BLOCKER_KIND_EN: Record<string, string> = {
-  mission_halted: "mission halted",
-  mission_paused: "mission paused",
-  main_red: "main is red",
-  sent_back: "sent back",
-  cancelled: "cancelled",
-  accepted_without_landing: "accepted outside a gate",
+const BLOCKER_KIND: Record<string, [zh: string, en: string]> = {
+  mission_halted: ["任务阻断", "mission halted"],
+  mission_paused: ["任务暂停", "mission paused"],
+  main_red: ["主干变红", "main is red"],
+  sent_back: ["已打回", "sent back"],
+  cancelled: ["已取消", "cancelled"],
+  accepted_without_landing: ["未经门禁验收", "accepted outside a gate"],
 };
 
 export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLocale): string {
   const zh = locale === "zh";
-  const task = (id: number | null, prefix: string) =>
-    id === null ? "" : ` · ${prefix}${id}`;
+  const task = (id: number | null, prefix: string) => (id === null ? "" : ` · ${prefix}${id}`);
   switch (signal.kind) {
-    case "blocked":
+    case "blocked": {
+      const lbl = BLOCKER_KIND[signal.blockerKind]?.[zh ? 0 : 1] ?? signal.blockerKind;
       return zh
-        ? `已阻塞（${BLOCKER_KIND_ZH[signal.blockerKind] ?? signal.blockerKind}）${signal.reason ? `：${signal.reason}` : ""}`
-        : `blocked (${BLOCKER_KIND_EN[signal.blockerKind] ?? signal.blockerKind})${signal.reason ? `: ${signal.reason}` : ""}`;
+        ? `已阻塞（${lbl}）${signal.reason ? `：${signal.reason}` : ""}`
+        : `blocked (${lbl})${signal.reason ? `: ${signal.reason}` : ""}`;
+    }
     case "active_owner":
       return zh
         ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${TASK_STATE_ZH[signal.taskState] ?? signal.taskState}）`
@@ -715,37 +563,29 @@ export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLoca
   }
 }
 
-/** A mind-map node's display title in `locale`: a capability's localized
- * title, the mission's localized heading, a state cluster's state, and the
- * layout's own range / general-group labels in Chinese. Topic labels come from
- * capability ids and stay as they are. */
-export function mindMapNodeTitle(
-  node: Pick<MindMapTreeNode, "nodeKind" | "title" | "feature" | "clusterState">,
-  locale: FeatureLocale,
-  missionHeading?: string,
-): string {
-  if (node.feature) {
-    return locale === "zh" && node.feature.title_zh ? node.feature.title_zh : node.feature.title;
-  }
-  if (node.nodeKind === "mission") {
-    const heading = firstLine(missionHeading ?? "");
-    return heading || node.title;
-  }
-  if (node.clusterState) {
-    return locale === "zh" ? STATE_ZH_LABEL[node.clusterState] : STATE_INFO[node.clusterState].label;
-  }
-  if (locale !== "zh") return node.title;
-  if (node.title === "General Capabilities") return "通用能力";
-  const range = /^Objectives? (.+)$/.exec(node.title);
-  if (range) return `目标 ${range[1]}`;
-  const group = /^Group (.+)$/.exec(node.title);
-  if (group) return `分组 ${group[1]}`;
-  return node.title;
-}
-
 const STATE_ZH_LABEL: Record<FeatureState, string> = {
   planned: "规划中",
   implemented: "已实现",
   verified: "已验证",
   live: "已上线",
 };
+
+export function mindMapNodeTitle(
+  node: Pick<MindMapTreeNode, "nodeKind" | "title" | "feature" | "clusterState">,
+  locale: FeatureLocale,
+  missionHeading?: string,
+): string {
+  if (node.feature)
+    return locale === "zh" && node.feature.title_zh ? node.feature.title_zh : node.feature.title;
+  if (node.nodeKind === "mission") return firstLine(missionHeading ?? "") || node.title;
+  if (node.clusterState)
+    return locale === "zh"
+      ? STATE_ZH_LABEL[node.clusterState]
+      : STATE_INFO[node.clusterState].label;
+  if (locale !== "zh") return node.title;
+  if (node.title === "General Capabilities") return "通用能力";
+  const range = /^Objectives? (.+)$/.exec(node.title);
+  if (range) return `目标 ${range[1]}`;
+  const group = /^Group (.+)$/.exec(node.title);
+  return group ? `分组 ${group[1]}` : node.title;
+}

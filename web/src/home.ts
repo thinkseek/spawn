@@ -30,7 +30,8 @@ export function ageText(ms: number, locale: Locale = "en"): string {
 /** A dispatcher stall line ("task #221 (mission #6) has not moved from
  * step judgement for 1h31m (bound 1h00m): …") in one line: "T221 waiting
  * for its judgement 1h31m (bound 1h)". */
-const STALL_LINE = /^task #(\d+)(?: \(mission #\d+\))? has not moved from step ([\w ]+?) for (\S+) \(bound (\S+)\)/;
+const STALL_LINE =
+  /^task #(\d+)(?: \(mission #\d+\))? has not moved from step ([\w ]+?) for (\S+) \(bound (\S+)\)/;
 
 function shortDuration(text: string): string {
   return text.replace(/(\d+h)00m$/, "$1").replace(/^0h(\d+m)$/, "$1");
@@ -179,7 +180,9 @@ export function alertTitle(
     locale === "zh"
       ? unread
         ? UNREAD_TITLE_ZH
-        : (ALERT_TITLES_ZH[alert.kind] ?? ALERT_TITLES[alert.kind] ?? alert.kind.replaceAll("_", " "))
+        : (ALERT_TITLES_ZH[alert.kind] ??
+          ALERT_TITLES[alert.kind] ??
+          alert.kind.replaceAll("_", " "))
       : unread
         ? UNREAD_TITLE
         : (ALERT_TITLES[alert.kind] ?? alert.kind.replaceAll("_", " "));
@@ -193,7 +196,8 @@ export function alertTitle(
 export function conflictText(conflicts: number, earlier = 0, locale: Locale = "en"): string | null {
   const total = conflicts + earlier;
   if (total < 2) return null;
-  if (locale === "zh") return `因冲突打回 ${total} 次${earlier > 0 ? `（${earlier} 次在早前尝试）` : ""}`;
+  if (locale === "zh")
+    return `因冲突打回 ${total} 次${earlier > 0 ? `（${earlier} 次在早前尝试）` : ""}`;
   return `sent back ${total} times as a conflict${earlier > 0 ? `, ${earlier} on earlier attempts` : ""}`;
 }
 
@@ -221,12 +225,20 @@ export function taskLabelText(label: string, locale: Locale = "en"): string {
 // Agents' names
 
 /** The one name of an agent: its role and what it works for. */
-export function agentName(agent: FleetAgent, context: FleetContext, task: TaskRef | null = heldTask(agent, context)): string {
+export function agentName(
+  agent: FleetAgent,
+  context: FleetContext,
+  task: TaskRef | null = heldTask(agent, context),
+): string {
   if (agent.role === "supervisor") return "supervisor";
   const resident = residentName(agent, context);
   // A resident on a task is named by its mission, as a worker is.
-  if (resident) return task ? `resident · ${task.mission_name}${task.task_id !== null ? ` T${task.task_id}` : ""}` : `resident · ${resident}`;
-  if (task) return `worker · ${task.mission_name}${task.task_id !== null ? ` T${task.task_id}` : ""}`;
+  if (resident)
+    return task
+      ? `resident · ${task.mission_name}${task.task_id !== null ? ` T${task.task_id}` : ""}`
+      : `resident · ${resident}`;
+  if (task)
+    return `worker · ${task.mission_name}${task.task_id !== null ? ` T${task.task_id}` : ""}`;
   return agent.agent_id || agent.session_id;
 }
 
@@ -236,7 +248,11 @@ export function agentName(agent: FleetAgent, context: FleetContext, task: TaskRe
 export function nameTask(agent: FleetAgent, context: FleetContext): TaskRef | null {
   const held = heldTask(agent, context);
   if (held || agent.role === "supervisor" || residentName(agent, context)) return held;
-  return context.lastTasks.get(agent.session_id) ?? (agent.agent_id ? context.lastTasks.get(agent.agent_id) : undefined) ?? null;
+  return (
+    context.lastTasks.get(agent.session_id) ??
+    (agent.agent_id ? context.lastTasks.get(agent.agent_id) : undefined) ??
+    null
+  );
 }
 
 /**
@@ -247,7 +263,10 @@ export function nameTask(agent: FleetAgent, context: FleetContext): TaskRef | nu
  * short suffix from its session id, the id's last word where those differ
  * ("worker · Supply PA T222 · 239"), else its last six characters.
  */
-export function agentNames(agents: readonly FleetAgent[], context: FleetContext): Map<string, string> {
+export function agentNames(
+  agents: readonly FleetAgent[],
+  context: FleetContext,
+): Map<string, string> {
   const base = new Map<string, string>();
   const bySame = new Map<string, FleetAgent[]>();
   for (const agent of agents) {
@@ -260,11 +279,20 @@ export function agentNames(agents: readonly FleetAgent[], context: FleetContext)
   const names = new Map(base);
   for (const [name, same] of bySame) {
     if (same.length < 2) continue;
-    const word = (agent: FleetAgent) => agent.session_id.split(/[_\-.]/).filter(Boolean).pop() ?? agent.session_id;
+    const word = (agent: FleetAgent) =>
+      agent.session_id
+        .split(/[_\-.]/)
+        .filter(Boolean)
+        .pop() ?? agent.session_id;
     const tail = (agent: FleetAgent) => agent.session_id.slice(-6);
     const words = same.map(word);
     const tails = same.map(tail);
-    const suffixes = new Set(words).size === same.length ? words : new Set(tails).size === same.length ? tails : same.map((agent) => agent.session_id);
+    const suffixes =
+      new Set(words).size === same.length
+        ? words
+        : new Set(tails).size === same.length
+          ? tails
+          : same.map((agent) => agent.session_id);
     same.forEach((agent, index) => names.set(agent.session_id, `${name} · ${suffixes[index]}`));
   }
   return names;
@@ -274,34 +302,14 @@ export function agentNames(agents: readonly FleetAgent[], context: FleetContext)
  * query (case aside) is in its name (which carries its task's T-number),
  * its ids, its task's title, or its mission. An empty query matches every
  * agent. */
-export function agentMatches(query: string, fields: ReadonlyArray<string | null | undefined>): boolean {
+export function agentMatches(
+  query: string,
+  fields: ReadonlyArray<string | null | undefined>,
+): boolean {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return true;
   const text = fields.filter(Boolean).join(" \n ").toLowerCase();
   return words.every((word) => text.includes(word));
-}
-
-/** What a row is searched by: `agentMatches`'s fields for an agent. */
-export function agentSearchFields(agent: FleetAgent, context: FleetContext, name: string): string[] {
-  const task = nameTask(agent, context);
-  return [
-    name,
-    agent.agent_id,
-    agent.session_id,
-    task?.title ?? agent.task_title,
-    task?.mission_name ?? agent.mission_name,
-  ].filter((field): field is string => typeof field === "string" && field !== "");
-}
-
-/** An agent's one name (agentName) in the page's locale: the role word
- * translated, the mission and T-number kept. */
-export function agentNameText(name: string, locale: Locale = "en"): string {
-  if (locale !== "zh") return name;
-  if (name === "supervisor") return "主控";
-  if (name.startsWith("supervisor · ")) return `主控 · ${name.slice("supervisor · ".length)}`;
-  if (name.startsWith("resident · ")) return `常驻 · ${name.slice("resident · ".length)}`;
-  if (name.startsWith("worker · ")) return `执行者 · ${name.slice("worker · ".length)}`;
-  return name;
 }
 
 /** An id as the shortest name it holds, for a row that has no task to name it
@@ -337,7 +345,12 @@ export function doingWords(agent: FleetAgent, task: TaskRef | null, locale: Loca
     const job = activity.jobs[0];
     if (job) return zh ? `等待后台 ${job.kind} 任务` : `waiting on its background ${job.kind} job`;
   }
-  if (task && task.state !== "assigned" && task.state !== "delivered" && agent.status?.kind !== "working") {
+  if (
+    task &&
+    task.state !== "assigned" &&
+    task.state !== "delivered" &&
+    agent.status?.kind !== "working"
+  ) {
     return taskLabelText(task.label, locale);
   }
   return statusWords(agent.status, locale).label;

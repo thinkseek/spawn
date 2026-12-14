@@ -1,5 +1,4 @@
 // Fused Agent Events state machine and view-model selection.
-
 import { MAX_RETAINED_AGENT_EVENTS } from "./constants.ts";
 import type {
   AgentHttpError,
@@ -33,12 +32,7 @@ export type AgentEventsLoadState =
   | { kind: "unauthorized"; address: string; message: string }
   | { kind: "forbidden_external"; address: string; message: string }
   | { kind: "not_found"; address: string; message: string }
-  | {
-      kind: "error";
-      address: string;
-      message: string;
-      previous: AgentEventsViewData | null;
-    };
+  | { kind: "error"; address: string; message: string; previous: AgentEventsViewData | null };
 
 export type AgentEventsAction =
   | { type: "cleared" }
@@ -54,32 +48,35 @@ export type AgentEventsAction =
   | { type: "fetch_failed"; address: string; error: AgentHttpError };
 
 function mergeFusedEvents(
-  previous: readonly FusedAgentEvent[],
+  prev: readonly FusedAgentEvent[],
   incoming: readonly FusedAgentEvent[],
   maxEvents: number,
 ): FusedAgentEvent[] {
-  const cap = Math.max(1, maxEvents);
-  const merged = [...previous];
-  const indexByKey = new Map<string, number>();
-  for (let i = 0; i < merged.length; i += 1) {
-    indexByKey.set(merged[i].canonical_key, i);
-  }
+  const cap = Math.max(1, maxEvents),
+    merged = [...prev];
+  const idx = new Map<string, number>(merged.map((e, i) => [e.canonical_key, i]));
   for (const ev of incoming) {
-    const existingIdx = indexByKey.get(ev.canonical_key);
-    if (existingIdx !== undefined) {
-      merged[existingIdx] = ev;
-    } else {
-      indexByKey.set(ev.canonical_key, merged.length);
+    const pos = idx.get(ev.canonical_key);
+    if (pos !== undefined) merged[pos] = ev;
+    else {
+      idx.set(ev.canonical_key, merged.length);
       merged.push(ev);
     }
   }
-  if (merged.length <= cap) return merged;
-  return merged.slice(merged.length - cap);
+  return merged.length <= cap ? merged : merged.slice(merged.length - cap);
 }
 
-export function sameJsonValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  return JSON.stringify(a) === JSON.stringify(b);
+export const sameJsonValue = (a: unknown, b: unknown): boolean =>
+  a === b || JSON.stringify(a) === JSON.stringify(b);
+
+function prevFor(state: AgentEventsLoadState, address: string): AgentEventsViewData | null {
+  if (
+    (state.kind === "ready" || state.kind === "loading" || state.kind === "error") &&
+    state.address === address
+  ) {
+    return state.kind === "ready" ? state.data : state.previous;
+  }
+  return null;
 }
 
 export function reduceAgentEvents(
@@ -89,68 +86,42 @@ export function reduceAgentEvents(
   switch (action.type) {
     case "cleared":
       return { kind: "idle" };
-    case "selected": {
-      if (state.kind === "ready" && state.address === action.address) {
-        return state;
-      }
-      const sameTarget =
-        (state.kind === "loading" || state.kind === "error") &&
-        state.address === action.address;
-      const previous = sameTarget ? state.previous : null;
-      return { kind: "loading", address: action.address, previous };
-    }
+    case "selected":
+      if (state.kind === "ready" && state.address === action.address) return state;
+      return {
+        kind: "loading",
+        address: action.address,
+        previous:
+          (state.kind === "loading" || state.kind === "error") && state.address === action.address
+            ? state.previous
+            : null,
+      };
     case "fetch_succeeded": {
-      if (action.report.address !== action.address) {
-        return state;
-      }
-      const prevData =
-        (state.kind === "ready" ||
-          state.kind === "loading" ||
-          state.kind === "error") &&
-        state.address === action.address
-          ? state.kind === "ready"
-            ? state.data
-            : state.previous
-          : null;
-      const maxEvents = action.maxEvents ?? MAX_RETAINED_AGENT_EVENTS;
-      const replaceWindow =
-        action.requestedAfterKey === null ||
-        action.report.cursor_reset ||
-        prevData === null;
+      if (action.report.address !== action.address) return state;
+      const prev = prevFor(state, action.address);
+      const replace = action.requestedAfterKey === null || action.report.cursor_reset || !prev;
       const nextEvents = mergeFusedEvents(
-        replaceWindow ? [] : prevData.events,
+        replace ? [] : prev.events,
         action.report.events,
-        maxEvents,
+        action.maxEvents ?? MAX_RETAINED_AGENT_EVENTS,
       );
       const nextLatestKey =
-        action.report.latest_key !== null
-          ? action.report.latest_key
-          : replaceWindow
-            ? null
-            : (prevData?.latest_key ?? null);
-      const cursorResetCount =
-        (prevData?.cursorResetCount ?? 0) + (action.report.cursor_reset ? 1 : 0);
-      const lastCursorResetAtMs = action.report.cursor_reset
-        ? action.nowMs
-        : (prevData?.lastCursorResetAtMs ?? null);
-
+        action.report.latest_key ?? (replace ? null : (prev?.latest_key ?? null));
       if (
         state.kind === "ready" &&
-        prevData !== null &&
+        prev &&
         !action.report.cursor_reset &&
-        action.report.events.length === 0 &&
-        nextLatestKey === prevData.latest_key &&
-        action.report.fidelity === prevData.fidelity &&
-        action.report.engine === prevData.engine &&
-        action.report.truncated === prevData.truncated &&
-        action.nowMs - prevData.refreshedAtMs < 15_000 &&
-        sameJsonValue(prevData.summary, action.report.summary) &&
-        sameJsonValue(prevData.process_tree, action.report.process_tree) &&
-        sameJsonValue(prevData.session, action.report.session)
-      ) {
+        !action.report.events.length &&
+        nextLatestKey === prev.latest_key &&
+        action.report.fidelity === prev.fidelity &&
+        action.report.engine === prev.engine &&
+        action.report.truncated === prev.truncated &&
+        action.nowMs - prev.refreshedAtMs < 15_000 &&
+        sameJsonValue(prev.summary, action.report.summary) &&
+        sameJsonValue(prev.process_tree, action.report.process_tree) &&
+        sameJsonValue(prev.session, action.report.session)
+      )
         return state;
-      }
-
       return {
         kind: "ready",
         address: action.address,
@@ -164,51 +135,26 @@ export function reduceAgentEvents(
           latest_key: nextLatestKey,
           events: nextEvents,
           truncated: action.report.truncated,
-          cursorResetCount,
-          lastCursorResetAtMs,
+          cursorResetCount: (prev?.cursorResetCount ?? 0) + (action.report.cursor_reset ? 1 : 0),
+          lastCursorResetAtMs: action.report.cursor_reset
+            ? action.nowMs
+            : (prev?.lastCursorResetAtMs ?? null),
           refreshedAtMs: action.nowMs,
         },
       };
     }
     case "fetch_failed": {
-      if (action.error.kind === "unauthorized") {
-        return {
-          kind: "unauthorized",
-          address: action.address,
-          message: action.error.message,
-        };
-      }
-      if (
-        action.error.kind === "forbidden_external" ||
-        action.error.kind === "forbidden_origin"
-      ) {
-        return {
-          kind: "forbidden_external",
-          address: action.address,
-          message: action.error.message,
-        };
-      }
-      if (action.error.kind === "not_found") {
-        return {
-          kind: "not_found",
-          address: action.address,
-          message: action.error.message,
-        };
-      }
-      const samePrevious =
-        (state.kind === "ready" ||
-          state.kind === "loading" ||
-          state.kind === "error") &&
-        state.address === action.address
-          ? state.kind === "ready"
-            ? state.data
-            : state.previous
-          : null;
+      const { kind, message } = action.error;
+      if (kind === "unauthorized")
+        return { kind: "unauthorized", address: action.address, message };
+      if (kind === "forbidden_external" || kind === "forbidden_origin")
+        return { kind: "forbidden_external", address: action.address, message };
+      if (kind === "not_found") return { kind: "not_found", address: action.address, message };
       return {
         kind: "error",
         address: action.address,
-        message: action.error.message,
-        previous: samePrevious,
+        message,
+        previous: prevFor(state, action.address),
       };
     }
   }
@@ -219,16 +165,12 @@ export function eventsDataFromState(
   selectedAddress: string | null,
 ): AgentEventsViewData | null {
   if (selectedAddress === null) return null;
-  if (state.kind === "ready") {
-    return state.address === selectedAddress &&
-      state.data.address === selectedAddress
+  if (state.kind === "ready")
+    return state.address === selectedAddress && state.data.address === selectedAddress
       ? state.data
       : null;
-  }
   if (state.kind === "loading" || state.kind === "error") {
-    return state.address === selectedAddress &&
-      state.previous !== null &&
-      state.previous.address === selectedAddress
+    return state.address === selectedAddress && state.previous?.address === selectedAddress
       ? state.previous
       : null;
   }

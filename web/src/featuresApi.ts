@@ -68,16 +68,6 @@ export function visibleTruthRead(
   return keyed.missionId === missionId ? keyed.read : null;
 }
 
-/** Whether the slot holds a settled read (loaded or unavailable) for
- * `missionId`. A peek-hydrated loaded read is settled immediately; a fetch
- * still in flight leaves `read` null and reports false. */
-export function keyedTruthSettled(
-  keyed: KeyedTruthRead,
-  missionId: number | null,
-): boolean {
-  return keyed.missionId === missionId && keyed.read !== null;
-}
-
 /** GET /api/features/truth (read-only enrichment for `#/features`): the
  * map keeps rendering without it, and says why it is missing. An abort is
  * rethrown, not a reason. */
@@ -87,7 +77,10 @@ export async function readFeatureTruth(
   read: typeof readApi = readApi,
 ): Promise<TruthRead> {
   try {
-    return { kind: "loaded", truth: await read(truthUrl({ mission }), signal, parseFeatureTruthResponse) };
+    return {
+      kind: "loaded",
+      truth: await read(truthUrl({ mission }), signal, parseFeatureTruthResponse),
+    };
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
     return { kind: "unavailable", reason: cause instanceof Error ? cause.message : String(cause) };

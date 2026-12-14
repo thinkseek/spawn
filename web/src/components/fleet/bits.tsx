@@ -1,12 +1,14 @@
-import { Hourglass, ListChecks, Sparkles, Wrench } from "lucide-react";
-import type { ReactNode } from "react";
+import { Check, Copy, Hourglass, ListChecks, Sparkles, Wrench } from "lucide-react";
+import { useState, type ReactNode } from "react";
 
+import { copyText } from "../../clipboard";
+import { principalWords } from "../../commands";
 import type { FleetAgent, FleetState, Role } from "../../fleet";
 import { ROLE_LABEL, jobsText, judgeKind, onOwnJob, percent, sessionState } from "../../fleet";
 import { currentToolText } from "../../home";
 import type { StatusWords } from "../../agentStatus";
 import { StateBadge, StateDot } from "../StateDot";
-import { cx, tr, useLocale } from "../ui";
+import { FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 /** Who decided a state. Jev (the model) is violet; the rules are neutral. */
 export function JudgeBadge({
@@ -256,4 +258,65 @@ export function DoingIcon({ now, size = 12 }: { now: { tool: boolean; job: boole
   if (now.tool) return <Wrench size={size} className="shrink-0 text-success" />;
   if (now.job) return <Hourglass size={size} className="shrink-0 text-success" />;
   return null;
+}
+
+export function PrincipalBadge({ principal }: { principal: string }) {
+  const { locale } = useLocale();
+  const cls =
+    principal === "human"
+      ? "bg-wait-tint text-warning ring-warning/30"
+      : principal === "spawn_supervisor"
+        ? "bg-foreground/[0.07] text-foreground ring-border-strong"
+        : "bg-muted text-muted-foreground ring-surface-border";
+  return (
+    <span
+      title={principal}
+      className={cx(
+        "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
+        cls,
+      )}
+    >
+      {principalWords(principal, locale)}
+    </span>
+  );
+}
+
+export function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string }) {
+  const { locale } = useLocale();
+  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
+  const ids = [agentId, sessionId].filter(Boolean).join(" ");
+  return (
+    <span className="inline-flex shrink-0 items-center">
+      <button
+        type="button"
+        onClick={() =>
+          void copyText(ids).then((ok) => {
+            setCopied(ok ? "copied" : "failed");
+            window.setTimeout(() => setCopied(null), 1_500);
+          })
+        }
+        title={
+          copied === "failed"
+            ? tr(locale, `复制失败，请手动选择：${ids}`, `Could not copy; select them: ${ids}`)
+            : tr(locale, `复制 ID：${ids}`, `Copy the ids: ${ids}`)
+        }
+        aria-label={tr(locale, "复制 Agent 与会话 ID", "Copy the agent and session ids")}
+        className={cx(
+          "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro text-faint-foreground hover:bg-surface-hover hover:text-foreground",
+          FOCUS_RING,
+        )}
+      >
+        {copied === "copied" ? (
+          <Check size={11} aria-hidden="true" />
+        ) : (
+          <Copy size={11} aria-hidden="true" />
+        )}
+        {copied === "copied" ? (
+          <span>{tr(locale, "已复制", "Copied")}</span>
+        ) : copied === "failed" ? (
+          <span className="text-destructive">{tr(locale, "未复制", "Not copied")}</span>
+        ) : null}
+      </button>
+    </span>
+  );
 }

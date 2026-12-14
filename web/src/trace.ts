@@ -1,24 +1,9 @@
-/* Span derivation for the trace view.
- *
- * The timeline is a flat event list ordered by session_seq. This module pairs
- * start and end events into spans, nests them (command → execution → turn →
- * tool) and pins every remaining event as a point marker on the innermost
- * span that was open when it happened. It is pure — no React, no DOM — so the
- * pairing rules are unit-tested in web/test/trace.test.ts.
- *
- * Pairing runs in session_seq order, which is the order the log committed the
- * events in. Clocks are only used for placement: a span whose end is stamped
- * before its start is drawn zero-length at its start rather than backwards.
- * An end that arrives before its start (two hook processes racing) is held
- * and paired when the start shows up; an end whose start never shows up
- * becomes an orphan span, drawn as a zero-length mark at the end's time. */
-
+// Pure span derivation for the trace view: pairs session_seq-ordered start/end events
+// into nested spans (command → execution → turn → tool) and attaches point markers.
 import type { TimelineEvent } from "./api";
 import { commandHead, commandSummary } from "./commands.ts";
 
 export type SpanKind = "command" | "execution" | "turn" | "tool";
-
-/** open: no end yet, runs to "now". orphan: an end without a start. */
 export type SpanState = "closed" | "open" | "orphan";
 
 export interface TraceMarker {
@@ -32,19 +17,11 @@ export interface Span {
   kind: SpanKind;
   label: string;
   start: number;
-  /** null while the span is open. */
   end: number | null;
   state: SpanState;
   failed: boolean;
-  /** One-word reason shown beside a failed or ended span (cause, error):
-   * a failed tool's is `exit N` or its error's first line. */
   outcome: string | null;
-  /** A tool call's key input, as recorded on its `tool.started` (its
-   * command's first line, its file, its pattern); null on other spans and
-   * on calls recorded before calls carried one. */
   summary: string | null;
-  /** The summary is the call's whole input (`summary_whole` on its
-   * `tool.started`): only such calls fold into a ×N run. */
   summaryWhole: boolean;
   parentId: string | null;
   depth: number;
@@ -56,67 +33,76 @@ export interface Span {
 }
 
 export interface Trace {
-  /** Spans in display order: depth-first, siblings by start time. */
   spans: Span[];
   byId: Map<string, Span>;
-  /** Point events with no span to sit on. */
   markers: TraceMarker[];
-  /** Earliest event time, and the latest of the last event and (when any
-   * span is open) now. */
   start: number;
   end: number;
   openCount: number;
 }
 
+export interface KnownExecution {
+  execution_id: string;
+  engine: string | null;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  cause: string | null;
+  restart_of?: string | null;
+}
+
+export interface RestartLink {
+  of: string | null;
+  by: string | null;
+}
+export interface KnownCommand {
+  principal: string;
+  action: string;
+  text: string | null;
+}
+export interface SpanRow {
+  span: Span;
+  run: Span[];
+  unfolded: boolean;
+}
+
 const FAILURE = /fail|error|lost|crash|conflict/i;
 
-function field(detail: unknown, key: string): unknown {
-  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-    return (detail as Record<string, unknown>)[key];
-  }
-  return undefined;
-}
+const field = (detail: unknown, key: string): unknown =>
+  detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)[key]
+    : undefined;
 
 function text(detail: unknown, key: string): string | null {
   const value = field(detail, key);
   if (typeof value === "string" && value !== "") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  return null;
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : null;
 }
 
-/** Does this point event mean something went wrong? */
-export function isFailureEvent(event: TimelineEvent): boolean {
-  if (FAILURE.test(event.event_name)) return true;
-  if (event.event_name === "execution.ended") {
-    return text(event.detail, "cause") === "lost";
-  }
-  return false;
-}
+export const isFailureEvent = (event: TimelineEvent): boolean =>
+  FAILURE.test(event.event_name) ||
+  (event.event_name === "execution.ended" && text(event.detail, "cause") === "lost");
 
-function compareEvents(a: TimelineEvent, b: TimelineEvent): number {
-  return a.session_seq - b.session_seq || a.event_id - b.event_id;
-}
+const compareEvents = (a: TimelineEvent, b: TimelineEvent): number =>
+  a.session_seq - b.session_seq || a.event_id - b.event_id;
 
-/** A FIFO of unmatched starts or ends per pairing key. */
 class Pending<T> {
   private queues = new Map<string, T[]>();
   push(key: string, value: T) {
-    const queue = this.queues.get(key);
-    if (queue) queue.push(value);
+    const q = this.queues.get(key);
+    if (q) q.push(value);
     else this.queues.set(key, [value]);
   }
   shift(key: string): T | undefined {
-    const queue = this.queues.get(key);
-    const value = queue?.shift();
-    if (queue && queue.length === 0) this.queues.delete(key);
-    return value;
+    const q = this.queues.get(key);
+    const v = q?.shift();
+    if (q && q.length === 0) this.queues.delete(key);
+    return v;
   }
-  /** Remove and return every queued value that matches. */
   drain(match: (value: T) => boolean): T[] {
     const out: T[] = [];
-    for (const [key, queue] of this.queues) {
-      const keep = queue.filter((value) => !match(value));
-      out.push(...queue.filter(match));
+    for (const [key, q] of this.queues) {
+      const keep = q.filter((v) => !match(v));
+      out.push(...q.filter(match));
       if (keep.length === 0) this.queues.delete(key);
       else this.queues.set(key, keep);
     }
@@ -127,76 +113,68 @@ class Pending<T> {
   }
 }
 
-/** An execution as the session's record knows it (api.ts `Execution`):
- * what the trace needs when its window starts after the execution did. */
-export interface KnownExecution {
-  execution_id: string;
-  engine: string | null;
-  started_at_ms: number;
-  ended_at_ms: number | null;
-  cause: string | null;
-  /** The execution of the same session a restart's resume replaced. */
-  restart_of?: string | null;
-}
-
-/** What replaced what among a session's executions: for each one a
- * restart's resume started, the execution it replaced (`of`), and for that
- * one, the execution that replaced it (`by`). */
-export interface RestartLink {
-  of: string | null;
-  by: string | null;
-}
-
 export function restartLinks(executions: readonly KnownExecution[]): Map<string, RestartLink> {
   const links = new Map<string, RestartLink>();
   const at = (id: string) => {
-    const link = links.get(id) ?? { of: null, by: null };
-    links.set(id, link);
+    let link = links.get(id);
+    if (!link) {
+      link = { of: null, by: null };
+      links.set(id, link);
+    }
     return link;
   };
-  for (const execution of executions) {
-    if (!execution.restart_of) continue;
-    at(execution.execution_id).of = execution.restart_of;
-    at(execution.restart_of).by = execution.execution_id;
+  for (const ex of executions) {
+    if (!ex.restart_of) continue;
+    at(ex.execution_id).of = ex.restart_of;
+    at(ex.restart_of).by = ex.execution_id;
   }
   return links;
 }
 
-/** An execution id short enough for a label: its last 8 characters. */
-function shortExecution(id: string): string {
-  return id.length > 12 ? `…${id.slice(-8)}` : id;
-}
+const shortExecution = (id: string): string => (id.length > 12 ? `…${id.slice(-8)}` : id);
 
-/** The words an execution span's label gains from a restart: `restart of
- * …` on the new one, `restarted as …` on the one it replaced. */
 export function restartWords(link: RestartLink | undefined): string | null {
   if (!link) return null;
   const words = [
     link.of ? `restart of ${shortExecution(link.of)}` : null,
     link.by ? `restarted as ${shortExecution(link.by)}` : null,
-  ].filter((word): word is string => word !== null);
+  ].filter((w): w is string => w !== null);
   return words.length > 0 ? words.join(" · ") : null;
 }
 
-/** Spans from a window of a session's events. `executions` (the session's
- * record of them) seeds the span of an execution whose start is before the
- * window, so its turns and tools still sit under it; such an execution's
- * turns are not numbered, as its earlier turns are not in the window. */
-/** A command as the commands endpoint knows it (fleet.ts
- * `CommandRecord`): who sent it, what it is, its text. */
-export interface KnownCommand {
-  principal: string;
-  action: string;
-  text: string | null;
-}
+const makeSpan = (
+  id: string,
+  kind: SpanKind,
+  label: string,
+  start: number,
+  parentId: string | null,
+  executionId: string | null,
+  startEvent: TimelineEvent | null,
+): Span => ({
+  id,
+  kind,
+  label,
+  start,
+  end: null,
+  state: "open",
+  failed: false,
+  outcome: null,
+  summary: null,
+  summaryWhole: false,
+  parentId,
+  depth: 0,
+  childIds: [],
+  executionId,
+  startEvent,
+  endEvent: null,
+  markers: [],
+});
 
 export function deriveTrace(
   input: TimelineEvent[],
   now: number,
   executions: readonly KnownExecution[] = [],
   commands: ReadonlyMap<string, KnownCommand> = new Map(),
-  /** The name of the session's agent (`supervisor`): a person's input
-   * reads `You → supervisor` ([`commandHead`]). None: `You → input`. */
   to: string | null = null,
 ): Trace {
   const events = [...input].sort(compareEvents);
@@ -204,45 +182,34 @@ export function deriveTrace(
   const byId = new Map<string, Span>();
   const sessionMarkers: TraceMarker[] = [];
 
+  const register = (span: Span) => {
+    spans.push(span);
+    byId.set(span.id, span);
+    return span;
+  };
   const open = (
     kind: SpanKind,
     label: string,
     event: TimelineEvent,
     parentId: string | null,
-  ): Span => {
-    const span: Span = {
-      // Keyed on the event that opened it (the end, for an orphan), so the
-      // id survives new events arriving and a selection stays put.
-      id: `${kind}:${event.event_id}`,
-      kind,
-      label,
-      start: event.recorded_at_ms,
-      end: null,
-      state: "open",
-      failed: false,
-      outcome: null,
-      summary: null,
-      summaryWhole: false,
-      parentId,
-      depth: 0,
-      childIds: [],
-      executionId: event.execution_id,
-      startEvent: event,
-      endEvent: null,
-      markers: [],
-    };
-    spans.push(span);
-    byId.set(span.id, span);
-    return span;
-  };
-
+  ): Span =>
+    register(
+      makeSpan(
+        `${kind}:${event.event_id}`,
+        kind,
+        label,
+        event.recorded_at_ms,
+        parentId,
+        event.execution_id,
+        event,
+      ),
+    );
   const close = (span: Span, event: TimelineEvent) => {
     span.end = Math.max(span.start, event.recorded_at_ms);
     span.endEvent = event;
     span.state = "closed";
     applyEnd(span, event);
   };
-
   const orphan = (
     kind: SpanKind,
     label: string,
@@ -258,91 +225,64 @@ export function deriveTrace(
     return span;
   };
 
-  // Per-execution context, as of the current position in the log.
   const executionSpan = new Map<string, Span>();
   const turnCount = new Map<string, number>();
   const openTurns = new Map<string, Span[]>();
-  const execKey = (event: TimelineEvent) => event.execution_id ?? "";
-
+  const execKey = (e: TimelineEvent) => e.execution_id ?? "";
   const commandSpan = new Map<string, Span>();
   const pendingTools = new Pending<Span>();
   const earlyToolEnds = new Pending<TimelineEvent>();
   const pendingCommands = new Pending<Span>();
-  // Each command span's id, for what a key went ahead of.
   const pendingIds = new Map<Span, string>();
   const earlyCommandEnds = new Pending<TimelineEvent>();
   const earlyExecutionEnds = new Map<string, TimelineEvent>();
-
   const currentTurn = (key: string) => openTurns.get(key)?.at(-1) ?? null;
 
-  // Executions that began before the window: seeded from the record.
   const seeded = new Map<string, KnownExecution>();
   const started = new Set(
-    events.filter((event) => event.event_name === "execution.started").map((event) => event.execution_id),
+    events.filter((e) => e.event_name === "execution.started").map((e) => e.execution_id),
   );
-  const inWindow = new Set(events.map((event) => event.execution_id));
-  for (const execution of executions) {
-    const id = execution.execution_id;
+  const inWindow = new Set(events.map((e) => e.execution_id));
+  for (const ex of executions) {
+    const id = ex.execution_id;
     if (started.has(id) || !inWindow.has(id)) continue;
-    const span: Span = {
-      id: `execution:${id}`,
-      kind: "execution",
-      label: execution.engine ? `execution · ${execution.engine}` : "execution",
-      start: execution.started_at_ms,
-      end: null,
-      state: "open",
-      failed: false,
-      outcome: null,
-      summary: null,
-      summaryWhole: false,
-      parentId: null,
-      depth: 0,
-      childIds: [],
-      executionId: id,
-      startEvent: null,
-      endEvent: null,
-      markers: [],
-    };
-    spans.push(span);
-    byId.set(span.id, span);
+    const span = register(
+      makeSpan(
+        `execution:${id}`,
+        "execution",
+        ex.engine ? `execution · ${ex.engine}` : "execution",
+        ex.started_at_ms,
+        null,
+        id,
+        null,
+      ),
+    );
     executionSpan.set(id, span);
-    seeded.set(id, execution);
+    seeded.set(id, ex);
   }
 
-  /** The innermost span open in this event's execution, for a marker. */
-  const innermost = (event: TimelineEvent): Span | null => {
-    const key = execKey(event);
-    const turn = currentTurn(key);
+  const innermost = (e: TimelineEvent): Span | null => {
+    const turn = currentTurn(execKey(e));
     if (turn) return turn;
-    if (event.execution_id) {
-      const execution = executionSpan.get(event.execution_id);
-      if (execution) return execution;
+    if (e.execution_id) {
+      const ex = executionSpan.get(e.execution_id);
+      if (ex) return ex;
     }
-    const commandId = text(event.detail, "command_id");
-    if (commandId) return commandSpan.get(commandId) ?? null;
-    return null;
+    const cid = text(e.detail, "command_id");
+    return cid ? (commandSpan.get(cid) ?? null) : null;
   };
-
-  const mark = (event: TimelineEvent, on: Span | null) => {
-    const marker: TraceMarker = {
-      at: event.recorded_at_ms,
-      event,
-      failed: isFailureEvent(event),
-    };
-    if (on) on.markers.push(marker);
-    else sessionMarkers.push(marker);
+  const mark = (e: TimelineEvent, on: Span | null) => {
+    const m: TraceMarker = { at: e.recorded_at_ms, event: e, failed: isFailureEvent(e) };
+    if (on) on.markers.push(m);
+    else sessionMarkers.push(m);
   };
-
-  const executionParent = (event: TimelineEvent): string | null => {
-    const commandId = text(event.detail, "command_id");
-    return (commandId && commandSpan.get(commandId)?.id) || null;
+  const executionParent = (e: TimelineEvent) => {
+    const cid = text(e.detail, "command_id");
+    return (cid && commandSpan.get(cid)?.id) || null;
   };
-
-  const turnParent = (event: TimelineEvent): string | null =>
-    (event.execution_id && executionSpan.get(event.execution_id)?.id) || null;
-
-  const toolParent = (event: TimelineEvent): string | null =>
-    currentTurn(execKey(event))?.id ?? turnParent(event);
+  const turnParent = (e: TimelineEvent) =>
+    (e.execution_id && executionSpan.get(e.execution_id)?.id) || null;
+  const toolParent = (e: TimelineEvent) => currentTurn(execKey(e))?.id ?? turnParent(e);
 
   for (const event of events) {
     const key = execKey(event);
@@ -350,19 +290,20 @@ export function deriveTrace(
       case "command.accepted": {
         const id = text(event.detail, "command_id");
         if (!id) break;
-        // In words when the commands endpoint knows it (§4.3).
         const known = commands.get(id);
-        const span = open("command", known ? commandHead(known.principal, known.action, to) : `command ${id}`, event, null);
+        const span = open(
+          "command",
+          known ? commandHead(known.principal, known.action, to) : `command ${id}`,
+          event,
+          null,
+        );
         if (known) span.summary = commandSummary(known.action, known.text);
-        // A key never waits for the turn (backlog P1): one sent while inputs
-        // still wait goes ahead of them, and the row says so.
         if (known?.action === "key") {
           const ahead = pendingCommands
             .values()
-            .filter((pending) => commands.get(pendingIds.get(pending) ?? "")?.action === "input").length;
-          if (ahead > 0) {
+            .filter((p) => commands.get(pendingIds.get(p) ?? "")?.action === "input").length;
+          if (ahead > 0)
             span.summary = `${span.summary ?? "key"} · ahead of ${ahead} waiting input${ahead === 1 ? "" : "s"}`;
-          }
         }
         commandSpan.set(id, span);
         pendingIds.set(span, id);
@@ -397,39 +338,32 @@ export function deriveTrace(
         continue;
       }
       case "execution.ended": {
-        // Only the bridge's end is authoritative; the agent's own report of
-        // its exit is a point event on the span.
         if (event.source !== "bridge" || !event.execution_id) break;
         const span = executionSpan.get(event.execution_id);
         if (span && span.state === "open") {
           close(span, event);
-          for (const turn of openTurns.get(key) ?? []) {
-            // A turn cannot outlive its process: it ended with it, unfinished.
-            turn.end = Math.max(turn.start, event.recorded_at_ms);
-            turn.state = "closed";
-            turn.outcome = "unfinished";
-          }
+          const unfinished = (s: Span) => {
+            s.end = Math.max(s.start, event.recorded_at_ms);
+            s.state = "closed";
+            s.outcome = "unfinished";
+          };
+          for (const turn of openTurns.get(key) ?? []) unfinished(turn);
           openTurns.delete(key);
-          // Nor can a tool call: one still open went down with the process.
-          for (const tool of pendingTools.drain(
-            (pending) => pending.executionId === event.execution_id,
-          )) {
-            tool.end = Math.max(tool.start, event.recorded_at_ms);
-            tool.state = "closed";
-            tool.outcome = "unfinished";
-          }
-        } else if (!span) {
-          earlyExecutionEnds.set(event.execution_id, event);
-        } else {
-          mark(event, span);
-        }
+          for (const tool of pendingTools.drain((p) => p.executionId === event.execution_id))
+            unfinished(tool);
+        } else if (!span) earlyExecutionEnds.set(event.execution_id, event);
+        else mark(event, span);
         continue;
       }
       case "message.received": {
         const index = (turnCount.get(key) ?? 0) + 1;
         turnCount.set(key, index);
-        const label = seeded.has(key) ? "turn" : `turn ${index}`;
-        const span = open("turn", label, event, turnParent(event));
+        const span = open(
+          "turn",
+          seeded.has(key) ? "turn" : `turn ${index}`,
+          event,
+          turnParent(event),
+        );
         const turns = openTurns.get(key);
         if (turns) turns.push(span);
         else openTurns.set(key, [span]);
@@ -446,8 +380,12 @@ export function deriveTrace(
       }
       case "tool.started": {
         const id = text(event.detail, "tool_use_id");
-        const name = text(event.detail, "tool_name") ?? "tool";
-        const span = open("tool", name, event, toolParent(event));
+        const span = open(
+          "tool",
+          text(event.detail, "tool_name") ?? "tool",
+          event,
+          toolParent(event),
+        );
         span.summary = text(event.detail, "summary");
         span.summaryWhole = span.summary !== null && field(event.detail, "summary_whole") === true;
         if (!id) continue;
@@ -469,32 +407,20 @@ export function deriveTrace(
     mark(event, innermost(event));
   }
 
-  // A seeded execution the record says ended, with its end outside the
-  // window: closed where the record puts it.
-  for (const [id, execution] of seeded) {
+  for (const [id, ex] of seeded) {
     const span = executionSpan.get(id);
-    if (span && span.state === "open" && execution.ended_at_ms !== null) {
-      span.end = Math.max(span.start, execution.ended_at_ms);
+    if (span && span.state === "open" && ex.ended_at_ms !== null) {
+      span.end = Math.max(span.start, ex.ended_at_ms);
       span.state = "closed";
-      span.outcome = execution.cause;
-      span.failed = execution.cause === "lost";
+      span.outcome = ex.cause;
+      span.failed = ex.cause === "lost";
     }
   }
+  for (const e of earlyToolEnds.values()) orphan("tool", "tool", e, toolParentAt(e, spans));
+  for (const e of earlyCommandEnds.values())
+    orphan("command", `command ${text(e.detail, "command_id") ?? "?"}`, e, null);
+  for (const e of earlyExecutionEnds.values()) orphan("execution", "execution", e, null);
 
-  // Ends whose start never arrived.
-  for (const event of earlyToolEnds.values()) {
-    orphan("tool", "tool", event, toolParentAt(event, spans));
-  }
-  for (const event of earlyCommandEnds.values()) {
-    const id = text(event.detail, "command_id") ?? "?";
-    orphan("command", `command ${id}`, event, null);
-  }
-  for (const event of earlyExecutionEnds.values()) {
-    orphan("execution", "execution", event, null);
-  }
-
-  // A restart links its executions: each span says what it replaced and
-  // what replaced it.
   const restarts = restartLinks(executions);
   for (const span of spans) {
     if (span.kind !== "execution" || !span.executionId) continue;
@@ -502,7 +428,6 @@ export function deriveTrace(
     if (words) span.label = `${span.label} · ${words}`;
   }
 
-  // Tie children to parents, depth, display order.
   const roots: Span[] = [];
   for (const span of spans) {
     const parent = span.parentId ? byId.get(span.parentId) : undefined;
@@ -512,47 +437,42 @@ export function deriveTrace(
       roots.push(span);
     }
   }
-  const byStart = (a: Span, b: Span) =>
-    a.start - b.start || logOrder(a) - logOrder(b);
+  const byStart = (a: Span, b: Span) => a.start - b.start || logOrder(a) - logOrder(b);
   const ordered: Span[] = [];
   const visit = (span: Span, depth: number) => {
     span.depth = depth;
     ordered.push(span);
     const children = span.childIds.map((id) => byId.get(id)!).sort(byStart);
-    span.childIds = children.map((child) => child.id);
-    for (const child of children) visit(child, depth + 1);
+    span.childIds = children.map((c) => c.id);
+    for (const c of children) visit(c, depth + 1);
   };
   for (const root of roots.sort(byStart)) visit(root, 0);
 
   let start = Infinity;
   let end = -Infinity;
-  for (const event of events) {
-    start = Math.min(start, event.recorded_at_ms);
-    end = Math.max(end, event.recorded_at_ms);
+  for (const e of events) {
+    start = Math.min(start, e.recorded_at_ms);
+    end = Math.max(end, e.recorded_at_ms);
   }
-  const openCount = ordered.filter((span) => span.state === "open").length;
+  const openCount = ordered.filter((s) => s.state === "open").length;
   if (openCount > 0) end = Math.max(end, now);
   if (!Number.isFinite(start)) {
     start = now;
     end = now;
   }
-
   return { spans: ordered, byId, markers: sessionMarkers, start, end, openCount };
 }
 
-function logOrder(span: Span): number {
-  return (span.startEvent ?? span.endEvent)?.session_seq ?? 0;
-}
+const logOrder = (span: Span): number => (span.startEvent ?? span.endEvent)?.session_seq ?? 0;
 
-/** For an orphan tool end: the turn of its execution that covers its time. */
 function toolParentAt(event: TimelineEvent, spans: Span[]): string | null {
   let best: Span | null = null;
-  for (const span of spans) {
-    if (span.executionId !== event.execution_id) continue;
-    if (span.kind !== "turn" && span.kind !== "execution") continue;
-    if (span.start > event.recorded_at_ms) continue;
-    if (span.end !== null && span.end < event.recorded_at_ms) continue;
-    if (!best || (best.kind === "execution" && span.kind === "turn")) best = span;
+  for (const s of spans) {
+    if (s.executionId !== event.execution_id || (s.kind !== "turn" && s.kind !== "execution"))
+      continue;
+    if (s.start > event.recorded_at_ms || (s.end !== null && s.end < event.recorded_at_ms))
+      continue;
+    if (!best || (best.kind === "execution" && s.kind === "turn")) best = s;
   }
   return best?.id ?? null;
 }
@@ -582,12 +502,8 @@ function applyEnd(span: Span, event: TimelineEvent) {
   }
 }
 
-/** The span's end for drawing: open spans run to now. */
-export function spanEnd(span: Span, now: number): number {
-  return span.end ?? Math.max(span.start, now);
-}
+export const spanEnd = (span: Span, now: number): number => span.end ?? Math.max(span.start, now);
 
-/** Ancestors and descendants of a span, the chain a hover highlights. */
 export function chainOf(trace: Trace, id: string): Set<string> {
   const chain = new Set<string>();
   let cursor = trace.byId.get(id);
@@ -605,15 +521,13 @@ export function chainOf(trace: Trace, id: string): Set<string> {
   return chain;
 }
 
-/** Every event a span owns: its start, its markers, its end, in log order. */
 export function spanEvents(span: Span): TimelineEvent[] {
-  const events = span.markers.map((marker) => marker.event);
+  const events = span.markers.map((m) => m.event);
   if (span.startEvent) events.push(span.startEvent);
   if (span.endEvent) events.push(span.endEvent);
   return events.sort(compareEvents);
 }
 
-/** Spans visible once collapsed subtrees are hidden. */
 export function visibleSpans(trace: Trace, collapsed: Set<string>): Span[] {
   const out: Span[] = [];
   let hiddenBelow: number | null = null;
@@ -621,21 +535,16 @@ export function visibleSpans(trace: Trace, collapsed: Set<string>): Span[] {
     if (hiddenBelow !== null && span.depth > hiddenBelow) continue;
     hiddenBelow = null;
     out.push(span);
-    if (collapsed.has(span.id) && span.childIds.length > 0) {
-      hiddenBelow = span.depth;
-    }
+    if (collapsed.has(span.id) && span.childIds.length > 0) hiddenBelow = span.depth;
   }
   return out;
 }
 
-/** A failed tool call's outcome in a few words: Bash's "Exit code N" as
- * `exit N`, else the first line of its error. The whole error stays on the
- * event. */
 export function toolOutcome(error: string | null): string {
   const first = error
     ?.split("\n")
-    .map((line) => line.trim())
-    .find((line) => line !== "");
+    .map((l) => l.trim())
+    .find((l) => l !== "");
   if (!first) return "failed";
   const exit = /^(?:Error:\s*)?Exit code (\d+)\b/i.exec(first);
   return exit ? `exit ${exit[1]}` : first;
@@ -644,52 +553,39 @@ export function toolOutcome(error: string | null): string {
 const BASH_CHARS = 80;
 const PATH_TOOLS = new Set(["Edit", "MultiEdit", "Write", "Read", "NotebookEdit"]);
 
-/** A long path as its first directory, an ellipsis and its file:
- * `crates/…/integrate.rs`. A Read's `:120-180` stays on the file. */
 export function shortPath(path: string): string {
-  const parts = path.split("/");
-  const named = parts.filter((part) => part !== "");
+  const named = path.split("/").filter((p) => p !== "");
   if (named.length <= 3) return path;
-  const lead = path.startsWith("/") ? `/${named[0]}` : named[0];
-  return `${lead}/…/${named[named.length - 1]}`;
+  return `${path.startsWith("/") ? `/${named[0]}` : named[0]}/…/${named[named.length - 1]}`;
 }
 
-/** A tool call's key input as its row shows it: a command without what
- * only sets up for it (a leading `cd <dir> &&`, `NAME=value;` and
- * `NAME=value cmd` assignments, a variable that names a program read as
- * that program's name), to its first 80 characters; a file path
- * shortened. The full text is the row's title. */
 export function shortSummary(tool: string, summary: string): string {
   if (PATH_TOOLS.has(tool)) return shortPath(summary);
   if (tool !== "Bash") return summary;
-  const command = commandProper(summary);
-  return command.length > BASH_CHARS ? `${command.slice(0, BASH_CHARS - 1)}…` : command;
+  const cmd = commandProper(summary);
+  return cmd.length > BASH_CHARS ? `${cmd.slice(0, BASH_CHARS - 1)}…` : cmd;
 }
 
-/** `cd <dir>` followed by `&&` or `;`. */
 const LEADING_CD = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-/** The length of a shell word's value at the start of `text`: a quoted
- * string, a `$(…)` (balanced), or a run of non-blanks. */
-function valueLength(text: string): number {
-  if (text.startsWith("$(")) {
+function valueLength(value: string): number {
+  if (value.startsWith("$(")) {
     let depth = 0;
-    for (let index = 0; index < text.length; index += 1) {
-      if (text[index] === "(") depth += 1;
-      else if (text[index] === ")" && (depth -= 1) === 0) return index + 1;
+    for (let i = 0; i < value.length; i += 1) {
+      if (value[i] === "(") depth += 1;
+      else if (value[i] === ")" && (depth -= 1) === 0) return i + 1;
     }
-    return text.length;
+    return value.length;
   }
-  const quote = text[0];
+  const quote = value[0];
   if (quote === '"' || quote === "'") {
-    const close = text.indexOf(quote, 1);
-    return close < 0 ? text.length : close + 1;
+    const close = value.indexOf(quote, 1);
+    return close < 0 ? value.length : close + 1;
   }
-  return /^[^\s;&|]*/.exec(text)?.[0].length ?? 0;
+  return /^[^\s;&|]*/.exec(value)?.[0].length ?? 0;
 }
 
-/** A command with its set-up taken off the front (see [`shortSummary`]). */
 export function commandProper(summary: string): string {
   let rest = summary;
   const programs = new Map<string, string>();
@@ -702,36 +598,41 @@ export function commandProper(summary: string): string {
     const name = NAME.exec(rest);
     if (!name) break;
     const value = rest.slice(name[0].length);
-    const length = valueLength(value);
-    const after = value.slice(length);
-    const separator = /^\s*(?:&&|;)\s*|^\s+/.exec(after);
-    if (!separator || after.slice(separator[0].length) === "") break;
-    const word = value.slice(0, length).replace(/^["']|["']$/g, "");
-    // `B=/path/to/spawn`: `$B` below reads as `spawn`.
-    if (/^[^\s$`]*\/[^\s$`/]+$/.test(word)) programs.set(name[0].slice(0, -1), word.slice(word.lastIndexOf("/") + 1));
-    rest = after.slice(separator[0].length);
+    const len = valueLength(value);
+    const after = value.slice(len);
+    const sep = /^\s*(?:&&|;)\s*|^\s+/.exec(after);
+    if (!sep || after.slice(sep[0].length) === "") break;
+    const word = value.slice(0, len).replace(/^["']|["']$/g, "");
+    if (/^[^\s$`]*\/[^\s$`/]+$/.test(word))
+      programs.set(name[0].slice(0, -1), word.slice(word.lastIndexOf("/") + 1));
+    rest = after.slice(sep[0].length);
   }
   if (rest === "") return summary;
-  return rest.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (whole, variable: string) => programs.get(variable) ?? whole);
+  return rest.replace(
+    /\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g,
+    (whole, v: string) => programs.get(v) ?? whole,
+  );
 }
 
-/** A span's row text: `Bash · cargo test -p spawn-cli` for a tool call
- * with a summary, its label otherwise. */
 export function rowText(span: Span, trace?: Trace, locale: "zh" | "en" = "en"): string {
   const zh = locale === "zh";
   switch (span.kind) {
     case "tool":
-      return span.summary ? `${span.label} · ${shortSummary(span.label, span.summary)}` : span.label;
+      return span.summary
+        ? `${span.label} · ${shortSummary(span.label, span.summary)}`
+        : span.label;
     case "command":
       return span.summary ? `${span.label} · ${span.summary}` : span.label;
     case "turn": {
-      // `turn 3 · 14 tools`: the tools are its children.
       const turn = /^turn(?: (\d+))?$/.exec(span.label);
       const label = zh && turn ? (turn[1] ? `第 ${turn[1]} 轮` : "轮次") : span.label;
       if (!trace) return label;
       const tools = span.childIds.filter((id) => trace.byId.get(id)?.kind === "tool").length;
-      if (tools === 0) return label;
-      return zh ? `${label} · ${tools} 个工具` : `${label} · ${tools} tool${tools === 1 ? "" : "s"}`;
+      return tools === 0
+        ? label
+        : zh
+          ? `${label} · ${tools} 个工具`
+          : `${label} · ${tools} tool${tools === 1 ? "" : "s"}`;
     }
     case "execution": {
       const label = zh ? span.label.replace(/^execution\b/, "执行") : span.label;
@@ -740,84 +641,54 @@ export function rowText(span: Span, trace?: Trace, locale: "zh" | "en" = "en"): 
   }
 }
 
-/** Two tool calls one row can stand for: the same tool with the same
- * whole input, under the same parent, ending the same way. A summary that
- * leaves input out (an Edit's path, a heredoc's first line, a redacted or
- * cut command) does not say two calls are the same, and neither does no
- * summary at all. */
-function sameCall(a: Span, b: Span): boolean {
-  if (a.kind === "command" || b.kind === "command") return sameSender(a, b);
-  return (
-    a.kind === "tool" &&
-    b.kind === "tool" &&
-    a.parentId === b.parentId &&
-    a.label === b.label &&
-    a.summaryWhole &&
-    b.summaryWhole &&
-    a.summary === b.summary &&
-    a.failed === b.failed &&
-    a.outcome === b.outcome &&
-    a.state !== "open" &&
-    b.state !== "open"
-  );
-}
+const sameSender = (a: Span, b: Span): boolean =>
+  a.kind === "command" &&
+  b.kind === "command" &&
+  a.label === b.label &&
+  !a.label.startsWith("command ") &&
+  a.childIds.length === 0 &&
+  b.childIds.length === 0 &&
+  a.state === "closed" &&
+  b.state === "closed" &&
+  a.failed === b.failed;
 
-/** Two commands one row can stand for: the same sender and action (their
- * texts differ, and the run opens to list them), neither running nor
- * having started anything under it, ending the same way. */
-function sameSender(a: Span, b: Span): boolean {
-  return (
-    a.kind === "command" &&
-    b.kind === "command" &&
-    a.label === b.label &&
-    !a.label.startsWith("command ") &&
-    a.childIds.length === 0 &&
-    b.childIds.length === 0 &&
-    a.state === "closed" &&
-    b.state === "closed" &&
-    a.failed === b.failed
-  );
-}
+const sameCall = (a: Span, b: Span): boolean =>
+  a.kind === "command" || b.kind === "command"
+    ? sameSender(a, b)
+    : a.kind === "tool" &&
+      b.kind === "tool" &&
+      a.parentId === b.parentId &&
+      a.label === b.label &&
+      a.summaryWhole &&
+      b.summaryWhole &&
+      a.summary === b.summary &&
+      a.failed === b.failed &&
+      a.outcome === b.outcome &&
+      a.state !== "open" &&
+      b.state !== "open";
 
-/** One visible row: a span, and the run of identical calls it stands for
- * (`run[0]` is the span; a run of one is a plain row). */
-export interface SpanRow {
-  span: Span;
-  run: Span[];
-  /** The run is opened: its calls follow as their own rows. */
-  unfolded: boolean;
-}
-
-/** The visible spans with consecutive identical tool calls folded into one
- * row (`Bash · git status ×6`). A run whose first span id is in `unfolded`
- * keeps its row, then lists each call as its own row. An open call is never
- * folded: it is the one running now. */
 export function foldRuns(spans: Span[], unfolded: Set<string>): SpanRow[] {
   const rows: SpanRow[] = [];
-  for (let index = 0; index < spans.length; ) {
-    const span = spans[index];
-    let next = index + 1;
+  for (let i = 0; i < spans.length; ) {
+    const span = spans[i];
+    let next = i + 1;
     while (next < spans.length && sameCall(span, spans[next])) next += 1;
-    const run = spans.slice(index, next);
+    const run = spans.slice(i, next);
     const open = run.length > 1 && unfolded.has(span.id);
     rows.push({ span, run, unfolded: open });
-    if (open) for (const call of run.slice(1)) rows.push({ span: call, run: [call], unfolded: false });
-    index = next;
+    if (open)
+      for (const call of run.slice(1)) rows.push({ span: call, run: [call], unfolded: false });
+    i = next;
   }
   return rows;
 }
 
-/** A run's extent: its first start to its last end. */
-export function runEnd(run: Span[], now: number): number {
-  return Math.max(...run.map((span) => spanEnd(span, now)));
-}
+export const runEnd = (run: Span[], now: number): number =>
+  Math.max(...run.map((s) => spanEnd(s, now)));
 
-/** The last `count` tool rows of a stretch of a session's events, oldest
- * first, identical calls folded (×N): what the agent page lists as its
- * latest tool calls. */
 export function recentToolRows(events: TimelineEvent[], now: number, count = 8): SpanRow[] {
   const tools = deriveTrace(events, now)
-    .spans.filter((span) => span.kind === "tool")
+    .spans.filter((s) => s.kind === "tool")
     .sort((a, b) => a.start - b.start || logOrder(a) - logOrder(b));
   return foldRuns(tools, new Set()).slice(-count);
 }

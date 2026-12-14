@@ -1,30 +1,19 @@
 import {
   isRecord,
-  readObject as object,
+  readObject as obj,
   readList as list,
   readText as text,
-  readOptionalText as optionalText,
-  readNumber as number,
-  readOptionalNumber as optionalNumber,
+  readOptionalText as optText,
+  readNumber as num,
+  readOptionalNumber as optNum,
   readBool as bool,
   readStrings as strings,
   readNumbers as numbers,
 } from "./wire.ts";
-// Read model of the Feature map page: what a mission's capabilities are and
-// how far each has got (`/api/features`, spawn serve's feature_map module).
-// Every field is normalized, so a server that omits one renders an empty
-// value instead of crashing the page.
-//
-// The page never derives a state of its own: the server computes it from
-// Spawn's records, and the four booleans stay separate here. A live
-// capability that nobody verified is shown live with "never verified"
-// beside it, not quietly as verified.
 
 export const STATES = ["planned", "implemented", "verified", "live"] as const;
 export type FeatureState = (typeof STATES)[number];
 
-/** Canonical single-truth verification verdict per node (closed ADT matching
- * `serve::feature_map::chain_proof::FeatureTruth`). */
 export const FEATURE_TRUTH_KINDS = [
   "undefined",
   "unproven",
@@ -34,9 +23,6 @@ export const FEATURE_TRUTH_KINDS = [
 ] as const;
 export type FeatureTruthKind = (typeof FEATURE_TRUTH_KINDS)[number];
 
-/** Why a defined feature is not proven yet (`serve::feature_map::chain_proof::EvidenceGap`).
- *  One kind per missing-evidence cause, so the card names the gap and the next
- *  step instead of rendering every absence the same way. */
 export const EVIDENCE_GAPS = [
   "missing_signature",
   "stale_signature",
@@ -70,9 +56,6 @@ export interface SingleTruthCounts {
   unverified_live_drift: number;
 }
 
-/** Where a capability sits in the work, apart from how far its evidence got
- * (`FeatureState`): a task in flight, verified and clear, or still wanting
- * verification or work. */
 export const ITERATIONS = ["iterating", "stable", "pending"] as const;
 export type FeatureIteration = (typeof ITERATIONS)[number];
 
@@ -105,9 +88,6 @@ export interface FeatureRelation {
   label: string | null;
 }
 
-/** One closed root intent clause anchoring a mission's feature map
- * (`serve::feature_coverage::IntentClause`). A capability names the
- * clauses it serves in `derives_from`. */
 export interface IntentClause {
   id: string;
   statement: string;
@@ -115,12 +95,7 @@ export interface IntentClause {
   counterexamples: string[];
 }
 
-/** The feature map's root-intent selection: every capability, or the ones
- * deriving from one clause. */
 export type IntentFilter = { kind: "all" } | { kind: "clause"; clause_id: string };
-
-/** What one root intent clause currently covers: the capabilities derived
- * from it and how far their single-truth verdicts got. */
 export interface IntentClauseSummary {
   total: number;
   verified: number;
@@ -138,7 +113,6 @@ export interface FeatureMissionGraph {
 
 export interface StateInfo {
   label: string;
-  /** What the state proves, in one line. */
   blurb: string;
   badge: string;
   dot: string;
@@ -180,7 +154,8 @@ export const TRUTH_INFO: Record<FeatureTruthKind, StateInfo> = {
   },
   unproven: {
     label: "Unproven",
-    blurb: "Verification spec exists, but lacks a cryptographically verified chain or proven dependencies",
+    blurb:
+      "Verification spec exists, but lacks a cryptographically verified chain or proven dependencies",
     badge: "bg-wait-tint text-warning ring-warning/30",
     dot: "bg-wait-mark",
   },
@@ -198,7 +173,8 @@ export const TRUTH_INFO: Record<FeatureTruthKind, StateInfo> = {
   },
   unverified_live_drift: {
     label: "Live without proof",
-    blurb: "Live deployment claims this feature without a cryptographic verification proof; this is missing evidence, not a runtime failure",
+    blurb:
+      "Live deployment claims this feature without a cryptographic verification proof; this is missing evidence, not a runtime failure",
     badge: "bg-wait-tint text-warning ring-warning/30",
     dot: "bg-wait-mark",
   },
@@ -209,9 +185,7 @@ export interface FeatureSource {
   ref: string;
   url: string | null;
   title: string | null;
-  /** A record Spawn holds, not an external link. */
   native: boolean;
-  /** The native record is present (an external source is never linked). */
   linked: boolean;
 }
 
@@ -249,7 +223,6 @@ export interface FeatureLanding {
   event: number | null;
   commit: string | null;
   base: string | null;
-  /** The pull request a `main_commit` landing merged, when its subject names one. */
   pr: number | null;
 }
 
@@ -315,7 +288,6 @@ export interface FeatureEvidence {
   newest_landing_at_ms: number | null;
 }
 
-/** A deploy version as release evidence names it: event, commit, time. */
 export interface EvidenceDeploy {
   event: number | null;
   head: string | null;
@@ -330,7 +302,6 @@ export const BASELINE_TTL_STATES = [
 ] as const;
 export type BaselineTtlState = (typeof BASELINE_TTL_STATES)[number];
 
-/** The task-line baseline in force, signed by a trusted verifier or not. */
 export interface EvidenceBaseline {
   commit: string;
   signed: boolean;
@@ -350,8 +321,6 @@ export interface FeatureVerificationEvidence {
   source: string;
 }
 
-/** Attributable per-feature or mission online runtime observation: missing or
- *  expired observations stay strictly `unknown`, never inferred as a failure. */
 export interface FeatureRuntimeEvidence {
   state: "unknown" | "red" | "healthy";
   source: string;
@@ -373,8 +342,6 @@ export interface FeatureRuntimeEvidence {
   unobserved_features?: number;
 }
 
-/** The four evidence kinds kept apart on one feature: deploy version,
- *  task-line baseline, verification with its source, and runtime. */
 export interface FeatureReleaseEvidence {
   deploy: EvidenceDeploy | null;
   baseline: EvidenceBaseline | null;
@@ -382,8 +349,6 @@ export interface FeatureReleaseEvidence {
   runtime: FeatureRuntimeEvidence;
 }
 
-/** A mission's release evidence: the same four kinds, with verification
- *  counts instead of one feature's commit. */
 export interface MissionReleaseEvidence {
   deploy: EvidenceDeploy | null;
   baseline: EvidenceBaseline | null;
@@ -396,29 +361,21 @@ export interface MissionReleaseEvidence {
   runtime: FeatureRuntimeEvidence;
 }
 
-/** An objective's key algebraic-data-type details: a summary, the types it
- * introduces and the invariants the work must preserve. */
 export interface ObjectiveAdtContract {
   summary: string;
   types: string[];
   invariants: string[];
 }
 
-/** A server's `adt_contract`, or null when it is absent or malformed: a
- * contract without a summary is no contract, so it fails closed. */
 export function normalizeAdtContract(value: unknown): ObjectiveAdtContract | null {
   if (!isRecord(value)) return null;
-  const summary = optionalText(value.summary)?.trim();
+  const summary = optText(value.summary)?.trim();
   if (!summary) return null;
   const entries = (items: unknown) =>
     strings(items)
-      .map((item) => item.trim())
-      .filter((item) => item !== "");
-  return {
-    summary,
-    types: entries(value.types),
-    invariants: entries(value.invariants),
-  };
+      .map((s) => s.trim())
+      .filter(Boolean);
+  return { summary, types: entries(value.types), invariants: entries(value.invariants) };
 }
 
 export interface FeatureObjective {
@@ -436,7 +393,6 @@ export const BACKLOG_MODES = [
   "none",
 ] as const;
 export type BacklogMode = (typeof BACKLOG_MODES)[number];
-
 export type FeatureLocale = "zh" | "en";
 
 export interface FeatureMapI18n {
@@ -457,13 +413,9 @@ export interface Feature {
   tags: string[];
   files: string[];
   relations: FeatureRelation[];
-  /** Root intent clause ids this capability derives from (Rule ①). */
   derives_from: string[];
   state: FeatureState;
-  /** Where the work sits, apart from `state`: iterating, stable, or pending. */
   iteration: FeatureIteration;
-  /** Whether a landing exists: planned is its negation, not a fact of its
-   * own (the server still writes `planned` for older readers). */
   implemented: boolean;
   verified: boolean;
   live: boolean;
@@ -477,7 +429,6 @@ export interface Feature {
   blocked: FeatureBlocker | null;
   gaps: FeatureGap[];
   evidence: FeatureEvidence;
-  /** The four evidence kinds, kept apart from the closed single-truth verdict. */
   release_evidence: FeatureReleaseEvidence;
   single_truth: FeatureTruth;
 }
@@ -506,20 +457,12 @@ export interface FeatureMission {
   backlog: string | null;
   backlog_mode: BacklogMode | null;
   backlog_configured_path: string | null;
-  /** Why the backlog could not be read, or null: without it the map is empty. */
   backlog_error: string | null;
   source: FeatureSource | null;
   mapping: FeatureMapping;
-  /** Root intent clauses of the mission's registry (Rule ①); empty for a
-   * plain mapping, the objectives fallback, or a legacy server. */
   intent: IntentClause[];
-  /** Whether this mission maps a readable code feature registry and therefore
-   *  has a `/api/features/truth?mission=<id>` target. `false` for non-code
-   *  objectives-only missions (e.g. Mission #2 Media). Older servers omit the
-   *  field; the normalizer defaults it to `true` (legacy fetch behaviour). */
   truth_supported: boolean;
   blocker: FeatureBlocker | null;
-  /** Deploy version, baseline, verification counts and runtime, kept apart. */
   release_evidence: MissionReleaseEvidence;
   counts: {
     features: number;
@@ -540,18 +483,11 @@ export interface FeatureMap {
   generated_at_ms: number;
   deploy: FeatureDeploy | null;
   live_anchor: FeatureDeploy | null;
-  /** The commit the backend's feature data is bound to (release landings head
-   *  or newest successful deploy head); null when the host knows no build. */
   server_build_head: string | null;
   missions: FeatureMission[];
   i18n: FeatureMapI18n | null;
 }
 
-/** Closed discriminated model of one mission's feature-map contract. The
- *  discriminator is the server's `truth_supported` flag: a code-registry
- *  mission has dependency truth to fetch; a non-code mission (objectives-only,
- *  like the Media board) has none and the view must not call the truth route
- *  (which answers 400 `no_features_registry`). */
 export type MissionFeatureModel =
   | {
       kind: "code-registry";
@@ -559,714 +495,551 @@ export type MissionFeatureModel =
       truthSupported: true;
       mappingKind: FeatureMapping["kind"];
     }
-  | {
-      kind: "non-code";
-      missionId: number;
-      truthSupported: false;
-      mappingKind: "objectives";
-    };
+  | { kind: "non-code"; missionId: number; truthSupported: false; mappingKind: "objectives" };
 
-/** Project a normalized mission into the closed {@link MissionFeatureModel}.
- *  A missing/legacy `truth_supported` (older server) is treated as supported
- *  so the pre-existing truth fetch keeps working. */
 export function missionFeatureModel(
   mission: Pick<FeatureMission, "id" | "truth_supported" | "mapping"> | null,
 ): MissionFeatureModel | null {
   if (!mission) return null;
-  if (mission.truth_supported === false) {
-    return { kind: "non-code", missionId: mission.id, truthSupported: false, mappingKind: "objectives" };
-  }
-  return {
-    kind: "code-registry",
-    missionId: mission.id,
-    truthSupported: true,
-    mappingKind: mission.mapping.kind,
-  };
+  return mission.truth_supported === false
+    ? { kind: "non-code", missionId: mission.id, truthSupported: false, mappingKind: "objectives" }
+    : {
+        kind: "code-registry",
+        missionId: mission.id,
+        truthSupported: true,
+        mappingKind: mission.mapping.kind,
+      };
 }
 
-/** Whether the `/api/features/truth` enrichment may be fetched for a mission. */
 export function missionTruthSupported(
   mission: Pick<FeatureMission, "truth_supported"> | null,
 ): boolean {
   return mission?.truth_supported !== false;
 }
 
-function stateOf(value: unknown): FeatureState {
-  return STATES.includes(value as FeatureState) ? (value as FeatureState) : "planned";
-}
+const pick = <T extends string>(allowed: readonly T[], v: unknown, fallback: T): T =>
+  allowed.includes(v as T) ? (v as T) : fallback;
 
-/** The server's iteration, or pending when a reader predates the field: a
- * capability is never shown as stable without the server saying so. */
-function iterationOf(value: unknown): FeatureIteration {
-  return ITERATIONS.includes(value as FeatureIteration) ? (value as FeatureIteration) : "pending";
-}
-
-function featureKindOf(value: unknown): FeatureKind {
-  return FEATURE_KINDS.includes(value as FeatureKind) ? (value as FeatureKind) : "capability";
-}
+const pickNull = <T extends string>(allowed: readonly T[], v: unknown): T | null =>
+  allowed.includes(v as T) ? (v as T) : null;
 
 function normalizeRelation(value: unknown): FeatureRelation | null {
-  const raw = object(value);
-  const kind = raw.kind;
-  const target = optionalText(raw.target);
-  if (!RELATION_KINDS.includes(kind as RelationKind) || target === null) return null;
-  return {
-    kind: kind as RelationKind,
-    target,
-    label: optionalText(raw.label),
-  };
+  const r = obj(value);
+  const kind = pickNull(RELATION_KINDS, r.kind);
+  const target = optText(r.target);
+  return kind && target !== null ? { kind, target, label: optText(r.label) } : null;
 }
 
-/** A root intent clause, or null when it names no id or statement: a
- * malformed clause is dropped rather than rendered as an empty row. */
 function normalizeIntentClause(value: unknown): IntentClause | null {
-  const raw = object(value);
-  const id = optionalText(raw.id);
-  const statement = optionalText(raw.statement);
-  if (id === null || statement === null) return null;
-  return {
-    id,
-    statement,
-    examples: strings(raw.examples),
-    counterexamples: strings(raw.counterexamples),
-  };
+  const r = obj(value);
+  const id = optText(r.id);
+  const statement = optText(r.statement);
+  return id !== null && statement !== null
+    ? { id, statement, examples: strings(r.examples), counterexamples: strings(r.counterexamples) }
+    : null;
 }
 
 export function emptySingleTruthCounts(): SingleTruthCounts {
-  return {
-    undefined: 0,
-    unproven: 0,
-    verified: 0,
-    live: 0,
-    unverified_live_drift: 0,
-  };
+  return { undefined: 0, unproven: 0, verified: 0, live: 0, unverified_live_drift: 0 };
 }
 
 export function countSingleTruth(
   features: ReadonlyArray<Pick<Feature, "single_truth">>,
 ): SingleTruthCounts {
-  const result = emptySingleTruthCounts();
-  for (const feature of features) {
-    result[feature.single_truth.kind] += 1;
-  }
-  return result;
+  const out = emptySingleTruthCounts();
+  for (const f of features) out[f.single_truth.kind] += 1;
+  return out;
 }
 
 function normalizeSingleTruthCounts(
   rawCounts: unknown,
   features: ReadonlyArray<Pick<Feature, "single_truth">>,
 ): SingleTruthCounts {
-  if (isRecord(rawCounts)) {
-    const raw = object(rawCounts);
-    return {
-      undefined: number(raw.undefined),
-      unproven: number(raw.unproven),
-      verified: number(raw.verified),
-      live: number(raw.live),
-      unverified_live_drift: number(raw.unverified_live_drift),
-    };
-  }
-  return countSingleTruth(features);
+  if (!isRecord(rawCounts)) return countSingleTruth(features);
+  const r = obj(rawCounts);
+  return {
+    undefined: num(r.undefined),
+    unproven: num(r.unproven),
+    verified: num(r.verified),
+    live: num(r.live),
+    unverified_live_drift: num(r.unverified_live_drift),
+  };
 }
 
 function normalizeMissionGraph(
   value: unknown,
   features: ReadonlyArray<Pick<Feature, "single_truth">> = [],
 ): FeatureMissionGraph {
-  const raw = object(value);
-  const sharedRaw = object(raw.shared_files);
+  const r = obj(value);
   const shared_files: Record<string, string[]> = {};
-  for (const [file, owners] of Object.entries(sharedRaw)) {
-    const ownerIds = strings(owners);
-    if (file !== "" && ownerIds.length > 0) {
-      shared_files[file] = ownerIds;
-    }
+  for (const [file, owners] of Object.entries(obj(r.shared_files))) {
+    const ids = strings(owners);
+    if (file && ids.length > 0) shared_files[file] = ids;
   }
   return {
-    relations_total: number(raw.relations_total),
-    files_indexed: number(raw.files_indexed),
+    relations_total: num(r.relations_total),
+    files_indexed: num(r.files_indexed),
     shared_files,
-    hierarchy_roots: strings(raw.hierarchy_roots),
-    single_truth_counts: normalizeSingleTruthCounts(raw.single_truth_counts, features),
-    single_truth_root_proof_hash: optionalText(raw.single_truth_root_proof_hash),
+    hierarchy_roots: strings(r.hierarchy_roots),
+    single_truth_counts: normalizeSingleTruthCounts(r.single_truth_counts, features),
+    single_truth_root_proof_hash: optText(r.single_truth_root_proof_hash),
   };
 }
 
-function normalizeGate(value: unknown): FeatureGate {
-  const raw = object(value);
-  return {
-    verdict: text(raw.verdict, "unknown"),
-    reason: optionalText(raw.reason),
-    at_ms: optionalNumber(raw.at_ms),
-  };
-}
+const normalizeGate = (v: unknown): FeatureGate => {
+  const r = obj(v);
+  return { verdict: text(r.verdict, "unknown"), reason: optText(r.reason), at_ms: optNum(r.at_ms) };
+};
 
-function normalizeSource(value: unknown): FeatureSource {
-  const raw = object(value);
+const normalizeSource = (v: unknown): FeatureSource => {
+  const r = obj(v);
   return {
-    kind: text(raw.kind, "link"),
-    ref: text(raw.ref),
-    url: optionalText(raw.url),
-    title: optionalText(raw.title),
-    native: bool(raw.native),
-    linked: bool(raw.linked),
+    kind: text(r.kind, "link"),
+    ref: text(r.ref),
+    url: optText(r.url),
+    title: optText(r.title),
+    native: bool(r.native),
+    linked: bool(r.linked),
   };
-}
+};
 
-function normalizeTask(value: unknown): FeatureTask {
-  const raw = object(value);
-  const review = object(raw.review);
+const normalizeTask = (v: unknown): FeatureTask => {
+  const r = obj(v);
+  const rev = obj(r.review);
   return {
-    id: optionalNumber(raw.id),
-    state: text(raw.state, "unknown"),
-    kind: optionalText(raw.kind),
-    agent_id: optionalText(raw.agent_id),
-    session_id: optionalText(raw.session_id),
-    objective: optionalNumber(raw.objective),
-    revisions: number(raw.revisions),
-    candidate: optionalText(raw.candidate),
-    base: optionalText(raw.base),
-    updated_at_ms: optionalNumber(raw.updated_at_ms),
+    id: optNum(r.id),
+    state: text(r.state, "unknown"),
+    kind: optText(r.kind),
+    agent_id: optText(r.agent_id),
+    session_id: optText(r.session_id),
+    objective: optNum(r.objective),
+    revisions: num(r.revisions),
+    candidate: optText(r.candidate),
+    base: optText(r.base),
+    updated_at_ms: optNum(r.updated_at_ms),
     review: {
-      note: optionalText(review.note),
-      accepted: bool(review.accepted),
-      sent_back: bool(review.sent_back),
-      last_gate:
-        review.last_gate === null || review.last_gate === undefined
-          ? null
-          : normalizeGate(review.last_gate),
+      note: optText(rev.note),
+      accepted: bool(rev.accepted),
+      sent_back: bool(rev.sent_back),
+      last_gate: rev.last_gate == null ? null : normalizeGate(rev.last_gate),
     },
-    gates: list(raw.gates).map(normalizeGate),
+    gates: list(r.gates).map(normalizeGate),
   };
-}
+};
 
-function normalizeLanding(value: unknown): FeatureLanding {
-  const raw = object(value);
+const normalizeLanding = (v: unknown): FeatureLanding => {
+  const r = obj(v);
   return {
-    objective: optionalNumber(raw.objective),
-    task: optionalNumber(raw.task),
-    kind: text(raw.kind, "landed"),
-    at_ms: optionalNumber(raw.at_ms),
-    event: optionalNumber(raw.event),
-    commit: optionalText(raw.commit),
-    base: optionalText(raw.base),
-    pr: optionalNumber(raw.pr),
+    objective: optNum(r.objective),
+    task: optNum(r.task),
+    kind: text(r.kind, "landed"),
+    at_ms: optNum(r.at_ms),
+    event: optNum(r.event),
+    commit: optText(r.commit),
+    base: optText(r.base),
+    pr: optNum(r.pr),
   };
-}
+};
 
-function normalizeVerification(value: unknown): FeatureVerification {
-  const raw = object(value);
+const normalizeVerification = (v: unknown): FeatureVerification => {
+  const r = obj(v);
   return {
-    objective: optionalNumber(raw.objective),
-    result: text(raw.result, "none"),
-    by: optionalText(raw.by),
-    how: optionalText(raw.how),
-    at_ms: optionalNumber(raw.at_ms),
-    event: optionalNumber(raw.event),
+    objective: optNum(r.objective),
+    result: text(r.result, "none"),
+    by: optText(r.by),
+    how: optText(r.how),
+    at_ms: optNum(r.at_ms),
+    event: optNum(r.event),
   };
-}
+};
 
-function normalizeDeploy(value: unknown): FeatureDeploy | null {
-  if (value === null || value === undefined) return null;
-  const raw = object(value);
+const normalizeDeploy = (v: unknown): FeatureDeploy | null => {
+  if (v == null) return null;
+  const r = obj(v);
   return {
-    event: optionalNumber(raw.event),
-    at_ms: optionalNumber(raw.at_ms),
-    ok: bool(raw.ok),
-    head: optionalText(raw.head),
-    by: optionalText(raw.by),
-    reason: optionalText(raw.reason),
+    event: optNum(r.event),
+    at_ms: optNum(r.at_ms),
+    ok: bool(r.ok),
+    head: optText(r.head),
+    by: optText(r.by),
+    reason: optText(r.reason),
   };
-}
+};
 
-function normalizeGap(value: unknown): FeatureGap {
-  const raw = object(value);
+const normalizeGap = (v: unknown): FeatureGap => {
+  const r = obj(v);
   return {
-    kind: text(raw.kind, "gap"),
-    objectives: numbers(raw.objectives),
-    detail: optionalText(raw.detail),
+    kind: text(r.kind, "gap"),
+    objectives: numbers(r.objectives),
+    detail: optText(r.detail),
   };
-}
+};
 
-function normalizeBlocker(value: unknown): FeatureBlocker | null {
-  if (value === null || value === undefined) return null;
-  const raw = object(value);
-  const kind = text(raw.kind);
+const normalizeBlocker = (v: unknown): FeatureBlocker | null => {
+  if (v == null) return null;
+  const r = obj(v);
+  const kind = text(r.kind);
   if (!kind) return null;
-  const failures = strings(raw.failures);
+  const failures = strings(r.failures);
   return {
     kind,
-    reason: optionalText(raw.reason),
-    event: optionalNumber(raw.event),
-    at_ms: optionalNumber(raw.at_ms),
-    task: optionalNumber(raw.task),
-    agent_id: optionalText(raw.agent_id),
-    session_id: optionalText(raw.session_id),
-    scenario: optionalText(raw.scenario),
-    since_ms: optionalNumber(raw.since_ms),
-    red_ms: optionalNumber(raw.red_ms),
-    probed_ms: optionalNumber(raw.probed_ms),
-    main: optionalText(raw.main),
-    current_main: optionalText(raw.current_main),
-    stale: bool(raw.stale),
-    failure_count: number(raw.failure_count, failures.length),
+    reason: optText(r.reason),
+    event: optNum(r.event),
+    at_ms: optNum(r.at_ms),
+    task: optNum(r.task),
+    agent_id: optText(r.agent_id),
+    session_id: optText(r.session_id),
+    scenario: optText(r.scenario),
+    since_ms: optNum(r.since_ms),
+    red_ms: optNum(r.red_ms),
+    probed_ms: optNum(r.probed_ms),
+    main: optText(r.main),
+    current_main: optText(r.current_main),
+    stale: bool(r.stale),
+    failure_count: num(r.failure_count, failures.length),
     failures,
   };
-}
+};
 
-function normalizeOwner(value: unknown): FeatureOwner | null {
-  if (value === null || value === undefined) return null;
-  const raw = object(value);
+const normalizeOwner = (v: unknown): FeatureOwner | null => {
+  if (v == null) return null;
+  const r = obj(v);
   return {
-    task: optionalNumber(raw.task),
-    agent_id: optionalText(raw.agent_id),
-    session_id: optionalText(raw.session_id),
-    kind: optionalText(raw.kind),
-    state: text(raw.state, "unknown"),
-    since_ms: optionalNumber(raw.since_ms),
+    task: optNum(r.task),
+    agent_id: optText(r.agent_id),
+    session_id: optText(r.session_id),
+    kind: optText(r.kind),
+    state: text(r.state, "unknown"),
+    since_ms: optNum(r.since_ms),
   };
-}
+};
 
-function normalizeObjective(value: unknown): FeatureObjective {
-  const raw = object(value);
+const normalizeObjective = (v: unknown): FeatureObjective => {
+  const r = obj(v);
   return {
-    id: optionalNumber(raw.id) ?? optionalNumber(raw.objective),
-    title: optionalText(raw.title),
-    status: optionalText(raw.status),
-    adt_contract: normalizeAdtContract(raw.adt_contract),
+    id: optNum(r.id) ?? optNum(r.objective),
+    title: optText(r.title),
+    status: optText(r.status),
+    adt_contract: normalizeAdtContract(r.adt_contract),
   };
-}
-
-function backlogModeOf(value: unknown): BacklogMode | null {
-  return BACKLOG_MODES.includes(value as BacklogMode) ? (value as BacklogMode) : null;
-}
-
-function normalizeI18n(value: unknown): FeatureMapI18n | null {
-  if (value === null || value === undefined || typeof value !== "object") return null;
-  const raw = object(value);
-  return {
-    zh_cached: number(raw.zh_cached),
-    zh_total: number(raw.zh_total),
-    zh_pending: number(raw.zh_pending),
-    translator_configured: bool(raw.translator_configured),
-  };
-}
+};
 
 function normalizeSingleTruth(rawTruth: unknown): FeatureTruth {
-  if (!isRecord(rawTruth)) {
-    return {
-      kind: "unproven",
-      reason: "missing or malformed single_truth payload",
-    };
-  }
+  if (!isRecord(rawTruth))
+    return { kind: "unproven", reason: "missing or malformed single_truth payload" };
   switch (rawTruth.kind) {
     case "undefined":
       return { kind: "undefined" };
     case "unproven": {
       const missing_children = strings(rawTruth.missing_children);
       const unverified_dependencies = strings(rawTruth.unverified_dependencies);
-      const cause = EVIDENCE_GAPS.includes(rawTruth.cause as EvidenceGapKind)
-        ? (rawTruth.cause as EvidenceGapKind)
-        : undefined;
-      const next_step = optionalText(rawTruth.next_step)?.trim() || undefined;
+      const cause = pickNull(EVIDENCE_GAPS, rawTruth.cause) ?? undefined;
+      const next_step = optText(rawTruth.next_step)?.trim() || undefined;
       return {
         kind: "unproven",
         reason: text(rawTruth.reason, "unproven"),
-        ...(missing_children.length > 0 ? { missing_children } : {}),
-        ...(unverified_dependencies.length > 0 ? { unverified_dependencies } : {}),
+        ...(missing_children.length ? { missing_children } : {}),
+        ...(unverified_dependencies.length ? { unverified_dependencies } : {}),
         ...(cause ? { cause } : {}),
         ...(next_step ? { next_step } : {}),
       };
     }
     case "verified": {
-      const commit = optionalText(rawTruth.commit);
-      const proof_hash = optionalText(rawTruth.proof_hash);
-      if (commit && proof_hash) {
-        return { kind: "verified", commit, proof_hash };
-      }
-      return {
-        kind: "unproven",
-        reason: "malformed verified single_truth payload (missing commit or proof_hash)",
-      };
+      const commit = optText(rawTruth.commit);
+      const proof_hash = optText(rawTruth.proof_hash);
+      return commit && proof_hash
+        ? { kind: "verified", commit, proof_hash }
+        : {
+            kind: "unproven",
+            reason: "malformed verified single_truth payload (missing commit or proof_hash)",
+          };
     }
     case "live": {
-      const commit = optionalText(rawTruth.commit);
-      const proof_hash = optionalText(rawTruth.proof_hash);
-      const deploy_event = optionalNumber(rawTruth.deploy_event);
-      if (commit && proof_hash && deploy_event !== null) {
-        return { kind: "live", commit, proof_hash, deploy_event };
-      }
-      return {
-        kind: "unproven",
-        reason: "malformed live single_truth payload (missing commit, proof_hash, or deploy_event)",
-      };
+      const commit = optText(rawTruth.commit);
+      const proof_hash = optText(rawTruth.proof_hash);
+      const deploy_event = optNum(rawTruth.deploy_event);
+      return commit && proof_hash && deploy_event !== null
+        ? { kind: "live", commit, proof_hash, deploy_event }
+        : {
+            kind: "unproven",
+            reason:
+              "malformed live single_truth payload (missing commit, proof_hash, or deploy_event)",
+          };
     }
     case "unverified_live_drift": {
-      const deploy_event = optionalNumber(rawTruth.deploy_event);
-      if (deploy_event === null) {
-        return {
-          kind: "unproven",
-          reason: "malformed unverified_live_drift single_truth payload (missing deploy_event)",
-        };
-      }
-      return {
-        kind: "unverified_live_drift",
-        deploy_event,
-        reason: text(rawTruth.reason, "live deployment lacks cryptographic verification proof"),
-      };
+      const deploy_event = optNum(rawTruth.deploy_event);
+      return deploy_event === null
+        ? {
+            kind: "unproven",
+            reason: "malformed unverified_live_drift single_truth payload (missing deploy_event)",
+          }
+        : {
+            kind: "unverified_live_drift",
+            deploy_event,
+            reason: text(rawTruth.reason, "live deployment lacks cryptographic verification proof"),
+          };
     }
     default:
-      return {
-        kind: "unproven",
-        reason: "unknown single_truth kind",
-      };
+      return { kind: "unproven", reason: "unknown single_truth kind" };
   }
 }
 
-function normalizeEvidenceDeploy(value: unknown): EvidenceDeploy | null {
-  if (!isRecord(value)) return null;
-  return {
-    event: optionalNumber(value.event),
-    head: optionalText(value.head),
-    at_ms: optionalNumber(value.at_ms),
-  };
-}
+const normalizeEvidenceDeploy = (v: unknown): EvidenceDeploy | null =>
+  isRecord(v) ? { event: optNum(v.event), head: optText(v.head), at_ms: optNum(v.at_ms) } : null;
 
-function normalizeEvidenceBaseline(value: unknown): EvidenceBaseline | null {
-  if (!isRecord(value)) return null;
-  const commit = optionalText(value.commit);
+function normalizeEvidenceBaseline(v: unknown): EvidenceBaseline | null {
+  if (!isRecord(v)) return null;
+  const commit = optText(v.commit);
   if (!commit) return null;
-  const ttl_state = BASELINE_TTL_STATES.includes(value.ttl_state as BaselineTtlState)
-    ? (value.ttl_state as BaselineTtlState)
-    : null;
-  const issued_at_ms = optionalNumber(value.issued_at_ms);
-  const expires_at_ms = optionalNumber(value.expires_at_ms);
-  const rollback_grace_until_ms = optionalNumber(value.rollback_grace_until_ms);
-  const stale_reason = optionalText(value.stale_reason);
-  return {
+  const ttl_state = pickNull(BASELINE_TTL_STATES, v.ttl_state);
+  const out: EvidenceBaseline = {
     commit,
-    signed: bool(value.signed),
-    ...(issued_at_ms !== null ? { issued_at_ms } : {}),
-    ...(expires_at_ms !== null ? { expires_at_ms } : {}),
-    at_ms: optionalNumber(value.at_ms),
-    ...(ttl_state !== null ? { ttl_state } : {}),
-    ...(rollback_grace_until_ms !== null ? { rollback_grace_until_ms } : {}),
-    ...(stale_reason !== null ? { stale_reason } : {}),
-    rejected: optionalText(value.rejected),
+    signed: bool(v.signed),
+    at_ms: optNum(v.at_ms),
+    rejected: optText(v.rejected),
   };
+  const issued = optNum(v.issued_at_ms);
+  const expires = optNum(v.expires_at_ms);
+  const grace = optNum(v.rollback_grace_until_ms);
+  const stale = optText(v.stale_reason);
+  if (issued !== null) out.issued_at_ms = issued;
+  if (expires !== null) out.expires_at_ms = expires;
+  if (ttl_state !== null) out.ttl_state = ttl_state;
+  if (grace !== null) out.rollback_grace_until_ms = grace;
+  if (stale !== null) out.stale_reason = stale;
+  return out;
 }
 
 const RUNTIME_STATES = ["unknown", "red", "healthy"] as const;
 const RUNTIME_TARGET_KINDS = ["scenario", "file", "route"] as const;
 
-function normalizeRuntimeEvidence(value: unknown): FeatureRuntimeEvidence {
-  if (!isRecord(value)) return { state: "unknown", source: "none" };
-  const state = RUNTIME_STATES.includes(value.state as FeatureRuntimeEvidence["state"])
-    ? (value.state as FeatureRuntimeEvidence["state"])
-    : "unknown";
-  const target_kind = RUNTIME_TARGET_KINDS.includes(
-    value.target_kind as NonNullable<FeatureRuntimeEvidence["target_kind"]>,
-  )
-    ? (value.target_kind as NonNullable<FeatureRuntimeEvidence["target_kind"]>)
-    : null;
-  const target = optionalText(value.target);
-  const commit = optionalText(value.commit);
-  const detail = optionalText(value.detail);
-  const expires_at_ms = optionalNumber(value.expires_at_ms);
-  const observed_features = optionalNumber(value.observed_features);
-  const healthy_features = optionalNumber(value.healthy_features);
-  const red_features = optionalNumber(value.red_features);
-  const unobserved_features = optionalNumber(value.unobserved_features);
-  return {
-    state,
-    source: text(value.source, "none"),
-    ...(target_kind !== null ? { target_kind } : {}),
-    ...(target !== null ? { target } : {}),
-    ...(commit !== null ? { commit } : {}),
-    ...(optionalText(value.scenario) ? { scenario: optionalText(value.scenario) } : {}),
-    ...(optionalText(value.main) ? { main: optionalText(value.main) } : {}),
-    ...(optionalText(value.current_main) ? { current_main: optionalText(value.current_main) } : {}),
-    ...(optionalNumber(value.at_ms) !== null ? { at_ms: optionalNumber(value.at_ms) } : {}),
-    ...(optionalNumber(value.probed_ms) !== null ? { probed_ms: optionalNumber(value.probed_ms) } : {}),
-    ...(expires_at_ms !== null ? { expires_at_ms } : {}),
-    ...(detail !== null ? { detail } : {}),
-    ...(value.stale === true ? { stale: true } : {}),
-    ...(strings(value.failures).length > 0 ? { failures: strings(value.failures) } : {}),
-    ...(observed_features !== null ? { observed_features } : {}),
-    ...(healthy_features !== null ? { healthy_features } : {}),
-    ...(red_features !== null ? { red_features } : {}),
-    ...(unobserved_features !== null ? { unobserved_features } : {}),
+function normalizeRuntimeEvidence(v: unknown): FeatureRuntimeEvidence {
+  if (!isRecord(v)) return { state: "unknown", source: "none" };
+  const out: FeatureRuntimeEvidence = {
+    state: pick(RUNTIME_STATES, v.state, "unknown"),
+    source: text(v.source, "none"),
   };
+  const tk = pickNull(RUNTIME_TARGET_KINDS, v.target_kind);
+  if (tk !== null) out.target_kind = tk;
+  for (const k of ["target", "commit", "scenario", "main", "current_main", "detail"] as const) {
+    const s = optText(v[k]);
+    if (s !== null) out[k] = s;
+  }
+  for (const k of [
+    "at_ms",
+    "probed_ms",
+    "expires_at_ms",
+    "observed_features",
+    "healthy_features",
+    "red_features",
+    "unobserved_features",
+  ] as const) {
+    const n = optNum(v[k]);
+    if (n !== null) out[k] = n;
+  }
+  if (v.stale === true) out.stale = true;
+  const failures = strings(v.failures);
+  if (failures.length > 0) out.failures = failures;
+  return out;
 }
 
-function normalizeFeatureReleaseEvidence(
-  value: unknown,
-  truth: FeatureTruth,
-): FeatureReleaseEvidence {
-  const raw = object(value);
-  const verification = object(raw.verification);
+function normalizeFeatureReleaseEvidence(v: unknown, truth: FeatureTruth): FeatureReleaseEvidence {
+  const r = obj(v);
+  const ver = obj(r.verification);
   return {
-    deploy: normalizeEvidenceDeploy(raw.deploy),
-    baseline: normalizeEvidenceBaseline(raw.baseline),
+    deploy: normalizeEvidenceDeploy(r.deploy),
+    baseline: normalizeEvidenceBaseline(r.baseline),
     verification: {
-      state: text(verification.state, truth.kind),
-      commit: optionalText(verification.commit),
-      proof_hash: optionalText(verification.proof_hash),
-      source: text(verification.source, "none"),
+      state: text(ver.state, truth.kind),
+      commit: optText(ver.commit),
+      proof_hash: optText(ver.proof_hash),
+      source: text(ver.source, "none"),
     },
-    runtime: normalizeRuntimeEvidence(raw.runtime),
+    runtime: normalizeRuntimeEvidence(r.runtime),
   };
 }
 
-function normalizeMissionReleaseEvidence(value: unknown): MissionReleaseEvidence {
-  const raw = object(value);
-  const verification = object(raw.verification);
+function normalizeMissionReleaseEvidence(v: unknown): MissionReleaseEvidence {
+  const r = obj(v);
+  const ver = obj(r.verification);
   return {
-    deploy: normalizeEvidenceDeploy(raw.deploy),
-    baseline: normalizeEvidenceBaseline(raw.baseline),
+    deploy: normalizeEvidenceDeploy(r.deploy),
+    baseline: normalizeEvidenceBaseline(r.baseline),
     verification: {
-      state: text(verification.state, "unproven"),
-      counts: normalizeSingleTruthCounts(verification.counts, []),
-      root_proof_hash: optionalText(verification.root_proof_hash),
-      source: text(verification.source, "none"),
+      state: text(ver.state, "unproven"),
+      counts: normalizeSingleTruthCounts(ver.counts, []),
+      root_proof_hash: optText(ver.root_proof_hash),
+      source: text(ver.source, "none"),
     },
-    runtime: normalizeRuntimeEvidence(raw.runtime),
+    runtime: normalizeRuntimeEvidence(r.runtime),
   };
 }
 
-function normalizeFeature(value: unknown): Feature {
-  const raw = object(value);
-  const evidence = object(raw.evidence);
-  const state = stateOf(raw.state);
-  const implemented = bool(raw.implemented);
-  const verified = bool(raw.verified);
-  const live = bool(raw.live);
-  const evidenceDeploy = normalizeDeploy(evidence.deploy);
-  const single_truth = normalizeSingleTruth(raw.single_truth);
-  const release_evidence = normalizeFeatureReleaseEvidence(raw.release_evidence, single_truth);
+function normalizeFeature(v: unknown): Feature {
+  const r = obj(v);
+  const ev = obj(r.evidence);
+  const single_truth = normalizeSingleTruth(r.single_truth);
   return {
-    id: text(raw.id),
-    title: text(raw.title, "Untitled capability"),
-    title_zh: optionalText(raw.title_zh),
-    summary: optionalText(raw.summary),
-    summary_zh: optionalText(raw.summary_zh),
-    parent: optionalText(raw.parent),
-    kind: featureKindOf(raw.kind),
-    tags: strings(raw.tags),
-    files: strings(raw.files),
-    relations: list(raw.relations)
+    id: text(r.id),
+    title: text(r.title, "Untitled capability"),
+    title_zh: optText(r.title_zh),
+    summary: optText(r.summary),
+    summary_zh: optText(r.summary_zh),
+    parent: optText(r.parent),
+    kind: pick(FEATURE_KINDS, r.kind, "capability"),
+    tags: strings(r.tags),
+    files: strings(r.files),
+    relations: list(r.relations)
       .map(normalizeRelation)
-      .filter((rel): rel is FeatureRelation => rel !== null),
-    derives_from: strings(raw.derives_from),
-    state,
-    iteration: iterationOf(raw.iteration),
-    // The server's booleans, not the state's: live does not imply verified.
-    implemented,
-    verified,
-    live,
-    complete: bool(raw.complete),
-    objectives: numbers(raw.objectives),
-    objective_rows: list(raw.objective_rows).map(normalizeObjective),
-    sources: list(raw.sources).map(normalizeSource),
-    owner: normalizeOwner(raw.owner),
-    last_owner: normalizeOwner(raw.last_owner),
-    unowned: bool(raw.unowned),
-    blocked: normalizeBlocker(raw.blocked),
-    gaps: list(raw.gaps).map(normalizeGap),
+      .filter((x): x is FeatureRelation => x !== null),
+    derives_from: strings(r.derives_from),
+    state: pick(STATES, r.state, "planned"),
+    iteration: pick(ITERATIONS, r.iteration, "pending"),
+    implemented: bool(r.implemented),
+    verified: bool(r.verified),
+    live: bool(r.live),
+    complete: bool(r.complete),
+    objectives: numbers(r.objectives),
+    objective_rows: list(r.objective_rows).map(normalizeObjective),
+    sources: list(r.sources).map(normalizeSource),
+    owner: normalizeOwner(r.owner),
+    last_owner: normalizeOwner(r.last_owner),
+    unowned: bool(r.unowned),
+    blocked: normalizeBlocker(r.blocked),
+    gaps: list(r.gaps).map(normalizeGap),
     evidence: {
-      tasks_total: number(evidence.tasks_total),
-      tasks: list(evidence.tasks).map(normalizeTask),
-      landings: list(evidence.landings).map(normalizeLanding),
-      verifications: list(evidence.verifications).map(normalizeVerification),
-      deploy: evidenceDeploy,
-      last_deploy: normalizeDeploy(evidence.last_deploy),
-      newest_landing_at_ms: optionalNumber(evidence.newest_landing_at_ms),
+      tasks_total: num(ev.tasks_total),
+      tasks: list(ev.tasks).map(normalizeTask),
+      landings: list(ev.landings).map(normalizeLanding),
+      verifications: list(ev.verifications).map(normalizeVerification),
+      deploy: normalizeDeploy(ev.deploy),
+      last_deploy: normalizeDeploy(ev.last_deploy),
+      newest_landing_at_ms: optNum(ev.newest_landing_at_ms),
     },
-    release_evidence,
+    release_evidence: normalizeFeatureReleaseEvidence(r.release_evidence, single_truth),
     single_truth,
   };
 }
 
-function normalizeMission(value: unknown): FeatureMission {
-  const raw = object(value);
-  const mapping = object(raw.mapping);
-  const counts = object(raw.counts);
-  const resident = raw.resident === null || raw.resident === undefined ? null : object(raw.resident);
-  const features = list(raw.features).map(normalizeFeature);
+function normalizeMission(v: unknown): FeatureMission {
+  const r = obj(v);
+  const mapping = obj(r.mapping);
+  const counts = obj(r.counts);
+  const resident = r.resident == null ? null : obj(r.resident);
+  const features = list(r.features).map(normalizeFeature);
   return {
-    id: number(raw.id),
-    text: text(raw.text),
-    text_zh: optionalText(raw.text_zh),
-    state: text(raw.state, "open"),
-    halted: optionalText(raw.halted),
-    baseline: optionalText(raw.baseline),
-    sources: list(raw.sources).filter((source): source is string => typeof source === "string"),
-    gate: optionalText(raw.gate),
-    accept: text(raw.accept, "review"),
+    id: num(r.id),
+    text: text(r.text),
+    text_zh: optText(r.text_zh),
+    state: text(r.state, "open"),
+    halted: optText(r.halted),
+    baseline: optText(r.baseline),
+    sources: list(r.sources).filter((s): s is string => typeof s === "string"),
+    gate: optText(r.gate),
+    accept: text(r.accept, "review"),
     resident: resident && {
-      name: optionalText(resident.name),
-      session_id: optionalText(resident.session_id),
-      state: optionalText(resident.state),
+      name: optText(resident.name),
+      session_id: optText(resident.session_id),
+      state: optText(resident.state),
     },
-    gate_rejections: number(raw.gate_rejections),
-    gate_aborts: number(raw.gate_aborts),
-    backlog: optionalText(raw.backlog),
-    backlog_mode: backlogModeOf(raw.backlog_mode),
-    backlog_configured_path: optionalText(raw.backlog_configured_path),
-    backlog_error: optionalText(raw.backlog_error),
-    source: raw.source === null || raw.source === undefined ? null : normalizeSource(raw.source),
-    intent: list(raw.intent)
+    gate_rejections: num(r.gate_rejections),
+    gate_aborts: num(r.gate_aborts),
+    backlog: optText(r.backlog),
+    backlog_mode: pickNull(BACKLOG_MODES, r.backlog_mode),
+    backlog_configured_path: optText(r.backlog_configured_path),
+    backlog_error: optText(r.backlog_error),
+    source: r.source == null ? null : normalizeSource(r.source),
+    intent: list(r.intent)
       .map(normalizeIntentClause)
-      .filter((clause): clause is IntentClause => clause !== null),
+      .filter((c): c is IntentClause => c !== null),
     mapping: {
       kind: mapping.kind === "file" ? "file" : "objectives",
-      path: optionalText(mapping.path),
-      error: optionalText(mapping.error),
+      path: optText(mapping.path),
+      error: optText(mapping.error),
       live: mapping.live === true,
-      head: optionalText(mapping.head),
+      head: optText(mapping.head),
     },
-    // New servers always send the bool; older payloads omit it and default
-    // to true so the truth enrichment keeps its legacy fetch behaviour.
-    truth_supported: raw.truth_supported == null ? true : bool(raw.truth_supported),
-    blocker: normalizeBlocker(raw.blocker),
-    release_evidence: normalizeMissionReleaseEvidence(raw.release_evidence),
+    truth_supported: r.truth_supported == null ? true : bool(r.truth_supported),
+    blocker: normalizeBlocker(r.blocker),
+    release_evidence: normalizeMissionReleaseEvidence(r.release_evidence),
     counts: {
-      features: number(counts.features, features.length),
-      planned: number(counts.planned),
-      implemented: number(counts.implemented),
-      verified: number(counts.verified),
-      live: number(counts.live),
-      blocked: number(counts.blocked),
-      unowned: number(counts.unowned),
-      complete: number(counts.complete),
+      features: num(counts.features, features.length),
+      planned: num(counts.planned),
+      implemented: num(counts.implemented),
+      verified: num(counts.verified),
+      live: num(counts.live),
+      blocked: num(counts.blocked),
+      unowned: num(counts.unowned),
+      complete: num(counts.complete),
     },
-    graph: normalizeMissionGraph(raw.graph, features),
+    graph: normalizeMissionGraph(r.graph, features),
     features,
-    unmapped: list(raw.unmapped).map(normalizeObjective),
+    unmapped: list(r.unmapped).map(normalizeObjective),
   };
 }
 
 export function normalizeFeatureMap(value: unknown): FeatureMap {
-  const raw = object(value);
-  const live_anchor = normalizeDeploy(raw.live_anchor);
+  const r = obj(value);
+  const i18n = isRecord(r.i18n)
+    ? {
+        zh_cached: num(r.i18n.zh_cached),
+        zh_total: num(r.i18n.zh_total),
+        zh_pending: num(r.i18n.zh_pending),
+        translator_configured: bool(r.i18n.translator_configured),
+      }
+    : null;
   return {
-    generated_at_ms: number(raw.generated_at_ms),
-    deploy: normalizeDeploy(raw.deploy),
-    live_anchor,
-    server_build_head: optionalText(raw.server_build_head),
-    missions: list(raw.missions).map(normalizeMission),
-    i18n: normalizeI18n(raw.i18n),
+    generated_at_ms: num(r.generated_at_ms),
+    deploy: normalizeDeploy(r.deploy),
+    live_anchor: normalizeDeploy(r.live_anchor),
+    server_build_head: optText(r.server_build_head),
+    missions: list(r.missions).map(normalizeMission),
+    i18n,
   };
 }
 
-/** Human-readable localized capability title (backend Chinese cache when `locale === "zh"`). */
-export function featureTitle(
-  feature: Pick<Feature, "title" | "title_zh">,
+export const featureTitle = (
+  f: Pick<Feature, "title" | "title_zh">,
   locale: FeatureLocale,
-): string {
-  return locale === "zh" && feature.title_zh ? feature.title_zh : feature.title;
-}
+): string => (locale === "zh" && f.title_zh ? f.title_zh : f.title);
 
-/** Human-readable localized capability summary (backend Chinese cache when `locale === "zh"`). */
-export function featureSummary(
-  feature: Pick<Feature, "summary" | "summary_zh">,
+export const featureSummary = (
+  f: Pick<Feature, "summary" | "summary_zh">,
   locale: FeatureLocale,
-): string | null {
-  return locale === "zh" && feature.summary_zh ? feature.summary_zh : feature.summary;
-}
+): string | null => (locale === "zh" && f.summary_zh ? f.summary_zh : f.summary);
 
-/** Localized mission heading text. */
-export function missionText(
-  mission: Pick<FeatureMission, "text" | "text_zh">,
+export const missionText = (
+  m: Pick<FeatureMission, "text" | "text_zh">,
   locale: FeatureLocale,
-): string {
-  return locale === "zh" && mission.text_zh ? mission.text_zh : mission.text;
-}
+): string => (locale === "zh" && m.text_zh ? m.text_zh : m.text);
 
 const STATE_ZH: Record<FeatureState, { label: string; blurb: string }> = {
-  planned: {
-    label: "规划中",
-    blurb: "尚未落地代码：仅新建任务、PR 或 Issue 不算已实现",
-  },
-  implemented: {
-    label: "已实现",
-    blurb: "代码已合入主干源码，但尚未在运行产物中完成验证",
-  },
-  verified: {
-    label: "已验证",
-    blurb: "最近一次落地后已有验证通过记录，但尚未部署上线",
-  },
-  live: {
-    label: "已上线",
-    blurb: "最近一次落地之后已有成功部署记录",
-  },
+  planned: { label: "规划中", blurb: "尚未落地代码：仅新建任务、PR 或 Issue 不算已实现" },
+  implemented: { label: "已实现", blurb: "代码已合入主干源码，但尚未在运行产物中完成验证" },
+  verified: { label: "已验证", blurb: "最近一次落地后已有验证通过记录，但尚未部署上线" },
+  live: { label: "已上线", blurb: "最近一次落地之后已有成功部署记录" },
 };
 
-export function stateLabel(state: FeatureState, locale: FeatureLocale): string {
-  return locale === "zh" ? STATE_ZH[state].label : STATE_INFO[state].label;
-}
+export const stateLabel = (s: FeatureState, locale: FeatureLocale): string =>
+  locale === "zh" ? STATE_ZH[s].label : STATE_INFO[s].label;
 
-export function stateBlurb(state: FeatureState, locale: FeatureLocale): string {
-  return locale === "zh" ? STATE_ZH[state].blurb : STATE_INFO[state].blurb;
-}
+export const stateBlurb = (s: FeatureState, locale: FeatureLocale): string =>
+  locale === "zh" ? STATE_ZH[s].blurb : STATE_INFO[s].blurb;
 
-const ITERATION_INFO: Record<FeatureIteration, { zh: string; en: string }> = {
-  iterating: { zh: "迭代中", en: "Iterating" },
-  stable: { zh: "已稳定", en: "Stable" },
-  pending: { zh: "待验证", en: "Unverified" },
+const RELATION_LABELS: Record<RelationKind, { zh: [string, string]; en: [string, string] }> = {
+  depends_on: { zh: ["依赖", "被依赖"], en: ["depends on", "required by"] },
+  blocks: { zh: ["阻塞", "被阻塞"], en: ["blocks", "blocked by"] },
+  implements: { zh: ["实现", "由…实现"], en: ["implements", "implemented by"] },
+  extends: { zh: ["扩展", "被扩展"], en: ["extends", "extended by"] },
+  relates_to: { zh: ["关联", "关联"], en: ["relates to", "related to"] },
+  supersedes: { zh: ["替代", "被替代"], en: ["supersedes", "superseded by"] },
+  verifies: { zh: ["验证", "被验证"], en: ["verifies", "verified by"] },
+  documented_by: { zh: ["文档化", "归档说明"], en: ["documented by", "documents"] },
+  contains: { zh: ["包含", "隶属于"], en: ["contains", "contained by"] },
 };
 
-/** Where the capability sits in the work, in the reader's language. */
-export function iterationLabel(iteration: FeatureIteration, locale: FeatureLocale): string {
-  const info = ITERATION_INFO[iteration];
-  return locale === "zh" ? info.zh : info.en;
-}
-
-/** The capabilities in one layer, iterating first; an unknown iteration is
- * pending, so a capability never disappears from the page. */
-export function groupByIteration(features: Feature[]): Array<{
-  iteration: FeatureIteration;
-  features: Feature[];
-}> {
-  return ITERATIONS.map((iteration) => ({
-    iteration,
-    features: features.filter((feature) => feature.iteration === iteration),
-  }));
-}
-
-const RELATION_ZH: Record<RelationKind, { label: string; inverseLabel: string }> = {
-  depends_on: { label: "依赖", inverseLabel: "被依赖" },
-  blocks: { label: "阻塞", inverseLabel: "被阻塞" },
-  implements: { label: "实现", inverseLabel: "由…实现" },
-  extends: { label: "扩展", inverseLabel: "被扩展" },
-  relates_to: { label: "关联", inverseLabel: "关联" },
-  supersedes: { label: "替代", inverseLabel: "被替代" },
-  verifies: { label: "验证", inverseLabel: "被验证" },
-  documented_by: { label: "文档化", inverseLabel: "归档说明" },
-  contains: { label: "包含", inverseLabel: "隶属于" },
-};
-
-export function relationLabel(
-  kind: RelationKind,
-  locale: FeatureLocale,
-  inverse = false,
-): string {
-  if (locale === "zh") {
-    return inverse ? RELATION_ZH[kind].inverseLabel : RELATION_ZH[kind].label;
-  }
-  const enFallback: Record<RelationKind, { label: string; inverseLabel: string }> = {
-    depends_on: { label: "depends on", inverseLabel: "required by" },
-    blocks: { label: "blocks", inverseLabel: "blocked by" },
-    implements: { label: "implements", inverseLabel: "implemented by" },
-    extends: { label: "extends", inverseLabel: "extended by" },
-    relates_to: { label: "relates to", inverseLabel: "related to" },
-    supersedes: { label: "supersedes", inverseLabel: "superseded by" },
-    verifies: { label: "verifies", inverseLabel: "verified by" },
-    documented_by: { label: "documented by", inverseLabel: "documents" },
-    contains: { label: "contains", inverseLabel: "contained by" },
-  };
-  return inverse ? enFallback[kind].inverseLabel : enFallback[kind].label;
-}
+export const relationLabel = (kind: RelationKind, locale: FeatureLocale, inverse = false): string =>
+  RELATION_LABELS[kind][locale][inverse ? 1 : 0];
 
 const FEATURE_KIND_ZH: Record<FeatureKind, string> = {
   domain: "领域",
@@ -1277,180 +1050,110 @@ const FEATURE_KIND_ZH: Record<FeatureKind, string> = {
   subsystem: "子系统",
 };
 
-/** A capability kind in the reader's language (`domain` → `领域`). */
-export function featureKindLabel(kind: FeatureKind, locale: FeatureLocale): string {
-  return locale === "zh" ? FEATURE_KIND_ZH[kind] : kind;
-}
-
-/** The capabilities in one column each, planned first; an unknown state is
- * planned, so a capability never disappears from the page. */
-export function groupByState(features: Feature[]): Array<{
-  state: FeatureState;
-  info: StateInfo;
-  features: Feature[];
-}> {
-  return STATES.map((state) => ({
-    state,
-    info: STATE_INFO[state],
-    features: features.filter((feature) => feature.state === state),
-  }));
-}
+export const featureKindLabel = (kind: FeatureKind, locale: FeatureLocale): string =>
+  locale === "zh" ? FEATURE_KIND_ZH[kind] : kind;
 
 const TRUTH_ZH: Record<FeatureTruthKind, { label: string; blurb: string }> = {
-  undefined: {
-    label: "未定义",
-    blurb: "能力注册表中尚未声明原子验证规约",
-  },
-  unproven: {
-    label: "待证明",
-    blurb: "已声明验证规约，但尚无密码学验链证明或依赖未闭环",
-  },
-  verified: {
-    label: "已验证",
-    blurb: "候选提交及全部生产依赖均已通过密码学链式验证",
-  },
-  live: {
-    label: "已上线",
-    blurb: "密码学已验提交与当前生产部署锚点一致",
-  },
+  undefined: { label: "未定义", blurb: "能力注册表中尚未声明原子验证规约" },
+  unproven: { label: "待证明", blurb: "已声明验证规约，但尚无密码学验链证明或依赖未闭环" },
+  verified: { label: "已验证", blurb: "候选提交及全部生产依赖均已通过密码学链式验证" },
+  live: { label: "已上线", blurb: "密码学已验提交与当前生产部署锚点一致" },
   unverified_live_drift: {
     label: "线上缺证",
     blurb: "线上运行态声称包含该能力，但缺少密码学验证证明（缺证，不是运行故障）",
   },
 };
 
-export function featureTruthLabel(kind: FeatureTruthKind, locale: FeatureLocale): string {
-  return locale === "zh" ? TRUTH_ZH[kind].label : TRUTH_INFO[kind].label;
-}
+export const featureTruthLabel = (kind: FeatureTruthKind, locale: FeatureLocale): string =>
+  locale === "zh" ? TRUTH_ZH[kind].label : TRUTH_INFO[kind].label;
 
-export function featureTruthBlurb(kind: FeatureTruthKind, locale: FeatureLocale): string {
-  return locale === "zh" ? TRUTH_ZH[kind].blurb : TRUTH_INFO[kind].blurb;
-}
+export const featureTruthBlurb = (kind: FeatureTruthKind, locale: FeatureLocale): string =>
+  locale === "zh" ? TRUTH_ZH[kind].blurb : TRUTH_INFO[kind].blurb;
 
 export function featureTruthDetail(truth: FeatureTruth, locale: FeatureLocale): string {
+  const zh = locale === "zh";
   switch (truth.kind) {
     case "undefined":
-      return locale === "zh" ? "未声明验证规约" : "No verification spec";
+      return zh ? "未声明验证规约" : "No verification spec";
     case "unproven":
       return truth.reason;
     case "verified":
-      return locale === "zh"
+      return zh
         ? `提交 ${truth.commit.slice(0, 8)} · 证明 ${truth.proof_hash.slice(0, 15)}…`
         : `commit ${truth.commit.slice(0, 8)} · proof ${truth.proof_hash.slice(0, 15)}…`;
     case "live":
-      return locale === "zh"
+      return zh
         ? `提交 ${truth.commit.slice(0, 8)} · 部署 #${truth.deploy_event} · 证明 ${truth.proof_hash.slice(0, 15)}…`
         : `commit ${truth.commit.slice(0, 8)} · deploy #${truth.deploy_event} · proof ${truth.proof_hash.slice(0, 15)}…`;
     case "unverified_live_drift":
-      return locale === "zh"
+      return zh
         ? `未验线上漂移${truth.deploy_event > 0 ? `（部署 #${truth.deploy_event}）` : ""}：${truth.reason}`
         : `unverified live drift${truth.deploy_event > 0 ? ` (deploy #${truth.deploy_event})` : ""}: ${truth.reason}`;
   }
 }
 
-export function groupByTruth(features: Feature[]): Array<{
-  kind: FeatureTruthKind;
-  info: StateInfo;
-  features: Feature[];
-}> {
-  return FEATURE_TRUTH_KINDS.map((kind) => ({
+export const groupByTruth = (features: Feature[]) =>
+  FEATURE_TRUTH_KINDS.map((kind) => ({
     kind,
     info: TRUTH_INFO[kind],
-    features: features.filter((feature) => feature.single_truth.kind === kind),
+    features: features.filter((f) => f.single_truth.kind === kind),
   }));
-}
 
-/** The capabilities a root-intent filter selects: every one, or those that
- * name `clause_id` among their `derives_from`. */
-export function featuresForIntent(features: Feature[], filter: IntentFilter): Feature[] {
-  return filter.kind === "all"
+export const featuresForIntent = (features: Feature[], filter: IntentFilter): Feature[] =>
+  filter.kind === "all"
     ? features
-    : features.filter((feature) => feature.derives_from.includes(filter.clause_id));
-}
+    : features.filter((f) => f.derives_from.includes(filter.clause_id));
 
-/** What one root intent clause covers: its derived capabilities and how
- * many reached a verified or live single-truth verdict. */
 export function intentClauseSummary(features: Feature[], clauseId: string): IntentClauseSummary {
   const derived = featuresForIntent(features, { kind: "clause", clause_id: clauseId });
   return {
     total: derived.length,
-    verified: derived.filter((feature) => feature.single_truth.kind === "verified").length,
-    live: derived.filter((feature) => feature.single_truth.kind === "live").length,
+    verified: derived.filter((f) => f.single_truth.kind === "verified").length,
+    live: derived.filter((f) => f.single_truth.kind === "live").length,
   };
 }
 
-/** `4/003`: an objective's name in the mission. */
-export function objectiveName(mission: number, objective: number | null): string {
-  return objective === null ? "objective ?" : `${mission}/${String(objective).padStart(3, "0")}`;
-}
+export const objectiveName = (mission: number, objective: number | null): string =>
+  objective === null ? "objective ?" : `${mission}/${String(objective).padStart(3, "0")}`;
 
-/** What a mapping gap is about, in words: the objectives it names, or its
- * detail. */
+const GAP_MSG: Record<string, [zh: (n: string) => string, en: (n: string) => string]> = {
+  objective_missing: [
+    (n) => `映射引用了 ${n}，但 backlog 中不存在`,
+    (n) => `mapping names ${n}, not in the backlog`,
+  ],
+  not_landed: [(n) => `尚未落地：${n}`, (n) => `not landed: ${n}`],
+  unverified: [(n) => `已落地未验证：${n}`, (n) => `landed, not verified: ${n}`],
+  verification_failed: [(n) => `验证失败：${n}`, (n) => `verification failed: ${n}`],
+  not_deployed: [
+    (n) => `在最近一次成功部署之后才落地：${n}`,
+    (n) => `landed after the newest successful deploy: ${n}`,
+  ],
+  no_deploy_record: [() => "没有部署记录：是否上线未知", () => "no deploy record: live is unknown"],
+  live_not_observable: [
+    () => "没有部署流水线发布此源码：无法观测是否上线",
+    () => "no deploy ships this source: live is not observable",
+  ],
+  no_task: [() => "从未分配过任务", () => "no task has ever been assigned"],
+  no_objective: [() => "未关联任何目标", () => "names no objective"],
+  accepted_without_landing: [
+    () => "绕过门禁被接受：永远不会落地",
+    () => "accepted outside a gate: it never lands",
+  ],
+};
+
 export function gapText(gap: FeatureGap, mission: number, locale: FeatureLocale = "en"): string {
-  const named = gap.objectives.map((objective) => objectiveName(mission, objective)).join(", ");
-  // A gap of a capability that names no objective (a gated owner landing)
-  // says what it is about in its detail, not in objective names.
-  if (gap.objectives.length === 0 && gap.detail !== null) {
-    if (gap.kind === "unverified" || gap.kind === "not_deployed") return gap.detail;
+  const named = gap.objectives.map((o) => objectiveName(mission, o)).join(", ");
+  if (
+    gap.objectives.length === 0 &&
+    gap.detail !== null &&
+    (gap.kind === "unverified" || gap.kind === "not_deployed")
+  ) {
+    return gap.detail;
   }
-  if (locale === "zh") {
-    switch (gap.kind) {
-      case "objective_missing":
-        return `映射引用了 ${named}，但 backlog 中不存在`;
-      case "not_landed":
-        return `尚未落地：${named}`;
-      case "unverified":
-        return `已落地未验证：${named}`;
-      case "verification_failed":
-        return `验证失败：${named}`;
-      case "not_deployed":
-        return `在最近一次成功部署之后才落地：${named}`;
-      case "no_deploy_record":
-        return "没有部署记录：是否上线未知";
-      case "live_not_observable":
-        return "没有部署流水线发布此源码：无法观测是否上线";
-      case "no_task":
-        return "从未分配过任务";
-      case "no_objective":
-        return "未关联任何目标";
-      case "accepted_without_landing":
-        return "绕过门禁被接受：永远不会落地";
-      default:
-        return gap.detail ?? gap.kind;
-    }
-  }
-  switch (gap.kind) {
-    case "objective_missing":
-      return `mapping names ${named}, not in the backlog`;
-    case "not_landed":
-      return `not landed: ${named}`;
-    case "unverified":
-      return `landed, not verified: ${named}`;
-    case "verification_failed":
-      return `verification failed: ${named}`;
-    case "not_deployed":
-      return `landed after the newest successful deploy: ${named}`;
-    case "no_deploy_record":
-      return "no deploy record: live is unknown";
-    case "live_not_observable":
-      return "no deploy ships this source: live is not observable";
-    case "no_task":
-      return "no task has ever been assigned";
-    case "no_objective":
-      return "names no objective";
-    case "accepted_without_landing":
-      return "accepted outside a gate: it never lands";
-    default:
-      return gap.detail ?? gap.kind;
-  }
+  const tpl = GAP_MSG[gap.kind];
+  return tpl ? tpl[locale === "zh" ? 0 : 1](named) : (gap.detail ?? gap.kind);
 }
 
-/** A landing in words, for the inspector and the map's cards alike:
- * `landed task #12 · <commit> · <when>`, `solved on the base a task`,
- * `gated owner landing · <commit> · <when>`, or `merged on main (PR #304) ·
- * <commit> · <when>`. `when` is the landing's relative time, empty when it
- * has none. An owner landing is a gated `spawn mission push`, and a commit
- * on main is a merge the release read, so neither names a task. */
 export function landingLabel(
   landing: FeatureLanding,
   when: string,
@@ -1458,44 +1161,45 @@ export function landingLabel(
 ): string {
   const commit = landing.commit ? ` · ${landing.commit.slice(0, 10)}` : "";
   const at = when ? ` · ${when}` : "";
+  const zh = locale === "zh";
   if (landing.kind === "main_commit") {
     const pr = landing.pr === null ? "" : ` (PR #${landing.pr})`;
-    return locale === "zh" ? `已合并进主干${pr}${commit}${at}` : `merged on main${pr}${commit}${at}`;
+    return `${zh ? "已合并进主干" : "merged on main"}${pr}${commit}${at}`;
   }
-  if (locale === "zh") {
-    if (landing.kind === "owner_landing") return `门禁内负责人落地${commit}${at}`;
-    const task = landing.task === null ? "某任务" : `任务 #${landing.task}`;
-    const solved = landing.kind === "solved_on_base" ? "已在基线上解决" : "已落地";
-    return `${solved} ${task}${commit}${at}`;
-  }
-  if (landing.kind === "owner_landing") return `gated owner landing${commit}${at}`;
-  const task = landing.task === null ? "a task" : `task #${landing.task}`;
-  const solved = landing.kind === "solved_on_base" ? "solved on the base" : "landed";
-  return `${solved} ${task}${commit}${at}`;
+  if (landing.kind === "owner_landing")
+    return `${zh ? "门禁内负责人落地" : "gated owner landing"}${commit}${at}`;
+  const task =
+    landing.task === null ? (zh ? "某任务" : "a task") : `${zh ? "任务" : "task"} #${landing.task}`;
+  const verb =
+    landing.kind === "solved_on_base"
+      ? zh
+        ? "已在基线上解决"
+        : "solved on the base"
+      : zh
+        ? "已落地"
+        : "landed";
+  return `${verb} ${task}${commit}${at}`;
 }
 
-/** A source's short name: `Objective 4/003`, `Issue #63`, `Owner request`. */
 export function sourceLabel(source: FeatureSource): string {
-  const reference = source.ref;
-  const bare = reference.startsWith(`${source.kind}:`)
-    ? reference.slice(source.kind.length + 1)
-    : reference;
-  const number = /^\d+$/.test(bare) ? bare : null;
+  const ref = source.ref;
+  const bare = ref.startsWith(`${source.kind}:`) ? ref.slice(source.kind.length + 1) : ref;
+  const isNum = /^\d+$/.test(bare);
   switch (source.kind) {
     case "objective":
-      return `Objective ${reference.replace(/^objective:/, "")}`;
+      return `Objective ${ref.replace(/^objective:/, "")}`;
     case "verification":
-      return `Verification ${reference.replace(/^verification:/, "")}`;
+      return `Verification ${ref.replace(/^verification:/, "")}`;
     case "mission":
-      return `Mission ${reference.replace(/^mission:/, "")}`;
+      return `Mission ${ref.replace(/^mission:/, "")}`;
     case "task":
-      return `Task #${reference.replace(/^task:/, "")}`;
+      return `Task #${ref.replace(/^task:/, "")}`;
     case "deploy":
-      return `Deploy #${reference.replace(/^deploy:/, "")}`;
+      return `Deploy #${ref.replace(/^deploy:/, "")}`;
     case "issue":
-      return number ? `Issue #${number}` : `Issue ${bare}`;
+      return isNum ? `Issue #${bare}` : `Issue ${bare}`;
     case "pr":
-      return number ? `PR #${number}` : `PR ${bare}`;
+      return isNum ? `PR #${bare}` : `PR ${bare}`;
     case "request":
       return "Owner request";
     default:
@@ -1503,221 +1207,118 @@ export function sourceLabel(source: FeatureSource): string {
   }
 }
 
-/** Whether an external source is a real link. */
-export function isExternal(source: FeatureSource): boolean {
-  return !source.native && source.url !== null;
-}
+export const isExternal = (source: FeatureSource): boolean => !source.native && source.url !== null;
 
-/** The newest verification evidence, or null. */
 export function newestVerification(feature: Feature): FeatureVerification | null {
   let newest: FeatureVerification | null = null;
-  for (const verification of feature.evidence.verifications) {
-    if (verification.result === "none") continue;
-    if (
-      newest === null ||
-      (verification.at_ms ?? 0) > (newest.at_ms ?? 0)
-    ) {
-      newest = verification;
-    }
+  for (const v of feature.evidence.verifications) {
+    if (v.result !== "none" && (newest === null || (v.at_ms ?? 0) > (newest.at_ms ?? 0)))
+      newest = v;
   }
   return newest;
 }
 
-/** One line about verification: a live capability nobody verified says so. */
 export function verificationNote(feature: Feature, locale: FeatureLocale = "en"): string {
   const newest = newestVerification(feature);
-  if (locale === "zh") {
-    const by = newest?.by ?? "某人";
-    if (newest === null) return feature.live ? "从未验证" : "暂无验证记录";
-    if (newest.result !== "pass") return `${by} 的验证结果：${newest.result}`;
-    if (!feature.implemented) return `最近一次通过由 ${by} 给出；另有目标尚未落地`;
-    if (!feature.verified) return `最近一次通过由 ${by} 给出；另有已落地目标未验证`;
-    return `已由 ${by} 验证`;
-  }
+  const zh = locale === "zh";
+  const by = newest?.by ?? (zh ? "某人" : "someone");
   if (newest === null) {
-    return feature.live ? "never verified" : "no verification recorded";
+    return feature.live
+      ? zh
+        ? "从未验证"
+        : "never verified"
+      : zh
+        ? "暂无验证记录"
+        : "no verification recorded";
   }
-  if (newest.result !== "pass") {
-    return `verification ${newest.result} by ${newest.by ?? "someone"}`;
-  }
-  // The newest pass is across all objectives, and only landed objectives
-  // get checks. A capability that has not landed has no verification of its
-  // own: the pass is a landed sibling's, while a never-landed objective
-  // holds the capability at planned.
+  if (newest.result !== "pass")
+    return zh ? `${by} 的验证结果：${newest.result}` : `verification ${newest.result} by ${by}`;
   if (!feature.implemented) {
-    return `latest pass by ${newest.by ?? "someone"}; another objective has not landed`;
+    return zh
+      ? `最近一次通过由 ${by} 给出；另有目标尚未落地`
+      : `latest pass by ${by}; another objective has not landed`;
   }
-  // On an Implemented card another landed objective may still hold it back,
-  // so it never claims "verified by".
   if (!feature.verified) {
-    return `latest pass by ${newest.by ?? "someone"}; another landed objective is not verified`;
+    return zh
+      ? `最近一次通过由 ${by} 给出；另有已落地目标未验证`
+      : `latest pass by ${by}; another landed objective is not verified`;
   }
-  return `verified by ${newest.by ?? "someone"}`;
+  return zh ? `已由 ${by} 验证` : `verified by ${by}`;
 }
 
-/** The deploy a live claim stands on, and only that. Without an anchor in
- * the evidence (an unshipped mission, or a capability that never landed)
- * `last_deploy` is the newest Spawn deploy of any source, not this
- * capability's: say what the records do support instead of "deployed". */
 export function deployNote(feature: Feature, locale: FeatureLocale = "en"): string {
   const deploy = feature.evidence.deploy;
-  if (locale === "zh") {
-    if (deploy !== null) {
-      const head = deploy.head ? deploy.head.slice(0, 12) : "未知版本";
-      return deploy.ok
-        ? `已部署 ${head}`
-        : `部署 ${head} 失败${deploy.reason ? `：${deploy.reason}` : ""}`;
-    }
-    if (!feature.implemented) return "未部署：尚无任何落地";
-    const kinds = new Set(feature.gaps.map((gap) => gap.kind));
-    if (kinds.has("live_not_observable")) return "没有部署流水线发布此源码：无法观测是否上线";
-    if (kinds.has("not_deployed")) return "未部署：在最近一次成功部署之后才落地";
-    if (kinds.has("no_deploy_record")) return "没有部署记录";
-    return "尚未部署";
-  }
+  const zh = locale === "zh";
   if (deploy !== null) {
-    const head = deploy.head ? deploy.head.slice(0, 12) : "unknown";
-    return deploy.ok
-      ? `deployed ${head}`
+    const head = deploy.head ? deploy.head.slice(0, 12) : zh ? "未知版本" : "unknown";
+    if (deploy.ok) return zh ? `已部署 ${head}` : `deployed ${head}`;
+    return zh
+      ? `部署 ${head} 失败${deploy.reason ? `：${deploy.reason}` : ""}`
       : `deploy ${head} failed${deploy.reason ? `: ${deploy.reason}` : ""}`;
   }
-  if (!feature.implemented) return "not deployed: nothing has landed";
-  const gaps = new Set(feature.gaps.map((gap) => gap.kind));
-  if (gaps.has("live_not_observable")) {
-    return "no deploy ships this source: live is not observable";
+  if (!feature.implemented) return zh ? "未部署：尚无任何落地" : "not deployed: nothing has landed";
+  const kinds = new Set(feature.gaps.map((g) => g.kind));
+  if (kinds.has("live_not_observable")) {
+    return zh
+      ? "没有部署流水线发布此源码：无法观测是否上线"
+      : "no deploy ships this source: live is not observable";
   }
-  if (gaps.has("not_deployed")) {
-    return "not deployed: landed after the newest successful deploy";
+  if (kinds.has("not_deployed")) {
+    return zh
+      ? "未部署：在最近一次成功部署之后才落地"
+      : "not deployed: landed after the newest successful deploy";
   }
-  if (gaps.has("no_deploy_record")) return "no deploy record";
-  return "not deployed yet";
+  if (kinds.has("no_deploy_record")) return zh ? "没有部署记录" : "no deploy record";
+  return zh ? "尚未部署" : "not deployed yet";
 }
 
-/** Why the map has no backlog objectives, and whether a mapping still
- * supplies capabilities: a readable mapping keeps its capabilities when the
- * backlog directory moves, so the banner must not claim the map is empty. */
-export function backlogExplanation(
-  mission: FeatureMission,
-  locale: FeatureLocale = "en",
-): string {
-  const backlog = mission.backlog ?? (locale === "zh" ? "目标清单路径" : "path");
-  if (locale === "zh") {
-    const capabilities =
-      mission.mapping.kind === "file" && mission.features.length > 0
-        ? "下方能力列表仍由映射文件提供"
-        : "因此地图暂无可展示的能力项";
-    return `任务 backlog（${backlog}）无法读取：各目标进度未知，${capabilities}`;
-  }
-  const capabilities =
-    mission.mapping.kind === "file" && mission.features.length > 0
-      ? "the capabilities below come from its mapping"
-      : "so the map has no capabilities to show";
-  return `The mission's backlog ${backlog} could not be read: its objectives are unknown, ${capabilities}`;
+export function backlogExplanation(mission: FeatureMission, locale: FeatureLocale = "en"): string {
+  const zh = locale === "zh";
+  const backlog = mission.backlog ?? (zh ? "目标清单路径" : "path");
+  const hasMapped = mission.mapping.kind === "file" && mission.features.length > 0;
+  return zh
+    ? `任务 backlog（${backlog}）无法读取：各目标进度未知，${hasMapped ? "下方能力列表仍由映射文件提供" : "因此地图暂无可展示的能力项"}`
+    : `The mission's backlog ${backlog} could not be read: its objectives are unknown, ${hasMapped ? "the capabilities below come from its mapping" : "so the map has no capabilities to show"}`;
 }
 
-const BACKLOG_MODE_ZH: Record<BacklogMode, { label: string; note: string }> = {
-  local: { label: "本地 backlog", note: "从本机 backlog 目录读取目标进度" },
-  local_fallback: {
-    label: "本地备用 backlog",
-    note: "首选 backlog 不可用，已自动改用备用路径",
-  },
-  control_plane_registry: {
-    label: "控制面只读快照",
-    note: "本机没有 backlog，展示控制面能力注册表的只读快照",
-  },
-  error: { label: "backlog 读取失败", note: "backlog 无法读取，目标进度未知" },
-  none: { label: "无 backlog", note: "评审或新项目任务：能力来自源仓库 main 上的注册表" },
-};
-
-const BACKLOG_MODE_EN: Record<BacklogMode, { label: string; note: string }> = {
-  local: { label: "Local backlog", note: "Objective progress read from the local backlog directory" },
-  local_fallback: {
-    label: "Local fallback backlog",
-    note: "The preferred backlog was unavailable; a fallback path is in use",
-  },
-  control_plane_registry: {
-    label: "Control-plane snapshot",
-    note: "No local backlog here: a read-only snapshot of the control plane's registry",
-  },
-  error: { label: "Backlog unreadable", note: "The backlog could not be read: objective progress is unknown" },
-  none: { label: "No backlog", note: "A review or new-project mission: capabilities come from its main's registry" },
-};
-
-/** Where a mission's backlog came from, in a person's words. */
-export function backlogModeLabel(mode: BacklogMode | null, locale: FeatureLocale): string | null {
-  if (mode === null) return null;
-  return locale === "zh" ? BACKLOG_MODE_ZH[mode].label : BACKLOG_MODE_EN[mode].label;
-}
-
-export function backlogModeNote(mode: BacklogMode | null, locale: FeatureLocale): string | null {
-  if (mode === null) return null;
-  return locale === "zh" ? BACKLOG_MODE_ZH[mode].note : BACKLOG_MODE_EN[mode].note;
-}
-
-function shortSha(sha: string | null): string | null {
-  return sha ? sha.slice(0, 8) : null;
-}
-
-/** The blocker in one line. */
 export function blockerText(blocker: FeatureBlocker, locale: FeatureLocale = "en"): string {
-  const shortMain = shortSha(blocker.main);
-  const shortCurrent = shortSha(blocker.current_main);
-  if (locale === "zh") {
-    switch (blocker.kind) {
-      case "mission_halted":
-        return `任务已中止${blocker.reason ? `：${blocker.reason}` : ""}`;
-      case "mission_paused":
-        return `任务已暂停${blocker.reason ? `：${blocker.reason}` : ""}`;
-      case "main_red": {
-        const checkLabel = blocker.scenario ? ` ${blocker.scenario} ` : "";
-        if (blocker.stale) {
-          if (shortMain && shortCurrent) {
-            return `旧基线 ${shortMain} 的${checkLabel}检查曾失败（当前已推进至 ${shortCurrent}，等待复测）`;
-          }
-          if (shortMain) {
-            return `旧基线 ${shortMain} 的${checkLabel}检查曾失败（等待复测）`;
-          }
-          return `历史基线的${checkLabel}检查曾失败（等待复测）`;
-        }
-        const shaLabel = shortMain ? ` ${shortMain} ` : "";
-        const count = blocker.failure_count > 0 ? `（${blocker.failure_count} 项失败）` : "";
-        return `主干${shaLabel}检查${checkLabel}失败${count}`;
-      }
-      case "sent_back":
-        return `任务 #${blocker.task ?? "?"} 已退回修改${blocker.reason ? `：${blocker.reason}` : ""}`;
-      case "cancelled":
-        return `任务 #${blocker.task ?? "?"} 已取消${blocker.reason ? `：${blocker.reason}` : ""}`;
-      case "accepted_without_landing":
-        return "已在门禁外验收：未合并到主干";
-      default:
-        return blocker.kind;
-    }
-  }
+  const shortMain = blocker.main ? blocker.main.slice(0, 8) : null;
+  const shortCur = blocker.current_main ? blocker.current_main.slice(0, 8) : null;
+  const zh = locale === "zh";
+  const reasonSuffix = blocker.reason ? `${zh ? "：" : ": "}${blocker.reason}` : "";
   switch (blocker.kind) {
     case "mission_halted":
-      return `mission halted${blocker.reason ? `: ${blocker.reason}` : ""}`;
+      return `${zh ? "任务已中止" : "mission halted"}${reasonSuffix}`;
     case "mission_paused":
-      return `mission paused${blocker.reason ? `: ${blocker.reason}` : ""}`;
+      return `${zh ? "任务已暂停" : "mission paused"}${reasonSuffix}`;
     case "main_red": {
+      if (zh) {
+        const chk = blocker.scenario ? ` ${blocker.scenario} ` : "";
+        if (blocker.stale) {
+          if (shortMain && shortCur)
+            return `旧基线 ${shortMain} 的${chk}检查曾失败（当前已推进至 ${shortCur}，等待复测）`;
+          return `${shortMain ? `旧基线 ${shortMain} ` : "历史基线"}的${chk}检查曾失败（等待复测）`;
+        }
+        const cnt = blocker.failure_count > 0 ? `（${blocker.failure_count} 项失败）` : "";
+        return `主干${shortMain ? ` ${shortMain} ` : ""}检查${chk}失败${cnt}`;
+      }
       if (blocker.stale) {
-        return `main was red${blocker.scenario ? ` on ${blocker.scenario}` : ""}${shortMain ? ` at ${shortMain}` : ""}${shortCurrent ? ` (now at ${shortCurrent}, awaiting re-check)` : " (awaiting re-check)"}`;
+        return `main was red${blocker.scenario ? ` on ${blocker.scenario}` : ""}${shortMain ? ` at ${shortMain}` : ""}${shortCur ? ` (now at ${shortCur}, awaiting re-check)` : " (awaiting re-check)"}`;
       }
       return `main is red${blocker.scenario ? ` on ${blocker.scenario}` : ""}${shortMain ? ` (${shortMain})` : ""}${blocker.failure_count > 0 ? ` · ${blocker.failure_count} failed` : ""}`;
     }
     case "sent_back":
-      return `task #${blocker.task ?? "?"} sent back${blocker.reason ? `: ${blocker.reason}` : ""}`;
+      return `${zh ? "任务" : "task"} #${blocker.task ?? "?"} ${zh ? "已退回修改" : "sent back"}${reasonSuffix}`;
     case "cancelled":
-      return `task #${blocker.task ?? "?"} cancelled${blocker.reason ? `: ${blocker.reason}` : ""}`;
+      return `${zh ? "任务" : "task"} #${blocker.task ?? "?"} ${zh ? "已取消" : "cancelled"}${reasonSuffix}`;
     case "accepted_without_landing":
-      return "accepted outside a gate: it never lands";
+      return zh ? "已在门禁外验收：未合并到主干" : "accepted outside a gate: it never lands";
     default:
       return blocker.kind;
   }
 }
 
-/** The owner, or who last held the work, in one line. */
 export function ownerText(owner: FeatureOwner | null): string | null {
   if (owner === null) return null;
-  const who = owner.agent_id ?? owner.session_id ?? "unknown agent";
-  return `${who} · task #${owner.task ?? "?"} (${owner.state})`;
+  return `${owner.agent_id ?? owner.session_id ?? "unknown agent"} · task #${owner.task ?? "?"} (${owner.state})`;
 }

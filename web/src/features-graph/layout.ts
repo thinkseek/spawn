@@ -1,32 +1,25 @@
-// Relation-edge routing, visible-label selection, graph identity, and
-// auto-fit decisions.
-
-import { type FeatureMission } from "../features.ts";
+import type { FeatureMission } from "../features.ts";
 import { focusedRelationEdges } from "./canvas.ts";
 import { defaultExpandedIds } from "./tree.ts";
-import {
-  type FeatureMindMapTree,
-  type MindMapLayout,
-  type MindMapRelationEdge,
-  type PositionedMindMapNode,
+import type {
+  FeatureMindMapTree,
+  MindMapLayout,
+  MindMapRelationEdge,
+  PositionedMindMapNode,
 } from "./types.ts";
 
 type SameColumnLaneTracker = {
   allocate(gutterKey: string, y1: number, y2: number, maxLanes?: number): number;
 };
 
-/** Allocates non-overlapping Y-interval lanes for same-column arcs sharing a gutter. */
 export function createSameColumnLaneTracker(): SameColumnLaneTracker {
-  const lanesByGutter = new Map<string, Array<Array<[number, number]>>>();
+  const map = new Map<string, Array<Array<[number, number]>>>();
   return {
     allocate(gutterKey, y1, y2, maxLanes = 8) {
       const lo = Math.min(y1, y2) - 4;
       const hi = Math.max(y1, y2) + 4;
-      let lanes = lanesByGutter.get(gutterKey);
-      if (!lanes) {
-        lanes = [];
-        lanesByGutter.set(gutterKey, lanes);
-      }
+      const lanes = map.get(gutterKey) ?? [];
+      if (!map.has(gutterKey)) map.set(gutterKey, lanes);
       for (let i = 0; i < lanes.length; i += 1) {
         if (!lanes[i].some(([a, b]) => lo < b && hi > a)) {
           lanes[i].push([lo, hi]);
@@ -37,20 +30,17 @@ export function createSameColumnLaneTracker(): SameColumnLaneTracker {
         lanes.push([[lo, hi]]);
         return lanes.length - 1;
       }
-      let bestIdx = 0;
-      let bestOverlap = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < lanes.length; i += 1) {
-        let overlaps = 0;
-        for (const [a, b] of lanes[i]) {
-          if (lo < b && hi > a) overlaps += 1;
+      let best = 0;
+      let bestOv = Infinity;
+      lanes.forEach((lane, i) => {
+        const ov = lane.filter(([a, b]) => lo < b && hi > a).length;
+        if (ov < bestOv) {
+          bestOv = ov;
+          best = i;
         }
-        if (overlaps < bestOverlap) {
-          bestOverlap = overlaps;
-          bestIdx = i;
-        }
-      }
-      lanes[bestIdx].push([lo, hi]);
-      return bestIdx;
+      });
+      lanes[best].push([lo, hi]);
+      return best;
     },
   };
 }
@@ -62,107 +52,88 @@ export function buildRelationCurve(
   allNodes: readonly PositionedMindMapNode[],
   laneTracker?: SameColumnLaneTracker,
 ): { path: string; labelX: number; labelY: number; maxX: number } {
-  const srcMidY = src.y + src.height / 2;
-  const dstMidY = dst.y + dst.height / 2;
-  const sameColumn = Math.abs(src.x - dst.x) < 20;
-
-  if (sameColumn) {
+  const y1 = src.y + src.height / 2;
+  const y2 = dst.y + dst.height / 2;
+  if (Math.abs(src.x - dst.x) < 20) {
     const x1 = src.x + src.width;
-    const y1 = srcMidY;
     const x2 = dst.x + dst.width;
-    const y2 = dstMidY;
     const baseRight = Math.max(x1, x2);
     const dy = Math.abs(y2 - y1);
-
-    let nextRightCardLeft = Number.POSITIVE_INFINITY;
-    for (const other of allNodes) {
-      if (other.id === src.id || other.id === dst.id) continue;
-      if (other.x >= baseRight + 4 && other.x < nextRightCardLeft) {
-        nextRightCardLeft = other.x;
-      }
+    let nextLeft = Infinity;
+    for (const o of allNodes) {
+      if (o.id !== src.id && o.id !== dst.id && o.x >= baseRight + 4 && o.x < nextLeft)
+        nextLeft = o.x;
     }
-
-    const gutterKey = Number.isFinite(nextRightCardLeft)
-      ? `${Math.round(baseRight)}:${Math.round(nextRightCardLeft)}`
+    const key = Number.isFinite(nextLeft)
+      ? `${Math.round(baseRight)}:${Math.round(nextLeft)}`
       : `${Math.round(baseRight)}:open`;
-    const laneIdx = laneTracker ? laneTracker.allocate(gutterKey, y1, y2, 8) : parallelIdx;
-
-    if (Number.isFinite(nextRightCardLeft)) {
-      // Route a rounded orthogonal U-channel strictly inside the empty inter-column
-      // gutter so overlapping arcs step across disjoint lanes without card crossings.
-      const avail = Math.max(8, nextRightCardLeft - baseRight);
-      const laneMod = laneIdx % 8;
-      let offset: number;
-      if (avail >= 40) {
-        const minOff = 10;
-        const maxOff = avail - 8;
-        const step = (maxOff - minOff) / 7;
-        offset = Math.round(minOff + laneMod * step);
-      } else {
-        const minOff = 5;
-        const maxOff = Math.max(minOff, avail - 4);
-        const stepCount = Math.max(1, Math.min(5, Math.floor((maxOff - minOff) / 3)));
-        const step = (maxOff - minOff) / stepCount;
-        offset = Math.round(minOff + (laneIdx % (stepCount + 1)) * step);
-      }
-      const channelX = baseRight + offset;
-      const dir = y2 >= y1 ? 1 : -1;
-      const r = Math.max(2, Math.min(8, dy / 2, Math.max(2, channelX - baseRight - 1)));
-      const path =
-        dy < 1
-          ? `M ${x1} ${y1} H ${x2}`
-          : `M ${x1} ${y1} H ${channelX - r} Q ${channelX} ${y1} ${channelX} ${y1 + dir * r} V ${y2 - dir * r} Q ${channelX} ${y2} ${channelX - r} ${y2} H ${x2}`;
-      return {
-        path,
-        labelX: channelX + 6,
-        labelY: (y1 + y2) / 2,
-        maxX: channelX + 16,
-      };
-    }
-
-    const cx = baseRight + Math.min(180, 34 + dy * 0.12 + laneIdx * 16);
+    const lane = laneTracker ? laneTracker.allocate(key, y1, y2, 8) : parallelIdx;
     const dir = y2 >= y1 ? 1 : -1;
-    const r = Math.max(2, Math.min(12, dy / 2, (cx - baseRight) / 2));
+    let cx: number;
+    let maxR: number;
+    let labelPad: number;
+    let maxPad: number;
+    if (Number.isFinite(nextLeft)) {
+      const avail = Math.max(8, nextLeft - baseRight);
+      const offset =
+        avail >= 40
+          ? Math.round(10 + (lane % 8) * ((avail - 18) / 7))
+          : (() => {
+              const maxOff = Math.max(5, avail - 4);
+              const steps = Math.max(1, Math.min(5, Math.floor((maxOff - 5) / 3)));
+              return Math.round(5 + (lane % (steps + 1)) * ((maxOff - 5) / steps));
+            })();
+      cx = baseRight + offset;
+      maxR = Math.min(8, Math.max(2, cx - baseRight - 1));
+      labelPad = 6;
+      maxPad = 16;
+    } else {
+      cx = baseRight + Math.min(180, 34 + dy * 0.12 + lane * 16);
+      maxR = Math.min(12, (cx - baseRight) / 2);
+      labelPad = 8;
+      maxPad = 20;
+    }
+    const r = Math.max(2, Math.min(maxR, dy / 2));
     const path =
       dy < 1
         ? `M ${x1} ${y1} H ${x2}`
         : `M ${x1} ${y1} H ${cx - r} Q ${cx} ${y1} ${cx} ${y1 + dir * r} V ${y2 - dir * r} Q ${cx} ${y2} ${cx - r} ${y2} H ${x2}`;
-    return { path, labelX: cx + 8, labelY: (y1 + y2) / 2, maxX: cx + 20 };
+    return { path, labelX: cx + labelPad, labelY: (y1 + y2) / 2, maxX: cx + maxPad };
   }
 
-  const leftToRight = src.x < dst.x;
-  const x1 = leftToRight ? src.x + src.width : src.x;
-  const y1 = srcMidY;
-  const x2 = leftToRight ? dst.x : dst.x + dst.width;
-  const y2 = dstMidY;
+  const ltr = src.x < dst.x;
+  const x1 = ltr ? src.x + src.width : src.x;
+  const x2 = ltr ? dst.x : dst.x + dst.width;
   const dx = Math.abs(x2 - x1);
   const spread = dx < 80 ? Math.max(16, dx * 0.42) : Math.max(40, dx * 0.34);
-  const archSign = parallelIdx % 2 === 0 ? -1 : 1;
-  const archOffset = archSign * (26 + Math.floor(parallelIdx / 2) * 20);
-  const c1x = leftToRight ? x1 + spread : x1 - spread;
-  const c2x = leftToRight ? x2 - spread : x2 + spread;
-  const c1y = y1 + archOffset;
-  const c2y = y2 + archOffset;
-
-  const path = `M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}`;
-  const labelX = 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2;
-  const labelY = 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2;
-  return { path, labelX, labelY, maxX: Math.max(x1, x2, c1x, c2x) };
+  const arch = (parallelIdx % 2 === 0 ? -1 : 1) * (26 + Math.floor(parallelIdx / 2) * 20);
+  const c1x = ltr ? x1 + spread : x1 - spread;
+  const c2x = ltr ? x2 - spread : x2 + spread;
+  const c1y = y1 + arch;
+  const c2y = y2 + arch;
+  return {
+    path: `M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}`,
+    labelX: 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2,
+    labelY: 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2,
+    maxX: Math.max(x1, x2, c1x, c2x),
+  };
 }
 
 function topBranchOf(tree: FeatureMindMapTree, nodeId: string): string {
-  let current = nodeId;
-  const seen = new Set<string>([current]);
-  let parent = tree.nodes[current]?.parentId ?? null;
-  while (parent && parent !== tree.rootId && !seen.has(parent)) {
-    seen.add(parent);
-    current = parent;
-    parent = tree.nodes[current]?.parentId ?? null;
+  let cur = nodeId;
+  const seen = new Set([cur]);
+  for (
+    let p = tree.nodes[cur]?.parentId ?? null;
+    p && p !== tree.rootId && !seen.has(p);
+    p = tree.nodes[cur]?.parentId ?? null
+  ) {
+    seen.add(p);
+    cur = p;
   }
-  return current;
+  return cur;
 }
 
-const ALL_LINKS_KIND_RANK: Readonly<Record<string, number>> = {
+const ALL_LINKS_RANK: Readonly<Record<string, number>> = {
   blocks: 0,
   verifies: 1,
   implements: 2,
@@ -172,15 +143,8 @@ const ALL_LINKS_KIND_RANK: Readonly<Record<string, number>> = {
   documented_by: 6,
   relates_to: 7,
 };
-
 const ALL_LINKS_CAP = 22;
 
-function relationKindRank(kind: MindMapRelationEdge["kind"]): number {
-  return ALL_LINKS_KIND_RANK[kind] ?? 99;
-}
-
-/** Aggregate high-degree hub focus (`> 8` edges) and dense `all-links`
- * overlays (`> 24` edges) at top-branch level while keeping normal views 1:1. */
 export function prepareVisibleRelationEdges(
   tree: FeatureMindMapTree,
   layout: MindMapLayout,
@@ -191,204 +155,149 @@ export function prepareVisibleRelationEdges(
 
   if (activeFocusId !== null && raw.length > 8) {
     const groups = new Map<string, MindMapRelationEdge[]>();
-    for (const edge of raw) {
-      const isOut = edge.sourceId === activeFocusId;
-      const remoteId = isOut ? edge.targetId : edge.sourceId;
-      const remoteBranch = topBranchOf(tree, remoteId);
-      const targetEndpoint =
-        remoteBranch !== activeFocusId && layout.nodeMap[remoteBranch]
-          ? remoteBranch
-          : remoteId;
-      const key = `${isOut ? "out" : "in"}:${edge.kind}:${targetEndpoint}`;
+    const endpoint = (e: MindMapRelationEdge) => {
+      const isOut = e.sourceId === activeFocusId;
+      const remote = isOut ? e.targetId : e.sourceId;
+      const branch = topBranchOf(tree, remote);
+      return { isOut, ep: branch !== activeFocusId && layout.nodeMap[branch] ? branch : remote };
+    };
+    for (const e of raw) {
+      const { isOut, ep } = endpoint(e);
+      const key = `${isOut ? "out" : "in"}:${e.kind}:${ep}`;
       const list = groups.get(key) ?? [];
-      list.push(edge);
+      list.push(e);
       groups.set(key, list);
     }
-
-    const result: MindMapRelationEdge[] = [];
+    const out: MindMapRelationEdge[] = [];
     const pairCount = new Map<string, number>();
     const laneTracker = createSameColumnLaneTracker();
     for (const group of groups.values()) {
       if (group.length === 1) {
-        result.push(group[0]);
+        out.push(group[0]);
         continue;
       }
-      const sample = group[0];
-      const isOut = sample.sourceId === activeFocusId;
-      const remoteId = isOut ? sample.targetId : sample.sourceId;
-      const remoteBranch = topBranchOf(tree, remoteId);
-      const endpointId =
-        remoteBranch !== activeFocusId && layout.nodeMap[remoteBranch]
-          ? remoteBranch
-          : remoteId;
-      const sourceId = isOut ? activeFocusId : endpointId;
-      const targetId = isOut ? endpointId : activeFocusId;
-      const srcPos = layout.nodeMap[sourceId];
-      const dstPos = layout.nodeMap[targetId];
-      if (!srcPos || !dstPos) {
-        result.push(...group);
+      const s = group[0];
+      const { isOut, ep } = endpoint(s);
+      const sourceId = isOut ? activeFocusId : ep;
+      const targetId = isOut ? ep : activeFocusId;
+      const sp = layout.nodeMap[sourceId];
+      const dp = layout.nodeMap[targetId];
+      if (!sp || !dp) {
+        out.push(...group);
         continue;
       }
-      const pairKey = [sourceId, targetId].sort().join("|");
-      const parallelIdx = pairCount.get(pairKey) ?? 0;
-      pairCount.set(pairKey, parallelIdx + 1);
-      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes, laneTracker);
-      result.push({
-        id: `bundle:${sourceId}:${sample.kind}:${targetId}`,
+      const pk = [sourceId, targetId].sort().join("|");
+      const idx = pairCount.get(pk) ?? 0;
+      pairCount.set(pk, idx + 1);
+      const c = buildRelationCurve(sp, dp, idx, layout.nodes, laneTracker);
+      out.push({
+        id: `bundle:${sourceId}:${s.kind}:${targetId}`,
         sourceId,
         targetId,
-        kind: sample.kind,
+        kind: s.kind,
         label: null,
         bundleCount: group.length,
-        path: curve.path,
-        labelX: curve.labelX,
-        labelY: curve.labelY,
+        path: c.path,
+        labelX: c.labelX,
+        labelY: c.labelY,
       });
     }
-    return result;
+    return out;
   }
 
   if (showAllRelations && activeFocusId === null && raw.length > 24) {
-    const groups = new Map<string, { sourceId: string; targetId: string; edges: MindMapRelationEdge[] }>();
-    for (const edge of raw) {
-      const srcBranch = topBranchOf(tree, edge.sourceId);
-      const dstBranch = topBranchOf(tree, edge.targetId);
-      if (srcBranch === dstBranch) continue;
-      if (!layout.nodeMap[srcBranch] || !layout.nodeMap[dstBranch]) continue;
-      const key = `${srcBranch}->${dstBranch}`;
-      const existing = groups.get(key);
-      if (existing) {
-        existing.edges.push(edge);
-      } else {
-        groups.set(key, { sourceId: srcBranch, targetId: dstBranch, edges: [edge] });
-      }
+    const groups = new Map<
+      string,
+      { sourceId: string; targetId: string; edges: MindMapRelationEdge[] }
+    >();
+    for (const e of raw) {
+      const sb = topBranchOf(tree, e.sourceId);
+      const db = topBranchOf(tree, e.targetId);
+      if (sb === db || !layout.nodeMap[sb] || !layout.nodeMap[db]) continue;
+      const key = `${sb}->${db}`;
+      const g = groups.get(key);
+      if (g) g.edges.push(e);
+      else groups.set(key, { sourceId: sb, targetId: db, edges: [e] });
     }
-
-    const candidates = Array.from(groups.values()).map(({ sourceId, targetId, edges }) => {
-      let bestEdge = edges[0];
-      let bestRank = relationKindRank(bestEdge.kind);
-      for (let i = 1; i < edges.length; i += 1) {
-        const rank = relationKindRank(edges[i].kind);
-        if (rank < bestRank) {
-          bestRank = rank;
-          bestEdge = edges[i];
-        }
-      }
+    let selected = Array.from(groups.values()).map(({ sourceId, targetId, edges }) => {
+      const best = edges.reduce((a, b) =>
+        (ALL_LINKS_RANK[b.kind] ?? 99) < (ALL_LINKS_RANK[a.kind] ?? 99) ? b : a,
+      );
       return {
         sourceId,
         targetId,
-        kind: bestEdge.kind,
-        kindRank: bestRank,
-        label: edges.length === 1 ? bestEdge.label : null,
+        kind: best.kind,
+        kindRank: ALL_LINKS_RANK[best.kind] ?? 99,
+        label: edges.length === 1 ? best.label : null,
         bundleCount: edges.length,
       };
     });
-
-    let selected = candidates;
     if (selected.length > ALL_LINKS_CAP) {
       const filtered = selected.filter(
-        (item) =>
-          !(item.bundleCount === 1 && (item.kind === "relates_to" || item.kind === "documented_by")),
+        (i) => !(i.bundleCount === 1 && (i.kind === "relates_to" || i.kind === "documented_by")),
       );
-      selected = filtered.length > 0 ? filtered : selected;
+      if (filtered.length) selected = filtered;
     }
+    selected = selected
+      .sort(
+        (a, b) =>
+          (a.kind === "blocks" ? 0 : 1) - (b.kind === "blocks" ? 0 : 1) ||
+          b.bundleCount - a.bundleCount ||
+          a.kindRank - b.kindRank ||
+          a.sourceId.localeCompare(b.sourceId) ||
+          a.targetId.localeCompare(b.targetId),
+      )
+      .slice(0, ALL_LINKS_CAP);
 
-    selected.sort((a, b) => {
-      const aBlocks = a.kind === "blocks" ? 0 : 1;
-      const bBlocks = b.kind === "blocks" ? 0 : 1;
-      if (aBlocks !== bBlocks) return aBlocks - bBlocks;
-      if (b.bundleCount !== a.bundleCount) return b.bundleCount - a.bundleCount;
-      if (a.kindRank !== b.kindRank) return a.kindRank - b.kindRank;
-      const srcCmp = a.sourceId.localeCompare(b.sourceId);
-      return srcCmp !== 0 ? srcCmp : a.targetId.localeCompare(b.targetId);
-    });
-    selected = selected.slice(0, ALL_LINKS_CAP);
-
-    const result: MindMapRelationEdge[] = [];
+    const out: MindMapRelationEdge[] = [];
     const pairCount = new Map<string, number>();
     const laneTracker = createSameColumnLaneTracker();
-    for (const item of selected) {
-      const srcPos = layout.nodeMap[item.sourceId];
-      const dstPos = layout.nodeMap[item.targetId];
-      if (!srcPos || !dstPos) continue;
-      const pairKey = [item.sourceId, item.targetId].sort().join("|");
-      const parallelIdx = pairCount.get(pairKey) ?? 0;
-      pairCount.set(pairKey, parallelIdx + 1);
-      const curve = buildRelationCurve(srcPos, dstPos, parallelIdx, layout.nodes, laneTracker);
-      result.push({
-        id: `domain-bundle:${item.sourceId}:${item.kind}:${item.targetId}`,
-        sourceId: item.sourceId,
-        targetId: item.targetId,
-        kind: item.kind,
-        label: item.label,
-        bundleCount: item.bundleCount,
-        path: curve.path,
-        labelX: curve.labelX,
-        labelY: curve.labelY,
+    for (const i of selected) {
+      const sp = layout.nodeMap[i.sourceId];
+      const dp = layout.nodeMap[i.targetId];
+      if (!sp || !dp) continue;
+      const pk = [i.sourceId, i.targetId].sort().join("|");
+      const idx = pairCount.get(pk) ?? 0;
+      pairCount.set(pk, idx + 1);
+      const c = buildRelationCurve(sp, dp, idx, layout.nodes, laneTracker);
+      out.push({
+        id: `domain-bundle:${i.sourceId}:${i.kind}:${i.targetId}`,
+        sourceId: i.sourceId,
+        targetId: i.targetId,
+        kind: i.kind,
+        label: i.label,
+        bundleCount: i.bundleCount,
+        path: c.path,
+        labelX: c.labelX,
+        labelY: c.labelY,
       });
     }
-    return result;
+    return out;
   }
 
   return raw;
 }
 
-/** Stable identity of a mind-map graph: changes only when the user switches
- * mission, changes grouping mode, or the mission's mapping source changes —
- * NOT on live poll/data refreshes of the same mission. */
-export function mindMapGraphIdentity(
-  mission: FeatureMission,
-  tree: FeatureMindMapTree,
-): string {
-  return `${mission.id}:${tree.effectiveGrouping}:${mission.mapping.kind}:${mission.mapping.path ?? ""}`;
-}
+export const mindMapGraphIdentity = (mission: FeatureMission, tree: FeatureMindMapTree): string =>
+  `${mission.id}:${tree.effectiveGrouping}:${mission.mapping.kind}:${mission.mapping.path ?? ""}`;
 
-/** Reconcile expanded branch IDs when `tree` rebuilds:
- * - On a real graph-identity change (new mission, grouping, or mapping),
- *   reset to `defaultExpandedIds(nextTree)`.
- * - On a same-graph poll/data refresh, preserve every expanded ID that still
- *   exists in `nextTree.nodes` (returning `prevExpanded` unchanged when all
- *   IDs survive, so React avoids unnecessary state churn). */
 export function reconcileExpandedIds(
   prevExpanded: ReadonlySet<string>,
   nextTree: FeatureMindMapTree,
   prevGraphIdentity: string | null,
   nextGraphIdentity: string,
 ): Set<string> {
-  if (prevGraphIdentity !== nextGraphIdentity) {
-    return defaultExpandedIds(nextTree);
-  }
+  if (prevGraphIdentity !== nextGraphIdentity) return defaultExpandedIds(nextTree);
+  const kept = new Set<string>();
   let allExist = true;
   for (const id of prevExpanded) {
-    if (!nextTree.nodes[id]) {
-      allExist = false;
-      break;
-    }
-  }
-  if (allExist) {
-    return prevExpanded instanceof Set ? prevExpanded : new Set(prevExpanded);
-  }
-  const kept = new Set<string>();
-  for (const id of prevExpanded) {
     if (nextTree.nodes[id]) kept.add(id);
+    else allExist = false;
   }
-  if (kept.size === 0 && prevExpanded.size > 0) {
-    return defaultExpandedIds(nextTree);
-  }
-  return kept;
+  if (allExist) return prevExpanded instanceof Set ? prevExpanded : kept;
+  return kept.size === 0 && prevExpanded.size > 0 ? defaultExpandedIds(nextTree) : kept;
 }
 
-/** Whether a tree rebuild should automatically re-fit zoom/pan. Only true when
- * the graph identity genuinely changed, never on a same-graph poll refresh. */
-export function shouldAutoFitOnRefresh(
-  prevGraphIdentity: string | null,
-  nextGraphIdentity: string,
-): boolean {
-  return prevGraphIdentity !== nextGraphIdentity;
-}
-
-/** Whether opening/closing the inspector drawer should auto-fit the canvas:
- * skip once the user has manually zoomed or panned the viewport. */
-export function shouldAutoFitOnInspectorToggle(userTransformed: boolean): boolean {
-  return !userTransformed;
-}
+export const shouldAutoFitOnRefresh = (prev: string | null, next: string): boolean => prev !== next;
+export const shouldAutoFitOnInspectorToggle = (userTransformed: boolean): boolean =>
+  !userTransformed;
