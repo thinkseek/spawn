@@ -46,6 +46,8 @@ RestartSec=3
 # 78 = a Keep credential refused, or the socket systemd passed is not at
 # --ipc-sock: do not retry-loop.
 RestartPreventExitStatus=78 243
+NoNewPrivileges=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target
