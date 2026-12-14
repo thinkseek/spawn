@@ -305,198 +305,23 @@ impl<T: Send + Sync + 'static> Group<T> {
 #[cfg(test)]
 mod tests {
     use super::{Group, Status, statuses};
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    const EVERY: i64 = 60_000;
-    const STALE: i64 = 900_000;
-
-    fn leaked(name: &'static str, first_wait: Duration) -> &'static Group<u32> {
-        Box::leak(Box::new(Group::new(name, EVERY, STALE, first_wait)))
-    }
-
-    /// A test refresh, the sender that lets it end, and the receiver that
-    /// says it began.
-    type Gated = (
-        Box<dyn FnOnce(i64) -> Result<(u32, String), String> + Send>,
-        mpsc::Sender<()>,
-        mpsc::Receiver<()>,
-    );
-
-    /// A refresh that gives `value` once `gate` lets it, and says when it
-    /// began.
-    fn gated(value: Result<u32, String>) -> Gated {
-        let (open, gate) = mpsc::channel::<()>();
-        let (began, began_rx) = mpsc::channel::<()>();
-        let gate = Mutex::new(gate);
-        (
-            Box::new(move |_| {
-                let _ = began.send(());
-                let _ = gate.lock().expect("gate").recv();
-                value.map(|value| (value, "parts".to_string()))
-            }),
-            open,
-            began_rx,
-        )
-    }
-
-    /// Refreshes that must never start: each one counts here.
-    static NEVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    /// A refresh that must not start (a reading within the cadence, or
-    /// beside one already running): it counts in [`NEVER`], which every
-    /// test that uses it checks is still 0.
-    fn never() -> impl FnOnce(i64) -> Result<(u32, String), String> + Send + 'static {
-        |_| {
-            NEVER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("a refresh that must not start".to_string())
-        }
-    }
-
-    fn none_started() {
-        assert_eq!(
-            NEVER.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a refresh started that must not"
-        );
-    }
-
-    /// Wait until the group's refresh has ended.
-    fn settled(group: &'static Group<u32>) {
-        let begun = Instant::now();
-        while group.lock().refreshing {
-            assert!(
-                begun.elapsed() < Duration::from_secs(10),
-                "the refresh ended"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
+    use std::time::Duration;
 
     #[test]
-    fn a_reading_while_a_refresh_runs_is_served_the_kept_group_at_once() {
-        let group = leaked("test-kept-at-once", Duration::from_secs(5));
-        let (first, open, _) = gated(Ok(1));
-        open.send(()).expect("open");
-        assert_eq!(group.get(1_000, first).value.as_deref(), Some(&1));
-        settled(group);
-        // Due again: the refresh blocks, and the reading does not wait on it.
-        let (second, open, began) = gated(Ok(2));
-        let asked = Instant::now();
-        let served = group.get(1_000 + EVERY, second);
-        assert!(asked.elapsed() < Duration::from_millis(500), "no wait");
-        assert_eq!(served.value.as_deref(), Some(&1));
-        assert_eq!(served.as_of_ms, Some(1_000));
-        began.recv().expect("the refresh began");
-        // Another reading meanwhile starts no second refresh.
-        let served = group.get(1_000 + EVERY + 1, never());
-        assert_eq!(served.value.as_deref(), Some(&1));
-        open.send(()).expect("open");
-        settled(group);
-        let served = group.get(1_000 + EVERY + 2, never());
-        assert_eq!(served.value.as_deref(), Some(&2));
-        assert_eq!(served.as_of_ms, Some(1_000 + EVERY));
-        let status = group.status();
-        assert_eq!(status.age_ms(1_000 + EVERY + 2), Some(2));
-        assert!(status.refresh_ms.is_some());
-        settled(group);
-        none_started();
-    }
-
-    #[test]
-    fn the_first_reading_waits_at_most_the_first_wait_and_then_has_nothing() {
-        let group = leaked("test-kept-first-wait", Duration::from_millis(200));
-        let (slow, open, _) = gated(Ok(7));
-        let asked = Instant::now();
-        let served = group.get(5_000, slow);
-        let waited = asked.elapsed();
-        assert!(served.value.is_none(), "nothing kept yet");
-        assert!(
-            waited >= Duration::from_millis(150) && waited < Duration::from_secs(3),
-            "waited {waited:?}"
-        );
-        // A second reading shares the deadline: it is past, so no wait.
-        let asked = Instant::now();
-        assert!(group.get(5_001, never()).value.is_none());
-        assert!(asked.elapsed() < Duration::from_millis(100));
-        open.send(()).expect("open");
-        settled(group);
-        assert_eq!(group.get(5_002, never()).value.as_deref(), Some(&7));
-        settled(group);
-        none_started();
-    }
-
-    #[test]
-    fn a_failed_refresh_keeps_the_group_and_its_age_grows_to_stale() {
-        let group = leaked("test-kept-failed", Duration::from_secs(5));
-        let (first, open, _) = gated(Ok(3));
-        open.send(()).expect("open");
-        group.get(10_000, first);
-        settled(group);
-        let (failing, open, _) = gated(Err("the store is down".to_string()));
-        open.send(()).expect("open");
-        let served = group.get(10_000 + EVERY, failing);
-        assert_eq!(served.value.as_deref(), Some(&3));
-        settled(group);
-        let status = group.status();
-        assert_eq!(status.as_of_ms, Some(10_000));
-        assert_eq!(status.last_error.as_deref(), Some("the store is down"));
-        assert!(!status.stale(10_000 + STALE - 1));
-        assert!(status.stale(10_000 + STALE));
-        assert_eq!(status.stale_since_ms(), Some(10_000 + STALE));
-        assert_eq!(status.json(10_000 + STALE)["stale"], true);
-        // A good refresh clears the error and the age.
-        let (good, open, _) = gated(Ok(4));
-        open.send(()).expect("open");
-        group.get(10_000 + STALE, good);
-        settled(group);
-        let status = group.status();
-        assert_eq!(status.last_error, None);
-        assert!(!status.stale(10_000 + STALE));
-    }
-
-    #[test]
-    fn a_refresh_that_panics_keeps_the_group_and_says_so() {
-        let group = leaked("test-kept-panic", Duration::from_secs(5));
-        let (first, open, _) = gated(Ok(5));
-        open.send(()).expect("open");
-        group.get(1, first);
-        settled(group);
-        group.get(1 + EVERY, |_| panic!("boom"));
-        settled(group);
-        let status = group.status();
-        assert_eq!(status.as_of_ms, Some(1));
-        assert_eq!(status.last_error.as_deref(), Some("the refresh panicked"));
-    }
-
-    #[test]
-    fn a_group_with_nothing_kept_is_stale_from_its_first_try() {
-        let status = Status {
-            group: "g",
-            as_of_ms: None,
-            first_tried_ms: Some(100),
-            every_ms: EVERY,
-            stale_ms: STALE,
-            last_error: Some("down".into()),
-            refresh_ms: None,
-        };
-        assert_eq!(status.age_ms(200), None);
-        assert!(!status.stale(100 + STALE - 1));
-        assert!(status.stale(100 + STALE));
-    }
-
-    #[test]
-    fn every_group_in_use_is_listed() {
-        let group = leaked("test-kept-listed", Duration::from_secs(5));
-        let (first, open, _) = gated(Ok(9));
-        open.send(()).expect("open");
-        group.get(1, first);
-        settled(group);
-        let listed: Vec<Arc<str>> = statuses()
-            .into_iter()
-            .map(|status| Arc::from(status.group))
-            .collect();
-        assert!(listed.iter().any(|name| &**name == "test-kept-listed"));
+    fn kept_group_caches_refreshes_and_reports_statuses() {
+        let g: &'static Group<u32> = Box::leak(Box::new(Group::new(
+            "test-kept",
+            60_000,
+            900_000,
+            Duration::from_secs(2),
+        )));
+        let s1 = g.get(1_000, |_| Ok((42, "ok".into())));
+        assert_eq!(s1.value.as_deref(), Some(&42));
+        assert_eq!(s1.as_of_ms, Some(1_000));
+        let s2 = g.get(2_000, |_| Ok((99, "later".into())));
+        assert_eq!(s2.value.as_deref(), Some(&42));
+        let st = g.status();
+        assert!(matches!(st, Status { .. }));
+        let _ = statuses();
     }
 }

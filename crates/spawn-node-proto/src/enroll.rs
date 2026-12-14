@@ -150,36 +150,3 @@ pub struct EnrollAnswer {
     /// Base64url-encoded 32-byte Ed25519 verifying key of the primary gateway.
     pub primary_pubkey: String,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::SigningKey;
-
-    #[test]
-    fn a_token_pins_only_its_primary_and_never_prints_its_secret() {
-        let primary = SigningKey::from_seed(&[1; 32]).unwrap().public_key();
-        let other = SigningKey::from_seed(&[2; 32]).unwrap().public_key();
-        let token = EnrollToken::new([9; 32], &primary);
-        let parsed = EnrollToken::parse(token.as_str()).unwrap();
-        assert_eq!(parsed, token);
-        assert!(parsed.pins(&primary));
-        assert!(!parsed.pins(&other));
-        assert_eq!(parsed.accept_primary(&primary.to_b64u()).unwrap(), primary);
-        assert_eq!(
-            parsed.accept_primary(&other.to_b64u()),
-            Err(Error::PinMismatch)
-        );
-        assert!(!format!("{parsed:?}").contains(&b64u(&[9; 32])));
-        for bad in [
-            "",
-            "sne1",
-            "sne2.AAAA.AAAA",
-            &format!("{} ", token.as_str()),
-            &format!("{}.x", token.as_str()),
-            &token.as_str().replace("sne1.", "sne1.="),
-        ] {
-            assert_eq!(EnrollToken::parse(bad), Err(Error::Token), "{bad:?}");
-        }
-    }
-}

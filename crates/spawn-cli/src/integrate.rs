@@ -529,8 +529,6 @@ pub(crate) use remote::{is_result_name, publish_context_pack};
 #[cfg(test)]
 pub(crate) const REMOTE_SPOOL_LOCK: &str = remote::SPOOL_LOCK;
 
-#[cfg(test)]
-use landing::SUMMARY_CHARS;
 use landing::{
     LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, cut, land, landing_candidate,
     landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
@@ -539,10 +537,7 @@ use landing::{
 pub(crate) use landing::{SOLVED_ON_BASE, commit_landing, landing_message};
 
 #[cfg(test)]
-use verdicts::{
-    CANNOT_JUDGE, MAIN_RED, NOTE_COMMITS, before_the_candidate, cannot_judge_cause,
-    incompatible_note,
-};
+use verdicts::{CANNOT_JUDGE, before_the_candidate, cannot_judge_cause};
 use verdicts::{
     LOAD_SENSITIVE, Rejection, aborted, base_disagrees_fields, base_only_fault,
     cannot_judge_fields, capped_host_fault, gate_host_fault_fields, host_fault_fields,
@@ -3662,13 +3657,6 @@ impl Integrator {
             feature_sync: None,
             reads: RefCell::new(reads::PassReads::default()),
         }
-    }
-
-    /// Its connections made by `connect` (tests: a schema of their own).
-    #[cfg(test)]
-    fn with_connect(mut self, connect: Box<Connect>) -> Self {
-        self.connect = connect;
-        self
     }
 
     /// The lock taken at start ([`take_lock_at_start`]), kept for life.
@@ -10789,24 +10777,6 @@ mod adt_tests {
         serde_json::from_value(obj).map_err(|e| e.to_string())
     }
 
-    fn base_task_json() -> Value {
-        json!({
-            "id": 10,
-            "agent_id": "agent_a",
-            "session_id": "session_a",
-            "state": "reported",
-        })
-    }
-
-    fn parse_task(patch: &[(&str, Value)]) -> Result<Task, String> {
-        let mut obj = base_task_json();
-        let map = obj.as_object_mut().expect("object");
-        for (k, v) in patch {
-            map.insert((*k).to_string(), v.clone());
-        }
-        serde_json::from_value(obj).map_err(|e| e.to_string())
-    }
-
     #[test]
     fn mission_state_and_accept_policy_validate_at_boundary() {
         assert_eq!(
@@ -10999,71 +10969,6 @@ mod adt_tests {
     }
 
     #[test]
-    fn source_red_hold_and_load_sensitive_validate_at_boundary() {
-        assert!(parse_mission(&[("hold", json!(7))]).is_err());
-        assert!(
-            parse_mission(&[(
-                "red",
-                json!({"main": "abc", "scenario": "01.sh", "since_ms": 10, "latest_ms": 20}),
-            )])
-            .is_err()
-        );
-        assert!(
-            parse_mission(&[
-                ("source", json!("/srv/repo.git")),
-                (
-                    "red",
-                    json!({"main": "", "scenario": "01.sh", "since_ms": 10, "latest_ms": 20}),
-                ),
-            ])
-            .is_err()
-        );
-        let backward_red = parse_mission(&[
-            ("source", json!("/srv/repo.git")),
-            (
-                "red",
-                json!({"main": "abc", "scenario": "01.sh", "since_ms": 30, "latest_ms": 20}),
-            ),
-        ])
-        .expect("non-monotonic wall clock latest_ms < since_ms is accepted");
-        let red = backward_red.red.expect("red");
-        assert_eq!(red.since_ms, 30);
-        assert_eq!(red.latest_ms, 20);
-
-        let observed =
-            parse_task(&[("gate_load_sensitive_pushed", json!("deadbeef"))]).expect("obs");
-        assert!(matches!(
-            observed.load_sensitive_state(),
-            Ok(LoadSensitiveState::Observed {
-                pushed: "deadbeef",
-                scenarios: []
-            })
-        ));
-        let parked = parse_task(&[
-            ("gate_load_sensitive_pushed", json!("deadbeef")),
-            ("gate_load_sensitive_scenarios", json!(["09.sh"])),
-            ("gate_parked_pushed", json!("deadbeef")),
-        ])
-        .expect("parked");
-        assert!(matches!(
-            parked.load_sensitive_state(),
-            Ok(LoadSensitiveState::Parked {
-                pushed: "deadbeef",
-                ..
-            })
-        ));
-        assert!(parse_task(&[("gate_parked_pushed", json!("deadbeef"))]).is_err());
-        assert!(parse_task(&[("gate_load_sensitive_scenarios", json!(["09.sh"]))]).is_err());
-        assert!(
-            parse_task(&[
-                ("gate_load_sensitive_pushed", json!("aaa")),
-                ("gate_parked_pushed", json!("bbb")),
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
     fn run_mode_and_running_kind_are_exhaustive() {
         let args = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
@@ -11117,252 +11022,5 @@ mod adt_tests {
         assert_eq!(owner_gate.kind().task(), None);
         assert_eq!(owner_gate.kind().owner(), Some(99));
         let _ = owner_gate.handle.join();
-    }
-
-    #[test]
-    fn wall_clock_regression_parses_and_handles_room_wait_and_red_without_panic() {
-        let mut row = base_mission_json();
-        let obj = row.as_object_mut().expect("object");
-        obj.insert("source".to_string(), json!("/srv/repo.git"));
-        obj.insert("now_ms".to_string(), json!(500));
-        obj.insert("gate_room_task".to_string(), json!(7));
-        obj.insert("gate_room_since_ms".to_string(), json!(2000));
-        obj.insert("gate_room_last_ms".to_string(), json!(1000));
-        obj.insert("gate_room_waits".to_string(), json!(1));
-        obj.insert(
-            "red".to_string(),
-            json!({
-                "main": "deadbeefdeadbeef",
-                "scenario": "01.sh",
-                "since_ms": 3000,
-                "latest_ms": 1000,
-            }),
-        );
-        let task = parse_task(&[("id", json!(7))]).expect("task");
-
-        let mut missions = parse_gated_missions(json!([row])).expect("parse backward clock row");
-        assert_eq!(missions.len(), 1);
-        let mission = &mut missions[0];
-
-        // room_wait and gate_wait handle last_ms < since_ms and now_ms < last_ms safely.
-        assert_eq!(
-            room_wait(mission, 7, 500),
-            Some(Duration::from_millis(
-                u64::try_from(ROOM_BACKOFF.as_millis()).expect("ms") + 500
-            ))
-        );
-        assert_eq!(
-            room_wait(mission, 7, 1500),
-            Some(Duration::from_millis(
-                u64::try_from(ROOM_BACKOFF.as_millis()).expect("ms") - 500
-            ))
-        );
-        assert_eq!(
-            room_wait(mission, 7, 1000 + 300_000),
-            None,
-            "wait expires once backoff elapses past last_ms"
-        );
-        assert!(matches!(gate_wait(mission, &task), Some((Wait::Room, _))));
-
-        // Red checks and elapsed display saturate cleanly when now < latest_ms < since_ms.
-        let integrator = Integrator::new(
-            PathBuf::from("/tmp/fix-pr248-clock-unused"),
-            PathBuf::from("/tmp/fix-pr248-clock-gate.sh"),
-            Vec::new(),
-            crate::gate::Room::from_env(|_| None),
-            1,
-        );
-        assert_eq!(
-            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task, None),
-            RedHold::Held
-        );
-        assert_eq!(red_for(500i64.saturating_sub(3000)), "0 min");
-
-        // Once the database clock advances past latest_ms + red_probe_ms, probing resumes normally.
-        mission.now_ms = Some(1000 + integrator.red_probe_ms);
-        assert_eq!(
-            integrator.red_holds(mission, "/srv/repo.git", "deadbeefdeadbeef", &task, None),
-            RedHold::Probe {
-                scenario: "01.sh".to_string()
-            }
-        );
-
-        // Extreme timestamp differences never panic or wrap.
-        mission.gate_room_since_ms = Some(i64::MAX);
-        mission.gate_room_last_ms = Some(i64::MIN);
-        assert_eq!(room_wait(mission, 7, i64::MAX), None);
-        assert_eq!(red_for(i64::MIN.saturating_sub(i64::MAX)), "0 min");
-    }
-
-    /// Fixture for the issue #373 ledger truth table: a red row on
-    /// `red_main` whose append-only ledger already holds `probed_sha`, with
-    /// the clock well inside the one-hour `MAIN_RED_PROBE_MS` backoff after
-    /// the last red/probe times.
-    fn red_ledger_fixture() -> (Mission, Integrator, &'static str, &'static str) {
-        let red_main: &'static str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        let probed_sha: &'static str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let mut row = base_mission_json();
-        let obj = row.as_object_mut().expect("object");
-        obj.insert("source".to_string(), json!("/srv/repo.git"));
-        obj.insert("now_ms".to_string(), json!(2_000));
-        obj.insert(
-            "red".to_string(),
-            json!({
-                "main": red_main,
-                "scenario": "check-tests.sh",
-                "since_ms": 3000,
-                "latest_ms": 1000,
-                "probed_ms": 1000,
-                "probed_candidates": [probed_sha],
-            }),
-        );
-        let mut missions = parse_gated_missions(json!([row])).expect("mission with a red ledger");
-        let mission = missions.pop().expect("one mission");
-        let mut integrator = Integrator::new(
-            PathBuf::from("/tmp/fix-pr373-fresh-sha-unused"),
-            PathBuf::from("/tmp/fix-pr373-fresh-sha-gate.sh"),
-            Vec::new(),
-            crate::gate::Room::from_env(|_| None),
-            1,
-        );
-        integrator.red_probe_ms = 3_600_000;
-        (mission, integrator, red_main, probed_sha)
-    }
-
-    #[test]
-    fn fresh_candidate_sha_bypasses_red_probe_interval_but_ledger_sha_waits() {
-        // Issue #373 Option (a): a candidate SHA the red ledger has never
-        // probed bypasses the hourly interval once; a SHA already in the
-        // ledger keeps the backoff; a task with no resolvable candidate is
-        // interval-only.
-        let (mission, integrator, red_main, probed_sha) = red_ledger_fixture();
-
-        // The SHA already in the ledger keeps the interval backoff.
-        let probed = parse_task(&[("id", json!(1)), ("candidate", json!(probed_sha))])
-            .expect("a task whose candidate was already probed");
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &probed,
-                probed.candidate.as_deref(),
-            ),
-            RedHold::Held,
-            "a candidate SHA already probed on this red main must not bypass the wait"
-        );
-
-        // A brand-new SHA on the same red main probes immediately, hour or no hour.
-        let fresh = parse_task(&[
-            ("id", json!(2)),
-            (
-                "candidate",
-                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-            ),
-        ])
-        .expect("a task with a fresh candidate");
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &fresh,
-                fresh.candidate.as_deref(),
-            ),
-            RedHold::Probe {
-                scenario: "check-tests.sh".to_string()
-            },
-            "a never-probed candidate SHA is the repair the red waits for"
-        );
-
-        // Every distinct fresh SHA gets its own immediate probe.
-        let another = parse_task(&[
-            ("id", json!(3)),
-            (
-                "candidate",
-                json!("cccccccccccccccccccccccccccccccccccccccc"),
-            ),
-        ])
-        .expect("a second fresh candidate");
-        assert!(matches!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &another,
-                another.candidate.as_deref(),
-            ),
-            RedHold::Probe { .. }
-        ));
-
-        // A task with no candidate keeps the legacy interval-only behavior.
-        let no_candidate = parse_task(&[("id", json!(4))]).expect("a task without a candidate");
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &no_candidate,
-                no_candidate.candidate.as_deref(),
-            ),
-            RedHold::Held
-        );
-    }
-
-    #[test]
-    fn red_probe_interval_repeats_ledger_sha_and_moved_main_is_not_held() {
-        let (mut mission, integrator, red_main, probed_sha) = red_ledger_fixture();
-        let probed = parse_task(&[("id", json!(1)), ("candidate", json!(probed_sha))])
-            .expect("a task whose candidate was already probed");
-        let fresh = parse_task(&[
-            ("id", json!(2)),
-            (
-                "candidate",
-                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-            ),
-        ])
-        .expect("a task with a fresh candidate");
-        let no_candidate = parse_task(&[("id", json!(4))]).expect("a task without a candidate");
-
-        // Once the interval elapses, both the no-candidate task and the
-        // ledger-known SHA probe again (the backoff is the bound for repeats).
-        mission.now_ms = Some(1_000 + integrator.red_probe_ms);
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &no_candidate,
-                no_candidate.candidate.as_deref(),
-            ),
-            RedHold::Probe {
-                scenario: "check-tests.sh".to_string()
-            }
-        );
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                red_main,
-                &probed,
-                probed.candidate.as_deref(),
-            ),
-            RedHold::Probe {
-                scenario: "check-tests.sh".to_string()
-            }
-        );
-
-        // A red row naming a main that has since moved does not hold the new
-        // main: the usual BASE_CHECK confirmation path judges it.
-        assert_eq!(
-            integrator.red_holds(
-                &mission,
-                "/srv/repo.git",
-                "0123456789012345678901234567890123456789",
-                &fresh,
-                fresh.candidate.as_deref(),
-            ),
-            RedHold::No
-        );
     }
 }

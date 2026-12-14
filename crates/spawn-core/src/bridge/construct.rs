@@ -99,12 +99,6 @@ impl Bridge {
         self
     }
 
-    /// [`Self::with_archive_mask`] on a Bridge already built (tests).
-    #[cfg(test)]
-    pub(super) fn set_archive_mask(&mut self, mask: Arc<dyn crate::port::ArchiveMask>) {
-        self.archive_mask = Some(mask);
-    }
-
     /// Use `clock` for screen refreshes instead of the system clock.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {

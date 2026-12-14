@@ -44,6 +44,3 @@ pub fn predict_conflicts(
     )?;
     Ok(merged.conflicts)
 }
-
-#[cfg(test)]
-mod tests;

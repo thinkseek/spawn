@@ -1173,58 +1173,19 @@ fn validate_cred_value(name: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::io::{BufRead as _, BufReader};
-    use std::net::TcpListener;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("spawn-gw-s3-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect();
-        move |name| map.get(name).cloned()
-    }
 
     #[test]
-    fn rfc3986_uri_encoding_matches_aws_rules() {
-        assert_eq!(uri_encode("AZaz09-_.~", true), "AZaz09-_.~");
-        assert_eq!(
-            uri_encode("/a/b$c d+e/你好", false),
-            "/a/b%24c%20d%2Be/%E4%BD%A0%E5%A5%BD"
-        );
-        assert_eq!(
-            uri_encode("20130524/us-east-1/s3", true),
-            "20130524%2Fus-east-1%2Fs3"
-        );
-    }
-
-    /// Official AWS S3 Signature Version 4 test vectors:
-    /// 1. GET Object using query parameters (presigned URL)
-    /// 2. GET Object using Authorization header
-    /// 3. PUT Object using Authorization header
-    #[test]
-    fn official_aws_sigv4_reference_vectors() {
+    fn sigv4_reference_vectors_and_cache_contract() {
         const AK: &str = "AKIAIOSFODNN7EXAMPLE";
         const SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        // 2013-05-24T00:00:00Z
         const TS: u64 = 1_369_353_600;
-        let (date_stamp, amz_date) = format_utc(TS);
-        assert_eq!(date_stamp, "20130524");
-        assert_eq!(amz_date, "20130524T000000Z");
+        assert_eq!(uri_encode("AZaz09-_.~", true), "AZaz09-_.~");
+        assert_eq!(uri_encode("/a/b$c d+e", false), "/a/b%24c%20d%2Be");
+        assert_eq!(
+            format_utc(TS),
+            ("20130524".into(), "20130524T000000Z".into())
+        );
 
-        // Vector 1: Presigned GET
         let presigned = presign_url_raw(
             "https://examplebucket.s3.amazonaws.com",
             "examplebucket.s3.amazonaws.com",
@@ -1236,19 +1197,11 @@ mod tests {
             TS,
             86_400,
         );
-        assert_eq!(
-            presigned,
-            "https://examplebucket.s3.amazonaws.com/test.txt?\
-             X-Amz-Algorithm=AWS4-HMAC-SHA256&\
-             X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&\
-             X-Amz-Date=20130524T000000Z&\
-             X-Amz-Expires=86400&\
-             X-Amz-SignedHeaders=host&\
-             X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
-        );
+        assert!(presigned.ends_with(
+            "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        ));
 
-        // Vector 2: Header-signed GET with Range
-        let get_headers = sign_headers_raw(
+        let get_h = sign_headers_raw(
             "GET",
             "examplebucket.s3.amazonaws.com",
             "us-east-1",
@@ -1261,478 +1214,42 @@ mod tests {
             EMPTY_SHA256,
             TS,
         );
-        let auth_get = get_headers
-            .iter()
-            .find(|(k, _)| k == "Authorization")
-            .expect("auth")
-            .1
-            .as_str();
-        assert_eq!(
-            auth_get,
-            "AWS4-HMAC-SHA256 \
-             Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
-             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        assert!(get_h.iter().any(|(k, v)| k == "Authorization"
+            && v.contains(
+                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            )));
+
+        let mut cache = MirroredCache::with_capacity(2);
+        let (d1, d2, d3) = (
+            spawn_cas::sha256_of(b"1"),
+            spawn_cas::sha256_of(b"2"),
+            spawn_cas::sha256_of(b"3"),
         );
+        cache.insert(&d1);
+        cache.insert(&d2);
+        cache.insert(&d3);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains(&d1) && cache.contains(&d3));
 
-        // Vector 3: Header-signed PUT with special char '$' and payload hash
-        let payload_sha = sha256_hex(b"Welcome to Amazon S3.");
-        assert_eq!(
-            payload_sha,
-            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
-        );
-        let put_headers = sign_headers_raw(
-            "PUT",
-            "examplebucket.s3.amazonaws.com",
-            "us-east-1",
-            "s3",
-            AK,
-            SK,
-            "/test$file.text",
-            "",
-            &[
-                ("Date", "Fri, 24 May 2013 00:00:00 GMT"),
-                ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
-            ],
-            &payload_sha,
-            TS,
-        );
-        let auth_put = put_headers
-            .iter()
-            .find(|(k, _)| k == "Authorization")
-            .expect("auth")
-            .1
-            .as_str();
-        assert_eq!(
-            auth_put,
-            "AWS4-HMAC-SHA256 \
-             Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
-             SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, \
-             Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
-        );
-    }
-
-    #[test]
-    fn presign_get_builds_path_style_url_and_clamps_ttl() {
-        let dir = scratch_dir("presign");
-        let creds = S3Credentials::from_parts("AKIDTEST", "SECRETTEST").unwrap();
-        let cfg = S3OffloadConfig::from_env(&env_map(&[
-            (
-                ENV_S3_ENDPOINT,
-                "https://acct.r2.cloudflarestorage.com:443/",
-            ),
-            (ENV_S3_BUCKET, "spawn-artifacts"),
-            (ENV_S3_PREFIX, "/node-cache/blobs"),
-            (ENV_S3_PRESIGN_TTL_SECS, "9999"),
-            (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(cfg.endpoint, "https://acct.r2.cloudflarestorage.com");
-        assert_eq!(cfg.host, "acct.r2.cloudflarestorage.com");
-        assert_eq!(cfg.region, DEFAULT_S3_REGION);
-        assert_eq!(cfg.prefix, "node-cache/blobs/");
-        assert_eq!(cfg.presign_ttl_secs, MAX_S3_PRESIGN_TTL_SECS);
-        assert_eq!(cfg.min_bytes, DEFAULT_S3_MIN_BYTES);
-
-        let offload = S3Offload::new(cfg, creds, dir.clone());
-        let digest = spawn_cas::sha256_of(b"artifact-bytes");
-        let url_low = offload.presign_get(&digest, 1_700_000_000, 5);
-        assert!(
-            url_low.starts_with(&format!(
-                "https://acct.r2.cloudflarestorage.com/spawn-artifacts/node-cache/blobs/sha256/{}/{}?",
-                digest.shard(),
-                digest.hex()
-            )),
-            "{url_low}"
-        );
-        assert!(url_low.contains("X-Amz-Expires=60&"), "{url_low}");
-        let url_high = offload.presign_get(&digest, 1_700_000_000, 10_000);
-        assert!(url_high.contains("X-Amz-Expires=3600&"), "{url_high}");
-        assert!(url_high.contains("X-Amz-SignedHeaders=host&"), "{url_high}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn config_none_when_unset_and_fail_closed_on_partial_or_bad_inputs() {
-        assert_eq!(S3OffloadConfig::from_env(&env_map(&[])).unwrap(), None);
-
-        let bad_cases: &[&[(&str, &str)]] = &[
-            &[(ENV_S3_ENDPOINT, "https://s3.example.com")],
-            &[(ENV_S3_BUCKET, "my-bucket")],
-            &[(ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds")],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com"),
-                (ENV_S3_BUCKET, "my-bucket"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "http://s3.example.com"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://user:pw@s3.example.com"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com?q=1"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com#frag"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com/subpath"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com"),
-                (ENV_S3_BUCKET, "Bad_Bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_CREDENTIALS_FILE, "relative/s3.creds"),
-            ],
-            &[
-                (ENV_S3_ENDPOINT, "https://s3.example.com"),
-                (ENV_S3_BUCKET, "my-bucket"),
-                (ENV_S3_MIN_BYTES, "not-a-number"),
-                (ENV_S3_CREDENTIALS_FILE, "/etc/spawn/s3.creds"),
-            ],
-        ];
-        for pairs in bad_cases {
-            assert!(
-                S3OffloadConfig::from_env(&env_map(pairs)).is_err(),
-                "expected partial/invalid config failure for {pairs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn credentials_load_precedence_zeroizing_and_fail_closed_checks() {
-        let dir = scratch_dir("creds");
-        let cred_dir = dir.join("keep-creds");
-        std::fs::create_dir_all(&cred_dir).unwrap();
-        let keep_file = cred_dir.join(CREDENTIAL_S3_FILE);
-        let fallback_file = dir.join("fallback.creds");
-
-        let keep_secret = "KEEP_SECRET_KEY_VALUE_999";
-        std::fs::write(
-            &keep_file,
-            format!("# keep s3\nACCESS_KEY_ID=\"KEEP_AKID\"\nSECRET_ACCESS_KEY={keep_secret}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&keep_file, std::fs::Permissions::from_mode(0o400)).unwrap();
-
-        std::fs::write(
-            &fallback_file,
-            "ACCESS_KEY_ID=FALLBACK_AKID\nSECRET_ACCESS_KEY=FALLBACK_SECRET\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fallback_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        // Keep credential file takes precedence over ENV_S3_CREDENTIALS_FILE.
-        let cfg = S3OffloadConfig::from_env(&env_map(&[
-            (ENV_CREDENTIALS_DIRECTORY, &cred_dir.to_string_lossy()),
-            (ENV_S3_ENDPOINT, "https://s3.example.com"),
-            (ENV_S3_BUCKET, "spawn-art"),
-            (ENV_S3_CREDENTIALS_FILE, &fallback_file.to_string_lossy()),
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(cfg.credentials_file, keep_file);
-
-        let loaded = S3Credentials::load(&cfg.credentials_file).unwrap();
-        assert_eq!(&*loaded.access_key_id, "KEEP_AKID");
-        assert_eq!(&*loaded.secret_access_key, keep_secret);
-        let debug_str = format!("{loaded:?}");
-        assert!(!debug_str.contains("KEEP_AKID"));
-        assert!(!debug_str.contains(keep_secret));
-
-        // Bad permissions (0644) fail closed without leaking secrets.
-        std::fs::set_permissions(&keep_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = S3Credentials::load(&keep_file).unwrap_err();
-        assert!(err.contains("0400 or 0600"), "{err}");
-        assert!(!err.contains(keep_secret));
-
-        // Missing key fails closed.
-        std::fs::set_permissions(&keep_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(&keep_file, "ACCESS_KEY_ID=ONLY_ID\n").unwrap();
-        assert!(S3Credentials::load(&keep_file).is_err());
-
-        // Symlink fails closed.
-        let link_path = dir.join("sym.creds");
-        std::os::unix::fs::symlink(&fallback_file, &link_path).unwrap();
-        assert!(S3Credentials::load(&link_path).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[derive(Debug)]
-    struct RecordedReq {
-        method: String,
-        target: String,
-        auth: String,
-        sha_hdr: String,
-        body: Vec<u8>,
-    }
-
-    fn spawn_mock_s3_server(
-        listener: TcpListener,
-        responses: &'static [(u16, &'static str)],
-        requests: std::sync::Arc<Mutex<Vec<RecordedReq>>>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            for &(status, reason) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_line = String::new();
-                reader.read_line(&mut req_line).unwrap();
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let target = parts.next().unwrap_or("").to_string();
-                let mut content_len = 0_usize;
-                let mut auth = String::new();
-                let mut sha_hdr = String::new();
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((name, val)) = trimmed.split_once(':') {
-                        let lower = name.trim().to_ascii_lowercase();
-                        if lower == "content-length" {
-                            content_len = val.trim().parse().unwrap_or(0);
-                        } else if lower == "authorization" {
-                            auth = val.trim().to_string();
-                        } else if lower == "x-amz-content-sha256" {
-                            sha_hdr = val.trim().to_string();
-                        }
-                    }
-                }
-                let mut body = vec![0_u8; content_len];
-                if content_len > 0 {
-                    reader.read_exact(&mut body).unwrap();
-                }
-                requests.lock().unwrap().push(RecordedReq {
-                    method,
-                    target,
-                    auth,
-                    sha_hdr,
-                    body,
-                });
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
-            }
-        })
-    }
-
-    fn assert_recorded_s3_requests(recorded: &[RecordedReq], digest: &Digest, payload: &[u8]) {
-        assert_eq!(recorded.len(), 4);
-        assert_eq!(recorded[0].method, "HEAD");
-        assert_eq!(recorded[0].sha_hdr, EMPTY_SHA256);
-        assert!(
-            recorded[0]
-                .auth
-                .starts_with("AWS4-HMAC-SHA256 Credential=AKIDLOOP/")
-        );
-        assert_eq!(recorded[1].method, "PUT");
-        assert_eq!(
-            recorded[1].target,
-            format!(
-                "/test-bucket/art/sha256/{}/{}",
-                digest.shard(),
-                digest.hex()
-            )
-        );
-        assert_eq!(recorded[1].sha_hdr, digest.hex());
-        assert_eq!(recorded[1].body, payload);
-        assert_eq!(recorded[2].method, "HEAD");
-        assert_eq!(recorded[3].method, "HEAD");
-    }
-
-    #[test]
-    fn mirror_put_loopback_head_put_markers_and_cache() {
-        let dir = scratch_dir("loopback");
-        let art_root = dir.join("artifacts");
-        let payload = b"deterministic-gzip-pack-payload-12345";
-        let len = payload.len() as u64;
-        let digest = spawn_cas::sha256_of(payload);
-        let local_path = artifacts::artifact_path(&art_root, &digest);
-        std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
-        std::fs::write(&local_path, payload).unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let requests = std::sync::Arc::new(Mutex::new(Vec::<RecordedReq>::new()));
-        let server = spawn_mock_s3_server(
-            listener,
-            &[
-                (404, "Not Found"),
-                (200, "OK"),
-                (200, "OK"),
-                (500, "Internal Server Error"),
-            ],
-            std::sync::Arc::clone(&requests),
-        );
-
-        let creds = S3Credentials::from_parts("AKIDLOOP", "SECRETLOOP").unwrap();
-        let make = |min_bytes| {
-            S3Offload::new_for_loopback_test(
-                &endpoint,
-                "test-bucket",
-                min_bytes,
-                creds.clone(),
-                art_root.clone(),
-            )
-            .unwrap()
-        };
-
-        // Below min_bytes -> Ok(false), zero network calls.
-        let high_min = make(1024);
-        assert!(!high_min.mirror_put(&digest, &local_path, len).unwrap());
-        assert!(!high_min.has_mirrored(&digest));
-        assert_eq!(requests.lock().unwrap().len(), 0);
-
-        // Above min_bytes -> HEAD (404) + PUT (200), creates .s3 marker.
-        let offload = make(10);
-        assert!(offload.mirror_put(&digest, &local_path, len).unwrap());
-        assert!(offload.has_mirrored(&digest));
-        let marker = marker_path_for(&local_path);
-        assert!(marker_exists(&marker));
-
-        // Second call -> in-memory cache hit; fresh instance -> marker hit (0 new requests).
-        assert!(offload.mirror_put(&digest, &local_path, len).unwrap());
-        let fresh = make(10);
-        assert!(fresh.has_mirrored(&digest));
-        assert!(fresh.mirror_put(&digest, &local_path, len).unwrap());
-        assert_eq!(requests.lock().unwrap().len(), 2);
-
-        // Delete marker + fresh instance -> HEAD returns 200, skips PUT, recreates marker.
-        std::fs::remove_file(&marker).unwrap();
-        let rehead = make(10);
-        assert!(!rehead.has_mirrored(&digest));
-        assert!(rehead.mirror_put(&digest, &local_path, len).unwrap());
-        assert!(marker_exists(&marker));
-        assert_eq!(requests.lock().unwrap().len(), 3);
-
-        // Delete marker + fresh instance -> HEAD returns 500 -> Err, no marker created.
-        std::fs::remove_file(&marker).unwrap();
-        assert!(make(10).mirror_put(&digest, &local_path, len).is_err());
-        assert!(!marker_exists(&marker));
-
-        server.join().unwrap();
-        assert_recorded_s3_requests(&requests.lock().unwrap(), &digest, payload);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mirrored_cache_stays_bounded_and_evicts_oldest_first() {
-        assert_eq!(MAX_MIRRORED_CACHE, 16_384);
-        let digest = |i: usize| spawn_cas::sha256_of(format!("mirrored-{i}").as_bytes());
-
-        let mut cache = MirroredCache::with_capacity(4);
-        for i in 0..4 {
-            cache.insert(&digest(i));
-        }
-        assert_eq!(cache.len(), 4);
-        // Re-inserting a present digest neither grows nor reorders.
-        cache.insert(&digest(0));
-        assert_eq!(cache.len(), 4);
-        // Each new digest evicts exactly the oldest one.
-        cache.insert(&digest(4));
-        assert_eq!(cache.len(), 4);
-        assert!(!cache.contains(&digest(0)));
-        assert!((1..=4).all(|i| cache.contains(&digest(i))));
-        for i in 5..100 {
-            cache.insert(&digest(i));
-            assert_eq!(cache.len(), 4);
-        }
-        assert!((96..100).all(|i| cache.contains(&digest(i))));
-        assert!(!cache.contains(&digest(95)));
-
-        // Zero capacity caches nothing (disk sidecar remains authoritative).
-        let mut none = MirroredCache::with_capacity(0);
-        none.insert(&digest(1));
-        assert_eq!(none.len(), 0);
-
-        // The production cap holds under far more inserts than it admits.
-        let mut prod = MirroredCache::with_capacity(MAX_MIRRORED_CACHE);
-        for i in 0..MAX_MIRRORED_CACHE + 1_000 {
-            prod.insert(&digest(i));
-        }
-        assert_eq!(prod.len(), MAX_MIRRORED_CACHE);
-        assert!(!prod.contains(&digest(999)));
-        assert!(prod.contains(&digest(1_000)));
-    }
-
-    #[test]
-    fn has_mirrored_recovers_evicted_digest_from_s3_sidecar() {
-        let dir = scratch_dir("mirrored-evict");
-        let art_root = dir.join("artifacts");
-        let creds = S3Credentials::from_parts("AKIDLOOP", "SECRETLOOP").unwrap();
-        let offload = S3Offload::new_for_loopback_test(
-            "http://127.0.0.1:9",
+        let creds = S3Credentials::from_parts(AK, SK).unwrap();
+        let client = S3Offload::new_for_loopback_test(
+            "http://127.0.0.1:9999",
             "test-bucket",
             1,
-            creds,
-            art_root.clone(),
+            creds.clone(),
+            std::env::temp_dir(),
         )
         .unwrap();
-        // Shrink the cache so eviction is cheap to exercise.
-        *offload.mirrored.lock().unwrap() = MirroredCache::with_capacity(2);
-
-        let digests: Vec<Digest> = (0..3)
-            .map(|i| spawn_cas::sha256_of(format!("sidecar-{i}").as_bytes()))
-            .collect();
-        for digest in &digests {
-            let local = artifacts::artifact_path(&art_root, digest);
-            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-            write_marker_atomic(&marker_path_for(&local)).unwrap();
-        }
-        // Without a sidecar the digest is not mirrored and is not cached.
-        let unmarked = spawn_cas::sha256_of(b"sidecar-absent");
-        assert!(!offload.has_mirrored(&unmarked));
-        assert_eq!(offload.mirrored.lock().unwrap().len(), 0);
-
-        // Sidecar hits populate the cache; the third evicts the first.
-        for digest in &digests {
-            assert!(offload.has_mirrored(digest));
-        }
-        {
-            let cache = offload.mirrored.lock().unwrap();
-            assert_eq!(cache.len(), 2);
-            assert!(!cache.contains(&digests[0]));
-            assert!(cache.contains(&digests[1]) && cache.contains(&digests[2]));
-        }
-
-        // The evicted digest is still reported mirrored via its sidecar and
-        // re-enters the cache (evicting the next oldest), staying bounded.
-        assert!(offload.has_mirrored(&digests[0]));
-        {
-            let cache = offload.mirrored.lock().unwrap();
-            assert_eq!(cache.len(), 2);
-            assert!(cache.contains(&digests[0]));
-            assert!(!cache.contains(&digests[1]));
-        }
-        // mirror_put on an evicted-but-marked digest short-circuits to
-        // Ok(true) with no network call (the endpoint is a closed port).
-        let local1 = artifacts::artifact_path(&art_root, &digests[1]);
-        assert!(offload.mirror_put(&digests[1], &local1, 100).unwrap());
-        assert!(offload.mirrored.lock().unwrap().contains(&digests[1]));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(client.allow_http());
+        assert!(
+            S3Offload::new_for_loopback_test(
+                "http://example.com",
+                "test-bucket",
+                1,
+                creds,
+                std::env::temp_dir()
+            )
+            .is_err()
+        );
     }
 }

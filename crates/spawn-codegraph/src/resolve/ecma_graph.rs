@@ -873,44 +873,6 @@ impl EcmaGraph<'_> {
     }
 }
 
-/// Uncached reference implementation of `export_targets`, kept under
-/// `cfg(test)` to verify exact equivalence with [`ExportLookup`].
-#[cfg(test)]
-pub(super) fn export_targets(map: &manifest::Json, key: &str) -> Vec<String> {
-    use manifest::Json;
-    let mut out = Vec::new();
-    let Json::Obj(entries) = map else {
-        if key == "." {
-            conditions(map, 0, &mut out);
-        }
-        return out;
-    };
-    let is_subpaths = entries
-        .iter()
-        .any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
-    if !is_subpaths {
-        if key == "." {
-            conditions(map, 0, &mut out);
-        }
-        return out;
-    }
-    if let Some(value) = map.get(key) {
-        conditions(value, 0, &mut out);
-        return out;
-    }
-    let Some((_, value, star)) = entries
-        .iter()
-        .filter_map(|(pattern, value)| {
-            pattern_match(pattern, key).map(|star| (pattern.find('*').unwrap_or(0), value, star))
-        })
-        .max_by_key(|(rank, _, _)| *rank)
-    else {
-        return out;
-    };
-    conditions(value, 0, &mut out);
-    out.iter().map(|target| target.replace('*', star)).collect()
-}
-
 /// Every target a condition value gives, in the order to try them; each
 /// value is visited once.
 pub(super) fn conditions(value: &manifest::Json, depth: usize, out: &mut Vec<String>) {

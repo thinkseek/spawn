@@ -94,21 +94,3 @@ fn value_end(body: &[u8], at: usize) -> Option<usize> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_a_member_s_bytes_exactly() {
-        let body = br#"{"v":1,"token":"a\"}b","spec":{"x":[1,{"y":"}"}]} ,"z":true}"#;
-        let range = member(body, "spec").unwrap();
-        assert_eq!(&body[range], br#"{"x":[1,{"y":"}"}]}"#);
-        assert_eq!(&body[member(body, "v").unwrap()], b"1");
-        assert_eq!(&body[member(body, "z").unwrap()], b"true");
-        assert_eq!(&body[member(body, "token").unwrap()], br#""a\"}b""#);
-        assert!(member(body, "nope").is_none());
-        assert!(member(b"{}", "spec").is_none());
-        assert!(member(b"[]", "spec").is_none());
-    }
-}

@@ -10,7 +10,7 @@ use super::mapping::{parse_mapping, parse_mapping_declared};
 use super::model::Native;
 use super::provenance::Declared;
 use super::specs::{fallback_specs, read_mapping, specs_for, specs_for_with_fallback};
-use super::truth::{TruthCache, TruthCacheKey, compute_or_get_truth_answer};
+use super::truth::{TruthCache, compute_or_get_truth_answer};
 use super::truth_target::{resolve_truth_target, with_test_default_project};
 
 mod baseline;

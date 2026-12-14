@@ -105,9 +105,6 @@ mod targets;
 mod validate;
 mod words;
 
-#[cfg(test)]
-mod tests;
-
 pub use bwrap::{BwrapView, Mask, NativePlan, Plan};
 pub use config::ViewConfig;
 pub use container::ContainerView;

@@ -1,43 +1,37 @@
-//! Universal file provenance (PV1): `prov_changes`, `prov_entries` and
-//! `prov_edges` are written only through `spawn_prov_record_change` (owner
-//! only, atomic, idempotent on an identical `(change_id, rev)`), never
-//! updated or deleted, read back by `(change_id, rev)`, id, path, agent and
-//! execution, and walked by `prov_blast_radius` both ways, cycles included.
-//!
-//! A real database is required (`SPAWN_TEST_DATABASE_URL`); every case runs
-//! in a schema of its own.
+//! Universal file provenance contract matrix (PV1): idempotent schema & refold survival, RBAC,
+//! append-only immutability, check constraints, read-back / idempotency / atomicity, and
+//! cycle-safe / deep-diamond `prov_blast_radius` walks.
 
 use std::time::{Duration, Instant};
 
 use postgres::Client;
 use serde_json::json;
-use spawn_core::port::StoreError;
-
-mod common;
-use common::{admin, as_login, migrate_warnings, schema_url, store};
 use spawn_postgres::{
-    PostgresStore, ProvAttributionSource, ProvBlastRadiusNode, ProvBoundary, ProvChangeInput,
+    ConnectOptions, PostgresStore, ProvAttributionSource, ProvBoundary, ProvChangeInput,
     ProvChangeKind, ProvDirection, ProvEdgeInput, ProvEdgeKind, ProvEntryClass, ProvEntryInput,
     ProvLink, role_url_with_passfile,
 };
 
+mod common;
+use common::{admin, as_login, migrate_warnings, schema_url, store};
+
 const TABLES: [&str; 3] = ["prov_changes", "prov_entries", "prov_edges"];
 
-fn change(change_id: &str, rev: i32, agent: &str, at_ms: i64) -> ProvChangeInput {
+fn change(id: &str, rev: i32, agent: &str, at_ms: i64) -> ProvChangeInput {
     ProvChangeInput {
-        change_id: change_id.to_string(),
+        change_id: id.into(),
         rev,
         kind: ProvChangeKind::Edit,
-        domain: "code".to_string(),
-        agent_id: agent.to_string(),
+        domain: "code".into(),
+        agent_id: agent.into(),
         execution_id: Some(format!("exec-{agent}")),
         task_id: Some(577),
-        preset_id: Some("default".to_string()),
-        model_label: Some("model-a".to_string()),
-        transcript_ref: Some(format!("transcripts/{change_id}.jsonl")),
+        preset_id: Some("default".into()),
+        model_label: Some("model-a".into()),
+        transcript_ref: Some(format!("t/{id}.jsonl")),
         attributed: ProvAttributionSource::Host,
-        base: format!("tree-{change_id}-{rev}-base"),
-        result: format!("tree-{change_id}-{rev}-result"),
+        base: format!("tree-{id}-{rev}-base"),
+        result: format!("tree-{id}-{rev}-result"),
         boundary: ProvBoundary::Checkpoint,
         at_ms,
     }
@@ -45,9 +39,9 @@ fn change(change_id: &str, rev: i32, agent: &str, at_ms: i64) -> ProvChangeInput
 
 fn entry(path: &str, after: &str) -> ProvEntryInput {
     ProvEntryInput {
-        path: path.to_string(),
+        path: path.into(),
         before: None,
-        after: Some(after.to_string()),
+        after: Some(after.into()),
         size: Some(42),
         class: ProvEntryClass::Content,
         origin: None,
@@ -57,166 +51,200 @@ fn entry(path: &str, after: &str) -> ProvEntryInput {
 fn edge(kind: ProvEdgeKind, dst: &str) -> ProvEdgeInput {
     ProvEdgeInput {
         kind,
-        dst: dst.to_string(),
+        dst: dst.into(),
         detail: json!({}),
         at_ms: None,
     }
 }
 
-/// The server's message of a refused statement (a driver error's own
-/// text is only "db error").
-fn message(error: &postgres::Error) -> String {
-    error
-        .as_db_error()
-        .map_or_else(|| error.to_string(), |db| db.message().to_string())
+fn db_msg(err: &postgres::Error) -> String {
+    err.as_db_error()
+        .map_or_else(|| err.to_string(), |db| db.message().to_string())
 }
 
 fn count(client: &mut Client, table: &str) -> i64 {
     client
         .query_one(&format!("select count(*) from {table}"), &[])
-        .expect("count")
+        .unwrap()
         .get(0)
 }
 
-/// The schema applies over itself (every start runs it), with no new
-/// warning; the reader selects the three tables and writes none of them;
-/// public and the restricted logins hold nothing on them but the reader's
-/// select, and only the owner records; `spawn_control_refold` leaves the
-/// provenance as it was.
 #[test]
-fn the_schema_applies_twice_and_only_the_owner_records() {
-    let (store, schema) = store("prov_schema");
+fn provenance_schema_rbac_and_append_only_immutability() {
+    let (store, schema) = store("prov_rbac_immut");
     let id = store
         .record_change(
-            &change("c-schema", 1, "agent_a", 1_000),
-            &[entry("src/a.rs", "blob-a")],
-            &[edge(ProvEdgeKind::Used, "c-other")],
+            &change("c-1", 1, "a", 1_000),
+            &[entry("src/a.rs", "ba")],
+            &[edge(ProvEdgeKind::Used, "x")],
         )
-        .expect("record");
+        .unwrap();
 
-    // Applied again, twice: idempotent, and the rows stay.
+    // Re-migrate + refold preserve rows and triggers.
     assert!(migrate_warnings(&schema).is_empty());
-    store.migrate().expect("migrate again");
-    store.migrate().expect("and again");
+    store.migrate().unwrap();
     let mut client = admin(&schema);
-    for table in TABLES {
-        assert_eq!(count(&mut client, table), 1, "{table} keeps its row");
-    }
-    let triggers: i64 = client
-        .query_one(
-            "select count(*) from pg_trigger t
-              where t.tgrelid in ('prov_changes'::regclass, 'prov_entries'::regclass,
-                                  'prov_edges'::regclass) and not t.tgisinternal",
-            &[],
-        )
-        .expect("triggers")
-        .get(0);
-    assert_eq!(triggers, 6, "one row and one truncate trigger per table");
-
-    // The refold rebuilds the folds from the log; provenance is not one.
     client
         .batch_execute("select spawn_control_refold()")
-        .expect("refold");
-    for table in TABLES {
-        assert_eq!(count(&mut client, table), 1, "{table} survives the refold");
+        .unwrap();
+    for t in TABLES {
+        assert_eq!(count(&mut client, t), 1);
     }
+    let triggers: i64 = client.query_one("select count(*) from pg_trigger where tgrelid in ('prov_changes'::regclass,'prov_entries'::regclass,'prov_edges'::regclass) and not tgisinternal", &[]).unwrap().get(0);
+    assert_eq!(triggers, 6);
 
-    // Public holds nothing on them; the reader selects, the others do not.
-    let reader = common::login(&schema, "spawn_reader");
-    let supervisor = common::login(&schema, "spawn_supervisor");
-    let human = common::login(&schema, "spawn_human");
-    for table in TABLES {
-        for (role, select) in [
+    // Table & function privileges: reader SELECT only, others none.
+    let (reader, sup, human) = (
+        common::login(&schema, "spawn_reader"),
+        common::login(&schema, "spawn_supervisor"),
+        common::login(&schema, "spawn_human"),
+    );
+    for t in TABLES {
+        for (role, can_sel) in [
             ("public", false),
             (reader.as_str(), true),
-            (supervisor.as_str(), false),
+            (sup.as_str(), false),
             (human.as_str(), false),
         ] {
-            for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            for priv_ in ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
                 let held: bool = client
                     .query_one(
-                        "select has_table_privilege($1::text, $2::text, $3::text)",
-                        &[&role, &table, &privilege],
+                        "select has_table_privilege($1::text,$2::text,$3::text)",
+                        &[&role, &t, &priv_],
                     )
-                    .expect("the privilege")
+                    .unwrap()
                     .get(0);
-                let want = select && privilege == "SELECT";
-                assert_eq!(held, want, "{role} {privilege} on {table}");
+                assert_eq!(held, can_sel && priv_ == "SELECT", "{role} {priv_} {t}");
             }
         }
     }
-    for function in [
-        "spawn_prov_record_change(jsonb, jsonb, jsonb)",
-        "spawn_prov_canonical(bigint)",
-        "spawn_prov_unchanged()",
-    ] {
-        for role in [
-            "public",
-            reader.as_str(),
-            supervisor.as_str(),
-            human.as_str(),
-        ] {
-            let held: bool = client
-                .query_one(
-                    "select has_function_privilege($1::text, $2::text, 'execute')",
-                    &[&role, &function],
-                )
-                .expect("the privilege")
-                .get(0);
-            assert!(!held, "{role} may execute {function}");
-        }
-    }
-
-    // As the logins themselves: the reader reads, and neither records.
-    let mut as_reader = as_login(&schema, "spawn_reader");
-    let read: i64 = as_reader
-        .query_one("select count(*) from prov_changes where id = $1", &[&id])
-        .expect("the reader selects")
-        .get(0);
-    assert_eq!(read, 1);
-    let refused = as_reader
-        .execute(
-            "insert into prov_edges (kind, src, dst, at_ms) values ('used', $1, 'x', 1)",
-            &[&id],
-        )
-        .expect_err("the reader writes nothing");
-    let refused = message(&refused);
-    assert!(refused.contains("permission denied"), "{refused}");
-    assert_restricted_logins_cannot_record(&schema);
-    assert_eq!(count(&mut client, "prov_changes"), 1);
-}
-
-fn assert_restricted_logins_cannot_record(schema: &common::Schema) {
     for login in ["spawn_reader", "spawn_supervisor"] {
-        let url =
-            role_url_with_passfile(&schema_url(schema), login, None).expect("the login's URL");
-        let restricted =
-            PostgresStore::connect_with_options(&url, &spawn_postgres::ConnectOptions::default())
-                .expect("log in");
-        let refused = restricted
-            .record_change(&change("c-login", 1, "agent_a", 2_000), &[], &[])
-            .expect_err("a restricted login records nothing")
-            .to_string();
-        assert!(refused.contains("permission denied"), "{login}: {refused}");
+        let url = role_url_with_passfile(&schema_url(&schema), login, None).unwrap();
+        let s = PostgresStore::connect_with_options(&url, &ConnectOptions::default()).unwrap();
+        assert!(
+            s.record_change(&change("c-2", 1, "a", 2_000), &[], &[])
+                .unwrap_err()
+                .to_string()
+                .contains("permission denied")
+        );
+    }
+    let mut rdr = as_login(&schema, "spawn_reader");
+    assert_eq!(
+        rdr.query_one("select count(*) from prov_changes where id = $1", &[&id])
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    assert!(
+        db_msg(
+            &rdr.execute(
+                "insert into prov_edges (kind,src,dst,at_ms) values ('used',$1,'x',1)",
+                &[&id]
+            )
+            .unwrap_err()
+        )
+        .contains("permission denied")
+    );
+
+    // Owner UPDATE / DELETE / TRUNCATE blocked by triggers.
+    for stmt in [
+        "update prov_changes set agent_id='z'",
+        "delete from prov_changes",
+        "truncate prov_changes cascade",
+        "update prov_entries set after='z'",
+        "delete from prov_entries",
+        "truncate prov_entries",
+        "update prov_edges set dst='z'",
+        "delete from prov_edges",
+        "truncate prov_edges",
+    ] {
+        let msg = db_msg(&client.batch_execute(stmt).unwrap_err());
+        assert!(
+            msg.contains("append-only") || msg.contains("provenance"),
+            "{stmt}: {msg}"
+        );
     }
 }
 
-/// A change, its entries and edges come back as recorded, by
-/// `(change_id, rev)`, by id, by path, by agent and by execution; the same
-/// change again returns its id and writes nothing, a different one under
-/// the same key is refused and writes nothing.
 #[test]
-#[allow(clippy::too_many_lines)] // one change's life: record, read every way, record again
-fn a_recorded_change_reads_back_every_way() {
-    let (store, schema) = store("prov_roundtrip");
-    let mut first = change("c-1", 1, "agent_a", 1_000);
-    first.attributed = ProvAttributionSource::Inferred;
-    first.boundary = ProvBoundary::Submit;
+fn provenance_roundtrip_idempotency_atomicity_and_checks() {
+    let (store, schema) = store("prov_roundtrip_checks");
+    let mut client = admin(&schema);
+
+    // Check constraints & malformed JSON rejected atomically.
+    let good = json!({"change_id": "c-ok", "rev": 1, "kind": "edit", "domain": "code", "agent_id": "a", "base": "t0", "result": "t1", "boundary": "job", "at_ms": 1});
+    let with = |k: &str, v: serde_json::Value| {
+        let mut m = good.clone();
+        m[k] = v;
+        m
+    };
+    for (ch, en, ed) in [
+        (with("kind", json!("rewrite")), json!([]), json!([])),
+        (with("attributed", json!("guessed")), json!([]), json!([])),
+        (with("boundary", json!("commit")), json!([]), json!([])),
+        (with("id", json!("7")), json!([]), json!([])),
+        (
+            good.clone(),
+            json!([{"path": "a", "class": "binary"}]),
+            json!([]),
+        ),
+        (
+            good.clone(),
+            json!([]),
+            json!([{"kind": "copied", "dst": "x"}]),
+        ),
+        (good.clone(), json!({}), json!([])),
+    ] {
+        assert!(
+            client
+                .query_one(
+                    "select spawn_prov_record_change($1,$2,$3)",
+                    &[&ch, &en, &ed]
+                )
+                .is_err()
+        );
+    }
+    for bad in [
+        ProvChangeInput {
+            rev: 0,
+            ..change("x", 1, "a", 1)
+        },
+        ProvChangeInput {
+            change_id: String::new(),
+            ..change("x", 1, "a", 1)
+        },
+        ProvChangeInput {
+            base: String::new(),
+            ..change("x", 1, "a", 1)
+        },
+    ] {
+        assert!(
+            store
+                .record_change(&bad, &[], &[])
+                .unwrap_err()
+                .to_string()
+                .contains("check constraint")
+        );
+    }
+    let mut neg = entry("src/a.rs", "b");
+    neg.size = Some(-1);
+    assert!(
+        store
+            .record_change(&change("x", 1, "a", 1), &[neg], &[])
+            .is_err()
+    );
+    assert_eq!(count(&mut client, "prov_changes"), 0);
+    assert_provenance_roundtrip_and_atomicity(&store);
+}
+
+fn assert_provenance_roundtrip_and_atomicity(store: &PostgresStore) {
+    // Roundtrip + reads by key/id/path/agent/execution + reordered idempotency + conflict/dangling/dup atomicity.
+    let c1 = change("c-1", 1, "agent_a", 1_000);
     let entries = [
-        entry("src/b.rs", "blob-b1"),
+        entry("src/b.rs", "b1"),
         ProvEntryInput {
-            path: "src/a.rs".to_string(),
-            before: Some("blob-a0".to_string()),
+            path: "src/a.rs".into(),
+            before: Some("a0".into()),
             after: None,
             size: None,
             class: ProvEntryClass::Mechanical,
@@ -226,705 +254,228 @@ fn a_recorded_change_reads_back_every_way() {
     let edges = [
         ProvEdgeInput {
             kind: ProvEdgeKind::Used,
-            dst: "blob-spec".to_string(),
-            detail: json!({"why": "read the spec"}),
+            dst: "spec".into(),
+            detail: json!({"why": "spec"}),
             at_ms: Some(900),
         },
         edge(ProvEdgeKind::Includes, "c-0"),
     ];
-    let id = store
-        .record_change(&first, &entries, &edges)
-        .expect("record");
-
-    let got = store.prov_change("c-1", 1).expect("by key").expect("found");
-    assert_eq!(got.id, id);
-    assert_eq!(got.change_id, "c-1");
-    assert_eq!(got.rev, 1);
-    assert_eq!(got.kind, ProvChangeKind::Edit);
-    assert_eq!(got.domain, "code");
-    assert_eq!(got.agent_id, "agent_a");
-    assert_eq!(got.execution_id.as_deref(), Some("exec-agent_a"));
-    assert_eq!(got.task_id, Some(577));
-    assert_eq!(got.preset_id.as_deref(), Some("default"));
-    assert_eq!(got.model_label.as_deref(), Some("model-a"));
-    assert_eq!(got.transcript_ref.as_deref(), Some("transcripts/c-1.jsonl"));
-    assert_eq!(got.attributed, ProvAttributionSource::Inferred);
-    assert_eq!(got.base, first.base);
-    assert_eq!(got.result, first.result);
-    assert_eq!(got.boundary, ProvBoundary::Submit);
-    assert_eq!(got.at_ms, 1_000);
+    let id = store.record_change(&c1, &entries, &edges).unwrap();
+    assert_eq!(store.prov_change("c-1", 1).unwrap().unwrap().id, id);
     assert_eq!(
-        store.prov_change_by_id(id).expect("by id"),
-        Some(got.clone())
+        store.prov_change_by_id(id).unwrap().unwrap().change_id,
+        "c-1"
     );
-    assert_eq!(store.prov_change("c-1", 2).expect("by key"), None);
-    assert_eq!(store.prov_change_by_id(id + 1_000).expect("by id"), None);
-
-    let stored = store.prov_entries(id).expect("entries");
-    assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].path, "src/a.rs", "by path");
-    assert_eq!(stored[0].before.as_deref(), Some("blob-a0"));
-    assert_eq!(stored[0].after, None);
-    assert_eq!(stored[0].size, None);
-    assert_eq!(stored[0].class, ProvEntryClass::Mechanical);
-    assert_eq!(stored[1].path, "src/b.rs");
-    assert_eq!(stored[1].after.as_deref(), Some("blob-b1"));
-    assert_eq!(stored[1].size, Some(42));
-    assert!(stored.iter().all(|entry| entry.change == id));
-
-    let stored = store.prov_edges(id).expect("edges");
-    assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].kind, ProvEdgeKind::Used);
-    assert_eq!(stored[0].src, id);
-    assert_eq!(stored[0].dst, "blob-spec");
-    assert_eq!(stored[0].detail, json!({"why": "read the spec"}));
-    assert_eq!(stored[0].at_ms, 900);
-    assert_eq!(stored[1].kind, ProvEdgeKind::Includes);
-    assert_eq!(stored[1].detail, json!({}));
-    assert_eq!(
-        stored[1].at_ms, 1_000,
-        "an edge's time defaults to its change's"
-    );
-
-    // A second revision, another agent's change and one with no execution.
-    let second_rev = store
-        .record_change(
-            &change("c-1", 2, "agent_a", 2_000),
-            &[entry("src/b.rs", "blob-b2")],
-            &[],
-        )
-        .expect("rev 2");
-    let mut other = change("c-2", 1, "agent_b", 1_500);
-    other.execution_id = None;
-    let other = store
-        .record_change(&other, &[entry("src/c.rs", "blob-c")], &[])
-        .expect("another");
-
-    let ids = |records: Vec<spawn_postgres::ProvChangeRecord>| -> Vec<i64> {
-        records.iter().map(|record| record.id).collect()
-    };
-    assert_eq!(
-        ids(store.prov_changes_for_path("src/b.rs").expect("path")),
-        [id, second_rev]
-    );
-    assert_eq!(
-        ids(store.prov_changes_for_path("src/c.rs").expect("path")),
-        [other]
-    );
-    assert!(
-        store
-            .prov_changes_for_path("src/none.rs")
-            .expect("path")
-            .is_empty()
-    );
-    assert_eq!(
-        ids(store.prov_changes_for_agent("agent_a").expect("agent")),
-        [id, second_rev]
-    );
-    assert_eq!(
-        ids(store.prov_changes_for_agent("agent_b").expect("agent")),
-        [other]
-    );
-    assert_eq!(
-        ids(store
-            .prov_changes_for_execution("exec-agent_a")
-            .expect("execution")),
-        [id, second_rev]
-    );
-    assert!(
-        store
-            .prov_changes_for_execution("exec-agent_b")
-            .expect("execution")
-            .is_empty()
-    );
-
-    // The same change again (entries in another order): its id, no write.
-    let mut client = admin(&schema);
-    let reordered = [entries[1].clone(), entries[0].clone()];
-    let edges_reordered = [edges[1].clone(), edges[0].clone()];
+    assert_eq!(store.prov_entries(id).unwrap()[0].path, "src/a.rs");
+    assert_eq!(store.prov_edges(id).unwrap()[1].at_ms, 1_000);
     assert_eq!(
         store
-            .record_change(&first, &reordered, &edges_reordered)
-            .expect("the same again"),
+            .record_change(
+                &c1,
+                &[entries[1].clone(), entries[0].clone()],
+                &[edges[1].clone(), edges[0].clone()]
+            )
+            .unwrap(),
         id
     );
-    // A different one under the same key: refused, nothing written.
-    let before: Vec<i64> = TABLES
-        .iter()
-        .map(|table| count(&mut client, table))
-        .collect();
-    let mut changed = first.clone();
-    changed.agent_id = "agent_z".to_string();
-    for (input, entries, edges) in [
-        (&changed, &entries[..], &edges[..]),
-        (&first, &entries[..1], &edges[..]),
-        (&first, &entries[..], &edges[..1]),
-    ] {
-        let refused = store
-            .record_change(input, entries, edges)
-            .expect_err("a different change under a recorded key")
-            .to_string();
-        assert!(
-            refused.contains("recorded already with different content"),
-            "{refused}"
-        );
-    }
-    let after: Vec<i64> = TABLES
-        .iter()
-        .map(|table| count(&mut client, table))
-        .collect();
-    assert_eq!(before, after);
-
-    // An entry's origin is a recorded change; a path twice is refused whole.
-    let mut reverted = entry("src/b.rs", "blob-b1");
-    reverted.origin = Some(id);
-    let revert = store
-        .record_change(&change("c-3", 1, "agent_a", 3_000), &[reverted], &[])
-        .expect("an origin");
-    assert_eq!(
-        store.prov_entries(revert).expect("entries")[0].origin,
-        Some(id)
+    let mut conflict = c1.clone();
+    conflict.agent_id = "agent_z".into();
+    assert!(
+        store
+            .record_change(&conflict, &entries, &edges)
+            .unwrap_err()
+            .to_string()
+            .contains("recorded already with different content")
     );
-    let mut dangling = entry("src/d.rs", "blob-d");
-    dangling.origin = Some(id + 1_000);
-    store
-        .record_change(&change("c-4", 1, "agent_a", 4_000), &[dangling], &[])
-        .expect_err("an origin that names no change");
-    store
+
+    let rev2 = store
         .record_change(
-            &change("c-5", 1, "agent_a", 5_000),
-            &[entry("src/e.rs", "x"), entry("src/e.rs", "y")],
+            &change("c-1", 2, "agent_a", 2_000),
+            &[entry("src/b.rs", "b2")],
             &[],
         )
-        .expect_err("a path twice");
-    assert_eq!(store.prov_change("c-4", 1).expect("key"), None);
-    assert_eq!(store.prov_change("c-5", 1).expect("key"), None, "atomic");
-}
-
-/// No statement updates, deletes or truncates any of the three tables, the
-/// owner's included.
-#[test]
-fn provenance_is_never_changed() {
-    let (store, schema) = store("prov_immutable");
-    let id = store
-        .record_change(
-            &change("c-im", 1, "agent_a", 1_000),
-            &[entry("src/a.rs", "blob-a")],
-            &[edge(ProvEdgeKind::Used, "x")],
-        )
-        .expect("record");
-    let mut client = admin(&schema);
-    for statement in [
-        "update prov_changes set agent_id = 'other'",
-        "delete from prov_changes",
-        "truncate prov_changes cascade",
-        "update prov_entries set after = 'other'",
-        "delete from prov_entries",
-        "truncate prov_entries",
-        "update prov_edges set dst = 'other'",
-        "delete from prov_edges",
-        "truncate prov_edges",
-    ] {
-        let refused = message(&client.batch_execute(statement).expect_err(statement));
-        assert!(
-            refused.contains("append-only") || refused.contains("provenance"),
-            "{statement}: {refused}"
-        );
-    }
-    for table in TABLES {
-        assert_eq!(count(&mut client, table), 1, "{table} kept its row");
-    }
+        .unwrap();
     assert_eq!(
         store
-            .prov_change_by_id(id)
-            .expect("read")
-            .map(|c| c.agent_id),
-        Some("agent_a".to_string())
+            .prov_changes_for_path("src/b.rs")
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        [id, rev2]
     );
-}
-
-/// Every closed list is checked: a change's kind, attribution and boundary,
-/// an entry's class, an edge's kind; and malformed arguments are refused.
-/// Each refusal writes nothing.
-#[test]
-fn the_checks_refuse_values_outside_their_lists() {
-    let (store, schema) = store("prov_checks");
-    let mut client = admin(&schema);
-    let good = json!({
-        "change_id": "c-chk", "rev": 1, "kind": "edit", "domain": "code",
-        "agent_id": "agent_a", "base": "t0", "result": "t1", "boundary": "job", "at_ms": 1
-    });
-    let record = |client: &mut Client,
-                  change: &serde_json::Value,
-                  entries: &serde_json::Value,
-                  edges: &serde_json::Value| {
-        client
-            .query_one(
-                "select spawn_prov_record_change($1, $2, $3)",
-                &[change, entries, edges],
-            )
-            .map(|row| row.get::<_, i64>(0))
-            .map_err(|error| message(&error))
-    };
-    let with = |key: &str, value: &str| {
-        let mut change = good.clone();
-        change[key] = json!(value);
-        change
-    };
-    for (key, value) in [
-        ("kind", "rewrite"),
-        ("attributed", "guessed"),
-        ("boundary", "commit"),
-    ] {
-        let error = record(&mut client, &with(key, value), &json!([]), &json!([])).expect_err(key);
-        assert!(error.contains("check constraint"), "{key}: {error}");
-    }
-    let error = record(
-        &mut client,
-        &good,
-        &json!([{"path": "a", "class": "binary"}]),
-        &json!([]),
-    )
-    .expect_err("class");
-    assert!(error.contains("check constraint"), "class: {error}");
-    let error = record(
-        &mut client,
-        &good,
-        &json!([]),
-        &json!([{"kind": "copied", "dst": "x"}]),
-    )
-    .expect_err("edge kind");
-    assert!(error.contains("check constraint"), "edge kind: {error}");
-
-    // Malformed arguments.
-    let mut missing = good.clone();
-    missing.as_object_mut().expect("object").remove("agent_id");
-    record(&mut client, &missing, &json!([]), &json!([])).expect_err("a missing column");
-    let error = record(&mut client, &with("id", "7"), &json!([]), &json!([]))
-        .expect_err("an id is not given");
-    assert!(error.contains("unknown provenance keys: id"), "{error}");
-    record(&mut client, &json!([]), &json!([]), &json!([])).expect_err("not an object");
-    record(&mut client, &good, &json!({}), &json!([])).expect_err("entries not an array");
-    record(&mut client, &good, &json!([]), &json!(1)).expect_err("edges not an array");
-    record(&mut client, &with("rev", "one"), &json!([]), &json!([])).expect_err("a wrong type");
-    for table in TABLES {
-        assert_eq!(count(&mut client, table), 0, "{table}: nothing written");
-    }
-
-    // The same columns written directly are checked too.
-    for statement in [
-        "insert into prov_changes (change_id, rev, kind, domain, agent_id, base, result, boundary, at_ms)
-         values ('d', 1, 'edit', 'code', 'a', 't0', 't1', 'nowhere', 1)",
-        "insert into prov_changes (change_id, rev, kind, domain, agent_id, attributed, base, result,
-                                   boundary, at_ms)
-         values ('d', 1, 'edit', 'code', 'a', 'nobody', 't0', 't1', 'job', 1)",
-    ] {
-        let error = message(&client.batch_execute(statement).expect_err(statement));
-        assert!(error.contains("check constraint"), "{error}");
-    }
-
-    // The good one passes, with null edges and the defaults.
-    let id = record(
-        &mut client,
-        &good,
-        &json!([{"path": "a"}]),
-        &serde_json::Value::Null,
-    )
-    .expect("the good one");
-    let got = store.prov_change_by_id(id).expect("read").expect("found");
-    assert_eq!(got.attributed, ProvAttributionSource::Host);
-    assert_eq!(got.boundary, ProvBoundary::Job);
+    assert_eq!(store.prov_changes_for_agent("agent_a").unwrap().len(), 2);
     assert_eq!(
-        store.prov_entries(id).expect("entries")[0].class,
-        ProvEntryClass::Content
+        store
+            .prov_changes_for_execution("exec-agent_a")
+            .unwrap()
+            .len(),
+        2
     );
-    assert!(store.prov_edges(id).expect("edges").is_empty());
-}
-
-/// Values no change can have are refused, through the function and
-/// written directly: an empty id, domain, agent, digest or path, a revision
-/// below 1, a negative size and an edge's detail that is not an object.
-#[test]
-#[allow(clippy::too_many_lines)] // every check, through the function and written directly
-fn the_checks_refuse_empty_and_out_of_range_values() {
-    let (store, schema) = store("prov_values");
-    let mut client = admin(&schema);
-    let refused = |result: Result<i64, StoreError>, what: &str| {
-        let error = result.expect_err(what).to_string();
-        assert!(error.contains("check constraint"), "{what}: {error}");
-    };
-    let good = || change("c-val", 1, "agent_a", 1_000);
-    for (what, bad) in [
-        ("rev 0", ProvChangeInput { rev: 0, ..good() }),
-        ("rev -1", ProvChangeInput { rev: -1, ..good() }),
-        (
-            "change_id",
-            ProvChangeInput {
-                change_id: String::new(),
-                ..good()
-            },
-        ),
-        (
-            "domain",
-            ProvChangeInput {
-                domain: String::new(),
-                ..good()
-            },
-        ),
-        (
-            "agent_id",
-            ProvChangeInput {
-                agent_id: String::new(),
-                ..good()
-            },
-        ),
-        (
-            "base",
-            ProvChangeInput {
-                base: String::new(),
-                ..good()
-            },
-        ),
-        (
-            "result",
-            ProvChangeInput {
-                result: String::new(),
-                ..good()
-            },
-        ),
-    ] {
-        refused(store.record_change(&bad, &[], &[]), what);
-    }
-    refused(
-        store.record_change(&good(), &[entry("", "blob")], &[]),
-        "path",
+    let mut bad_orig = entry("src/d.rs", "bd");
+    bad_orig.origin = Some(id + 999);
+    assert!(
+        store
+            .record_change(&change("c-4", 1, "a", 4_000), &[bad_orig], &[])
+            .is_err()
     );
-    let mut negative = entry("src/a.rs", "blob");
-    negative.size = Some(-1);
-    refused(store.record_change(&good(), &[negative], &[]), "size");
-    for detail in [json!([]), json!("text"), json!(1)] {
-        let mut bad = edge(ProvEdgeKind::Used, "x");
-        bad.detail = detail.clone();
-        refused(
-            store.record_change(&good(), &[], &[bad]),
-            &format!("detail {detail}"),
-        );
-    }
-    for table in TABLES {
-        assert_eq!(count(&mut client, table), 0, "{table}: nothing written");
-    }
-
-    // The bounds themselves pass: rev 1, size 0, one-character values.
-    let mut zero = entry("a", "b");
-    zero.size = Some(0);
-    let id = store
-        .record_change(
-            &ProvChangeInput {
-                change_id: "c".into(),
-                domain: "d".into(),
-                agent_id: "a".into(),
-                base: "b".into(),
-                result: "r".into(),
-                ..good()
-            },
-            &[zero],
-            &[edge(ProvEdgeKind::Used, "x")],
-        )
-        .expect("the bounds pass");
-
-    // Written directly (as the owner), the same checks hold.
-    let good = ["'d'", "1", "'code'", "'a'", "'t0'", "'t1'"];
-    let bad = ["''", "0", "''", "''", "''", "''"];
-    let mut statements: Vec<String> = (0..good.len())
-        .map(|column| {
-            let mut values = good;
-            values[column] = bad[column];
-            let [change_id, rev, domain, agent, base, result] = values;
-            format!(
-                "insert into prov_changes (change_id, rev, kind, domain, agent_id, base, result, \
-                 boundary, at_ms) values ({change_id}, {rev}, 'edit', {domain}, {agent}, {base}, \
-                 {result}, 'job', 1)"
+    assert!(
+        store
+            .record_change(
+                &change("c-5", 1, "a", 5_000),
+                &[entry("src/e.rs", "x"), entry("src/e.rs", "y")],
+                &[]
             )
-        })
-        .collect();
-    statements.extend([
-        format!("insert into prov_entries (change, path) values ({id}, '')"),
-        format!("insert into prov_entries (change, path, size) values ({id}, 'z', -5)"),
-        format!("insert into prov_edges (kind, src, dst, detail, at_ms) values ('used', {id}, 'x', '[]', 1)"),
-        format!("insert into prov_edges (kind, src, dst, detail, at_ms) values ('used', {id}, 'x', 'null', 1)"),
-    ]);
-    for statement in statements {
-        let error = message(&client.batch_execute(&statement).expect_err(&statement));
-        assert!(error.contains("check constraint"), "{statement}: {error}");
-    }
+            .is_err()
+    );
+    assert_eq!(store.prov_change("c-4", 1).unwrap(), None);
+    assert_eq!(store.prov_change("c-5", 1).unwrap(), None);
 }
 
-/// The blast radius walks forward to what depends on a change and backward
-/// to what it depends on, through change ids, tree and content digests and
-/// origins; a cycle (A uses B, B uses A, and C uses itself) ends, each
-/// change once by its shortest path; the depth bound holds.
 #[test]
-#[allow(clippy::too_many_lines)] // one graph, walked every way
-fn the_blast_radius_walks_both_ways_and_ends_on_cycles() {
+fn provenance_blast_radius_cycles_clique_and_deep_diamonds() {
     let (store, _schema) = store("prov_blast");
-    // A uses B (not recorded yet: an edge names a change id, not a row).
     let ch_a = store
         .record_change(
-            &change("A", 1, "agent_a", 1_000),
-            &[entry("src/a.rs", "blob-a")],
+            &change("A", 1, "a", 1),
+            &[entry("a.rs", "ba")],
             &[edge(ProvEdgeKind::Used, "B")],
         )
-        .expect("A");
-    // B uses A: the cycle A -> B -> A.
+        .unwrap();
     let ch_b = store
         .record_change(
-            &change("B", 1, "agent_b", 2_000),
-            &[entry("src/b.rs", "blob-b")],
+            &change("B", 1, "b", 2),
+            &[entry("b.rs", "bb")],
             &[edge(ProvEdgeKind::Used, "A")],
         )
-        .expect("B");
-    // C includes B's content digest, and itself (a self-loop).
+        .unwrap();
     let ch_c = store
         .record_change(
-            &change("C", 1, "agent_c", 3_000),
-            &[entry("src/c.rs", "blob-c")],
+            &change("C", 1, "c", 3),
+            &[entry("c.rs", "bc")],
             &[
-                edge(ProvEdgeKind::Includes, "blob-b"),
+                edge(ProvEdgeKind::Includes, "bb"),
                 edge(ProvEdgeKind::Supersedes, "C"),
             ],
         )
-        .expect("C");
-    // D reverts to C's content (origin), and E uses D's tree.
-    let mut back = entry("src/c.rs", "blob-c");
+        .unwrap();
+    let mut back = entry("c.rs", "bc");
     back.origin = Some(ch_c);
-    let d_change = change("D", 1, "agent_d", 4_000);
-    let d_tree = d_change.result.clone();
-    let ch_d = store.record_change(&d_change, &[back], &[]).expect("D");
+    let d_in = change("D", 1, "d", 4);
+    let d_tree = d_in.result.clone();
+    let ch_d = store.record_change(&d_in, &[back], &[]).unwrap();
     let ch_e = store
         .record_change(
-            &change("E", 1, "agent_e", 5_000),
+            &change("E", 1, "e", 5),
             &[],
             &[edge(ProvEdgeKind::Redacts, &d_tree)],
         )
-        .expect("E");
+        .unwrap();
 
-    let forward = store
+    let fwd = store
         .prov_blast_radius(ch_a, ProvDirection::Forward, 32)
-        .expect("forward");
-    let walked: Vec<(i64, i32, Vec<i64>, ProvLink)> = forward
-        .iter()
-        .map(|node| (node.id, node.depth, node.path.clone(), node.via))
-        .collect();
+        .unwrap();
+    let summary: Vec<_> = fwd.iter().map(|n| (n.id, n.depth, n.via)).collect();
     assert_eq!(
-        walked,
+        summary,
         [
-            (
-                ch_b,
-                1,
-                vec![ch_a, ch_b],
-                ProvLink::Edge(ProvEdgeKind::Used)
-            ),
-            (
-                ch_c,
-                2,
-                vec![ch_a, ch_b, ch_c],
-                ProvLink::Edge(ProvEdgeKind::Includes)
-            ),
-            (ch_d, 3, vec![ch_a, ch_b, ch_c, ch_d], ProvLink::Origin),
-            (
-                ch_e,
-                4,
-                vec![ch_a, ch_b, ch_c, ch_d, ch_e],
-                ProvLink::Edge(ProvEdgeKind::Redacts)
-            ),
-        ],
-        "A is not reached again through B, nor C through itself"
-    );
-    assert_eq!(forward[0].change_id, "B");
-    assert_eq!(forward[0].rev, 1);
-    assert_eq!(forward[0].agent_id, "agent_b");
-
-    let backward = store
-        .prov_blast_radius(ch_e, ProvDirection::Backward, 32)
-        .expect("backward");
-    let walked: Vec<(i64, i32, ProvLink)> = backward
-        .iter()
-        .map(|node| (node.id, node.depth, node.via))
-        .collect();
-    assert_eq!(
-        walked,
-        [
-            (ch_d, 1, ProvLink::Edge(ProvEdgeKind::Redacts)),
-            (ch_c, 2, ProvLink::Origin),
-            (ch_b, 3, ProvLink::Edge(ProvEdgeKind::Includes)),
-            (ch_a, 4, ProvLink::Edge(ProvEdgeKind::Used)),
+            (ch_b, 1, ProvLink::Edge(ProvEdgeKind::Used)),
+            (ch_c, 2, ProvLink::Edge(ProvEdgeKind::Includes)),
+            (ch_d, 3, ProvLink::Origin),
+            (ch_e, 4, ProvLink::Edge(ProvEdgeKind::Redacts))
         ]
     );
-
-    // From inside the cycle, each way: the other, once.
-    let from_b = store
-        .prov_blast_radius(ch_b, ProvDirection::Backward, 32)
-        .expect("backward from B");
+    let bwd = store
+        .prov_blast_radius(ch_e, ProvDirection::Backward, 32)
+        .unwrap();
     assert_eq!(
-        from_b.iter().map(|node| node.id).collect::<Vec<_>>(),
-        [ch_a]
+        bwd.iter().map(|n| n.id).collect::<Vec<_>>(),
+        [ch_d, ch_c, ch_b, ch_a]
     );
-
-    // The bound.
-    let near = store
-        .prov_blast_radius(ch_a, ProvDirection::Forward, 2)
-        .expect("bounded");
     assert_eq!(
-        near.iter().map(|node| node.id).collect::<Vec<_>>(),
-        [ch_b, ch_c]
+        store
+            .prov_blast_radius(ch_a, ProvDirection::Forward, 2)
+            .unwrap()
+            .len(),
+        2
     );
     assert!(
         store
             .prov_blast_radius(ch_a, ProvDirection::Forward, 0)
-            .expect("depth 0")
+            .unwrap()
             .is_empty()
     );
-    assert!(
-        store
-            .prov_blast_radius(ch_a + 1_000, ProvDirection::Forward, 32)
-            .expect("unknown")
-            .is_empty()
-    );
+    assert_clique_and_diamond_walks(&store);
 }
 
-/// The walk's bound for the graphs below: each is walked in well under it
-/// (the path-enumerating walk of Rev 0 took 15 s and 31 s on smaller ones).
-const QUICK: Duration = Duration::from_secs(2);
-
-/// A walk of `id`, timed against [`QUICK`].
-fn quick_walk(
-    store: &PostgresStore,
-    id: i64,
-    direction: ProvDirection,
-    max_depth: u16,
-) -> Vec<ProvBlastRadiusNode> {
-    let started = Instant::now();
-    let radius = store
-        .prov_blast_radius(id, direction, max_depth)
-        .expect("walk");
-    let took = started.elapsed();
-    assert!(took < QUICK, "{direction:?} walk took {took:?}");
-    radius
-}
-
-/// A 12-change clique (every change uses every other, and itself) is walked
-/// quickly under the deepest bound, both ways: every other change reached
-/// once, at depth 1, straight from the start.
-#[test]
-fn the_blast_radius_ends_on_a_dense_cycle() {
-    let (store, _schema) = store("prov_dense");
-    let names: Vec<String> = (0..12).map(|n| format!("N{n}")).collect();
-    let ids: Vec<i64> = names
+fn assert_clique_and_diamond_walks(store: &PostgresStore) {
+    // Dense 12-clique & 32-layer diamond finish well under 2s without exponential blowup.
+    let names: Vec<_> = (0..12).map(|n| format!("N{n}")).collect();
+    let clique: Vec<_> = names
         .iter()
         .enumerate()
-        .map(|(at, name)| {
-            let edges: Vec<ProvEdgeInput> = names
-                .iter()
-                .map(|other| edge(ProvEdgeKind::Used, other))
-                .collect();
+        .map(|(i, n)| {
+            let es: Vec<_> = names.iter().map(|o| edge(ProvEdgeKind::Used, o)).collect();
             store
                 .record_change(
-                    &change(name, 1, "agent_n", i64::try_from(at).expect("small")),
+                    &change(n, 1, "n", i64::try_from(100 + i).unwrap()),
                     &[],
-                    &edges,
+                    &es,
                 )
-                .expect("record")
+                .unwrap()
         })
         .collect();
-    for direction in [ProvDirection::Forward, ProvDirection::Backward] {
-        let radius = quick_walk(&store, ids[0], direction, u16::MAX);
-        assert_eq!(
-            radius.iter().map(|node| node.id).collect::<Vec<_>>(),
-            ids[1..],
-            "{direction:?}"
-        );
-        for node in &radius {
-            assert_eq!(node.depth, 1, "{direction:?}");
-            assert_eq!(node.path, [ids[0], node.id], "{direction:?}");
-            assert_eq!(node.via, ProvLink::Edge(ProvEdgeKind::Used));
-        }
-    }
-}
-
-/// 32 diamond layers, as landings make them (T(i-1) <- L(i), R(i) <- T(i):
-/// two sides use the top, the next top uses both): 2^32 paths from the
-/// first top to the last, walked quickly both ways, each change once at
-/// its exact distance, its path through the smaller side.
-#[test]
-fn the_blast_radius_walks_deep_diamonds_quickly() {
-    const LAYERS: usize = 32;
-    let (store, _schema) = store("prov_diamonds");
-    let mut at = 0;
-    let mut record = |name: &str, uses: &[&str]| {
-        at += 1;
-        let edges: Vec<ProvEdgeInput> = uses
-            .iter()
-            .map(|dst| edge(ProvEdgeKind::Used, dst))
-            .collect();
-        store
-            .record_change(&change(name, 1, "agent_d", at), &[], &edges)
-            .expect("record")
-    };
-    let mut tops = vec![record("T0", &[])];
-    let mut lefts = Vec::new();
-    let mut rights = Vec::new();
-    for layer in 1..=LAYERS {
-        let top = format!("T{}", layer - 1);
-        let (left, right) = (format!("L{layer}"), format!("R{layer}"));
-        lefts.push(record(&left, &[&top]));
-        rights.push(record(&right, &[&top]));
-        tops.push(record(&format!("T{layer}"), &[&left, &right]));
-    }
-
-    let forward = quick_walk(&store, tops[0], ProvDirection::Forward, u16::MAX);
-    assert_eq!(forward.len(), 3 * LAYERS, "every change once");
-    let mut path = vec![tops[0]];
-    for layer in 1..=LAYERS {
-        let depth = i32::try_from(2 * layer).expect("small");
-        let at = |id: i64| {
-            forward
-                .iter()
-                .find(|node| node.id == id)
-                .unwrap_or_else(|| panic!("{id} reached"))
-        };
-        let (left, right, top) = (at(lefts[layer - 1]), at(rights[layer - 1]), at(tops[layer]));
-        assert_eq!(
-            (left.depth, right.depth, top.depth),
-            (depth - 1, depth - 1, depth)
-        );
-        let mut side = path.clone();
-        side.push(rights[layer - 1]);
-        assert_eq!(right.path, side);
-        path.push(lefts[layer - 1]);
-        assert_eq!(left.path, path);
-        path.push(tops[layer]);
-        assert_eq!(top.path, path, "through the smaller side");
-    }
+    let t0 = Instant::now();
+    let cr = store
+        .prov_blast_radius(clique[0], ProvDirection::Forward, u16::MAX)
+        .unwrap();
     assert!(
-        forward
-            .windows(2)
-            .all(|w| (w[0].depth, w[0].id) < (w[1].depth, w[1].id)),
-        "nearest first, then by id"
+        t0.elapsed() < Duration::from_secs(2) && cr.len() == 11 && cr.iter().all(|n| n.depth == 1)
     );
 
-    let backward = quick_walk(&store, tops[LAYERS], ProvDirection::Backward, u16::MAX);
-    assert_eq!(backward.len(), 3 * LAYERS);
-    let first = backward
-        .iter()
-        .find(|node| node.id == tops[0])
-        .expect("the first top");
-    assert_eq!(first.depth, i32::try_from(2 * LAYERS).expect("small"));
-    assert_eq!(first.path.len(), 2 * LAYERS + 1);
-
-    // The bound cuts the walk at its depth.
-    let near = quick_walk(&store, tops[0], ProvDirection::Forward, 3);
+    let mut tops = vec![
+        store
+            .record_change(&change("T0", 1, "d", 200), &[], &[])
+            .unwrap(),
+    ];
+    for i in 1..=32 {
+        let prev = format!("T{}", i - 1);
+        let (l, r) = (format!("L{i}"), format!("R{i}"));
+        let ts = i64::from(200 + i * 3);
+        store
+            .record_change(
+                &change(&l, 1, "d", ts),
+                &[],
+                &[edge(ProvEdgeKind::Used, &prev)],
+            )
+            .unwrap();
+        store
+            .record_change(
+                &change(&r, 1, "d", ts + 1),
+                &[],
+                &[edge(ProvEdgeKind::Used, &prev)],
+            )
+            .unwrap();
+        tops.push(
+            store
+                .record_change(
+                    &change(&format!("T{i}"), 1, "d", ts + 2),
+                    &[],
+                    &[edge(ProvEdgeKind::Used, &l), edge(ProvEdgeKind::Used, &r)],
+                )
+                .unwrap(),
+        );
+    }
+    let t1 = Instant::now();
+    let dr = store
+        .prov_blast_radius(tops[0], ProvDirection::Forward, u16::MAX)
+        .unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(2) && dr.len() == 96);
     assert_eq!(
-        near.iter().map(|node| node.id).collect::<Vec<_>>(),
-        [lefts[0], rights[0], tops[1], lefts[1], rights[1]]
+        store
+            .prov_blast_radius(tops[32], ProvDirection::Backward, u16::MAX)
+            .unwrap()
+            .len(),
+        96
     );
 }

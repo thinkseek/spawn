@@ -174,6 +174,3 @@ pub fn watch(
             }
         })
 }
-
-#[cfg(test)]
-mod tests;

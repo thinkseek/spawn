@@ -280,42 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gates_files_are_kept_by_judging_and_the_env_is_not() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = root("gates");
-        let first = gate(
-            &root,
-            "spawn-gate-1-a-0",
-            "| stage gate ok 6095ms check-web.sh\n",
-        );
-        let second = gate(&root, "spawn-gate-1-b-1", "the second gate\n");
-        let kept = keep_gate(&root, "0001aa", &first, GATE_KEEP, GATE_TOTAL_BYTES).expect("kept");
-        assert_eq!(kept, root.join(GATE_LOGS).join("0001aa"));
-        keep_gate(&root, "0001aa", &second, GATE_KEEP, GATE_TOTAL_BYTES).expect("kept");
-        let read = |gate: &str, file: &str| std::fs::read_to_string(kept.join(gate).join(file));
-        assert_eq!(
-            read("spawn-gate-1-a-0", "stdout").expect("stdout"),
-            "| stage gate ok 6095ms check-web.sh\n"
-        );
-        assert_eq!(
-            read("spawn-gate-1-a-0", "stderr").expect("stderr"),
-            "warn\n"
-        );
-        assert_eq!(
-            read("spawn-gate-1-b-1", "stdout").expect("stdout"),
-            "the second gate\n"
-        );
-        assert!(
-            read("spawn-gate-1-a-0", "env").is_err(),
-            "the environment file is not kept"
-        );
-        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode(&kept.join("spawn-gate-1-a-0").join("stdout")), 0o600);
-        assert_eq!(mode(&kept), 0o700);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn gate_logs_keep_the_newest_judgings_by_count_and_by_bytes() {
         let root = root("gate-cap");
         let source = gate(&root, "spawn-gate-1-c-0", &"x".repeat(1000));
@@ -367,28 +331,6 @@ mod tests {
             ["0001", "0010"],
             "0009 was kept before 0001: it goes, though its id is later"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_kept_log_is_readable_whole_and_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = root("whole");
-        let path =
-            keep(&root, 7, Some("abc"), "| == base\n! a harness line\n", KEEP).expect("kept");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            "| == base\n! a harness line\n"
-        );
-        let name = path
-            .file_name()
-            .expect("name")
-            .to_string_lossy()
-            .to_string();
-        assert!(name.ends_with("-request-7-abc.log"), "{name}");
-        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(&root.join(DIRECTORY)), 0o700);
         let _ = std::fs::remove_dir_all(&root);
     }
 

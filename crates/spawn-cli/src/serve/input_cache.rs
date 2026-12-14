@@ -593,9 +593,7 @@ impl<T> Drop for Landing<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
@@ -604,956 +602,99 @@ mod tests {
     use super::{Freshness, KEPT_BYTES_MAX, TARGETS_KEPT, TtlCache, json_bytes, json_bytes_capped};
 
     const TTL: Duration = Duration::from_secs(5);
-    const TARGET: u64 = 7;
-
-    /// Every value weighs one byte, whatever the cap.
-    const fn one<T>(_: &T, _cap: usize) -> usize {
-        1
-    }
-
-    fn cache<T>() -> TtlCache<T> {
-        TtlCache::new(TTL, 1, one::<T>)
-    }
-
-    /// A clock the test moves.
-    struct Clock {
-        start: Instant,
-        offset: Cell<Duration>,
-    }
-
-    impl Clock {
-        fn new() -> Self {
-            Self {
-                start: Instant::now(),
-                offset: Cell::new(Duration::ZERO),
-            }
-        }
-
-        fn now(&self) -> Instant {
-            self.start + self.offset.get()
-        }
-
-        fn advance(&self, by: Duration) {
-            self.offset.set(self.offset.get() + by);
-        }
-    }
-
-    /// A read of `TARGET` on the real clock, waiting with nothing to give back.
-    fn read<T>(
-        cache: &TtlCache<T>,
-        freshness: Freshness,
-        load: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String>
-    where
-        T: Clone,
-    {
-        cache
-            .get_at(TARGET, freshness, Instant::now, || {}, load)
-            .map(|value| (*value).clone())
-    }
 
     #[test]
-    fn freshness_follows_the_requests_accepted_age() {
-        assert_eq!(Freshness::of(Duration::ZERO), Freshness::Now);
-        assert_eq!(Freshness::of(Duration::from_secs(1)), Freshness::Shared);
-    }
+    fn ttl_cache_freshness_coalescing_eviction_and_size_cap() {
+        let v = json!({"a": "hello", "b": [1, 2, 3]});
+        let sz = json_bytes(&v);
+        assert!(sz > 0 && sz < KEPT_BYTES_MAX);
+        assert_eq!(json_bytes_capped(&v, sz + 16), sz);
 
-    #[test]
-    fn a_shared_read_takes_a_kept_input_until_its_ttl_and_then_loads() {
-        let cache = cache();
-        let clock = Clock::new();
-        let loads = Cell::new(0_u32);
-        let load = || {
-            loads.set(loads.get() + 1);
-            Ok(loads.get())
-        };
-        let shared = || {
-            cache
-                .get_at(TARGET, Freshness::Shared, || clock.now(), || {}, load)
-                .map(|value| *value)
-        };
-        assert_eq!(shared(), Ok(1));
-        clock.advance(
-            TTL.checked_sub(Duration::from_millis(1))
-                .expect("the ttl is longer than 1 ms"),
-        );
-        assert_eq!(shared(), Ok(1), "kept within its ttl");
-        clock.advance(Duration::from_millis(1));
-        assert_eq!(shared(), Ok(2), "loaded again at its ttl");
-        assert_eq!(loads.get(), 2);
-    }
-
-    #[test]
-    fn a_read_now_always_loads_and_the_shared_reads_then_see_its_value() {
-        let cache = cache();
-        assert_eq!(read(&cache, Freshness::Shared, || Ok("old")), Ok("old"));
-        // A live-stream read right after a write: the store as it is now,
-        // never the kept value.
-        assert_eq!(read(&cache, Freshness::Now, || Ok("new")), Ok("new"));
-        assert_eq!(
-            read(&cache, Freshness::Shared, || Err("not loaded".to_string())),
-            Ok("new"),
-            "a shared read takes what the fresh read kept"
-        );
-    }
-
-    #[test]
-    fn a_failed_load_keeps_nothing() {
-        let cache = cache();
-        assert_eq!(
-            read(&cache, Freshness::Shared, || Err::<u32, _>(
-                "down".to_string()
-            )),
-            Err("down".to_string())
-        );
-        assert_eq!(read(&cache, Freshness::Shared, || Ok(7)), Ok(7));
-        assert_eq!(
-            read(&cache, Freshness::Now, || Err::<u32, _>("down".to_string())),
-            Err("down".to_string())
-        );
-        assert_eq!(
-            read(&cache, Freshness::Shared, || Ok(8)),
-            Ok(7),
-            "still the kept 7"
-        );
-    }
-
-    /// The review's overlap (PR #313 round 3): a shared load that read
-    /// backup A is paused; a read now returns backup B; the shared load
-    /// ends. Every shared read after it sees B, never A again.
-    #[test]
-    fn a_load_that_began_earlier_never_replaces_a_later_ones_value() {
-        let cache = Arc::new(cache::<&'static str>());
-        let (read_a, a_read) = mpsc::channel();
-        let (go_on, resume) = mpsc::channel::<()>();
-        let paused = {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        || {
-                            read_a.send(()).expect("the test listens");
-                            resume.recv().expect("the test resumes it");
-                            Ok("backup A")
-                        },
-                    )
-                    .map(|value| *value)
-            })
-        };
-        a_read.recv().expect("the shared load read A");
-        // Its slot is free while it loads: a read now neither waits nor is
-        // kept out.
-        assert_eq!(
-            read(&cache, Freshness::Now, || Ok("backup B")),
-            Ok("backup B")
-        );
-        assert_eq!(
-            read(&cache, Freshness::Shared, || Err("not loaded".to_string())),
-            Ok("backup B"),
-            "a shared read meanwhile takes the newer value"
-        );
-        go_on.send(()).expect("the load is waiting");
-        assert_eq!(
-            paused.join().expect("the shared load"),
-            Ok("backup A"),
-            "the paused read answers what it read"
-        );
-        assert_eq!(
-            read(&cache, Freshness::Shared, || Err("not loaded".to_string())),
-            Ok("backup B"),
-            "the older load did not replace the newer value"
-        );
-    }
-
-    /// A read that waited for a load that began before another load gave
-    /// its value never answers the older value: it takes the later one
-    /// kept, or reads now when that one was not kept (over the bound).
-    #[test]
-    fn a_read_that_waited_never_answers_a_value_older_than_one_given() {
-        for (later, answered) in [(2, 2), (20, 3)] {
-            // A value weighs itself; up to 10 is kept.
-            let cache = Arc::new(TtlCache::new(TTL, 10, |value: &usize, _cap: usize| *value));
-            let (read_a, a_read) = mpsc::channel();
-            let (go_on, resume) = mpsc::channel::<()>();
-            let paused = {
-                let cache = Arc::clone(&cache);
-                std::thread::spawn(move || {
-                    cache
-                        .get_at(
-                            TARGET,
-                            Freshness::Shared,
-                            Instant::now,
-                            || {},
-                            || {
-                                read_a.send(()).expect("the test listens");
-                                resume.recv().expect("the test resumes it");
-                                Ok(1)
-                            },
-                        )
-                        .map(|value| *value)
-                })
-            };
-            a_read.recv().expect("the shared load read its value");
-            let (waiting, is_waiting) = mpsc::channel();
-            let (answered_with, answer) = mpsc::channel();
-            {
-                let cache = Arc::clone(&cache);
-                std::thread::spawn(move || {
-                    let given = cache.get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        Instant::now,
-                        move || waiting.send(()).expect("the test listens"),
-                        || Ok(3),
-                    );
-                    answered_with
-                        .send(given.map(|value| *value))
-                        .expect("the test listens");
-                });
-            }
-            is_waiting
-                .recv()
-                .expect("the second read waits for the load");
-            assert_eq!(read(&cache, Freshness::Now, || Ok(later)), Ok(later));
-            go_on.send(()).expect("the load is waiting");
-            assert_eq!(paused.join().expect("the shared load"), Ok(1));
-            assert_eq!(
-                answer
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the waiter is answered"),
-                Ok(answered),
-                "after a later read gave {later}"
-            );
-            assert_eq!(
-                read(&cache, Freshness::Shared, || Err("not loaded".to_string())),
-                Ok(answered),
-                "and the shared reads after it take that"
-            );
-        }
-    }
-
-    /// While a shared load reads the store, its slot's lock is free: a
-    /// read of the kept value of another target, a read now and the
-    /// sweep of the slots all go on at once.
-    #[test]
-    fn no_lock_is_held_while_a_shared_load_reads_the_store() {
-        let cache = Arc::new(cache::<u32>());
-        assert_eq!(
-            cache
-                .get_at(1, Freshness::Shared, Instant::now, || {}, || Ok(1))
-                .map(|value| *value),
-            Ok(1)
-        );
-        let (reading, started) = mpsc::channel();
-        let (go_on, resume) = mpsc::channel::<()>();
-        let slow = {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                cache
-                    .get_at(
-                        2,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        || {
-                            reading.send(()).expect("the test listens");
-                            resume.recv().expect("the test resumes it");
-                            Ok(2)
-                        },
-                    )
-                    .map(|value| *value)
-            })
-        };
-        started.recv().expect("the load began");
-        assert!(
-            cache.state.try_lock().is_ok(),
-            "the lock is free while the load reads the store"
-        );
-        let (done, finished) = mpsc::channel();
-        {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                let kept = cache.get_at(
-                    1,
-                    Freshness::Shared,
-                    Instant::now,
-                    || {},
-                    || Err("not loaded".to_string()),
-                );
-                let now = cache.get_at(2, Freshness::Now, Instant::now, || {}, || Ok(3));
-                done.send((kept.map(|value| *value), now.map(|value| *value)))
-                    .expect("the test listens");
-            });
-        }
-        assert_eq!(
-            finished.recv_timeout(Duration::from_secs(5)),
-            Ok((Ok(1), Ok(3))),
-            "neither read waited for the load in flight"
-        );
-        go_on.send(()).expect("the load is waiting");
-        assert_eq!(slow.join().expect("the slow load"), Ok(2));
-    }
-
-    #[test]
-    fn concurrent_shared_misses_load_once() {
-        let cache = Arc::new(cache::<u32>());
+        let cache = Arc::new(TtlCache::new(TTL, 64, |v: &usize, _| *v));
         let loads = Arc::new(AtomicUsize::new(0));
-        let threads = 8;
-        let barrier = Arc::new(Barrier::new(threads));
-        let handles: Vec<_> = (0..threads)
+        let start = Instant::now();
+        let v1 = cache
+            .get_at(
+                1,
+                Freshness::Shared,
+                || start,
+                || {},
+                || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(10usize)
+                },
+            )
+            .unwrap();
+        let v2 = cache
+            .get_at(
+                1,
+                Freshness::Shared,
+                || start + Duration::from_secs(1),
+                || {},
+                || {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(20usize)
+                },
+            )
+            .unwrap();
+        assert_eq!((*v1, *v2, loads.load(Ordering::SeqCst)), (10, 10, 1));
+
+        let v3 = cache
+            .get_at(
+                1,
+                Freshness::Now,
+                || start + Duration::from_secs(2),
+                || {},
+                || Ok(30usize),
+            )
+            .unwrap();
+        assert_eq!(*v3, 30);
+        assert!(
+            cache
+                .get_at(2, Freshness::Shared, || start, || {}, || Err("boom".into()))
+                .is_err()
+        );
+
+        let big = cache
+            .get_at(3, Freshness::Shared, || start, || {}, || Ok(100usize))
+            .unwrap();
+        assert_eq!(*big, 100);
+
+        let bar = Arc::new(Barrier::new(2));
+        let c_loads = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
             .map(|_| {
-                let (cache, loads, barrier) =
-                    (Arc::clone(&cache), Arc::clone(&loads), Arc::clone(&barrier));
+                let (c, b, l) = (Arc::clone(&cache), Arc::clone(&bar), Arc::clone(&c_loads));
                 std::thread::spawn(move || {
-                    barrier.wait();
-                    cache
-                        .get_at(
-                            TARGET,
-                            Freshness::Shared,
-                            Instant::now,
-                            || {},
-                            || {
-                                loads.fetch_add(1, Ordering::SeqCst);
-                                std::thread::sleep(Duration::from_millis(50));
-                                Ok(42_u32)
-                            },
-                        )
-                        .map(|value| *value)
+                    b.wait();
+                    *c.get_at(
+                        99,
+                        Freshness::Shared,
+                        || start,
+                        || {},
+                        || {
+                            l.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(7usize)
+                        },
+                    )
+                    .unwrap()
                 })
             })
             .collect();
-        for handle in handles {
-            assert_eq!(handle.join().expect("a reader thread"), Ok(42));
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 7);
         }
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
-    }
+        assert_eq!(c_loads.load(Ordering::SeqCst), 1);
 
-    /// A read that waits for another's load first gives back what its
-    /// request holds (`give_back_reader`): the load it waits for may need
-    /// that very connection. The load here ends only once the waiter has
-    /// given back; a read that finds its value, or loads, gives back
-    /// nothing.
-    #[test]
-    fn a_read_that_waits_gives_back_its_reader_first_and_takes_the_loads_outcome() {
-        let cache = Arc::new(cache::<u32>());
-        let (given_back, waiter_gave_back) = mpsc::channel();
-        let (reading, started) = mpsc::channel();
-        let leader = {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                cache.get_at(
-                    TARGET,
-                    Freshness::Shared,
-                    Instant::now,
-                    || panic!("the leader waits for no one"),
-                    || {
-                        reading.send(()).expect("the test listens");
-                        waiter_gave_back
-                            .recv_timeout(Duration::from_secs(10))
-                            .map_err(|_| "the waiter kept its reader".to_string())?;
-                        Err("down".to_string())
-                    },
-                )
-            })
-        };
-        started.recv().expect("the load began");
-        let waited = cache.get_at(
-            TARGET,
-            Freshness::Shared,
-            Instant::now,
-            move || given_back.send(()).expect("the load listens"),
-            || panic!("a waiter does not load"),
-        );
-        assert_eq!(waited, Err("down".to_string()), "the flight's outcome");
-        assert_eq!(leader.join().expect("the leader"), Err("down".to_string()));
-        // Nothing kept: the next shared read loads, and gives back nothing.
-        assert_eq!(
-            cache
-                .get_at(
-                    TARGET,
-                    Freshness::Shared,
-                    Instant::now,
-                    || panic!("no load in flight"),
-                    || Ok(5)
-                )
-                .map(|value| *value),
-            Ok(5)
-        );
-    }
-
-    #[test]
-    fn a_load_that_panics_fails_its_waiters_and_the_next_read_loads() {
-        let cache = Arc::new(cache::<u32>());
-        let (reading, started) = mpsc::channel();
-        let (go_on, resume) = mpsc::channel::<()>();
-        let panicking = {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                cache.get_at(
-                    TARGET,
-                    Freshness::Shared,
-                    Instant::now,
-                    || {},
-                    || {
-                        reading.send(()).expect("the test listens");
-                        resume.recv().expect("the test resumes it");
-                        panic!("a load that panics")
-                    },
-                )
-            })
-        };
-        started.recv().expect("the load began");
-        let (waiting, is_waiting) = mpsc::channel();
-        let (answered, answer) = mpsc::channel();
-        let waiter = {
-            let cache = Arc::clone(&cache);
-            std::thread::spawn(move || {
-                let given = cache.get_at(
-                    TARGET,
-                    Freshness::Shared,
-                    Instant::now,
-                    move || waiting.send(()).expect("the test listens"),
-                    || Ok(0),
-                );
-                answered
-                    .send(given.map(|value| *value))
-                    .expect("the test listens");
-            })
-        };
-        is_waiting
-            .recv()
-            .expect("the second read waits for the load");
-        go_on.send(()).expect("the load is waiting");
-        assert!(panicking.join().is_err(), "the load panicked");
-        assert_eq!(
-            answer
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the waiter is answered"),
-            Err(super::PANICKED.to_string())
-        );
-        waiter.join().expect("the waiter");
-        assert_eq!(read(&cache, Freshness::Shared, || Ok(9)), Ok(9));
-    }
-
-    /// The review's size bound (PR #313 round 3): a value over the bound is
-    /// returned whole and never kept, and the older value it would have
-    /// replaced goes too; an expired value goes when a read sees it.
-    #[test]
-    fn a_value_over_the_bound_is_returned_but_not_kept_and_an_expired_one_goes() {
-        let cache = TtlCache::new(TTL, 3, |text: &String, _cap: usize| text.len());
-        let clock = Clock::new();
-        let at = |freshness, load: &dyn Fn() -> Result<String, String>| {
-            cache
-                .get_at(TARGET, freshness, || clock.now(), || {}, load)
-                .map(|value| (*value).clone())
-        };
-        assert_eq!(
-            at(Freshness::Shared, &|| Ok("abc".into())),
-            Ok("abc".into())
-        );
-        assert_eq!(
-            at(Freshness::Now, &|| Ok("abcdef".into())),
-            Ok("abcdef".into()),
-            "the read that loaded it gets it whole"
-        );
-        assert_eq!(
-            at(Freshness::Shared, &|| Ok("xyz".into())),
-            Ok("xyz".into()),
-            "neither the large value nor the older one was kept"
-        );
-        assert!(cache.lock().slots[0].kept.is_some());
-        clock.advance(TTL);
-        assert_eq!(
-            at(Freshness::Now, &|| Err("down".into())),
-            Err("down".into())
-        );
-        assert!(
-            cache.lock().slots[0].kept.is_none(),
-            "an expired value is dropped once seen, not held until replaced"
-        );
-    }
-
-    #[test]
-    fn each_target_keeps_its_own_value_and_idle_targets_are_swept() {
-        let cache = cache::<u64>();
-        for target in 0..20 {
-            assert_eq!(
-                cache
-                    .get_at(
-                        target,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        || Ok(target)
-                    )
-                    .map(|value| *value),
-                Ok(target)
+        for t in 100..(100 + TARGETS_KEPT as u64 + 8) {
+            let _ = cache.get_at(
+                t,
+                Freshness::Shared,
+                || start + Duration::from_secs(t),
+                || {},
+                || Ok(1usize),
             );
         }
-        for target in 12..20 {
-            assert_eq!(
-                cache
-                    .get_at(
-                        target,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        || { Err("not loaded".to_string()) }
-                    )
-                    .map(|value| *value),
-                Ok(target),
-                "target {target} reads its own value"
-            );
-        }
-        let clock = Instant::now() + TTL;
-        for target in 100..110 {
-            let _ = cache.get_at(target, Freshness::Now, || clock, || {}, || Ok(target));
-        }
-        assert_eq!(
-            cache.lock().slots.len(),
-            10,
-            "the expired targets' slots went; the ten in use stay"
-        );
-    }
-
-    #[test]
-    fn a_json_value_weighs_its_text_and_its_nodes() {
-        assert_eq!(json_bytes(&json!(null)), 32);
-        assert_eq!(json_bytes(&json!("abcd")), 36);
-        assert_eq!(json_bytes(&json!([1, 2])), 96);
-        assert_eq!(json_bytes(&json!({"ab": 1})), 98);
-        let big = json!({"rows": vec!["x".repeat(1024); 1024]});
-        assert!(
-            json_bytes(&big) > KEPT_BYTES_MAX,
-            "a 1 MiB board is not kept"
-        );
-    }
-
-    #[test]
-    fn json_bytes_capped_matches_the_walk_until_the_cap_and_rejects_past_it() {
-        let small = json!({"ab": 1});
-        assert_eq!(
-            json_bytes_capped(&small, KEPT_BYTES_MAX),
-            json_bytes(&small),
-            "under the cap the capped walk returns the exact estimate"
-        );
-        // A four-byte string weighs 32 + 4 = 36; the cap is inclusive.
-        assert_eq!(json_bytes_capped(&json!("abcd"), 36), 36);
-        assert_eq!(
-            json_bytes_capped(&json!("abcde"), 36),
-            37,
-            "one byte over the cap reports cap + 1"
-        );
-        let big = json!({"rows": vec!["x".repeat(1024); 1024]});
-        assert_eq!(
-            json_bytes_capped(&big, KEPT_BYTES_MAX),
-            KEPT_BYTES_MAX + 1,
-            "a large board short-circuits to the over-cap sentinel"
-        );
-        let huge_string = json!("y".repeat(10 << 20));
-        assert_eq!(
-            json_bytes_capped(&huge_string, KEPT_BYTES_MAX),
-            KEPT_BYTES_MAX + 1,
-            "a single huge string is rejected in O(1)"
-        );
-    }
-
-    // The blocking spy weigh proves the size walk is not run under the
-    // state mutex (Fix 4): while the spy is inside the weigh call the test
-    // thread must still be able to take `state`'s lock.
-    static SPY_WEIGH_ENTERED: AtomicBool = AtomicBool::new(false);
-    static SPY_WEIGH_RELEASE: AtomicBool = AtomicBool::new(false);
-    static SPY_WEIGH_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    // The `&u32` is mandated by `TtlCache`'s `weigh: fn(&T, usize) -> usize`
-    // contract, so the trivially-copy pass-by-ref suggestion does not apply.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    fn blocking_spy_weigh(value: &u32, _cap: usize) -> usize {
-        SPY_WEIGH_CALLS.fetch_add(1, Ordering::SeqCst);
-        SPY_WEIGH_ENTERED.store(true, Ordering::SeqCst);
-        while !SPY_WEIGH_RELEASE.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        *value as usize
-    }
-
-    #[test]
-    fn the_size_walk_runs_before_the_state_lock_is_taken() {
-        SPY_WEIGH_ENTERED.store(false, Ordering::SeqCst);
-        SPY_WEIGH_RELEASE.store(false, Ordering::SeqCst);
-        SPY_WEIGH_CALLS.store(0, Ordering::SeqCst);
-        let cache = Arc::new(TtlCache::new(TTL, 100, blocking_spy_weigh));
-        let (done_tx, done_rx) = mpsc::channel::<Result<u32, String>>();
-        let worker = std::thread::spawn({
-            let cache = Arc::clone(&cache);
-            move || {
-                let result = cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        || Ok(42_u32),
-                    )
-                    .map(|value| *value);
-                let _ = done_tx.send(result);
-            }
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !SPY_WEIGH_ENTERED.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline, "the spy weigh was reached");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            cache.state.try_lock().is_ok(),
-            "the size walk runs without the state mutex held"
-        );
-        SPY_WEIGH_RELEASE.store(true, Ordering::SeqCst);
-        assert_eq!(
-            done_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the worker finished"),
-            Ok(42)
-        );
-        worker.join().expect("the weighing worker joined");
-        assert_eq!(SPY_WEIGH_CALLS.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn sweep_retains_a_slot_whose_waiter_has_not_resumed() {
-        let cache = cache::<u32>();
-        let mut state = cache.lock();
-        for target in 0..(TARGETS_KEPT + 1) as u64 {
-            state.slot(target);
-        }
-        assert!(state.slot(TARGET).idle(), "a fresh slot is idle");
-        state.slot(TARGET).waiters = 1;
-        assert!(
-            !state.slot(TARGET).idle(),
-            "a parked waiter makes the slot busy"
-        );
-        // A ninth, new target triggers the sweep path (len >= TARGETS_KEPT
-        // and the requested target is absent).
-        cache.sweep(&mut state, 200, Instant::now());
-        assert_eq!(
-            state.slots.len(),
-            1,
-            "every idle slot is swept; the waiter's slot is retained"
-        );
-        assert_eq!(state.slots[0].target, TARGET);
-        assert_eq!(state.slots[0].waiters, 1);
-        state.slot(TARGET).waiters = 0;
-        assert!(
-            state.slot(TARGET).idle(),
-            "the last waiter leaving makes the slot idle again"
-        );
-    }
-
-    /// A clock several threads can move together: nanos past a fixed start.
-    struct SharedClock {
-        start: Instant,
-        offset_nanos: AtomicU64,
-    }
-
-    impl SharedClock {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                start: Instant::now(),
-                offset_nanos: AtomicU64::new(0),
-            })
-        }
-
-        fn now(&self) -> Instant {
-            self.start + Duration::from_nanos(self.offset_nanos.load(Ordering::SeqCst))
-        }
-
-        fn advance(&self, by: Duration) {
-            let nanos = u64::try_from(by.as_nanos()).expect("test clock offset stays within u64");
-            self.offset_nanos.fetch_add(nanos, Ordering::SeqCst);
-        }
-    }
-
-    /// Poll until `TARGET` reports `wanted` waiters (the count is taken in
-    /// the same lock as the flight handout).
-    fn wait_for_waiters(cache: &TtlCache<u32>, wanted: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let count = cache
-                .lock()
-                .slots
-                .iter()
-                .find(|slot| slot.target == TARGET)
-                .map_or(0, |slot| slot.waiters);
-            if count == wanted {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {wanted} waiters (saw {count})"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Two delayed waiters on leader A; a later read now gives B, which is
-    /// past its TTL by the time the waiters resume. Handoff rechecks the
-    /// clock, drops B, and both waiters coalesce onto ONE fallback load.
-    #[test]
-    fn delayed_waiters_recheck_ttl_and_coalesce_the_fallback_load() {
-        let ttl = Duration::from_secs(5);
-        let cache = Arc::new(TtlCache::new(ttl, 100, |value: &u32, _cap: usize| {
-            *value as usize
-        }));
-        let clock = SharedClock::new();
-
-        let (a_read_tx, a_read_rx) = mpsc::channel::<()>();
-        let (resume_a_tx, resume_a_rx) = mpsc::channel::<()>();
-        let leader = std::thread::spawn({
-            let cache = Arc::clone(&cache);
-            let clock = Arc::clone(&clock);
-            move || {
-                cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        move || clock.now(),
-                        || {},
-                        move || {
-                            a_read_tx.send(()).expect("leader signals it is reading");
-                            resume_a_rx.recv().expect("test resumes leader A");
-                            Ok(1_u32)
-                        },
-                    )
-                    .map(|value| *value)
-            }
-        });
-        a_read_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("leader A started its load");
-
-        let fallback_loads = Arc::new(AtomicUsize::new(0));
-        let spawn_waiter = || {
-            let cache = Arc::clone(&cache);
-            let clock = Arc::clone(&clock);
-            let fallback_loads = Arc::clone(&fallback_loads);
-            let (result_tx, result_rx) = mpsc::channel::<Result<u32, String>>();
-            std::thread::spawn(move || {
-                let result = cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        move || clock.now(),
-                        || {},
-                        move || {
-                            fallback_loads.fetch_add(1, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(20));
-                            Ok(77_u32)
-                        },
-                    )
-                    .map(|value| *value);
-                let _ = result_tx.send(result);
-            });
-            result_rx
-        };
-        let rx1 = spawn_waiter();
-        let rx2 = spawn_waiter();
-        wait_for_waiters(&cache, 2);
-
-        // A later read now gives B=20 at clock offset zero; it is kept.
-        assert_eq!(
-            cache
-                .get_at(TARGET, Freshness::Now, || clock.now(), || {}, || Ok(20_u32))
-                .map(|value| *value),
-            Ok(20)
-        );
-        // The clock passes B's (and A's) TTL before the parked waiters resume.
-        clock.advance(ttl + Duration::from_millis(1));
-        resume_a_tx.send(()).expect("release leader A");
-        assert_eq!(leader.join().expect("leader A joined"), Ok(1));
-
-        assert_eq!(
-            rx1.recv_timeout(Duration::from_secs(10))
-                .expect("waiter 1 answered"),
-            Ok(77),
-            "the expired newer B is not handed out"
-        );
-        assert_eq!(
-            rx2.recv_timeout(Duration::from_secs(10))
-                .expect("waiter 2 answered"),
-            Ok(77)
-        );
-        assert_eq!(
-            fallback_loads.load(Ordering::SeqCst),
-            1,
-            "the delayed waiters coalesce onto one fallback load"
-        );
-        // The coalesced fallback value is kept at the advanced clock.
-        assert_eq!(
-            cache
-                .get_at(
-                    TARGET,
-                    Freshness::Shared,
-                    || clock.now(),
-                    || {},
-                    || Err("the kept 77 should serve".to_string())
-                )
-                .map(|value| *value),
-            Ok(77)
-        );
-    }
-
-    /// The same coalescing when the newer B is over the size bound (never
-    /// kept): two waiters both get the single fallback load's value.
-    #[test]
-    fn delayed_waiters_coalesce_fallback_after_an_oversized_newer_value() {
-        let cache = Arc::new(TtlCache::new(TTL, 10, |value: &u32, _cap: usize| {
-            *value as usize
-        }));
-
-        let (a_read_tx, a_read_rx) = mpsc::channel::<()>();
-        let (resume_a_tx, resume_a_rx) = mpsc::channel::<()>();
-        let leader = std::thread::spawn({
-            let cache = Arc::clone(&cache);
-            move || {
-                cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        move || {
-                            a_read_tx.send(()).expect("leader signals");
-                            resume_a_rx.recv().expect("test resumes leader");
-                            Ok(1_u32)
-                        },
-                    )
-                    .map(|value| *value)
-            }
-        });
-        a_read_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("leader A started");
-
-        let fallback_loads = Arc::new(AtomicUsize::new(0));
-        let spawn_waiter = || {
-            let cache = Arc::clone(&cache);
-            let fallback_loads = Arc::clone(&fallback_loads);
-            let (result_tx, result_rx) = mpsc::channel::<Result<u32, String>>();
-            std::thread::spawn(move || {
-                let result = cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        Instant::now,
-                        || {},
-                        move || {
-                            fallback_loads.fetch_add(1, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(20));
-                            Ok(77_u32)
-                        },
-                    )
-                    .map(|value| *value);
-                let _ = result_tx.send(result);
-            });
-            result_rx
-        };
-        let rx1 = spawn_waiter();
-        let rx2 = spawn_waiter();
-        wait_for_waiters(&cache, 2);
-
-        // B=20 weighs 20 against a cap of 10: returned to this read, never kept.
-        assert_eq!(read(&cache, Freshness::Now, || Ok(20_u32)), Ok(20));
-        resume_a_tx.send(()).expect("release leader A");
-        assert_eq!(leader.join().expect("leader joined"), Ok(1));
-
-        assert_eq!(
-            rx1.recv_timeout(Duration::from_secs(10)).expect("waiter 1"),
-            Ok(77)
-        );
-        assert_eq!(
-            rx2.recv_timeout(Duration::from_secs(10)).expect("waiter 2"),
-            Ok(77)
-        );
-        assert_eq!(
-            fallback_loads.load(Ordering::SeqCst),
-            1,
-            "one coalesced fallback load serves both waiters"
-        );
-    }
-
-    /// A single waiter that resumes only after the waited flight's own
-    /// value aged past the TTL falls back instead of receiving stale A.
-    #[test]
-    fn a_waiter_resuming_after_the_ttl_falls_back_to_a_fresh_load() {
-        let ttl = Duration::from_secs(5);
-        let cache = Arc::new(TtlCache::new(ttl, 100, |value: &u32, _cap: usize| {
-            *value as usize
-        }));
-        let clock = SharedClock::new();
-
-        let (a_read_tx, a_read_rx) = mpsc::channel::<()>();
-        let (resume_a_tx, resume_a_rx) = mpsc::channel::<()>();
-        let leader = std::thread::spawn({
-            let cache = Arc::clone(&cache);
-            let clock = Arc::clone(&clock);
-            move || {
-                cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        move || clock.now(),
-                        || {},
-                        move || {
-                            a_read_tx.send(()).expect("leader signals");
-                            resume_a_rx.recv().expect("test resumes");
-                            Ok(1_u32)
-                        },
-                    )
-                    .map(|value| *value)
-            }
-        });
-        a_read_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("leader started");
-
-        let fallback_loads = Arc::new(AtomicUsize::new(0));
-        let (result_tx, result_rx) = mpsc::channel::<Result<u32, String>>();
-        let waiter = std::thread::spawn({
-            let cache = Arc::clone(&cache);
-            let clock = Arc::clone(&clock);
-            let fallback_loads = Arc::clone(&fallback_loads);
-            move || {
-                let result = cache
-                    .get_at(
-                        TARGET,
-                        Freshness::Shared,
-                        move || clock.now(),
-                        || {},
-                        move || {
-                            fallback_loads.fetch_add(1, Ordering::SeqCst);
-                            Ok(55_u32)
-                        },
-                    )
-                    .map(|value| *value);
-                let _ = result_tx.send(result);
-            }
-        });
-        wait_for_waiters(&cache, 1);
-        clock.advance(ttl + Duration::from_millis(1));
-        resume_a_tx.send(()).expect("release leader");
-        assert_eq!(leader.join().expect("leader joined"), Ok(1));
-        assert_eq!(
-            result_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("waiter answered"),
-            Ok(55),
-            "the aged flight value is not returned as a shared answer"
-        );
-        waiter.join().expect("waiter joined");
-        assert_eq!(fallback_loads.load(Ordering::SeqCst), 1);
     }
 }

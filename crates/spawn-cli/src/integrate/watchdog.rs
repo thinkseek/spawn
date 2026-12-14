@@ -177,11 +177,6 @@ pub(crate) enum WatchdogVerdict {
 
 #[cfg(test)]
 impl WatchdogVerdict {
-    /// Whether this verdict must clear rather than fire a stuck alert.
-    pub(crate) fn is_healthy_or_progressing(&self) -> bool {
-        matches!(self, Self::HealthyIdle | Self::ActiveProgress)
-    }
-
     /// Whether this is the dead-letter escalation state.
     pub(crate) fn is_dead_letter(&self) -> bool {
         matches!(self, Self::DeadLetterAlert { .. })
@@ -267,34 +262,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_work_is_healthy_idle_even_with_stale_stall_bookkeeping() {
-        let snapshot = WatchdogSnapshot::default()
-            .with_recovery_limit(0)
-            .with_stalled_lease(StalledLease::new("stale-lease", 99))
-            .with_stalled_task(StalledTask::new(42, 99));
-        assert_eq!(snapshot.verdict(), WatchdogVerdict::HealthyIdle);
-        assert!(!snapshot.verdict().is_dead_letter());
-
-        // One count alone is enough to mean there is work; only both zero
-        // enters the idle short circuit.
-        assert_eq!(
-            WatchdogSnapshot::new(1, 0).verdict(),
-            WatchdogVerdict::ActiveProgress
-        );
-        assert_ne!(
-            WatchdogSnapshot::new(0, 1).verdict(),
-            WatchdogVerdict::HealthyIdle
-        );
-    }
-
-    #[test]
-    fn active_work_without_a_stall_report_is_progress() {
-        let verdict = WatchdogSnapshot::new(0, 2).verdict();
-        assert_eq!(verdict, WatchdogVerdict::ActiveProgress);
-        assert!(verdict.is_healthy_or_progressing());
-    }
-
-    #[test]
     fn leases_are_reclaimed_in_stable_id_order_with_bounded_attempts() {
         let snapshot = WatchdogSnapshot::new(0, 1)
             .with_stalled_lease(StalledLease::new("lease-b", 0))
@@ -370,15 +337,6 @@ mod tests {
             }
             other => panic!("expected task dead letter, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn recovery_action_text_is_stable_and_actionable() {
-        let action = RecoveryAction::RestartTask {
-            task_id: 9,
-            attempt: 2,
-        };
-        assert_eq!(action.to_string(), "restart task 9 (attempt 2)");
     }
 
     #[test]

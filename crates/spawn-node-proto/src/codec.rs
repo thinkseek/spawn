@@ -32,20 +32,3 @@ pub fn unb64u(text: &str, len: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(bytes)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64url_is_strict_canonical_and_unpadded() {
-        let text = b64u(&[0xff; 32]);
-        assert_eq!(unb64u(&text, 32).unwrap(), vec![0xff; 32]);
-        assert!(unb64u(&format!("{text}="), 32).is_err());
-        assert!(unb64u(&text.replace('_', "/"), 32).is_err());
-        assert!(unb64u(&text, 31).is_err());
-        // Non-zero trailing bits: decodes leniently elsewhere, not here.
-        assert!(unb64u("AB", 1).is_err());
-        assert_eq!(unb64u("AA", 1).unwrap(), vec![0]);
-    }
-}

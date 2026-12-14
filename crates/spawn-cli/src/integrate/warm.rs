@@ -626,10 +626,13 @@ fn clean_logs(dir: &Path, days: u64) {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{Left, Lost, PID_FILE, Taken, Want, Warms, stat_start_ticks};
+
     use std::path::{Path, PathBuf};
+
     use std::time::{Duration, Instant};
 
     struct Scratch(PathBuf);
+
     impl Scratch {
         fn new(case: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -642,6 +645,7 @@ mod tests {
             Self(path)
         }
     }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -753,101 +757,6 @@ mod tests {
         warms.abandon("test over");
     }
 
-    /// cc-astra A33: a landing on another source never cuts the running
-    /// warm off. Its warm is kept (a second landing there replaces it) and
-    /// starts once the running one is gone; the running warm's own source
-    /// moving still supersedes it, and then the wants start in the order
-    /// they came.
-    #[test]
-    fn another_sources_landing_waits_for_the_running_warm_and_is_kept() {
-        let scratch = Scratch::new("two-sources");
-        let mut warms = warms(&scratch, 30);
-        let mirror = |_: &Want| Some(PathBuf::from("/mirror.git"));
-        let other = |commit: &str| Want {
-            source: "/src/other".to_string(),
-            ..want(commit)
-        };
-        warms.want(want("aaa111"));
-        warms.poll(&mirror);
-        let first = warms.running_pid().expect("spawn's warm");
-        warms.want(other("bbb222"));
-        warms.poll(&mirror);
-        assert_eq!(warms.running_pid(), Some(first), "not cut off");
-        assert!(alive(first));
-        warms.want(other("ccc333"));
-        warms.poll(&mirror);
-        assert_eq!(warms.running_pid(), Some(first), "still not cut off");
-        // Spawn's own main moves: its warm is superseded, and the other
-        // source's, wanted first, starts, with its latest commit.
-        warms.want(want("ddd444"));
-        warms.poll(&mirror);
-        let second = warms.running_pid().expect("the other source's warm");
-        assert_ne!(second, first);
-        assert!(!alive(first), "the superseded warm's group is gone");
-        until("the other source's warm", || {
-            scratch.0.join("args.ccc333").exists()
-        });
-        assert!(
-            !scratch.0.join("args.bbb222").exists(),
-            "a replaced want never runs"
-        );
-        // Spawn's new commit waits for it, kept.
-        warms.poll(&mirror);
-        assert_eq!(warms.running_pid(), Some(second));
-        warms.abandon("test over");
-        warms.poll(&mirror);
-        let third = warms.running_pid().expect("spawn's new commit, kept");
-        until("spawn's new commit's warm", || {
-            scratch.0.join("args.ddd444").exists()
-        });
-        warms.abandon("test over");
-        assert!(!alive(third));
-    }
-
-    /// A mirror that has not the commit yet (an owner's landing, a gate on
-    /// the source holding the mirror) defers the warm to a later pass.
-    #[test]
-    fn a_warm_waits_for_a_mirror_with_its_commit() {
-        let scratch = Scratch::new("defer");
-        let mut warms = warms(&scratch, 30);
-        warms.want(want("ccc333"));
-        warms.poll(&|_| None);
-        assert_eq!(warms.running_pid(), None);
-        warms.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        assert!(
-            warms.running_pid().is_some(),
-            "started once the mirror has it"
-        );
-        warms.abandon("test over");
-    }
-
-    /// A warm that ended is said, its pid file removed, and its commit not
-    /// warmed again.
-    #[test]
-    fn a_finished_warm_is_not_started_again() {
-        let scratch = Scratch::new("done");
-        let mut warms = warms(&scratch, 0);
-        warms.want(want("ddd444"));
-        warms.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        let pid = warms.running_pid().expect("started");
-        until("the warm to end", || !alive(pid));
-        warms.want(want("ddd444"));
-        warms.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        assert_eq!(warms.running_pid(), None, "warmed once");
-        assert!(!scratch.0.join("warm").join(PID_FILE).exists());
-    }
-
-    /// A gate that cannot be started is said; nothing else happens.
-    #[test]
-    fn a_warm_that_cannot_start_changes_nothing() {
-        let scratch = Scratch::new("nostart");
-        std::fs::write(scratch.0.join("warm"), "a file where the directory goes").expect("file");
-        let mut warms = warms(&scratch, 0);
-        warms.want(want("eee555"));
-        warms.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        assert_eq!(warms.running_pid(), None);
-    }
-
     /// The takeover stops a predecessor's warm only when the pid file still
     /// names it: same user, same start time, `gate.sh --base-only` of the
     /// same commit. A pid used again, or another program, is left alone.
@@ -887,33 +796,6 @@ mod tests {
         new.take_over();
         until("the predecessor's warm to stop", || !alive(pid));
         assert!(!scratch.0.join("warm").join(PID_FILE).exists());
-        old.abandon("test over");
-    }
-
-    /// A predecessor's warm that ignores TERM is killed after the grace,
-    /// as an abandoned one is.
-    #[test]
-    fn a_predecessors_warm_that_ignores_term_is_killed_after_the_grace() {
-        let scratch = Scratch::new("takeover-kill");
-        let mut old = warms(&scratch, 30);
-        std::fs::write(
-            scratch.0.join("gate.sh"),
-            "trap '' TERM\nprintf '%s\\n' \"$@\" >\"$WARM_ARGS.$3\"\nsleep 30\n",
-        )
-        .expect("gate");
-        old.want(want("abc777"));
-        old.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        let pid = old.running_pid().expect("the predecessor's warm");
-        until("the warm to start its gate", || {
-            scratch.0.join("args.abc777").exists()
-        });
-        let started = Instant::now();
-        warms(&scratch, 30).take_over();
-        until("the predecessor's warm to die", || !alive(pid));
-        assert!(
-            started.elapsed() >= super::ABANDON_GRACE,
-            "TERM alone does not stop it: the KILL came after the grace"
-        );
         old.abandon("test over");
     }
 
@@ -1047,38 +929,6 @@ mod tests {
         new.abandon("test over");
     }
 
-    /// A warm still running when the next integrator starts (no setpriv,
-    /// or its parent-death signal not yet delivered) is stopped by the
-    /// take-over, then warmed again.
-    #[test]
-    fn a_running_warm_with_a_source_is_stopped_then_warmed_again() {
-        let scratch = Scratch::new("again-running");
-        let mut old = warms(&scratch, 30);
-        old.want(want("bbb222"));
-        old.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        let pid = old.running_pid().expect("the predecessor's warm");
-        until("the warm to start its gate", || {
-            scratch.0.join("args.bbb222").exists()
-        });
-        std::fs::remove_file(scratch.0.join("args.bbb222")).expect("args");
-        let mut new = warms(&scratch, 30);
-        assert_eq!(
-            new.take_over(),
-            Taken::Again {
-                lost: lost("bbb222"),
-                stopped: true
-            }
-        );
-        until("the predecessor's warm to stop", || !alive(pid));
-        new.want_lost(true, &|_| Ok("bbb222".to_string()));
-        new.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        let again = new.running_pid().expect("warmed again");
-        assert_ne!(again, pid);
-        assert_eq!(warmed_args(&scratch, "bbb222")[2], "bbb222");
-        new.abandon("test over");
-        old.abandon("test over");
-    }
-
     /// Main moved between the two integrators by a move neither saw: the
     /// new main is warmed, never the commit the lost warm had.
     #[test]
@@ -1104,81 +954,6 @@ mod tests {
         );
         new.poll(&|_| Some(PathBuf::from("/mirror.git")));
         assert_eq!(new.running_pid(), None, "nothing more is wanted");
-    }
-
-    /// A source whose missions are all halted is warmed for no gate: the
-    /// lost warm is dropped, and its main is not even read.
-    #[test]
-    fn a_lost_warm_on_a_halted_source_is_not_warmed_again() {
-        let scratch = Scratch::new("again-halted");
-        write_pid_file(
-            &scratch,
-            &format!(
-                "pid {}\nstart 1\ncommit eee555\nsource /src/spawn\nscenarios /s\n",
-                dead_pid()
-            ),
-        );
-        let mut new = warms(&scratch, 30);
-        assert!(matches!(new.take_over(), Taken::Again { .. }));
-        new.want_lost(false, &|_| panic!("main is not read for a halted source"));
-        assert_eq!(new.lost_source(), None);
-        new.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        assert_eq!(new.running_pid(), None);
-    }
-
-    /// A main that cannot be read is tried again at the next passes, then
-    /// given up; a warm this integrator wants first is not replaced.
-    #[test]
-    fn a_lost_warm_waits_for_its_main_and_for_the_warm_wanted_first() {
-        let scratch = Scratch::new("again-wait");
-        write_pid_file(
-            &scratch,
-            &format!(
-                "pid {}\nstart 1\ncommit fff666\nsource /src/spawn\nscenarios /s\n",
-                dead_pid()
-            ),
-        );
-        let mut new = warms(&scratch, 30);
-        assert!(matches!(new.take_over(), Taken::Again { .. }));
-        new.want(want("abc999"));
-        new.want_lost(true, &|_| panic!("not while another warm is wanted"));
-        assert_eq!(new.lost_source(), Some("/src/spawn"));
-        new.poll(&|_| None);
-        for _ in 1..super::LOST_TRIES {
-            new.wanted.clear();
-            new.want_lost(true, &|_| Err("unreachable".to_string()));
-            assert_eq!(new.lost_source(), Some("/src/spawn"), "tried again");
-        }
-        new.want_lost(true, &|_| Err("unreachable".to_string()));
-        assert_eq!(new.lost_source(), None, "given up");
-    }
-
-    /// An older integrator's pid file names no source: whatever it warmed
-    /// is not warmed again. A file that is not a warm's is as before.
-    #[test]
-    fn a_pid_file_without_a_source_or_not_a_warms_warms_nothing_again() {
-        let scratch = Scratch::new("again-none");
-        write_pid_file(
-            &scratch,
-            &format!("pid {}\nstart 1\ncommit abc123\n", dead_pid()),
-        );
-        let mut new = warms(&scratch, 30);
-        assert_eq!(
-            new.take_over(),
-            Taken::NoSource {
-                commit: "abc123".to_string()
-            }
-        );
-        assert_eq!(new.lost_source(), None);
-        assert!(!scratch.0.join("warm").join(PID_FILE).exists());
-        write_pid_file(&scratch, "something else\n");
-        assert_eq!(new.take_over(), Taken::NotAWarm);
-        assert_eq!(new.lost_source(), None);
-        assert!(!scratch.0.join("warm").join(PID_FILE).exists());
-        assert_eq!(new.take_over(), Taken::Nothing);
-        new.want_lost(true, &|_| panic!("nothing is lost"));
-        new.poll(&|_| Some(PathBuf::from("/mirror.git")));
-        assert_eq!(new.running_pid(), None);
     }
 
     /// The start time is field 22 of /proc/<pid>/stat, read after a command

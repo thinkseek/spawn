@@ -5,9 +5,8 @@
 > - [`crates/spawn-node-proto/testdata/spawn-e2e-v2/`](../crates/spawn-node-proto/testdata/spawn-e2e-v2/)
 > - [`crates/spawn-node-proto/testdata/pkcs8-ed25519-v2/`](../crates/spawn-node-proto/testdata/pkcs8-ed25519-v2/)
 > **Verification Tests**:
-> - [`crates/spawn-node-proto/tests/spawn_e2e_v2.rs`](../crates/spawn-node-proto/tests/spawn_e2e_v2.rs)
-> - [`crates/spawn-node-proto/tests/pkcs8_ed25519_v2.rs`](../crates/spawn-node-proto/tests/pkcs8_ed25519_v2.rs)
-> - [`crates/spawn-node-gateway/tests/pkcs8_fixture.rs`](../crates/spawn-node-gateway/tests/pkcs8_fixture.rs)
+> - [`crates/spawn-node-proto/tests/node_protocol_v1.rs`](../crates/spawn-node-proto/tests/node_protocol_v1.rs)
+> - [`crates/spawn-node-gateway/tests/fixtures.rs`](../crates/spawn-node-gateway/tests/fixtures.rs)
 
 ---
 

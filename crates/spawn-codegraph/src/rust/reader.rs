@@ -26,9 +26,6 @@ pub(super) struct Reader {
     pub(super) collector: Collector,
     /// Some part was read with the token walk.
     pub(super) fallback: bool,
-    /// The most tokens any `syn` call was handed (without its wrapper).
-    #[cfg(test)]
-    pub(super) largest: usize,
 }
 
 impl Reader {
@@ -124,10 +121,6 @@ impl Reader {
         let (stripped, count) = strip_macro_bodies(tokens, &mut bodies, false, &mut in_attributes);
         if count > MAX_SYN_TOKENS + WRAPPER_TOKENS {
             return None;
-        }
-        #[cfg(test)]
-        {
-            self.largest = self.largest.max(count);
         }
         let parsed = syn::parse2::<T>(stripped).ok()?;
         self.collector.stripped = bodies

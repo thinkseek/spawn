@@ -5,17 +5,15 @@ use serde_json::json;
 use super::support_tests::{Answer, exchange, post};
 use super::transport::BoundServer;
 use super::{
-    Arc, BAD_REQUEST, Condvar, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,
-    MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, Mutex, PoisonError, ProcSocket, Shared, Slots,
-    access_token, backups, content_type, coverage_projects, coverage_registry_checked,
-    feature_associate_at, feature_paths, handle, is_json, is_loopback, keep_listening,
-    listen_again_pause, load_mission_backlog, local_exemption, log_window, mission_feature_paths,
-    mission_query, objective_json, objective_prompt, open_network_request, open_networks,
+    Arc, BAD_REQUEST, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,
+    MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, Shared, Slots, access_token, content_type,
+    coverage_projects, coverage_registry_checked, feature_associate_at, feature_paths, handle,
+    is_json, is_loopback, keep_listening, listen_again_pause, local_exemption, log_window,
+    mission_feature_paths, mission_query, objective_prompt, open_network_request, open_networks,
     owner_uid, peer_uid, proc_sockets, public_nodes, rsi_objective, rsi_summary, same_origin,
     serve_requests, server_hosts, stream, tokenless_request, typed_text, with_activity,
     with_last_gates, with_objectives, with_task_jobs, with_task_liveness,
 };
-use crate::objectives::{AdtContract, Task};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -293,18 +291,6 @@ pub(super) fn in_test_schema(case: impl FnOnce(&str, &spawn_postgres::PostgresSt
     let separator = if url.contains('?') { '&' } else { '?' };
     let owner = format!("{url}{separator}options=-csearch_path%3D{schema}");
     seed_and_run(&owner, &store, case);
-}
-
-/// Run `case` against a database of the test's own on the test server
-/// (`SPAWN_TEST_DATABASE_URL`): a [`spawn_postgres::testing::TestDatabase`]
-/// guard creates a fresh database, migrates it (provisioning the four
-/// per-database restricted logins) and drops it with those logins when
-/// the test ends, including after a panic. The seeded
-/// `MessageReceived` for `agent_supervisor`/`session_supervisor` is the
-/// same one [`in_test_schema`] plants.
-fn in_own_database(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
-    let database = spawn_postgres::testing::TestDatabase::new("serve1k");
-    seed_and_run(database.url(), &database.store(), case);
 }
 
 /// The supervisor's session starts an execution, as the Bridge records it.

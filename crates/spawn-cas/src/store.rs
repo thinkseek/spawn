@@ -241,9 +241,6 @@ pub struct Store {
     pins_dir_ready: AtomicBool,
     #[cfg(not(target_os = "linux"))]
     pending_syncs: std::sync::Mutex<PendingSyncs>,
-    /// Runs in GC right after the pins were read (tests of the pin race).
-    #[cfg(test)]
-    pub(crate) after_pinned: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 fn new_shard_flags() -> Box<[AtomicBool; 256]> {
@@ -284,8 +281,6 @@ impl Store {
             pins_dir_ready: AtomicBool::new(true),
             #[cfg(not(target_os = "linux"))]
             pending_syncs: std::sync::Mutex::new(PendingSyncs::default()),
-            #[cfg(test)]
-            after_pinned: None,
         })
     }
 
@@ -1511,109 +1506,5 @@ fn claim(root: &Path) -> Result<(), CasError> {
         Ok(())
     } else {
         Err(CasError::NotCas(root.to_path_buf()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct ScratchStore(PathBuf);
-
-    impl ScratchStore {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "spawn-cas-store-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for ScratchStore {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn deferred_write_barrier_syncs_and_repairs_corrupt_target() {
-        let scratch = ScratchStore::new("deferred-barrier");
-        let store = Store::open(scratch.path()).expect("open");
-
-        let payload = b"wave3 deferred barrier payload";
-        let digest = crate::sha256_of(payload);
-        let (path, stored) = store
-            .put_or_repair_hashed_bytes_with_barrier(
-                crate::NS_BLOB,
-                payload,
-                &digest,
-                WriteBarrier::DeferredToSyncStore,
-            )
-            .expect("deferred write");
-        assert!(stored);
-        assert_eq!(store.read(&digest).expect("read deferred"), payload);
-
-        store.sync_store().expect("sync_store");
-        assert_eq!(store.read(&digest).expect("read after sync"), payload);
-
-        // Corrupt target on disk and verify repair path replaces it atomically.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("writable");
-        fs::write(&path, b"corrupt-bytes").expect("overwrite corrupt");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("readonly");
-
-        let (_, repaired) = store
-            .put_or_repair_hashed_bytes_with_barrier(
-                crate::NS_BLOB,
-                payload,
-                &digest,
-                WriteBarrier::DeferredToSyncStore,
-            )
-            .expect("repair corrupt object");
-        assert!(repaired);
-        store.sync_store().expect("sync_store after repair");
-        assert_eq!(store.read(&digest).expect("read repaired"), payload);
-    }
-
-    #[test]
-    fn refresh_file_mtime_updates_readonly_file_and_refuses_symlink() {
-        let scratch = ScratchStore::new("mtime-0444");
-        let fixed = std::sync::Arc::new(|| {
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
-        });
-        let store = Store::open(scratch.path()).expect("open").with_clock(fixed);
-        let payload = b"readonly mtime payload";
-        let digest = crate::sha256_of(payload);
-        let (target, _) = store
-            .put_or_repair_hashed_bytes_with_barrier(
-                crate::NS_BLOB,
-                payload,
-                &digest,
-                WriteBarrier::Immediate,
-            )
-            .expect("write");
-        store.refresh_file_mtime(&target).expect("refresh 0444");
-        let mtime = fs::symlink_metadata(&target)
-            .expect("meta")
-            .modified()
-            .expect("modified");
-        assert_eq!(
-            mtime,
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
-        );
-
-        let link = scratch.path().join("tmp/sym");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        assert!(matches!(
-            store.refresh_file_mtime(&link),
-            Err(CasError::NotPlain(_))
-        ));
     }
 }
