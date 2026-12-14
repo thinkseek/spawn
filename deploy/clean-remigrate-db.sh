@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
 # Safely initialize a new, EMPTY Spawn PostgreSQL database after verified backups.
-# No argument is needed for the offline, non-destructive dry run. Execution needs:
-#   SPAWN_CLEAN_DATABASE_URL      owner URL with password, read from the environment only
-#   SPAWN_CLEAN_EXPECT_DATABASE  exact database name expected at that URL
-#   --archive-dir ABSOLUTE_DIR   non-existent path for mode-0600 node summary export
-#   --execute --confirm-clean-remigrate=EXPECTED_DATABASE
-# Connection credentials reach psql only via a 0600 temp PGSERVICEFILE, never argv/logs.
 set -euo pipefail
 set +x
 umask 077
+
 PROG=clean-remigrate-db
 MODE=dry-run
 MODE_SET=
@@ -18,10 +13,7 @@ SCHEMA=public
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 SPAWN_BIN=${SPAWN_BIN:-spawn}
 PSQL=${PSQL:-psql}
-TRIGGER_UNITS=(
-  spawn-deploy-on-landing.timer
-  spawn-node-gateway.path
-)
+TRIGGER_UNITS=(spawn-deploy-on-landing.timer spawn-node-gateway.path)
 WRITER_UNITS=(
   spawn-loop.service spawn-integrate.service spawn-serve.service
   spawn-core.service spawn-node-gateway.service
@@ -31,7 +23,9 @@ PG_SERVICE_FILE=""
 
 cleanup() {
   if [ -n "$PG_TEMP_DIR" ] && [ -d "$PG_TEMP_DIR" ]; then
-    rm -rf "$PG_TEMP_DIR"
+    rm -f -- "$PG_TEMP_DIR/pg_service.conf"
+    rmdir -- "$PG_TEMP_DIR" 2>/dev/null ||
+      python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$PG_TEMP_DIR"
   fi
 }
 trap cleanup EXIT
@@ -41,13 +35,6 @@ usage() {
 usage: deploy/clean-remigrate-db.sh [--dry-run] [--archive-dir ABSOLUTE_DIR]
        deploy/clean-remigrate-db.sh --execute --archive-dir ABSOLUTE_DIR \
          --confirm-clean-remigrate=EXPECTED_DATABASE [--schema NAME]
-
-Environment required only for --execute:
-  SPAWN_CLEAN_DATABASE_URL (owner URI with non-empty password),
-  SPAWN_CLEAN_EXPECT_DATABASE (exact target database name).
-Set SPAWN_DATABASE_URL in the environment to the live DB so `spawn node list --json`
-exports live node metadata before initialization switches to SPAWN_CLEAN_DATABASE_URL.
-The target schema must already exist, be selected by the target URL, and be empty.
 EOF
 }
 
@@ -58,151 +45,122 @@ need_tools() {
   for tool in "$@"; do command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"; done
 }
 
-urldecode() {
-  local encoded=$1 out="" ch hex byte
-  while [ -n "$encoded" ]; do
-    ch=${encoded:0:1}
-    if [ "$ch" = "%" ]; then
-      [ "${#encoded}" -ge 3 ] || die "malformed percent-encoding in target URL"
-      hex=${encoded:1:2}
-      [[ $hex =~ ^[0-9A-Fa-f]{2}$ ]] || die "malformed percent-encoding in target URL"
-      case $hex in
-        00|0[AaDd]) die "control characters are not allowed in target URL" ;;
-      esac
-      printf -v byte '%b' "\\x$hex"
-      out+=$byte
-      encoded=${encoded:3}
-    else
-      out+=$ch
-      encoded=${encoded:1}
-    fi
-  done
-  printf '%s' "$out"
-}
-
-write_pg_kv() {
-  local LC_ALL=C
-  local key=$1 val=$2
-  [[ $key =~ ^[a-z_][a-z0-9_]*$ ]] || die "unsupported libpq parameter in target URL: $key"
-  [[ $val != *$'\n'* && $val != *$'\r'* ]] || die "newline not allowed in target URL parameter: $key"
-  if [ -n "$val" ]; then
-    case ${val: -1} in
-      ' '|$'\t'|$'\v'|$'\f')
-        die "trailing whitespace is not supported in target URL parameter: $key"
-        ;;
-    esac
-  fi
-  if [ $(( ${#key} + 1 + ${#val} )) -gt 1021 ]; then
-    die "target URL parameter exceeds libpq service-file line limit: $key"
-  fi
-  printf '%s=%s\n' "$key" "$val" >> "$PG_SERVICE_FILE"
-}
-
 write_pg_service_file() {
-  local raw_uri=$1 rest base query authority path userinfo hostport
-  local raw_user="" raw_pw="" raw_host="" pg_user="" pg_pw="" pg_host="" pg_port="" pg_db=""
-  local pair raw_k raw_v k v
-  local -a extra_kvs=()
-  local -a query_pairs=()
-
-  [[ $raw_uri != *$'\n'* && $raw_uri != *$'\r'* ]] || die "newlines are not allowed in SPAWN_CLEAN_DATABASE_URL"
-  case $raw_uri in
-    postgres://*) rest=${raw_uri#postgres://} ;;
-    postgresql://*) rest=${raw_uri#postgresql://} ;;
-    *) die "SPAWN_CLEAN_DATABASE_URL must be a postgres:// or postgresql:// URI" ;;
-  esac
-
-  base=${rest%%\?*}
-  query=""
-  [ "$rest" = "$base" ] || query=${rest#*\?}
-
-  authority=${base%%/*}
-  path=""
-  [ "$base" = "$authority" ] || path=${base#*/}
-  [[ $path != */* ]] || die "target URL path must name a single database"
-
-  if [[ $authority == *@* ]]; then
-    userinfo=${authority%@*}
-    hostport=${authority##*@}
-    if [[ $userinfo == *:* ]]; then
-      raw_user=${userinfo%%:*}
-      raw_pw=${userinfo#*:}
-    else
-      raw_user=$userinfo
-      raw_pw=""
-    fi
-    pg_user=$(urldecode "$raw_user")
-    pg_pw=$(urldecode "$raw_pw")
-  else
-    hostport=$authority
-  fi
-
-  if [ -n "$hostport" ]; then
-    if [[ $hostport == \[* ]]; then
-      [[ $hostport =~ ^\[([^]]+)\](:([0-9]+))?$ ]] || die "invalid IPv6 host/port in target URL"
-      pg_host=$(urldecode "${BASH_REMATCH[1]}")
-      pg_port=${BASH_REMATCH[3]-}
-    elif [[ $hostport == *:* ]]; then
-      raw_host=${hostport%%:*}
-      pg_port=${hostport#*:}
-      [[ $pg_port =~ ^[0-9]+$ ]] || die "invalid port in target URL"
-      pg_host=$(urldecode "$raw_host")
-    else
-      pg_host=$(urldecode "$hostport")
-    fi
-  fi
-
-  if [ -n "$path" ]; then
-    pg_db=$(urldecode "$path")
-  fi
-
-  if [ -n "$query" ]; then
-    IFS='&' read -r -a query_pairs <<< "$query"
-    for pair in ${query_pairs[@]+"${query_pairs[@]}"}; do
-      [ -n "$pair" ] || continue
-      if [[ $pair == *=* ]]; then
-        raw_k=${pair%%=*}
-        raw_v=${pair#*=}
-        k=$(urldecode "$raw_k")
-        v=$(urldecode "$raw_v")
-      else
-        k=$(urldecode "$pair")
-        v=""
-      fi
-      case $k in
-        host|hostaddr|port|dbname|user|password|service|servicefile)
-          die "target URL query must not override $k"
-          ;;
-        sslmode|sslrootcert|sslcert|sslkey|sslpassword|channel_binding|connect_timeout|options|target_session_attrs|application_name|gssencmode|krbsrvname|requiressl)
-          extra_kvs+=("$k=$v")
-          ;;
-        *)
-          die "unsupported libpq query parameter in target URL: $k"
-          ;;
-      esac
-    done
-  fi
-
-  [ -n "$pg_host" ] || die "target URL must specify a host"
-  [[ $pg_host != *,* ]] || die "target URL must specify a single host"
-  [ -n "$pg_db" ] || die "target URL must name the target database"
-  [ -n "$pg_user" ] || die "target URL must specify an owner username"
-  [ -n "$pg_pw" ] || die "target URL must include a non-empty owner password"
-
   PG_TEMP_DIR=$(mktemp -d)
   chmod 700 "$PG_TEMP_DIR"
   PG_SERVICE_FILE=$PG_TEMP_DIR/pg_service.conf
-  : > "$PG_SERVICE_FILE"
+  : >"$PG_SERVICE_FILE"
   chmod 600 "$PG_SERVICE_FILE"
-  printf '[remigrate]\n' >> "$PG_SERVICE_FILE"
-  write_pg_kv dbname "$pg_db"
-  write_pg_kv user "$pg_user"
-  write_pg_kv password "$pg_pw"
-  write_pg_kv host "$pg_host"
-  [ -z "$pg_port" ] || write_pg_kv port "$pg_port"
-  for pair in ${extra_kvs[@]+"${extra_kvs[@]}"}; do
-    write_pg_kv "${pair%%=*}" "${pair#*=}"
-  done
+  SPAWN_CLEAN_DATABASE_URL=$1 python3 -I - "$PG_SERVICE_FILE" <<'PY' || exit 1
+import os, re, sys
+
+raw = os.environ.get("SPAWN_CLEAN_DATABASE_URL", "")
+out_path = sys.argv[1]
+def fail(msg):
+    sys.stderr.write(f"clean-remigrate-db: error: {msg}\n")
+    sys.exit(1)
+
+def dec(s):
+    out, i, n = [], 0, len(s)
+    while i < n:
+        if s[i] == "%":
+            if i + 2 >= n or not re.fullmatch(r"[0-9A-Fa-f]{2}", s[i+1:i+3]):
+                fail("malformed percent-encoding in target URL")
+            hx = s[i+1:i+3].upper()
+            if hx in ("00", "0A", "0D"):
+                fail("control characters are not allowed in target URL")
+            out.append(bytes([int(hx, 16)]).decode("latin1"))
+            i += 3
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+if "\n" in raw or "\r" in raw:
+    fail("newlines are not allowed in SPAWN_CLEAN_DATABASE_URL")
+if raw.startswith("postgres://"):
+    rest = raw[len("postgres://"):]
+elif raw.startswith("postgresql://"):
+    rest = raw[len("postgresql://"):]
+else:
+    fail("SPAWN_CLEAN_DATABASE_URL must be a postgres:// or postgresql:// URI")
+
+base, _, query = rest.partition("?")
+authority, _, path = base.partition("/")
+if "/" in path:
+    fail("target URL path must name a single database")
+
+pg_user = pg_pw = pg_host = pg_port = ""
+if "@" in authority:
+    userinfo, hostport = authority.rsplit("@", 1)
+    ru, _, rp = userinfo.partition(":")
+    pg_user, pg_pw = dec(ru), dec(rp)
+else:
+    hostport = authority
+
+if hostport:
+    if hostport.startswith("["):
+        m = re.fullmatch(r"\[([^]]+)\](?::([0-9]+))?", hostport)
+        if not m:
+            fail("invalid IPv6 host/port in target URL")
+        pg_host, pg_port = dec(m.group(1)), (m.group(2) or "")
+    elif ":" in hostport:
+        rh, pg_port = hostport.split(":", 1)
+        if not re.fullmatch(r"[0-9]+", pg_port):
+            fail("invalid port in target URL")
+        pg_host = dec(rh)
+    else:
+        pg_host = dec(hostport)
+
+pg_db = dec(path) if path else ""
+FORBIDDEN = {"host", "hostaddr", "port", "dbname", "user", "password", "service", "servicefile"}
+ALLOWED = {
+    "sslmode", "sslrootcert", "sslcert", "sslkey", "sslpassword", "channel_binding",
+    "connect_timeout", "options", "target_session_attrs", "application_name",
+    "gssencmode", "krbsrvname", "requiressl",
+}
+extras = []
+if query:
+    for pair in query.split("&"):
+        if not pair:
+            continue
+        rk, sep, rv = pair.partition("=")
+        k, v = dec(rk), (dec(rv) if sep else "")
+        if k in FORBIDDEN:
+            fail(f"target URL query must not override {k}")
+        if k not in ALLOWED:
+            fail(f"unsupported libpq query parameter in target URL: {k}")
+        extras.append((k, v))
+
+if not pg_host:
+    fail("target URL must specify a host")
+if "," in pg_host:
+    fail("target URL must specify a single host")
+if not pg_db:
+    fail("target URL must name the target database")
+if not pg_user:
+    fail("target URL must specify an owner username")
+if not pg_pw:
+    fail("target URL must include a non-empty owner password")
+
+kvs = [("dbname", pg_db), ("user", pg_user), ("password", pg_pw), ("host", pg_host)]
+if pg_port:
+    kvs.append(("port", pg_port))
+kvs.extend(extras)
+lines = ["[remigrate]\n"]
+for k, v in kvs:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", k):
+        fail(f"unsupported libpq parameter in target URL: {k}")
+    if "\n" in v or "\r" in v:
+        fail(f"newline not allowed in target URL parameter: {k}")
+    if v and v[-1] in (" ", "\t", "\v", "\f"):
+        fail(f"trailing whitespace is not supported in target URL parameter: {k}")
+    if len(k) + 1 + len(v.encode("latin1")) > 1021:
+        fail(f"target URL parameter exceeds libpq service-file line limit: {k}")
+    lines.append(f"{k}={v}\n")
+with open(out_path, "wb") as f:
+    f.write("".join(lines).encode("latin1"))
+PY
   chmod 600 "$PG_SERVICE_FILE"
 }
 
@@ -216,11 +174,9 @@ while [ "$#" -gt 0 ]; do
       ARCHIVE_DIR=$2; shift ;;
     --archive-dir=*) [ -z "$ARCHIVE_DIR" ] || die "duplicate --archive-dir"; ARCHIVE_DIR=${1#*=} ;;
     --confirm-clean-remigrate=*) [ -z "$CONFIRM" ] || die "duplicate confirmation"; CONFIRM=${1#*=} ;;
-    --schema)
-      [ "$#" -ge 2 ] || die "--schema needs a value"
-      SCHEMA=$2; shift ;;
+    --schema) [ "$#" -ge 2 ] || die "--schema needs a value"; SCHEMA=$2; shift ;;
     --schema=*) SCHEMA=${1#*=} ;;
-    -h|--help) usage; exit 0 ;;
+    -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
   shift
@@ -261,28 +217,23 @@ write_pg_service_file "$TARGET_URL"
 
 psql_scalar() {
   env -u PGDATABASE -u PGHOST -u PGHOSTADDR -u PGPORT -u PGUSER \
-      -u PGPASSWORD -u PGPASSFILE -u PGOPTIONS -u PGSSLMODE \
-      -u PGSSLROOTCERT -u PGSSLCERT -u PGSSLKEY -u PGCHANNELBINDING \
-      -u PGTARGETSESSIONATTRS \
-      PGSERVICEFILE="$PG_SERVICE_FILE" PGSERVICE=remigrate PGCONNECT_TIMEOUT=10 \
-      "$PSQL" -XAtq -w -v ON_ERROR_STOP=1 -v schema="$SCHEMA"
+    -u PGPASSWORD -u PGPASSFILE -u PGOPTIONS -u PGSSLMODE \
+    -u PGSSLROOTCERT -u PGSSLCERT -u PGSSLKEY -u PGCHANNELBINDING \
+    -u PGTARGETSESSIONATTRS \
+    PGSERVICEFILE="$PG_SERVICE_FILE" PGSERVICE=remigrate PGCONNECT_TIMEOUT=10 \
+    "$PSQL" -XAtq -w -v ON_ERROR_STOP=1 -v schema="$SCHEMA"
 }
 
 verify_target_empty() {
   local actual objects
-  actual=$(psql_scalar <<'SQL'
-select current_database() || E'\n' || current_schema();
-SQL
-  ) || die "cannot identify target"
+  actual=$(psql_scalar <<< "select current_database() || E'\n' || current_schema();") || die "cannot identify target"
   [ "$actual" = "$EXPECTED_DB"$'\n'"$SCHEMA" ] || die "target identity/schema mismatch; refusing initialization"
-
   objects=$(psql_scalar <<'SQL'
 select
   (select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = :'schema') +
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = :'schema') +
   (select count(*) from pg_type t join pg_namespace n on n.oid = t.typnamespace
-   where n.nspname = :'schema'
-     and t.typtype in ('c', 'd', 'e', 'r', 'm')
+   where n.nspname = :'schema' and t.typtype in ('c', 'd', 'e', 'r', 'm')
      and (t.typrelid = 0 or exists (select 1 from pg_class c where c.oid = t.typrelid and c.relkind = 'c'))) +
   (select count(*) from pg_extension e join pg_namespace n on n.oid = e.extnamespace where n.nspname = :'schema');
 SQL
@@ -295,10 +246,6 @@ start_unit() {
   "$SYSTEMCTL" --user start --wait "$1" || die "$1 did not complete successfully; refusing remigration"
 }
 
-# Note: backup units snapshot the live DB before writers stop; any writes occurring
-# between backup completion and writer shutdown belong only to the old database.
-# The verify unit fails unless the newest encrypted database object restores AND
-# the newest transcript/source bundle opens. No previous/stale backup is accepted.
 start_unit spawn-backup.service
 start_unit spawn-backup-bundle.service
 start_unit spawn-backup-verify.service
@@ -314,7 +261,7 @@ mkdir -p "$ARCHIVE_DIR"
 chmod 700 "$ARCHIVE_DIR"
 log "archiving node metadata without credentials"
 tmp_nodes=$ARCHIVE_DIR/.nodes.json.tmp
-if ! "$SPAWN_BIN" node list --json > "$tmp_nodes"; then
+if ! "$SPAWN_BIN" node list --json >"$tmp_nodes"; then
   rm -f "$tmp_nodes"
   die "node summary export failed"
 fi
@@ -328,16 +275,16 @@ mv -f "$tmp_nodes" "$ARCHIVE_DIR/nodes.json"
 for unit in "${TRIGGER_UNITS[@]}"; do
   state=$("$SYSTEMCTL" --user is-active "$unit" 2>/dev/null || true)
   case $state in
-    active|activating|reloading)
+    active | activating | reloading)
       log "stopping trigger $unit"
       "$SYSTEMCTL" --user stop "$unit" || die "could not stop $unit; leaving target untouched"
       post_state=$("$SYSTEMCTL" --user is-active "$unit" 2>/dev/null || true)
       case $post_state in
-        inactive|failed|"") ;;
+        inactive | failed | "") ;;
         *) die "$unit is '$post_state' after stop; refusing target initialization" ;;
       esac
       ;;
-    inactive|failed|unknown|"") ;;
+    inactive | failed | unknown | "") ;;
     *) die "unexpected state '$state' for trigger $unit" ;;
   esac
 done
@@ -351,7 +298,6 @@ for unit in "${WRITER_UNITS[@]}"; do
   [ "$state" = inactive ] || die "$unit is '$state', not inactive; refusing target initialization"
 done
 
-# Re-check emptiness immediately before init-db in case another actor touched the target.
 verify_target_empty
 
 log "initializing clean target"
@@ -359,80 +305,37 @@ SPAWN_DATABASE_URL=$TARGET_URL "$SPAWN_BIN" init-db || die "spawn init-db failed
 
 column_type=$(psql_scalar <<'SQL'
 select format_type(a.atttypid, a.atttypmod)
-from pg_attribute a
-join pg_class c on c.oid = a.attrelid
-join pg_namespace n on n.oid = c.relnamespace
-where n.nspname = :'schema'
-  and c.relname = 'spawn_events'
-  and a.attname = 'commit_xid'
-  and a.attnum > 0;
+from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = :'schema' and c.relname = 'spawn_events' and a.attname = 'commit_xid' and a.attnum > 0;
 SQL
 ) || die "cannot inspect commit_xid"
 [ "$column_type" = xid8 ] || die "spawn_events.commit_xid is not xid8"
 
 missing_tables=$(psql_scalar <<'SQL'
-with wanted(name) as (
-  values
-    ('spawn_events'),
-    ('spawn_snapshots'),
-    ('spawn_refs'),
-    ('spawn_ref_log'),
-    ('prov_changes'),
-    ('prov_entries'),
-    ('prov_edges')
-)
-select count(*)
-from wanted w
-where to_regclass(format('%I.%I', :'schema', w.name)) is null;
+with wanted(name) as (values
+  ('spawn_events'),('spawn_snapshots'),('spawn_refs'),('spawn_ref_log'),
+  ('prov_changes'),('prov_entries'),('prov_edges'))
+select count(*) from wanted w where to_regclass(format('%I.%I', :'schema', w.name)) is null;
 SQL
 ) || die "table verification failed"
 [ "$missing_tables" = 0 ] || die "D6/provenance table verification failed"
 
 missing_triggers=$(psql_scalar <<'SQL'
-with wanted(name) as (
-  values
-    ('prov_changes_unchanged'),
-    ('prov_changes_untruncated'),
-    ('prov_entries_unchanged'),
-    ('prov_entries_untruncated'),
-    ('prov_edges_unchanged'),
-    ('prov_edges_untruncated'),
-    ('spawn_snapshots_guard_row'),
-    ('spawn_snapshots_guard_truncate'),
-    ('spawn_ref_log_unchanged'),
-    ('spawn_ref_log_untruncated')
-)
-select count(*)
-from wanted w
-where not exists (
-  select 1
-  from pg_trigger t
-  join pg_class c on c.oid = t.tgrelid
-  join pg_namespace n on n.oid = c.relnamespace
-  where n.nspname = :'schema'
-    and t.tgname = w.name
-    and not t.tgisinternal
-);
+with wanted(name) as (values
+  ('prov_changes_unchanged'),('prov_changes_untruncated'),('prov_entries_unchanged'),('prov_entries_untruncated'),
+  ('prov_edges_unchanged'),('prov_edges_untruncated'),('spawn_snapshots_guard_row'),('spawn_snapshots_guard_truncate'),
+  ('spawn_ref_log_unchanged'),('spawn_ref_log_untruncated'))
+select count(*) from wanted w where not exists (
+  select 1 from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = :'schema' and t.tgname = w.name and not t.tgisinternal);
 SQL
 ) || die "trigger verification failed"
 [ "$missing_triggers" = 0 ] || die "D6/provenance trigger verification failed"
 
 missing_roles=$(psql_scalar <<'SQL'
-with wanted(base) as (
-  values
-    ('spawn_supervisor'),
-    ('spawn_reader'),
-    ('spawn_human'),
-    ('spawn_node_gateway')
-)
-select count(*)
-from wanted w
-where not exists (
-  select 1
-  from pg_roles r
-  where r.rolname = spawn_login_role(w.base)
-    and r.rolcanlogin
-);
+with wanted(base) as (values ('spawn_supervisor'),('spawn_reader'),('spawn_human'),('spawn_node_gateway'))
+select count(*) from wanted w where not exists (
+  select 1 from pg_roles r where r.rolname = spawn_login_role(w.base) and r.rolcanlogin);
 SQL
 ) || die "restricted role verification failed"
 [ "$missing_roles" = 0 ] || die "restricted login role verification failed"

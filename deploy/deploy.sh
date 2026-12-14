@@ -1,283 +1,7 @@
 #!/usr/bin/env bash
 # Deploy the checked-out commit to the live fleet on this host.
-#
-#   deploy/deploy.sh <verdict-file>                  # build, install, move missions main, restart
-#   deploy/deploy.sh --landed <outcome-file>         # build, install, restart: main already moved
-#   deploy/deploy.sh --main                          # the same for the missions main a gate accepted
-#   deploy/deploy.sh --check-phase2-cutover [<dir>]  # read-only Phase 2 go-uds preflight (zero host changes)
-#
-# SPAWN_DEPLOY_EDGE_MODE=legacy (default) | go-uds (opt-in Phase 2 split UDS+Go
-# front cutover: spawn-core.service + spawn-node-{edge,gw,out}.service). Any
-# other value is refused fail-closed. In legacy mode, any running Phase 2 units
-# (the edge with its .path watcher, spawn-core with its socket) are stopped
-# before restarting legacy units to prevent :8787/:18096 conflicts. Neither
-# mode changes what starts at boot (deploy/systemd/README.md).
-#
-# The live system runs only what a deploy installed: the binary and UI in
-# $live, and the controller ($live/controllers/spawn, deploy/controller.sh),
-# the deployed commit's tree, from which the integrator runs the gate, its
-# scenarios and the objective backlog, and the maintenance timer its script.
-# Nothing live reads the owner's checkout: an owner edit (to gate.sh, a
-# scenario, an objective in rsi/backlog) is live only after its deploy.
-#
-# <verdict-file> is what the gate wrote for this exact HEAD, judged against the
-# missions repo's current main. Make it from the checkout being deployed:
-#
-#   main=$(git --git-dir="$HOME/.local/share/spawn-rsi/missions/spawn.git" rev-parse main)
-#   git fetch -q "$HOME/.local/share/spawn-rsi/missions/spawn.git" main
-#   SPAWN_GATE_VERDICT=$PWD/verdict.json sh scripts/rsi/gate.sh \
-#     "$(git rev-parse --absolute-git-dir)" "$main" HEAD <the RSI mission's scenarios dir>
-#
-# The deploy refuses unless the verdict is "accepted", its "candidate" is HEAD
-# and its "base" is the missions main it replaces. Without that, anything
-# that could add a commit to this checkout (on a host without containers,
-# every agent runs as the owner's uid) would be built, installed and pushed to
-# main ungated, and `spawn mission moved` would make it look gated. The
-# verdict file is only as trustworthy as the gate run that wrote it: a
-# same-uid process could forge one too, so run the gate yourself, read its
-# output, and keep this checkout where agents cannot write.
-#
-# --landed <outcome-file>: HEAD already landed on the missions main by the
-# owner's gated push (`spawn mission push --gated --wait`, whose output is the
-# file; design-owner-push-between-gates.md): the integrator judged it between
-# gates and moved main itself. The deploy refuses unless the outcome is
-# applied, a `source.moved` with verdict accepted, on this missions repo, to
-# HEAD, and the missions main is still HEAD; it then pushes nothing and
-# records no move (the integrator's source.moved did), and builds, installs
-# and restarts as below. The file is trusted as a verdict file is: written by
-# the owner's own `spawn mission push`, in a checkout agents cannot write.
-#
-# --main: HEAD is the missions main, and the store says a gate accepted it
-# there (deploy-on-landing, #54: deploy/on-landing.sh runs it). No file is
-# read: `spawn mission landing` reads the newest gate-accepted landing of
-# exactly that commit on this missions repo from the control records, a
-# `task.landed` of a task of a mission on it (the integrator writes one only
-# after the task's gate accepted it) or a `source.moved` there with verdict
-# accepted (an owner's gated push). The deploy refuses unless HEAD is main
-# and such a landing names it; it then pushes nothing and records no move,
-# as --landed. Those records are the integrator's and the owner's, written
-# through owner-only functions; an agent writes none of them.
-#
-# How it ended. Once it holds the deploy lock, every deploy records how it
-# ended, one `deploy.finished` (`spawn mission deployed`): `ok` true once it
-# is live and every relay restarted, false with the reason it said (its last
-# error, every URL in it replaced by <url>: the record is read by anyone who
-# reads alerts, and nothing else of the deploy's environment goes in it),
-# `by` landing for --main and owner for the others. A failure raises the
-# `deploy_failed` alert, and the next deploy that succeeds clears it. A
-# deploy refused by the lock records nothing: another deploy is running,
-# which records its own. Nor does one refused for its spawn.env
-# (check_env_file): the record is written with spawn.env's database URL, and
-# a shell reading a bad line there could print its name. A record that
-# cannot be written (a binary from
-# before this, a database down) is said on stderr, never the deploy's
-# failure.
-#
-# Steps, each one stops the deploy on failure:
-#   1. no other deploy runs (flock on $live/deploy.lock), and there is room:
-#      $TMPDIR and the target directory each have at least
-#      SPAWN_DEPLOY_MIN_FREE_GB (default 10) free;
-#   2. a deploy left pending by a deploy that died after its push (see 6) is
-#      completed, with the integrator stopped (at once, never drained: below,
-#      "Draining");
-#   3. the verdict is accepted for HEAD over the current missions main, the
-#      tree is clean, HEAD descends from that main (a deploy never drops
-#      landed work), and HEAD tracks nothing under a node_modules/ (the UI
-#      build runs the tools there);
-#   4. a pg_dump of the live database into the backups directory (the
-#      password reaches pg_dump through PGPASSWORD, never argv);
-#   5. HEAD is exported (`git archive`, so nothing untracked or ignored in
-#      the checkout is built) to $TMPDIR/spawn-deploy-export-<uid>, with the
-#      checkout's web/node_modules linked in; a release build without the
-#      compiler cache into the persistent SPAWN_DEPLOY_TARGET (default
-#      ~/.cache/spawn/deploy-target) and the UI build (only
-#      web/vite.config.ts, named with --config; postcss configured inline)
-#      run there, both in the bubblewrap sandbox of scripts/sandbox.sh (no
-#      network, $HOME hidden, writable only the export and the target
-#      directory): proc-macros and the UI's build tools run the candidate's
-#      code, not the owner's. The binaries and UI are staged in $live
-#      (spawn.staged, spawn-hc.staged, spawn-node-gateway.staged, web.staged),
-#      not installed. The host then resolves the standalone spawn-gate
-#      through scripts/rsi/gate-fetch.sh, outside the network-disabled build
-#      sandbox, with exact release size and SHA-256 verification for ALL
-#      THREE pinned slots: the host-native legacy `spawn-gate` (auto platform
-#      detection) plus `spawn-gate-linux-x86_64` and
-#      `spawn-gate-linux-aarch64` (explicit --platform). Only after each
-#      strict executable check is the controller for HEAD built beside the
-#      current one
-#      ($live/controllers/spawn-<head>, its web/node_modules a reflink copy
-#      of the checkout's, which must be installed from HEAD's lockfile),
-#      passing the legacy gate binary as controller.sh's optional fifth
-#      argument and the two platform slots via
-#      --gate-linux-x86_64/--gate-linux-aarch64, so the revision switched to
-#      in step 6 carries bin/spawn-gate plus the two arch slots and
-#      gate.sh's gate-bin.sh resolver selects the slot matching the running
-#      kernel first (fail-closed on a tampered preferred slot); the export
-#      and anything still staged are removed on every exit;
-#   6. the integrator is stopped, its gates left running in their units
-#      (below, "Gates outlive the integrator"), or drained and stopped
-#      (below, "Draining") when its binary runs them as children, main is
-#      read again (it must still be the
-#      verdict's base), the staged binary migrates the schema, no landing
-#      is left split across the D6 binding (below, "The landing cutover"),
-#      and only then binaries and UI are installed: the replaced copies
-#      become spawn.prev,
-#      spawn-hc.prev, spawn-node-gateway.prev and web.prev, unless the live
-#      copy already is this build (a deploy run again keeps its rollback
-#      copies; a first install of spawn-hc or the node gateway writes no
-#      .prev), and the controller switches to
-#      HEAD's (one atomic rename; the one it replaces stays as
-#      controllers/spawn.prev, older ones are removed unless a process
-#      still uses them). Then $live/deploy.pending is written
-#      ("<main it replaces> <head>"), main moves forward (never forced),
-#      every gated mission whose baseline was the old main takes the new one
-#      (so the deploy is not mistaken for a push outside the gate), and
-#      deploy.pending is removed;
-#   7. every systemd user unit this host installed is made the same as the
-#      deployed controller's deploy/systemd (deploy/sync-units.sh --apply:
-#      changed files installed, one daemon-reload, a changed timer or path
-#      unit try-restarted; a unit not installed is named, never installed;
-#      a host-local unit or drop-in is left alone, and named when
-#      deploy/systemd/host-local does not list it). Before this step no
-#      deploy installed a unit, so a unit's change on main never went live
-#      (spawn-maintenance kept a scratch age main had removed, issue #98).
-#      A unit that cannot be written fails the deploy, live at HEAD, with
-#      the services restarted;
-#   8. the services restart; the base cache is warmed for the new main in
-#      the background (see warm_base_cache); then each relay whose script
-#      or unit changed gets it and a try-restart, and so does the node
-#      gateway (spawn-node-gateway) when its binary or unit changed; a relay
-#      or gateway unit that is not installed is skipped, any other failure
-#      to restart one is reported after the deploy is live;
-#   9. with SPAWN_DEPLOY_MIRROR set, the deployed main is published to the
-#      mirror (below, "The mirror"): the one step that never stops the
-#      deploy, or fails it.
-# Any failure after the integrator stopped completes a pending deploy (when
-# main is its head) and restarts the services before the deploy exits (with
-# whatever binary is installed by then: the previous one, unless the failure
-# came after the install). A deploy killed outright leaves deploy.pending;
-# the next deploy completes it, or stops and says so when main is neither
-# the main it replaced nor its head.
-#
-# The owner's hold. Before the owner gate, deploy/hold.sh holds landings on
-# the missions repo (`spawn mission hold`), so no task lands while the gate
-# judges against a fixed main and the verdict's base stays the live main;
-# spawn-integrate keeps running (every gate, every other source, objective
-# assignment). Once it holds the deploy lock, this script releases that hold
-# (`spawn mission release`) on every exit path: after a success, once main
-# moved forward and `spawn mission moved` recorded it (the tasks that waited
-# land at the next pass, judged again on the new main), and after any
-# failure (after a pending deploy is completed and the services restarted).
-# A release with no hold records nothing, and a release that fails is said,
-# never the deploy's failure. A deploy refused by the lock leaves the hold to
-# the deploy that holds the lock, and so does one refused for its
-# SPAWN_DEPLOY_DRAIN_SECS or SPAWN_DEPLOY_MIRROR_SECS: those checks come
-# before the lock, so the hold may be a running deploy's, and the refusal
-# says the hold stays. So does one refused for its spawn.env
-# (check_env_file): that check runs once the lock is held but before the
-# exit handler is set, so nothing is released, and the refusal says the hold
-# stays. A hold left by
-# a deploy killed outright expires on its own (SPAWN_SOURCE_HOLD_SECS, 3 h by
-# default).
-#
-# The landing cutover (#363). A binary from #363 on moves a source's main
-# only to a candidate D6's main can follow, through an acceptance bound to
-# the D6 project its gate judged (the verdict's `project`), and records a
-# landing only once D6's main is there. An acceptance recorded without its
-# `project` (by a binary from before) is judged again before anything is
-# pushed: nothing to do here. Except for a landing the running binary
-# pushed and was stopped before it recorded: its candidate is on its
-# source's main already, and the new binary would never record it (its D6
-# advance takes only a bound acceptance). So, with the integrator stopped
-# and the schema migrated, the deploy stops before the install while any
-# task is `landing` under an acceptance without its `project` whose
-# candidate is its source's main (or under it, for a source that is a
-# local repository): the services restart on the running binary, which
-# records that landing at its next pass, and the next deploy goes through.
-# A source whose main cannot be read stops the deploy the same way:
-# unchecked is not checked. A held source's tasks were never pushed, and
-# stop nothing.
-#
-# Gates outlive the integrator (gate v2 step 2). When the installed binary
-# runs its gates in systemd user units of their own (its startup line says
-# so; read from the file), stopping the integrator stops no gate: the deploy
-# stops it at once, no drain, also for a pending deploy, and the integrator
-# that starts after it adopts each running gate and records it once. The
-# controller a running judging's gate came from is kept until that judging
-# is gone (deploy/controller.sh). What follows is for a binary without that:
-# the deploy that installs it drains the one before, as before.
-#
-# Draining. Stopping the integrator used to kill every gate it ran, which
-# then started again from nothing (24 gates, 9.7 gate-hours in the 72 h to
-# 2026-11-09 19:00, every one of them a deploy's restart). When the installed
-# binary can drain (objective 037: its `spawn integrate` usage names
-# --drain; read from the binary, nothing is run to ask), and the integrator
-# is running, the deploy runs `spawn integrate --drain` first: the
-# integrator starts no gate, lets the running ones record their verdicts and
-# exits 0. The deploy waits at most SPAWN_DEPLOY_DRAIN_SECS (default 3600,
-# a whole number from 1 to 86400, refused before anything else otherwise),
-# then stops the unit at once either way: it restarts an integrator that
-# exited after RestartSec (10 s), and a stop in that wait cancels it. A
-# drain past the bound stops the gates still running, as a stop always did,
-# and is said, not a failure; a binary that cannot drain, or a drain that
-# fails, gets the plain stop, and the deploy says what it costs. Hold the
-# missions repo first (deploy/hold.sh, as for the owner gate): a Spawn task
-# landing during the drain moves main, and the deploy then stops (step 6).
-# Every other source's gates drain too; while draining, no new gate starts
-# anywhere, so the bound is also how long the fleet's queue waits.
-# The integrator bounds its drain itself (SPAWN_INTEGRATE_DRAIN_SECS, read
-# from the same spawn.env, 7200 when unset): at that bound it stops the gates
-# still running, unjudged, and still exits 0. When that bound is below the
-# deploy's (or is no bound the integrator accepts), a drain that ends proves
-# nothing about the gates: the deploy warns before it waits and does not say
-# every gate recorded its verdict. A deploy that finds a pending deploy
-# (step 2) does not drain for it: landings go on during a drain, and one on
-# the pending deploy's head would move main past it (complete_pending then
-# stops: "main is elsewhere"), so that stop is the plain one, at once, and
-# the deploy says what it costs. A deploy killed outright leaves the
-# integrator stopped, so there is rarely a gate to lose there.
-#
-# The mirror. With SPAWN_DEPLOY_MIRROR set (a URL, or a remote of the
-# missions repo; in the environment or in $live/spawn.env, the environment's
-# value first, and an empty one there means no mirror for that deploy), a
-# deploy that succeeded publishes the main it deployed: `git push
-# --no-follow-tags <mirror> <head>:refs/heads/main` from the missions repo,
-# a plain push, never forced, so the mirror's main only ever moves forward,
-# and main alone: no tag goes with it, whatever push.followTags says. It is
-# the last thing
-# a deploy does: on exit, after the services restarted and the owner's hold
-# was released, so it delays neither (the deploy lock is held until it
-# ends), and only when the deploy exits 0. A deploy that failed publishes
-# nothing, nor does one that is live with a relay not restarted; the next
-# deploy's push carries their commits too. A mirror whose main HEAD does not
-# contain (someone pushed there) refuses the push, and the deploy names both
-# commits; that, a mirror out of reach, a push without a credential, and a
-# push not done within SPAWN_DEPLOY_MIRROR_SECS (default 60, a whole number
-# from 1 to 60, refused before anything else otherwise) are one line on
-# stderr each, never the deploy's failure: its exit status stays 0. The
-# deploy holds no credential and names no URL of its own: the push
-# authenticates as any `git push` of this user does (an ssh key, a
-# credential helper), and never asks for one (GIT_TERMINAL_PROMPT=0, no
-# stdin). Unset: nothing is published, and nothing is said.
-# The credential never goes in the URL: git hands a URL to its helpers as an
-# argument (`git push`, `git remote-https`), where every process on the host
-# reads it from /proc for as long as the push runs. So a mirror that carries
-# one is refused, before the backup and before any service is touched,
-# without the URL being printed or given to any command: an http(s) URL with
-# any user part (a token is often the user alone), any other URL with a
-# user:password (ssh://git@host/... and git@host:... stay), and a remote, or
-# a URL after git's url.<base>.insteadOf and pushInsteadOf, that resolves to
-# such a URL. Put the credential in a credential helper (`gh auth
-# setup-git`) or use a deploy key over ssh. Unlike a push that fails, this
-# refusal is the deploy's (as a bad SPAWN_DEPLOY_MIRROR_SECS is): an empty
-# SPAWN_DEPLOY_MIRROR in the environment deploys without the mirror.
-#
-# Rolling back. spawn.prev is the previous binary. Once the deployed binary
-# has written an event kind the previous one does not know (EventKind is a
-# closed enum: docs/upgrading.md, "Version-coupled boundaries"), the previous
-# binary fails to decode the log and halts on it, so swapping spawn.prev back
-# is safe only before any such event exists. After that, roll forward with a
-# fix instead.
+# usage: deploy/deploy.sh <verdict-file> | --landed <outcome-file> | --main | --check-phase2-cutover [<dir>]
+# SPAWN_DEPLOY_EDGE_MODE=legacy (default) | go-uds (Phase 2 split UDS+Go fronts).
 set -euo pipefail
 
 PROG=deploy
@@ -301,43 +25,35 @@ cd "$repo"
 . "$repo/deploy/detach.sh"
 
 say() { printf 'deploy: %s\n' "$*"; }
+rm_tree() {
+  python3 -I -c 'import os, shutil, sys
+for p in sys.argv[1:]:
+    if os.path.isdir(p) and not os.path.islink(p): shutil.rmtree(p, ignore_errors=True)
+    elif os.path.lexists(p):
+        try: os.unlink(p)
+        except OSError: pass' "$@" 2>/dev/null || true
+}
 
-# validate_edge_mode: Fail-Closed mode check for SPAWN_DEPLOY_EDGE_MODE and
-# SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS, in both modes: a cutover waits that
-# long for each Phase 2 front to serve, a rollback for each legacy one.
 validate_edge_mode() {
   case $edge_mode in
   legacy | go-uds) ;;
   *)
-    die "SPAWN_DEPLOY_EDGE_MODE must be 'legacy' or 'go-uds', not '$edge_mode'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+    die "SPAWN_DEPLOY_EDGE_MODE must be 'legacy' or 'go-uds', not '$edge_mode'; nothing was done, \
+and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
     ;;
   esac
   [[ $core_sock_timeout_secs =~ ^[1-9][0-9]*$ ]] && [ "${#core_sock_timeout_secs}" -le 3 ] && [ "$core_sock_timeout_secs" -le 300 ] ||
     die "SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS must be a whole number of seconds from 1 to 300, not '$core_sock_timeout_secs'"
 }
-
-# node_edge_env_path: host environment file read optionally by spawn-node-edge.service.
-node_edge_env_path() {
-  printf '%s' "${SPAWN_NODE_EDGE_ENV:-$HOME/.config/spawn/node-edge.env}"
-}
-
-# file_mode_octal <path>: GNU or BSD octal permissions (e.g. 600), empty if missing.
-file_mode_octal() {
-  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true
-}
-
-# nearest_existing_path <path>: walk upward until an existing path or root/dot.
+node_edge_env_path() { printf '%s' "${SPAWN_NODE_EDGE_ENV:-$HOME/.config/spawn/node-edge.env}"; }
+file_mode_octal() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true; }
 nearest_existing_path() {
   local dir=$1
-  while [ ! -e "$dir" ] && [ "$dir" != / ] && [ "$dir" != . ]; do
-    dir=$(dirname "$dir")
-  done
+  while [ ! -e "$dir" ] && [ "$dir" != / ] && [ "$dir" != . ]; do dir=$(dirname "$dir"); done
   printf '%s' "$dir"
 }
 
-# read_env_var_from_file <file> <key> <out_var>: pure-bash assignment reader
-# (never sources the file and never prints its value; last match wins).
-read_env_var_from_file() {
+read_env_var_from_file() { # <file> <key> <out_var>
   local file=$1 key=$2 out_var=$3 val="" line="" found=0
   if [ -f "$file" ] && [ -r "$file" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
@@ -355,14 +71,8 @@ read_env_var_from_file() {
         val=${line#*=}
         if [ "${#val}" -ge 2 ]; then
           case $val in
-          \"*\")
-            val=${val#\"}
-            val=${val%\"}
-            ;;
-          \'*\')
-            val=${val#\'}
-            val=${val%\'}
-            ;;
+          \"*\") val=${val#\"}; val=${val%\"} ;;
+          \'*\') val=${val#\'}; val=${val%\'} ;;
           esac
         fi
         found=1
@@ -370,21 +80,10 @@ read_env_var_from_file() {
       esac
     done <"$file"
   fi
-  if [ "$found" -eq 1 ]; then
-    printf -v "$out_var" '%s' "$val"
-  else
-    printf -v "$out_var" '%s' ""
-  fi
+  if [ "$found" -eq 1 ]; then printf -v "$out_var" '%s' "$val"; else printf -v "$out_var" '%s' ""; fi
 }
-
-# valid_serve_token <token>: visible ASCII only (no spaces, newlines, or control bytes).
-valid_serve_token() {
-  local tok=$1 LC_ALL=C
-  [ -n "$tok" ] && [[ $tok =~ ^[!-~]+$ ]]
-}
-
-# format_serve_token_line <token> <out_var>: format SPAWN_SERVE_TOKEN=... without printing.
-format_serve_token_line() {
+valid_serve_token() { local tok=$1 LC_ALL=C; [ -n "$tok" ] && [[ $tok =~ ^[!-~]+$ ]]; }
+format_serve_token_line() { # <token> <out_var>
   local tok=$1 out_var=$2 escaped=""
   case $tok in
   *\'* | *\"* | *\\* | *\#*)
@@ -396,106 +95,64 @@ format_serve_token_line() {
       printf -v "$out_var" 'SPAWN_SERVE_TOKEN="%s"' "$escaped"
     fi
     ;;
-  *)
-    printf -v "$out_var" 'SPAWN_SERVE_TOKEN=%s' "$tok"
-    ;;
+  *) printf -v "$out_var" 'SPAWN_SERVE_TOKEN=%s' "$tok" ;;
   esac
 }
-
-# check_node_edge_env_clean <edge_env> <prefix>: enforce regular-file and zero-DB boundary.
-check_node_edge_env_clean() {
+precheck_fail() { printf 'deploy: precheck failed: %s\n' "$*" >&2; }
+check_node_edge_env_clean() { # <edge_env> <prefix>
   local edge_env=$1 prefix=$2
-  if [ -L "$edge_env" ]; then
-    printf '%s %s must be a regular file, not a symlink\n' "$prefix" "$edge_env" >&2
-    return 1
-  fi
-  if [ -e "$edge_env" ] && [ ! -f "$edge_env" ]; then
-    printf '%s %s must be a regular file\n' "$prefix" "$edge_env" >&2
-    return 1
-  fi
+  if [ -L "$edge_env" ]; then printf '%s %s must be a regular file, not a symlink\n' "$prefix" "$edge_env" >&2; return 1; fi
+  if [ -e "$edge_env" ] && [ ! -f "$edge_env" ]; then printf '%s %s must be a regular file\n' "$prefix" "$edge_env" >&2; return 1; fi
   if [ -f "$edge_env" ]; then
-    if [ ! -r "$edge_env" ]; then
-      printf '%s %s is not readable\n' "$prefix" "$edge_env" >&2
-      return 1
-    fi
+    [ -r "$edge_env" ] || { printf '%s %s is not readable\n' "$prefix" "$edge_env" >&2; return 1; }
     if grep -qiE 'DATABASE_URL|spawn\.env' "$edge_env"; then
       printf '%s %s references DATABASE_URL or spawn.env (zero-DB boundary violated; contents not printed)\n' "$prefix" "$edge_env" >&2
       return 1
     fi
   fi
-  return 0
 }
 
-# check_phase2_edge_auth: pure read-only preflight for SPAWN_SERVE_TOKEN sync into
-# node-edge.env (zero disk writes, zero secret echo).
 check_phase2_edge_auth() {
   local spawn_env=$live/spawn.env edge_env edge_dir parent spawn_tok="" edge_tok=""
-  edge_env=$(node_edge_env_path)
-  edge_dir=$(dirname "$edge_env")
+  edge_env=$(node_edge_env_path) edge_dir=$(dirname "$edge_env")
   check_node_edge_env_clean "$edge_env" "deploy: precheck failed:" || return 1
-  if [ -e "$spawn_env" ] && [ ! -r "$spawn_env" ]; then
-    printf 'deploy: precheck failed: %s is not readable\n' "$spawn_env" >&2
-    return 1
-  fi
+  if [ -e "$spawn_env" ] && [ ! -r "$spawn_env" ]; then precheck_fail "$spawn_env is not readable"; return 1; fi
   read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok
   if [ -n "$spawn_tok" ]; then
-    if ! valid_serve_token "$spawn_tok"; then
-      printf 'deploy: precheck failed: SPAWN_SERVE_TOKEN in %s contains invalid whitespace or control characters (not printed)\n' "$spawn_env" >&2
-      return 1
-    fi
+    valid_serve_token "$spawn_tok" || { precheck_fail "SPAWN_SERVE_TOKEN in $spawn_env contains invalid whitespace or control characters (not printed)"; return 1; }
     if [ -f "$edge_env" ]; then
       read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok
       if [ "$edge_tok" != "$spawn_tok" ] || [ "$(file_mode_octal "$edge_env")" != "600" ]; then
-        if [ ! -w "$edge_dir" ] || [ ! -w "$edge_env" ]; then
-          printf 'deploy: precheck failed: cannot sync SPAWN_SERVE_TOKEN into %s (not writable)\n' "$edge_env" >&2
-          return 1
-        fi
+        [ -w "$edge_dir" ] && [ -w "$edge_env" ] || { precheck_fail "cannot sync SPAWN_SERVE_TOKEN into $edge_env (not writable)"; return 1; }
         say "phase2 cutover precheck note: SPAWN_SERVE_TOKEN in $spawn_env will be synced into $edge_env (mode 0600) on go-uds deploy"
       fi
     else
-      if [ -L "$edge_dir" ] && [ ! -d "$edge_dir" ]; then
-        printf 'deploy: precheck failed: %s is a broken symlink\n' "$edge_dir" >&2
-        return 1
-      fi
+      if [ -L "$edge_dir" ] && [ ! -d "$edge_dir" ]; then precheck_fail "$edge_dir is a broken symlink"; return 1; fi
       if [ -e "$edge_dir" ]; then
-        if [ ! -d "$edge_dir" ] || [ ! -w "$edge_dir" ]; then
-          printf 'deploy: precheck failed: cannot create %s (%s not writable directory)\n' "$edge_env" "$edge_dir" >&2
-          return 1
-        fi
+        [ -d "$edge_dir" ] && [ -w "$edge_dir" ] || { precheck_fail "cannot create $edge_env ($edge_dir not writable directory)"; return 1; }
       else
         parent=$(nearest_existing_path "$edge_dir")
-        if [ ! -d "$parent" ] || [ ! -w "$parent" ]; then
-          printf 'deploy: precheck failed: cannot create %s (parent %s not writable)\n' "$edge_env" "$parent" >&2
-          return 1
-        fi
+        [ -d "$parent" ] && [ -w "$parent" ] || { precheck_fail "cannot create $edge_env (parent $parent not writable)"; return 1; }
       fi
       say "phase2 cutover precheck note: $edge_env is absent; SPAWN_SERVE_TOKEN from $spawn_env will be provisioned into $edge_env (mode 0600) on go-uds deploy"
     fi
   elif [ -f "$edge_env" ]; then
     read_env_var_from_file "$edge_env" SPAWN_SERVE_TOKEN edge_tok
     if [ -n "$edge_tok" ] && ! valid_serve_token "$edge_tok"; then
-      printf 'deploy: precheck failed: SPAWN_SERVE_TOKEN in %s contains invalid whitespace or control characters (not printed)\n' "$edge_env" >&2
+      precheck_fail "SPAWN_SERVE_TOKEN in $edge_env contains invalid whitespace or control characters (not printed)"
       return 1
     fi
   fi
-  return 0
 }
 
-# sync_node_edge_env: if spawn.env defines SPAWN_SERVE_TOKEN, atomically sync ONLY
-# SPAWN_SERVE_TOKEN into node-edge.env with strict 0600 permissions and zero DB vars.
 sync_node_edge_env() {
   local spawn_env=$live/spawn.env edge_env edge_dir spawn_tok="" token_line="" mode="" rc=0
-  edge_env=$(node_edge_env_path)
-  edge_dir=$(dirname "$edge_env")
+  edge_env=$(node_edge_env_path) edge_dir=$(dirname "$edge_env")
   check_node_edge_env_clean "$edge_env" "deploy: error:" ||
     die "phase2 edge auth refused: $edge_env failed safety check (zero-DB boundary / regular file required)"
-  if [ -e "$spawn_env" ] && [ ! -r "$spawn_env" ]; then
-    die "phase2 edge auth refused: $spawn_env is not readable"
-  fi
+  [ ! -e "$spawn_env" ] || [ -r "$spawn_env" ] || die "phase2 edge auth refused: $spawn_env is not readable"
   read_env_var_from_file "$spawn_env" SPAWN_SERVE_TOKEN spawn_tok
-  if [ -z "$spawn_tok" ]; then
-    return 0
-  fi
+  [ -n "$spawn_tok" ] || return 0
   valid_serve_token "$spawn_tok" ||
     die "phase2 edge auth refused: SPAWN_SERVE_TOKEN in $spawn_env contains invalid whitespace or control characters (not printed)"
   format_serve_token_line "$spawn_tok" token_line
@@ -504,461 +161,224 @@ sync_node_edge_env() {
     umask 077
     mkdir -p "$edge_dir"
     tmp=$(mktemp "$edge_dir/.node-edge.env.XXXXXX")
-    cleanup_tmp() { rm -f "$tmp"; }
-    trap cleanup_tmp EXIT
+    trap 'rm -f "$tmp"' EXIT
     if [ -f "$edge_env" ]; then
       while IFS= read -r line || [ -n "$line" ]; do
         line=${line%$'\r'}
-        if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?SPAWN_SERVE_TOKEN= ]]; then
-          continue
-        fi
+        [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?SPAWN_SERVE_TOKEN= ]] && continue
         printf '%s\n' "$line" >>"$tmp"
       done <"$edge_env"
     fi
     printf '%s\n' "$token_line" >>"$tmp"
     chmod 0600 "$tmp"
-    if grep -qiE 'DATABASE_URL|spawn\.env' "$tmp"; then
-      exit 1
-    fi
-    if [ -f "$edge_env" ] && cmp -s "$tmp" "$edge_env"; then
-      rm -f "$tmp"
-      chmod 0600 "$edge_env"
-      exit 0
-    fi
+    grep -qiE 'DATABASE_URL|spawn\.env' "$tmp" && exit 1
+    if [ -f "$edge_env" ] && cmp -s "$tmp" "$edge_env"; then rm -f "$tmp"; chmod 0600 "$edge_env"; exit 0; fi
     mv -f "$tmp" "$edge_env"
     chmod 0600 "$edge_env"
     exit 10
   ) || rc=$?
-  case $rc in
-  0 | 10) ;;
-  *) die "phase2 edge auth refused: failed to sync SPAWN_SERVE_TOKEN into $edge_env cleanly" ;;
-  esac
+  case $rc in 0 | 10) ;; *) die "phase2 edge auth refused: failed to sync SPAWN_SERVE_TOKEN into $edge_env cleanly" ;; esac
   mode=$(file_mode_octal "$edge_env")
-  if [ ! -f "$edge_env" ] || [ -L "$edge_env" ] ||
-    grep -qiE 'DATABASE_URL|spawn\.env' "$edge_env" ||
-    [ "$mode" != "600" ]; then
+  if [ ! -f "$edge_env" ] || [ -L "$edge_env" ] || grep -qiE 'DATABASE_URL|spawn\.env' "$edge_env" || [ "$mode" != "600" ]; then
     die "phase2 edge auth failed post-sync verification for $edge_env (mode ${mode:-unknown})"
   fi
-  if [ "$rc" -eq 10 ]; then
-    say "phase2 edge auth: synced SPAWN_SERVE_TOKEN into $edge_env (mode 0600)"
-  else
-    say "phase2 edge auth: $edge_env already in sync (mode 0600)"
+  if [ "$rc" -eq 10 ]; then say "phase2 edge auth: synced SPAWN_SERVE_TOKEN into $edge_env (mode 0600)"
+  else say "phase2 edge auth: $edge_env already in sync (mode 0600)"
   fi
 }
 
-# check_phase2_cutover [<units-dir>]: pure read-only preflight before opt-in
-# go-uds cutover (zero lock, zero systemctl calls, zero host modifications,
-# zero secret/line echo).
-check_phase2_cutover() {
-  local units_dir=${1-}
-  [ -n "$units_dir" ] || units_dir=${SPAWN_DEPLOY_UNITS_DIR:-$repo/deploy/systemd}
+check_phase2_cutover() { # [<units-dir>]
+  local units_dir=${1:-${SPAWN_DEPLOY_UNITS_DIR:-$repo/deploy/systemd}}
   local unit_dir=${SPAWN_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
-  local node_bin=${SPAWN_NODE_BIN:-$live/bin/spawn-node}
-  local bad=0 u conf
-
-  if [ ! -f "$node_bin" ] || [ ! -x "$node_bin" ]; then
-    printf 'deploy: precheck failed: missing executable spawn-node binary at %s\n' "$node_bin" >&2
-    bad=1
-  fi
-  if [ ! -d "$units_dir" ]; then
-    printf 'deploy: precheck failed: missing systemd units directory %s\n' "$units_dir" >&2
-    return 1
-  fi
+  local node_bin=${SPAWN_NODE_BIN:-$live/bin/spawn-node} bad=0 u conf
+  if [ ! -f "$node_bin" ] || [ ! -x "$node_bin" ]; then precheck_fail "missing executable spawn-node binary at $node_bin"; bad=1; fi
+  [ -d "$units_dir" ] || { precheck_fail "missing systemd units directory $units_dir"; return 1; }
   for u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
-    if [ ! -f "$units_dir/$u" ] || [ -L "$units_dir/$u" ]; then
-      printf 'deploy: precheck failed: missing regular Phase 2 unit file %s/%s\n' "$units_dir" "$u" >&2
-      bad=1
-    fi
+    if [ ! -f "$units_dir/$u" ] || [ -L "$units_dir/$u" ]; then precheck_fail "missing regular Phase 2 unit file $units_dir/$u"; bad=1; fi
   done
   for u in spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
     if [ -f "$units_dir/$u" ] && grep -qiE 'spawn\.env|DATABASE_URL' "$units_dir/$u"; then
-      printf 'deploy: precheck failed: Go front unit %s/%s references spawn.env or DATABASE_URL\n' "$units_dir" "$u" >&2
-      bad=1
+      precheck_fail "Go front unit $units_dir/$u references spawn.env or DATABASE_URL"; bad=1
     fi
     shopt -s nullglob
     for conf in "$unit_dir/${u}.d"/*.conf; do
-      [ -f "$conf" ] || continue
-      if grep -qiE 'spawn\.env|DATABASE_URL' "$conf"; then
-        printf 'deploy: precheck failed: drop-in %s references spawn.env or DATABASE_URL\n' "$conf" >&2
-        bad=1
+      if [ -f "$conf" ] && grep -qiE 'spawn\.env|DATABASE_URL' "$conf"; then
+        precheck_fail "drop-in $conf references spawn.env or DATABASE_URL"; bad=1
       fi
     done
     shopt -u nullglob
   done
   if [ -f "$units_dir/spawn-node-out.service" ]; then
     if ! grep -qE '^[[:space:]]*LoadCredential=typesafe\.api-key:/run/keep/typesafe\.api-key[[:space:]]*$' "$units_dir/spawn-node-out.service"; then
-      printf 'deploy: precheck failed: %s/spawn-node-out.service missing LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\n' "$units_dir" >&2
-      bad=1
+      precheck_fail "$units_dir/spawn-node-out.service missing LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key"; bad=1
     fi
     if ! grep -qE '^[[:space:]]*RestartPreventExitStatus=243[[:space:]]+78[[:space:]]*$' "$units_dir/spawn-node-out.service"; then
-      printf 'deploy: precheck failed: %s/spawn-node-out.service missing RestartPreventExitStatus=243 78\n' "$units_dir" >&2
-      bad=1
+      precheck_fail "$units_dir/spawn-node-out.service missing RestartPreventExitStatus=243 78"; bad=1
     fi
   fi
   check_phase2_edge_auth || bad=1
   [ "$bad" -eq 0 ] || return 1
   say "phase2 cutover precheck ok (spawn-node: $node_bin; units: $units_dir)"
-  return 0
 }
 
-# loopback_http_url <address> <path>: the URL that reaches, from this host,
-# a front listening on <address>: a wildcard (0.0.0.0, the unspecified IPv6
-# address however written: `[::]`, `[::0]`, `[0:0:0:0:0:0:0:0]`; an empty
-# host or a bare port, which jev-relay takes for loopback) is asked on
-# loopback; any other address as it is written.
-loopback_http_url() {
-  local addr=$1 host
-  case $addr in
-  0.0.0.0:*) addr=127.0.0.1:${addr#0.0.0.0:} ;;
-  "["*"]:"*)
-    host=${addr%%]:*}
-    host=${host#\[}
-    [ "$(ipv6_proc_hex "$host" 2>/dev/null)" != 00000000000000000000000000000000 ] || addr="[::1]:${addr##*]:}"
-    ;;
-  :*) addr=127.0.0.1$addr ;;
-  "" | *[!0-9]*) ;;
-  *) addr=127.0.0.1:$addr ;;
-  esac
-  printf 'http://%s%s\n' "$addr" "$2"
+# Resolve systemd v257 [Service] Environment=/EnvironmentFile= for <unit> without sourcing or printing secrets.
+read_unit_env_setting() { # <unit> <env-file> <key> <default> <out-var>
+  local udir=${SPAWN_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
+  local rdir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} val
+  val=$(python3 -I - "$udir" "$1" "$2" "$3" "$4" "$HOME" "$rdir" <<'PY'
+import glob, os, re, sys
+udir, unit, fallback, key, default, home, rdir = sys.argv[1:]
+ESC = {'a': b'\a', 'b': b'\b', 'f': b'\f', 'n': b'\n', 'r': b'\r', 't': b'\t', 'v': b'\v',
+       '\\': b'\\', '"': b'"', "'": b"'", 's': b' '}
+def valid_cp(cp):
+    return cp < 0x110000 and (cp & 0xFFFFF800) != 0xD800 and not (0xFDD0 <= cp <= 0xFDEF) and (cp & 0xFFFE) != 0xFFFE
+def cunescape(b, i):
+    if i >= len(b): return None, i
+    c = chr(b[i])
+    if c in ESC: return ESC[c], i + 1
+    if c == 'x' and i + 3 <= len(b) and re.fullmatch(rb'[0-9A-Fa-f]{2}', b[i+1:i+3]):
+        v = int(b[i+1:i+3], 16)
+        return (bytes([v]), i + 3) if v else (None, i)
+    if '0' <= c <= '7' and i + 3 <= len(b) and re.fullmatch(rb'[0-7]{3}', b[i:i+3]):
+        v = int(b[i:i+3], 8)
+        return (bytes([v]), i + 3) if 0 < v <= 255 else (None, i)
+    if c in ('u', 'U'):
+        n = 4 if c == 'u' else 8
+        if i + 1 + n <= len(b) and re.fullmatch(rb'[0-9A-Fa-f]{' + str(n).encode() + rb'}', b[i+1:i+1+n]):
+            v = int(b[i+1:i+1+n], 16)
+            if v and (c == 'u' or valid_cp(v)):
+                return chr(v).encode('utf-8', 'surrogatepass'), i + 1 + n
+    return None, i
+def split_words(raw):
+    out, cur, in_w, q, i = [], bytearray(), False, None, 0
+    while i < len(raw):
+        ch = raw[i:i+1]; i += 1
+        if ch == b'\\':
+            dec, i = cunescape(raw, i)
+            if dec is None: in_w, q = False, None; break
+            cur.extend(dec); in_w = True
+        elif q is not None:
+            if ch == q: q = None
+            else: cur.extend(ch)
+        elif ch in (b' ', b'\t', b'\n', b'\r'):
+            if in_w: out.append(bytes(cur)); cur.clear(); in_w = False
+        elif ch in (b'"', b"'"):
+            q, in_w = ch, True
+        else:
+            cur.extend(ch); in_w = True
+    if q is None and in_w: out.append(bytes(cur))
+    return out
+def utf8_ok(b):
+    try: s = b.decode('utf-8')
+    except UnicodeDecodeError: return False
+    return all(valid_cp(ord(ch)) for ch in s)
+def logical_lines(path):
+    lines, cont, open_c, bom = [], b'', False, False
+    with open(path, 'rb') as f:
+        for raw in f.read().split(b'\n'):
+            if raw.endswith(b'\r'): raw = raw[:-1]
+            lead = raw.lstrip(b' \t\n\r')
+            if lead.startswith((b'#', b';')): continue
+            if not bom and raw.startswith(b'\xef\xbb\xbf'): raw, bom = raw[3:], True
+            raw = cont + raw
+            bs = len(raw) - len(raw.rstrip(b'\\'))
+            if bs % 2 == 1: cont, open_c = raw[:-1] + b' ', True; continue
+            lines.append(raw); cont, open_c = b'', False
+    if open_c: lines.append(cont)
+    return lines
+def env_file_path(raw):
+    try: s = raw.decode('utf-8')
+    except UnicodeDecodeError: return None
+    out, i = [], 0
+    while i < len(s):
+        if s[i] != '%': out.append(s[i]); i += 1; continue
+        if i + 1 >= len(s): return None
+        spec = s[i+1]; i += 2
+        if spec == '%': out.append('%')
+        elif spec == 'h': out.append(home)
+        elif spec == 't': out.append(rdir)
+        else: return None
+    p = ''.join(out)
+    if p.startswith('-'): p = p[1:]
+    if not p.startswith('/') or '/../' in f'/{p}/': return None
+    return p
+sources, env_files = [], []
+unit_path = os.path.join(udir, unit)
+if os.path.isfile(unit_path): sources.append(unit_path)
+elif fallback: env_files.append(fallback)
+sources.extend(sorted(p for p in glob.glob(os.path.join(udir, unit + '.d', '*.conf')) if os.path.isfile(p)))
+val, key_b = default, key.encode('utf-8') + b'='
+for src in sources:
+    try: lines = logical_lines(src)
+    except OSError: continue
+    sec = b''
+    for ln in lines:
+        ln = ln.strip()
+        if ln.startswith(b'[') and ln.endswith(b']'): sec = ln; continue
+        if sec != b'[Service]' or b'=' not in ln: continue
+        k, v = ln.split(b'=', 1)
+        k, v = k.strip(), v.lstrip()
+        if k == b'Environment':
+            if not v: val = default; continue
+            for w in split_words(v):
+                if w.startswith(key_b) and utf8_ok(w):
+                    rhs = w[len(key_b):].decode('utf-8')
+                    val = rhs if rhs else default
+        elif k == b'EnvironmentFile':
+            if not v: env_files.clear(); continue
+            p = env_file_path(v)
+            if p: env_files.append(p)
+for ef in env_files:
+    if not (os.path.isfile(ef) and os.access(ef, os.R_OK)): continue
+    found = None
+    with open(ef, 'r', encoding='utf-8', errors='replace') as f:
+        for ln in f:
+            ln = ln.rstrip('\r\n').lstrip()
+            if not ln or ln.startswith('#'): continue
+            if re.match(r'^export\s+', ln): ln = re.sub(r'^export\s+', '', ln)
+            if ln.startswith(key + '='):
+                v = ln[len(key) + 1:]
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"): v = v[1:-1]
+                found = v
+    if found: val = found
+sys.stdout.write(val)
+PY
+  ) || val=$4
+  printf -v "$5" '%s' "$val"
 }
 
-# systemd_words <string> <out-array>: <string> split into words as systemd
-# (v257) splits an Environment= value, extract_first_word() with
-# EXTRACT_CUNESCAPE|EXTRACT_UNQUOTE: on unquoted space, tab, newline or
-# carriage return; a single- or double-quoted part, anywhere in a word,
-# keeps its whitespace and loses its quotes; a backslash, quoted or not,
-# starts a C escape ([systemd_cunescape]). An escape it rejects, a quote
-# never closed, or a lone backslash at the end ends the line there: that
-# word and every one after it are dropped, the words before it kept.
-# Bytes, whatever the locale.
-systemd_words() {
-  local LC_ALL=C
-  local sw_s=$1 sw_out=$2 sw_word="" sw_in=0 sw_q="" sw_c sw_i=0 sw_n=${#1} sw_e sw_len
-  local sw_words=()
-  while [ "$sw_i" -lt "$sw_n" ]; do
-    sw_c=${sw_s:sw_i:1}
-    sw_i=$((sw_i + 1))
-    if [ "$sw_c" = "\\" ]; then
-      if ! systemd_cunescape "${sw_s:sw_i:9}"; then
-        sw_in=0 sw_q=""
-        break
-      fi
-      sw_word+=$sw_e
-      sw_i=$((sw_i + sw_len))
-      sw_in=1
-    elif [ -n "$sw_q" ]; then
-      if [ "$sw_c" = "$sw_q" ]; then sw_q=""; else sw_word+=$sw_c; fi
-    else
-      case $sw_c in
-      " " | $'\t' | $'\n' | $'\r')
-        [ "$sw_in" = 0 ] || sw_words+=("$sw_word")
-        sw_word="" sw_in=0
-        ;;
-      \" | \') sw_q=$sw_c sw_in=1 ;;
-      *) sw_word+=$sw_c sw_in=1 ;;
-      esac
-    fi
-  done
-  [ -n "$sw_q" ] || [ "$sw_in" = 0 ] || sw_words+=("$sw_word")
-  eval "$sw_out=(\${sw_words[@]+\"\${sw_words[@]}\"})"
+loopback_http_url() { # <address> <path>
+  python3 -I - "$1" "$2" <<'PY'
+import ipaddress, sys
+addr, path = sys.argv[1], sys.argv[2]
+if addr.startswith("0.0.0.0:"):
+    addr = "127.0.0.1:" + addr[8:]
+elif addr.startswith("[") and "]:" in addr:
+    host, port = addr[1:].split("]:", 1)
+    try:
+        if ipaddress.IPv6Address(host).is_unspecified:
+            addr = f"[::1]:{port}"
+    except ValueError:
+        pass
+elif addr.startswith(":"):
+    addr = "127.0.0.1" + addr
+elif addr.isdigit():
+    addr = "127.0.0.1:" + addr
+print(f"http://{addr}{path}")
+PY
 }
-
-# systemd_cunescape <text after a backslash>: the escape it starts, as
-# systemd's cunescape_one() (v257) decodes it, in sw_e (bytes), and its
-# length after the backslash in sw_len; fails on any other escape. `\a`
-# `\b` `\f` `\n` `\r` `\t` `\v` `\\` `\"` `\'`, `\s` (a space); `\xHH` and
-# `\OOO` (three octal digits, at most 255) a byte, never NUL; `\uHHHH` and
-# `\UHHHHHHHH` a code point in UTF-8, never NUL, `\U` also a valid one
-# only (no surrogate, noncharacter or one past 0x10FFFF).
-systemd_cunescape() {
-  local ce_h ce_v
-  sw_len=1
-  case ${1:0:1} in
-  a) sw_e=$'\a' ;;
-  b) sw_e=$'\b' ;;
-  f) sw_e=$'\f' ;;
-  n) sw_e=$'\n' ;;
-  r) sw_e=$'\r' ;;
-  t) sw_e=$'\t' ;;
-  v) sw_e=$'\v' ;;
-  \\) sw_e=\\ ;;
-  \") sw_e=\" ;;
-  \') sw_e=\' ;;
-  s) sw_e=" " ;;
-  x)
-    ce_h=${1:1:2}
-    [[ $ce_h =~ ^[0-9A-Fa-f]{2}$ ]] && [ "$((16#$ce_h))" -ne 0 ] || return 1
-    printf -v sw_e '%b' "\\x$ce_h"
-    sw_len=3
-    ;;
-  [0-7])
-    ce_h=${1:0:3}
-    [[ $ce_h =~ ^[0-7]{3}$ ]] || return 1
-    ce_v=$((8#$ce_h))
-    [ "$ce_v" -ne 0 ] && [ "$ce_v" -le 255 ] || return 1
-    printf -v ce_h '%02x' "$ce_v"
-    printf -v sw_e '%b' "\\x$ce_h"
-    sw_len=3
-    ;;
-  u)
-    ce_h=${1:1:4}
-    [[ $ce_h =~ ^[0-9A-Fa-f]{4}$ ]] && [ "$((16#$ce_h))" -ne 0 ] || return 1
-    utf8_bytes "$((16#$ce_h))"
-    sw_len=5
-    ;;
-  U)
-    ce_h=${1:1:8}
-    [[ $ce_h =~ ^[0-9A-Fa-f]{8}$ ]] || return 1
-    ce_v=$((16#$ce_h))
-    [ "$ce_v" -ne 0 ] && unichar_is_valid "$ce_v" || return 1
-    utf8_bytes "$ce_v"
-    sw_len=9
-    ;;
-  *) return 1 ;;
-  esac
-}
-
-# unichar_is_valid <code point>: as systemd's unichar_is_valid(): below
-# 0x110000, no UTF-16 surrogate, no noncharacter (U+FDD0..U+FDEF, U+xFFFE,
-# U+xFFFF).
-unichar_is_valid() {
-  [ "$1" -lt 1114112 ] && [ "$(($1 & 0xFFFFF800))" -ne 55296 ] &&
-    { [ "$1" -lt 64976 ] || [ "$1" -gt 65007 ]; } && [ "$(($1 & 0xFFFE))" -ne 65534 ]
-}
-
-# utf8_bytes <code point>: its UTF-8 encoding in sw_e, whatever the locale
-# (systemd's utf8_encode_unichar(), which checks nothing).
-utf8_bytes() {
-  local ub_c=$1 ub_f
-  if [ "$ub_c" -lt 128 ]; then
-    printf -v ub_f '\\x%02x' "$ub_c"
-  elif [ "$ub_c" -lt 2048 ]; then
-    printf -v ub_f '\\x%02x\\x%02x' "$((0xC0 | ub_c >> 6))" "$((0x80 | (ub_c & 63)))"
-  elif [ "$ub_c" -lt 65536 ]; then
-    printf -v ub_f '\\x%02x\\x%02x\\x%02x' "$((0xE0 | ub_c >> 12))" "$((0x80 | (ub_c >> 6 & 63)))" "$((0x80 | (ub_c & 63)))"
-  else
-    printf -v ub_f '\\x%02x\\x%02x\\x%02x\\x%02x' "$((0xF0 | ub_c >> 18))" "$((0x80 | (ub_c >> 12 & 63)))" \
-      "$((0x80 | (ub_c >> 6 & 63)))" "$((0x80 | (ub_c & 63)))"
-  fi
-  printf -v sw_e '%b' "$ub_f"
-}
-
-# utf8_valid <string>: whether <string> is valid UTF-8 as systemd's
-# utf8_is_valid() takes it (no overlong form, every code point
-# [unichar_is_valid]); an assignment that is not, systemd ignores.
-utf8_valid() {
-  local LC_ALL=C
-  local uv_s=$1 uv_i=0 uv_n=${#1} uv_b uv_need uv_cp uv_min
-  while [ "$uv_i" -lt "$uv_n" ]; do
-    printf -v uv_b '%d' "'${uv_s:uv_i:1}"
-    uv_i=$((uv_i + 1))
-    [ "$uv_b" -ge 0 ] || uv_b=$((uv_b + 256))
-    if [ "$uv_b" -lt 128 ]; then
-      continue
-    elif [ "$uv_b" -ge 194 ] && [ "$uv_b" -le 223 ]; then
-      uv_need=1 uv_cp=$((uv_b & 31)) uv_min=128
-    elif [ "$uv_b" -ge 224 ] && [ "$uv_b" -le 239 ]; then
-      uv_need=2 uv_cp=$((uv_b & 15)) uv_min=2048
-    elif [ "$uv_b" -ge 240 ] && [ "$uv_b" -le 244 ]; then
-      uv_need=3 uv_cp=$((uv_b & 7)) uv_min=65536
-    else
-      return 1
-    fi
-    while [ "$uv_need" -gt 0 ]; do
-      [ "$uv_i" -lt "$uv_n" ] || return 1
-      printf -v uv_b '%d' "'${uv_s:uv_i:1}"
-      uv_i=$((uv_i + 1))
-      [ "$uv_b" -ge 0 ] || uv_b=$((uv_b + 256))
-      [ "$uv_b" -ge 128 ] && [ "$uv_b" -le 191 ] || return 1
-      uv_cp=$((uv_cp << 6 | (uv_b & 63)))
-      uv_need=$((uv_need - 1))
-    done
-    [ "$uv_cp" -ge "$uv_min" ] && unichar_is_valid "$uv_cp" || return 1
-  done
-}
-
-# unit_file_logical_lines <file> <out-array>: <file>'s lines as systemd
-# (v257, config_parse()) joins them before it parses any, in its order: a
-# line whose first character past whitespace is `#` or `;` is skipped,
-# inside a continuation too (which stays open), checked on the line as
-# read (a UTF-8 BOM before the `#` is no whitespace: not a comment); then
-# the first line found to start with a UTF-8 BOM (EF BB BF, at its very
-# first byte) loses it, and no later BOM is dropped (bom_seen); a line
-# ending in an odd number of backslashes continues on the next one, that
-# backslash replaced by a space; a continuation still open at the end of
-# the file is a line of its own. A trailing carriage return is dropped.
-# Bytes, whatever the locale.
-unit_file_logical_lines() {
-  local LC_ALL=C
-  local ufl_raw ufl_lead ufl_tail ufl_cont="" ufl_open=0 ufl_bom=0 ufl_ws=$' \t\n\r'
-  local ufl_lines=()
-  while IFS= read -r ufl_raw || [ -n "$ufl_raw" ]; do
-    ufl_raw=${ufl_raw%$'\r'}
-    ufl_lead=${ufl_raw#"${ufl_raw%%[!"$ufl_ws"]*}"}
-    case $ufl_lead in [#\;]*) continue ;; esac
-    if [ "$ufl_bom" = 0 ] && [ "${ufl_raw:0:3}" = $'\xef\xbb\xbf' ]; then
-      ufl_raw=${ufl_raw:3} ufl_bom=1
-    fi
-    ufl_raw=$ufl_cont$ufl_raw
-    ufl_tail=${ufl_raw##*[!\\]}
-    if [ $((${#ufl_tail} % 2)) -eq 1 ]; then
-      ufl_cont="${ufl_raw%?} " ufl_open=1
-      continue
-    fi
-    ufl_lines+=("$ufl_raw")
-    ufl_cont="" ufl_open=0
-  done <"$1"
-  [ "$ufl_open" = 0 ] || ufl_lines+=("$ufl_cont")
-  eval "$2=(\${ufl_lines[@]+\"\${ufl_lines[@]}\"})"
-}
-
-# read_unit_env_setting <unit> <env-file> <key> <default> <out-var>: the
-# value of <key> that <unit> runs with, composed as systemd composes it from
-# the unit installed in $SPAWN_UNIT_DIR (never from this shell's environment:
-# no unit inherits it), without sourcing a file or printing a value; an
-# empty value counts as unset. Each over the one before: <default>; the
-# `[Service]` Environment= lines of the unit file, then of its drop-ins in
-# name order (an empty `Environment=` drops every assignment before it);
-# then the EnvironmentFile= files, which systemd applies over every
-# Environment=: the unit file's (<env-file> when the unit file is not
-# installed), then the drop-ins' (an empty `EnvironmentFile=` drops the
-# files before it), each path read as systemd reads it
-# ([unit_env_file_path]: specifiers, `-`, absolute or ignored, never
-# unquoted). Each file is read in systemd's logical lines, continuations
-# joined and comments skipped ([unit_file_logical_lines]), before any
-# directive is parsed. A directive may have spaces around its `=`; Environment=
-# words are split, unquoted and unescaped as systemd does
-# ([systemd_words]), and one that is not valid UTF-8 is ignored.
-read_unit_env_setting() {
-  local rues_unit=$1 rues_fallback=$2 rues_key=$3 rues_default=$4 rues_out=$5
-  local rues_dir rues_conf rues_line rues_word rues_val=$4 rues_found rues_file rues_section rues_name
-  local rues_words=() rues_files=() rues_sources=() rues_lines=()
-  rues_dir=${SPAWN_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
-  if [ -f "$rues_dir/$rues_unit" ]; then
-    rues_sources=("$rues_dir/$rues_unit")
-  elif [ -n "$rues_fallback" ]; then
-    rues_files=("$rues_fallback")
-  fi
-  for rues_conf in "$rues_dir/$rues_unit.d"/*.conf; do
-    [ ! -f "$rues_conf" ] || rues_sources+=("$rues_conf")
-  done
-  for rues_conf in ${rues_sources[@]+"${rues_sources[@]}"}; do
-    [ -r "$rues_conf" ] || continue
-    rues_section=""
-    unit_file_logical_lines "$rues_conf" rues_lines
-    for rues_line in ${rues_lines[@]+"${rues_lines[@]}"}; do
-      rues_line=${rues_line#"${rues_line%%[![:space:]]*}"}
-      rues_line=${rues_line%"${rues_line##*[![:space:]]}"}
-      case $rues_line in
-      "["*"]")
-        rues_section=$rues_line
-        continue
-        ;;
-      esac
-      [ "$rues_section" = "[Service]" ] || continue
-      case $rues_line in *=*) ;; *) continue ;; esac
-      rues_name=${rues_line%%=*}
-      rues_name=${rues_name%"${rues_name##*[![:space:]]}"}
-      rues_line=${rues_line#*=}
-      rues_line=${rues_line#"${rues_line%%[![:space:]]*}"}
-      case $rues_name in
-      Environment)
-        if [ -z "$rues_line" ]; then
-          rues_val=$rues_default
-          continue
-        fi
-        systemd_words "$rues_line" rues_words
-        for rues_word in ${rues_words[@]+"${rues_words[@]}"}; do
-          # An assignment that is not valid UTF-8, systemd ignores.
-          case $rues_word in "$rues_key="*) utf8_valid "$rues_word" || continue ;; esac
-          case $rues_word in
-          "$rues_key="?*) rues_val=${rues_word#*=} ;;
-          "$rues_key=") rues_val=$rues_default ;;
-          esac
-        done
-        ;;
-      EnvironmentFile)
-        if [ -z "$rues_line" ]; then
-          rues_files=()
-          continue
-        fi
-        unit_env_file_path "$rues_line" rues_file || continue
-        rues_files+=("$rues_file")
-        ;;
-      esac
-    done
-  done
-  for rues_file in ${rues_files[@]+"${rues_files[@]}"}; do
-    if [ ! -f "$rues_file" ] || [ ! -r "$rues_file" ]; then continue; fi
-    rues_found=""
-    read_env_var_from_file "$rues_file" "$rues_key" rues_found
-    [ -z "$rues_found" ] || rues_val=$rues_found
-  done
-  printf -v "$rues_out" '%s' "$rues_val"
-}
-
-# unit_env_file_path <value> <out-var>: the file an `EnvironmentFile=<value>`
-# names, as systemd (v257, config_parse_unit_env_file) reads it: the
-# specifiers expanded in one pass (`%%`, `%h`, `%t`; any other, which this
-# cannot resolve, fails), then one leading `-` dropped (the file may be
-# missing); nothing unquoted. Fails unless the path is absolute and
-# normalized (no `..` component), where systemd ignores the line.
-unit_env_file_path() {
-  local uef_in=$1 uef_out="" uef_c uef_i=0
-  while [ "$uef_i" -lt "${#uef_in}" ]; do
-    uef_c=${uef_in:uef_i:1}
-    uef_i=$((uef_i + 1))
-    if [ "$uef_c" != % ]; then
-      uef_out+=$uef_c
-      continue
-    fi
-    uef_c=${uef_in:uef_i:1}
-    uef_i=$((uef_i + 1))
-    case $uef_c in
-    %) uef_out+=% ;;
-    h) uef_out+=$HOME ;;
-    t) uef_out+=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} ;;
-    *) return 1 ;;
-    esac
-  done
-  uef_out=${uef_out#-}
-  case $uef_out in
-  /*) ;;
-  *) return 1 ;;
-  esac
-  case /$uef_out/ in */../*) return 1 ;; esac
-  printf -v "$2" '%s' "$uef_out"
-}
-
-# http_front_answers <url> <max-time> [<code>]: whether a front answers HTTP
-# at <url> within <max-time> seconds, with any status, or with <code>.
-# `--disable` first: no ~/.curlrc (a retry, say) may stretch the probe past
-# its `--max-time`; and no proxy: the probe goes to the front itself.
 http_front_answers() {
   local code
   code=$(curl --disable --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time "$2" "$1") || true
-  if [ -n "${3-}" ]; then
-    [ "$code" = "$3" ]
-  else
-    [[ $code =~ ^[1-5][0-9][0-9]$ ]]
-  fi
+  if [ -n "${3-}" ]; then [ "$code" = "$3" ]; else [[ $code =~ ^[1-5][0-9][0-9]$ ]]; fi
 }
-
-# uds_front_answers <socket> <path> <max-time>: whether a front answers
-# <path> with a success on the Unix socket <socket> (a socket, not a
-# symlink to one) within <max-time> seconds.
 uds_front_answers() {
   [ -S "$1" ] && [ ! -L "$1" ] &&
     curl --disable --noproxy '*' --silent --fail --max-time "$3" --unix-socket "$1" -o /dev/null "http://localhost$2"
 }
-
-# unit_runtime_state <unit>: `<LoadState> <ActiveState> <SubState>
-# <MainPID>` of <unit>, in one question to systemd (fails when it cannot be
-# asked).
 unit_runtime_state() {
   local out line load="" active="" sub="" pid=""
-  out=$(systemctl --user show --property=LoadState --property=ActiveState \
-    --property=SubState --property=MainPID "$1") || return 1
+  out=$(systemctl --user show --property=LoadState --property=ActiveState --property=SubState --property=MainPID "$1") || return 1
   while IFS= read -r line; do
     case $line in
     LoadState=*) load=${line#*=} ;;
@@ -970,261 +390,106 @@ unit_runtime_state() {
   printf '%s %s %s %s\n' "${load:-not-found}" "${active:-inactive}" "${sub:-dead}" "${pid:-0}"
 }
 
-# little_endian: whether this host keeps a word's low byte first; the
-# kernel prints each address word of /proc/net/tcp{,6} in host order.
-little_endian() {
-  [ "$(printf '\001\000' | od -An -tu2 | tr -d ' ')" = 1 ]
+pid_listens_tcp() { # <pid> <address>
+  python3 -I - "$1" "$2" <<'PY'
+import ipaddress, os, struct, sys
+pid, addr = int(sys.argv[1]), sys.argv[2]
+def to_proc(ip):
+    b = ip.packed
+    return "".join(f"{struct.unpack('=I', b[i:i+4])[0]:08X}" for i in range(0, len(b), 4))
+bracketed = False
+if addr.startswith("[") and "]:" in addr:
+    host, port_s = addr[1:].split("]:", 1); bracketed = True
+elif ":" in addr:
+    host, port_s = addr.rsplit(":", 1)
+    if any(c in host for c in ":[]"): sys.exit(1)
+else:
+    host, port_s = "", addr
+if not port_s.isdigit() or not (1 <= int(port_s) <= 65535): sys.exit(1)
+ph = f"{int(port_s):04X}"
+v6any = "0" * 32
+v6lo = to_proc(ipaddress.IPv6Address("::1"))
+v4lo = to_proc(ipaddress.IPv4Address("127.0.0.1"))
+try:
+    if bracketed:
+        ip6 = ipaddress.IPv6Address(host)
+        keys = {f"{to_proc(ip6)}:{ph}"}
+        if ip6.ipv4_mapped: keys.add(f"{to_proc(ip6.ipv4_mapped)}:{ph}")
+    elif host == "0.0.0.0":
+        keys = {f"00000000:{ph}", f"{v6any}:{ph}"}
+    elif host == "":
+        keys = {f"00000000:{ph}", f"{v6any}:{ph}", f"{v4lo}:{ph}"}
+    elif host == "localhost":
+        keys = {f"{v4lo}:{ph}", f"{v6lo}:{ph}"}
+    else:
+        keys = {f"{to_proc(ipaddress.IPv4Address(host))}:{ph}"}
+except ValueError:
+    sys.exit(1)
+inodes = set()
+try:
+    for name in os.listdir(f"/proc/{pid}/fd"):
+        try: link = os.readlink(f"/proc/{pid}/fd/{name}")
+        except OSError: continue
+        if link.startswith("socket:[") and link.endswith("]"): inodes.add(link[8:-1])
+except OSError:
+    sys.exit(1)
+if not inodes: sys.exit(1)
+for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.access(path, os.R_OK):
+        if path == "/proc/net/tcp": sys.exit(1)
+        continue
+    with open(path) as f:
+        next(f, None)
+        for line in f:
+            cols = line.split()
+            if len(cols) >= 10 and cols[3] == "0A" and cols[1] in keys and cols[9] in inodes:
+                sys.exit(0)
+sys.exit(1)
+PY
 }
 
-# ipv4_proc_hex <a.b.c.d>: that address as /proc/net/tcp prints it.
-ipv4_proc_hex() {
-  local a b c d part
-  IFS=. read -r a b c d <<<"$1"
-  for part in "$a" "$b" "$c" "$d"; do
-    [[ $part =~ ^[0-9]{1,3}$ ]] && [ "$((10#$part))" -le 255 ] || return 1
-  done
-  if little_endian; then
-    printf '%02X%02X%02X%02X\n' "$((10#$d))" "$((10#$c))" "$((10#$b))" "$((10#$a))"
-  else
-    printf '%02X%02X%02X%02X\n' "$((10#$a))" "$((10#$b))" "$((10#$c))" "$((10#$d))"
-  fi
-}
-
-# ipv6_proc_hex <address>: an IPv6 address (RFC 4291 text: hex groups of
-# one to four digits in either case, one `::` for a run of zero groups, an
-# IPv4 tail `a.b.c.d`; no zone `%...`) as /proc/net/tcp6 prints it: four
-# 32-bit words, each of 8 upper-case hex digits in host byte order. Fails
-# on anything else.
-ipv6_proc_hex() {
-  local addr=$1 head tail v4 a b c d part g k hi lo order
-  local groups=() head_groups=() tail_groups=()
-  [[ $addr =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
-  case $addr in *:*) ;; *) return 1 ;; esac
-  if [[ $addr == *.* ]]; then
-    v4=${addr##*:}
-    [ "$v4" != "$addr" ] || return 1
-    IFS=. read -r a b c d part <<<"$v4"
-    [ -z "$part" ] && [[ $v4 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-    for part in "$a" "$b" "$c" "$d"; do
-      [[ $part =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$part" -le 255 ] || return 1
-    done
-    addr=${addr%:*}:$(printf '%x:%x' "$((a * 256 + b))" "$((c * 256 + d))")
-  fi
-  case $addr in
-  *::*::* | *:::*) return 1 ;;
-  *::*)
-    head=${addr%%::*}
-    tail=${addr#*::}
-    [ -z "$head" ] || IFS=: read -r -a head_groups <<<"$head:"
-    [ -z "$tail" ] || IFS=: read -r -a tail_groups <<<"$tail:"
-    [ "$head" = "${head%:}" ] && [ "$tail" = "${tail%:}" ] && [ "$head" = "${head#:}" ] && [ "$tail" = "${tail#:}" ] || return 1
-    [ "$((${#head_groups[@]} + ${#tail_groups[@]}))" -le 7 ] || return 1
-    groups=(${head_groups[@]+"${head_groups[@]}"})
-    for ((k = ${#head_groups[@]} + ${#tail_groups[@]}; k < 8; k++)); do groups+=(0); done
-    groups+=(${tail_groups[@]+"${tail_groups[@]}"})
-    ;;
-  *)
-    [ "$addr" = "${addr%:}" ] && [ "$addr" = "${addr#:}" ] || return 1
-    IFS=: read -r -a groups <<<"$addr:"
-    [ "${#groups[@]}" -eq 8 ] || return 1
-    ;;
-  esac
-  for g in "${groups[@]}"; do
-    [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
-  done
-  if little_endian; then order=le; else order=be; fi
-  for k in 0 2 4 6; do
-    hi=$((16#${groups[k]}))
-    lo=$((16#${groups[k + 1]}))
-    if [ "$order" = le ]; then
-      printf '%02X%02X%02X%02X' "$((lo & 255))" "$((lo >> 8))" "$((hi & 255))" "$((hi >> 8))"
-    else
-      printf '%04X%04X' "$hi" "$lo"
-    fi
-  done
-  printf '\n'
-}
-
-# tcp_listen_keys <address>: the local addresses (`<hex ip>:<hex port>`)
-# /proc/net/tcp{,6} shows for a socket listening at <address>: an IPv4
-# host as written; `[<IPv6>]` (bracketed, any address [ipv6_proc_hex]
-# reads) as written, an IPv4-mapped one (`[::ffff:a.b.c.d]`) also as that
-# IPv4 address (a Go front listens there with an IPv4 socket); `0.0.0.0`
-# as 0.0.0.0 or the dual-stack `[::]`; an empty host (`:port`, a bare
-# port) as those or 127.0.0.1 (a Go front takes it for every interface,
-# jev-relay for loopback); `localhost` as either loopback.
-# Fails on an address it cannot read (an unbracketed IPv6 host, a zone, a
-# name).
-tcp_listen_keys() {
-  local addr=$1 host port ph h4 h6 v6any=00000000000000000000000000000000 v6lo bracketed=0
-  case $addr in
-  "["*"]:"*)
-    host=${addr%%]:*}
-    host=${host#\[}
-    port=${addr##*]:}
-    bracketed=1
-    ;;
-  *:*)
-    host=${addr%:*}
-    port=${addr##*:}
-    case $host in *:* | *"["* | *"]"*) return 1 ;; esac
-    ;;
-  *)
-    host=""
-    port=$addr
-    ;;
-  esac
-  [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ] || return 1
-  ph=$(printf '%04X' "$((10#$port))")
-  if [ "$bracketed" = 1 ]; then
-    h6=$(ipv6_proc_hex "$host") || return 1
-    if little_endian; then
-      case $h6 in 0000000000000000FFFF0000*) h4=${h6:24:8} ;; *) h4="" ;; esac
-    else
-      case $h6 in 00000000000000000000FFFF*) h4=${h6:24:8} ;; *) h4="" ;; esac
-    fi
-    printf '%s\n' "$h6:$ph${h4:+ $h4:$ph}"
-    return 0
-  fi
-  if little_endian; then
-    v6lo=00000000000000000000000001000000
-  else
-    v6lo=00000000000000000000000000000001
-  fi
-  case $host in
-  0.0.0.0) printf '%s\n' "00000000:$ph $v6any:$ph" ;;
-  "")
-    h4=$(ipv4_proc_hex 127.0.0.1) || return 1
-    printf '%s\n' "00000000:$ph $v6any:$ph $h4:$ph"
-    ;;
-  localhost)
-    h4=$(ipv4_proc_hex 127.0.0.1) || return 1
-    printf '%s\n' "$h4:$ph $v6lo:$ph"
-    ;;
-  *)
-    h4=$(ipv4_proc_hex "$host") || return 1
-    printf '%s\n' "$h4:$ph"
-    ;;
-  esac
-}
-
-# pid_socket_inodes <pid>: the inode of each socket process <pid> holds open
-# (`socket:[<inode>]` in /proc/<pid>/fd); fails when that is unreadable.
-pid_socket_inodes() {
-  local fd link
-  [ -d "/proc/$1/fd" ] && [ -r "/proc/$1/fd" ] && [ -x "/proc/$1/fd" ] || return 1
-  for fd in "/proc/$1/fd"/*; do
-    link=$(readlink "$fd" 2>/dev/null) || continue
-    case $link in
-    "socket:["*"]")
-      link=${link#socket:\[}
-      printf '%s\n' "${link%\]}"
-      ;;
-    esac
-  done
-}
-
-# pid_listens_tcp <pid> <address>: whether process <pid> holds a TCP socket
-# listening (`0A`) at <address> ([tcp_listen_keys]); fails closed when
-# /proc cannot tell.
-pid_listens_tcp() {
-  local keys inodes files=(/proc/net/tcp)
-  keys=$(tcp_listen_keys "$2") || return 1
-  [ -r /proc/net/tcp ] || return 1
-  [ ! -r /proc/net/tcp6 ] || files+=(/proc/net/tcp6)
-  inodes=$(pid_socket_inodes "$1") || return 1
-  [ -n "$inodes" ] || return 1
-  # shellcheck disable=SC2086 # inode numbers, split on purpose
-  awk -v keys=" $keys " -v inodes=" $(printf '%s ' $inodes)" '
-    FNR > 1 && $4 == "0A" && index(keys, " " $2 " ") && index(inodes, " " $10 " ") { found = 1 }
-    END { exit !found }' "${files[@]}"
-}
-
-# pid_listens_uds <pid> <socket>: whether process <pid> holds the stream
-# socket listening at <socket> (a socket, not a symlink to one), asked
-# without connecting where the kernel can tell ([uds_owner_diag]): the
-# listening socket <pid> holds must be the very file the path names now, by
-# its inode, whatever name it was bound at. So the core's socket, bound at a
-# temporary name and hard-linked into place, counts; a socket systemd bound
-# at the path and passed to the unit counts (its main process holds it);
-# another process's socket at the path does not, nor one <pid> bound there
-# that was since unlinked and replaced. Without python3 it fails closed.
 pid_listens_uds() {
   [ -S "$2" ] && [ ! -L "$2" ] && command -v python3 >/dev/null 2>&1 || return 1
   uds_owner_diag "$1" "$2"
 }
-
-# uds_owner_diag <pid> <socket>: 0 when the kernel's socket table
-# (NETLINK_SOCK_DIAG, unix_diag with UDIAG_SHOW_VFS) has a listening stream
-# socket that <pid> holds (`socket:[<inode>]` in /proc/<pid>/fd) and whose
-# bound file is <socket>'s (inode, and the device of its filesystem's
-# superblock: `major<<20 | minor` of its st_dev, or of its mount in
-# /proc/self/mountinfo where a btrfs subvolume reports another). Where
-# unix_diag cannot be asked (EPROTONOSUPPORT, EPERM, ENOENT and the like):
-# 0 when <pid> holds a listening stream socket at all (/proc/net/unix) and
-# the listener at <socket>, connected to with a 1s timeout, says <pid>
-# called listen() (SO_PEERCRED); so a socket systemd bound and passed,
-# whose listener is systemd, fails there. 1 in every other case, and on
-# any error: a socket's bound name in /proc/net/unix is never asked, since
-# it outlives an unlink and a replacement.
 uds_owner_diag() {
   python3 -I - "$1" "$2" <<'PY'
 import errno, os, re, socket, stat, struct, sys
-
 UNAVAILABLE = {errno.EPROTONOSUPPORT, errno.EPERM, errno.ENOENT, errno.EAFNOSUPPORT, errno.EACCES, errno.EOPNOTSUPP}
-
-
-def kernel_dev(major, minor):
-    return (major << 20) | minor
-
-
+def kdev(maj, mn): return (maj << 20) | mn
 def held_sockets(pid):
     held = set()
-    fds = "/proc/%d/fd" % pid
-    for name in os.listdir(fds):
-        try:
-            link = os.readlink(fds + "/" + name)
-        except OSError:
-            continue
-        if link.startswith("socket:[") and link.endswith("]"):
-            held.add(int(link[8:-1]))
+    for name in os.listdir(f"/proc/{pid}/fd"):
+        try: link = os.readlink(f"/proc/{pid}/fd/{name}")
+        except OSError: continue
+        if link.startswith("socket:[") and link.endswith("]"): held.add(int(link[8:-1]))
     return held
-
-
 def mount_dev(path):
     real, best, best_len = os.path.realpath(os.path.dirname(path) or "."), None, -1
     with open("/proc/self/mountinfo") as f:
         for line in f:
             fields = line.split()
-            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
-            if (real == point or real.startswith(point.rstrip("/") + "/")) and len(point) >= best_len:
-                best, best_len = fields[2], len(point)
-    if best is None:
-        return None
-    major, minor = best.split(":")
-    return kernel_dev(int(major), int(minor))
-
-
+            pt = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+            if (real == pt or real.startswith(pt.rstrip("/") + "/")) and len(pt) >= best_len:
+                best, best_len = fields[2], len(pt)
+    if best is None: return None
+    maj, mn = best.split(":")
+    return kdev(int(maj), int(mn))
 def owned_by_diag(held, ino, devs):
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 4) as s:
         s.settimeout(2)
-        # unix_diag_req: AF_UNIX, every state, UDIAG_SHOW_VFS.
         req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, 0, 0x02, 0, 0)
-        # SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP.
         s.sendto(struct.pack("=IHHII", 16 + len(req), 20, 0x301, 1, 0) + req, (0, 0))
         found = False
         while True:
             data = s.recv(1 << 17)
-            if not data:
-                raise ValueError("netlink: no answer")
+            if not data: raise ValueError("netlink: no answer")
             off = 0
             while off + 16 <= len(data):
                 length, kind = struct.unpack_from("=IH", data, off)
-                if length < 16 or off + length > len(data):
-                    raise ValueError("netlink: bad message")
-                if kind == 3:  # NLMSG_DONE
-                    return found
-                if kind == 2:  # NLMSG_ERROR
+                if length < 16 or off + length > len(data): raise ValueError("netlink: bad message")
+                if kind == 3: return found
+                if kind == 2:
                     err = -struct.unpack_from("=i", data, off + 16)[0]
                     raise OSError(err, os.strerror(err))
                 if kind == 20 and length >= 32:
@@ -1232,16 +497,12 @@ def owned_by_diag(held, ino, devs):
                     at = off + 32
                     while at + 4 <= off + length:
                         alen, atype = struct.unpack_from("=HH", data, at)
-                        if alen < 4:
-                            break
-                        # UNIX_DIAG_VFS of a SOCK_STREAM socket in TCP_LISTEN.
+                        if alen < 4: break
                         if atype == 1 and alen >= 12 and utype == 1 and ustate == 10 and uino in held:
                             vino, vdev = struct.unpack_from("=II", data, at + 4)
                             found = found or (vino == ino & 0xFFFFFFFF and vdev in devs)
                         at += (alen + 3) & ~3
                 off += (length + 3) & ~3
-
-
 def listens_at_all(held):
     with open("/proc/net/unix") as f:
         next(f)
@@ -1250,60 +511,31 @@ def listens_at_all(held):
             if len(x) >= 7 and x[4] == "0001" and x[5] == "01" and int(x[3], 16) & 0x10000 and int(x[6]) in held:
                 return True
     return False
-
-
 def peer_pid(path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as c:
-        c.settimeout(1)
-        c.connect(path)
+        c.settimeout(1); c.connect(path)
         return struct.unpack("=iII", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-
-
 def main():
     pid, path = int(sys.argv[1]), sys.argv[2]
-    st = os.lstat(path)
-    held = held_sockets(pid)
-    if not stat.S_ISSOCK(st.st_mode) or not held:
-        return 1
-    devs = {kernel_dev(os.major(st.st_dev), os.minor(st.st_dev))}
+    st, held = os.lstat(path), held_sockets(pid)
+    if not stat.S_ISSOCK(st.st_mode) or not held: return 1
+    devs = {kdev(os.major(st.st_dev), os.minor(st.st_dev))}
     try:
         dev = mount_dev(path)
-    except (OSError, ValueError, IndexError):
-        dev = None
-    if dev is not None:
-        devs.add(dev)
-    try:
-        return 0 if owned_by_diag(held, st.st_ino, devs) else 1
+        if dev is not None: devs.add(dev)
+    except (OSError, ValueError, IndexError): pass
+    try: return 0 if owned_by_diag(held, st.st_ino, devs) else 1
     except OSError as e:
-        if e.errno not in UNAVAILABLE:
-            return 1
-    try:
-        return 0 if listens_at_all(held) and peer_pid(path) == pid else 1
-    except (OSError, ValueError, StopIteration, struct.error):
-        return 1
-
-
-try:
-    code = main()
-except BaseException:
-    code = 1
+        if e.errno not in UNAVAILABLE: return 1
+    try: return 0 if listens_at_all(held) and peer_pid(path) == pid else 1
+    except (OSError, ValueError, StopIteration, struct.error): return 1
+try: code = main()
+except BaseException: code = 1
 sys.exit(code)
 PY
 }
 
-# wait_for_unit_ready <unit> <timeout> http <address> <path> [<code>] | uds
-# <socket> <path>: wait at most <timeout> seconds for <unit> itself to
-# serve. systemd says it is active and running, with a main process; that
-# process holds a socket listening at the endpoint (/proc), so another
-# process answering on the port, or a socket file someone else bound, does
-# not count, nor does a front still retrying its bind; the endpoint answers
-# (any HTTP status, <code> alone, or a success over the socket), given the
-# time left, at most 2s; and after the answer the same main process still
-# runs and still listens. A unit failed, inactive, deactivating, not found
-# or masked fails at once: it exited (78 and 243 do not restart it), and
-# asking could start it again through its socket. Anything else
-# (activating, reloading, not listening yet) is waited for.
-wait_for_unit_ready() {
+wait_for_unit_ready() { # <unit> <timeout> <http|uds> <addr|sock> <path> [<code>]
   local unit=$1 timeout_secs=$2 kind=$3 where=$4 path=$5 code=${6-} probe_max=2 deadline left url=""
   local load active sub pid active2 sub2 pid2
   if ! command -v curl >/dev/null 2>&1; then
@@ -1340,66 +572,26 @@ wait_for_unit_ready() {
     sleep 0.2
   done
 }
-
-# unit_pid_listens http|uds <pid> <address|socket>
-unit_pid_listens() {
-  case $1 in
-  http) pid_listens_tcp "$2" "$3" ;;
-  *) pid_listens_uds "$2" "$3" ;;
-  esac
-}
-
-# front_answers http|uds <address|socket> <path> <url> <code> <max-time>
-front_answers() {
-  case $1 in
-  http) http_front_answers "$4" "$6" "$5" ;;
-  *) uds_front_answers "$2" "$3" "$6" ;;
-  esac
-}
-
-# wait_for_unit_http_ready <unit> <address> <path> <timeout> [<code>]
+unit_pid_listens() { [ "$1" = http ] && pid_listens_tcp "$2" "$3" || pid_listens_uds "$2" "$3"; }
+front_answers() { [ "$1" = http ] && http_front_answers "$4" "$6" "$5" || uds_front_answers "$2" "$3" "$6"; }
 wait_for_unit_http_ready() { wait_for_unit_ready "$1" "$4" http "$2" "$3" "${5-}"; }
-# wait_for_unit_uds_ready <unit> <socket> <path> <timeout>
 wait_for_unit_uds_ready() { wait_for_unit_ready "$1" "$4" uds "$2" "$3"; }
 
-# What systemd says of unit `$1`: `<LoadState> <ActiveState>` (`not-found
-# inactive` for a unit that was never installed). Fails when systemd cannot
-# be asked.
 unit_state() {
   local load active
   load=$(systemctl --user show --property=LoadState --value "$1") || return 1
   active=$(systemctl --user show --property=ActiveState --value "$1") || return 1
   printf '%s %s\n' "${load:-not-found}" "${active:-inactive}"
 }
-
-# Whether unit `$1` runs in any way: active, activating, deactivating or
-# reloading (`is-active` says yes to the first alone). One systemd cannot be
-# asked about counts as running.
 unit_running() {
   local state
   state=$(unit_state "$1") || return 0
-  case $state in
-  *" inactive" | *" failed") return 1 ;;
-  *) return 0 ;;
-  esac
+  case $state in *" inactive" | *" failed") return 1 ;; *) return 0 ;; esac
 }
-
-# Stop the units named, the ways systemd has to start one front (its
-# `.path` credential watcher, its `.socket`, its `.service`), in one call
-# (README.md, "Socket activation"), whatever state each is in: stopped
-# apart, or one left out because it was sampled inactive, a connection
-# queued on the socket or a credential written meanwhile would start (or
-# finish starting) the service again. A unit is left out only when systemd
-# has never heard of it and runs nothing under its name: the socket and
-# path units are optional, installed by hand. A unit systemd cannot be
-# asked about is named, so the stop says what is wrong.
 stop_together() {
   local unit state units=() absent=() masked=()
   for unit in "$@"; do
-    if ! state=$(unit_state "$unit"); then
-      units+=("$unit")
-      continue
-    fi
+    if ! state=$(unit_state "$unit"); then units+=("$unit"); continue; fi
     case $state in
     "not-found inactive" | "not-found failed") absent+=("$unit") ;;
     "masked inactive" | "masked failed") masked+=("$unit") ;;
@@ -1412,36 +604,18 @@ stop_together() {
   say "stopping ${units[*]}"
   systemctl --user stop "${units[@]}"
 }
-
-# Restart the optional unit `$1` (a credential watcher) where it is in use:
-# one never installed, or masked by the owner, is skipped and said. A
-# restart that fails otherwise, or systemd that cannot be asked, fails.
 restart_if_installed() {
   local state
   state=$(unit_state "$1") || return
   case $state in
-  "not-found inactive" | "not-found failed")
-    say "$1 is not installed (not restarted)"
-    return 0
-    ;;
-  "masked "*)
-    say "$1 is masked (not restarted)"
-    return 0
-    ;;
+  "not-found inactive" | "not-found failed") say "$1 is not installed (not restarted)"; return 0 ;;
+  "masked "*) say "$1 is masked (not restarted)"; return 0 ;;
   esac
   say "restarting $1"
   systemctl --user restart "$1"
 }
 
-# The pending rollback (go-uds -> legacy): written before the first unit a
-# switch stops (a cutover's first legacy front, a rollback's first Phase 2
-# unit) and removed only once the fronts of the mode switched to serve, so
-# a switch that fails between the two is finished by a legacy deploy, even
-# though Phase 2 is stopped by then.
-phase2_rollback_marker() {
-  printf '%s/phase2-rollback.pending\n' "$live"
-}
-
+phase2_rollback_marker() { printf '%s/phase2-rollback.pending\n' "$live"; }
 write_phase2_rollback_marker() {
   local marker
   marker=$(phase2_rollback_marker)
@@ -1457,19 +631,9 @@ stop_phase2_units_if_active() {
   [ ! -f "$(phase2_rollback_marker)" ] || phase2_stopped=1
   for u in spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service \
     spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do
-    if unit_running "$u"; then
-      phase2_stopped=1
-    fi
+    ! unit_running "$u" || phase2_stopped=1
   done
-  # A host that never ran Phase 2 (nothing running, no marker) leaves its
-  # legacy units as they are, an intentionally stopped one too.
-  # Each step returns its failure itself: no unit is stopped unless the
-  # marker is written, whether or not errexit holds where this is called.
-  if [ "$phase2_stopped" = 1 ]; then
-    write_phase2_rollback_marker || return
-  fi
-  # The Go edge with its credential watcher: an installed
-  # spawn-node-edge.path would start it again when Keep writes the token.
+  if [ "$phase2_stopped" = 1 ]; then write_phase2_rollback_marker || return; fi
   stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return
   for u in spawn-node-gw.service spawn-node-out.service; do
     if unit_running "$u"; then
@@ -1477,48 +641,32 @@ stop_phase2_units_if_active() {
       systemctl --user stop "$u" || return
     fi
   done
-  # The core with its socket: an enabled spawn-core.socket would start the
-  # core again this rollback stops.
   stop_together spawn-core.socket spawn-core.service || return
 }
 
-# The legacy fronts a rollback brings back, each one serving before the
-# next is started: spawn-serve (restarted by restart_legacy) answers HTTP,
-# then each service restarted here does, unless it is not installed (5);
-# any other failure, a masked service's included, fails the deploy. Then
-# each optional credential watcher is restarted where it is in use
-# (restart_if_installed).
+restart_legacy_front_if_installed() { # <unit> <env_file> <key> <default> <path> [<code>]
+  local unit=$1 rc=0 addr=""
+  systemctl --user restart "$unit" || rc=$?
+  case $rc in
+  0)
+    say "restarted legacy unit $unit"
+    read_unit_env_setting "$unit" "$2" "$3" "$4" addr
+    wait_for_unit_http_ready "$unit" "$addr" "$5" "$core_sock_timeout_secs" "${6-}" || return
+    ;;
+  5) say "legacy unit $unit is not installed (skipped on rollback)" ;;
+  *) return "$rc" ;;
+  esac
+}
 restart_legacy_rollback_units() {
-  local serve_addr gw_addr jev_addr rc
+  local serve_addr
   read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr
   wait_for_unit_http_ready spawn-serve.service "$serve_addr" / "$core_sock_timeout_secs" || return
-  rc=0
-  systemctl --user restart spawn-node-gateway.service || rc=$?
-  case $rc in
-  0)
-    say "restarted legacy unit spawn-node-gateway.service"
-    read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
-      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
-    wait_for_unit_http_ready spawn-node-gateway.service "$gw_addr" / "$core_sock_timeout_secs" || return
-    ;;
-  5) say "legacy unit spawn-node-gateway.service is not installed (skipped on rollback)" ;;
-  *) return "$rc" ;;
-  esac
-  rc=0
-  systemctl --user restart spawn-jev-relay.service || rc=$?
-  case $rc in
-  0)
-    say "restarted legacy unit spawn-jev-relay.service"
-    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr
-    wait_for_unit_http_ready spawn-jev-relay.service "$jev_addr" /healthz "$core_sock_timeout_secs" 200 || return
-    ;;
-  5) say "legacy unit spawn-jev-relay.service is not installed (skipped on rollback)" ;;
-  *) return "$rc" ;;
-  esac
+  restart_legacy_front_if_installed spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
+    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 / || return
+  restart_legacy_front_if_installed spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 /healthz 200 || return
   restart_if_installed spawn-node-gateway.path || return
   restart_if_installed spawn-jev-relay.path || return
 }
-
 restart_legacy() {
   stop_phase2_units_if_active || return
   systemctl --user restart spawn-loop spawn-integrate spawn-serve || return
@@ -1527,17 +675,11 @@ restart_legacy() {
     rm -f "$(phase2_rollback_marker)" || return
   fi
 }
-
-# The cutover (legacy -> go-uds). Each step returns its failure itself (it
-# may run where errexit does not hold): a step that fails stops the
-# cutover there, with the rollback marker kept once a legacy front may be
-# stopped, so the next legacy deploy brings the legacy fronts back.
 restart_go_uds() {
   local runtime_dir core_sock out_sock edge_addr gw_addr
   sync_node_edge_env || return
   runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   core_sock=${SPAWN_CORE_SOCK:-$runtime_dir/spawn/core.sock}
-  # The unit's own --out-sock (%t/spawn/out.sock).
   out_sock=$runtime_dir/spawn/out.sock
   say "phase2 cutover: starting spawn-core.service and waiting for it to answer on $core_sock (timeout ${core_sock_timeout_secs}s)"
   systemctl --user restart spawn-core.service || return
@@ -1549,32 +691,21 @@ restart_go_uds() {
     fi
     die "phase2 cutover aborted: spawn-core did not answer on core.sock ($core_sock) within ${core_sock_timeout_secs}s; legacy units were left untouched"
   fi
-  # From the first legacy front stopped until every Phase 2 front serves.
   write_phase2_rollback_marker || return
-  # Each legacy front with every way systemd has to start it (README.md,
-  # "Socket activation"): an active spawn-serve.socket or
-  # spawn-node-gateway.socket keeps its port, and spawn-node-gateway.path
-  # starts the gateway when Keep writes its URL, beside the Go fronts.
   stop_together spawn-serve.socket spawn-serve.service || return
   stop_together spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service || return
   stop_together spawn-jev-relay.path spawn-jev-relay.service || return
   systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service || return
-  # The Go edge's credential watcher, when installed, watches again (a
-  # rollback stopped it).
   restart_if_installed spawn-node-edge.path || return
   systemctl --user restart spawn-loop spawn-integrate || return
-  # Each Phase 2 front serving, not merely started.
   read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr
-  read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" \
-    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
+  read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
   wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-edge.service "$edge_addr" / "$core_sock_timeout_secs" || return
   wait_for_unit_http_ready spawn-node-gw.service "$gw_addr" / "$core_sock_timeout_secs" || return
   wait_for_unit_uds_ready spawn-node-out.service "$out_sock" /out/v1/health "$core_sock_timeout_secs" || return
-  # Phase 2 serves: the rollback left pending is moot.
   rm -f "$(phase2_rollback_marker)" || return
 }
-
 restart() {
   case $edge_mode in
   legacy) restart_legacy ;;
@@ -1582,10 +713,7 @@ restart() {
   *) die "invalid SPAWN_DEPLOY_EDGE_MODE '$edge_mode'" ;;
   esac
 }
-
-sync_units_for_deploy() {
-  SPAWN_DEPLOY_EDGE_MODE="$edge_mode" bash "$repo/deploy/sync-units.sh" --apply "$1"
-}
+sync_units_for_deploy() { SPAWN_DEPLOY_EDGE_MODE="$edge_mode" bash "$repo/deploy/sync-units.sh" --apply "$1"; }
 
 validate_edge_mode
 if [ "${1-}" = --check-phase2-cutover ]; then
@@ -1594,24 +722,19 @@ if [ "${1-}" = --check-phase2-cutover ]; then
   check_phase2_cutover "${1-}" || exit 1
   exit 0
 fi
-if [ "${BASH_SOURCE[0]}" != "$0" ]; then
-  return 0
-fi
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
-# The drain's bound (header, "Draining"), checked before anything is done.
 [[ $drain_secs =~ ^[1-9][0-9]*$ ]] && [ "${#drain_secs}" -le 5 ] && [ "$drain_secs" -le 86400 ] ||
-  die "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400, not '$drain_secs'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
-# The mirror's bound (header, "The mirror"), checked as early.
+  die "SPAWN_DEPLOY_DRAIN_SECS must be a whole number of seconds from 1 to 86400, not '$drain_secs'; \
+nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
 [[ $mirror_secs =~ ^[1-9][0-9]?$ ]] && [ "$mirror_secs" -le 60 ] ||
-  die "SPAWN_DEPLOY_MIRROR_SECS must be a whole number of seconds from 1 to 60, not '$mirror_secs'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
+  die "SPAWN_DEPLOY_MIRROR_SECS must be a whole number of seconds from 1 to 60, not '$mirror_secs'; \
+nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
 
-# One deploy at a time: two would share the export directory, the pending
-# record and the services. The lock is released when this process exits.
 [ -d "$live" ] || die "no live directory $live"
 exec 9>>"$live/deploy.lock"
 flock -n 9 || die "another deploy holds $live/deploy.lock"
 locked=1
-# The deploy's last error, for its deploy.finished (header, "How it ended").
 last_error=""
 die() {
   last_error=$*
@@ -1619,20 +742,6 @@ die() {
   exit 1
 }
 
-# check_env_file <file>: every line of spawn.env is one that systemd's
-# EnvironmentFile (the units) and this deploy's shell (`. spawn.env`) read
-# alike, so the units run with what the deploy saw. Accepted: a blank line;
-# a `#` comment (indented too) that does not end in `\` (systemd continues
-# such a comment onto the next line, the shell does not); and NAME=value at
-# the start of the line, whose value is empty, '...' with no ' inside,
-# "..." with no $, `, " or \ inside, or unquoted with no whitespace and none
-# of $ ` ; & | ( ) < > " ' \ ~ (each of which the shell expands, splits or
-# runs, where systemd takes it as text). Refused besides: a line ending in a
-# CR (systemd drops it, the shell keeps it in the value) and an
-# `export NAME=value` line (systemd does not take it as NAME). A refusal
-# names the file, the line number and why, never a byte of the line: its
-# name or value may be a secret. It comes before the exit handler, so it
-# leaves an owner's hold held, and says so.
 check_env_file() {
   local file=$1 line number=0 name value why
   local hold="Nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
@@ -1652,8 +761,7 @@ check_env_file() {
     elif [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
       name=${line%%=*}
       value=${line#"$name="}
-      if [[ -z $value ]]; then
-        continue
+      if [[ -z $value ]]; then continue
       elif [[ $value == \'* ]]; then
         [[ $value =~ ^\'[^\']*\'$ ]] && continue
         why="a value that opens a single quote but is not one '...' with no ' inside"
@@ -1662,21 +770,15 @@ check_env_file() {
         why="a value that opens a double quote but is not one \"...\" with no \$, backquote, \" or backslash inside"
       elif [[ $value == *[[:space:]\$\`\;\&\|\(\)\<\>\"\'\\~]* ]]; then
         why="an unquoted value with whitespace or one of \$ backquote ; & | ( ) < > \" ' backslash ~, which a shell reads otherwise than systemd's EnvironmentFile; quote the value with '...'"
-      else
-        continue
-      fi
+      else continue; fi
     else
       why="not NAME=value, a # comment or a blank line, so systemd's EnvironmentFile and this deploy's shell may read it differently"
     fi
     die "$file:$number: $why. $hold"
   done <"$file"
-  return 0
 }
 check_env_file "$live/spawn.env"
 
-# release_hold: end the owner's hold on the missions repo, if one is active
-# (deploy/hold.sh). Never fails: a release that cannot run is said, and the
-# hold then expires on its own. Its own environment, so it runs on any exit.
 release_hold() {
   local released hold
   if released=$(set -a && . "$live/spawn.env" && set +a &&
@@ -1692,18 +794,10 @@ release_hold() {
   return 0
 }
 
-# publish_mirror: the deployed main to the mirror, if one is set (header,
-# "The mirror"). A plain push from the missions repo, never forced: a mirror
-# whose main HEAD does not contain refuses it. Never fails, and never waits
-# past $mirror_secs: the push and, after a refusal, the question what the
-# mirror's main is share that bound. Whatever goes wrong is one line.
 publish_mirror() {
   [ -n "${mirror-}" ] || return 0
   local shown out code=0 theirs="" left start=$SECONDS
-  # A URL's user stays out of the deploy's output (one with a password was
-  # refused at the start: mirror_credential).
   shown=$(printf '%s' "$mirror" | sed -E 's#^([A-Za-z0-9+.-]+://)[^/]*@#\1#') || shown="(SPAWN_DEPLOY_MIRROR)"
-  # --no-follow-tags: main and nothing else, whatever push.followTags says.
   out=$(LC_ALL=C GIT_TERMINAL_PROMPT=0 timeout --kill-after=5 "$mirror_secs" \
     git --git-dir="$missions" push -q --no-follow-tags "$mirror" "$head:refs/heads/main" 2>&1 </dev/null) || code=$?
   case $code in
@@ -1714,7 +808,6 @@ publish_mirror() {
     ;;
   *)
     if [[ $out == *"[rejected]"* ]]; then
-      # git's own refusal of a push that is no fast-forward.
       left=$((mirror_secs - (SECONDS - start)))
       [ "$left" -ge 1 ] && theirs=$(GIT_TERMINAL_PROMPT=0 timeout --kill-after=5 "$left" \
         git --git-dir="$missions" ls-remote "$mirror" refs/heads/main 2>/dev/null </dev/null | cut -f1) || theirs=""
@@ -1729,22 +822,12 @@ publish_mirror() {
   return 0
 }
 
-# Every exit from here on: the export goes; after a failure with the
-# integrator stopped, a pending deploy is completed and the services
-# restart; then the owner's hold on the missions repo is released; last,
-# after a deploy that succeeded, its main is published to the mirror.
 export_dir=${TMPDIR:-/tmp}/spawn-deploy-export-$(id -u)
-stopped=0
-completing_at_start=0
-# Set only after controller.sh activate returns: the build->activate pin
-# marker (named with this deploy's PID) is removed by activate itself on
-# success; on_exit removes it when the deploy aborts in the build->activate
-# window so no stale live-looking pin outlives this process (Codex R4 P1 #1).
-controller_activated=0
+stopped=0 completing_at_start=0 controller_activated=0
 on_exit() {
   local status=$?
-  rm -rf "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
-  [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
+  rm_tree "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
+  [ -z "${cutover_dir-}" ] || rm_tree "$cutover_dir"
   if [ "$controller_activated" != 1 ] && [ -n "${controller_dir-}" ]; then
     rm -f -- "$(dirname "$controller_dir")/.pins/$(basename "$controller_dir").$$" 2>/dev/null || true
   fi
@@ -1759,25 +842,16 @@ on_exit() {
   fi
   release_hold
   record_finished "$status"
-  # "|| true": nothing in it can become the deploy's status.
   [ "$status" -ne 0 ] || publish_mirror || true
 }
-
-# record_finished <status>: how this deploy ended, one deploy.finished
-# (header, "How it ended"). Never fails: a record that cannot be written is
-# said. Its own environment, so it runs on any exit.
 record_finished() {
   [ "${locked-}" = 1 ] || return 0
   local ok=true reason="" commit out
   commit=${head:-$(git rev-parse HEAD 2>/dev/null)} || commit=""
-  [[ $commit =~ ^[0-9a-f]{40}$ ]] || {
-    printf 'deploy: no commit to record how the deploy ended\n' >&2
-    return 0
-  }
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || { printf 'deploy: no commit to record how the deploy ended\n' >&2; return 0; }
   if [ "$1" -ne 0 ]; then
     ok=false
-    reason=${last_error:-exit $1}
-    reason=$(printf '%s' "$reason" | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g' | head -c 500)
+    reason=$(printf '%s' "${last_error:-exit $1}" | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g' | head -c 500)
   fi
   if ! out=$(set -a && . "$live/spawn.env" && set +a &&
     "$live/bin/spawn" mission deployed --head "$commit" --ok "$ok" \
@@ -1799,11 +873,8 @@ fi
 verdict_file=$1
 [ -n "$on_main" ] || [ -f "$verdict_file" ] || die "no ${landed:+outcome}${landed:-verdict} file $verdict_file"
 field() { jq -er --arg name "$1" '.[$name] // empty | strings' "$verdict_file"; }
-# outcome_field <name>: a field of the outcome record of a --landed file.
 outcome_field() { jq -er --arg name "$1" '.outcome[$name] // empty | strings' "$verdict_file"; }
 
-# The disk guard: a build that fills the disk takes the live fleet's
-# database and logs down with it.
 mkdir -p "$target"
 for dir in "${TMPDIR:-/tmp}" "$target"; do
   free=$(df -P -BG "$dir" | awk 'NR == 2 { sub("G", "", $4); print $4 }')
@@ -1811,8 +882,6 @@ for dir in "${TMPDIR:-/tmp}" "$target"; do
     die "$dir has ${free} GB free, the deploy needs $min_free_gb (SPAWN_DEPLOY_MIN_FREE_GB): free some space first"
 done
 
-# The mirror (header, "The mirror") and edge mode: the environment's value,
-# an empty one too, before spawn.env's.
 mirror_env=${SPAWN_DEPLOY_MIRROR+set} mirror=${SPAWN_DEPLOY_MIRROR-}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set} edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 set -a
@@ -1827,10 +896,6 @@ if [ "$edge_mode" = go-uds ]; then
     die "phase2 cutover precheck failed before backup; nothing was deployed and no service was touched"
 fi
 
-# mirror_credential <url>: the URL carries a credential (header, "The
-# mirror"): an http(s) URL with any user part, any other <scheme>:// URL
-# with a user:password. A transport prefix (<helper>::) is looked through;
-# a path, and scp's git@host:path, carry none.
 mirror_credential() {
   local url=$1 scheme authority
   while [[ $url =~ ^[A-Za-z0-9+.-]+::(.*)$ ]]; do url=${BASH_REMATCH[1]}; done
@@ -1840,15 +905,10 @@ mirror_credential() {
   case $scheme in http | https) return 0 ;; esac
   [[ ${authority%@*} == *:* ]]
 }
-# The mirror is refused when it carries one, before anything is done. The
-# text first, so such a URL is never an argument, not even here; then what
-# git would push to: the remote's URLs when it names a remote of the
-# missions repo (as git rewrites them), else the URL under every
-# url.<base>.insteadOf and pushInsteadOf whose prefix it starts with (git
-# takes the longest; any one that would add a credential refuses). Nothing
-# here prints a URL.
 if [ -n "$mirror" ]; then
-  mirror_fix="put the credential in a credential helper (gh auth setup-git) or use a deploy key over ssh, never in the URL (git passes a URL to its helpers as an argument, readable in /proc by every process on this host); SPAWN_DEPLOY_MIRROR= (empty) in the environment deploys without the mirror"
+  mirror_fix="put the credential in a credential helper (gh auth setup-git) or use a deploy key over ssh, never in the URL"
+  mirror_fix="$mirror_fix (git passes a URL to its helpers as an argument, readable in /proc by every process on this host);"
+  mirror_fix="$mirror_fix SPAWN_DEPLOY_MIRROR= (empty) in the environment deploys without the mirror"
   case $mirror in -*) die "SPAWN_DEPLOY_MIRROR starts with '-': name a URL or a remote of $missions" ;; esac
   ! mirror_credential "$mirror" ||
     die "SPAWN_DEPLOY_MIRROR is a URL that carries a credential (not printed); nothing was deployed: $mirror_fix"
@@ -1860,29 +920,14 @@ if [ -n "$mirror" ]; then
       done) || mirror_urls=""
   while IFS= read -r mirror_url; do
     ! mirror_credential "$mirror_url" ||
-      die "the mirror $mirror (SPAWN_DEPLOY_MIRROR) is pushed to a URL that carries a credential (not printed; see remote.*.url, remote.*.pushurl and url.*.insteadOf in git's configuration); nothing was deployed: $mirror_fix"
+      die "the mirror $mirror (SPAWN_DEPLOY_MIRROR) is pushed to a URL that carries a credential \
+(not printed; see remote.*.url, remote.*.pushurl and url.*.insteadOf in git's configuration); nothing was deployed: $mirror_fix"
   done <<<"$mirror_urls"
 fi
 
-# units_supported: the installed binary runs its gates in systemd user units
-# of their own (gate v2 step 2; its startup line names them, read from the
-# file, nothing is run to ask), so stopping the integrator stops no gate:
-# the next one adopts them.
-units_supported() {
-  LC_ALL=C grep -aqF 'gates run in systemd user units (spawn-gate-*)' "$live/bin/spawn" 2>/dev/null
-}
+units_supported() { LC_ALL=C grep -aqF 'gates run in systemd user units (spawn-gate-*)' "$live/bin/spawn" 2>/dev/null; }
+drain_supported() { LC_ALL=C grep -aqE 'usage: spawn integrate [][a-z<> |-]*--drain' "$live/bin/spawn" 2>/dev/null; }
 
-# drain_supported: the installed binary has `spawn integrate --drain` (its
-# usage line names it). Read from the file: a binary without it must never
-# be run with --drain or sent SIGUSR1, whose default action ends a process.
-drain_supported() {
-  LC_ALL=C grep -aqE 'usage: spawn integrate [][a-z<> |-]*--drain' "$live/bin/spawn" 2>/dev/null
-}
-
-# stop_integrator [now]: stop the unit at once when its binary runs gates in
-# units of their own (they keep running, and the next integrator adopts
-# them); else drain it when its binary can (header, "Draining"), then stop
-# it; `now`: no drain, whatever the binary can. Its status is the stop's.
 stop_integrator() {
   local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short=""
   if ! systemctl --user is-active --quiet spawn-integrate; then
@@ -1892,7 +937,6 @@ stop_integrator() {
   elif [ "${1-}" = now ]; then
     say "stopping the integrator without a drain (main must not move past the pending deploy during one); its running gates are lost"
   elif drain_supported; then
-    # The integrator's own bound, as its unit read it from spawn.env.
     if ! [[ $own =~ ^[1-9][0-9]{0,4}$ ]]; then
       short="the integrator's own bound (SPAWN_INTEGRATE_DRAIN_SECS) is '$own', not a bound the running integrator started with"
     elif [ "$own" -lt "$drain_secs" ]; then
@@ -1919,9 +963,6 @@ stop_integrator() {
   systemctl --user stop spawn-integrate
 }
 
-# complete_pending: finish a deploy that pushed main but did not record
-# `spawn mission moved` (it died in between). Run with the integrator
-# stopped. $pending holds "<main it replaced> <deployed head>".
 complete_pending() {
   [ -f "$pending" ] || return 0
   local from to main moved
@@ -1935,7 +976,6 @@ complete_pending() {
     rm -f "$pending"
     say "completed the pending deploy: main $from -> $to; $(printf '%s' "$moved" | jq -r '.missions') mission(s) took it as baseline"
   elif [ "$main" = "$from" ]; then
-    # It died before its push landed: nothing to record.
     rm -f "$pending"
     say "the pending deploy of $to never moved main (still $from); dropped it"
   else
@@ -1943,10 +983,7 @@ complete_pending() {
   fi
 }
 
-# The tasks the landing cutover reads (header, "The landing cutover"):
-# `landing`, with no accepted verdict on their candidate that names its
-# project. Kept as one heredoc: integrate/database_tests.rs runs this very
-# text against a database.
+# Kept as one heredoc: crates/spawn-cli/src/integrate/database_tests.rs executes this SQL directly.
 landing_cutover_sql=$(cat <<'CUTOVER_SQL'
 select t.id, m.sources ->> 0, t.candidate
   from mission_tasks t join mission_missions m on m.id = t.mission_id
@@ -1963,15 +1000,6 @@ select t.id, m.sources ->> 0, t.candidate
 CUTOVER_SQL
 )
 
-# remote_main_holds <source> <commit>: whether <commit> is in the history of
-# the refs/heads/main of a <source> this host cannot read as a directory
-# (R4): main is fetched into a scratch bare repository (commits and trees
-# only, where the server filters) and its commits are listed. Membership,
-# not `merge-base --is-ancestor`, which exits 128 for a commit the source
-# never received (a candidate not pushed yet) just as for a failure.
-# 0: under main; 1: not in main's history; 2: main could not be fetched or
-# listed, so nothing is known. The scratch directory is removed on every
-# return, and by on_exit if the deploy dies inside.
 cutover_dir=""
 remote_main_holds() {
   local source=$1 commit=$2 status=2 found=0
@@ -1981,20 +1009,13 @@ remote_main_holds() {
       git -C "$cutover_dir/main.git" fetch -q --no-tags -- "$source" refs/heads/main </dev/null; } &&
     git -C "$cutover_dir/main.git" rev-list FETCH_HEAD >"$cutover_dir/history"; then
     grep -Fxq -- "$commit" "$cutover_dir/history" || found=$?
-    case $found in
-      0) status=0 ;;
-      1) status=1 ;;
-    esac
+    case $found in 0) status=0 ;; 1) status=1 ;; esac
   fi
-  rm -rf "$cutover_dir"
+  rm_tree "$cutover_dir"
   cutover_dir=""
   return "$status"
 }
 
-# check_landing_cutover: stop the deploy while a landing the running binary
-# pushed under an acceptance without its project is not recorded yet
-# (header, "The landing cutover"). Run with the integrator stopped and the
-# schema migrated, before the install.
 check_landing_cutover() {
   local rows task source candidate main held
   rows=$(with_db "$SPAWN_DATABASE_URL" env PGOPTIONS='-c default_transaction_read_only=on' \
@@ -2011,52 +1032,38 @@ check_landing_cutover() {
       held=0
       git --git-dir="$source" merge-base --is-ancestor "$candidate" "$main" 2>/dev/null || held=$?
     elif [ -n "$main" ]; then
-      # A remote source: main fetched here, never skipped (R4). What cannot
-      # be read stops the deploy rather than passing as "not landed".
       held=0
       remote_main_holds "$source" "$candidate" || held=$?
       [ "$held" -ne 2 ] ||
         die "task $task is landing on $source, whose main $main could not be fetched to tell whether its candidate $candidate is already on it, for the landing cutover (#363); nothing was installed"
     fi
     if [ "$held" -eq 0 ]; then
-      die "task $task is landing on $source with its candidate $candidate on main already, pushed under an acceptance without its project (from before #363) and not recorded yet: nothing was installed; the services restart on the running binary, which records it at its next pass; then deploy again"
+      die "task $task is landing on $source with its candidate $candidate on main already, \
+pushed under an acceptance without its project (from before #363) and not recorded yet: \
+nothing was installed; the services restart on the running binary, which records it at its next pass; then deploy again"
     fi
   done <<<"$rows"
 }
 
-# install_build: the staged binaries and UI become the live ones. The copies
-# they replace become spawn.prev, spawn-hc.prev, spawn-node-gateway.prev and
-# web.prev, unless the live copy already is this build (a deploy run again):
-# then the rollback copies stay. First installs of spawn-hc or the node
-# gateway have nothing to keep. A gateway binary that changed sets
-# gateway_changed (its restart, step 8).
 gateway_changed=0
+install_staged_bin() { # <name> [mark_gw]
+  local p=$live/bin/$1
+  if [ -f "$p" ] && cmp -s "$p.staged" "$p"; then
+    rm -f "$p.staged"
+    return 0
+  fi
+  [ ! -f "$p" ] || cp "$p" "$p.prev"
+  mv "$p.staged" "$p"
+  [ "${2-}" != gw ] || gateway_changed=1
+}
 install_build() {
-  if cmp -s "$live/bin/spawn.staged" "$live/bin/spawn"; then
-    rm -f "$live/bin/spawn.staged"
-  else
-    cp "$live/bin/spawn" "$live/bin/spawn.prev"
-    mv "$live/bin/spawn.staged" "$live/bin/spawn"
-  fi
-  if [ -f "$live/bin/spawn-hc" ] &&
-    cmp -s "$live/bin/spawn-hc.staged" "$live/bin/spawn-hc"; then
-    rm -f "$live/bin/spawn-hc.staged"
-  else
-    [ ! -f "$live/bin/spawn-hc" ] || cp "$live/bin/spawn-hc" "$live/bin/spawn-hc.prev"
-    mv "$live/bin/spawn-hc.staged" "$live/bin/spawn-hc"
-  fi
-  if [ -f "$live/bin/spawn-node-gateway" ] &&
-    cmp -s "$live/bin/spawn-node-gateway.staged" "$live/bin/spawn-node-gateway"; then
-    rm -f "$live/bin/spawn-node-gateway.staged"
-  else
-    [ ! -f "$live/bin/spawn-node-gateway" ] || cp "$live/bin/spawn-node-gateway" "$live/bin/spawn-node-gateway.prev"
-    mv "$live/bin/spawn-node-gateway.staged" "$live/bin/spawn-node-gateway"
-    gateway_changed=1
-  fi
+  install_staged_bin spawn
+  install_staged_bin spawn-hc
+  install_staged_bin spawn-node-gateway gw
   if [ -d "$live/web" ] && diff -rq "$live/web.staged" "$live/web" >/dev/null; then
-    rm -rf "$live/web.staged"
+    rm_tree "$live/web.staged"
   else
-    rm -rf "$live/web.prev"
+    rm_tree "$live/web.prev"
     [ ! -d "$live/web" ] || mv "$live/web" "$live/web.prev"
     mv "$live/web.staged" "$live/web"
   fi
@@ -2076,7 +1083,6 @@ fi
 head=$(git rev-parse HEAD)
 old=$(git --git-dir="$missions" rev-parse main)
 if [ -n "$on_main" ]; then
-  # Main as a gate accepted it (see the header, --main): the store says so.
   [ "$old" = "$head" ] || die "the missions main is $old, not HEAD $head: --main deploys the missions main itself"
   main_landing=$(set -a && . "$live/spawn.env" && set +a &&
     "$live/bin/spawn" mission landing --source "$missions") ||
@@ -2086,9 +1092,10 @@ if [ -n "$on_main" ]; then
   landing_record=$(printf '%s' "$main_landing" | jq -r '.landing.record // empty')
   [ -n "$landing_record" ] ||
     die "no gate-accepted landing of $head on $missions in the store (a task.landed, or a source.moved with verdict accepted): deploy it with a verdict file"
-  say "HEAD $head is main, landed by $landing_record (event $(printf '%s' "$main_landing" | jq -r '.landing.event'), $(printf '%s' "$main_landing" | jq -r 'if .landing.task != null then "task \(.landing.task)" else "request \(.landing.request)" end')): no push, no move to record"
+  landing_ev=$(printf '%s' "$main_landing" | jq -r '.landing.event')
+  landing_ref=$(printf '%s' "$main_landing" | jq -r 'if .landing.task != null then "task \(.landing.task)" else "request \(.landing.request)" end')
+  say "HEAD $head is main, landed by $landing_record (event $landing_ev, $landing_ref): no push, no move to record"
 elif [ -n "$landed" ]; then
-  # The owner's gated push landed HEAD (see the header): main moved already.
   state=$(field state) || die "$verdict_file holds no push state"
   [ "$state" = applied ] || die "the owner's push is $state, not applied"
   [ "$(outcome_field type)" = source.moved ] || die "$verdict_file's outcome is no source.moved"
@@ -2111,11 +1118,7 @@ else
   [ "$base" = "$old" ] || die "the verdict judged against $base, the missions main is $old: run the gate again"
 fi
 git cat-file -e "$old^{commit}" 2>/dev/null || git fetch -q "$missions" main
-git merge-base --is-ancestor "$old" "$head" ||
-  die "HEAD does not contain the missions main $old: merge it first"
-# The UI build runs the tools in the checkout's web/node_modules. A commit
-# that tracks files under a node_modules/ would put its own in their place
-# (git overwrites ignored files on checkout), so such a commit is refused.
+git merge-base --is-ancestor "$old" "$head" || die "HEAD does not contain the missions main $old: merge it first"
 tracked_modules=$(git ls-tree -r --name-only "$head" | grep -E '(^|/)node_modules/' | head -n 3) || true
 [ -z "$tracked_modules" ] ||
   die "HEAD tracks files under node_modules/ ($(printf '%s' "$tracked_modules" | tr '\n' ' ')...): remove them from the commit"
@@ -2124,76 +1127,28 @@ dump=$live/backups/spawn-$(date +%Y%m%d-%H%M%S).dump
 with_db "$SPAWN_DATABASE_URL" pg_dump -Fc -f "$dump"
 say "backup $dump ($(stat -c %s "$dump") bytes)"
 
-# The build: an export of HEAD (untracked and ignored files in the checkout
-# stay out), with fresh mtimes so cargo never takes an older build in the
-# persistent target directory for this commit's, in the sandbox.
-rm -rf "$export_dir"
+rm_tree "$export_dir"
 mkdir -m 700 "$export_dir"
 git archive "$head" | tar -x -m -C "$export_dir"
-node_modules=$(readlink -f "$repo/web/node_modules") ||
-  die "no web/node_modules in $repo: install the UI's dependencies"
+node_modules=$(readlink -f "$repo/web/node_modules") || die "no web/node_modules in $repo: install the UI's dependencies"
 [ -d "$node_modules" ] || die "no web/node_modules in $repo: install the UI's dependencies"
 ln -s "$node_modules" "$export_dir/web/node_modules"
-# The controller for HEAD (deploy/controller.sh) is built only after the
-# standalone spawn-gate has been fetched and verified: its build takes the
-# gate binary as the optional fifth argument and installs bin/spawn-gate. It is
-# made current with the switch after install. The build refuses a
-# node_modules installed from another lockfile than HEAD's.
 sandbox_rw "$export_dir" "$target"
 sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"
-# R2 P1#7: stamp the deployed commit's short SHA into every built binary.
-# The build is a `git archive` export with no `.git`, and spawn-core has no
-# build script (the gate's NoBuildTimeCode invariant forbids one); the SHA
-# reaches the binaries because `server_error::build_sha` and the hardware
-# card read `SPAWN_BUILD_SHA` directly through `option_env!` at compile
-# time. The server-error records and alert text carry this SHA as
-# `build_sha`; a runtime `SPAWN_BUILD_SHA` still overrides it.
 sandbox_env SPAWN_BUILD_SHA "$(git rev-parse --short=12 "$head")"
-# A target-less `cargo fetch --locked` downloads every platform's crates (the
-# host release build fetches only the host target's): listenfd pulls uuid and
-# winapi only under cfg(windows), so the gate's offline
-# `cargo tree --target all` (crates/spawn-postgres/tests/env_boundary_guard.rs)
-# fails on a crate another target needs. This runs on the host, not in
-# sandbox_run: that sandbox unshares the network, forces CARGO_NET_OFFLINE=true
-# and binds the real registry read-only, so a fetch inside it could not
-# download; it populates the same CARGO_HOME the sandbox below binds.
 say "fetching every target's crates (cargo fetch --locked)"
-( cd "$export_dir" && cargo fetch --locked -q )
+(cd "$export_dir" && cargo fetch --locked -q)
 sandbox_run "$export_dir" cargo build --release -q
-# The UI is built from the same commit and served from the live directory,
-# so edits in the checkout never reach the served UI before a deploy. Vite
-# loads its config without writing it into node_modules (read-only here),
-# and only the protected vite.config.ts: named explicitly, so a
-# vite.config.js or .mjs in the tree is never looked for (its postcss
-# config is inline for the same reason).
-# ADR-003 Finding 7: the Rust-to-web contract test runs on this build path
-# too, not only in the owner gate (rsi/scenarios/check-web.sh runs the
-# whole web suite). It pins the live-topic graph against the Rust event
-# names, control-record kinds and board reads; a drift that passes tsc and
-# Vite fails the deploy here. Node strips the test's types itself
-# (Node 22.23+, the same requirement check-web.sh documents).
 sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts &&
   ./node_modules/.bin/tsc --noEmit &&
   ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn --outDir "$1" --emptyOutDir' \
   sh "$export_dir/web-dist"
-# Staged, not installed: the live binary and UI change only once every
-# step before the push has passed (init-db runs the staged binary).
 cp "$target/release/spawn" "$live/bin/spawn.staged"
 cp "$target/release/spawn-hc" "$live/bin/spawn-hc.staged"
 cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
-# Resolve the owner-pinned standalone gate set on the host, outside the build
-# sandbox's network namespace. Each slot is installed through the private
-# 0700 staging directory into a stable destination and then re-verified
-# byte-for-byte against deploy/gate/pin-manifest.json. The controller
-# consumes only these staged copies, never a shared-cache pathname that could
-# be swapped mid-build. The three slots are:
-#   * spawn-gate                — legacy host-native slot (auto platform);
-#   * spawn-gate-linux-x86_64   — explicit pinned x86_64 asset;
-#   * spawn-gate-linux-aarch64  — explicit pinned aarch64 asset.
-# An explicit --platform strictly resolves that architecture's pin and ignores
-# any host SPAWN_GATE_BIN override, so the cross-arch slots can never be
-# accidentally fed the controller host's native binary.
+
+# Stage and re-verify all 3 pinned spawn-gate slots (tested literally by deploy/test-deploy.sh).
 gate_stage_dir=$export_dir/.gate-stage
 mkdir -m 0700 "$gate_stage_dir" || die "cannot create the private gate staging directory"
 gate_fetcher=$repo/scripts/rsi/gate-fetch.sh
@@ -2215,51 +1170,25 @@ gate_arm_bin=$("$gate_fetcher" --platform linux-aarch64 --install-to spawn-gate 
 [ "$gate_arm_bin" = "$gate_arm_staged" ] || die "gate-fetch staged an unexpected linux-aarch64 path: $gate_arm_bin"
 "$gate_fetcher" --platform linux-aarch64 --verify-file spawn-gate "$gate_arm_staged" ||
   die "the staged spawn-gate-linux-aarch64 does not match the protected release size and SHA-256"
-# Publish the controller generation BEFORE stopping the integrator. build
-# only writes a fresh read-only generation directory (the primary
-# spawn-<head> carrying all three gate slots for a first gated build, or a
-# content-addressed spawn-<head>-<gate8> generation for a same-commit
-# rebuild) and prints its path; it never renames or mutates the directory
-# the live spawn symlink points at, so gates and the integrator keep
-# running on the old generation until the cutover activate below flips the
-# pointer with one atomic symlink rename (Codex R3 P1 #2). The legacy gate
-# stays the fifth positional (its sha8 is the legacy-only generation suffix
-# contract); the two platform slots travel as the new flags.
-# SPAWN_CONTROLLER_PIN_PID stamps the build->activate pin markers with this
-# long-lived deploy PID: a concurrent gc keeps the published generation
-# until the activate below clears the markers (Codex R4 P1 #1).
-# SPAWN_BIN is HEAD's own spawn, which build's baseline smoke runs
-# check-features.sh with (issue #677); activate below runs it installed.
+
 controller_dir=$(SPAWN_BIN=$live/bin/spawn.staged SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
   "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" \
-  --gate-linux-x86_64 "$gate_x86_staged" \
-  --gate-linux-aarch64 "$gate_arm_staged")
+  --gate-linux-x86_64 "$gate_x86_staged" --gate-linux-aarch64 "$gate_arm_staged")
 [ -n "$controller_dir" ] && [ -f "$controller_dir/.controller" ] ||
   die "controller build did not print a built controller directory"
-rm -rf "$live/web.staged"
+rm_tree "$live/web.staged"
 cp -r "$export_dir/web-dist" "$live/web.staged"
 
-# From here on, a failure must not leave the integrator stopped (on_exit).
 stopped=1
 stop_integrator
-# The integrator may have landed between the check above and its stop.
 [ "$(git --git-dir="$missions" rev-parse main)" = "$old" ] ||
   die "the missions main moved during the deploy: run the gate on the new main and deploy again"
 "$live/bin/spawn.staged" init-db >/dev/null
 check_landing_cutover
 install_build
-# What the integrator (restarted below) and the maintenance timer read: the
-# gate, the scenarios, the backlog. The pointer flips to the generation the
-# pre-stop build published, with the atomic activate symlink swap, while the
-# integrator is stopped, so no gate of this host runs across it. activate
-# also runs the generation-aware cleanup (the previous target becomes
-# spawn.prev and is retained). The same deploy PID owns the pin markers the
-# build wrote; activate clears that generation's markers after the swap.
 SPAWN_BIN=$live/bin/spawn SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" activate spawn "$controller_dir"
 controller_activated=1
 if [ "$old" != "$head" ]; then
-  # Written before the push, removed once the missions took the new main:
-  # a deploy that dies in between is completed by on_exit or the next deploy.
   printf '%s %s\n' "$old" "$head" >"$pending.tmp"
   mv "$pending.tmp" "$pending"
   git push -q "$missions" "$head:refs/heads/main"
@@ -2267,8 +1196,7 @@ if [ "$old" != "$head" ]; then
   rm -f "$pending"
   say "main $old -> $head; $(printf '%s' "$moved" | jq -r '.missions') mission(s) took it as baseline"
 fi
-# The units (step 7), from the controller just switched to HEAD's, before
-# the services restart on them.
+
 if [ "$edge_mode" = go-uds ]; then
   check_phase2_cutover "$live/controllers/spawn/deploy/systemd" ||
     die "the deploy is live at $head, but deployed Phase 2 units failed cutover precheck"
@@ -2282,29 +1210,6 @@ restart
 stopped=0
 say "restarted; live at $head"
 
-# warm_base_cache: the gate's base phase for the new main, run now in the
-# background (scripts/rsi/gate.sh --base-only), so the next gates judged
-# against it (the integrator's, the owner's) take their base results from
-# the cache instead of 30-60 minutes of base runs. The same key those gates
-# compute: the controller's gate and scenarios, and the integrator's own
-# gate environment (the variables crates/spawn-cli/src/gate/env.rs passes the gate), from the file
-# the running integrator writes at its start ($SPAWN_GATE_ENV_FILE in its
-# unit, ~/.config/spawn/gate-env, 0600, /proc/<pid>/environ's format with
-# its pid first; the integrator is not dumpable, so its environ is not
-# readable), and never from a command line, as its database URL must not
-# be. A file whose pid is not the integrator's running MainPID (an older
-# integrator's, or one not written yet after the restart above) is waited
-# for up to 30 s, then the cache is not warmed. With a server of the gate's own
-# (SPAWN_GATE_PG_IMAGE or SPAWN_GATE_PG_BIN) it does not get the shared
-# SPAWN_TEST_DATABASE_URL; without one it gets it only when its server is
-# not the owner's (by text; the integrator also asks the servers), and its
-# base runs share that server with whatever else uses it, the integrator's
-# next gate included. It never delays or fails the
-# deploy: it runs in a session of its own, with the deploy's lock closed,
-# and anything that keeps it from starting is said and skipped. A gate that
-# starts meanwhile waits on the per-key lock for what it is running, and
-# judges the rest itself; results are written whole or not at all. The log
-# is $live/gate-warm/<head>.log (logs older than a week go).
 warm_base_cache() {
   local pid controller log assignment name keep=() cached host_jobs="" slots_dir
   controller=$(readlink -f "$live/controllers/spawn") && [ -f "$controller/scripts/rsi/gate.sh" ] || {
@@ -2342,13 +1247,6 @@ warm_base_cache() {
       keep+=("SPAWN_TEST_DATABASE_URL=$test_url")
     fi
   fi
-  # The host's scenario budget, stated once for every gate on this host: the
-  # integrator's own value, when its gate environment names one. The gates
-  # only read $home/.cache/spawn/gate-slots/host_jobs (scripts/rsi/gate.sh,
-  # "Host scenario slots"), so the number no longer depends on what
-  # SPAWN_GATE_JOBS happens to be for a hand-run gate, and a gate started
-  # with a larger value cannot exceed it. No value in the environment: the
-  # file is left as it is, never removed (the owner may have set one).
   for assignment in "${keep[@]}"; do
     case $assignment in SPAWN_GATE_HOST_JOBS=*) host_jobs=${assignment#*=} ;; esac
   done
@@ -2365,13 +1263,6 @@ warm_base_cache() {
   mkdir -p "$live/gate-warm"
   find "$live/gate-warm" -maxdepth 1 -name '*.log' -type f -mtime +7 -delete 2>/dev/null || true
   log=$live/gate-warm/$head.log
-  # A unit of its own (deploy/detach.sh): a deploy run by a oneshot unit
-  # (deploy/on-landing.sh) would otherwise take it down as it exits. The
-  # integrator's gate environment goes through a file, never argv. No setsid
-  # in front: a unit's main process already leads its own session, and
-  # setsid then forks and its parent exits at once, so systemd stops the
-  # unit and kills the warm-up before gate.sh says a word (every deploy's
-  # warm-up from cb88b709 to here: a log of one line, the next gate cold).
   local unit=spawn-warm-base-${head:0:12}-$$ assignments=$live/gate-warm/$head.$$.env
   if detach_assignments "$assignments" "${keep[@]}" &&
     echo "deploy: base-only gate of $head, started $(date -Is) as $unit" >>"$log" &&
@@ -2385,17 +1276,11 @@ warm_base_cache() {
   rm -f "$assignments"
   (
     exec 8>&- 9>&- </dev/null >>"$log" 2>&1
-    # Nor anything else the deploy's caller left open (a pipe it reads to
-    # its end would wait for the warm-up). 255 is bash's own, close-on-exec.
     local fd
     for fd in /proc/"$BASHPID"/fd/*; do
       fd=${fd##*/}
-      case $fd in
-      0 | 1 | 2 | 255) ;;
-      *) eval "exec $fd>&-" 2>/dev/null || true ;;
-      esac
+      case $fd in 0 | 1 | 2 | 255) ;; *) exec {fd}>&- 2>/dev/null || true ;; esac
     done
-    # The integrator's gate environment, and nothing else of the deploy's.
     for name in $(compgen -e); do unset "$name" 2>/dev/null || true; done
     for assignment in "${keep[@]}"; do export "$assignment"; done
     echo "deploy: base-only gate of $head, started $(date -Is)"
@@ -2405,30 +1290,15 @@ warm_base_cache() {
   say "base cache: warming it for $head in the background (pid $!), with ${own:-the shared test server}: log $log, results in $cached"
 }
 warm_base_cache || say "base cache: not warmed (above)"
-# The storage reading's script (objective 180): the loop runs it from beside
-# its binary, once a day; nothing to restart.
-if ! cmp -s "$export_dir/scripts/storage-extents.py" "$live/bin/storage-extents.py"; then
-  install -m 644 "$export_dir/scripts/storage-extents.py" "$live/bin/storage-extents.py"
-  say "installed storage-extents.py"
-fi
-# The value collector (scripts/redact/secret-values.py, issue 98: Keep first): installed beside
-# the binary as above. The push scan's copy ($SPAWN_DEPLOY_SCANNER_DIR, default /var/tmp/spawn,
-# beside secret-scan.sh) is replaced by a rename when it differs, never created on a host without
-# one. The root-owned copy the redaction and the store's file scan load ($SPAWN_DEPLOY_REDACT_DIR,
-# default /usr/local/lib/spawn/redact) is only compared: a deploy runs as the owner's user, so a
-# difference is said with the command that installs it. Only the install beside the binary can
-# stop the deploy (as storage-extents.py's can); the other two are said, never fatal.
-collector=$export_dir/scripts/redact/secret-values.py
-emitter=$export_dir/scripts/redact/emit-locations.py
+
+install_if_changed() { # <mode> <src> <dst> <label>
+  if ! cmp -s "$2" "$3"; then install -m "$1" "$2" "$3"; say "installed $4"; fi
+}
+install_if_changed 644 "$export_dir/scripts/storage-extents.py" "$live/bin/storage-extents.py" storage-extents.py
+collector=$export_dir/scripts/redact/secret-values.py emitter=$export_dir/scripts/redact/emit-locations.py
 if [ -f "$collector" ]; then
-  if ! cmp -s "$collector" "$live/bin/secret-values.py"; then
-    install -m 644 "$collector" "$live/bin/secret-values.py"
-    say "installed secret-values.py"
-  fi
-  if [ -f "$emitter" ] && ! cmp -s "$emitter" "$live/bin/emit-locations.py"; then
-    install -m 755 "$emitter" "$live/bin/emit-locations.py"
-    say "installed emit-locations.py"
-  fi
+  install_if_changed 644 "$collector" "$live/bin/secret-values.py" secret-values.py
+  if [ -f "$emitter" ]; then install_if_changed 755 "$emitter" "$live/bin/emit-locations.py" emit-locations.py; fi
   if ! python3 -I -B -c 'import ast, sys; [ast.parse(open(p, "rb").read(), filename=p) for p in sys.argv[1:]]' \
     "$live/bin/secret-values.py" "$live/bin/emit-locations.py" >/dev/null 2>&1; then
     echo "deploy: installed redact scripts in $live/bin failed python3 syntax check" >&2
@@ -2457,12 +1327,21 @@ if [ -f "$collector" ]; then
     fi
   fi
 fi
-# The relays run from the live bin directory too; restart one only when its
-# script or its unit (step 7) changed, so a deploy does not drop engines'
-# model calls needlessly.
-# Last, so a relay cannot stop the deploy halfway. A relay whose unit is not
-# installed (systemctl exit 5) gets its script and nothing else.
+
 relays_failed=0
+try_restart_unit() { # <unit> <what> [suffix]
+  local unit=$1 what=$2 suffix=${3-} rc=0
+  systemctl --user try-restart "$unit" || rc=$?
+  case $rc in
+  0) say "installed $what$suffix" ;;
+  5) say "installed $what (unit $unit is not installed: nothing restarted)" ;;
+  *)
+    printf 'deploy: installed %s, but restarting %s failed (exit %s): systemctl --user status %s\n' \
+      "$what" "$unit" "$rc" "$unit" >&2
+    relays_failed=1
+    ;;
+  esac
+}
 for relay in jev-relay model-relay; do
   what=$relay.py
   if cmp -s "$export_dir/scripts/$relay.py" "$live/bin/$relay.py"; then
@@ -2473,23 +1352,8 @@ for relay in jev-relay model-relay; do
     install -m 755 "$export_dir/scripts/$relay.py" "$live/bin/$relay.py"
   fi
   [ "$edge_mode" != go-uds ] || [ "$relay" != jev-relay ] || continue
-  relay_status=0
-  systemctl --user try-restart "spawn-$relay" || relay_status=$?
-  case $relay_status in
-  0) say "installed $what" ;;
-  5) say "installed $what (unit spawn-$relay is not installed: nothing restarted)" ;;
-  *)
-    printf 'deploy: installed %s, but restarting spawn-%s failed (exit %s): systemctl --user status spawn-%s\n' \
-      "$what" "$relay" "$relay_status" "$relay" >&2
-    relays_failed=1
-    ;;
-  esac
+  try_restart_unit "spawn-$relay" "$what"
 done
-# The node gateway runs from $live/bin too: restarted only when its binary
-# (install_build) or its unit (step 7) changed, never with the services
-# above (and skipped when SPAWN_DEPLOY_EDGE_MODE=go-uds, where spawn-node-gw
-# serves :18096). A host that has not installed its unit (systemctl exit 5)
-# keeps the binary and restarts nothing.
 gw_what=""
 if [ "$edge_mode" = legacy ]; then
   if [ "$gateway_changed" = 1 ]; then
@@ -2498,17 +1362,5 @@ if [ "$edge_mode" = legacy ]; then
     gw_what="its unit spawn-node-gateway.service"
   fi
 fi
-if [ -n "$gw_what" ]; then
-  gw_status=0
-  systemctl --user try-restart spawn-node-gateway || gw_status=$?
-  case $gw_status in
-  0) say "installed $gw_what (spawn-node-gateway restarted)" ;;
-  5) say "installed $gw_what (unit spawn-node-gateway is not installed: nothing restarted)" ;;
-  *)
-    printf 'deploy: installed %s, but restarting spawn-node-gateway failed (exit %s): systemctl --user status spawn-node-gateway\n' \
-      "$gw_what" "$gw_status" >&2
-    relays_failed=1
-    ;;
-  esac
-fi
+[ -z "$gw_what" ] || try_restart_unit spawn-node-gateway "$gw_what" " (spawn-node-gateway restarted)"
 [ "$relays_failed" = 0 ] || die "the deploy is live at $head, but a relay or the node gateway did not restart (above)"

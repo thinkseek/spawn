@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
 # Independent external rollback watchdog for Spawn self-upgrades (T0.3a).
-#
 #   deploy/upgrade-watchdog.sh [--rsi-dir <dir>] [--failure-threshold <N>] [options]
-#
-# Operates completely independently of the upgraded `bin/spawn` binary so a
-# crashing or hung Spawn build cannot blind its own recovery path. Uses the shared
-# lock (`self-upgrade.lock`), inspects `upgrade-state.json`, yields (`superseded`)
-# if an external deploy replaced the managed symlinks, probes active services /
-# endpoints, counts consecutive failures across timer ticks, triggers automatic
-# rollback (`current -> previous`) at threshold, and debounces repeat
-# invocations once `status` transitions out of `active`.
-
 set -euo pipefail
 
 if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
@@ -35,13 +25,8 @@ Usage: deploy/upgrade-watchdog.sh [options]
   --serve-expect-codes <csv>   Allowed HTTP codes for serve probe
   --gateway-url <url|off>      Control-plane gateway HTTP URL
   --gateway-expect-codes <csv> Allowed HTTP codes for gateway probe
-  --truth-url <url>            Also require GET <url> (normally
-                               <serve-url>api/features/truth) HTTP 200 each tick
-                               ($SPAWN_WATCHDOG_TRUTH_URL); control-plane/unified only
-  --serve-token-file <path>    Bearer token / spawn.env file for the truth
-                               probe ($SPAWN_WATCHDOG_SERVE_TOKEN_FILE or
-                               $SPAWN_SERVE_TOKEN_FILE); token stays in memory
-                               and travels via `curl -K -` stdin, never argv
+  --truth-url <url>            Require GET <url> HTTP 200 each tick ($SPAWN_WATCHDOG_TRUTH_URL)
+  --serve-token-file <path>    Bearer token / spawn.env file for truth probe (passed via curl -K -)
   --probe-timeout <secs>       Per-probe curl timeout (default: 5)
   --probe-retries <N>          Retries during post-rollback verification (default: 3)
   --probe-interval <secs>      Sleep between post-rollback retries (default: 1)
@@ -51,69 +36,46 @@ EOF
   exit 2
 }
 
-resolve_canon_path() {
-  readlink -f -- "$1" 2>/dev/null || true
-}
+resolve_canon_path() { readlink -f -- "$1" 2>/dev/null || true; }
 
 deployment_is_superseded() {
-  local expected_tag=$1 watch_role=$2
-  [ -n "$expected_tag" ] || return 0
-  [ -L "$rsi_dir/current" ] || return 0
+  local expected_tag=$1 watch_role=$2 rel_dir="$rsi_dir/releases/$1" rel_real verified_bins b web_real expected_web_real=""
+  [ -n "$expected_tag" ] && [ -L "$rsi_dir/current" ] || return 0
   [ "$(link_release_tag "$rsi_dir/current")" = "$expected_tag" ] || return 0
-
-  local rel_dir="$rsi_dir/releases/$expected_tag"
-  local rel_real
   rel_real=$(resolve_canon_path "$rel_dir")
   [ -n "$rel_real" ] && [ -d "$rel_real" ] || return 0
+  [ -L "$rsi_dir/bin/spawn" ] && [ "$(resolve_canon_path "$rsi_dir/bin/spawn")" = "$rel_real/spawn" ] || return 0
 
-  [ -L "$rsi_dir/bin/spawn" ] || return 0
-  [ "$(resolve_canon_path "$rsi_dir/bin/spawn")" = "$rel_real/spawn" ] || return 0
-
-  local verified_bins b
   verified_bins=$(list_verified_release_bins "$rel_dir") || return 0
   while IFS= read -r b; do
     [ -n "$b" ] || continue
     if [ -e "$rsi_dir/bin/$b" ] || [ -L "$rsi_dir/bin/$b" ]; then
-      [ -L "$rsi_dir/bin/$b" ] || return 0
-      [ "$(resolve_canon_path "$rsi_dir/bin/$b")" = "$rel_real/$b" ] || return 0
+      [ -L "$rsi_dir/bin/$b" ] && [ "$(resolve_canon_path "$rsi_dir/bin/$b")" = "$rel_real/$b" ] || return 0
     fi
   done <<<"$verified_bins"
 
-  if role_has_control_plane "$watch_role"; then
-    if [ -e "$rsi_dir/web" ] || [ -L "$rsi_dir/web" ]; then
-      [ -L "$rsi_dir/web" ] || return 0
-      local web_real expected_web_real=""
-      web_real=$(resolve_canon_path "$rsi_dir/web")
-      if [ -f "$rel_dir/web.tar.gz" ] && [ -d "$rsi_dir/web-extracted/$expected_tag" ]; then
-        expected_web_real=$(resolve_canon_path "$rsi_dir/web-extracted/$expected_tag")
-      elif [ -d "$rel_dir/web/dist" ]; then
-        expected_web_real=$(resolve_canon_path "$rel_dir/web/dist")
-      elif [ -d "$rel_dir/web" ]; then
-        expected_web_real=$(resolve_canon_path "$rel_dir/web")
-      fi
-      [ -n "$expected_web_real" ] && [ "$web_real" = "$expected_web_real" ] || return 0
+  if role_has_control_plane "$watch_role" && { [ -e "$rsi_dir/web" ] || [ -L "$rsi_dir/web" ]; }; then
+    [ -L "$rsi_dir/web" ] || return 0
+    web_real=$(resolve_canon_path "$rsi_dir/web")
+    if [ -f "$rel_dir/web.tar.gz" ] && [ -d "$rsi_dir/web-extracted/$expected_tag" ]; then
+      expected_web_real=$(resolve_canon_path "$rsi_dir/web-extracted/$expected_tag")
+    elif [ -d "$rel_dir/web/dist" ]; then
+      expected_web_real=$(resolve_canon_path "$rel_dir/web/dist")
+    elif [ -d "$rel_dir/web" ]; then
+      expected_web_real=$(resolve_canon_path "$rel_dir/web")
     fi
+    [ -n "$expected_web_real" ] && [ "$web_real" = "$expected_web_real" ] || return 0
   fi
-
   return 1
 }
 
 main_watchdog() {
   init_upgrade_defaults
   UPGRADE_PROG=upgrade-watchdog
-
   local failure_threshold=${SPAWN_WATCHDOG_FAILURE_THRESHOLD:-3}
-  local always_watch=${SPAWN_WATCHDOG_ALWAYS:-0}
-  local role_override=""
-  # Optional Feature Map truth tick. `serve_token_file`/`serve_token` come
-  # from init_upgrade_defaults (SPAWN_SERVE_TOKEN_FILE / SPAWN_SERVE_TOKEN);
-  # the watchdog-specific token env is resolved after argument parsing.
-  local truth_url=${SPAWN_WATCHDOG_TRUTH_URL:-}
+  local always_watch=${SPAWN_WATCHDOG_ALWAYS:-0} role_override="" truth_url=${SPAWN_WATCHDOG_TRUTH_URL:-}
 
-  local need_val
-  need_val() {
-    [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"
-  }
+  need_val() { [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"; }
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --rsi-dir) need_val "$@"; rsi_dir=$2; shift ;;
@@ -142,73 +104,43 @@ main_watchdog() {
   require_nonneg_int "--probe-timeout" "$probe_timeout" 1
   require_nonneg_int "--probe-retries" "$probe_retries" 1
   require_nonneg_int "--probe-interval" "$probe_interval" 0
-
-  # The watchdog-specific token file falls back to the shared serve token
-  # configuration. The token is read only in memory by the shared probe
-  # helpers and travels via `curl -K -` stdin; it is never printed or put in
-  # argv. Publish the optional truth URL to the sourced probe layer.
   if [ -z "$serve_token_file" ] && [ -n "${SPAWN_WATCHDOG_SERVE_TOKEN_FILE:-}" ]; then
     serve_token_file=${SPAWN_WATCHDOG_SERVE_TOKEN_FILE}
   fi
   watchdog_truth_url=$truth_url
-
   command -v jq >/dev/null 2>&1 || die_refuse "required tool not found in PATH: jq"
 
   [ -d "$rsi_dir" ] || exit 0
-  eval "exec ${LOCK_FD}>>\"\$rsi_dir/self-upgrade.lock\""
-  if ! flock -n "$LOCK_FD"; then
+  if ! acquire_upgrade_lock; then
     say "upgrade lock held; skipping watchdog tick"
     exit 0
   fi
 
-  local state_file="$rsi_dir/upgrade-state.json"
+  local state_file="$rsi_dir/upgrade-state.json" parsed=""
   [ -f "$state_file" ] || exit 0
-
-  local parsed=""
-  if ! parsed=$(jq -r '[
-      (.status // ""),
-      (.role // ""),
-      (.current_version // ""),
-      (.previous_version // ""),
-      (.started_at // ""),
-      (.started_at_epoch // 0 | tostring),
-      (.watch_window_until // 0 | tostring),
-      (.consecutive_failures // 0 | tostring)
-    ] | @tsv' "$state_file" 2>/dev/null); then
+  if ! parsed=$(jq -r '[(.status // ""), (.role // ""), (.current_version // ""), (.previous_version // ""),
+      (.started_at // ""), (.started_at_epoch // 0 | tostring), (.watch_window_until // 0 | tostring),
+      (.consecutive_failures // 0 | tostring)] | @tsv' "$state_file" 2>/dev/null); then
     warn "ignoring unreadable state file $state_file"
     exit 0
   fi
-
   local status state_role cur_ver prev_ver started_at started_ep watch_until consec_fail
   IFS=$'\t' read -r status state_role cur_ver prev_ver started_at started_ep watch_until consec_fail <<<"$parsed"
-
-  # Anti-loop debounce: only watch an active post-upgrade window.
-  if [ "$status" != "active" ]; then
-    exit 0
-  fi
+  [ "$status" = "active" ] || exit 0
 
   local watch_role=${role_override:-$state_role}
   case "$watch_role" in
     control-plane | worker-node | unified) ;;
-    *)
-      warn "unrecognized role '$watch_role' in state file; skipping"
-      exit 0
-      ;;
+    *) warn "unrecognized role '$watch_role' in state file; skipping"; exit 0 ;;
   esac
-  # Publish the resolved role to the sourced self-upgrade layer so a
-  # control-plane watchdog rollback records deploy.finished for the restored
-  # tag exactly like a self-upgrade rollback does.
   role=$watch_role
 
   local -a units=()
-  if [ "$units_set" -eq 1 ]; then
-    resolve_units_for_role "$watch_role" units installed
-  elif ! read_state_units_if_available units; then
+  if [ "$units_set" -eq 1 ] || ! read_state_units_if_available units; then
     resolve_units_for_role "$watch_role" units installed
   fi
   STATE_UNITS=(${units[@]+"${units[@]}"})
 
-  # Respect external deployments (e.g., `deploy.sh install_build`) that replaced managed symlinks.
   if deployment_is_superseded "$cur_ver" "$watch_role"; then
     local sup_reason="superseded by external deployment replacing managed symlinks for ${cur_ver:-unknown}"
     write_upgrade_state "superseded" "$watch_role" "$cur_ver" "$prev_ver" \
@@ -218,24 +150,20 @@ main_watchdog() {
     exit 0
   fi
 
-  local now_ep
+  local now_ep live_cur live_prev
   now_ep=$(now_epoch)
   if [ "$always_watch" != "1" ] && [[ "$watch_until" =~ ^[0-9]+$ ]] && [ "$now_ep" -gt "$watch_until" ]; then
     exit 0
   fi
-
-  local live_cur live_prev
   live_cur=$(link_release_tag "$rsi_dir/current")
   live_prev=$(link_release_tag "$rsi_dir/previous")
   [ -n "$live_cur" ] || live_cur=$cur_ver
   [ -n "$live_prev" ] || live_prev=$prev_ver
-
   if [ -z "$live_prev" ] || [ "$live_prev" = "$live_cur" ] || [ ! -d "$rsi_dir/releases/$live_prev" ]; then
     warn "no distinct valid previous release available for $live_cur; skipping rollback check"
     exit 0
   fi
 
-  # Ignore units intentionally and cleanly stopped by the owner (ActiveState=inactive, SubState=dead, Result=success).
   local -a watch_units=(${units[@]+"${units[@]}"})
   filter_out_cleanly_stopped_units "$watch_role" watch_units
   if [ "${#watch_units[@]}" -eq 0 ]; then
@@ -246,7 +174,6 @@ main_watchdog() {
     exit 0
   fi
 
-  # Never run `bin/spawn` in the watchdog: health check + rollback rely strictly on systemd, HTTP, and symlinks.
   if probe_role_health "$watch_role" 1 0 "${watch_units[@]}"; then
     if [[ "$consec_fail" =~ ^[0-9]+$ ]] && [ "$consec_fail" -gt 0 ]; then
       write_upgrade_state "active" "$watch_role" "$live_cur" "$live_prev" \
@@ -256,8 +183,7 @@ main_watchdog() {
     exit 0
   fi
 
-  local next_fail=$((consec_fail + 1))
-  local probe_why=${LAST_PROBE_REASON:-"health probe failed"}
+  local next_fail=$((consec_fail + 1)) probe_why=${LAST_PROBE_REASON:-"health probe failed"}
   if [ "$next_fail" -lt "$failure_threshold" ]; then
     write_upgrade_state "active" "$watch_role" "$live_cur" "$live_prev" \
       "$started_at" "$started_ep" "$watch_until" "$next_fail" "" "$probe_why"
@@ -268,11 +194,7 @@ main_watchdog() {
   fi
 
   local rb_reason="watchdog threshold reached ($next_fail/$failure_threshold): $probe_why"
-  if perform_rollback "watchdog" "$live_cur" "$live_prev" "$watch_role" "$rb_reason" "${watch_units[@]}"; then
-    exit 0
-  else
-    exit 4
-  fi
+  perform_rollback "watchdog" "$live_cur" "$live_prev" "$watch_role" "$rb_reason" "${watch_units[@]}" && exit 0 || exit 4
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

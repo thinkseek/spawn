@@ -1,18 +1,26 @@
 #!/bin/sh
-# Shared, side-effect-free function definitions for black-box scenarios.
-#
-# This file lives below rsi/scenarios/lib/ so neither the gate's top-level
-# `*.sh` discovery nor the nightly `nightly/*.sh` discovery treats it as a
-# scenario. Each caller sources it after defining `harness` and resolving
-# `controller`; scenario-specific setup, diagnostics, and assertions stay in
-# the scenario itself.
-#
-# The helpers deliberately use the caller's existing globals (WORK, run,
-# SPAWN_DB_NAME, asserted, and so on), just as the original inline blocks did.
-# They are POSIX sh and must remain safe under the caller's `set -eu`.
+# Shared POSIX sh helpers for black-box scenarios (top-level and nightly).
+# Sourced after resolving `controller`; safe under caller's `set -eu`.
 
-# Export the PG* variables for this scenario's private database server and
-# retain the server URL used by the scenario's own commands.
+BB_SCENARIO_ID=""
+
+if ! command -v harness >/dev/null 2>&1; then
+    harness() {
+        if [ -n "$BB_SCENARIO_ID" ]; then
+            printf '%s: harness: %s\n' "$BB_SCENARIO_ID" "$*" >&2
+        else
+            printf 'harness: %s\n' "$*" >&2
+        fi
+        exit 2
+    }
+fi
+
+bb_rm_tree() {
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    chmod -R u+rwX "$1" 2>/dev/null || true
+    python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$1"
+}
+
 # shellcheck source=scripts/pg-url.sh
 bb_scenario_pg_url() {
     . "$controller/scripts/pg-url.sh"
@@ -21,8 +29,6 @@ bb_scenario_pg_url() {
     server_url=$(pg_url_server "$SPAWN_TEST_DATABASE_URL")
 }
 
-# Give the scenario a scratch HOME and reject an accidental path inside the
-# real account's home. The early EXIT trap still removes WORK on a refusal.
 bb_scenario_home() {
     real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
     HOME=$WORK/home
@@ -31,8 +37,6 @@ bb_scenario_home() {
     export HOME
 }
 
-# Keep systemd's user manager reachable while the scenario uses private
-# runtime state. real_runtime remains available to scenario-specific cleanup.
 bb_scenario_runtime_bus() {
     real_runtime=${XDG_RUNTIME_DIR-}
     if [ -z "${DBUS_SESSION_BUS_ADDRESS-}" ] && [ -S "$real_runtime/bus" ]; then
@@ -41,7 +45,15 @@ bb_scenario_runtime_bus() {
     fi
 }
 
-# Use one deterministic, non-signing Git identity for all fixture repositories.
+bb_scenario_xdg_dirs() {
+    bb_xd_root=${1:-$WORK}
+    XDG_RUNTIME_DIR=$bb_xd_root/r
+    XDG_STATE_HOME=$bb_xd_root/state
+    XDG_CONFIG_HOME=$bb_xd_root/config
+    mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"
+    export XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CONFIG_HOME
+}
+
 bb_scenario_git_config() {
     cat >"$WORK/gitconfig" <<'EOF'
 [user]
@@ -56,8 +68,32 @@ EOF
     export GIT_CONFIG_GLOBAL
 }
 
-# Remove databases orphaned by an interrupted earlier run with this prefix,
-# then create this run's database. The caller's cleanup uses database_made.
+bb_scenario_require_tools() {
+    for bb_rt_tool in "$@"; do
+        command -v "$bb_rt_tool" >/dev/null 2>&1 || harness "$bb_rt_tool is not installed"
+    done
+}
+
+bb_scenario_require_assertions() {
+    [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
+        harness "no $controller/scripts/blackbox/assertions.sh"
+}
+
+bb_scenario_new_work() {
+    WORK=$(mktemp -d) || harness "mktemp failed"
+    trap 'bb_rm_tree "$WORK"' EXIT
+}
+
+bb_scenario_db_name() {
+    run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+    SPAWN_DB_NAME="$1_$run"
+}
+
+bb_scenario_psql_env() {
+    SPAWN_PSQL=psql
+    export WORK SPAWN_DB_NAME SPAWN_PSQL
+}
+
 bb_scenario_database_create() {
     sh "$controller/scripts/blackbox/scenario-db.sh" sweep "${SPAWN_DB_NAME%"$run"}" >/dev/null 2>&1 || true
     psql -d postgres -tA -c "create database $SPAWN_DB_NAME" >/dev/null 2>&1 ||
@@ -65,15 +101,12 @@ bb_scenario_database_create() {
     database_made=1
 }
 
-# Drop the scenario database and the logins init-db created for it.
 bb_scenario_database_drop() {
     if [ -n "$database_made" ]; then
         sh "$controller/scripts/blackbox/scenario-db.sh" drop "$SPAWN_DB_NAME" >/dev/null 2>&1 || true
     fi
 }
 
-# Database creation can race the server's startup. Keep the original five
-# bounded attempts and report captured stderr through the scenario's harness.
 bb_scenario_init_db() {
     tries=0
     while :; do
@@ -85,31 +118,12 @@ bb_scenario_init_db() {
     done
 }
 
-# A missing database invalidates every subsequent black-box observation.
 bb_scenario_assert_database() {
     if ! psql -d "$SPAWN_DB_NAME" -tA -c 'select 1' >/dev/null 2>&1; then
         harness "the database is unreachable (while checking: $*)"
     fi
 }
 
-# Implementation behind a scenario's local fail wrapper. Keeping the wrapper
-# preserves its position after scripts/blackbox/assertions.sh's default fail.
-bb_scenario_fail() {
-    bb_scenario_assert_database "$@"
-    asserted=1
-    echo "blackbox: $*" >&2
-    exit 1
-}
-
-# Implementation behind the local collecting-check wrapper used by scenarios
-# that report all failures instead of stopping at the first one.
-bb_scenario_check_failed() {
-    bb_scenario_assert_database "$@"
-    echo "blackbox: $*" >&2
-    echo "$*" >>"$WORK/failures"
-}
-
-# Common exit-status policy after a scenario's custom diagnostics and cleanup.
 bb_scenario_finish() {
     rc=$1
     cleanup
@@ -119,137 +133,102 @@ bb_scenario_finish() {
     exit 2
 }
 
-# Stop the scenario's loop, if one is running, and make repeated cleanup safe.
-bb_scenario_stop_loop() {
-    if [ -n "$loop_pid" ]; then
-        kill "$loop_pid" 2>/dev/null || true
-        wait "$loop_pid" 2>/dev/null || true
-        loop_pid=""
-    fi
-}
-
-# ===========================================================================
-# Wave 2B: canonical nightly-scenario boilerplate.
-#
-# The nightly scripts used to carry the same sixty-odd setup lines and the
-# same exit/cleanup wrappers verbatim. The helpers below are the hoisted
-# copies of those exact blocks; a refactored scenario keeps its header, its
-# `# reads:` directives and every scenario-specific step, and calls these.
-# Every helper stays POSIX sh and safe under the caller's `set -eu`.
-# ===========================================================================
-
-# Label the shared harness prefixes its diagnostics with. Set by
-# bb_scenario_bootstrap (or directly by a scenario that keeps granular
-# setup). The legacy per-scenario `harness()` baked the id into its text;
-# this variable reproduces that text exactly.
-BB_SCENARIO_ID=""
-
-# The canonical `<id>: harness: <msg>` reporter, exiting 2. It is only
-# installed when the caller has not already defined harness itself, so the
-# older rsi/scenarios/*.sh callers that define harness before sourcing this
-# file keep their own (id-bearing) implementation untouched.
-if ! command -v harness >/dev/null 2>&1; then
-    harness() {
-        if [ -n "$BB_SCENARIO_ID" ]; then
-            printf '%s: harness: %s\n' "$BB_SCENARIO_ID" "$*" >&2
-        else
-            printf 'harness: %s\n' "$*" >&2
-        fi
-        exit 2
-    }
-fi
-
-# Require every listed tool on PATH. Same message and exit code as the
-# inline `for tool in ...` loop.
-bb_scenario_require_tools() {
-    for bb_rt_tool in "$@"; do
-        command -v "$bb_rt_tool" >/dev/null 2>&1 || harness "$bb_rt_tool is not installed"
-    done
-}
-
-# The assertions library must sit next to this shared library's tree.
-bb_scenario_require_assertions() {
-    [ -f "$controller/scripts/blackbox/assertions.sh" ] ||
-        harness "no $controller/scripts/blackbox/assertions.sh"
-}
-
-# Create the scratch WORK and arm the early EXIT trap that removes it until
-# the scenario installs its own finish trap.
-bb_scenario_new_work() {
-    WORK=$(mktemp -d) || harness "mktemp failed"
-    trap 'rm -rf "$WORK"' EXIT
-}
-
-# Private XDG runtime directory under WORK (mode 700), replacing the inline
-# three-line block. Must run after bb_scenario_runtime_bus, which captures
-# the real XDG_RUNTIME_DIR first.
-bb_scenario_runtime_dir() {
-    XDG_RUNTIME_DIR=$WORK/runtime
-    mkdir -m 700 "$XDG_RUNTIME_DIR"
-    export XDG_RUNTIME_DIR
-}
-
-# The run suffix: not $$ alone, because the gate's PID namespace makes it
-# the same small number. The od/tr pipeline is copied verbatim.
-bb_scenario_new_run() {
-    run="$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-}
-
-# Name this run's database from a prefix such as `bb_007_cancelled`.
-bb_scenario_db_name() {
-    bb_scenario_new_run
-    SPAWN_DB_NAME="$1_$run"
-}
-
-# The local psql command prefix and the exported globals the helpers use.
-bb_scenario_psql_env() {
-    SPAWN_PSQL=psql
-    export WORK SPAWN_DB_NAME SPAWN_PSQL
-}
-
-# Remove a background child by pid value (not variable name), tolerating a
-# process that has already exited. Unlike the *_pid clear helpers it does
-# not clear the caller's variable; cleanup runs once.
 bb_scenario_kill_pid() {
     [ -n "$1" ] || return 0
     kill "$1" 2>/dev/null || true
     wait "$1" 2>/dev/null || true
 }
 
-# Some scenarios create read-only files/directories under WORK; the
-# chmod makes the recursive removal succeed. The chmod is best-effort and
-# the rm still runs, matching the inline block.
+bb_stop_pid() { # <pid>: TERM, wait up to 30s, then KILL
+    [ -n "$1" ] || return 0
+    kill "$1" 2>/dev/null || true
+    bb_sp_tries=0
+    while :; do
+        bb_sp_st=$(ps -o stat= -p "$1" 2>/dev/null | cut -c1) || bb_sp_st=""
+        [ -n "$bb_sp_st" ] && [ "$bb_sp_st" != Z ] || break
+        bb_sp_tries=$((bb_sp_tries + 1))
+        if [ "$bb_sp_tries" -ge 300 ]; then
+            kill -9 "$1" 2>/dev/null || true
+            break
+        fi
+        sleep 0.1
+    done
+    wait "$1" 2>/dev/null || true
+}
+
+bb_scenario_stop_loop() {
+    if [ -n "${loop_pid-}" ]; then
+        bb_scenario_kill_pid "$loop_pid"
+        loop_pid=""
+    fi
+}
+
 bb_scenario_remove_work_writable() {
-    chmod -R u+rwX "$WORK" 2>/dev/null || true
-    rm -rf "$WORK"
+    bb_rm_tree "$WORK"
 }
 
-# Install the database-liveness-aware `fail` after scripts/blackbox/
-# assertions.sh has (re)defined the plain one. Replaces the identical
-# three-line `fail() { bb_scenario_fail "$@"; }` wrapper.
 bb_scenario_install_db_fail() {
-    fail() { bb_scenario_fail "$@"; }
+    fail() {
+        bb_scenario_assert_database "$@"
+        asserted=1
+        echo "blackbox: $*" >&2
+        exit 1
+    }
 }
 
-# Canonical collecting check used by the scenarios that report every
-# failure. Defined only when the caller has not supplied its own variant.
+# Resolve SPAWN_HC and set up private Herdr session + XDG dirs.
+bb_herdr_setup() { # <session-prefix> [xdg-root]
+    SPAWN_HC=${SPAWN_HERDR_CORE_PROGRAM-}
+    if [ -z "$SPAWN_HC" ]; then
+        bb_hc_dir=$(dirname "$SPAWN_BIN")
+        if [ -x "$bb_hc_dir/spawn-hc" ]; then
+            SPAWN_HC=$bb_hc_dir/spawn-hc
+        elif [ -x "$(dirname "$bb_hc_dir")/spawn-hc" ]; then
+            SPAWN_HC=$(dirname "$bb_hc_dir")/spawn-hc
+        elif command -v spawn-hc >/dev/null 2>&1; then
+            SPAWN_HC=$(command -v spawn-hc)
+        fi
+    fi
+    [ -n "$SPAWN_HC" ] && [ -x "$SPAWN_HC" ] ||
+        harness "spawn-hc is not installed (set SPAWN_HERDR_CORE_PROGRAM or build sibling spawn-hc beside SPAWN_BIN)"
+    bb_scenario_xdg_dirs "${2:-$WORK}"
+    hc_id=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+    SPAWN_HERDR_SESSION="$1-$hc_id"
+    SPAWN_HERDR_CORE_PROGRAM=$SPAWN_HC
+    export SPAWN_HERDR_SESSION SPAWN_HERDR_CORE_PROGRAM
+}
+
+bb_hc() {
+    env -u HERDR_SOCKET_PATH -u HERDR_SESSION -u HERDR_PANE_ID \
+        HC_SESSION="$SPAWN_HERDR_SESSION" \
+        HC_SOCKET="$XDG_RUNTIME_DIR/herdr-core/$SPAWN_HERDR_SESSION.sock" \
+        "$SPAWN_HC" "$@"
+}
+
+bb_stop_herdr() {
+    [ -n "${SPAWN_HERDR_SESSION-}" ] && [ -S "${XDG_RUNTIME_DIR-}/herdr-core/$SPAWN_HERDR_SESSION.sock" ] || return 0
+    for bb_addr in $(bb_hc ls --json --label "spawn_owner=$SPAWN_HERDR_SESSION" 2>/dev/null |
+        jq -r '.terminals[]? | select(.state == "live") | .address // empty' 2>/dev/null || true); do
+        bb_hc kill "$bb_addr" >/dev/null 2>&1 || true
+    done
+    bb_hc server stop >/dev/null 2>&1 || true
+    bb_hc_wait=0
+    while [ "$bb_hc_wait" -lt 20 ] && [ -S "${XDG_RUNTIME_DIR-}/herdr-core/$SPAWN_HERDR_SESSION.sock" ]; do
+        bb_hc_wait=$((bb_hc_wait + 1))
+        sleep 0.1
+    done
+}
+
 if ! command -v check_failed >/dev/null 2>&1; then
     check_failed() {
-        bb_scenario_check_failed "$@"
+        bb_scenario_assert_database "$@"
+        echo "blackbox: $*" >&2
+        echo "$*" >>"$WORK/failures"
     }
 fi
-
-# Canonical equality assertion routed through check_failed. Defined only
-# when the caller has not supplied its own variant.
 if ! command -v expect_eq >/dev/null 2>&1; then
-    expect_eq() { # <got> <want> <what>
-        [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"
-    }
+    expect_eq() { [ "$1" = "$2" ] || check_failed "$3: expected [$2], got [$1]"; }
 fi
-
-# Poll a command until it succeeds within <seconds> (half-second beats),
-# using the same epoch-second clock as the inline `now() { date +%s; }`.
-# Defined only when the caller has not supplied its own variant.
 if ! command -v wait_until >/dev/null 2>&1; then
     wait_until() { # <seconds> <command...>
         limit=$1
@@ -262,17 +241,7 @@ if ! command -v wait_until >/dev/null 2>&1; then
     }
 fi
 
-# One-call canonical preamble for a standard nightly scenario:
-#   bb_scenario_bootstrap <id> <db_prefix> [--no-runtime-dir] [tool ...]
-#
-# Reproduces, in the original order, the env checks, the assertions-lib
-# check, the required-tool loop, WORK plus its early trap, the scratch
-# HOME, the systemd bus bridge, the private runtime dir, the run suffix
-# and database name, the psql environment, the Postgres URL resolution and
-# the `database_made` marker. `--no-runtime-dir` omits the private
-# XDG_RUNTIME_DIR block for scenarios that deliberately keep the real one.
-# Scenario-specific steps that used to be interleaved stay in the script at
-# their original position; the granular helpers below are used there.
+# bb_scenario_bootstrap <id> <db_prefix> [--no-runtime-dir] [tool ...]
 bb_scenario_bootstrap() {
     BB_SCENARIO_ID=$1
     bb_bs_db_prefix=$2
@@ -290,7 +259,9 @@ bb_scenario_bootstrap() {
     bb_scenario_home
     bb_scenario_runtime_bus
     if [ "$bb_bs_xdg" -eq 1 ]; then
-        bb_scenario_runtime_dir
+        XDG_RUNTIME_DIR=$WORK/runtime
+        mkdir -m 700 "$XDG_RUNTIME_DIR"
+        export XDG_RUNTIME_DIR
     fi
     bb_scenario_db_name "$bb_bs_db_prefix"
     bb_scenario_psql_env
@@ -298,116 +269,77 @@ bb_scenario_bootstrap() {
     database_made=""
 }
 
-# Diagnostics-only finish prefix: capture the triggering status first,
-# disarm EXIT re-entry and relax errexit. The scenario keeps its own
-# `if [ "$rc" -ne 0 ]; then ... fi` dump and then calls
-# bb_scenario_finish "$rc" "$BB_SCENARIO_ID" (or bb_default_finish).
 bb_finish_begin() {
     rc=$?
     trap - EXIT
     set +e
 }
 
-# Finish wrapper for a scenario whose failure diagnostics live in
-# `scenario_diagnostics`. The hook runs only on a nonzero status, exactly
-# like the inline `if [ "$rc" -ne 0 ]; then ... fi`.
 bb_scenario_finish_hook() {
     rc=$?
     trap - EXIT
     set +e
-    if [ "$rc" -ne 0 ]; then
-        "$1"
-    fi
+    [ "$rc" -eq 0 ] || "$1"
     bb_scenario_finish "$rc" "$BB_SCENARIO_ID"
 }
 
-# One-line progress note, the exact `note() { echo "<id>: $*" >&2; }`.
 if ! command -v note >/dev/null 2>&1; then
     note() {
-        if [ -n "$BB_SCENARIO_ID" ]; then
-            printf '%s: %s\n' "$BB_SCENARIO_ID" "$*" >&2
-        else
-            printf '%s\n' "$*" >&2
+        if [ -n "$BB_SCENARIO_ID" ]; then printf '%s: %s\n' "$BB_SCENARIO_ID" "$*" >&2
+        else printf '%s\n' "$*" >&2
         fi
     }
 fi
-
-# `q() { scalar "$1"; }` shorthand over the assertions library.
 if ! command -v q >/dev/null 2>&1; then
     q() { scalar "$1"; }
 fi
-
-# Epoch-second clock used by the poll helpers; every nightly scenario that
-# defines `now` uses exactly `date +%s`.
 if ! command -v now >/dev/null 2>&1; then
     now() { date +%s; }
 fi
 
-# Canonical serve launcher for the dominant nightly template: a private
-# 127.0.0.1 ephemeral port, 100 tenth-second port probes, a 400-byte log
-# excerpt in the harness message. Sets serve_pid/port/base as globals.
-if ! command -v start_serve >/dev/null 2>&1; then
-    start_serve() {
-        "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$WORK/web" >"$WORK/serve.log" 2>&1 &
-        serve_pid=$!
-        port=""
-        i=0
-        while [ "$i" -lt 100 ]; do
-            i=$((i + 1))
-            port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-            [ -n "$port" ] && break
-            sleep 0.1
-        done
-        [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
-        base="http://127.0.0.1:$port"
-    }
-fi
+bb_wait_serve_port() { # <log-file> [max-tenths]
+    bb_wsp_i=0
+    bb_wsp_max=${2:-100}
+    while [ "$bb_wsp_i" -lt "$bb_wsp_max" ]; do
+        bb_wsp_i=$((bb_wsp_i + 1))
+        bb_wsp_p=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$1" 2>/dev/null | head -n 1)
+        if [ -n "$bb_wsp_p" ]; then
+            printf '%s\n' "$bb_wsp_p"
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
 
-# Canonical serve stopper (the guarded variant every scenario converges on).
-if ! command -v stop_serve >/dev/null 2>&1; then
-    stop_serve() {
-        [ -n "${serve_pid-}" ] || return 0
-        kill "$serve_pid" 2>/dev/null || true
-        wait "$serve_pid" 2>/dev/null || true
-        serve_pid=""
-    }
-fi
-
-# start_serve for scenarios whose web directory is the $web global rather
-# than $WORK/web. Same probe and diagnostics as the canonical launcher.
 bb_start_serve_web() { # <web-dir>
     "$SPAWN_BIN" serve --address "127.0.0.1:0" --web "$1" >"$WORK/serve.log" 2>&1 &
     serve_pid=$!
-    port=""
-    i=0
-    while [ "$i" -lt 100 ]; do
-        i=$((i + 1))
-        port=$(sed -n 's#^serve: http://[^ ]*:\([0-9][0-9]*\) .*#\1#p' "$WORK/serve.log" 2>/dev/null | head -n 1)
-        [ -n "$port" ] && break
-        sleep 0.1
-    done
-    [ -n "$port" ] || harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
+    port=$(bb_wait_serve_port "$WORK/serve.log" 100) ||
+        harness "serve did not start: $(head -c 400 "$WORK/serve.log")"
     base="http://127.0.0.1:$port"
 }
 
-# Canonical `spawn loop` launcher for the simple loop family.
+if ! command -v start_serve >/dev/null 2>&1; then
+    start_serve() { bb_start_serve_web "$WORK/web"; }
+fi
+if ! command -v stop_serve >/dev/null 2>&1; then
+    stop_serve() {
+        [ -n "${serve_pid-}" ] || return 0
+        bb_scenario_kill_pid "$serve_pid"
+        serve_pid=""
+    }
+fi
 if ! command -v start_loop >/dev/null 2>&1; then
     start_loop() {
         "$SPAWN_BIN" loop --repo "$repo" --root "$SPAWN_WORKSPACE_ROOT" >>"$WORK/loop.log" 2>&1 &
         loop_pid=$!
     }
 fi
-
-# Canonical loop stopper, identical to the bb_scenario_stop_loop body.
 if ! command -v stop_loop >/dev/null 2>&1; then
-    stop_loop() {
-        bb_scenario_stop_loop
-    }
+    stop_loop() { bb_scenario_stop_loop; }
 fi
 
-# The `run-loop` wrapper family: start a scenario-written loop script and wait
-# for its pid file, and stop it with the bounded TERM/KILL escalation. The
-# constants are the canonical 100/150/200 tenths/twentieths beats.
 bb_run_loop_start() {
     rm -f "$WORK/loop.stop" "$WORK/loop.pid"
     sh "$WORK/run-loop" &
@@ -424,7 +356,7 @@ bb_run_loop_stop() {
     [ -n "${wrapper_pid-}" ] || return 0
     : >"$WORK/loop.stop"
     child=$(cat "$WORK/loop.pid" 2>/dev/null || true)
-    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi
+    [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true
     i=0
     while kill -0 "$wrapper_pid" 2>/dev/null; do
         i=$((i + 1))
@@ -439,36 +371,57 @@ bb_run_loop_stop() {
     wrapper_pid=""
 }
 
-# ===========================================================================
-# Wave S2B: shared helpers for domain-matrix and tightened journey scenarios.
-# ===========================================================================
-
-# Unset inherited Spawn/Claude runtime overrides so every scenario starts from
-# a deterministic environment.
 bb_clear_spawn_env() {
     for bb_env_name in SPAWN_PROGRAM SPAWN_JUDGE_URL SPAWN_JUDGE_MODEL \
         SPAWN_MODEL_RELAY SPAWN_GATE SPAWN_DISPATCH SPAWN_SUPERVISOR \
         CLAUDE_CONFIG_DIR SPAWN_SERVE_TOKEN SPAWN_SERVE_DATABASE_URL \
-        SPAWN_FLEET_TEST_DATABASE_URL SPAWN_INTEGRATE_WARM SPAWN_MISSION_FILE; do
+        SPAWN_FLEET_TEST_DATABASE_URL SPAWN_INTEGRATE_WARM SPAWN_MISSION_FILE \
+        SPAWN_CHEAP_MODEL SPAWN_SMALL_MODEL SPAWN_MODEL_PRICES SPAWN_API_TOKEN \
+        SPAWN_ENVELOPE SPAWN_SLICE http_proxy https_proxy HTTP_PROXY HTTPS_PROXY \
+        SPAWN_TERMINAL_BACKEND SPAWN_HERDR_MODE SPAWN_HERDR_SHARDS SPAWN_HERDR_PROGRAM \
+        SPAWN_TMUX_SOCKET SPAWN_TMUX_PROGRAM TMUX TMUX_PANE TMUX_TMPDIR \
+        HERDR_SOCKET_PATH HERDR_SESSION HERDR_PANE_ID HC_SOCKET HC_SESSION; do
         unset "$bb_env_name" 2>/dev/null || true
     done
 }
 
-# Create a minimal static index.html for `spawn serve --web`.
 bb_make_stub_web() { # [dir]
     bb_web_dir=${1:-$WORK/web}
     mkdir -p "$bb_web_dir"
     printf '<!doctype html><title>spawn</title>\n' >"$bb_web_dir/index.html"
 }
 
-# Verify the caller is running from the repository tree containing web/src.
 bb_require_web_tree() {
     tree=$(pwd)
     [ -f "$tree/web/package.json" ] && [ -d "$tree/web/src" ] ||
         harness "run from the tree under test: no web/src under $tree"
 }
 
-# One-call setup for database + serve contract matrix scenarios.
+bb_init_web_world() { # <id> [tools...]
+    BB_SCENARIO_ID=$1
+    shift
+    bb_require_web_tree
+    [ -d "$controller/web/node_modules" ] || harness "no node_modules in $controller/web"
+    bb_scenario_require_tools "$@"
+    bb_scenario_new_work
+    cleanup() { bb_rm_tree "$WORK"; }
+    finish() { bb_scenario_finish $? "$BB_SCENARIO_ID"; }
+    trap finish EXIT
+    trap 'exit 130' INT TERM
+    : >"$WORK/failures"
+    check_failed() {
+        echo "blackbox: $*" >&2
+        echo "$*" >>"$WORK/failures"
+    }
+}
+
+bb_stage_web() {
+    cp -a "$tree/web" "$WORK/web"
+    bb_rm_tree "$WORK/web/node_modules"
+    bb_rm_tree "$WORK/web/dist"
+    ln -s "$controller/web/node_modules" "$WORK/web/node_modules"
+}
+
 bb_init_serve_world() { # <id> <db_prefix> [tools...]
     bb_isw_id=$1
     bb_isw_prefix=$2
@@ -512,35 +465,24 @@ bb_init_serve_world() { # <id> <db_prefix> [tools...]
     bb_make_stub_web "$WORK/web"
 }
 
-# Current database clock in epoch milliseconds.
 bb_db_now_ms() {
     bb_now=$(scalar "select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint")
     case "$bb_now" in '' | *[!0-9]*) harness "no time from database: [$bb_now]" ;; esac
     printf '%s\n' "$bb_now"
 }
 
-# Reset all runtime event/control/cost tables between matrix cases in one DB.
 bb_db_reset() {
     psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 <<'SQL' >/dev/null || harness "bb_db_reset failed"
 truncate table
-    spawn_events,
-    spawn_commands,
-    spawn_session_state,
-    spawn_agent_sessions,
-    spawn_cost_messages,
-    spawn_cost_archive_files,
-    spawn_cost_session_messages,
-    spawn_cost_session_files,
-    spawn_follow_ups,
-    spawn_session_fold_snapshots,
-    spawn_attention_triage,
-    spawn_agent_queue
+    spawn_events, spawn_commands, spawn_session_state, spawn_agent_sessions,
+    spawn_cost_messages, spawn_cost_archive_files, spawn_cost_session_messages,
+    spawn_cost_session_files, spawn_follow_ups, spawn_session_fold_snapshots,
+    spawn_attention_triage, spawn_agent_queue
 restart identity cascade;
 select spawn_control_refold();
 SQL
 }
 
-# Emit reusable pg_temp SQL seed helpers anchored to <now_ms>.
 bb_sql_seed_preamble() { # <now_ms>
     cat <<SQL
 \\set ON_ERROR_STOP 1
@@ -559,20 +501,17 @@ create function pg_temp.rec_h(h numeric, r jsonb) returns void language sql as \
 SQL
 }
 
-# Execute a prepared SQL seed file against the scenario database.
 bb_seed_sql() { # <sql-file>
     capture psql -d "$SPAWN_DB_NAME" -q -v ON_ERROR_STOP=1 -f "$1"
     [ "$status" -eq 0 ] || harness "seeding $1 failed: $(err)"
 }
 
-# GET <path> from the running serve instance and require HTTP 200.
 bb_api_get() { # <path> [out-file]
     bb_ag_out=${2:-$WORK/api.json}
     bb_ag_code=$(curl -sS --noproxy '*' -o "$bb_ag_out" -w '%{http_code}' "$base$1" 2>/dev/null) || bb_ag_code=000
     [ "$bb_ag_code" = 200 ] || harness "GET $1 answered $bb_ag_code: $(head -c 300 "$bb_ag_out" 2>/dev/null)"
 }
 
-# POST JSON <body_json> to <path> with same-origin header and print HTTP status.
 bb_api_post() { # <path> <json> [out-file]
     bb_ap_out=${3:-$WORK/api.json}
     curl -sS --noproxy '*' -X POST -H 'Content-Type: application/json' \
@@ -580,7 +519,6 @@ bb_api_post() { # <path> <json> [out-file]
         "$base$1" 2>/dev/null || printf '000'
 }
 
-# Initialize a bare git repo on main plus a seed checkout with one commit.
 bb_git_bare_repo() { # <bare-dir> <seed-dir> [file] [content]
     bb_gr_bare=$1
     bb_gr_seed=$2
@@ -596,10 +534,105 @@ bb_git_bare_repo() { # <bare-dir> <seed-dir> [file] [content]
     git -C "$bb_gr_seed" rev-parse HEAD
 }
 
-# Fail the collecting scenario cleanly if any check recorded a failure.
 bb_expect_failures_empty() {
     if [ -s "$WORK/failures" ]; then
         asserted=1
+        echo "${BB_SCENARIO_ID:-blackbox}: $(wc -l <"$WORK/failures") check(s) failed" >&2
         exit 1
     fi
+}
+
+bb_make_quiet_engine() { # [path]
+    bb_qe_path=${1:-$WORK/claude}
+    bb_engine >"$bb_qe_path" <<'ENGINE'
+#!/usr/bin/env bash
+printf 'Welcome to Claude Code\n\n❯ '
+while :; do
+  if bb_read_line typed; then printf 'you: %s\n\nidle\n❯ ' "$typed"; fi
+done
+ENGINE
+    chmod 755 "$bb_qe_path"
+}
+
+bb_run_node_test() { # <label> <test_file> <out_file> [ENV=val ...]
+    bb_nt_label=$1
+    bb_nt_file=$2
+    bb_nt_out=$3
+    shift 3
+    if ! env "$@" node --test "$bb_nt_file" >"$bb_nt_out" 2>&1; then
+        check_failed "$bb_nt_label: $(grep -E 'not ok|AssertionError|expected|actual|Error' "$bb_nt_out" | head -n 10 | tr '\n' ' ' | head -c 900)"
+    fi
+}
+
+bb_control_record() { # <json>
+    bb_cr_id=$(psql -d "$SPAWN_DB_NAME" -tA -v ON_ERROR_STOP=1 \
+        -c "select spawn_control_record('$1'::jsonb)" 2>"$WORK/rec.err" | head -n 1)
+    case "$bb_cr_id" in '' | *[!0-9]*) harness "writing $1 failed: $(head -c 300 "$WORK/rec.err")" ;; esac
+    printf '%s\n' "$bb_cr_id"
+}
+
+bb_export_loop_env() { # sets standard isolated loop/workspace/stall env vars
+    SPAWN_DATABASE_URL="$server_url/$SPAWN_DB_NAME"
+    SPAWN_GIT_REPO=$repo
+    SPAWN_WORKSPACE_ROOT=$WORK/ws
+    SPAWN_CLAUDE_PROGRAM=$WORK/claude
+    SPAWN_CLAUDE_PROJECTS=$WORK/projects
+    BB_PROJECTS=$SPAWN_CLAUDE_PROJECTS
+    BB_WORK=$WORK
+    BB_PATH=$PATH
+    SPAWN_WORKER=worker-bb
+    SPAWN_LOOP_INTERVAL_MS=300
+    SPAWN_ALERT_CHECK_SECS=2
+    SPAWN_STALL_ACTIVITY_SECS=1800
+    SPAWN_STALL_DELIVERY_SECS=1800
+    SPAWN_STALL_REVIEW_SECS=1800
+    SPAWN_STALL_GATE_SECS=1800
+    SPAWN_STALL_LANDING_SECS=1800
+    SPAWN_STALL_STOP_SECS=1800
+    SPAWN_STALL_HALTED_SECS=1800
+    SPAWN_MISSION_FILE=$WORK/mission.md
+    SPAWN_DISK_WARN_GB=0
+    SPAWN_DISK_FLOOR_GB=0
+    export SPAWN_DATABASE_URL SPAWN_GIT_REPO SPAWN_WORKSPACE_ROOT SPAWN_CLAUDE_PROGRAM \
+        SPAWN_CLAUDE_PROJECTS BB_PROJECTS BB_WORK BB_PATH SPAWN_WORKER SPAWN_LOOP_INTERVAL_MS \
+        SPAWN_ALERT_CHECK_SECS SPAWN_STALL_ACTIVITY_SECS SPAWN_STALL_DELIVERY_SECS \
+        SPAWN_STALL_REVIEW_SECS SPAWN_STALL_GATE_SECS SPAWN_STALL_LANDING_SECS \
+        SPAWN_STALL_STOP_SECS SPAWN_STALL_HALTED_SECS SPAWN_MISSION_FILE \
+        SPAWN_DISK_WARN_GB SPAWN_DISK_FLOOR_GB
+}
+
+# bb_init_loop_world <id> <db_prefix> <hc_prefix> <diag_fn> [tools...]
+bb_init_loop_world() {
+    bb_ilw_id=$1
+    bb_ilw_db=$2
+    bb_ilw_hc=$3
+    bb_ilw_diag=$4
+    shift 4
+    bb_scenario_bootstrap "$bb_ilw_id" "$bb_ilw_db" --no-runtime-dir "$@"
+    bb_herdr_setup "$bb_ilw_hc" "$WORK"
+    loop_pid=""
+    serve_pid=""
+    cleanup() {
+        bb_scenario_stop_loop
+        stop_serve
+        bb_stop_herdr
+        bb_scenario_database_drop
+        bb_rm_tree "$WORK"
+    }
+    finish() { bb_scenario_finish_hook "$bb_ilw_diag"; }
+    trap finish EXIT
+    trap 'exit 130' INT TERM
+    bb_scenario_database_create
+    # shellcheck source=scripts/blackbox/assertions.sh
+    . "$controller/scripts/blackbox/assertions.sh"
+    bb_scenario_install_db_fail
+    : >"$WORK/failures"
+    bb_scenario_git_config
+    repo=$WORK/repo.git
+    bb_git_bare_repo "$repo" "$WORK/seed" README.md base >/dev/null
+    bb_clear_spawn_env
+    bb_export_loop_env
+    mkdir -p "$SPAWN_WORKSPACE_ROOT" "$SPAWN_CLAUDE_PROJECTS" "$WORK/ctl/scenarios"
+    : >"$SPAWN_MISSION_FILE"
+    bb_make_stub_web "$WORK/web"
 }
