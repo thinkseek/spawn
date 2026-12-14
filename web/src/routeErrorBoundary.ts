@@ -67,7 +67,10 @@ export function retryRouteErrorState(current: RouteErrorState): RouteErrorState 
 }
 
 /** Recover cleanly if the user switches routes/targets after a lazy boundary failed. */
-export function syncRouteErrorResetKey(current: RouteErrorState, nextResetKey: string): RouteErrorState {
+export function syncRouteErrorResetKey(
+  current: RouteErrorState,
+  nextResetKey: string,
+): RouteErrorState {
   if (current.resetKey === nextResetKey) return current;
   return {
     hasError: false,
@@ -75,32 +78,5 @@ export function syncRouteErrorResetKey(current: RouteErrorState, nextResetKey: s
     isChunkError: false,
     retryNonce: current.hasError ? current.retryNonce + 1 : current.retryNonce,
     resetKey: nextResetKey,
-  };
-}
-
-/**
- * Pure attempt controller mirroring `retryableLazy`: caches the current loader
- * promise for a given `retryNonce`, and re-invokes `loader()` when `retryNonce`
- * advances after a failed chunk load so clicking Retry actually hits the network again.
- */
-export function createRetryableLoader<T>(loader: () => Promise<T>): {
-  load: (retryNonce: number) => Promise<T>;
-  attempts: () => number;
-} {
-  let activeNonce = -1;
-  let activePromise: Promise<T> | null = null;
-  let count = 0;
-
-  return {
-    load(retryNonce: number): Promise<T> {
-      if (activePromise && activeNonce === retryNonce) {
-        return activePromise;
-      }
-      activeNonce = retryNonce;
-      count += 1;
-      activePromise = loader();
-      return activePromise;
-    },
-    attempts: () => count,
   };
 }

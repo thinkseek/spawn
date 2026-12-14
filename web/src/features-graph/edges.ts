@@ -1,223 +1,176 @@
-// File and relation indexes, graph validation, and deterministic mission
-// sort/topic helpers.
-
 import { RELATION_KINDS, type Feature, type FeatureState, type RelationKind } from "../features.ts";
-import {
-  type FileIndex,
-  type GraphValidationIssue,
-  type IncomingRelation,
-  type OutgoingRelation,
-  type RelationIndex,
+import type {
+  FileIndex,
+  GraphValidationIssue,
+  IncomingRelation,
+  OutgoingRelation,
+  RelationIndex,
 } from "./types.ts";
 
-export function emptyStateCounts(): Record<FeatureState, number> {
-  return { planned: 0, implemented: 0, verified: 0, live: 0 };
-}
+export const emptyStateCounts = (): Record<FeatureState, number> => ({
+  planned: 0,
+  implemented: 0,
+  verified: 0,
+  live: 0,
+});
 
 export function firstLine(text: string): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length > 96 ? `${line.slice(0, 95)}…` : line;
 }
 
-/** Build a bidirectional index of repo files -> owning features. */
 export function buildFileIndex(features: Feature[]): FileIndex {
   const fileToFeatures: Record<string, Feature[]> = {};
-  const sortedFeatures = [...features].sort((a, b) => a.id.localeCompare(b.id));
-  for (const feature of sortedFeatures) {
-    const seenForFeature = new Set<string>();
-    for (const file of feature.files) {
-      if (!file || seenForFeature.has(file)) continue;
-      seenForFeature.add(file);
-      if (!fileToFeatures[file]) {
-        fileToFeatures[file] = [];
-      }
-      fileToFeatures[file].push(feature);
+  for (const f of [...features].sort((a, b) => a.id.localeCompare(b.id))) {
+    for (const file of new Set(f.files)) {
+      if (!file) continue;
+      (fileToFeatures[file] ??= []).push(f);
     }
   }
   const allFiles = Object.keys(fileToFeatures).sort((a, b) => a.localeCompare(b));
   const sharedFiles: Record<string, Feature[]> = {};
-  for (const file of allFiles) {
-    if (fileToFeatures[file].length > 1) {
-      sharedFiles[file] = fileToFeatures[file];
-    }
-  }
+  for (const file of allFiles)
+    if (fileToFeatures[file].length > 1) sharedFiles[file] = fileToFeatures[file];
   return { fileToFeatures, sharedFiles, allFiles };
 }
 
-/** Co-owning features of a file, excluding the currently inspected feature. */
 export function getSharedCoOwners(
   index: FileIndex,
   filePath: string,
   excludeFeatureId: string,
 ): Feature[] {
   const owners = index.fileToFeatures[filePath];
-  if (!owners || owners.length <= 1) return [];
-  return owners.filter((owner) => owner.id !== excludeFeatureId);
+  return !owners || owners.length <= 1 ? [] : owners.filter((o) => o.id !== excludeFeatureId);
 }
 
-/** Build outgoing & incoming typed-relation lookup maps. */
 export function buildRelationIndex(features: Feature[]): RelationIndex {
-  const byId = new Map<string, Feature>(features.map((f) => [f.id, f]));
+  const byId = new Map(features.map((f) => [f.id, f]));
   const outgoing: Record<string, OutgoingRelation[]> = {};
   const incoming: Record<string, IncomingRelation[]> = {};
-  const countsByKind = Object.fromEntries(
-    RELATION_KINDS.map((kind) => [kind, 0]),
-  ) as Record<RelationKind, number>;
-
+  const countsByKind = Object.fromEntries(RELATION_KINDS.map((k) => [k, 0])) as Record<
+    RelationKind,
+    number
+  >;
   let total = 0;
-  for (const feature of features) {
-    outgoing[feature.id] = [];
-    if (!incoming[feature.id]) incoming[feature.id] = [];
+  for (const f of features) {
+    outgoing[f.id] = [];
+    incoming[f.id] ??= [];
   }
-
-  for (const feature of features) {
-    for (const rel of feature.relations) {
-      const targetFeature = byId.get(rel.target) ?? null;
-      outgoing[feature.id].push({
-        kind: rel.kind,
-        target: rel.target,
-        label: rel.label,
-        targetFeature,
+  for (const f of features) {
+    for (const r of f.relations) {
+      outgoing[f.id].push({
+        kind: r.kind,
+        target: r.target,
+        label: r.label,
+        targetFeature: byId.get(r.target) ?? null,
       });
-      if (!incoming[rel.target]) incoming[rel.target] = [];
-      incoming[rel.target].push({
-        kind: rel.kind,
-        source: feature.id,
-        label: rel.label,
-        sourceFeature: feature,
+      (incoming[r.target] ??= []).push({
+        kind: r.kind,
+        source: f.id,
+        label: r.label,
+        sourceFeature: f,
       });
-      countsByKind[rel.kind] += 1;
+      countsByKind[r.kind] += 1;
       total += 1;
     }
   }
-
   return { outgoing, incoming, countsByKind, total };
 }
 
-/** Validate explicit feature links and hierarchy, detecting self-links,
- * dangling targets, and cycles in `parent`, `depends_on`, and `contains`. */
-export function validateFeatureGraph(features: Feature[]): GraphValidationIssue[] {
-  const issues: GraphValidationIssue[] = [];
-  const ids = new Set(features.map((f) => f.id));
-
-  const parentEdges = new Map<string, string[]>();
-  const dependsEdges = new Map<string, string[]>();
-  const containsEdges = new Map<string, string[]>();
-
-  for (const feature of features) {
-    if (feature.parent !== null) {
-      if (feature.parent === feature.id) {
-        issues.push({
-          kind: "self_link",
-          featureId: feature.id,
-          targetId: feature.parent,
-          message: `Feature \`${feature.id}\` cannot be its own parent`,
-        });
-      } else if (!ids.has(feature.parent)) {
-        issues.push({
-          kind: "dangling_parent",
-          featureId: feature.id,
-          targetId: feature.parent,
-          message: `Feature \`${feature.id}\` references missing parent \`${feature.parent}\``,
-        });
-      } else {
-        parentEdges.set(feature.id, [feature.parent]);
-      }
-    }
-
-    for (const rel of feature.relations) {
-      if (rel.target === feature.id) {
-        issues.push({
-          kind: "self_link",
-          featureId: feature.id,
-          targetId: rel.target,
-          relationKind: rel.kind,
-          message: `Feature \`${feature.id}\` cannot link \`${rel.kind}\` to itself`,
-        });
-      } else if (!ids.has(rel.target)) {
-        issues.push({
-          kind: "dangling_relation",
-          featureId: feature.id,
-          targetId: rel.target,
-          relationKind: rel.kind,
-          message: `Feature \`${feature.id}\` relation \`${rel.kind}\` references missing target \`${rel.target}\``,
-        });
-      } else if (rel.kind === "depends_on") {
-        const list = dependsEdges.get(feature.id) ?? [];
-        list.push(rel.target);
-        dependsEdges.set(feature.id, list);
-      } else if (rel.kind === "contains") {
-        const list = containsEdges.get(feature.id) ?? [];
-        list.push(rel.target);
-        containsEdges.set(feature.id, list);
-      }
-    }
-  }
-
-  for (const cycle of findCycles(parentEdges)) {
-    issues.push({
-      kind: "parent_cycle",
-      featureId: cycle[0],
-      cycle,
-      message: `Parent hierarchy cycle: ${cycle.join(" -> ")}`,
-    });
-  }
-  for (const cycle of findCycles(dependsEdges)) {
-    issues.push({
-      kind: "depends_on_cycle",
-      featureId: cycle[0],
-      cycle,
-      message: `depends_on cycle: ${cycle.join(" -> ")}`,
-    });
-  }
-  for (const cycle of findCycles(containsEdges)) {
-    issues.push({
-      kind: "contains_cycle",
-      featureId: cycle[0],
-      cycle,
-      message: `contains cycle: ${cycle.join(" -> ")}`,
-    });
-  }
-
-  return issues;
-}
-
 function findCycles(edges: Map<string, string[]>): string[][] {
-  const state = new Map<string, 1 | 2>(); // 1 = visiting, 2 = visited
+  const state = new Map<string, 1 | 2>();
   const stack: string[] = [];
   const cycles: string[][] = [];
   const reported = new Set<string>();
-
-  function dfs(node: string): void {
+  const dfs = (node: string) => {
     state.set(node, 1);
     stack.push(node);
     for (const next of edges.get(node) ?? []) {
-      const nextState = state.get(next);
-      if (nextState === 1) {
-        const start = stack.indexOf(next);
-        const cycle = [...stack.slice(start), next];
-        const canonical = [...cycle.slice(0, -1)].sort().join("|");
-        if (!reported.has(canonical)) {
-          reported.add(canonical);
+      const s = state.get(next);
+      if (s === 1) {
+        const cycle = [...stack.slice(stack.indexOf(next)), next];
+        const canon = [...cycle.slice(0, -1)].sort().join("|");
+        if (!reported.has(canon)) {
+          reported.add(canon);
           cycles.push(cycle);
         }
-      } else if (nextState === undefined) {
+      } else if (s === undefined) {
         dfs(next);
       }
     }
     stack.pop();
     state.set(node, 2);
-  }
-
-  for (const node of [...edges.keys()].sort()) {
-    if (state.get(node) === undefined) {
-      dfs(node);
-    }
-  }
+  };
+  for (const n of [...edges.keys()].sort()) if (state.get(n) === undefined) dfs(n);
   return cycles;
 }
 
-const DOMAIN_KEYWORDS: Array<{ key: string; label: string; pattern: RegExp }> = [
+export function validateFeatureGraph(features: Feature[]): GraphValidationIssue[] {
+  const issues: GraphValidationIssue[] = [];
+  const ids = new Set(features.map((f) => f.id));
+  const parentEdges = new Map<string, string[]>();
+  const dependsEdges = new Map<string, string[]>();
+  const containsEdges = new Map<string, string[]>();
+
+  for (const f of features) {
+    if (f.parent !== null) {
+      if (f.parent === f.id) {
+        issues.push({
+          kind: "self_link",
+          featureId: f.id,
+          targetId: f.parent,
+          message: `Feature \`${f.id}\` cannot be its own parent`,
+        });
+      } else if (!ids.has(f.parent)) {
+        issues.push({
+          kind: "dangling_parent",
+          featureId: f.id,
+          targetId: f.parent,
+          message: `Feature \`${f.id}\` references missing parent \`${f.parent}\``,
+        });
+      } else {
+        parentEdges.set(f.id, [f.parent]);
+      }
+    }
+    for (const r of f.relations) {
+      if (r.target === f.id) {
+        issues.push({
+          kind: "self_link",
+          featureId: f.id,
+          targetId: r.target,
+          relationKind: r.kind,
+          message: `Feature \`${f.id}\` cannot link \`${r.kind}\` to itself`,
+        });
+      } else if (!ids.has(r.target)) {
+        issues.push({
+          kind: "dangling_relation",
+          featureId: f.id,
+          targetId: r.target,
+          relationKind: r.kind,
+          message: `Feature \`${f.id}\` relation \`${r.kind}\` references missing target \`${r.target}\``,
+        });
+      } else if (r.kind === "depends_on" || r.kind === "contains") {
+        const map = r.kind === "depends_on" ? dependsEdges : containsEdges;
+        const arr = map.get(f.id) ?? [];
+        arr.push(r.target);
+        map.set(f.id, arr);
+      }
+    }
+  }
+
+  for (const [edges, kind, label] of [
+    [parentEdges, "parent_cycle", "Parent hierarchy cycle"],
+    [dependsEdges, "depends_on_cycle", "depends_on cycle"],
+    [containsEdges, "contains_cycle", "contains cycle"],
+  ] as const) {
+    for (const cycle of findCycles(edges)) {
+      issues.push({ kind, featureId: cycle[0], cycle, message: `${label}: ${cycle.join(" -> ")}` });
+    }
+  }
+  return issues;
+}
+
+const DOMAIN_KEYWORDS: ReadonlyArray<{ key: string; label: string; pattern: RegExp }> = [
   {
     key: "serve-api",
     label: "Serve & API",
@@ -226,12 +179,14 @@ const DOMAIN_KEYWORDS: Array<{ key: string; label: string; pattern: RegExp }> = 
   {
     key: "web-ui",
     label: "Web UI & Views",
-    pattern: /\b(web|ui|view|page|dashboard|sidebar|card|chart|timeline|mind.?map|drawer|theme|css|frontend)\b/i,
+    pattern:
+      /\b(web|ui|view|page|dashboard|sidebar|card|chart|timeline|mind.?map|drawer|theme|css|frontend)\b/i,
   },
   {
     key: "gate-verify",
     label: "Gate & Verification",
-    pattern: /\b(gate|verify|verification|scenario|check|test|audit|lint|clippy|scorecard|judge)\b/i,
+    pattern:
+      /\b(gate|verify|verification|scenario|check|test|audit|lint|clippy|scorecard|judge)\b/i,
   },
   {
     key: "mission-backlog",
@@ -260,65 +215,52 @@ export function extractTopic(feature: Feature): { key: string; label: string } |
     const tag = feature.tags[0];
     return {
       key: `tag:${tag}`,
-      label: tag.replace(/[-_]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase()),
+      label: tag.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
     };
   }
-
-  const prefixMatch = feature.title.match(/^([A-Za-z][A-Za-z0-9 /_-]{1,26})(?::|\s+—\s+|\s+-\s+)/);
-  if (prefixMatch) {
-    const raw = prefixMatch[1].trim();
-    const key = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    if (key.length >= 2 && key !== "objective") {
-      return {
-        key: `prefix:${key}`,
-        label: raw.charAt(0).toUpperCase() + raw.slice(1),
-      };
-    }
+  const m = feature.title.match(/^([A-Za-z][A-Za-z0-9 /_-]{1,26})(?::|\s+—\s+|\s+-\s+)/);
+  if (m) {
+    const raw = m[1].trim();
+    const key = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    if (key.length >= 2 && key !== "objective")
+      return { key: `prefix:${key}`, label: raw.charAt(0).toUpperCase() + raw.slice(1) };
   }
-
   if (feature.files.length > 0) {
     const parts = feature.files[0].split("/");
-    if (parts.length >= 2) {
-      const dir = `${parts[0]}/${parts[1]}`;
-      return { key: `dir:${dir}`, label: dir };
-    }
+    if (parts.length >= 2)
+      return { key: `dir:${parts[0]}/${parts[1]}`, label: `${parts[0]}/${parts[1]}` };
   }
-
   const text = `${feature.title} ${feature.summary ?? ""}`;
-  for (const domain of DOMAIN_KEYWORDS) {
-    if (domain.pattern.test(text)) {
-      return { key: `domain:${domain.key}`, label: domain.label };
-    }
-  }
-
+  for (const d of DOMAIN_KEYWORDS)
+    if (d.pattern.test(text)) return { key: `domain:${d.key}`, label: d.label };
   return null;
 }
 
 export function objectiveOrderKey(feature: Feature): number {
-  if (feature.objectives.length > 0) {
-    return Math.min(...feature.objectives);
-  }
-  const match = feature.id.match(/(\d+)/);
-  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+  if (feature.objectives.length > 0) return Math.min(...feature.objectives);
+  const m = feature.id.match(/(\d+)/);
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
 
-export function sortFeaturesDeterministically(features: Feature[]): Feature[] {
-  return [...features].sort((a, b) => {
-    const oa = objectiveOrderKey(a);
-    const ob = objectiveOrderKey(b);
-    if (oa !== ob) return oa - ob;
-    return a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
-  });
-}
+export const sortFeaturesDeterministically = (features: Feature[]): Feature[] =>
+  [...features].sort(
+    (a, b) =>
+      objectiveOrderKey(a) - objectiveOrderKey(b) ||
+      a.title.localeCompare(b.title) ||
+      a.id.localeCompare(b.id),
+  );
 
 export function rangeLabel(missionId: number, slice: Feature[]): string {
   const first = slice[0];
   const last = slice[slice.length - 1];
-  const firstObj = first.objectives[0];
-  const lastObj = last.objectives[0];
-  if (firstObj !== undefined && lastObj !== undefined) {
+  const fo = first.objectives[0];
+  const lo = last.objectives[0];
+  if (fo !== undefined && lo !== undefined) {
     const pad = (n: number) => `${missionId}/${String(n).padStart(3, "0")}`;
-    return firstObj === lastObj ? `Objective ${pad(firstObj)}` : `Objectives ${pad(firstObj)}–${pad(lastObj)}`;
+    return fo === lo ? `Objective ${pad(fo)}` : `Objectives ${pad(fo)}–${pad(lo)}`;
   }
   const a = (first.title[0] ?? "#").toUpperCase();
   const b = (last.title[0] ?? "#").toUpperCase();

@@ -1,29 +1,25 @@
-// Home's read model as the server computes it (`GET /api/home`,
-// crates/spawn-cli/src/serve/home.rs, docs/api.md "Home"): the typed ADT,
-// its strict reader, and the words each closed state is said in. Nothing
-// here counts, joins or decides: every figure is the server's; the page
-// only says it.
-//
-// Pure (no DOM, no fetch): `node --test` loads it as it is
-// (web/test/homeModel.test.ts). The read itself is homeApi.ts.
-
 import type { AttentionBucket } from "./attentionTriage.ts";
-import type { Locale } from "./i18n.ts";
-import { tr } from "./i18n.ts";
+import { tr, type Locale } from "./i18n.ts";
 import { labelWords } from "./approvals.ts";
-import type { HomeNodeBuild, HomeUpgrade, NodeRolloutStatus, UpgradeLifecycle } from "./versionSkew.ts";
+import type {
+  HomeNodeBuild,
+  HomeUpgrade,
+  NodeRolloutStatus,
+  UpgradeLifecycle,
+} from "./versionSkew.ts";
 import { ageText, alertTitle, escalationTitle, haltWords, oneLine, taskLabelText } from "./home.ts";
 import { handlerDisplay, normalizeHandlerKind, type HandlerKind } from "./taskRecovery.ts";
 
-// ---------------------------------------------------------------------------
-// The ADT
-
-export type { HomeNodeBuild, HomeUpgrade, NodeRolloutStatus, UpgradeLifecycle } from "./versionSkew.ts";
+export type {
+  HomeNodeBuild,
+  HomeUpgrade,
+  NodeRolloutStatus,
+  UpgradeLifecycle,
+} from "./versionSkew.ts";
 
 export type SystemHealthTone = "healthy" | "attention" | "degraded";
 export type HomeSource = "nodes" | "attention" | "missions" | "alerts" | "approvals";
 export type SupervisorDownCause = "unreachable" | "no_session" | "ended";
-
 export interface AlertRef {
   key: string;
   kind: string;
@@ -49,7 +45,6 @@ export interface Capacity {
   total_bytes: number;
   low: boolean;
 }
-
 export interface HomeSystemStatus {
   tone: SystemHealthTone;
   reasons: HealthReason[];
@@ -58,26 +53,19 @@ export interface HomeSystemStatus {
 
 export type NodeKind = "control_plane" | "worker";
 export type NodeState = "live" | "degraded" | "lost";
-
-/** Whether a node's loss is an outage (issue #622): a server is always on;
- * a machine that sleeps (a laptop, a workstation) is intermittent, and its
- * loss leaves the cluster healthy while an always-on worker is live. */
-export type NodeAvailabilityClass = { readonly kind: "always_on" } | { readonly kind: "intermittent" };
-
+export type NodeAvailabilityClass =
+  | { readonly kind: "always_on" }
+  | { readonly kind: "intermittent" };
 export interface HomeNodeSummary {
   name: string;
   kind: NodeKind;
   state: NodeState;
   last_seen_ms: number | null;
-  /** As the server says it; read it as [`nodeAvailability`]. An answer from
-   * before the class has none, and every node in it was always on. */
   always_on: boolean;
 }
-
-/** A node's availability class, from the server's `always_on`. */
-export function nodeAvailability(node: Pick<HomeNodeSummary, "always_on">): NodeAvailabilityClass {
-  return node.always_on ? { kind: "always_on" } : { kind: "intermittent" };
-}
+export const nodeAvailability = (
+  node: Pick<HomeNodeSummary, "always_on">,
+): NodeAvailabilityClass => (node.always_on ? { kind: "always_on" } : { kind: "intermittent" });
 
 export type ClusterTopology =
   | { kind: "single_host" }
@@ -90,19 +78,16 @@ export type ClusterTopology =
       total_nodes: number;
     }
   | { kind: "unknown" };
-
 export interface ClusterNodesSummary {
   topology: ClusterTopology;
   nodes: HomeNodeSummary[];
 }
 
 export type AskCode = "permission" | "question" | "end_stalled";
-
 export type NotStartedReason =
   | { kind: "not_configured" }
   | { kind: "no_session" }
   | { kind: "ended"; how: string; at_ms: number | null };
-
 interface SupervisorSeen {
   session_id: string;
   agent_id: string;
@@ -111,13 +96,17 @@ interface SupervisorSeen {
 }
 
 export type SupervisorState =
-  | (SupervisorSeen & { kind: "active"; since_ms: number | null; task_label: string | null; summary: string | null })
+  | (SupervisorSeen & {
+      kind: "active";
+      since_ms: number | null;
+      task_label: string | null;
+      summary: string | null;
+    })
   | (SupervisorSeen & { kind: "idle"; since_ms: number | null; summary: string | null })
   | (SupervisorSeen & {
       kind: "needs_human";
       since_ms: number | null;
       reason_code: AskCode;
-      /** Its question in its own words, when kept; null otherwise. */
       question: string | null;
       summary: string | null;
     })
@@ -125,14 +114,12 @@ export type SupervisorState =
   | { kind: "not_started"; reason: NotStartedReason };
 
 export type NoteStanding = "current" | "earlier" | "settled";
-
 export interface SupervisorNote {
   text: string;
   at_ms: number | null;
   standing: NoteStanding;
   tasks: Array<{ id: number; state: string }>;
 }
-
 export interface SupervisorSummary {
   state: SupervisorState;
   latest_notes: SupervisorNote[];
@@ -142,22 +129,16 @@ export interface SupervisorSummary {
 
 export type AlwaysOnRole = "supervisor" | "resident";
 export type MissingReason = "no_session" | "ended" | "unreachable";
-
-/** What a resident is doing (serve/home/fleet.rs `ResidentState`). */
 export type ResidentState =
   | { kind: "idle" }
   | { kind: "working"; task: number }
   | { kind: "waiting"; children: number[] }
   | { kind: "down"; reason: MissingReason };
-
-/** One expected resident: where it runs (`remote`: placed on nodes, no
- * terminal on the control plane) and what it is doing. */
 export interface AlwaysOnResident {
   name: string;
   remote: boolean;
   state: ResidentState;
 }
-
 export interface AlwaysOnSummary {
   running: number;
   expected: number;
@@ -167,13 +148,15 @@ export interface AlwaysOnSummary {
 }
 
 export type AgentLiveBucket = "running" | "queued" | "waiting_human" | "idle" | "unreachable";
-export type AgentRole = { kind: "supervisor" } | { kind: "resident"; name: string } | { kind: "worker" };
+export type AgentRole =
+  | { kind: "supervisor" }
+  | { kind: "resident"; name: string }
+  | { kind: "worker" };
 export type Doing =
   | { kind: "tool"; tool: string; summary: string | null }
   | { kind: "job"; job_kind: string }
   | { kind: "task_step"; state_label: string }
   | { kind: "status" };
-
 export interface HomeTaskRef {
   mission_id: number | null;
   mission_name: string;
@@ -181,8 +164,6 @@ export interface HomeTaskRef {
   title: string | null;
   state_label: string;
 }
-
-/** The active remote job backing a Home agent (#748). */
 export interface HomeRemote {
   job_id: string | null;
   state: string;
@@ -194,7 +175,6 @@ export interface HomeRemote {
   resident_name: string | null;
   since_ms: number | null;
 }
-
 export interface HomeAgentSummary {
   session_id: string;
   agent_id: string;
@@ -206,7 +186,6 @@ export interface HomeAgentSummary {
   label: string | null;
   remote: HomeRemote | null;
 }
-
 export interface AgentsSummary {
   running: number;
   queued: number;
@@ -218,7 +197,13 @@ export interface AgentsSummary {
 }
 
 export type MissionStatus =
-  | { kind: "halted"; reason: string; at_ms: number | null; halt_event: number | null; gone: string[] }
+  | {
+      kind: "halted";
+      reason: string;
+      at_ms: number | null;
+      halt_event: number | null;
+      gone: string[];
+    }
   | { kind: "active" }
   | { kind: "paused"; reason: string | null }
   | { kind: "idle" };
@@ -233,7 +218,6 @@ export interface InFlightTask {
   handler?: HandlerKind | null;
   next_retry_at_ms?: number | null;
 }
-
 export interface HomeMissionProgress {
   id: number | null;
   name: string;
@@ -245,9 +229,13 @@ export interface HomeMissionProgress {
   completion_pct: number | null;
   landed_today: number;
   in_flight: InFlightTask[];
-  last_rejection: { task_id: number | null; verdict: string; reason: string | null; at_ms: number } | null;
+  last_rejection: {
+    task_id: number | null;
+    verdict: string;
+    reason: string | null;
+    at_ms: number;
+  } | null;
 }
-
 export interface MissionsSummary {
   active: number;
   halted: number;
@@ -267,16 +255,31 @@ export interface MissionsSummary {
 }
 
 export type ActionTone = "act" | "know";
-
 export type ActionSubject =
   | { kind: "supervisor_question"; text: string | null }
   | { kind: "escalation"; why: string; line: string; label: string | null }
-  | { kind: "mission_halted"; mission_id: number; mission_name: string; reason: string; gone: string[] }
-  | { kind: "source_held"; source: string; waiting: number; reason: string | null; expires_ms: number | null }
-  | { kind: "alert"; alert_key: string; alert_kind: string; subject: string; text: string; verdict?: string | null }
-  /** A task whose remote job stopped moving it (dead letter with no
-   * successor, expired lease or missed retry deadline), read from the ledger
-   * (#729) rather than from an alert. */
+  | {
+      kind: "mission_halted";
+      mission_id: number;
+      mission_name: string;
+      reason: string;
+      gone: string[];
+    }
+  | {
+      kind: "source_held";
+      source: string;
+      waiting: number;
+      reason: string | null;
+      expires_ms: number | null;
+    }
+  | {
+      kind: "alert";
+      alert_key: string;
+      alert_kind: string;
+      subject: string;
+      text: string;
+      verdict?: string | null;
+    }
   | {
       kind: "task_stall";
       task: number;
@@ -286,7 +289,13 @@ export type ActionSubject =
       reason: string;
       node: string | null;
     }
-  | { kind: "prompt"; approval_kind: string; label: string; summary: string | null; excerpt: string }
+  | {
+      kind: "prompt";
+      approval_kind: string;
+      label: string;
+      summary: string | null;
+      excerpt: string;
+    }
   | { kind: "agent_waiting"; ask: string | null; text: string | null; label: string }
   | {
       kind: "task_recovery";
@@ -301,7 +310,6 @@ export type ActionSubject =
     };
 
 export type ChoiceAction = "allow" | "allow_always" | "deny" | "keys";
-
 export interface ChoiceOption {
   id: string;
   label: string;
@@ -309,7 +317,6 @@ export interface ChoiceOption {
   keys: string[];
   danger: boolean;
 }
-
 export type ActionCapability =
   | { kind: "choices"; approval_id: string; session_id: string; options: ChoiceOption[] }
   | { kind: "inline_text"; session_id: string; command: string | null }
@@ -325,23 +332,19 @@ export interface HomeActionItem {
   agent_id: string | null;
   subject: ActionSubject;
   capability: ActionCapability;
-  /** Its bucket by the owner's triage (#620), the server's verdict. */
   attention: AttentionBucket;
 }
-
 export interface ActionRequiredSummary {
   act_count: number;
   know_count: number;
   items: HomeActionItem[];
 }
-
 export interface HomeFreshness {
   generated_at_ms: number;
   stale_after_ms: number;
   frozen_after_ms: number;
   incomplete: Array<{ source: HomeSource; error: string }>;
 }
-
 export interface Home {
   generated_at_ms: number;
   freshness: HomeFreshness;
@@ -352,13 +355,8 @@ export interface Home {
   agents: AgentsSummary;
   missions: MissionsSummary;
   action_required: ActionRequiredSummary;
-  /** Null from a server older than #623. */
   upgrade: HomeUpgrade | null;
 }
-
-// ---------------------------------------------------------------------------
-// The strict reader: a field of the wrong type, or a tag outside its closed
-// set, is the server's and the page's disagreement, said at once.
 
 export class HomeSchemaError extends Error {
   constructor(path: string, expected: string) {
@@ -368,58 +366,40 @@ export class HomeSchemaError extends Error {
 }
 
 type Raw = Record<string, unknown>;
-
-function obj(value: unknown, path: string): Raw {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HomeSchemaError(path, "an object");
-  return value as Raw;
-}
-
-function arr(value: unknown, path: string): unknown[] {
-  if (!Array.isArray(value)) throw new HomeSchemaError(path, "an array");
-  return value;
-}
-
-function num(value: unknown, path: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) throw new HomeSchemaError(path, "a number");
-  return value;
-}
-
-function optNum(value: unknown, path: string): number | null {
-  return value === null || value === undefined ? null : num(value, path);
-}
-
-function str(value: unknown, path: string): string {
-  if (typeof value !== "string") throw new HomeSchemaError(path, "a string");
-  return value;
-}
-
-function optStr(value: unknown, path: string): string | null {
-  return value === null || value === undefined ? null : str(value, path);
-}
-
-function bool(value: unknown, path: string): boolean {
-  if (typeof value !== "boolean") throw new HomeSchemaError(path, "a boolean");
-  return value;
-}
-
-function oneOf<T extends string>(value: unknown, allowed: readonly T[], path: string): T {
-  if (typeof value !== "string" || !(allowed as readonly string[]).includes(value)) {
-    throw new HomeSchemaError(path, `one of ${allowed.join(" | ")}`);
-  }
-  return value as T;
-}
-
-function strings(value: unknown, path: string): string[] {
-  return arr(value, path).map((item, index) => str(item, `${path}[${index}]`));
-}
-
-/** A `kind` tag the page does not know: the exhaustive switches end here. */
-function unknownKind(path: string, kind: never): never {
-  throw new HomeSchemaError(`${path}.kind`, `a known kind (got ${String(kind)})`);
-}
+const obj = (v: unknown, p: string): Raw => {
+  if (typeof v !== "object" || v === null || Array.isArray(v))
+    throw new HomeSchemaError(p, "an object");
+  return v as Raw;
+};
+const arr = (v: unknown, p: string): unknown[] => {
+  if (!Array.isArray(v)) throw new HomeSchemaError(p, "an array");
+  return v;
+};
+const num = (v: unknown, p: string): number => {
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new HomeSchemaError(p, "a number");
+  return v;
+};
+const optNum = (v: unknown, p: string): number | null => (v == null ? null : num(v, p));
+const str = (v: unknown, p: string): string => {
+  if (typeof v !== "string") throw new HomeSchemaError(p, "a string");
+  return v;
+};
+const optStr = (v: unknown, p: string): string | null => (v == null ? null : str(v, p));
+const bool = (v: unknown, p: string): boolean => {
+  if (typeof v !== "boolean") throw new HomeSchemaError(p, "a boolean");
+  return v;
+};
+const oneOf = <T extends string>(v: unknown, allowed: readonly T[], p: string): T => {
+  if (typeof v !== "string" || !(allowed as readonly string[]).includes(v))
+    throw new HomeSchemaError(p, `one of ${allowed.join(" | ")}`);
+  return v as T;
+};
+const strings = (v: unknown, p: string): string[] => arr(v, p).map((x, i) => str(x, `${p}[${i}]`));
+const unknownKind = (p: string, kind: never): never => {
+  throw new HomeSchemaError(`${p}.kind`, `a known kind (got ${String(kind)})`);
+};
 
 const SOURCES = ["nodes", "attention", "missions", "alerts", "approvals"] as const;
-
 const REASON_KINDS = [
   "outage_alert",
   "node_offline",
@@ -435,125 +415,140 @@ const REASON_KINDS = [
   "freshness_stale",
 ] as const;
 
-function reason(value: unknown, path: string): HealthReason {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, REASON_KINDS, `${path}.kind`);
+function readReason(v: unknown, p: string): HealthReason {
+  const r = obj(v, p);
+  const kind = oneOf(r.kind, REASON_KINDS, `${p}.kind`);
   switch (kind) {
     case "outage_alert":
       return {
         kind,
-        alerts: arr(raw.alerts, `${path}.alerts`).map((entry, index) => {
-          const alert = obj(entry, `${path}.alerts[${index}]`);
+        alerts: arr(r.alerts, `${p}.alerts`).map((e, i) => {
+          const a = obj(e, `${p}.alerts[${i}]`);
           return {
-            key: str(alert.key, `${path}.alerts[${index}].key`),
-            kind: str(alert.kind, `${path}.alerts[${index}].kind`),
-            subject: str(alert.subject, `${path}.alerts[${index}].subject`),
+            key: str(a.key, `${p}.alerts[${i}].key`),
+            kind: str(a.kind, `${p}.alerts[${i}].kind`),
+            subject: str(a.subject, `${p}.alerts[${i}].subject`),
           };
         }),
       };
     case "node_offline":
     case "node_degraded":
-      return { kind, nodes: strings(raw.nodes, `${path}.nodes`) };
+      return { kind, nodes: strings(r.nodes, `${p}.nodes`) };
     case "mission_halted":
       return {
         kind,
-        missions: arr(raw.missions, `${path}.missions`).map((entry, index) => {
-          const mission = obj(entry, `${path}.missions[${index}]`);
-          return { id: num(mission.id, `${path}.missions[${index}].id`), name: str(mission.name, `${path}.missions[${index}].name`) };
+        missions: arr(r.missions, `${p}.missions`).map((e, i) => {
+          const m = obj(e, `${p}.missions[${i}]`);
+          return {
+            id: num(m.id, `${p}.missions[${i}].id`),
+            name: str(m.name, `${p}.missions[${i}].name`),
+          };
         }),
       };
     case "supervisor_down":
-      return { kind, cause: oneOf(raw.cause, ["unreachable", "no_session", "ended"] as const, `${path}.cause`) };
+      return {
+        kind,
+        cause: oneOf(r.cause, ["unreachable", "no_session", "ended"] as const, `${p}.cause`),
+      };
     case "disk_full":
       return {
         kind,
-        label: str(raw.label, `${path}.label`),
-        free_bytes: num(raw.free_bytes, `${path}.free_bytes`),
-        floor_bytes: num(raw.floor_bytes, `${path}.floor_bytes`),
+        label: str(r.label, `${p}.label`),
+        free_bytes: num(r.free_bytes, `${p}.free_bytes`),
+        floor_bytes: num(r.floor_bytes, `${p}.floor_bytes`),
       };
     case "resident_missing":
-      return { kind, residents: strings(raw.residents, `${path}.residents`) };
+      return { kind, residents: strings(r.residents, `${p}.residents`) };
     case "agents_unreachable":
     case "human_action_needed":
-      return { kind, count: num(raw.count, `${path}.count`) };
+      return { kind, count: num(r.count, `${p}.count`) };
     case "low_memory":
       return {
         kind,
-        available_bytes: num(raw.available_bytes, `${path}.available_bytes`),
-        warn_bytes: num(raw.warn_bytes, `${path}.warn_bytes`),
+        available_bytes: num(r.available_bytes, `${p}.available_bytes`),
+        warn_bytes: num(r.warn_bytes, `${p}.warn_bytes`),
       };
     case "low_disk":
       return {
         kind,
-        label: str(raw.label, `${path}.label`),
-        free_bytes: num(raw.free_bytes, `${path}.free_bytes`),
-        warn_bytes: num(raw.warn_bytes, `${path}.warn_bytes`),
+        label: str(r.label, `${p}.label`),
+        free_bytes: num(r.free_bytes, `${p}.free_bytes`),
+        warn_bytes: num(r.warn_bytes, `${p}.warn_bytes`),
       };
     case "freshness_stale":
-      return { kind, sources: arr(raw.sources, `${path}.sources`).map((source, index) => oneOf(source, SOURCES, `${path}.sources[${index}]`)) };
+      return {
+        kind,
+        sources: arr(r.sources, `${p}.sources`).map((s, i) =>
+          oneOf(s, SOURCES, `${p}.sources[${i}]`),
+        ),
+      };
     default:
-      return unknownKind(path, kind);
+      return unknownKind(p, kind);
   }
 }
 
-function capacity(value: unknown, path: string): Capacity | null {
-  if (value === null) return null;
-  const raw = obj(value, path);
+function readCapacity(v: unknown, p: string): Capacity | null {
+  if (v === null) return null;
+  const r = obj(v, p);
   return {
-    available_bytes: num(raw.available_bytes, `${path}.available_bytes`),
-    total_bytes: num(raw.total_bytes, `${path}.total_bytes`),
-    low: bool(raw.low, `${path}.low`),
+    available_bytes: num(r.available_bytes, `${p}.available_bytes`),
+    total_bytes: num(r.total_bytes, `${p}.total_bytes`),
+    low: bool(r.low, `${p}.low`),
   };
 }
 
-function systemStatus(value: unknown): HomeSystemStatus {
-  const raw = obj(value, "system_status");
-  const host = obj(raw.host_resources, "system_status.host_resources");
-  const disk = capacity(host.disk, "system_status.host_resources.disk");
+function readSystemStatus(v: unknown): HomeSystemStatus {
+  const r = obj(v, "system_status");
+  const h = obj(r.host_resources, "system_status.host_resources");
+  const disk = readCapacity(h.disk, "system_status.host_resources.disk");
   return {
-    tone: oneOf(raw.tone, ["healthy", "attention", "degraded"] as const, "system_status.tone"),
-    reasons: arr(raw.reasons, "system_status.reasons").map((entry, index) => reason(entry, `system_status.reasons[${index}]`)),
+    tone: oneOf(r.tone, ["healthy", "attention", "degraded"] as const, "system_status.tone"),
+    reasons: arr(r.reasons, "system_status.reasons").map((e, i) =>
+      readReason(e, `system_status.reasons[${i}]`),
+    ),
     host_resources: {
-      memory: capacity(host.memory, "system_status.host_resources.memory"),
-      disk: disk && { ...disk, label: str(obj(host.disk, "disk").label, "system_status.host_resources.disk.label") },
+      memory: readCapacity(h.memory, "system_status.host_resources.memory"),
+      disk: disk && {
+        ...disk,
+        label: str(obj(h.disk, "disk").label, "system_status.host_resources.disk.label"),
+      },
     },
   };
 }
 
-function cluster(value: unknown): ClusterNodesSummary {
-  const raw = obj(value, "cluster");
-  const topo = obj(raw.topology, "cluster.topology");
-  const kind = oneOf(topo.kind, ["single_host", "cluster", "unknown"] as const, "cluster.topology.kind");
-  let topology: ClusterTopology;
-  switch (kind) {
-    case "single_host":
-    case "unknown":
-      topology = { kind };
-      break;
-    case "cluster":
-      topology = {
-        kind,
-        control_plane_online: bool(topo.control_plane_online, "cluster.topology.control_plane_online"),
-        workers_online: num(topo.workers_online, "cluster.topology.workers_online"),
-        workers_degraded: num(topo.workers_degraded, "cluster.topology.workers_degraded"),
-        workers_offline: num(topo.workers_offline, "cluster.topology.workers_offline"),
-        total_nodes: num(topo.total_nodes, "cluster.topology.total_nodes"),
-      };
-      break;
-    default:
-      return unknownKind("cluster.topology", kind);
-  }
+function readCluster(v: unknown): ClusterNodesSummary {
+  const r = obj(v, "cluster");
+  const t = obj(r.topology, "cluster.topology");
+  const kind = oneOf(
+    t.kind,
+    ["single_host", "cluster", "unknown"] as const,
+    "cluster.topology.kind",
+  );
+  const topology: ClusterTopology =
+    kind === "cluster"
+      ? {
+          kind,
+          control_plane_online: bool(
+            t.control_plane_online,
+            "cluster.topology.control_plane_online",
+          ),
+          workers_online: num(t.workers_online, "cluster.topology.workers_online"),
+          workers_degraded: num(t.workers_degraded, "cluster.topology.workers_degraded"),
+          workers_offline: num(t.workers_offline, "cluster.topology.workers_offline"),
+          total_nodes: num(t.total_nodes, "cluster.topology.total_nodes"),
+        }
+      : { kind };
   return {
     topology,
-    nodes: arr(raw.nodes, "cluster.nodes").map((entry, index) => {
-      const path = `cluster.nodes[${index}]`;
-      const node = obj(entry, path);
+    nodes: arr(r.nodes, "cluster.nodes").map((e, i) => {
+      const p = `cluster.nodes[${i}]`;
+      const n = obj(e, p);
       return {
-        name: str(node.name, `${path}.name`),
-        kind: oneOf(node.kind, ["control_plane", "worker"] as const, `${path}.kind`),
-        state: oneOf(node.state, ["live", "degraded", "lost"] as const, `${path}.state`),
-        last_seen_ms: optNum(node.last_seen_ms, `${path}.last_seen_ms`),
-        always_on: node.always_on === undefined ? true : bool(node.always_on, `${path}.always_on`),
+        name: str(n.name, `${p}.name`),
+        kind: oneOf(n.kind, ["control_plane", "worker"] as const, `${p}.kind`),
+        state: oneOf(n.state, ["live", "degraded", "lost"] as const, `${p}.state`),
+        last_seen_ms: optNum(n.last_seen_ms, `${p}.last_seen_ms`),
+        always_on: n.always_on === undefined ? true : bool(n.always_on, `${p}.always_on`),
       };
     }),
   };
@@ -561,293 +556,296 @@ function cluster(value: unknown): ClusterNodesSummary {
 
 const ASKS = ["permission", "question", "end_stalled"] as const;
 
-function supervisorState(value: unknown): SupervisorState {
-  const path = "supervisor.state";
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["active", "idle", "needs_human", "unreachable", "not_started"] as const, `${path}.kind`);
+function readSupervisorState(v: unknown): SupervisorState {
+  const p = "supervisor.state";
+  const r = obj(v, p);
+  const kind = oneOf(
+    r.kind,
+    ["active", "idle", "needs_human", "unreachable", "not_started"] as const,
+    `${p}.kind`,
+  );
   if (kind === "not_started") {
-    const reason = obj(raw.reason, `${path}.reason`);
-    const why = oneOf(reason.kind, ["not_configured", "no_session", "ended"] as const, `${path}.reason.kind`);
+    const whyObj = obj(r.reason, `${p}.reason`);
+    const why = oneOf(
+      whyObj.kind,
+      ["not_configured", "no_session", "ended"] as const,
+      `${p}.reason.kind`,
+    );
     return {
       kind,
       reason:
         why === "ended"
-          ? { kind: why, how: str(reason.how, `${path}.reason.how`), at_ms: optNum(reason.at_ms, `${path}.reason.at_ms`) }
+          ? {
+              kind: why,
+              how: str(whyObj.how, `${p}.reason.how`),
+              at_ms: optNum(whyObj.at_ms, `${p}.reason.at_ms`),
+            }
           : { kind: why },
     };
   }
   const seen: SupervisorSeen = {
-    session_id: str(raw.session_id, `${path}.session_id`),
-    agent_id: str(raw.agent_id, `${path}.agent_id`),
-    host: str(raw.host, `${path}.host`),
-    last_seen_ms: optNum(raw.last_seen_ms, `${path}.last_seen_ms`),
+    session_id: str(r.session_id, `${p}.session_id`),
+    agent_id: str(r.agent_id, `${p}.agent_id`),
+    host: str(r.host, `${p}.host`),
+    last_seen_ms: optNum(r.last_seen_ms, `${p}.last_seen_ms`),
   };
   switch (kind) {
     case "active":
       return {
         ...seen,
         kind,
-        since_ms: optNum(raw.since_ms, `${path}.since_ms`),
-        task_label: optStr(raw.task_label, `${path}.task_label`),
-        summary: optStr(raw.summary, `${path}.summary`),
+        since_ms: optNum(r.since_ms, `${p}.since_ms`),
+        task_label: optStr(r.task_label, `${p}.task_label`),
+        summary: optStr(r.summary, `${p}.summary`),
       };
     case "idle":
-      return { ...seen, kind, since_ms: optNum(raw.since_ms, `${path}.since_ms`), summary: optStr(raw.summary, `${path}.summary`) };
+      return {
+        ...seen,
+        kind,
+        since_ms: optNum(r.since_ms, `${p}.since_ms`),
+        summary: optStr(r.summary, `${p}.summary`),
+      };
     case "needs_human":
       return {
         ...seen,
         kind,
-        since_ms: optNum(raw.since_ms, `${path}.since_ms`),
-        reason_code: oneOf(raw.reason_code, ASKS, `${path}.reason_code`),
-        question: optStr(raw.question, `${path}.question`),
-        summary: optStr(raw.summary, `${path}.summary`),
+        since_ms: optNum(r.since_ms, `${p}.since_ms`),
+        reason_code: oneOf(r.reason_code, ASKS, `${p}.reason_code`),
+        question: optStr(r.question, `${p}.question`),
+        summary: optStr(r.summary, `${p}.summary`),
       };
     case "unreachable":
-      return { ...seen, kind, reason: oneOf(raw.reason, ["not_watched"] as const, `${path}.reason`) };
+      return { ...seen, kind, reason: oneOf(r.reason, ["not_watched"] as const, `${p}.reason`) };
     default:
-      return unknownKind(path, kind);
+      return unknownKind(p, kind);
   }
 }
 
-function note(value: unknown, path: string): SupervisorNote {
-  const raw = obj(value, path);
+function readNote(v: unknown, p: string): SupervisorNote {
+  const r = obj(v, p);
   return {
-    text: str(raw.text, `${path}.text`),
-    at_ms: optNum(raw.at_ms, `${path}.at_ms`),
-    standing: oneOf(raw.standing, ["current", "earlier", "settled"] as const, `${path}.standing`),
-    tasks: arr(raw.tasks, `${path}.tasks`).map((entry, index) => {
-      const task = obj(entry, `${path}.tasks[${index}]`);
-      return { id: num(task.id, `${path}.tasks[${index}].id`), state: str(task.state, `${path}.tasks[${index}].state`) };
-    }),
-  };
-}
-
-function supervisor(value: unknown): SupervisorSummary {
-  const raw = obj(value, "supervisor");
-  return {
-    state: supervisorState(raw.state),
-    latest_notes: arr(raw.latest_notes, "supervisor.latest_notes").map((entry, index) => note(entry, `supervisor.latest_notes[${index}]`)),
-    all_notes: arr(raw.all_notes, "supervisor.all_notes").map((entry, index) => note(entry, `supervisor.all_notes[${index}]`)),
-    all_notes_count: num(raw.all_notes_count, "supervisor.all_notes_count"),
-  };
-}
-
-function alwaysOn(value: unknown): AlwaysOnSummary {
-  const raw = obj(value, "always_on");
-  return {
-    running: num(raw.running, "always_on.running"),
-    expected: num(raw.expected, "always_on.expected"),
-    restarts_24h: num(raw.restarts_24h, "always_on.restarts_24h"),
-    missing: arr(raw.missing, "always_on.missing").map((entry, index) => {
-      const path = `always_on.missing[${index}]`;
-      const missing = obj(entry, path);
+    text: str(r.text, `${p}.text`),
+    at_ms: optNum(r.at_ms, `${p}.at_ms`),
+    standing: oneOf(r.standing, ["current", "earlier", "settled"] as const, `${p}.standing`),
+    tasks: arr(r.tasks, `${p}.tasks`).map((e, i) => {
+      const t = obj(e, `${p}.tasks[${i}]`);
       return {
-        id: str(missing.id, `${path}.id`),
-        role: oneOf(missing.role, ["supervisor", "resident"] as const, `${path}.role`),
-        name: str(missing.name, `${path}.name`),
-        reason: oneOf(missing.reason, ["no_session", "ended", "unreachable"] as const, `${path}.reason`),
-      };
-    }),
-    residents: arr(raw.residents, "always_on.residents").map((entry, index) => {
-      const path = `always_on.residents[${index}]`;
-      const resident = obj(entry, path);
-      return {
-        name: str(resident.name, `${path}.name`),
-        remote: bool(resident.remote, `${path}.remote`),
-        state: residentState(resident.state, `${path}.state`),
+        id: num(t.id, `${p}.tasks[${i}].id`),
+        state: str(t.state, `${p}.tasks[${i}].state`),
       };
     }),
   };
 }
 
-function residentState(value: unknown, path: string): ResidentState {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["idle", "working", "waiting", "down"] as const, `${path}.kind`);
+function readResidentState(v: unknown, p: string): ResidentState {
+  const r = obj(v, p);
+  const kind = oneOf(r.kind, ["idle", "working", "waiting", "down"] as const, `${p}.kind`);
   switch (kind) {
     case "idle":
       return { kind };
     case "working":
-      return { kind, task: num(raw.task, `${path}.task`) };
+      return { kind, task: num(r.task, `${p}.task`) };
     case "waiting":
       return {
         kind,
-        children: arr(raw.children, `${path}.children`).map((child, index) => num(child, `${path}.children[${index}]`)),
+        children: arr(r.children, `${p}.children`).map((c, i) => num(c, `${p}.children[${i}]`)),
       };
     case "down":
-      return { kind, reason: oneOf(raw.reason, ["no_session", "ended", "unreachable"] as const, `${path}.reason`) };
-    default:
-      return unknownKind(path, kind);
-  }
-}
-
-function taskRef(value: unknown, path: string): HomeTaskRef | null {
-  if (value === null) return null;
-  const raw = obj(value, path);
-  return {
-    mission_id: optNum(raw.mission_id, `${path}.mission_id`),
-    mission_name: str(raw.mission_name, `${path}.mission_name`),
-    task_id: optNum(raw.task_id, `${path}.task_id`),
-    title: optStr(raw.title, `${path}.title`),
-    state_label: str(raw.state_label, `${path}.state_label`),
-  };
-}
-
-function role(value: unknown, path: string): AgentRole {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["supervisor", "resident", "worker"] as const, `${path}.kind`);
-  return kind === "resident" ? { kind, name: str(raw.name, `${path}.name`) } : { kind };
-}
-
-function doing(value: unknown, path: string): Doing {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["tool", "job", "task_step", "status"] as const, `${path}.kind`);
-  switch (kind) {
-    case "tool":
-      return { kind, tool: str(raw.tool, `${path}.tool`), summary: optStr(raw.summary, `${path}.summary`) };
-    case "job":
-      return { kind, job_kind: str(raw.job_kind, `${path}.job_kind`) };
-    case "task_step":
-      return { kind, state_label: str(raw.state_label, `${path}.state_label`) };
-    case "status":
-      return { kind };
-    default:
-      return unknownKind(path, kind);
-  }
-}
-
-const BUCKETS = ["running", "queued", "waiting_human", "idle", "unreachable"] as const;
-
-function agents(value: unknown): AgentsSummary {
-  const raw = obj(value, "agents");
-  return {
-    running: num(raw.running, "agents.running"),
-    queued: optNum(raw.queued, "agents.queued") ?? 0,
-    idle: num(raw.idle, "agents.idle"),
-    waiting_human: num(raw.waiting_human, "agents.waiting_human"),
-    unreachable: num(raw.unreachable, "agents.unreachable"),
-    total: num(raw.total, "agents.total"),
-    items: arr(raw.items, "agents.items").map((entry, index) => {
-      const path = `agents.items[${index}]`;
-      const agent = obj(entry, path);
       return {
-        session_id: str(agent.session_id, `${path}.session_id`),
-        agent_id: str(agent.agent_id, `${path}.agent_id`),
-        role: role(agent.role, `${path}.role`),
-        bucket: oneOf(agent.bucket, BUCKETS, `${path}.bucket`),
-        since_ms: optNum(agent.since_ms, `${path}.since_ms`),
-        task: taskRef(agent.task, `${path}.task`),
-        doing: doing(agent.doing, `${path}.doing`),
-        label: optStr(agent.label, `${path}.label`),
-        remote: homeRemote(agent.remote, `${path}.remote`),
+        kind,
+        reason: oneOf(r.reason, ["no_session", "ended", "unreachable"] as const, `${p}.reason`),
+      };
+    default:
+      return unknownKind(p, kind);
+  }
+}
+
+function readAlwaysOn(v: unknown): AlwaysOnSummary {
+  const r = obj(v, "always_on");
+  return {
+    running: num(r.running, "always_on.running"),
+    expected: num(r.expected, "always_on.expected"),
+    restarts_24h: num(r.restarts_24h, "always_on.restarts_24h"),
+    missing: arr(r.missing, "always_on.missing").map((e, i) => {
+      const p = `always_on.missing[${i}]`;
+      const m = obj(e, p);
+      return {
+        id: str(m.id, `${p}.id`),
+        role: oneOf(m.role, ["supervisor", "resident"] as const, `${p}.role`),
+        name: str(m.name, `${p}.name`),
+        reason: oneOf(m.reason, ["no_session", "ended", "unreachable"] as const, `${p}.reason`),
+      };
+    }),
+    residents: arr(r.residents, "always_on.residents").map((e, i) => {
+      const p = `always_on.residents[${i}]`;
+      const x = obj(e, p);
+      return {
+        name: str(x.name, `${p}.name`),
+        remote: bool(x.remote, `${p}.remote`),
+        state: readResidentState(x.state, `${p}.state`),
       };
     }),
   };
 }
 
-function homeRemote(value: unknown, path: string): HomeRemote | null {
-  if (value === null || value === undefined) return null;
-  const raw = obj(value, path);
-  return {
-    job_id: optStr(raw.job_id, `${path}.job_id`),
-    state: optStr(raw.state, `${path}.state`) ?? "leased",
-    node: optStr(raw.node, `${path}.node`),
-    engine: optStr(raw.engine, `${path}.engine`),
-    model: optStr(raw.model, `${path}.model`),
-    task_id: optNum(raw.task_id, `${path}.task_id`),
-    mission_id: optNum(raw.mission_id, `${path}.mission_id`),
-    resident_name: optStr(raw.resident_name, `${path}.resident_name`),
-    since_ms: optNum(raw.since_ms, `${path}.since_ms`),
-  };
-}
+const BUCKETS = ["running", "queued", "waiting_human", "idle", "unreachable"] as const;
 
-function missionStatus(value: unknown, path: string): MissionStatus {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["halted", "active", "paused", "idle"] as const, `${path}.kind`);
-  switch (kind) {
-    case "halted":
-      return {
-        kind,
-        reason: str(raw.reason, `${path}.reason`),
-        at_ms: optNum(raw.at_ms, `${path}.at_ms`),
-        halt_event: optNum(raw.halt_event, `${path}.halt_event`),
-        gone: strings(raw.gone, `${path}.gone`),
-      };
-    case "paused":
-      return { kind, reason: optStr(raw.reason, `${path}.reason`) };
-    case "active":
-    case "idle":
-      return { kind };
-    default:
-      return unknownKind(path, kind);
-  }
-}
-
-function missions(value: unknown): MissionsSummary {
-  const raw = obj(value, "missions");
-  const tasks = obj(raw.tasks, "missions.tasks");
+function readAgents(v: unknown): AgentsSummary {
+  const r = obj(v, "agents");
   return {
-    active: num(raw.active, "missions.active"),
-    halted: num(raw.halted, "missions.halted"),
-    paused: num(raw.paused, "missions.paused"),
-    idle: num(raw.idle, "missions.idle"),
-    completed: num(raw.completed, "missions.completed"),
-    total: num(raw.total, "missions.total"),
-    tasks: {
-      total: num(tasks.total, "missions.tasks.total"),
-      completed: num(tasks.completed, "missions.tasks.completed"),
-      in_flight: num(tasks.in_flight, "missions.tasks.in_flight"),
-      blocked: num(tasks.blocked, "missions.tasks.blocked"),
-      landed_today: num(tasks.landed_today, "missions.tasks.landed_today"),
-      completion_pct: optNum(tasks.completion_pct, "missions.tasks.completion_pct"),
-    },
-    items: arr(raw.items, "missions.items").map((entry, index) => {
-      const path = `missions.items[${index}]`;
-      const mission = obj(entry, path);
-      const rejection = mission.last_rejection === null ? null : obj(mission.last_rejection, `${path}.last_rejection`);
+    running: num(r.running, "agents.running"),
+    queued: optNum(r.queued, "agents.queued") ?? 0,
+    idle: num(r.idle, "agents.idle"),
+    waiting_human: num(r.waiting_human, "agents.waiting_human"),
+    unreachable: num(r.unreachable, "agents.unreachable"),
+    total: num(r.total, "agents.total"),
+    items: arr(r.items, "agents.items").map((e, i) => {
+      const p = `agents.items[${i}]`;
+      const a = obj(e, p);
+      const roleRaw = obj(a.role, `${p}.role`);
+      const roleKind = oneOf(
+        roleRaw.kind,
+        ["supervisor", "resident", "worker"] as const,
+        `${p}.role.kind`,
+      );
+      const doingRaw = obj(a.doing, `${p}.doing`);
+      const doingKind = oneOf(
+        doingRaw.kind,
+        ["tool", "job", "task_step", "status"] as const,
+        `${p}.doing.kind`,
+      );
+      const doingVal: Doing =
+        doingKind === "tool"
+          ? {
+              kind: "tool",
+              tool: str(doingRaw.tool, `${p}.doing.tool`),
+              summary: optStr(doingRaw.summary, `${p}.doing.summary`),
+            }
+          : doingKind === "job"
+            ? { kind: "job", job_kind: str(doingRaw.job_kind, `${p}.doing.job_kind`) }
+            : doingKind === "task_step"
+              ? {
+                  kind: "task_step",
+                  state_label: str(doingRaw.state_label, `${p}.doing.state_label`),
+                }
+              : { kind: "status" };
+      const tRaw = a.task === null ? null : obj(a.task, `${p}.task`);
+      const remRaw = a.remote == null ? null : obj(a.remote, `${p}.remote`);
       return {
-        id: optNum(mission.id, `${path}.id`),
-        name: str(mission.name, `${path}.name`),
-        status: missionStatus(mission.status, `${path}.status`),
-        total_tasks: num(mission.total_tasks, `${path}.total_tasks`),
-        completed_tasks: num(mission.completed_tasks, `${path}.completed_tasks`),
-        in_flight_tasks: num(mission.in_flight_tasks, `${path}.in_flight_tasks`),
-        blocked_tasks: num(mission.blocked_tasks, `${path}.blocked_tasks`),
-        completion_pct: optNum(mission.completion_pct, `${path}.completion_pct`),
-        landed_today: num(mission.landed_today, `${path}.landed_today`),
-        in_flight: arr(mission.in_flight, `${path}.in_flight`).map((item, at) => {
-          const taskPath = `${path}.in_flight[${at}]`;
-          const task = obj(item, taskPath);
-          const row: InFlightTask = {
-            task_id: optNum(task.task_id, `${taskPath}.task_id`),
-            title: optStr(task.title, `${taskPath}.title`),
-            state_label: str(task.state_label, `${taskPath}.state_label`),
-            since_ms: optNum(task.since_ms, `${taskPath}.since_ms`),
-            conflicts: num(task.conflicts, `${taskPath}.conflicts`),
-            earlier_conflicts: num(task.earlier_conflicts, `${taskPath}.earlier_conflicts`),
-          };
-          if (task.handler !== undefined) {
-            row.handler = normalizeHandlerKind(task.handler);
-          }
-          if (task.next_retry_at_ms !== undefined) {
-            row.next_retry_at_ms = optNum(task.next_retry_at_ms, `${taskPath}.next_retry_at_ms`);
-          }
-          return row;
-        }),
-        last_rejection: rejection && {
-          task_id: optNum(rejection.task_id, `${path}.last_rejection.task_id`),
-          verdict: str(rejection.verdict, `${path}.last_rejection.verdict`),
-          reason: optStr(rejection.reason, `${path}.last_rejection.reason`),
-          at_ms: num(rejection.at_ms, `${path}.last_rejection.at_ms`),
+        session_id: str(a.session_id, `${p}.session_id`),
+        agent_id: str(a.agent_id, `${p}.agent_id`),
+        role:
+          roleKind === "resident"
+            ? { kind: roleKind, name: str(roleRaw.name, `${p}.role.name`) }
+            : { kind: roleKind },
+        bucket: oneOf(a.bucket, BUCKETS, `${p}.bucket`),
+        since_ms: optNum(a.since_ms, `${p}.since_ms`),
+        task: tRaw && {
+          mission_id: optNum(tRaw.mission_id, `${p}.task.mission_id`),
+          mission_name: str(tRaw.mission_name, `${p}.task.mission_name`),
+          task_id: optNum(tRaw.task_id, `${p}.task.task_id`),
+          title: optStr(tRaw.title, `${p}.task.title`),
+          state_label: str(tRaw.state_label, `${p}.task.state_label`),
+        },
+        doing: doingVal,
+        label: optStr(a.label, `${p}.label`),
+        remote: remRaw && {
+          job_id: optStr(remRaw.job_id, `${p}.remote.job_id`),
+          state: optStr(remRaw.state, `${p}.remote.state`) ?? "leased",
+          node: optStr(remRaw.node, `${p}.remote.node`),
+          engine: optStr(remRaw.engine, `${p}.remote.engine`),
+          model: optStr(remRaw.model, `${p}.remote.model`),
+          task_id: optNum(remRaw.task_id, `${p}.remote.task_id`),
+          mission_id: optNum(remRaw.mission_id, `${p}.remote.mission_id`),
+          resident_name: optStr(remRaw.resident_name, `${p}.remote.resident_name`),
+          since_ms: optNum(remRaw.since_ms, `${p}.remote.since_ms`),
         },
       };
     }),
   };
 }
 
-function subject(value: unknown, path: string): ActionSubject {
-  const raw = obj(value, path);
+function readMissions(v: unknown): MissionsSummary {
+  const r = obj(v, "missions");
+  const t = obj(r.tasks, "missions.tasks");
+  return {
+    active: num(r.active, "missions.active"),
+    halted: num(r.halted, "missions.halted"),
+    paused: num(r.paused, "missions.paused"),
+    idle: num(r.idle, "missions.idle"),
+    completed: num(r.completed, "missions.completed"),
+    total: num(r.total, "missions.total"),
+    tasks: {
+      total: num(t.total, "missions.tasks.total"),
+      completed: num(t.completed, "missions.tasks.completed"),
+      in_flight: num(t.in_flight, "missions.tasks.in_flight"),
+      blocked: num(t.blocked, "missions.tasks.blocked"),
+      landed_today: num(t.landed_today, "missions.tasks.landed_today"),
+      completion_pct: optNum(t.completion_pct, "missions.tasks.completion_pct"),
+    },
+    items: arr(r.items, "missions.items").map((e, i) => {
+      const p = `missions.items[${i}]`;
+      const m = obj(e, p);
+      const st = obj(m.status, `${p}.status`);
+      const stKind = oneOf(
+        st.kind,
+        ["halted", "active", "paused", "idle"] as const,
+        `${p}.status.kind`,
+      );
+      const status: MissionStatus =
+        stKind === "halted"
+          ? {
+              kind: stKind,
+              reason: str(st.reason, `${p}.status.reason`),
+              at_ms: optNum(st.at_ms, `${p}.status.at_ms`),
+              halt_event: optNum(st.halt_event, `${p}.status.halt_event`),
+              gone: strings(st.gone, `${p}.status.gone`),
+            }
+          : stKind === "paused"
+            ? { kind: stKind, reason: optStr(st.reason, `${p}.status.reason`) }
+            : { kind: stKind };
+      const rej = m.last_rejection === null ? null : obj(m.last_rejection, `${p}.last_rejection`);
+      return {
+        id: optNum(m.id, `${p}.id`),
+        name: str(m.name, `${p}.name`),
+        status,
+        total_tasks: num(m.total_tasks, `${p}.total_tasks`),
+        completed_tasks: num(m.completed_tasks, `${p}.completed_tasks`),
+        in_flight_tasks: num(m.in_flight_tasks, `${p}.in_flight_tasks`),
+        blocked_tasks: num(m.blocked_tasks, `${p}.blocked_tasks`),
+        completion_pct: optNum(m.completion_pct, `${p}.completion_pct`),
+        landed_today: num(m.landed_today, `${p}.landed_today`),
+        in_flight: arr(m.in_flight, `${p}.in_flight`).map((it, at) => {
+          const tp = `${p}.in_flight[${at}]`;
+          const tk = obj(it, tp);
+          const row: InFlightTask = {
+            task_id: optNum(tk.task_id, `${tp}.task_id`),
+            title: optStr(tk.title, `${tp}.title`),
+            state_label: str(tk.state_label, `${tp}.state_label`),
+            since_ms: optNum(tk.since_ms, `${tp}.since_ms`),
+            conflicts: num(tk.conflicts, `${tp}.conflicts`),
+            earlier_conflicts: num(tk.earlier_conflicts, `${tp}.earlier_conflicts`),
+          };
+          if (tk.handler !== undefined) row.handler = normalizeHandlerKind(tk.handler);
+          if (tk.next_retry_at_ms !== undefined)
+            row.next_retry_at_ms = optNum(tk.next_retry_at_ms, `${tp}.next_retry_at_ms`);
+          return row;
+        }),
+        last_rejection: rej && {
+          task_id: optNum(rej.task_id, `${p}.last_rejection.task_id`),
+          verdict: str(rej.verdict, `${p}.last_rejection.verdict`),
+          reason: optStr(rej.reason, `${p}.last_rejection.reason`),
+          at_ms: num(rej.at_ms, `${p}.last_rejection.at_ms`),
+        },
+      };
+    }),
+  };
+}
+
+function readSubject(v: unknown, p: string): ActionSubject {
+  const r = obj(v, p);
   const kind = oneOf(
-    raw.kind,
+    r.kind,
     [
       "supervisor_question",
       "escalation",
@@ -859,275 +857,288 @@ function subject(value: unknown, path: string): ActionSubject {
       "agent_waiting",
       "task_recovery",
     ] as const,
-    `${path}.kind`,
+    `${p}.kind`,
   );
   switch (kind) {
     case "supervisor_question":
-      return { kind, text: optStr(raw.text, `${path}.text`) };
+      return { kind, text: optStr(r.text, `${p}.text`) };
     case "escalation":
-      return { kind, why: str(raw.why, `${path}.why`), line: str(raw.line, `${path}.line`), label: optStr(raw.label, `${path}.label`) };
+      return {
+        kind,
+        why: str(r.why, `${p}.why`),
+        line: str(r.line, `${p}.line`),
+        label: optStr(r.label, `${p}.label`),
+      };
     case "mission_halted":
       return {
         kind,
-        mission_id: num(raw.mission_id, `${path}.mission_id`),
-        mission_name: str(raw.mission_name, `${path}.mission_name`),
-        reason: str(raw.reason, `${path}.reason`),
-        gone: strings(raw.gone, `${path}.gone`),
+        mission_id: num(r.mission_id, `${p}.mission_id`),
+        mission_name: str(r.mission_name, `${p}.mission_name`),
+        reason: str(r.reason, `${p}.reason`),
+        gone: strings(r.gone, `${p}.gone`),
       };
     case "source_held":
       return {
         kind,
-        source: str(raw.source, `${path}.source`),
-        waiting: num(raw.waiting, `${path}.waiting`),
-        reason: optStr(raw.reason, `${path}.reason`),
-        expires_ms: optNum(raw.expires_ms, `${path}.expires_ms`),
+        source: str(r.source, `${p}.source`),
+        waiting: num(r.waiting, `${p}.waiting`),
+        reason: optStr(r.reason, `${p}.reason`),
+        expires_ms: optNum(r.expires_ms, `${p}.expires_ms`),
       };
     case "alert": {
-      const alertSubject: Extract<ActionSubject, { kind: "alert" }> = {
+      const a: Extract<ActionSubject, { kind: "alert" }> = {
         kind,
-        alert_key: str(raw.alert_key, `${path}.alert_key`),
-        alert_kind: str(raw.alert_kind, `${path}.alert_kind`),
-        subject: str(raw.subject, `${path}.subject`),
-        text: str(raw.text, `${path}.text`),
+        alert_key: str(r.alert_key, `${p}.alert_key`),
+        alert_kind: str(r.alert_kind, `${p}.alert_kind`),
+        subject: str(r.subject, `${p}.subject`),
+        text: str(r.text, `${p}.text`),
       };
-      // R2 P1-5: the Rust answer skips `verdict` entirely when the alert is
-      // unjudged (`skip_serializing_if`), so attach the normalized field
-      // only when the key is present. An absent verdict stays `undefined`
-      // (judgeable); an explicit null/blank normalizes to `null`. Keeping
-      // the key absent preserves the deep-equal round trip against
-      // web/test/fixtures/home-answer.json.
-      if (raw.verdict !== undefined) {
-        alertSubject.verdict = optStr(raw.verdict, `${path}.verdict`);
-      }
-      return alertSubject;
+      if (r.verdict !== undefined) a.verdict = optStr(r.verdict, `${p}.verdict`);
+      return a;
     }
     case "task_stall":
       return {
         kind,
-        task: num(raw.task, `${path}.task`),
-        task_state: str(raw.task_state, `${path}.task_state`),
-        job: str(raw.job, `${path}.job`),
-        job_state: str(raw.job_state, `${path}.job_state`),
-        reason: str(raw.reason, `${path}.reason`),
-        node: optStr(raw.node, `${path}.node`),
+        task: num(r.task, `${p}.task`),
+        task_state: str(r.task_state, `${p}.task_state`),
+        job: str(r.job, `${p}.job`),
+        job_state: str(r.job_state, `${p}.job_state`),
+        reason: str(r.reason, `${p}.reason`),
+        node: optStr(r.node, `${p}.node`),
       };
     case "prompt":
       return {
         kind,
-        approval_kind: str(raw.approval_kind, `${path}.approval_kind`),
-        label: str(raw.label, `${path}.label`),
-        summary: optStr(raw.summary, `${path}.summary`),
-        excerpt: str(raw.excerpt, `${path}.excerpt`),
+        approval_kind: str(r.approval_kind, `${p}.approval_kind`),
+        label: str(r.label, `${p}.label`),
+        summary: optStr(r.summary, `${p}.summary`),
+        excerpt: str(r.excerpt, `${p}.excerpt`),
       };
     case "agent_waiting":
-      return { kind, ask: optStr(raw.ask, `${path}.ask`), text: optStr(raw.text, `${path}.text`), label: str(raw.label, `${path}.label`) };
-    case "task_recovery": {
-      const handler = normalizeHandlerKind(raw.handler);
-      if (!handler) throw new HomeSchemaError(`${path}.handler`, "a HandlerKind");
       return {
         kind,
-        task_id: num(raw.task_id, `${path}.task_id`),
-        mission_name: str(raw.mission_name, `${path}.mission_name`),
+        ask: optStr(r.ask, `${p}.ask`),
+        text: optStr(r.text, `${p}.text`),
+        label: str(r.label, `${p}.label`),
+      };
+    case "task_recovery": {
+      const handler = normalizeHandlerKind(r.handler);
+      if (!handler) throw new HomeSchemaError(`${p}.handler`, "a HandlerKind");
+      return {
+        kind,
+        task_id: num(r.task_id, `${p}.task_id`),
+        mission_name: str(r.mission_name, `${p}.mission_name`),
         handler,
-        phase_kind: str(raw.phase_kind, `${path}.phase_kind`),
-        reason: str(raw.reason, `${path}.reason`),
-        next_retry_at_ms: optNum(raw.next_retry_at_ms, `${path}.next_retry_at_ms`),
-        bill_count: optNum(raw.bill_count, `${path}.bill_count`),
-        total_usd: optStr(raw.total_usd, `${path}.total_usd`),
+        phase_kind: str(r.phase_kind, `${p}.phase_kind`),
+        reason: str(r.reason, `${p}.reason`),
+        next_retry_at_ms: optNum(r.next_retry_at_ms, `${p}.next_retry_at_ms`),
+        bill_count: optNum(r.bill_count, `${p}.bill_count`),
+        total_usd: optStr(r.total_usd, `${p}.total_usd`),
       };
     }
     default:
-      return unknownKind(path, kind);
+      return unknownKind(p, kind);
   }
 }
 
-function capability(value: unknown, path: string): ActionCapability {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["choices", "inline_text", "resume_mission", "read_only", "info_only"] as const, `${path}.kind`);
+function readCapability(v: unknown, p: string): ActionCapability {
+  const r = obj(v, p);
+  const kind = oneOf(
+    r.kind,
+    ["choices", "inline_text", "resume_mission", "read_only", "info_only"] as const,
+    `${p}.kind`,
+  );
   switch (kind) {
     case "choices":
       return {
         kind,
-        approval_id: str(raw.approval_id, `${path}.approval_id`),
-        session_id: str(raw.session_id, `${path}.session_id`),
-        options: arr(raw.options, `${path}.options`).map((entry, index) => {
-          const optionPath = `${path}.options[${index}]`;
-          const option = obj(entry, optionPath);
+        approval_id: str(r.approval_id, `${p}.approval_id`),
+        session_id: str(r.session_id, `${p}.session_id`),
+        options: arr(r.options, `${p}.options`).map((e, i) => {
+          const op = `${p}.options[${i}]`;
+          const o = obj(e, op);
           return {
-            id: str(option.id, `${optionPath}.id`),
-            label: str(option.label, `${optionPath}.label`),
-            action: oneOf(option.action, ["allow", "allow_always", "deny", "keys"] as const, `${optionPath}.action`),
-            keys: strings(option.keys, `${optionPath}.keys`),
-            danger: bool(option.danger, `${optionPath}.danger`),
+            id: str(o.id, `${op}.id`),
+            label: str(o.label, `${op}.label`),
+            action: oneOf(
+              o.action,
+              ["allow", "allow_always", "deny", "keys"] as const,
+              `${op}.action`,
+            ),
+            keys: strings(o.keys, `${op}.keys`),
+            danger: bool(o.danger, `${op}.danger`),
           };
         }),
       };
     case "inline_text":
-      return { kind, session_id: str(raw.session_id, `${path}.session_id`), command: optStr(raw.command, `${path}.command`) };
+      return {
+        kind,
+        session_id: str(r.session_id, `${p}.session_id`),
+        command: optStr(r.command, `${p}.command`),
+      };
     case "resume_mission":
-      return { kind, mission: num(raw.mission, `${path}.mission`), halt: num(raw.halt, `${path}.halt`) };
+      return { kind, mission: num(r.mission, `${p}.mission`), halt: num(r.halt, `${p}.halt`) };
     case "read_only":
-      return { kind, command: str(raw.command, `${path}.command`) };
+      return { kind, command: str(r.command, `${p}.command`) };
     case "info_only":
       return { kind };
     default:
-      return unknownKind(path, kind);
+      return unknownKind(p, kind);
   }
 }
 
-/** An item's triage bucket; a server older than #620 sends none: active. */
-function attentionBucket(value: unknown, path: string): AttentionBucket {
-  if (value === undefined) return { kind: "active" };
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, ["active", "snoozed", "settled"] as const, `${path}.kind`);
-  switch (kind) {
-    case "active":
-      return { kind };
-    case "snoozed":
-      return { kind, wake_at_ms: num(raw.wake_at_ms, `${path}.wake_at_ms`) };
-    case "settled":
-      return { kind, settled_at_ms: num(raw.settled_at_ms, `${path}.settled_at_ms`) };
-    default:
-      return unknownKind(path, kind);
-  }
+function readAttentionBucket(v: unknown, p: string): AttentionBucket {
+  if (v === undefined) return { kind: "active" };
+  const r = obj(v, p);
+  const kind = oneOf(r.kind, ["active", "snoozed", "settled"] as const, `${p}.kind`);
+  if (kind === "snoozed") return { kind, wake_at_ms: num(r.wake_at_ms, `${p}.wake_at_ms`) };
+  if (kind === "settled")
+    return { kind, settled_at_ms: num(r.settled_at_ms, `${p}.settled_at_ms`) };
+  return { kind };
 }
 
-function actionRequired(value: unknown): ActionRequiredSummary {
-  const raw = obj(value, "action_required");
+function readActionRequired(v: unknown): ActionRequiredSummary {
+  const r = obj(v, "action_required");
   return {
-    act_count: num(raw.act_count, "action_required.act_count"),
-    know_count: num(raw.know_count, "action_required.know_count"),
-    items: arr(raw.items, "action_required.items").map((entry, index) => {
-      const path = `action_required.items[${index}]`;
-      const item = obj(entry, path);
+    act_count: num(r.act_count, "action_required.act_count"),
+    know_count: num(r.know_count, "action_required.know_count"),
+    items: arr(r.items, "action_required.items").map((e, i) => {
+      const p = `action_required.items[${i}]`;
+      const it = obj(e, p);
       return {
-        key: str(item.key, `${path}.key`),
-        tone: oneOf(item.tone, ["act", "know"] as const, `${path}.tone`),
-        since_ms: optNum(item.since_ms, `${path}.since_ms`),
-        session_id: optStr(item.session_id, `${path}.session_id`),
-        agent_id: optStr(item.agent_id, `${path}.agent_id`),
-        subject: subject(item.subject, `${path}.subject`),
-        capability: capability(item.capability, `${path}.capability`),
-        attention: attentionBucket(item.attention, `${path}.attention`),
+        key: str(it.key, `${p}.key`),
+        tone: oneOf(it.tone, ["act", "know"] as const, `${p}.tone`),
+        since_ms: optNum(it.since_ms, `${p}.since_ms`),
+        session_id: optStr(it.session_id, `${p}.session_id`),
+        agent_id: optStr(it.agent_id, `${p}.agent_id`),
+        subject: readSubject(it.subject, `${p}.subject`),
+        capability: readCapability(it.capability, `${p}.capability`),
+        attention: readAttentionBucket(it.attention, `${p}.attention`),
       };
     }),
   };
 }
 
-/** `GET /api/home`'s answer, read strictly: throws a HomeSchemaError on any
- * field the server did not send as its ADT says. */
-export function normalizeHome(value: unknown): Home {
-  const raw = obj(value, "home");
-  const fresh = obj(raw.freshness, "freshness");
-  return {
-    generated_at_ms: num(raw.generated_at_ms, "generated_at_ms"),
-    freshness: {
-      generated_at_ms: num(fresh.generated_at_ms, "freshness.generated_at_ms"),
-      stale_after_ms: num(fresh.stale_after_ms, "freshness.stale_after_ms"),
-      frozen_after_ms: num(fresh.frozen_after_ms, "freshness.frozen_after_ms"),
-      incomplete: arr(fresh.incomplete, "freshness.incomplete").map((entry, index) => {
-        const failed = obj(entry, `freshness.incomplete[${index}]`);
-        return {
-          source: oneOf(failed.source, SOURCES, `freshness.incomplete[${index}].source`),
-          error: str(failed.error, `freshness.incomplete[${index}].error`),
-        };
-      }),
-    },
-    system_status: systemStatus(raw.system_status),
-    cluster: cluster(raw.cluster),
-    supervisor: supervisor(raw.supervisor),
-    always_on: alwaysOn(raw.always_on),
-    agents: agents(raw.agents),
-    missions: missions(raw.missions),
-    action_required: actionRequired(raw.action_required),
-    upgrade: raw.upgrade === undefined || raw.upgrade === null ? null : upgrade(raw.upgrade),
-  };
-}
-
-const LIFECYCLE_KINDS = ["pending", "trial_prepared", "committed", "rolled_back", "rollback_failed"] as const;
-
-function lifecycle(value: unknown, path: string): UpgradeLifecycle {
-  const raw = obj(value, path);
-  const kind = oneOf(raw.kind, LIFECYCLE_KINDS, `${path}.kind`);
-  const update_id = str(raw.update_id, `${path}.update_id`);
+function readLifecycle(v: unknown, p: string): UpgradeLifecycle {
+  const r = obj(v, p);
+  const kind = oneOf(
+    r.kind,
+    ["pending", "trial_prepared", "committed", "rolled_back", "rollback_failed"] as const,
+    `${p}.kind`,
+  );
+  const update_id = str(r.update_id, `${p}.update_id`);
   switch (kind) {
     case "pending":
     case "trial_prepared":
       return {
         kind,
         update_id,
-        from_version: str(raw.from_version, `${path}.from_version`),
-        to_version: str(raw.to_version, `${path}.to_version`),
+        from_version: str(r.from_version, `${p}.from_version`),
+        to_version: str(r.to_version, `${p}.to_version`),
       };
     case "committed":
-      return { kind, update_id, version: str(raw.version, `${path}.version`), at_ms: num(raw.at_ms, `${path}.at_ms`) };
+      return {
+        kind,
+        update_id,
+        version: str(r.version, `${p}.version`),
+        at_ms: num(r.at_ms, `${p}.at_ms`),
+      };
     case "rolled_back":
       return {
         kind,
         update_id,
-        restored_version: str(raw.restored_version, `${path}.restored_version`),
-        failed_version: str(raw.failed_version, `${path}.failed_version`),
-        reason: str(raw.reason, `${path}.reason`),
-        at_ms: num(raw.at_ms, `${path}.at_ms`),
+        restored_version: str(r.restored_version, `${p}.restored_version`),
+        failed_version: str(r.failed_version, `${p}.failed_version`),
+        reason: str(r.reason, `${p}.reason`),
+        at_ms: num(r.at_ms, `${p}.at_ms`),
       };
     case "rollback_failed":
       return {
         kind,
         update_id,
-        failed_version: str(raw.failed_version, `${path}.failed_version`),
-        reason: str(raw.reason, `${path}.reason`),
-        at_ms: num(raw.at_ms, `${path}.at_ms`),
+        failed_version: str(r.failed_version, `${p}.failed_version`),
+        reason: str(r.reason, `${p}.reason`),
+        at_ms: num(r.at_ms, `${p}.at_ms`),
       };
     default:
-      return unknownKind(path, kind);
+      return unknownKind(p, kind);
   }
 }
 
-const NODE_ROLLOUT_STATES = ["current", "upgrading", "rolled_back", "behind"] as const;
-
-function nodeRollout(value: unknown, path: string): NodeRolloutStatus | null {
-  if (value === null || value === undefined) return null;
-  const raw = obj(value, path);
-  const state = oneOf(raw.state, NODE_ROLLOUT_STATES, `${path}.state`);
-  switch (state) {
-    case "current":
-    case "rolled_back":
-    case "behind":
-      return { state, tag: str(raw.tag, `${path}.tag`) };
-    case "upgrading":
-      return { state, tag: optStr(raw.tag, `${path}.tag`) };
-    default:
-      return unknownKind(path, state);
-  }
-}
-
-function upgrade(value: unknown): HomeUpgrade {
-  const raw = obj(value, "upgrade");
+function readUpgrade(v: unknown): HomeUpgrade {
+  const r = obj(v, "upgrade");
   return {
-    server_build_sha: optStr(raw.server_build_sha, "upgrade.server_build_sha"),
-    nodes: arr(raw.nodes, "upgrade.nodes").map((entry, index): HomeNodeBuild => {
-      const path = `upgrade.nodes[${index}]`;
-      const node = obj(entry, path);
+    server_build_sha: optStr(r.server_build_sha, "upgrade.server_build_sha"),
+    nodes: arr(r.nodes, "upgrade.nodes").map((e, i): HomeNodeBuild => {
+      const p = `upgrade.nodes[${i}]`;
+      const n = obj(e, p);
+      let rollout: NodeRolloutStatus | null = null;
+      if (n.rollout != null) {
+        const ro = obj(n.rollout, `${p}.rollout`);
+        const state = oneOf(
+          ro.state,
+          ["current", "upgrading", "rolled_back", "behind"] as const,
+          `${p}.rollout.state`,
+        );
+        rollout =
+          state === "upgrading"
+            ? { state, tag: optStr(ro.tag, `${p}.rollout.tag`) }
+            : { state, tag: str(ro.tag, `${p}.rollout.tag`) };
+      }
       return {
-        name: str(node.name, `${path}.name`),
-        build_sha: str(node.build_sha, `${path}.build_sha`),
-        node_version: optStr(node.node_version, `${path}.node_version`),
-        rollout: nodeRollout(node.rollout, `${path}.rollout`),
+        name: str(n.name, `${p}.name`),
+        build_sha: str(n.build_sha, `${p}.build_sha`),
+        node_version: optStr(n.node_version, `${p}.node_version`),
+        rollout,
       };
     }),
-    last: raw.last === null || raw.last === undefined ? null : lifecycle(raw.last, "upgrade.last"),
+    last: r.last == null ? null : readLifecycle(r.last, "upgrade.last"),
   };
 }
 
-// ---------------------------------------------------------------------------
-// Words: each closed state in the page's locale (presentation only)
+export function normalizeHome(value: unknown): Home {
+  const r = obj(value, "home");
+  const f = obj(r.freshness, "freshness");
+  const sup = obj(r.supervisor, "supervisor");
+  return {
+    generated_at_ms: num(r.generated_at_ms, "generated_at_ms"),
+    freshness: {
+      generated_at_ms: num(f.generated_at_ms, "freshness.generated_at_ms"),
+      stale_after_ms: num(f.stale_after_ms, "freshness.stale_after_ms"),
+      frozen_after_ms: num(f.frozen_after_ms, "freshness.frozen_after_ms"),
+      incomplete: arr(f.incomplete, "freshness.incomplete").map((e, i) => {
+        const d = obj(e, `freshness.incomplete[${i}]`);
+        return {
+          source: oneOf(d.source, SOURCES, `freshness.incomplete[${i}].source`),
+          error: str(d.error, `freshness.incomplete[${i}].error`),
+        };
+      }),
+    },
+    system_status: readSystemStatus(r.system_status),
+    cluster: readCluster(r.cluster),
+    supervisor: {
+      state: readSupervisorState(sup.state),
+      latest_notes: arr(sup.latest_notes, "supervisor.latest_notes").map((e, i) =>
+        readNote(e, `supervisor.latest_notes[${i}]`),
+      ),
+      all_notes: arr(sup.all_notes, "supervisor.all_notes").map((e, i) =>
+        readNote(e, `supervisor.all_notes[${i}]`),
+      ),
+      all_notes_count: num(sup.all_notes_count, "supervisor.all_notes_count"),
+    },
+    always_on: readAlwaysOn(r.always_on),
+    agents: readAgents(r.agents),
+    missions: readMissions(r.missions),
+    action_required: readActionRequired(r.action_required),
+    upgrade: r.upgrade == null ? null : readUpgrade(r.upgrade),
+  };
+}
 
 const GIB = 1024 ** 3;
-
-export function gib(bytes: number): string {
-  const value = bytes / GIB;
-  return `${value.toFixed(value < 10 ? 1 : 0)} GiB`;
-}
+export const gib = (bytes: number): string => {
+  const v = bytes / GIB;
+  return `${v.toFixed(v < 10 ? 1 : 0)} GiB`;
+};
 
 const SOURCE_WORDS: Record<HomeSource, { zh: string; en: string }> = {
   nodes: { zh: "节点", en: "nodes" },
@@ -1143,38 +1154,59 @@ const DOWN_WORDS: Record<SupervisorDownCause, { zh: string; en: string }> = {
   ended: { zh: "主控已退出", en: "Supervisor ended" },
 };
 
-function names(list: readonly string[], locale: Locale, shown = 3): string {
+const names = (list: readonly string[], locale: Locale, shown = 3): string => {
   const head = list.slice(0, shown).join(locale === "zh" ? "、" : ", ");
   const rest = list.length - shown;
   return rest > 0 ? tr(locale, `${head} 等 ${list.length} 个`, `${head} +${rest}`) : head;
-}
+};
 
-/** One reason in a pill's words, and the page that answers it. Every pill
- * carries a real destination: `#action-required` scrolls to the Action
- * Required card on this same Overview (the hero handles that hash with a
- * smooth scroll instead of routing), the rest are deep links. */
-export function reasonWords(reason: HealthReason, locale: Locale): { text: string; href: string | null } {
+export function reasonWords(
+  reason: HealthReason,
+  locale: Locale,
+): { text: string; href: string | null } {
   switch (reason.kind) {
     case "outage_alert":
       return {
         text: tr(
           locale,
-          `基础设施告警：${names(reason.alerts.map((alert) => alertTitle({ kind: alert.kind, subject: alert.subject }, null, "zh")), "zh", 2)}`,
-          `Outage: ${names(reason.alerts.map((alert) => alertTitle({ kind: alert.kind, subject: alert.subject })), "en", 2)}`,
+          `基础设施告警：${names(
+            reason.alerts.map((a) => alertTitle({ kind: a.kind, subject: a.subject }, null, "zh")),
+            "zh",
+            2,
+          )}`,
+          `Outage: ${names(
+            reason.alerts.map((a) => alertTitle({ kind: a.kind, subject: a.subject })),
+            "en",
+            2,
+          )}`,
         ),
         href: "#action-required",
       };
     case "node_offline":
       return {
-        text: tr(locale, `节点离线：${names(reason.nodes, "zh")}`, `Node offline: ${names(reason.nodes, "en")}`),
-        href: reason.nodes[0] ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}` : "#/hardware",
+        text: tr(
+          locale,
+          `节点离线：${names(reason.nodes, "zh")}`,
+          `Node offline: ${names(reason.nodes, "en")}`,
+        ),
+        href: reason.nodes[0]
+          ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}`
+          : "#/hardware",
       };
     case "mission_halted":
       return {
         text: tr(
           locale,
-          `任务阻断：${names(reason.missions.map((m) => `#${m.id} ${m.name}`), "zh", 2)}`,
-          `Mission halted: ${names(reason.missions.map((m) => `#${m.id} ${m.name}`), "en", 2)}`,
+          `任务阻断：${names(
+            reason.missions.map((m) => `#${m.id} ${m.name}`),
+            "zh",
+            2,
+          )}`,
+          `Mission halted: ${names(
+            reason.missions.map((m) => `#${m.id} ${m.name}`),
+            "en",
+            2,
+          )}`,
         ),
         href: reason.missions[0] ? `#/missions?mission=${reason.missions[0].id}` : "#/missions",
       };
@@ -1185,30 +1217,71 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
       };
     case "disk_full":
       return {
-        text: tr(locale, `磁盘 ${reason.label} 将满 · 剩 ${gib(reason.free_bytes)}，已停止新执行`, `Disk ${reason.label} full · ${gib(reason.free_bytes)} free, no new executions`),
+        text: tr(
+          locale,
+          `磁盘 ${reason.label} 将满 · 剩 ${gib(reason.free_bytes)}，已停止新执行`,
+          `Disk ${reason.label} full · ${gib(reason.free_bytes)} free, no new executions`,
+        ),
         href: "#/hardware",
       };
     case "resident_missing":
-      return { text: tr(locale, `常驻未运行：${names(reason.residents, "zh")}`, `Not running: ${names(reason.residents, "en")}`), href: "#/agents" };
+      return {
+        text: tr(
+          locale,
+          `常驻未运行：${names(reason.residents, "zh")}`,
+          `Not running: ${names(reason.residents, "en")}`,
+        ),
+        href: "#/agents",
+      };
     case "node_degraded":
       return {
-        text: tr(locale, `节点降级：${names(reason.nodes, "zh")}`, `Node degraded: ${names(reason.nodes, "en")}`),
-        href: reason.nodes[0] ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}` : "#/hardware",
+        text: tr(
+          locale,
+          `节点降级：${names(reason.nodes, "zh")}`,
+          `Node degraded: ${names(reason.nodes, "en")}`,
+        ),
+        href: reason.nodes[0]
+          ? `#/hardware?node=${encodeURIComponent(reason.nodes[0])}`
+          : "#/hardware",
       };
     case "agents_unreachable":
-      return { text: tr(locale, `${reason.count} 个执行者失联`, `${reason.count} worker${reason.count === 1 ? "" : "s"} unreachable`), href: "#/agents" };
+      return {
+        text: tr(
+          locale,
+          `${reason.count} 个执行者失联`,
+          `${reason.count} worker${reason.count === 1 ? "" : "s"} unreachable`,
+        ),
+        href: "#/agents",
+      };
     case "human_action_needed":
-      return { text: tr(locale, `${reason.count} 项待你处理`, `${reason.count} to act on`), href: "#action-required" };
+      return {
+        text: tr(locale, `${reason.count} 项待你处理`, `${reason.count} to act on`),
+        href: "#action-required",
+      };
     case "low_memory":
-      return { text: tr(locale, `内存不足 · 剩 ${gib(reason.available_bytes)}`, `Low memory · ${gib(reason.available_bytes)} free`), href: "#/hardware" };
+      return {
+        text: tr(
+          locale,
+          `内存不足 · 剩 ${gib(reason.available_bytes)}`,
+          `Low memory · ${gib(reason.available_bytes)} free`,
+        ),
+        href: "#/hardware",
+      };
     case "low_disk":
-      return { text: tr(locale, `磁盘 ${reason.label} 不足 · 剩 ${gib(reason.free_bytes)}`, `Low disk ${reason.label} · ${gib(reason.free_bytes)} free`), href: "#/hardware" };
+      return {
+        text: tr(
+          locale,
+          `磁盘 ${reason.label} 不足 · 剩 ${gib(reason.free_bytes)}`,
+          `Low disk ${reason.label} · ${gib(reason.free_bytes)} free`,
+        ),
+        href: "#/hardware",
+      };
     case "freshness_stale":
       return {
         text: tr(
           locale,
-          `部分数据未读到：${reason.sources.map((source) => SOURCE_WORDS[source].zh).join("、")}`,
-          `Not read now: ${reason.sources.map((source) => SOURCE_WORDS[source].en).join(", ")}`,
+          `部分数据未读到：${reason.sources.map((s) => SOURCE_WORDS[s].zh).join("、")}`,
+          `Not read now: ${reason.sources.map((s) => SOURCE_WORDS[s].en).join(", ")}`,
         ),
         href: "#/hardware",
       };
@@ -1217,8 +1290,6 @@ export function reasonWords(reason: HealthReason, locale: Locale): { text: strin
   }
 }
 
-/** Which tone a reason has on its own: the server's rule, said for the
- * pill's colour (the status's own tone is the server's `tone`). */
 export function reasonTone(reason: HealthReason): Exclude<SystemHealthTone, "healthy"> {
   switch (reason.kind) {
     case "outage_alert":
@@ -1240,8 +1311,10 @@ export function reasonTone(reason: HealthReason): Exclude<SystemHealthTone, "hea
   }
 }
 
-/** The Nodes tile: its figure and its line. */
-export function clusterWords(topology: ClusterTopology, locale: Locale): { figure: string; line: string; warn: boolean } {
+export function clusterWords(
+  topology: ClusterTopology,
+  locale: Locale,
+): { figure: string; line: string; warn: boolean } {
   switch (topology.kind) {
     case "single_host":
       return { figure: "1", line: tr(locale, "单机控制面", "Single host"), warn: false };
@@ -1259,7 +1332,11 @@ export function clusterWords(topology: ClusterTopology, locale: Locale): { figur
                 `控制面 + ${topology.workers_online}/${workers} 工作节点在线${topology.workers_offline > 0 ? ` · ${topology.workers_offline} 离线` : ""}${topology.workers_degraded > 0 ? ` · ${topology.workers_degraded} 降级` : ""}`,
                 `Control plane + ${topology.workers_online}/${workers} workers online${topology.workers_offline > 0 ? ` · ${topology.workers_offline} offline` : ""}${topology.workers_degraded > 0 ? ` · ${topology.workers_degraded} degraded` : ""}`,
               )
-            : tr(locale, `控制面 + ${workers} 工作节点在线`, `Control plane + ${workers} workers online`),
+            : tr(
+                locale,
+                `控制面 + ${workers} 工作节点在线`,
+                `Control plane + ${workers} workers online`,
+              ),
         warn: down > 0 || !topology.control_plane_online,
       };
     }
@@ -1270,8 +1347,10 @@ export function clusterWords(topology: ClusterTopology, locale: Locale): { figur
 
 export type BadgeTone = "success" | "info" | "warning" | "danger" | "neutral";
 
-/** The supervisor's state badge. */
-export function supervisorBadge(state: SupervisorState, locale: Locale): { label: string; tone: BadgeTone } {
+export function supervisorBadge(
+  state: SupervisorState,
+  locale: Locale,
+): { label: string; tone: BadgeTone } {
   switch (state.kind) {
     case "active":
       return { label: tr(locale, "运行中", "Active"), tone: "success" };
@@ -1282,30 +1361,32 @@ export function supervisorBadge(state: SupervisorState, locale: Locale): { label
     case "unreachable":
       return { label: tr(locale, "失联", "Unreachable"), tone: "danger" };
     case "not_started":
-      return { label: tr(locale, "未启动", "Not started"), tone: state.reason.kind === "not_configured" ? "neutral" : "danger" };
+      return {
+        label: tr(locale, "未启动", "Not started"),
+        tone: state.reason.kind === "not_configured" ? "neutral" : "danger",
+      };
     default:
       return unknownKind("supervisor.state", state);
   }
 }
 
-/** The supervisor's line under its badge: what it does, what it waits on,
- * or why it does not run. */
 export function supervisorLine(state: SupervisorState, locale: Locale, now: number): string {
   switch (state.kind) {
     case "active":
       return state.summary ?? state.task_label ?? tr(locale, "正在处理", "Working");
     case "idle":
-      return state.summary ?? tr(locale, "本轮已结束，等待下一条输入", "Its turn ended; waiting for the next input");
+      return (
+        state.summary ??
+        tr(locale, "本轮已结束，等待下一条输入", "Its turn ended; waiting for the next input")
+      );
     case "needs_human": {
-      const why: Record<AskCode, { zh: string; en: string }> = {
-        permission: { zh: "等你批准一个权限确认", en: "Waiting for you to approve a permission prompt" },
-        question:
-          state.question === null
-            ? { zh: "它向你提了一个问题", en: "It asked you a question" }
-            : { zh: `向你提问：${state.question}`, en: `Asks you: ${state.question}` },
-        end_stalled: { zh: "退出一直失败，需要你处理", en: "Its end keeps failing: settle it" },
-      };
-      return tr(locale, why[state.reason_code].zh, why[state.reason_code].en);
+      if (state.reason_code === "permission")
+        return tr(locale, "等你批准一个权限确认", "Waiting for you to approve a permission prompt");
+      if (state.reason_code === "end_stalled")
+        return tr(locale, "退出一直失败，需要你处理", "Its end keeps failing: settle it");
+      return state.question === null
+        ? tr(locale, "它向你提了一个问题", "It asked you a question")
+        : tr(locale, `向你提问：${state.question}`, `Asks you: ${state.question}`);
     }
     case "unreachable":
       return tr(
@@ -1316,9 +1397,17 @@ export function supervisorLine(state: SupervisorState, locale: Locale, now: numb
     case "not_started":
       switch (state.reason.kind) {
         case "not_configured":
-          return tr(locale, "本机未配置主控（SPAWN_SUPERVISOR）", "This host runs no supervisor (SPAWN_SUPERVISOR)");
+          return tr(
+            locale,
+            "本机未配置主控（SPAWN_SUPERVISOR）",
+            "This host runs no supervisor (SPAWN_SUPERVISOR)",
+          );
         case "no_session":
-          return tr(locale, "主控应当运行，但从未启动过会话", "Expected to run, but it has never started a session");
+          return tr(
+            locale,
+            "主控应当运行，但从未启动过会话",
+            "Expected to run, but it has never started a session",
+          );
         case "ended":
           return tr(
             locale,
@@ -1333,16 +1422,26 @@ export function supervisorLine(state: SupervisorState, locale: Locale, now: numb
   }
 }
 
-/** An agent's one name on Home: its role and what it works for. */
-export function homeAgentName(agent: Pick<HomeAgentSummary, "role" | "task" | "agent_id" | "session_id">, locale: Locale): string {
-  const task = agent.task ? `${agent.task.mission_name}${agent.task.task_id !== null ? ` T${agent.task.task_id}` : ""}` : null;
+export function homeAgentName(
+  agent: Pick<HomeAgentSummary, "role" | "task" | "agent_id" | "session_id">,
+  locale: Locale,
+): string {
+  const task = agent.task
+    ? `${agent.task.mission_name}${agent.task.task_id !== null ? ` T${agent.task.task_id}` : ""}`
+    : null;
   switch (agent.role.kind) {
     case "supervisor":
       return tr(locale, "主控", "supervisor");
     case "resident":
-      return tr(locale, `常驻 · ${task ?? agent.role.name}`, `resident · ${task ?? agent.role.name}`);
+      return tr(
+        locale,
+        `常驻 · ${task ?? agent.role.name}`,
+        `resident · ${task ?? agent.role.name}`,
+      );
     case "worker":
-      return task ? tr(locale, `执行者 · ${task}`, `worker · ${task}`) : agent.agent_id || agent.session_id;
+      return task
+        ? tr(locale, `执行者 · ${task}`, `worker · ${task}`)
+        : agent.agent_id || agent.session_id;
     default:
       return unknownKind("agent.role", agent.role);
   }
@@ -1355,278 +1454,252 @@ const BUCKET_WORDS: Record<AgentLiveBucket, { zh: string; en: string }> = {
   idle: { zh: "空闲", en: "idle" },
   unreachable: { zh: "失联", en: "unreachable" },
 };
+export const bucketWords = (b: AgentLiveBucket, locale: Locale): string =>
+  tr(locale, BUCKET_WORDS[b].zh, BUCKET_WORDS[b].en);
 
-export function bucketWords(bucket: AgentLiveBucket, locale: Locale): string {
-  return tr(locale, BUCKET_WORDS[bucket].zh, BUCKET_WORDS[bucket].en);
-}
-
-/** What an agent is doing, in words. */
-export function doingText(agent: Pick<HomeAgentSummary, "doing" | "bucket">, locale: Locale): string {
-  const doing = agent.doing;
-  switch (doing.kind) {
+export function doingText(
+  agent: Pick<HomeAgentSummary, "doing" | "bucket">,
+  locale: Locale,
+): string {
+  const d = agent.doing;
+  switch (d.kind) {
     case "tool": {
-      const tool = doing.summary ? `${doing.tool} · ${doing.summary}` : doing.tool;
+      const tool = d.summary ? `${d.tool} · ${d.summary}` : d.tool;
       return tr(locale, `运行 ${tool}`, `running ${tool}`);
     }
     case "job":
-      return tr(locale, `等待后台 ${doing.job_kind} 任务`, `waiting on its background ${doing.job_kind} job`);
+      return tr(
+        locale,
+        `等待后台 ${d.job_kind} 任务`,
+        `waiting on its background ${d.job_kind} job`,
+      );
     case "task_step":
-      return taskLabelText(doing.state_label, locale);
+      return taskLabelText(d.state_label, locale);
     case "status":
       return bucketWords(agent.bucket, locale);
     default:
-      return unknownKind("agent.doing", doing);
+      return unknownKind("agent.doing", d);
   }
 }
 
-export const MISSION_BADGE: Record<MissionStatus["kind"], { tone: BadgeTone; zh: string; en: string }> = {
+export const MISSION_BADGE: Record<
+  MissionStatus["kind"],
+  { tone: BadgeTone; zh: string; en: string }
+> = {
   active: { tone: "info", zh: "进行中", en: "Active" },
   halted: { tone: "danger", zh: "已阻断", en: "Halted" },
   paused: { tone: "neutral", zh: "已暂停", en: "Paused" },
   idle: { tone: "neutral", zh: "待命", en: "Idle" },
 };
 
-/** An action item's title, detail and (when the detail shortens it) the
- * whole text. */
 export function subjectWords(
   item: Pick<HomeActionItem, "subject" | "tone" | "agent_id" | "session_id">,
   locale: Locale,
   now: number,
 ): { title: string; detail: string | null; full: string | null } {
-  const subject = item.subject;
-  switch (subject.kind) {
+  const s = item.subject;
+  switch (s.kind) {
     case "supervisor_question":
-      return { title: tr(locale, "主控 Agent 向你提问", "The supervisor asks you"), detail: subject.text, full: null };
+      return {
+        title: tr(locale, "主控 Agent 向你提问", "The supervisor asks you"),
+        detail: s.text,
+        full: null,
+      };
     case "escalation": {
-      const short = oneLine(subject.line, locale);
-      const told = item.tone === "know";
-      // One line: who is stuck, where, and that it was already told when it was.
-      // `label` is the server's name for the agent; the raw id only when it has none.
-      const who = subject.label || item.agent_id || "";
-      const where = told ? tr(locale, `${short} · 已通知主控`, `${short} · the supervisor was told`) : short;
-      const detail = who !== "" ? `${who} · ${where}` : where;
-      return { title: escalationTitle(subject.why, locale), detail, full: subject.line !== short ? subject.line : null };
+      const short = oneLine(s.line, locale);
+      const who = s.label || item.agent_id || "";
+      const where =
+        item.tone === "know"
+          ? tr(locale, `${short} · 已通知主控`, `${short} · the supervisor was told`)
+          : short;
+      return {
+        title: escalationTitle(s.why, locale),
+        detail: who ? `${who} · ${where}` : where,
+        full: s.line !== short ? s.line : null,
+      };
     }
     case "mission_halted": {
-      const words = haltWords(subject.reason, subject.gone, locale);
+      const w = haltWords(s.reason, s.gone, locale);
       return {
-        title: tr(locale, `任务 #${subject.mission_id} ${subject.mission_name} 已阻断`, `Mission #${subject.mission_id} ${subject.mission_name} is halted`),
-        detail: words.detail,
-        full: words.full,
+        title: tr(
+          locale,
+          `任务 #${s.mission_id} ${s.mission_name} 已阻断`,
+          `Mission #${s.mission_id} ${s.mission_name} is halted`,
+        ),
+        detail: w.detail,
+        full: w.full,
       };
     }
     case "source_held": {
-      const left = subject.expires_ms === null ? null : subject.expires_ms - now;
+      const left = s.expires_ms === null ? null : s.expires_ms - now;
       const expiry =
         left === null
           ? ""
           : left <= 0
             ? tr(locale, "，已过期", ", expired")
-            : tr(locale, `，${Math.ceil(left / 60_000)} 分钟后过期`, `, expires in ${Math.ceil(left / 60_000)} min`);
+            : tr(
+                locale,
+                `，${Math.ceil(left / 60_000)} 分钟后过期`,
+                `, expires in ${Math.ceil(left / 60_000)} min`,
+              );
       const waiting =
-        subject.waiting > 0
-          ? tr(locale, ` · ${subject.waiting} 个任务等待中`, ` · ${subject.waiting} task${subject.waiting === 1 ? "" : "s"} waiting`)
+        s.waiting > 0
+          ? tr(
+              locale,
+              ` · ${s.waiting} 个任务等待中`,
+              ` · ${s.waiting} task${s.waiting === 1 ? "" : "s"} waiting`,
+            )
           : "";
       return {
         title: tr(locale, `源码锁定${expiry}`, `Source held${expiry}`),
-        detail: `${subject.source}${waiting}${subject.reason ? ` · ${subject.reason}` : ""}`,
+        detail: `${s.source}${waiting}${s.reason ? ` · ${s.reason}` : ""}`,
         full: null,
       };
     }
     case "alert":
       return {
-        title: alertTitle({ kind: subject.alert_kind, subject: subject.subject }, null, locale),
-        detail: subject.text,
+        title: alertTitle({ kind: s.alert_kind, subject: s.subject }, null, locale),
+        detail: s.text,
         full: null,
       };
-    case "task_stall": {
-      const dead = subject.job_state === "dead_letter";
-      const title = dead
-        ? tr(locale, `任务 T${subject.task} 的远端作业已死信，无人接手`, `T${subject.task}'s remote job is dead-lettered; no one will pick it up`)
-        : tr(locale, `任务 T${subject.task} 无人推进`, `T${subject.task} is not moving`);
-      const owner = subject.node
-        ? tr(locale, ` · 最后在 ${subject.node}`, ` · last on ${subject.node}`)
-        : "";
-      return { title, detail: `${subject.reason}${owner}`, full: null };
-    }
+    case "task_stall":
+      return {
+        title:
+          s.job_state === "dead_letter"
+            ? tr(
+                locale,
+                `任务 T${s.task} 的远端作业已死信，无人接手`,
+                `T${s.task}'s remote job is dead-lettered; no one will pick it up`,
+              )
+            : tr(locale, `任务 T${s.task} 无人推进`, `T${s.task} is not moving`),
+        detail: `${s.reason}${s.node ? tr(locale, ` · 最后在 ${s.node}`, ` · last on ${s.node}`) : ""}`,
+        full: null,
+      };
     case "prompt":
       return {
-        title: item.agent_id ?? item.session_id ?? labelWords(subject.label, locale),
-        detail: subject.summary ?? labelWords(subject.label, locale),
+        title: item.agent_id ?? item.session_id ?? labelWords(s.label, locale),
+        detail: s.summary ?? labelWords(s.label, locale),
         full: null,
       };
     case "agent_waiting": {
-      const asked = subject.ask === "permission"
-        ? tr(locale, "等你批准一个权限确认", "Waiting for you to approve a permission prompt")
-        : subject.ask === "end_stalled"
-          ? tr(locale, "退出一直失败，需要你处理", "Its end keeps failing: settle it")
-          : (subject.text ??
-            (subject.ask === null && subject.label.trim() !== ""
-              ? labelWords(subject.label, locale)
-              : tr(locale, "它在等你回复", "It waits for your reply")));
-      return { title: item.agent_id ?? item.session_id ?? labelWords(subject.label, locale), detail: asked, full: null };
+      const asked =
+        s.ask === "permission"
+          ? tr(locale, "等你批准一个权限确认", "Waiting for you to approve a permission prompt")
+          : s.ask === "end_stalled"
+            ? tr(locale, "退出一直失败，需要你处理", "Its end keeps failing: settle it")
+            : (s.text ??
+              (s.ask === null && s.label.trim()
+                ? labelWords(s.label, locale)
+                : tr(locale, "它在等你回复", "It waits for your reply")));
+      return {
+        title: item.agent_id ?? item.session_id ?? labelWords(s.label, locale),
+        detail: asked,
+        full: null,
+      };
     }
     case "task_recovery": {
-      const display = handlerDisplay(subject.handler, locale, now);
-      const billingNote =
-        subject.bill_count !== null && subject.bill_count >= 2 && subject.total_usd
+      const display = handlerDisplay(s.handler, locale, now);
+      const bill =
+        s.bill_count !== null && s.bill_count >= 2 && s.total_usd
           ? tr(
               locale,
-              ` · 保留 ${subject.bill_count} 笔账单（合计 $${subject.total_usd}）待核对`,
-              ` · ${subject.bill_count} preserved bills ($${subject.total_usd}) to reconcile`,
+              ` · 保留 ${s.bill_count} 笔账单（合计 $${s.total_usd}）待核对`,
+              ` · ${s.bill_count} preserved bills ($${s.total_usd}) to reconcile`,
             )
           : "";
       return {
-        title: tr(
-          locale,
-          `T${subject.task_id} ${subject.mission_name} · ${display.label}`,
-          `T${subject.task_id} ${subject.mission_name} · ${display.label}`,
-        ),
-        detail: `${subject.reason}${billingNote}`,
+        title: `T${s.task_id} ${s.mission_name} · ${display.label}`,
+        detail: `${s.reason}${bill}`,
         full: null,
       };
     }
     default:
-      return unknownKind("action.subject", subject);
+      return unknownKind("action.subject", s);
   }
 }
 
-/** Where an Action Required row's deep link goes: a hash route (mission,
- * task, hardware, scorecard) or an agent drawer/session. Pure and
- * unit-tested (web/test/homeModel.test.ts); the row renders the hash
- * destination as a link and already renders OpenAgent for `agent`
- * destinations whenever `item.session_id` is set. */
 export type ActionDestination =
   | { kind: "hash"; href: string; zh: string; en: string }
   | { kind: "agent"; sessionId: string; zh: string; en: string };
 
-/** Leading integer after a `marker` (e.g. `"task #"`), or null. */
-function idAfterMarker(text: string, marker: string): number | null {
+const idAfterMarker = (text: string, marker: string): number | null => {
   const at = text.indexOf(marker);
   if (at < 0) return null;
   const digits = /^\d+/.exec(text.slice(at + marker.length))?.[0];
   return digits ? Number(digits) : null;
-}
+};
 
-const AGENT_DEST_ZH = "打开 Agent";
-const AGENT_DEST_EN = "Open agent";
+const agentDest = (sessionId: string): ActionDestination => ({
+  kind: "agent",
+  sessionId,
+  zh: "打开 Agent",
+  en: "Open agent",
+});
+const taskDest = (id: number): ActionDestination => ({
+  kind: "hash",
+  href: `#/missions?task=${id}`,
+  zh: `查看任务 T${id}`,
+  en: `Open T${id}`,
+});
+const missionDest = (id: number): ActionDestination => ({
+  kind: "hash",
+  href: `#/missions?mission=${id}`,
+  zh: `查看任务线 #${id}`,
+  en: `Open mission #${id}`,
+});
 
-/** The one deep destination an action item answers with. Every alert and
- * escalation names its target (task/mission/session/hardware/scorecard);
- * rows without a parseable target fall back to their session. */
 export function actionDestination(item: HomeActionItem): ActionDestination | null {
-  const subject = item.subject;
-  switch (subject.kind) {
+  const s = item.subject;
+  switch (s.kind) {
     case "mission_halted":
       return {
         kind: "hash",
-        href: `#/missions?mission=${subject.mission_id}`,
+        href: `#/missions?mission=${s.mission_id}`,
         zh: "查看任务线",
         en: "Open mission",
       };
     case "source_held":
       return { kind: "hash", href: "#/missions", zh: "查看任务线", en: "Open missions" };
     case "task_stall":
-      return {
-        kind: "hash",
-        href: `#/missions?task=${subject.task}`,
-        zh: `查看任务 T${subject.task}`,
-        en: `Open T${subject.task}`,
-      };
+      return taskDest(s.task);
     case "alert": {
-      const haystack = `${subject.subject} ${subject.alert_key}`;
-      const taskId = idAfterMarker(haystack, "task #");
-      if (taskId !== null) {
-        return {
-          kind: "hash",
-          href: `#/missions?task=${taskId}`,
-          zh: `查看任务 T${taskId}`,
-          en: `Open T${taskId}`,
-        };
-      }
-      const missionId = idAfterMarker(haystack, "mission #");
-      if (missionId !== null) {
-        return {
-          kind: "hash",
-          href: `#/missions?mission=${missionId}`,
-          zh: `查看任务线 #${missionId}`,
-          en: `Open mission #${missionId}`,
-        };
-      }
-      // An agent_stuck-style alert names the session itself as its subject.
-      if (subject.subject.startsWith("session_")) {
-        return { kind: "agent", sessionId: subject.subject, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
-      }
-      const kind = subject.alert_kind;
-      if (
-        kind.startsWith("node_") ||
-        kind.startsWith("disk_") ||
-        kind.startsWith("memory_") ||
-        kind.startsWith("load_") ||
-        kind.startsWith("tmpfs_")
-      ) {
+      const hay = `${s.subject} ${s.alert_key}`;
+      const tid = idAfterMarker(hay, "task #");
+      if (tid !== null) return taskDest(tid);
+      const mid = idAfterMarker(hay, "mission #");
+      if (mid !== null) return missionDest(mid);
+      if (s.subject.startsWith("session_")) return agentDest(s.subject);
+      if (/^(node|disk|memory|load|tmpfs)_/.test(s.alert_kind))
         return { kind: "hash", href: "#/hardware", zh: "查看硬件", en: "Open hardware" };
-      }
-      if (kind === "drill_failed" || kind.startsWith("backup_")) {
+      if (s.alert_kind === "drill_failed" || s.alert_kind.startsWith("backup_")) {
         return { kind: "hash", href: "#/scorecard", zh: "查看健康详情", en: "Open scorecard" };
       }
-      if (item.session_id) {
-        return { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
-      }
-      return null;
+      return item.session_id ? agentDest(item.session_id) : null;
     }
     case "escalation": {
-      const taskId = idAfterMarker(subject.line, "task #");
-      if (taskId !== null) {
-        return {
-          kind: "hash",
-          href: `#/missions?task=${taskId}`,
-          zh: `查看任务 T${taskId}`,
-          en: `Open T${taskId}`,
-        };
-      }
-      const missionId = idAfterMarker(subject.line, "mission #");
-      if (missionId !== null) {
-        return {
-          kind: "hash",
-          href: `#/missions?mission=${missionId}`,
-          zh: `查看任务线 #${missionId}`,
-          en: `Open mission #${missionId}`,
-        };
-      }
-      if (item.session_id) {
-        return { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN };
-      }
-      return null;
+      const tid = idAfterMarker(s.line, "task #");
+      if (tid !== null) return taskDest(tid);
+      const mid = idAfterMarker(s.line, "mission #");
+      if (mid !== null) return missionDest(mid);
+      return item.session_id ? agentDest(item.session_id) : null;
     }
     case "task_recovery":
-      return {
-        kind: "hash",
-        href: `#/missions?task=${subject.task_id}`,
-        zh: `查看任务 T${subject.task_id}`,
-        en: `Open T${subject.task_id}`,
-      };
+      return taskDest(s.task_id);
     case "supervisor_question":
     case "prompt":
     case "agent_waiting":
-      return item.session_id
-        ? { kind: "agent", sessionId: item.session_id, zh: AGENT_DEST_ZH, en: AGENT_DEST_EN }
-        : null;
+      return item.session_id ? agentDest(item.session_id) : null;
     default:
-      return unknownKind("action.destination", subject);
+      return unknownKind("action.destination", s);
   }
 }
 
-/** How fresh this page's copy is, by the server's own thresholds: the copy's
- * age is the time since it was last read (`checkedAt`), or since it was
- * worked out while none has been read yet. */
 export function copyFreshness(
   freshness: Pick<HomeFreshness, "generated_at_ms" | "stale_after_ms" | "frozen_after_ms">,
   checkedAt: number | null,
   now: number,
 ): { level: "fresh" | "aging" | "frozen"; ageMs: number } {
-  const since = checkedAt ?? freshness.generated_at_ms;
-  const ageMs = Math.max(0, now - since);
+  const ageMs = Math.max(0, now - (checkedAt ?? freshness.generated_at_ms));
   if (ageMs >= freshness.frozen_after_ms) return { level: "frozen", ageMs };
   if (ageMs >= freshness.stale_after_ms) return { level: "aging", ageMs };
   return { level: "fresh", ageMs };

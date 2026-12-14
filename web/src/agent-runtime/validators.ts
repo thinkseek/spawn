@@ -1,5 +1,4 @@
 // Fail-closed validators and wire parsers for Agent Runtime payloads.
-
 import {
   AFTER_KEY_CONTROL_RE,
   ASCII_CONTROL_OR_SPACE_RE,
@@ -55,52 +54,36 @@ import type {
   WaitReason,
 } from "./types.ts";
 
-/** Mirrors `TerminalAddress::parse` in `crates/spawn-core/src/tui.rs`
- * (fail-closed grammar: non-empty, <=2 `/`-separated segments, no leading/
- * trailing/double slash, no `.`/`..`, no control/whitespace or `?#%\\`, and
- * <=256 UTF-8 bytes). */
 export function validateTerminalAddress(raw: string): boolean {
   if (
-    raw.length === 0 ||
-    new TextEncoder().encode(raw).length > MAX_TERMINAL_ADDRESS_BYTES ||
+    !raw ||
+    UTF8_ENCODER.encode(raw).length > MAX_TERMINAL_ADDRESS_BYTES ||
     raw.startsWith("/") ||
     raw.endsWith("/") ||
     raw.includes("//") ||
     ASCII_CONTROL_OR_SPACE_RE.test(raw) ||
     TERMINAL_ADDRESS_FORBIDDEN_RE.test(raw)
-  ) {
+  )
     return false;
-  }
-  const segments = raw.split("/");
-  if (segments.length > 2) return false;
-  return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+  const segs = raw.split("/");
+  return segs.length <= 2 && segs.every((s) => s.length > 0 && s !== "." && s !== "..");
 }
 
-/** Validate `0x`-prefixed 1..16 hex digit ScreenGuard format. */
-export function isValidScreenGuard(raw: string): boolean {
-  return SCREEN_GUARD_RE.test(raw);
-}
-/** Mirrors `parse_agent_after_key_query` in `crates/spawn-cli/src/serve.rs`. */
-export function validateAfterKey(raw: string): boolean {
-  if (raw.length === 0 || AFTER_KEY_CONTROL_RE.test(raw)) {
-    return false;
-  }
-  return UTF8_ENCODER.encode(raw).length <= MAX_AFTER_KEY_BYTES;
-}
-export function validateQueueItemId(id: number): boolean {
-  return Number.isSafeInteger(id) && id > 0;
-}
+export const isValidScreenGuard = (raw: string): boolean => SCREEN_GUARD_RE.test(raw);
+export const validateAfterKey = (raw: string): boolean =>
+  raw.length > 0 &&
+  !AFTER_KEY_CONTROL_RE.test(raw) &&
+  UTF8_ENCODER.encode(raw).length <= MAX_AFTER_KEY_BYTES;
+export const validateQueueItemId = (id: number): boolean => Number.isSafeInteger(id) && id > 0;
 
 const QUEUE_TEXT_FORBIDDEN_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
-/** Mirrors `spawn_core::agent_queue::validate_queue_text`. */
 export function validateQueueText(
   text: string,
   allowEmpty: boolean,
 ): { ok: true } | { ok: false; message: string } {
-  if (!allowEmpty && text.trim().length === 0) {
+  if (!allowEmpty && text.trim().length === 0)
     return { ok: false, message: "消息内容不能为空或纯空白" };
-  }
   const byteLen = UTF8_ENCODER.encode(text).length;
   if (byteLen > MAX_QUEUE_TEXT_BYTES) {
     return {
@@ -109,21 +92,13 @@ export function validateQueueText(
     };
   }
   if (QUEUE_TEXT_FORBIDDEN_CONTROL_RE.test(text)) {
-    return {
-      ok: false,
-      message: "消息中不能包含除 Tab/换行之外的控制字符",
-    };
+    return { ok: false, message: "消息中不能包含除 Tab/换行之外的控制字符" };
   }
   return { ok: true };
 }
 
-/** Mirrors `spawn_core::agent_queue::validate_queue_key`. */
-export function validateQueueKey(
-  key: string,
-): { ok: true } | { ok: false; message: string } {
-  if (key.length === 0) {
-    return { ok: false, message: "幂等键不能为空" };
-  }
+export function validateQueueKey(key: string): { ok: true } | { ok: false; message: string } {
+  if (key.length === 0) return { ok: false, message: "幂等键不能为空" };
   const byteLen = UTF8_ENCODER.encode(key).length;
   if (byteLen > MAX_QUEUE_KEY_BYTES) {
     return {
@@ -131,936 +106,642 @@ export function validateQueueKey(
       message: `幂等键不得超过 ${MAX_QUEUE_KEY_BYTES} 字节（当前 ${byteLen} 字节）`,
     };
   }
-  if (AFTER_KEY_CONTROL_RE.test(key)) {
-    return { ok: false, message: "幂等键不能包含控制字符" };
-  }
+  if (AFTER_KEY_CONTROL_RE.test(key)) return { ok: false, message: "幂等键不能包含控制字符" };
   return { ok: true };
 }
 
-/** Generate a bounded idempotency key safe for `POST /api/agents/<addr>/queue`. */
 export function generateQueueIdempotencyKey(prefix = "webq"): string {
-  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "webq";
-  if (
-    typeof globalThis.crypto !== "undefined" &&
-    typeof globalThis.crypto.randomUUID === "function"
-  ) {
-    return `${safePrefix}-${globalThis.crypto.randomUUID()}`;
-  }
-  const ts = Date.now().toString(36);
-  const rand = Math.floor(Math.random() * 0xffffffff)
+  const safe = prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "webq";
+  if (typeof globalThis.crypto?.randomUUID === "function")
+    return `${safe}-${globalThis.crypto.randomUUID()}`;
+  return `${safe}-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffffffff)
     .toString(16)
-    .padStart(8, "0");
-  return `${safePrefix}-${ts}-${rand}`;
+    .padStart(8, "0")}`;
 }
-// ---------------------------------------------------------------------------
-// Fail-Closed Wire Parsers
-// ---------------------------------------------------------------------------
 
 export type JsonObj = Record<string, unknown>;
 
-function requireObject(value: unknown, label: string): JsonObj {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+function reqObj(v: unknown, label: string): JsonObj {
+  if (v === null || typeof v !== "object" || Array.isArray(v))
     throw new Error(`expected object for ${label}`);
-  }
-  return value as JsonObj;
+  return v as JsonObj;
 }
 
-function requireString(obj: JsonObj, key: string, label: string): string {
-  const val = obj[key];
-  if (typeof val !== "string") {
-    throw new Error(`expected string ${label}.${key}`);
-  }
-  return val;
+const oneOf =
+  <const T extends readonly string[]>(name: string, vals: T) =>
+  (v: unknown, label: string): T[number] => {
+    if (typeof v === "string" && (vals as readonly string[]).includes(v)) return v as T[number];
+    throw new Error(`unexpected ${name} at ${label}: ${String(v)}`);
+  };
+
+function R(v: unknown, label: string) {
+  const o = reqObj(v, label);
+  const str = (k: string): string => {
+    if (typeof o[k] !== "string") throw new Error(`expected string ${label}.${k}`);
+    return o[k] as string;
+  };
+  const optStr = (k: string): string | null => {
+    const val = o[k];
+    if (val === undefined || val === null) return null;
+    if (typeof val !== "string") throw new Error(`expected string|null ${label}.${k}`);
+    return val;
+  };
+  const num = (k: string): number => {
+    const val = o[k];
+    if (typeof val !== "number" || !Number.isFinite(val))
+      throw new Error(`expected finite number ${label}.${k}`);
+    return val;
+  };
+  const optNum = (k: string): number | null => {
+    const val = o[k];
+    if (val === undefined || val === null) return null;
+    if (typeof val !== "number" || !Number.isFinite(val))
+      throw new Error(`expected number|null ${label}.${k}`);
+    return val;
+  };
+  const bool = (k: string): boolean => {
+    if (typeof o[k] !== "boolean") throw new Error(`expected boolean ${label}.${k}`);
+    return o[k] as boolean;
+  };
+  const strArr = (k: string): string[] => {
+    const val = o[k];
+    if (!Array.isArray(val)) throw new Error(`expected array ${label}.${k}`);
+    for (let i = 0; i < val.length; i++)
+      if (typeof val[i] !== "string") throw new Error(`expected string at ${label}.${k}[${i}]`);
+    return val as string[];
+  };
+  const arr = <T>(k: string, parse: (e: unknown, l: string) => T, fallback?: unknown[]): T[] => {
+    const val = fallback !== undefined && o[k] === undefined ? fallback : o[k];
+    if (!Array.isArray(val)) throw new Error(`expected array ${label}.${k}`);
+    return val.map((e, i) => parse(e, `${label}.${k}[${i}]`));
+  };
+  const opt = <T>(k: string, parse: (e: unknown, l: string) => T): T | null =>
+    o[k] === undefined || o[k] === null ? null : parse(o[k], `${label}.${k}`);
+  const addr = (k = "address"): string => {
+    const a = str(k);
+    if (!validateTerminalAddress(a)) throw new Error(`invalid ${label}.${k}: ${a}`);
+    return a;
+  };
+  return { o, str, optStr, num, optNum, bool, strArr, arr, opt, addr };
 }
 
-function requireOptionalString(obj: JsonObj, key: string, label: string): string | null {
-  const val = obj[key];
-  if (val === undefined || val === null) return null;
-  if (typeof val !== "string") {
-    throw new Error(`expected string|null ${label}.${key}`);
-  }
-  return val;
-}
+const parseAgentStatus = oneOf<readonly AgentStatus[]>("AgentStatus", [
+  "idle",
+  "working",
+  "blocked",
+  "unknown",
+]);
+const parseSessionFileFormat = oneOf<readonly SessionFileFormat[]>("SessionFileFormat", [
+  "claude_jsonl",
+  "codex_rollout_jsonl",
+  "agy_full_jsonl",
+  "opencode_jsonl",
+  "generic_jsonl",
+]);
+const parseDiscoveryMethod = oneOf<readonly SessionDiscoveryMethod[]>("SessionDiscoveryMethod", [
+  "process_open_fd",
+  "process_env_and_cwd",
+  "driver_hint",
+]);
+const parseDiscoveryConfidence = oneOf<readonly DiscoveryConfidence[]>("DiscoveryConfidence", [
+  "exact_fd",
+  "matched_metadata",
+  "heuristic_recent",
+]);
+const parseEventOrigin = oneOf<readonly EventOrigin[]>("EventOrigin", [
+  "herdr_pty",
+  "native_session",
+  "spawn_control",
+]);
+const parseEventFidelity = oneOf<readonly EventFidelity[]>("EventFidelity", [
+  "screen_only",
+  "control_only",
+  "session_enriched",
+]);
+const parseObsSource = oneOf<readonly ObservabilitySource[]>("ObservabilitySource", [
+  "herdr_pty",
+  "native_session",
+  "spawn_control",
+  "proc_tree",
+  "osc7501",
+]);
+const parseQueueMode = oneOf<readonly AgentQueueMode[]>("AgentQueueMode", [
+  "auto",
+  "steer",
+  "queue",
+  "interrupt",
+]);
+const parseQueueStatus = oneOf<readonly AgentQueueStatus[]>("AgentQueueStatus", [
+  "queued",
+  "delivering",
+  "delivered",
+  "cancelled",
+  "failed",
+]);
 
-function requireNumber(obj: JsonObj, key: string, label: string): number {
-  const val = obj[key];
-  if (typeof val !== "number" || !Number.isFinite(val)) {
-    throw new Error(`expected finite number ${label}.${key}`);
-  }
-  return val;
-}
-
-function requireOptionalNumber(obj: JsonObj, key: string, label: string): number | null {
-  const val = obj[key];
-  if (val === undefined || val === null) return null;
-  if (typeof val !== "number" || !Number.isFinite(val)) {
-    throw new Error(`expected number|null ${label}.${key}`);
-  }
-  return val;
-}
-
-function requireBoolean(obj: JsonObj, key: string, label: string): boolean {
-  const val = obj[key];
-  if (typeof val !== "boolean") {
-    throw new Error(`expected boolean ${label}.${key}`);
-  }
-  return val;
-}
-
-function requireStringArray(obj: JsonObj, key: string, label: string): string[] {
-  const val = obj[key];
-  if (!Array.isArray(val)) {
-    throw new Error(`expected array ${label}.${key}`);
-  }
-  for (let i = 0; i < val.length; i++) {
-    if (typeof val[i] !== "string") {
-      throw new Error(`expected string at ${label}.${key}[${i}]`);
-    }
-  }
-  return val as string[];
-}
-
-function parseAgentStatus(value: unknown, label: string): AgentStatus {
-  if (
-    value === "idle" ||
-    value === "working" ||
-    value === "blocked" ||
-    value === "unknown"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected AgentStatus at ${label}: ${String(value)}`);
-}
-
-function parseTerminalOrigin(value: unknown, label: string): TerminalOrigin {
-  const obj = requireObject(value, label);
-  const kind = requireString(obj, "kind", label);
-  if (kind === "external") return { kind: "external" };
+function parseTerminalOrigin(v: unknown, label: string): TerminalOrigin {
+  const r = R(v, label),
+    kind = r.str("kind");
+  if (kind === "external") return { kind };
   if (kind === "spawn_managed") {
     return {
-      kind: "spawn_managed",
-      owner_session: requireString(obj, "owner_session", label),
-      terminal_name: requireString(obj, "terminal_name", label),
-      workspace: requireOptionalString(obj, "workspace", label),
+      kind,
+      owner_session: r.str("owner_session"),
+      terminal_name: r.str("terminal_name"),
+      workspace: r.optStr("workspace"),
     };
   }
   throw new Error(`unexpected TerminalOrigin kind at ${label}: ${kind}`);
 }
 
-function parseExitCause(value: unknown, label: string): ExitCause {
-  const obj = requireObject(value, label);
-  const kind = requireString(obj, "kind", label);
-  if (kind === "code") {
-    return { kind: "code", code: requireNumber(obj, "code", label) };
-  }
-  if (kind === "signal") {
-    return { kind: "signal", signal: requireNumber(obj, "signal", label) };
-  }
-  if (kind === "lost") {
-    return { kind: "lost", reason: requireOptionalString(obj, "reason", label) };
-  }
+function parseExitCause(v: unknown, label: string): ExitCause {
+  const r = R(v, label),
+    kind = r.str("kind");
+  if (kind === "code") return { kind, code: r.num("code") };
+  if (kind === "signal") return { kind, signal: r.num("signal") };
+  if (kind === "lost") return { kind, reason: r.optStr("reason") };
   throw new Error(`unexpected ExitCause kind at ${label}: ${kind}`);
 }
 
-function parseTerminalLiveState(value: unknown, label: string): TerminalLiveState {
-  const obj = requireObject(value, label);
-  const st = requireString(obj, "state", label);
-  if (st === "live") {
-    return { state: "live", pid: requireOptionalNumber(obj, "pid", label) };
-  }
-  if (st === "exited") {
-    return {
-      state: "exited",
-      cause: parseExitCause(obj.cause, `${label}.cause`),
-    };
-  }
-  throw new Error(`unexpected TerminalLiveState at ${label}: ${st}`);
+function parseLiveState(v: unknown, label: string): TerminalLiveState {
+  const r = R(v, label),
+    state = r.str("state");
+  if (state === "live") return { state, pid: r.optNum("pid") };
+  if (state === "exited") return { state, cause: parseExitCause(r.o.cause, `${label}.cause`) };
+  throw new Error(`unexpected TerminalLiveState at ${label}: ${state}`);
 }
 
-function parseLabels(value: unknown, label: string): Record<string, string> {
-  const obj = requireObject(value, label);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (typeof v !== "string") {
-      throw new Error(`expected string label at ${label}.${k}`);
-    }
-    out[k] = v;
+function parseLabels(v: unknown, label: string): Record<string, string> {
+  const obj = reqObj(v, label),
+    out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(obj)) {
+    if (typeof val !== "string") throw new Error(`expected string label at ${label}.${k}`);
+    out[k] = val;
   }
   return out;
 }
 
-function parseSessionFileFormat(value: unknown, label: string): SessionFileFormat {
-  if (
-    value === "claude_jsonl" ||
-    value === "codex_rollout_jsonl" ||
-    value === "agy_full_jsonl" ||
-    value === "opencode_jsonl" ||
-    value === "generic_jsonl"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected SessionFileFormat at ${label}: ${String(value)}`);
-}
-
-function parseSessionDiscoveryMethod(
-  value: unknown,
-  label: string,
-): SessionDiscoveryMethod {
-  if (
-    value === "process_open_fd" ||
-    value === "process_env_and_cwd" ||
-    value === "driver_hint"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected SessionDiscoveryMethod at ${label}: ${String(value)}`);
-}
-
-function parseDiscoveryConfidence(value: unknown, label: string): DiscoveryConfidence {
-  if (
-    value === "exact_fd" ||
-    value === "matched_metadata" ||
-    value === "heuristic_recent"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected DiscoveryConfidence at ${label}: ${String(value)}`);
-}
-
-function parseSessionAttachment(value: unknown, label: string): SessionAttachment {
-  const obj = requireObject(value, label);
+function parseSessionAttachment(v: unknown, label: string): SessionAttachment {
+  const r = R(v, label);
   return {
-    path: requireString(obj, "path", label),
-    format: parseSessionFileFormat(obj.format, `${label}.format`),
-    method: parseSessionDiscoveryMethod(obj.method, `${label}.method`),
-    confidence: parseDiscoveryConfidence(obj.confidence, `${label}.confidence`),
-    native_session_id: requireOptionalString(obj, "native_session_id", label),
-    cwd: requireOptionalString(obj, "cwd", label),
+    path: r.str("path"),
+    format: parseSessionFileFormat(r.o.format, `${label}.format`),
+    method: parseDiscoveryMethod(r.o.method, `${label}.method`),
+    confidence: parseDiscoveryConfidence(r.o.confidence, `${label}.confidence`),
+    native_session_id: r.optStr("native_session_id"),
+    cwd: r.optStr("cwd"),
   };
 }
 
-function parseSessionDiscoveryStatus(
-  value: unknown,
-  label: string,
-): SessionDiscoveryStatus {
-  const obj = requireObject(value, label);
-  const status = requireString(obj, "status", label);
+function parseDiscoveryStatus(v: unknown, label: string): SessionDiscoveryStatus {
+  const r = R(v, label),
+    status = r.str("status");
   if (status === "attached") {
     return {
-      status: "attached",
-      method: parseSessionDiscoveryMethod(obj.method, `${label}.method`),
-      confidence: parseDiscoveryConfidence(obj.confidence, `${label}.confidence`),
+      status,
+      method: parseDiscoveryMethod(r.o.method, `${label}.method`),
+      confidence: parseDiscoveryConfidence(r.o.confidence, `${label}.confidence`),
     };
   }
-  if (status === "no_live_pid" || status === "remote_terminal_unscanned") {
-    return { status };
-  }
-  if (status === "no_matching_session_file") {
-    return {
-      status: "no_matching_session_file",
-      scanned_roots: requireNumber(obj, "scanned_roots", label),
-    };
-  }
-  if (status === "read_failed") {
-    return {
-      status: "read_failed",
-      reason: requireString(obj, "reason", label),
-    };
-  }
+  if (status === "no_live_pid" || status === "remote_terminal_unscanned") return { status };
+  if (status === "no_matching_session_file")
+    return { status, scanned_roots: r.num("scanned_roots") };
+  if (status === "read_failed") return { status, reason: r.str("reason") };
   throw new Error(`unexpected SessionDiscoveryStatus at ${label}: ${status}`);
 }
 
-function parseTerminalTelemetrySummary(
-  value: unknown,
-  label: string,
-): TerminalTelemetrySummary {
-  const obj = requireObject(value, label);
+function parseTelemetrySummary(v: unknown, label: string): TerminalTelemetrySummary {
+  const r = R(v, label);
   return {
-    process_count: requireNumber(obj, "process_count", label),
-    child_count: requireNumber(obj, "child_count", label),
-    total_rss_kib: requireNumber(obj, "total_rss_kib", label),
-    active_command: requireOptionalString(obj, "active_command", label),
-    discovery_status: parseSessionDiscoveryStatus(
-      obj.discovery_status,
-      `${label}.discovery_status`,
-    ),
-    session_bytes: requireOptionalNumber(obj, "session_bytes", label),
-    session_mtime_ms: requireOptionalNumber(obj, "session_mtime_ms", label),
+    process_count: r.num("process_count"),
+    child_count: r.num("child_count"),
+    total_rss_kib: r.num("total_rss_kib"),
+    active_command: r.optStr("active_command"),
+    discovery_status: parseDiscoveryStatus(r.o.discovery_status, `${label}.discovery_status`),
+    session_bytes: r.optNum("session_bytes"),
+    session_mtime_ms: r.optNum("session_mtime_ms"),
   };
 }
 
-function parseDiscoveredTerminal(value: unknown, label: string): DiscoveredTerminal {
-  const obj = requireObject(value, label);
-  const address = requireString(obj, "address", label);
-  if (!validateTerminalAddress(address)) {
-    throw new Error(`invalid terminal address at ${label}: ${address}`);
-  }
+function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTerminal {
+  const r = R(v, label);
   const parsed: DiscoveredTerminal = {
-    address,
-    machine: requireOptionalString(obj, "machine", label),
-    name: requireOptionalString(obj, "name", label),
-    origin: parseTerminalOrigin(obj.origin, `${label}.origin`),
-    state: parseTerminalLiveState(obj.state, `${label}.state`),
-    cwd: requireString(obj, "cwd", label),
-    title: requireString(obj, "title", label),
-    argv: requireStringArray(obj, "argv", label),
-    labels: parseLabels(obj.labels, `${label}.labels`),
-    cols: requireNumber(obj, "cols", label),
-    rows: requireNumber(obj, "rows", label),
-    agent: requireOptionalString(obj, "agent", label),
-    agent_status: parseAgentStatus(obj.agent_status, `${label}.agent_status`),
-    turn: requireNumber(obj, "turn", label),
-    keep: requireBoolean(obj, "keep", label),
+    address: r.addr(),
+    machine: r.optStr("machine"),
+    name: r.optStr("name"),
+    origin: parseTerminalOrigin(r.o.origin, `${label}.origin`),
+    state: parseLiveState(r.o.state, `${label}.state`),
+    cwd: r.str("cwd"),
+    title: r.str("title"),
+    argv: r.strArr("argv"),
+    labels: parseLabels(r.o.labels, `${label}.labels`),
+    cols: r.num("cols"),
+    rows: r.num("rows"),
+    agent: r.optStr("agent"),
+    agent_status: parseAgentStatus(r.o.agent_status, `${label}.agent_status`),
+    turn: r.num("turn"),
+    keep: r.bool("keep"),
   };
-  if (obj.session !== undefined && obj.session !== null) {
-    parsed.session = parseSessionAttachment(obj.session, `${label}.session`);
-  }
-  if (obj.telemetry !== undefined && obj.telemetry !== null) {
-    parsed.telemetry = parseTerminalTelemetrySummary(
-      obj.telemetry,
-      `${label}.telemetry`,
-    );
-  }
+  const session = r.opt("session", parseSessionAttachment);
+  if (session) parsed.session = session;
+  const telemetry = r.opt("telemetry", parseTelemetrySummary);
+  if (telemetry) parsed.telemetry = telemetry;
   return parsed;
 }
 
-/** Parse `{ agents, count }` returned by `GET /api/agents`. */
 export function parseAgentsListResponse(raw: unknown): AgentsListResponse {
-  const obj = requireObject(raw, "AgentsListResponse");
-  if (!Array.isArray(obj.agents)) {
-    throw new Error("expected array AgentsListResponse.agents");
-  }
-  const agents = obj.agents.map((entry, idx) =>
-    parseDiscoveredTerminal(entry, `agents[${idx}]`),
-  );
-  const count = requireNumber(obj, "count", "AgentsListResponse");
-  return { agents, count };
+  const r = R(raw, "AgentsListResponse");
+  return { agents: r.arr("agents", parseDiscoveredTerminal), count: r.num("count") };
 }
 
-function parseReadMode(value: unknown, label: string): ReadMode {
-  const obj = requireObject(value, label);
-  const mode = requireString(obj, "mode", label);
-  if (mode === "screen" || mode === "history" || mode === "stitched") {
-    return { mode };
-  }
-  if (mode === "other") {
-    return { mode: "other", detail: requireString(obj, "detail", label) };
-  }
+function parseReadMode(v: unknown, label: string): ReadMode {
+  const r = R(v, label),
+    mode = r.str("mode");
+  if (mode === "screen" || mode === "history" || mode === "stitched") return { mode };
+  if (mode === "other") return { mode, detail: r.str("detail") };
   throw new Error(`unexpected ReadMode at ${label}: ${mode}`);
 }
 
-function parseCursorPos(value: unknown, label: string): CursorPos | null {
-  if (value === undefined || value === null) return null;
-  const obj = requireObject(value, label);
+function parseCursorPos(v: unknown, label: string): CursorPos {
+  const r = R(v, label);
+  return { row: r.num("row"), col: r.num("col") };
+}
+
+function parseSnapshotFidelity(v: unknown, label: string): SnapshotFidelity {
+  const r = R(v, label),
+    fidelity = r.str("fidelity");
+  if (fidelity === "styled_vt") {
+    return {
+      fidelity,
+      cursor: r.opt("cursor", parseCursorPos),
+      alt_screen: r.bool("alt_screen"),
+      styled_lines: r.strArr("styled_lines"),
+    };
+  }
+  if (fidelity === "plain_text_only") {
+    return {
+      fidelity,
+      read_mode: parseReadMode(r.o.read_mode, `${label}.read_mode`),
+      complete: r.bool("complete"),
+      why: r.optStr("why"),
+    };
+  }
+  throw new Error(`unexpected SnapshotFidelity at ${label}: ${fidelity}`);
+}
+
+function parseTuiChoice(v: unknown, label: string): TuiChoice {
+  const r = R(v, label);
   return {
-    row: requireNumber(obj, "row", label),
-    col: requireNumber(obj, "col", label),
+    index: r.optNum("index"),
+    label: r.str("label"),
+    selected: r.bool("selected"),
+    line_index: r.num("line_index"),
   };
 }
 
-function parseSnapshotFidelity(value: unknown, label: string): SnapshotFidelity {
-  const obj = requireObject(value, label);
-  const kind = requireString(obj, "fidelity", label);
-  if (kind === "styled_vt") {
-    return {
-      fidelity: "styled_vt",
-      cursor: parseCursorPos(obj.cursor, `${label}.cursor`),
-      alt_screen: requireBoolean(obj, "alt_screen", label),
-      styled_lines: requireStringArray(obj, "styled_lines", label),
-    };
-  }
-  if (kind === "plain_text_only") {
-    return {
-      fidelity: "plain_text_only",
-      read_mode: parseReadMode(obj.read_mode, `${label}.read_mode`),
-      complete: requireBoolean(obj, "complete", label),
-      why: requireOptionalString(obj, "why", label),
-    };
-  }
-  throw new Error(`unexpected SnapshotFidelity at ${label}: ${kind}`);
-}
-
-function parseTuiChoice(value: unknown, label: string): TuiChoice {
-  const obj = requireObject(value, label);
-  return {
-    index: requireOptionalNumber(obj, "index", label),
-    label: requireString(obj, "label", label),
-    selected: requireBoolean(obj, "selected", label),
-    line_index: requireNumber(obj, "line_index", label),
-  };
-}
-
-/** Parse `TuiSnapshot` returned by `GET /api/agents/<addr>/snapshot`. */
 export function parseTuiSnapshot(raw: unknown): TuiSnapshot {
-  const obj = requireObject(raw, "TuiSnapshot");
-  const address = requireString(obj, "address", "TuiSnapshot");
-  if (!validateTerminalAddress(address)) {
-    throw new Error(`invalid TuiSnapshot.address: ${address}`);
-  }
-  const guard = requireString(obj, "guard", "TuiSnapshot");
-  if (!isValidScreenGuard(guard)) {
-    throw new Error(`invalid TuiSnapshot.guard: ${guard}`);
-  }
-  if (!Array.isArray(obj.choices)) {
-    throw new Error("expected array TuiSnapshot.choices");
-  }
+  const r = R(raw, "TuiSnapshot");
+  const address = r.addr();
+  const guard = r.str("guard");
+  if (!isValidScreenGuard(guard)) throw new Error(`invalid TuiSnapshot.guard: ${guard}`);
   return {
     address,
-    cols: requireNumber(obj, "cols", "TuiSnapshot"),
-    rows: requireNumber(obj, "rows", "TuiSnapshot"),
-    live_state: parseTerminalLiveState(obj.live_state, "TuiSnapshot.live_state"),
-    title: requireOptionalString(obj, "title", "TuiSnapshot"),
-    fidelity: parseSnapshotFidelity(obj.fidelity, "TuiSnapshot.fidelity"),
-    plain_lines: requireStringArray(obj, "plain_lines", "TuiSnapshot"),
-    agent: requireOptionalString(obj, "agent", "TuiSnapshot"),
-    agent_status: parseAgentStatus(obj.agent_status, "TuiSnapshot.agent_status"),
-    rule: requireOptionalString(obj, "rule", "TuiSnapshot"),
-    blocker_visible: requireBoolean(obj, "blocker_visible", "TuiSnapshot"),
-    choices: obj.choices.map((entry, idx) =>
-      parseTuiChoice(entry, `TuiSnapshot.choices[${idx}]`),
-    ),
+    cols: r.num("cols"),
+    rows: r.num("rows"),
+    live_state: parseLiveState(r.o.live_state, "TuiSnapshot.live_state"),
+    title: r.optStr("title"),
+    fidelity: parseSnapshotFidelity(r.o.fidelity, "TuiSnapshot.fidelity"),
+    plain_lines: r.strArr("plain_lines"),
+    agent: r.optStr("agent"),
+    agent_status: parseAgentStatus(r.o.agent_status, "TuiSnapshot.agent_status"),
+    rule: r.optStr("rule"),
+    blocker_visible: r.bool("blocker_visible"),
+    choices: r.arr("choices", parseTuiChoice),
     guard,
   };
 }
 
-function parseInterruptOutcome(value: unknown, label: string): InterruptOutcome {
-  const obj = requireObject(value, label);
-  const outcome = requireString(obj, "outcome", label);
+function parseInterruptOutcome(v: unknown, label: string): InterruptOutcome {
+  const r = R(v, label),
+    outcome = r.str("outcome");
   if (
     outcome === "stopped" ||
     outcome === "exited" ||
     outcome === "still_working" ||
     outcome === "unreported"
-  ) {
+  )
     return { outcome };
-  }
-  if (outcome === "other") {
-    return { outcome: "other", raw: requireString(obj, "raw", label) };
-  }
+  if (outcome === "other") return { outcome, raw: r.str("raw") };
   throw new Error(`unexpected InterruptOutcome at ${label}: ${outcome}`);
 }
 
-function parseWaitReason(value: unknown, label: string): WaitReason {
-  const obj = requireObject(value, label);
-  const kind = requireString(obj, "kind", label);
+function parseWaitReason(v: unknown, label: string): WaitReason {
+  const r = R(v, label),
+    kind = r.str("kind");
   if (
     kind === "status" ||
     kind === "output" ||
     kind === "timeout" ||
     kind === "not_started" ||
     kind === "children"
-  ) {
+  )
     return { kind };
-  }
-  if (kind === "exit") {
-    return { kind: "exit", cause: parseExitCause(obj.cause, `${label}.cause`) };
-  }
-  if (kind === "message") {
-    return { kind: "message", from: requireOptionalString(obj, "from", label) };
-  }
-  if (kind === "other") {
-    return {
-      kind: "other",
-      raw: requireString(obj, "raw", label),
-      ended: requireBoolean(obj, "ended", label),
-    };
-  }
+  if (kind === "exit") return { kind, cause: parseExitCause(r.o.cause, `${label}.cause`) };
+  if (kind === "message") return { kind, from: r.optStr("from") };
+  if (kind === "other") return { kind, raw: r.str("raw"), ended: r.bool("ended") };
   throw new Error(`unexpected WaitReason at ${label}: ${kind}`);
 }
 
-/** Parse `TuiActionOutcome` returned by `POST /api/agents/<addr>/action`. */
 export function parseTuiActionOutcome(raw: unknown): TuiActionOutcome {
-  const obj = requireObject(raw, "TuiActionOutcome");
-  const kind = requireString(obj, "outcome_kind", "TuiActionOutcome");
+  const r = R(raw, "TuiActionOutcome"),
+    kind = r.str("outcome_kind");
   if (kind === "text_sent") {
-    const startedRaw = obj.started;
-    if (startedRaw !== undefined && startedRaw !== null && typeof startedRaw !== "boolean") {
+    const s = r.o.started;
+    if (s !== undefined && s !== null && typeof s !== "boolean")
       throw new Error("expected boolean|null TuiActionOutcome.started");
-    }
     return {
-      outcome_kind: "text_sent",
-      status: requireOptionalString(obj, "status", "TuiActionOutcome"),
-      turn: requireNumber(obj, "turn", "TuiActionOutcome"),
-      started: startedRaw ?? null,
+      outcome_kind: kind,
+      status: r.optStr("status"),
+      turn: r.num("turn"),
+      started: s ?? null,
     };
   }
-  if (kind === "keys_sent") {
+  if (kind === "keys_sent")
+    return { outcome_kind: kind, status: r.optStr("status"), turn: r.num("turn") };
+  if (kind === "interrupted")
     return {
-      outcome_kind: "keys_sent",
-      status: requireOptionalString(obj, "status", "TuiActionOutcome"),
-      turn: requireNumber(obj, "turn", "TuiActionOutcome"),
+      outcome_kind: kind,
+      outcome: parseInterruptOutcome(r.o.outcome, "TuiActionOutcome.outcome"),
+      key_sent: r.optStr("key_sent"),
     };
-  }
-  if (kind === "interrupted") {
-    return {
-      outcome_kind: "interrupted",
-      outcome: parseInterruptOutcome(obj.outcome, "TuiActionOutcome.outcome"),
-      key_sent: requireOptionalString(obj, "key_sent", "TuiActionOutcome"),
-    };
-  }
   if (kind === "waited") {
     return {
-      outcome_kind: "waited",
-      terminal: requireString(obj, "terminal", "TuiActionOutcome"),
-      reason: parseWaitReason(obj.reason, "TuiActionOutcome.reason"),
-      status: requireOptionalString(obj, "status", "TuiActionOutcome"),
-      turn: requireNumber(obj, "turn", "TuiActionOutcome"),
+      outcome_kind: kind,
+      terminal: r.str("terminal"),
+      reason: parseWaitReason(r.o.reason, "TuiActionOutcome.reason"),
+      status: r.optStr("status"),
+      turn: r.num("turn"),
     };
   }
   throw new Error(`unexpected TuiActionOutcome kind: ${kind}`);
 }
 
-function parseEventOrigin(value: unknown, label: string): EventOrigin {
-  if (
-    value === "herdr_pty" ||
-    value === "native_session" ||
-    value === "spawn_control"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected EventOrigin at ${label}: ${String(value)}`);
-}
-
-function parseEventFidelity(value: unknown, label: string): EventFidelity {
-  if (
-    value === "screen_only" ||
-    value === "control_only" ||
-    value === "session_enriched"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected EventFidelity at ${label}: ${String(value)}`);
-}
-
-function parseObservabilitySource(
-  value: unknown,
-  label: string,
-): ObservabilitySource {
-  if (
-    value === "herdr_pty" ||
-    value === "native_session" ||
-    value === "spawn_control" ||
-    value === "proc_tree" ||
-    value === "osc7501"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected ObservabilitySource at ${label}: ${String(value)}`);
-}
-
-function parseProcessNode(value: unknown, label: string): ProcessNode {
-  const obj = requireObject(value, label);
+function parseProcessNode(v: unknown, label: string): ProcessNode {
+  const r = R(v, label);
   return {
-    pid: requireNumber(obj, "pid", label),
-    ppid: requireNumber(obj, "ppid", label),
-    comm: requireString(obj, "comm", label),
-    state: requireString(obj, "state", label),
-    rss_kib: requireNumber(obj, "rss_kib", label),
-    command: requireString(obj, "command", label),
+    pid: r.num("pid"),
+    ppid: r.num("ppid"),
+    comm: r.str("comm"),
+    state: r.str("state"),
+    rss_kib: r.num("rss_kib"),
+    command: r.str("command"),
   };
 }
 
-function parseProcessTreeTelemetry(
-  value: unknown,
-  label: string,
-): ProcessTreeTelemetry {
-  const obj = requireObject(value, label);
-  const rawProcesses = obj.processes ?? [];
-  if (!Array.isArray(rawProcesses)) {
-    throw new Error(`expected array at ${label}.processes`);
-  }
+function parseProcessTree(v: unknown, label: string): ProcessTreeTelemetry {
+  const r = R(v, label);
   return {
-    leader_pid: requireNumber(obj, "leader_pid", label),
-    process_count: requireNumber(obj, "process_count", label),
-    child_count: requireNumber(obj, "child_count", label),
-    total_rss_kib: requireNumber(obj, "total_rss_kib", label),
-    active_leaf_command: requireOptionalString(obj, "active_leaf_command", label),
-    processes: rawProcesses.map((entry, idx) =>
-      parseProcessNode(entry, `${label}.processes[${idx}]`),
-    ),
+    leader_pid: r.num("leader_pid"),
+    process_count: r.num("process_count"),
+    child_count: r.num("child_count"),
+    total_rss_kib: r.num("total_rss_kib"),
+    active_leaf_command: r.optStr("active_leaf_command"),
+    processes: r.arr("processes", parseProcessNode, []),
   };
 }
 
-function parseInFlightTool(value: unknown, label: string): InFlightTool {
-  const obj = requireObject(value, label);
+function parseInFlightTool(v: unknown, label: string): InFlightTool {
+  const r = R(v, label);
   return {
-    tool_call_id: requireOptionalString(obj, "tool_call_id", label),
-    tool_name: requireString(obj, "tool_name", label),
-    summary: requireString(obj, "summary", label),
-    started_at_ms: requireOptionalNumber(obj, "started_at_ms", label),
+    tool_call_id: r.optStr("tool_call_id"),
+    tool_name: r.str("tool_name"),
+    summary: r.str("summary"),
+    started_at_ms: r.optNum("started_at_ms"),
   };
 }
 
-function parseUsageTotals(value: unknown, label: string): UsageTotals {
-  const obj = requireObject(value, label);
+function parseUsageTotals(v: unknown, label: string): UsageTotals {
+  const r = R(v, label);
   return {
-    last_model: requireOptionalString(obj, "last_model", label),
-    input_tokens: requireNumber(obj, "input_tokens", label),
-    output_tokens: requireNumber(obj, "output_tokens", label),
-    cache_read_tokens: requireNumber(obj, "cache_read_tokens", label),
-    cache_write_tokens: requireNumber(obj, "cache_write_tokens", label),
+    last_model: r.optStr("last_model"),
+    input_tokens: r.num("input_tokens"),
+    output_tokens: r.num("output_tokens"),
+    cache_read_tokens: r.num("cache_read_tokens"),
+    cache_write_tokens: r.num("cache_write_tokens"),
   };
 }
 
-function parseAgentHealth(value: unknown, label: string): AgentHealth {
-  const obj = requireObject(value, label);
-  const health = requireString(obj, "health", label);
-  if (health === "healthy" || health === "busy" || health === "exited") {
-    return { health };
-  }
-  if (health === "blocked") {
-    return { health: "blocked", rule: requireString(obj, "rule", label) };
-  }
-  if (health === "stalled") {
-    return { health: "stalled", silent_ms: requireNumber(obj, "silent_ms", label) };
-  }
-  if (health === "erroring") {
-    return {
-      health: "erroring",
-      error_count: requireNumber(obj, "error_count", label),
-    };
-  }
-  if (health === "degraded") {
-    return { health: "degraded", reason: requireString(obj, "reason", label) };
-  }
+function parseAgentHealth(v: unknown, label: string): AgentHealth {
+  const r = R(v, label),
+    health = r.str("health");
+  if (health === "healthy" || health === "busy" || health === "exited") return { health };
+  if (health === "blocked") return { health, rule: r.str("rule") };
+  if (health === "stalled") return { health, silent_ms: r.num("silent_ms") };
+  if (health === "erroring") return { health, error_count: r.num("error_count") };
+  if (health === "degraded") return { health, reason: r.str("reason") };
   throw new Error(`unexpected AgentHealth at ${label}: ${health}`);
 }
 
-function parseObservabilitySummary(
-  value: unknown,
-  label: string,
-): AgentObservabilitySummary {
-  const obj = requireObject(value, label);
-  if (!Array.isArray(obj.sources_observed)) {
-    throw new Error(`expected array at ${label}.sources_observed`);
-  }
-  const rawTools = obj.in_flight_tools ?? [];
-  if (!Array.isArray(rawTools)) {
-    throw new Error(`expected array at ${label}.in_flight_tools`);
-  }
+function parseObservabilitySummary(v: unknown, label: string): AgentObservabilitySummary {
+  const r = R(v, label);
   return {
-    health: parseAgentHealth(obj.health, `${label}.health`),
-    discovery_status: parseSessionDiscoveryStatus(
-      obj.discovery_status,
-      `${label}.discovery_status`,
-    ),
-    sources_observed: obj.sources_observed.map((entry, idx) =>
-      parseObservabilitySource(entry, `${label}.sources_observed[${idx}]`),
-    ),
-    turn_count: requireNumber(obj, "turn_count", label),
-    tool_call_count: requireNumber(obj, "tool_call_count", label),
-    tool_error_count: requireNumber(obj, "tool_error_count", label),
-    error_count: requireNumber(obj, "error_count", label),
-    blocked_count: requireNumber(obj, "blocked_count", label),
-    in_flight_tools: rawTools.map((entry, idx) =>
-      parseInFlightTool(entry, `${label}.in_flight_tools[${idx}]`),
-    ),
-    usage_totals: parseUsageTotals(obj.usage_totals, `${label}.usage_totals`),
-    first_event_at_ms: requireOptionalNumber(obj, "first_event_at_ms", label),
-    last_event_at_ms: requireOptionalNumber(obj, "last_event_at_ms", label),
-    last_tool_name: requireOptionalString(obj, "last_tool_name", label),
-    last_error: requireOptionalString(obj, "last_error", label),
+    health: parseAgentHealth(r.o.health, `${label}.health`),
+    discovery_status: parseDiscoveryStatus(r.o.discovery_status, `${label}.discovery_status`),
+    sources_observed: r.arr("sources_observed", parseObsSource),
+    turn_count: r.num("turn_count"),
+    tool_call_count: r.num("tool_call_count"),
+    tool_error_count: r.num("tool_error_count"),
+    error_count: r.num("error_count"),
+    blocked_count: r.num("blocked_count"),
+    in_flight_tools: r.arr("in_flight_tools", parseInFlightTool, []),
+    usage_totals: parseUsageTotals(r.o.usage_totals, `${label}.usage_totals`),
+    first_event_at_ms: r.optNum("first_event_at_ms"),
+    last_event_at_ms: r.optNum("last_event_at_ms"),
+    last_tool_name: r.optStr("last_tool_name"),
+    last_error: r.optStr("last_error"),
   };
 }
 
-function parseFusedEventKind(value: unknown, label: string): FusedEventKind {
-  const obj = requireObject(value, label);
-  const kind = requireString(obj, "kind", label);
+function parseFusedEventKind(v: unknown, label: string): FusedEventKind {
+  const r = R(v, label),
+    kind = r.str("kind");
   switch (kind) {
     case "session_meta":
       return {
         kind,
-        engine: requireOptionalString(obj, "engine", label),
-        cli_version: requireOptionalString(obj, "cli_version", label),
-        cwd: requireOptionalString(obj, "cwd", label),
-        model: requireOptionalString(obj, "model", label),
+        engine: r.optStr("engine"),
+        cli_version: r.optStr("cli_version"),
+        cwd: r.optStr("cwd"),
+        model: r.optStr("model"),
       };
     case "turn_started":
-      return {
-        kind,
-        turn_id: requireOptionalString(obj, "turn_id", label),
-      };
+      return { kind, turn_id: r.optStr("turn_id") };
     case "turn_completed":
       return {
         kind,
-        turn_id: requireOptionalString(obj, "turn_id", label),
-        duration_ms: requireOptionalNumber(obj, "duration_ms", label),
-        error: requireOptionalString(obj, "error", label),
+        turn_id: r.optStr("turn_id"),
+        duration_ms: r.optNum("duration_ms"),
+        error: r.optStr("error"),
       };
     case "user_input":
-      return { kind, summary: requireString(obj, "summary", label) };
+      return { kind, summary: r.str("summary") };
     case "thinking":
-      return {
-        kind,
-        summary: requireString(obj, "summary", label),
-        duration_ms: requireOptionalNumber(obj, "duration_ms", label),
-      };
+      return { kind, summary: r.str("summary"), duration_ms: r.optNum("duration_ms") };
     case "assistant_message":
-      return { kind, summary: requireString(obj, "summary", label) };
+      return { kind, summary: r.str("summary") };
     case "tool_started":
       return {
         kind,
-        tool_call_id: requireOptionalString(obj, "tool_call_id", label),
-        tool_name: requireString(obj, "tool_name", label),
-        summary: requireString(obj, "summary", label),
+        tool_call_id: r.optStr("tool_call_id"),
+        tool_name: r.str("tool_name"),
+        summary: r.str("summary"),
       };
     case "tool_completed":
       return {
         kind,
-        tool_call_id: requireOptionalString(obj, "tool_call_id", label),
-        tool_name: requireString(obj, "tool_name", label),
-        ok: requireBoolean(obj, "ok", label),
-        duration_ms: requireOptionalNumber(obj, "duration_ms", label),
-        summary: requireString(obj, "summary", label),
+        tool_call_id: r.optStr("tool_call_id"),
+        tool_name: r.str("tool_name"),
+        ok: r.bool("ok"),
+        duration_ms: r.optNum("duration_ms"),
+        summary: r.str("summary"),
       };
     case "usage_recorded": {
-      const cumRaw = obj.cumulative;
-      if (cumRaw !== undefined && typeof cumRaw !== "boolean") {
+      if (r.o.cumulative !== undefined && typeof r.o.cumulative !== "boolean")
         throw new Error(`expected boolean at ${label}.cumulative`);
-      }
       return {
         kind,
-        model: requireOptionalString(obj, "model", label),
-        input_tokens: requireNumber(obj, "input_tokens", label),
-        output_tokens: requireNumber(obj, "output_tokens", label),
-        cache_read_tokens: requireNumber(obj, "cache_read_tokens", label),
-        cache_write_tokens: requireNumber(obj, "cache_write_tokens", label),
-        cumulative: cumRaw ?? false,
+        model: r.optStr("model"),
+        input_tokens: r.num("input_tokens"),
+        output_tokens: r.num("output_tokens"),
+        cache_read_tokens: r.num("cache_read_tokens"),
+        cache_write_tokens: r.num("cache_write_tokens"),
+        cumulative: (r.o.cumulative as boolean | undefined) ?? false,
       };
     }
     case "prompt_blocked":
-      return {
-        kind,
-        rule: requireString(obj, "rule", label),
-        choices_count: requireNumber(obj, "choices_count", label),
-      };
+      return { kind, rule: r.str("rule"), choices_count: r.num("choices_count") };
     case "process_state":
-      return {
-        kind,
-        status: requireString(obj, "status", label),
-        rule: requireOptionalString(obj, "rule", label),
-      };
+      return { kind, status: r.str("status"), rule: r.optStr("rule") };
     case "error_observed":
-      return { kind, message: requireString(obj, "message", label) };
+      return { kind, message: r.str("message") };
     default:
       throw new Error(`unexpected FusedEventKind at ${label}: ${kind}`);
   }
 }
 
-function parseFusedAgentEvent(value: unknown, label: string): FusedAgentEvent {
-  const obj = requireObject(value, label);
-  if (!Array.isArray(obj.origins)) {
-    throw new Error(`expected array at ${label}.origins`);
-  }
+function parseFusedAgentEvent(v: unknown, label: string): FusedAgentEvent {
+  const r = R(v, label);
   return {
-    canonical_key: requireString(obj, "canonical_key", label),
-    timestamp_ms: requireOptionalNumber(obj, "timestamp_ms", label),
-    fidelity: parseEventFidelity(obj.fidelity, `${label}.fidelity`),
-    origins: obj.origins.map((entry, idx) =>
-      parseEventOrigin(entry, `${label}.origins[${idx}]`),
-    ),
-    kind: parseFusedEventKind(obj.kind, `${label}.kind`),
-    session_id: requireOptionalString(obj, "session_id", label),
-    terminal_address: requireOptionalString(obj, "terminal_address", label),
+    canonical_key: r.str("canonical_key"),
+    timestamp_ms: r.optNum("timestamp_ms"),
+    fidelity: parseEventFidelity(r.o.fidelity, `${label}.fidelity`),
+    origins: r.arr("origins", parseEventOrigin),
+    kind: parseFusedEventKind(r.o.kind, `${label}.kind`),
+    session_id: r.optStr("session_id"),
+    terminal_address: r.optStr("terminal_address"),
   };
 }
 
-/** Parse `FusedEventsReport` returned by `GET /api/agents/<addr>/events`. */
 export function parseFusedEventsReport(raw: unknown): FusedEventsReport {
-  const obj = requireObject(raw, "FusedEventsReport");
-  const address = requireString(obj, "address", "FusedEventsReport");
-  if (!validateTerminalAddress(address)) {
-    throw new Error(`invalid FusedEventsReport.address: ${address}`);
-  }
-  if (!Array.isArray(obj.events)) {
-    throw new Error("expected array FusedEventsReport.events");
-  }
-  const cursorResetRaw = obj.cursor_reset;
-  if (cursorResetRaw !== undefined && typeof cursorResetRaw !== "boolean") {
+  const r = R(raw, "FusedEventsReport");
+  if (r.o.cursor_reset !== undefined && typeof r.o.cursor_reset !== "boolean")
     throw new Error("expected boolean FusedEventsReport.cursor_reset");
-  }
   return {
-    address,
-    engine: requireOptionalString(obj, "engine", "FusedEventsReport"),
-    session:
-      obj.session === undefined || obj.session === null
-        ? null
-        : parseSessionAttachment(obj.session, "FusedEventsReport.session"),
-    fidelity: parseEventFidelity(obj.fidelity, "FusedEventsReport.fidelity"),
-    summary: parseObservabilitySummary(obj.summary, "FusedEventsReport.summary"),
-    process_tree:
-      obj.process_tree === undefined || obj.process_tree === null
-        ? null
-        : parseProcessTreeTelemetry(
-            obj.process_tree,
-            "FusedEventsReport.process_tree",
-          ),
-    latest_key: requireOptionalString(obj, "latest_key", "FusedEventsReport"),
-    cursor_reset: cursorResetRaw ?? false,
-    count: requireNumber(obj, "count", "FusedEventsReport"),
-    truncated: requireBoolean(obj, "truncated", "FusedEventsReport"),
-    events: obj.events.map((entry, idx) =>
-      parseFusedAgentEvent(entry, `FusedEventsReport.events[${idx}]`),
-    ),
+    address: r.addr(),
+    engine: r.optStr("engine"),
+    session: r.opt("session", parseSessionAttachment),
+    fidelity: parseEventFidelity(r.o.fidelity, "FusedEventsReport.fidelity"),
+    summary: parseObservabilitySummary(r.o.summary, "FusedEventsReport.summary"),
+    process_tree: r.opt("process_tree", parseProcessTree),
+    latest_key: r.optStr("latest_key"),
+    cursor_reset: (r.o.cursor_reset as boolean | undefined) ?? false,
+    count: r.num("count"),
+    truncated: r.bool("truncated"),
+    events: r.arr("events", parseFusedAgentEvent),
   };
 }
 
-function parseAgentQueueMode(value: unknown, label: string): AgentQueueMode {
-  if (
-    value === "auto" ||
-    value === "steer" ||
-    value === "queue" ||
-    value === "interrupt"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected AgentQueueMode at ${label}: ${String(value)}`);
-}
-
-function parseAgentQueueStatus(value: unknown, label: string): AgentQueueStatus {
-  if (
-    value === "queued" ||
-    value === "delivering" ||
-    value === "delivered" ||
-    value === "cancelled" ||
-    value === "failed"
-  ) {
-    return value;
-  }
-  throw new Error(`unexpected AgentQueueStatus at ${label}: ${String(value)}`);
-}
-
-/** Parse `AgentQueueItem` returned by `/api/agents/<addr>/queue*`. */
-export function parseAgentQueueItem(
-  raw: unknown,
-  label = "AgentQueueItem",
-): AgentQueueItem {
-  const obj = requireObject(raw, label);
-  const terminalAddress = requireString(obj, "terminal_address", label);
-  if (!validateTerminalAddress(terminalAddress)) {
-    throw new Error(`invalid ${label}.terminal_address: ${terminalAddress}`);
-  }
-  const leaseRaw = obj.lease_ms;
-  let leaseMs = DEFAULT_QUEUE_LEASE_MS;
-  if (leaseRaw !== undefined && leaseRaw !== null) {
-    if (typeof leaseRaw !== "number" || !Number.isFinite(leaseRaw)) {
-      throw new Error(`expected finite number ${label}.lease_ms`);
-    }
-    leaseMs = leaseRaw;
-  }
+export function parseAgentQueueItem(raw: unknown, label = "AgentQueueItem"): AgentQueueItem {
+  const r = R(raw, label);
   return {
-    id: requireNumber(obj, "id", label),
-    terminal_address: terminalAddress,
-    agent_id: requireString(obj, "agent_id", label),
-    session_id: requireString(obj, "session_id", label),
-    managed_session_id: requireOptionalString(obj, "managed_session_id", label),
-    idempotency_key: requireString(obj, "idempotency_key", label),
-    mode: parseAgentQueueMode(obj.mode, `${label}.mode`),
-    text: requireString(obj, "text", label),
-    position: requireNumber(obj, "position", label),
-    status: parseAgentQueueStatus(obj.status, `${label}.status`),
-    principal: requireString(obj, "principal", label),
-    revision: requireNumber(obj, "revision", label),
-    error: requireOptionalString(obj, "error", label),
-    created_at_ms: requireNumber(obj, "created_at_ms", label),
-    updated_at_ms: requireNumber(obj, "updated_at_ms", label),
-    claimed_at_ms: requireOptionalNumber(obj, "claimed_at_ms", label),
-    lease_ms: leaseMs,
-    delivered_at_ms: requireOptionalNumber(obj, "delivered_at_ms", label),
+    id: r.num("id"),
+    terminal_address: r.addr("terminal_address"),
+    agent_id: r.str("agent_id"),
+    session_id: r.str("session_id"),
+    managed_session_id: r.optStr("managed_session_id"),
+    idempotency_key: r.str("idempotency_key"),
+    mode: parseQueueMode(r.o.mode, `${label}.mode`),
+    text: r.str("text"),
+    position: r.num("position"),
+    status: parseQueueStatus(r.o.status, `${label}.status`),
+    principal: r.str("principal"),
+    revision: r.num("revision"),
+    error: r.optStr("error"),
+    created_at_ms: r.num("created_at_ms"),
+    updated_at_ms: r.num("updated_at_ms"),
+    claimed_at_ms: r.optNum("claimed_at_ms"),
+    lease_ms: r.optNum("lease_ms") ?? DEFAULT_QUEUE_LEASE_MS,
+    delivered_at_ms: r.optNum("delivered_at_ms"),
   };
 }
 
-/** Parse `AgentQueueList` returned by `GET /api/agents/<addr>/queue`. */
 export function parseAgentQueueList(raw: unknown): AgentQueueList {
-  const obj = requireObject(raw, "AgentQueueList");
-  const address = requireString(obj, "address", "AgentQueueList");
-  if (!validateTerminalAddress(address)) {
-    throw new Error(`invalid AgentQueueList.address: ${address}`);
-  }
-  if (!Array.isArray(obj.items)) {
-    throw new Error("expected array AgentQueueList.items");
-  }
+  const r = R(raw, "AgentQueueList");
   return {
-    address,
-    count: requireNumber(obj, "count", "AgentQueueList"),
-    queued_count: requireNumber(obj, "queued_count", "AgentQueueList"),
-    items: obj.items.map((entry, idx) =>
-      parseAgentQueueItem(entry, `AgentQueueList.items[${idx}]`),
-    ),
+    address: r.addr(),
+    count: r.num("count"),
+    queued_count: r.num("queued_count"),
+    items: r.arr("items", parseAgentQueueItem),
   };
 }
 
-/** Parse `{ item }` returned by `PATCH`/`DELETE`/`POST .../requeue` on `/api/agents/<addr>/queue/<id>`. */
 export function parseAgentQueueItemEnvelope(raw: unknown): AgentQueueItem {
-  const obj = requireObject(raw, "AgentQueueItemEnvelope");
-  return parseAgentQueueItem(obj.item, "AgentQueueItemEnvelope.item");
+  return parseAgentQueueItem(
+    R(raw, "AgentQueueItemEnvelope").o.item,
+    "AgentQueueItemEnvelope.item",
+  );
 }
 
-/** Parse `{ item, items }` returned by `POST /api/agents/<addr>/queue/<id>/reorder`. */
 export function parseAgentQueueReorderResult(raw: unknown): AgentQueueReorderResult {
-  const obj = requireObject(raw, "AgentQueueReorderResult");
-  if (!Array.isArray(obj.items)) {
-    throw new Error("expected array AgentQueueReorderResult.items");
-  }
+  const r = R(raw, "AgentQueueReorderResult");
   return {
-    item: parseAgentQueueItem(obj.item, "AgentQueueReorderResult.item"),
-    items: obj.items.map((entry, idx) =>
-      parseAgentQueueItem(entry, `AgentQueueReorderResult.items[${idx}]`),
-    ),
+    item: parseAgentQueueItem(r.o.item, "AgentQueueReorderResult.item"),
+    items: r.arr("items", parseAgentQueueItem),
   };
 }
 
-/** Parse `AgentQueueDispatchOutcome` returned by `POST .../queue` or `POST .../promote`. */
 export function parseAgentQueueDispatchOutcome(raw: unknown): AgentQueueDispatchOutcome {
-  const obj = requireObject(raw, "AgentQueueDispatchOutcome");
+  const r = R(raw, "AgentQueueDispatchOutcome");
   return {
-    item: parseAgentQueueItem(obj.item, "AgentQueueDispatchOutcome.item"),
-    replayed: requireBoolean(obj, "replayed", "AgentQueueDispatchOutcome"),
-    dispatched: requireBoolean(obj, "dispatched", "AgentQueueDispatchOutcome"),
-    delivery:
-      obj.delivery === undefined || obj.delivery === null
-        ? null
-        : parseTuiActionOutcome(obj.delivery),
-    interrupt:
-      obj.interrupt === undefined || obj.interrupt === null
-        ? null
-        : parseTuiActionOutcome(obj.interrupt),
+    item: parseAgentQueueItem(r.o.item, "AgentQueueDispatchOutcome.item"),
+    replayed: r.bool("replayed"),
+    dispatched: r.bool("dispatched"),
+    delivery: r.opt("delivery", (v) => parseTuiActionOutcome(v)),
+    interrupt: r.opt("interrupt", (v) => parseTuiActionOutcome(v)),
   };
 }
 
-/** Parse `AgentQueueDrainOutcome` returned by `POST /api/agents/<addr>/queue/drain`. */
 export function parseAgentQueueDrainOutcome(raw: unknown): AgentQueueDrainOutcome {
-  const obj = requireObject(raw, "AgentQueueDrainOutcome");
+  const r = R(raw, "AgentQueueDrainOutcome");
   return {
-    drained: requireBoolean(obj, "drained", "AgentQueueDrainOutcome"),
-    reason: requireOptionalString(obj, "reason", "AgentQueueDrainOutcome"),
-    item:
-      obj.item === undefined || obj.item === null
-        ? null
-        : parseAgentQueueItem(obj.item, "AgentQueueDrainOutcome.item"),
-    delivery:
-      obj.delivery === undefined || obj.delivery === null
-        ? null
-        : parseTuiActionOutcome(obj.delivery),
+    drained: r.bool("drained"),
+    reason: r.optStr("reason"),
+    item: r.opt("item", parseAgentQueueItem),
+    delivery: r.opt("delivery", (v) => parseTuiActionOutcome(v)),
   };
 }
 
-/** Parse `AgentLedgerSyncSummary` returned by `POST /api/agents/<addr>/events/sync`. */
 export function parseAgentLedgerSyncSummary(raw: unknown): AgentLedgerSyncSummary {
-  const obj = requireObject(raw, "AgentLedgerSyncSummary");
-  const address = requireString(obj, "address", "AgentLedgerSyncSummary");
-  if (!validateTerminalAddress(address)) {
-    throw new Error(`invalid AgentLedgerSyncSummary.address: ${address}`);
-  }
+  const r = R(raw, "AgentLedgerSyncSummary");
   return {
-    address,
-    agent_id: requireString(obj, "agent_id", "AgentLedgerSyncSummary"),
-    session_id: requireString(obj, "session_id", "AgentLedgerSyncSummary"),
-    fidelity: parseEventFidelity(obj.fidelity, "AgentLedgerSyncSummary.fidelity"),
-    received: requireNumber(obj, "received", "AgentLedgerSyncSummary"),
-    inserted: requireNumber(obj, "inserted", "AgentLedgerSyncSummary"),
-    deduplicated: requireNumber(obj, "deduplicated", "AgentLedgerSyncSummary"),
-    latest_key: requireOptionalString(obj, "latest_key", "AgentLedgerSyncSummary"),
-    latest_event_id: requireOptionalNumber(obj, "latest_event_id", "AgentLedgerSyncSummary"),
+    address: r.addr(),
+    agent_id: r.str("agent_id"),
+    session_id: r.str("session_id"),
+    fidelity: parseEventFidelity(r.o.fidelity, "AgentLedgerSyncSummary.fidelity"),
+    received: r.num("received"),
+    inserted: r.num("inserted"),
+    deduplicated: r.num("deduplicated"),
+    latest_key: r.optStr("latest_key"),
+    latest_event_id: r.optNum("latest_event_id"),
   };
 }

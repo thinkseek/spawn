@@ -1,10 +1,3 @@
-// The scorecard's "How the fleet decides" (design-ui-information §2.8): the
-// decision ladder (with the window's interventions by kind on its human
-// step), each mission's idle hours, and the judgements folded under them.
-// It reads one DecisionWindow (fleetDecisions.ts) over the page's window,
-// from /api/scorecard/fleet; each card names its own window. Landings per
-// day, escalations and the interventions' total are the scope cards' and
-// the ladder's to say, so they are not said again here.
 import { ChevronRight, Scale } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -53,12 +46,13 @@ const LADDER: Array<LegendEntry & { step: LadderStep }> = [
   },
 ];
 
-/** Not a step of the ladder but in its bar: the engines the liveness check
- * restarted on its own. */
 const LIVENESS: LegendEntry = {
   label: { zh: "存活重启", en: "Liveness" },
   bar: "bg-faint-foreground",
-  hint: { zh: "存活检查自动重启的引擎", en: "Engines restarted automatically by the liveness check" },
+  hint: {
+    zh: "存活检查自动重启的引擎",
+    en: "Engines restarted automatically by the liveness check",
+  },
 };
 
 const KIND_LABELS: Record<string, { zh: string; en: string }> = {
@@ -76,11 +70,7 @@ const WINDOW_ZH: Record<string, string> = {
   "30 d": "30 天",
   "90 d": "90 天",
 };
-
-/** A card's window in the page's locale. */
-function windowText(locale: Locale, window: string): string {
-  return tr(locale, WINDOW_ZH[window] ?? window, window);
-}
+const windowText = (locale: Locale, w: string) => tr(locale, WINDOW_ZH[w] ?? w, w);
 
 function Cell({
   label,
@@ -97,7 +87,9 @@ function Cell({
     <div className={cx("min-w-0 rounded-card bg-surface px-4 py-3 shadow-card", className)}>
       <div className="mb-1.5 flex min-w-0 items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
         <span className="min-w-0 truncate">{label}</span>
-        {trailing && <span className="ml-auto shrink-0 normal-case tracking-normal">{trailing}</span>}
+        {trailing && (
+          <span className="ml-auto shrink-0 normal-case tracking-normal">{trailing}</span>
+        )}
       </div>
       {children}
     </div>
@@ -123,19 +115,12 @@ function Stat({
   );
 }
 
-function formatRate(value: number | null): string {
-  if (value == null) return "—";
-  if (value === 0) return "0";
-  if (value < 0.01) return value.toFixed(3);
-  if (value < 10) return value.toFixed(2);
-  return value.toFixed(1);
+function formatRate(v: number | null): string {
+  if (v == null) return "—";
+  if (v === 0) return "0";
+  return v < 0.01 ? v.toFixed(3) : v < 10 ? v.toFixed(2) : v.toFixed(1);
 }
 
-/**
- * How the fleet decides over the page's window. Fleet-wide figures: with
- * one mission picked (`mission`), only that mission's idle hours show, and
- * a line says the ladder and judgements are the fleet's.
- */
 export function FleetDecisions({
   decisions,
   mission,
@@ -145,7 +130,10 @@ export function FleetDecisions({
 }) {
   const { locale } = useLocale();
   return (
-    <section aria-label={tr(locale, "决策分布", "How the fleet decides")} className="flex flex-col gap-2">
+    <section
+      aria-label={tr(locale, "决策分布", "How the fleet decides")}
+      className="flex flex-col gap-2"
+    >
       <h2 className="flex items-center gap-2 px-1 text-label font-medium text-foreground">
         <Scale size={14} className="text-muted-foreground" />
         {tr(locale, "决策分布", "How the fleet decides")}
@@ -159,7 +147,8 @@ export function FleetDecisions({
           <div
             className={cx(
               "grid grid-cols-1 gap-3",
-              decisions.idleHoursByMission !== undefined && "lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]",
+              decisions.idleHoursByMission !== undefined &&
+                "lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]",
             )}
           >
             <Ladder decisions={decisions} />
@@ -186,8 +175,13 @@ export function FleetDecisions({
 function Ladder({ decisions }: { decisions: DecisionWindow }) {
   const { locale } = useLocale();
   const l = decisions.ladder;
-  const kinds = Object.entries(decisions.interventionsByKind ?? {}).filter(([, count]) => count > 0);
-  const bar = [...LADDER.map((entry) => ({ ...entry, count: l.counts[entry.step] })), { ...LIVENESS, step: "liveness", count: l.counts.liveness }];
+  const kinds = Object.entries(decisions.interventionsByKind ?? {}).filter(
+    ([, count]) => count > 0,
+  );
+  const bar = [
+    ...LADDER.map((e) => ({ ...e, count: l.counts[e.step] })),
+    { ...LIVENESS, step: "liveness", count: l.counts.liveness },
+  ];
   return (
     <Cell
       label={`${tr(locale, "决策阶梯", "Decision ladder")} · ${windowText(locale, l.window)}`}
@@ -206,7 +200,9 @@ function Ladder({ decisions }: { decisions: DecisionWindow }) {
         title={tr(
           locale,
           "每 Agent 小时的人工介入：窗口内每次人工介入（命令、暂停、恢复、指派任务、取消并改派）÷ Agent 运行小时数；0 表示全程无人介入。",
-          "Human per agent-hour: each time a person stepped in (a command, a pause, a resume, a task they assigned, a cancel and reassign), divided by the hours agents ran; 0 means the fleet ran without anyone.",
+          "Human per agent-hour: each time a person stepped in (a command, a pause, a resume, a " +
+            "task they assigned, a cancel and reassign), divided by the hours agents ran; 0 means " +
+            "the fleet ran without anyone.",
         )}
       >
         <span
@@ -225,37 +221,52 @@ function Ladder({ decisions }: { decisions: DecisionWindow }) {
           {tr(locale, "人工 / Agent 小时", "human per agent-hour")}
         </span>
         <span className="tnum ml-auto whitespace-nowrap text-caption text-faint-foreground">
-          {l.agentHours == null ? "—" : l.agentHours.toFixed(1)} {tr(locale, "Agent 小时", "agent-h")}
+          {l.agentHours == null ? "—" : l.agentHours.toFixed(1)}{" "}
+          {tr(locale, "Agent 小时", "agent-h")}
         </span>
       </div>
       <div className="mt-2 flex h-1.5 gap-px overflow-hidden rounded-full bg-muted">
         {l.total > 0 &&
-          bar.map((entry) =>
-            entry.count <= 0 ? null : (
+          bar.map((e) =>
+            e.count <= 0 ? null : (
               <div
-                key={entry.step}
-                title={`${tr(locale, entry.label.zh, entry.label.en)}: ${entry.count}`}
-                className={cx("h-full min-w-[3px]", entry.bar)}
-                style={{ flexGrow: entry.count, flexBasis: 0 }}
+                key={e.step}
+                title={`${tr(locale, e.label.zh, e.label.en)}: ${e.count}`}
+                className={cx("h-full min-w-[3px]", e.bar)}
+                style={{ flexGrow: e.count, flexBasis: 0 }}
               />
             ),
           )}
       </div>
       <ol className="mt-2 flex flex-wrap items-center gap-x-1 gap-y-1 text-caption">
-        {LADDER.map((entry, index) => {
-          const count = l.counts[entry.step];
-          const isHuman = entry.step === "human";
+        {LADDER.map((e, i) => {
+          const count = l.counts[e.step],
+            isHuman = e.step === "human";
           return (
-            <li key={entry.step} className="inline-flex items-center gap-1" title={tr(locale, entry.hint.zh, entry.hint.en)}>
-              {index > 0 && <ChevronRight size={12} aria-hidden="true" className="shrink-0 text-faint-foreground" />}
-              <span className={cx("size-1.5 shrink-0 rounded-full", entry.bar)} />
+            <li
+              key={e.step}
+              className="inline-flex items-center gap-1"
+              title={tr(locale, e.hint.zh, e.hint.en)}
+            >
+              {i > 0 && (
+                <ChevronRight
+                  size={12}
+                  aria-hidden="true"
+                  className="shrink-0 text-faint-foreground"
+                />
+              )}
+              <span className={cx("size-1.5 shrink-0 rounded-full", e.bar)} />
               <span className={cx("text-muted-foreground", isHuman && count > 0 && "text-warning")}>
-                {tr(locale, entry.label.zh, entry.label.en)}
+                {tr(locale, e.label.zh, e.label.en)}
               </span>
               <span
                 className={cx(
                   "tnum font-medium",
-                  count === 0 ? "text-faint-foreground" : isHuman ? "text-warning" : "text-foreground",
+                  count === 0
+                    ? "text-faint-foreground"
+                    : isHuman
+                      ? "text-warning"
+                      : "text-foreground",
                 )}
               >
                 {count}
@@ -263,15 +274,21 @@ function Ladder({ decisions }: { decisions: DecisionWindow }) {
             </li>
           );
         })}
-        {/* Liveness is in the bar but is no step of the ladder: set apart. */}
         <li
           data-ladder-liveness
           className="ml-2 inline-flex items-center gap-1 border-l border-surface-border pl-2"
           title={tr(locale, LIVENESS.hint.zh, LIVENESS.hint.en)}
         >
           <span className={cx("size-1.5 shrink-0 rounded-full", LIVENESS.bar)} />
-          <span className="text-muted-foreground">{tr(locale, LIVENESS.label.zh, LIVENESS.label.en)}</span>
-          <span className={cx("tnum font-medium", l.counts.liveness === 0 ? "text-faint-foreground" : "text-foreground")}>
+          <span className="text-muted-foreground">
+            {tr(locale, LIVENESS.label.zh, LIVENESS.label.en)}
+          </span>
+          <span
+            className={cx(
+              "tnum font-medium",
+              l.counts.liveness === 0 ? "text-faint-foreground" : "text-foreground",
+            )}
+          >
             {l.counts.liveness}
           </span>
         </li>
@@ -281,11 +298,11 @@ function Ladder({ decisions }: { decisions: DecisionWindow }) {
           {kinds.length > 0 && (
             <span title={tr(locale, "窗口内人工介入按类型", "The window's interventions by kind")}>
               {tr(locale, "人工介入：", "Interventions: ")}
-              {kinds.map(([kind, count], index) => (
-                <span key={kind}>
-                  {index > 0 && " · "}
+              {kinds.map(([k, count], i) => (
+                <span key={k}>
+                  {i > 0 && " · "}
                   <span className="tnum text-muted-foreground">{count}</span>{" "}
-                  {KIND_LABELS[kind] ? tr(locale, KIND_LABELS[kind].zh, KIND_LABELS[kind].en) : kind}
+                  {KIND_LABELS[k] ? tr(locale, KIND_LABELS[k].zh, KIND_LABELS[k].en) : k}
                 </span>
               ))}
             </span>
@@ -301,8 +318,6 @@ function Ladder({ decisions }: { decisions: DecisionWindow }) {
   );
 }
 
-/** Folded by default: the judgements' total and Jev's share on the line,
- * who judged and how when opened. */
 function Judgements({ decisions }: { decisions: DecisionWindow }) {
   const { locale } = useLocale();
   const j = decisions.judgements;
@@ -310,14 +325,24 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
   return (
     <details data-judgements className="group min-w-0 rounded-card bg-surface shadow-card">
       <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 px-4 py-2.5 text-caption select-none [&::-webkit-details-marker]:hidden">
-        <ChevronRight size={12} aria-hidden="true" className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90" />
+        <ChevronRight
+          size={12}
+          aria-hidden="true"
+          className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90"
+        />
         <span className="shrink-0 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
           {tr(locale, "判定", "Judgements")} · {windowText(locale, j.window)}
         </span>
         <span className="tnum ml-auto flex min-w-0 flex-wrap justify-end gap-x-3">
           <Stat label={tr(locale, "次", "total")} value={j.total} />
           <Stat label={tr(locale, "Jev 占比", "Jev share")} value={share} tone="text-jev" />
-          {j.unavailable > 0 && <Stat label={tr(locale, "Jev 不可达", "Jev unreachable")} value={j.unavailable} tone="text-warning" />}
+          {j.unavailable > 0 && (
+            <Stat
+              label={tr(locale, "Jev 不可达", "Jev unreachable")}
+              value={j.unavailable}
+              tone="text-warning"
+            />
+          )}
         </span>
       </summary>
       <div className="border-t border-surface-border px-4 py-3">
@@ -327,9 +352,15 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
         >
           {j.total > 0 && (
             <>
-              <div className="h-full bg-muted-foreground/70" style={{ width: `${(j.rules / j.total) * 100}%` }} />
+              <div
+                className="h-full bg-muted-foreground/70"
+                style={{ width: `${(j.rules / j.total) * 100}%` }}
+              />
               <div className="h-full bg-jev" style={{ width: `${(j.jev / j.total) * 100}%` }} />
-              <div className="h-full bg-faint-foreground/50" style={{ width: `${(j.other / j.total) * 100}%` }} />
+              <div
+                className="h-full bg-faint-foreground/50"
+                style={{ width: `${(j.other / j.total) * 100}%` }}
+              />
             </>
           )}
         </div>
@@ -341,12 +372,20 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
             label={tr(locale, "Jev 不可达", "Jev unreachable")}
             value={j.unavailable}
             tone={j.unavailable > 0 ? "text-warning" : undefined}
-            title={tr(locale, "Jev 不可达、沿用规则判断的次数", "Judgements where Jev could not be reached and the rules' guess stood")}
+            title={tr(
+              locale,
+              "Jev 不可达、沿用规则判断的次数",
+              "Judgements where Jev could not be reached and the rules' guess stood",
+            )}
           />
           <Stat
             label={tr(locale, "意见不一", "disagreed")}
             value={j.disagreed}
-            title={tr(locale, "Jev 最终判断与规则不同的次数", "Jev's final state differed from the rules' guess")}
+            title={tr(
+              locale,
+              "Jev 最终判断与规则不同的次数",
+              "Jev's final state differed from the rules' guess",
+            )}
           />
         </div>
       </div>
@@ -356,17 +395,22 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
 
 function Idle({ decisions, mission }: { decisions: DecisionWindow; mission: number | null }) {
   const { locale } = useLocale();
-  // Home's health (the fallback until the page's window answers) has none.
   if (decisions.idleHoursByMission === undefined) return null;
-  const rows = decisions.idleHoursByMission.filter((row) => mission === null || row.mission === mission);
+  const rows = decisions.idleHoursByMission.filter(
+    (r) => mission === null || r.mission === mission,
+  );
   return (
-    <Cell label={`${tr(locale, "各任务空闲小时", "Idle hours by mission")} · ${windowText(locale, decisions.ladder.window)}`}>
+    <Cell
+      label={`${tr(locale, "各任务空闲小时", "Idle hours by mission")} · ${windowText(locale, decisions.ladder.window)}`}
+    >
       {rows.length === 0 ? (
-        <div className="text-caption text-faint-foreground">{tr(locale, "没有开放中的任务。", "No mission was open.")}</div>
+        <div className="text-caption text-faint-foreground">
+          {tr(locale, "没有开放中的任务。", "No mission was open.")}
+        </div>
       ) : (
         <ul className="flex flex-col gap-1 text-caption">
-          {rows.map((row) => (
-            <IdleRow key={row.mission} mission={row} />
+          {rows.map((r) => (
+            <IdleRow key={r.mission} mission={r} />
           ))}
         </ul>
       )}
@@ -391,7 +435,9 @@ function IdleRow({ mission }: { mission: MissionIdle }) {
       <span className={cx("tnum shrink-0", mission.idle ? "text-warning" : "text-foreground")}>
         {mission.idleHours.toFixed(0)} / {mission.hours.toFixed(0)} h
       </span>
-      <span className="tnum w-9 shrink-0 text-right text-faint-foreground">{Math.round(share * 100)}%</span>
+      <span className="tnum w-9 shrink-0 text-right text-faint-foreground">
+        {Math.round(share * 100)}%
+      </span>
       {mission.idle && (
         <span className="shrink-0 rounded-full bg-warning/10 px-1.5 text-micro font-medium text-warning">
           {tr(locale, "空闲", "idle")}
@@ -400,9 +446,17 @@ function IdleRow({ mission }: { mission: MissionIdle }) {
       {mission.pausedHours > 0 && (
         <span
           className="tnum shrink-0 rounded-full bg-muted px-1.5 text-micro font-medium text-muted-foreground"
-          title={tr(locale, "所有者已暂停：暂停时间不算空闲", "The owner paused it: paused hours are not idle")}
+          title={tr(
+            locale,
+            "所有者已暂停：暂停时间不算空闲",
+            "The owner paused it: paused hours are not idle",
+          )}
         >
-          {tr(locale, `暂停 ${mission.pausedHours.toFixed(0)} h`, `paused ${mission.pausedHours.toFixed(0)} h`)}
+          {tr(
+            locale,
+            `暂停 ${mission.pausedHours.toFixed(0)} h`,
+            `paused ${mission.pausedHours.toFixed(0)} h`,
+          )}
         </span>
       )}
       {mission.ownerWork && (

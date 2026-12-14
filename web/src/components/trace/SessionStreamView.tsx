@@ -36,83 +36,140 @@ import {
   type StreamStepKind,
   type StreamTurn,
 } from "../../sessionStream";
-import { SIDE_CHAT_CLOSED, sideChatContext, sideChatStep, type SideChatAction } from "../../sideChat";
-import { TOOL_NOISE_MODES, noiseRows, type ToolNoiseMode, type ToolNoiseModeKind } from "../../timelineNoise";
+import {
+  SIDE_CHAT_CLOSED,
+  sideChatContext,
+  sideChatStep,
+  type SideChatAction,
+} from "../../sideChat";
+import {
+  TOOL_NOISE_MODES,
+  noiseRows,
+  type ToolNoiseMode,
+  type ToolNoiseModeKind,
+} from "../../timelineNoise";
 import type { KnownCommand, KnownExecution } from "../../trace";
 import { useStoredChoice } from "../ViewToggle";
-import { centeredScrollTop, findInStream, minimapMarks, promptFindKey, stepMatch } from "../../streamFind.ts";
+import {
+  centeredScrollTop,
+  findInStream,
+  minimapMarks,
+  promptFindKey,
+  stepMatch,
+} from "../../streamFind.ts";
 import { SelectionToolbar } from "./SelectionToolbar";
 import { SideChatPanel } from "./SideChatPanel";
 import { EmptyState, FOCUS_RING_INSET, cx, tr, useLocale, type Locale } from "../ui";
 import { useNowWhile } from "../timeaxis/useTimeWindow";
 
-function stepVisual(kind: StreamStepKind, locale: Locale): {
-  icon: ReactNode;
-  label: string;
-  tone: string;
-} {
-  switch (kind) {
-    case "file_edit":
-      return {
-        icon: <FilePenLine size={13} />,
-        label: tr(locale, "改文件", "Edit"),
-        tone: "bg-ok-tint text-success",
-      };
-    case "file_read":
-      return {
-        icon: <FileSearch size={13} />,
-        label: tr(locale, "读/查", "Read"),
-        tone: "bg-inset text-muted-foreground",
-      };
-    case "shell":
-      return {
-        icon: <Terminal size={13} />,
-        label: tr(locale, "命令", "Shell"),
-        tone: "bg-muted text-foreground",
-      };
-    case "thinking":
-      return {
-        icon: <Brain size={13} />,
-        label: tr(locale, "思考", "Thinking"),
-        tone: "bg-wait-tint text-warning",
-      };
-    case "assistant":
-      return {
-        icon: <MessageSquare size={13} />,
-        label: tr(locale, "回复", "Assistant"),
-        tone: "bg-muted text-info",
-      };
-    case "checkpoint":
-      return {
-        icon: <GitCommitHorizontal size={13} />,
-        label: tr(locale, "提交点", "Commit"),
-        tone: "bg-ok-tint text-success",
-      };
-    case "prompt":
-      return {
-        icon: <Play size={13} />,
-        label: tr(locale, "指令", "Prompt"),
-        tone: "bg-muted text-foreground",
-      };
-    case "error":
-      return {
-        icon: <AlertTriangle size={13} />,
-        label: tr(locale, "异常", "Error"),
-        tone: "bg-fail-tint text-destructive",
-      };
-    case "job":
-      return {
-        icon: <Clock size={13} />,
-        label: tr(locale, "后台任务", "Job"),
-        tone: "bg-inset text-muted-foreground",
-      };
-    default:
-      return {
-        icon: <Wrench size={13} />,
-        label: tr(locale, "工具", "Tool"),
-        tone: "bg-inset text-muted-foreground",
-      };
-  }
+const MONO_STEP_KINDS = new Set<StreamStepKind>(["file_read", "file_edit", "shell", "tool"]);
+
+const STEP_META: Record<StreamStepKind, { icon: ReactNode; zh: string; en: string; tone: string }> =
+  {
+    file_edit: {
+      icon: <FilePenLine size={13} />,
+      zh: "改文件",
+      en: "Edit",
+      tone: "bg-ok-tint text-success",
+    },
+    file_read: {
+      icon: <FileSearch size={13} />,
+      zh: "读/查",
+      en: "Read",
+      tone: "bg-inset text-muted-foreground",
+    },
+    shell: {
+      icon: <Terminal size={13} />,
+      zh: "命令",
+      en: "Shell",
+      tone: "bg-muted text-foreground",
+    },
+    thinking: {
+      icon: <Brain size={13} />,
+      zh: "思考",
+      en: "Thinking",
+      tone: "bg-wait-tint text-warning",
+    },
+    assistant: {
+      icon: <MessageSquare size={13} />,
+      zh: "回复",
+      en: "Assistant",
+      tone: "bg-muted text-info",
+    },
+    checkpoint: {
+      icon: <GitCommitHorizontal size={13} />,
+      zh: "提交点",
+      en: "Commit",
+      tone: "bg-ok-tint text-success",
+    },
+    prompt: {
+      icon: <Play size={13} />,
+      zh: "指令",
+      en: "Prompt",
+      tone: "bg-muted text-foreground",
+    },
+    error: {
+      icon: <AlertTriangle size={13} />,
+      zh: "异常",
+      en: "Error",
+      tone: "bg-fail-tint text-destructive",
+    },
+    job: {
+      icon: <Clock size={13} />,
+      zh: "后台任务",
+      en: "Job",
+      tone: "bg-inset text-muted-foreground",
+    },
+    tool: {
+      icon: <Wrench size={13} />,
+      zh: "工具",
+      en: "Tool",
+      tone: "bg-inset text-muted-foreground",
+    },
+    system: {
+      icon: <Wrench size={13} />,
+      zh: "工具",
+      en: "Tool",
+      tone: "bg-inset text-muted-foreground",
+    },
+  };
+
+const NOISE_META: Record<
+  ToolNoiseModeKind,
+  { zh: string; en: string; zhTitle: string; enTitle: string }
+> = {
+  show_all: {
+    zh: "全部显示",
+    en: "Show all",
+    zhTitle: "显示全部工具调用",
+    enTitle: "Every tool call",
+  },
+  hide_successful: {
+    zh: "隐藏成功",
+    en: "Hide successful",
+    zhTitle: "成功的工具调用折叠；运行中、失败、审批与升级始终显示",
+    enTitle: "Fold successful tool calls; running, failed, approvals and escalations stay",
+  },
+  hide_all: {
+    zh: "隐藏工具",
+    en: "Hide tools",
+    zhTitle: "隐藏工具过程，保留思考、状态与异常",
+    enTitle: "Hide tool steps; keep thinking, status and failures",
+  },
+  zen: {
+    zh: "禅模式",
+    en: "Zen",
+    zhTitle: "仅保留指令、答复与需要人工的异常",
+    enTitle: "Only instructions, answers and what needs a person",
+  },
+};
+
+const TURN_GAP_PX = 12;
+
+interface NoiseView {
+  mode: ToolNoiseMode;
+  query: string;
+  revealed: ReadonlySet<string>;
 }
 
 function StepRow({
@@ -123,11 +180,11 @@ function StepRow({
 }: {
   step: StreamStep;
   locale: Locale;
-  /** Expansion is owned by the feed so it survives virtual unmount/remount. */
   expanded: boolean;
   onToggle: () => void;
 }) {
-  const vis = stepVisual(step.kind, locale);
+  const vis = STEP_META[step.kind] ?? STEP_META.tool;
+  const isMono = MONO_STEP_KINDS.has(step.kind);
 
   return (
     <li data-find-key={step.id} className="group border-b border-surface-border/70 last:border-b-0">
@@ -143,7 +200,6 @@ function StepRow({
         <span className="tnum mt-0.5 w-7 shrink-0 font-mono text-micro text-faint-foreground">
           #{step.index}
         </span>
-
         <span
           className={cx(
             "mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium",
@@ -151,9 +207,8 @@ function StepRow({
           )}
         >
           {vis.icon}
-          {vis.label}
+          {tr(locale, vis.zh, vis.en)}
         </span>
-
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <span className="font-mono text-caption font-semibold text-foreground">
@@ -172,30 +227,32 @@ function StepRow({
             <p
               className={cx(
                 "mt-0.5 line-clamp-2 break-words text-caption text-faint-foreground",
-                (step.kind === "file_read" ||
-                  step.kind === "file_edit" ||
-                  step.kind === "shell" ||
-                  step.kind === "tool") &&
-                  "font-mono text-micro",
+                isMono && "font-mono text-micro",
               )}
             >
               {step.body}
             </p>
           )}
         </div>
-
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {step.repeatedCount >= 2 && (
             <span
               className="tnum inline-flex items-center gap-0.5 rounded-chip bg-wait-tint px-1.5 py-px text-micro font-medium text-warning"
               title={
                 step.repeatPattern === "alternating"
-                  ? tr(locale, "交替重复执行相同步骤序列（疑似 A→B→A→B 循环）", "Alternating repeated step sequence (possible A→B→A→B loop)")
-                  : tr(locale, "连续重复执行相同操作（长程循环信号）", "Consecutive identical step (possible loop)")
+                  ? tr(
+                      locale,
+                      "交替重复执行相同步骤序列（疑似 A→B→A→B 循环）",
+                      "Alternating repeated step sequence (possible A→B→A→B loop)",
+                    )
+                  : tr(
+                      locale,
+                      "连续重复执行相同操作（长程循环信号）",
+                      "Consecutive identical step (possible loop)",
+                    )
               }
             >
-              <Repeat size={10} aria-hidden="true" />
-              ×{step.repeatedCount}
+              <Repeat size={10} aria-hidden="true" />×{step.repeatedCount}
             </span>
           )}
           {step.slow && (
@@ -215,7 +272,7 @@ function StepRow({
           <span
             className={cx(
               "tnum min-w-12 text-right font-mono text-micro",
-              step.status === "running" ? "text-info font-medium" : "text-muted-foreground",
+              step.status === "running" ? "font-medium text-info" : "text-muted-foreground",
             )}
           >
             {step.status === "running"
@@ -234,11 +291,7 @@ function StepRow({
         <div className="border-t border-surface-border/60 bg-inset/60 px-3 py-2.5 text-caption sm:px-4">
           {step.body && (
             <div className="mb-2">
-              {(step.status === "failed" ||
-                step.kind === "file_read" ||
-                step.kind === "file_edit" ||
-                step.kind === "shell" ||
-                step.kind === "tool") && (
+              {(step.status === "failed" || isMono) && (
                 <div className="mb-1 text-micro font-medium text-faint-foreground">
                   {step.status === "failed"
                     ? tr(locale, "错误详情", "Error")
@@ -256,18 +309,27 @@ function StepRow({
                 ([k, v]) => !(k === "output_preview" && step.body !== null && v === step.body),
               );
               return (
-                <div key={ev.event_id} className="rounded border border-surface-border/70 bg-surface px-2.5 py-1.5">
+                <div
+                  key={ev.event_id}
+                  className="rounded border border-surface-border/70 bg-surface px-2.5 py-1.5"
+                >
                   <div className="flex flex-wrap items-center gap-2 text-micro">
                     <span className="tnum font-mono text-faint-foreground">#{ev.session_seq}</span>
                     <span className="font-mono font-medium text-foreground">{ev.event_name}</span>
-                    <span className="rounded bg-inset px-1 font-mono text-faint-foreground">{ev.source}</span>
-                    <span className="tnum ml-auto font-mono text-faint-foreground">{clockTime(ev.recorded_at_ms)}</span>
+                    <span className="rounded bg-inset px-1 font-mono text-faint-foreground">
+                      {ev.source}
+                    </span>
+                    <span className="tnum ml-auto font-mono text-faint-foreground">
+                      {clockTime(ev.recorded_at_ms)}
+                    </span>
                   </div>
                   {filteredPairs.length > 0 && (
                     <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-mono text-micro">
                       {filteredPairs.map(([k, v], idx) => (
                         <div key={`${k}:${idx}`} className="contents">
-                          <dt className="text-faint-foreground">{k || tr(locale, "详情", "detail")}</dt>
+                          <dt className="text-faint-foreground">
+                            {k || tr(locale, "详情", "detail")}
+                          </dt>
                           <dd className="break-words text-muted-foreground">{v}</dd>
                         </div>
                       ))}
@@ -281,13 +343,6 @@ function StepRow({
       )}
     </li>
   );
-}
-
-/** The stream's noise filter as the turns read it (timelineNoise.ts). */
-interface NoiseView {
-  mode: ToolNoiseMode;
-  query: string;
-  revealed: ReadonlySet<string>;
 }
 
 function TurnSection({
@@ -308,7 +363,6 @@ function TurnSection({
   locale: Locale;
   expandedSteps: ReadonlySet<string>;
   onToggleStep: (id: string) => void;
-  /** The reader explicitly expanded this turn's capped step window (#472). */
   showAllSteps: boolean;
   onToggleShowAll: (turnId: string) => void;
 }) {
@@ -320,10 +374,12 @@ function TurnSection({
     () => boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps),
     [visible, showAllSteps],
   );
-  const hasMore = visible.length > STEP_WINDOW_DEFAULT;
 
   return (
-    <section data-turn-id={turn.id} className="overflow-hidden rounded-card border border-surface-border bg-surface shadow-card">
+    <section
+      data-turn-id={turn.id}
+      className="overflow-hidden rounded-card border border-surface-border bg-surface shadow-card"
+    >
       <header className="flex flex-wrap items-center gap-2 border-b border-surface-border bg-inset/40 px-3 py-2 sm:px-4">
         <span className="tnum rounded-chip bg-surface px-2 py-px text-micro font-semibold text-foreground shadow-hairline">
           {tr(locale, `第 ${turn.turnNumber} 轮`, `Turn ${turn.turnNumber}`)}
@@ -355,13 +411,16 @@ function TurnSection({
         {turn.coarseOnly && (
           <span
             className="inline-flex items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
-            title={tr(locale, "本轮只记录了起止时间，没有逐步事件", "Only this turn's start and end were recorded")}
+            title={tr(
+              locale,
+              "本轮只记录了起止时间，没有逐步事件",
+              "Only this turn's start and end were recorded",
+            )}
           >
             <Info size={11} aria-hidden="true" />
             {tr(locale, "仅轮次耗时", "Timing only")}
           </span>
         )}
-
         <div className="ml-auto flex flex-wrap items-center gap-3 text-micro text-muted-foreground">
           <span className="tnum">
             {tr(locale, `${turn.steps.length} 步`, `${turn.steps.length} steps`)}
@@ -422,13 +481,17 @@ function TurnSection({
                       FOCUS_RING_INSET,
                     )}
                   >
-                    {tr(locale, `已折叠 ${row.ids.length} 个成功的工具步骤`, `${row.ids.length} successful tool steps folded`)}
+                    {tr(
+                      locale,
+                      `已折叠 ${row.ids.length} 个成功的工具步骤`,
+                      `${row.ids.length} successful tool steps folded`,
+                    )}
                   </button>
                 </li>
               ),
             )}
           </ol>
-          {hasMore && (
+          {visible.length > STEP_WINDOW_DEFAULT && (
             <div className="border-t border-surface-border/70 bg-inset/25 px-3 py-1.5 text-center sm:px-4">
               <button
                 type="button"
@@ -460,42 +523,33 @@ function TurnSection({
   );
 }
 
-/** Vertical gap between turn cards (the original `gap-3`). */
-const TURN_GAP_PX = 12;
-/** Rough first-paint card heights; ResizeObserver replaces these with the
- * measured border-box height as soon as each slot mounts. */
-const TURN_HEADER_ESTIMATE = 40;
-const TURN_PROMPT_ESTIMATE = 48;
-const STEP_ROW_ESTIMATE = 58;
-const TURN_EMPTY_ESTIMATE = 44;
-
-function estimateTurnHeight(turn: StreamTurn, filter: StreamFilter, noise: NoiseView, showAllSteps: boolean): number {
-  const visible = noiseRows(filterStreamSteps(turn.steps, filter), noise.mode, noise.query, noise.revealed);
+function estimateTurnHeight(
+  turn: StreamTurn,
+  filter: StreamFilter,
+  noise: NoiseView,
+  showAllSteps: boolean,
+): number {
+  const visible = noiseRows(
+    filterStreamSteps(turn.steps, filter),
+    noise.mode,
+    noise.query,
+    noise.revealed,
+  );
   const shown = boundStepWindow(visible, STEP_WINDOW_DEFAULT, showAllSteps).shown;
-  let height = TURN_HEADER_ESTIMATE;
-  if (turn.prompt) height += TURN_PROMPT_ESTIMATE;
-  height += shown.length === 0 ? TURN_EMPTY_ESTIMATE : shown.length * STEP_ROW_ESTIMATE;
-  // The cap footer ("Show N more") occupies one compact row when active.
-  if (visible.length > STEP_WINDOW_DEFAULT) height += 30;
-  return height;
+  return (
+    40 +
+    (turn.prompt ? 48 : 0) +
+    (shown.length === 0 ? 44 : shown.length * 58) +
+    (visible.length > STEP_WINDOW_DEFAULT ? 30 : 0)
+  );
 }
 
-/** One absolutely-positioned turn card. A ResizeObserver reports the real
- * card height (including inline-expanded step details) to the feed, which
- * feeds the variable-height layout. */
 function TurnCardSlot({
   turn,
   top,
-  filter,
-  noise,
-  onReveal,
-  locale,
-  expandedSteps,
-  onToggleStep,
-  showAllSteps,
-  onToggleShowAll,
   onMeasure,
   findActive,
+  ...rest
 }: {
   turn: StreamTurn;
   top: number;
@@ -508,43 +562,31 @@ function TurnCardSlot({
   showAllSteps: boolean;
   onToggleShowAll: (turnId: string) => void;
   onMeasure: (id: string, height: number) => void;
-  /** The active find match is in this turn. */
   findActive: boolean;
 }) {
   const slotRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    const element = slotRef.current;
-    if (!element) return;
-    const report = () => onMeasure(turn.id, element.offsetHeight);
+    const el = slotRef.current;
+    if (!el) return;
+    const report = () => onMeasure(turn.id, el.offsetHeight);
     report();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(report);
-    observer.observe(element);
+    observer.observe(el);
     return () => observer.disconnect();
   }, [turn.id, onMeasure]);
 
   return (
-    <div ref={slotRef} className={cx("absolute inset-x-0 rounded-card", findActive && "ring-2 ring-warning/30")} style={{ top }}>
-      <TurnSection
-        turn={turn}
-        filter={filter}
-        noise={noise}
-        onReveal={onReveal}
-        locale={locale}
-        expandedSteps={expandedSteps}
-        onToggleStep={onToggleStep}
-        showAllSteps={showAllSteps}
-        onToggleShowAll={onToggleShowAll}
-      />
+    <div
+      ref={slotRef}
+      className={cx("absolute inset-x-0 rounded-card", findActive && "ring-2 ring-warning/30")}
+      style={{ top }}
+    >
+      <TurnSection turn={turn} {...rest} />
     </div>
   );
 }
 
-/**
- * Sequential step-by-step evaluation feed for an Agent Session:
- * renders every captured turn and action in chronological order with exact
- * durations, category badges, slow/loop flags, and expandable raw details.
- */
 export function SessionStreamView({
   sessionId,
   events,
@@ -562,149 +604,132 @@ export function SessionStreamView({
 }) {
   const { locale } = useLocale();
   const [filter, setFilter] = useState<StreamFilter>("all");
-  // The noise mode is kept per device; the search and revealed folds are
-  // this view's own, so clearing the search restores the mode's view.
-  const [noiseKind, setNoiseKind] = useStoredChoice<ToolNoiseModeKind>("spawn.timeline.noise", TOOL_NOISE_MODES, "show_all");
+  const [noiseKind, setNoiseKind] = useStoredChoice<ToolNoiseModeKind>(
+    "spawn.timeline.noise",
+    TOOL_NOISE_MODES,
+    "show_all",
+  );
   const [query, setQuery] = useState("");
   const [revealed, setRevealed] = useState<ReadonlySet<string>>(() => new Set());
-  const noise = useMemo<NoiseView>(() => ({ mode: { kind: noiseKind }, query, revealed }), [noiseKind, query, revealed]);
-  const reveal = useCallback((ids: readonly string[]) => {
-    setRevealed((current) => new Set([...current, ...ids]));
-  }, []);
+  const noise = useMemo<NoiseView>(
+    () => ({ mode: { kind: noiseKind }, query, revealed }),
+    [noiseKind, query, revealed],
+  );
+  const reveal = useCallback(
+    (ids: readonly string[]) => setRevealed((cur) => new Set([...cur, ...ids])),
+    [],
+  );
   const [sideChat, setSideChat] = useState(SIDE_CHAT_CLOSED);
-  const sideChatDo = useCallback((action: SideChatAction) => setSideChat((s) => sideChatStep(s, action)), []);
-  const hasRunning = executions.some((e) => e.ended_at_ms === null);
-  const now = useNowWhile(hasRunning);
-
+  const sideChatDo = useCallback(
+    (action: SideChatAction) => setSideChat((s) => sideChatStep(s, action)),
+    [],
+  );
+  const now = useNowWhile(executions.some((e) => e.ended_at_ms === null));
   const model = useMemo(
     () => buildSessionStream(events, now, executions, commands, to),
     [events, now, executions, commands, to],
   );
   const s = model.summary;
 
-  // Expanded step details are owned here (keyed by globally unique event
-  // ids) so expanding a step survives the card being virtualized out and
-  // back.
+  const flipSet = (cur: ReadonlySet<string>, id: string) => {
+    const n = new Set(cur);
+    if (!n.delete(id)) n.add(id);
+    return n;
+  };
   const [expandedSteps, setExpandedSteps] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleStep = useCallback((id: string) => {
-    setExpandedSteps((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
-
-  // Per-turn "show all steps" opt-in for the bounded step window (#472);
-  // owned by the feed for the same virtual-unmount survival reason.
+  const toggleStep = useCallback((id: string) => setExpandedSteps((c) => flipSet(c, id)), []);
   const [showAllTurns, setShowAllTurns] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleShowAll = useCallback((turnId: string) => {
-    setShowAllTurns((current) => {
-      const next = new Set(current);
-      if (next.has(turnId)) next.delete(turnId);
-      else next.add(turnId);
-      return next;
-    });
-  }, []);
+  const toggleShowAll = useCallback((id: string) => setShowAllTurns((c) => flipSet(c, id)), []);
 
-  // Stable-key scroll anchor across filter changes, step/turn expansion and
-  // measured-height corrections (#472). The restore effect itself is declared
-  // after `layout` below (its dependency array reads the layout binding).
   const scrollRef = useRef<HTMLDivElement>(null);
   const keyAnchor = useKeyScrollAnchor<string>();
-  const turnKeys = useMemo(() => model.turns.map((turn) => turn.id), [model.turns]);
-
-  // Measured turn-card heights by turn id; unmeasured turns use the
-  // deterministic estimate. The layout stride adds the original 12 px gap
-  // between cards (not after the last one).
+  const turnKeys = useMemo(() => model.turns.map((t) => t.id), [model.turns]);
   const [cardHeights, setCardHeights] = useState<ReadonlyMap<string, number>>(new Map());
   const measureTurn = useCallback((id: string, height: number) => {
-    setCardHeights((current) => {
-      if (current.get(id) === height) return current;
-      const next = new Map(current);
-      next.set(id, height);
-      return next;
-    });
+    setCardHeights((cur) => (cur.get(id) === height ? cur : new Map(cur).set(id, height)));
   }, []);
   const turnHeights = useMemo(
     () =>
-      model.turns.map((turn, index) => {
-        const cardHeight =
-          cardHeights.get(turn.id) ??
-          estimateTurnHeight(turn, filter, noise, showAllTurns.has(turn.id));
-        return cardHeight + (index < model.turns.length - 1 ? TURN_GAP_PX : 0);
-      }),
+      model.turns.map(
+        (t, i) =>
+          (cardHeights.get(t.id) ?? estimateTurnHeight(t, filter, noise, showAllTurns.has(t.id))) +
+          (i < model.turns.length - 1 ? TURN_GAP_PX : 0),
+      ),
     [model.turns, cardHeights, filter, noise, showAllTurns],
   );
   const layout = useMemo(() => VirtualLayout.variable(turnHeights), [turnHeights]);
-
   useLayoutEffect(() => {
     keyAnchor.restore(scrollRef.current, turnKeys, layout);
   }, [keyAnchor, turnKeys, layout]);
 
-  // In-stream find (Cmd/Ctrl+F): matches span every turn, mounted or not.
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findActive, setFindActive] = useState(-1);
   const findInputRef = useRef<HTMLInputElement>(null);
   const priorFocus = useRef<HTMLElement | null>(null);
-  const matches = useMemo(() => findInStream(model.turns, findQuery, filter), [model.turns, findQuery, filter]);
+  const matches = useMemo(
+    () => findInStream(model.turns, findQuery, filter),
+    [model.turns, findQuery, filter],
+  );
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
-  const minimap = useMemo(() => minimapMarks(model.turns, layout.offsets, layout.totalHeight), [model.turns, layout]);
+  const minimap = useMemo(
+    () => minimapMarks(model.turns, layout.offsets, layout.totalHeight),
+    [model.turns, layout],
+  );
   const settleFrame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(settleFrame.current), []);
 
-  // Scroll a turn (or one element in it) into view, re-reading the measured
-  // layout each frame until the position holds, for at most 15 frames.
-  // Without a key the turn's top is aligned to the viewport's top.
-  const settle = useCallback((turnIndex: number, key: string | null, query = "") => {
+  const settle = useCallback((turnIndex: number, key: string | null, q = "") => {
     cancelAnimationFrame(settleFrame.current);
     let frames = 0;
     const tick = () => {
       const scroller = scrollRef.current;
       const content = scroller?.firstElementChild;
       if (!scroller || !content) return;
-      // Tops in scroll-content coordinates; an unmounted turn uses the layout.
       const base = scroller.getBoundingClientRect().top - scroller.scrollTop;
-      const element = key ? scroller.querySelector(`[data-find-key="${CSS.escape(key)}"]`) : null;
-      const rect = element?.getBoundingClientRect();
-      const top = (rect?.top ?? content.getBoundingClientRect().top + layoutRef.current.offsetAt(turnIndex)) - base;
-      const next = centeredScrollTop(top, rect?.height ?? scroller.clientHeight, scroller.clientHeight, scroller.scrollHeight);
+      const el = key ? scroller.querySelector(`[data-find-key="${CSS.escape(key)}"]`) : null;
+      const rect = el?.getBoundingClientRect();
+      const top =
+        (rect?.top ?? content.getBoundingClientRect().top + layoutRef.current.offsetAt(turnIndex)) -
+        base;
+      const next = centeredScrollTop(
+        top,
+        rect?.height ?? scroller.clientHeight,
+        scroller.clientHeight,
+        scroller.scrollHeight,
+      );
       frames += 1;
-      if ((Math.abs(next - scroller.scrollTop) >= 1 || (key && !element)) && frames < 15) {
+      if ((Math.abs(next - scroller.scrollTop) >= 1 || (key && !el)) && frames < 15) {
         scroller.scrollTop = next;
         settleFrame.current = requestAnimationFrame(tick);
-      } else if (element) {
-        paintFind(element, query);
-      }
+      } else if (el) paintFind(el, q);
     };
     settleFrame.current = requestAnimationFrame(tick);
   }, []);
 
   const goToMatch = (index: number) => {
-    const match = matches[index];
+    const m = matches[index];
     setFindActive(index);
-    if (!match) return;
-    if (match.stepId && !revealed.has(match.stepId)) reveal([match.stepId]);
-    if (match.needsShowAll && !showAllTurns.has(match.turnId)) toggleShowAll(match.turnId);
-    settle(match.turnIndex, match.key, findQuery);
+    if (!m) return;
+    if (m.stepId && !revealed.has(m.stepId)) reveal([m.stepId]);
+    if (m.needsShowAll && !showAllTurns.has(m.turnId)) toggleShowAll(m.turnId);
+    settle(m.turnIndex, m.key, findQuery);
   };
   const closeFind = () => {
     setFindOpen(false);
     paintFind(null, "");
-    // Back to where focus was before Cmd/Ctrl+F (a detached node ignores it).
     priorFocus.current?.focus();
   };
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f")
+        return;
       const active = document.activeElement;
       const inFind = active !== null && active === findInputRef.current;
       if (!inFind && keyOwnedBy(active)) return;
-      event.preventDefault();
-      // Remember where focus was BEFORE the bar takes it; Escape returns it.
+      e.preventDefault();
       if (!inFind) priorFocus.current = active instanceof HTMLElement ? active : null;
       setFindOpen(true);
       findInputRef.current?.select();
@@ -712,6 +737,15 @@ export function SessionStreamView({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  const chipBtn = (active: boolean) =>
+    cx(
+      "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
+      FOCUS_RING_INSET,
+      active
+        ? "bg-surface-selected text-foreground shadow-hairline"
+        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -724,25 +758,19 @@ export function SessionStreamView({
         >
           {(
             [
-              ["all", tr(locale, "全部步骤", "All")],
-              ["key", tr(locale, "关键动作", "Key")],
-              ["issues", tr(locale, "异常/慢步骤", "Issues")],
+              ["all", "全部步骤", "All"],
+              ["key", "关键动作", "Key"],
+              ["issues", "异常/慢步骤", "Issues"],
             ] as const
-          ).map(([id, label]) => (
+          ).map(([id, zh, en]) => (
             <button
               key={id}
               type="button"
               onClick={() => setFilter(id)}
               aria-pressed={filter === id}
-              className={cx(
-                "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
-                FOCUS_RING_INSET,
-                filter === id
-                  ? "bg-surface-selected text-foreground shadow-hairline"
-                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-              )}
+              className={chipBtn(filter === id)}
             >
-              {label}
+              {tr(locale, zh, en)}
             </button>
           ))}
         </div>
@@ -760,16 +788,10 @@ export function SessionStreamView({
                 setRevealed(new Set());
               }}
               aria-pressed={noiseKind === id}
-              title={noiseTitle(id, locale)}
-              className={cx(
-                "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
-                FOCUS_RING_INSET,
-                noiseKind === id
-                  ? "bg-surface-selected text-foreground shadow-hairline"
-                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-              )}
+              title={tr(locale, NOISE_META[id].zhTitle, NOISE_META[id].enTitle)}
+              className={chipBtn(noiseKind === id)}
             >
-              {noiseLabel(id, locale)}
+              {tr(locale, NOISE_META[id].zh, NOISE_META[id].en)}
             </button>
           ))}
         </div>
@@ -778,22 +800,29 @@ export function SessionStreamView({
           <input
             type="search"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-label={tr(locale, "查找步骤（展开被隐藏的匹配项）", "Find steps (shows hidden matches)")}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label={tr(
+              locale,
+              "查找步骤（展开被隐藏的匹配项）",
+              "Find steps (shows hidden matches)",
+            )}
             placeholder={tr(locale, "查找", "Find")}
             className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground"
           />
         </label>
         <button
           type="button"
-          // Keep the page's text selection: it seeds the side question.
-          onMouseDown={(event) => event.preventDefault()}
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
-            const selected = window.getSelection()?.toString().trim() ?? "";
-            sideChatDo({ kind: "open", quotedExcerpt: selected === "" ? null : selected });
+            const sel = window.getSelection()?.toString().trim() ?? "";
+            sideChatDo({ kind: "open", quotedExcerpt: sel || null });
           }}
           aria-pressed={sideChat.kind !== "discarded"}
-          title={tr(locale, "选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
+          title={tr(
+            locale,
+            "选中文字后点击即可就选中内容提问",
+            "Select text first to ask about it",
+          )}
           className={cx(
             "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover",
             FOCUS_RING_INSET,
@@ -804,7 +833,6 @@ export function SessionStreamView({
         </button>
       </div>
 
-      {/* One line of counts for the whole session. */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-surface-border bg-inset/40 px-4 py-2 text-micro sm:px-5">
         <span className="tnum text-muted-foreground">
           <strong className="font-semibold text-foreground">{s.totalTurns}</strong>{" "}
@@ -846,167 +874,161 @@ export function SessionStreamView({
       </div>
 
       <div className="relative flex min-h-0 flex-1">
-      {findOpen && (
-        <div
-          role="search"
-          data-stream-find=""
-          className="absolute right-5 top-2 z-30 flex items-center gap-1 rounded-control border border-surface-border bg-surface px-1.5 py-1 shadow-card"
-        >
-          <Search size={12} aria-hidden="true" className="text-muted-foreground" />
-          <input
-            ref={findInputRef}
-            autoFocus
-            value={findQuery}
-            onChange={(event) => {
-              setFindQuery(event.target.value);
-              setFindActive(-1);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") closeFind();
-              if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-              event.preventDefault();
-              goToMatch(stepMatch(findActive, matches.length, event.shiftKey ? -1 : 1));
-            }}
-            aria-label={tr(locale, "在会话流中查找", "Find in stream")}
-            placeholder={tr(locale, "查找全部轮次", "Find in all turns")}
-            className="w-36 bg-transparent text-caption text-foreground outline-none placeholder:text-faint-foreground"
-          />
-          {/* "3/12"; "0/12" before the first Enter. */}
-          <span className="tnum min-w-10 text-right font-mono text-micro text-muted-foreground" aria-live="polite">
-            {`${findActive + 1}/${matches.length}`}
-          </span>
-          <button
-            type="button"
-            aria-label={tr(locale, "关闭查找", "Close find")}
-            onClick={closeFind}
-            className={cx("rounded p-0.5 text-muted-foreground hover:bg-surface-hover", FOCUS_RING_INSET)}
+        {findOpen && (
+          <div
+            role="search"
+            data-stream-find=""
+            className="absolute right-5 top-2 z-30 flex items-center gap-1 rounded-control border border-surface-border bg-surface px-1.5 py-1 shadow-card"
           >
-            <X size={13} />
-          </button>
-        </div>
-      )}
-      <VirtualViewport
-        layout={layout}
-        scrollRef={scrollRef}
-        scrollClassName="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4"
-        contentClassName="mx-auto max-w-[1000px]"
-        onScroll={(event) => keyAnchor.handleScroll(event, turnKeys, layout)}
-        emptyContent={
-          <EmptyState
-            title={tr(locale, "暂无步骤", "No steps yet")}
-            hint={tr(locale, "可切换到「原始事件」查看", "See them in List")}
-          />
-        }
-        renderRow={(index) => {
-          const turn = model.turns[index];
-          if (!turn) return null;
-          return (
-            <TurnCardSlot
-              key={turn.id}
-              turn={turn}
-              top={layout.offsetAt(index)}
-              filter={filter}
-              noise={noise}
-              onReveal={reveal}
-              locale={locale}
-              expandedSteps={expandedSteps}
-              onToggleStep={toggleStep}
-              showAllSteps={showAllTurns.has(turn.id)}
-              onToggleShowAll={toggleShowAll}
-              onMeasure={measureTurn}
-              findActive={findOpen && matches[findActive]?.turnId === turn.id}
+            <Search size={12} aria-hidden="true" className="text-muted-foreground" />
+            <input
+              ref={findInputRef}
+              autoFocus
+              value={findQuery}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                setFindActive(-1);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") closeFind();
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                goToMatch(stepMatch(findActive, matches.length, e.shiftKey ? -1 : 1));
+              }}
+              aria-label={tr(locale, "在会话流中查找", "Find in stream")}
+              placeholder={tr(locale, "查找全部轮次", "Find in all turns")}
+              className="w-36 bg-transparent text-caption text-foreground outline-none placeholder:text-faint-foreground"
             />
-          );
-        }}
-      />
-      {/* A 6px strip of turns sized by their layout height; failed ones red. */}
-      {minimap.length > 1 && (
-        <nav aria-label={tr(locale, "轮次缩略图", "Turn minimap")} className="relative w-1.5 shrink-0 bg-inset">
-          {minimap.map((mark, index) => {
+            <span
+              className="tnum min-w-10 text-right font-mono text-micro text-muted-foreground"
+              aria-live="polite"
+            >{`${findActive + 1}/${matches.length}`}</span>
+            <button
+              type="button"
+              aria-label={tr(locale, "关闭查找", "Close find")}
+              onClick={closeFind}
+              className={cx(
+                "rounded p-0.5 text-muted-foreground hover:bg-surface-hover",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+        <VirtualViewport
+          layout={layout}
+          scrollRef={scrollRef}
+          scrollClassName="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4"
+          contentClassName="mx-auto max-w-[1000px]"
+          onScroll={(e) => keyAnchor.handleScroll(e, turnKeys, layout)}
+          emptyContent={
+            <EmptyState
+              title={tr(locale, "暂无步骤", "No steps yet")}
+              hint={tr(locale, "可切换到「原始事件」查看", "See them in List")}
+            />
+          }
+          renderRow={(index) => {
             const turn = model.turns[index];
-            const title = [
-              tr(locale, `第 ${turn.turnNumber} 轮 · ${turn.steps.length} 步`, `Turn ${turn.turnNumber} · ${turn.steps.length} steps`),
-              mark.failed && tr(locale, `异常（${mark.failedSteps} 步失败）`, `failed (${mark.failedSteps} failed steps)`),
-              turn.prompt?.slice(0, 80),
-            ].filter(Boolean).join(" · ");
-            return (
-              <button
+            return turn ? (
+              <TurnCardSlot
                 key={turn.id}
-                type="button"
-                title={title}
-                aria-label={title}
-                data-minimap-failed={mark.failed || undefined}
-                onClick={() => settle(index, null)}
-                className={cx(
-                  "absolute inset-x-0 border-b border-surface",
-                  mark.failed ? "bg-destructive" : "bg-surface-border hover:bg-info",
-                  FOCUS_RING_INSET,
-                )}
-                style={{ top: `${mark.topPct}%`, height: `max(2px, ${mark.heightPct}%)` }}
+                turn={turn}
+                top={layout.offsetAt(index)}
+                filter={filter}
+                noise={noise}
+                onReveal={reveal}
+                locale={locale}
+                expandedSteps={expandedSteps}
+                onToggleStep={toggleStep}
+                showAllSteps={showAllTurns.has(turn.id)}
+                onToggleShowAll={toggleShowAll}
+                onMeasure={measureTurn}
+                findActive={findOpen && matches[findActive]?.turnId === turn.id}
               />
-            );
-          })}
-        </nav>
-      )}
-      <SelectionToolbar
-        scope={scrollRef}
-        sessionId={sessionId}
-        onAsk={(excerpt) => sideChatDo({ kind: "open", quotedExcerpt: excerpt })}
-      />
-      {sideChat.kind !== "discarded" && (
-        <SideChatPanel
-          sessionId={sessionId}
-          state={sideChat}
-          context={() => sideChatContext(model.turns)}
-          onAnswered={(turn) => sideChatDo({ kind: "answered", turn })}
-          onClose={() => sideChatDo({ kind: "close" })}
+            ) : null;
+          }}
         />
-      )}
+        {minimap.length > 1 && (
+          <nav
+            aria-label={tr(locale, "轮次缩略图", "Turn minimap")}
+            className="relative w-1.5 shrink-0 bg-inset"
+          >
+            {minimap.map((mark, index) => {
+              const turn = model.turns[index];
+              const title = [
+                tr(
+                  locale,
+                  `第 ${turn.turnNumber} 轮 · ${turn.steps.length} 步`,
+                  `Turn ${turn.turnNumber} · ${turn.steps.length} steps`,
+                ),
+                mark.failed &&
+                  tr(
+                    locale,
+                    `异常（${mark.failedSteps} 步失败）`,
+                    `failed (${mark.failedSteps} failed steps)`,
+                  ),
+                turn.prompt?.slice(0, 80),
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <button
+                  key={turn.id}
+                  type="button"
+                  title={title}
+                  aria-label={title}
+                  data-minimap-failed={mark.failed || undefined}
+                  onClick={() => settle(index, null)}
+                  className={cx(
+                    "absolute inset-x-0 border-b border-surface",
+                    mark.failed ? "bg-destructive" : "bg-surface-border hover:bg-info",
+                    FOCUS_RING_INSET,
+                  )}
+                  style={{ top: `${mark.topPct}%`, height: `max(2px, ${mark.heightPct}%)` }}
+                />
+              );
+            })}
+          </nav>
+        )}
+        <SelectionToolbar
+          scope={scrollRef}
+          sessionId={sessionId}
+          onAsk={(excerpt) => sideChatDo({ kind: "open", quotedExcerpt: excerpt })}
+        />
+        {sideChat.kind !== "discarded" && (
+          <SideChatPanel
+            sessionId={sessionId}
+            state={sideChat}
+            context={() => sideChatContext(model.turns)}
+            onAnswered={(turn) => sideChatDo({ kind: "answered", turn })}
+            onClose={() => sideChatDo({ kind: "close" })}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-/** Paint `query`'s occurrences inside the active match (CSS Custom
- * Highlight API: ranges only, no DOM change); null clears. */
 function paintFind(element: Element | null, query: string): void {
   if (typeof CSS === "undefined" || !CSS.highlights) return;
   CSS.highlights.delete("multica-find-active");
   const needle = query.trim().toLowerCase();
-  if (!element || needle === "") return;
+  if (!element || !needle) return;
   const ranges: StaticRange[] = [];
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = node.textContent?.toLowerCase() ?? "";
     for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
-      ranges.push(new StaticRange({ startContainer: node, startOffset: at, endContainer: node, endOffset: at + needle.length }));
+      ranges.push(
+        new StaticRange({
+          startContainer: node,
+          startOffset: at,
+          endContainer: node,
+          endOffset: at + needle.length,
+        }),
+      );
     }
   }
   CSS.highlights.set("multica-find-active", new Highlight(...ranges));
-}
-
-function noiseLabel(kind: ToolNoiseModeKind, locale: Locale): string {
-  switch (kind) {
-    case "show_all":
-      return tr(locale, "全部显示", "Show all");
-    case "hide_successful":
-      return tr(locale, "隐藏成功", "Hide successful");
-    case "hide_all":
-      return tr(locale, "隐藏工具", "Hide tools");
-    case "zen":
-      return tr(locale, "禅模式", "Zen");
-  }
-}
-
-function noiseTitle(kind: ToolNoiseModeKind, locale: Locale): string {
-  switch (kind) {
-    case "show_all":
-      return tr(locale, "显示全部工具调用", "Every tool call");
-    case "hide_successful":
-      return tr(locale, "成功的工具调用折叠；运行中、失败、审批与升级始终显示", "Fold successful tool calls; running, failed, approvals and escalations stay");
-    case "hide_all":
-      return tr(locale, "隐藏工具过程，保留思考、状态与异常", "Hide tool steps; keep thinking, status and failures");
-    case "zen":
-      return tr(locale, "仅保留指令、答复与需要人工的异常", "Only instructions, answers and what needs a person");
-  }
 }

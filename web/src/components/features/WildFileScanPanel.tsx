@@ -1,6 +1,13 @@
-import { AlertTriangle, CheckCircle2, ChevronRight, Link2, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
-import { useMemo, useState } from "react";
-import type { ReactNode } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  Link2,
+  Lock,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import {
   canSubmitWildFileAssociation,
@@ -16,20 +23,20 @@ import {
 } from "../../featureCoverage";
 import { Card, CardHeader, FOCUS_RING, StartTruncatedPath, cx, tr, useLocale } from "../ui";
 
-interface WildFileScanPanelProps {
+export function WildFileScanPanel({
+  data,
+  actionError,
+  actionNotice,
+  onAssociate,
+}: {
   data: FeatureCoverageResponse;
   actionError: string | null;
   actionNotice: string | null;
   onAssociate: (path: string, featureIds: string[]) => Promise<void>;
-}
-
-/** File coverage: one line of counts, then only what needs a look —
- * unassociated ("wild") files to link, stale references, consistency
- * issues — and the exclusions folded away. */
-export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate }: WildFileScanPanelProps) {
+}) {
   const { locale } = useLocale();
   const { report, features } = data;
-  const counts = report.counts;
+  const { counts } = report;
   const clean = isScanClean(report);
   const consistencyIssues = consistencyIssueCount(report.consistency);
   const readOnlyNotice = registryReadOnlyNotice(data);
@@ -112,17 +119,22 @@ export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate
             meta={<span className="tnum">{report.stale_references.length}</span>}
           />
           <ul className="divide-y divide-surface-border">
-            {report.stale_references.map((stale) => (
-              <li key={stale.path} className="space-y-1 px-4 py-2.5">
-                <StartTruncatedPath path={stale.path} className="font-mono text-label font-medium text-destructive" />
+            {report.stale_references.map((s) => (
+              <li key={s.path} className="space-y-1 px-4 py-2.5">
+                <StartTruncatedPath
+                  path={s.path}
+                  className="font-mono text-label font-medium text-destructive"
+                />
                 <p className="text-micro text-muted-foreground">
                   {tr(locale, "引用方：", "Named by: ")}
-                  <span className="font-mono text-foreground">{stale.referencing_features.join(", ")}</span>
+                  <span className="font-mono text-foreground">
+                    {s.referencing_features.join(", ")}
+                  </span>
                 </p>
-                {stale.rename_candidates.length > 0 && (
+                {s.rename_candidates.length > 0 && (
                   <p className="text-micro text-faint-foreground">
                     {tr(locale, "可能的新路径：", "Possibly renamed to: ")}
-                    <span className="font-mono">{stale.rename_candidates.join(", ")}</span>
+                    <span className="font-mono">{s.rename_candidates.join(", ")}</span>
                   </p>
                 )}
               </li>
@@ -168,17 +180,23 @@ export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate
         {report.excluded_files.length > 0 && (
           <ul className="space-y-1">
             {report.excluded_files.map((item) => (
-              <li key={`${item.rule_id}:${item.path}`} className="flex flex-wrap items-baseline gap-x-2 text-micro">
-                <StartTruncatedPath path={item.path} className="max-w-full font-mono text-foreground" />
+              <li
+                key={`${item.rule_id}:${item.path}`}
+                className="flex flex-wrap items-baseline gap-x-2 text-micro"
+              >
+                <StartTruncatedPath
+                  path={item.path}
+                  className="max-w-full font-mono text-foreground"
+                />
                 <span className="text-faint-foreground">{item.reason}</span>
               </li>
             ))}
           </ul>
         )}
         <ul className="grid grid-cols-1 gap-1 md:grid-cols-2">
-          {report.boundary.exclusions.map((rule) => (
-            <li key={rule.id} className="text-micro text-muted-foreground">
-              <span className="font-mono text-foreground">{rule.pattern}</span> — {rule.reason}
+          {report.boundary.exclusions.map((r) => (
+            <li key={r.id} className="text-micro text-muted-foreground">
+              <span className="font-mono text-foreground">{r.pattern}</span> — {r.reason}
             </li>
           ))}
         </ul>
@@ -187,8 +205,15 @@ export function WildFileScanPanel({ data, actionError, actionNotice, onAssociate
   );
 }
 
-/** A folded card: its title and one line of counts, the rest on the ask. */
-function Disclosure({ title, meta, children }: { title: string; meta: string; children: ReactNode }) {
+function Disclosure({
+  title,
+  meta,
+  children,
+}: {
+  title: string;
+  meta: string;
+  children: ReactNode;
+}) {
   return (
     <details className="group rounded-card bg-surface shadow-card">
       <summary
@@ -197,7 +222,11 @@ function Disclosure({ title, meta, children }: { title: string; meta: string; ch
           FOCUS_RING,
         )}
       >
-        <ChevronRight size={13} aria-hidden="true" className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90" />
+        <ChevronRight
+          size={13}
+          aria-hidden="true"
+          className="shrink-0 text-faint-foreground transition-transform group-open:rotate-90"
+        />
         <span className="text-label font-medium text-foreground">{title}</span>
         <span className="tnum ml-auto text-caption text-faint-foreground">{meta}</span>
       </summary>
@@ -223,20 +252,19 @@ function WildFileRow({
   const [saving, setSaving] = useState(false);
 
   const toggle = (fid: string) => setSelected((prev) => toggleWildFileSelection(prev, fid));
-
   const filteredFeatures = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return features;
-    return features.filter(
-      (f) =>
-        f.id.toLowerCase().includes(q) ||
-        f.title.toLowerCase().includes(q) ||
-        f.summary.toLowerCase().includes(q),
-    );
+    return q
+      ? features.filter(
+          (f) =>
+            f.id.toLowerCase().includes(q) ||
+            f.title.toLowerCase().includes(q) ||
+            f.summary.toLowerCase().includes(q),
+        )
+      : features;
   }, [features, filter]);
 
   const canSubmit = canSubmitWildFileAssociation(selected, saving, registryWritable);
-
   const submit = async () => {
     if (!canSubmit) return;
     setSaving(true);
@@ -250,22 +278,31 @@ function WildFileRow({
   return (
     <div className="space-y-2 px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
-        <StartTruncatedPath path={finding.path} className="max-w-full font-mono text-label font-semibold text-foreground" />
+        <StartTruncatedPath
+          path={finding.path}
+          className="max-w-full font-mono text-label font-semibold text-foreground"
+        />
         <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
           {finding.tracked ? "git-tracked" : "untracked"}
         </span>
-        <span className="tnum text-micro text-faint-foreground">{formatBytes(finding.size_bytes)}</span>
+        <span className="tnum text-micro text-faint-foreground">
+          {formatBytes(finding.size_bytes)}
+        </span>
       </div>
       <p className="text-caption text-muted-foreground">{finding.reason}</p>
       {finding.evidence.length > 0 && (
-        <p className="break-all font-mono text-micro text-faint-foreground">{finding.evidence.join(" · ")}</p>
+        <p className="break-all font-mono text-micro text-faint-foreground">
+          {finding.evidence.join(" · ")}
+        </p>
       )}
 
       {!registryWritable ? (
         finding.suggested_features.length > 0 && (
           <p className="text-micro text-muted-foreground">
             {tr(locale, "建议关联：", "Suggested: ")}
-            <span className="font-mono text-foreground">{finding.suggested_features.join(", ")}</span>
+            <span className="font-mono text-foreground">
+              {finding.suggested_features.join(", ")}
+            </span>
           </p>
         )
       ) : (
@@ -296,15 +333,22 @@ function WildFileRow({
               })}
             </div>
           )}
-
           <div className="flex flex-col gap-2 rounded-control border border-surface-border bg-page-canvas p-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="search"
                 value={filter}
-                onChange={(event) => setFilter(event.target.value)}
-                placeholder={tr(locale, "筛选要关联的能力（可多选）…", "Filter features to link (many allowed)…")}
-                aria-label={tr(locale, `为 ${finding.path} 筛选能力`, `Filter features for ${finding.path}`)}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder={tr(
+                  locale,
+                  "筛选要关联的能力（可多选）…",
+                  "Filter features to link (many allowed)…",
+                )}
+                aria-label={tr(
+                  locale,
+                  `为 ${finding.path} 筛选能力`,
+                  `Filter features for ${finding.path}`,
+                )}
                 className={cx(
                   "h-7 min-w-0 flex-1 basis-48 rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground placeholder:text-faint-foreground",
                   FOCUS_RING,
@@ -315,27 +359,32 @@ function WildFileRow({
                 disabled={!canSubmit}
                 onClick={() => void submit()}
                 className={cx(
-                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-foreground px-2.5 text-caption font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-40",
+                  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-foreground px-2.5 " +
+                    "text-caption font-medium text-background transition-opacity hover:opacity-90 " +
+                    "disabled:opacity-40",
                   FOCUS_RING,
                 )}
               >
                 <Link2 size={12} aria-hidden="true" />
                 {saving
                   ? tr(locale, "关联中…", "Linking…")
-                  : tr(locale, `关联所选（${selected.length}）`, `Link selected (${selected.length})`)}
+                  : tr(
+                      locale,
+                      `关联所选（${selected.length}）`,
+                      `Link selected (${selected.length})`,
+                    )}
               </button>
             </div>
-
             <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto pt-0.5">
-              {filteredFeatures.map((feature) => {
-                const checked = selected.includes(feature.id);
+              {filteredFeatures.map((f) => {
+                const checked = selected.includes(f.id);
                 return (
                   <button
-                    key={feature.id}
+                    key={f.id}
                     type="button"
-                    onClick={() => toggle(feature.id)}
+                    onClick={() => toggle(f.id)}
                     aria-pressed={checked}
-                    title={`${feature.title} — ${feature.summary}`}
+                    title={`${f.title} — ${f.summary}`}
                     className={cx(
                       "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro transition-colors",
                       FOCUS_RING,
@@ -345,7 +394,7 @@ function WildFileRow({
                     )}
                   >
                     <span>{checked ? "✓" : "+"}</span>
-                    <span className="font-mono">{feature.id}</span>
+                    <span className="font-mono">{f.id}</span>
                   </button>
                 );
               })}

@@ -1,4 +1,13 @@
-import { Check, ChevronDown, ChevronRight, Clock, Layers, Lock, OctagonAlert, RefreshCw } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Layers,
+  Lock,
+  OctagonAlert,
+  RefreshCw,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { apiHeaders } from "../../api";
@@ -17,15 +26,6 @@ import {
   type TaskEpisode,
 } from "../../episodes.ts";
 import { fetchGrading, peekGrading } from "../../gradingApi";
-import type {
-  GradingCatalog,
-  GradingPreset,
-  ResourceRoutingCatalog,
-  RoutingPolicyId,
-  SkillGrade,
-  TopDownTierGroup,
-  TopDownTierId,
-} from "../../grading.ts";
 import {
   ROUTING_POLICIES,
   formatBpsPercent,
@@ -34,6 +34,13 @@ import {
   groupByTopDownTier,
   presetEngineModelLabel,
   presetStateTone,
+  type GradingCatalog,
+  type GradingPreset,
+  type ResourceRoutingCatalog,
+  type RoutingPolicyId,
+  type SkillGrade,
+  type TopDownTierGroup,
+  type TopDownTierId,
 } from "../../grading.ts";
 import type { Locale } from "../../i18n.ts";
 import { hashFor } from "../../navigation.ts";
@@ -43,76 +50,102 @@ import { SystemFrictionPanel } from "../scorecard/SystemFriction";
 import { hasSystemFriction } from "../../systemFriction.ts";
 
 const POLL_MS = 10_000;
-/** Episodes shown before "show all". */
 const EPISODE_PREVIEW = 5;
 
-/** Each tier's name and one-line role. Which models fill a tier is read from
- * the catalog the backend returns, never written here. */
-function tierCopy(locale: Locale, id: TopDownTierId): { name: string; role: string } {
-  switch (id) {
-    case "t3":
-      return {
-        name: tr(locale, "T3 · 顶层决策", "T3 · Top decision"),
-        role: tr(locale, "架构、安全、凭据、迁移，以及 L2 返工的最终兜底", "Architecture, security, credentials, migrations; final fallback for L2 rework"),
-      };
-    case "t2":
-      return {
-        name: tr(locale, "T2 · 主线执行", "T2 · Mainline"),
-        role: tr(locale, "默认执行与监督；T1 未启用时承接 L1 任务", "Default execution and supervision; takes L1 work when T1 is off"),
-      };
-    case "t1":
-      return {
-        name: tr(locale, "T1 · 机械分流", "T1 · Mechanical offload"),
-        role: tr(locale, "可选，仅限确定性低风险工作；首次被拒即升到 T2", "Opt-in, deterministic low-risk work only; steps up to T2 on first rejection"),
-      };
-    case "ungraded":
-      return {
-        name: tr(locale, "未评级", "Ungraded"),
-        role: tr(locale, "已注册但尚无评级的预设", "Registered presets without a grade yet"),
-      };
-  }
-}
+const TIER_COPY: Record<
+  TopDownTierId,
+  { zhName: string; enName: string; zhRole: string; enRole: string }
+> = {
+  t3: {
+    zhName: "T3 · 顶层决策",
+    enName: "T3 · Top decision",
+    zhRole: "架构、安全、凭据、迁移，以及 L2 返工的最终兜底",
+    enRole: "Architecture, security, credentials, migrations; final fallback for L2 rework",
+  },
+  t2: {
+    zhName: "T2 · 主线执行",
+    enName: "T2 · Mainline",
+    zhRole: "默认执行与监督；T1 未启用时承接 L1 任务",
+    enRole: "Default execution and supervision; takes L1 work when T1 is off",
+  },
+  t1: {
+    zhName: "T1 · 机械分流",
+    enName: "T1 · Mechanical offload",
+    zhRole: "可选，仅限确定性低风险工作；首次被拒即升到 T2",
+    enRole: "Opt-in, deterministic low-risk work only; steps up to T2 on first rejection",
+  },
+  ungraded: {
+    zhName: "未评级",
+    enName: "Ungraded",
+    zhRole: "已注册但尚无评级的预设",
+    enRole: "Registered presets without a grade yet",
+  },
+};
+const OUTCOME_LABELS: Record<EpisodeOutcome, [string, string]> = {
+  landed: ["已落地", "landed"],
+  accepted: ["已通过", "accepted"],
+  rejected: ["被拒", "rejected"],
+  aborted: ["已中止", "aborted"],
+  over_budget: ["超预算", "over budget"],
+  cancelled: ["已取消", "cancelled"],
+  in_flight: ["执行中", "in flight"],
+};
+const PRESET_STATE_LABELS: Record<GradingPreset["state"], [string, string]> = {
+  active: ["启用", "active"],
+  demoted: ["降级", "demoted"],
+  disabled: ["停用", "disabled"],
+  unexamined: ["未考核", "unexamined"],
+  unknown: ["未知", "unknown"],
+};
+const POLICY_LABELS: Record<RoutingPolicyId, [string, string]> = {
+  auto: ["自动", "Auto"],
+  "subscription-first": ["订阅优先", "Subscription-first"],
+  "quality-first": ["质量优先", "Quality-first"],
+  "speed-first": ["速度优先", "Speed-first"],
+};
+const BILLING_LABELS = {
+  subscription: ["订阅额度", "Subscription"],
+  pay_per_use: ["按量付费", "Pay-per-use"],
+  paid_overflow: ["付费溢出", "Paid overflow"],
+} as const;
+const QUOTA_LABELS = {
+  fresh: ["额度新鲜", "Quota fresh"],
+  unknown: ["额度未知/过期", "Quota unknown"],
+  exhausted: ["额度耗尽", "Quota exhausted"],
+} as const;
 
-function outcomeLabel(locale: Locale, outcome: EpisodeOutcome): string {
-  switch (outcome) {
-    case "landed":
-      return tr(locale, "已落地", "landed");
-    case "accepted":
-      return tr(locale, "已通过", "accepted");
-    case "rejected":
-      return tr(locale, "被拒", "rejected");
-    case "aborted":
-      return tr(locale, "已中止", "aborted");
-    case "over_budget":
-      return tr(locale, "超预算", "over budget");
-    case "cancelled":
-      return tr(locale, "已取消", "cancelled");
-    case "in_flight":
-      return tr(locale, "执行中", "in flight");
-  }
-}
+const labelOf = <K extends string>(
+  locale: Locale,
+  table: Record<K, readonly [string, string]>,
+  key: K,
+) => tr(locale, table[key][0], table[key][1]);
+const formatQuantiles = (
+  q: { p50_secs: number; p90_secs: number; p95_secs: number } | null,
+): string => (q ? `p50 ${q.p50_secs}s · p90 ${q.p90_secs}s · p95 ${q.p95_secs}s` : "—");
 
-/** Read the catalog ahead of a click (routePrefetch.ts). */
 export async function warmGrading(): Promise<void> {
   await fetchGrading(new AbortController().signal);
 }
 
-/**
- * Read-only grading page backed by `GET /api/grading` and `GET /api/episodes`:
- * one hierarchical view of the top-down tiers and the presets in each (with
- * their replayed track record), then the episode replay below.
- */
-export function GradingView({ initialMissionId = null }: { initialMissionId?: number | null } = {}) {
+export function GradingView({
+  initialMissionId = null,
+}: { initialMissionId?: number | null } = {}) {
   const { locale } = useLocale();
-  const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, { initial: peekGrading });
+  const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, {
+    initial: peekGrading,
+  });
   const episodes = useOptionalEpisodesState();
   const data = grading.data;
-  const routableCount = data?.presets.filter((preset) => preset.routing_grade !== null).length ?? 0;
+  const routableCount = data?.presets.filter((p) => p.routing_grade !== null).length ?? 0;
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
-        title={<h1 className="truncate text-body font-semibold text-foreground">{tr(locale, "评级", "Agent grading")}</h1>}
+        title={
+          <h1 className="truncate text-body font-semibold text-foreground">
+            {tr(locale, "评级", "Agent grading")}
+          </h1>
+        }
       >
         <LiveStatus
           error={grading.error}
@@ -132,15 +165,17 @@ export function GradingView({ initialMissionId = null }: { initialMissionId?: nu
         <div className="grid flex-1 place-items-center">
           <p className="text-caption text-faint-foreground">
             {grading.error
-              ? tr(locale, `无法连接评级接口：${grading.error}`, `Could not reach the grading API: ${grading.error}`)
+              ? tr(
+                  locale,
+                  `无法连接评级接口：${grading.error}`,
+                  `Could not reach the grading API: ${grading.error}`,
+                )
               : tr(locale, "正在加载评级目录…", "Loading grading catalog…")}
           </p>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1400px] flex-col gap-5 p-4 sm:p-6">
-            {/* The system's own book (objective 680): what the system cost,
-                kept out of every preset's grade and calibration window. */}
             {hasSystemFriction(data.systemFriction) && (
               <Card>
                 <div className="px-4 py-3">
@@ -150,7 +185,11 @@ export function GradingView({ initialMissionId = null }: { initialMissionId?: nu
             )}
             {data.resourceRouting && <ResourceRoutingSection routing={data.resourceRouting} />}
             <TierHierarchy catalog={data} episodes={episodes.data} />
-            <EpisodesTimelineSection data={episodes.data} error={episodes.error} initialMissionId={initialMissionId} />
+            <EpisodesTimelineSection
+              data={episodes.data}
+              error={episodes.error}
+              initialMissionId={initialMissionId}
+            />
           </div>
         </div>
       )}
@@ -158,9 +197,13 @@ export function GradingView({ initialMissionId = null }: { initialMissionId?: nu
   );
 }
 
-/** The three-tier model told once: each tier as a header with its presets
- * nested beneath, every preset carrying its replayed track record. */
-function TierHierarchy({ catalog, episodes }: { catalog: GradingCatalog; episodes: EpisodesResponse | null }) {
+function TierHierarchy({
+  catalog,
+  episodes,
+}: {
+  catalog: GradingCatalog;
+  episodes: EpisodesResponse | null;
+}) {
   const { locale } = useLocale();
   const groups = groupByTopDownTier(catalog.presets);
   const stats = episodes ? episodeStatsByPreset(episodes.episodes) : null;
@@ -172,11 +215,14 @@ function TierHierarchy({ catalog, episodes }: { catalog: GradingCatalog; episode
         title={<span>{tr(locale, "分级与预设", "Tiers & presets")}</span>}
         meta={
           <span className="min-w-0 text-caption text-muted-foreground">
-            {tr(locale, "任务按难度路由到对应层级，返工时逐级上升", "Tasks route by difficulty; rework steps up a tier")}
+            {tr(
+              locale,
+              "任务按难度路由到对应层级，返工时逐级上升",
+              "Tasks route by difficulty; rework steps up a tier",
+            )}
           </span>
         }
       />
-
       {catalog.presets.length === 0 ? (
         <EmptyState
           icon={<Layers size={20} />}
@@ -193,18 +239,17 @@ function TierHierarchy({ catalog, episodes }: { catalog: GradingCatalog; episode
         />
       ) : (
         <div className="divide-y divide-surface-border">
-          {groups.map((group) => (
-            <TierBlock key={group.id} group={group} stats={stats} />
+          {groups.map((g) => (
+            <TierBlock key={g.id} group={g} stats={stats} />
           ))}
         </div>
       )}
-
       {catalog.profiles.length > 0 && (
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border px-4 py-2 text-micro text-faint-foreground">
           <span>{tr(locale, "执行配置", "Execution profiles")}</span>
-          {catalog.profiles.map((profile) => (
-            <Badge key={profile} tone="neutral">
-              <span className="font-mono">{profile}</span>
+          {catalog.profiles.map((p) => (
+            <Badge key={p} tone="neutral">
+              <span className="font-mono">{p}</span>
             </Badge>
           ))}
         </div>
@@ -213,28 +258,42 @@ function TierHierarchy({ catalog, episodes }: { catalog: GradingCatalog; episode
   );
 }
 
-function TierBlock({ group, stats }: { group: TopDownTierGroup; stats: Map<string, PresetEpisodeStats> | null }) {
+function TierBlock({
+  group,
+  stats,
+}: {
+  group: TopDownTierGroup;
+  stats: Map<string, PresetEpisodeStats> | null;
+}) {
   const { locale } = useLocale();
-  const copy = tierCopy(locale, group.id);
-  const active = group.presets.filter((preset) => preset.state === "active").length;
-
+  const copy = TIER_COPY[group.id];
+  const active = group.presets.filter((p) => p.state === "active").length;
   return (
     <section className="min-w-0">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2.5">
         {group.grade && <Badge tone={gradeTone(group.grade)}>{group.grade}</Badge>}
-        <h3 className="text-label font-semibold text-foreground">{copy.name}</h3>
-        <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">{copy.role}</span>
+        <h3 className="text-label font-semibold text-foreground">
+          {tr(locale, copy.zhName, copy.enName)}
+        </h3>
+        <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">
+          {tr(locale, copy.zhRole, copy.enRole)}
+        </span>
         <span className="tnum text-micro text-faint-foreground">
-          {tr(locale, `${active}/${group.presets.length} 启用`, `${active}/${group.presets.length} active`)}
+          {tr(
+            locale,
+            `${active}/${group.presets.length} 启用`,
+            `${active}/${group.presets.length} active`,
+          )}
         </span>
       </div>
-
       {group.presets.length === 0 ? (
         <p className="px-4 py-2.5 text-caption text-faint-foreground">
           {group.id === "t1" ? (
             <>
               {tr(locale, "未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}
-              <code className="font-mono select-all">spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;</code>
+              <code className="font-mono select-all">
+                spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;
+              </code>
               {tr(locale, "。启用前 L1 任务由 T2 承接。", ". Until then L1 tasks run on T2.")}
             </>
           ) : (
@@ -243,8 +302,13 @@ function TierBlock({ group, stats }: { group: TopDownTierGroup; stats: Map<strin
         </p>
       ) : (
         <ul className="divide-y divide-surface-border">
-          {group.presets.map((preset) => (
-            <PresetRow key={preset.preset_id} preset={preset} stats={stats?.get(preset.preset_id) ?? null} statsLoaded={stats !== null} />
+          {group.presets.map((p) => (
+            <PresetRow
+              key={p.preset_id}
+              preset={p}
+              stats={stats?.get(p.preset_id) ?? null}
+              statsLoaded={stats !== null}
+            />
           ))}
         </ul>
       )}
@@ -263,22 +327,50 @@ function PresetRow({
 }) {
   const { locale } = useLocale();
   const grades = [
-    preset.calibrated_grade && tr(locale, `校准 ${preset.calibrated_grade}`, `calibrated ${preset.calibrated_grade}`),
-    preset.onboarded_grade && tr(locale, `入职 ${preset.onboarded_grade}`, `onboarded ${preset.onboarded_grade}`),
+    preset.calibrated_grade &&
+      tr(locale, `校准 ${preset.calibrated_grade}`, `calibrated ${preset.calibrated_grade}`),
+    preset.onboarded_grade &&
+      tr(locale, `入职 ${preset.onboarded_grade}`, `onboarded ${preset.onboarded_grade}`),
   ].filter(Boolean);
+  const statItems = stats
+    ? [
+        { label: tr(locale, "回放", "Episodes"), value: String(stats.total), warn: false },
+        {
+          label: tr(locale, "落地率", "Landed"),
+          value: stats.closed > 0 ? `${Math.round((stats.landed / stats.closed) * 100)}%` : "—",
+          warn: false,
+        },
+        { label: tr(locale, "执行中", "In flight"), value: String(stats.inFlight), warn: false },
+        {
+          label: tr(locale, "返工", "Rework"),
+          value: String(stats.rework),
+          warn: stats.rework > 0,
+        },
+      ]
+    : null;
 
   return (
     <li className="flex min-w-0 flex-col gap-2 px-4 py-3.5 md:flex-row md:items-center md:gap-6">
       <div className="min-w-0 flex-1 space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground">{preset.preset_id}</span>
-          <Badge tone={presetStateTone(preset.state)}>{presetStateLabel(locale, preset.state)}</Badge>
-          {preset.routing_grade === null && <Badge tone="neutral">{tr(locale, "不参与路由", "not routed")}</Badge>}
+          <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground">
+            {preset.preset_id}
+          </span>
+          <Badge tone={presetStateTone(preset.state)}>
+            {labelOf(locale, PRESET_STATE_LABELS, preset.state)}
+          </Badge>
+          {preset.routing_grade === null && (
+            <Badge tone="neutral">{tr(locale, "不参与路由", "not routed")}</Badge>
+          )}
           {preset.locked_grade && (
             <Badge
               tone="info"
               icon={<Lock size={11} />}
-              title={tr(locale, `评级锁定在 ${preset.locked_grade}，校准不会改动`, `Grade locked at ${preset.locked_grade}; calibration leaves it alone`)}
+              title={tr(
+                locale,
+                `评级锁定在 ${preset.locked_grade}，校准不会改动`,
+                `Grade locked at ${preset.locked_grade}; calibration leaves it alone`,
+              )}
             >
               {tr(locale, `锁定 ${preset.locked_grade}`, `locked ${preset.locked_grade}`)}
             </Badge>
@@ -287,7 +379,11 @@ function PresetRow({
             <Badge
               tone="warning"
               icon={<RefreshCw size={11} />}
-              title={tr(locale, "启用 SPAWN_GRADING_REPROBE_SECS 时将重新探测", "Due a re-probe when SPAWN_GRADING_REPROBE_SECS is enabled")}
+              title={tr(
+                locale,
+                "启用 SPAWN_GRADING_REPROBE_SECS 时将重新探测",
+                "Due a re-probe when SPAWN_GRADING_REPROBE_SECS is enabled",
+              )}
             >
               {tr(locale, "待重测", "re-probe due")}
             </Badge>
@@ -299,9 +395,13 @@ function PresetRow({
           </span>
           <span aria-hidden="true">·</span>
           <span className="font-mono">{preset.profile}</span>
-          {preset.label_only && <span className="text-faint-foreground">{tr(locale, "仅标签", "label-only")}</span>}
+          {preset.label_only && (
+            <span className="text-faint-foreground">{tr(locale, "仅标签", "label-only")}</span>
+          )}
           <span aria-hidden="true">·</span>
-          <span className="tnum">{tr(locale, `成本档 ${preset.cost_rank}`, `cost rank ${preset.cost_rank}`)}</span>
+          <span className="tnum">
+            {tr(locale, `成本档 ${preset.cost_rank}`, `cost rank ${preset.cost_rank}`)}
+          </span>
           {grades.length > 0 && (
             <>
               <span aria-hidden="true">·</span>
@@ -311,51 +411,30 @@ function PresetRow({
         </div>
       </div>
 
-      <PresetStats stats={stats} loaded={statsLoaded} />
+      {statsLoaded &&
+        (statItems ? (
+          <dl className="grid shrink-0 grid-cols-4 gap-4 text-right md:w-80">
+            {statItems.map((s) => (
+              <div key={s.label} className="min-w-0">
+                <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
+                <dd
+                  className={
+                    s.warn
+                      ? "tnum text-body font-semibold text-warning"
+                      : "tnum text-body font-semibold text-foreground"
+                  }
+                >
+                  {s.value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        ) : (
+          <span className="shrink-0 text-micro text-faint-foreground">
+            {tr(locale, "暂无回放", "No episodes yet")}
+          </span>
+        ))}
     </li>
-  );
-}
-
-function presetStateLabel(locale: Locale, state: GradingPreset["state"]): string {
-  switch (state) {
-    case "active":
-      return tr(locale, "启用", "active");
-    case "demoted":
-      return tr(locale, "降级", "demoted");
-    case "disabled":
-      return tr(locale, "停用", "disabled");
-    case "unexamined":
-      return tr(locale, "未考核", "unexamined");
-    case "unknown":
-      return tr(locale, "未知", "unknown");
-  }
-}
-
-/** A preset's replayed track record in one line: episodes, landing rate over
- * closed episodes, in flight, rework. */
-function PresetStats({ stats, loaded }: { stats: PresetEpisodeStats | null; loaded: boolean }) {
-  const { locale } = useLocale();
-  if (!loaded) return null;
-  if (!stats) {
-    return <span className="shrink-0 text-micro text-faint-foreground">{tr(locale, "暂无回放", "No episodes yet")}</span>;
-  }
-  const rate = stats.closed > 0 ? `${Math.round((stats.landed / stats.closed) * 100)}%` : "—";
-  return (
-    <dl className="grid shrink-0 grid-cols-4 gap-4 text-right md:w-80">
-      <PresetStat label={tr(locale, "回放", "Episodes")} value={String(stats.total)} />
-      <PresetStat label={tr(locale, "落地率", "Landed")} value={rate} />
-      <PresetStat label={tr(locale, "执行中", "In flight")} value={String(stats.inFlight)} />
-      <PresetStat label={tr(locale, "返工", "Rework")} value={String(stats.rework)} warn={stats.rework > 0} />
-    </dl>
-  );
-}
-
-function PresetStat({ label, value, warn = false }: { label: string; value: string; warn?: boolean }) {
-  return (
-    <div className="min-w-0">
-      <dt className="truncate text-micro text-faint-foreground">{label}</dt>
-      <dd className={warn ? "tnum text-body font-semibold text-warning" : "tnum text-body font-semibold text-foreground"}>{value}</dd>
-    </div>
   );
 }
 
@@ -363,44 +442,33 @@ function useOptionalEpisodesState() {
   const [data, setData] = useState<EpisodesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const etagRef = useRef<string | null>(null);
-
   useEffect(() => {
     let cancelled = false;
-    let activeController: AbortController | null = null;
-
+    let active: AbortController | null = null;
     const load = async () => {
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-      const result = await fetchOptionalEpisodes({
-        signal: controller.signal,
+      active?.abort();
+      const ctrl = new AbortController();
+      active = ctrl;
+      const res = await fetchOptionalEpisodes({
+        signal: ctrl.signal,
         headers: apiHeaders(),
         etag: etagRef.current,
       });
-      if (cancelled || controller.signal.aborted) return;
-      if (result.ok) {
-        etagRef.current = result.etag;
+      if (cancelled || ctrl.signal.aborted) return;
+      if (res.ok) {
+        etagRef.current = res.etag;
         setError(null);
-        if (!result.notModified) {
-          setData(result.data);
-        }
-      } else {
-        setError(result.error);
-      }
+        if (!res.notModified) setData(res.data);
+      } else setError(res.error);
     };
-
     void load();
-    const timer = setInterval(() => {
-      void load();
-    }, POLL_MS);
-
+    const timer = setInterval(() => void load(), POLL_MS);
     return () => {
       cancelled = true;
-      activeController?.abort();
+      active?.abort();
       clearInterval(timer);
     };
   }, []);
-
   return { data, error };
 }
 
@@ -478,16 +546,28 @@ function EpisodesTimelineSection({
                 {tr(locale, `已通过 ${data.summary.accepted}`, `accepted ${data.summary.accepted}`)}
               </Badge>
               <Badge tone="info">
-                {tr(locale, `执行中 ${data.summary.in_flight}`, `in flight ${data.summary.in_flight}`)}
+                {tr(
+                  locale,
+                  `执行中 ${data.summary.in_flight}`,
+                  `in flight ${data.summary.in_flight}`,
+                )}
               </Badge>
               {data.summary.total_rework > 0 && (
                 <Badge tone="warning">
-                  {tr(locale, `返工 ${data.summary.total_rework}`, `rework ${data.summary.total_rework}`)}
+                  {tr(
+                    locale,
+                    `返工 ${data.summary.total_rework}`,
+                    `rework ${data.summary.total_rework}`,
+                  )}
                 </Badge>
               )}
               {data.summary.total_reroutes > 0 && (
                 <Badge tone="neutral">
-                  {tr(locale, `重路由 ${data.summary.total_reroutes}`, `reroutes ${data.summary.total_reroutes}`)}
+                  {tr(
+                    locale,
+                    `重路由 ${data.summary.total_reroutes}`,
+                    `reroutes ${data.summary.total_reroutes}`,
+                  )}
                 </Badge>
               )}
             </div>
@@ -509,7 +589,6 @@ function EpisodesTimelineSection({
                   ))}
                 </select>
               </label>
-
               <label className="flex items-center gap-1.5 text-muted-foreground">
                 <span>{tr(locale, "结果", "Outcome")}</span>
                 <select
@@ -521,14 +600,17 @@ function EpisodesTimelineSection({
                   <option value="all">{tr(locale, "全部", "All")}</option>
                   {EPISODE_OUTCOMES.map((out) => (
                     <option key={out} value={out}>
-                      {outcomeLabel(locale, out)}
+                      {labelOf(locale, OUTCOME_LABELS, out)}
                     </option>
                   ))}
                 </select>
               </label>
-
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground">
-                <input type="checkbox" checked={reworkOnly} onChange={(e) => setReworkOnly(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={reworkOnly}
+                  onChange={(e) => setReworkOnly(e.target.checked)}
+                />
                 <span>{tr(locale, "仅看返工", "Rework only")}</span>
               </label>
             </div>
@@ -538,16 +620,26 @@ function EpisodesTimelineSection({
             <button
               type="button"
               aria-expanded={diagOpen}
-              onClick={() => setDiagOpen((open) => !open)}
+              onClick={() => setDiagOpen((o) => !o)}
               className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-left text-micro text-faint-foreground transition-colors hover:text-muted-foreground"
             >
-              {diagOpen ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
-              <span className="font-medium text-muted-foreground">{tr(locale, "回放一致性诊断", "Replay diagnostics")}</span>
+              {diagOpen ? (
+                <ChevronDown size={12} className="shrink-0" />
+              ) : (
+                <ChevronRight size={12} className="shrink-0" />
+              )}
+              <span className="font-medium text-muted-foreground">
+                {tr(locale, "回放一致性诊断", "Replay diagnostics")}
+              </span>
               <span aria-hidden="true">·</span>
               <span className="tnum">
                 {data.parity_ok
                   ? tr(locale, "SQL 一致", "SQL parity OK")
-                  : tr(locale, `${data.drift_count} 项历史差异`, `parity drift (${data.drift_count})`)}
+                  : tr(
+                      locale,
+                      `${data.drift_count} 项历史差异`,
+                      `parity drift (${data.drift_count})`,
+                    )}
               </span>
               {data.warnings > 0 && (
                 <>
@@ -565,17 +657,15 @@ function EpisodesTimelineSection({
 
             {diagOpen && (
               <div className="mt-2 space-y-1 rounded-control bg-inset px-3 py-2 text-micro text-muted-foreground">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium text-foreground">
-                    {data.parity_ok
-                      ? tr(locale, "事件回放与 SQL 状态一致", "Event replay matches SQL projection")
-                      : tr(
-                          locale,
-                          `事件流回放与 SQL 任务表存在 ${data.drift_count} 项历史记录差异`,
-                          `${data.drift_count} historical row difference(s) between event replay and SQL mission_tasks`,
-                        )}
-                  </span>
-                </div>
+                <span className="block font-medium text-foreground">
+                  {data.parity_ok
+                    ? tr(locale, "事件回放与 SQL 状态一致", "Event replay matches SQL projection")
+                    : tr(
+                        locale,
+                        `事件流回放与 SQL 任务表存在 ${data.drift_count} 项历史记录差异`,
+                        `${data.drift_count} historical row difference(s) between event replay and SQL mission_tasks`,
+                      )}
+                </span>
                 <p className="break-words text-faint-foreground">
                   {tr(
                     locale,
@@ -608,7 +698,11 @@ function EpisodesTimelineSection({
 
           {filtered.length === 0 ? (
             <p className="py-2 text-caption text-faint-foreground">
-              {tr(locale, "当前筛选条件下没有匹配的任务回放。", "No replayed episodes match the selected filter.")}
+              {tr(
+                locale,
+                "当前筛选条件下没有匹配的任务回放。",
+                "No replayed episodes match the selected filter.",
+              )}
             </p>
           ) : (
             <>
@@ -621,13 +715,17 @@ function EpisodesTimelineSection({
                 <button
                   type="button"
                   aria-expanded={showAll}
-                  onClick={() => setShowAll((open) => !open)}
+                  onClick={() => setShowAll((o) => !o)}
                   className="inline-flex items-center gap-1 text-caption font-medium text-muted-foreground transition-colors hover:text-foreground"
                 >
                   {showAll ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   {showAll
                     ? tr(locale, "收起", "Show fewer")
-                    : tr(locale, `显示全部 ${filtered.length} 条（另有 ${hidden} 条）`, `Show all ${filtered.length} (${hidden} more)`)}
+                    : tr(
+                        locale,
+                        `显示全部 ${filtered.length} 条（另有 ${hidden} 条）`,
+                        `Show all ${filtered.length} (${hidden} more)`,
+                      )}
                 </button>
               )}
             </>
@@ -643,20 +741,30 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
   const [open, setOpen] = useState(false);
   const syncPoints = episodeSyncPoints(episode);
   const rerouted =
-    episode.first_preset_id !== null && episode.preset_id !== null && episode.first_preset_id !== episode.preset_id;
+    episode.first_preset_id !== null &&
+    episode.preset_id !== null &&
+    episode.first_preset_id !== episode.preset_id;
 
   return (
     <li className="min-w-0 space-y-1.5 py-3 first:pt-0 last:pb-0">
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="font-mono text-label font-semibold text-foreground">T{episode.task_id}</span>
+        <span className="font-mono text-label font-semibold text-foreground">
+          T{episode.task_id}
+        </span>
         <a
           href={`#/missions?mission=${episode.mission_id}`}
           className="font-mono text-micro text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-          title={tr(locale, `打开任务 #${episode.mission_id}`, `Open mission #${episode.mission_id}`)}
+          title={tr(
+            locale,
+            `打开任务 #${episode.mission_id}`,
+            `Open mission #${episode.mission_id}`,
+          )}
         >
           M#{episode.mission_id}
         </a>
-        <Badge tone={outcomeTone(episode.outcome)}>{outcomeLabel(locale, episode.outcome)}</Badge>
+        <Badge tone={outcomeTone(episode.outcome)}>
+          {labelOf(locale, OUTCOME_LABELS, episode.outcome)}
+        </Badge>
         {episode.state !== episode.outcome && <Badge tone="neutral">{episode.state}</Badge>}
         <Badge tone={gradeTone(episode.difficulty)}>{episode.difficulty}</Badge>
         {episode.preset_id && (
@@ -665,27 +773,47 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
           </span>
         )}
         <span className="ml-auto flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground">
-          {episode.rework > 0 && <span className="text-warning">{tr(locale, `返工 ${episode.rework}`, `rework ${episode.rework}`)}</span>}
-          {episode.quality_rejections > 0 && <span>{tr(locale, `被拒 ${episode.quality_rejections}`, `rej ${episode.quality_rejections}`)}</span>}
-          {episode.reroutes > 0 && <span>{tr(locale, `重路由 ${episode.reroutes}`, `reroute ${episode.reroutes}`)}</span>}
+          {episode.rework > 0 && (
+            <span className="text-warning">
+              {tr(locale, `返工 ${episode.rework}`, `rework ${episode.rework}`)}
+            </span>
+          )}
+          {episode.quality_rejections > 0 && (
+            <span>
+              {tr(
+                locale,
+                `被拒 ${episode.quality_rejections}`,
+                `rej ${episode.quality_rejections}`,
+              )}
+            </span>
+          )}
+          {episode.reroutes > 0 && (
+            <span>{tr(locale, `重路由 ${episode.reroutes}`, `reroute ${episode.reroutes}`)}</span>
+          )}
           <a
             href={hashFor({ view: "sessions", detail: episode.session_id })}
             className="min-w-0 max-w-[12rem] truncate underline-offset-2 hover:text-foreground hover:underline"
-            title={tr(locale, `打开会话 ${episode.session_id}`, `Open session ${episode.session_id}`)}
+            title={tr(
+              locale,
+              `打开会话 ${episode.session_id}`,
+              `Open session ${episode.session_id}`,
+            )}
           >
             {episode.session_id}
           </a>
         </span>
       </div>
-
-      {episode.brief && <p className="line-clamp-1 break-words text-caption text-muted-foreground">{episode.brief}</p>}
-
+      {episode.brief && (
+        <p className="line-clamp-1 break-words text-caption text-muted-foreground">
+          {episode.brief}
+        </p>
+      )}
       {syncPoints.length > 0 && (
         <div className="min-w-0">
           <button
             type="button"
             aria-expanded={open}
-            onClick={() => setOpen((value) => !value)}
+            onClick={() => setOpen((v) => !v)}
             className="inline-flex items-center gap-1 text-micro text-faint-foreground transition-colors hover:text-muted-foreground"
           >
             {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -693,7 +821,11 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
           </button>
           {open && (
             <ul
-              aria-label={tr(locale, `任务 ${episode.task_id} 的同步点`, `Sync points for task ${episode.task_id}`)}
+              aria-label={tr(
+                locale,
+                `任务 ${episode.task_id} 的同步点`,
+                `Sync points for task ${episode.task_id}`,
+              )}
               className="mt-1 space-y-1 border-l-2 border-surface-border pl-3"
             >
               {syncPoints.map((item) => {
@@ -704,16 +836,23 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
                       key={`review-${sp.event_seq}`}
                       className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground"
                     >
-                      <Badge tone={sp.accepted ? "success" : "warning"} icon={sp.accepted ? <Check size={10} /> : undefined}>
-                        {sp.accepted ? tr(locale, "评审通过", "review accepted") : tr(locale, "评审要求修改", "review: revise")}
+                      <Badge
+                        tone={sp.accepted ? "success" : "warning"}
+                        icon={sp.accepted ? <Check size={10} /> : undefined}
+                      >
+                        {sp.accepted
+                          ? tr(locale, "评审通过", "review accepted")
+                          : tr(locale, "评审要求修改", "review: revise")}
                       </Badge>
                       <span className="font-mono text-faint-foreground">rev {sp.revision}</span>
-                      {sp.note && <span className="min-w-0 break-words text-foreground/85">{sp.note}</span>}
+                      {sp.note && (
+                        <span className="min-w-0 break-words text-foreground/85">{sp.note}</span>
+                      )}
                     </li>
                   );
                 }
                 const gv = item.sync;
-                const gateTone =
+                const tone =
                   gv.verdict === "accepted"
                     ? "success"
                     : gv.verdict === "rejected" || gv.verdict === "aborted"
@@ -724,12 +863,16 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
                     key={`gate-${gv.event_seq}`}
                     className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground"
                   >
-                    <Badge tone={gateTone}>{tr(locale, `闸门 ${gv.verdict}`, `gate ${gv.verdict}`)}</Badge>
+                    <Badge tone={tone}>
+                      {tr(locale, `闸门 ${gv.verdict}`, `gate ${gv.verdict}`)}
+                    </Badge>
                     <span className="font-mono text-faint-foreground">
                       rev {gv.revision}
                       {gv.class ? ` · ${gv.class}` : ""}
                     </span>
-                    {gv.note && <span className="min-w-0 break-words text-foreground/85">{gv.note}</span>}
+                    {gv.note && (
+                      <span className="min-w-0 break-words text-foreground/85">{gv.note}</span>
+                    )}
                   </li>
                 );
               })}
@@ -741,50 +884,6 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
   );
 }
 
-function policyLabel(locale: Locale, policy: RoutingPolicyId): string {
-  switch (policy) {
-    case "auto":
-      return tr(locale, "自动", "Auto");
-    case "subscription-first":
-      return tr(locale, "订阅优先", "Subscription-first");
-    case "quality-first":
-      return tr(locale, "质量优先", "Quality-first");
-    case "speed-first":
-      return tr(locale, "速度优先", "Speed-first");
-  }
-}
-
-function billingLabel(locale: Locale, mode: "subscription" | "pay_per_use" | "paid_overflow"): string {
-  switch (mode) {
-    case "subscription":
-      return tr(locale, "订阅额度", "Subscription");
-    case "pay_per_use":
-      return tr(locale, "按量付费", "Pay-per-use");
-    case "paid_overflow":
-      return tr(locale, "付费溢出", "Paid overflow");
-  }
-}
-
-function quotaLabel(locale: Locale, status: "fresh" | "unknown" | "exhausted" | "not_applicable"): string | null {
-  switch (status) {
-    case "fresh":
-      return tr(locale, "额度新鲜", "Quota fresh");
-    case "unknown":
-      return tr(locale, "额度未知/过期", "Quota unknown");
-    case "exhausted":
-      return tr(locale, "额度耗尽", "Quota exhausted");
-    case "not_applicable":
-      return null;
-  }
-}
-
-function formatQuantiles(q: { p50_secs: number; p90_secs: number; p95_secs: number } | null): string {
-  if (!q) return "—";
-  return `p50 ${q.p50_secs}s · p90 ${q.p90_secs}s · p95 ${q.p95_secs}s`;
-}
-
-/** Interactive execution resource selection preview, explanation, alternatives,
- * hard-filter rejections, and sanitized replay comparison (#737). */
 function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }) {
   const { locale } = useLocale();
   const [policy, setPolicy] = useState<RoutingPolicyId>("auto");
@@ -794,6 +893,10 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
   const decision = routing.decisions[difficulty]?.[policy] ?? null;
   const replay = routing.replay[policy] ?? null;
   const selected = decision?.selected ?? null;
+  const quotaText =
+    selected && selected.quota_status !== "not_applicable"
+      ? labelOf(locale, QUOTA_LABELS, selected.quota_status)
+      : null;
 
   return (
     <Card>
@@ -813,7 +916,11 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
 
       <div className="space-y-4 p-4">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-3">
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={tr(locale, "路由策略", "Routing policy")}>
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label={tr(locale, "路由策略", "Routing policy")}
+          >
             {ROUTING_POLICIES.map((id) => (
               <button
                 key={id}
@@ -826,12 +933,15 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                     : "rounded-md border border-surface-border bg-inset px-2.5 py-1 text-caption text-muted-foreground hover:text-foreground"
                 }
               >
-                {policyLabel(locale, id)}
+                {labelOf(locale, POLICY_LABELS, id)}
               </button>
             ))}
           </div>
-
-          <div className="flex items-center gap-1" role="group" aria-label={tr(locale, "任务难度", "Task difficulty")}>
+          <div
+            className="flex items-center gap-1"
+            role="group"
+            aria-label={tr(locale, "任务难度", "Task difficulty")}
+          >
             {(["l1", "l2", "l3"] as const).map((g) => (
               <button
                 key={g}
@@ -853,47 +963,60 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
         {decision && (
           <div className="space-y-3">
             {selected ? (
-              <div className="rounded-lg border border-surface-border bg-inset/50 p-3 space-y-2">
+              <div className="space-y-2 rounded-lg border border-surface-border bg-inset/50 p-3">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge tone="success">{tr(locale, "已选资源", "Selected")}</Badge>
-                  <span className="font-mono text-label font-semibold text-foreground">{selected.preset_id}</span>
+                  <span className="font-mono text-label font-semibold text-foreground">
+                    {selected.preset_id}
+                  </span>
                   <span className="font-mono text-caption text-muted-foreground">
                     {selected.engine}/{selected.model_label}
                   </span>
                   <Badge tone="neutral">{selected.node_name}</Badge>
                   <Badge tone={gradeTone(selected.routing_grade)}>{selected.routing_grade}</Badge>
                   <Badge tone={selected.billing_mode === "subscription" ? "info" : "neutral"}>
-                    {billingLabel(locale, selected.billing_mode)}
+                    {labelOf(locale, BILLING_LABELS, selected.billing_mode)}
                   </Badge>
-                  {quotaLabel(locale, selected.quota_status) && (
+                  {quotaText && (
                     <Badge tone={selected.quota_status === "fresh" ? "success" : "warning"}>
-                      {quotaLabel(locale, selected.quota_status)}
+                      {quotaText}
                     </Badge>
                   )}
                 </div>
 
                 <dl className="grid grid-cols-2 gap-3 text-caption sm:grid-cols-4">
                   <div>
-                    <dt className="text-micro text-faint-foreground">{tr(locale, "首过率估计", "First-pass est.")}</dt>
-                    <dd className="tnum font-semibold text-foreground">{formatBpsPercent(selected.estimate.first_pass_bps)}</dd>
+                    <dt className="text-micro text-faint-foreground">
+                      {tr(locale, "首过率估计", "First-pass est.")}
+                    </dt>
+                    <dd className="tnum font-semibold text-foreground">
+                      {formatBpsPercent(selected.estimate.first_pass_bps)}
+                    </dd>
                   </div>
                   <div>
-                    <dt className="text-micro text-faint-foreground">{tr(locale, "预计交付时间", "Est. delivery")}</dt>
+                    <dt className="text-micro text-faint-foreground">
+                      {tr(locale, "预计交付时间", "Est. delivery")}
+                    </dt>
                     <dd className="tnum font-semibold text-foreground">
                       {selected.estimate.time.total_expected_secs}s
                       <span className="ml-1 text-micro font-normal text-faint-foreground">
-                        (q{selected.estimate.time.queue_secs}+e{selected.estimate.time.exec_secs}+rw{selected.estimate.time.expected_rework_secs})
+                        (q{selected.estimate.time.queue_secs}+e{selected.estimate.time.exec_secs}+rw
+                        {selected.estimate.time.expected_rework_secs})
                       </span>
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-micro text-faint-foreground">{tr(locale, "新增现金支出", "Incremental cash")}</dt>
+                    <dt className="text-micro text-faint-foreground">
+                      {tr(locale, "新增现金支出", "Incremental cash")}
+                    </dt>
                     <dd className="tnum font-semibold text-foreground">
                       {formatMicroUsd(selected.estimate.cost.incremental_cash_micro_usd)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-micro text-faint-foreground">{tr(locale, "订阅机会成本", "Sub. opportunity")}</dt>
+                    <dt className="text-micro text-faint-foreground">
+                      {tr(locale, "订阅机会成本", "Sub. opportunity")}
+                    </dt>
                     <dd className="tnum font-semibold text-foreground">
                       {formatMicroUsd(selected.estimate.cost.subscription_opportunity_micro_usd)}
                     </dd>
@@ -902,9 +1025,9 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
 
                 {selected.reasons.length > 0 && (
                   <ul className="space-y-0.5 border-t border-surface-border pt-2 text-caption text-muted-foreground">
-                    {selected.reasons.map((reason, idx) => (
-                      <li key={idx} className="break-words">
-                        • {reason}
+                    {selected.reasons.map((r, i) => (
+                      <li key={i} className="break-words">
+                        • {r}
                       </li>
                     ))}
                   </ul>
@@ -914,7 +1037,9 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
               <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-caption text-foreground">
                 <OctagonAlert size={15} className="mt-0.5 shrink-0 text-warning" />
                 <div>
-                  <p className="font-semibold">{tr(locale, "无可用候选资源", "No eligible candidate")}</p>
+                  <p className="font-semibold">
+                    {tr(locale, "无可用候选资源", "No eligible candidate")}
+                  </p>
                   {decision.zero_candidate_reason && (
                     <p className="text-muted-foreground">{decision.zero_candidate_reason}</p>
                   )}
@@ -925,15 +1050,25 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
             {decision.alternatives.length > 0 && (
               <div className="space-y-1.5">
                 <h4 className="text-micro font-semibold text-faint-foreground">
-                  {tr(locale, `备选与未采用原因（${decision.alternatives.length}）`, `Alternatives & why not chosen (${decision.alternatives.length})`)}
+                  {tr(
+                    locale,
+                    `备选与未采用原因（${decision.alternatives.length}）`,
+                    `Alternatives & why not chosen (${decision.alternatives.length})`,
+                  )}
                 </h4>
                 <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
                   {decision.alternatives.map((alt) => (
-                    <li key={alt.candidate_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption">
+                    <li
+                      key={alt.candidate_id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption"
+                    >
                       <span className="font-mono text-foreground">{alt.candidate_id}</span>
-                      <span className="min-w-0 flex-1 text-muted-foreground">{alt.not_chosen_reason}</span>
+                      <span className="min-w-0 flex-1 text-muted-foreground">
+                        {alt.not_chosen_reason}
+                      </span>
                       <span className="tnum text-micro text-faint-foreground">
-                        {formatBpsPercent(alt.estimate.first_pass_bps)} · {alt.estimate.time.total_expected_secs}s ·{" "}
+                        {formatBpsPercent(alt.estimate.first_pass_bps)} ·{" "}
+                        {alt.estimate.time.total_expected_secs}s ·{" "}
                         {formatMicroUsd(alt.estimate.cost.incremental_cash_micro_usd)}
                       </span>
                     </li>
@@ -947,7 +1082,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                 <button
                   type="button"
                   aria-expanded={showRejected}
-                  onClick={() => setShowRejected((open) => !open)}
+                  onClick={() => setShowRejected((o) => !o)}
                   className="inline-flex items-center gap-1 text-micro text-faint-foreground hover:text-foreground"
                 >
                   {showRejected ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -962,7 +1097,10 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                 {showRejected && (
                   <ul className="mt-1.5 divide-y divide-surface-border rounded-md border border-surface-border">
                     {decision.rejected.map((rej) => (
-                      <li key={rej.candidate_id} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-micro">
+                      <li
+                        key={rej.candidate_id}
+                        className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-micro"
+                      >
                         <span className="font-mono text-foreground">{rej.candidate_id}</span>
                         <span className="text-muted-foreground">{rej.summary}</span>
                       </li>
@@ -989,58 +1127,54 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
               </span>
             </div>
             <div className="grid gap-2 md:grid-cols-3">
-              <div className="rounded-md border border-surface-border p-2.5 text-caption">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-foreground">{tr(locale, "原路由实测", "Baseline (observed)")}</span>
-                  <Badge tone="neutral">{tr(locale, "实测", "Observed")}</Badge>
+              {[
+                {
+                  title: tr(locale, "原路由实测", "Baseline (observed)"),
+                  badge: tr(locale, "实测", "Observed"),
+                  tone: "neutral" as const,
+                  warn: false,
+                  line1: `${tr(locale, "首过率", "First-pass")}: ${formatBpsPercent(replay.baseline_observed.first_pass_bps)}`,
+                  line2: formatQuantiles(replay.baseline_observed.delivery_time_quantiles),
+                  line3: `${tr(locale, "增量费用", "Incremental cash")}: ${formatMicroUsd(replay.baseline_observed.total_incremental_cash_micro_usd)}`,
+                },
+                {
+                  title: tr(locale, "一致决策实测", "Matched (observed)"),
+                  badge: tr(locale, "实测", "Observed"),
+                  tone: "success" as const,
+                  warn: false,
+                  line1: `${tr(locale, "样本", "Matched")}: ${replay.coverage.same_choice_records} · ${formatBpsPercent(replay.router_matched_observed.first_pass_bps)}`,
+                  line2: formatQuantiles(replay.router_matched_observed.delivery_time_quantiles),
+                  line3: `${tr(locale, "增量费用", "Incremental cash")}: ${formatMicroUsd(replay.router_matched_observed.total_incremental_cash_micro_usd)}`,
+                },
+                {
+                  title: tr(locale, "切换任务反事实估计", "Switched (counterfactual)"),
+                  badge: tr(locale, "反事实估计", "Counterfactual"),
+                  tone: "warning" as const,
+                  warn: true,
+                  line1: `${tr(locale, "切换", "Switched")}: ${replay.counterfactual_estimates.switched_count} (${formatBpsPercent(replay.counterfactual_estimates.counterfactual_share_bps)}) · ${formatBpsPercent(replay.counterfactual_estimates.estimated_switched_first_pass_bps)}`,
+                  line2: formatQuantiles(
+                    replay.counterfactual_estimates.estimated_switched_delivery_quantiles,
+                  ),
+                  line3: `${tr(locale, "估现金/机会", "Est. cash / opp")}: ${formatMicroUsd(replay.counterfactual_estimates.estimated_switched_incremental_cash_micro_usd)} / ${formatMicroUsd(replay.counterfactual_estimates.estimated_switched_opportunity_micro_usd)}`,
+                },
+              ].map((card) => (
+                <div
+                  key={card.title}
+                  className={
+                    card.warn
+                      ? "rounded-md border border-warning/40 bg-warning/5 p-2.5 text-caption"
+                      : "rounded-md border border-surface-border p-2.5 text-caption"
+                  }
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-foreground">{card.title}</span>
+                    <Badge tone={card.tone}>{card.badge}</Badge>
+                  </div>
+                  <p className="tnum mt-1 text-micro text-muted-foreground">{card.line1}</p>
+                  <p className="tnum text-micro text-muted-foreground">{card.line2}</p>
+                  <p className="tnum text-micro text-muted-foreground">{card.line3}</p>
                 </div>
-                <p className="tnum mt-1 text-micro text-muted-foreground">
-                  {tr(locale, "首过率", "First-pass")}: {formatBpsPercent(replay.baseline_observed.first_pass_bps)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {formatQuantiles(replay.baseline_observed.delivery_time_quantiles)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {tr(locale, "增量费用", "Incremental cash")}:{" "}
-                  {formatMicroUsd(replay.baseline_observed.total_incremental_cash_micro_usd)}
-                </p>
-              </div>
-              <div className="rounded-md border border-surface-border p-2.5 text-caption">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-foreground">{tr(locale, "一致决策实测", "Matched (observed)")}</span>
-                  <Badge tone="success">{tr(locale, "实测", "Observed")}</Badge>
-                </div>
-                <p className="tnum mt-1 text-micro text-muted-foreground">
-                  {tr(locale, "样本", "Matched")}: {replay.coverage.same_choice_records} ·{" "}
-                  {formatBpsPercent(replay.router_matched_observed.first_pass_bps)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {formatQuantiles(replay.router_matched_observed.delivery_time_quantiles)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {tr(locale, "增量费用", "Incremental cash")}:{" "}
-                  {formatMicroUsd(replay.router_matched_observed.total_incremental_cash_micro_usd)}
-                </p>
-              </div>
-              <div className="rounded-md border border-warning/40 bg-warning/5 p-2.5 text-caption">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-foreground">{tr(locale, "切换任务反事实估计", "Switched (counterfactual)")}</span>
-                  <Badge tone="warning">{tr(locale, "反事实估计", "Counterfactual")}</Badge>
-                </div>
-                <p className="tnum mt-1 text-micro text-muted-foreground">
-                  {tr(locale, "切换", "Switched")}: {replay.counterfactual_estimates.switched_count} (
-                  {formatBpsPercent(replay.counterfactual_estimates.counterfactual_share_bps)}) ·{" "}
-                  {formatBpsPercent(replay.counterfactual_estimates.estimated_switched_first_pass_bps)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {formatQuantiles(replay.counterfactual_estimates.estimated_switched_delivery_quantiles)}
-                </p>
-                <p className="tnum text-micro text-muted-foreground">
-                  {tr(locale, "估现金/机会", "Est. cash / opp")}:{" "}
-                  {formatMicroUsd(replay.counterfactual_estimates.estimated_switched_incremental_cash_micro_usd)} /{" "}
-                  {formatMicroUsd(replay.counterfactual_estimates.estimated_switched_opportunity_micro_usd)}
-                </p>
-              </div>
+              ))}
             </div>
           </div>
         )}

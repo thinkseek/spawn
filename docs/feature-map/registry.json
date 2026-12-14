@@ -537,7 +537,6 @@
           "6a89585d3"
         ],
         "tests": [
-          "web/test/features.test.ts",
           "web/test/featureCoverage.test.ts"
         ],
         "deploys": [
@@ -2445,7 +2444,6 @@
         "rsi/scenarios/nightly/check-j08-stuck.sh",
         "rsi/scenarios/nightly/check-j09-stall-cancel.sh",
         "web/src/episodes.ts",
-        "web/test/episodes.test.ts",
         "crates/spawn-cli/src/automations.rs",
         "crates/spawn-cli/src/automations/tests.rs",
         "crates/spawn-cli/src/automations_cli.rs"
@@ -2840,8 +2838,7 @@
         "web/src/components/grading/GradingView.tsx",
         "web/src/components/scorecard/SystemFriction.tsx",
         "web/src/grading.ts",
-        "web/src/gradingApi.ts",
-        "web/test/grading.test.ts"
+        "web/src/gradingApi.ts"
       ],
       "relations": [
         {
@@ -2871,8 +2868,7 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-postgres/tests/grading.rs",
-          "web/test/grading.test.ts"
+          "crates/spawn-postgres/tests/grading.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -3024,8 +3020,7 @@
         "web/test/fixtures/pkcs8-ed25519-v2/vectors.json",
         "web/test/fixtures/spawn-e2e-v2/MANIFEST.sha256",
         "web/test/fixtures/spawn-e2e-v2/reject.json",
-        "web/test/fixtures/spawn-e2e-v2/vectors.json",
-        "web/test/nodes.test.ts"
+        "web/test/fixtures/spawn-e2e-v2/vectors.json"
       ],
       "relations": [
         {
@@ -3077,8 +3072,7 @@
           "crates/spawn-node-gateway/tests/ledger.rs",
           "crates/spawn-node-proto/tests/node_protocol_v1.rs",
           "crates/spawn-postgres/tests/nodes.rs",
-          "crates/spawn-postgres/tests/node_release.rs",
-          "web/test/nodes.test.ts"
+          "crates/spawn-postgres/tests/node_release.rs"
         ],
         "deploys": [
           "deploy/systemd/spawn-node-gateway.service"
@@ -4009,7 +4003,6 @@
         "rsi/scenarios/nightly/matrix-cost-scorecard.sh",
         "rsi/scenarios/nightly/check-j03-human.sh",
         "web/test/canonicalRoutes.test.ts",
-        "web/test/homeAlerts.test.ts",
         "crates/spawn-cli/src/serve/prov.rs",
         "crates/spawn-cli/src/serve/digest.rs",
         "crates/spawn-cli/src/serve/pwa.rs",
@@ -4199,24 +4192,9 @@
         "web/src/pwa/manifest.webmanifest",
         "web/src/pwa/sw.js",
         "web/src/validated.ts",
-        "web/test/agentAttach.test.ts",
-        "web/test/agentConsoleHelpers.test.ts",
-        "web/test/agentRoster.test.ts",
         "web/test/agentRuntime.test.ts",
-        "web/test/agentsConsoleRendered.test.ts",
-        "web/test/approvals.test.ts",
-        "web/test/composerErgonomics.test.ts",
-        "web/test/hardware.test.ts",
         "web/test/liveTopics.test.ts",
-        "web/test/master.test.ts",
-        "web/test/nodes.test.ts",
-        "web/test/outbox.test.ts",
-        "web/test/pwa.test.ts",
-        "web/test/standaloneTerminalView.test.ts",
-        "web/test/stream.test.ts",
         "web/test/validated.test.ts",
-        "web/test/visibilityFixes.test.ts",
-        "web/test/xtermTheme.test.ts",
         "web/src/components/home/ActionRequired.tsx",
         "web/src/replyFocus.ts",
         "web/src/homeResource.ts",
@@ -4224,25 +4202,22 @@
         "web/src/triage.ts",
         "web/src/components/causal/CausalChain.tsx",
         "web/src/components/home/TriagePanel.tsx",
-        "web/test/causalTrace.test.ts",
         "web/test/triage.test.ts",
         "web/src/attentionTriage.ts",
         "web/src/components/home/AttentionTriage.tsx",
-        "web/test/attentionTriage.test.ts",
         "web/src/hostPressureMute.ts",
         "web/src/components/hardware/HostPressureBanner.tsx",
-        "web/test/hostPressureMute.test.ts",
         "web/src/terminalInput.ts",
         "web/src/terminalLinks.ts",
-        "web/test/terminalInput.test.ts",
-        "web/test/terminalLinks.test.ts",
         "web/src/projectPolicy.ts",
         "web/src/components/WorkspaceChrome.tsx",
         "web/src/components/automation/AutomationView.tsx",
         "web/src/components/settings/SettingsView.tsx",
-        "web/test/projectPolicy.test.ts",
         "web/src/App.tsx",
-        "web/src/components/Sidebar.tsx"
+        "web/src/components/Sidebar.tsx",
+        "web/test/attach.test.ts",
+        "web/test/console.test.ts",
+        "web/test/runtime.test.ts"
       ],
       "relations": [
         {
@@ -4335,19 +4310,8 @@
           "crates/spawn-cli/src/serve/transport/tests.rs",
           "crates/spawn-cli/src/serve.rs",
           "crates/spawn-postgres/tests/master_message.rs",
-          "web/test/stream.test.ts",
           "web/test/liveTopics.test.ts",
-          "web/test/approvals.test.ts",
-          "web/test/master.test.ts",
-          "web/test/outbox.test.ts",
-          "web/test/pwa.test.ts",
-          "web/test/nodes.test.ts",
-          "web/test/validated.test.ts",
-          "web/test/composerErgonomics.test.ts",
-          "web/test/attentionTriage.test.ts",
-          "web/test/hostPressureMute.test.ts",
-          "web/test/terminalInput.test.ts",
-          "web/test/terminalLinks.test.ts"
+          "web/test/validated.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -4433,10 +4397,7 @@
         "web/src/features-graph/tree.ts",
         "web/src/features-graph/types.ts",
         "web/src/features-graph/viewport.ts",
-        "web/test/features.test.ts",
-        "web/test/architectureModel.test.ts",
         "web/test/featureContract.test.ts",
-        "web/test/featureStatusVisual.test.ts",
         "web/test/featuresGraph.test.ts",
         "web/test/fixtures/feature-contract.json",
         "docs/feature-map/coverage-spec.md",
@@ -4446,7 +4407,8 @@
         "web/src/featureCoverage.ts",
         "web/src/featureCoverageApi.ts",
         "web/test/featureCoverage.test.ts",
-        "crates/spawn-cli/src/feature_inventory.rs"
+        "crates/spawn-cli/src/feature_inventory.rs",
+        "web/test/featuresCore.test.ts"
       ],
       "relations": [
         {
@@ -4495,8 +4457,7 @@
           "7079ec4e5"
         ],
         "tests": [
-          "crates/spawn-postgres/tests/features.rs",
-          "web/test/features.test.ts"
+          "crates/spawn-postgres/tests/features.rs"
         ],
         "deploys": [
           "2026-11-22-pr82-feature-map"
@@ -4604,20 +4565,7 @@
         "web/src/token.ts",
         "web/src/validated.ts",
         "web/src/wire.ts",
-        "web/test/beautifulPrimitives.test.ts",
-        "web/test/chunkReloadGuard.test.ts",
-        "web/test/deviceAuth.test.ts",
-        "web/test/drawerLayout.test.ts",
-        "web/test/i18n.test.ts",
-        "web/test/keys.test.ts",
-        "web/test/label.test.ts",
-        "web/test/linkHealth.test.ts",
         "web/test/navigation.test.ts",
-        "web/test/routeErrorBoundary.test.ts",
-        "web/test/routePrefetch.test.ts",
-        "web/test/snapshotCache.test.ts",
-        "web/test/theme.test.ts",
-        "web/test/token.test.ts",
         "web/test/validated.test.ts",
         "web/tsconfig.json",
         "web/vite.config.ts",
@@ -4628,10 +4576,7 @@
         "web/src/framework/store.ts",
         "web/src/framework/treeFocus.ts",
         "web/src/framework/virtualList.ts",
-        "web/test/frameworkDecoders.test.ts",
         "web/test/frameworkStore.test.ts",
-        "web/test/frameworkTreeFocus.test.ts",
-        "web/test/virtualList.test.ts",
         "web/src/framework/useKeyScrollAnchor.ts",
         "web/src/appStore.ts",
         "web/src/storePoll.ts",
@@ -4642,31 +4587,23 @@
         "web/test/harness/miniDom.ts",
         "web/test/harness/tsxLoader.ts",
         "web/src/delayedStatus.ts",
-        "web/test/delayedStatus.test.ts",
         "web/src/hooks/useStableCallback.ts",
-        "web/test/useStableCallback.test.ts",
         "web/scripts/primitiveStyleLint.ts",
         "web/test/primitiveStyleLint.test.ts",
         "web/src/versionSkew.ts",
-        "web/test/versionSkew.test.ts",
-        "web/test/browserStorage.test.ts",
         "web/src/commandPalette.ts",
         "web/src/components/CommandPalette.tsx",
         "web/src/shiftGuard.ts",
         "web/src/attentionAlerts.ts",
-        "web/test/commandPalette.test.ts",
-        "web/test/shiftGuard.test.ts",
-        "web/test/attentionAlerts.test.ts",
         "web/src/hooks/usePasteToFocusComposer.ts",
-        "web/test/usePasteToFocusComposer.test.ts",
         "web/src/clipboard.ts",
         "web/src/composerTypingGuard.ts",
         "web/src/hooks/useOrderWhileOpen.ts",
-        "web/test/clipboard.test.ts",
-        "web/test/composerTypingGuard.test.ts",
-        "web/test/useOrderWhileOpen.test.ts",
         "web/src/taskRecovery.ts",
-        "web/test/taskRecovery.test.ts"
+        "web/test/auth.test.ts",
+        "web/test/framework.test.ts",
+        "web/test/pure.test.ts",
+        "web/test/shellUi.test.ts"
       ],
       "relations": [],
       "provenance": {
@@ -4679,24 +4616,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "web/test/beautifulPrimitives.test.ts",
-          "web/test/deviceAuth.test.ts",
-          "web/test/token.test.ts",
-          "web/test/theme.test.ts",
           "web/test/validated.test.ts",
-          "web/test/drawerLayout.test.ts",
-          "web/test/delayedStatus.test.ts",
-          "web/test/useStableCallback.test.ts",
-          "web/test/primitiveStyleLint.test.ts",
-          "web/test/versionSkew.test.ts",
-          "web/test/browserStorage.test.ts",
-          "web/test/commandPalette.test.ts",
-          "web/test/shiftGuard.test.ts",
-          "web/test/attentionAlerts.test.ts",
-          "web/test/usePasteToFocusComposer.test.ts",
-          "web/test/clipboard.test.ts",
-          "web/test/composerTypingGuard.test.ts",
-          "web/test/useOrderWhileOpen.test.ts"
+          "web/test/primitiveStyleLint.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -4776,15 +4697,10 @@
         "web/src/keptAnswer.ts",
         "web/src/resources.ts",
         "web/src/settling.ts",
-        "web/test/coreLines.test.ts",
         "web/test/pollCadence.test.ts",
         "web/test/home.test.ts",
-        "web/test/homeAlerts.test.ts",
-        "web/test/keptAnswer.test.ts",
-        "web/test/resources.test.ts",
         "web/src/homeApi.ts",
         "web/src/homeModel.ts",
-        "web/test/homeModel.test.ts",
         "web/test/fixtures/home-answer.json",
         "web/src/components/home/UpgradeNotices.tsx",
         "web/src/attentionTriage.ts",
@@ -4845,9 +4761,7 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [
-          "web/test/attentionTriage.test.ts"
-        ],
+        "tests": [],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4896,13 +4810,7 @@
         "web/src/nodes.ts",
         "web/src/ordering.ts",
         "web/src/rsi.ts",
-        "web/test/agentPage.test.ts",
-        "web/test/agentStatus.test.ts",
-        "web/test/attention.test.ts",
-        "web/test/commands.test.ts",
-        "web/test/input.test.ts",
-        "web/test/nodes.test.ts",
-        "web/test/ordering.test.ts"
+        "web/test/fleetNodes.test.ts"
       ],
       "relations": [
         {
@@ -4942,7 +4850,6 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "web/test/homeModel.test.ts",
           "web/test/webRenderSmoke.test.ts"
         ],
         "deploys": [],
@@ -4974,7 +4881,7 @@
         "rsi/scenarios/nightly/080.sh",
         "rsi/scenarios/nightly/matrix-alerts.sh",
         "web/src/notices.ts",
-        "web/test/notices.test.ts"
+        "web/test/alerts.test.ts"
       ],
       "relations": [
         {
@@ -5021,8 +4928,7 @@
       "files": [
         "web/src/components/subscriptions/SubscriptionsView.tsx",
         "web/src/subscriptions.ts",
-        "web/src/subscriptionsApi.ts",
-        "web/test/subscriptions.test.ts"
+        "web/src/subscriptionsApi.ts"
       ],
       "relations": [
         {
@@ -5090,13 +4996,7 @@
         "web/src/scorecard.ts",
         "web/src/scorecardFormat.ts",
         "web/src/tokenReach.ts",
-        "web/test/costDashboard.test.ts",
-        "web/test/costFold.test.ts",
-        "web/test/costNames.test.ts",
-        "web/test/fleetDecisions.test.ts",
-        "web/test/scorecardFormat.test.ts",
-        "web/test/tokenReach.test.ts",
-        "web/test/tokenUnits.test.ts"
+        "web/test/costScore.test.ts"
       ],
       "relations": [
         {
@@ -5165,8 +5065,7 @@
         "web/src/components/show/ShowView.tsx",
         "web/src/components/show/layout.ts",
         "web/src/components/show/useShowFeed.ts",
-        "web/src/show.ts",
-        "web/test/show.test.ts"
+        "web/src/show.ts"
       ],
       "relations": [
         {
@@ -5242,12 +5141,7 @@
         "web/src/taskCheckpoints.ts",
         "web/src/taskGateResource.ts",
         "web/src/taskRemote.ts",
-        "web/test/automations.test.ts",
-        "web/test/missionTimeline.test.ts",
-        "web/test/missionsWindow.test.ts",
-        "web/test/taskActivity.test.ts",
-        "web/test/taskCheckpoints.test.ts",
-        "web/test/taskRemote.test.ts"
+        "web/test/missions.test.ts"
       ],
       "relations": [
         {
@@ -5314,8 +5208,7 @@
         "web/src/components/rsi/metric.ts",
         "web/src/fleet.ts",
         "web/src/rsi.ts",
-        "web/src/rsiProgress.ts",
-        "web/test/rsiProgress.test.ts"
+        "web/src/rsiProgress.ts"
       ],
       "relations": [
         {
@@ -5398,26 +5291,13 @@
         "web/src/timeWindow.ts",
         "web/src/trace.ts",
         "web/src/traceWindow.ts",
-        "web/test/executionFacts.test.ts",
-        "web/test/localeHelpers.test.ts",
-        "web/test/sessionPicker.test.ts",
-        "web/test/sessionStream.test.ts",
-        "web/test/sessionWindow.test.ts",
-        "web/test/timeFold.test.ts",
-        "web/test/timeWindow.test.ts",
-        "web/test/trace.test.ts",
-        "web/test/traceWindow.test.ts",
         "web/src/sessionSteps.ts",
-        "web/test/sessionSteps.test.ts",
         "web/src/timelineNoise.ts",
-        "web/test/timelineNoise.test.ts",
         "web/src/sideChat.ts",
-        "web/test/sideChat.test.ts",
         "web/src/components/trace/SideChatPanel.tsx",
         "web/src/streamFind.ts",
-        "web/test/streamFind.test.ts",
         "web/src/components/trace/SelectionToolbar.tsx",
-        "web/test/selectionToolbar.test.ts"
+        "web/test/traceSessions.test.ts"
       ],
       "relations": [
         {
@@ -5434,12 +5314,7 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [
-          "web/test/timelineNoise.test.ts",
-          "web/test/sideChat.test.ts",
-          "web/test/streamFind.test.ts",
-          "web/test/selectionToolbar.test.ts"
-        ],
+        "tests": [],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -5577,7 +5452,6 @@
         "crates/spawn-codegraph/tests/rust_graph.rs",
         "crates/spawn-core/src/feature_deps.rs",
         "web/src/components/features/DependencyTruthPanel.tsx",
-        "web/test/featureTruth.test.ts",
         "crates/spawn-core/src/feature_coverage.rs",
         "crates/spawn-core/tests/feature_coverage.rs",
         "rsi/scenarios/check-features.sh",
@@ -5610,7 +5484,6 @@
           "crates/spawn-codegraph/tests/ecma_graph.rs",
           "crates/spawn-codegraph/tests/python_graph.rs",
           "crates/spawn-codegraph/tests/rust_graph.rs",
-          "web/test/featureTruth.test.ts",
           "crates/spawn-core/tests/feature_coverage.rs",
           "rsi/scenarios/check-features.sh"
         ],
@@ -5651,8 +5524,7 @@
         "web/src/agentRuntimeApi.ts",
         "web/src/components/agents/StandaloneTerminalView.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
-        "web/test/agentAttach.test.ts",
-        "web/test/standaloneTerminalView.test.ts"
+        "web/test/attach.test.ts"
       ],
       "relations": [
         {
@@ -5676,10 +5548,7 @@
           "c868eae44",
           "1b2b28a35"
         ],
-        "tests": [
-          "web/test/agentAttach.test.ts",
-          "web/test/standaloneTerminalView.test.ts"
-        ],
+        "tests": [],
         "deploys": [],
         "artifacts": [],
         "discussions": [

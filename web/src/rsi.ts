@@ -1,33 +1,20 @@
-// Read model of the RSI page: the open objective missions
-// (docs/fleet-architecture.md §10.4) from `/api/objectives`, and the
-// normalizers for one task's `/api/tasks/<n>/gate` (taskGateResource.ts) and
-// a session's pane (fleet.ts). Every field is normalized, so a server that
-// omits one renders an empty value instead of crashing the page.
-
 import { peekApi, readApi } from "./api";
-import { normalizeAdtContract } from "./features.ts";
-import type { ObjectiveAdtContract } from "./features.ts";
+import { normalizeAdtContract, type ObjectiveAdtContract } from "./features.ts";
+import { labels, type Labels } from "./label.ts";
 import { isCut } from "./validated";
-import type { Labels } from "./label.ts";
-import { labels } from "./label.ts";
 import {
-  readObject as object,
   isRecord as isObject,
   readList as list,
-  readText as text,
-  readOptionalText as optionalText,
   readNumber as number,
+  readObject as object,
   readOptionalNumber as optionalNumber,
+  readOptionalText as optionalText,
+  readText as text,
 } from "./wire.ts";
 
 export type Direction = "lower" | "higher";
-
-/** `open` until solved (one-shot) or met (recurring, metric at target);
- * `owner` for an objective the owner judges outside the gate (backlog
- * `"owner_judged": true`), which the fleet never assigns. */
 export type ObjectiveStatus = "open" | "solved" | "met" | "owner";
 
-/** One `task.gated` record of the control stream. */
 export interface GateVerdict {
   verdict: string;
   reason: string | null;
@@ -50,16 +37,12 @@ export interface RsiTask extends Labels {
   scenario: string | null;
   brief: string | null;
   review_note: string | null;
-  /** Whole lengths in bytes of `brief` and `review_note`, which
-   * `/api/objectives` sends as null (no list shows them; the task's own read,
-   * `/api/tasks/<n>/gate`, sends them whole, and no length). */
   brief_bytes?: number | null;
   review_note_bytes?: number | null;
   created_by: string | null;
   created_at_ms: number;
   delivered_at_ms: number | null;
   updated_at_ms: number;
-  /** Oldest first. */
   gates: GateVerdict[];
 }
 
@@ -70,44 +53,28 @@ export interface RsiLanding {
   baseline: number | null;
   candidate: number | null;
 }
-
-/** The integrator's `objective.solved` record: the objective's scenario
- * passed at a base commit main already holds, so it is solved, as a landing
- * makes it, and is never assigned again. */
 export interface RsiSolvedOnBase {
-  /** The record's event id. */
   event: number;
-  /** The task that was cancelled on it. */
   task: number | null;
-  /** The base commit the scenario passed at. */
   base: string | null;
-  /** When the record was made; null from an older server. */
   at_ms: number | null;
 }
 
 export interface RsiObjective {
   id: number;
   title: string;
-  /** The prompt's first lines (about 1 KB); the whole one is read when the
-   * objective is pointed at (`fetchWholePrompt`). */
   prompt: string;
-  /** The whole prompt's length in bytes; null from an older server. */
   prompt_bytes?: number | null;
   recurring: boolean;
   metric: string | null;
   unit: string;
   direction: Direction;
-  /** Value the objective aims for; `null` when it names none. */
   target: number | null;
   status: ObjectiveStatus;
-  /** Latest landed metric value. */
   current: number | null;
   tasks: number[];
-  /** Oldest first. */
   landings: RsiLanding[];
-  /** Set when the integrator recorded it solved on the base; null otherwise. */
   solved_on_base: RsiSolvedOnBase | null;
-  /** Its key ADT details; null when the objective names none. */
   adt_contract: ObjectiveAdtContract | null;
 }
 
@@ -121,7 +88,6 @@ export interface RsiResident extends Labels {
 export interface RsiMission {
   id: number;
   text: string | null;
-  /** Its name, from its text and source (the server's labels). */
   mission_name: string | null;
   state: string | null;
   sources: string[];
@@ -138,7 +104,6 @@ export interface RsiMission {
   resident: RsiResident | null;
   next_objective: number | null;
   objectives: RsiObjective[];
-  /** Newest first. */
   tasks: RsiTask[];
 }
 
@@ -147,15 +112,12 @@ export interface RsiDashboard {
   halt_after: number;
   missions: RsiMission[];
 }
-
 export interface RsiTaskDetail extends RsiTask {
   mission_id: number | null;
   report: string | null;
   gate_log: string | null;
-  /** Oldest first, each with its log. */
   gates: (GateVerdict & { log: string | null })[];
 }
-
 export interface RsiPane {
   live: boolean;
   terminal: string | null;
@@ -164,279 +126,227 @@ export interface RsiPane {
   text: string;
   source?: "pty" | "observed";
 }
-
-/** One landed value of a metric, for the chart. */
 export interface MetricPoint {
   task: number;
   at_ms: number;
   baseline: number | null;
   candidate: number | null;
 }
-
-/** Halt limit of both counters (docs/fleet-architecture.md §10.3). */
-export const HALT_LIMIT = 3;
-
-/** Task states after which nothing more happens to a task. */
-const SETTLED = new Set(["landed", "cancelled"]);
-
-export function isSettled(state: string): boolean {
-  return SETTLED.has(state);
+export interface WholePrompt {
+  prompt: string;
+  prompt_bytes: number | null;
 }
 
+export const HALT_LIMIT = 3;
+const SETTLED = new Set(["landed", "cancelled"]);
+export const isSettled = (state: string): boolean => SETTLED.has(state);
+
 function normalizeGate(value: unknown): GateVerdict {
-  const raw = object(value);
+  const r = object(value);
   return {
-    verdict: text(raw.verdict, "unknown"),
-    reason: optionalText(raw.reason),
-    metric: optionalText(raw.metric),
-    candidate: optionalText(raw.candidate),
-    at_ms: number(raw.at_ms),
+    verdict: text(r.verdict, "unknown"),
+    reason: optionalText(r.reason),
+    metric: optionalText(r.metric),
+    candidate: optionalText(r.candidate),
+    at_ms: number(r.at_ms),
   };
 }
 
 function normalizeTask(value: unknown): RsiTask {
-  const raw = object(value);
+  const r = object(value);
   return {
-    ...labels(raw),
-    id: number(raw.id),
-    kind: optionalText(raw.kind),
-    agent_id: optionalText(raw.agent_id),
-    session_id: optionalText(raw.session_id),
-    state: text(raw.state, "unknown"),
-    revisions: Math.max(0, number(raw.revisions)),
-    objective: optionalNumber(raw.objective),
-    candidate: optionalText(raw.candidate),
-    base: optionalText(raw.base),
-    metric: optionalText(raw.metric),
-    scenario: optionalText(raw.scenario),
-    brief: optionalText(raw.brief),
-    review_note: optionalText(raw.review_note),
-    brief_bytes: optionalNumber(raw.brief_bytes),
-    review_note_bytes: optionalNumber(raw.review_note_bytes),
-    created_by: optionalText(raw.created_by),
-    created_at_ms: number(raw.created_at_ms),
-    delivered_at_ms: optionalNumber(raw.delivered_at_ms),
-    updated_at_ms: number(raw.updated_at_ms),
-    gates: list(raw.gates)
+    ...labels(r),
+    id: number(r.id),
+    kind: optionalText(r.kind),
+    agent_id: optionalText(r.agent_id),
+    session_id: optionalText(r.session_id),
+    state: text(r.state, "unknown"),
+    revisions: Math.max(0, number(r.revisions)),
+    objective: optionalNumber(r.objective),
+    candidate: optionalText(r.candidate),
+    base: optionalText(r.base),
+    metric: optionalText(r.metric),
+    scenario: optionalText(r.scenario),
+    brief: optionalText(r.brief),
+    review_note: optionalText(r.review_note),
+    brief_bytes: optionalNumber(r.brief_bytes),
+    review_note_bytes: optionalNumber(r.review_note_bytes),
+    created_by: optionalText(r.created_by),
+    created_at_ms: number(r.created_at_ms),
+    delivered_at_ms: optionalNumber(r.delivered_at_ms),
+    updated_at_ms: number(r.updated_at_ms),
+    gates: list(r.gates)
       .map(normalizeGate)
-      .sort((left, right) => left.at_ms - right.at_ms),
+      .sort((a, b) => a.at_ms - b.at_ms),
   };
 }
 
-function normalizeLanding(value: unknown): RsiLanding {
-  const raw = object(value);
-  return {
-    task: number(raw.task),
-    at_ms: number(raw.at_ms),
-    metric: optionalText(raw.metric),
-    baseline: optionalNumber(raw.baseline),
-    candidate: optionalNumber(raw.candidate),
-  };
-}
-
-function normalizeSolvedOnBase(value: unknown): RsiSolvedOnBase | null {
-  if (!isObject(value)) return null;
-  const raw = object(value);
-  return {
-    event: number(raw.event),
-    task: optionalNumber(raw.task),
-    base: optionalText(raw.base),
-    at_ms: optionalNumber(raw.at_ms),
-  };
-}
-
-/** What the page says beside an objective solved on the base, or null:
- * "solved on the base at <base>, task #<task>". */
 export function solvedOnBaseNote(objective: RsiObjective): string | null {
-  const record = objective.solved_on_base;
-  if (!record) return null;
-  const base = record.base ? record.base.slice(0, 7) : "the base";
-  const task = record.task === null ? "" : `, task #${record.task}`;
-  return `solved on the base at ${base}${task}`;
-}
-
-function objectiveStatus(value: unknown): ObjectiveStatus {
-  return value === "solved" || value === "met" || value === "owner"
-    ? value
-    : "open";
+  const rec = objective.solved_on_base;
+  if (!rec) return null;
+  return `solved on the base at ${rec.base ? rec.base.slice(0, 7) : "the base"}${rec.task === null ? "" : `, task #${rec.task}`}`;
 }
 
 function normalizeObjective(value: unknown): RsiObjective {
-  const raw = object(value);
-  const id = number(raw.id);
+  const r = object(value);
+  const id = number(r.id);
+  const s = r.solved_on_base;
   return {
     id,
-    title: text(raw.title, `Objective ${id}`),
-    prompt: text(raw.prompt),
-    prompt_bytes: optionalNumber(raw.prompt_bytes),
-    recurring: raw.recurring === true,
-    metric: optionalText(raw.metric),
-    unit: text(raw.unit),
-    direction: raw.direction === "higher" ? "higher" : "lower",
-    target: optionalNumber(raw.target),
-    status: objectiveStatus(raw.status),
-    current: optionalNumber(raw.current),
-    tasks: list(raw.tasks).filter(
-      (task): task is number => typeof task === "number",
-    ),
-    landings: list(raw.landings)
-      .map(normalizeLanding)
-      .sort((left, right) => left.at_ms - right.at_ms || left.task - right.task),
-    solved_on_base: normalizeSolvedOnBase(raw.solved_on_base),
-    adt_contract: normalizeAdtContract(raw.adt_contract),
-  };
-}
-
-function normalizeResident(value: unknown): RsiResident | null {
-  if (!isObject(value)) return null;
-  const raw = object(value);
-  return {
-    ...labels(raw),
-    name: text(raw.name, "resident"),
-    agent_id: optionalText(raw.agent_id),
-    session_id: optionalText(raw.session_id),
-    state: optionalText(raw.state),
-  };
-}
-
-function normalizeBudget(value: unknown): RsiMission["budget"] {
-  if (!isObject(value)) return null;
-  const raw = object(value);
-  return {
-    minutes: optionalNumber(raw.minutes),
-    tool_calls: optionalNumber(raw.tool_calls),
+    title: text(r.title, `Objective ${id}`),
+    prompt: text(r.prompt),
+    prompt_bytes: optionalNumber(r.prompt_bytes),
+    recurring: r.recurring === true,
+    metric: optionalText(r.metric),
+    unit: text(r.unit),
+    direction: r.direction === "higher" ? "higher" : "lower",
+    target: optionalNumber(r.target),
+    status: r.status === "solved" || r.status === "met" || r.status === "owner" ? r.status : "open",
+    current: optionalNumber(r.current),
+    tasks: list(r.tasks).filter((t): t is number => typeof t === "number"),
+    landings: list(r.landings)
+      .map((v) => {
+        const o = object(v);
+        return {
+          task: number(o.task),
+          at_ms: number(o.at_ms),
+          metric: optionalText(o.metric),
+          baseline: optionalNumber(o.baseline),
+          candidate: optionalNumber(o.candidate),
+        };
+      })
+      .sort((a, b) => a.at_ms - b.at_ms || a.task - b.task),
+    solved_on_base: isObject(s)
+      ? {
+          event: number(s.event),
+          task: optionalNumber(s.task),
+          base: optionalText(s.base),
+          at_ms: optionalNumber(s.at_ms),
+        }
+      : null,
+    adt_contract: normalizeAdtContract(r.adt_contract),
   };
 }
 
 function normalizeMission(value: unknown): RsiMission {
-  const raw = object(value);
+  const r = object(value);
+  const res = r.resident,
+    bud = r.budget;
   return {
-    id: number(raw.id),
-    text: optionalText(raw.text),
-    mission_name: labels(raw).mission_name,
-    state: optionalText(raw.state),
-    sources: list(raw.sources).filter(
-      (source): source is string => typeof source === "string",
-    ),
-    gate: optionalText(raw.gate),
-    accept: optionalText(raw.accept),
-    budget: normalizeBudget(raw.budget),
-    baseline: optionalText(raw.baseline),
-    halted: optionalText(raw.halted),
-    scenario_floor: number(raw.scenario_floor),
-    gate_rejections: number(raw.gate_rejections),
-    gate_aborts: number(raw.gate_aborts),
-    backlog: optionalText(raw.backlog),
-    backlog_error: optionalText(raw.backlog_error),
-    resident: normalizeResident(raw.resident),
-    next_objective: optionalNumber(raw.next_objective),
-    objectives: list(raw.objectives)
+    id: number(r.id),
+    text: optionalText(r.text),
+    mission_name: labels(r).mission_name,
+    state: optionalText(r.state),
+    sources: list(r.sources).filter((s): s is string => typeof s === "string"),
+    gate: optionalText(r.gate),
+    accept: optionalText(r.accept),
+    budget: isObject(bud)
+      ? { minutes: optionalNumber(bud.minutes), tool_calls: optionalNumber(bud.tool_calls) }
+      : null,
+    baseline: optionalText(r.baseline),
+    halted: optionalText(r.halted),
+    scenario_floor: number(r.scenario_floor),
+    gate_rejections: number(r.gate_rejections),
+    gate_aborts: number(r.gate_aborts),
+    backlog: optionalText(r.backlog),
+    backlog_error: optionalText(r.backlog_error),
+    resident: isObject(res)
+      ? {
+          ...labels(res),
+          name: text(res.name, "resident"),
+          agent_id: optionalText(res.agent_id),
+          session_id: optionalText(res.session_id),
+          state: optionalText(res.state),
+        }
+      : null,
+    next_objective: optionalNumber(r.next_objective),
+    objectives: list(r.objectives)
       .map(normalizeObjective)
-      .sort((left, right) => left.id - right.id),
-    tasks: list(raw.tasks)
+      .sort((a, b) => a.id - b.id),
+    tasks: list(r.tasks)
       .map(normalizeTask)
-      .sort((left, right) => right.id - left.id),
+      .sort((a, b) => b.id - a.id),
   };
 }
 
 export function normalizeDashboard(value: unknown): RsiDashboard {
-  const raw = object(value);
+  const r = object(value);
   return {
-    generated_at_ms: number(raw.generated_at_ms, Date.now()),
-    halt_after: number(raw.halt_after, HALT_LIMIT) || HALT_LIMIT,
-    missions: list(raw.missions)
+    generated_at_ms: number(r.generated_at_ms, Date.now()),
+    halt_after: number(r.halt_after, HALT_LIMIT) || HALT_LIMIT,
+    missions: list(r.missions)
       .map(normalizeMission)
-      .sort((left, right) => left.id - right.id),
+      .sort((a, b) => a.id - b.id),
   };
 }
 
 export function normalizeTaskDetail(value: unknown): RsiTaskDetail {
-  const raw = object(value);
-  const task = normalizeTask(raw);
+  const r = object(value);
   return {
-    ...task,
-    mission_id: optionalNumber(raw.mission_id),
-    // The detail carries the full brief.
-    brief: optionalText(raw.brief),
-    report: optionalText(raw.report),
-    gate_log: optionalText(raw.gate_log),
-    gates: list(raw.gates)
-      .map((entry) => ({
-        ...normalizeGate(entry),
-        log: optionalText(object(entry).log),
-      }))
-      .sort((left, right) => left.at_ms - right.at_ms),
+    ...normalizeTask(r),
+    mission_id: optionalNumber(r.mission_id),
+    brief: optionalText(r.brief),
+    report: optionalText(r.report),
+    gate_log: optionalText(r.gate_log),
+    gates: list(r.gates)
+      .map((e) => ({ ...normalizeGate(e), log: optionalText(object(e).log) }))
+      .sort((a, b) => a.at_ms - b.at_ms),
   };
 }
 
 export function normalizePane(value: unknown): RsiPane {
-  const raw = object(value);
+  const r = object(value);
   return {
-    live: raw.live === true,
-    terminal: optionalText(raw.terminal),
-    session_id: optionalText(raw.session_id),
-    captured_at_ms: number(raw.captured_at_ms),
-    text: text(raw.text),
-    source: raw.source === "observed" ? "observed" : "pty",
+    live: r.live === true,
+    terminal: optionalText(r.terminal),
+    session_id: optionalText(r.session_id),
+    captured_at_ms: number(r.captured_at_ms),
+    text: text(r.text),
+    source: r.source === "observed" ? "observed" : "pty",
   };
 }
 
-/** The mission's task still in flight, if any (one at a time). */
 export function openTask(mission: RsiMission): RsiTask | null {
-  return mission.tasks.find((task) => !isSettled(task.state)) ?? null;
+  return mission.tasks.find((t) => !isSettled(t.state)) ?? null;
 }
 
-/** The objective the page leads with: the one being worked on, else the
- * next the integrator will assign, else the last one. */
 export function focusObjective(mission: RsiMission): RsiObjective | null {
-  const open = openTask(mission);
-  const id = open?.objective ?? mission.next_objective;
+  const id = openTask(mission)?.objective ?? mission.next_objective;
   return (
-    mission.objectives.find((objective) => objective.id === id) ??
+    mission.objectives.find((o) => o.id === id) ??
     mission.objectives[mission.objectives.length - 1] ??
     null
   );
 }
 
-/** The chart's points: an objective's landings that carry a value. */
 export function metricPoints(objective: RsiObjective | null): MetricPoint[] {
-  if (!objective) return [];
-  return objective.landings.map((landing) => ({
-    task: landing.task,
-    at_ms: landing.at_ms,
-    baseline: landing.baseline,
-    candidate: landing.candidate,
-  }));
+  return objective
+    ? objective.landings.map(({ task, at_ms, baseline, candidate }) => ({
+        task,
+        at_ms,
+        baseline,
+        candidate,
+      }))
+    : [];
 }
 
-export async function fetchDashboard(
-  signal: AbortSignal,
-): Promise<RsiDashboard> {
+export async function fetchDashboard(signal: AbortSignal): Promise<RsiDashboard> {
   return readApi("/api/objectives", signal, normalizeDashboard);
 }
 
-/** The objectives this page read last, at once (null before the first read). */
 export function peekDashboard(): RsiDashboard | null {
   return peekApi("/api/objectives", normalizeDashboard);
 }
 
-/** An objective's prompt as a pointer's title shows it until the whole
- * one is read: its first lines, marked when the rest was not sent. */
 export function promptTitle(objective: Pick<RsiObjective, "prompt" | "prompt_bytes">): string {
   return isCut(objective.prompt, objective.prompt_bytes ?? null)
     ? `${objective.prompt}…`
     : objective.prompt;
 }
 
-/** One objective's whole prompt (`/api/objectives/<m>/<n>`). */
-export interface WholePrompt {
-  prompt: string;
-  prompt_bytes: number | null;
-}
-
 export function normalizeWholePrompt(value: unknown): WholePrompt {
-  const raw = object(value);
-  return { prompt: text(raw.prompt), prompt_bytes: optionalNumber(raw.prompt_bytes) };
+  const r = object(value);
+  return { prompt: text(r.prompt), prompt_bytes: optionalNumber(r.prompt_bytes) };
 }
 
 export async function fetchWholePrompt(

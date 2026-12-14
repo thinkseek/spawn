@@ -1,4 +1,14 @@
-import { ArrowRight, CheckCircle2, Clock, Layers, RefreshCw, Repeat, ShieldAlert, Users, Workflow } from "lucide-react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  Layers,
+  RefreshCw,
+  Repeat,
+  ShieldAlert,
+  Users,
+  Workflow,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { relativeTime } from "../../format";
@@ -8,22 +18,32 @@ import { handleHashLinkClick, withRouteContext } from "../../navigation";
 import { missionClass, missionName, taskTitle } from "../../ordering";
 import type { PollResult } from "../../storePoll";
 import { AutomationsView, warmAutomations } from "../automations/AutomationsView";
-import { MissionAskMasterButton, PauseButton, ResumeButton, refreshMissions } from "../missions/MissionActions";
-import { Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale, type Locale } from "../ui";
+import {
+  MissionAskMasterButton,
+  PauseButton,
+  ResumeButton,
+  refreshMissions,
+} from "../missions/MissionActions";
+import {
+  Card,
+  CardHeader,
+  EmptyState,
+  FOCUS_RING,
+  LiveStatus,
+  PageHeader,
+  cx,
+  tr,
+  useLocale,
+  type Locale,
+} from "../ui";
 
 export { warmAutomations };
-
 const RUNS_PREVIEW = 12;
 
-interface RunRow {
-  missionId: number | null;
-  missionLabel: string;
-  task: MissionTask;
-  title: string;
-  updatedAt: number;
-}
-
-function taskStateMeta(state: MissionTask["state"], locale: Locale): { label: string; cls: string } {
+function taskStateMeta(
+  state: MissionTask["state"],
+  locale: Locale,
+): { label: string; cls: string } {
   switch (state) {
     case "landed":
       return { label: tr(locale, "已合入", "Landed"), cls: "bg-ok-tint text-success" };
@@ -45,14 +65,15 @@ function taskStateMeta(state: MissionTask["state"], locale: Locale): { label: st
 }
 
 function missionStateBadge(mission: Mission, locale: Locale): { label: string; cls: string } {
-  if (mission.halted) return { label: tr(locale, "已阻断", "Halted"), cls: "bg-fail-tint text-destructive" };
-  if (mission.paused) return { label: tr(locale, "已暂停", "Paused"), cls: "bg-wait-tint text-warning" };
-  if (missionClass(mission) === "closed") return { label: tr(locale, "已结束", "Closed"), cls: "bg-muted text-muted-foreground" };
+  if (mission.halted)
+    return { label: tr(locale, "已阻断", "Halted"), cls: "bg-fail-tint text-destructive" };
+  if (mission.paused)
+    return { label: tr(locale, "已暂停", "Paused"), cls: "bg-wait-tint text-warning" };
+  if (missionClass(mission) === "closed")
+    return { label: tr(locale, "已结束", "Closed"), cls: "bg-muted text-muted-foreground" };
   return { label: tr(locale, "运行中", "Running"), cls: "bg-ok-tint text-success" };
 }
 
-/** Automation entry (`#/automation`): live task lines, resident loops,
- * authorized schedules/events/long-running goals, and execution records. */
 export function AutomationView({
   missions,
   home,
@@ -74,26 +95,25 @@ export function AutomationView({
   const residents = data?.residents ?? [];
   const liveResidents = home.data?.always_on.residents ?? [];
 
-  const runs = useMemo<RunRow[]>(() => {
-    const list: RunRow[] = [];
-    for (const mission of missionList) {
-      const mLabel = missionName(mission);
-      for (const task of mission.tasks) {
-        const updatedAt = task.updated_at_ms ?? task.created_at_ms ?? 0;
-        list.push({
-          missionId: mission.id,
-          missionLabel: mLabel,
-          task,
-          title: task.label ?? taskTitle(task, { missionName: mLabel }) ?? tr(locale, "未命名任务", "Untitled task"),
-          updatedAt,
-        });
-      }
-    }
-    return list.sort((left, right) => right.updatedAt - left.updatedAt);
+  const runs = useMemo(() => {
+    const list = missionList.flatMap((m) => {
+      const mLabel = missionName(m);
+      return m.tasks.map((task) => ({
+        missionId: m.id,
+        missionLabel: mLabel,
+        task,
+        title:
+          task.label ??
+          taskTitle(task, { missionName: mLabel }) ??
+          tr(locale, "未命名任务", "Untitled task"),
+        updatedAt: task.updated_at_ms ?? task.created_at_ms ?? 0,
+      }));
+    });
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
   }, [missionList, locale]);
 
   const visibleRuns = showAllRuns ? runs : runs.slice(0, RUNS_PREVIEW);
-  const activeLines = missionList.filter((entry) => missionClass(entry) !== "closed").length;
+  const activeLines = missionList.filter((e) => missionClass(e) !== "closed").length;
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -107,7 +127,7 @@ export function AutomationView({
       >
         <a
           href="#/scorecard"
-          onClick={(event) => handleHashLinkClick(event, "#/scorecard", onNavigateHash)}
+          onClick={(e) => handleHashLinkClick(e, "#/scorecard", onNavigateHash)}
           className={cx(
             "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
             FOCUS_RING,
@@ -120,7 +140,11 @@ export function AutomationView({
           error={missions.error}
           label={
             data
-              ? tr(locale, `${activeLines} 条运行任务线 · ${runs.length} 条运行记录`, `${activeLines} active line${activeLines === 1 ? "" : "s"} · ${runs.length} runs`)
+              ? tr(
+                  locale,
+                  `${activeLines} 条运行任务线 · ${runs.length} 条运行记录`,
+                  `${activeLines} active line${activeLines === 1 ? "" : "s"} · ${runs.length} runs`,
+                )
               : tr(locale, "连接中", "Connecting")
           }
         />
@@ -150,7 +174,11 @@ export function AutomationView({
               <div className="flex flex-col items-start gap-3">
                 <p className="flex items-center gap-2 text-body font-medium text-destructive">
                   <ShieldAlert size={16} aria-hidden="true" />
-                  {tr(locale, `无法读取任务线与运行记录：${missions.error}`, `Could not load task lines and runs: ${missions.error}`)}
+                  {tr(
+                    locale,
+                    `无法读取任务线与运行记录：${missions.error}`,
+                    `Could not load task lines and runs: ${missions.error}`,
+                  )}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -166,7 +194,7 @@ export function AutomationView({
                   </button>
                   <a
                     href="#/fleet"
-                    onClick={(event) => handleHashLinkClick(event, "#/fleet", onNavigateHash)}
+                    onClick={(e) => handleHashLinkClick(e, "#/fleet", onNavigateHash)}
                     className={cx(
                       "inline-flex h-8 items-center rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
                       FOCUS_RING,
@@ -188,8 +216,16 @@ export function AutomationView({
                 title={tr(locale, "暂无运行中的任务线", "No task lines yet")}
                 hint={
                   readOnly
-                    ? tr(locale, "当前为只读模式；有运行中的项目任务线后会显示在这里。", "Read-only mode: active project task lines appear here once created.")
-                    : tr(locale, "从项目发出首个任务后，任务线与每次执行记录会汇总到这里。", "Issue a first task from Projects; task lines and every execution record appear here.")
+                    ? tr(
+                        locale,
+                        "当前为只读模式；有运行中的项目任务线后会显示在这里。",
+                        "Read-only mode: active project task lines appear here once created.",
+                      )
+                    : tr(
+                        locale,
+                        "从项目发出首个任务后，任务线与每次执行记录会汇总到这里。",
+                        "Issue a first task from Projects; task lines and every execution record appear here.",
+                      )
                 }
               />
               <div className="mt-4 flex flex-wrap justify-center gap-2">
@@ -207,7 +243,7 @@ export function AutomationView({
                 )}
                 <a
                   href="#/missions"
-                  onClick={(event) => handleHashLinkClick(event, "#/missions", onNavigateHash)}
+                  onClick={(e) => handleHashLinkClick(e, "#/missions", onNavigateHash)}
                   className={cx(
                     "inline-flex h-9 items-center rounded-control bg-inset px-3.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-11",
                     FOCUS_RING,
@@ -230,21 +266,26 @@ export function AutomationView({
                   }
                 />
                 <ul className="divide-y divide-surface-border">
-                  {missionList.map((mission) => {
-                    const badge = missionStateBadge(mission, locale);
-                    const label = missionName(mission);
+                  {missionList.map((m) => {
+                    const badge = missionStateBadge(m, locale);
+                    const label = missionName(m);
                     const projectHash =
-                      mission.id !== null
-                        ? withRouteContext("#/missions", { missionId: mission.id, from: "#/automation" })
+                      m.id !== null
+                        ? withRouteContext("#/missions", { missionId: m.id, from: "#/automation" })
                         : "#/missions";
-                    const done = mission.tasks.filter((t) => t.state === "landed" || t.state === "accepted").length;
+                    const done = m.tasks.filter(
+                      (t) => t.state === "landed" || t.state === "accepted",
+                    ).length;
                     return (
-                      <li key={mission.id ?? label} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
+                      <li
+                        key={m.id ?? label}
+                        className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
+                      >
                         <div className="min-w-0 flex-1 basis-56">
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <a
                               href={projectHash}
-                              onClick={(event) => handleHashLinkClick(event, projectHash, onNavigateHash)}
+                              onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
                               className={cx(
                                 "min-w-0 truncate rounded-chip text-label font-semibold text-foreground hover:underline",
                                 FOCUS_RING,
@@ -252,42 +293,57 @@ export function AutomationView({
                             >
                               {label}
                             </a>
-                            <span className={cx("inline-flex h-5 shrink-0 items-center rounded-chip px-2 text-micro font-medium", badge.cls)}>
+                            <span
+                              className={cx(
+                                "inline-flex h-5 shrink-0 items-center rounded-chip px-2 text-micro font-medium",
+                                badge.cls,
+                              )}
+                            >
                               {badge.label}
                             </span>
                             <span className="tnum text-micro text-faint-foreground">
-                              {tr(locale, `${done}/${mission.tasks.length} 项已完成`, `${done}/${mission.tasks.length} settled`)}
+                              {tr(
+                                locale,
+                                `${done}/${m.tasks.length} 项已完成`,
+                                `${done}/${m.tasks.length} settled`,
+                              )}
                             </span>
                           </div>
-                          {mission.halted && (
-                            <p className="mt-1 truncate text-caption text-destructive">{mission.halted}</p>
+                          {m.halted && (
+                            <p className="mt-1 truncate text-caption text-destructive">
+                              {m.halted}
+                            </p>
                           )}
-                          {!mission.halted && mission.objectives?.resident && (
+                          {!m.halted && m.objectives?.resident && (
                             <p className="mt-0.5 text-micro text-muted-foreground">
-                              {tr(locale, `常驻负责人：${mission.objectives.resident}`, `Resident: ${mission.objectives.resident}`)}
+                              {tr(
+                                locale,
+                                `常驻负责人：${m.objectives.resident}`,
+                                `Resident: ${m.objectives.resident}`,
+                              )}
                             </p>
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {!readOnly && mission.halt && mission.id !== null && (
+                          {!readOnly && m.halt && m.id !== null && (
                             <ResumeButton
-                              key={`${mission.id}:${mission.halt.event}`}
-                              resume={{ mission: mission.id, halt: mission.halt.event }}
+                              key={`${m.id}:${m.halt.event}`}
+                              resume={{ mission: m.id, halt: m.halt.event }}
                             />
                           )}
                           {!readOnly &&
-                            mission.id !== null &&
-                            !mission.halted &&
-                            !mission.paused &&
-                            missionClass(mission) !== "closed" && (
-                              <PauseButton mission={mission.id} onPaused={refreshMissions} />
+                            m.id !== null &&
+                            !m.halted &&
+                            !m.paused &&
+                            missionClass(m) !== "closed" && (
+                              <PauseButton mission={m.id} onPaused={refreshMissions} />
                             )}
-                          {!readOnly && mission.id !== null && (
-                            <MissionAskMasterButton mission={mission.id} title={label} />
+                          {!readOnly && m.id !== null && (
+                            <MissionAskMasterButton mission={m.id} title={label} />
                           )}
                           <a
                             href={projectHash}
-                            onClick={(event) => handleHashLinkClick(event, projectHash, onNavigateHash)}
+                            onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
                             className={cx(
                               "inline-flex h-7 items-center gap-1 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
                               FOCUS_RING,
@@ -315,21 +371,31 @@ export function AutomationView({
                     }
                   />
                   <ul className="divide-y divide-surface-border">
-                    {residents.map((resident, idx) => {
-                      const sessionHash = resident.session_id
-                        ? withRouteContext(`#/sessions/${encodeURIComponent(resident.session_id)}`, { from: "#/automation" })
+                    {residents.map((r, idx) => {
+                      const sessionHash = r.session_id
+                        ? withRouteContext(`#/sessions/${encodeURIComponent(r.session_id)}`, {
+                            from: "#/automation",
+                          })
                         : null;
                       return (
-                        <li key={resident.name ?? `res-${idx}`} className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-caption">
-                          <span className="font-medium text-foreground">{resident.name ?? tr(locale, "未命名常驻", "Unnamed resident")}</span>
+                        <li
+                          key={r.name ?? `res-${idx}`}
+                          className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-caption"
+                        >
+                          <span className="font-medium text-foreground">
+                            {r.name ?? tr(locale, "未命名常驻", "Unnamed resident")}
+                          </span>
                           <span className="rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground">
-                            {resident.state}
+                            {r.state}
                           </span>
                           {sessionHash && (
                             <a
                               href={sessionHash}
-                              onClick={(event) => handleHashLinkClick(event, sessionHash, onNavigateHash)}
-                              className={cx("ml-auto inline-flex items-center gap-1 rounded-chip text-info hover:underline", FOCUS_RING)}
+                              onClick={(e) => handleHashLinkClick(e, sessionHash, onNavigateHash)}
+                              className={cx(
+                                "ml-auto inline-flex items-center gap-1 rounded-chip text-info hover:underline",
+                                FOCUS_RING,
+                              )}
                             >
                               {tr(locale, "调用链", "Call chain")}
                               <ArrowRight size={11} aria-hidden="true" />
@@ -348,7 +414,11 @@ export function AutomationView({
                   title={tr(locale, "最近运行记录", "Recent run records")}
                   meta={
                     <span className="tnum text-caption text-faint-foreground">
-                      {tr(locale, `${runs.length} 条记录`, `${runs.length} run${runs.length === 1 ? "" : "s"}`)}
+                      {tr(
+                        locale,
+                        `${runs.length} 条记录`,
+                        `${runs.length} run${runs.length === 1 ? "" : "s"}`,
+                      )}
                     </span>
                   }
                 />
@@ -361,23 +431,19 @@ export function AutomationView({
                     <ul className="divide-y divide-surface-border">
                       {visibleRuns.map((row) => {
                         const meta = taskStateMeta(row.task.state, locale);
-                        const taskHash = withRouteContext("#/missions", {
+                        const ctx = {
                           missionId: row.missionId,
                           taskId: row.task.id,
                           from: "#/automation",
-                        });
+                        };
+                        const taskHash = withRouteContext("#/missions", ctx);
                         const sessionHash = row.task.session_id
-                          ? withRouteContext(`#/sessions/${encodeURIComponent(row.task.session_id)}`, {
-                              missionId: row.missionId,
-                              taskId: row.task.id,
-                              from: "#/automation",
-                            })
+                          ? withRouteContext(
+                              `#/sessions/${encodeURIComponent(row.task.session_id)}`,
+                              ctx,
+                            )
                           : null;
-                        const gradingHash = withRouteContext("#/grading", {
-                          missionId: row.missionId,
-                          taskId: row.task.id,
-                          from: "#/automation",
-                        });
+                        const gradingHash = withRouteContext("#/grading", ctx);
                         return (
                           <li
                             key={`${row.missionId ?? "m"}:${row.task.id ?? row.title}:${row.updatedAt}`}
@@ -385,13 +451,21 @@ export function AutomationView({
                           >
                             <div className="min-w-0 flex-1 basis-52">
                               <div className="flex min-w-0 items-center gap-2">
-                                <span className={cx("inline-flex h-5 shrink-0 items-center rounded-chip px-1.5 text-micro font-medium", meta.cls)}>
+                                <span
+                                  className={cx(
+                                    "inline-flex h-5 shrink-0 items-center rounded-chip px-1.5 text-micro font-medium",
+                                    meta.cls,
+                                  )}
+                                >
                                   {meta.label}
                                 </span>
                                 <a
                                   href={taskHash}
-                                  onClick={(event) => handleHashLinkClick(event, taskHash, onNavigateHash)}
-                                  className={cx("min-w-0 truncate rounded-chip text-label font-medium text-foreground hover:underline", FOCUS_RING)}
+                                  onClick={(e) => handleHashLinkClick(e, taskHash, onNavigateHash)}
+                                  className={cx(
+                                    "min-w-0 truncate rounded-chip text-label font-medium text-foreground hover:underline",
+                                    FOCUS_RING,
+                                  )}
                                 >
                                   {row.title}
                                 </a>
@@ -399,23 +473,32 @@ export function AutomationView({
                               <p className="mt-0.5 truncate text-micro text-faint-foreground">
                                 {row.missionLabel}
                                 {row.updatedAt > 0 && ` · ${relativeTime(row.updatedAt, locale)}`}
-                                {row.task.last_gate?.verdict && ` · ${tr(locale, "门禁", "Gate")}: ${row.task.last_gate.verdict}`}
+                                {row.task.last_gate?.verdict &&
+                                  ` · ${tr(locale, "门禁", "Gate")}: ${row.task.last_gate.verdict}`}
                               </p>
                             </div>
                             <div className="flex flex-wrap items-center gap-2 text-micro">
                               {sessionHash && (
                                 <a
                                   href={sessionHash}
-                                  onClick={(event) => handleHashLinkClick(event, sessionHash, onNavigateHash)}
-                                  className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+                                  onClick={(e) =>
+                                    handleHashLinkClick(e, sessionHash, onNavigateHash)
+                                  }
+                                  className={cx(
+                                    "rounded-chip text-muted-foreground hover:text-foreground hover:underline",
+                                    FOCUS_RING,
+                                  )}
                                 >
                                   {tr(locale, "调用链", "Call chain")}
                                 </a>
                               )}
                               <a
                                 href={gradingHash}
-                                onClick={(event) => handleHashLinkClick(event, gradingHash, onNavigateHash)}
-                                className={cx("inline-flex items-center gap-0.5 rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+                                onClick={(e) => handleHashLinkClick(e, gradingHash, onNavigateHash)}
+                                className={cx(
+                                  "inline-flex items-center gap-0.5 rounded-chip text-muted-foreground hover:text-foreground hover:underline",
+                                  FOCUS_RING,
+                                )}
                               >
                                 <Layers size={11} aria-hidden="true" />
                                 {tr(locale, "评级", "Grading")}
@@ -430,11 +513,18 @@ export function AutomationView({
                         <button
                           type="button"
                           onClick={() => setShowAllRuns((v) => !v)}
-                          className={cx("rounded-chip text-caption font-medium text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+                          className={cx(
+                            "rounded-chip text-caption font-medium text-muted-foreground hover:text-foreground hover:underline",
+                            FOCUS_RING,
+                          )}
                         >
                           {showAllRuns
                             ? tr(locale, "收起较早记录", "Show fewer")
-                            : tr(locale, `查看全部 ${runs.length} 条记录`, `Show all ${runs.length} runs`)}
+                            : tr(
+                                locale,
+                                `查看全部 ${runs.length} 条记录`,
+                                `Show all ${runs.length} runs`,
+                              )}
                         </button>
                       </div>
                     )}

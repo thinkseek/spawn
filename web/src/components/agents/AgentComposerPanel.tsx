@@ -13,13 +13,12 @@ import {
 import {
   useEffect,
   useLayoutEffect,
-  useState,
   useRef,
+  useState,
   type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-
 import {
   isValidScreenGuard,
   MAX_QUEUE_TEXT_BYTES,
@@ -54,10 +53,7 @@ import { preferredDraftStorage, readStoredText, writeStoredJson } from "../../br
 import { usePasteToFocusComposer } from "../../hooks/usePasteToFocusComposer.ts";
 import type { Locale } from "../../i18n.ts";
 import { Card, CopyTextButton, FOCUS_RING, blockedDeliveryLabel, cx, tr } from "../ui";
-import {
-  formatActionOutcome,
-  utf8ByteLength,
-} from "./agentConsoleHelpers";
+import { formatActionOutcome, utf8ByteLength } from "./agentConsoleHelpers";
 
 export interface AgentComposerPanelProps {
   locale: Locale;
@@ -69,38 +65,26 @@ export interface AgentComposerPanelProps {
   onDismissActionState: () => void;
   visibleQueueMutationState: QueueMutationState;
   onDismissQueueMutationState: () => void;
-  /** The idempotency key the next dispatch leaves with. Never typed: the
-   * view makes it; it rides along as a data attribute only. */
   queueKey: string;
-  /** Replace the held key with a fresh one, after the server refused it. */
   onRegenerateQueueKey: () => void;
   textDraft: string;
   onTextDraftChange: (text: string) => void;
   actionSubmitting: boolean;
   queueSubmitting: boolean;
-  /** Large pastes folded into chips; they leave after the typed text. */
   folds: readonly FoldedPaste[];
   onFoldsChange: (folds: FoldedPaste[]) => void;
-  /** The session a stashed draft is noted against (display only). */
   stashScope: string | null;
-  /** Storage key isolating Prompt Stash by identity and project. */
   stashStorageKey?: string;
-  /** True when browser storage is blocked or full (draft kept in memory only). */
   storageUnavailable?: boolean;
   onStorageUnavailable?: () => void;
-  /** Explicitly submitted messages waiting for reconnect/retry or blocked for text recovery. */
   pendingSubmissions?: readonly PendingAgentEntry[];
   onRetryPending?: () => void;
   onRecoverPending?: (entry: PendingAgentEntry) => void;
   onDiscardPending?: (key: string) => void;
   onQueueDispatch: (route: FollowUpRoute) => void;
-  /** Alt+Up on an empty draft: edit the newest waiting queue item. */
   onRecallQueued: () => void;
   onInterrupt: () => void;
-  /** The waiting queue, rendered at the foot of the workbench. */
   queue: ReactNode;
-  /** The live interactive terminal is the input (or is connecting): keep
-   * the outcome banners and the queue, drop the draft box and its buttons. */
   terminalFirst: boolean;
 }
 
@@ -112,11 +96,11 @@ const STOP_COMPACT_BUTTON =
   "inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-control border border-destructive/40 bg-fail-tint text-destructive shadow-hairline transition-colors hover:bg-destructive/15 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11";
 const TEXTAREA =
   "min-h-10 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label leading-5 text-foreground placeholder:text-faint-foreground disabled:opacity-55 sm:min-w-0 sm:flex-1";
+const BANNER = "mx-3.5 mt-2.5 flex items-start gap-2 rounded-control px-3 py-2 text-caption";
+const STASH_ROW =
+  "flex items-center gap-2 rounded-control px-2 py-1 text-caption hover:bg-surface-hover";
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-/** One streamlined workbench for the selected terminal: state-aware message
- * composer that auto-routes delivery mode (`auto` while live, `queue` when
- * exited) and unifies the single-click Interrupt/Stop action into the
- * primary button state when the agent is working. */
 export function AgentComposerPanel(props: AgentComposerPanelProps) {
   const { locale, isReadOnly, capabilities } = props;
   const pending = props.pendingSubmissions ?? [];
@@ -154,7 +138,6 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
       aria-label={tr(locale, "发送指令", "Send to the agent")}
       className={cx(
         "min-w-0 overflow-hidden rounded-card bg-surface shadow-card",
-        // No draft box above it: the queue strip opens the card, unruled.
         props.terminalFirst && "[&>:first-child]:border-t-0",
       )}
       data-bound-guard={boundGuard}
@@ -176,17 +159,9 @@ export function AgentComposerPanel(props: AgentComposerPanelProps) {
   );
 }
 
-const STASH_ROW =
-  "flex items-center gap-2 rounded-control px-2 py-1 text-caption hover:bg-surface-hover";
-
-function newId(): string {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-/** The Prompt Stash, persisted in browser storage scoped by identity & project. */
 function usePromptStash(
   storageKey: string,
-  onStorageUnavailable?: () => void,
+  onUnavailable?: () => void,
 ): [PromptStashEntry[], (next: PromptStashEntry[]) => void] {
   const [stash, setStash] = useState(() =>
     parseStash(readStoredText(preferredDraftStorage(), storageKey)),
@@ -194,12 +169,13 @@ function usePromptStash(
   useEffect(() => {
     setStash(parseStash(readStoredText(preferredDraftStorage(), storageKey)));
   }, [storageKey]);
-  const save = (next: PromptStashEntry[]) => {
-    setStash(next);
-    const ok = writeStoredJson(preferredDraftStorage(), storageKey, next);
-    if (!ok) onStorageUnavailable?.();
-  };
-  return [stash, save];
+  return [
+    stash,
+    (next) => {
+      setStash(next);
+      if (!writeStoredJson(preferredDraftStorage(), storageKey, next)) onUnavailable?.();
+    },
+  ];
 }
 
 function PendingSubmissionsStrip({
@@ -212,7 +188,7 @@ function PendingSubmissionsStrip({
   locale: Locale;
   entries: readonly PendingAgentEntry[];
   onRetry?: () => void;
-  onRecover?: (entry: PendingAgentEntry) => void;
+  onRecover?: (e: PendingAgentEntry) => void;
   onDiscard?: (key: string) => void;
 }) {
   return (
@@ -223,16 +199,14 @@ function PendingSubmissionsStrip({
     >
       {entries.map((entry) => {
         const blocked = entry.state.kind !== "pending";
-        const statusLabel =
-          entry.state.kind === "pending"
-            ? tr(locale, "离线待发送", "Offline, will retry")
-            : blockedDeliveryLabel(locale, entry.state.kind);
-        const detail =
-          entry.state.kind === "pending"
-            ? entry.lastError
-              ? tr(locale, `已尝试 ${entry.attempts} 次`, `tried ${entry.attempts}×`)
-              : null
-            : entry.state.reason;
+        const statusLabel = blocked
+          ? blockedDeliveryLabel(locale, entry.state.kind)
+          : tr(locale, "离线待发送", "Offline, will retry");
+        const detail = blocked
+          ? entry.state.reason
+          : entry.lastError
+            ? tr(locale, `已尝试 ${entry.attempts} 次`, `tried ${entry.attempts}×`)
+            : null;
         return (
           <li
             key={entry.key}
@@ -253,12 +227,15 @@ function PendingSubmissionsStrip({
               {entry.text.replace(/\s+/g, " ")}
             </span>
             {detail && (
-              <span className="basis-full text-micro text-muted-foreground sm:basis-auto" title={detail}>
+              <span
+                className="basis-full text-micro text-muted-foreground sm:basis-auto"
+                title={detail}
+              >
                 {detail}
               </span>
             )}
             <span className="ml-auto flex shrink-0 items-center gap-1">
-              {entry.state.kind === "pending" && onRetry && (
+              {!blocked && onRetry && (
                 <button
                   type="button"
                   data-pending-retry={entry.key}
@@ -314,36 +291,24 @@ function PendingSubmissionsStrip({
   );
 }
 
-function ByteCount({ text }: { text: string }) {
-  const bytes = utf8ByteLength(text);
-  const overBytes = bytes > MAX_QUEUE_TEXT_BYTES;
-  if (bytes < MAX_QUEUE_TEXT_BYTES * 0.75 && !overBytes) return null;
-  return (
-    <span
-      data-byte-count=""
-      className={cx("tnum font-mono text-micro", overBytes ? "text-destructive" : "text-faint-foreground")}
-    >
-      {bytes}/{MAX_QUEUE_TEXT_BYTES} B
-    </span>
-  );
-}
+const Dismiss = ({
+  locale,
+  onClick,
+  label,
+}: {
+  locale: Locale;
+  onClick: () => void;
+  label?: string;
+}) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="shrink-0 rounded px-1.5 py-0.5 text-micro font-medium underline hover:opacity-80"
+  >
+    {label ?? tr(locale, "关闭", "Dismiss")}
+  </button>
+);
 
-function Dismiss({ locale, onClick, label }: { locale: Locale; onClick: () => void; label?: string }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="shrink-0 rounded px-1.5 py-0.5 text-micro font-medium underline hover:opacity-80"
-    >
-      {label ?? tr(locale, "关闭", "Dismiss")}
-    </button>
-  );
-}
-
-const BANNER = "mx-3.5 mt-2.5 flex items-start gap-2 rounded-control px-3 py-2 text-caption";
-
-/** What the last action or queue request came to, and why something is not
- * sent right now. Each in plain words; the raw server text stays in a title. */
 function Banners({
   locale,
   capabilities,
@@ -361,8 +326,16 @@ function Banners({
     phase === "refreshing"
       ? tr(locale, "正在刷新最新屏幕…", "Refreshing the screen…")
       : phase === "refreshed"
-        ? tr(locale, "已自动刷新到最新屏幕，请确认后重新发送。", "The screen was refreshed; check it and send again.")
-        : tr(locale, "自动刷新失败，请点击「刷新」后重新发送。", "Refreshing failed; click Refresh, then send again.");
+        ? tr(
+            locale,
+            "已自动刷新到最新屏幕，请确认后重新发送。",
+            "The screen was refreshed; check it and send again.",
+          )
+        : tr(
+            locale,
+            "自动刷新失败，请点击「刷新」后重新发送。",
+            "Refreshing failed; click Refresh, then send again.",
+          );
   return (
     <>
       {storageUnavailable && (
@@ -389,56 +362,67 @@ function Banners({
           )}
         </div>
       )}
-      {/* On show exactly while the guard is stale: the first snapshot fetched
-          after the action takes it away, no dismissal needed. */}
       {!capabilities.guarded.allowed && capabilities.guarded.reason === "stale_after_action" && (
         <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <p>{capabilities.guarded.message}</p>
         </div>
       )}
-
       {action.kind === "conflict_guard_mismatch" && (
-        <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")} title={action.message}>
+        <div
+          role="alert"
+          className={cx(BANNER, "bg-wait-tint text-warning")}
+          title={action.message}
+        >
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="font-semibold">
-              {tr(locale, "屏幕已变化，未发送（不会自动重试）", "The screen changed — nothing was sent (no auto-retry)")}
+              {tr(
+                locale,
+                "屏幕已变化，未发送（不会自动重试）",
+                "The screen changed — nothing was sent (no auto-retry)",
+              )}
             </div>
             <p>{refreshNote(action.refreshPhase)}</p>
           </div>
-          <Dismiss locale={locale} onClick={onDismissActionState} label={tr(locale, "知道了", "OK")} />
+          <Dismiss
+            locale={locale}
+            onClick={onDismissActionState}
+            label={tr(locale, "知道了", "OK")}
+          />
         </div>
       )}
-
       {(action.kind === "blocked_unobservable_selection" || action.kind === "failed") && (
         <div
           role="alert"
           className={cx(
             BANNER,
-            action.kind === "failed" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+            action.kind === "failed"
+              ? "bg-fail-tint text-destructive"
+              : "bg-wait-tint text-warning",
           )}
         >
           <p className="min-w-0 flex-1 break-words">{action.message}</p>
         </div>
       )}
-
       {action.kind === "forbidden_readonly" && (
         <div role="alert" className={cx(BANNER, "bg-fail-tint text-destructive")}>
           <ShieldAlert size={14} className="mt-0.5 shrink-0" />
           <p>{action.message}</p>
         </div>
       )}
-
       {action.kind === "succeeded" && (
         <div role="status" className={cx(BANNER, "items-center bg-ok-tint text-success")}>
           <CheckCircle2 size={14} className="shrink-0" />
           <span>{formatActionOutcome(action.outcome, locale)}</span>
         </div>
       )}
-
       {queue.kind === "conflict_idempotency" && (
-        <div role="alert" className={cx(BANNER, "flex-wrap bg-wait-tint text-warning")} title={queue.message}>
+        <div
+          role="alert"
+          className={cx(BANNER, "flex-wrap bg-wait-tint text-warning")}
+          title={queue.message}
+        >
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <p className="min-w-0 flex-1">
             {tr(
@@ -463,20 +447,26 @@ function Banners({
           <Dismiss locale={locale} onClick={onDismissQueueMutationState} />
         </div>
       )}
-
       {queue.kind === "conflict_guard_mismatch" && (
         <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")} title={queue.message}>
           <AlertTriangle size={14} className="mt-0.5 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="font-semibold">
-              {tr(locale, "屏幕已变化，未送达（不会自动重试）", "The screen changed — not delivered (no auto-retry)")}
+              {tr(
+                locale,
+                "屏幕已变化，未送达（不会自动重试）",
+                "The screen changed — not delivered (no auto-retry)",
+              )}
             </div>
             <p>{refreshNote("refreshed")}</p>
           </div>
-          <Dismiss locale={locale} onClick={onDismissQueueMutationState} label={tr(locale, "知道了", "OK")} />
+          <Dismiss
+            locale={locale}
+            onClick={onDismissQueueMutationState}
+            label={tr(locale, "知道了", "OK")}
+          />
         </div>
       )}
-
       {(queue.kind === "conflict_state" ||
         queue.kind === "forbidden_readonly" ||
         queue.kind === "unauthorized" ||
@@ -486,16 +476,20 @@ function Banners({
           className={cx(
             BANNER,
             "justify-between",
-            queue.kind === "conflict_state" ? "bg-wait-tint text-warning" : "bg-fail-tint text-destructive",
+            queue.kind === "conflict_state"
+              ? "bg-wait-tint text-warning"
+              : "bg-fail-tint text-destructive",
           )}
         >
           <span className="min-w-0 break-words">{queue.message}</span>
           <Dismiss locale={locale} onClick={onDismissQueueMutationState} />
         </div>
       )}
-
       {queue.kind === "succeeded" && (
-        <div role="status" className={cx(BANNER, "items-center justify-between bg-ok-tint text-success")}>
+        <div
+          role="status"
+          className={cx(BANNER, "items-center justify-between bg-ok-tint text-success")}
+        >
           <span className="flex min-w-0 items-center gap-2">
             <CheckCircle2 size={14} className="shrink-0" />
             <span className="truncate">{queue.message}</span>
@@ -507,7 +501,6 @@ function Banners({
   );
 }
 
-/** Unified composer body: state-aware draft + Send/Stop action button + conditional byte counter. */
 function ComposerBody(props: AgentComposerPanelProps) {
   const {
     locale,
@@ -526,14 +519,13 @@ function ComposerBody(props: AgentComposerPanelProps) {
     onRecallQueued,
     onInterrupt,
   } = props;
-
   const isWorking =
     !capabilities.terminalExited &&
     (activeSnapshot?.agent_status ?? selectedSummary?.agent_status) === "working";
   const outgoing = serializeBlocks(draftBlocks(textDraft, folds));
-  const bytes = utf8ByteLength(outgoing);
-  const overBytes = bytes > MAX_QUEUE_TEXT_BYTES;
-  const emptyDraft = outgoing.trim().length === 0;
+  const bytes = utf8ByteLength(outgoing),
+    overBytes = bytes > MAX_QUEUE_TEXT_BYTES,
+    emptyDraft = outgoing.trim().length === 0;
   const [stash, saveStash] = usePromptStash(
     props.stashStorageKey ?? PROMPT_STASH_STORAGE_KEY,
     props.onStorageUnavailable,
@@ -544,22 +536,20 @@ function ComposerBody(props: AgentComposerPanelProps) {
   const draftRef = useRef<HTMLTextAreaElement>(null);
   usePasteToFocusComposer(draftRef, !isReadOnly);
   const showByteCount = bytes >= MAX_QUEUE_TEXT_BYTES * 0.75 || overBytes;
-
   const sendDisabled = queueSubmitting || isReadOnly || emptyDraft || overBytes;
-  // The primary button flips Stop → Send when an interrupt lands; Send
-  // ignores clicks for a moment after, so a double-tap on Stop never sends.
   const showStop = isWorking && emptyDraft && capabilities.canMutate;
   const primaryTrack = useRef(INITIAL_PRIMARY_TRACK);
   useLayoutEffect(() => {
     primaryTrack.current = releaseSendGuard(primaryTrack.current);
   }, [outgoing]);
   useLayoutEffect(() => {
-    const role = showStop ? "stop" : "send";
-    primaryTrack.current = trackPrimaryAction(primaryTrack.current, role, isWorking, performance.now());
+    primaryTrack.current = trackPrimaryAction(
+      primaryTrack.current,
+      showStop ? "stop" : "send",
+      isWorking,
+      performance.now(),
+    );
   }, [showStop, isWorking]);
-  const sendTitle = overBytes
-    ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
-    : undefined;
 
   const placeholder = isReadOnly
     ? tr(locale, "只读会话：不能发送指令", "Read-only session: cannot send commands")
@@ -581,31 +571,25 @@ function ComposerBody(props: AgentComposerPanelProps) {
             "Message agent: Enter sends now, Shift+Enter newline · Ctrl/⌘+Enter sends",
           );
 
-  // IME composition tracking for the draft textarea. `compositionend` is
-  // followed by a short window in which the confirming Enter can still arrive
-  // as a plain keydown on some platforms; that Enter commits the candidate
-  // and must neither send nor be swallowed.
-  const composingRef = useRef(false);
-  const compositionEndedAtRef = useRef(0);
-  const handleDraftCompositionStart = () => {
-    composingRef.current = true;
-  };
-  const handleDraftCompositionEnd = () => {
-    composingRef.current = false;
-    compositionEndedAtRef.current = performance.now();
+  const composingRef = useRef(false),
+    compositionEndedAtRef = useRef(0);
+  const restoreStash = (entry: PromptStashEntry) => {
+    const { text, folds: restored } = splitBlocks(entry.blocks);
+    onTextDraftChange(text);
+    onFoldsChange(restored);
+    saveStash(removeStash(stash, entry.id));
+    setStashOpen(false);
   };
 
   const handleDraftKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const native = e.nativeEvent;
-    const imeCommitInFlight =
+    const composing =
       composingRef.current ||
       native.isComposing === true ||
       e.key === "Process" ||
       e.keyCode === 229 ||
       native.keyCode === 229 ||
       performance.now() - compositionEndedAtRef.current < 50;
-    // During IME composition Enter commits the candidate; no shortcut fires
-    // and nothing is prevented (the IME owns the key).
     const intent = resolveComposerKey(
       {
         key: e.key,
@@ -614,56 +598,34 @@ function ComposerBody(props: AgentComposerPanelProps) {
         shiftKey: e.shiftKey,
         altKey: e.altKey,
         repeat: e.repeat,
-        composing: imeCommitInFlight,
+        composing,
       },
       { busy: isWorking, draftEmpty: emptyDraft },
     );
-    switch (intent.kind) {
-      case "none":
-        return;
-      case "force_inline_paste":
-        // The browser pastes; the paste that follows stays inline.
-        forceInlineAtRef.current = performance.now();
-        return;
+    if (intent.kind === "none") return;
+    if (intent.kind === "force_inline_paste") {
+      forceInlineAtRef.current = performance.now();
+      return;
     }
-    // The key is ours: suppress the textarea's own handling FIRST, even when
-    // the action cannot run (a held key, a disabled send), so it never
-    // inserts a newline or opens the browser's save dialog.
     e.preventDefault();
-    switch (intent.kind) {
-      case "swallow":
-        return;
-      case "send":
-        if (!sendDisabled) onQueueDispatch(intent.route);
-        return;
-      case "recall_queued":
-        onRecallQueued();
-        return;
-      case "stash_push":
-        saveStash(
-          pushStash(stash, {
-            id: newId(),
-            sessionScope: stashScope,
-            blocks: draftBlocks(textDraft, folds),
-            createdAtMs: Date.now(),
-          }),
-        );
-        onTextDraftChange("");
-        onFoldsChange([]);
-        return;
-      case "stash_restore":
-        if (stash.length === 1) restoreStash(stash[0]);
-        else setStashOpen(stash.length > 1);
-        return;
+    if (intent.kind === "send") {
+      if (!sendDisabled) onQueueDispatch(intent.route);
+    } else if (intent.kind === "recall_queued") onRecallQueued();
+    else if (intent.kind === "stash_push") {
+      saveStash(
+        pushStash(stash, {
+          id: newId(),
+          sessionScope: stashScope,
+          blocks: draftBlocks(textDraft, folds),
+          createdAtMs: Date.now(),
+        }),
+      );
+      onTextDraftChange("");
+      onFoldsChange([]);
+    } else if (intent.kind === "stash_restore") {
+      if (stash.length === 1) restoreStash(stash[0]);
+      else setStashOpen(stash.length > 1);
     }
-  };
-
-  const restoreStash = (entry: PromptStashEntry) => {
-    const { text, folds: restored } = splitBlocks(entry.blocks);
-    onTextDraftChange(text);
-    onFoldsChange(restored);
-    saveStash(removeStash(stash, entry.id));
-    setStashOpen(false);
   };
 
   const handleDraftPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -684,8 +646,13 @@ function ComposerBody(props: AgentComposerPanelProps) {
           value={textDraft}
           onChange={(e) => onTextDraftChange(e.target.value)}
           onKeyDown={handleDraftKeyDown}
-          onCompositionStart={handleDraftCompositionStart}
-          onCompositionEnd={handleDraftCompositionEnd}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            compositionEndedAtRef.current = performance.now();
+          }}
           onPaste={handleDraftPaste}
           disabled={isReadOnly}
           placeholder={placeholder}
@@ -698,13 +665,15 @@ function ComposerBody(props: AgentComposerPanelProps) {
             data-composer-stop="true"
             disabled={actionSubmitting}
             onClick={onInterrupt}
-            title={tr(locale, "向终端发送 Ctrl+C 中断当前执行", "Send Ctrl+C to interrupt current execution")}
+            title={tr(
+              locale,
+              "向终端发送 Ctrl+C 中断当前执行",
+              "Send Ctrl+C to interrupt current execution",
+            )}
             className={cx(STOP_PRIMARY_BUTTON, FOCUS_RING)}
           >
             <Square size={13} aria-hidden="true" className="fill-current" />
-            {actionSubmitting
-              ? tr(locale, "中断中…", "Stopping…")
-              : tr(locale, "中断", "Stop")}
+            {actionSubmitting ? tr(locale, "中断中…", "Stopping…") : tr(locale, "中断", "Stop")}
           </button>
         ) : (
           <div className="flex shrink-0 items-center gap-1.5">
@@ -713,17 +682,18 @@ function ComposerBody(props: AgentComposerPanelProps) {
               data-composer-send="true"
               disabled={sendDisabled}
               onClick={() => {
-                if (!sendClickGuarded(primaryTrack.current, performance.now())) {
+                if (!sendClickGuarded(primaryTrack.current, performance.now()))
                   onQueueDispatch({ kind: "default_auto" });
-                }
               }}
-              title={sendTitle}
+              title={
+                overBytes
+                  ? tr(locale, "指令超过字节上限", "Message exceeds the byte limit")
+                  : undefined
+              }
               className={cx(PRIMARY_BUTTON, FOCUS_RING)}
             >
               <Send size={13} aria-hidden="true" />
-              {queueSubmitting
-                ? tr(locale, "发送中…", "Sending…")
-                : tr(locale, "发送", "Send")}
+              {queueSubmitting ? tr(locale, "发送中…", "Sending…") : tr(locale, "发送", "Send")}
             </button>
             {isWorking && !emptyDraft && capabilities.canMutate && (
               <button
@@ -732,7 +702,11 @@ function ComposerBody(props: AgentComposerPanelProps) {
                 disabled={actionSubmitting}
                 onClick={onInterrupt}
                 aria-label={tr(locale, "中断当前执行", "Stop current execution")}
-                title={tr(locale, "向终端发送 Ctrl+C 中断当前执行", "Send Ctrl+C to interrupt current execution")}
+                title={tr(
+                  locale,
+                  "向终端发送 Ctrl+C 中断当前执行",
+                  "Send Ctrl+C to interrupt current execution",
+                )}
                 className={cx(STOP_COMPACT_BUTTON, FOCUS_RING)}
               >
                 <Square size={13} aria-hidden="true" className="fill-current" />
@@ -743,14 +717,21 @@ function ComposerBody(props: AgentComposerPanelProps) {
       </div>
 
       {folds.length > 0 && (
-        <ul className="flex flex-wrap gap-1.5" aria-label={tr(locale, "折叠的粘贴", "Folded pastes")}>
+        <ul
+          className="flex flex-wrap gap-1.5"
+          aria-label={tr(locale, "折叠的粘贴", "Folded pastes")}
+        >
           {folds.map((fold) => (
-            <li key={fold.id} data-folded-paste={fold.id} className="max-w-full rounded-control bg-surface-hover text-caption shadow-hairline">
+            <li
+              key={fold.id}
+              data-folded-paste={fold.id}
+              className="max-w-full rounded-control bg-surface-hover text-caption shadow-hairline"
+            >
               <div className="flex items-center gap-1 pl-2">
                 <button
                   type="button"
                   aria-expanded={expandedFold === fold.id}
-                  onClick={() => setExpandedFold((curr) => (curr === fold.id ? null : fold.id))}
+                  onClick={() => setExpandedFold((c) => (c === fold.id ? null : fold.id))}
                   className={cx("min-w-0 truncate py-1 font-mono text-micro", FOCUS_RING)}
                 >
                   {fold.label}
@@ -760,7 +741,10 @@ function ComposerBody(props: AgentComposerPanelProps) {
                   data-folded-paste-remove=""
                   aria-label={tr(locale, "移除这段粘贴", "Remove this paste")}
                   onClick={() => onFoldsChange(folds.filter((f) => f.id !== fold.id))}
-                  className={cx("rounded p-1 text-muted-foreground hover:text-foreground", FOCUS_RING)}
+                  className={cx(
+                    "rounded p-1 text-muted-foreground hover:text-foreground",
+                    FOCUS_RING,
+                  )}
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
@@ -802,7 +786,10 @@ function ComposerBody(props: AgentComposerPanelProps) {
                 type="button"
                 aria-label={tr(locale, "删除这条暂存", "Delete this stashed draft")}
                 onClick={() => saveStash(removeStash(stash, entry.id))}
-                className={cx("shrink-0 rounded p-1 text-muted-foreground hover:text-foreground", FOCUS_RING)}
+                className={cx(
+                  "shrink-0 rounded p-1 text-muted-foreground hover:text-foreground",
+                  FOCUS_RING,
+                )}
               >
                 <X size={12} aria-hidden="true" />
               </button>
@@ -820,12 +807,25 @@ function ComposerBody(props: AgentComposerPanelProps) {
               aria-expanded={stashOpen}
               onClick={() => setStashOpen((v) => !v)}
               title={tr(locale, "Ctrl/⌘+S 暂存或取回草稿", "Ctrl/⌘+S stashes or restores a draft")}
-              className={cx("text-micro text-muted-foreground underline hover:text-foreground", FOCUS_RING)}
+              className={cx(
+                "text-micro text-muted-foreground underline hover:text-foreground",
+                FOCUS_RING,
+              )}
             >
               {tr(locale, `暂存 ${stash.length}`, `Stash ${stash.length}`)}
             </button>
           )}
-          {showByteCount && <ByteCount text={outgoing} />}
+          {showByteCount && (
+            <span
+              data-byte-count=""
+              className={cx(
+                "tnum font-mono text-micro",
+                overBytes ? "text-destructive" : "text-faint-foreground",
+              )}
+            >
+              {bytes}/{MAX_QUEUE_TEXT_BYTES} B
+            </span>
+          )}
         </div>
       )}
     </div>

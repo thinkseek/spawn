@@ -1,13 +1,11 @@
-// Pure architecture entities & responsibilities model for `#/features`.
-//
-// Maps Spawn's capability registry into layered architectural entities with
-// explicit responsibilities, boundaries ("what it does NOT do"), live status
-// rollups, file counts, and clean entity-to-entity upstream/downstream edges.
-// Zero React or DOM imports so it is directly testable under `node --test`.
-
-import { emptySingleTruthCounts, type Feature, type FeatureMission, type FeatureState, type SingleTruthCounts } from "./features.ts";
-import type { RelationIndex } from "./featuresGraph.ts";
-import { buildFeatureMindMapTree } from "./featuresGraph.ts";
+import {
+  emptySingleTruthCounts,
+  type Feature,
+  type FeatureMission,
+  type FeatureState,
+  type SingleTruthCounts,
+} from "./features.ts";
+import { buildFeatureMindMapTree, type RelationIndex } from "./featuresGraph.ts";
 
 export type ArchitectureLayerId =
   | "interface"
@@ -16,7 +14,6 @@ export type ArchitectureLayerId =
   | "ledger"
   | "execution"
   | "foundation";
-
 export type EntityRelationRole = "focused" | "upstream" | "downstream" | "neutral";
 
 export interface ArchitectureEntityCard {
@@ -65,17 +62,7 @@ export interface ArchitectureModel {
   totalFiles: number;
 }
 
-interface CanonicalLayerSpec {
-  id: ArchitectureLayerId;
-  titleZh: string;
-  titleEn: string;
-  subtitleZh: string;
-  subtitleEn: string;
-  flowDownZh?: string;
-  flowDownEn?: string;
-  flowUpZh?: string;
-  flowUpEn?: string;
-}
+type CanonicalLayerSpec = Omit<ArchitectureLayer, "entities">;
 
 interface CanonicalEntitySpec {
   id: string;
@@ -167,7 +154,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Serves the thin Web/PWA console, live SSE stream fan-out, and browser E2E sealed channel across fleet, terminal, cost, and map views.",
     boundaryZh: "只通过控制面接口读取投影与提交人工指令；不直连主数据库，也不在前端持有状态真相。",
-    boundaryEn: "Reads projections and sends human commands strictly via the control-plane API; never connects to PostgreSQL.",
+    boundaryEn:
+      "Reads projections and sends human commands strictly via the control-plane API; never connects to PostgreSQL.",
     featureIds: [
       "cap-web-dashboard",
       "cap-feature-map-status",
@@ -197,7 +185,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Dispatches CLI commands and serves read projections from the ledger plus authenticated human command writes.",
     boundaryZh: "仅通过事件账本与命令队列交互，不直接调用编排器或拉起沙箱执行进程。",
-    boundaryEn: "Interacts strictly through the event ledger and command queue; never invokes orchestrators or sandboxes directly.",
+    boundaryEn:
+      "Interacts strictly through the event ledger and command queue; never invokes orchestrators or sandboxes directly.",
     featureIds: ["cap-cli-entrypoint", "cap-serve-http-api"],
     upstreamEntityIds: ["entity-event-ledger"],
   },
@@ -213,7 +202,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Runs the sync loop, event Bridge, fleet dispatch, stall escalation, agent grading, and black-box integration gates along explicit sync points.",
     boundaryZh: "不内置推理框架与提示词工程，所有协作仅通过事件账本显式同步点交接。",
-    boundaryEn: "Implements no internal reasoning loop; layers coordinate strictly via logged sync points.",
+    boundaryEn:
+      "Implements no internal reasoning loop; layers coordinate strictly via logged sync points.",
     featureIds: [
       "cap-bridge-events",
       "cap-mission-dispatch",
@@ -240,7 +230,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Computes multi-axis autonomy scorecards and token spend, enforces secret redaction, runs backup/restore drills, and manages host services.",
     boundaryZh: "只提供度量、防护与运维能力，不直接决策任务派发或主干代码合入。",
-    boundaryEn: "Provides metrics, redaction, backup, and host ops without driving scheduling or merges.",
+    boundaryEn:
+      "Provides metrics, redaction, backup, and host ops without driving scheduling or merges.",
     featureIds: [
       "cap-scorecard-and-cost",
       "cap-alerts-and-acks",
@@ -263,7 +254,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Parses terminal tail screens using deterministic rule tiers first, invoking the isolated judge relay only on ambiguity to emit observations.",
     boundaryZh: "仅负责客观语义判定，绝不直接向工作终端发送输入或强行终止进程。",
-    boundaryEn: "Emits read-side semantic observations only; never injects input or kills worker processes.",
+    boundaryEn:
+      "Emits read-side semantic observations only; never injects input or kills worker processes.",
     featureIds: ["cap-semantic-observer", "cap-jev-judge-relay"],
     fallbackDomainIds: ["domain-observer-jev"],
     upstreamEntityIds: ["entity-event-ledger", "entity-node-sandbox"],
@@ -280,7 +272,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Acts as single source of truth via append-only events, per-session serial command leases, PBKDF2 role derivation, provenance, and disk quotas.",
     boundaryZh: "不直接托管大体积代码文件树，亦不对外网暴露免鉴权连接。",
-    boundaryEn: "Never stores raw working trees or accepts unauthenticated direct external clients.",
+    boundaryEn:
+      "Never stores raw working trees or accepts unauthenticated direct external clients.",
     featureIds: ["cap-postgres-event-log", "cap-storage-lifecycle"],
     fallbackDomainIds: ["domain-storage-postgres"],
     upstreamEntityIds: [],
@@ -297,7 +290,8 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
     responsibilityEn:
       "Provides content-addressed chunked storage, Merkle snapshots, and CoW workspaces with strict Git boundary projection at bare mirrors.",
     boundaryZh: "不在热路径工作区内运行重量级版本库子进程，不承载交互终端。",
-    boundaryEn: "Keeps hot-path workspaces Git-free and does not manage interactive terminal processes.",
+    boundaryEn:
+      "Keeps hot-path workspaces Git-free and does not manage interactive terminal processes.",
     featureIds: ["cap-cow-cas-workspaces", "cap-workspace-storage", "cap-git-workspaces"],
     upstreamEntityIds: ["entity-event-ledger"],
   },
@@ -312,8 +306,10 @@ const CANONICAL_ENTITIES: readonly CanonicalEntitySpec[] = [
       "由签名节点网关作为唯一受限入口向账本上报心跳与派发签名租约；各执行节点在文件系统与网络隔离沙箱及独立终端中运行多引擎智能体与黑盒门禁，流式回传会话归档与用量。",
     responsibilityEn:
       "Routes heartbeats and signed leases solely through the node gateway, executing multi-engine jailed agents and black-box gates with durable transcript and usage streaming.",
-    boundaryZh: "远端执行节点零主库凭据、严禁直连数据库（仅经签名节点网关通信）；单节点或单沙箱故障严格隔离且可安全回退。",
-    boundaryEn: "Remote nodes hold zero control-plane DB credentials and never connect to PostgreSQL directly; faults stay isolated.",
+    boundaryZh:
+      "远端执行节点零主库凭据、严禁直连数据库（仅经签名节点网关通信）；单节点或单沙箱故障严格隔离且可安全回退。",
+    boundaryEn:
+      "Remote nodes hold zero control-plane DB credentials and never connect to PostgreSQL directly; faults stay isolated.",
     featureIds: [
       "cap-node-registry",
       "cap-herdr-runner",
@@ -371,93 +367,70 @@ const CANONICAL_SIGNATURE_IDS = new Set([
   "cap-node-registry",
 ]);
 
-function emptyStateCounts(): Record<FeatureState, number> {
-  return { planned: 0, implemented: 0, verified: 0, live: 0 };
-}
+const STATE_RANK: Record<FeatureState, number> = {
+  planned: 0,
+  implemented: 1,
+  verified: 2,
+  live: 3,
+};
 
-function summarizeFeatures(features: readonly Feature[]): {
-  counts: Record<FeatureState, number>;
-  truthCounts: SingleTruthCounts;
-  totalFiles: number;
-  blockedCount: number;
-  unownedCount: number;
-} {
-  const counts = emptyStateCounts();
+function summarizeFeatures(features: readonly Feature[]) {
+  const counts: Record<FeatureState, number> = { planned: 0, implemented: 0, verified: 0, live: 0 };
   const truthCounts = emptySingleTruthCounts();
-  const uniqueFiles = new Set<string>();
+  const files = new Set<string>();
   let blockedCount = 0;
   let unownedCount = 0;
-  for (const feature of features) {
-    counts[feature.state] += 1;
-    truthCounts[feature.single_truth.kind] += 1;
-    if (feature.blocked) blockedCount += 1;
-    if (feature.unowned) unownedCount += 1;
-    for (const file of feature.files) {
-      if (file) uniqueFiles.add(file);
-    }
+  for (const f of features) {
+    counts[f.state] += 1;
+    truthCounts[f.single_truth.kind] += 1;
+    if (f.blocked) blockedCount += 1;
+    if (f.unowned) unownedCount += 1;
+    for (const file of f.files) if (file) files.add(file);
   }
-  return {
-    counts,
-    truthCounts,
-    totalFiles: uniqueFiles.size,
-    blockedCount,
-    unownedCount,
-  };
+  return { counts, truthCounts, totalFiles: files.size, blockedCount, unownedCount };
 }
 
-function sortEntityFeatures(features: Feature[]): Feature[] {
-  const stateRank: Record<FeatureState, number> = {
-    planned: 0,
-    implemented: 1,
-    verified: 2,
-    live: 3,
-  };
-  return [...features].sort((a, b) => {
-    const blockedDiff = (b.blocked ? 1 : 0) - (a.blocked ? 1 : 0);
-    if (blockedDiff !== 0) return blockedDiff;
-    const domainDiff = (a.kind === "domain" ? 1 : 0) - (b.kind === "domain" ? 1 : 0);
-    if (domainDiff !== 0) return domainDiff;
-    const filesDiff = b.files.length - a.files.length;
-    if (filesDiff !== 0) return filesDiff;
-    const rankDiff = stateRank[a.state] - stateRank[b.state];
-    if (rankDiff !== 0) return rankDiff;
-    return a.id.localeCompare(b.id);
-  });
-}
+const sortEntityFeatures = (features: Feature[]): Feature[] =>
+  [...features].sort(
+    (a, b) =>
+      (b.blocked ? 1 : 0) - (a.blocked ? 1 : 0) ||
+      (a.kind === "domain" ? 1 : 0) - (b.kind === "domain" ? 1 : 0) ||
+      b.files.length - a.files.length ||
+      STATE_RANK[a.state] - STATE_RANK[b.state] ||
+      a.id.localeCompare(b.id),
+  );
 
 function finalizeSymmetry(
   cards: ArchitectureEntityCard[],
   entityById: Record<string, ArchitectureEntityCard>,
 ): void {
-  const upstreamSets = new Map<string, Set<string>>();
-  const downstreamSets = new Map<string, Set<string>>();
+  const up = new Map<string, Set<string>>();
+  const down = new Map<string, Set<string>>();
   const order = new Map<string, number>();
-
-  cards.forEach((card, index) => {
-    order.set(card.id, index);
-    upstreamSets.set(card.id, new Set());
-    downstreamSets.set(card.id, new Set());
+  cards.forEach((c, i) => {
+    order.set(c.id, i);
+    up.set(c.id, new Set());
+    down.set(c.id, new Set());
   });
-
-  for (const card of cards) {
-    for (const upId of card.upstreamEntityIds) {
-      if (upId === card.id || !entityById[upId]) continue;
-      upstreamSets.get(card.id)!.add(upId);
-      downstreamSets.get(upId)!.add(card.id);
+  for (const c of cards) {
+    for (const u of c.upstreamEntityIds) {
+      if (u !== c.id && entityById[u]) {
+        up.get(c.id)!.add(u);
+        down.get(u)!.add(c.id);
+      }
     }
-    for (const downId of card.downstreamEntityIds) {
-      if (downId === card.id || !entityById[downId]) continue;
-      downstreamSets.get(card.id)!.add(downId);
-      upstreamSets.get(downId)!.add(card.id);
+    for (const d of c.downstreamEntityIds) {
+      if (d !== c.id && entityById[d]) {
+        down.get(c.id)!.add(d);
+        up.get(d)!.add(c.id);
+      }
     }
   }
-
   const byOrder = (a: string, b: string) =>
     (order.get(a) ?? Number.MAX_SAFE_INTEGER) - (order.get(b) ?? Number.MAX_SAFE_INTEGER);
-
-  for (const card of cards) {
-    card.upstreamEntityIds = [...(upstreamSets.get(card.id) ?? [])].sort(byOrder);
-    card.downstreamEntityIds = [...(downstreamSets.get(card.id) ?? [])].sort(byOrder);
+  for (const c of cards) {
+    c.upstreamEntityIds = [...up.get(c.id)!].sort(byOrder);
+    c.downstreamEntityIds = [...down.get(c.id)!].sort(byOrder);
   }
 }
 
@@ -465,194 +438,119 @@ function buildCanonicalArchitecture(
   mission: FeatureMission,
   relationIndex: RelationIndex,
 ): ArchitectureModel {
-  const buckets = new Map<string, Feature[]>();
-  for (const spec of CANONICAL_ENTITIES) {
-    buckets.set(spec.id, []);
+  const buckets = new Map<string, Feature[]>(CANONICAL_ENTITIES.map((s) => [s.id, []]));
+  const directTarget = new Map<string, string>();
+  const domainTarget = new Map<string, string>();
+  for (const s of CANONICAL_ENTITIES) {
+    for (const fid of s.featureIds) directTarget.set(fid, s.id);
+    for (const did of s.fallbackDomainIds ?? []) domainTarget.set(did, s.id);
   }
-
-  const directTargetByFeatureId = new Map<string, string>();
-  const fallbackTargetByDomainId = new Map<string, string>();
-  for (const spec of CANONICAL_ENTITIES) {
-    for (const fid of spec.featureIds) {
-      directTargetByFeatureId.set(fid, spec.id);
-    }
-    for (const domId of spec.fallbackDomainIds ?? []) {
-      fallbackTargetByDomainId.set(domId, spec.id);
-    }
-  }
-
-  const byId = new Map<string, Feature>(mission.features.map((f) => [f.id, f]));
-  const assignedIds = new Set<string>();
-  const domainsWithMatchedChildren = new Set<string>();
-
-  const markAncestorsMatched = (startParent: string | null) => {
-    let cursor = startParent;
+  const byId = new Map(mission.features.map((f) => [f.id, f]));
+  const assigned = new Set<string>();
+  const matchedDomains = new Set<string>();
+  const markAncestors = (start: string | null) => {
     const seen = new Set<string>();
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
-      domainsWithMatchedChildren.add(cursor);
-      cursor = byId.get(cursor)?.parent ?? null;
+    for (let cur = start; cur && !seen.has(cur); cur = byId.get(cur)?.parent ?? null) {
+      seen.add(cur);
+      matchedDomains.add(cur);
     }
   };
-
-  for (const feature of mission.features) {
-    const entityId = directTargetByFeatureId.get(feature.id);
-    if (!entityId) continue;
-    buckets.get(entityId)!.push(feature);
-    assignedIds.add(feature.id);
-    markAncestorsMatched(feature.parent);
+  for (const f of mission.features) {
+    const eid = directTarget.get(f.id);
+    if (!eid) continue;
+    buckets.get(eid)!.push(f);
+    assigned.add(f.id);
+    markAncestors(f.parent);
   }
-
-  // First place all uncatalogued non-domain features (inheriting nearest mapped
-  // ancestor, or falling back to engineering foundation) and record their
-  // ancestor domains BEFORE evaluating domain container fallbacks.
-  for (const feature of mission.features) {
-    if (assignedIds.has(feature.id) || feature.kind === "domain") continue;
-
-    let cursor: string | null = feature.parent;
-    const seen = new Set<string>([feature.id]);
-    let inheritedEntity: string | null = null;
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
-      const direct = directTargetByFeatureId.get(cursor) ?? fallbackTargetByDomainId.get(cursor);
-      if (direct) {
-        inheritedEntity = direct;
+  for (const f of mission.features) {
+    if (assigned.has(f.id) || f.kind === "domain") continue;
+    const seen = new Set<string>([f.id]);
+    let inherited: string | null = null;
+    for (let cur = f.parent; cur && !seen.has(cur); cur = byId.get(cur)?.parent ?? null) {
+      seen.add(cur);
+      const hit = directTarget.get(cur) ?? domainTarget.get(cur);
+      if (hit) {
+        inherited = hit;
         break;
       }
-      cursor = byId.get(cursor)?.parent ?? null;
     }
-    const fallbackEntity = inheritedEntity ?? "entity-foundation-base";
-    buckets.get(fallbackEntity)!.push(feature);
-    assignedIds.add(feature.id);
-    markAncestorsMatched(feature.parent);
+    buckets.get(inherited ?? "entity-foundation-base")!.push(f);
+    assigned.add(f.id);
+    markAncestors(f.parent);
   }
-
-  // Only retain a `domain` container itself when none of its descendants exist
-  // in the mission, preventing double-counting beside its own children.
-  for (const feature of mission.features) {
-    if (assignedIds.has(feature.id) || feature.kind !== "domain") continue;
-    if (domainsWithMatchedChildren.has(feature.id)) continue;
-    const domEntity = fallbackTargetByDomainId.get(feature.id);
-    if (domEntity) {
-      buckets.get(domEntity)!.push(feature);
-      assignedIds.add(feature.id);
+  for (const f of mission.features) {
+    if (assigned.has(f.id) || f.kind !== "domain" || matchedDomains.has(f.id)) continue;
+    const eid = domainTarget.get(f.id);
+    if (eid) {
+      buckets.get(eid)!.push(f);
+      assigned.add(f.id);
     }
   }
 
   const featureToEntity = new Map<string, string>();
-  for (const [entityId, list] of buckets.entries()) {
-    for (const feature of list) {
-      featureToEntity.set(feature.id, entityId);
-    }
-  }
-
-  // Augment canonical architectural dependencies with any live cross-entity `blocks` relations.
-  const dynamicUpstreams = new Map<string, Set<string>>();
-  for (const spec of CANONICAL_ENTITIES) {
-    dynamicUpstreams.set(spec.id, new Set(spec.upstreamEntityIds));
-  }
-  for (const [sourceId, rels] of Object.entries(relationIndex.outgoing)) {
-    const sourceEntity = featureToEntity.get(sourceId);
-    if (!sourceEntity) continue;
+  for (const [eid, list] of buckets) for (const f of list) featureToEntity.set(f.id, eid);
+  const dynamicUpstreams = new Map(
+    CANONICAL_ENTITIES.map((s) => [s.id, new Set(s.upstreamEntityIds)]),
+  );
+  for (const [srcId, rels] of Object.entries(relationIndex.outgoing)) {
+    const srcEntity = featureToEntity.get(srcId);
+    if (!srcEntity) continue;
     for (const rel of rels) {
       if (rel.kind !== "blocks") continue;
-      const targetEntity = featureToEntity.get(rel.target);
-      if (!targetEntity || targetEntity === sourceEntity) continue;
-      // `source` blocks `target` -> `sourceEntity` is an upstream prerequisite of `targetEntity`.
-      dynamicUpstreams.get(targetEntity)?.add(sourceEntity);
+      const dstEntity = featureToEntity.get(rel.target);
+      if (dstEntity && dstEntity !== srcEntity) dynamicUpstreams.get(dstEntity)?.add(srcEntity);
     }
   }
 
   const entityById: Record<string, ArchitectureEntityCard> = {};
   const allCards: ArchitectureEntityCard[] = [];
+  const uniqueFiles = new Set<string>();
+  let totalMappedFeatures = 0;
 
-  for (const spec of CANONICAL_ENTITIES) {
-    const bound = sortEntityFeatures(buckets.get(spec.id) ?? []);
-    if (bound.length === 0 && spec.layer === "foundation") {
-      continue;
-    }
+  for (const s of CANONICAL_ENTITIES) {
+    const bound = sortEntityFeatures(buckets.get(s.id) ?? []);
+    if (bound.length === 0 && s.layer === "foundation") continue;
     const stats = summarizeFeatures(bound);
     const card: ArchitectureEntityCard = {
-      id: spec.id,
-      layer: spec.layer,
-      titleZh: spec.titleZh,
-      titleEn: spec.titleEn,
-      carrierZh: spec.carrierZh,
-      carrierEn: spec.carrierEn,
-      responsibilityZh: spec.responsibilityZh,
-      responsibilityEn: spec.responsibilityEn,
-      boundaryZh: spec.boundaryZh,
-      boundaryEn: spec.boundaryEn,
+      id: s.id,
+      layer: s.layer,
+      titleZh: s.titleZh,
+      titleEn: s.titleEn,
+      carrierZh: s.carrierZh,
+      carrierEn: s.carrierEn,
+      responsibilityZh: s.responsibilityZh,
+      responsibilityEn: s.responsibilityEn,
+      boundaryZh: s.boundaryZh,
+      boundaryEn: s.boundaryEn,
       features: bound,
-      counts: stats.counts,
-      truthCounts: stats.truthCounts,
+      ...stats,
       totalFeatures: bound.length,
-      totalFiles: stats.totalFiles,
-      blockedCount: stats.blockedCount,
-      unownedCount: stats.unownedCount,
-      upstreamEntityIds: [...(dynamicUpstreams.get(spec.id) ?? [])],
+      upstreamEntityIds: [...(dynamicUpstreams.get(s.id) ?? [])],
       downstreamEntityIds: [],
     };
     entityById[card.id] = card;
     allCards.push(card);
+    totalMappedFeatures += bound.length;
+    for (const f of bound) for (const file of f.files) if (file) uniqueFiles.add(file);
   }
 
   finalizeSymmetry(allCards, entityById);
-
-  const layers: ArchitectureLayer[] = CANONICAL_LAYERS.map((layerSpec) => ({
-    ...layerSpec,
-    entities: allCards.filter((card) => card.layer === layerSpec.id),
-  })).filter((layer) => layer.entities.length > 0);
-
-  const uniqueFiles = new Set<string>();
-  let totalMappedFeatures = 0;
-  for (const card of allCards) {
-    totalMappedFeatures += card.totalFeatures;
-    for (const f of card.features) {
-      for (const file of f.files) {
-        if (file) uniqueFiles.add(file);
-      }
-    }
-  }
-
-  const runtimeLayers = layers.filter((layer) => layer.id !== "foundation");
-  const foundationLayers = layers.filter((layer) => layer.id === "foundation");
-  const runtimeEntityCount = runtimeLayers.reduce((sum, l) => sum + l.entities.length, 0);
-  const foundationEntityCount = foundationLayers.reduce((sum, l) => sum + l.entities.length, 0);
-
+  const layers = CANONICAL_LAYERS.map((l) => ({
+    ...l,
+    entities: allCards.filter((c) => c.layer === l.id),
+  })).filter((l) => l.entities.length > 0);
+  const runtimeLayers = layers.filter((l) => l.id !== "foundation");
+  const foundationLayers = layers.filter((l) => l.id === "foundation");
   return {
     mode: "canonical",
     layers,
     entityById,
     runtimeLayerCount: runtimeLayers.length,
-    runtimeEntityCount,
-    foundationEntityCount,
+    runtimeEntityCount: runtimeLayers.reduce((s, l) => s + l.entities.length, 0),
+    foundationEntityCount: foundationLayers.reduce((s, l) => s + l.entities.length, 0),
     totalMappedFeatures,
     totalFiles: uniqueFiles.size,
   };
-}
-
-function collectDescendantFeatures(
-  nodeId: string,
-  treeNodes: ReturnType<typeof buildFeatureMindMapTree>["nodes"],
-): Feature[] {
-  const collected: Feature[] = [];
-  const stack = [nodeId];
-  const seen = new Set<string>();
-  while (stack.length > 0) {
-    const curId = stack.pop()!;
-    if (seen.has(curId)) continue;
-    seen.add(curId);
-    const node = treeNodes[curId];
-    if (!node) continue;
-    if (node.feature) {
-      collected.push(node.feature);
-    }
-    for (const childId of node.children) {
-      stack.push(childId);
-    }
-  }
-  return collected;
 }
 
 function buildGenericArchitecture(
@@ -660,69 +558,74 @@ function buildGenericArchitecture(
   relationIndex: RelationIndex,
 ): ArchitectureModel {
   const tree = buildFeatureMindMapTree(mission, { groupingMode: "auto" });
-  const root = tree.nodes[tree.rootId];
-  const topIds = root?.children ?? [];
-
+  const topIds = tree.nodes[tree.rootId]?.children ?? [];
   const featureToEntity = new Map<string, string>();
-  const rawEntities: Array<{ id: string; features: Feature[]; titleZh: string; titleEn: string; summaryZh: string; summaryEn: string; kindLabelZh: string; kindLabelEn: string }> = [];
+  const rawEntities: Array<{
+    id: string;
+    features: Feature[];
+    titleZh: string;
+    titleEn: string;
+    summaryZh: string;
+    summaryEn: string;
+    kindLabelZh: string;
+    kindLabelEn: string;
+  }> = [];
 
   for (const topId of topIds) {
     const topNode = tree.nodes[topId];
     if (!topNode) continue;
-    const allInBranch = collectDescendantFeatures(topId, tree.nodes);
+    const allInBranch: Feature[] = [];
+    const stack = [topId];
+    const seen = new Set<string>();
+    while (stack.length > 0) {
+      const curId = stack.pop()!;
+      if (seen.has(curId)) continue;
+      seen.add(curId);
+      const n = tree.nodes[curId];
+      if (!n) continue;
+      if (n.feature) allInBranch.push(n.feature);
+      stack.push(...n.children);
+    }
     const topFeature = topNode.feature;
-    // If a domain root has children, show the child capabilities cleanly instead of repeating the container.
-    const childrenFeatures = allInBranch.filter((f) => f.id !== topFeature?.id);
-    const bound =
-      topFeature && topFeature.kind === "domain" && childrenFeatures.length > 0
-        ? childrenFeatures
-        : allInBranch;
-
+    const children = allInBranch.filter((f) => f.id !== topFeature?.id);
+    const bound = topFeature?.kind === "domain" && children.length > 0 ? children : allInBranch;
     const entityId = `entity:${topId}`;
-    for (const f of bound) {
-      featureToEntity.set(f.id, entityId);
-    }
-    if (topFeature) {
-      featureToEntity.set(topFeature.id, entityId);
-    }
-
+    for (const f of bound) featureToEntity.set(f.id, entityId);
+    if (topFeature) featureToEntity.set(topFeature.id, entityId);
     const titleEn = topFeature?.title ?? topNode.title;
-    const titleZh = topFeature?.title_zh ?? titleEn;
-    const summaryEn =
-      topFeature?.summary ??
-      `Owns ${bound.length} mapped capability item${bound.length === 1 ? "" : "s"} in this domain.`;
-    const summaryZh =
-      topFeature?.summary_zh ??
-      topFeature?.summary ??
-      `聚合当前域下的 ${bound.length} 项子能力与演进交付状态。`;
-
     rawEntities.push({
       id: entityId,
       features: sortEntityFeatures(bound),
-      titleZh,
+      titleZh: topFeature?.title_zh ?? titleEn,
       titleEn,
-      summaryZh,
-      summaryEn,
-      kindLabelZh: topFeature ? `模块组 · ${bound.length} 项能力` : `主题分组 · ${bound.length} 项能力`,
-      kindLabelEn: topFeature ? `Domain group · ${bound.length} items` : `Topic cluster · ${bound.length} items`,
+      summaryZh:
+        topFeature?.summary_zh ??
+        topFeature?.summary ??
+        `聚合当前域下的 ${bound.length} 项子能力与演进交付状态。`,
+      summaryEn:
+        topFeature?.summary ??
+        `Owns ${bound.length} mapped capability item${bound.length === 1 ? "" : "s"} in this domain.`,
+      kindLabelZh: `${topFeature ? "模块组" : "主题分组"} · ${bound.length} 项能力`,
+      kindLabelEn: `${topFeature ? "Domain group" : "Topic cluster"} · ${bound.length} items`,
     });
   }
 
-  const upstreamSets = new Map<string, Set<string>>();
-  for (const entry of rawEntities) {
-    upstreamSets.set(entry.id, new Set());
-  }
-
-  for (const [sourceId, rels] of Object.entries(relationIndex.outgoing)) {
-    const sourceEntity = featureToEntity.get(sourceId);
-    if (!sourceEntity) continue;
+  const upstreamSets = new Map(rawEntities.map((e) => [e.id, new Set<string>()]));
+  for (const [srcId, rels] of Object.entries(relationIndex.outgoing)) {
+    const srcEntity = featureToEntity.get(srcId);
+    if (!srcEntity) continue;
     for (const rel of rels) {
-      const targetEntity = featureToEntity.get(rel.target);
-      if (!targetEntity || targetEntity === sourceEntity) continue;
-      if (rel.kind === "depends_on" || rel.kind === "implements" || rel.kind === "extends" || rel.kind === "documented_by") {
-        upstreamSets.get(sourceEntity)?.add(targetEntity);
+      const dstEntity = featureToEntity.get(rel.target);
+      if (!dstEntity || dstEntity === srcEntity) continue;
+      if (
+        rel.kind === "depends_on" ||
+        rel.kind === "implements" ||
+        rel.kind === "extends" ||
+        rel.kind === "documented_by"
+      ) {
+        upstreamSets.get(srcEntity)?.add(dstEntity);
       } else if (rel.kind === "blocks") {
-        upstreamSets.get(targetEntity)?.add(sourceEntity);
+        upstreamSets.get(dstEntity)?.add(srcEntity);
       }
     }
   }
@@ -732,33 +635,25 @@ function buildGenericArchitecture(
   const uniqueFiles = new Set<string>();
   let totalMappedFeatures = 0;
 
-  for (const entry of rawEntities) {
-    const stats = summarizeFeatures(entry.features);
-    totalMappedFeatures += entry.features.length;
-    for (const f of entry.features) {
-      for (const file of f.files) {
-        if (file) uniqueFiles.add(file);
-      }
-    }
+  for (const e of rawEntities) {
+    const stats = summarizeFeatures(e.features);
+    totalMappedFeatures += e.features.length;
+    for (const f of e.features) for (const file of f.files) if (file) uniqueFiles.add(file);
     const card: ArchitectureEntityCard = {
-      id: entry.id,
+      id: e.id,
       layer: "control",
-      titleZh: entry.titleZh,
-      titleEn: entry.titleEn,
-      carrierZh: entry.kindLabelZh,
-      carrierEn: entry.kindLabelEn,
-      responsibilityZh: entry.summaryZh,
-      responsibilityEn: entry.summaryEn,
+      titleZh: e.titleZh,
+      titleEn: e.titleEn,
+      carrierZh: e.kindLabelZh,
+      carrierEn: e.kindLabelEn,
+      responsibilityZh: e.summaryZh,
+      responsibilityEn: e.summaryEn,
       boundaryZh: "与其他领域边界通过能力依赖连线与显式交接点解耦。",
       boundaryEn: "Decoupled from sibling domains via explicit capability dependency contracts.",
-      features: entry.features,
-      counts: stats.counts,
-      truthCounts: stats.truthCounts,
-      totalFeatures: entry.features.length,
-      totalFiles: stats.totalFiles,
-      blockedCount: stats.blockedCount,
-      unownedCount: stats.unownedCount,
-      upstreamEntityIds: [...(upstreamSets.get(entry.id) ?? [])],
+      features: e.features,
+      ...stats,
+      totalFeatures: e.features.length,
+      upstreamEntityIds: [...(upstreamSets.get(e.id) ?? [])],
       downstreamEntityIds: [],
     };
     cards.push(card);
@@ -766,21 +661,18 @@ function buildGenericArchitecture(
   }
 
   finalizeSymmetry(cards, entityById);
-
-  const layers: ArchitectureLayer[] =
-    cards.length > 0
-      ? [
-          {
-            id: "control",
-            titleZh: "领域实体与能力职责",
-            titleEn: "Domain Entities & Responsibilities",
-            subtitleZh: "按任务能力拓扑自动聚合的领域职责单元",
-            subtitleEn: "Domain responsibility units grouped from this mission's capability tree",
-            entities: cards,
-          },
-        ]
-      : [];
-
+  const layers: ArchitectureLayer[] = cards.length
+    ? [
+        {
+          id: "control",
+          titleZh: "领域实体与能力职责",
+          titleEn: "Domain Entities & Responsibilities",
+          subtitleZh: "按任务能力拓扑自动聚合的领域职责单元",
+          subtitleEn: "Domain responsibility units grouped from this mission's capability tree",
+          entities: cards,
+        },
+      ]
+    : [];
   return {
     mode: "generic",
     layers,
@@ -793,24 +685,16 @@ function buildGenericArchitecture(
   };
 }
 
-/** Build the layered architecture entities & responsibilities view model for any mission. */
 export function buildArchitectureModel(
   mission: FeatureMission,
   relationIndex: RelationIndex,
 ): ArchitectureModel {
-  let canonicalHits = 0;
-  for (const feature of mission.features) {
-    if (CANONICAL_SIGNATURE_IDS.has(feature.id)) {
-      canonicalHits += 1;
-    }
-  }
-  if (canonicalHits >= 3) {
-    return buildCanonicalArchitecture(mission, relationIndex);
-  }
-  return buildGenericArchitecture(mission, relationIndex);
+  const hits = mission.features.filter((f) => CANONICAL_SIGNATURE_IDS.has(f.id)).length;
+  return hits >= 3
+    ? buildCanonicalArchitecture(mission, relationIndex)
+    : buildGenericArchitecture(mission, relationIndex);
 }
 
-/** Semantic highlight role of `entityId` relative to `focusedEntityId`. */
 export function entityRelationRole(
   focusedEntityId: string | null,
   entityId: string,

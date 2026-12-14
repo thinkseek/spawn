@@ -28,7 +28,10 @@ export interface SettledProgress {
 }
 
 type ProgressMission = Pick<RsiMission, "objectives">;
-type ProgressObjective = Pick<RsiObjective, "id" | "status" | "metric" | "landings" | "solved_on_base">;
+type ProgressObjective = Pick<
+  RsiObjective,
+  "id" | "status" | "metric" | "landings" | "solved_on_base"
+>;
 
 function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -40,9 +43,7 @@ function isSettledStatus(status: unknown): boolean {
 
 /** Where a settled objective sits: its first landing, else its record
  * solved on the base; null when neither carries a time. */
-function settledAt(
-  objective: ProgressObjective,
-): Omit<ProgressPoint, "settled"> | null {
+function settledAt(objective: ProgressObjective): Omit<ProgressPoint, "settled"> | null {
   let first: { task: number; at_ms: number } | null = null;
   for (const landing of Array.isArray(objective.landings) ? objective.landings : []) {
     if (!landing || !finite(landing.at_ms)) continue;
@@ -91,31 +92,7 @@ export function progressTitle(progress: Pick<SettledProgress, "settled" | "total
   return `${progress.settled} of ${progress.total} objectives settled`;
 }
 
-/** Whether the Landings card charts the mission's settled objectives
- * rather than a metric's ratchet: no objective of it names a metric. */
 export function chartsProgress(mission: ProgressMission): boolean {
   const objectives = Array.isArray(mission.objectives) ? mission.objectives : [];
   return !objectives.some((objective) => Boolean(objective.metric));
-}
-
-/** A short age, as the page writes one ("3h ago"). */
-function age(at_ms: number, now: number): string {
-  const seconds = Math.floor(Math.max(0, now - at_ms) / 1000);
-  if (seconds < 1) return "just now";
-  if (seconds < 60) return `${seconds}s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-
-/** The card's last line: the latest point's objective and task and how
- * long ago it settled, or null with nothing settled. */
-export function latestProgressLine(progress: SettledProgress, now: number): string | null {
-  const latest = progress.points[progress.points.length - 1];
-  if (!latest) return null;
-  const how = latest.on_base ? "solved on the base" : "landed";
-  const task = latest.task === null ? "" : `, task #${latest.task}`;
-  return `Latest: objective ${latest.objective} ${how}${task}, ${age(latest.at_ms, now)}`;
 }

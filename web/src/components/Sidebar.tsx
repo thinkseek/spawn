@@ -19,20 +19,13 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { LOCALE_CHOICES, navLabel, tr, type Locale } from "../i18n";
-import {
-  FIVE_ENTRIES,
-  primaryEntryOf,
-  type NavView,
-  type PrimaryEntryId,
-} from "../navigation";
+import { FIVE_ENTRIES, primaryEntryOf, type NavView, type PrimaryEntryId } from "../navigation";
 import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { TransportHealth } from "../stream";
-import type { ThemeChoice } from "../theme";
-import { THEME_CHOICES, THEME_EVENT, THEME_KEY, useTheme } from "../theme";
+import { THEME_CHOICES, THEME_EVENT, THEME_KEY, useTheme, type ThemeChoice } from "../theme";
 import { browserStorage, readStoredText } from "../browserStorage";
 import { PaletteButton } from "./CommandPalette";
 import { useStoredChoice } from "./ViewToggle";
@@ -41,17 +34,12 @@ import { FOCUS_RING_INSET, cx, useLinkHealth, useLocale } from "./ui";
 
 export interface HumanCount {
   count: number | null;
-  /** Why /api/home could not be read, when it could not. */
   error: string | null;
 }
 
 interface SidebarProps {
   view: NavView;
-  /** The live stream's health (stream.ts): the only judge of whether the
-   * server is out of reach. One board's failed read is that board's to say
-   * (issue #622), never the sidebar's. */
   transport: TransportHealth;
-  /** What requires human decision on Home (never raw alert noise). */
   attention: HumanCount;
   onNavigate: (view: NavView) => void;
   onOpenMaster?: () => void;
@@ -61,44 +49,51 @@ interface SidebarProps {
   onSignOut?: () => void;
 }
 
-function Brand({ compact = false }: { compact?: boolean }) {
-  return (
-    <div className="flex items-center gap-2.5">
-      <span className="grid size-7 shrink-0 place-items-center rounded-md border border-border-strong bg-surface text-foreground">
-        <Orbit size={15} strokeWidth={2} />
-      </span>
-      {!compact && (
-        <span className="text-body font-semibold tracking-tight text-foreground">
-          Spawn
-        </span>
-      )}
-    </div>
-  );
-}
+const ENTRY_ICONS: Record<PrimaryEntryId, ReactNode> = {
+  home: <House size={15} />,
+  projects: <FolderKanban size={15} />,
+  chat: <MessageSquare size={15} />,
+  automation: <Workflow size={15} />,
+  settings: <Settings size={15} />,
+};
+const THEME_ICON = { system: Monitor, light: Sun, dark: Moon } as const;
+const THEME_LABELS: Record<ThemeChoice, Record<Locale, string>> = {
+  system: { zh: "跟随系统", en: "system" },
+  light: { zh: "浅色", en: "light" },
+  dark: { zh: "深色", en: "dark" },
+};
+const DRAWER_FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-function entryIcon(id: PrimaryEntryId): ReactNode {
-  switch (id) {
-    case "home":
-      return <House size={15} />;
-    case "projects":
-      return <FolderKanban size={15} />;
-    case "chat":
-      return <MessageSquare size={15} />;
-    case "automation":
-      return <Workflow size={15} />;
-    case "settings":
-      return <Settings size={15} />;
-  }
-}
+const intentProps = (target: PrefetchTarget) => {
+  const warm = () => prefetchIntent(target);
+  return { onPointerEnter: warm, onPointerDown: warm, onFocus: warm };
+};
 
-/** Only an outage is worth a line: the live stream is down and backing off,
- * past the disconnect grace (linkHealth.ts). */
-function OfflineNote({ transport, compact = false }: { transport: TransportHealth; compact?: boolean }) {
+const Brand = ({ compact = false }: { compact?: boolean }) => (
+  <div className="flex items-center gap-2.5">
+    <span className="grid size-7 shrink-0 place-items-center rounded-md border border-border-strong bg-surface text-foreground">
+      <Orbit size={15} strokeWidth={2} />
+    </span>
+    {!compact && (
+      <span className="text-body font-semibold tracking-tight text-foreground">Spawn</span>
+    )}
+  </div>
+);
+
+function OfflineNote({
+  transport,
+  compact = false,
+}: {
+  transport: TransportHealth;
+  compact?: boolean;
+}) {
   const { locale } = useLocale();
   const { sseState } = useLinkHealth();
   if (transport.kind !== "backoff_reconnecting" || sseUp(sseState)) return null;
   const error =
-    transport.reason ?? tr(locale, `第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
+    transport.reason ??
+    tr(locale, `第 ${transport.attempt} 次重连`, `reconnect attempt ${transport.attempt}`);
   const label = tr(locale, "无法连接服务端", "Server unreachable");
   return (
     <span
@@ -110,9 +105,26 @@ function OfflineNote({ transport, compact = false }: { transport: TransportHealt
       )}
     >
       <WifiOff size={12} className="shrink-0" aria-hidden="true" />
-      {compact ? <span className="sr-only">{label}</span> : <span className="truncate">{label}</span>}
+      {compact ? (
+        <span className="sr-only">{label}</span>
+      ) : (
+        <span className="truncate">{label}</span>
+      )}
     </span>
   );
+}
+
+function compactHomeLabel(attention: HumanCount, locale: Locale): string {
+  const base = navLabel("home", locale);
+  if (attention.count !== null && attention.count > 0)
+    return tr(
+      locale,
+      `${base}（${attention.count} 项待处理）`,
+      `${base} (${attention.count} pending)`,
+    );
+  return attention.count === null && attention.error
+    ? `${base} (/api/home: ${attention.error})`
+    : base;
 }
 
 function SideTabList({
@@ -134,40 +146,50 @@ function SideTabList({
       <div className="space-y-0.5">
         {FIVE_ENTRIES.map((entry) => {
           const isHome = entry.id === "home";
+          const active = activeEntry === entry.id;
+          const label =
+            compact && isHome ? compactHomeLabel(attention, locale) : navLabel(entry.id, locale);
+          const warm = () => prefetchIntent(entry.defaultView);
           return (
-            <NavItem
+            <button
               key={entry.id}
-              active={activeEntry === entry.id}
+              type="button"
               onClick={() => onNavigate(entry.defaultView)}
-              onPrefetch={() => prefetchIntent(entry.defaultView)}
-              icon={entryIcon(entry.id)}
-              label={compact && isHome ? compactHomeLabel(attention, locale) : navLabel(entry.id, locale)}
-              compact={compact}
-              trailing={!compact && isHome ? <AttentionCount {...attention} /> : undefined}
-              compactBadge={compact && isHome ? <AttentionCount {...attention} badgeOnly /> : undefined}
-            />
+              onPointerEnter={warm}
+              onPointerDown={warm}
+              onFocus={warm}
+              aria-current={active ? "page" : undefined}
+              title={compact ? label : undefined}
+              aria-label={compact ? label : undefined}
+              className={cx(
+                "relative flex h-8 w-full items-center rounded-control text-left text-label transition-colors pointer-coarse:h-11",
+                compact ? "justify-center px-0" : "gap-2.5 px-2.5",
+                FOCUS_RING_INSET,
+                active
+                  ? "bg-surface-selected font-semibold text-foreground"
+                  : "font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              )}
+            >
+              <span className={active ? "text-foreground" : "text-faint-foreground"}>
+                {ENTRY_ICONS[entry.id]}
+              </span>
+              {compact && isHome && (
+                <span className="pointer-events-none absolute top-0.5 right-0.5">
+                  <AttentionCount {...attention} badgeOnly />
+                </span>
+              )}
+              {!compact && <span className="min-w-0 truncate">{label}</span>}
+              {!compact && isHome && (
+                <span className="ml-auto shrink-0">
+                  <AttentionCount {...attention} />
+                </span>
+              )}
+            </button>
           );
         })}
       </div>
     </nav>
   );
-}
-
-function compactHomeLabel(attention: HumanCount, locale: Locale): string {
-  const base = navLabel("home", locale);
-  if (attention.count !== null && attention.count > 0) {
-    return tr(locale, `${base}（${attention.count} 项待处理）`, `${base} (${attention.count} pending)`);
-  }
-  if (attention.count === null && attention.error) return `${base} (/api/home: ${attention.error})`;
-  return base;
-}
-
-/** A pointer over, a press on, or focus on what opens `target` warms it:
- * its chunk and its first read (routePrefetch.ts), so the click paints at
- * once. */
-function intentProps(target: PrefetchTarget) {
-  const warm = () => prefetchIntent(target);
-  return { onPointerEnter: warm, onPointerDown: warm, onFocus: warm };
 }
 
 function DevicesButton({
@@ -244,8 +266,16 @@ export const Sidebar = memo(function Sidebar({
         <button
           type="button"
           onClick={() => setRailMode(compact ? "expanded" : "collapsed")}
-          title={compact ? tr(locale, "展开侧栏", "Expand sidebar") : tr(locale, "收起侧栏", "Collapse sidebar")}
-          aria-label={compact ? tr(locale, "展开侧栏", "Expand sidebar") : tr(locale, "收起侧栏", "Collapse sidebar")}
+          title={
+            compact
+              ? tr(locale, "展开侧栏", "Expand sidebar")
+              : tr(locale, "收起侧栏", "Collapse sidebar")
+          }
+          aria-label={
+            compact
+              ? tr(locale, "展开侧栏", "Expand sidebar")
+              : tr(locale, "收起侧栏", "Collapse sidebar")
+          }
           className={cx(
             "grid size-7 shrink-0 place-items-center rounded-control text-faint-foreground hover:bg-surface-hover hover:text-foreground",
             FOCUS_RING_INSET,
@@ -265,13 +295,17 @@ export const Sidebar = memo(function Sidebar({
               title={tr(locale, "发消息给主控", "Message Master")}
               aria-label={tr(locale, "发消息给主控", "Message Master")}
               className={cx(
-                "inline-flex items-center justify-center gap-2 rounded-control bg-primary font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-10",
+                "inline-flex items-center justify-center gap-2 rounded-control bg-primary " +
+                  "font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 " +
+                  "pointer-coarse:min-h-10",
                 compact ? "size-9" : "h-9 w-full px-3 text-label",
                 FOCUS_RING_INSET,
               )}
             >
               <MessageSquareText size={15} strokeWidth={2} aria-hidden="true" />
-              {!compact && <span className="truncate">{tr(locale, "发消息给主控", "Message Master")}</span>}
+              {!compact && (
+                <span className="truncate">{tr(locale, "发消息给主控", "Message Master")}</span>
+              )}
             </button>
           </div>
         ) : readOnly && !compact ? (
@@ -303,7 +337,9 @@ export const Sidebar = memo(function Sidebar({
         {compact ? (
           <>
             <OfflineNote transport={transport} compact />
-            {onOpenDevices && <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} compact />}
+            {onOpenDevices && (
+              <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} compact />
+            )}
             <PaletteButton />
             <LocaleSwitch compact />
             <ThemeSwitch compact />
@@ -312,7 +348,9 @@ export const Sidebar = memo(function Sidebar({
         ) : (
           <>
             <OfflineNote transport={transport} />
-            {onOpenDevices && <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} />}
+            {onOpenDevices && (
+              <DevicesButton onOpenDevices={onOpenDevices} deviceLabel={deviceLabel} />
+            )}
             <div className="flex items-center gap-1.5">
               <LocaleSwitch />
               <div className="ml-auto flex items-center gap-1.5">
@@ -328,62 +366,7 @@ export const Sidebar = memo(function Sidebar({
   );
 });
 
-function NavItem({
-  active,
-  onClick,
-  onPrefetch,
-  icon,
-  label,
-  compact = false,
-  trailing,
-  compactBadge,
-}: {
-  active: boolean;
-  onClick: () => void;
-  onPrefetch?: () => void;
-  icon: ReactNode;
-  label: string;
-  compact?: boolean;
-  trailing?: ReactNode;
-  compactBadge?: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      onPointerEnter={onPrefetch}
-      onPointerDown={onPrefetch}
-      onFocus={onPrefetch}
-      aria-current={active ? "page" : undefined}
-      title={compact ? label : undefined}
-      aria-label={compact ? label : undefined}
-      className={cx(
-        "relative flex h-8 w-full items-center rounded-control text-left text-label transition-colors pointer-coarse:h-11",
-        compact ? "justify-center px-0" : "gap-2.5 px-2.5",
-        FOCUS_RING_INSET,
-        active
-          ? "bg-surface-selected font-semibold text-foreground"
-          : "font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-      )}
-    >
-      <span className={active ? "text-foreground" : "text-faint-foreground"}>
-        {icon}
-      </span>
-      {compact && compactBadge && (
-        <span className="pointer-events-none absolute top-0.5 right-0.5">{compactBadge}</span>
-      )}
-      {!compact && <span className="min-w-0 truncate">{label}</span>}
-      {!compact && trailing && <span className="ml-auto shrink-0">{trailing}</span>}
-    </button>
-  );
-}
-
-/** Genuine actionable human item badge on Home (never noisy alert counts). */
-function AttentionCount({
-  count,
-  error,
-  badgeOnly = false,
-}: HumanCount & { badgeOnly?: boolean }) {
+function AttentionCount({ count, error, badgeOnly = false }: HumanCount & { badgeOnly?: boolean }) {
   const { locale } = useLocale();
   if (count === null) {
     if (!error) return null;
@@ -405,11 +388,7 @@ function AttentionCount({
   return (
     <span
       data-testid="home-act-count"
-      title={tr(
-        locale,
-        `${count} 项待处理`,
-        `${count} pending action${count === 1 ? "" : "s"}`,
-      )}
+      title={tr(locale, `${count} 项待处理`, `${count} pending action${count === 1 ? "" : "s"}`)}
       className={cx(
         "tnum font-medium text-warning",
         badgeOnly
@@ -422,11 +401,6 @@ function AttentionCount({
   );
 }
 
-const DRAWER_FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/** Below `md`: a one-line header (drawer, page title, Master) and a
- * slide-over drawer holding the navigation and the page's preferences. */
 export const MobileNav = memo(function MobileNav({
   view,
   transport,
@@ -454,45 +428,37 @@ export const MobileNav = memo(function MobileNav({
       return;
     }
     wasOpenRef.current = true;
-    const target = closeBtnRef.current ?? drawerRef.current;
-    target?.focus();
-
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
+    (closeBtnRef.current ?? drawerRef.current)?.focus();
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
         setDrawerOpen(false);
         return;
       }
-      if (event.key !== "Tab" || !drawerRef.current) return;
+      if (e.key !== "Tab" || !drawerRef.current) return;
       const focusables = Array.from(
-        drawerRef.current.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE_SELECTOR),
+        drawerRef.current.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE),
       ).filter((el) => el.offsetParent !== null || el === document.activeElement);
       if (focusables.length === 0) {
-        event.preventDefault();
+        e.preventDefault();
         drawerRef.current.focus();
         return;
       }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
+      const [first, last] = [focusables[0], focusables[focusables.length - 1]];
       const active = document.activeElement as HTMLElement | null;
       if (!active || !drawerRef.current.contains(active)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
         first.focus();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawerOpen]);
-
-  const navigate = (next: NavView) => {
-    onNavigate(next);
-    setDrawerOpen(false);
-  };
 
   return (
     <>
@@ -573,16 +539,17 @@ export const MobileNav = memo(function MobileNav({
                 <X size={16} />
               </button>
             </div>
-
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
               <SideTabList
                 view={view}
                 locale={locale}
                 attention={attention}
-                onNavigate={navigate}
+                onNavigate={(next) => {
+                  onNavigate(next);
+                  setDrawerOpen(false);
+                }}
               />
             </div>
-
             <div className="shrink-0 space-y-2 border-t border-sidebar-border px-3 py-2.5">
               <OfflineNote transport={transport} />
               {onOpenDevices && (
@@ -610,7 +577,6 @@ export const MobileNav = memo(function MobileNav({
   );
 });
 
-/** 1-click Chinese / English switcher using contrast-checked surface tokens. */
 export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
   const { locale, setLocale } = useLocale();
   return (
@@ -622,30 +588,29 @@ export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
         compact && "text-micro",
       )}
     >
-      {LOCALE_CHOICES.map((option) => (
+      {LOCALE_CHOICES.map((opt) => (
         <button
-          key={option}
+          key={opt}
           type="button"
           role="radio"
-          aria-checked={locale === option}
-          onClick={() => setLocale(option)}
-          title={option === "zh" ? "切换为中文" : "Switch to English"}
+          aria-checked={locale === opt}
+          onClick={() => setLocale(opt)}
+          title={opt === "zh" ? "切换为中文" : "Switch to English"}
           className={cx(
             "inline-flex h-5 items-center justify-center rounded-[5px] px-1.5 text-micro font-medium transition-colors",
             FOCUS_RING_INSET,
-            locale === option
+            locale === opt
               ? "bg-surface text-foreground shadow-hairline"
               : "text-muted-foreground hover:text-foreground",
           )}
         >
-          {option === "zh" ? "中" : "EN"}
+          {opt === "zh" ? "中" : "EN"}
         </button>
       ))}
     </span>
   );
 }
 
-/** Two-step sign-out control so accidental taps next to ThemeSwitch never clear the stored token. */
 function SignOutButton({
   onSignOut,
   compact = false,
@@ -657,11 +622,10 @@ function SignOutButton({
 }) {
   const { locale } = useLocale();
   const [confirming, setConfirming] = useState(false);
-
   useEffect(() => {
     if (!confirming) return;
-    const timer = window.setTimeout(() => setConfirming(false), 4_000);
-    return () => window.clearTimeout(timer);
+    const t = window.setTimeout(() => setConfirming(false), 4_000);
+    return () => window.clearTimeout(t);
   }, [confirming]);
 
   return (
@@ -676,8 +640,8 @@ function SignOutButton({
         onSignOut();
       }}
       onBlur={() => setConfirming(false)}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") setConfirming(false);
+      onKeyDown={(e) => {
+        if (e.key === "Escape") setConfirming(false);
       }}
       title={
         confirming
@@ -685,11 +649,17 @@ function SignOutButton({
           : tr(locale, "退出登录 / 更换 Token", "Sign out / switch token")
       }
       aria-label={
-        confirming ? tr(locale, "确认退出登录", "Confirm sign out") : tr(locale, "退出登录", "Sign out")
+        confirming
+          ? tr(locale, "确认退出登录", "Confirm sign out")
+          : tr(locale, "退出登录", "Sign out")
       }
       className={cx(
         "inline-flex shrink-0 items-center gap-1 rounded-control text-caption font-medium transition-colors",
-        iconOnly ? "size-7 justify-center px-0" : compact ? "h-7 px-2 pointer-coarse:h-10" : "h-9 px-2 pointer-coarse:h-11",
+        iconOnly
+          ? "size-7 justify-center px-0"
+          : compact
+            ? "h-7 px-2 pointer-coarse:h-10"
+            : "h-9 px-2 pointer-coarse:h-11",
         confirming
           ? "bg-fail-tint text-destructive"
           : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -697,44 +667,35 @@ function SignOutButton({
       )}
     >
       <LogOut size={iconOnly || compact ? 12 : 14} strokeWidth={2} aria-hidden="true" />
-      {!iconOnly && <span>{confirming ? tr(locale, "确认", "Confirm") : tr(locale, "退出", "Exit")}</span>}
+      {!iconOnly && (
+        <span>{confirming ? tr(locale, "确认", "Confirm") : tr(locale, "退出", "Exit")}</span>
+      )}
     </button>
   );
 }
 
-const THEME_ICON = { system: Monitor, light: Sun, dark: Moon } as const;
-const THEME_LABELS: Record<ThemeChoice, Record<Locale, string>> = {
-  system: { zh: "跟随系统", en: "system" },
-  light: { zh: "浅色", en: "light" },
-  dark: { zh: "深色", en: "dark" },
-};
-
-/** The page's theme: the system's, light or dark (src/theme.ts). */
 export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
   const { locale } = useLocale();
   const [choice, choose] = useStoredChoice<ThemeChoice>(THEME_KEY, THEME_CHOICES, "system");
   useTheme(choice);
 
   useEffect(() => {
-    // A storage read error reads as nothing stored: no sync across sibling mounts.
     const sync = () => {
       const stored = readStoredText(browserStorage(), THEME_KEY);
-      if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice) {
+      if (THEME_CHOICES.includes(stored as ThemeChoice) && stored !== choice)
         choose(stored as ThemeChoice);
-      }
     };
     window.addEventListener(THEME_EVENT, sync);
     return () => window.removeEventListener(THEME_EVENT, sync);
   }, [choice, choose]);
 
-  const selectTheme = (option: ThemeChoice) => {
-    choose(option);
+  const selectTheme = (opt: ThemeChoice) => {
+    choose(opt);
     if (typeof window !== "undefined") window.dispatchEvent(new Event(THEME_EVENT));
   };
 
   if (compact) {
-    const idx = THEME_CHOICES.indexOf(choice);
-    const nextOption = THEME_CHOICES[(idx + 1) % THEME_CHOICES.length];
+    const nextOption = THEME_CHOICES[(THEME_CHOICES.indexOf(choice) + 1) % THEME_CHOICES.length];
     const Icon = THEME_ICON[choice];
     const currentLabel = THEME_LABELS[choice][locale];
     const nextLabel = THEME_LABELS[nextOption][locale];
@@ -742,8 +703,16 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
       <button
         type="button"
         onClick={() => selectTheme(nextOption)}
-        title={tr(locale, `主题：${currentLabel}（点击切换为${nextLabel}）`, `Theme: ${currentLabel} (switch to ${nextLabel})`)}
-        aria-label={tr(locale, `切换主题（当前：${currentLabel}）`, `Switch theme (current: ${currentLabel})`)}
+        title={tr(
+          locale,
+          `主题：${currentLabel}（点击切换为${nextLabel}）`,
+          `Theme: ${currentLabel} (switch to ${nextLabel})`,
+        )}
+        aria-label={tr(
+          locale,
+          `切换主题（当前：${currentLabel}）`,
+          `Switch theme (current: ${currentLabel})`,
+        )}
         className={cx(
           "grid size-7 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground",
           FOCUS_RING_INSET,
@@ -760,23 +729,26 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
       aria-label={tr(locale, "主题模式", "Theme")}
       className="flex items-center gap-px rounded-md p-px ring-1 ring-surface-border"
     >
-      {THEME_CHOICES.map((option) => {
-        const Icon = THEME_ICON[option];
-        const optionLabel = THEME_LABELS[option][locale];
-        const tip = tr(locale, `主题：${optionLabel}`, `Theme: ${optionLabel}`);
+      {THEME_CHOICES.map((opt) => {
+        const Icon = THEME_ICON[opt];
+        const tip = tr(
+          locale,
+          `主题：${THEME_LABELS[opt][locale]}`,
+          `Theme: ${THEME_LABELS[opt][locale]}`,
+        );
         return (
           <button
-            key={option}
+            key={opt}
             type="button"
             role="radio"
-            aria-checked={choice === option}
+            aria-checked={choice === opt}
             title={tip}
             aria-label={tip}
-            onClick={() => selectTheme(option)}
+            onClick={() => selectTheme(opt)}
             className={cx(
               "grid size-5 place-items-center rounded-[5px]",
               FOCUS_RING_INSET,
-              choice === option
+              choice === opt
                 ? "bg-surface-selected text-foreground"
                 : "text-faint-foreground hover:text-muted-foreground",
             )}

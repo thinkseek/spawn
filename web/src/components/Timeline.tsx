@@ -1,39 +1,37 @@
 import { ArrowDown, ChevronsUp, GanttChart, List, ListOrdered } from "lucide-react";
-import { Fragment, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import {
+  Fragment,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
-import { RouteErrorBoundary, retryableLazy } from "./RouteErrorBoundary";
-
-import { sessionReader } from "../api";
-import { useStorePoll } from "../storePoll";
-import { fetchCommands } from "../fleet";
-import type { CommandRecord } from "../fleet";
-import type { KnownCommand } from "../trace";
-import type { Execution, TaskLink, TimelineEvent } from "../api";
-import { hasEarlier, joinTail, mergeEvents, readBack } from "../sessionWindow";
-import type { EventWindow } from "../sessionWindow";
+import { sessionReader, type Execution, type TaskLink, type TimelineEvent } from "../api";
 import { eventTone, fullText, pairs } from "../eventFormat";
+import { fetchCommands, type CommandRecord } from "../fleet";
 import { clockTime } from "../format";
+import { hasEarlier, joinTail, mergeEvents, readBack, type EventWindow } from "../sessionWindow";
+import { useStorePoll } from "../storePoll";
+import type { KnownCommand } from "../trace";
+import { RouteErrorBoundary, retryableLazy } from "./RouteErrorBoundary";
+import { ViewToggle, useStoredChoice, type ViewOption } from "./ViewToggle";
 import { SessionStreamView } from "./trace/SessionStreamView";
 import { EmptyState, cx, tr, useLocale } from "./ui";
-import { ViewToggle, useStoredChoice } from "./ViewToggle";
-import type { ViewOption } from "./ViewToggle";
 
-// The trace carries Motion and d3: loaded when first shown, so the first
-// page stays light.
 const TraceView = retryableLazy(() =>
-  import("./trace/TraceView").then((module) => ({ default: module.TraceView })),
+  import("./trace/TraceView").then((m) => ({ default: m.TraceView })),
 );
 
 type Mode = "stream" | "trace" | "list";
 const MODES = ["stream", "trace", "list"] as const;
+const BOTTOM_SLACK_PX = 56;
+const COMMANDS_READ = 300;
+const COLUMNS = "md:grid-cols-[3rem_4.5rem_4.5rem_minmax(9rem,13rem)_minmax(0,1fr)]";
 
-/** A session's events as a trace (spans on a time axis) or as the plain
- * list, for searching and copying. The choice is remembered. `tail` is the
- * newest window, polled; it joins the window held when they touch and
- * replaces it when they do not (a hidden tab), so no stretch is ever
- * missing unmarked; older events load when the reader asks
- * (sessionWindow.ts). */
 export function Timeline({
   sessionId,
   tail,
@@ -48,18 +46,11 @@ export function Timeline({
   sessionId: string;
   tail: EventWindow;
   executions: Execution[];
-  /** Who the session's inputs go to (`supervisor`): the trace reads a
-   * person's input as `You → supervisor` ([`inputTarget`]). */
   to?: string | null;
-  /** The task this session's task was reassigned to (old to new). */
   reassignedTo?: TaskLink | null;
-  /** The task this session's task took over (new to old). */
   reassignedFrom?: TaskLink | null;
-  /** Open another session's timeline (a reassign's other end). */
   onOpenSession?: (sessionId: string) => void;
-  /** The page's details rail is open (the trace closes its span detail). */
   sidePanelOpen?: boolean;
-  /** The trace opened a span detail (the page folds its rail). */
   onSpanOpen?: () => void;
 }) {
   const { locale } = useLocale();
@@ -72,25 +63,22 @@ export function Timeline({
   const [held, setHeld] = useState<EventWindow>(tail);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  useEffect(() => setHeld((current) => joinTail(current, tail)), [tail]);
+  useEffect(() => setHeld((cur) => joinTail(cur, tail)), [tail]);
   const events = held.events;
   const earlier = hasEarlier(held);
 
-  // What each command was, for the trace's command rows (UI note §4.3).
   const commandPoll = useStorePoll<CommandRecord[]>(
     `trace-commands:${sessionId}`,
-    (signal) => fetchCommands(sessionId, signal, COMMANDS_READ),
+    (s) => fetchCommands(sessionId, s, COMMANDS_READ),
     15_000,
   );
   const commands = useMemo(() => {
     const byId = new Map<string, KnownCommand>();
-    for (const record of commandPoll.data ?? []) {
-      if (record.command_id !== null) byId.set(String(record.command_id), record);
-    }
+    for (const r of commandPoll.data ?? [])
+      if (r.command_id !== null) byId.set(String(r.command_id), r);
     return byId;
   }, [commandPoll.data]);
 
-  // An older page, once, on request; the component is keyed by session.
   const aborts = useRef<AbortController | null>(null);
   useEffect(() => () => aborts.current?.abort(), []);
   const loadEarlier = () => {
@@ -101,10 +89,15 @@ export function Timeline({
     setFailed(null);
     const from = held;
     readBack(from, sessionReader(sessionId, controller.signal))
-      // Joined to what is held now, unless a new tail replaced it meanwhile.
-      .then((older) => setHeld((current) => (current.after === from.after ? { ...older, through: current.through, events: mergeEvents(older.events, current.events) } : current)))
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) setFailed(error instanceof Error ? error.message : String(error));
+      .then((older) =>
+        setHeld((cur) =>
+          cur.after === from.after
+            ? { ...older, through: cur.through, events: mergeEvents(older.events, cur.events) }
+            : cur,
+        ),
+      )
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setFailed(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -112,15 +105,17 @@ export function Timeline({
   };
 
   if (events.length === 0) {
-    // Nothing visible in what was read: more may lie before it (a long
-    // stretch of the observer's hidden events), so "Earlier" stays.
     return (
       <div className="grid min-h-0 flex-1 place-items-center">
         <div className="flex flex-col items-center gap-3">
           <EmptyState
             title={
               earlier
-                ? tr(locale, `从 #${held.after + 1} 起暂无可见事件`, `No events from #${held.after + 1}`)
+                ? tr(
+                    locale,
+                    `从 #${held.after + 1} 起暂无可见事件`,
+                    `No events from #${held.after + 1}`,
+                  )
                 : tr(locale, "该会话暂无事件", "No events in this session")
             }
             hint={
@@ -151,6 +146,29 @@ export function Timeline({
   }
 
   const first = held.after + 1;
+  const reassignLinks = [
+    reassignedTo
+      ? {
+          link: reassignedTo,
+          words: tr(
+            locale,
+            `已改派至任务 #${reassignedTo.task}`,
+            `Reassigned to task #${reassignedTo.task}`,
+          ),
+        }
+      : null,
+    reassignedFrom
+      ? {
+          link: reassignedFrom,
+          words: tr(
+            locale,
+            `接手任务 #${reassignedFrom.task}`,
+            `Took over task #${reassignedFrom.task}`,
+          ),
+        }
+      : null,
+  ].filter((e): e is { link: TaskLink; words: string } => e !== null);
+
   const toggle = (
     <>
       <ViewToggle
@@ -159,13 +177,31 @@ export function Timeline({
         value={mode}
         onChange={choose}
       />
-      <ReassignLinks to={reassignedTo} from={reassignedFrom} onOpen={onOpenSession} />
+      {reassignLinks.map(({ link, words }) => (
+        <button
+          key={words}
+          type="button"
+          disabled={!onOpenSession}
+          onClick={() => onOpenSession?.(link.session_id)}
+          title={tr(locale, `打开 ${link.session_id}`, `Open ${link.session_id}`)}
+          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
+        >
+          {words} · {link.session_id}
+        </button>
+      ))}
       {earlier && (
         <button
           type="button"
           onClick={loadEarlier}
           disabled={loading}
-          title={failed ?? tr(locale, `当前从 #${first} 开始；点击加载更早事件`, `Events from #${first}; load the ones before them`)}
+          title={
+            failed ??
+            tr(
+              locale,
+              `当前从 #${first} 开始；点击加载更早事件`,
+              `Events from #${first}; load the ones before them`,
+            )
+          }
           className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
         >
           <ChevronsUp size={13} />
@@ -178,6 +214,7 @@ export function Timeline({
       )}
     </>
   );
+
   return mode === "stream" ? (
     <SessionStreamView
       sessionId={sessionId}
@@ -206,50 +243,6 @@ export function Timeline({
   );
 }
 
-/** A reassign's two ends, as links between the old worker's trace and the
- * new one's: "reassigned to task #N" on the old, "took over task #M" on the
- * new (`spawn task reassign`, the agent page's Reassign). */
-function ReassignLinks({
-  to,
-  from,
-  onOpen,
-}: {
-  to: TaskLink | null;
-  from: TaskLink | null;
-  onOpen?: (sessionId: string) => void;
-}) {
-  const { locale } = useLocale();
-  const links = [
-    to ? { link: to, words: tr(locale, `已改派至任务 #${to.task}`, `Reassigned to task #${to.task}`) } : null,
-    from ? { link: from, words: tr(locale, `接手任务 #${from.task}`, `Took over task #${from.task}`) } : null,
-  ].filter((entry): entry is { link: TaskLink; words: string } => entry !== null);
-  if (links.length === 0) return null;
-  return (
-    <>
-      {links.map(({ link, words }) => (
-        <button
-          key={words}
-          type="button"
-          disabled={!onOpen}
-          onClick={() => onOpen?.(link.session_id)}
-          title={tr(locale, `打开 ${link.session_id}`, `Open ${link.session_id}`)}
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
-        >
-          {words} · {link.session_id}
-        </button>
-      ))}
-    </>
-  );
-}
-
-const BOTTOM_SLACK_PX = 56;
-/** The newest commands read for the trace's words: more than a page of
- * events can hold. */
-const COMMANDS_READ = 300;
-
-const COLUMNS =
-  "md:grid-cols-[3rem_4.5rem_4.5rem_minmax(9rem,13rem)_minmax(0,1fr)]";
-
 function EventList({ events, header }: { events: TimelineEvent[]; header: ReactNode }) {
   const { locale } = useLocale();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -258,23 +251,21 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
   const lastEventId = events.at(-1)?.event_id ?? null;
 
   useLayoutEffect(() => {
-    const element = scrollRef.current;
-    if (element && stickToBottom.current) {
-      element.scrollTop = element.scrollHeight;
-    }
+    const el = scrollRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [lastEventId, events.length]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 px-4 py-1 sm:px-5">{header}</div>
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 px-4 py-1 sm:px-5">
+        {header}
+      </div>
       <div
         ref={scrollRef}
         onScroll={() => {
-          const element = scrollRef.current;
-          if (!element) return;
-          const atBottom =
-            element.scrollHeight - element.scrollTop - element.clientHeight <
-            BOTTOM_SLACK_PX;
+          const el = scrollRef.current;
+          if (!el) return;
+          const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_SLACK_PX;
           stickToBottom.current = atBottom;
           if (atBottom !== following) setFollowing(atBottom);
         }}
@@ -282,7 +273,9 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
       >
         <div
           className={cx(
-            "sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border bg-page-canvas/95 px-4 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground backdrop-blur md:grid sm:px-5",
+            "sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border " +
+              "bg-page-canvas/95 px-4 text-micro font-medium uppercase tracking-[0.08em] " +
+              "text-faint-foreground backdrop-blur md:grid sm:px-5",
             COLUMNS,
           )}
         >
@@ -294,14 +287,13 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
         </div>
         <ol className="pb-2">
           {events.map((event, index) => {
-            const previous = events[index - 1];
-            const newExecution =
-              event.execution_id !== null &&
-              event.execution_id !== (previous?.execution_id ?? null);
+            const prev = events[index - 1];
+            const newExec =
+              event.execution_id !== null && event.execution_id !== (prev?.execution_id ?? null);
             const detail = pairs(event.detail);
             return (
               <Fragment key={event.event_id}>
-                {newExecution && (
+                {newExec && (
                   <li
                     aria-hidden="true"
                     className="flex items-center gap-3 px-4 pt-4 pb-1.5 sm:px-5"
@@ -314,7 +306,9 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
                 )}
                 <li
                   className={cx(
-                    "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b border-surface-border/60 px-4 py-2 transition-colors hover:bg-surface-hover sm:px-5 md:min-h-9 md:items-center md:py-1.5",
+                    "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b " +
+                      "border-surface-border/60 px-4 py-2 transition-colors hover:bg-surface-hover sm:px-5 " +
+                      "md:min-h-9 md:items-center md:py-1.5",
                     COLUMNS,
                   )}
                 >
@@ -332,15 +326,9 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
                   <span className="flex min-w-0 items-center gap-2">
                     <span
                       aria-hidden="true"
-                      className={cx(
-                        "size-1.5 shrink-0 rounded-full",
-                        eventTone(event.event_name),
-                      )}
+                      className={cx("size-1.5 shrink-0 rounded-full", eventTone(event.event_name))}
                     />
-                    <span
-                      className="truncate text-label text-foreground"
-                      title={event.event_name}
-                    >
+                    <span className="truncate text-label text-foreground" title={event.event_name}>
                       {event.event_name}
                     </span>
                     <span className="font-mono text-micro text-faint-foreground md:hidden">
@@ -354,12 +342,10 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
                     {detail.length === 0 ? (
                       <span className="text-faint-foreground">—</span>
                     ) : (
-                      detail.map(([key, value], at) => (
-                        <span key={`${key}-${at}`} className="mr-3">
-                          {key && (
-                            <span className="text-faint-foreground">{key}=</span>
-                          )}
-                          <span className="text-foreground/75">{value}</span>
+                      detail.map(([k, v], at) => (
+                        <span key={`${k}-${at}`} className="mr-3">
+                          {k && <span className="text-faint-foreground">{k}=</span>}
+                          <span className="text-foreground/75">{v}</span>
                         </span>
                       ))
                     )}
@@ -375,13 +361,17 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
         <button
           type="button"
           onClick={() => {
-            const element = scrollRef.current;
-            if (!element) return;
+            const el = scrollRef.current;
+            if (!el) return;
             stickToBottom.current = true;
             setFollowing(true);
-            element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
+            el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
           }}
-          className="absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected"
+          className={[
+            "absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5",
+            "rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption",
+            "font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected",
+          ].join(" ")}
         >
           <ArrowDown size={12} />
           {tr(locale, "跳到最新", "Jump to latest")}

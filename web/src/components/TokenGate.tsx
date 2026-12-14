@@ -1,6 +1,5 @@
 import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import {
   bindDeviceCookieWithToken,
@@ -27,13 +26,6 @@ interface TokenGateProps {
   onClearStoredAndRetry: () => Promise<boolean>;
 }
 
-/**
- * Centered token-only login gate shown whenever `spawn serve` requires bearer auth.
- * Supports one-time sign-in that can remember the device (a revocable device cookie)
- * (clearing any secret from `localStorage` once the browser is seen to send the cookie back),
- * with automatic fallback to standard bearer verification when the browser keeps no cookie,
- * the token is a read-only viewer token or Postgres device persistence is unavailable.
- */
 export function TokenGate({
   reason,
   problem,
@@ -42,9 +34,9 @@ export function TokenGate({
   onClearStoredAndRetry,
 }: TokenGateProps) {
   const { locale } = useLocale();
-  const inputId = useId();
-  const rememberId = useId();
-  const deviceLabelId = useId();
+  const inputId = useId(),
+    rememberId = useId(),
+    deviceLabelId = useId();
   const [token, setToken] = useState("");
   const [rememberDevice, setRememberDevice] = useState(true);
   const [deviceLabel, setDeviceLabel] = useState("");
@@ -62,10 +54,7 @@ export function TokenGate({
   }, []);
   const host = typeof window !== "undefined" ? window.location.host : "";
   const defaultDeviceName = useMemo(
-    () =>
-      suggestDefaultDeviceLabel(
-        typeof navigator !== "undefined" ? navigator.userAgent : null,
-      ),
+    () => suggestDefaultDeviceLabel(typeof navigator !== "undefined" ? navigator.userAgent : null),
     [],
   );
 
@@ -83,7 +72,6 @@ export function TokenGate({
             "That token doesn't look right. Please enter it again.",
           )
         : null;
-
   const statusNote = error ?? clearedNote ?? reasonNotice ?? problem;
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -92,12 +80,12 @@ export function TokenGate({
     setBusy(true);
     setError(null);
     setClearedNote(null);
-    let stepEpoch = getAuthEpoch();
-    let stepSync = getAuthSyncEpoch();
+    let stepEpoch = getAuthEpoch(),
+      stepSync = getAuthSyncEpoch();
     try {
       if (rememberDevice) {
-        const epochBeforeBind = stepEpoch;
-        const syncBeforeBind = stepSync;
+        const epochBeforeBind = stepEpoch,
+          syncBeforeBind = stepSync;
         const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
         });
@@ -107,9 +95,6 @@ export function TokenGate({
           case "stale":
             return;
           case "bound": {
-            // Recheck both auth counters immediately before clearing the bearer
-            // and entering the dashboard (`bindDeviceCookieWithToken` advances
-            // authEpoch by 1 on `bound`).
             if (
               !shouldCompleteGateBind(
                 bind,
@@ -118,41 +103,27 @@ export function TokenGate({
                 syncBeforeBind,
                 getAuthSyncEpoch(),
               )
-            ) {
+            )
               return;
-            }
-            // The browser sent the HttpOnly cookie back: it holds the
-            // credential now, so any secret saved in localStorage goes.
-            const epochBeforeClear = getAuthEpoch();
-            const syncBeforeClear = getAuthSyncEpoch();
+            const epochBeforeClear = getAuthEpoch(),
+              syncBeforeClear = getAuthSyncEpoch();
             setServeToken(null, { keepLive: true });
             if (
               getServeToken() !== null ||
               getAuthEpoch() !== epochBeforeClear + 1 ||
               getAuthSyncEpoch() !== syncBeforeClear
-            ) {
+            )
               return;
-            }
             setToken("");
             onAuthenticated();
             return;
           }
           case "cookie_not_kept":
-            if (
-              getAuthEpoch() !== epochBeforeBind ||
-              getAuthSyncEpoch() !== syncBeforeBind
-            ) {
-              return;
-            }
+            if (getAuthEpoch() !== epochBeforeBind || getAuthSyncEpoch() !== syncBeforeBind) return;
             fallBackToBearer = true;
             break;
           case "refused":
-            if (
-              getAuthEpoch() !== epochBeforeBind ||
-              getAuthSyncEpoch() !== syncBeforeBind
-            ) {
-              return;
-            }
+            if (getAuthEpoch() !== epochBeforeBind || getAuthSyncEpoch() !== syncBeforeBind) return;
             if (bind.status === 401) {
               setError(
                 tr(
@@ -169,14 +140,7 @@ export function TokenGate({
             }
             fallBackToBearer = true;
             break;
-          default: {
-            const _exhaustive: never = bind;
-            return _exhaustive;
-          }
         }
-        // The cookie was not kept, or this token binds none (a read-only
-        // viewer token, no device store): the token itself signs in below
-        // and stays saved.
         if (!fallBackToBearer) return;
       }
 
@@ -184,44 +148,26 @@ export function TokenGate({
       const syncBeforeVerify = (stepSync = getAuthSyncEpoch());
       const verdict = await verifyAndApplyToken(token);
       if (!mountedRef.current) return;
-      switch (verdict.kind) {
-        case "stale":
+      if (verdict.kind === "stale") return;
+      if (verdict.kind === "applied") {
+        if (
+          !shouldCompleteGateVerify(
+            verdict,
+            epochBeforeVerify,
+            getAuthEpoch(),
+            syncBeforeVerify,
+            getAuthSyncEpoch(),
+          )
+        )
           return;
-        case "applied":
-          if (
-            !shouldCompleteGateVerify(
-              verdict,
-              epochBeforeVerify,
-              getAuthEpoch(),
-              syncBeforeVerify,
-              getAuthSyncEpoch(),
-            )
-          ) {
-            return;
-          }
-          setToken("");
-          onAuthenticated();
-          return;
-        case "error":
-          if (
-            getAuthEpoch() !== epochBeforeVerify ||
-            getAuthSyncEpoch() !== syncBeforeVerify
-          ) {
-            return;
-          }
-          setError(verdict.message);
-          return;
-        default: {
-          const _exhaustive: never = verdict;
-          return _exhaustive;
-        }
+        setToken("");
+        onAuthenticated();
+        return;
       }
+      if (getAuthEpoch() === epochBeforeVerify && getAuthSyncEpoch() === syncBeforeVerify)
+        setError(verdict.message);
     } catch (cause) {
-      if (
-        mountedRef.current &&
-        getAuthEpoch() === stepEpoch &&
-        getAuthSyncEpoch() === stepSync
-      ) {
+      if (mountedRef.current && getAuthEpoch() === stepEpoch && getAuthSyncEpoch() === stepSync) {
         setError(
           cause instanceof Error
             ? cause.message
@@ -262,7 +208,6 @@ export function TokenGate({
           <LocaleSwitch compact />
           <ThemeSwitch />
         </header>
-
         <main className="flex flex-1 items-center justify-center px-4 py-4 sm:px-6">
           <section
             aria-labelledby="token-gate-title"
@@ -284,11 +229,7 @@ export function TokenGate({
                   )}
                 </div>
                 <p className="mt-0.5 text-caption text-muted-foreground">
-                  {tr(
-                    locale,
-                    "输入访问令牌或配对令牌",
-                    "Enter an access token or a pairing token",
-                  )}
+                  {tr(locale, "输入访问令牌或配对令牌", "Enter an access token or a pairing token")}
                 </p>
               </div>
             </div>
@@ -300,7 +241,7 @@ export function TokenGate({
               {tr(locale, "登录 Spawn 控制台", "Sign in to Spawn")}
             </h1>
 
-            <form onSubmit={(event) => void handleSubmit(event)} className="mt-4 space-y-4">
+            <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
               <div>
                 <label
                   htmlFor={inputId}
@@ -325,17 +266,29 @@ export function TokenGate({
                       "粘贴访问令牌或配对令牌",
                       "Paste an access or pairing token",
                     )}
-                    onChange={(event) => {
-                      setToken(event.target.value);
+                    onChange={(e) => {
+                      setToken(e.target.value);
                       if (error) setError(null);
                     }}
-                    className="h-11 w-full min-w-0 bg-transparent pr-10 pl-3 font-mono text-body text-foreground placeholder:font-sans placeholder:text-faint-foreground focus:outline-none disabled:cursor-not-allowed"
+                    className={[
+                      "h-11 w-full min-w-0 bg-transparent pr-10 pl-3 font-mono text-body text-foreground",
+                      "placeholder:font-sans placeholder:text-faint-foreground focus:outline-none",
+                      "disabled:cursor-not-allowed",
+                    ].join(" ")}
                   />
                   <button
                     type="button"
-                    onClick={() => setVisible((current) => !current)}
-                    aria-label={visible ? tr(locale, "隐藏令牌", "Hide token") : tr(locale, "显示令牌", "Show token")}
-                    title={visible ? tr(locale, "隐藏令牌", "Hide token") : tr(locale, "显示令牌", "Show token")}
+                    onClick={() => setVisible((v) => !v)}
+                    aria-label={
+                      visible
+                        ? tr(locale, "隐藏令牌", "Hide token")
+                        : tr(locale, "显示令牌", "Show token")
+                    }
+                    title={
+                      visible
+                        ? tr(locale, "隐藏令牌", "Hide token")
+                        : tr(locale, "显示令牌", "Show token")
+                    }
                     className={cx(
                       "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                       FOCUS_RING,
@@ -356,7 +309,7 @@ export function TokenGate({
                     type="checkbox"
                     checked={rememberDevice}
                     disabled={busy || clearing}
-                    onChange={(event) => setRememberDevice(event.target.checked)}
+                    onChange={(e) => setRememberDevice(e.target.checked)}
                     className="mt-0.5 size-4 shrink-0 rounded border-border-strong accent-[var(--primary)]"
                   />
                   <span className="min-w-0">
@@ -389,8 +342,12 @@ export function TokenGate({
                       maxLength={80}
                       disabled={busy || clearing}
                       placeholder={defaultDeviceName}
-                      onChange={(event) => setDeviceLabel(event.target.value)}
-                      className="h-9 w-full rounded-control bg-surface px-2.5 text-label text-foreground shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground focus:ring-ring focus:outline-none disabled:cursor-not-allowed"
+                      onChange={(e) => setDeviceLabel(e.target.value)}
+                      className={[
+                        "h-9 w-full rounded-control bg-surface px-2.5 text-label text-foreground",
+                        "shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground",
+                        "focus:ring-ring focus:outline-none disabled:cursor-not-allowed",
+                      ].join(" ")}
                     />
                   </div>
                 )}
@@ -414,13 +371,13 @@ export function TokenGate({
                 type="submit"
                 disabled={busy || clearing}
                 className={cx(
-                  "inline-flex h-11 w-full items-center justify-center rounded-control bg-primary px-4 text-body font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50",
+                  "inline-flex h-11 w-full items-center justify-center rounded-control bg-primary px-4 " +
+                    "text-body font-semibold text-primary-foreground shadow-btn transition-opacity " +
+                    "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50",
                   FOCUS_RING,
                 )}
               >
-                {busy
-                  ? tr(locale, "正在验证…", "Verifying…")
-                  : tr(locale, "登录", "Sign in")}
+                {busy ? tr(locale, "正在验证…", "Verifying…") : tr(locale, "登录", "Sign in")}
               </button>
 
               {hasStoredToken && (
@@ -429,7 +386,10 @@ export function TokenGate({
                   disabled={busy || clearing}
                   onClick={() => void handleClearAndRetry()}
                   className={cx(
-                    "inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4 text-caption font-medium text-muted-foreground shadow-hairline transition-colors hover:bg-surface-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50",
+                    "inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4 " +
+                      "text-caption font-medium text-muted-foreground shadow-hairline transition-colors " +
+                      "hover:bg-surface-hover hover:text-foreground disabled:cursor-not-allowed " +
+                      "disabled:opacity-50",
                     FOCUS_RING,
                   )}
                 >

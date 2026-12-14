@@ -1,25 +1,22 @@
-// Read model of the fleet: `/api/fleet`, `/api/sessions/<id>/judgements`,
-// `/api/sessions/<id>/commands` and `/api/sessions/<id>/pane`. Every field is normalized,
-// so a server that omits one renders an empty value instead of crashing.
-
+// Read model for `/api/fleet`, `/api/sessions/<id>/judgements`, `/commands`, and `/pane`.
 import type { SessionState } from "./api";
-import { normalizeAgentStatus, type AgentStatus } from "./agentStatus.ts";
-import type { Labels } from "./label.ts";
-import type { CommandMessage, MessageActed } from "./messages.ts";
-import { labels } from "./label.ts";
 import { peekApi, readApi } from "./api";
-import type { NodeRow } from "./nodes";
-import { normalizeNodeList } from "./nodes";
-import type { Backups, GateRoom, Memory, Storage } from "./resources";
+import { normalizeAgentStatus, type AgentStatus } from "./agentStatus.ts";
+import { labels, type Labels } from "./label.ts";
+import type { CommandMessage, MessageActed } from "./messages.ts";
+import { normalizeNodeList, type NodeRow } from "./nodes";
 import {
   normalizeBackups,
   normalizeGateRoom,
   normalizeMemory,
   normalizeStorage,
   normalizeWorkspaceBackend,
+  type Backups,
+  type GateRoom,
+  type Memory,
+  type Storage,
 } from "./resources";
-import type { RsiPane } from "./rsi";
-import { normalizePane } from "./rsi";
+import { normalizePane, type RsiPane } from "./rsi";
 import {
   isRecord as isObject,
   readObject as object,
@@ -30,25 +27,18 @@ import {
   readOptionalNumber as optionalNumber,
 } from "./wire.ts";
 
-export const FLEET_STATES = [
-  "WORKING",
-  "WAITING",
-  "BLOCKED",
-  "COMPLETED",
-  "UNKNOWN",
-] as const;
+export const FLEET_STATES = ["WORKING", "WAITING", "BLOCKED", "COMPLETED", "UNKNOWN"] as const;
 export type FleetState = (typeof FLEET_STATES)[number];
 export type Role = "supervisor" | "worker" | "rsi";
 export type JudgeKind = "rules" | "jev" | "other";
 export type Probabilities = Record<FleetState, number>;
+export type DeliveredTask = { id: number; may_reassign: boolean };
 
 export interface Evidence {
   screen_tail: string | null;
   task: string | null;
-  /** Every other scalar the judge saw, in server order, for a facts grid. */
   facts: Array<[string, string]>;
 }
-
 export interface Judgement {
   state: FleetState;
   confidence: number | null;
@@ -61,52 +51,52 @@ export interface Judgement {
   needs_human: number | null;
   stuck: number | null;
   latency_ms: number | null;
-  /** The judge's own opinion that someone should look, and why. Not who
-   * is escalated: that is the dispatcher's view (attention.ts). */
   attention: boolean | null;
   attention_reason: string | null;
   evidence: Evidence | null;
   fingerprint: string | null;
 }
 
-/** A background job the agent's live execution started and that has not
- * ended (a Bash in the background, a Monitor, a background Agent), from its
- * transcript. */
 export interface BackgroundJob {
   id: string;
-  /** `bash`, `monitor` or `agent`. */
   kind: string;
   started_at_ms: number | null;
-  /** Its age when the board was read, on the database's clock. */
   age_ms: number | null;
 }
-
 export interface Activity {
   current_tool: string | null;
-  /** The open tool call's key input (its command's first line, its file,
-   * its pattern), redacted and cut to 160 characters by the server; null
-   * when the call has none or was recorded before calls carried one. */
   current_tool_summary: string | null;
-  /** Open background jobs of the live execution, oldest first. */
   jobs: BackgroundJob[];
   last_event_name: string | null;
   last_event_at_ms: number | null;
-  /** Whether the live execution's current turn is open, as the server
-   * reads it from the turn's own start and end records (fleet.rs
-   * `turn_open`): true from `message.received` to `turn.stopped` or
-   * `turn.failed`, false once it ended or before any began; null with no
-   * live execution. What the execution records after the turn ended (a
-   * checkpoint, a notification) leaves it false. */
   turn_open: boolean | null;
-  /** When that latest turn record was written. */
   turn_at_ms: number | null;
   event_count: number | null;
   tool_calls: number | null;
   executions: number | null;
 }
 
-/** An agent on the board. Its `label` says what it is doing
- * (crates/spawn-cli/src/serve/labels.rs); a row leads with it. */
+export interface RemoteWork {
+  job_id: string | null;
+  state: "leased" | "queued" | string;
+  node: string | null;
+  node_id: string | null;
+  engine: string | null;
+  model: string | null;
+  mission_id: number | null;
+  task_id: number | null;
+  mission_name: string | null;
+  task_title: string | null;
+  task_state: string | null;
+  task_kind: string | null;
+  resident_name: string | null;
+  leased_at_ms: number | null;
+  enqueued_at_ms: number | null;
+  lease_expires_ms: number | null;
+  queue_deadline_ms: number | null;
+  since_ms: number | null;
+}
+
 export interface FleetAgent extends Labels {
   session_id: string;
   agent_id: string;
@@ -119,42 +109,27 @@ export interface FleetAgent extends Labels {
   ended_at_ms: number | null;
   state: FleetState;
   state_since_ms: number | null;
-  /** Escalated, by the dispatcher's view (`/api/attention`, set by
-   * attention.ts `markNeedsHuman`); false until that view is read. Never
-   * the judge's flag, which is `judgement.attention`. */
   attention: boolean;
   judged_at_ms: number | null;
   task: string | null;
   activity: Activity;
   judgement: Judgement | null;
-  /** What it is doing, the server's one closed state (agentStatus.ts):
-   * what every label reads, never the judge's `state`. Null only from a
-   * server that sends none. */
   status: AgentStatus | null;
-  /** Its delivered task, the one a restart or reassign would move, and
-   * whether the store lets it be reassigned (`spawn_task_may_reassign`: a
-   * gated mission closed `done` keeps it, restart only); null when it
-   * holds none. */
   delivered_task: DeliveredTask | null;
-  /** Whether a running Bridge vouches for its live execution now (the one
-   * check bound to the Bridge that took its shard and to this execution):
-   * what decides whether keys and messages reach it and whether it counts
-   * as up. False when it is not live. */
   watched: boolean;
-  /** The active remote agent job backing this row when it runs or queues
-   * on a node (#748); null for a purely local session. */
   remote: RemoteWork | null;
 }
 
-export const LADDER_STEPS = [
-  "rules",
-  "model",
-  "dispatcher",
-  "supervisor",
-  "human",
-] as const;
+export const LADDER_STEPS = ["rules", "model", "dispatcher", "supervisor", "human"] as const;
 export type LadderStep = (typeof LADDER_STEPS)[number];
 
+export interface DiskPlace {
+  label: string;
+  path: string;
+  free_bytes: number | null;
+  warn_bytes: number;
+  floor_bytes: number;
+}
 export interface FleetHealth {
   generated_at_ms: number | null;
   agents_total: number;
@@ -170,50 +145,28 @@ export interface FleetHealth {
     failures: number;
   };
   ladder_24h: Record<LadderStep | "liveness", number>;
-  /** Tiers the server reports beyond the known ones, so none are hidden. */
   ladder_extra: Array<[string, number]>;
   agent_hours_24h: number | null;
   human_per_agent_hour: number | null;
-  /** Free disk on the paths the fleet writes to, read when the page loaded. */
   disk: DiskPlace[];
-  /** Memory on this host, read with the disk; null when not reported. */
   memory: Memory | null;
-  /** Each gated mission's waits for gate room; null when not reported. */
   gate_room: GateRoom[] | null;
-  /** What uses the disk and how long it lasts; null when not reported. */
   storage: Storage | null;
-  /** The newest database copy and bundle uploaded; null when not reported. */
   backups: Backups | null;
-  /** Active workspace backend (e.g. `d6`); null when omitted. */
   workspace_backend: string | null;
-}
-
-export interface DiskPlace {
-  /** `workspace` or `tmpdir`. */
-  label: string;
-  path: string;
-  /** Null when the server could not read it. */
-  free_bytes: number | null;
-  /** Under this the loop records a warning. */
-  warn_bytes: number;
-  /** Under this no new execution starts. */
-  floor_bytes: number;
 }
 
 export interface Fleet {
   generated_at_ms?: number | null;
   agents: FleetAgent[];
   health: FleetHealth;
-  /** Optional node payloads when `/api/fleet` includes them; empty when omitted. */
   nodes: NodeRow[];
 }
-
 export interface JudgementRecord {
   session_seq: number | null;
   recorded_at_ms: number | null;
   observation: Judgement;
 }
-
 export interface CommandRecord {
   command_id: number | null;
   principal: string;
@@ -224,46 +177,28 @@ export interface CommandRecord {
   error: string | null;
   created_at_ms: number | null;
   finished_at_ms: number | null;
-  /** The Bridge holds it for the agent's turn (an input that waits); false
-   * from an older server, which does not say. */
   waiting: boolean;
-  /** What became of the text it typed, by its id (messages.ts); null for a
-   * command that types nothing, and from an older server. */
   message: CommandMessage | null;
 }
 
-function optionalBool(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
-}
+const optionalBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+const ROLE_RANK: Record<Role, number> = { supervisor: 0, worker: 1, rsi: 2 };
+const role = (v: unknown): Role => (v === "supervisor" || v === "rsi" ? v : "worker");
 
 export function fleetState(value: unknown): FleetState {
   if (typeof value !== "string") return "UNKNOWN";
   const key = value.toUpperCase();
-  return (FLEET_STATES as readonly string[]).includes(key)
-    ? (key as FleetState)
-    : "UNKNOWN";
+  return (FLEET_STATES as readonly string[]).includes(key) ? (key as FleetState) : "UNKNOWN";
 }
 
-function optionalState(value: unknown): FleetState | null {
-  return typeof value === "string" && value ? fleetState(value) : null;
-}
-
-/** The lowercase state the shared StateDot/StateBadge components take. */
-export function sessionState(state: FleetState): SessionState {
-  return state.toLowerCase() as SessionState;
-}
-
-function role(value: unknown): Role {
-  return value === "supervisor" || value === "rsi" ? value : "worker";
-}
-
-const ROLE_RANK: Record<Role, number> = { supervisor: 0, worker: 1, rsi: 2 };
-
-export function judgeKind(judge: string | null | undefined): JudgeKind {
+const optionalState = (v: unknown): FleetState | null =>
+  typeof v === "string" && v ? fleetState(v) : null;
+export const sessionState = (state: FleetState): SessionState =>
+  state.toLowerCase() as SessionState;
+export const judgeKind = (judge: string | null | undefined): JudgeKind => {
   const key = (judge ?? "").toLowerCase();
-  if (key === "rules" || key === "jev") return key;
-  return "other";
-}
+  return key === "rules" || key === "jev" ? key : "other";
+};
 
 function probabilities(value: unknown): Probabilities | null {
   if (!isObject(value)) return null;
@@ -277,7 +212,6 @@ function probabilities(value: unknown): Probabilities | null {
   return any ? out : null;
 }
 
-// Shown elsewhere in the panel, or identity fields that repeat the header.
 const EVIDENCE_HIDDEN = new Set([
   "screen_tail",
   "screen",
@@ -291,9 +225,7 @@ const EVIDENCE_HIDDEN = new Set([
 function factValue(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "string") return value === "" ? null : value;
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? String(value) : null;
-  }
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : null;
   if (typeof value === "boolean") return value ? "yes" : "no";
   try {
     return JSON.stringify(value);
@@ -305,10 +237,10 @@ function factValue(value: unknown): string | null {
 function evidence(value: unknown): Evidence | null {
   if (!isObject(value)) return null;
   const facts: Array<[string, string]> = [];
-  for (const [key, raw] of Object.entries(value)) {
-    if (EVIDENCE_HIDDEN.has(key)) continue;
+  for (const [k, raw] of Object.entries(value)) {
+    if (EVIDENCE_HIDDEN.has(k)) continue;
     const shown = factValue(raw);
-    if (shown !== null) facts.push([key, shown]);
+    if (shown !== null) facts.push([k, shown]);
   }
   return {
     screen_tail: optionalText(value.screen_tail) ?? optionalText(value.screen),
@@ -338,80 +270,53 @@ export function normalizeJudgement(value: unknown): Judgement | null {
   };
 }
 
-function normalizeJobs(value: unknown): BackgroundJob[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((entry) => {
-    const raw = object(entry);
-    const id = optionalText(raw.id);
-    return id
-      ? [{
-          id,
-          kind: text(raw.kind) || "job",
-          started_at_ms: optionalNumber(raw.started_at_ms),
-          age_ms: optionalNumber(raw.age_ms),
-        }]
-      : [];
-  });
-}
+const normalizeJobs = (value: unknown): BackgroundJob[] =>
+  Array.isArray(value)
+    ? value.flatMap((entry) => {
+        const raw = object(entry);
+        const id = optionalText(raw.id);
+        return id
+          ? [
+              {
+                id,
+                kind: text(raw.kind) || "job",
+                started_at_ms: optionalNumber(raw.started_at_ms),
+                age_ms: optionalNumber(raw.age_ms),
+              },
+            ]
+          : [];
+      })
+    : [];
 
-/** An agent's delivered task as the board names it (`{id, may_reassign}`). */
-export type DeliveredTask = { id: number; may_reassign: boolean };
+const normalizeRemoteWork = (value: unknown): RemoteWork | null =>
+  isObject(value)
+    ? {
+        job_id: optionalText(value.job_id),
+        state: optionalText(value.state) ?? "leased",
+        node: optionalText(value.node),
+        node_id: optionalText(value.node_id),
+        engine: optionalText(value.engine),
+        model: optionalText(value.model),
+        mission_id: optionalNumber(value.mission_id),
+        task_id: optionalNumber(value.task_id),
+        mission_name: optionalText(value.mission_name),
+        task_title: optionalText(value.task_title),
+        task_state: optionalText(value.task_state),
+        task_kind: optionalText(value.task_kind),
+        resident_name: optionalText(value.resident_name),
+        leased_at_ms: optionalNumber(value.leased_at_ms),
+        enqueued_at_ms: optionalNumber(value.enqueued_at_ms),
+        lease_expires_ms: optionalNumber(value.lease_expires_ms),
+        queue_deadline_ms: optionalNumber(value.queue_deadline_ms),
+        since_ms: optionalNumber(value.since_ms),
+      }
+    : null;
 
-/** An active remote agent job merged into a fleet row (#748): the node,
- * engine/model, task and timing the home/fleet views draw. */
-export interface RemoteWork {
-  job_id: string | null;
-  /** `leased` (on a node) or `queued` (waiting for one). */
-  state: "leased" | "queued" | string;
-  node: string | null;
-  node_id: string | null;
-  engine: string | null;
-  model: string | null;
-  mission_id: number | null;
-  task_id: number | null;
-  mission_name: string | null;
-  task_title: string | null;
-  task_state: string | null;
-  /** `resident` for a registered resident's task, `ephemeral` otherwise. */
-  task_kind: string | null;
-  resident_name: string | null;
-  leased_at_ms: number | null;
-  enqueued_at_ms: number | null;
-  lease_expires_ms: number | null;
-  queue_deadline_ms: number | null;
-  since_ms: number | null;
-}
-
-function normalizeRemoteWork(value: unknown): RemoteWork | null {
-  if (!isObject(value)) return null;
-  const raw = value;
-  return {
-    job_id: optionalText(raw.job_id),
-    state: optionalText(raw.state) ?? "leased",
-    node: optionalText(raw.node),
-    node_id: optionalText(raw.node_id),
-    engine: optionalText(raw.engine),
-    model: optionalText(raw.model),
-    mission_id: optionalNumber(raw.mission_id),
-    task_id: optionalNumber(raw.task_id),
-    mission_name: optionalText(raw.mission_name),
-    task_title: optionalText(raw.task_title),
-    task_state: optionalText(raw.task_state),
-    task_kind: optionalText(raw.task_kind),
-    resident_name: optionalText(raw.resident_name),
-    leased_at_ms: optionalNumber(raw.leased_at_ms),
-    enqueued_at_ms: optionalNumber(raw.enqueued_at_ms),
-    lease_expires_ms: optionalNumber(raw.lease_expires_ms),
-    queue_deadline_ms: optionalNumber(raw.queue_deadline_ms),
-    since_ms: optionalNumber(raw.since_ms),
-  };
-}
-
-function normalizeDeliveredTask(value: unknown): DeliveredTask | null {
+const normalizeDeliveredTask = (value: unknown): DeliveredTask | null => {
   const raw = object(value);
   const id = optionalNumber(raw.id);
   return id === null ? null : { id, may_reassign: raw.may_reassign === true };
-}
+};
 
 function normalizeAgent(value: unknown): FleetAgent | null {
   const raw = object(value);
@@ -433,8 +338,6 @@ function normalizeAgent(value: unknown): FleetAgent | null {
     ended_at_ms: optionalNumber(raw.ended_at_ms),
     state: fleetState(raw.state ?? judgement?.state),
     state_since_ms: optionalNumber(raw.state_since_ms),
-    // The server's `attention` is the judge's flag; what is escalated comes
-    // from /api/attention (attention.ts `markNeedsHuman`).
     attention: false,
     judged_at_ms: optionalNumber(raw.judged_at_ms),
     task: optionalText(raw.task),
@@ -458,51 +361,39 @@ function normalizeAgent(value: unknown): FleetAgent | null {
   };
 }
 
-function countByState(agents: FleetAgent[]): Record<FleetState, number> {
-  const counts = Object.fromEntries(
-    FLEET_STATES.map((state) => [state, 0]),
-  ) as Record<FleetState, number>;
-  for (const agent of agents) counts[agent.state] += 1;
-  return counts;
-}
-
 function normalizeHealth(value: unknown, agents: FleetAgent[]): FleetHealth {
   const health = object(value);
   const byStateRaw = object(health.by_state);
   const hasByState = Object.keys(byStateRaw).length > 0;
-  const derived = countByState(agents);
+  const derived = Object.fromEntries(FLEET_STATES.map((s) => [s, 0])) as Record<FleetState, number>;
+  for (const agent of agents) derived[agent.state] += 1;
   const byState = Object.fromEntries(
-    FLEET_STATES.map((state) => [
-      state,
-      hasByState
-        ? number(byStateRaw[state] ?? byStateRaw[state.toLowerCase()])
-        : derived[state],
+    FLEET_STATES.map((s) => [
+      s,
+      hasByState ? number(byStateRaw[s] ?? byStateRaw[s.toLowerCase()]) : derived[s],
     ]),
   ) as Record<FleetState, number>;
 
   const lastHour = object(health.last_hour);
   const byJudge: Record<string, number> = {};
-  for (const [judge, count] of Object.entries(object(lastHour.by_judge))) {
-    const n = optionalNumber(count);
-    if (n !== null) byJudge[judge] = n;
+  for (const [j, c] of Object.entries(object(lastHour.by_judge))) {
+    const n = optionalNumber(c);
+    if (n !== null) byJudge[j] = n;
   }
 
   const ladderRaw = object(health.ladder_24h);
   const known = new Set<string>([...LADDER_STEPS, "liveness"]);
   const ladder = Object.fromEntries(
-    [...LADDER_STEPS, "liveness"].map((step) => [
-      step,
-      number(ladderRaw[step]),
-    ]),
+    [...LADDER_STEPS, "liveness"].map((s) => [s, number(ladderRaw[s])]),
   ) as Record<LadderStep | "liveness", number>;
   const ladderExtra = Object.entries(ladderRaw)
-    .filter(([key, count]) => !known.has(key) && optionalNumber(count) !== null)
-    .map(([key, count]) => [key, number(count)] as [string, number]);
+    .filter(([k, c]) => !known.has(k) && optionalNumber(c) !== null)
+    .map(([k, c]) => [k, number(c)] as [string, number]);
 
   return {
     generated_at_ms: optionalNumber(health.generated_at_ms),
     agents_total: number(health.agents_total, agents.length),
-    live: number(health.live, agents.filter((agent) => agent.live).length),
+    live: number(health.live, agents.filter((a) => a.live).length),
     by_state: byState,
     last_hour: {
       judgements: number(lastHour.judgements),
@@ -518,13 +409,13 @@ function normalizeHealth(value: unknown, agents: FleetAgent[]): FleetHealth {
     agent_hours_24h: optionalNumber(health.agent_hours_24h),
     human_per_agent_hour: optionalNumber(health.human_per_agent_hour),
     disk: list(health.disk).map((raw) => {
-      const place = object(raw);
+      const p = object(raw);
       return {
-        label: text(place.label),
-        path: text(place.path),
-        free_bytes: optionalNumber(place.free_bytes),
-        warn_bytes: number(place.warn_bytes),
-        floor_bytes: number(place.floor_bytes),
+        label: text(p.label),
+        path: text(p.path),
+        free_bytes: optionalNumber(p.free_bytes),
+        warn_bytes: number(p.warn_bytes),
+        floor_bytes: number(p.floor_bytes),
       };
     }),
     memory: normalizeMemory(health.memory),
@@ -541,33 +432,56 @@ export function normalizeFleet(value: unknown): Fleet {
   const raw = object(value);
   const agents = list(raw.agents)
     .map(normalizeAgent)
-    .filter((agent): agent is FleetAgent => agent !== null)
+    .filter((a): a is FleetAgent => a !== null)
     .sort(
-      (left, right) =>
-        left.role_rank - right.role_rank ||
-        left.agent_id.localeCompare(right.agent_id) ||
-        left.session_id.localeCompare(right.session_id),
+      (a, b) =>
+        a.role_rank - b.role_rank ||
+        a.agent_id.localeCompare(b.agent_id) ||
+        a.session_id.localeCompare(b.session_id),
     );
   const health = normalizeHealth(raw.health, agents);
-  const nodes = normalizeNodeList(raw.nodes ?? object(raw.health).nodes);
-  const generated_at_ms = optionalNumber(raw.generated_at_ms) ?? health.generated_at_ms;
-  return { generated_at_ms, agents, health, nodes };
+  return {
+    generated_at_ms: optionalNumber(raw.generated_at_ms) ?? health.generated_at_ms,
+    agents,
+    health,
+    nodes: normalizeNodeList(raw.nodes ?? object(raw.health).nodes),
+  };
 }
 
 export function normalizeJudgements(value: unknown): JudgementRecord[] {
   return list(value).flatMap((entry) => {
     const raw = object(entry);
     const observation = normalizeJudgement(raw.observation);
-    if (!observation) return [];
-    return [
-      {
-        session_seq: optionalNumber(raw.session_seq),
-        recorded_at_ms: optionalNumber(raw.recorded_at_ms),
-        observation,
-      },
-    ];
+    return observation
+      ? [
+          {
+            session_seq: optionalNumber(raw.session_seq),
+            recorded_at_ms: optionalNumber(raw.recorded_at_ms),
+            observation,
+          },
+        ]
+      : [];
   });
 }
+
+const normalizeActed = (v: unknown): MessageActed | null =>
+  isObject(v) && typeof v.outcome === "string"
+    ? { outcome: v.outcome, why: typeof v.why === "string" ? v.why : null }
+    : null;
+
+const normalizeMessage = (v: unknown): CommandMessage | null =>
+  isObject(v)
+    ? {
+        state: text(v.state, "recorded"),
+        typed_at_ms: optionalNumber(v.typed_at_ms),
+        taken_at_ms: optionalNumber(v.taken_at_ms),
+        answered_at_ms: optionalNumber(v.answered_at_ms),
+        taken: optionalNumber(v.taken) ?? 0,
+        not_taken: v.not_taken === true,
+        acted: normalizeActed(v.acted),
+        acted_at_ms: optionalNumber(v.acted_at_ms),
+      }
+    : null;
 
 export function normalizeCommands(value: unknown): CommandRecord[] {
   return list(value).map((entry) => {
@@ -588,70 +502,34 @@ export function normalizeCommands(value: unknown): CommandRecord[] {
   });
 }
 
-function normalizeMessage(value: unknown): CommandMessage | null {
-  if (!isObject(value)) return null;
-  return {
-    state: text(value.state, "recorded"),
-    typed_at_ms: optionalNumber(value.typed_at_ms),
-    taken_at_ms: optionalNumber(value.taken_at_ms),
-    answered_at_ms: optionalNumber(value.answered_at_ms),
-    taken: optionalNumber(value.taken) ?? 0,
-    not_taken: value.not_taken === true,
-    acted: normalizeActed(value.acted),
-    acted_at_ms: optionalNumber(value.acted_at_ms),
-  };
-}
-
-function normalizeActed(value: unknown): MessageActed | null {
-  if (!isObject(value) || typeof value.outcome !== "string") return null;
-  return { outcome: value.outcome, why: typeof value.why === "string" ? value.why : null };
-}
-
 const sessionPath = (id: string) => encodeURIComponent(id);
 
-export async function fetchFleet(signal: AbortSignal): Promise<Fleet> {
-  return readApi("/api/fleet", signal, normalizeFleet);
-}
-
-export function peekFleet(): Fleet | null {
-  return peekApi("/api/fleet", normalizeFleet);
-}
-
-export async function fetchJudgements(
+export const fetchFleet = (signal: AbortSignal): Promise<Fleet> =>
+  readApi("/api/fleet", signal, normalizeFleet);
+export const peekFleet = (): Fleet | null => peekApi("/api/fleet", normalizeFleet);
+export const fetchJudgements = (
   sessionId: string,
   signal: AbortSignal,
   limit = 60,
-): Promise<JudgementRecord[]> {
-  return readApi(
+): Promise<JudgementRecord[]> =>
+  readApi(
     `/api/sessions/${sessionPath(sessionId)}/judgements?limit=${limit}`,
     signal,
     normalizeJudgements,
   );
-}
-
-export async function fetchCommands(
+export const fetchCommands = (
   sessionId: string,
   signal: AbortSignal,
   limit = 40,
-): Promise<CommandRecord[]> {
-  return readApi(
+): Promise<CommandRecord[]> =>
+  readApi(
     `/api/sessions/${sessionPath(sessionId)}/commands?limit=${limit}`,
     signal,
     normalizeCommands,
   );
-}
+export const fetchAgentPane = (sessionId: string, signal: AbortSignal): Promise<RsiPane> =>
+  readApi(`/api/sessions/${sessionPath(sessionId)}/pane`, signal, normalizePane);
 
-export async function fetchAgentPane(
-  sessionId: string,
-  signal: AbortSignal,
-): Promise<RsiPane> {
-  return readApi(`/api/sessions/${sessionPath(sessionId)}/pane`, signal, normalizePane);
-}
-
-// ---------------------------------------------------------------------------
-// Meaning: what the observer's codes say in plain words.
-
-/** States the facts still allow once the rules hand a case to Jev. */
 export const ALLOWED_BY_AMBIGUITY: Record<string, FleetState[]> = {
   turn_stopped_idle: ["WAITING", "BLOCKED", "COMPLETED"],
   quiet_live: ["WORKING", "WAITING", "BLOCKED"],
@@ -676,14 +554,21 @@ const AMBIGUITY_QUESTION: Record<string, string> = {
   lost: "Unknown, blocked, or actually done?",
 };
 
-export function allowedStates(ambiguity: string | null): FleetState[] | null {
-  return ambiguity ? (ALLOWED_BY_AMBIGUITY[ambiguity] ?? null) : null;
-}
+const REASON_TEXT: Record<string, string> = {
+  JUDGE_UNAVAILABLE:
+    "No judge answered (Jev unreachable or not configured), showing the rules' guess",
+  WAITING_FOR_USER_INPUT: "Waiting for user input",
+  WAITING_FOR_BACKGROUND_JOB:
+    "Working on its own background job: its turn ended while a job it started still runs, and the engine wakes it when the job reports",
+};
 
-function humanize(code: string): string {
+export const allowedStates = (ambiguity: string | null): FleetState[] | null =>
+  ambiguity ? (ALLOWED_BY_AMBIGUITY[ambiguity] ?? null) : null;
+
+const humanize = (code: string): string => {
   const words = code.replace(/[_-]+/g, " ").trim().toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
-}
+};
 
 export function ambiguityText(ambiguity: string | null): string | null {
   if (!ambiguity) return null;
@@ -691,25 +576,12 @@ export function ambiguityText(ambiguity: string | null): string | null {
   return known ? known.charAt(0).toUpperCase() + known.slice(1) : humanize(ambiguity);
 }
 
-export function ambiguityQuestion(ambiguity: string | null): string | null {
-  return ambiguity ? (AMBIGUITY_QUESTION[ambiguity] ?? null) : null;
-}
+export const ambiguityQuestion = (ambiguity: string | null): string | null =>
+  ambiguity ? (AMBIGUITY_QUESTION[ambiguity] ?? null) : null;
 
-const REASON_TEXT: Record<string, string> = {
-  JUDGE_UNAVAILABLE: "No judge answered (Jev unreachable or not configured), showing the rules' guess",
-  WAITING_FOR_USER_INPUT: "Waiting for user input",
-  WAITING_FOR_BACKGROUND_JOB:
-    "Working on its own background job: its turn ended while a job it started still runs, and the engine wakes it when the job reports",
-};
+export const onOwnJob = (agent: FleetAgent): boolean =>
+  agent.live && agent.judgement?.reason === "WAITING_FOR_BACKGROUND_JOB";
 
-/** Whether the rules judged the agent at its prompt waiting on a background
- * job of its own: working, not idle (no Jev call, nothing escalated). */
-export function onOwnJob(agent: FleetAgent): boolean {
-  return agent.live && agent.judgement?.reason === "WAITING_FOR_BACKGROUND_JOB";
-}
-
-/** A job's age as a short duration (`12m`, `2h 05m`), from the server's
- * reading, else from its start by this clock. */
 export function jobAge(job: BackgroundJob, now = Date.now()): string {
   const ms = job.age_ms ?? (job.started_at_ms === null ? null : now - job.started_at_ms);
   if (ms === null || !Number.isFinite(ms)) return "—";
@@ -719,26 +591,19 @@ export function jobAge(job: BackgroundJob, now = Date.now()): string {
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
-/** One line for the agent's open background jobs: the oldest, its age, and
- * how many more. Null when none is open. */
 export function jobsText(jobs: BackgroundJob[]): string | null {
   const [oldest, ...rest] = jobs;
   if (!oldest) return null;
-  const more = rest.length > 0 ? ` (+${rest.length} more)` : "";
-  return `${oldest.kind} ${oldest.id} · ${jobAge(oldest)}${more}`;
+  return `${oldest.kind} ${oldest.id} · ${jobAge(oldest)}${rest.length > 0 ? ` (+${rest.length} more)` : ""}`;
 }
 
-export function reasonText(reason: string | null): string | null {
-  if (!reason) return null;
-  return REASON_TEXT[reason] ?? humanize(reason);
-}
-
+export const reasonText = (reason: string | null): string | null =>
+  reason ? (REASON_TEXT[reason] ?? humanize(reason)) : null;
 export const ROLE_LABEL: Record<Role, string> = {
   supervisor: "Supervisor",
   worker: "Worker",
   rsi: "RSI",
 };
-
 const FLEET_STATE_ZH: Record<string, string> = {
   WORKING: "工作中",
   WAITING: "等待",
@@ -747,12 +612,10 @@ const FLEET_STATE_ZH: Record<string, string> = {
   UNKNOWN: "未知",
 };
 
-export function stateLabelUpper(state: FleetState, locale: "zh" | "en" = "en"): string {
-  if (locale === "zh") return FLEET_STATE_ZH[state] ?? state;
-  return state.charAt(0) + state.slice(1).toLowerCase();
-}
+export const stateLabelUpper = (state: FleetState, locale: "zh" | "en" = "en"): string =>
+  locale === "zh"
+    ? (FLEET_STATE_ZH[state] ?? state)
+    : state.charAt(0) + state.slice(1).toLowerCase();
 
-export function percent(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return "—";
-  return `${Math.round(value * 100)}%`;
-}
+export const percent = (value: number | null | undefined): string =>
+  value == null || !Number.isFinite(value) ? "—" : `${Math.round(value * 100)}%`;

@@ -1,10 +1,40 @@
-import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, ChevronUp, Crosshair, GitBranch, LayoutGrid, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
-import { useMemo, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  Crosshair,
+  GitBranch,
+  LayoutGrid,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
 
-import type { Feature, FeatureLocale, FeatureMission, FeatureTruthKind } from "../../features";
-import { TRUTH_INFO, featureSummary, featureTitle, featureTruthDetail, featureTruthLabel, objectiveName } from "../../features";
-import type { ActiveSpineModel, ActiveSpineNode, RelationIndex, SpineDependencyNode, SpineWorkSignal } from "../../featuresGraph";
-import { buildRelationIndex, spineLinkText, spineWorkSignalText } from "../../featuresGraph";
+import {
+  TRUTH_INFO,
+  featureSummary,
+  featureTitle,
+  featureTruthDetail,
+  featureTruthLabel,
+  objectiveName,
+  type Feature,
+  type FeatureLocale,
+  type FeatureMission,
+  type FeatureTruthKind,
+} from "../../features";
+import {
+  buildRelationIndex,
+  spineLinkText,
+  spineWorkSignalText,
+  type ActiveSpineModel,
+  type ActiveSpineNode,
+  type RelationIndex,
+  type SpineDependencyNode,
+  type SpineWorkSignal,
+} from "../../featuresGraph";
 import {
   TRUTH_BAR_TONE,
   buildDomainLandscape,
@@ -27,22 +57,15 @@ export interface ActiveSpineViewProps {
   onOpenSession: (sessionId: string) => void;
 }
 
-function signalTone(signal: SpineWorkSignal): string {
-  switch (signal.kind) {
-    case "blocked":
-      return "bg-fail-tint text-destructive";
-    case "active_owner":
-    case "active_tasks":
-      return "bg-info-tint text-info";
-    case "unowned":
-      return "bg-wait-tint text-warning";
-    case "recent_owner":
-    case "idle":
-      return "bg-muted text-muted-foreground";
-  }
-}
+const SIGNAL_TONE: Record<SpineWorkSignal["kind"], string> = {
+  blocked: "bg-fail-tint text-destructive",
+  active_owner: "bg-info-tint text-info",
+  active_tasks: "bg-info-tint text-info",
+  unowned: "bg-wait-tint text-warning",
+  recent_owner: "bg-muted text-muted-foreground",
+  idle: "bg-muted text-muted-foreground",
+};
 
-/** Visual domain landscape + three-column dependency trace (prerequisites -> focus/active -> unlocks). */
 export function ActiveSpineView({
   mission,
   model,
@@ -57,7 +80,7 @@ export function ActiveSpineView({
   const { locale } = useLocale();
   const [landscapeOpen, setLandscapeOpen] = useState(true);
   const featuresById = useMemo(
-    () => new Map(mission.features.map((feature) => [feature.id, feature])),
+    () => new Map(mission.features.map((f) => [f.id, f])),
     [mission.features],
   );
   const resolvedRelations = useMemo(
@@ -73,7 +96,7 @@ export function ActiveSpineView({
 
   const spineNodes = useMemo(() => {
     if (focused || truthFilter === null) return model.spine;
-    const byId = new Map(model.spine.map((item) => [item.feature.id, item]));
+    const byId = new Map(model.spine.map((i) => [i.feature.id, i]));
     const matching = mission.features.filter(
       (f) => f.single_truth.kind === truthFilter && f.kind !== "domain",
     );
@@ -81,18 +104,19 @@ export function ActiveSpineView({
       matching.length > 0
         ? matching
         : mission.features.filter((f) => f.single_truth.kind === truthFilter);
-    return list.map<ActiveSpineNode>((f) => {
-      const existing = byId.get(f.id);
-      if (existing) return existing;
-      return {
-        feature: f,
-        role: f.single_truth.kind === "live" ? "live_reference" : "non_live",
-        workSignal: { kind: "idle" },
-        sessionId: null,
-        directUpstreamCount: resolvedRelations.outgoing[f.id]?.filter((r) => r.kind === "depends_on").length ?? 0,
-        directDownstreamCount: resolvedRelations.incoming[f.id]?.filter((r) => r.kind === "depends_on").length ?? 0,
-      };
-    });
+    return list.map<ActiveSpineNode>(
+      (f) =>
+        byId.get(f.id) ?? {
+          feature: f,
+          role: f.single_truth.kind === "live" ? "live_reference" : "non_live",
+          workSignal: { kind: "idle" },
+          sessionId: null,
+          directUpstreamCount:
+            resolvedRelations.outgoing[f.id]?.filter((r) => r.kind === "depends_on").length ?? 0,
+          directDownstreamCount:
+            resolvedRelations.incoming[f.id]?.filter((r) => r.kind === "depends_on").length ?? 0,
+        },
+    );
   }, [focused, truthFilter, model.spine, mission.features, resolvedRelations]);
 
   return (
@@ -107,7 +131,7 @@ export function ActiveSpineView({
           truthFilter={truthFilter}
           open={landscapeOpen}
           locale={locale}
-          onToggleOpen={() => setLandscapeOpen((prev) => !prev)}
+          onToggleOpen={() => setLandscapeOpen((p) => !p)}
           onSelectFeature={(id) => (selectedNodeId === id ? onResetFocus() : onSelectFeature(id))}
           onClearFilter={onSelectTruthFilter ? () => onSelectTruthFilter(null) : undefined}
         />
@@ -116,22 +140,22 @@ export function ActiveSpineView({
       {focused && (
         <Card className="shrink-0 px-4 py-2">
           <div data-spine-focus-bar="true" className="flex min-w-0 items-center gap-2">
-          <Crosshair size={13} aria-hidden="true" className="shrink-0 text-info" />
-          <p className="min-w-0 flex-1 truncate text-caption text-foreground">
-            <span className="text-muted-foreground">{tr(locale, "已聚焦：", "Focused: ")}</span>
-            <span className="font-medium">{featureTitle(focused, locale)}</span>
-          </p>
-          <button
-            type="button"
-            onClick={onResetFocus}
-            className={cx(
-              "inline-flex shrink-0 items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 text-caption font-medium text-info hover:bg-surface-hover",
-              FOCUS_RING,
-            )}
-          >
-            <RotateCcw size={11} aria-hidden="true" />
-            {tr(locale, "重置聚焦", "Reset focus")}
-          </button>
+            <Crosshair size={13} aria-hidden="true" className="shrink-0 text-info" />
+            <p className="min-w-0 flex-1 truncate text-caption text-foreground">
+              <span className="text-muted-foreground">{tr(locale, "已聚焦：", "Focused: ")}</span>
+              <span className="font-medium">{featureTitle(focused, locale)}</span>
+            </p>
+            <button
+              type="button"
+              onClick={onResetFocus}
+              className={cx(
+                "inline-flex shrink-0 items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 text-caption font-medium text-info hover:bg-surface-hover",
+                FOCUS_RING,
+              )}
+            >
+              <RotateCcw size={11} aria-hidden="true" />
+              {tr(locale, "重置聚焦", "Reset focus")}
+            </button>
           </div>
         </Card>
       )}
@@ -145,7 +169,11 @@ export function ActiveSpineView({
           emptyMessage={
             focused
               ? tr(locale, "没有前置依赖。", "No prerequisites.")
-              : tr(locale, "点击上方能力拼图或中间卡片，透视其前置依赖。", "Select any capability above to trace its prerequisites.")
+              : tr(
+                  locale,
+                  "点击上方能力拼图或中间卡片，透视其前置依赖。",
+                  "Select any capability above to trace its prerequisites.",
+                )
           }
           highlighted={false}
         >
@@ -169,7 +197,11 @@ export function ActiveSpineView({
             focused
               ? tr(locale, "聚焦", "Focus")
               : truthFilter !== null
-                ? tr(locale, `当前推进 · ${featureTruthLabel(truthFilter, locale)}`, `Active · ${featureTruthLabel(truthFilter, locale)}`)
+                ? tr(
+                    locale,
+                    `当前推进 · ${featureTruthLabel(truthFilter, locale)}`,
+                    `Active · ${featureTruthLabel(truthFilter, locale)}`,
+                  )
                 : tr(locale, "当前推进", "Active")
           }
           hint={
@@ -208,7 +240,11 @@ export function ActiveSpineView({
           emptyMessage={
             focused
               ? tr(locale, "没有等待它的后继能力。", "Nothing waits on it.")
-              : tr(locale, "选中任一能力，可查看它会解锁的下游能力。", "Select a capability to see what downstream items it unlocks.")
+              : tr(
+                  locale,
+                  "选中任一能力，可查看它会解锁的下游能力。",
+                  "Select a capability to see what downstream items it unlocks.",
+                )
           }
           highlighted={false}
         >
@@ -239,13 +275,13 @@ function ColumnShell({
   highlighted,
   children,
 }: {
-  icon: React.ReactNode;
+  icon: ReactNode;
   title: string;
   hint: string;
   count: number;
   emptyMessage: string;
   highlighted: boolean;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <section
@@ -339,36 +375,44 @@ function CardTitle({
   );
 }
 
-/** What is happening on a card's capability; nothing when it is idle. */
-function WorkSignal({ signal, locale }: { signal: SpineWorkSignal; locale: FeatureLocale }) {
-  if (signal.kind === "idle") return null;
-  return (
-    <span className={cx("max-w-full truncate rounded-chip px-1.5 py-px text-micro", signalTone(signal))}>
-      {spineWorkSignalText(signal, locale)}
-    </span>
-  );
-}
-
-function SessionButton({
+function SignalBar({
+  signal,
   sessionId,
   locale,
   onOpenSession,
 }: {
-  sessionId: string;
+  signal: SpineWorkSignal;
+  sessionId: string | null;
   locale: FeatureLocale;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (id: string) => void;
 }) {
   return (
-    <button
-      type="button"
-      onClick={() => onOpenSession(sessionId)}
-      className={cx(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-chip text-micro text-info hover:underline",
-        FOCUS_RING,
+    <div className="flex flex-wrap items-center gap-1.5">
+      {signal.kind !== "idle" && (
+        <span
+          className={cx(
+            "max-w-full truncate rounded-chip px-1.5 py-px text-micro",
+            SIGNAL_TONE[signal.kind],
+          )}
+        >
+          {spineWorkSignalText(signal, locale)}
+        </span>
       )}
-    >
-      {tr(locale, "会话", "Session")} <ArrowUpRight size={10} aria-hidden="true" />
-    </button>
+      {sessionId && (
+        <span className="ml-auto">
+          <button
+            type="button"
+            onClick={() => onOpenSession(sessionId)}
+            className={cx(
+              "inline-flex shrink-0 items-center gap-0.5 rounded-chip text-micro text-info hover:underline",
+              FOCUS_RING,
+            )}
+          >
+            {tr(locale, "会话", "Session")} <ArrowUpRight size={10} aria-hidden="true" />
+          </button>
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -385,7 +429,7 @@ function SpineCard({
   locale: FeatureLocale;
   selected: boolean;
   onSelect: () => void;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (id: string) => void;
 }) {
   const { feature } = item;
   return (
@@ -411,15 +455,13 @@ function SpineCard({
           </span>
         )}
       </button>
-      {(item.workSignal.kind !== "idle" || item.sessionId) ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <WorkSignal signal={item.workSignal} locale={locale} />
-          {item.sessionId && (
-            <span className="ml-auto">
-              <SessionButton sessionId={item.sessionId} locale={locale} onOpenSession={onOpenSession} />
-            </span>
-          )}
-        </div>
+      {item.workSignal.kind !== "idle" || item.sessionId ? (
+        <SignalBar
+          signal={item.workSignal}
+          sessionId={item.sessionId}
+          locale={locale}
+          onOpenSession={onOpenSession}
+        />
       ) : (
         <SpineTruthFooter item={item} locale={locale} />
       )}
@@ -430,34 +472,50 @@ function SpineCard({
 function SpineTruthFooter({ item, locale }: { item: ActiveSpineNode; locale: FeatureLocale }) {
   const { feature } = item;
   const st = feature.single_truth;
-  let note: string | null = null;
-  let tone = "text-faint-foreground";
-  if (st.kind === "unverified_live_drift") {
-    note = humanizeTruthReason(st.reason, locale);
-    tone = "text-destructive";
-  } else if (st.kind === "unproven") {
-    note = humanizeTruthReason(st.reason, locale);
-    tone = "text-muted-foreground";
-  } else if (st.kind === "verified") {
-    note = tr(locale, `已验基线 ${st.commit.slice(0, 8)}，待部署锚定`, `Verified ${st.commit.slice(0, 8)}, awaiting deploy anchor`);
-  } else if (st.kind === "live") {
-    note = tr(locale, `已锚定部署 #${st.deploy_event} (${st.commit.slice(0, 8)})`, `Live deploy #${st.deploy_event} (${st.commit.slice(0, 8)})`);
-  }
-
+  const note =
+    st.kind === "unverified_live_drift" || st.kind === "unproven"
+      ? humanizeTruthReason(st.reason, locale)
+      : st.kind === "verified"
+        ? tr(
+            locale,
+            `已验基线 ${st.commit.slice(0, 8)}，待部署锚定`,
+            `Verified ${st.commit.slice(0, 8)}, awaiting deploy anchor`,
+          )
+        : st.kind === "live"
+          ? tr(
+              locale,
+              `已锚定部署 #${st.deploy_event} (${st.commit.slice(0, 8)})`,
+              `Live deploy #${st.deploy_event} (${st.commit.slice(0, 8)})`,
+            )
+          : null;
+  const tone =
+    st.kind === "unverified_live_drift"
+      ? "text-destructive"
+      : st.kind === "unproven"
+        ? "text-muted-foreground"
+        : "text-faint-foreground";
   const hasLinks = item.directUpstreamCount > 0 || item.directDownstreamCount > 0;
   if (!note && !hasLinks && feature.files.length === 0) return null;
-
+  const parts = [
+    item.directUpstreamCount > 0
+      ? tr(locale, `前置 ${item.directUpstreamCount}`, `←${item.directUpstreamCount}`)
+      : "",
+    item.directDownstreamCount > 0
+      ? tr(locale, `解锁 ${item.directDownstreamCount}`, `→${item.directDownstreamCount}`)
+      : "",
+    feature.files.length > 0
+      ? tr(locale, `${feature.files.length} 文件`, `${feature.files.length}f`)
+      : "",
+  ].filter(Boolean);
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border/60 pt-2 text-micro">
-      {note && <span className={cx("min-w-0 flex-1 truncate", tone)} title={note}>{note}</span>}
-      {(hasLinks || feature.files.length > 0) && (
-        <span className="tnum ml-auto shrink-0 text-faint-foreground">
-          {item.directUpstreamCount > 0 ? tr(locale, `前置 ${item.directUpstreamCount}`, `←${item.directUpstreamCount}`) : ""}
-          {item.directUpstreamCount > 0 && item.directDownstreamCount > 0 ? " · " : ""}
-          {item.directDownstreamCount > 0 ? tr(locale, `解锁 ${item.directDownstreamCount}`, `→${item.directDownstreamCount}`) : ""}
-          {hasLinks && feature.files.length > 0 ? " · " : ""}
-          {feature.files.length > 0 ? tr(locale, `${feature.files.length} 文件`, `${feature.files.length}f`) : ""}
+      {note && (
+        <span className={cx("min-w-0 flex-1 truncate", tone)} title={note}>
+          {note}
         </span>
+      )}
+      {parts.length > 0 && (
+        <span className="tnum ml-auto shrink-0 text-faint-foreground">{parts.join(" · ")}</span>
       )}
     </div>
   );
@@ -488,7 +546,7 @@ function CapabilityLandscape({
   onSelectFeature: (id: string) => void;
   onClearFilter?: () => void;
 }) {
-  const totalCaps = groups.reduce((sum, g) => sum + g.total, 0);
+  const totalCaps = groups.reduce((s, g) => s + g.total, 0);
   const countText =
     totalCaps < totalAll
       ? tr(
@@ -496,7 +554,11 @@ function CapabilityLandscape({
           `${groups.length} 个领域组 · ${totalCaps} 项子能力（共 ${totalAll} 项）`,
           `${groups.length} groups · ${totalCaps} capabilities (${totalAll} total)`,
         )
-      : tr(locale, `${groups.length} 个领域 · ${totalCaps} 项能力`, `${groups.length} domains · ${totalCaps} items`);
+      : tr(
+          locale,
+          `${groups.length} 个领域 · ${totalCaps} 项能力`,
+          `${groups.length} domains · ${totalCaps} items`,
+        );
   return (
     <Card className="shrink-0 px-4 py-3">
       <div data-capability-landscape="true" className="flex flex-col gap-3">
@@ -517,7 +579,11 @@ function CapabilityLandscape({
             </span>
           ) : (
             <span className="hidden text-micro text-faint-foreground sm:inline">
-              {tr(locale, "点击任意能力拼图即可查看详情与上下游依赖链", "Click any capability tile to inspect details and dependency chain")}
+              {tr(
+                locale,
+                "点击任意能力拼图即可查看详情与上下游依赖链",
+                "Click any capability tile to inspect details and dependency chain",
+              )}
             </span>
           )}
           <div className="ml-auto flex items-center gap-1.5">
@@ -530,7 +596,11 @@ function CapabilityLandscape({
                   FOCUS_RING,
                 )}
               >
-                {tr(locale, `筛选：${featureTruthLabel(truthFilter, locale)} ×`, `Filter: ${featureTruthLabel(truthFilter, locale)} ×`)}
+                {tr(
+                  locale,
+                  `筛选：${featureTruthLabel(truthFilter, locale)} ×`,
+                  `Filter: ${featureTruthLabel(truthFilter, locale)} ×`,
+                )}
               </button>
             )}
             <button
@@ -542,7 +612,11 @@ function CapabilityLandscape({
                 FOCUS_RING,
               )}
             >
-              {open ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+              {open ? (
+                <ChevronUp size={12} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={12} aria-hidden="true" />
+              )}
               {open ? tr(locale, "收起全景", "Collapse") : tr(locale, "展开全景", "Expand")}
             </button>
           </div>
@@ -592,12 +666,19 @@ function LandscapeDomainTile({
   onSelectFeature: (id: string) => void;
 }) {
   const title = locale === "zh" ? group.titleZh : group.titleEn;
-  const segments = truthSegmentWidths(group.counts);
   const ratioLabel =
     group.counts.live > 0
-      ? tr(locale, `上线 ${group.counts.live}/${group.total}`, `${group.counts.live}/${group.total} live`)
+      ? tr(
+          locale,
+          `上线 ${group.counts.live}/${group.total}`,
+          `${group.counts.live}/${group.total} live`,
+        )
       : group.counts.verified > 0
-        ? tr(locale, `已验 ${group.counts.verified}/${group.total}`, `${group.counts.verified}/${group.total} ver`)
+        ? tr(
+            locale,
+            `已验 ${group.counts.verified}/${group.total}`,
+            `${group.counts.verified}/${group.total} ver`,
+          )
         : group.counts.undefined === group.total
           ? tr(locale, `${group.total} 项`, `${group.total}`)
           : tr(locale, `0/${group.total} 已验`, `0/${group.total}`);
@@ -617,15 +698,16 @@ function LandscapeDomainTile({
       className="flex min-w-0 flex-col gap-2 rounded-control border border-surface-border bg-page-canvas/70 p-2.5"
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <h3 className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground" title={title}>
+        <h3
+          className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground"
+          title={title}
+        >
           {title}
         </h3>
-        <span className={cx("tnum shrink-0 text-micro font-medium", ratioTone)}>
-          {ratioLabel}
-        </span>
+        <span className={cx("tnum shrink-0 text-micro font-medium", ratioTone)}>{ratioLabel}</span>
       </div>
       <div aria-hidden="true" className="flex h-1 w-full overflow-hidden rounded-full bg-inset">
-        {segments.map((seg) => (
+        {truthSegmentWidths(group.counts).map((seg) => (
           <div
             key={seg.kind}
             style={{ width: `${seg.pct}%` }}
@@ -634,54 +716,46 @@ function LandscapeDomainTile({
         ))}
       </div>
       <div
-        className={cx(
-          "gap-1",
-          group.features.length > 4 ? "grid grid-cols-2" : "flex flex-col",
-        )}
+        className={cx("gap-1", group.features.length > 4 ? "grid grid-cols-2" : "flex flex-col")}
       >
         {group.features.map((cap) => {
-          const truthKind = cap.single_truth.kind;
+          const tk = cap.single_truth.kind;
           const capTitle = featureTitle(cap, locale);
           const isSelected = selectedNodeId === cap.id;
           const isUp = upstreamIds.has(cap.id);
           const isDown = downstreamIds.has(cap.id);
-          const matchesFilter = truthFilter === null || truthKind === truthFilter;
+          const matchesFilter = truthFilter === null || tk === truthFilter;
           const dimmed =
             (!matchesFilter && !isSelected) ||
             (selectedNodeId !== null && !isSelected && !isUp && !isDown && matchesFilter);
-
           const roleTone = isSelected
             ? "bg-surface-selected text-foreground ring-2 ring-info font-semibold"
             : isUp
               ? "bg-info-tint text-info ring-1 ring-info/60 font-medium"
               : isDown
                 ? "bg-ok-tint text-success ring-1 ring-success/60 font-medium"
-                : TRUTH_INFO[truthKind].badge;
-
-          const reasonText =
-            cap.single_truth.kind === "unproven" || cap.single_truth.kind === "unverified_live_drift"
+                : TRUTH_INFO[tk].badge;
+          const reason =
+            tk === "unproven" || tk === "unverified_live_drift"
               ? ` · ${humanizeTruthReason(cap.single_truth.reason, locale)}`
               : "";
-          const capId = cap.id;
-
           return (
             <button
-              key={capId}
+              key={cap.id}
               type="button"
-              data-landscape-cap={capId}
-              data-single-truth={truthKind}
+              data-landscape-cap={cap.id}
+              data-single-truth={tk}
               aria-pressed={isSelected}
-              onClick={() => onSelectFeature(capId)}
-              title={`${capTitle} [${featureTruthLabel(truthKind, locale)}]${reasonText}`}
+              onClick={() => onSelectFeature(cap.id)}
+              title={`${capTitle} [${featureTruthLabel(tk, locale)}]${reason}`}
               className={cx(
                 "inline-flex w-full min-w-0 items-center gap-1 rounded-chip px-1.5 py-0.5 text-left text-micro transition-opacity ring-1 ring-inset",
                 roleTone,
-                dimmed && "opacity-35 hover:opacity-85",
-                !dimmed && "hover:opacity-90",
+                dimmed ? "opacity-35 hover:opacity-85" : "hover:opacity-90",
                 FOCUS_RING,
               )}
             >
-              <span className={cx("size-1.5 shrink-0 rounded-full", TRUTH_INFO[truthKind].dot)} />
+              <span className={cx("size-1.5 shrink-0 rounded-full", TRUTH_INFO[tk].dot)} />
               <span className="min-w-0 flex-1 truncate">{capTitle}</span>
             </button>
           );
@@ -706,7 +780,7 @@ function DependencyCard({
   locale: FeatureLocale;
   selected: boolean;
   onSelect: () => void;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (id: string) => void;
 }) {
   const { feature } = item;
   return (
@@ -726,27 +800,25 @@ function DependencyCard({
         )}
       >
         <CardTitle feature={feature} locale={locale} weight="font-medium" />
-
         {item.links.length > 0 && (
           <div className="flex w-full min-w-0 flex-col gap-0.5">
             {item.links.slice(0, 3).map((link) => {
-              const words = spineLinkText(link, featuresById, locale);
+              const w = spineLinkText(link, featuresById, locale);
               return (
                 <span
                   key={`${link.viaFeatureId}:${link.edgeKind}`}
-                  title={words.title}
+                  title={w.title}
                   data-spine-link="true"
                   className="max-w-full truncate text-micro text-faint-foreground"
                 >
-                  <span className="font-medium text-muted-foreground">{words.relation}</span>
+                  <span className="font-medium text-muted-foreground">{w.relation}</span>
                   {" · "}
-                  {words.target}
+                  {w.target}
                 </span>
               );
             })}
           </div>
         )}
-
         {(feature.objectives.length > 0 || (item.proximity !== "direct" && item.depth >= 2)) && (
           <div className="tnum flex w-full flex-wrap items-center gap-x-2 text-micro text-faint-foreground">
             {feature.objectives.length > 0 && (
@@ -758,16 +830,13 @@ function DependencyCard({
           </div>
         )}
       </button>
-
       {(item.workSignal.kind !== "idle" || item.sessionId) && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <WorkSignal signal={item.workSignal} locale={locale} />
-          {item.sessionId && (
-            <span className="ml-auto">
-              <SessionButton sessionId={item.sessionId} locale={locale} onOpenSession={onOpenSession} />
-            </span>
-          )}
-        </div>
+        <SignalBar
+          signal={item.workSignal}
+          sessionId={item.sessionId}
+          locale={locale}
+          onOpenSession={onOpenSession}
+        />
       )}
     </article>
   );

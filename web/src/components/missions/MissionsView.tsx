@@ -1,19 +1,43 @@
-import { Hourglass, Info, Lock, MessageSquarePlus, OctagonAlert, PauseCircle, RefreshCw, ShieldCheck, Target, Users } from "lucide-react";
-import { Suspense, useEffect, useMemo, useState } from "react";
-import type { ReactNode } from "react";
+import {
+  Hourglass,
+  Info,
+  Lock,
+  MessageSquarePlus,
+  OctagonAlert,
+  PauseCircle,
+  RefreshCw,
+  ShieldCheck,
+  Target,
+  Users,
+} from "lucide-react";
+import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
-
-import { useStorePoll, type PollResult } from "../../storePoll";
 import type { SourceHold } from "../../attention";
 import { absoluteTitle, formatDuration, relativeTime } from "../../format";
-import type { Mission, Missions, Resident } from "../../missions";
-import { approveCommand } from "../../missions";
-import { handleHashLinkClick, missionTargetFromHash, withRouteContext, type MissionTarget } from "../../navigation";
+import { approveCommand, type Mission, type Missions, type Resident } from "../../missions";
+import {
+  handleHashLinkClick,
+  missionTargetFromHash,
+  withRouteContext,
+  type MissionTarget,
+} from "../../navigation";
 import { effectiveSnapshotFreshness, missionClass, missionName } from "../../ordering";
 import { fetchDashboard, peekDashboard } from "../../rsi";
+import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
-import { Ago, Drawer, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, tr, useLocale, useNow } from "../ui";
+import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
+import {
+  Ago,
+  Drawer,
+  EmptyState,
+  FOCUS_RING,
+  LiveStatus,
+  PageHeader,
+  cx,
+  tr,
+  useLocale,
+  useNow,
+} from "../ui";
 import { Markdown } from "./Markdown";
 import {
   CopyCommand,
@@ -26,18 +50,25 @@ import { ObjectivesPanel } from "./Objectives";
 import type { HaltGuards } from "./TaskGate";
 import { AgentLink } from "./parts";
 
-// The timeline carries Motion and d3: loaded when first shown, so the first
-// page stays light.
 const MissionTimeline = retryableLazy(() =>
-  import("./MissionTimeline").then((module) => ({ default: module.MissionTimeline })),
+  import("./MissionTimeline").then((m) => ({ default: m.MissionTimeline })),
 );
 
-/**
- * Missions on one time axis, the residents that work them, and for the
- * mission in focus its objectives (`/api/objectives`) and the actions its
- * state asks for (resume a halt, release a held source). App polls
- * /api/missions and shares it with the rest of the page.
- */
+interface MissionsViewProps {
+  missions: PollResult<Missions>;
+  target?: MissionTarget;
+  readOnly?: boolean;
+  onSelectMission?: (missionId: number | null) => void;
+  onOpenNewTask?: (missionId: number | null) => void;
+  resolveTakeoverHash?: (
+    sessionId: string,
+    missionId: number | null,
+    taskId: number | null,
+    from: string,
+  ) => string;
+  onNavigateHash?: (hash: string) => void;
+}
+
 export function MissionsView({
   missions,
   target: targetProp,
@@ -46,28 +77,10 @@ export function MissionsView({
   onOpenNewTask,
   resolveTakeoverHash,
   onNavigateHash,
-}: {
-  missions: PollResult<Missions>;
-  /** Deep-link target captured by App at boot/hashchange (survives the
-   * canonicalizing replaceState and lazy chunk load). When omitted the
-   * component reads the hash itself (standalone/test usage). */
-  target?: MissionTarget;
-  /** Read-only viewer session: hides mutating controls. */
-  readOnly?: boolean;
-  /** Notify App when the user selects/clears a project so URL & sibling tabs stay in sync. */
-  onSelectMission?: (missionId: number | null) => void;
-  /** Open project-anchored task/chat creation (operator only). */
-  onOpenNewTask?: (missionId: number | null) => void;
-  /** Resolve a task's takeover destination (live terminal when present, else agent drawer). */
-  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
-  /** Navigate to another internal `#/...` hash preserving history. */
-  onNavigateHash?: (hash: string) => void;
-}) {
+}: MissionsViewProps) {
   const { locale } = useLocale();
   const now = useNow(15_000);
   const [residentsOpen, setResidentsOpen] = useState(false);
-  // Fallback hash read for standalone use; App passes the authoritative
-  // target so a cold deep link is not lost to the route-sync replaceState.
   const [hashTarget, setHashTarget] = useState<MissionTarget>(() =>
     missionTargetFromHash(typeof window === "undefined" ? "" : window.location.hash),
   );
@@ -121,7 +134,11 @@ export function MissionsView({
           label={
             data
               ? freshness.level === "fresh"
-                ? tr(locale, `${data.missions.length} 个任务`, `${data.missions.length} mission${data.missions.length === 1 ? "" : "s"}`)
+                ? tr(
+                    locale,
+                    `${data.missions.length} 个任务`,
+                    `${data.missions.length} mission${data.missions.length === 1 ? "" : "s"}`,
+                  )
                 : `${freshness.label} · ${data.missions.length}`
               : tr(locale, "连接中", "Connecting")
           }
@@ -133,7 +150,11 @@ export function MissionsView({
           {missions.error ? (
             <div className="flex max-w-md flex-col items-center gap-3 text-center">
               <p className="text-caption text-destructive">
-                {tr(locale, `无法获取项目与任务列表：${missions.error}`, `Could not reach the projects API: ${missions.error}`)}
+                {tr(
+                  locale,
+                  `无法获取项目与任务列表：${missions.error}`,
+                  `Could not reach the projects API: ${missions.error}`,
+                )}
               </p>
               <div className="flex flex-wrap justify-center gap-2">
                 <button
@@ -149,7 +170,7 @@ export function MissionsView({
                 </button>
                 <a
                   href="#/fleet"
-                  onClick={(event) => handleHashLinkClick(event, "#/fleet", onNavigateHash)}
+                  onClick={(e) => handleHashLinkClick(e, "#/fleet", onNavigateHash)}
                   className={cx(
                     "inline-flex h-8 items-center rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
                     FOCUS_RING,
@@ -176,15 +197,13 @@ export function MissionsView({
           onNavigateHash={onNavigateHash}
         />
       )}
-      {residentsOpen && <ResidentsDrawer residents={residents} onClose={() => setResidentsOpen(false)} />}
+      {residentsOpen && (
+        <ResidentsDrawer residents={residents} onClose={() => setResidentsOpen(false)} />
+      )}
     </main>
   );
 }
 
-/** The page body for one snapshot of /api/missions. `target` is the
- * deep-link mission/task parsed by the outer MissionsView from the hash
- * (lifted there so a cold load whose missions poll resolves after the App
- * canonicalizes the hash still applies the target). */
 function MissionsBody({
   data,
   target,
@@ -193,14 +212,10 @@ function MissionsBody({
   onOpenNewTask,
   resolveTakeoverHash,
   onNavigateHash,
-}: {
+}: Omit<MissionsViewProps, "missions" | "target"> & {
   data: Missions;
-  target: { missionId: number | null; taskId: number | null };
+  target: MissionTarget;
   readOnly: boolean;
-  onSelectMission?: (missionId: number | null) => void;
-  onOpenNewTask?: (missionId: number | null) => void;
-  resolveTakeoverHash?: (sessionId: string, missionId: number | null, taskId: number | null, from: string) => string;
-  onNavigateHash?: (hash: string) => void;
 }) {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<number | null>(() => target.missionId);
@@ -212,34 +227,33 @@ function MissionsBody({
     live: ["missions"],
     initial: peekDashboard,
   });
-  // The mission in focus: the one picked, or the only one still open.
-  const open = data.missions.filter((mission) => missionClass(mission) !== "closed");
-  const taskOwnerMissionId = useMemo(() => {
-    if (target.taskId === null) return null;
-    return (
-      data.missions.find((mission) => mission.tasks.some((task) => task.id === target.taskId))?.id ??
-      null
-    );
-  }, [data.missions, target.taskId]);
+  const open = data.missions.filter((m) => missionClass(m) !== "closed");
+  const taskOwnerMissionId = useMemo(
+    () =>
+      target.taskId === null
+        ? null
+        : (data.missions.find((m) => m.tasks.some((t) => t.id === target.taskId))?.id ?? null),
+    [data.missions, target.taskId],
+  );
   const deepMissionId = taskOwnerMissionId ?? target.missionId;
   useEffect(() => {
     if (deepMissionId !== null) setPicked(deepMissionId);
   }, [deepMissionId]);
   const focus =
-    data.missions.find((mission) => mission.id !== null && mission.id === picked) ??
+    data.missions.find((m) => m.id !== null && m.id === picked) ??
     (picked === null && open.length === 1 ? open[0] : null);
   const guards = useMemo(() => {
     const map = new Map<number, HaltGuards>();
-    for (const mission of objectives.data?.missions ?? []) {
-      map.set(mission.id, {
-        rejections: mission.gate_rejections,
-        aborts: mission.gate_aborts,
+    for (const m of objectives.data?.missions ?? []) {
+      map.set(m.id, {
+        rejections: m.gate_rejections,
+        aborts: m.gate_aborts,
         limit: objectives.data?.halt_after ?? 3,
       });
     }
     return map;
   }, [objectives.data]);
-  const focusObjectives = objectives.data?.missions.find((mission) => mission.id === focus?.id) ?? null;
+  const focusObjectives = objectives.data?.missions.find((m) => m.id === focus?.id) ?? null;
 
   if (data.missions.length === 0) {
     return (
@@ -250,8 +264,16 @@ function MissionsBody({
             title={tr(locale, "暂无项目任务", "No project tasks yet")}
             hint={
               readOnly
-                ? tr(locale, "当前为只读模式；有项目任务后会显示在这里。", "Read-only mode: project tasks appear here once started.")
-                : tr(locale, "从这里发起你的首个任务，随后在同一项目跟进进度、交付物、费用和验证证据。", "Start your first task here, then track progress, deliverables, spend and verification evidence in one place.")
+                ? tr(
+                    locale,
+                    "当前为只读模式；有项目任务后会显示在这里。",
+                    "Read-only mode: project tasks appear here once started.",
+                  )
+                : tr(
+                    locale,
+                    "从这里发起你的首个任务，随后在同一项目跟进进度、交付物、费用和验证证据。",
+                    "Start your first task here, then track progress, deliverables, spend and verification evidence in one place.",
+                  )
             }
           />
           <div className="flex flex-wrap justify-center gap-2">
@@ -271,7 +293,7 @@ function MissionsBody({
             )}
             <a
               href="#/settings"
-              onClick={(event) => handleHashLinkClick(event, "#/settings", onNavigateHash)}
+              onClick={(e) => handleHashLinkClick(e, "#/settings", onNavigateHash)}
               className={cx(
                 "inline-flex h-9 items-center rounded-control bg-inset px-3.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover pointer-coarse:h-11",
                 FOCUS_RING,
@@ -286,8 +308,6 @@ function MissionsBody({
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* What needs a hand and the mission in focus: never more than half
-          the height, so the timeline keeps its room. */}
       <div className="flex max-h-[50%] shrink-0 flex-col gap-2 overflow-y-auto px-4 pt-3 empty:hidden sm:px-5">
         <ApprovalQueue residents={data.residents} />
         {focus && (
@@ -320,19 +340,13 @@ function MissionsBody({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The mission in focus
-
 type Panel = "info" | "hold";
-
 const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
   active: { dot: "bg-success", zh: "运行中", en: "running" },
   halted: { dot: "bg-warning", zh: "已中止", en: "halted" },
   paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
 };
 
-/** One line for the mission in focus: its name and state, and only the
- * actions its state asks for. Its settings fold into Info. */
 function MissionBar({
   mission,
   holds,
@@ -348,10 +362,14 @@ function MissionBar({
 }) {
   const { locale } = useLocale();
   const [panel, setPanel] = useState<Panel | null>(null);
-  const hold = mission.hold !== null ? (holds.find((entry) => entry.hold === mission.hold) ?? null) : null;
-  const state = mission.halted ? "halted" : mission.paused ? "paused" : (mission.state ?? "unknown");
+  const hold = mission.hold !== null ? (holds.find((e) => e.hold === mission.hold) ?? null) : null;
+  const state = mission.halted
+    ? "halted"
+    : mission.paused
+      ? "paused"
+      : (mission.state ?? "unknown");
   const tone = STATE_TONE[state];
-  const toggle = (next: Panel) => setPanel((current) => (current === next ? null : next));
+  const toggle = (next: Panel) => setPanel((cur) => (cur === next ? null : next));
   const evidenceHash = withRouteContext("#/features", {
     missionId: mission.id,
     from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
@@ -363,11 +381,17 @@ function MissionBar({
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
         <h2 className="flex min-w-0 flex-1 basis-56 items-center gap-2">
-          <span className="min-w-0 truncate text-label font-semibold text-foreground" title={mission.text ?? undefined}>
+          <span
+            className="min-w-0 truncate text-label font-semibold text-foreground"
+            title={mission.text ?? undefined}
+          >
             {missionName(mission)}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-normal text-muted-foreground">
-            <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
+            <span
+              aria-hidden="true"
+              className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")}
+            />
             {tone ? tr(locale, tone.zh, tone.en) : state}
           </span>
         </h2>
@@ -378,7 +402,9 @@ function MissionBar({
               data-testid="project-new-task"
               onClick={() => onOpenNewTask(mission.id)}
               className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-primary px-2.5 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-9",
+                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-primary px-2.5 " +
+                  "text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 " +
+                  "pointer-coarse:h-9",
                 FOCUS_RING,
               )}
             >
@@ -387,7 +413,10 @@ function MissionBar({
             </button>
           )}
           {!readOnly && mission.halt && mission.id !== null && (
-            <ResumeButton key={`${mission.id}:${mission.halt.event}`} resume={{ mission: mission.id, halt: mission.halt.event }} />
+            <ResumeButton
+              key={`${mission.id}:${mission.halt.event}`}
+              resume={{ mission: mission.id, halt: mission.halt.event }}
+            />
           )}
           {!readOnly && mission.id !== null && (
             <MissionAskMasterButton mission={mission.id} title={missionName(mission)} />
@@ -401,7 +430,7 @@ function MissionBar({
             )}
           <a
             href={evidenceHash}
-            onClick={(event) => handleHashLinkClick(event, evidenceHash, onNavigateHash)}
+            onClick={(e) => handleHashLinkClick(e, evidenceHash, onNavigateHash)}
             className={cx(
               "inline-flex h-7 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
@@ -411,11 +440,19 @@ function MissionBar({
             {tr(locale, "验证证据", "Evidence")}
           </a>
           {hold && (
-            <BarButton active={panel === "hold"} onClick={() => toggle("hold")} icon={<Lock size={12} />}>
+            <BarButton
+              active={panel === "hold"}
+              onClick={() => toggle("hold")}
+              icon={<Lock size={12} />}
+            >
               {tr(locale, "源已锁定", "Source held")}
             </BarButton>
           )}
-          <BarButton active={panel === "info"} onClick={() => toggle("info")} icon={<Info size={12} />}>
+          <BarButton
+            active={panel === "info"}
+            onClick={() => toggle("info")}
+            icon={<Info size={12} />}
+          >
             {tr(locale, "信息", "Info")}
           </BarButton>
         </div>
@@ -432,7 +469,9 @@ function MissionBar({
           <span className="min-w-0 break-words">
             {mission.paused.reason ?? tr(locale, "所有者已暂停此任务", "Paused by the owner")}
           </span>
-          {mission.id !== null && <CopyCommand command={`spawn mission resume --id ${mission.id}`} />}
+          {mission.id !== null && (
+            <CopyCommand command={`spawn mission resume --id ${mission.id}`} />
+          )}
         </p>
       )}
       {panel === "hold" && hold && <HoldPanel hold={hold} />}
@@ -459,7 +498,9 @@ function BarButton({
       aria-expanded={active}
       className={cx(
         "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium transition-colors",
-        active ? "bg-surface-selected text-foreground" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+        active
+          ? "bg-surface-selected text-foreground"
+          : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
         FOCUS_RING,
       )}
     >
@@ -469,8 +510,6 @@ function BarButton({
   );
 }
 
-/** The owner's hold on the mission's source, and the one command that ends
- * it (the page has no write for it). */
 function HoldPanel({ hold }: { hold: SourceHold }) {
   const { locale } = useLocale();
   const left = hold.expires_ms === null ? null : hold.expires_ms - Date.now();
@@ -499,13 +538,17 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
             <span className="tnum" title={absoluteTitle(hold.expires_ms, locale)}>
               {left > 0
                 ? tr(locale, `${formatDuration(left)} 后`, `in ${formatDuration(left)}`)
-                : tr(locale, "已过期，集成器下一轮解除", "past its bound: ends at the integrator's next pass")}
+                : tr(
+                    locale,
+                    "已过期，集成器下一轮解除",
+                    "past its bound: ends at the integrator's next pass",
+                  )}
             </span>
           </Fact>
         )}
         {hold.waiting.length > 0 && (
           <Fact label={tr(locale, "等待合入", "Waiting")}>
-            <span className="tnum font-mono">{hold.waiting.map((task) => `T${task}`).join(" ")}</span>
+            <span className="tnum font-mono">{hold.waiting.map((t) => `T${t}`).join(" ")}</span>
           </Fact>
         )}
       </dl>
@@ -514,7 +557,6 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
   );
 }
 
-/** The mission's settings and texts, on the reader's ask. */
 function InfoPanel({ mission }: { mission: Mission }) {
   const { locale } = useLocale();
   const accept =
@@ -566,9 +608,9 @@ function InfoPanel({ mission }: { mission: Mission }) {
       </dl>
       {mission.sources.length > 0 && (
         <ul className="space-y-0.5">
-          {mission.sources.map((source, index) => (
-            <li key={`${source}-${index}`} className="break-all font-mono text-micro text-muted-foreground">
-              {source}
+          {mission.sources.map((s, i) => (
+            <li key={`${s}-${i}`} className="break-all font-mono text-micro text-muted-foreground">
+              {s}
             </li>
           ))}
         </ul>
@@ -596,13 +638,9 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Residents
-
-/** Proposed residents block on a human: they lead the page. */
 function ApprovalQueue({ residents }: { residents: Resident[] }) {
   const { locale } = useLocale();
-  const proposed = residents.filter((resident) => resident.state === "proposed");
+  const proposed = residents.filter((r) => r.state === "proposed");
   if (proposed.length === 0) return null;
   return (
     <section
@@ -620,19 +658,19 @@ function ApprovalQueue({ residents }: { residents: Resident[] }) {
         </h2>
       </header>
       <ul className="divide-y divide-warning/15 border-t border-warning/20">
-        {proposed.map((resident, index) => (
-          <li key={resident.name ?? `index-${index}`} className="space-y-1.5 px-3 py-2">
+        {proposed.map((r, i) => (
+          <li key={r.name ?? `index-${i}`} className="space-y-1.5 px-3 py-2">
             <div className="flex flex-wrap items-center gap-2 text-caption">
-              <span className="text-label font-semibold text-foreground">{resident.name ?? "—"}</span>
-              {resident.proposed_by && (
+              <span className="text-label font-semibold text-foreground">{r.name ?? "—"}</span>
+              {r.proposed_by && (
                 <span className="text-muted-foreground">
-                  {tr(locale, `由 ${resident.proposed_by} 提议`, `proposed by ${resident.proposed_by}`)}
+                  {tr(locale, `由 ${r.proposed_by} 提议`, `proposed by ${r.proposed_by}`)}
                 </span>
               )}
-              <Ago ms={resident.created_at_ms} className="tnum ml-auto text-micro text-faint-foreground" />
+              <Ago ms={r.created_at_ms} className="tnum ml-auto text-micro text-faint-foreground" />
             </div>
-            {resident.charter && <Markdown source={resident.charter} className="text-muted-foreground" />}
-            <CopyCommand command={approveCommand(resident.name)} />
+            {r.charter && <Markdown source={r.charter} className="text-muted-foreground" />}
+            <CopyCommand command={approveCommand(r.name)} />
           </li>
         ))}
       </ul>
@@ -657,33 +695,39 @@ function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClos
         <h2 className="flex items-center gap-2 text-body font-semibold text-foreground">
           <Users size={15} aria-hidden="true" />
           {tr(locale, "常驻 Agent", "Residents")}
-          <span className="tnum text-caption font-normal text-faint-foreground">{residents.length}</span>
+          <span className="tnum text-caption font-normal text-faint-foreground">
+            {residents.length}
+          </span>
         </h2>
       }
     >
       <ul className="min-h-0 flex-1 divide-y divide-surface-border overflow-y-auto">
-        {residents.map((resident, index) => (
+        {residents.map((r, i) => (
           <li
-            key={resident.name ?? `index-${index}`}
-            className={cx("space-y-1.5 px-4 py-3", resident.state === "retired" && "opacity-60")}
+            key={r.name ?? `index-${i}`}
+            className={cx("space-y-1.5 px-4 py-3", r.state === "retired" && "opacity-60")}
           >
             <div className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate text-label font-medium text-foreground">{resident.name ?? "—"}</span>
+              <span className="min-w-0 truncate text-label font-medium text-foreground">
+                {r.name ?? "—"}
+              </span>
               <span
                 className={cx(
                   "ml-auto inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
-                  RESIDENT_STYLE[resident.state],
+                  RESIDENT_STYLE[r.state],
                 )}
               >
-                {resident.state === "unknown" ? (resident.raw_state ?? "unknown") : resident.state}
+                {r.state === "unknown" ? (r.raw_state ?? "unknown") : r.state}
               </span>
             </div>
-            {resident.charter && <Markdown source={resident.charter} className="text-muted-foreground" />}
+            {r.charter && <Markdown source={r.charter} className="text-muted-foreground" />}
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-micro text-faint-foreground">
-              {resident.approved_by && <span>{tr(locale, `审批：${resident.approved_by}`, `approved by ${resident.approved_by}`)}</span>}
-              <AgentLink sessionId={resident.session_id} agentId={resident.agent_id} />
+              {r.approved_by && (
+                <span>{tr(locale, `审批：${r.approved_by}`, `approved by ${r.approved_by}`)}</span>
+              )}
+              <AgentLink sessionId={r.session_id} agentId={r.agent_id} />
             </div>
-            {resident.state === "proposed" && <CopyCommand command={approveCommand(resident.name)} />}
+            {r.state === "proposed" && <CopyCommand command={approveCommand(r.name)} />}
           </li>
         ))}
       </ul>
