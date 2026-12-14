@@ -238,12 +238,22 @@ create table if not exists spawn_session_state (
     observation_at_ms    bigint
 );
 
+-- Control and terminal audit streams are log-only. A managed start
+-- promotes even a prefixed session and refolds its entire history.
+create or replace function spawn_projects_session(p_session text) returns boolean
+language sql stable as $$
+    select p_session <> 'session_control' and (not starts_with(p_session, 'session_term_')
+        or exists (select 1 from spawn_events e where e.session_id = p_session
+                    and e.event_name = 'execution.started'))
+$$;
+revoke execute on function spawn_projects_session(text) from public;
+
 -- The session belongs to the agent of its first event, so a command another
 -- agent submits into the session cannot move it out of its owner's grants.
 create or replace function spawn_session_fold(p_session text) returns void
 language plpgsql as $$
 begin
-    if p_session = 'session_control' then
+    if not spawn_projects_session(p_session) then
         return;
     end if;
     perform spawn_lock_migrate_shared();
@@ -452,8 +462,7 @@ begin
 
     -- Guard: step the row only when it holds exactly the previous event.
     -- Any other row (missing, behind, ahead) is folded again from the log.
-    -- Control log appends never enter `spawn_session_state`.
-    if p_session <> 'session_control' then
+    if spawn_projects_session(p_session) then
         update spawn_session_state p set
             last_session_seq     = v_seq,
             last_event_id        = v_id,
@@ -1716,40 +1725,13 @@ select p.session_id, p.agent_id, p.last_session_seq, p.last_event_id,
        p.last_event_at_ms, p.event_count
 from spawn_session_state p;
 
--- One row per session: the latest judgement and the latest execution.
-create or replace view agent_status as
-select
-    p.session_id,
-    p.agent_id,
-    p.observation ->> 'state'  as state,
-    p.observation ->> 'reason' as reason,
-    p.observation_seq,
-    p.last_session_seq,
-    p.last_event_at_ms,
-    x.execution_id,
-    x.engine,
-    x.started_at_ms,
-    x.ended_at_ms,
-    x.exit_reported,
-    x.execution_id is not null and x.ended_at_ms is null as live,
-    -- Appended (42P16): the latest execution's launch summary.
-    x.launch
-from spawn_session_state p
-left join lateral (
-    select a.execution_id, a.engine, a.started_at_ms, a.ended_at_ms, a.exit_reported, a.launch
-    from agent_executions a
-    where a.session_id = p.session_id
-    order by a.started_at_ms desc, a.execution_id desc
-    limit 1
-) x on true;
-
 -- The raw tables, the projection and the views stay with the owner. Readers
 -- go through the grant-filtered `spawn_read_*` functions below; the gateway
 -- trigger runs as the owner and checks `session_user` against `spawn_grants`.
 -- The revoke on the views also removes the public select of older schemas.
 revoke all on spawn_events, spawn_commands, spawn_shard_topology, spawn_bridge_shards, spawn_grants, spawn_session_state, spawn_agent_sessions
     from public;
-revoke select on agent_state, agent_status, agent_timeline, agent_judgements, agent_tasks,
+revoke select on agent_state, agent_timeline, agent_judgements, agent_tasks,
     agent_task_events, agent_executions, agent_artifacts, agent_relations,
     agent_lineage, agent_open_tools, agent_open_jobs, agent_freshness
     from public;
@@ -1811,36 +1793,6 @@ begin
         'alter function spawn_claim_shard(text, bigint, integer, integer, integer) set search_path = %I, pg_temp',
         current_schema()
     );
-end
-$$;
-
--- Grant-filtered readers: `spawn_read_<view>()` for the views that list
--- sessions, `spawn_read_<view>(session_id)` for per-session views. Each
--- returns the rows whose agent the caller's principal (spawn_principal)
--- holds a grant for, and every row to the owner (the role these functions
--- run as).
-do $$
-declare
-    v_view text;
-    v_filter constant text :=
-        '(session_user = current_user or exists (select 1 from spawn_grants g'
-        ' where g.principal = spawn_principal()'
-        ' and spawn_grant_matches(g.agent_id, r.agent_id)))';
-begin
-    foreach v_view in array array['state', 'status', 'tasks', 'freshness'] loop
-        execute format(
-            'create or replace function spawn_read_%1$s() returns setof agent_%1$s'
-            ' language sql stable security definer set search_path = %2$I, pg_temp'
-            ' as $f$ select r.* from agent_%1$s r where %3$s $f$',
-            v_view, current_schema(), v_filter);
-    end loop;
-    foreach v_view in array array['timeline', 'judgements'] loop
-        execute format(
-            'create or replace function spawn_read_%1$s(p_session text) returns setof agent_%1$s'
-            ' language sql stable security definer set search_path = %2$I, pg_temp'
-            ' as $f$ select r.* from agent_%1$s r where r.session_id = p_session and %3$s $f$',
-            v_view, current_schema(), v_filter);
-    end loop;
 end
 $$;
 
@@ -11196,6 +11148,145 @@ create table if not exists spawn_remote_jobs (
            or (node_id is not null and lease_expires_ms is not null))
 ) with (fillfactor = 70);
 
+-- One rule for admission, diagnostics, the board and reconciliation. Only
+-- queued `kind = 'agent'` jobs are reconciled here: a terminal task or mission
+-- invalidates queued agent work at once, and a passed queue_deadline_ms opens
+-- a 60 s diagnostic window before expiry. Non-agent jobs (`gate`,
+-- `gate_shadow`, `build`, `de_batch`) manage their own lifecycle and wait
+-- windows (e.g. `gate_shadow` legitimately queues on `landed` tasks).
+create or replace view spawn_remote_queue as
+select j.job_id, case
+    when j.kind = 'agent'
+         and t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
+        then 'task_terminal'
+    when j.kind = 'agent'
+         and m.state in ('done','dropped','cancelled','aborted')
+        then 'mission_terminal'
+    when j.kind = 'agent'
+         and j.queue_deadline_ms <= (extract(epoch from statement_timestamp()) * 1000)::bigint - 60000
+        then 'queue_deadline_expired'
+    end as cancelled_reason
+from spawn_remote_jobs j
+left join mission_tasks t on t.id = j.task_id
+left join mission_missions m on m.id = coalesce(j.mission_id, t.mission_id)
+where j.state = 'queued';
+
+-- Delivery takes its identity from the task. Standalone jobs can name the
+-- pair directly. A fenced incarnation cannot vouch even before the sweep.
+create or replace view spawn_agent_leases as
+select j.job_id, coalesce(nullif(t.session_id, ''), nullif(j.spec ->> 'session_id', '')) as session_id,
+       coalesce(nullif(t.agent_id, ''), nullif(j.spec ->> 'agent_id', '')) as agent_id,
+       j.spec #>> '{inputs,engine}' as engine, j.leased_at_ms, n.name as node,
+       jsonb_build_object('driver', 'remote_sandbox', 'authority', jsonb_build_object(
+           'node_id', j.node_id, 'boot_id', j.boot_id, 'lease_epoch', j.lease_epoch),
+           'vouched_at_ms', n.last_beat_ms, 'expires_at_ms',
+           case when n.status = 'active' and not n.lost_recorded and n.boot_id = j.boot_id
+                then j.lease_expires_ms else 0 end) as vouch
+from spawn_remote_jobs j
+left join mission_tasks t on t.id = j.task_id
+left join spawn_node_state n on n.node_id = j.node_id
+where j.kind = 'agent' and j.state = 'leased';
+
+-- One execution per managed session, including a first remote delivery
+-- before any local event. A newer open Bridge execution wins ties. Keep
+-- the lease and the evidence separate so a silent holder is unreachable.
+create or replace view spawn_agent_runtime as
+with leases as (
+    select distinct on (session_id) * from spawn_agent_leases
+     where session_id is not null and agent_id is not null
+     order by session_id, leased_at_ms desc nulls last, job_id desc
+), chosen as (
+    select coalesce(p.session_id, r.session_id) as session_id,
+           coalesce(p.agent_id, r.agent_id) as agent_id,
+           p.observation, p.observation_seq, p.last_session_seq, p.last_event_at_ms,
+           x.execution_id, x.engine, x.started_at_ms, x.ended_at_ms, x.exit_reported, x.launch,
+           r.job_id, r.leased_at_ms, r.engine as remote_engine, r.vouch, r.node,
+           r.job_id is not null and (x.execution_id is null or x.ended_at_ms is not null
+               or r.leased_at_ms > x.started_at_ms) as remote
+      from spawn_session_state p full join leases r using (session_id, agent_id)
+      left join lateral (
+          select a.* from agent_executions a where a.session_id = p.session_id
+           order by a.started_at_ms desc, a.execution_id desc limit 1
+      ) x on true
+     where (not starts_with(p.session_id, 'session_term_') or x.execution_id is not null
+            or r.job_id is not null)
+       and (p.session_id is not null or not exists (
+           select 1 from spawn_session_state s where s.session_id = r.session_id))
+), execution as (
+    select c.session_id, c.agent_id,
+           case when c.remote then 'WORKING' else c.observation ->> 'state' end as state,
+           case when not c.remote then c.observation ->> 'reason' end as reason,
+           case when not c.remote then c.observation_seq end as observation_seq,
+           c.last_session_seq,
+           case when c.remote then greatest(c.last_event_at_ms, (c.vouch ->> 'vouched_at_ms')::bigint, c.leased_at_ms)
+                else c.last_event_at_ms end as last_event_at_ms,
+           case when c.remote then 'exec_' || c.job_id else c.execution_id end as execution_id,
+           case when c.remote then c.remote_engine else c.engine end as engine,
+           case when c.remote then c.leased_at_ms else c.started_at_ms end as started_at_ms,
+           case when not c.remote then c.ended_at_ms end as ended_at_ms,
+           case when c.remote then false else c.exit_reported end as exit_reported,
+           c.remote or (c.execution_id is not null and c.ended_at_ms is null) as live,
+           case when not c.remote then c.launch end as launch,
+           case when c.remote then c.job_id end as remote_job_id,
+           case when c.remote then c.node || '/' || c.job_id
+                else 'spawn-' || c.execution_id end as terminal,
+           case when c.remote then c.vouch
+                when c.ended_at_ms is null and c.execution_id is not null
+                     and spawn_watched(c.session_id, c.execution_id) then (
+               -- Worker registration is the Bridge grant. The database
+               -- backend start identifies the lock holder across restarts.
+               select jsonb_build_object('driver', 'herdr_local', 'authority', jsonb_build_object(
+                   'node_id', b.worker, 'boot_id', (extract(epoch from b.checked_backend_start)
+                       * 1000000)::bigint::text, 'lease_epoch', b.registered_ms),
+                   'vouched_at_ms', b.checked_ms, 'expires_at_ms', b.checked_ms + 120000)
+                 from spawn_bridge_shards b
+                where c.execution_id = any(b.checked_executions)
+                  and b.checked_ms is not null and b.checked_backend_start is not null
+                order by b.checked_ms desc, b.worker limit 1)
+           end as vouch,
+           (extract(epoch from statement_timestamp()) * 1000)::bigint as as_of_ms
+      from chosen c
+)
+select e.*, coalesce((e.vouch ->> 'expires_at_ms')::bigint > e.as_of_ms, false) as watched
+  from execution e;
+
+-- Keep the public column contract exactly, including upgrades (42P16).
+create or replace view agent_status as
+select session_id, agent_id, state, reason, observation_seq, last_session_seq, last_event_at_ms,
+       execution_id, engine, started_at_ms, ended_at_ms, exit_reported, live, launch
+  from spawn_agent_runtime;
+revoke all on spawn_remote_queue, spawn_agent_leases, spawn_agent_runtime, agent_status from public;
+
+-- Grant-filtered readers: `spawn_read_<view>()` for the views that list
+-- sessions, `spawn_read_<view>(session_id)` for per-session views. Each
+-- returns the rows whose agent the caller's principal (spawn_principal)
+-- holds a grant for, and every row to the owner (the role these functions
+-- run as).
+do $$
+declare
+    v_view text;
+    v_filter constant text :=
+        '(session_user = current_user or exists (select 1 from spawn_grants g'
+        ' where g.principal = spawn_principal()'
+        ' and spawn_grant_matches(g.agent_id, r.agent_id)))';
+begin
+    foreach v_view in array array['state', 'status', 'tasks', 'freshness'] loop
+        execute format(
+            'create or replace function spawn_read_%1$s() returns setof agent_%1$s'
+            ' language sql stable security definer set search_path = %2$I, pg_temp'
+            ' as $f$ select r.* from agent_%1$s r where %3$s $f$',
+            v_view, current_schema(), v_filter);
+    end loop;
+    foreach v_view in array array['timeline', 'judgements'] loop
+        execute format(
+            'create or replace function spawn_read_%1$s(p_session text) returns setof agent_%1$s'
+            ' language sql stable security definer set search_path = %2$I, pg_temp'
+            ' as $f$ select r.* from agent_%1$s r where r.session_id = p_session and %3$s $f$',
+            v_view, current_schema(), v_filter);
+    end loop;
+end
+$$;
+
 create index if not exists spawn_remote_jobs_queue
     on spawn_remote_jobs (cell_id, priority desc, enqueued_at_ms) where state = 'queued';
 create index if not exists spawn_remote_jobs_held
@@ -11368,6 +11459,8 @@ begin
     with fenced as (
         update spawn_remote_jobs j
            set lease_epoch = j.lease_epoch + 1,
+               queue_deadline_ms = case when j.queue_deadline_ms is not null
+                                        then greatest(j.queue_deadline_ms, spawn_now_ms()) end,
                attempts = j.attempts - case when p_refund then 1 else 0 end,
                state = case
                          when p_refund or j.attempts < j.max_attempts then 'queued'
@@ -12220,7 +12313,7 @@ begin
        set state = 'leased',
            lease_expires_ms = v_now + v_ttl_ms,
            grace_until_ms = null
-     where j.node_id = p_node_id
+     where j.node_id = p_node_id and j.boot_id = p_boot_id
        and j.state = 'result_pending'
        and exists (select 1 from jsonb_array_elements(v_held) r
                     where r ->> 'job_id' = j.job_id
@@ -12316,6 +12409,8 @@ begin
         for v_job in
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id
+               and exists (select 1 from spawn_remote_queue q
+                            where q.job_id = j.job_id and q.cancelled_reason is null)
                and not (j.job_id = any(v_lost_jobs))
                and not (p_node_id = any(j.excluded_nodes))
                -- PR #400 recovery/pin dispatch: a job carrying target_node_id
@@ -12702,6 +12797,7 @@ declare
     v_now bigint := spawn_now_ms();
     v_done boolean;
     v_name text;
+    v_boot text;
     v_kind text;
 begin
     if jsonb_typeof(p_result) is distinct from 'object'
@@ -12716,7 +12812,7 @@ begin
         return false;
     end if;
     perform spawn_lock_migrate_shared();
-    select n.name into v_name from spawn_node_state n
+    select n.name, n.boot_id into v_name, v_boot from spawn_node_state n
      where n.node_id = p_node_id and n.status = 'active'
        for share;
     if v_name is null then
@@ -12734,6 +12830,13 @@ begin
      where job_id = p_job_id and lease_epoch = p_lease_epoch
        and state in ('leased', 'result_pending')
        and node_id = p_node_id
+       -- Active leases require the current boot incarnation; reboot-surviving
+       -- `result_pending` uploads retain their prior boot_id until delivered.
+       and (state <> 'leased' or boot_id = v_boot)
+       and (not (p_result ? 'boot_id')
+            or p_result ->> 'boot_id' = v_boot
+            or (state = 'result_pending' and p_result ->> 'boot_id' = boot_id))
+       and (not (p_result ? 'node_id') or p_result ->> 'node_id' = p_node_id)
        -- An agent's return (its bundle and report) comes from an agent job only.
        and (kind = 'agent' or not (p_result ? 'agent_return'))
     returning true, kind into v_done, v_kind;
@@ -12786,6 +12889,9 @@ create or replace function spawn_node_gw_result_preflight(
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id and j.lease_epoch = p_lease_epoch
                              and j.node_id = p_node_id
+                             and (j.state <> 'leased'
+                                  or j.boot_id = (select n.boot_id from spawn_node_state n
+                                                   where n.node_id = p_node_id))
                              and j.state in ('leased', 'result_pending'))
                then 'accept'
              when exists (select 1 from spawn_remote_jobs j
@@ -13073,6 +13179,7 @@ begin
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
     if not found
        or v_j.node_id is distinct from p_node_id
+       or v_j.boot_id is distinct from p_boot_id
        or v_j.lease_epoch is distinct from p_lease_epoch
        or v_j.state not in ('leased', 'result_pending') then
         return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
@@ -13333,6 +13440,7 @@ begin
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
     if not found
        or v_j.node_id is distinct from p_node_id
+       or v_j.boot_id is distinct from p_boot_id
        or v_j.lease_epoch is distinct from p_lease_epoch
        or v_j.state not in ('leased', 'result_pending') then
         return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
@@ -13570,6 +13678,7 @@ declare
     v_cohort_event jsonb := '[]'::jsonb;
     v_waiting integer;
     v_fenced integer := 0;
+    v_cancelled integer := 0;
     v_lost jsonb;
     v_facts jsonb := '[]'::jsonb;
     v_some jsonb;
@@ -13651,6 +13760,22 @@ begin
         v_fenced := v_fenced + jsonb_array_length(v_some);
         v_facts := v_facts || v_some;
     end loop;
+    -- Recheck state under the row lock. A concurrent grant wins outright.
+    with cancelled as (
+        update spawn_remote_jobs j
+           set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
+               result = jsonb_build_object('cancelled_reason', q.cancelled_reason)
+          from spawn_remote_queue q
+         where j.job_id = q.job_id and j.kind = 'agent' and j.state = 'queued'
+           and q.cancelled_reason is not null
+        returning j.job_id, j.kind, j.lease_epoch, j.task_id, j.mission_id, j.result)
+    select coalesce(jsonb_agg(jsonb_build_object(
+               'name', 'control-plane', 'type', 'remote_job.cancelled',
+               'fields', (to_jsonb(c) - 'result') || c.result,
+               'key', 'remote_job:' || c.job_id || ':' || c.lease_epoch || ':cancelled')
+               order by c.job_id), '[]'::jsonb) into v_some from cancelled c;
+    v_cancelled := jsonb_array_length(v_some);
+    v_facts := v_facts || v_some;
     with lost as (
         update spawn_node_state n set lost_recorded = true
          where n.node_id = any(v_action_nodes) and n.status = 'active' and not n.lost_recorded
@@ -13674,6 +13799,7 @@ begin
                        and (n.status = 'revoked' or n.lost_recorded));
     perform spawn_node_events(v_facts || v_lost || v_cohort_event);
     return jsonb_build_object('waiting', v_waiting, 'fenced', v_fenced,
+                              'cancelled', v_cancelled,
                               'lost', jsonb_array_length(v_lost),
                               'restart_grace', v_restart_grace);
 end $$;
@@ -13733,15 +13859,9 @@ begin
            and j.kind = 'agent'
            and j.attempts = 0
            and j.queue_deadline_ms is not null
-           and j.queue_deadline_ms < v_now
-           -- A job left behind by a task that already reached a terminal
-           -- state is an orphan: the task is cancelled/accepted/landed, so it
-           -- must never page operators as a fresh admission blocker. Active
-           -- task states (assigned/delivered/revise/reported) still block.
-           and (j.task_id is null
-                or not exists (select 1 from mission_tasks k
-                                where k.id = j.task_id
-                                  and k.state not in ('assigned', 'delivered', 'revise', 'reported')))
+           and j.queue_deadline_ms <= v_now
+           and exists (select 1 from spawn_remote_queue q
+                        where q.job_id = j.job_id and q.cancelled_reason is null)
          order by j.enqueued_at_ms, j.job_id
     loop
         v_cell := coalesce(v_job.cell_id, 'c0');
@@ -14714,7 +14834,9 @@ begin
     -- its late usage), its own cost on L1, one attempt more.
     v_spill := v_spill and v_next = 'queued';
     update spawn_remote_jobs
-       set fault_nodes = case when coalesce(p_strike, false)
+       set queue_deadline_ms = case when v_next = 'queued' and queue_deadline_ms is not null
+                                    then greatest(queue_deadline_ms, spawn_now_ms()) else queue_deadline_ms end,
+           fault_nodes = case when coalesce(p_strike, false)
                               then array_append(fault_nodes, v_j.node_id) else fault_nodes end,
            cost = case when v_spill
                        then (cost - 'tmpfs_mb') || jsonb_build_object('scratch_mb', cost -> 'tmpfs_mb')

@@ -419,7 +419,7 @@ fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result
     };
     match format {
         OutputFormat::Json => {
-            let payload = json!({ "agents": terminals, "count": terminals.len() });
+            let payload = crate::serve::agent_list_payload(&terminals);
             print_pretty_json(&payload)?;
         }
         OutputFormat::Human => print!("{}", format_ls_human(&terminals)),

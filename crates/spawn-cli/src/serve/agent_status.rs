@@ -1,6 +1,6 @@
 //! An agent's status on `/api/fleet`: the one closed state a person reads
 //! first about an agent, derived from the agent's records and from whether
-//! a Bridge vouches for its engine now.
+//! the holder of its execution still vouches for it.
 //!
 //! ```text
 //! "status": {"kind": "working",     "since_ms": 1793957000000 | null}
@@ -25,13 +25,9 @@
 //!   (`execution.end_stalled`): its engine is gone or being killed, and its
 //!   work stays mounted until a person settles it. No engine runs for it, so
 //!   it is never `watched`.
-//! - `unreachable`: its execution is recorded running, but no Bridge vouches
-//!   for its engine now (`watched`, read by the board in the statement that
-//!   reads the execution: spawn-postgres `spawn_watched`, the
-//!   latest engine check of the Bridge that holds its worker's lock now,
-//!   within 2 minutes, saw that execution's runner running and was not
-//!   ending it). Nothing can tell whether its engine still runs, and nothing
-//!   typed reaches it. `since_ms` is the last record heard from it.
+//! - `unreachable`: the execution is open but its holder no longer
+//!   vouches for it. The board reads the grant, evidence and database
+//!   clock together. `since_ms` is the last record heard from it.
 //! - `needs_owner`, otherwise: it waits on its owner, by a fact of its
 //!   records: a permission dialog (the latest of the live execution's
 //!   screen reading and the Observer's judgement of this turn shows one), a
@@ -49,6 +45,10 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use spawn_core::authority::{
+    ExecutionAuthority, ExecutionDriver, ExecutionVouch, FencingToken, FencingVerdict,
+    VouchFreshness,
+};
 
 /// Tools whose open call is a question to a person: the engine waits for
 /// its answer (Claude Code's `AskUserQuestion`).
@@ -78,6 +78,9 @@ pub(crate) enum AgentStatus {
     Working {
         /// The turn's start, or the oldest open job's.
         since_ms: Option<i64>,
+        /// The grant and driver responsible for this work, when known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authority: Option<ExecutionAuthority>,
     },
     /// Its turn ended and nothing is pending.
     Idle {
@@ -98,7 +101,7 @@ pub(crate) enum AgentStatus {
         /// How.
         end: End,
     },
-    /// Recorded running, but no Bridge vouches for its engine.
+    /// Recorded running, but its holder no longer vouches for it.
     Unreachable {
         /// The last record heard from it.
         since_ms: Option<i64>,
@@ -148,8 +151,8 @@ pub(crate) enum End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Facts {
     execution: Execution,
-    /// A Bridge vouches for the running execution's engine now.
-    watched: bool,
+    authority: Option<ExecutionAuthority>,
+    freshness: VouchFreshness,
     /// The running execution's `execution.end_stalled`.
     end_stalled_at: Option<i64>,
     turn: Turn,
@@ -301,9 +304,11 @@ impl Facts {
             seq: activity["screen_seq"].as_i64(),
             at: activity["screen_at_ms"].as_i64(),
         });
+        let (freshness, authority) = eval_vouch(row);
         Self {
             execution,
-            watched: row["watched"].as_bool() == Some(true),
+            freshness,
+            authority,
             end_stalled_at: row["end_stalled_at_ms"].as_i64(),
             turn,
             tool,
@@ -366,7 +371,7 @@ impl Facts {
                 ask: Ask::EndStalled {},
             };
         }
-        if !self.watched {
+        if matches!(self.freshness, VouchFreshness::Expired {}) {
             return AgentStatus::Unreachable {
                 since_ms: self.last_event_at,
             };
@@ -401,15 +406,17 @@ impl Facts {
                 },
             };
         }
+        let working = |since_ms| AgentStatus::Working {
+            since_ms,
+            authority: self.authority.clone(),
+        };
         match self.turn {
-            Turn::Open { at, .. } => AgentStatus::Working { since_ms: at },
+            Turn::Open { at, .. } => working(at),
             Turn::Ended { at, .. } => {
                 if let Some((_, tool_at)) = &self.tool {
-                    AgentStatus::Working { since_ms: *tool_at }
+                    working(*tool_at)
                 } else if let Jobs::Open { oldest_at } = self.jobs {
-                    AgentStatus::Working {
-                        since_ms: oldest_at,
-                    }
+                    working(oldest_at)
                 } else {
                     AgentStatus::Idle {
                         since_ms: at.or(started_at),
@@ -417,6 +424,39 @@ impl Facts {
                 }
             }
         }
+    }
+}
+
+/// Evaluate a row's grant evidence against its current authority and read clock.
+fn eval_vouch(row: &Value) -> (VouchFreshness, Option<ExecutionAuthority>) {
+    let vouch = serde_json::from_value::<ExecutionVouch>(row["vouch"].clone()).ok();
+    let current_token = serde_json::from_value::<FencingToken>(row["authority"].clone()).ok();
+    match (&vouch, &current_token, row["as_of_ms"].as_i64()) {
+        (Some(evidence), Some(current), Some(now))
+            if matches!(
+                current.verdict(&evidence.authority),
+                FencingVerdict::Accepted {}
+            ) =>
+        {
+            let driver_ok = row["authority"].get("driver").is_none_or(|driver| {
+                serde_json::from_value::<ExecutionDriver>(json!({"driver": driver}))
+                    .is_ok_and(|claimed| claimed == evidence.driver)
+            });
+            if driver_ok {
+                (
+                    evidence.freshness(now),
+                    Some(evidence.execution_authority()),
+                )
+            } else {
+                (VouchFreshness::Expired {}, None)
+            }
+        }
+        // Older board snapshots only carried the evaluated verdict.
+        _ if row.get("vouch").is_none() && row["watched"] == true => (
+            VouchFreshness::Fresh {},
+            serde_json::from_value::<ExecutionAuthority>(row["authority"].clone()).ok(),
+        ),
+        _ => (VouchFreshness::Expired {}, None),
     }
 }
 
@@ -438,23 +478,57 @@ pub(crate) fn with_status(agents: &mut Value) {
         return;
     };
     for row in rows {
-        let status = Facts::of(row).status();
-        if let Some(fields) = row.as_object_mut() {
-            fields.insert("status".to_string(), json!(status));
+        apply_status(row);
+    }
+}
+
+pub(super) fn apply_status(row: &mut Value) {
+    let facts = Facts::of(row);
+    if let Some(fields) = row.as_object_mut() {
+        fields.insert("status".to_string(), json!(facts.status()));
+        if fields.contains_key("vouch") {
+            fields.insert(
+                "watched".into(),
+                json!(matches!(facts.freshness, VouchFreshness::Fresh {})),
+            );
         }
     }
 }
 
-/// A synthetic remote-terminal projection ghost: the Observer projects
-/// Herdr terminals that are not ledger sessions into the board with
-/// `agent_term_<slug>_<hash>` / `session_term_<slug>_<hash>` ids
-/// (`spawn-core/src/event.rs`). A projection whose terminal never produced
-/// a Spawn execution has no execution facts, so [`with_status`] closes it as
-/// `ended` / `end.how = "never_started"`. Those rows are not agents: they
-/// must never pollute `/api/fleet` or Home's counts and queues.
-///
-/// A prefixed row that did have a real execution is kept: its status is
-/// `running`/`idle`/… or `ended` with another `how` (`exited`, `lost`, …).
+/// A remote address names the actual holder and terminal. A local
+/// Herdr address is opaque, so use its managed execution label instead.
+pub(super) fn attach_runtime(terminals: &mut Value, board: &Value) {
+    for terminal in terminals.as_array_mut().into_iter().flatten() {
+        if terminal["origin"]["kind"] != "spawn_managed" {
+            continue;
+        }
+        let target = match (
+            terminal["machine"].as_str(),
+            terminal["labels"]["spawn_job_id"].as_str(),
+        ) {
+            (Some(node), Some(job)) => format!("{node}/{job}"),
+            (Some(_), None) => terminal["address"].as_str().unwrap_or_default().to_owned(),
+            (None, _) => terminal["origin"]["terminal_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        if !target.is_empty()
+            && let Some(row) = board
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["live"] == true && row["terminal"] == target)
+        {
+            for key in ["execution_id", "live", "watched", "status", "authority"] {
+                terminal[key] = row[key].clone();
+            }
+        }
+    }
+}
+
+/// Defensive compatibility for external or older fixture rows. SQL already
+/// excludes audit-only sessions. A real prefixed execution always survives.
 pub(crate) fn is_synthetic_ghost(row: &Value) -> bool {
     let synthetic = row
         .get("agent_id")
@@ -553,6 +627,119 @@ mod tests {
 
     fn status_of(row: &Value) -> Value {
         fields_of(row)["status"].clone()
+    }
+
+    #[test]
+    fn one_grant_drives_the_board_and_only_its_managed_terminal() {
+        let token = json!({"node_id":"n252", "boot_id":"b", "lease_epoch":7});
+        let full_authority =
+            json!({"node_id":"n252", "boot_id":"b", "lease_epoch":7, "driver":"remote_sandbox"});
+        let mut row = idle_row(MIN);
+        row["terminal"] = json!("n252/job-1");
+        row["activity"] = json!({"turn_open":true, "turn_at_ms":NOW});
+        row["as_of_ms"] = json!(NOW);
+        row["authority"] = full_authority.clone();
+        row["vouch"] = json!({"driver":"remote_sandbox", "authority":token,
+            "vouched_at_ms":NOW, "expires_at_ms":NOW + 1});
+        let current = fields_in(&row, NOBODY);
+        assert_eq!(current["watched"], true);
+        assert_eq!(
+            current["status"],
+            json!({"kind":"working", "since_ms":NOW, "authority":full_authority})
+        );
+
+        let mut terminals = json!([
+            {"machine":"n252","origin":{"kind":"spawn_managed"},"labels":{"spawn_job_id":"job-1"}},
+            {"machine":"n199","origin":{"kind":"spawn_managed"},"labels":{"spawn_job_id":"job-1"}},
+            {"machine":"n252","origin":{"kind":"external"},"address":"n252/job-1"}
+        ]);
+        attach_runtime(&mut terminals, &json!([current]));
+        assert_eq!(terminals[0]["status"], current["status"]);
+        assert_eq!(terminals[0]["authority"], full_authority);
+        assert!(terminals[1]["status"].is_null());
+        assert!(terminals[2]["status"].is_null());
+        row["as_of_ms"] = json!(NOW + 1);
+        assert_eq!(status_of(&row)["kind"], "unreachable");
+        row["as_of_ms"] = json!(NOW);
+        row["vouch"]["authority"]["lease_epoch"] = json!(6);
+        assert_eq!(status_of(&row)["kind"], "unreachable");
+        row["vouch"]["authority"]["lease_epoch"] = json!(7);
+        row["vouch"]["authority"]["boot_id"] = json!("stale-boot");
+        assert_eq!(status_of(&row)["kind"], "unreachable");
+        row["vouch"]["authority"]["boot_id"] = json!("b");
+        row["vouch"]["driver"] = json!("herdr_local");
+        assert_eq!(status_of(&row)["kind"], "unreachable");
+    }
+
+    #[test]
+    fn cross_driver_transition_projects_unified_working_authority_and_unreachable_expiry() {
+        let local_auth = json!({
+            "node_id": "orb", "boot_id": "100", "lease_epoch": 10, "driver": "herdr_local"
+        });
+        let mut local = idle_row(MIN);
+        local["terminal"] = json!("spawn-exec_local_1");
+        local["activity"] = json!({"turn_open": true, "turn_at_ms": NOW - 2 * MIN});
+        local["as_of_ms"] = json!(NOW);
+        local["authority"] = local_auth.clone();
+        local["vouch"] = json!({
+            "driver": "herdr_local",
+            "authority": {"node_id": "orb", "boot_id": "100", "lease_epoch": 10},
+            "vouched_at_ms": NOW - 5_000,
+            "expires_at_ms": NOW + 115_000
+        });
+        let local_out = fields_in(&local, NOBODY);
+        assert_eq!(local_out["watched"], true);
+        assert_eq!(
+            local_out["status"],
+            json!({"kind": "working", "since_ms": NOW - 2 * MIN, "authority": local_auth})
+        );
+        let mut local_terms = json!([
+            {"machine": null, "origin": {"kind": "spawn_managed", "terminal_name": "spawn-exec_local_1"}, "labels": {}}
+        ]);
+        attach_runtime(&mut local_terms, &json!([local_out]));
+        assert_eq!(local_terms[0]["authority"], local_auth);
+        assert_eq!(local_terms[0]["status"]["kind"], "working");
+
+        // Local ends, then remote sandbox leases the same resident on n252.
+        let mut ended = local.clone();
+        ended["live"] = json!(false);
+        ended["ended_at_ms"] = json!(NOW - MIN);
+        ended["ended"] =
+            json!({"cause": "stopped", "exit_code": null, "signal": null, "evidence": null});
+        assert_eq!(status_of(&ended)["kind"], "ended");
+
+        let remote_auth = json!({
+            "node_id": "n252", "boot_id": "boot2", "lease_epoch": 2, "driver": "remote_sandbox"
+        });
+        let mut remote = idle_row(MIN);
+        remote["execution_id"] = json!("exec_agent-n252-1");
+        remote["terminal"] = json!("n252/agent-n252-1");
+        remote["activity"] =
+            json!({"turn_open": true, "turn_at_ms": NOW - 10_000, "last_event_at_ms": NOW - 5_000});
+        remote["as_of_ms"] = json!(NOW);
+        remote["authority"] = remote_auth.clone();
+        remote["vouch"] = json!({
+            "driver": "remote_sandbox",
+            "authority": {"node_id": "n252", "boot_id": "boot2", "lease_epoch": 2},
+            "vouched_at_ms": NOW - 5_000,
+            "expires_at_ms": NOW + 25_000
+        });
+        let remote_out = fields_in(&remote, NOBODY);
+        assert_eq!(remote_out["watched"], true);
+        assert_eq!(
+            remote_out["status"],
+            json!({"kind": "working", "since_ms": NOW - 10_000, "authority": remote_auth})
+        );
+
+        // Lost / expired remote vouch turns unreachable immediately.
+        let mut expired = remote.clone();
+        expired["vouch"]["expires_at_ms"] = json!(0);
+        let expired_out = fields_in(&expired, WATCHING);
+        assert_eq!(expired_out["watched"], false);
+        assert_eq!(
+            expired_out["status"],
+            json!({"kind": "unreachable", "since_ms": NOW - 5_000})
+        );
     }
 
     #[test]

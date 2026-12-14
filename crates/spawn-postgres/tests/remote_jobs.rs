@@ -13,6 +13,7 @@ use std::sync::Barrier;
 use common::{admin, store};
 use postgres::Client;
 use serde_json::{Value, json};
+use spawn_core::id::ExecutionId;
 use spawn_core::port::{CommandQueue, StoreError};
 use spawn_postgres::{
     Committed, DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GcPolicy, NodeAction,
@@ -12205,5 +12206,393 @@ fn active_remote_agents_carry_mission_identity_and_queue_state() {
         arr.iter()
             .all(|r| r["job_id"] != json!("agent-748-zombie-03")),
         "cancelled-task queued job must be hidden: {arr:?}"
+    );
+}
+
+#[test]
+fn leased_agent_supersedes_an_ended_session_and_loses_its_vouch_when_fenced() {
+    let (store, _schema, mut client) = rj_fixture("rj_authority");
+    let node = enroll_with(&store, "n252", 61, &agent_spec("n252"));
+    let mission = add_mission(&store, "work", &json!([])).unwrap();
+    client.batch_execute(&format!(
+        "insert into mission_tasks(id,mission_id,kind,agent_id,session_id,brief,state,
+             created_by,created_at_ms,updated_at_ms)
+         values (42,{mission},'resident','agent_resident_a','session_a','work','delivered','human',1,1)"
+    )).unwrap();
+    let job = "agent-lease-001";
+    store.remote_job_enqueue(&agent_job(job, None)).unwrap();
+    assert_eq!(grants(&idle_beat(&store, &node, 1)), [(job.into(), 1)]);
+    let board = || store.fleet_board().unwrap();
+    assert_eq!(
+        board()[0]["agent_id"],
+        "agent_resident_a",
+        "first remote delivery"
+    );
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_resident_a','session_a','exec_old','bridge','a',
+            '{"name":"execution.started","detail":{"engine":"codex"}}');
+           select spawn_append_trusted('agent_resident_a','session_a','exec_old','bridge','b',
+            '{"name":"execution.ended","detail":{"cause":"stopped"}}');
+           select spawn_append_trusted('agent_resident_a','session_a',null,'observer','c',
+            '{"name":"observation.recorded","detail":{"observation":{"state":"WAITING","judge":"rules"}}}');"#,
+        )
+        .unwrap();
+    let rows = board();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["live"], true);
+    assert_eq!(row["watched"], true);
+    assert_eq!(row["activity"]["turn_open"], true);
+    assert!(row["judgement"].is_null() && row["ended_at_ms"].is_null());
+    assert_eq!(row["engine"], "claude");
+    assert_eq!(row["execution_id"], "exec_agent-lease-001");
+    assert_eq!(
+        row["authority"],
+        json!({"driver":"remote_sandbox","node_id":node,
+        "boot_id":boot(1),"lease_epoch":1})
+    );
+    assert_eq!(store.fleet_json().unwrap()[0]["state"], "WORKING");
+    assert_eq!(
+        store.fleet_health().unwrap()["by_state"],
+        json!({"WORKING":1})
+    );
+    assert_eq!(
+        store.home_remote_agents().unwrap()[0]["vouch"],
+        row["vouch"]
+    );
+    client
+        .batch_execute("update spawn_node_state set lost_recorded = true")
+        .unwrap();
+    assert_eq!(board()[0]["watched"], false);
+    client
+        .batch_execute(
+            "update spawn_node_state set lost_recorded = false, boot_id = repeat('f',32)",
+        )
+        .unwrap();
+    assert_eq!(board()[0]["watched"], false);
+    assert!(!gw_result_answer(
+        &store,
+        &node,
+        job,
+        1,
+        &result(0, 'c'),
+        "stale boot rejected"
+    ));
+    client
+        .batch_execute(&format!(
+            "update spawn_node_state set boot_id = '{}';
+         update spawn_remote_jobs set lease_expires_ms = spawn_now_ms() - 1",
+            boot(1)
+        ))
+        .unwrap();
+    assert_eq!(board()[0]["watched"], false);
+    client
+        .batch_execute(
+            r#"update spawn_remote_jobs set leased_at_ms = 1;
+           select spawn_append_trusted('agent_resident_a','session_a','exec_new','bridge','d',
+             '{"name":"execution.started","detail":{"engine":"codex"}}');"#,
+        )
+        .unwrap();
+    assert_eq!(board()[0]["execution_id"], "exec_new");
+}
+
+#[test]
+fn sweep_cancels_invalid_work_once_and_preserves_the_admission_window() {
+    let (store, _schema, mut client) = rj_fixture("rj_queue_end");
+    let mission = add_mission(&store, "done", &json!([])).unwrap();
+    client
+        .batch_execute(&format!(
+            "insert into mission_tasks(id,mission_id,kind,agent_id,session_id,brief,state,
+             created_by,created_at_ms,updated_at_ms)
+         values (42,{mission},'ephemeral','a','s','b','reported','human',1,1);
+         update mission_missions set state = 'done' where id = {mission}"
+        ))
+        .unwrap();
+    for (id, task, parent) in [
+        ("queue-task", Some(42), Some(mission)),
+        ("queue-mission", None, Some(mission)),
+        ("queue-window", None, None),
+        ("queue-expired", None, None),
+    ] {
+        let mut job = agent_job(id, None);
+        job.task_id = task;
+        job.mission_id = parent;
+        store.remote_job_enqueue(&job).unwrap();
+        expire_queue_deadline(&mut client, id).unwrap();
+    }
+    client
+        .execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 60001
+                    where job_id = 'queue-expired'",
+            &[],
+        )
+        .unwrap();
+    let blockers = store.queue_admission_blockers().unwrap();
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0]["job_id"], "queue-window");
+    let first = store.node_sweep().unwrap();
+    assert_eq!(first.cancelled, 3);
+    let second = store.node_sweep().unwrap();
+    assert_eq!(second.cancelled, 0);
+    assert_eq!(
+        state(&store, "queue-window").state(),
+        RemoteJobState::Queued
+    );
+    for (id, reason) in [
+        ("queue-task", "task_terminal"),
+        ("queue-mission", "mission_terminal"),
+        ("queue-expired", "queue_deadline_expired"),
+    ] {
+        assert_eq!(state(&store, id).state(), RemoteJobState::Cancelled);
+        let row = client
+            .query_one(
+                "select result ->> 'cancelled_reason' from spawn_remote_jobs
+              where job_id = $1 and finished_at_ms is not null",
+                &[&id],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), reason);
+    }
+    assert_eq!(node_records(&mut client)["remote_job.cancelled"], 3);
+
+    // Once the final queued job ages past the 60s window and sweeps, zero
+    // false queue_admission_blockers alerts remain and a repeat sweep is a no-op.
+    client
+        .execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 60001
+                    where job_id = 'queue-window'",
+            &[],
+        )
+        .unwrap();
+    assert!(store.queue_admission_blockers().unwrap().is_empty());
+    assert_eq!(store.node_sweep().unwrap().cancelled, 1);
+    assert_eq!(store.node_sweep().unwrap().cancelled, 0);
+    assert_eq!(node_records(&mut client)["remote_job.cancelled"], 4);
+    assert!(store.queue_admission_blockers().unwrap().is_empty());
+
+    assert_sweep_preserves_gate_and_shadow_jobs(&store, &mut client, mission);
+}
+
+fn assert_sweep_preserves_gate_and_shadow_jobs(
+    store: &PostgresStore,
+    client: &mut postgres::Client,
+    mission: i64,
+) {
+    // Gate jobs legitimately run while a task is `reported`/`accepted` (even on
+    // a gated `done` mission) and must never be falsely cancelled by sweep.
+    client
+        .execute(
+            "update mission_missions set gate = '/repo/gate' where id = $1",
+            &[&mission],
+        )
+        .unwrap();
+    let mut gate = gate_job("gate-reported-001");
+    gate.task_id = Some(42);
+    store.remote_job_enqueue(&gate).unwrap();
+    client
+        .execute(
+            "update spawn_remote_jobs set queue_deadline_ms = spawn_now_ms() - 60001
+                    where job_id = 'gate-reported-001'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.node_sweep().unwrap().cancelled, 0);
+    assert_eq!(
+        state(store, "gate-reported-001").state(),
+        RemoteJobState::Queued
+    );
+    // `gate_shadow` jobs on a `landed` task must also never be cancelled by sweep.
+    client
+        .execute(
+            "update mission_tasks set state = 'landed' where id = 42",
+            &[],
+        )
+        .unwrap();
+    let mut shadow = gate_job("gate-shadow-001");
+    shadow.kind = spawn_postgres::RemoteJobKind::GateShadow;
+    shadow.task_id = Some(42);
+    store.remote_job_enqueue(&shadow).unwrap();
+    assert_eq!(store.node_sweep().unwrap().cancelled, 0);
+    assert_eq!(
+        state(store, "gate-shadow-001").state(),
+        RemoteJobState::Queued
+    );
+}
+
+fn assert_stale_remote_fencing(store: &PostgresStore, node: &str, job_id: &str) {
+    assert_eq!(
+        store
+            .node_gw_result_preflight(node, job_id, 1, &"d".repeat(64))
+            .unwrap(),
+        spawn_postgres::ResultPreflight::Fenced
+    );
+    assert!(!gw_result_answer(
+        store,
+        node,
+        job_id,
+        1,
+        &result(0, 'd'),
+        "stale epoch result rejected"
+    ));
+    let mut stale_boot_res = result(0, 'd');
+    stale_boot_res["boot_id"] = json!(boot(1));
+    assert!(!gw_result_answer(
+        store,
+        node,
+        job_id,
+        3,
+        &stale_boot_res,
+        "stale boot result rejected"
+    ));
+    let cas_err = |b: &str, ep: i64| {
+        store
+            .node_gw_cas_auth(node, b, job_id, ep, false, |_| true)
+            .unwrap()
+            .answer["error"]
+            .clone()
+    };
+    assert_eq!(cas_err(&boot(1), 3), "stale_boot");
+    assert_eq!(cas_err(&boot(2), 1), "lease_fenced");
+}
+
+#[test]
+fn cross_driver_local_remote_local_transitions_and_stale_fencing() {
+    let (store, _schema, mut client) = rj_fixture("rj_xdriver");
+    let node = enroll_with(&store, "n252", 62, &agent_spec("n252"));
+    let mission = add_mission(&store, "langlogic", &json!([])).unwrap();
+    client
+        .batch_execute(&format!(
+            "insert into mission_tasks(id,mission_id,kind,agent_id,session_id,brief,state,
+                 created_by,created_at_ms,updated_at_ms)
+             values (77,{mission},'resident','agent_resident_langlogic',
+                     'session_resident_langlogic','work','delivered','human',1,1)"
+        ))
+        .unwrap();
+
+    // 1. Local Bridge execution projects herdr_local authority.
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_resident_langlogic','session_resident_langlogic',
+                'exec_local_1','bridge','l1','{"name":"execution.started","detail":{"engine":"codex"}}');"#,
+        )
+        .unwrap();
+    let (_lock, _) = store.recover_worker("orb").unwrap();
+    store
+        .record_engine_check("orb", &[ExecutionId::new("exec_local_1").unwrap()])
+        .unwrap();
+    let row = &store.fleet_board().unwrap()[0];
+    assert_eq!(row["live"], true);
+    assert_eq!(row["watched"], true);
+    assert_eq!(row["execution_id"], "exec_local_1");
+    assert_eq!(row["authority"]["driver"], "herdr_local");
+    assert_eq!(row["authority"]["node_id"], "orb");
+
+    // 2. Local ends, remote sandbox leases on n252 -> unified remote_sandbox authority.
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_resident_langlogic','session_resident_langlogic',
+                'exec_local_1','bridge','l2','{"name":"execution.ended","detail":{"cause":"stopped"}}');"#,
+        )
+        .unwrap();
+    let mut job = agent_job("agent-langlogic-77", None);
+    job.task_id = Some(77);
+    job.mission_id = Some(mission);
+    store.remote_job_enqueue(&job).unwrap();
+    assert_eq!(
+        grants(&idle_beat(&store, &node, 1)),
+        [("agent-langlogic-77".into(), 1)]
+    );
+    let row = &store.fleet_board().unwrap()[0];
+    assert_eq!(row["live"], true);
+    assert_eq!(row["watched"], true);
+    assert_eq!(row["execution_id"], "exec_agent-langlogic-77");
+    assert_eq!(
+        row["authority"],
+        json!({"driver":"remote_sandbox","node_id":node,"boot_id":boot(1),"lease_epoch":1})
+    );
+    assert_eq!(store.fleet_health().unwrap()["live"], 1);
+
+    // 3. Node restart with new boot_id fences epoch 1->2 and re-grants at epoch 3 on boot(2).
+    let restart_ans = beat_once(
+        &store,
+        &node,
+        &boot(2),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&restart_ans), [("agent-langlogic-77".into(), 3)]);
+    assert_eq!(
+        store.fleet_board().unwrap()[0]["authority"],
+        json!({"driver":"remote_sandbox","node_id":node,"boot_id":boot(2),"lease_epoch":3})
+    );
+    assert_stale_remote_fencing(&store, &node, "agent-langlogic-77");
+
+    // 4. Remote completes at valid (node, boot(2), epoch 3), then local starts again.
+    complete(&store, &node, "agent-langlogic-77", 3);
+    client
+        .batch_execute(
+            r#"select spawn_append_trusted('agent_resident_langlogic','session_resident_langlogic',
+                'exec_local_2','bridge','l3','{"name":"execution.started","detail":{"engine":"claude"}}');"#,
+        )
+        .unwrap();
+    store
+        .record_engine_check("orb", &[ExecutionId::new("exec_local_2").unwrap()])
+        .unwrap();
+    let row = &store.fleet_board().unwrap()[0];
+    assert_eq!(row["live"], true);
+    assert_eq!(row["watched"], true);
+    assert_eq!(row["execution_id"], "exec_local_2");
+    assert_eq!(row["authority"]["driver"], "herdr_local");
+    assert_eq!(row["authority"]["node_id"], "orb");
+}
+
+#[test]
+fn reboot_surviving_result_pending_completes_after_new_boot_id() {
+    let (store, _schema, _client) = rj_fixture("rj_reboot_pending");
+    let node = enroll(&store, "n252", 63, &json!({}));
+    store
+        .remote_job_enqueue(&gate_job("job-reboot-pend"))
+        .unwrap();
+    assert_eq!(
+        grants(&idle_beat(&store, &node, 1)),
+        [("job-reboot-pend".into(), 1)]
+    );
+    // Reboot to boot(2) carrying the finished job in lease_results_pending.
+    let ans = beat_once(
+        &store,
+        &node,
+        &boot(2),
+        1,
+        &beat(&[], &[("job-reboot-pend".into(), 1)], 4, 50_000),
+    );
+    assert_eq!(ans["ok"], true);
+    assert_eq!(
+        state(&store, "job-reboot-pend").state(),
+        RemoteJobState::ResultPending
+    );
+    let res = result(0, 'e');
+    assert_eq!(
+        store
+            .node_gw_result_preflight(
+                &node,
+                "job-reboot-pend",
+                1,
+                res["result_sha256"].as_str().unwrap(),
+            )
+            .unwrap(),
+        spawn_postgres::ResultPreflight::Accept
+    );
+    assert!(gw_result_answer(
+        &store,
+        &node,
+        "job-reboot-pend",
+        1,
+        &res,
+        "reboot-surviving result_pending upload must succeed"
+    ));
+    assert_eq!(
+        state(&store, "job-reboot-pend").state(),
+        RemoteJobState::Completed
     );
 }

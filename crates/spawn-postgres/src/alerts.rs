@@ -1055,6 +1055,82 @@ select jsonb_build_object(
                        '[]'::jsonb))";
 
 impl PostgresStore {
+    /// Read the Bridge queue alongside both loop frontiers. An empty queue
+    /// followed by an empty claim needs no lease scan. A later submission
+    /// advances the dispatch watermark, even across a held frontier.
+    pub fn loop_bridge_frontier(&self) -> Result<(crate::LoopWatermarks, bool), StoreError> {
+        use crate::wake::{LOOP_WATERMARKS, NEXT_LEASE};
+        let sql = format!("select w.*, ({NEXT_LEASE}) is null as empty from ({LOOP_WATERMARKS}) w");
+        let row = self.query_one_watermark(&sql, &[])?;
+        Ok((
+            crate::LoopWatermarks {
+                watermark: row.get("watermark"),
+                dispatch_watermark: row.get("dispatch_watermark"),
+                held: row.get("wm_held"),
+            },
+            row.get("empty"),
+        ))
+    }
+
+    /// Open automated continue nudges, in command order within each session.
+    pub fn dispatch_continues(
+        &self,
+        sessions: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, Vec<i64>>, StoreError> {
+        let mut grouped = std::collections::BTreeMap::<String, Vec<i64>>::new();
+        for row in self.query(
+            "select session_id, id from spawn_commands
+              where session_id = any($1) and state not in ('finished','failed','cancelled')
+                and principal <> 'human' and action ->> 'type' = 'input'
+                and lower(btrim(coalesce(action ->> 'text', ''))) = 'continue'
+              order by id",
+            &[&sessions],
+        )? {
+            grouped.entry(row.get(0)).or_default().push(row.get(1));
+        }
+        Ok(grouped)
+    }
+
+    /// Read the dispatch digest feeds, both alert sets and stall clocks
+    /// together, after any delivery/reconciliation writes.
+    pub fn dispatch_alert_inputs(
+        &self,
+        notices: &[&str],
+        operational: &[&str],
+    ) -> Result<[Value; 4], StoreError> {
+        use crate::missions::{DISPATCH_RECORDS, STALL_FACTS};
+        let open = OPEN_ROWS_OF.replace("$1", "$2");
+        let sql = format!("select ({DISPATCH_RECORDS}), ({ROWS_OF}), ({open}), ({STALL_FACTS})");
+        let row = self.query_one(&sql, &[&notices, &operational])?;
+        Ok(std::array::from_fn(|index| row.get(index)))
+    }
+
+    /// The startup mirror, stall episodes and alert ledger share its snapshot.
+    pub fn alert_startup(&self) -> Result<(Value, Value, Value), StoreError> {
+        let sql = format!("select m.*, ({TASK_STALL_SINCE}), ({ROWS}) from ({MIRROR}) m");
+        let row = self.query_one_watermark(&sql, &[])?;
+        Ok((row.get("payload"), row.get(2), row.get(3)))
+    }
+
+    /// Both inputs read after folding control records, before advancing the cursor.
+    pub fn alert_changes(&self, since_ms: i64) -> Result<(Value, Value), StoreError> {
+        let sql = format!("select ({OBSERVATIONS}), ({FAILED_COMMANDS})");
+        let row = self.query_one(&sql, &[&since_ms])?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    /// The periodic mission, gate and task readings. The caller retries
+    /// individually on failure so one unavailable feed cannot hide another.
+    pub fn alert_periodic(&self, since_ms: i64, activity: bool) -> Result<[Value; 5], StoreError> {
+        use crate::activity::TASK_ACTIVITY;
+        let sql = format!(
+            "select ({MISSION_SOURCES}), ({GATE_JOBS}), ({SOURCE_REDS}),
+            ({HOST_FAULT_STREAKS}), case when $2 then ({TASK_ACTIVITY}) else '{{}}'::jsonb end"
+        );
+        let row = self.query_one(&sql, &[&since_ms, &activity])?;
+        Ok(std::array::from_fn(|index| row.get(index)))
+    }
+
     /// Record an `alert.fired`, `alert.cleared` or `alert.updated` record
     /// (owner only). Returns the event's id; a second `fired` for a key, a
     /// `cleared` without its `fired`, a second `cleared`, and an `updated`

@@ -153,8 +153,185 @@ pub(crate) const TICK_USAGE: &str = "usage: spawn tick [--repo <bare repo>] [--r
                                      (one Bridge and Observer pass; --repo or SPAWN_GIT_REPO,\n       \
                                      --root or SPAWN_WORKSPACE_ROOT)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalBridgeMode {
+    Enabled {},
+    Disabled {},
+}
+
+impl LocalBridgeMode {
+    fn parse(flags: &Flags, setting: Option<&str>) -> Self {
+        if flags.switch("no-local-bridge") || setting == Some("0") {
+            Self::Disabled {}
+        } else {
+            Self::Enabled {}
+        }
+    }
+}
+
+/// Whether `spawn_commands` held any unfinished command when the pass frontier
+/// was read (`loop_bridge_frontier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeQueue {
+    Empty {},
+    Pending {},
+}
+
+/// Whether this loop owns a local execution runtime and terminal host, or runs
+/// purely as the control plane (`--no-local-bridge` / `SPAWN_LOCAL_BRIDGE=0`).
+enum LocalHost {
+    ControlPlane {},
+    Local {
+        /// The Bridge and the Observer, built once at the start: an outage of
+        /// the database reconnects their stores and rebuilds neither.
+        runtime: Box<crate::runtime::Runtime>,
+        /// The terminal host the recovery asks whether a native session's
+        /// terminal server lives on (an end found with it gone is a host
+        /// restart).
+        terminals: spawn_host::LocalTerminalHost,
+    },
+}
+
+impl LocalHost {
+    fn open(flags: &Flags, mode: LocalBridgeMode) -> Result<Self, String> {
+        match mode {
+            LocalBridgeMode::Enabled {} => Ok(Self::Local {
+                runtime: Box::new(runtime(flags)?),
+                terminals: crate::config::terminal_host()?,
+            }),
+            LocalBridgeMode::Disabled {} => Ok(Self::ControlPlane {}),
+        }
+    }
+
+    const fn mode(&self) -> LocalBridgeMode {
+        match self {
+            Self::ControlPlane {} => LocalBridgeMode::Disabled {},
+            Self::Local { .. } => LocalBridgeMode::Enabled {},
+        }
+    }
+
+    const fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    fn runtime_mut(&mut self) -> Option<&mut crate::runtime::Runtime> {
+        match self {
+            Self::ControlPlane {} => None,
+            Self::Local { runtime, .. } => Some(runtime),
+        }
+    }
+
+    fn bridge_ref(&self) -> Option<&spawn_core::bridge::Bridge> {
+        match self {
+            Self::ControlPlane {} => None,
+            Self::Local { runtime, .. } => Some(&runtime.bridge),
+        }
+    }
+
+    fn local_terminals(&self) -> Option<&spawn_host::LocalTerminalHost> {
+        match self {
+            Self::ControlPlane {} => None,
+            Self::Local { terminals, .. } => Some(terminals),
+        }
+    }
+
+    fn recovery_terminals(&self) -> &dyn spawn_core::port::TerminalHost {
+        match self {
+            Self::ControlPlane {} => &remote::Unavailable,
+            Self::Local { terminals, .. } => terminals,
+        }
+    }
+
+    fn start_local_services(
+        root: Option<&std::path::Path>,
+        prices: &cost::Prices,
+    ) -> Result<(), String> {
+        if let Some(root) = root {
+            let settings = crate::config::WorkspaceSettings::from_env(root)?;
+            eprintln!("spawn loop: {}", settings.said(root));
+        }
+        // What only the transcript archive holds, counted beside the passes.
+        cost::archive::start(root, prices);
+        // What this host's engines are (versions, agy's models): probed now and
+        // hourly on a thread of its own, read by delivery and
+        // `/api/capabilities` (decision C2, N5).
+        crate::serve::capabilities::start();
+        // The other Claude Code sessions on this host, counted apart from the
+        // engines' record: at start, then hourly, read only, appended bytes only.
+        cost::sessions::start(crate::config::home_dir(), root, prices);
+        Ok(())
+    }
+}
+
+// Recovery consults server() and runner(). The trait's default unknown
+// server identity and an unavailable runner prove neither a restart nor a
+// lost runner. Only execution nodes can supply that evidence.
+mod remote {
+    use spawn_core::id::{TerminalName, WorkspaceId};
+    use spawn_core::port::{Launch, TerminalError, TerminalHost};
+
+    pub(super) struct Unavailable;
+
+    fn unavailable<T>() -> Result<T, TerminalError> {
+        Err(TerminalError(
+            "no local terminal on the control plane".into(),
+        ))
+    }
+
+    impl TerminalHost for Unavailable {
+        fn start(&self, _: &Launch) -> Result<(), TerminalError> {
+            unavailable()
+        }
+        fn stage_text(
+            &self,
+            _: &TerminalName,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> Result<(), TerminalError> {
+            unavailable()
+        }
+        fn submit_staged(&self, _: &TerminalName, _: &WorkspaceId) -> Result<(), TerminalError> {
+            unavailable()
+        }
+        fn send_keys(
+            &self,
+            _: &TerminalName,
+            _: &WorkspaceId,
+            _: &[&str],
+        ) -> Result<(), TerminalError> {
+            unavailable()
+        }
+        fn is_alive(&self, _: &TerminalName, _: &WorkspaceId) -> Result<bool, TerminalError> {
+            unavailable()
+        }
+        fn capture_tail(
+            &self,
+            _: &TerminalName,
+            _: &WorkspaceId,
+            _: usize,
+        ) -> Result<String, TerminalError> {
+            unavailable()
+        }
+        fn read_from(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>, TerminalError> {
+            unavailable()
+        }
+        fn write_new(&self, _: &WorkspaceId, _: &str, _: &[u8]) -> Result<bool, TerminalError> {
+            unavailable()
+        }
+        fn terminate(&self, _: &TerminalName, _: &WorkspaceId) -> Result<(), TerminalError> {
+            unavailable()
+        }
+    }
+}
+
 /// The usage of `spawn loop`, the only copy (main's help reads it).
-pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
+pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--no-local-bridge] [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
+                                     (--no-local-bridge or SPAWN_LOCAL_BRIDGE=0: control plane only, no local terminals)\n       \
                                      (the fleet until SIGTERM, SIGINT, or main-PID SIGUSR1 epoch drain: Bridge, Observer,\n       \
                                      dispatcher and, with SPAWN_SUPERVISOR=1, the supervisor's liveness rule;\n       \
                                      send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
@@ -374,15 +551,42 @@ struct Schedule {
 }
 
 impl Schedule {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::for_fleet(
+            LocalBridgeMode::Enabled {},
+            LoopDispatch::Enabled,
+            LoopSupervision::Supervised,
+        )
+    }
+
+    /// Initialize only the steps active for this fleet's mode so disabled steps
+    /// never pin `earliest()` to `Some(0)` and busy-spin `Fleet::wait`.
+    fn for_fleet(
+        mode: LocalBridgeMode,
+        dispatch_mode: LoopDispatch,
+        supervision: LoopSupervision,
+    ) -> Self {
+        let local = || match mode {
+            LocalBridgeMode::Enabled {} => Step::new(),
+            LocalBridgeMode::Disabled {} => Step::default(),
+        };
+        let dispatch = || match dispatch_mode {
+            LoopDispatch::Enabled => Step::new(),
+            LoopDispatch::Disabled => Step::default(),
+        };
+        let alive = match supervision {
+            LoopSupervision::Supervised => Step::new(),
+            LoopSupervision::Unsupervised => Step::default(),
+        };
         Self {
-            bridge: Step::new(),
-            observer: Step::new(),
+            bridge: local(),
+            observer: local(),
             recovery: Step::new(),
-            dispatch: Step::new(),
-            automations: Step::new(),
+            dispatch: dispatch(),
+            automations: dispatch(),
             residents: Step::new(),
-            alive: Step::new(),
+            alive,
         }
     }
 
@@ -544,6 +748,7 @@ impl Pace {
 /// run on untouched, and the loop outlives the outage.
 pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     // A recovery setting out of its range runs nothing.
+    let local_mode = LocalBridgeMode::parse(flags, env_value("SPAWN_LOCAL_BRIDGE").as_deref());
     let config = crate::recover::Config::from_env()?;
     let stopping = stop_on_signal()?;
     let (bounds, mut warnings) = dispatch::Bounds::from_env();
@@ -564,10 +769,6 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         eprintln!("spawn loop warning: {warning}");
     }
     let root = workspace_root(flags).map(std::path::PathBuf::from);
-    if let Some(root) = &root {
-        let settings = crate::config::WorkspaceSettings::from_env(root)?;
-        eprintln!("spawn loop: {}", settings.said(root));
-    }
     // Price the rows the fleet's newer model names left unpriced, once at
     // start. Non-fatal: an unreachable database is retried by the cost
     // step's normal fold, and a backfill error never blocks startup.
@@ -579,15 +780,9 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         },
         Err(error) => eprintln!("spawn loop warning: cost backfill skipped: {error}"),
     }
-    // What only the transcript archive holds, counted beside the passes.
-    cost::archive::start(root.as_deref(), &prices);
-    // What this host's engines are (versions, agy's models): probed now and
-    // hourly on a thread of its own, read by delivery and
-    // `/api/capabilities` (decision C2, N5).
-    crate::serve::capabilities::start();
-    // The other Claude Code sessions on this host, counted apart from the
-    // engines' record: at start, then hourly, read only, appended bytes only.
-    cost::sessions::start(crate::config::home_dir(), root.as_deref(), &prices);
+    if matches!(local_mode, LocalBridgeMode::Enabled {}) {
+        LocalHost::start_local_services(root.as_deref(), &prices)?;
+    }
     let monitor = disk::Monitor::new(root.as_deref());
     // The housekeeping, beside the passes: nothing it waits for holds up
     // the Bridge. Started once the fleet is built, so that it is dropped
@@ -605,26 +800,28 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         alerts: Step::new(),
         interval: loop_interval(),
     };
+    let host = LocalHost::open(flags, local_mode)?;
+    let supervision = if supervised() {
+        LoopSupervision::Supervised
+    } else {
+        LoopSupervision::Unsupervised
+    };
+    let dispatch_mode = if env_value("SPAWN_DISPATCH").is_none_or(|value| value != "0") {
+        LoopDispatch::Enabled
+    } else {
+        LoopDispatch::Disabled
+    };
     let mut fleet = Fleet {
-        runtime: runtime(flags)?,
+        schedule: Schedule::for_fleet(host.mode(), dispatch_mode, supervision),
+        host,
         sessions: Sessions::Open,
         store: None,
         listener: None,
-        schedule: Schedule::new(),
-        supervision: if supervised() {
-            LoopSupervision::Supervised
-        } else {
-            LoopSupervision::Unsupervised
-        },
-        dispatch_mode: if env_value("SPAWN_DISPATCH").is_none_or(|value| value != "0") {
-            LoopDispatch::Enabled
-        } else {
-            LoopDispatch::Disabled
-        },
+        supervision,
+        dispatch_mode,
         spawn: spawn_program(),
         workspace_root: root,
         disk: monitor,
-        terminals: crate::config::terminal_host()?,
         config,
         recovery: crate::recover::Recovery::new(),
         pace: Pace::default(),
@@ -697,9 +894,9 @@ enum LoopDispatch {
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
 struct Fleet {
-    /// The Bridge and the Observer, built once at the start: an outage of
-    /// the database reconnects their stores and rebuilds neither.
-    runtime: crate::runtime::Runtime,
+    /// Local Bridge/Observer/terminals when running with a local execution host,
+    /// or `ControlPlane {}` under `--no-local-bridge` / `SPAWN_LOCAL_BRIDGE=0`.
+    host: LocalHost,
     /// Whether the runtime's sessions are usable ([`Sessions`]).
     sessions: Sessions,
     /// The store's connection, reopened after a failed pass.
@@ -712,10 +909,6 @@ struct Fleet {
     spawn: String,
     workspace_root: Option<std::path::PathBuf>,
     disk: disk::Monitor,
-    /// The terminal host the recovery asks whether a native session's
-    /// terminal server lives on (an end found with it gone is a host
-    /// restart).
-    terminals: spawn_host::LocalTerminalHost,
     /// The recovery's settings (`SPAWN_RECOVER_*`).
     config: crate::recover::Config,
     /// The recovery's own state: this loop's start, and the database outage
@@ -760,9 +953,14 @@ struct Fleet {
 impl Fleet {
     /// Reconnect lost runtime sessions, open the store if needed, and fetch
     /// both committed loop watermarks in one PostgreSQL round trip.
-    fn prepare_pass(&mut self, errors: &mut Vec<String>) -> Option<spawn_postgres::LoopWatermarks> {
-        if self.sessions == Sessions::Lost {
-            match self.runtime.reconnect() {
+    fn prepare_pass(
+        &mut self,
+        errors: &mut Vec<String>,
+    ) -> Option<(spawn_postgres::LoopWatermarks, BridgeQueue)> {
+        if self.sessions == Sessions::Lost
+            && let Some(runtime) = self.host.runtime_mut()
+        {
+            match runtime.reconnect() {
                 Ok(()) => self.sessions = Sessions::Open,
                 Err(error) => Fleet::fail(errors, "runtime", &error),
             }
@@ -779,10 +977,23 @@ impl Fleet {
         // are fetched in one PostgreSQL round trip (`loop_watermarks`).
         self.watermark_held = false;
         let open = self.store.as_ref()?;
-        match open.loop_watermarks() {
-            Ok(watermarks) => {
+        let frontier = if self.host.is_local() {
+            open.loop_bridge_frontier().map(|(wm, empty)| {
+                let queue = if empty {
+                    BridgeQueue::Empty {}
+                } else {
+                    BridgeQueue::Pending {}
+                };
+                (wm, queue)
+            })
+        } else {
+            open.loop_watermarks()
+                .map(|wm| (wm, BridgeQueue::Pending {}))
+        };
+        match frontier {
+            Ok((watermarks, queue)) => {
                 self.watermark_held = watermarks.held;
-                Some(watermarks)
+                Some((watermarks, queue))
             }
             Err(error) => {
                 Fleet::fail(errors, "watermark", &error.to_string());
@@ -807,21 +1018,25 @@ impl Fleet {
         let mut errors: Vec<String> = Vec::new();
         let watermarks = self.prepare_pass(&mut errors);
         laps.lap("open+watermark");
-        if let (Some(open), Some(watermarks)) = (self.store.clone(), watermarks) {
-            self.bridge_work(
-                &open,
-                watermarks.dispatch_watermark,
-                now,
-                (&mut warnings, &mut notes),
-                &mut errors,
-            );
-            laps.lap("bridge.work");
+        if let (Some(open), Some((watermarks, queue))) = (self.store.clone(), watermarks) {
+            if self.host.is_local() {
+                self.bridge_work(
+                    &open,
+                    (watermarks.dispatch_watermark, queue),
+                    now,
+                    (&mut warnings, &mut notes),
+                    &mut errors,
+                );
+                laps.lap("bridge.work");
+            }
             // A burst is one frontier read. Process a real change immediately,
             // while heartbeat-only wakes leave periodic work on its timer.
-            if self
-                .schedule
-                .observer
-                .runs(watermarks.dispatch_watermark, now)
+            let frontier = if self.host.is_local() {
+                &self.schedule.observer
+            } else {
+                &self.schedule.recovery
+            };
+            if frontier.runs(watermarks.dispatch_watermark, now)
                 || self.schedule.due(now)
                 || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval)
             {
@@ -838,8 +1053,10 @@ impl Fleet {
         // The screens and transcripts the Bridge reads are not announced by
         // an append: this is what keeps them on the pass interval, and what
         // keeps an engine's turn end seen as soon as it is written.
-        if self.sessions == Sessions::Open {
-            match self.runtime.bridge.poll() {
+        if self.sessions == Sessions::Open
+            && let Some(runtime) = self.host.runtime_mut()
+        {
+            match runtime.bridge.poll() {
                 Ok(report) => {
                     warnings.extend(report.warnings);
                     notes.extend(report.notes);
@@ -855,13 +1072,11 @@ impl Fleet {
         // dialog the table answers gets its keys as commands of
         // `spawn-resolve`, which the Bridge presses at its next work. It
         // never fails a pass: an error is said and tried next pass.
-        if self.resolver.runs()
+        if let Some(host) = self.host.local_terminals()
+            && self.resolver.runs()
             && let Some(open) = self.store.clone()
         {
-            let world = crate::resolve::Fleet {
-                store: &open,
-                host: &self.terminals,
-            };
+            let world = crate::resolve::Fleet { store: &open, host };
             match self.resolver.step(&world) {
                 Ok(more) => lines.extend(more),
                 Err(error) => lines.push(format!("resolve: {error}")),
@@ -891,7 +1106,7 @@ impl Fleet {
             // be reached: what the Bridge and the Observer hold stays.
             self.store = None;
             self.listener = None;
-            if paused.unreachable {
+            if paused.unreachable && self.host.is_local() {
                 self.sessions = Sessions::Lost;
             }
         }
@@ -910,18 +1125,21 @@ impl Fleet {
     fn bridge_work(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
-        watermark: i64,
+        (watermark, queue): (i64, BridgeQueue),
         now: i64,
         (warnings, notes): (&mut Vec<String>, &mut Vec<String>),
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
+        let Some(runtime) = self.host.runtime_mut() else {
+            return;
+        };
         if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
             return;
         }
         let mut final_due = None;
         for round in 0..MAX_WORK_ROUNDS {
-            let (report, more) = match self.runtime.bridge.work() {
+            let (report, more) = match runtime.bridge.work() {
                 Ok(worked) => worked,
                 Err(error) => {
                     self.sessions = self.sessions.after(&error);
@@ -931,6 +1149,12 @@ impl Fleet {
             };
             warnings.extend(report.warnings);
             notes.extend(report.notes);
+            // Never skip catch-up, even on an empty queue. Any claim,
+            // release or retry invalidates the pre-work lease snapshot.
+            if round == 0 && matches!(queue, BridgeQueue::Empty {}) && report.commands == 0 && !more
+            {
+                break;
+            }
             let lease = match open.next_lease_ms() {
                 Ok(due) => Lease::Read(due),
                 Err(error) => {
@@ -972,8 +1196,11 @@ impl Fleet {
         (lines, errors): (&mut Vec<String>, &mut Vec<String>),
         laps: &mut Laps,
     ) {
-        if self.schedule.observer.runs(dispatch_watermark, now) && self.sessions == Sessions::Open {
-            let observer = &mut self.runtime.observer;
+        if self.schedule.observer.runs(dispatch_watermark, now)
+            && self.sessions == Sessions::Open
+            && let Some(runtime) = self.host.runtime_mut()
+        {
+            let observer = &mut runtime.observer;
             match observer.tick() {
                 Ok(_) => self
                     .schedule
@@ -1183,7 +1410,7 @@ impl Fleet {
                         let world = crate::recover::World {
                             store: open,
                             work: &work,
-                            terminals: &self.terminals,
+                            terminals: self.host.recovery_terminals(),
                             monitor: &self.disk,
                             root: self.workspace_root.as_deref(),
                             config: &self.config,
@@ -1265,7 +1492,10 @@ impl Fleet {
                 }
             }
         }
-        let bridge = (self.sessions == Sessions::Open).then_some(&self.runtime.bridge);
+        let bridge = self
+            .host
+            .bridge_ref()
+            .filter(|_| self.sessions == Sessions::Open);
         match wait_unless_stopped(self.listener.as_mut(), bridge, pause, stopping) {
             Waited::Stopped => true,
             Waited::Notified | Waited::FilesChanged | Waited::TimedOut => false,
@@ -2801,22 +3031,33 @@ mod tests {
 
     /// A loop over `runtime` as `resident_loop` makes it, with the default
     /// settings, its workspace root `root`, and no dispatching.
-    fn fleet_over(runtime: crate::runtime::Runtime, root: &std::path::Path) -> super::Fleet {
+    fn fleet_over(
+        runtime: impl Into<Option<crate::runtime::Runtime>>,
+        root: &std::path::Path,
+    ) -> super::Fleet {
         let (bounds, _) = super::dispatch::Bounds::from_env();
         let (waits, _) = crate::deliver::Waits::from_env();
         let (approve, _) = crate::resolve::Mode::from_env();
+        let host = match runtime.into() {
+            Some(runtime) => super::LocalHost::Local {
+                runtime: Box::new(runtime),
+                terminals: test_terminal_host(),
+            },
+            None => super::LocalHost::ControlPlane {},
+        };
+        let supervision = super::LoopSupervision::Unsupervised;
+        let dispatch_mode = super::LoopDispatch::Disabled;
         super::Fleet {
-            runtime,
+            schedule: Schedule::for_fleet(host.mode(), dispatch_mode, supervision),
+            host,
             sessions: super::Sessions::Open,
             store: None,
             listener: None,
-            schedule: Schedule::new(),
-            supervision: super::LoopSupervision::Unsupervised,
-            dispatch_mode: super::LoopDispatch::Disabled,
+            supervision,
+            dispatch_mode,
             spawn: "spawn".to_string(),
             workspace_root: Some(root.to_path_buf()),
             disk: super::disk::Monitor::new(Some(root)),
-            terminals: test_terminal_host(),
             config: crate::recover::Config::from_env().expect("recover config"),
             recovery: crate::recover::Recovery::new(),
             pace: Pace::default(),
@@ -2832,6 +3073,55 @@ mod tests {
             dead_letter_mark: None,
             resolver: crate::resolve::Resolver::new(approve),
         }
+    }
+
+    #[test]
+    fn local_bridge_is_opt_out() {
+        use super::Flags;
+        use super::LocalBridgeMode::{self, Disabled, Enabled};
+        let flags = Flags::default();
+        assert_eq!(LocalBridgeMode::parse(&flags, None), Enabled {});
+        assert_eq!(LocalBridgeMode::parse(&flags, Some("0")), Disabled {});
+        let flags = Flags::parse_with_switches(&["--no-local-bridge".into()], &["no-local-bridge"])
+            .unwrap();
+        assert_eq!(LocalBridgeMode::parse(&flags, Some("1")), Disabled {});
+    }
+
+    #[test]
+    fn control_plane_runs_without_a_local_host() {
+        let schema = spawn_postgres::testing::TestSchema::new("loop_control");
+        let mut fleet = fleet_over(None, std::path::Path::new("/tmp"));
+        fleet.workspace_root = None;
+        fleet.store = Some(Arc::new(schema.store()));
+        fleet.dispatch_mode = super::LoopDispatch::Enabled;
+        fleet.supervision = super::LoopSupervision::Supervised;
+        fleet.schedule =
+            Schedule::for_fleet(fleet.host.mode(), fleet.dispatch_mode, fleet.supervision);
+        fleet.pass().unwrap();
+        assert!(fleet.store.is_some() && !fleet.host.is_local());
+        let schedule = &fleet.schedule;
+        assert_eq!(schedule.bridge.mark(), None);
+        assert_eq!(schedule.observer.mark(), None);
+        assert_eq!(
+            schedule.earliest(),
+            None,
+            "disabled local bridge/observer must not pin earliest() to Some(0)"
+        );
+        assert!(!schedule.due(super::now_ms()));
+        assert!(fleet.node_undegrade_at.is_some() && fleet.dead_letter_mark.is_some());
+        for step in [
+            &schedule.recovery,
+            &schedule.dispatch,
+            &schedule.automations,
+            &schedule.residents,
+            &schedule.alive,
+        ] {
+            assert!(step.mark().is_some());
+        }
+        // A second pass with an unchanged watermark stays idle without error.
+        fleet.pass().unwrap();
+        assert_eq!(fleet.schedule.bridge.mark(), None);
+        assert_eq!(fleet.schedule.observer.mark(), None);
     }
 
     /// Review R1 of PR #356: a Bridge step that could not reach the database
@@ -2871,7 +3161,7 @@ mod tests {
         // A step that never ran runs whatever the watermark.
         fleet.bridge_work(
             &store,
-            0,
+            (0, super::BridgeQueue::Pending {}),
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
@@ -2967,7 +3257,7 @@ mod tests {
         let before = store.watermark().expect("watermark");
         fleet.bridge_work(
             &store,
-            before,
+            (before, super::BridgeQueue::Pending {}),
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
@@ -3049,7 +3339,7 @@ mod tests {
         );
         fleet.bridge_work(
             &store,
-            status.watermark,
+            (status.watermark, super::BridgeQueue::Pending {}),
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
@@ -3094,5 +3384,37 @@ mod tests {
         let ok = spawn_host::HerdrCoreHost::on_session("spawn-hc", "spawn-loop-test", hostile_env)
             .expect("short runtime_base overrides hostile ambient runtime paths");
         assert_eq!(ok.session(), "spawn-loop-test");
+    }
+    #[test]
+    fn bridge_work_skips_lease_scan_on_empty_queue() {
+        let schema = spawn_postgres::testing::TestSchema::new("loop_empty_bridge");
+        let store = Arc::new(schema.store());
+        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let bridge = Bridge::new(
+            store.clone(),
+            store.clone(),
+            memory.clone(),
+            memory,
+            BridgeConfig::new("spawn-loop-empty"),
+        );
+        let observer = spawn_core::observe::Observer::new(store.clone());
+        let runtime =
+            crate::runtime::Runtime::recovered(bridge, observer, store.clone()).expect("start");
+        let mut fleet = fleet_over(runtime, std::path::Path::new("/tmp"));
+        let (watermarks, empty) = store.loop_bridge_frontier().expect("frontier");
+        assert!(empty, "fresh schema has no unfinished commands");
+        let mut errors = Vec::new();
+        fleet.bridge_work(
+            &store,
+            (watermarks.dispatch_watermark, super::BridgeQueue::Empty {}),
+            super::now_ms(),
+            (&mut Vec::new(), &mut Vec::new()),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            fleet.schedule.bridge.mark(),
+            Some(watermarks.dispatch_watermark)
+        );
     }
 }

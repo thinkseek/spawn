@@ -133,10 +133,14 @@ pub(crate) fn tick(
     now_ms: i64,
 ) -> Result<(Vec<String>, Option<i64>), String> {
     let mut lines = Vec::new();
-    let mut automations = store
-        .list_automations(None)
-        .map_err(|error| error.to_string())?;
-    if reconcile_running_tasks(store, &automations, now_ms, &mut lines)? {
+    let snapshot = store.automation_tick().map_err(|error| error.to_string())?;
+    let mut automations = snapshot.automations;
+    if automations.is_empty() {
+        return Ok((lines, None));
+    }
+    let mut changed =
+        reconcile_running_tasks(store, &automations, snapshot.running, now_ms, &mut lines)?;
+    if changed {
         automations = store
             .list_automations(None)
             .map_err(|error| error.to_string())?;
@@ -147,32 +151,31 @@ pub(crate) fn tick(
         }
         match &auto.trigger_spec {
             TriggerSpec::Schedule { .. } | TriggerSpec::Interval { .. } => {
-                tick_scheduled(store, auto, now_ms, &mut lines)?;
+                changed |= tick_scheduled(store, auto, now_ms, &mut lines)?;
             }
             TriggerSpec::LongRunning { .. } => {
-                tick_long_running(store, auto, now_ms, &mut lines)?;
+                changed |= tick_long_running(store, auto, now_ms, &mut lines)?;
             }
             TriggerSpec::Event { .. } => {}
         }
     }
-    let next_due = store
-        .automation_next_due_ms()
-        .map_err(|error| error.to_string())?;
+    let next_due = if changed {
+        store
+            .automation_next_due_ms()
+            .map_err(|error| error.to_string())?
+    } else {
+        snapshot.next_due_ms
+    };
     Ok((lines, next_due))
 }
 
 fn reconcile_running_tasks(
     store: &PostgresStore,
     autos: &[AutomationRecord],
+    running: Vec<(AutomationRunRecord, Option<String>)>,
     now_ms: i64,
     lines: &mut Vec<String>,
 ) -> Result<bool, String> {
-    let running = store
-        .running_runs_with_task_state()
-        .map_err(|error| error.to_string())?;
-    if running.is_empty() {
-        return Ok(false);
-    }
     let mut reconciled = false;
     for (run, task_state) in running {
         let Some(state) = task_state.as_deref() else {
@@ -237,7 +240,7 @@ fn tick_scheduled(
     auto: &AutomationRecord,
     now_ms: i64,
     lines: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let watermark = auto.last_slot_ms.unwrap_or(auto.started_at_ms);
     let eval = match &auto.trigger_spec {
         TriggerSpec::Schedule {
@@ -268,7 +271,7 @@ fn tick_scheduled(
             *misfire,
             DEFAULT_ON_TIME_GRACE_MS,
         )?,
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     if eval.to_fire.is_empty() {
         if !eval.skipped_slots.is_empty() || eval.next_due_ms != auto.next_due_ms {
@@ -289,8 +292,9 @@ fn tick_scheduled(
                     auto.misfire_policy.as_str()
                 ));
             }
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     let slot = &eval.to_fire[0];
     let dedup_key = schedule_dedup_key(auto.id, &slot.slot_key);
@@ -325,7 +329,7 @@ fn tick_scheduled(
             auto.id, slot.slot_key, run_id, task_id
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn tick_long_running(
@@ -333,9 +337,9 @@ fn tick_long_running(
     auto: &AutomationRecord,
     now_ms: i64,
     lines: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let TriggerSpec::LongRunning { limits } = &auto.trigger_spec else {
-        return Ok(());
+        return Ok(false);
     };
     if let Some(stop_reason) = evaluate_long_run_guardrails(
         limits,
@@ -354,12 +358,12 @@ fn tick_long_running(
                 stop_reason.as_str()
             ));
         }
-        return Ok(());
+        return Ok(true);
     }
     if let Some(due) = auto.next_due_ms
         && now_ms < due
     {
-        return Ok(());
+        return Ok(false);
     }
     let next_round = auto.rounds_completed.saturating_add(1);
     let dedup_key = long_run_dedup_key(auto.id, next_round);
@@ -395,7 +399,7 @@ fn tick_long_running(
             auto.id, next_round, run_id, task_id
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Ingest an event trigger, deduplicating strictly by `(source, event_id)` and

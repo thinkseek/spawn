@@ -292,7 +292,7 @@ const COMMANDS: &[Command] = &[
         usage: &[loops::LOOP_USAGE],
         run: |rest| {
             long_lived();
-            loops::resident_loop(&Flags::parse(rest)?)
+            loops::resident_loop(&Flags::parse_with_switches(rest, &["no-local-bridge"])?)
         },
     },
     Command {
