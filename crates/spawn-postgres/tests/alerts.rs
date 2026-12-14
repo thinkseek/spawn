@@ -463,3 +463,54 @@ fn alert_readings_batched_sql_and_stale_source_reds_cleanup_contract() {
         1
     );
 }
+
+#[test]
+fn alerts_and_active_alerts_bind_bigint_since_ms() {
+    let (store, _schema) = store("alerts_bigint_param");
+    store.alert_record(&fired("open:1", false)).unwrap();
+    store.alert_record(&fired("notice:1", true)).unwrap();
+    store.alert_record(&fired("cleared:1", false)).unwrap();
+    store.alert_record(&cleared("cleared:1")).unwrap();
+
+    let keys = |rows: Value| -> Vec<String> {
+        let mut out: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Zero window returns all active (open + notice) for active_alerts, and all rows for alerts.
+    assert_eq!(
+        keys(store.active_alerts(0).unwrap()),
+        vec!["notice:1", "open:1"]
+    );
+    assert_eq!(
+        keys(store.alerts(0).unwrap()),
+        vec!["cleared:1", "notice:1", "open:1"]
+    );
+
+    // Explicit epoch-ms i64 (> i32::MAX) must bind as bigint in both queries (never int4).
+    let epoch_since_ms: i64 = 1_797_246_000_000;
+    assert!(
+        keys(store.active_alerts(epoch_since_ms).unwrap())
+            .iter()
+            .any(|k| k == "open:1")
+    );
+    assert!(
+        keys(store.alerts(epoch_since_ms).unwrap())
+            .iter()
+            .any(|k| k == "open:1")
+    );
+
+    // A future bigint cutoff keeps only open alerts in both queries.
+    let future_ms = store.now_ms().unwrap().max(epoch_since_ms) + 60_000;
+    assert_eq!(
+        keys(store.active_alerts(future_ms).unwrap()),
+        vec!["open:1"]
+    );
+    assert_eq!(keys(store.alerts(future_ms).unwrap()), vec!["open:1"]);
+}
