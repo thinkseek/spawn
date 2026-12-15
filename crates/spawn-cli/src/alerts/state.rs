@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::settings::Settings;
-use super::{archives, guardrails, server_errors};
+use super::{guardrails, server_errors, storage_rules};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event {
@@ -340,7 +340,7 @@ pub(crate) struct Monitor {
     pub(super) stuck_judged: BTreeMap<String, Option<i64>>,
     pub(super) archives_after: i64,
     pub(super) archives_due: bool,
-    pub(super) archive_occurrences: BTreeMap<(String, String), archives::Occurrence>,
+    pub(super) archive_occurrences: BTreeMap<(String, String), storage_rules::Occurrence>,
     pub(super) delivered_silence_due_ms: Option<i64>,
     pub(super) server_episodes: BTreeMap<String, server_errors::ServerEpisode>,
     pub(super) server_error_watch: server_errors::SpoolWatch,

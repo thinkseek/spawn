@@ -9,7 +9,7 @@ use spawn_postgres::PostgresStore;
 use super::notices;
 use super::settings::Settings;
 use super::step::BATCH;
-use super::time::{parse_span, time_text};
+use super::util::{parse_span, time_text};
 use crate::config::open_store;
 
 pub(crate) const USAGE: &str = "usage: spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       spawn alerts --follow [--json] [--since <event id>]";

@@ -1,0 +1,695 @@
+#![cfg(test)]
+#![allow(clippy::disallowed_methods)]
+use super::cli::judge_each;
+use super::cli::{line, window_ms};
+use super::host::{Crossing, crossing};
+use super::server_errors::{episode_key, parse_episode_key};
+use super::sources::host_sources;
+use super::state::Row;
+use super::storage_rules::crash_stamp;
+use super::storage_rules::{ratio_of, size_text};
+use super::util::scrub_value;
+use super::util::{civil, days_from_civil, parse_span};
+use super::{Dispatch, Event, Monitor, Settings, TMPFS_MAGIC, fs_type, scrub, time_text};
+use serde_json::{Value, json};
+use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, SessionSeq, Source};
+use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
+use spawn_core::observation::{Confidence, Observation, SemanticState};
+use spawn_core::port::EventLog;
+use spawn_core::server_error::{ServerErrorRecord, Service, Spool};
+use spawn_postgres::PostgresStore;
+use std::path::PathBuf;
+
+fn settings() -> Settings {
+    Settings {
+        check_ms: 30_000,
+        undelivered_ms: 300_000,
+        admission_ms: 600_000,
+        judge_down_ms: 900_000,
+        message_taken_ms: 120_000,
+        dump_max_age_ms: 7_200_000,
+        bundle_max_age_ms: 93_600_000,
+        memory_low_mb: 4096,
+        memory_ok_mb: 8192,
+        load_high_permille: 900,
+        load_ok_permille: 750,
+        tmpfs_path: PathBuf::from("/tmp"),
+        tmpfs_high_mb: 8000,
+        tmpfs_ok_mb: 6000,
+        disk_root: None,
+        disk_low_gb: 0,
+        disk_ok_gb: 45,
+        quiet_ms: 900_000,
+        integrator_down_ms: 300_000,
+        controller_behind_ms: 1_800_000,
+        mission_idle_ms: 900_000,
+        owner_request_ms: 3_600_000,
+        unverified_ms: 86_400_000,
+        window_ms: 86_400_000,
+        test_log: None,
+        live_log: None,
+        database_ms: 600_000,
+        database_floor_mb: 1024,
+        database_ratio: 10,
+        test_databases: Vec::new(),
+        guardrail_ms: 300_000,
+        guardrail_raise_ms: 7_200_000,
+        guardrail_clear_ms: 3_600_000,
+        stuck_idle_dwell_ms: 60_000,
+        stuck_quiet_dwell_ms: 180_000,
+        task_stalled_ms: 1_200_000,
+        revise_stall_ms: 3_600_000,
+        reported_stall_ms: 7_800_000,
+        server_error_quiet_ms: 1_800_000,
+        server_error_log: None,
+        host_fault_streak: super::settings::DEFAULT_HOST_FAULT_STREAK,
+    }
+}
+
+fn monitor() -> Monitor {
+    Monitor::with(settings())
+}
+
+fn decided(monitor: &Monitor, events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| match event {
+            Event::Fire { .. } => !monitor.known.contains_key(event.key()),
+            Event::Clear { key, evidence } => monitor.clears(key, evidence, i64::MAX),
+            Event::Update { key, .. } => monitor.is_open(key),
+        })
+        .collect()
+}
+
+fn commit(monitor: &mut Monitor, events: &[Event]) {
+    for event in events {
+        match event {
+            Event::Fire {
+                key,
+                kind,
+                subject,
+                evidence,
+                ..
+            } => {
+                monitor.known.insert(
+                    key.clone(),
+                    Row {
+                        kind: (*kind).to_string(),
+                        subject: subject.clone(),
+                        state: "open".to_string(),
+                        evidence: evidence.clone(),
+                        fired_event_id: 1,
+                        fired_at_ms: 0,
+                    },
+                );
+            }
+            Event::Clear { key, .. } => {
+                if let Some(row) = monitor.known.get_mut(key) {
+                    row.state = "cleared".to_string();
+                }
+            }
+            Event::Update { key, evidence, .. } => {
+                if let Some(row) = monitor.known.get_mut(key) {
+                    row.evidence = evidence.clone();
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn feed(monitor: &mut Monitor, event_id: i64, at_ms: i64, record: Value) -> Vec<Event> {
+    let mut out = Vec::new();
+    monitor.feed(event_id, at_ms, &record, &mut out);
+    out
+}
+
+fn fires(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Fire { key, .. } => Some(key.as_str()),
+            Event::Clear { .. } | Event::Update { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn alerts_cli_time_scrub_host_and_task_notice_contract() {
+    let words = |xs: &[&str]| xs.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        super::cli::VERDICTS,
+        ["right", "false", "stale", "duplicate"]
+    );
+    for v in super::cli::VERDICTS {
+        assert_eq!(
+            super::cli::judge_arguments(&words(&["judge", "k1", "k2", v])),
+            Ok((words(&["k1", "k2"]), v.to_string()))
+        );
+    }
+    assert!(super::cli::judge_arguments(&words(&["judge", "k1", "nope"])).is_err());
+
+    assert_eq!(parse_span("24h"), Some(86_400_000));
+    assert_eq!(window_ms(None), Ok(86_400_000));
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+    assert!(!time_text(0).is_empty());
+    assert!(
+        crash_stamp(
+            "2026-01-02 03:04:05.678 UTC [1] LOG:  server process was terminated by signal 9",
+            0
+        )
+        .is_some()
+    );
+    assert!(!scrub("postgres://u:secretpw@host/db").contains("secretpw"));
+    let scrubbed = scrub_value(&json!({"url": "postgres://u:secretpw@host/db"}));
+    assert!(!scrubbed["url"].as_str().unwrap().contains("secretpw"));
+    assert_eq!(crossing(false, 950, 900, 750, false), Crossing::Fire);
+    assert_eq!(crossing(true, 700, 900, 750, false), Crossing::Clear);
+    assert_eq!(crossing(true, 800, 900, 750, false), Crossing::Nothing);
+    assert!(fs_type(std::path::Path::new("/tmp")).is_ok());
+    assert_ne!(TMPFS_MAGIC, 0);
+    let _ = line(
+        &json!({"key": "k", "kind": "memory_low", "state": "open", "subject": "host", "text": "low", "fired_at_ms": 0}),
+    );
+    let srcs =
+        host_sources(&json!([{"mission": 1, "sources": ["/srv/a.git", "https://ex/a.git"]}]));
+    assert_eq!(srcs.len(), 1);
+    let _ = Dispatch::default();
+
+    let mut m = monitor();
+    let e1 = feed(
+        &mut m,
+        10,
+        1_000,
+        json!({"type": "task.assigned", "id": 5, "mission_id": 1, "agent_id": "a"}),
+    );
+    let e2 = feed(
+        &mut m,
+        11,
+        2_000,
+        json!({"type": "task.delivered", "id": 5}),
+    );
+    let e3 = feed(
+        &mut m,
+        12,
+        3_000,
+        json!({"type": "task.delivered", "id": 5}),
+    );
+    assert!(fires(&e1).contains(&"task_state:5:10"));
+    assert!(fires(&e2).contains(&"task_state:5:11"));
+    assert!(fires(&e3).is_empty());
+}
+
+#[test]
+fn archive_failed_fires_clears_and_recurs_contract() {
+    let mut m = monitor();
+    let mut run = |rows: serde_json::Value| -> Vec<Event> {
+        let mut recorded = Vec::new();
+        let mut lines = Vec::new();
+        m.archives_read(Ok(rows), &mut lines, |mon, evs, _| {
+            let evs = decided(mon, evs);
+            commit(mon, &evs);
+            recorded.extend(evs);
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+        recorded
+    };
+    let ev1 = run(
+        json!([{"event_id": 1, "name": "archive.failed", "agent_id": "a", "session_id": "s", "at_ms": 1000, "native": "n1", "reason": "disk full"}]),
+    );
+    assert_eq!(fires(&ev1), ["archive_failed:a:n1:1"]);
+    let ev2 = run(
+        json!([{"event_id": 2, "name": "archive.resumed", "agent_id": "a", "session_id": "s", "at_ms": 2000, "native": "n1", "reason": null}]),
+    );
+    assert!(
+        ev2.iter()
+            .any(|e| matches!(e, Event::Clear { key, .. } if key == "archive_failed:a:n1:1"))
+    );
+    let ev3 = run(
+        json!([{"event_id": 3, "name": "archive.failed", "agent_id": "a", "session_id": "s", "at_ms": 3000, "native": "n1", "reason": "again"}]),
+    );
+    assert_eq!(fires(&ev3), ["archive_failed:a:n1:3"]);
+}
+
+const MB: u64 = 1024 * 1024;
+
+#[test]
+fn database_size_floor_ratio_and_clear_contract() {
+    assert_eq!(ratio_of(2048 * MB, 100 * MB), Some(20.5));
+    assert_eq!(size_text(2048 * MB), "2.0 GB");
+    assert_eq!(size_text(512 * MB), "512.0 MB");
+    let mut m = monitor();
+    let check = |mon: &super::Monitor, live: serde_json::Value| {
+        let (mut out, mut lines) = (Vec::new(), Vec::new());
+        mon.database_events(1000, Ok(live), &[], &mut out, &mut lines);
+        decided(mon, out)
+    };
+    // Under floor -> nothing; over floor & ratio -> fires; back under -> clears.
+    assert!(
+        check(
+            &m,
+            json!({"name": "spawn", "bytes": 512 * MB, "schemas": 0, "log_bytes": MB, "tables": []})
+        )
+        .is_empty()
+    );
+    let fired = check(
+        &m,
+        json!({"name": "spawn", "bytes": 2048 * MB, "schemas": 0, "log_bytes": 100 * MB, "tables": []}),
+    );
+    assert_eq!(fires(&fired).len(), 1);
+    commit(&mut m, &fired);
+    let cleared = check(
+        &m,
+        json!({"name": "spawn", "bytes": 2048 * MB, "schemas": 0, "log_bytes": 500 * MB, "tables": []}),
+    );
+    assert!(cleared.iter().any(|e| matches!(e, Event::Clear { .. })));
+}
+
+#[test]
+fn backup_drilled_controllers_routes_fires_and_clears_contract() {
+    let mut m = monitor();
+    let red = feed(
+        &mut m,
+        101,
+        1_000,
+        json!({"type": "backup.drilled.controllers", "ok": false, "controller": "spawn",
+               "failure_category": "missing_commit", "reason": "commit absent"}),
+    );
+    let red = decided(&m, red);
+    assert_eq!(fires(&red), ["drill_failed:101"]);
+    commit(&mut m, &red);
+
+    let green = feed(
+        &mut m,
+        102,
+        2_000,
+        json!({"type": "backup.drilled.controllers", "ok": true, "controller": "spawn"}),
+    );
+    let green = decided(&m, green);
+    assert!(
+        green
+            .iter()
+            .any(|e| matches!(e, Event::Clear { key, .. } if key == "drill_failed:101"))
+    );
+}
+
+const HOUR: i64 = 3_600_000;
+
+fn in_schema(name: &str, case: impl FnOnce(&PostgresStore, &mut postgres::Client)) {
+    let schema = spawn_postgres::testing::TestSchema::new(name);
+    let store = schema.store();
+    let mut client = spawn_postgres::testing::common::admin(&schema);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        case(&store, &mut client);
+    }));
+    drop(client);
+    drop(store);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn record(client: &mut postgres::Client, hours: i64, rec: &Value, same_xid: bool) -> (i64, i64) {
+    let row = client
+        .query_one(
+            "with ins as (
+                 insert into spawn_events (agent_id, session_id, execution_id, source,
+                                            source_event_id, kind, session_seq, recorded_at_ms,
+                                            commit_xid)
+                 select 'agent_control', 'session_control', null, 'control', null,
+                        jsonb_build_object('name', 'control.recorded',
+                                           'detail', jsonb_build_object('record', $1::jsonb)),
+                        coalesce((select max(session_seq) from spawn_events
+                                   where session_id = 'session_control'), 0) + 1,
+                        spawn_now_ms() - $2::bigint,
+                        case when $3::bool
+                             then (select commit_xid from spawn_events
+                                    order by id desc limit 1)
+                             else pg_current_xact_id() end
+                 returning id, commit_xid
+             )
+             select id, commit_xid::text::bigint from ins",
+            &[&rec, &(hours * HOUR), &same_xid],
+        )
+        .expect("control record");
+    (row.get(0), row.get(1))
+}
+
+#[test]
+fn startup_history_replay_pages_past_first_slice_contract() {
+    in_schema("alerts_hist_page", |store, client| {
+        for i in 1..=5_i64 {
+            record(
+                client,
+                6 - i,
+                &json!({
+                    "type": "backup.drilled.controllers",
+                    "ok": i == 5,
+                    "controller": "spawn",
+                    "reason": if i == 5 { "ok" } else { "fail" },
+                    "failure_category": "missing_commit"
+                }),
+                i == 3,
+            );
+        }
+        let mut m = Monitor::with(settings());
+        let mut lines = Vec::new();
+        m.start_with_history_page(store, &mut lines, 2).unwrap();
+        let rows = store.alert_rows().unwrap();
+        assert!(
+            rows["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["state"] != "open"),
+            "paged replay must reach the final green drill: {rows}"
+        );
+    });
+}
+
+#[test]
+fn host_fault_streak_threshold_update_and_clear_contract() {
+    let mut m = Monitor::with(settings());
+    let mut run = |rows: serde_json::Value| -> Vec<Event> {
+        let mut out = Vec::new();
+        m.host_fault_streaks(10_000, &rows, &mut out);
+        let evs = decided(&m, out);
+        commit(&mut m, &evs);
+        evs
+    };
+    let row = |count: i64| {
+        json!({"streaks": [{"mission": 7, "start_event": 50, "latest_event": 50 + count,
+        "count": count, "main_red_count": count, "first_at_ms": 1_000, "last_at_ms": 9_000, "task": 11}]})
+    };
+    assert!(run(row(2)).is_empty(), "below threshold");
+    let e1 = run(row(5));
+    assert!(
+        e1.iter()
+            .any(|e| matches!(e, Event::Fire { kind, .. } if *kind == "host_fault_streak"))
+    );
+    let e2 = run(row(8));
+    assert!(e2.iter().any(|e| matches!(e, Event::Update { .. })));
+    let e3 = run(json!({"streaks": []}));
+    assert!(e3.iter().any(|e| matches!(e, Event::Clear { .. })));
+}
+
+#[test]
+fn monitor_restart_rebuilds_open_alerts_and_clears_on_recovery_contract() {
+    in_schema("alerts_restart_s36b", |store, client| {
+        let source = "/live/missions/spawn.git";
+        let commit = "a".repeat(40);
+        let req_id = record(
+            client,
+            2,
+            &json!({
+                "type": "source.push_requested",
+                "source": source,
+                "commit": commit,
+                "ref": format!("refs/spawn-owner/{commit}")
+            }),
+            false,
+        )
+        .0;
+
+        let mut m1 = Monitor::with(settings());
+        m1.check(store).unwrap();
+        assert_eq!(
+            store
+                .open_alert_rows_of(&["owner_request_waiting"])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut m2 = Monitor::with(settings());
+        m2.check(store).unwrap();
+        assert_eq!(
+            store
+                .open_alert_rows_of(&["owner_request_waiting"])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        record(
+            client,
+            0,
+            &json!({
+                "type": "source.moved",
+                "source": source,
+                "from": "0".repeat(40),
+                "to": commit,
+                "request": req_id,
+                "by": "human"
+            }),
+            false,
+        );
+        let mut m3 = Monitor::with(settings());
+        m3.check(store).unwrap();
+        assert!(
+            store
+                .open_alert_rows_of(&["owner_request_waiting"])
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn server_error_episode_key_fire_update_and_quiet_clear_contract() {
+    let fp = "0123456789abcdef";
+    let key = episode_key(Service::SpawnServe, fp, 1_000);
+    assert_eq!(key, "server_error:serve:0123456789abcdef:1000");
+    assert!(parse_episode_key(&key).is_some());
+    assert!(parse_episode_key("server_error:serve:0123456789abcdef").is_some());
+
+    let path = std::env::temp_dir().join(format!("se-s36b-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let spool = Spool::new(path.clone());
+    let mk = |at_ms: i64| ServerErrorRecord {
+        service: Service::SpawnServe,
+        route: "/api/home".into(),
+        status: 500,
+        fingerprint: fp.into(),
+        summary: "boom".into(),
+        at_ms,
+        build_sha: None,
+    };
+    spool.append(&mk(1_000)).unwrap();
+
+    let mut cfg = settings();
+    cfg.server_error_log = Some(path.clone());
+    let mut m = Monitor::with(cfg);
+    let mut run = |now: i64| -> Vec<Event> {
+        let (mut out, mut lines) = (Vec::new(), Vec::new());
+        m.read_server_errors(now, &mut out, &mut lines);
+        let evs = decided(&m, out);
+        commit(&mut m, &evs);
+        evs
+    };
+    assert_eq!(fires(&run(2_000)), [key.as_str()]);
+    spool.append(&mk(3_000)).unwrap();
+    assert!(run(4_000).iter().any(|e| matches!(e, Event::Update { .. })));
+    assert!(
+        run(3_000 + 1_800_000)
+            .iter()
+            .any(|e| matches!(e, Event::Clear { .. }))
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+}
+
+#[test]
+fn source_main_red_fire_update_and_clear_contract() {
+    let mut m = Monitor::with(settings());
+    let mut run = |now: i64, val: serde_json::Value| -> Vec<Event> {
+        let mut out = Vec::new();
+        m.source_reds(now, &val, &mut out);
+        let evs = decided(&m, out);
+        commit(&mut m, &evs);
+        evs
+    };
+    let row = |cnt: i64| {
+        json!({"reds": [{
+            "source": "/data01/spawn", "event": 42, "main": "a".repeat(40),
+            "scenario": "check-tests.sh", "since_ms": 1_000, "red_ms": 2_000, "probed_ms": 3_000,
+            "failure_count": cnt, "failure_names": ["t1"], "failure_classes": ["ClassA"],
+            "tasks": [{"id": 3}], "missions": [3]
+        }]})
+    };
+    assert!(
+        run(5_000, row(2))
+            .iter()
+            .any(|e| matches!(e, Event::Fire { kind, .. } if *kind == "source_main_red"))
+    );
+    assert!(
+        run(6_000, row(5))
+            .iter()
+            .any(|e| matches!(e, Event::Update { .. }))
+    );
+    assert!(
+        run(7_000, json!({"reds": []}))
+            .iter()
+            .any(|e| matches!(e, Event::Clear { .. }))
+    );
+}
+
+const T0: i64 = 1_760_000_000_000;
+
+#[test]
+fn task_revise_and_gate_wait_stalls_fire_and_clear_contract() {
+    let mut m = Monitor::with(Settings {
+        revise_stall_ms: 10_000,
+        reported_stall_ms: 10_000,
+        ..settings()
+    });
+    let check = |mon: &mut Monitor, now: i64| -> Vec<Event> {
+        let mut out = Vec::new();
+        mon.task_stall_bounds(now, &mut out);
+        let evs = decided(mon, out);
+        commit(mon, &evs);
+        evs
+    };
+    feed(
+        &mut m,
+        1,
+        T0,
+        json!({"type": "task.assigned", "id": 1, "mission_id": 4, "agent_id": "a", "objective": null}),
+    );
+    feed(
+        &mut m,
+        2,
+        T0 + 1_000,
+        json!({"type": "task.delivered", "id": 1}),
+    );
+    feed(
+        &mut m,
+        3,
+        T0 + 2_000,
+        json!({"type": "task.reported", "id": 1}),
+    );
+    assert!(check(&mut m, T0 + 5_000).is_empty());
+    let gate_fire = check(&mut m, T0 + 15_000);
+    assert!(
+        fires(&gate_fire)
+            .iter()
+            .any(|k| k.starts_with("task_gate_wait_stalled:1:"))
+    );
+
+    let raw_rej = feed(
+        &mut m,
+        4,
+        T0 + 16_000,
+        json!({"type": "task.gated", "id": 1, "revision": 0, "verdict": "rejected"}),
+    );
+    let rej = decided(&m, raw_rej);
+    commit(&mut m, &rej);
+    let after_rej = check(&mut m, T0 + 17_000);
+    assert!(rej.iter().chain(&after_rej).any(
+        |e| matches!(e, Event::Clear { key, .. } if key.starts_with("task_gate_wait_stalled:1:"))
+    ));
+    let rev_fire = check(&mut m, T0 + 30_000);
+    assert!(
+        fires(&rev_fire)
+            .iter()
+            .any(|k| k.starts_with("task_revise_stalled:1:"))
+    );
+}
+
+#[test]
+fn alerts_judge_each_and_batched_sql_start_step_through_postgres_contract() {
+    let schema = spawn_postgres::testing::TestSchema::new("alerts_store_s36b");
+    let store = schema.store();
+
+    for key in ["k:1", "k:2"] {
+        store
+            .alert_record(&json!({
+                "type": "alert.fired", "key": key, "kind": "memory_low",
+                "subject": "host", "evidence": {}, "text": "t", "notice": false,
+            }))
+            .unwrap();
+    }
+    let keys = |xs: &[&str]| xs.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let mut said = Vec::new();
+    assert_eq!(
+        judge_each(
+            &store,
+            &keys(&["k:1", "missing:key", "k:2"]),
+            "stale",
+            &mut |l| said.push(l)
+        ),
+        1
+    );
+    assert!(said[0].is_ok() && said[1].is_err() && said[2].is_ok());
+
+    // Wave S2A batched SQL end-to-end: Monitor::start (`alert_startup` + `alert_changes`) and
+    // Monitor::check (`alert_changes` + `alert_periodic`) run cleanly over real execution lifecycle.
+    let agent = AgentId::new("agent_st_1").unwrap();
+    let session = SessionId::new("session_st_1").unwrap();
+    let exec = ExecutionId::new("exec_st_1").unwrap();
+    store
+        .append(NewEvent {
+            agent_id: agent.clone(),
+            session_id: session.clone(),
+            execution_id: Some(exec.clone()),
+            source: Source::Bridge,
+            source_event_id: Some("st-1".into()),
+            kind: EventKind::ExecutionStarted {
+                engine: ENGINE.into(),
+                workspace: WorkspaceId::new("1:/ws").unwrap(),
+                command_id: CommandId(1),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: None,
+            },
+        })
+        .unwrap();
+    let mut obs = Observation::basic(
+        SemanticState::Unknown,
+        None,
+        SessionSeq(1),
+        Confidence::new(1.0).unwrap(),
+        "jev",
+    );
+    obs.stuck = Some(0.95);
+    store
+        .append(NewEvent {
+            agent_id: agent.clone(),
+            session_id: session.clone(),
+            execution_id: Some(exec.clone()),
+            source: Source::Observer,
+            source_event_id: Some("st-2".into()),
+            kind: EventKind::ObservationRecorded { observation: obs },
+        })
+        .unwrap();
+
+    let mut mon = Monitor::with(settings());
+    let mut lines = Vec::new();
+    mon.start(&store, &mut lines).unwrap();
+    let _ = mon.check(&store);
+
+    store
+        .append(NewEvent {
+            agent_id: agent,
+            session_id: session,
+            execution_id: Some(exec),
+            source: Source::Bridge,
+            source_event_id: Some("st-3".into()),
+            kind: EventKind::ExecutionEnded {
+                cause: EndCause::Stopped,
+                exit_code: None,
+                signal: None,
+                evidence: None,
+            },
+        })
+        .unwrap();
+    let _ = mon.check(&store);
+    assert!(
+        store
+            .open_alert_rows_of(&["agent_stuck"])
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -88,7 +88,7 @@ fn words(unit: &str, value: &Value) -> String {
             let size = if (0.0..1.8e19).contains(&n) {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let bytes = n as u64;
-                super::databases::size_text(bytes)
+                super::storage_rules::size_text(bytes)
             } else {
                 format!("{n} bytes")
             };
