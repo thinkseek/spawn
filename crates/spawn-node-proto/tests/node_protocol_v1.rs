@@ -768,6 +768,10 @@ fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
             current_activity: Some("Running cargo check".into()),
+            screen_preview: Some(vec![
+                "❯ cargo check --workspace".into(),
+                "   Compiling spawn-cli v0.1.0".into(),
+            ]),
             session: None,
             telemetry: None,
             turn: 1,
@@ -935,5 +939,39 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
     assert_eq!(
         beat.validate().unwrap_err(),
         Error::Body("guardian.terminal_local")
+    );
+}
+
+#[test]
+fn screen_preview_inventory_bounds_and_compat() {
+    let legacy = parse_bridge_frame(
+        br#"{"kind":"inventory","seq":2,"terminals":[{"local":"t2","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle"}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        legacy,
+        BridgeFrame::Inventory(ref push) if push.terminals[0].screen_preview.is_none()
+    ));
+
+    let bad_lines = format!(
+        r#"{{"kind":"inventory","seq":3,"terminals":[{{"local":"t3","origin":{{"kind":"external"}},"state":{{"state":"live","pid":7}},"cols":80,"rows":24,"agent_status":"idle","screen_preview":[{}]}}]}}"#,
+        (0..9)
+            .map(|i| format!(r#""line {i}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(parse_bridge_frame(bad_lines.as_bytes()).is_err());
+
+    let long_line = "x".repeat(121);
+    let bad_chars = format!(
+        r#"{{"kind":"inventory","seq":4,"terminals":[{{"local":"t4","origin":{{"kind":"external"}},"state":{{"state":"live","pid":7}},"cols":80,"rows":24,"agent_status":"idle","screen_preview":["{long_line}"]}}]}}"#
+    );
+    assert!(parse_bridge_frame(bad_chars.as_bytes()).is_err());
+
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"inventory","seq":5,"terminals":[{"local":"t5","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","screen_preview":["ok\u0000bad"]}]}"#
+        )
+        .is_err()
     );
 }

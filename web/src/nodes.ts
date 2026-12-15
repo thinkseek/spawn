@@ -40,8 +40,15 @@ export interface NodeGuardian {
   restarts: number;
   last_error: string | null;
   activity: string | null;
+  screen_preview: string[] | null;
   updated_at_ms: number | null;
   source: string | null;
+}
+
+function previewLinesOf(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const lines = raw.filter((line): line is string => typeof line === "string" && line.trim() !== "");
+  return lines.length > 0 ? lines : null;
 }
 
 export function guardianOf(raw: unknown): NodeGuardian | null {
@@ -69,6 +76,7 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
     restarts: restarts !== null && restarts >= 0 ? Math.floor(restarts) : 0,
     last_error: trimmedText(g.last_error),
     activity: trimmedText(g.activity),
+    screen_preview: previewLinesOf(g.screen_preview),
     updated_at_ms: number(g.updated_at_ms),
     source: trimmedText(g.source),
   };

@@ -275,7 +275,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
           </button>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden">
           {diagnostic && (
             <div
               role="alert"
@@ -312,10 +312,10 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             </NoticeBanner>
           )}
 
-          <div ref={viewportContainerRef} className="relative min-h-0 flex-1">
+          <div ref={viewportContainerRef} className="relative min-h-0 min-w-0 w-full flex-1 overflow-hidden">
             <div
               data-screen-snapshot=""
-              className="absolute inset-0 overflow-auto scroll-smooth px-4 py-3 font-mono text-[12px] leading-5 text-terminal-foreground"
+              className="absolute inset-0 min-w-0 w-full overflow-auto scroll-smooth px-2.5 py-2.5 sm:px-4 sm:py-3 font-mono text-[11px] sm:text-[12px] leading-5 text-terminal-foreground"
             >
               {snapshot === null ? (
                 <Loading label={t("正在连接终端…", "Connecting terminal…")} className="space-y-2 py-2">

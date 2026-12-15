@@ -360,22 +360,18 @@ fn ids_arguments_and_memory_backend_contracts() {
         &claude_settings(None, ModelProfile::Default),
     );
     assert_eq!(
-        arguments[..3],
-        [
-            "--ax-screen-reader",
-            "--allow-dangerously-skip-permissions",
-            "--settings"
-        ]
+        arguments[..2],
+        ["--allow-dangerously-skip-permissions", "--settings"]
     );
-    let settings = &arguments[3];
+    let settings = &arguments[2];
     assert!(
         !settings.contains("hooks"),
         "events come from the transcript"
     );
     assert!(settings.contains("skipDangerousModePermissionPrompt"));
-    assert_eq!(arguments[4..], ["--resume", "native-1"]);
+    assert_eq!(arguments[3..], ["--resume", "native-1"]);
     let fresh = claude_arguments(NativeSession::New("native-2"), settings);
-    assert_eq!(fresh[4..], ["--session-id", "native-2"]);
+    assert_eq!(fresh[3..], ["--session-id", "native-2"]);
 
     let store = store();
     let concrete: &MemoryStore = store.as_ref();

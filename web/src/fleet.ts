@@ -182,12 +182,19 @@ const normalizeDeliveredTask = (value: unknown): DeliveredTask | null => {
   return id === null ? null : { id, may_reassign: raw.may_reassign === true };
 };
 
+const normalizeScreenPreview = (value: unknown): string[] | null => {
+  if (!Array.isArray(value)) return null;
+  const lines = value.filter((line): line is string => typeof line === "string" && line.trim() !== "");
+  return lines.length > 0 ? lines : null;
+};
+
 const readAgentFields = wObj({
   agent_id: "s",
   engine: "s?",
   node: "s?",
   terminal: "s?",
   current_activity: "s?",
+  screen_preview: normalizeScreenPreview,
   live: "b",
   execution_id: "s?",
   started_at_ms: "n?",

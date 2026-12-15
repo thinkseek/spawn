@@ -197,18 +197,32 @@ const parseTerminalBase = S.obj({
 
 type DiscoveredTerminalParsed = ReturnType<typeof parseTerminalBase> & {
   current_activity?: string | null;
+  screen_preview?: string[] | null;
   session?: ReturnType<typeof parseSessionAttachment> | null;
   telemetry?: ReturnType<typeof parseTelemetrySummary> | null;
 };
 
+function parseOptScreenPreview(v: unknown, label: string): string[] | null {
+  if (v == null) return null;
+  if (!Array.isArray(v)) throw new Error(`expected an array at ${label}`);
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i += 1) {
+    if (typeof v[i] !== "string") throw new Error(`expected a string at ${label}[${i}]`);
+    out.push(v[i]);
+  }
+  return out.length > 0 ? out : null;
+}
+
 export function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTerminalParsed {
   const r = R(v, label);
   const currentActivity = r.optStr("current_activity");
+  const screenPreview = parseOptScreenPreview(r.o.screen_preview, `${label}.screen_preview`);
   const session = r.opt("session", parseSessionAttachment);
   const telemetry = r.opt("telemetry", parseTelemetrySummary);
   return {
     ...parseTerminalBase(v, label),
     ...(currentActivity ? { current_activity: currentActivity } : {}),
+    ...(screenPreview ? { screen_preview: screenPreview } : {}),
     ...(session ? { session } : {}),
     ...(telemetry ? { telemetry } : {}),
   };

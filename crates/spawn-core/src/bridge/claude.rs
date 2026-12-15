@@ -138,7 +138,6 @@ pub const CROSS_SESSION_INBOUND: &str = "refuse";
 /// Claude arguments for `session`: unnamed, a new one with that id
 pub fn claude_arguments(session: NativeSession<'_>, settings: &str) -> Vec<String> {
     let mut arguments = vec![
-        "--ax-screen-reader".to_string(),
         "--allow-dangerously-skip-permissions".to_string(),
         "--settings".to_string(),
         settings.to_string(),

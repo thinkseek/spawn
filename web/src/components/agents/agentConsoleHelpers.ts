@@ -27,7 +27,9 @@ export const SNAPSHOT_POLL_LIVE_MS = 5_000;
 export const FIT_FONT_MIN_PX = 9.5;
 export const FIT_FONT_MAX_PX = 12;
 export const MONO_CHAR_ADVANCE_RATIO = 0.6;
-export const INTERACTIVE_FONT_SIZE_PX = 14;
+export const INTERACTIVE_FONT_SIZE_PX = 13;
+export const MOBILE_VIEWPORT_MAX_PX = 640;
+export const MOBILE_INTERACTIVE_FONT_PX = 11;
 /** The terminal's size for the screen header, as `cols×rows`. While the
  *  live stream is up its grid is the terminal's size as it is drawn now: the
  *  polled snapshot is read on a timer and can lag a resize by one poll. */
@@ -65,15 +67,16 @@ export function fitScreenFontSize(
   return Math.min(FIT_FONT_MAX_PX, Math.max(FIT_FONT_MIN_PX, stepped));
 }
 
-export function measureCharAdvanceRatio(): number {
+export function measureCharAdvanceRatio(fontSize = 12): number {
   try {
     if (typeof document === "undefined" || typeof document.createElement !== "function") {
       return MONO_CHAR_ADVANCE_RATIO;
     }
     const ctx = document.createElement("canvas").getContext?.("2d");
     if (!ctx) return MONO_CHAR_ADVANCE_RATIO;
-    ctx.font = `12px ${MONO_FONT_STACK}`;
-    const measured = ctx.measureText("0".repeat(100)).width / 100 / 12;
+    const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 12;
+    ctx.font = `${size}px ${MONO_FONT_STACK}`;
+    const measured = ctx.measureText("0".repeat(100)).width / 100 / size;
     if (Number.isFinite(measured) && measured > 0.3 && measured < 1.2) return measured;
   } catch {
     /* canvas fallback */
@@ -137,6 +140,7 @@ export const observePassiveKey = (event: ObserveKeyLike, hasSelection: boolean):
 export interface InteractiveGridInput {
   widthPx: number;
   heightPx: number;
+  viewportWidthPx?: number;
   charAdvanceRatio?: number;
   lineHeight?: number;
   paddingX?: number;
@@ -161,18 +165,27 @@ export function computeInteractiveGrid(input: InteractiveGridInput): Interactive
   const lineHeight = posOr(input.lineHeight, INTERACTIVE_LINE_HEIGHT);
   const usableW = Math.max(0, nonNegOr(input.widthPx) - nonNegOr(input.paddingX));
   const usableH = Math.max(0, nonNegOr(input.heightPx) - nonNegOr(input.paddingY));
+  const effectiveViewportW =
+    typeof input.viewportWidthPx === "number" && Number.isFinite(input.viewportWidthPx) && input.viewportWidthPx > 0
+      ? input.viewportWidthPx
+      : usableW;
+  const isNarrow = effectiveViewportW > 0 && effectiveViewportW < MOBILE_VIEWPORT_MAX_PX;
+  const defaultFont = isNarrow ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_SIZE_PX;
+  const minFont = isNarrow ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_MIN_PX;
   let fontSize =
     typeof input.fontSize === "number" &&
     Number.isFinite(input.fontSize) &&
-    input.fontSize >= INTERACTIVE_FONT_MIN_PX &&
-    input.fontSize <= INTERACTIVE_FONT_SIZE_PX
+    input.fontSize >= minFont &&
+    input.fontSize <= Math.max(INTERACTIVE_FONT_SIZE_PX, defaultFont)
       ? input.fontSize
-      : INTERACTIVE_FONT_SIZE_PX;
-  let cols = Math.floor(usableW / (fontSize * ratio));
+      : defaultFont;
+  // Reserve 2px horizontally so subpixel glyph advance never right-clips the last column.
+  const fitW = Math.max(0, usableW - 2);
+  let cols = Math.floor(fitW / (fontSize * ratio));
   let rows = Math.floor(usableH / (fontSize * lineHeight));
-  if (cols < ATTACH_RESIZE_COLS_MIN && fontSize > INTERACTIVE_FONT_MIN_PX) {
-    fontSize = INTERACTIVE_FONT_MIN_PX;
-    cols = Math.floor(usableW / (fontSize * ratio));
+  if (cols < ATTACH_RESIZE_COLS_MIN && fontSize > minFont) {
+    fontSize = minFont;
+    cols = Math.floor(fitW / (fontSize * ratio));
     rows = Math.floor(usableH / (fontSize * lineHeight));
   }
   const clamped = clampAttachGrid(cols, rows);

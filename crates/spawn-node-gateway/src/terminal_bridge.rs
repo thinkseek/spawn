@@ -2002,6 +2002,7 @@ mod tests {
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
             current_activity: None,
+            screen_preview: None,
             session: None,
             telemetry: None,
             turn: 1,
