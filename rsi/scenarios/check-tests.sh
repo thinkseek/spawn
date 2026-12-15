@@ -234,6 +234,11 @@ verified_lines() {
              END { if (n > 0) print line }'
 }
 
+now_ms() {
+    _t=$(date +%s%3N 2>/dev/null || :)
+    case "$_t" in '' | *[!0-9]*) printf '%s000\n' "$(date +%s)" ;; *) printf '%s\n' "$_t" ;; esac
+}
+
 shard_worker() {
     s=$1 plan=$2 log=$3 rcfile=$4 td=$5 run_url=$6
     set +e
@@ -247,7 +252,7 @@ shard_worker() {
     shard_rc=0
     while IFS=$TAB read -r ps pkg kind name; do
         [ "$ps" = "$s" ] && [ -n "$pkg" ] || continue
-        target_start_ms=$(date +%s%3N)
+        target_start_ms=$(now_ms)
         {
             echo "=== shard $s target $pkg/$kind/$name start $(date -u +%FT%TZ) ==="
             (
@@ -255,7 +260,7 @@ shard_worker() {
                 run_target "$pkg" "$kind" "$name"
             )
             trc=$?
-            target_end_ms=$(date +%s%3N)
+            target_end_ms=$(now_ms)
             echo "=== shard $s target $pkg/$kind/$name rc=$trc wall_ms=$((target_end_ms - target_start_ms)) ==="
         } >>"$log" 2>&1
         [ "$trc" -eq 0 ] || [ "$shard_rc" -ne 0 ] || shard_rc=$trc

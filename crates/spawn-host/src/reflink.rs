@@ -441,9 +441,8 @@ pub(crate) mod target_cache {
         let res = match mode.as_str() {
             MODE_COW_FULL => {
                 if same_dev && reflink_supported(staged) {
-                    if let Some(base) =
-                        read_regular_trimmed(&cache_dir.join(BASE_TREE_FILE), 256)
-                            .and_then(|hex| Digest::parse(&hex).ok())
+                    if let Some(base) = read_regular_trimmed(&cache_dir.join(BASE_TREE_FILE), 256)
+                        .and_then(|hex| Digest::parse(&hex).ok())
                     {
                         if copy_tree_with(&cached_target, &staged_target, &|src, dst, m| {
                             reflink_file(src, dst).is_ok()
@@ -459,8 +458,7 @@ pub(crate) mod target_cache {
                     }
                 } else {
                     let ws_pkgs = discover_workspace_packages(staged);
-                    if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, Some(&ws_pkgs))
-                    {
+                    if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, Some(&ws_pkgs)) {
                         Ok(true)
                     } else {
                         Err("cow_unsupported")
@@ -597,8 +595,7 @@ pub(crate) mod target_cache {
                 return false;
             };
             for entry in entries.flatten() {
-                if let Some((pkg, hash)) =
-                    split_pkg_hash(&entry.file_name().to_string_lossy())
+                if let Some((pkg, hash)) = split_pkg_hash(&entry.file_name().to_string_lossy())
                     && is_workspace_pkg(pkgs, pkg)
                 {
                     ws_hashes.insert(hash.to_string());
@@ -634,11 +631,7 @@ pub(crate) mod target_cache {
         };
         let ro_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
             let src_mode = m.permissions().mode();
-            let frozen = if src_mode & 0o111 != 0 {
-                0o555
-            } else {
-                0o444
-            };
+            let frozen = if src_mode & 0o111 != 0 { 0o555 } else { 0o444 };
             if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
                 return true;
             }
@@ -1223,14 +1216,12 @@ pub(crate) mod target_cache {
         impl ScratchDir {
             fn new(label: &str) -> Self {
                 static NEXT: AtomicU64 = AtomicU64::new(0);
-                let dir = std::env::temp_dir().join(format!(
-                    "spawn-tcache-{label}-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                ));
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let tag = format!("spawn-tc-{label}-{}-{seq}", std::process::id());
+                let dir = std::env::temp_dir().join(tag);
                 remove_tree_forced(&dir);
-                fs::create_dir_all(&dir).expect("mkdir");
-                Self(fs::canonicalize(&dir).expect("canonical"))
+                fs::create_dir_all(&dir).expect("m");
+                Self(fs::canonicalize(&dir).expect("r"))
             }
         }
         impl Drop for ScratchDir {
@@ -1239,214 +1230,124 @@ pub(crate) mod target_cache {
             }
         }
 
-        fn write_sample_repo(dir: &Path) {
-            fs::create_dir_all(dir.join("crates/app-one/src")).expect("mkdir app");
-            fs::write(
-                dir.join("Cargo.toml"),
-                "[workspace]\nmembers = [\n  \"crates/app-one\",\n]\n",
-            )
-            .expect("toml");
-            fs::write(
-                dir.join("crates/app-one/Cargo.toml"),
-                "[package]\nname = \"app-one\"\nversion = \"0.1.0\"\n",
-            )
-            .expect("app");
-            fs::write(dir.join("Cargo.lock"), "version = 4\n").expect("lock");
+        fn write_repo(dir: &Path) {
+            let w = |p: &str, s: &str| fs::write(dir.join(p), s).expect("w");
+            let root = "[workspace]\nmembers = [\"crates/app-one\"]\n";
+            let app = "[package]\nname = \"app-one\"\n";
+            fs::create_dir_all(dir.join("crates/app-one/src")).expect("m");
+            w("Cargo.toml", root);
+            w("crates/app-one/Cargo.toml", app);
+            w("Cargo.lock", "version = 4\n");
         }
 
-        fn populate_fake_target(ws: &Path, target: &Path) {
+        fn fake_target(ws: &Path, target: &Path) {
             let d = target.join("debug");
-            for sub in [
-                "deps",
-                "build/serde-0123456789abcdef/out",
-                "build/app-one-fedcba9876543210",
-                ".fingerprint/serde-0123456789abcdef",
-                ".fingerprint/app-one-fedcba9876543210",
-                "incremental/inc1",
-            ] {
-                fs::create_dir_all(d.join(sub)).expect("mkdir");
+            let dirs = "deps build/serde-0123456789abcdef/out build/app-one-fedcba9876543210 \
+                .fingerprint/serde-0123456789abcdef .fingerprint/app-one-fedcba9876543210 incremental";
+            for s in dirs.split_whitespace() {
+                fs::create_dir_all(d.join(s)).expect("m");
             }
-            fs::write(target.join(".rustc_info.json"), "{}").expect("info");
-            fs::write(target.join("CACHEDIR.TAG"), "tag").expect("tag");
-            fs::write(d.join("app-one"), b"bin").expect("bin");
-            fs::write(d.join("deps/libserde-0123456789abcdef.rlib"), b"serde").expect("3p");
-            fs::write(
-                d.join("deps/serde-0123456789abcdef.d"),
-                "/cargo/registry/src/serde/src/lib.rs:\n",
-            )
-            .expect("3p d");
+            let w = |p: &str, b: &[u8]| fs::write(d.join(p), b).expect("w");
+            fs::write(target.join(".rustc_info.json"), "{}").expect("w");
+            fs::write(target.join("CACHEDIR.TAG"), "tag").expect("w");
+            w("app-one", b"bin");
+            w("deps/libserde-0123456789abcdef.rlib", b"serde");
+            w("deps/serde-0123456789abcdef.d", b"/external/serde.rs:\n");
             let helper = d.join("deps/build-helper-1111222233334444");
-            fs::write(&helper, b"#!/bin/sh\n").expect("exec");
-            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod");
-            fs::write(d.join("deps/libapp_one-fedcba9876543210.rlib"), b"app").expect("ws rlib");
-            fs::write(
-                d.join("deps/custom_path-9999aaaabbbbcccc.rlib"),
-                b"pathdep",
-            )
-            .expect("path rlib");
-            fs::write(
-                d.join("deps/custom_path-9999aaaabbbbcccc.d"),
-                format!("{}/crates/app-one/src/lib.rs:\n", ws.display()),
-            )
-            .expect("path d");
-            fs::write(d.join("build/serde-0123456789abcdef/out/gen.rs"), b"// gen")
-                .expect("3p build");
-            fs::write(d.join("build/app-one-fedcba9876543210/out"), b"ws-build")
-                .expect("ws build");
-            fs::write(
-                d.join(".fingerprint/serde-0123456789abcdef/invoked.timestamp"),
-                b"ts",
-            )
-            .expect("3p fp");
-            fs::write(d.join(".fingerprint/app-one-fedcba9876543210/lib"), b"ws").expect("ws fp");
-            symlink("/etc/passwd", d.join("deps/evil-symlink")).expect("symlink");
+            fs::write(&helper, b"#!/bin/sh\n").expect("w");
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("x");
+            w("deps/libapp_one-fedcba9876543210.rlib", b"app");
+            w("deps/custom_path-9999aaaabbbbcccc.rlib", b"pathdep");
+            let dep = format!("{}/crates/app-one/src/lib.rs:\n", ws.display());
+            w("deps/custom_path-9999aaaabbbbcccc.d", dep.as_bytes());
+            w("build/serde-0123456789abcdef/out/gen.rs", b"// gen");
+            w("build/app-one-fedcba9876543210/out", b"ws-build");
+            let fp = ".fingerprint/serde-0123456789abcdef/invoked.timestamp";
+            w(fp, b"ts");
+            w(".fingerprint/app-one-fedcba9876543210/lib", b"ws");
+            symlink("/etc/passwd", d.join("deps/evil-symlink")).expect("l");
         }
 
-        fn assert_seeded_modes_and_pruned(staged_target: &Path) {
-            let serde = staged_target.join("debug/deps/libserde-0123456789abcdef.rlib");
-            assert_eq!(fs::read(&serde).expect("read serde"), b"serde");
+        fn meta(p: &Path) -> fs::Metadata {
+            fs::symlink_metadata(p).expect("m")
+        }
+        fn assert_pruned(t: &Path) {
+            let d = t.join("debug");
+            let md = |p: &Path| meta(p).permissions().mode();
+            let serde = d.join("deps/libserde-0123456789abcdef.rlib");
+            assert_eq!(fs::read(&serde).expect("r"), b"serde");
+            assert_eq!(md(&serde) & 0o777, 0o444);
             assert_eq!(
-                fs::symlink_metadata(&serde)
-                    .expect("serde meta")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o444
-            );
-            let helper = staged_target.join("debug/deps/build-helper-1111222233334444");
-            assert_eq!(
-                fs::symlink_metadata(&helper)
-                    .expect("helper meta")
-                    .permissions()
-                    .mode()
-                    & 0o777,
+                md(&d.join("deps/build-helper-1111222233334444")) & 0o777,
                 0o555
             );
-            let gen_rs = staged_target.join("debug/build/serde-0123456789abcdef/out/gen.rs");
-            assert_eq!(fs::read(&gen_rs).expect("gen"), b"// gen");
-            assert_eq!(
-                fs::symlink_metadata(&gen_rs)
-                    .expect("gen meta")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o444
-            );
-            let fp = staged_target.join(
-                "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
-            );
-            assert_eq!(fs::read(&fp).expect("fp"), b"ts");
-            assert_ne!(
-                fs::symlink_metadata(&fp)
-                    .expect("fp meta")
-                    .permissions()
-                    .mode()
-                    & 0o200,
-                0
-            );
-            assert_eq!(
-                fs::read(staged_target.join(".rustc_info.json")).expect("marker"),
-                b"{}"
-            );
-            for gone in [
-                "debug/app-one",
-                "debug/incremental",
-                "debug/deps/libapp_one-fedcba9876543210.rlib",
-                "debug/deps/custom_path-9999aaaabbbbcccc.rlib",
-                "debug/deps/custom_path-9999aaaabbbbcccc.d",
-                "debug/deps/evil-symlink",
-                "debug/build/app-one-fedcba9876543210",
-                "debug/.fingerprint/app-one-fedcba9876543210",
-            ] {
-                assert!(!staged_target.join(gone).exists(), "{gone} must be pruned");
+            let gres = d.join("build/serde-0123456789abcdef/out/gen.rs");
+            assert_eq!(fs::read(&gres).expect("r"), b"// gen");
+            assert_eq!(md(&gres) & 0o777, 0o444);
+            let fp = d.join(".fingerprint/serde-0123456789abcdef/invoked.timestamp");
+            assert_eq!(fs::read(&fp).expect("r"), b"ts");
+            assert_ne!(md(&fp) & 0o200, 0);
+            assert_eq!(fs::read(t.join(".rustc_info.json")).expect("r"), b"{}");
+            let gone = "app-one incremental deps/libapp_one-fedcba9876543210.rlib \
+                deps/custom_path-9999aaaabbbbcccc.rlib deps/custom_path-9999aaaabbbbcccc.d \
+                deps/evil-symlink build/app-one-fedcba9876543210 .fingerprint/app-one-fedcba9876543210";
+            for g in gone.split_whitespace() {
+                assert!(!d.join(g).exists(), "{g} pruned");
             }
         }
 
         #[test]
         fn cross_dev_seed_copy_fallback_preserves_modes_and_strips_workspace() {
-            let scratch = ScratchDir::new("seed-copy");
-            let ws = scratch.0.join("ws");
-            write_sample_repo(&ws);
-            let cache = scratch.0.join("cache");
-            let cached_target = cache.join("target");
-            populate_fake_target(&ws, &cached_target);
-            let ws_pkgs = discover_workspace_packages(&ws);
-            assert!(ws_pkgs.contains("app-one"));
-            assert!(prepare_ext4_3p_ro(&cache, &cached_target, &ws, &ws_pkgs));
-
-            let staged = scratch.0.join("staged");
-            write_sample_repo(&staged);
-            assert!(seed_ext4_3p_ro(
-                &cached_target,
-                &staged.join("target"),
-                false,
-                None
-            ));
-            assert_seeded_modes_and_pruned(&staged.join("target"));
-            let copied = fs::symlink_metadata(
-                staged.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
-            )
-            .expect("copied meta");
-            let cached = fs::symlink_metadata(
-                cached_target.join("debug/deps/libserde-0123456789abcdef.rlib"),
-            )
-            .expect("cached meta");
-            assert_ne!(copied.ino(), cached.ino());
-            assert_eq!(copied.nlink(), 1);
-
-            let same_dev_staged = scratch.0.join("same-dev");
-            write_sample_repo(&same_dev_staged);
-            assert!(seed_ext4_3p_ro(
-                &cached_target,
-                &same_dev_staged.join("target"),
-                true,
-                None
-            ));
-            let linked = fs::symlink_metadata(
-                same_dev_staged.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
-            )
-            .expect("linked meta");
-            assert_eq!(linked.ino(), cached.ino());
-            assert!(linked.nlink() >= 2);
-            let fp_cached = fs::symlink_metadata(cached_target.join(
-                "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
-            ))
-            .expect("fp cached");
-            let fp_staged = fs::symlink_metadata(same_dev_staged.join(
-                "target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
-            ))
-            .expect("fp staged");
-            assert_ne!(fp_staged.ino(), fp_cached.ino());
-            assert_ne!(fp_staged.permissions().mode() & 0o200, 0);
+            let o = ScratchDir::new("seed");
+            let ws = o.0.join("ws");
+            write_repo(&ws);
+            let cache = o.0.join("cache");
+            let ct = cache.join("target");
+            fake_target(&ws, &ct);
+            let pkgs = discover_workspace_packages(&ws);
+            assert!(pkgs.contains("app-one"));
+            assert!(prepare_ext4_3p_ro(&cache, &ct, &ws, &pkgs));
+            let st = o.0.join("staged");
+            write_repo(&st);
+            assert!(seed_ext4_3p_ro(&ct, &st.join("target"), false, None));
+            let sd = st.join("target");
+            assert_pruned(&sd);
+            let rel = "debug/deps/libserde-0123456789abcdef.rlib";
+            let (copied, cached) = (sd.join(rel), ct.join(rel));
+            assert_ne!(meta(&copied).ino(), meta(&cached).ino());
+            assert_eq!(meta(&copied).nlink(), 1);
+            let same = o.0.join("same");
+            write_repo(&same);
+            assert!(seed_ext4_3p_ro(&ct, &same.join("target"), true, None));
+            let linked = same.join("target").join(rel);
+            assert_eq!(meta(&linked).ino(), meta(&cached).ino());
+            assert!(meta(&linked).nlink() >= 2);
+            let fp = "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp";
+            let (cfp, sfp) = (ct.join(fp), same.join("target").join(fp));
+            assert_ne!(meta(&sfp).ino(), meta(&cfp).ino());
+            assert_ne!(meta(&sfp).permissions().mode() & 0o200, 0);
         }
 
         #[test]
         fn cross_dev_harvest_copies_3p_subset_then_strips_and_freezes() {
-            let scratch = ScratchDir::new("harvest-copy");
-            let ws = scratch.0.join("ws");
-            write_sample_repo(&ws);
-            populate_fake_target(&ws, &ws.join("target"));
-            let cache = scratch.0.join("cache");
-            fs::create_dir_all(&cache).expect("mkdir cache");
-            let staged_target = cache.join("target");
-            assert!(copy_target_3p_ro_subset(&ws.join("target"), &staged_target));
-            assert!(staged_target
-                .join("debug/deps/libserde-0123456789abcdef.rlib")
-                .exists());
-            for skipped in [
-                "debug/app-one",
-                "debug/incremental",
-                "debug/deps/evil-symlink",
-            ] {
-                assert!(!staged_target.join(skipped).exists(), "{skipped} copied");
+            let o = ScratchDir::new("harvest");
+            let ws = o.0.join("ws");
+            write_repo(&ws);
+            fake_target(&ws, &ws.join("target"));
+            let cache = o.0.join("cache");
+            fs::create_dir_all(&cache).expect("m");
+            let st = cache.join("target");
+            assert!(copy_target_3p_ro_subset(&ws.join("target"), &st));
+            let sr = "debug/deps/libserde-0123456789abcdef.rlib";
+            assert!(st.join(sr).exists());
+            for s in ["app-one", "incremental", "deps/evil-symlink"] {
+                assert!(!st.join("debug").join(s).exists(), "{s} copied");
             }
-            let ws_pkgs = discover_workspace_packages(&ws);
-            assert!(prepare_ext4_3p_ro(&cache, &staged_target, &ws, &ws_pkgs));
-            assert_eq!(
-                fs::read_to_string(cache.join(MODE_FILE)).expect("mode"),
-                format!("{MODE_EXT4_3P_RO}\n")
-            );
-            assert_seeded_modes_and_pruned(&staged_target);
+            let pkgs = discover_workspace_packages(&ws);
+            assert!(prepare_ext4_3p_ro(&cache, &st, &ws, &pkgs));
+            let mode = fs::read_to_string(cache.join(MODE_FILE)).expect("r");
+            assert_eq!(mode, "ext4-3p-ro\n");
+            assert_pruned(&st);
         }
     }
 }

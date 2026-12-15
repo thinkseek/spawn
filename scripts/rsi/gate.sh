@@ -61,684 +61,312 @@ command -v bwrap >/dev/null 2>&1 || { echo "gate: bwrap is required to run candi
 
 rm_tree() {
     python3 -I -c 'import os, shutil, stat, sys
-def unlock(path):
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return
-    if stat.S_ISLNK(st.st_mode):
-        return
-    mode = stat.S_IMODE(st.st_mode)
+from contextlib import suppress
+def unlock(p):
+    try: st = os.lstat(p)
+    except OSError: return
+    if stat.S_ISLNK(st.st_mode): return
+    with suppress(OSError):
+        os.chmod(p, stat.S_IMODE(st.st_mode) | (0o700 if stat.S_ISDIR(st.st_mode) else 0o600))
     if stat.S_ISDIR(st.st_mode):
-        if (mode & 0o700) != 0o700:
-            try:
-                os.chmod(path, mode | 0o700)
-            except OSError:
-                pass
-        try:
-            with os.scandir(path) as entries:
-                children = [entry.path for entry in entries]
-        except OSError:
-            children = []
-        for child in children:
-            unlock(child)
-    elif stat.S_ISREG(st.st_mode) and (mode & 0o600) != 0o600:
-        try:
-            os.chmod(path, mode | 0o600)
-        except OSError:
-            pass
-for path in sys.argv[1:]:
-    if not os.path.lexists(path):
-        continue
-    try:
-        st = os.lstat(path)
-    except OSError:
-        continue
-    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-        unlock(path)
-        shutil.rmtree(path, ignore_errors=True)
+        try: kids = [e.path for e in os.scandir(p)]
+        except OSError: kids = []
+        for k in kids: unlock(k)
+for p in sys.argv[1:]:
+    try: st = os.lstat(p)
+    except OSError: continue
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode): unlock(p); shutil.rmtree(p, ignore_errors=True)
     else:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass' "$@" 2>/dev/null || :
+        with suppress(OSError): os.unlink(p)' "$@" 2>/dev/null || :
 }
 
 target_cache_helper() {
     [ -s "$work/target-cache.py" ] && return 0
     cat >"$work/target-cache.py" <<'PY'
 import os, re, shutil, stat, sys
-
-
-def fail(msg):
-    print(msg)
-    sys.exit(2)
-
-
-def skip(msg):
-    print(msg)
-    sys.exit(3)
-
-
+from contextlib import suppress
+def die(msg, code=2): print(msg); sys.exit(code)
+def check(path, what, is_dir):
+    try: st = os.lstat(path)
+    except OSError as e: die(f"{what} missing: {e.strerror or e}")
+    if stat.S_ISLNK(st.st_mode): die(f"{what} is a symlink")
+    if not (stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)):
+        die(f"{what} is not a {'directory' if is_dir else 'regular file'}")
+    return st
+def list_dir(path):
+    try: st = os.lstat(path)
+    except OSError: return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode): return None
+    try:
+        with os.scandir(path) as it: return sorted(it, key=lambda e: e.name)
+    except OSError: return []
 def remove_path(path):
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return
+    try: st = os.lstat(path)
+    except OSError: return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        with suppress(OSError): os.unlink(path)
         return
-
-    def unlock(p):
-        try:
-            st = os.lstat(p)
-        except OSError:
-            return
-        if stat.S_ISLNK(st.st_mode):
-            return
-        mode = stat.S_IMODE(st.st_mode)
-        if stat.S_ISDIR(st.st_mode):
-            if (mode & 0o700) != 0o700:
-                try:
-                    os.chmod(p, mode | 0o700)
-                except OSError:
-                    pass
-            try:
-                with os.scandir(p) as entries:
-                    children = [entry.path for entry in entries]
-            except OSError:
-                children = []
-            for child in children:
-                unlock(child)
-        elif stat.S_ISREG(st.st_mode) and (mode & 0o600) != 0o600:
-            try:
-                os.chmod(p, mode | 0o600)
-            except OSError:
-                pass
-
-    unlock(path)
+    for root, _, files in os.walk(path, topdown=True, followlinks=False):
+        for p in [root] + [os.path.join(root, f) for f in files]:
+            with suppress(OSError):
+                st = os.lstat(p)
+                if not stat.S_ISLNK(st.st_mode):
+                    os.chmod(p, stat.S_IMODE(st.st_mode) | (0o700 if stat.S_ISDIR(st.st_mode) else 0o600))
     shutil.rmtree(path, ignore_errors=True)
-
-
-def check_dir(path, what):
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        fail(f"{what} missing: {exc.strerror or exc}")
-    if stat.S_ISLNK(st.st_mode):
-        fail(f"{what} is a symlink")
-    if not stat.S_ISDIR(st.st_mode):
-        fail(f"{what} is not a directory")
-    return st
-
-
-def check_regular(path, what):
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        fail(f"{what} missing: {exc.strerror or exc}")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        fail(f"{what} is not a regular file")
-    return st
-
-
-def scan_no_symlinks(root):
-    stack = [root]
-    while stack:
-        directory = stack.pop()
-        try:
-            with os.scandir(directory) as entries:
-                items = list(entries)
-        except OSError as exc:
-            fail(f"unreadable seed entry {directory}: {exc.strerror or exc}")
-        for entry in items:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                fail(f"unreadable seed entry {entry.path}: {exc.strerror or exc}")
-            if stat.S_ISLNK(st.st_mode):
-                fail(f"symlink in seed: {os.path.relpath(entry.path, root)}")
-            if stat.S_ISDIR(st.st_mode):
-                stack.append(entry.path)
-            elif not stat.S_ISREG(st.st_mode):
-                fail(f"special file in seed: {os.path.relpath(entry.path, root)}")
-
-
 def copy_file(src, dst, mode):
-    with open(src, "rb") as fsrc, open(dst, "xb") as fdst:
-        shutil.copyfileobj(fsrc, fdst, 1024 * 1024)
+    with open(src, "rb") as fi, open(dst, "xb") as fo: shutil.copyfileobj(fi, fo, 1 << 20)
     os.chmod(dst, mode)
-
-
-def seed_tree(src, dst, kind, dst_dev, stats):
+def staged(out, suffix, populate):
+    staging = os.path.join(os.path.dirname(os.path.abspath(out)), f".{os.path.basename(out)}.{suffix}-{os.getpid()}")
+    remove_path(staging)
+    try:
+        os.mkdir(staging, 0o755); populate(staging, os.lstat(staging).st_dev); os.rename(staging, out)
+    except SystemExit:
+        remove_path(staging); raise
+    except OSError as exc:
+        remove_path(staging); die(f"{suffix} failed: {exc.strerror or exc}")
+def scan_seed(root):
+    def err(exc): die(f"unreadable seed entry {exc.filename}: {exc.strerror or exc}")
+    for d, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=err):
+        for name in dirs + files:
+            p = os.path.join(d, name)
+            try: st = os.lstat(p)
+            except OSError as exc: err(exc)
+            rel = os.path.relpath(p, root)
+            if stat.S_ISLNK(st.st_mode): die(f"symlink in seed: {rel}")
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)): die(f"special file in seed: {rel}")
+def seed_tree(src, dst, fp, dst_dev, stats):
     os.mkdir(dst, 0o755)
     try:
-        with os.scandir(src) as entries:
-            items = sorted(entries, key=lambda entry: entry.name)
-    except OSError as exc:
-        fail(f"unreadable seed dir {src}: {exc.strerror or exc}")
-    for entry in items:
-        st = entry.stat(follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode):
-            fail(f"symlink in seed: {entry.path}")
-        if stat.S_ISDIR(st.st_mode):
-            seed_tree(entry.path, os.path.join(dst, entry.name), kind, dst_dev, stats)
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            fail(f"special file in seed: {entry.path}")
+        with os.scandir(src) as it: items = sorted(it, key=lambda e: e.name)
+    except OSError as e: die(f"unreadable seed dir {src}: {e.strerror or e}")
+    for e in items:
+        try: st = e.stat(follow_symlinks=False)
+        except OSError as exc: die(f"unreadable seed entry {e.path}: {exc.strerror or exc}")
+        if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            die(f"symlink in seed: {e.path}")
+        out = os.path.join(dst, e.name)
+        if stat.S_ISDIR(st.st_mode): seed_tree(e.path, out, fp, dst_dev, stats); continue
         mode = stat.S_IMODE(st.st_mode)
-        target = os.path.join(dst, entry.name)
-        if kind == "fingerprint":
-            copy_file(entry.path, target, mode | 0o200)
-            stats["copies"] += 1
-            continue
-        if mode & 0o222:
-            fail(f"writable 3p file in seed: {entry.path}")
+        if fp: copy_file(e.path, out, mode | 0o200); stats["copies"] += 1; continue
+        if mode & 0o222: die(f"writable 3p file in seed: {e.path}")
         if st.st_dev == dst_dev:
-            try:
-                os.link(entry.path, target, follow_symlinks=False)
-                stats["hardlinks"] += 1
-                continue
-            except OSError:
-                pass
-        copy_file(entry.path, target, mode)
-        stats["copies"] += 1
-
-
+            try: os.link(e.path, out, follow_symlinks=False); stats["hardlinks"] += 1; continue
+            except OSError: pass
+        copy_file(e.path, out, mode); stats["copies"] += 1
 def cmd_seed(seed_root, target_dir, candidate_dir):
-    check_dir(seed_root, "seed")
+    check(seed_root, "seed", True)
     seed_real = os.path.realpath(seed_root)
-    if candidate_dir:
-        cand_real = os.path.realpath(candidate_dir)
-        if seed_real == cand_real or seed_real.startswith(cand_real + os.sep):
-            fail("seed is inside the candidate tree")
+    cand_real = os.path.realpath(candidate_dir) if candidate_dir else None
+    if cand_real and (seed_real == cand_real or seed_real.startswith(cand_real + os.sep)):
+        die("seed is inside the candidate tree")
     mode_path = os.path.join(seed_root, ".mode")
     if os.path.lexists(mode_path):
-        check_regular(mode_path, "seed .mode")
-        if os.lstat(mode_path).st_size > 64:
-            fail("seed .mode is too large")
-        with open(mode_path, encoding="utf-8", errors="replace") as handle:
-            cache_mode = handle.read().strip()
-        if cache_mode not in ("3p-ro", "ext4-3p-ro"):
-            fail(f"seed .mode is {cache_mode!r}, not 3p-ro")
+        if check(mode_path, "seed .mode", False).st_size > 64: die("seed .mode is too large")
+        cache_mode = (read_text(mode_path) or "").strip()
+        if cache_mode not in ("3p-ro", "ext4-3p-ro"): die(f"seed .mode is {cache_mode!r}, not 3p-ro")
         seed_target = os.path.join(seed_root, "target")
-    elif os.path.basename(os.path.normpath(seed_root)) == "target-seed":
-        seed_target = seed_root
-    else:
-        fail("seed .mode is missing")
-    scan_no_symlinks(seed_root)
-    check_dir(seed_target, "seed target")
-    seed_debug = os.path.join(seed_target, "debug")
-    check_dir(seed_debug, "seed debug")
-    seed_deps = os.path.join(seed_debug, "deps")
-    check_dir(seed_deps, "seed deps")
+    elif os.path.basename(os.path.normpath(seed_root)) == "target-seed": seed_target = seed_root
+    else: die("seed .mode is missing")
+    scan_seed(seed_root)
+    seed_debug = os.path.join(seed_target, "debug"); seed_deps = os.path.join(seed_debug, "deps")
+    for p, w in [(seed_target, "seed target"), (seed_debug, "seed debug"), (seed_deps, "seed deps")]:
+        check(p, w, True)
     if os.path.lexists(target_dir):
-        try:
-            tst = os.lstat(target_dir)
-        except OSError:
-            tst = None
-        if tst is None or stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode):
-            skip("target path is not a directory")
-        try:
-            os.rmdir(target_dir)
-        except OSError:
-            skip("target already exists")
-    parent = os.path.dirname(os.path.abspath(target_dir))
-    staging = os.path.join(parent, f".{os.path.basename(target_dir)}.seed-{os.getpid()}")
-    remove_path(staging)
+        try: isdir = stat.S_ISDIR(os.lstat(target_dir).st_mode)
+        except OSError: isdir = False
+        if not isdir: die("target path is not a directory", 3)
+        try: os.rmdir(target_dir)
+        except OSError: die("target already exists", 3)
     stats = {"hardlinks": 0, "copies": 0}
-    try:
-        os.mkdir(staging, 0o755)
-        dst_dev = os.lstat(staging).st_dev
+    def populate(staging, dst_dev):
         for marker in (".rustc_info.json", "CACHEDIR.TAG"):
             src = os.path.join(seed_target, marker)
             if os.path.lexists(src):
-                check_regular(src, f"seed {marker}")
-                copy_file(src, os.path.join(staging, marker), 0o644)
-                stats["copies"] += 1
-        staging_debug = os.path.join(staging, "debug")
-        os.mkdir(staging_debug, 0o755)
-        seed_tree(seed_deps, os.path.join(staging_debug, "deps"), "ro", dst_dev, stats)
-        fp_src = os.path.join(seed_debug, ".fingerprint")
-        fp_dst = os.path.join(staging_debug, ".fingerprint")
-        if os.path.lexists(fp_src):
-            check_dir(fp_src, "seed fingerprint")
-            seed_tree(fp_src, fp_dst, "fingerprint", dst_dev, stats)
-        else:
-            os.mkdir(fp_dst, 0o755)
-        build_src = os.path.join(seed_debug, "build")
-        if os.path.lexists(build_src):
-            check_dir(build_src, "seed build")
-            seed_tree(build_src, os.path.join(staging_debug, "build"), "ro", dst_dev, stats)
-        os.rename(staging, target_dir)
-    except SystemExit:
-        remove_path(staging)
-        raise
-    except OSError as exc:
-        remove_path(staging)
-        fail(f"seed failed: {exc.strerror or exc}")
+                check(src, f"seed {marker}", False); copy_file(src, os.path.join(staging, marker), 0o644); stats["copies"] += 1
+        sdebug = os.path.join(staging, "debug"); os.mkdir(sdebug, 0o755)
+        seed_tree(seed_deps, os.path.join(sdebug, "deps"), False, dst_dev, stats)
+        for name, fp in ((".fingerprint", True), ("build", False)):
+            src, out = os.path.join(seed_debug, name), os.path.join(sdebug, name)
+            if os.path.lexists(src):
+                check(src, f"seed {name}", True)
+                seed_tree(src, out, fp, dst_dev, stats)
+            elif fp: os.mkdir(out, 0o755)
+    staged(target_dir, "seed", populate)
     print(f"hardlinks={stats['hardlinks']} copies={stats['copies']}")
-
-
-def strip_toml_comment(line):
-    quote = None
-    out = []
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if quote:
-            if quote == '"' and ch == "\\":
-                out.append(ch)
-                i += 1
-                if i < len(line):
-                    out.append(line[i])
-                    i += 1
-                continue
-            if ch == quote:
-                quote = None
-            out.append(ch)
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "#":
-            break
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def parse_package_name(text):
-    section = ""
-    for raw in text.splitlines():
-        line = strip_toml_comment(raw).strip()
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-        elif section == "package":
-            match = re.match(r"name\s*=\s*[\"']([^\"']+)[\"']", line)
-            if match:
-                return match.group(1)
-    return None
-
-
-def parse_members(text):
-    section = ""
-    collecting = False
-    buf = []
-    for raw in text.splitlines():
-        line = strip_toml_comment(raw).strip()
-        if not collecting and line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-        elif section == "workspace" and not collecting:
-            match = re.match(r"members\s*=\s*(.*)", line)
-            if match:
-                rest = match.group(1)
-                if "]" in rest:
-                    return re.findall(r"[\"']([^\"']+)[\"']", rest.split("]", 1)[0])
-                buf.append(rest)
-                collecting = True
-        elif collecting:
-            if "]" in line:
-                buf.append(line.split("]", 1)[0])
-                break
-            buf.append(line)
-    return re.findall(r"[\"']([^\"']+)[\"']", " ".join(buf))
-
-
+def strip_comment(line):
+    return re.match(r'''^(?:[^"'#]|"(?:\\.|[^"\\])*"|'[^']*')*''', line).group(0)
+def toml_section(text, name):
+    clean = "\n".join(strip_comment(line) for line in text.splitlines())
+    m = re.search(rf"(?ms)^[ \t]*\[{name}\][ \t]*$(.*?)(?=^[ \t]*\[|\Z)", clean)
+    return m.group(1) if m else ""
+def package_name(text):
+    m = re.search(r'''(?m)^\s*name\s*=\s*["']([^"']+)["']''', toml_section(text, "package"))
+    return m.group(1) if m else None
+def workspace_members(text):
+    m = re.search(r"members\s*=\s*\[([^\]]*)\]", toml_section(text, "workspace"), re.S)
+    return re.findall(r"""["']([^"']+)["']""", m.group(1)) if m else []
 def read_text(path):
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return handle.read()
-    except OSError:
-        return None
-
-
-def workspace_names(ws_root):
-    variants = set()
-
-    def add_name(name):
-        if name:
-            variants.add(name)
-            variants.add(name.replace("-", "_"))
-
-    root_toml = read_text(os.path.join(ws_root, "Cargo.toml"))
-    if root_toml is None:
-        return variants
-    add_name(parse_package_name(root_toml))
-    for member in parse_members(root_toml):
-        if member == ".":
-            continue
-        if member.endswith("/*"):
-            base = os.path.join(ws_root, member[:-2])
-            try:
-                with os.scandir(base) as entries:
-                    dirs = [
-                        entry.path
-                        for entry in entries
-                        if entry.is_dir(follow_symlinks=False) and not entry.is_symlink()
-                    ]
-            except OSError:
-                dirs = []
-            for directory in dirs:
-                toml = read_text(os.path.join(directory, "Cargo.toml"))
-                if toml is not None:
-                    add_name(parse_package_name(toml))
-        elif not member.startswith("/") and ".." not in member.split("/"):
-            directory = os.path.join(ws_root, member)
-            if os.path.isdir(directory) and not os.path.islink(directory):
-                toml = read_text(os.path.join(directory, "Cargo.toml"))
-                if toml is not None:
-                    add_name(parse_package_name(toml))
-    return variants
-
-
+    with suppress(OSError):
+        with open(path, encoding="utf-8") as fh: return fh.read()
+def workspace_names(ws):
+    names, root = set(), read_text(os.path.join(ws, "Cargo.toml"))
+    if root is None: return names
+    paths = [os.path.join(ws, "Cargo.toml")]
+    for m in workspace_members(root):
+        if m == ".": continue
+        if m.endswith("/*"):
+            dirs = [e.path for e in (list_dir(os.path.join(ws, m[:-2])) or []) if e.is_dir(follow_symlinks=False)]
+        elif not m.startswith("/") and ".." not in m.split("/"):
+            d = os.path.join(ws, m)
+            dirs = [d] if os.path.isdir(d) and not os.path.islink(d) else []
+        else: continue
+        paths.extend(os.path.join(d, "Cargo.toml") for d in dirs)
+    for path in paths:
+        name = package_name(read_text(path) or "")
+        if name: names.update((name, name.replace("-", "_")))
+    return names
 def ws_match(pkg, variants):
     return pkg in variants or (pkg.startswith("lib") and pkg[3:] in variants)
-
-
 def split_pkg_hash(name):
-    if "-" not in name:
-        return None
+    if "-" not in name: return None
     pkg, digest = name.rsplit("-", 1)
-    if pkg and len(digest) == 16 and all(ch in "0123456789abcdef" for ch in digest):
-        return pkg, digest
+    if pkg and len(digest) == 16 and all(c in "0123456789abcdef" for c in digest): return pkg, digest
     return None
-
-
-def dep_hash(name):
-    return split_pkg_hash(name.split(".", 1)[0])
-
-
+def dep_hash(name): return split_pkg_hash(name.split(".", 1)[0])
+def keep_entry(name, variants, hashes, is_dep):
+    sh = dep_hash(name) if is_dep else split_pkg_hash(name)
+    if not sh: return is_dep
+    pkg, h = sh
+    if ws_match(pkg, variants): hashes.add(h); return False
+    return h not in hashes
 def depinfo_touches(text, prefixes):
-    def touches(token):
-        if not token:
-            return False
-        if not token.startswith("/"):
-            return True
-        return any(
-            token.startswith(prefix) and not token.startswith(prefix + "target/")
-            for prefix in prefixes
-        )
-
+    def touches(tok):
+        return bool(tok) and (not tok.startswith("/") or any(
+            tok.startswith(p) and not tok.startswith(p + "target/") for p in prefixes))
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
+        if not line or line.startswith("#"): continue
         if ": " in line:
-            if any(touches(token) for token in line.split(": ", 1)[1].split()):
-                return True
-        elif line.endswith(":"):
-            if touches(line[:-1].strip()):
-                return True
+            if any(touches(t) for t in line.split(": ", 1)[1].split()): return True
+        elif line.endswith(":") and touches(line[:-1].strip()): return True
     return False
-
-
 def harvest_copy_ro(src, dst, dst_dev, stats):
-    try:
-        st = os.lstat(src)
-    except OSError:
-        return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return
-    mode = stat.S_IMODE(st.st_mode)
-    frozen = 0o555 if mode & 0o111 else 0o444
+    try: st = os.lstat(src)
+    except OSError: return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): return
+    frozen = 0o555 if stat.S_IMODE(st.st_mode) & 0o111 else 0o444
     if st.st_dev == dst_dev:
-        try:
-            os.link(src, dst, follow_symlinks=False)
-            os.chmod(dst, frozen)
-            stats["hardlinks"] += 1
-            return
-        except OSError:
-            try:
-                os.unlink(dst)
-            except OSError:
-                pass
-    try:
-        copy_file(src, dst, frozen)
-    except OSError:
-        return
-    stats["copies"] += 1
-
-
-def harvest_writable_tree(src, dst, stats):
+        with suppress(OSError):
+            os.link(src, dst, follow_symlinks=False); os.chmod(dst, frozen)
+            stats["hardlinks"] += 1; return
+        with suppress(OSError): os.unlink(dst)
+    with suppress(OSError):
+        copy_file(src, dst, frozen); stats["copies"] += 1
+def harvest_tree(src, dst, dst_dev, stats, writable):
     os.mkdir(dst, 0o755)
-    try:
-        with os.scandir(src) as entries:
-            items = sorted(entries, key=lambda entry: entry.name)
-    except OSError:
-        return
-    for entry in items:
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            harvest_writable_tree(entry.path, os.path.join(dst, entry.name), stats)
+    for e in list_dir(src) or []:
+        try: st = e.stat(follow_symlinks=False)
+        except OSError: continue
+        if stat.S_ISLNK(st.st_mode): continue
+        out = os.path.join(dst, e.name)
+        if stat.S_ISDIR(st.st_mode): harvest_tree(e.path, out, dst_dev, stats, writable)
+        elif stat.S_ISREG(st.st_mode) and not writable:
+            harvest_copy_ro(e.path, out, dst_dev, stats)
         elif stat.S_ISREG(st.st_mode):
-            try:
-                copy_file(
-                    entry.path,
-                    os.path.join(dst, entry.name),
-                    (stat.S_IMODE(st.st_mode) & 0o777) | 0o200,
-                )
-                stats["copies"] += 1
-            except OSError:
-                pass
-
-
-def harvest_frozen_tree(src, dst, dst_dev, stats):
-    os.mkdir(dst, 0o755)
-    try:
-        with os.scandir(src) as entries:
-            items = sorted(entries, key=lambda entry: entry.name)
-    except OSError:
-        return
-    for entry in items:
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            harvest_frozen_tree(entry.path, os.path.join(dst, entry.name), dst_dev, stats)
-        elif stat.S_ISREG(st.st_mode):
-            harvest_copy_ro(entry.path, os.path.join(dst, entry.name), dst_dev, stats)
-
-
+            with suppress(OSError):
+                copy_file(e.path, out, (stat.S_IMODE(st.st_mode) & 0o777) | 0o200); stats["copies"] += 1
+def harvest_section(entries, dst, dst_dev, stats, variants, hashes, kind):
+    os.mkdir(dst, 0o755); is_dep = kind == "deps"
+    for e in entries:
+        try: st = e.stat(follow_symlinks=False)
+        except OSError: continue
+        regular, directory = stat.S_ISREG(st.st_mode), stat.S_ISDIR(st.st_mode)
+        if stat.S_ISLNK(st.st_mode) or (not regular if is_dep else not directory):
+            stats["stripped"] += 0 if is_dep else 1; continue
+        if not keep_entry(e.name, variants, hashes, is_dep): stats["stripped"] += 1; continue
+        out = os.path.join(dst, e.name)
+        if is_dep: harvest_copy_ro(e.path, out, dst_dev, stats)
+        else: harvest_tree(e.path, out, dst_dev, stats, kind == "fp")
 def cmd_harvest(baseline_target, ws_root, out_seed):
-    check_dir(baseline_target, "baseline target")
     src_debug = os.path.join(baseline_target, "debug")
-    check_dir(src_debug, "baseline debug")
     src_deps = os.path.join(src_debug, "deps")
-    check_dir(src_deps, "baseline deps")
-    src_fp = os.path.join(src_debug, ".fingerprint")
-    src_build = os.path.join(src_debug, "build")
+    for p, w in [(baseline_target, "baseline target"), (src_debug, "baseline debug"), (src_deps, "baseline deps")]:
+        check(p, w, True)
+    src_fp, src_build = os.path.join(src_debug, ".fingerprint"), os.path.join(src_debug, "build")
     ws_root = os.path.realpath(ws_root)
-    prefixes = []
-    for prefix_root in (ws_root, os.path.realpath(ws_root)):
-        prefix = prefix_root if prefix_root.endswith("/") else prefix_root + "/"
-        if prefix not in prefixes:
-            prefixes.append(prefix)
+    prefixes = [ws_root if ws_root.endswith("/") else ws_root + "/"]
     variants = workspace_names(ws_root)
     ws_hashes = set()
-    if os.path.isdir(src_deps) and not os.path.islink(src_deps):
-        try:
-            with os.scandir(src_deps) as entries:
-                dep_entries = sorted(entries, key=lambda entry: entry.name)
-        except OSError:
-            dep_entries = []
-        for entry in dep_entries:
-            if not entry.name.endswith(".d"):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    continue
-                if st.st_size > 4 * 1024 * 1024:
-                    continue
-                with open(entry.path, "rb") as handle:
-                    text = handle.read().decode("utf-8", "replace")
-            except OSError:
-                continue
-            sh = dep_hash(entry.name)
-            if sh and depinfo_touches(text, prefixes):
-                ws_hashes.add(sh[1])
-    fp_entries = []
-    if os.path.isdir(src_fp) and not os.path.islink(src_fp):
-        try:
-            with os.scandir(src_fp) as entries:
-                fp_entries = sorted(entries, key=lambda entry: entry.name)
-        except OSError:
-            fp_entries = []
-        for entry in fp_entries:
-            sh = split_pkg_hash(entry.name)
-            if sh and ws_match(sh[0], variants):
-                ws_hashes.add(sh[1])
-    if os.path.lexists(out_seed):
-        skip("harvest output already exists")
-    parent = os.path.dirname(os.path.abspath(out_seed))
-    staging = os.path.join(parent, f".{os.path.basename(out_seed)}.stage-{os.getpid()}")
-    remove_path(staging)
+    dep_entries = list_dir(src_deps) or []
+    for e in dep_entries:
+        if not e.name.endswith(".d"): continue
+        with suppress(OSError):
+            st = e.stat(follow_symlinks=False)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size <= 4 << 20:
+                with open(e.path, "rb") as fh: text = fh.read().decode("utf-8", "replace")
+                sh = dep_hash(e.name)
+                if sh and depinfo_touches(text, prefixes): ws_hashes.add(sh[1])
+    fp_entries = list_dir(src_fp) or []
+    for e in fp_entries:
+        if (sh := split_pkg_hash(e.name)) and ws_match(sh[0], variants): ws_hashes.add(sh[1])
+    if os.path.lexists(out_seed): die("harvest output already exists", 3)
     stats = {"hardlinks": 0, "copies": 0, "stripped": 0}
-    try:
-        os.mkdir(staging, 0o755)
-        dst_dev = os.lstat(staging).st_dev
-        target = os.path.join(staging, "target")
-        os.mkdir(target, 0o755)
+    def populate(staging, dst_dev):
+        target = os.path.join(staging, "target"); os.mkdir(target, 0o755)
         for marker in (".rustc_info.json", "CACHEDIR.TAG"):
             src = os.path.join(baseline_target, marker)
-            if os.path.lexists(src):
-                try:
-                    st = os.lstat(src)
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    copy_file(src, os.path.join(target, marker), 0o644)
-                    stats["copies"] += 1
-        dst_debug = os.path.join(target, "debug")
-        os.mkdir(dst_debug, 0o755)
-        dst_deps = os.path.join(dst_debug, "deps")
-        os.mkdir(dst_deps, 0o755)
-        for entry in dep_entries:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                continue
-            sh = dep_hash(entry.name)
-            if sh and (ws_match(sh[0], variants) or sh[1] in ws_hashes):
-                stats["stripped"] += 1
-                continue
-            harvest_copy_ro(entry.path, os.path.join(dst_deps, entry.name), dst_dev, stats)
-        dst_fp = os.path.join(dst_debug, ".fingerprint")
-        os.mkdir(dst_fp, 0o755)
-        for entry in fp_entries:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                stats["stripped"] += 1
-                continue
-            sh = split_pkg_hash(entry.name)
-            if not sh:
-                stats["stripped"] += 1
-                continue
-            if ws_match(sh[0], variants) or sh[1] in ws_hashes:
-                if ws_match(sh[0], variants):
-                    ws_hashes.add(sh[1])
-                stats["stripped"] += 1
-                continue
-            harvest_writable_tree(entry.path, os.path.join(dst_fp, entry.name), stats)
-        if os.path.isdir(src_build) and not os.path.islink(src_build):
-            dst_build = os.path.join(dst_debug, "build")
-            os.mkdir(dst_build, 0o755)
-            try:
-                with os.scandir(src_build) as entries:
-                    build_entries = sorted(entries, key=lambda entry: entry.name)
-            except OSError:
-                build_entries = []
-            for entry in build_entries:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    stats["stripped"] += 1
-                    continue
-                sh = split_pkg_hash(entry.name)
-                if not sh or ws_match(sh[0], variants) or sh[1] in ws_hashes:
-                    if sh and ws_match(sh[0], variants):
-                        ws_hashes.add(sh[1])
-                    stats["stripped"] += 1
-                    continue
-                harvest_frozen_tree(entry.path, os.path.join(dst_build, entry.name), dst_dev, stats)
-        with open(os.path.join(staging, ".mode"), "w", encoding="utf-8") as handle:
-            handle.write("3p-ro\n")
-        os.rename(staging, out_seed)
-    except SystemExit:
-        remove_path(staging)
-        raise
-    except OSError as exc:
-        remove_path(staging)
-        fail(f"harvest failed: {exc.strerror or exc}")
+            with suppress(OSError):
+                if stat.S_ISREG(os.lstat(src).st_mode):
+                    copy_file(src, os.path.join(target, marker), 0o644); stats["copies"] += 1
+        dst_debug = os.path.join(target, "debug"); os.mkdir(dst_debug, 0o755)
+        harvest_section(dep_entries, os.path.join(dst_debug, "deps"), dst_dev, stats, variants, ws_hashes, "deps")
+        harvest_section(fp_entries, os.path.join(dst_debug, ".fingerprint"), dst_dev, stats, variants, ws_hashes, "fp")
+        build_entries = list_dir(src_build)
+        if build_entries is not None:
+            harvest_section(build_entries, os.path.join(dst_debug, "build"), dst_dev, stats, variants, ws_hashes, "build")
+        with open(os.path.join(staging, ".mode"), "w", encoding="utf-8") as fh: fh.write("3p-ro\n")
+    staged(out_seed, "stage", populate)
     print(f"hardlinks={stats['hardlinks']} copies={stats['copies']} stripped={stats['stripped']}")
-
-
-command, args = sys.argv[1], sys.argv[2:]
-if command == "seed" and len(args) == 3:
-    cmd_seed(args[0], args[1], args[2])
-elif command == "harvest" and len(args) == 3:
-    cmd_harvest(args[0], args[1], args[2])
-else:
-    fail("usage: target-cache.py seed <seed> <target> <candidate> | harvest <target> <ws> <out>")
+if len(sys.argv) == 5 and sys.argv[1] == "seed": cmd_seed(*sys.argv[2:])
+elif len(sys.argv) == 5 and sys.argv[1] == "harvest": cmd_harvest(*sys.argv[2:])
+else: die("usage: target-cache.py seed <seed> <target> <candidate> | harvest <target> <ws> <out>")
 PY
 }
 
 target_cache_seed() { # <label> <seed-dir> <target-dir>
     tc_label=$1 tc_seed=$2 tc_target=$3
     if [ ! -d "$tc_seed" ] || [ -L "$tc_seed" ]; then
-        echo "| target cache: $tc_label not seeded: seed is not a regular non-symlink directory"
-        return 0
+        echo "| target cache: $tc_label not seeded: seed is not a regular non-symlink directory"; return 0
     fi
     target_cache_helper
     tc_rc=0
     tc_out=$(python3 -I "$work/target-cache.py" seed "$tc_seed" "$tc_target" "$work/candidate" 2>&1) || tc_rc=$?
-    case "$tc_rc" in
-    0) echo "| target cache: $tc_label seeded ($tc_out)" ;;
-    3) ;;
-    *) echo "| target cache: $tc_label not seeded: $tc_out" ;;
-    esac
+    case "$tc_rc" in 0) echo "| target cache: $tc_label seeded ($tc_out)" ;; 3) ;; *)
+        echo "| target cache: $tc_label not seeded: $tc_out" ;; esac
 }
-
 target_cache_seed_external() { # <label> <target-dir>
     [ -n "${SPAWN_GATE_TARGET_SEED-}" ] || return 0
     target_cache_seed "$1 from SPAWN_GATE_TARGET_SEED" "$SPAWN_GATE_TARGET_SEED" "$2"
 }
-
+target_cache_seed_pick() { # <label> <target-dir>
+    if [ -d "$work/trusted-3p-ro" ] && [ ! -L "$work/trusted-3p-ro" ]; then
+        target_cache_seed "$1 from trusted 3p seed" "$work/trusted-3p-ro" "$2"
+    elif [ -n "${SPAWN_GATE_TARGET_SEED-}" ]; then
+        target_cache_seed "$1 from SPAWN_GATE_TARGET_SEED" "$SPAWN_GATE_TARGET_SEED" "$2"
+    fi
+}
 target_cache_seed_tree() { # <baseline|candidate>
     case "$1" in
     baseline)
-        if [ -e "$work/baseline/target" ] || [ -L "$work/baseline/target" ]; then return 0; fi
-        target_cache_seed_external baseline "$work/baseline/target"
-        ;;
+        [ -e "$work/baseline/target" ] || [ -L "$work/baseline/target" ] ||
+            target_cache_seed_external baseline "$work/baseline/target" ;;
     candidate)
         if [ -e "$work/candidate/target" ] || [ -L "$work/candidate/target" ]; then return 0; fi
         if [ ! -f "$work/candidate/Cargo.toml" ]; then return 0; fi
-        tc_kind=""
-        if [ -d "$work/trusted-3p-ro" ] && [ ! -L "$work/trusted-3p-ro" ]; then
-            tc_kind=trusted
-        elif [ -n "${SPAWN_GATE_TARGET_SEED-}" ]; then
-            tc_kind=external
+        if [ ! -d "$work/trusted-3p-ro" ] || [ -L "$work/trusted-3p-ro" ]; then
+            [ -n "${SPAWN_GATE_TARGET_SEED-}" ] || return 0
         fi
-        if [ -z "$tc_kind" ]; then return 0; fi
         tc_base_lock=$(git --git-dir="$repo" rev-parse --verify --quiet "$base_commit:Cargo.lock" 2>/dev/null || :)
         tc_cand_lock=$(git --git-dir="$repo" rev-parse --verify --quiet "$candidate_commit:Cargo.lock" 2>/dev/null || :)
         tc_base_toml=$(git --git-dir="$repo" rev-parse --verify --quiet "$base_commit:Cargo.toml" 2>/dev/null || :)
@@ -746,46 +374,21 @@ target_cache_seed_tree() { # <baseline|candidate>
         if [ "$tc_base_lock" != "$tc_cand_lock" ] || [ "$tc_base_toml" != "$tc_cand_toml" ] ||
             ! cmp -s "$work/baseline/Cargo.lock" "$work/candidate/Cargo.lock" ||
             ! cmp -s "$work/baseline/Cargo.toml" "$work/candidate/Cargo.toml"; then
-            echo "| target cache: candidate not seeded: Cargo.lock or Cargo.toml differs from baseline"
-            return 0
+            echo "| target cache: candidate not seeded: Cargo.lock or Cargo.toml differs from baseline"; return 0
         fi
-        if [ "$tc_kind" = trusted ]; then
-            target_cache_seed "candidate from trusted 3p seed" "$work/trusted-3p-ro" "$work/candidate/target"
-        else
-            target_cache_seed "candidate from SPAWN_GATE_TARGET_SEED" "$SPAWN_GATE_TARGET_SEED" "$work/candidate/target"
-        fi
-        ;;
+        target_cache_seed_pick candidate "$work/candidate/target" ;;
     esac
 }
-
-target_cache_seed_base_target() {
-    tc_kind=""
-    if [ -d "$work/trusted-3p-ro" ] && [ ! -L "$work/trusted-3p-ro" ]; then
-        tc_kind=trusted
-    elif [ -n "${SPAWN_GATE_TARGET_SEED-}" ]; then
-        tc_kind=external
-    fi
-    if [ -z "$tc_kind" ]; then return 0; fi
-    if [ "$tc_kind" = trusted ]; then
-        target_cache_seed "base-target from trusted 3p seed" "$work/trusted-3p-ro" "$work/base-target"
-    else
-        target_cache_seed "base-target from SPAWN_GATE_TARGET_SEED" "$SPAWN_GATE_TARGET_SEED" "$work/base-target"
-    fi
-}
-
+target_cache_seed_base_target() { target_cache_seed_pick base-target "$work/base-target"; }
 target_cache_harvest() {
     if [ -n "${candidate_started-}" ]; then return 0; fi
     if [ ! -d "$work/baseline/target/debug/deps" ] || [ -L "$work/baseline/target" ]; then return 0; fi
     if [ -e "$work/trusted-3p-ro" ] || [ -L "$work/trusted-3p-ro" ]; then return 0; fi
     target_cache_helper
     tc_rc=0
-    tc_out=$(python3 -I "$work/target-cache.py" harvest "$work/baseline/target" \
-        "$work/baseline" "$work/trusted-3p-ro" 2>&1) || tc_rc=$?
-    if [ "$tc_rc" -eq 0 ]; then
-        echo "| target cache: harvested trusted 3p seed from baseline ($tc_out)"
-    else
-        echo "| target cache: baseline harvest skipped: $tc_out"
-    fi
+    tc_out=$(python3 -I "$work/target-cache.py" harvest "$work/baseline/target"         "$work/baseline" "$work/trusted-3p-ro" 2>&1) || tc_rc=$?
+    if [ "$tc_rc" -eq 0 ]; then echo "| target cache: harvested trusted 3p seed from baseline ($tc_out)"
+    else echo "| target cache: baseline harvest skipped: $tc_out"; fi
 }
 norm_int() { printf '%s' "${1-}" | sed -e 's/^0*//' -e 's/^$/0/'; }
 require_pos_int() { case "$1" in '' | *[!0-9]* | 0*) echo "gate: $2" >&2; exit 3 ;; esac; }
