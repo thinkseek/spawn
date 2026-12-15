@@ -55,8 +55,7 @@ select pg_temp.rec_h(-3.7, '{"type":"task.reported","id":4,"commit":"$C1"}');
 select pg_temp.rec_h(-3.6, '{"type":"task.gated","id":4,"verdict":"rejected","revision":1,"base":"$B","scenarios":4,"reason":"the scenario fails on the candidate"}');
 select pg_temp.rec_h(-3.5, '{"type":"task.reported","id":4,"commit":"$C1"}');
 select pg_temp.rec_h(-3.4, '{"type":"task.gated","id":4,"verdict":"rejected","revision":2,"base":"$B","scenarios":4,"reason":"the scenario fails on the candidate"}');
-select pg_temp.rec_h(-3.3, '{"type":"task.cancelled","id":4,"yielded":true,"objective":4,"failures":3,'
-    || '"limit":3,"rejections":3,"reason":"objective 4 yields its slot after 3 failed attempts","by":"spawn-integrate"}');
+select pg_temp.rec_h(-3.3, '{"type":"task.cancelled","id":4,"yielded":true,"objective":4,"failures":3,"limit":3,"rejections":3,"reason":"objective 4 yields its slot after 3 failed attempts","by":"spawn-integrate"}');
 commit;
 select spawn_control_refold();
 SQL
