@@ -335,10 +335,7 @@ pub(crate) mod target_cache {
             return false;
         };
         let cache_dir = cache_root.join(&key);
-        if cr_meta.file_type().is_symlink()
-            || cr_meta.dev() != target_meta.dev()
-            || fs::symlink_metadata(&cache_dir).is_ok()
-        {
+        if cr_meta.file_type().is_symlink() || fs::symlink_metadata(&cache_dir).is_ok() {
             return false;
         }
         let Some(_lock) = try_lock_key(locks_dir, &key, true) else {
@@ -347,7 +344,8 @@ pub(crate) mod target_cache {
         if fs::symlink_metadata(&cache_dir).is_ok() {
             return false;
         }
-        let cow = reflink_supported(root);
+        let cross_dev = cr_meta.dev() != target_meta.dev();
+        let cow = !cross_dev && reflink_supported(root);
         if cow && !is_clean_cow() {
             return false;
         }
@@ -365,10 +363,16 @@ pub(crate) mod target_cache {
             CACHE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let staged_target = stage_dir.join("target");
-        if fs::create_dir(&stage_dir).is_err()
-            || !set_mode(&stage_dir, 0o755)
-            || fs::rename(&ws_target, &staged_target).is_err()
-        {
+        if fs::create_dir(&stage_dir).is_err() || !set_mode(&stage_dir, 0o755) {
+            remove_tree_forced(&stage_dir);
+            return false;
+        }
+        let staged = if cross_dev {
+            copy_target_3p_ro_subset(&ws_target, &staged_target)
+        } else {
+            fs::rename(&ws_target, &staged_target).is_ok()
+        };
+        if !staged {
             remove_tree_forced(&stage_dir);
             return false;
         }
@@ -420,8 +424,8 @@ pub(crate) mod target_cache {
         ) else {
             return Err("no_cache_dir");
         };
-        if c_meta.file_type().is_symlink() || !c_meta.is_dir() || c_meta.dev() != s_meta.dev() {
-            return Err("dev_mismatch");
+        if c_meta.file_type().is_symlink() || !c_meta.is_dir() {
+            return Err("invalid_cache_dir");
         }
         let Some(_lock) = try_lock_key(locks_dir, &key, false) else {
             return Err("lock_busy");
@@ -433,29 +437,38 @@ pub(crate) mod target_cache {
         if !has_dir_nofollow(&cached_target) {
             return Err("missing_cached_target");
         }
+        let same_dev = c_meta.dev() == s_meta.dev();
         let res = match mode.as_str() {
             MODE_COW_FULL => {
-                if !reflink_supported(staged) {
-                    Err("cow_unsupported")
-                } else if let Some(base) =
-                    read_regular_trimmed(&cache_dir.join(BASE_TREE_FILE), 256)
-                        .and_then(|hex| Digest::parse(&hex).ok())
-                {
-                    if copy_tree_with(&cached_target, &staged_target, &|src, dst, m| {
-                        reflink_file(src, dst).is_ok()
-                            && set_mode(dst, m.permissions().mode() & 0o777)
-                    }) && touch_changed_paths(store, staged, &base, head_tree)
+                if same_dev && reflink_supported(staged) {
+                    if let Some(base) =
+                        read_regular_trimmed(&cache_dir.join(BASE_TREE_FILE), 256)
+                            .and_then(|hex| Digest::parse(&hex).ok())
+                    {
+                        if copy_tree_with(&cached_target, &staged_target, &|src, dst, m| {
+                            reflink_file(src, dst).is_ok()
+                                && set_mode(dst, m.permissions().mode() & 0o777)
+                        }) && touch_changed_paths(store, staged, &base, head_tree)
+                        {
+                            Ok(true)
+                        } else {
+                            Err("cow_seed_failed")
+                        }
+                    } else {
+                        Err("cow_missing_base")
+                    }
+                } else {
+                    let ws_pkgs = discover_workspace_packages(staged);
+                    if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, Some(&ws_pkgs))
                     {
                         Ok(true)
                     } else {
-                        Err("cow_seed_failed")
+                        Err("cow_unsupported")
                     }
-                } else {
-                    Err("cow_missing_base")
                 }
             }
             MODE_EXT4_3P_RO => {
-                if seed_ext4_3p_ro(&cached_target, &staged_target) {
+                if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, None) {
                     Ok(true)
                 } else {
                     Err("ext4_seed_failed")
@@ -467,6 +480,65 @@ pub(crate) mod target_cache {
             remove_tree_forced(&staged_target);
         }
         res
+    }
+
+    fn copy_target_3p_ro_subset(ws_target: &Path, staged_target: &Path) -> bool {
+        let src_debug = ws_target.join("debug");
+        let (src_deps, src_fp, src_build) = (
+            src_debug.join("deps"),
+            src_debug.join(".fingerprint"),
+            src_debug.join("build"),
+        );
+        if !has_dir_nofollow(&src_deps) || !has_dir_nofollow(&src_fp) {
+            return false;
+        }
+        let dst_debug = staged_target.join("debug");
+        if fs::create_dir(staged_target).is_err()
+            || !set_mode(staged_target, 0o755)
+            || fs::create_dir(&dst_debug).is_err()
+            || !set_mode(&dst_debug, 0o755)
+        {
+            return false;
+        }
+        for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
+            let (src, dst) = (ws_target.join(marker), staged_target.join(marker));
+            if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
+                && (clone_or_copy(&src, &dst).is_err() || !set_mode(&dst, 0o644))
+            {
+                return false;
+            }
+        }
+        copy_target_tree(&src_deps, &dst_debug.join("deps"))
+            && copy_target_tree(&src_fp, &dst_debug.join(".fingerprint"))
+            && (!has_dir_nofollow(&src_build)
+                || copy_target_tree(&src_build, &dst_debug.join("build")))
+    }
+
+    fn copy_target_tree(src_dir: &Path, dst_dir: &Path) -> bool {
+        if fs::create_dir(dst_dir).is_err() || !set_mode(dst_dir, 0o755) {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(src_dir) else {
+            return false;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else { return false };
+            let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                return false;
+            };
+            if meta.file_type().is_dir() {
+                if !copy_target_tree(&src, &dst) {
+                    return false;
+                }
+            } else if meta.file_type().is_file()
+                && (clone_or_copy(&src, &dst).is_err()
+                    || !set_mode(&dst, meta.permissions().mode() & 0o777))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn prepare_ext4_3p_ro(
@@ -498,7 +570,12 @@ pub(crate) mod target_cache {
             && fs::write(stage_dir.join(MODE_FILE), format!("{MODE_EXT4_3P_RO}\n")).is_ok()
     }
 
-    fn seed_ext4_3p_ro(cached_target: &Path, staged_target: &Path) -> bool {
+    fn seed_ext4_3p_ro(
+        cached_target: &Path,
+        staged_target: &Path,
+        same_dev: bool,
+        ws_pkgs: Option<&HashSet<String>>,
+    ) -> bool {
         let (c_debug, s_debug) = (cached_target.join("debug"), staged_target.join("debug"));
         let (c_deps, c_fp, c_build) = (
             c_debug.join("deps"),
@@ -514,6 +591,35 @@ pub(crate) mod target_cache {
         {
             return false;
         }
+        let mut ws_hashes = HashSet::new();
+        if let Some(pkgs) = ws_pkgs {
+            let Ok(entries) = fs::read_dir(&c_fp) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                if let Some((pkg, hash)) =
+                    split_pkg_hash(&entry.file_name().to_string_lossy())
+                    && is_workspace_pkg(pkgs, pkg)
+                {
+                    ws_hashes.insert(hash.to_string());
+                }
+            }
+            if !collect_depinfo_ws_hashes(&c_deps, &[], &mut ws_hashes) {
+                return false;
+            }
+        }
+        let keep_pkg = |name: &str| match ws_pkgs {
+            None => true,
+            Some(pkgs) => split_pkg_hash(name).is_some_and(|(pkg, hash)| {
+                !is_workspace_pkg(pkgs, pkg) && !ws_hashes.contains(hash)
+            }),
+        };
+        let keep_dep = |name: &str| match ws_pkgs {
+            None => true,
+            Some(pkgs) => dep_filename_hash(name).is_some_and(|(pkg, hash)| {
+                !is_workspace_pkg(pkgs, pkg) && !ws_hashes.contains(hash)
+            }),
+        };
         for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
             let (src, dst) = (cached_target.join(marker), staged_target.join(marker));
             if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
@@ -522,17 +628,61 @@ pub(crate) mod target_cache {
                 return false;
             }
         }
-        let fp_ok = copy_tree_with(&c_fp, &s_debug.join(".fingerprint"), &|src, dst, m| {
+        let fp_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
             clone_or_copy(src, dst).is_ok()
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
-        });
-        let hl = |src: &Path, dst: &Path, m: &fs::Metadata| {
-            (m.permissions().mode() & 0o222) == 0 && fs::hard_link(src, dst).is_ok()
         };
-        fp_ok
-            && copy_tree_with(&c_deps, &s_debug.join("deps"), &hl)
+        let ro_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
+            let src_mode = m.permissions().mode();
+            let frozen = if src_mode & 0o111 != 0 {
+                0o555
+            } else {
+                0o444
+            };
+            if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
+                return true;
+            }
+            clone_or_copy(src, dst).is_ok() && set_mode(dst, frozen)
+        };
+        copy_tree_filtered(&c_fp, &s_debug.join(".fingerprint"), &keep_pkg, &fp_op)
+            && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &ro_op)
             && (!has_dir_nofollow(&c_build)
-                || copy_tree_with(&c_build, &s_debug.join("build"), &hl))
+                || copy_tree_filtered(&c_build, &s_debug.join("build"), &keep_pkg, &ro_op))
+    }
+
+    fn copy_tree_filtered(
+        src_dir: &Path,
+        dst_dir: &Path,
+        keep_top: &impl Fn(&str) -> bool,
+        file_op: &impl Fn(&Path, &Path, &fs::Metadata) -> bool,
+    ) -> bool {
+        if fs::create_dir(dst_dir).is_err() || !set_mode(dst_dir, 0o755) {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(src_dir) else {
+            return false;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else { return false };
+            let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                return false;
+            };
+            if !keep_top(&entry.file_name().to_string_lossy()) {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                if !copy_tree_with(&src, &dst, file_op) {
+                    return false;
+                }
+            } else if !meta.file_type().is_file() || !file_op(&src, &dst, &meta) {
+                return false;
+            }
+        }
+        true
     }
 
     fn copy_tree_with(
@@ -1061,5 +1211,242 @@ pub(crate) mod target_cache {
             }
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct ScratchDir(PathBuf);
+        impl ScratchDir {
+            fn new(label: &str) -> Self {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "spawn-tcache-{label}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                remove_tree_forced(&dir);
+                fs::create_dir_all(&dir).expect("mkdir");
+                Self(fs::canonicalize(&dir).expect("canonical"))
+            }
+        }
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                remove_tree_forced(&self.0);
+            }
+        }
+
+        fn write_sample_repo(dir: &Path) {
+            fs::create_dir_all(dir.join("crates/app-one/src")).expect("mkdir app");
+            fs::write(
+                dir.join("Cargo.toml"),
+                "[workspace]\nmembers = [\n  \"crates/app-one\",\n]\n",
+            )
+            .expect("toml");
+            fs::write(
+                dir.join("crates/app-one/Cargo.toml"),
+                "[package]\nname = \"app-one\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("app");
+            fs::write(dir.join("Cargo.lock"), "version = 4\n").expect("lock");
+        }
+
+        fn populate_fake_target(ws: &Path, target: &Path) {
+            let d = target.join("debug");
+            for sub in [
+                "deps",
+                "build/serde-0123456789abcdef/out",
+                "build/app-one-fedcba9876543210",
+                ".fingerprint/serde-0123456789abcdef",
+                ".fingerprint/app-one-fedcba9876543210",
+                "incremental/inc1",
+            ] {
+                fs::create_dir_all(d.join(sub)).expect("mkdir");
+            }
+            fs::write(target.join(".rustc_info.json"), "{}").expect("info");
+            fs::write(target.join("CACHEDIR.TAG"), "tag").expect("tag");
+            fs::write(d.join("app-one"), b"bin").expect("bin");
+            fs::write(d.join("deps/libserde-0123456789abcdef.rlib"), b"serde").expect("3p");
+            fs::write(
+                d.join("deps/serde-0123456789abcdef.d"),
+                "/cargo/registry/src/serde/src/lib.rs:\n",
+            )
+            .expect("3p d");
+            let helper = d.join("deps/build-helper-1111222233334444");
+            fs::write(&helper, b"#!/bin/sh\n").expect("exec");
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::write(d.join("deps/libapp_one-fedcba9876543210.rlib"), b"app").expect("ws rlib");
+            fs::write(
+                d.join("deps/custom_path-9999aaaabbbbcccc.rlib"),
+                b"pathdep",
+            )
+            .expect("path rlib");
+            fs::write(
+                d.join("deps/custom_path-9999aaaabbbbcccc.d"),
+                format!("{}/crates/app-one/src/lib.rs:\n", ws.display()),
+            )
+            .expect("path d");
+            fs::write(d.join("build/serde-0123456789abcdef/out/gen.rs"), b"// gen")
+                .expect("3p build");
+            fs::write(d.join("build/app-one-fedcba9876543210/out"), b"ws-build")
+                .expect("ws build");
+            fs::write(
+                d.join(".fingerprint/serde-0123456789abcdef/invoked.timestamp"),
+                b"ts",
+            )
+            .expect("3p fp");
+            fs::write(d.join(".fingerprint/app-one-fedcba9876543210/lib"), b"ws").expect("ws fp");
+            symlink("/etc/passwd", d.join("deps/evil-symlink")).expect("symlink");
+        }
+
+        fn assert_seeded_modes_and_pruned(staged_target: &Path) {
+            let serde = staged_target.join("debug/deps/libserde-0123456789abcdef.rlib");
+            assert_eq!(fs::read(&serde).expect("read serde"), b"serde");
+            assert_eq!(
+                fs::symlink_metadata(&serde)
+                    .expect("serde meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            let helper = staged_target.join("debug/deps/build-helper-1111222233334444");
+            assert_eq!(
+                fs::symlink_metadata(&helper)
+                    .expect("helper meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+            let gen_rs = staged_target.join("debug/build/serde-0123456789abcdef/out/gen.rs");
+            assert_eq!(fs::read(&gen_rs).expect("gen"), b"// gen");
+            assert_eq!(
+                fs::symlink_metadata(&gen_rs)
+                    .expect("gen meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            let fp = staged_target.join(
+                "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
+            );
+            assert_eq!(fs::read(&fp).expect("fp"), b"ts");
+            assert_ne!(
+                fs::symlink_metadata(&fp)
+                    .expect("fp meta")
+                    .permissions()
+                    .mode()
+                    & 0o200,
+                0
+            );
+            assert_eq!(
+                fs::read(staged_target.join(".rustc_info.json")).expect("marker"),
+                b"{}"
+            );
+            for gone in [
+                "debug/app-one",
+                "debug/incremental",
+                "debug/deps/libapp_one-fedcba9876543210.rlib",
+                "debug/deps/custom_path-9999aaaabbbbcccc.rlib",
+                "debug/deps/custom_path-9999aaaabbbbcccc.d",
+                "debug/deps/evil-symlink",
+                "debug/build/app-one-fedcba9876543210",
+                "debug/.fingerprint/app-one-fedcba9876543210",
+            ] {
+                assert!(!staged_target.join(gone).exists(), "{gone} must be pruned");
+            }
+        }
+
+        #[test]
+        fn cross_dev_seed_copy_fallback_preserves_modes_and_strips_workspace() {
+            let scratch = ScratchDir::new("seed-copy");
+            let ws = scratch.0.join("ws");
+            write_sample_repo(&ws);
+            let cache = scratch.0.join("cache");
+            let cached_target = cache.join("target");
+            populate_fake_target(&ws, &cached_target);
+            let ws_pkgs = discover_workspace_packages(&ws);
+            assert!(ws_pkgs.contains("app-one"));
+            assert!(prepare_ext4_3p_ro(&cache, &cached_target, &ws, &ws_pkgs));
+
+            let staged = scratch.0.join("staged");
+            write_sample_repo(&staged);
+            assert!(seed_ext4_3p_ro(
+                &cached_target,
+                &staged.join("target"),
+                false,
+                None
+            ));
+            assert_seeded_modes_and_pruned(&staged.join("target"));
+            let copied = fs::symlink_metadata(
+                staged.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
+            )
+            .expect("copied meta");
+            let cached = fs::symlink_metadata(
+                cached_target.join("debug/deps/libserde-0123456789abcdef.rlib"),
+            )
+            .expect("cached meta");
+            assert_ne!(copied.ino(), cached.ino());
+            assert_eq!(copied.nlink(), 1);
+
+            let same_dev_staged = scratch.0.join("same-dev");
+            write_sample_repo(&same_dev_staged);
+            assert!(seed_ext4_3p_ro(
+                &cached_target,
+                &same_dev_staged.join("target"),
+                true,
+                None
+            ));
+            let linked = fs::symlink_metadata(
+                same_dev_staged.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
+            )
+            .expect("linked meta");
+            assert_eq!(linked.ino(), cached.ino());
+            assert!(linked.nlink() >= 2);
+            let fp_cached = fs::symlink_metadata(cached_target.join(
+                "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
+            ))
+            .expect("fp cached");
+            let fp_staged = fs::symlink_metadata(same_dev_staged.join(
+                "target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp",
+            ))
+            .expect("fp staged");
+            assert_ne!(fp_staged.ino(), fp_cached.ino());
+            assert_ne!(fp_staged.permissions().mode() & 0o200, 0);
+        }
+
+        #[test]
+        fn cross_dev_harvest_copies_3p_subset_then_strips_and_freezes() {
+            let scratch = ScratchDir::new("harvest-copy");
+            let ws = scratch.0.join("ws");
+            write_sample_repo(&ws);
+            populate_fake_target(&ws, &ws.join("target"));
+            let cache = scratch.0.join("cache");
+            fs::create_dir_all(&cache).expect("mkdir cache");
+            let staged_target = cache.join("target");
+            assert!(copy_target_3p_ro_subset(&ws.join("target"), &staged_target));
+            assert!(staged_target
+                .join("debug/deps/libserde-0123456789abcdef.rlib")
+                .exists());
+            for skipped in [
+                "debug/app-one",
+                "debug/incremental",
+                "debug/deps/evil-symlink",
+            ] {
+                assert!(!staged_target.join(skipped).exists(), "{skipped} copied");
+            }
+            let ws_pkgs = discover_workspace_packages(&ws);
+            assert!(prepare_ext4_3p_ro(&cache, &staged_target, &ws, &ws_pkgs));
+            assert_eq!(
+                fs::read_to_string(cache.join(MODE_FILE)).expect("mode"),
+                format!("{MODE_EXT4_3P_RO}\n")
+            );
+            assert_seeded_modes_and_pruned(&staged_target);
+        }
     }
 }

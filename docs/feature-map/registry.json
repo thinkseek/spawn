@@ -2328,6 +2328,7 @@
         "scripts/rsi/test-gate-fetch.sh",
         "scripts/rsi/test-gate.sh",
         "scripts/rsi/test-nightly.sh",
+        "scripts/rsi/test-target-cache-seed.sh",
         "scripts/test-e2e-waits.sh",
         "scripts/timing/lib.sh",
         "scripts/timing/minimize.sh",
@@ -2411,7 +2412,8 @@
           "e9177b496"
         ],
         "tests": [
-          "scripts/rsi/test-gate.sh"
+          "scripts/rsi/test-gate.sh",
+          "scripts/rsi/test-target-cache-seed.sh"
         ],
         "deploys": [],
         "artifacts": [

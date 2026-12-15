@@ -99,6 +99,20 @@ dirs/`/run/keep*`/`$HOME`/symlinks).
 - **Sandbox & accounting**: mounted as writable `ExtraMount` in `BwrapView`/`ContainerView`; measured by
   [`build_cache_roots_for`](../crates/spawn-cli/src/storage_bytes.rs) in `host.storage_bytes`; inspected read-only by `spawn doctor [--json]`.
 
+### Warm `target/` cache & trusted gate 3p seeding
+
+- **Workspace `target/` cache** ([`crates/spawn-host/src/reflink.rs`](../crates/spawn-host/src/reflink.rs) `target_cache`, zero env switches):
+  `<root>/.d6/target-cache/<sha256(Cargo.lock\0Cargo.toml)>` uses `cow-full` (same-dev reflink) or `ext4-3p-ro` (strips workspace crates/incremental;
+  freezes 3rd-party `debug/{deps,build}` to `0444`/`0555`, keeps `.fingerprint/` writable). Same-dev harvest is an O(1) rename and seeding uses
+  reflinks/hardlinks; cross-dev workspaces (e.g. bounded L1 `tmpfs` mounts) copy only the stripped `3p-ro` subset on harvest and copy the frozen
+  `0444`/`0555` tree plus writable `.fingerprint/` on seed instead of failing `dev_mismatch`.
+- **Gate trusted 3p seeding** ([`scripts/rsi/gate.sh`](../scripts/rsi/gate.sh)): before each baseline/candidate build and base test listing, the gate seeds
+  `target/` only from read-only `SPAWN_GATE_TARGET_SEED` (non-symlink `.mode = 3p-ro`, keyed by `spawn-node` for the baseline `Cargo.lock` + `Cargo.toml`
+  + toolchain) or from the trusted baseline's harvested 3p subset. Same-tmpfs seed files are 0-byte `0444`/`0555` hardlinks, `.fingerprint/` is copied
+  writable, symlinks are refused fail-closed, and a candidate whose `Cargo.lock`/`Cargo.toml` differs from baseline builds cold; `$work/candidate` is
+  never harvested. `rsi/scenarios/check-tests.sh` records per-target `wall_ms` and accepts optional deterministic LPT weights
+  (`--weights <file>` / `SPAWN_CHECK_TESTS_WEIGHTS`, TSV `<pkg>\t<kind>\t<name>\t<ms>`) while defaulting to unchanged round-robin.
+
 ## Files over the cap
 
 - **Capture cap**: `SPAWN_MAX_FILE_MB` (default `100` MiB, `max_file_bytes`). Regular files `> max_file_bytes` are skipped before hashing

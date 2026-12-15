@@ -1,8 +1,9 @@
 #!/bin/sh
-# Check: workspace cargo test (sharded round-robin by default; SPAWN_CHECK_TESTS_SHARDS=1..8).
+# Check: workspace cargo test (sharded round-robin by default; SPAWN_CHECK_TESTS_SHARDS=1..8;
+# optional LPT weighted sharding via --weights <file> or SPAWN_CHECK_TESTS_WEIGHTS=<file>).
 # Emits FAILED/CRASHED lines via scripts/rsi/failed-tests.awk, checks leftover TMPDIR/DB state,
 # and prints VERIFIED_TESTS lines on success.
-# Test seams: --print-plan [N], --aggregate-failures <log>...
+# Test seams: --print-plan [N] [--weights <file>], --aggregate-failures <log>...
 # needs: tool:rustdoc
 set -eu
 
@@ -116,6 +117,35 @@ assign_shards() {
     done
 }
 
+assign_shards_weighted() {
+    n=$1 weights=$2
+    awk -F "$TAB" -v wf="$weights" '
+        BEGIN {
+            while ((getline line < wf) > 0) {
+                if (line == "" || line ~ /^[[:space:]]*#/) continue
+                nf = split(line, f, "\t")
+                if (nf == 4 && f[4] ~ /^[1-9][0-9]*$/) w[f[1] SUBSEP f[2] SUBSEP f[3]] = f[4]
+            }
+            close(wf)
+        }
+        {
+            if ($1 == "") next
+            k = $1 SUBSEP $2 SUBSEP $3
+            wv = (k in w) ? w[k] : 1
+            printf "%s\t%s\t%s\t%s\n", wv, $1, $2, $3
+        }
+    ' | LC_ALL=C sort -t "$TAB" -k1,1nr -k2,2r -k3,3r -k4,4r |
+        awk -F "$TAB" -v n="$n" '
+            BEGIN { for (s = 1; s <= n; s++) load[s] = 0 }
+            {
+                best = 1
+                for (s = 2; s <= n; s++) if (load[s] < load[best]) best = s
+                load[best] += $1
+                printf "%d\t%s\t%s\t%s\n", best, $2, $3, $4
+            }
+        ' | LC_ALL=C sort
+}
+
 resolve_scope() {
     SCOPE_MODE=workspace
     SCOPE_PKGS=""
@@ -158,7 +188,17 @@ scope_filter_rows() {
     done
 }
 
-emit_plan() { enumerate_targets | scope_filter_rows | LC_ALL=C sort | assign_shards "$1"; }
+emit_plan() {
+    if [ -n "${weights_file-}" ] && [ -f "$weights_file" ] && [ -r "$weights_file" ]; then
+        enumerate_targets | scope_filter_rows | LC_ALL=C sort |
+            assign_shards_weighted "$1" "$weights_file"
+        return 0
+    fi
+    if [ -n "${weights_file-}" ]; then
+        echo "check-tests: weights file '$weights_file' is unreadable; using round-robin sharding" >&2
+    fi
+    enumerate_targets | scope_filter_rows | LC_ALL=C sort | assign_shards "$1"
+}
 
 run_target() {
     pkg=$1 kind=$2 name=$3
@@ -207,6 +247,7 @@ shard_worker() {
     shard_rc=0
     while IFS=$TAB read -r ps pkg kind name; do
         [ "$ps" = "$s" ] && [ -n "$pkg" ] || continue
+        target_start_ms=$(date +%s%3N)
         {
             echo "=== shard $s target $pkg/$kind/$name start $(date -u +%FT%TZ) ==="
             (
@@ -214,7 +255,8 @@ shard_worker() {
                 run_target "$pkg" "$kind" "$name"
             )
             trc=$?
-            echo "=== shard $s target $pkg/$kind/$name rc=$trc ==="
+            target_end_ms=$(date +%s%3N)
+            echo "=== shard $s target $pkg/$kind/$name rc=$trc wall_ms=$((target_end_ms - target_start_ms)) ==="
         } >>"$log" 2>&1
         [ "$trc" -eq 0 ] || [ "$shard_rc" -ne 0 ] || shard_rc=$trc
     done <"$plan"
@@ -315,6 +357,7 @@ run_sharded() {
 
 main() {
     shards=${SPAWN_CHECK_TESTS_SHARDS:-2}
+    weights_file=${SPAWN_CHECK_TESTS_WEIGHTS-}
     valid_shards "$shards" || harness "SPAWN_CHECK_TESTS_SHARDS must be an integer from 1 to 8, got '$shards'"
     [ -n "${SPAWN_TEST_DATABASE_URL-}" ] || harness "the database tests need SPAWN_TEST_DATABASE_URL; they do not skip"
     for tool in cargo psql od find du awk; do
@@ -374,7 +417,28 @@ for p in sys.argv[1:]: shutil.rmtree(p, ignore_errors=True)' "$work" "$scratch"
 }
 
 if [ "${1-}" = "--print-plan" ]; then
-    plan_n=${2:-${SPAWN_CHECK_TESTS_SHARDS:-2}}
+    shift
+    plan_n=""
+    weights_file=${SPAWN_CHECK_TESTS_WEIGHTS-}
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --weights)
+            [ "$#" -ge 2 ] || { echo "check-tests: --weights needs a file" >&2; exit 2; }
+            weights_file=$2
+            shift 2
+            ;;
+        --weights=*)
+            weights_file=${1#--weights=}
+            shift
+            ;;
+        *)
+            [ -z "$plan_n" ] || { echo "check-tests: --print-plan takes one shard count" >&2; exit 2; }
+            plan_n=$1
+            shift
+            ;;
+        esac
+    done
+    [ -n "$plan_n" ] || plan_n=${SPAWN_CHECK_TESTS_SHARDS:-2}
     valid_shards "$plan_n" || { echo "check-tests: --print-plan needs a shard count from 1 to 8, got '$plan_n'" >&2; exit 2; }
     resolve_scope
     emit_plan "$plan_n"
