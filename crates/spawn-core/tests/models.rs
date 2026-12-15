@@ -77,12 +77,21 @@ fn closed() -> String {
     url
 }
 
+fn assert_no_relay_env(settings: &str) {
+    let parsed = parse_json(settings);
+    assert_eq!(parsed["promptSuggestionEnabled"], false);
+    let env = env(settings).expect("non-relay settings still disable prompt suggestions in env");
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert_eq!(env["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"], "false");
+}
+
 fn assert_profile_slots(settings: &str, top: &str, slots: [&str; 4]) {
     assert_eq!(
         top_level_model(settings).as_deref(),
         Some(top),
         "{settings}"
     );
+    assert_eq!(parse_json(settings)["promptSuggestionEnabled"], false);
     let env = env(settings).expect("an env");
     let expected = [
         ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8791"),
@@ -92,6 +101,7 @@ fn assert_profile_slots(settings: &str, top: &str, slots: [&str; 4]) {
         ("CLAUDE_CODE_SUBAGENT_MODEL", slots[3]),
         ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "deepseek-flash"),
         ("ANTHROPIC_SMALL_FAST_MODEL", "deepseek-flash"),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false"),
     ];
     assert_eq!(env.len(), expected.len(), "{env:?}");
     for (k, v) in expected {
@@ -104,7 +114,8 @@ fn assert_profile_slots(settings: &str, top: &str, slots: [&str; 4]) {
 fn claude_settings_slots_pinning_profiles_and_launch_summary_wire_contract() {
     for profile in [ModelProfile::Default, ModelProfile::Cheap] {
         let s = claude_settings(None, profile);
-        assert!(env(&s).is_none() && s.contains("skipDangerousModePermissionPrompt"));
+        assert_no_relay_env(&s);
+        assert!(s.contains("skipDangerousModePermissionPrompt"));
     }
 
     let url = "http://127.0.0.1:8791";
@@ -429,7 +440,7 @@ fn bridge_relay_fallback_profile_stickiness_and_recorded_launches_contract() {
     let mut fb = Fleet::new(Some(relay(&down)));
     let report = fb.start(None);
     assert!(fb.failure().is_none() && fb.started() == [ModelProfile::Default]);
-    assert!(env(&Fleet::settings(&fb.store.launches()[0])).is_none());
+    assert_no_relay_env(&Fleet::settings(&fb.store.launches()[0]));
     assert!(
         report
             .warnings
@@ -496,7 +507,8 @@ fn bridge_relay_fallback_profile_stickiness_and_recorded_launches_contract() {
         own.start(None);
         let settings = Fleet::settings(&own.store.launches()[0]);
         assert!(own.failure().is_none() && recorded_launches(&own) == [None]);
-        assert!(env(&settings).is_none() && top_level_model(&settings).is_none());
+        assert_no_relay_env(&settings);
+        assert!(top_level_model(&settings).is_none());
     }
 }
 
@@ -523,8 +535,10 @@ fn every_launch_refuses_cross_session_and_denies_credentials() {
             (
                 value["crossSessionInbound"].as_str(),
                 value["skipDangerousModePermissionPrompt"].as_bool(),
+                value["promptSuggestionEnabled"].as_bool(),
+                value["env"]["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"].as_str(),
             ),
-            (Some("refuse"), Some(true))
+            (Some("refuse"), Some(true), Some(false), Some("false"))
         );
         assert_eq!(denied(launch), CREDENTIAL_DENY);
     }
@@ -542,7 +556,7 @@ fn every_launch_refuses_cross_session_and_denies_credentials() {
         (&json!("deepseek-flash"), &json!(""))
     );
     for launch in &launches[2..] {
-        assert!(env(&Fleet::settings(launch)).is_none());
+        assert_no_relay_env(&Fleet::settings(launch));
     }
     let rules = denied(&launches[0]);
     for expected in [
