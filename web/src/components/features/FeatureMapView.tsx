@@ -3,7 +3,6 @@ import {
   Crosshair,
   FileSearch,
   GitBranch,
-  Layers,
   LayoutGrid,
   ListTree,
   Network,
@@ -19,7 +18,6 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
 import { useStorePoll } from "../../storePoll";
-import { buildArchitectureModel } from "../../architectureModel";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
 import type {
@@ -90,7 +88,6 @@ import {
 } from "../../featuresGraph";
 import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
 import { ActiveSpineView } from "./ActiveSpineView";
-import { ArchitectureView } from "./ArchitectureView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
 import { RootIntentBar } from "./RootIntentBar";
@@ -100,7 +97,7 @@ const CoveragePage = retryableLazy(() =>
   import("./CoveragePage").then((module) => ({ default: module.CoveragePage })),
 );
 
-export type ViewMode = "spine" | "architecture" | "mindmap" | "columns";
+export type ViewMode = "spine" | "mindmap" | "columns";
 
 /** Read the map ahead of a click (routePrefetch.ts); the truth enrichment
  * waits for the view, which knows its mission. */
@@ -329,19 +326,6 @@ export function FeatureMapView({
     () => (mission ? buildActiveSpineModel(mission, relationIndex, focusFeatureId) : null),
     [mission, relationIndex, focusFeatureId],
   );
-  const architectureModel = useMemo(
-    () => (mission ? buildArchitectureModel(mission, relationIndex) : null),
-    [mission, relationIndex],
-  );
-  const handleJumpToMindMap = useCallback(
-    (featureId: string) => {
-      onCoverageChange(false);
-      setViewMode("mindmap");
-      setSelectedNodeId(featureId);
-      setFocusTrigger((n) => n + 1);
-    },
-    [onCoverageChange],
-  );
 
   const intentBar = mission && mission.intent.length > 0 && (
     <RootIntentBar
@@ -455,7 +439,7 @@ export function FeatureMapView({
           </h1>
         }
         leading={
-          /* View mode toggle: Mind Map (default) vs Dependencies vs Architecture vs States vs Coverage */
+          /* View mode toggle: Mind Map (default) vs Dependencies vs States vs Coverage */
           <div
             className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
             role="group"
@@ -478,15 +462,6 @@ export function FeatureMapView({
             >
               <GitBranch size={13} />
               {tr(locale, "依赖", "Dependencies")}
-            </button>
-            <button
-              type="button"
-              onClick={() => showMap("architecture")}
-              aria-pressed={!coverage && viewMode === "architecture"}
-              className={cx(chip(!coverage && viewMode === "architecture"), "shrink-0", FOCUS_RING)}
-            >
-              <Layers size={13} />
-              {tr(locale, "架构", "Architecture")}
             </button>
             <button
               type="button"
@@ -659,34 +634,6 @@ export function FeatureMapView({
                 onClose={() => setSelectedNodeId(null)}
               />
             )}
-          </div>
-        </div>
-      ) : viewMode === "architecture" && architectureModel ? (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-3 py-3 sm:px-5">
-            <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
-              <ArchitectureView
-                model={architectureModel}
-                selectedNodeId={selectedNodeId}
-                onSelectFeature={handleJumpToNode}
-                onJumpToMindMap={handleJumpToMindMap}
-              />
-              {selectedNode && (
-                <div className="lg:sticky lg:top-0">
-                  <InspectorDrawer
-                    mission={mission}
-                    node={selectedNode}
-                    tree={tree}
-                    fileIndex={fileIndex}
-                    relationIndex={relationIndex}
-                    truth={truthData}
-                    onSelectNode={handleJumpToNode}
-                    onOpenSession={onOpenSession}
-                    onClose={() => setSelectedNodeId(null)}
-                  />
-                </div>
-              )}
-            </div>
           </div>
         </div>
       ) : viewMode === "mindmap" ? (
