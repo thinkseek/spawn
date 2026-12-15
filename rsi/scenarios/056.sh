@@ -60,22 +60,22 @@ close_mission() {
 marker=100
 write_marker() {
     marker=$((marker + 1))
-    record "{\"type\":\"task.assigned\",\"id\":$marker,\"mission_id\":4,\"objective\":$marker,\"kind\":\"ephemeral\",""$(
+    m=$(record "{\"type\":\"task.assigned\",\"id\":$marker,\"mission_id\":4,\"objective\":$marker,\"kind\":\"ephemeral\",""$(
     )""\"created_by\":\"spawn-integrate\",\"agent_id\":\"agent_worker_objective_$marker\",""$(
-    )""\"session_id\":\"session_worker_objective_$marker\",\"scenario\":\"$WORK/ctl/scenarios/objective-$marker\",\"brief\":\"marker\"}"
+    )""\"session_id\":\"session_worker_objective_$marker\",\"scenario\":\"$WORK/ctl/scenarios/objective-$marker\",\"brief\":\"marker\"}")
 }
 marker_seen() {
     [ "$(q "select count(*) from spawn_alerts where kind = 'task_state' and subject = 'task #$marker'
               and (evidence ->> 'event_id')::bigint >= $1")" -gt 0 ]
 }
 read_past() {
-    m=$(write_marker)
+    write_marker
     wait_until 30 marker_seen "$m" || harness "$1: 30 s after record $m the loop's alert step fired no task notice"
 }
 until_reading() {
     reading_by=$(($(now) + 60))
     while :; do
-        m=$(write_marker)
+        write_marker
         wait_until 5 marker_seen "$m" && return 0
         [ "$(now)" -lt "$reading_by" ] || harness "the start: 60 s of markers ($m) and no task notice fired"
     done
