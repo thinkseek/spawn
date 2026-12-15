@@ -51,6 +51,88 @@ pub const MAX_RELEASE_ASSETS: usize = 16;
 pub const MAX_RELEASE_TAG_LEN: usize = 64;
 /// Prefix of content-addressed release asset digests.
 pub const ASSET_DIGEST_PREFIX: &str = "sha256:";
+/// Maximum character length for a guardian beat activity string.
+pub const MAX_GUARDIAN_ACTIVITY_CHARS: usize = 120;
+/// Maximum byte length for a guardian beat error diagnostic.
+pub const MAX_GUARDIAN_ERROR_LEN: usize = 256;
+
+/// Optional per-node guardian status and activity reported in a beat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardianBeat {
+    /// Whether the per-node guardian is enabled on this node.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Guardian lifecycle state (`"running"`, `"idle"`, `"starting"`, `"recovering"`, `"stopped"`, `"disabled"`, `"error"`).
+    pub state: String,
+    /// Canonical guardian agent identifier (e.g. `"agent_guardian_<node>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Canonical guardian session identifier (e.g. `"session_guardian_<node>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Node-local Herdr terminal identifier hosting the guardian.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_local: Option<String>,
+    /// Agent runtime engine name (e.g. `"claude"`, `"codex"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Configured model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Live OS process ID when running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Monotonic restart count since node daemon start.
+    #[serde(default)]
+    pub restarts: u64,
+    /// Latest bounded non-secret error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Concise 1-line human-readable current activity (<= 120 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    /// Unix millisecond timestamp of last guardian state update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+impl GuardianBeat {
+    /// Validate guardian beat fields, bounds, and NUL safety.
+    pub fn validate(&self) -> Result<(), Error> {
+        let state_ok = (1..=64).contains(&self.state.len())
+            && self
+                .state
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        crate::ensure_body(state_ok, "guardian.state")?;
+        crate::ensure_body(
+            self.terminal_local
+                .as_deref()
+                .is_none_or(|t| t.is_empty() || crate::terminal_bridge::is_safe_local_terminal(t)),
+            "guardian.terminal_local",
+        )?;
+        let bounded = |field: &Option<String>, max_len: usize| {
+            field
+                .as_deref()
+                .is_none_or(|s| s.len() <= max_len && !crate::terminal_bridge::has_nul(s))
+        };
+        crate::ensure_body(
+            bounded(&self.agent_id, 128)
+                && bounded(&self.session_id, 128)
+                && bounded(&self.engine, 64)
+                && bounded(&self.model, 128)
+                && bounded(&self.last_error, MAX_GUARDIAN_ERROR_LEN),
+            "guardian.fields",
+        )?;
+        crate::ensure_body(
+            self.activity.as_deref().is_none_or(|a| {
+                !crate::terminal_bridge::has_nul(a)
+                    && a.chars().count() <= MAX_GUARDIAN_ACTIVITY_CHARS
+            }),
+            "guardian.activity",
+        )
+    }
+}
 
 /// Node auto-upgrade phase reported in a beat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +498,9 @@ pub struct Beat {
     /// Optional auto-upgrade progress block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<Upgrade>,
+    /// Optional per-node guardian health and activity block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian: Option<GuardianBeat>,
 }
 
 impl Beat {
@@ -462,6 +547,9 @@ impl Beat {
         )?;
         if let Some(upgrade) = &self.upgrade {
             upgrade.validate()?;
+        }
+        if let Some(guardian) = &self.guardian {
+            guardian.validate()?;
         }
         self.validate_hardware()
     }

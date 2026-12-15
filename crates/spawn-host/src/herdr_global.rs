@@ -565,6 +565,7 @@ impl HerdrGlobalClient {
             rows: u16::try_from(item["rows"].as_u64().unwrap_or(0)).unwrap_or(0),
             agent: reading.agent,
             agent_status: reading.status,
+            current_activity: None,
             session,
             telemetry,
             turn: item["turn"].as_u64().unwrap_or(0),

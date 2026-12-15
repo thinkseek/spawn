@@ -3,8 +3,6 @@ import type { SessionRole } from "../token.ts";
 import type {
   AgentHttpError,
   DiscoveredTerminal,
-  TuiAction,
-  TuiActionOutcome,
   TuiSnapshot,
 } from "./types.ts";
 
@@ -141,91 +139,6 @@ export function reduceSnapshot(state: SnapshotLoadState, event: SnapshotEvent): 
       previous: previousSnapshotFor(state, event.address),
     }
   );
-}
-
-export type ConflictRefreshPhase = "refreshing" | "refreshed" | "refresh_failed";
-
-export type ActionSubmissionState =
-  | { kind: "idle" }
-  | { kind: "submitting"; address: string; action: TuiAction }
-  | { kind: "succeeded"; address: string; action: TuiAction; outcome: TuiActionOutcome; completedAtMs: number }
-  | {
-      kind: "conflict_guard_mismatch";
-      address: string;
-      attemptedAction: TuiAction;
-      staleGuard: string | null;
-      reportedGuard: string | null;
-      message: string;
-      refreshPhase: ConflictRefreshPhase;
-      freshGuard: string | null;
-    }
-  | AddrMsg<"blocked_unobservable_selection" | "forbidden_readonly" | "unauthorized" | "failed">;
-
-export type ActionEvent =
-  | { type: "reset" }
-  | { type: "submit_started"; address: string; action: TuiAction }
-  | { type: "submit_succeeded"; address: string; action: TuiAction; outcome: TuiActionOutcome; nowMs: number }
-  | { type: "submit_failed"; address: string; action: TuiAction; error: AgentHttpError }
-  | { type: "conflict_snapshot_refreshed"; address: string; freshGuard: string }
-  | { type: "conflict_snapshot_refresh_failed"; address: string };
-
-const guardFromAction = (action: TuiAction): string | null =>
-  action.action === "send_text" && action.policy.kind === "only_if"
-    ? action.policy.expected_guard
-    : action.action === "send_keys"
-      ? (action.expected_guard ?? null)
-      : null;
-
-export function reduceAction(
-  state: ActionSubmissionState,
-  event: ActionEvent,
-): ActionSubmissionState {
-  switch (event.type) {
-    case "reset":
-      return { kind: "idle" };
-    case "submit_started":
-      return { kind: "submitting", address: event.address, action: event.action };
-    case "submit_succeeded":
-      return {
-        kind: "succeeded",
-        address: event.address,
-        action: event.action,
-        outcome: event.outcome,
-        completedAtMs: event.nowMs,
-      };
-    case "submit_failed": {
-      const { error: err, address, action } = event;
-      if (err.kind === "guard_mismatch") {
-        return {
-          kind: "conflict_guard_mismatch",
-          address,
-          attemptedAction: action,
-          staleGuard: err.expectedGuard ?? guardFromAction(action),
-          reportedGuard: err.actualGuard,
-          message: err.message,
-          refreshPhase: "refreshing",
-          freshGuard: err.actualGuard,
-        };
-      }
-      const kind =
-        err.kind === "unobservable_selection"
-          ? "blocked_unobservable_selection"
-          : isForbiddenErrorKind(err.kind)
-            ? "forbidden_readonly"
-            : err.kind === "unauthorized"
-              ? "unauthorized"
-              : "failed";
-      return { kind, address, message: err.message };
-    }
-    case "conflict_snapshot_refreshed":
-      return state.kind === "conflict_guard_mismatch" && state.address === event.address
-        ? { ...state, refreshPhase: "refreshed", freshGuard: event.freshGuard }
-        : state;
-    case "conflict_snapshot_refresh_failed":
-      return state.kind === "conflict_guard_mismatch" && state.address === event.address
-        ? { ...state, refreshPhase: "refresh_failed" }
-        : state;
-  }
 }
 
 export const visibleAgentsForRole = (

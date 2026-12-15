@@ -28,7 +28,7 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
     assert_eq!(doc_routes, table);
     let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
     let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-    assert_eq!((gets, posts), (37, 14));
+    assert_eq!((gets, posts), (37, 15));
     assert!(api_doc.contains(&format!("serves {gets} GET route patterns and {posts} POST routes")));
     let legacy: Vec<_> = super::ALIASES.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect();
     assert_eq!(doc_aliases, legacy);

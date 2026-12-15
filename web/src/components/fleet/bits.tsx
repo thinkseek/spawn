@@ -57,10 +57,16 @@ export function JudgeBadge(p: { judge: string | null | undefined; compact?: bool
 
 const ROLE_STYLE: Record<Role, string> = {
   supervisor: "bg-foreground/[0.08] text-foreground ring-border-strong",
+  node_guardian: "bg-info-tint text-info ring-info/30",
   worker: "bg-muted text-muted-foreground ring-surface-border",
   rsi: "bg-chart-line/[0.06] text-muted-foreground ring-surface-border",
 };
-const ROLE_ZH: Record<Role, string> = { supervisor: "主控", worker: "工作者", rsi: "RSI" };
+const ROLE_ZH: Record<Role, string> = {
+  supervisor: "主控",
+  node_guardian: "守护",
+  worker: "工作者",
+  rsi: "RSI",
+};
 
 export function RoleBadge({ role }: { role: Role }) {
   const { locale } = useLocale();

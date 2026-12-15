@@ -48,11 +48,11 @@ To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats
 {"proto":"spawn-ipc-v1","build":"<ver|rev>","schema":1,"epoch":"<boot>","latest_id":12345}
 ```
 
-### 3.2 `GET|POST /api/*` (51 Canonical Patterns: 37 GET + 14 POST)
+### 3.2 `GET|POST /api/*` (52 Canonical Patterns: 37 GET + 15 POST)
 
 Exact byte passthrough of `docs/api.md` via Go `httputil.ReverseProxy` over UDS:
 
-- **37 GET + 14 POST** canonical routes in `serve.rs::ROUTES` (locked by `routes_match_docs_api_md`), plus **3 out-of-table `GET|HEAD`** routes (`/api/features/truth`, `/api/episodes`, `/api/hardware`
+- **37 GET + 15 POST** canonical routes in `serve.rs::ROUTES` (locked by `routes_match_docs_api_md`), plus **3 out-of-table `GET|HEAD`** routes (`/api/features/truth`, `/api/episodes`, `/api/hardware`
   on `reads` pool; non-GET/HEAD → `405 Allow: GET`), **14 legacy aliases** (`Link: <canonical>; rel="successor-version"`), and the **agent/queue family** (`/api/agents*`, `/api/agents/<addr>/queue*`;
   16 KiB body cap; `ipc_agent_principal` maps non-owner/viewer/`sv1.` to `ReadOnlyViewer` `403`, queue mutations require `spawn_human`).
 

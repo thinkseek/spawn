@@ -1,10 +1,5 @@
-// Pure composer ergonomics: shortcuts, large-paste folding, Prompt Stash, scoped drafts, and pending agent outbox.
-import type {
-  AgentHttpError,
-  AgentQueueItem,
-  AgentQueueMode,
-  TerminalOrigin,
-} from "./agent-runtime/types.ts";
+// Pure composer ergonomics: shortcuts, large-paste folding, Prompt Stash, and scoped drafts.
+import type { AgentQueueMode } from "./agent-runtime/types.ts";
 import {
   readStoredText,
   removeStoredText,
@@ -56,10 +51,6 @@ export type ComposerKeyIntent =
 export type PasteDecision =
   | { readonly kind: "inline" }
   | { readonly kind: "fold"; readonly block: FoldedPaste };
-export interface PrimaryActionTrack {
-  readonly role: "stop" | "send";
-  readonly sendAfterStopMs: number;
-}
 export interface DraftScope {
   readonly identity: string;
   readonly project: string;
@@ -75,53 +66,17 @@ export interface ScopedDraftRecord {
   readonly blocks: readonly ComposerBlock[];
   readonly updatedAtMs: number;
 }
-export type PendingAgentState =
-  | { readonly kind: "pending" }
-  | { readonly kind: "blocked_target"; readonly reason: string }
-  | { readonly kind: "blocked_auth"; readonly reason: string }
-  | { readonly kind: "refused"; readonly reason: string };
-export interface PendingAgentEntry {
-  readonly key: string;
-  readonly identity: string;
-  readonly project: string;
-  readonly session: string;
-  readonly ownerSession: string | null;
-  readonly expectedPrincipal: string | null;
-  readonly mode: AgentQueueMode;
-  readonly blocks: readonly ComposerBlock[];
-  readonly text: string;
-  readonly createdAtMs: number;
-  readonly attempts: number;
-  readonly lastError: string | null;
-  readonly state: PendingAgentState;
-}
 export interface DraftAuthPrincipal {
   readonly principal: string;
   readonly role: string;
   readonly device: { readonly id: string } | null;
 }
-export type TargetDeliveryCheck =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly kind: "blocked_target" | "blocked_auth";
-      readonly reason: string;
-    };
 
 export const PASTE_FOLD_BYTES = 32_768;
 export const PROMPT_STASH_LIMIT = 50;
-export const PROMPT_STASH_STORAGE_KEY = "spawn.composer.promptStash.v1";
-export const STOP_SEND_GUARD_MS = 500;
-export const INITIAL_PRIMARY_TRACK: PrimaryActionTrack = {
-  role: "send",
-  sendAfterStopMs: -Infinity,
-};
 export const DRAFT_STORAGE_PREFIX = "spawn.draft.v2:";
-export const AGENT_OUTBOX_STORAGE_PREFIX = "spawn.agentOutbox.v1:";
 
 const PREVIEW_HEAD_CHARS = 400;
-const PROMPT_STASH_SCOPED_PREFIX = "spawn.composer.promptStash.v2:";
-const MAX_PENDING_AGENT_ENTRIES = 20;
 const NONE: ComposerKeyIntent = { kind: "none" };
 
 export function resolveComposerKey(chord: KeyChord, ctx: ComposerKeyContext): ComposerKeyIntent {
@@ -144,9 +99,6 @@ export function resolveComposerKey(chord: KeyChord, ctx: ComposerKeyContext): Co
     return { kind: "recall_queued" };
   return NONE;
 }
-
-export const routeQueueMode = (route: FollowUpRoute, terminalExited: boolean): AgentQueueMode =>
-  terminalExited ? "queue" : route.kind === "opposite_steer" ? "steer" : "auto";
 
 export { utf8Bytes };
 export const formatBytes = (bytes: number): string =>
@@ -197,13 +149,9 @@ export const pushStash = (
   limit = PROMPT_STASH_LIMIT,
 ): PromptStashEntry[] => [entry, ...stash].slice(0, limit);
 
-export const removeStash = (stash: readonly PromptStashEntry[], id: string): PromptStashEntry[] =>
-  stash.filter((e) => e.id !== id);
-
 const QUEUE_MODES = new Set<string>(["auto", "queue", "steer", "interrupt"]);
 const isQueueMode = (v: unknown): v is AgentQueueMode =>
   typeof v === "string" && QUEUE_MODES.has(v);
-const isOptStr = (v: unknown): v is string | null => v === null || typeof v === "string";
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const matchesScope = (r: Record<string, unknown>, s: DraftScope): boolean =>
   r.identity === s.identity && r.project === s.project && r.session === s.session;
@@ -230,68 +178,6 @@ function parseJsonSafe(raw: string | null): unknown {
   }
 }
 
-export function parseStash(raw: string | null): PromptStashEntry[] {
-  const data = parseJsonSafe(raw);
-  if (!Array.isArray(data)) return [];
-  const out: PromptStashEntry[] = [];
-  for (const e of data) {
-    if (
-      !isRecord(e) ||
-      typeof e.id !== "string" ||
-      !isOptStr(e.sessionScope) ||
-      typeof e.createdAtMs !== "number" ||
-      !Array.isArray(e.blocks) ||
-      !e.blocks.every(isBlock)
-    )
-      continue;
-    out.push({
-      id: e.id,
-      ...(e.sentMode === "auto" || e.sentMode === "queue" || e.sentMode === "steer"
-        ? { sentMode: e.sentMode }
-        : {}),
-      sessionScope: e.sessionScope,
-      blocks: e.blocks,
-      createdAtMs: e.createdAtMs,
-    });
-  }
-  return out.slice(0, PROMPT_STASH_LIMIT);
-}
-
-export function latestRecallableQueueItem(
-  items: readonly AgentQueueItem[],
-  editingItemId: number | null,
-): AgentQueueItem | null {
-  if (editingItemId !== null) return null;
-  let best: AgentQueueItem | null = null;
-  for (const item of items) {
-    if (item.status !== "queued") continue;
-    if (
-      !best ||
-      item.created_at_ms > best.created_at_ms ||
-      (item.created_at_ms === best.created_at_ms && item.id > best.id)
-    )
-      best = item;
-  }
-  return best;
-}
-
-export function trackPrimaryAction(
-  prev: PrimaryActionTrack,
-  role: "stop" | "send",
-  working: boolean,
-  nowMs: number,
-): PrimaryActionTrack {
-  if (prev.role === role) return prev;
-  return { role, sendAfterStopMs: role === "send" && !working ? nowMs : prev.sendAfterStopMs };
-}
-
-export const releaseSendGuard = (track: PrimaryActionTrack): PrimaryActionTrack => ({
-  ...track,
-  sendAfterStopMs: -Infinity,
-});
-export const sendClickGuarded = (track: PrimaryActionTrack, nowMs: number): boolean =>
-  track.role === "send" && nowMs - track.sendAfterStopMs < STOP_SEND_GUARD_MS;
-
 export { scopeHash };
 
 export function draftIdentityScope(
@@ -312,38 +198,8 @@ export const expectedPrincipalTag = (authSession?: DraftAuthPrincipal | null): s
       ? `${authSession.principal}:${authSession.device.id}`
       : authSession.principal;
 
-export function terminalProjectScope(
-  terminal:
-    | {
-        readonly origin: TerminalOrigin;
-        readonly labels?: Record<string, string>;
-        readonly cwd?: string;
-      }
-    | null
-    | undefined,
-  origin: string,
-): string | null {
-  if (!terminal) return null;
-  const host = origin.trim() || "local";
-  const fromTerminal =
-    (terminal.origin.kind === "spawn_managed" ? terminal.origin.workspace?.trim() : "") ||
-    terminal.labels?.spawn_project?.trim() ||
-    terminal.labels?.project?.trim() ||
-    terminal.labels?.spawn_workspace?.trim() ||
-    terminal.labels?.repo?.trim() ||
-    terminal.cwd?.trim() ||
-    "";
-  return fromTerminal ? `${host}|${fromTerminal}` : host;
-}
-
-const scopedKey = (prefix: string, scope: DraftScope): string =>
-  `${prefix}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
 export const draftStorageKey = (scope: DraftScope): string =>
-  scopedKey(DRAFT_STORAGE_PREFIX, scope);
-export const agentOutboxStorageKey = (scope: DraftScope): string =>
-  scopedKey(AGENT_OUTBOX_STORAGE_PREFIX, scope);
-export const promptStashStorageKey = (identity: string, project: string): string =>
-  `${PROMPT_STASH_SCOPED_PREFIX}${identity}:${scopeHash(project)}`;
+  `${DRAFT_STORAGE_PREFIX}${scope.identity}:${scopeHash(scope.project)}:${scopeHash(scope.session)}`;
 
 export function parseScopedDraft(
   raw: string | null,
@@ -385,124 +241,3 @@ export const writeScopedDraft = (
   const key = draftStorageKey(scope);
   return record === null ? removeStoredText(store, key) : writeStoredJson(store, key, record);
 };
-
-function parsePendingAgentState(raw: unknown): PendingAgentState | null {
-  if (!isRecord(raw)) return null;
-  if (raw.kind === "pending") return { kind: "pending" };
-  if (
-    (raw.kind === "blocked_target" || raw.kind === "blocked_auth" || raw.kind === "refused") &&
-    typeof raw.reason === "string"
-  ) {
-    return { kind: raw.kind, reason: raw.reason };
-  }
-  return null;
-}
-
-export function parsePendingAgentEntries(
-  raw: string | null,
-  expected: DraftScope,
-): PendingAgentEntry[] {
-  const data = parseJsonSafe(raw);
-  if (!Array.isArray(data)) return [];
-  const out: PendingAgentEntry[] = [];
-  for (const r of data) {
-    if (!isRecord(r)) continue;
-    const state = parsePendingAgentState(r.state);
-    if (
-      !state ||
-      typeof r.key !== "string" ||
-      !r.key ||
-      !matchesScope(r, expected) ||
-      !isOptStr(r.ownerSession) ||
-      !isOptStr(r.expectedPrincipal) ||
-      !isQueueMode(r.mode) ||
-      typeof r.text !== "string" ||
-      !isFiniteNum(r.createdAtMs) ||
-      !isFiniteNum(r.attempts) ||
-      !isOptStr(r.lastError) ||
-      !Array.isArray(r.blocks) ||
-      !r.blocks.every(isBlock)
-    )
-      continue;
-    out.push({
-      key: r.key,
-      ...expected,
-      ownerSession: r.ownerSession,
-      expectedPrincipal: r.expectedPrincipal,
-      mode: r.mode,
-      blocks: r.blocks,
-      text: r.text,
-      createdAtMs: r.createdAtMs,
-      attempts: r.attempts,
-      lastError: r.lastError,
-      state,
-    });
-  }
-  return out.slice(0, MAX_PENDING_AGENT_ENTRIES);
-}
-
-export const readPendingAgentEntries = (
-  store: KeyValueStore | null,
-  scope: DraftScope,
-): PendingAgentEntry[] =>
-  parsePendingAgentEntries(readStoredText(store, agentOutboxStorageKey(scope)), scope);
-
-export const writePendingAgentEntries = (
-  store: KeyValueStore | null,
-  scope: DraftScope,
-  entries: readonly PendingAgentEntry[],
-): boolean => {
-  const key = agentOutboxStorageKey(scope);
-  return entries.length === 0
-    ? removeStoredText(store, key)
-    : writeStoredJson(store, key, entries.slice(0, MAX_PENDING_AGENT_ENTRIES));
-};
-
-const blocked = (
-  kind: "blocked_target" | "blocked_auth",
-  why: string,
-): TargetDeliveryCheck => ({
-  ok: false,
-  kind,
-  reason: `${why}，已阻止自动发送；可找回或复制原文。`,
-});
-
-export function checkAgentDeliveryTarget(
-  entry: PendingAgentEntry,
-  currentScope: DraftScope,
-  currentOwnerSession: string | null,
-  terminalPresent: boolean,
-): TargetDeliveryCheck {
-  if (entry.identity !== currentScope.identity)
-    return blocked("blocked_auth", "当前登录身份或权限已变化");
-  if (entry.project !== currentScope.project || entry.session !== currentScope.session)
-    return blocked("blocked_target", "目标项目或会话已切换");
-  if (!terminalPresent) return blocked("blocked_target", "目标终端已不存在");
-  if (entry.ownerSession !== null && currentOwnerSession !== entry.ownerSession)
-    return blocked("blocked_target", "目标终端所属会话已变化");
-  return { ok: true };
-}
-
-export function classifyPendingAgentError(
-  error: AgentHttpError,
-): "retry" | "blocked_auth" | "blocked_target" | "refused" {
-  switch (error.kind) {
-    case "network":
-    case "unavailable":
-      return "retry";
-    case "unauthorized":
-    case "forbidden_readonly":
-    case "forbidden_external":
-    case "forbidden_origin":
-      return "blocked_auth";
-    case "not_found":
-      return "blocked_target";
-    case "state_conflict":
-      return /target_changed/i.test(error.message) ? "blocked_target" : "refused";
-    case "idempotency_conflict":
-    case "guard_mismatch":
-    case "unobservable_selection":
-    case "bad_request":
-      return "refused";
-  }
-}

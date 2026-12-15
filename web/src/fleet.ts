@@ -34,7 +34,7 @@ export type LadderStep = (typeof LADDER_STEPS)[number];
 
 export const FLEET_STATES = ["WORKING", "WAITING", "BLOCKED", "COMPLETED", "UNKNOWN"] as const;
 export type FleetState = (typeof FLEET_STATES)[number];
-export type Role = "supervisor" | "worker" | "rsi";
+export type Role = "supervisor" | "node_guardian" | "worker" | "rsi";
 export type JudgeKind = "rules" | "jev" | "other";
 export type Probabilities = Record<FleetState, number>;
 export type DeliveredTask = { id: number; may_reassign: boolean };
@@ -45,8 +45,9 @@ export interface Evidence {
   facts: Array<[string, string]>;
 }
 
-const ROLE_RANK: Record<Role, number> = { supervisor: 0, worker: 1, rsi: 2 };
-const roleOf = (v: unknown): Role => (v === "supervisor" || v === "rsi" ? v : "worker");
+const ROLE_RANK: Record<Role, number> = { supervisor: 0, node_guardian: 1, worker: 2, rsi: 3 };
+const roleOf = (v: unknown): Role =>
+  v === "supervisor" || v === "node_guardian" || v === "rsi" ? v : "worker";
 
 export function fleetState(value: unknown): FleetState {
   if (typeof value !== "string") return "UNKNOWN";
@@ -184,6 +185,9 @@ const normalizeDeliveredTask = (value: unknown): DeliveredTask | null => {
 const readAgentFields = wObj({
   agent_id: "s",
   engine: "s?",
+  node: "s?",
+  terminal: "s?",
+  current_activity: "s?",
   live: "b",
   execution_id: "s?",
   started_at_ms: "n?",
@@ -440,6 +444,7 @@ export const reasonText = (reason: string | null): string | null =>
 
 export const ROLE_LABEL: Record<Role, string> = {
   supervisor: "Supervisor",
+  node_guardian: "Guardian",
   worker: "Worker",
   rsi: "RSI",
 };

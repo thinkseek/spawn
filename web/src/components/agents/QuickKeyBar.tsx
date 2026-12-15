@@ -8,14 +8,19 @@ export function QuickKeyBar({
   locale,
   live,
   controllerRef,
+  className,
 }: {
   locale: Locale;
   live: boolean;
   controllerRef: { current: TerminalInputWriter | null };
+  className?: string;
 }) {
   return (
     <div
-      className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-white/10 bg-white/[0.03] px-3 py-1.5 sm:px-4"
+      className={cx(
+        "flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-white/10 bg-white/[0.03] px-3 py-1.5 sm:px-4",
+        className,
+      )}
       data-quick-key-bar=""
     >
       <span className="mr-1 hidden shrink-0 text-micro text-muted-foreground md:inline">

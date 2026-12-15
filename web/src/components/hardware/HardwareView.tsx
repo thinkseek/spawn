@@ -9,6 +9,7 @@ import { fetchMissionsSummary, normalizeMissions, type Missions } from "../../mi
 import { peekHome } from "../../homeApi";
 import type { HomeNodeSummary } from "../../homeModel";
 import { deriveLinkTone, sanitizeLinkError } from "../../linkHealth";
+import { hashFor } from "../../navigation";
 import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
@@ -839,7 +840,7 @@ export function HardwareView({
                   return (
                     <li key={item.address}>
                       <a
-                        href={`#/agents/${encodeURIComponent(item.address)}`}
+                        href={hashFor({ view: "agents", detail: item.address })}
                         title={item.cwd ? `${item.address} · ${item.cwd}` : item.address}
                         className={rowLinkCls}
                       >

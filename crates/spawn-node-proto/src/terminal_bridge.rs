@@ -11,6 +11,8 @@ use crate::keys::decode_signature;
 use crate::response::{RequestId, response_signing_input};
 use crate::{Error, PublicKey, json};
 
+pub use crate::heartbeat::GuardianBeat;
+
 /// WebSocket subprotocol negotiated on `GET /node/v1/terminal-bridge`.
 pub const BRIDGE_WS_SUBPROTOCOL: &str = "spawn-node-bridge.v1";
 /// Signed timestamp header carried on HTTP `101 Switching Protocols` upgrades.
@@ -43,6 +45,10 @@ pub const ATTACH_MODE_OBSERVE: &str = "observe";
 pub const ATTACH_MODE_INTERACTIVE: &str = "interactive";
 /// Maximum raw stdin bytes in one interactive client→node `WIRE_DATA` frame.
 pub const MAX_ATTACH_INPUT_PAYLOAD: usize = 64 * 1024;
+/// Maximum character count for [`NodeTerminalSummary::current_activity`].
+pub const MAX_ACTIVITY_CHARS: usize = 120;
+/// Reserved node-local target accepted exclusively for [`BridgeRpcCommand::EnsureGuardian`].
+pub const GUARDIAN_RPC_LOCAL: &str = "_guardian";
 
 /// Typed mode of one attach stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -226,6 +232,9 @@ pub struct NodeTerminalSummary {
     pub agent: Option<String>,
     /// Observed coarse agent activity status.
     pub agent_status: AgentStatus,
+    /// Concise human-readable current activity line (<= 120 chars, no NUL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_activity: Option<String>,
     /// Discovered native session attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionAttachment>,
@@ -241,7 +250,7 @@ pub struct NodeTerminalSummary {
 }
 
 impl NodeTerminalSummary {
-    /// Validate identifier safety and NUL absence.
+    /// Validate identifier safety, bounded activity length, and NUL absence.
     pub fn validate(&self) -> Result<(), Error> {
         crate::ensure_body(
             is_safe_local_terminal(&self.local)
@@ -250,7 +259,12 @@ impl NodeTerminalSummary {
                     Some(&self.cwd),
                     Some(&self.title),
                     self.agent.as_deref(),
+                    self.current_activity.as_deref(),
                 ])
+                && self
+                    .current_activity
+                    .as_deref()
+                    .is_none_or(|a| a.chars().count() <= MAX_ACTIVITY_CHARS)
                 && !self.argv.iter().any(|a| has_nul(a))
                 && !self.labels.iter().any(|(k, v)| has_nul(k) || has_nul(v)),
             "invalid terminal summary field",
@@ -273,6 +287,7 @@ impl NodeTerminalSummary {
             rows: self.rows,
             agent: self.agent.clone(),
             agent_status: self.agent_status,
+            current_activity: self.current_activity.clone(),
             session: self.session.clone(),
             telemetry: self.telemetry.clone(),
             turn: self.turn,
@@ -447,6 +462,9 @@ pub enum BridgeRpcCommand {
         /// Maximum wait duration in milliseconds.
         timeout_ms: u64,
     },
+    /// On-demand summon/ensure of the node's guardian terminal via `guardian.ensure`.
+    #[serde(rename = "guardian.ensure")]
+    EnsureGuardian {},
 }
 
 impl BridgeRpcCommand {
@@ -493,8 +511,14 @@ pub struct BridgeRpcRequest {
 impl BridgeRpcRequest {
     /// Validate request identifiers and nested command.
     pub fn validate(&self) -> Result<(), Error> {
+        let local_ok = match &self.command {
+            BridgeRpcCommand::EnsureGuardian {} => {
+                self.local == GUARDIAN_RPC_LOCAL || is_safe_local_terminal(&self.local)
+            }
+            _ => is_safe_local_terminal(&self.local),
+        };
         crate::ensure_body(
-            is_safe_stream_id(&self.id) && is_safe_local_terminal(&self.local),
+            is_safe_stream_id(&self.id) && local_ok,
             "invalid rpc request identifier",
         )?;
         self.command.validate()
@@ -579,6 +603,14 @@ pub enum BridgeRpcResult {
         #[serde(default)]
         turn: u64,
     },
+    /// Outcome of `guardian.ensure`.
+    #[serde(rename = "guardian.ensure")]
+    EnsureGuardian {
+        /// Node-local guardian terminal identifier.
+        terminal: String,
+        /// Guardian readiness status (`"running"`, `"started"`, ...).
+        status: String,
+    },
 }
 
 impl BridgeRpcResult {
@@ -601,6 +633,12 @@ impl BridgeRpcResult {
                 from.as_deref(),
                 status.as_deref(),
             ]),
+            Self::EnsureGuardian { terminal, status } => {
+                !is_safe_local_terminal(terminal)
+                    || status.is_empty()
+                    || status.len() > 64
+                    || any_opt_nul(&[Some(terminal), Some(status)])
+            }
         };
         if bad {
             Err(Error::Body("invalid rpc result field"))

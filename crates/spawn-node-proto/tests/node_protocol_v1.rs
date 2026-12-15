@@ -32,8 +32,8 @@ use spawn_node_proto::grant::{
     JobKind, NODE_OWNED_ENV, SignedGrant, grant_signing_input,
 };
 use spawn_node_proto::heartbeat::{
-    Ack, Beat, FEATURE_USAGE_REPORT, MAX_BATTERY_PCT, MAX_RELEASE_ASSETS, MAX_REMAINING_MINS,
-    NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade, UpgradeState,
+    Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, MAX_BATTERY_PCT, MAX_RELEASE_ASSETS,
+    MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade, UpgradeState,
 };
 use spawn_node_proto::json::OrderedMap;
 use spawn_node_proto::response::{RefusalBody, RequestId, sign_response, verify_response};
@@ -41,9 +41,10 @@ use spawn_node_proto::result::{ResultMeta, build_body};
 use spawn_node_proto::spec::{Holds, NodeSpec, spec_sha256};
 use spawn_node_proto::terminal_bridge::{
     ATTACH_MODE_INTERACTIVE, BridgeAttachMode, BridgeAttachOpen, BridgeFrame, BridgeRpcCommand,
-    BridgeRpcRequest, BridgeScope, NodeTerminalSummary, TerminalInventoryPush, WIRE_DATA,
-    WIRE_RESIZE, decode_binary_frame, encode_binary_frame, encode_bridge_frame,
-    is_safe_local_terminal, parse_bridge_frame, verify_upgrade_response,
+    BridgeRpcRequest, BridgeRpcResponse, BridgeRpcResult, BridgeScope, GUARDIAN_RPC_LOCAL,
+    NodeTerminalSummary, TerminalInventoryPush, WIRE_DATA, WIRE_RESIZE, decode_binary_frame,
+    encode_binary_frame, encode_bridge_frame, is_safe_local_terminal, parse_bridge_frame,
+    verify_upgrade_response,
 };
 use spawn_node_proto::{
     Error, Limit, Method, Reaction, Refusal, SigningKey, VERSION, Verb, artifact_path,
@@ -766,6 +767,7 @@ fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
             rows: 40,
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
+            current_activity: Some("Running cargo check".into()),
             session: None,
             telemetry: None,
             turn: 1,
@@ -843,4 +845,95 @@ fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
         .is_err()
     );
     verify_e2e_v2_and_pkcs8();
+}
+
+#[test]
+fn guardian_wire_protocol_and_activity_adversarial_contracts() {
+    let ensure_req = BridgeFrame::RpcReq(BridgeRpcRequest {
+        id: "g1".into(),
+        local: GUARDIAN_RPC_LOCAL.into(),
+        scope: BridgeScope::All,
+        command: BridgeRpcCommand::EnsureGuardian {},
+    });
+    let encoded_req = encode_bridge_frame(&ensure_req).unwrap();
+    assert_eq!(parse_bridge_frame(&encoded_req).unwrap(), ensure_req);
+    assert!(
+        String::from_utf8_lossy(&encoded_req).contains(r#""method":"guardian.ensure""#),
+        "wire tag must serialize as guardian.ensure"
+    );
+    // Adversarial: deny_unknown_fields on EnsureGuardian command & result.
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_req","id":"g2","local":"_guardian","scope":"all","command":{"method":"guardian.ensure","extra":1}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_req","id":"g3","local":"_guardian","scope":"all","command":{"method":"terminal.keys","keys":["Enter"]}}"#
+        )
+        .is_err(),
+        "_guardian local must be rejected for non-guardian commands"
+    );
+
+    let ensure_resp = BridgeFrame::RpcResp(BridgeRpcResponse {
+        id: "g1".into(),
+        result: Some(BridgeRpcResult::EnsureGuardian {
+            terminal: "guardian-n252".into(),
+            status: "running".into(),
+        }),
+        error: None,
+    });
+    let encoded_resp = encode_bridge_frame(&ensure_resp).unwrap();
+    assert_eq!(parse_bridge_frame(&encoded_resp).unwrap(), ensure_resp);
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_resp","id":"g1","result":{"method":"guardian.ensure","terminal":"guardian-n252","status":"running","unknown":true}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_resp","id":"g1","result":{"method":"guardian.ensure","terminal":"../bad","status":"running"}}"#
+        )
+        .is_err()
+    );
+
+    // Wire compatibility: omitted current_activity parses cleanly; NUL or >120 chars fails.
+    let legacy_inv = br#"{"kind":"inventory","seq":1,"terminals":[{"local":"t1","origin":{"kind":"external"},"state":{"state":"live","pid":1},"cols":80,"rows":24,"agent_status":"idle"}]}"#;
+    let BridgeFrame::Inventory(parsed_legacy) = parse_bridge_frame(legacy_inv).unwrap() else {
+        panic!("expected inventory");
+    };
+    assert_eq!(parsed_legacy.terminals[0].current_activity, None);
+
+    let mut overlong = parsed_legacy.terminals[0].clone();
+    overlong.current_activity = Some("a".repeat(121));
+    assert!(overlong.validate().is_err());
+    overlong.current_activity = Some("ok\0bad".into());
+    assert!(overlong.validate().is_err());
+    overlong.current_activity = Some("构建验证中".repeat(24)); // 120 Unicode chars
+    assert!(overlong.validate().is_ok());
+
+    // Beat optional guardian block round-trip + validation.
+    let mut beat = Beat::parse(&read_td("node-protocol-v1", "heartbeat.req.json")).unwrap();
+    beat.guardian = Some(GuardianBeat {
+        enabled: true,
+        state: "running".into(),
+        agent_id: Some("agent_guardian_n252".into()),
+        session_id: Some("session_guardian_n252".into()),
+        terminal_local: Some("guardian-n252".into()),
+        engine: Some("claude".into()),
+        model: Some("claude-sonnet-4".into()),
+        pid: Some(4242),
+        restarts: 1,
+        last_error: None,
+        activity: Some("Monitoring n252 health".into()),
+        updated_at_ms: Some(1_795_600_000_000),
+    });
+    assert_eq!(Beat::parse(&beat.to_bytes().unwrap()).unwrap(), beat);
+    beat.guardian.as_mut().unwrap().terminal_local = Some("../evil".into());
+    assert_eq!(
+        beat.validate().unwrap_err(),
+        Error::Body("guardian.terminal_local")
+    );
 }

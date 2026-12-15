@@ -1,9 +1,8 @@
-import { AlertTriangle, Clock, CloudOff, RotateCcw, Send, ShieldAlert, Square, Trash2 } from "lucide-react";
+import { AlertTriangle, Clock, CloudOff, RotateCcw, ShieldAlert, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ATTACH_MAX_ATTEMPTS, type AttachConnectionState } from "../../agentAttach.ts";
 import {
   capabilitiesOfLatestSnapshot,
-  describeFusedEvent,
   evaluateActionCapabilities,
   isForbiddenErrorKind,
   isStaleSnapshotFetch,
@@ -14,7 +13,6 @@ import {
   withStaleGuard,
   type ActionCapabilities,
   type AgentHttpError,
-  type FusedAgentEvent,
   type LatestSnapshot,
   type SnapshotLoadState,
   type StyledSpan,
@@ -33,7 +31,6 @@ import {
   parseScopedDraft,
   type DraftScope,
 } from "../../composerErgonomics.ts";
-import { relativeTime } from "../../format";
 import { useAuthReset, useLatestRef, useMountedRef, useVisiblePoll } from "../../hooks/useCommon.ts";
 import { useStableCallback } from "../../hooks/useStableCallback.ts";
 import type { Locale } from "../../i18n.ts";
@@ -41,8 +38,7 @@ import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { SessionRole } from "../../token.ts";
 import { useStorePoll } from "../../storePoll.ts";
 import { pageHidden } from "../../validated.ts";
-import { BTN_PRIMARY, CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr, trKey } from "../ui";
-import { Badge } from "../ui/badge";
+import { CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr, trKey } from "../ui";
 import { spanClassName } from "./agentConsoleHelpers";
 import { AgentObserveViewport, loadXterm } from "./AgentObserveViewport";
 
@@ -118,45 +114,6 @@ export function useLiveReconnect(onReconnect: () => void): void {
       unsubLive();
     };
   }, [retry]);
-}
-
-export function FusedEventsList({
-  events,
-  locale,
-  dark = false,
-  className,
-}: {
-  events: readonly FusedAgentEvent[];
-  locale: Locale;
-  dark?: boolean;
-  className?: string;
-}) {
-  const rowCls = dark
-    ? "rounded-md border border-white/[0.06] bg-white/[0.03]"
-    : "rounded-control bg-inset";
-  const textCls = dark ? "text-terminal-foreground" : "text-foreground";
-  const metaCls = dark ? "text-[11px] text-faint-foreground" : "font-mono text-micro text-faint-foreground";
-  return (
-    <ul className={cx("space-y-1.5", className)}>
-      {[...events].reverse().map((ev) => {
-        const view = describeFusedEvent(ev, locale);
-        return (
-          <li key={ev.canonical_key} className={cx("flex min-w-0 items-start gap-2 px-2.5 py-1.5", rowCls)}>
-            <Badge tone={view.tone} className="shrink-0">
-              {view.badge}
-            </Badge>
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className={cx("break-words", textCls)}>{view.text}</div>
-              {view.detail && <div className={cx("truncate", metaCls)}>{view.detail}</div>}
-            </div>
-            {ev.timestamp_ms !== null && (
-              <span className={cx("shrink-0", metaCls)}>{relativeTime(ev.timestamp_ms, locale)}</span>
-            )}
-          </li>
-        );
-      })}
-    </ul>
-  );
 }
 
 export function SnapshotScreenPre({
@@ -379,48 +336,6 @@ export function OutboxItemRow(p: {
   );
 }
 
-export function SendOrStopControl(p: {
-  locale: Locale;
-  size?: "sm" | "md";
-  showPrimaryStop: boolean;
-  showCompactStop: boolean;
-  stopBusy: boolean;
-  onStop: () => void;
-  sendType?: "button" | "submit";
-  sendBusy: boolean;
-  sendDisabled: boolean;
-  sendTitle?: string;
-  sendClassName?: string;
-  sendDataAttr?: boolean;
-  onSend?: () => void;
-}) {
-  const size = p.size ?? "md";
-  if (p.showPrimaryStop) {
-    return <StopActionButton locale={p.locale} busy={p.stopBusy} size={size} onClick={p.onStop} />;
-  }
-  return (
-    <div className="flex shrink-0 items-center gap-1.5">
-      <button
-        type={p.sendType ?? "button"}
-        {...(p.sendDataAttr ? { "data-composer-send": "true" } : {})}
-        disabled={p.sendDisabled}
-        onClick={p.onSend}
-        title={p.sendTitle}
-        className={
-          p.sendClassName ??
-          cx(BTN_PRIMARY, "h-10 px-4 pointer-coarse:h-11 sm:min-w-[5.25rem]", FOCUS_RING)
-        }
-      >
-        <Send size={size === "sm" ? 12 : 13} aria-hidden="true" />
-        {p.sendBusy ? tr(p.locale, "发送中…", "Sending…") : tr(p.locale, "发送", "Send")}
-      </button>
-      {p.showCompactStop && (
-        <StopActionButton locale={p.locale} busy={p.stopBusy} size={size} compact onClick={p.onStop} />
-      )}
-    </div>
-  );
-}
-
 export function AgentObserveViewportLayer(p: {
   attachKey: string;
   address: string;
@@ -457,44 +372,6 @@ export function AgentObserveViewportLayer(p: {
         paneSize={p.paneSize}
       />
     </div>
-  );
-}
-
-function StopActionButton(p: {
-  locale: Locale;
-  busy: boolean;
-  compact?: boolean;
-  size?: "sm" | "md";
-  onClick: () => void;
-}) {
-  const size = p.size ?? "md";
-  const heightCls =
-    size === "sm"
-      ? p.compact
-        ? "h-8 w-8 rounded"
-        : "h-8 rounded px-3 gap-1.5"
-      : p.compact
-        ? "h-10 w-10 rounded-control shadow-hairline pointer-coarse:h-11 pointer-coarse:w-11"
-        : "h-10 rounded-control px-4 gap-1.5 font-semibold shadow-hairline pointer-coarse:h-11 sm:min-w-[5.25rem]";
-  return (
-    <button
-      type="button"
-      data-composer-stop="true"
-      disabled={p.busy}
-      onClick={p.onClick}
-      aria-label={p.compact ? tr(p.locale, "中断当前执行", "Stop current execution") : undefined}
-      title={tr(p.locale, "向终端发送 Ctrl+C 中断当前执行", "Send Ctrl+C to interrupt current execution")}
-      className={cx(
-        "inline-flex shrink-0 items-center justify-center border border-destructive/40",
-        "bg-fail-tint text-caption font-medium text-destructive transition-colors",
-        "hover:bg-destructive/15 disabled:cursor-not-allowed disabled:opacity-45",
-        heightCls,
-        FOCUS_RING,
-      )}
-    >
-      <Square size={size === "sm" ? 12 : 13} aria-hidden="true" className="fill-current" />
-      {!p.compact && (p.busy ? tr(p.locale, "中断中…", "Stopping…") : tr(p.locale, "中断", "Stop"))}
-    </button>
   );
 }
 

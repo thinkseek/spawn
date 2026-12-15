@@ -2,6 +2,7 @@
 import type { AgentDiscoveryState, DiscoveredTerminal } from "./agentRuntime.ts";
 import type { FleetAgent } from "./fleet.ts";
 import { tr, type Locale } from "./i18n.ts";
+import type { NodeRow } from "./nodes.ts";
 
 export interface RosterAgent {
   agent: FleetAgent;
@@ -15,6 +16,7 @@ export type ReadState =
 
 export interface FleetRead {
   agents: readonly FleetAgent[] | null;
+  nodes?: readonly NodeRow[] | null;
   error: string | null;
   checkedAt: number | null;
 }
@@ -37,17 +39,21 @@ export type AgentTerminalTarget =
       agentId?: string | null;
       execution_id?: string | null;
       executionId?: string | null;
+      terminal?: string | null;
       remote?: { job_id?: string | null } | null;
     };
 
 function normalizeTarget(target: AgentTerminalTarget) {
-  if (typeof target === "string") return { sessionId: target, agentId: null, executionId: null };
+  if (typeof target === "string") {
+    return { sessionId: target, agentId: null, executionId: null, terminal: null };
+  }
   const remoteJobId = target.remote?.job_id ?? null;
   return {
     sessionId: target.session_id ?? target.sessionId ?? "",
     agentId: target.agent_id ?? target.agentId ?? null,
     executionId:
       target.execution_id ?? target.executionId ?? (remoteJobId ? `exec_${remoteJobId}` : null),
+    terminal: target.terminal ?? null,
   };
 }
 
@@ -68,15 +74,40 @@ export function matchAgentTerminal(
   terminals: readonly DiscoveredTerminal[],
   target: AgentTerminalTarget,
 ): DiscoveredTerminal | null {
-  const { sessionId, agentId, executionId } = normalizeTarget(target);
+  const { sessionId, agentId, executionId, terminal: explicitAddr } = normalizeTarget(target);
   const managed = terminals.filter(
-    (t) => t.origin.kind === "spawn_managed" || Boolean(t.labels?.["spawn_job_id"]),
+    (t) =>
+      t.origin.kind === "spawn_managed" ||
+      Boolean(t.labels?.["spawn_job_id"]) ||
+      t.labels?.["spawn_role"] === "node_guardian",
   );
 
+  if (explicitAddr) {
+    const byAddr = pickCandidate(
+      managed.filter(
+        (t) =>
+          t.address === explicitAddr ||
+          (t.origin.kind === "spawn_managed" && t.origin.terminal_name === explicitAddr),
+      ),
+    );
+    if (byAddr) return byAddr;
+  }
+
   const byOwner = pickCandidate(
-    managed.filter((t) => t.origin.kind === "spawn_managed" && t.origin.owner_session === sessionId),
+    managed.filter(
+      (t) =>
+        (t.origin.kind === "spawn_managed" && t.origin.owner_session === sessionId) ||
+        (Boolean(sessionId) && t.labels?.["spawn_session_id"] === sessionId),
+    ),
   );
   if (byOwner) return byOwner;
+
+  if (agentId) {
+    const byAgentLabel = pickCandidate(
+      managed.filter((t) => t.labels?.["spawn_agent_id"] === agentId),
+    );
+    if (byAgentLabel) return byAgentLabel;
+  }
 
   if (executionId) {
     const bareJobId = executionId.replace(/^exec_/, "");
@@ -158,28 +189,6 @@ export function terminalsReadState(discovery: AgentDiscoveryState, locale: Local
   };
 }
 
-export const noTerminalPicked = (
-  hasTerminals: boolean,
-  locale: Locale,
-): { title: string; hint: string } =>
-  hasTerminals
-    ? {
-        title: tr(locale, "选择一个终端", "Pick a terminal"),
-        hint: tr(
-          locale,
-          "从左侧列表选择终端，查看实时屏幕并向它发送指令。",
-          "Pick a terminal on the left to watch its screen and send it messages.",
-        ),
-      }
-    : {
-        title: tr(locale, "打开左侧智能体的详情", "Open an agent on the left for its details"),
-        hint: tr(
-          locale,
-          "它的屏幕只在运行它的主机上显示；在它的详情里可以给它发消息，它可达时会送到。",
-          "Its screen shows only on the host that runs it; its details take a message for it, delivered while it is reachable.",
-        ),
-      };
-
 export function agentRoster(
   fleet: FleetRead,
   terminals: readonly DiscoveredTerminal[],
@@ -194,7 +203,12 @@ export function agentRoster(
   const matches = (a: FleetAgent) =>
     !needle ||
     a.session_id.toLowerCase().includes(needle) ||
-    a.agent_id.toLowerCase().includes(needle);
+    a.agent_id.toLowerCase().includes(needle) ||
+    (a.label?.toLowerCase().includes(needle) ?? false) ||
+    (a.task_title?.toLowerCase().includes(needle) ?? false) ||
+    (a.current_activity?.toLowerCase().includes(needle) ?? false) ||
+    (a.node?.toLowerCase().includes(needle) ?? false) ||
+    (a.remote?.node?.toLowerCase().includes(needle) ?? false);
   const realAgents = fleet.agents.filter((a) => !isSyntheticGhostAgent(a));
   const shown = realAgents.filter((a) => (includeExited || !exited(a)) && matches(a));
   const exitedHidden = includeExited

@@ -2,15 +2,12 @@ import {
   describeAgentHealth,
   describeSessionDiscovery,
   type AgentHealth,
-  type AgentQueueMode,
   type AgentStatus,
   type AnsiColorTone,
   type DiscoveredTerminal,
   type SessionDiscoveryStatus,
   type StyledSpan,
   type TerminalLiveState,
-  type TuiActionOutcome,
-  type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import {
   ATTACH_RESIZE_COLS_MIN,
@@ -27,8 +24,6 @@ import type { BadgeTone } from "../ui/badge";
 export const DISCOVERY_POLL_MS = 3_000;
 export const SNAPSHOT_POLL_MS = 2_000;
 export const SNAPSHOT_POLL_LIVE_MS = 5_000;
-export const EVENTS_POLL_MS = 2_000;
-export const QUEUE_POLL_MS = 2_500;
 export const FIT_FONT_MIN_PX = 9.5;
 export const FIT_FONT_MAX_PX = 12;
 export const MONO_CHAR_ADVANCE_RATIO = 0.6;
@@ -256,8 +251,6 @@ export function quickKeyTitle(id: string, locale: Locale): string {
   return spec ? tr(locale, spec.zh, spec.en) : id;
 }
 
-export type OriginFilter = "all" | "spawn_managed" | "external";
-
 export interface AgentStatusPill {
   label: string;
   tone: BadgeTone;
@@ -343,31 +336,6 @@ export const terminalStatusPill = (
     locale,
   });
 
-const QUEUE_MODE_LABELS: Record<AgentQueueMode, [string, string, string, string]> = {
-  auto: ["自动", "Auto", "空闲时立即送达，忙碌时排队", "Deliver now when idle, otherwise queue"],
-  steer: ["插话", "Steer", "忙碌时打断当前回合并立即送达", "Interrupt a busy turn and deliver now"],
-  queue: [
-    "排队",
-    "Queue",
-    "不打扰当前回合，追加到队尾",
-    "Append to the queue without disturbing the turn",
-  ],
-  interrupt: [
-    "中断后发送",
-    "Interrupt + send",
-    "先中断，再发送（可留空，仅中断）",
-    "Interrupt, then send (leave empty to only interrupt)",
-  ],
-};
-
-export function queueModeLabel(
-  mode: AgentQueueMode,
-  locale: Locale,
-): { label: string; hint: string } {
-  const [zl, el, zh, eh] = QUEUE_MODE_LABELS[mode];
-  return { label: tr(locale, zl, el), hint: tr(locale, zh, eh) };
-}
-
 const ANSI_CLASS: Record<AnsiColorTone, [string, string]> = {
   danger: ["text-destructive", "bg-fail-tint"],
   success: ["text-success", "bg-ok-tint"],
@@ -395,33 +363,6 @@ export function spanClassName(span: StyledSpan): string {
   );
 }
 
-const asAgentStatus = (raw: string): AgentStatus =>
-  raw === "idle" || raw === "working" || raw === "blocked" ? raw : "unknown";
-
-export function formatActionOutcome(outcome: TuiActionOutcome, locale: Locale): string {
-  const turnOf = (t: number) => tr(locale, `第 ${t} 轮`, `turn ${t}`);
-  const statusOf = (s: string | null) =>
-    s === null ? [] : [agentStatusLabel(asAgentStatus(s), locale).label];
-  if (outcome.outcome_kind === "text_sent") {
-    return [
-      tr(locale, "已发送文本", "Text sent"),
-      turnOf(outcome.turn),
-      ...statusOf(outcome.status),
-      ...(outcome.started === true ? [tr(locale, "新回合已开始", "new turn started")] : []),
-    ].join(" · ");
-  }
-  if (outcome.outcome_kind === "keys_sent") {
-    return [
-      tr(locale, "已发送按键", "Keys sent"),
-      turnOf(outcome.turn),
-      ...statusOf(outcome.status),
-    ].join(" · ");
-  }
-  return outcome.outcome_kind === "interrupted"
-    ? tr(locale, "已中断", "Interrupted")
-    : tr(locale, "终端已稳定", "Terminal settled");
-}
-
 export const utf8ByteLength = utf8Bytes;
 
 export function matchesSearch(agent: DiscoveredTerminal, query: string): boolean {
@@ -434,6 +375,7 @@ export function matchesSearch(agent: DiscoveredTerminal, query: string): boolean
     agent.machine ?? "",
     agent.agent ?? "",
     agent.cwd,
+    agent.current_activity ?? "",
     agent.telemetry?.active_command ?? "",
     agent.session?.native_session_id ?? "",
     agent.labels?.["spawn.carrier"] ?? "",
@@ -593,6 +535,3 @@ export function terminalSidebarRow(
     .join(" · ");
   return { title, meta, machine, shortAddress, status, tooltip };
 }
-
-export const isSnapshotVisuallyBlank = (snapshot: TuiSnapshot | null): boolean =>
-  snapshot !== null && snapshot.plain_lines.every((l) => l.trim().length === 0);

@@ -17,10 +17,10 @@ use spawn_core::tui::{DiscoveredTerminal, TerminalOrigin};
 use spawn_node_proto::terminal_bridge::{
     BridgeAttachClose, BridgeAttachCredit, BridgeAttachMode, BridgeAttachOpen, BridgeAttachReady,
     BridgeFrame, BridgeRpcCommand, BridgeRpcError, BridgeRpcRequest, BridgeRpcResult, BridgeScope,
-    BridgeSnapshotRequest, INVENTORY_TTL_SECS, MAX_ATTACH_INPUT_PAYLOAD, MAX_BRIDGE_WS_PAYLOAD,
-    NodeTerminalSummary, RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT, WIRE_DATA, WIRE_RESIZE,
-    decode_binary_frame, encode_binary_frame, encode_bridge_frame, is_safe_local_terminal,
-    is_safe_node_name, is_safe_stream_id, parse_bridge_frame,
+    BridgeSnapshotRequest, GUARDIAN_RPC_LOCAL, INVENTORY_TTL_SECS, MAX_ATTACH_INPUT_PAYLOAD,
+    MAX_BRIDGE_WS_PAYLOAD, NodeTerminalSummary, RemoteRawSnapshot, WIRE_CLOSE, WIRE_CREDIT,
+    WIRE_DATA, WIRE_RESIZE, decode_binary_frame, encode_binary_frame, encode_bridge_frame,
+    is_safe_local_terminal, is_safe_node_name, is_safe_stream_id, parse_bridge_frame,
 };
 
 use crate::http::BridgeSocket;
@@ -1030,7 +1030,13 @@ impl TerminalBridge {
         command: BridgeRpcCommand,
         timeout: Duration,
     ) -> Result<BridgeRpcResult, BridgeRpcError> {
-        if !is_safe_local_terminal(local) || command.validate().is_err() {
+        let local_ok = match &command {
+            BridgeRpcCommand::EnsureGuardian {} => {
+                local == GUARDIAN_RPC_LOCAL || is_safe_local_terminal(local)
+            }
+            _ => is_safe_local_terminal(local),
+        };
+        if !local_ok || command.validate().is_err() {
             return Err(rpc_err(400, "invalid_params", "invalid remote rpc request"));
         }
         self.precheck_scope(node_name, local, scope)?;
@@ -1995,6 +2001,7 @@ mod tests {
             rows: 24,
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
+            current_activity: None,
             session: None,
             telemetry: None,
             turn: 1,
@@ -2342,6 +2349,60 @@ mod tests {
         assert!(matches!(rpc, BridgeRpcResult::Keys { turn: 7, .. }));
         orb_t.join().unwrap();
         mac_t.join().unwrap();
+        assert_guardian_ensure_rpc_contract(&bridge);
         assert_concurrent_attach_evict_drain(&bridge);
+    }
+
+    fn assert_guardian_ensure_rpc_contract(bridge: &TerminalBridge) {
+        let bad_local = bridge
+            .rpc(
+                "orb",
+                GUARDIAN_RPC_LOCAL,
+                BridgeScope::All,
+                BridgeRpcCommand::Keys {
+                    keys: vec!["Enter".into()],
+                },
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(bad_local.status, 400);
+
+        let mut node_n252 = attach_timed(bridge, "e", "f", "n252");
+        let n252_t = thread::spawn(move || {
+            let (_, bytes) = read_server_ws_frame(&mut node_n252);
+            let BridgeFrame::RpcReq(req) = parse_bridge_frame(&bytes).unwrap() else {
+                panic!("expected RpcReq");
+            };
+            assert_eq!(req.local, GUARDIAN_RPC_LOCAL);
+            assert!(matches!(req.command, BridgeRpcCommand::EnsureGuardian {}));
+            send_bridge_text(
+                &mut node_n252,
+                &BridgeFrame::RpcResp(BridgeRpcResponse {
+                    id: req.id,
+                    result: Some(BridgeRpcResult::EnsureGuardian {
+                        terminal: "guardian-n252".into(),
+                        status: "running".into(),
+                    }),
+                    error: None,
+                }),
+            );
+        });
+        let ensured = bridge
+            .rpc(
+                "n252",
+                GUARDIAN_RPC_LOCAL,
+                BridgeScope::All,
+                BridgeRpcCommand::EnsureGuardian {},
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(
+            ensured,
+            BridgeRpcResult::EnsureGuardian {
+                terminal: "guardian-n252".into(),
+                status: "running".into(),
+            }
+        );
+        n252_t.join().unwrap();
     }
 }

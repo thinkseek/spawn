@@ -2,7 +2,6 @@
 import type { SessionRole } from "../token.ts";
 import { UTF8_ENCODER } from "./constants.ts";
 import { normalizeKeyChord } from "./keychord.ts";
-import { type SendPolicyMode } from "./queue.ts";
 import {
   PLAIN_TEXT_GUARDED_MSG,
   evaluateActionCapabilities,
@@ -11,7 +10,7 @@ import {
   type ActionCapabilities,
   type BuildRefusal,
 } from "./snapshot.ts";
-import type { SendPolicy, TuiAction, TuiChoice, TuiSnapshot } from "./types.ts";
+import type { TuiAction, TuiChoice, TuiSnapshot } from "./types.ts";
 
 export const CHOICE_FOOTER_PREFIX = "Select with numbers [";
 export const CHOICE_FOOTER_SUFFIX = "]. Then Enter to submit or Escape to cancel:";
@@ -108,57 +107,6 @@ export function pinnedGuardRefusal(
   return { ok: false, message: changedMessage };
 }
 
-export function buildSendTextAction(params: {
-  text: string;
-  mode: SendPolicyMode;
-  waitTimeoutMs?: number;
-  capabilities: ActionCapabilities;
-}): { ok: true; action: TuiAction } | BuildRefusal {
-  if (!params.capabilities.canMutate) {
-    return {
-      ok: false,
-      message:
-        params.capabilities.readOnlyReason ??
-        (params.capabilities.terminalExited ? "终端已退出，不能发送文本" : "终端尚未就绪"),
-    };
-  }
-  if (!params.text.length) return { ok: false, message: "输入内容不能为空" };
-  if (
-    params.waitTimeoutMs !== undefined &&
-    (!Number.isInteger(params.waitTimeoutMs) ||
-      params.waitTimeoutMs < 1 ||
-      params.waitTimeoutMs > 120_000)
-  ) {
-    return { ok: false, message: "等待超时需在 1..=120000 ms 之间" };
-  }
-  let policy: SendPolicy;
-  if (
-    params.mode === "only_if_guard" ||
-    params.mode === "only_if_guard_idle" ||
-    params.mode === "only_if_guard_working"
-  ) {
-    if (!params.capabilities.guarded.allowed) return guardRefusal(params.capabilities.guarded);
-    const expected_guard = params.capabilities.guarded.guard;
-    policy =
-      params.mode === "only_if_guard"
-        ? { kind: "only_if", expected_guard }
-        : {
-            kind: "only_if",
-            expected_guard,
-            status: params.mode === "only_if_guard_idle" ? "idle" : "working",
-          };
-  } else {
-    policy = { kind: params.mode };
-  }
-  return {
-    ok: true,
-    action:
-      params.waitTimeoutMs !== undefined
-        ? { action: "send_text", text: params.text, policy, wait_timeout_ms: params.waitTimeoutMs }
-        : { action: "send_text", text: params.text, policy },
-  };
-}
-
 export function buildSendKeysAction(params: {
   keys: string[];
   useGuard: boolean;
@@ -189,42 +137,6 @@ export function buildSendKeysAction(params: {
   if (!params.capabilities.selectionObservable)
     return { ok: false, message: PLAIN_TEXT_GUARDED_MSG };
   return { ok: true, action: { action: "send_keys", keys } };
-}
-
-export type ActionChain = <T>(task: () => Promise<T>) => Promise<T>;
-
-export function createActionChain(): ActionChain {
-  let tail: Promise<unknown> = Promise.resolve();
-  return (task) => {
-    const run = tail.then(task);
-    tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  };
-}
-
-export interface SerializedActionPorts {
-  serialized: ActionChain;
-  post(address: string, action: TuiAction): Promise<boolean>;
-  refresh(address: string): Promise<boolean>;
-}
-
-export function dispatchSerializedAction(
-  ports: SerializedActionPorts,
-  address: string,
-  bind: () => TuiAction | null,
-  taken: () => void = () => undefined,
-): Promise<boolean> {
-  return ports.serialized(async () => {
-    const action = bind();
-    if (!action) return false;
-    const sent = await ports.post(address, action);
-    if (sent) taken();
-    await ports.refresh(address).catch(() => false);
-    return sent;
-  });
 }
 
 export interface LatestSnapshot {
