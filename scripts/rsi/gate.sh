@@ -65,13 +65,14 @@ from contextlib import suppress
 def unlock(p):
     try: st = os.lstat(p)
     except OSError: return
-    if stat.S_ISLNK(st.st_mode): return
+    # Directories only: a hardlinked 0444 seed file shares its inode, so chmod on it would
+    # make the trusted read-only copy writable. unlink needs parent-directory access only.
+    if not stat.S_ISDIR(st.st_mode): return
     with suppress(OSError):
-        os.chmod(p, stat.S_IMODE(st.st_mode) | (0o700 if stat.S_ISDIR(st.st_mode) else 0o600))
-    if stat.S_ISDIR(st.st_mode):
-        try: kids = [e.path for e in os.scandir(p)]
-        except OSError: kids = []
-        for k in kids: unlock(k)
+        os.chmod(p, stat.S_IMODE(st.st_mode) | 0o700)
+    try: kids = [e.path for e in os.scandir(p)]
+    except OSError: kids = []
+    for k in kids: unlock(k)
 for p in sys.argv[1:]:
     try: st = os.lstat(p)
     except OSError: continue
@@ -106,12 +107,12 @@ def remove_path(path):
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         with suppress(OSError): os.unlink(path)
         return
-    for root, _, files in os.walk(path, topdown=True, followlinks=False):
-        for p in [root] + [os.path.join(root, f) for f in files]:
-            with suppress(OSError):
-                st = os.lstat(p)
-                if not stat.S_ISLNK(st.st_mode):
-                    os.chmod(p, stat.S_IMODE(st.st_mode) | (0o700 if stat.S_ISDIR(st.st_mode) else 0o600))
+    # Directories only: regular files may be hardlinks into the read-only seed, and unlink
+    # needs no write permission on the file itself.
+    for root, _, _ in os.walk(path, topdown=True, followlinks=False):
+        with suppress(OSError):
+            st = os.lstat(root)
+            if stat.S_ISDIR(st.st_mode): os.chmod(root, stat.S_IMODE(st.st_mode) | 0o700)
     shutil.rmtree(path, ignore_errors=True)
 def copy_file(src, dst, mode):
     with open(src, "rb") as fi, open(dst, "xb") as fo: shutil.copyfileobj(fi, fo, 1 << 20)

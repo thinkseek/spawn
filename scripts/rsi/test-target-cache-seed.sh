@@ -152,8 +152,9 @@ expect "external trusted seed seeds baseline and candidate" \
 expect "external seed baseline log" "$(cat "$work/gate.out")" "baseline from SPAWN_GATE_TARGET_SEED seeded ("
 expect "external seed candidate log" "$(cat "$work/gate.out")" "candidate from trusted 3p seed seeded ("
 mw=$work/rmtest; mkdir -p "$mw/tree/ro-dir/sub" "$mw/victimdir"
-printf data >"$mw/tree/ro-dir/sub/file"; chmod 444 "$mw/tree/ro-dir/sub/file"; chmod 555 "$mw/tree/ro-dir/sub" "$mw/tree/ro-dir"
-printf keep >"$mw/victimdir/victim"; chmod 444 "$mw/victimdir/victim"; chmod 555 "$mw/victimdir"
+printf data >"$mw/tree/ro-dir/sub/file"; printf keep >"$mw/victimdir/victim"
+ln "$mw/victimdir/victim" "$mw/tree/ro-dir/sub/hardlinked"
+chmod 444 "$mw/tree/ro-dir/sub/file" "$mw/victimdir/victim"; chmod 555 "$mw/tree/ro-dir/sub" "$mw/tree/ro-dir" "$mw/victimdir"
 ln -s "$mw/victimdir" "$mw/tree/linkdir"; ln -s "$mw/victimdir/victim" "$mw/tree/linkfile"; ln -s /etc/passwd "$mw/tree/passwd-link"
 sh -c '. "$1"; rm_tree "$2"' sh "$work/rm-tree.sh" "$mw/tree"
 expect "rm_tree removes 0444/0555 read-only trees" \
@@ -162,4 +163,6 @@ expect "rm_tree leaves symlink targets untouched" \
     "$([ "$(cat "$mw/victimdir/victim")" = keep ] &&
         [ "$(stat -c %a "$mw/victimdir")" = 555 ] &&
         [ "$(stat -c %a "$mw/victimdir/victim")" = 444 ] && echo yes || echo no)" 'yes'
+expect "rm_tree never chmods regular files (hardlinked 0444 inode keeps its mode)" \
+    "$(stat -c %a "$mw/victimdir/victim")" '444'
 echo "target cache seed: all cases pass"
