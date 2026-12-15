@@ -12,6 +12,8 @@ const {
   estimateTextCols,
   observePassiveKey,
   computeInteractiveGrid,
+  planInteractiveReady,
+  resolveInteractiveSizeFont,
   interactiveKeyAction,
   shouldUseInteractiveAttach,
   terminalInputMode,
@@ -26,7 +28,7 @@ const {
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
-const { classifyPreviewLine } = await import("../src/components/agents/MiniMonitor.tsx");
+import { deriveAgentPresence, type AgentPresenceKind } from "../src/components/agents/agentPresence.ts";
 import { parseDiscoveredTerminal } from "../src/agent-runtime/validators.ts";
 import { forHowLong } from "../src/agentPage.ts";
 import {
@@ -100,6 +102,42 @@ test("interactive grid clamps, uses 11px on mobile (<640px) vs desktop 13px, and
   assert.ok(quickKeyTitle("Enter", "Send enter", "en").includes("Enter"));
 });
 
+test("mobile interactive onReady preserves server snapshot grid first and restores font onSize", () => {
+  // 390x844 mobile viewport hosting a 200x50 remote PTY (e.g. n199/t20).
+  const fitted = computeInteractiveGrid({ widthPx: 374, heightPx: 760, viewportWidthPx: 390 });
+  assert.equal(fitted.fontSize, MOBILE_INTERACTIVE_FONT_PX);
+  assert.ok(fitted.cols < 200);
+
+  const plan = planInteractiveReady({ cols: 200, rows: 50 }, fitted, 374, 0.6);
+  assert.equal(plan.initialCols, 200);
+  assert.equal(plan.initialRows, 50);
+  assert.equal(plan.initialFontSize, FIT_FONT_MIN_PX);
+  assert.deepEqual(plan.resizeRequest, { cols: fitted.cols, rows: fitted.rows });
+
+  assert.equal(
+    resolveInteractiveSizeFont({ cols: fitted.cols, rows: fitted.rows }, fitted, 374, 0.6, fitted.cols),
+    MOBILE_INTERACTIVE_FONT_PX,
+  );
+  assert.equal(
+    resolveInteractiveSizeFont(
+      { cols: fitted.cols, rows: fitted.rows },
+      { ...fitted, cols: fitted.cols - 2 },
+      374,
+      0.6,
+      fitted.cols,
+    ),
+    MOBILE_INTERACTIVE_FONT_PX,
+  );
+  assert.equal(
+    resolveInteractiveSizeFont({ cols: 200, rows: 50 }, fitted, 374, 0.6, null),
+    FIT_FONT_MIN_PX,
+  );
+
+  const exactPlan = planInteractiveReady({ cols: fitted.cols, rows: fitted.rows }, fitted, 374, 0.6);
+  assert.equal(exactPlan.initialFontSize, MOBILE_INTERACTIVE_FONT_PX);
+  assert.equal(exactPlan.resizeRequest, null);
+});
+
 test("search and observe-terminal predicates", () => {
   const term = {
     address: "n252/t1",
@@ -167,16 +205,7 @@ test("agents route uses #/agents?terminal= and preserves legacy #/agents/<addr>"
   assert.deepEqual(routeFromHash("#/agents/n252%2Ft7"), { view: "agents", detail: "n252/t7" });
 });
 
-test("MiniMonitor classifies semantic lines and validator handles optional screen_preview", () => {
-  assert.equal(classifyPreviewLine("❯ cargo test -p spawn-core"), "prompt");
-  assert.equal(classifyPreviewLine("  $ git status"), "prompt");
-  assert.equal(classifyPreviewLine("▸ Bash(cargo clippy)"), "tool");
-  assert.equal(classifyPreviewLine("Running checks..."), "tool");
-  assert.equal(classifyPreviewLine("+  pub screen_preview: Option<Vec<String>>,"), "diff_add");
-  assert.equal(classifyPreviewLine("-  \"--ax-screen-reader\".to_string(),"), "diff_del");
-  assert.equal(classifyPreviewLine("error: assertion failed"), "error");
-  assert.equal(classifyPreviewLine("all checks passed"), "default");
-
+test("validator keeps optional screen_preview as silent wire input", () => {
   const base = {
     address: "n252/t1",
     machine: "n252",
@@ -199,6 +228,229 @@ test("MiniMonitor classifies semantic lines and validator handles optional scree
     parseDiscoveredTerminal({ ...base, screen_preview: ["❯ ls", "README.md"] }, "v31").screen_preview,
     ["❯ ls", "README.md"],
   );
+});
+
+test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and extracts clean targets", () => {
+  const seenKinds = new Set<AgentPresenceKind>();
+
+  // 1. offline: node offline & unstarted guardian
+  const offlineNode = deriveAgentPresence(
+    { guardianStatus: "offline", nodeOnline: false, liveAddress: null, role: "guardian" },
+    "zh",
+  );
+  assert.equal(offlineNode.kind, "offline");
+  assert.equal(offlineNode.verb, "节点离线");
+  seenKinds.add(offlineNode.kind);
+
+  const unstarted = deriveAgentPresence(
+    { guardianStatus: "idle", nodeOnline: true, liveAddress: null, summoning: false, role: "guardian" },
+    "zh",
+  );
+  assert.equal(unstarted.kind, "offline");
+  assert.equal(unstarted.verb, "未召唤上岗");
+  assert.match(unstarted.detail, /召唤/);
+
+  // 2. attention: summoning, recovering, explicit attention bucket, and approval prompts
+  const summoning = deriveAgentPresence(
+    { guardianStatus: "idle", nodeOnline: true, liveAddress: null, summoning: true, role: "guardian" },
+    "zh",
+  );
+  assert.equal(summoning.kind, "attention");
+  assert.match(summoning.verb, /召唤/);
+  seenKinds.add(summoning.kind);
+
+  const recovering = deriveAgentPresence(
+    { guardianStatus: "recovering", nodeOnline: true, liveAddress: "n199/g1", role: "guardian" },
+    "zh",
+  );
+  assert.equal(recovering.kind, "attention");
+  assert.equal(recovering.verb, "恢复中");
+
+  const permPrompt = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t1",
+      screenPreview: [
+        "bypass permissions on (shift+tab to cycle)",
+        "Waiting for permission: Allow Bash(deploy)? (y/n)",
+      ],
+    },
+    "zh",
+  );
+  assert.equal(permPrompt.kind, "attention");
+  assert.equal(permPrompt.verb, "等你拍板");
+  assert.match(permPrompt.detail, /Allow Bash/);
+
+  // 3. editing
+  const editing = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t2",
+      screenPreview: ["● Edit(web/src/components/agents/SwarmOverview.tsx)"],
+    },
+    "zh",
+  );
+  assert.equal(editing.kind, "editing");
+  assert.equal(editing.verb, "正在写代码");
+  assert.equal(editing.target, "SwarmOverview.tsx");
+  seenKinds.add(editing.kind);
+
+  const editingShortRel = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t2",
+      activity: "Write(crates/spawn-cli/src/bridge/claude.rs)",
+    },
+    "en",
+  );
+  assert.equal(editingShortRel.kind, "editing");
+  assert.equal(editingShortRel.target, "bridge/claude.rs");
+
+  // 4. reading
+  const reading = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t3",
+      activity: "Read(docs/SPAWN-MANUAL.tree.md)",
+    },
+    "zh",
+  );
+  assert.equal(reading.kind, "reading");
+  assert.equal(reading.verb, "正在看文件");
+  assert.equal(reading.target, "SPAWN-MANUAL.tree.md");
+  seenKinds.add(reading.kind);
+
+  const readingCat = deriveAgentPresence(
+    {
+      bucket: "working",
+      screenPreview: ["❯ sed -n '1,40p' docs/api.md"],
+    },
+    "en",
+  );
+  assert.equal(readingCat.kind, "reading");
+  assert.equal(readingCat.target, "docs/api.md");
+
+  // 5. running (strips absolute /home/.../bin/ prefixes!)
+  const running = deriveAgentPresence(
+    {
+      guardianStatus: "running",
+      nodeOnline: true,
+      liveAddress: "orb/t3v",
+      role: "guardian",
+      activity: "Bash · /home/ckl/.local/share/spawn-rsi/bin/spawn verify",
+    },
+    "zh",
+  );
+  assert.equal(running.kind, "running");
+  assert.equal(running.verb, "正在跑命令");
+  assert.equal(running.target, "spawn verify");
+  seenKinds.add(running.kind);
+
+  // 6. searching
+  const searching = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t4",
+      screenPreview: ['● Grep("deriveAgentPresence", web/src)'],
+    },
+    "zh",
+  );
+  assert.equal(searching.kind, "searching");
+  assert.equal(searching.verb, "正在查资料");
+  assert.equal(searching.target, "deriveAgentPresence");
+  seenKinds.add(searching.kind);
+
+  // 7. thinking
+  const thinking = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "n252/t5",
+      screenPreview: ["✻ Brewing…", "Thought for 12s"],
+    },
+    "zh",
+  );
+  assert.equal(thinking.kind, "thinking");
+  assert.equal(thinking.verb, "深度思考中");
+  assert.equal(thinking.durationHint, "12s");
+  seenKinds.add(thinking.kind);
+
+  // 8. coordinating (active working & queued)
+  const coordinating = deriveAgentPresence(
+    {
+      bucket: "working",
+      role: "supervisor",
+      liveAddress: "orb/t31",
+      activity: "推进 #812 语义状态墙落地",
+    },
+    "zh",
+  );
+  assert.equal(coordinating.kind, "coordinating");
+  assert.equal(coordinating.verb, "协作推进中");
+  assert.equal(coordinating.detail, "推进 #812 语义状态墙落地");
+  seenKinds.add(coordinating.kind);
+
+  const queued = deriveAgentPresence(
+    { bucket: "queued", role: "worker", activity: "" },
+    "zh",
+  );
+  assert.equal(queued.kind, "coordinating");
+  assert.equal(queued.verb, "排队待执行");
+
+  // 9. idle: scrubs ASCII art, Claude chrome, bypass permissions, liveness probes, and extracts summary + durationHint
+  const idleWithSummary = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "orb/t3v",
+      role: "guardian",
+      activity: "守护终端已就绪，点击直连",
+      screenPreview: [
+        "▐▛███▜▌   Claude Code v2.1.50",
+        "▝▜█████▛▘  Opus 4.6 · API Usage Billing",
+        "▘▘ ▝▝    ~/projects/spawn",
+        "✻ Brewed for 1m 17s",
+        "● 待你处理：spawn verify 核 T#85/T#93",
+        "❯ ",
+        "──────────────────────────────",
+        "  bypass permissions on (shift+tab to cycle) · ? for shortcuts",
+      ],
+    },
+    "zh",
+  );
+  assert.equal(idleWithSummary.kind, "idle");
+  assert.equal(idleWithSummary.verb, "待命休息中");
+  assert.equal(idleWithSummary.detail, "待你处理：spawn verify 核 T#85/T#93");
+  assert.equal(idleWithSummary.durationHint, "1m 17s");
+  assert.equal(idleWithSummary.target, undefined);
+  seenKinds.add(idleWithSummary.kind);
+
+  // Idle with ONLY boilerplate / liveness probes falls back to calm honest standby text
+  const idleNoisy = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "n252/g1",
+      role: "guardian",
+      activity: "守护终端已就绪，点击直连",
+      screenPreview: [
+        "Antigravity CLI v1.0 · Enterprise Gateway",
+        "Update installed · restart to apply",
+        "Tip: Use /btw for side questions",
+        "Liveness check: This is a liveness test",
+        "GUARDIAN_N252_OK",
+        "[REDACTED]",
+        "<defunct>",
+        "auto mode on (shift+tab to cycle)",
+        "❯",
+      ],
+    },
+    "zh",
+  );
+  assert.equal(idleNoisy.kind, "idle");
+  assert.equal(idleNoisy.detail, "节点守护正常 · 随时可派活");
+  assert.equal(idleNoisy.target, undefined);
+
+  assert.equal(seenKinds.size, 9);
 });
 
 test("swarm overview deduplicates node guardians, propagates screen_preview, and keeps honest counts", () => {

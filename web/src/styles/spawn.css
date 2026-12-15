@@ -244,6 +244,204 @@
 @keyframes spawn-fade-in { from { opacity: 0; } }
 @keyframes spawn-live-edge { 0%, 100% { opacity: 0.9; } 50% { opacity: 0.3; } }
 @keyframes agent-observe-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+@keyframes presence-steam {
+  0% { transform: translateY(2px); opacity: 0; }
+  40% { opacity: 0.72; }
+  100% { transform: translateY(-4.5px); opacity: 0; }
+}
+@keyframes presence-scan {
+  0%, 100% { transform: translateY(0); opacity: 0.82; }
+  50% { transform: translateY(12px); opacity: 0.48; }
+}
+@keyframes presence-write {
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(2.5px, -1.2px); }
+}
+@keyframes presence-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes presence-ring {
+  0% { transform: scale(0.84); opacity: 0.65; }
+  75%, 100% { transform: scale(1.28); opacity: 0; }
+}
+@keyframes presence-breathe {
+  0%, 100% { transform: scale(0.92); opacity: 0.45; }
+  50% { transform: scale(1.1); opacity: 0.85; }
+}
+@keyframes presence-relay {
+  0% { stroke-dashoffset: 16; }
+  100% { stroke-dashoffset: 0; }
+}
+
+.presence-anim-steam { animation: presence-steam 2.8s ease-in-out infinite; }
+.presence-anim-steam-2 { animation: presence-steam 2.8s ease-in-out 0.95s infinite; }
+.presence-anim-steam-3 { animation: presence-steam 2.8s ease-in-out 1.85s infinite; }
+.presence-anim-scan { animation: presence-scan 2.4s ease-in-out infinite; }
+.presence-anim-write { animation: presence-write 1.5s ease-in-out infinite; }
+.presence-anim-spin { transform-box: fill-box; transform-origin: center; animation: presence-spin 7.5s linear infinite; }
+.presence-anim-ring { transform-box: fill-box; transform-origin: center; animation: presence-ring 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.presence-anim-breathe { transform-box: fill-box; transform-origin: center; animation: presence-breathe 2.6s ease-in-out infinite; }
+.presence-anim-relay { stroke-dasharray: 3.5 4.5; animation: presence-relay 1.8s linear infinite; }
+
+/* Semantic presence surface & ink palette (light porcelain + dark slate native) */
+[data-presence-tone="idle"] {
+  --presence-stage: oklch(0.968 0.011 72);
+  --presence-border: oklch(0.895 0.018 70);
+  --presence-pill-bg: oklch(0.935 0.014 70);
+  --presence-ink: oklch(0.45 0.045 62);
+  --presence-accent: oklch(0.58 0.07 62);
+  --presence-soft: oklch(0.86 0.032 68);
+}
+[data-presence-tone="reading"] {
+  --presence-stage: oklch(0.962 0.016 232);
+  --presence-border: oklch(0.875 0.032 232);
+  --presence-pill-bg: oklch(0.925 0.028 232);
+  --presence-ink: oklch(0.43 0.095 236);
+  --presence-accent: oklch(0.56 0.12 234);
+  --presence-soft: oklch(0.85 0.055 232);
+}
+[data-presence-tone="editing"] {
+  --presence-stage: oklch(0.962 0.017 268);
+  --presence-border: oklch(0.875 0.036 268);
+  --presence-pill-bg: oklch(0.925 0.032 268);
+  --presence-ink: oklch(0.43 0.11 268);
+  --presence-accent: oklch(0.55 0.135 268);
+  --presence-soft: oklch(0.85 0.06 268);
+}
+[data-presence-tone="running"] {
+  --presence-stage: oklch(0.962 0.018 158);
+  --presence-border: oklch(0.872 0.038 158);
+  --presence-pill-bg: oklch(0.922 0.034 158);
+  --presence-ink: oklch(0.41 0.095 158);
+  --presence-accent: oklch(0.54 0.12 158);
+  --presence-soft: oklch(0.84 0.06 158);
+}
+[data-presence-tone="searching"] {
+  --presence-stage: oklch(0.962 0.017 192);
+  --presence-border: oklch(0.872 0.034 192);
+  --presence-pill-bg: oklch(0.924 0.03 192);
+  --presence-ink: oklch(0.42 0.085 194);
+  --presence-accent: oklch(0.54 0.11 194);
+  --presence-soft: oklch(0.85 0.055 192);
+}
+[data-presence-tone="thinking"] {
+  --presence-stage: oklch(0.963 0.016 300);
+  --presence-border: oklch(0.878 0.034 300);
+  --presence-pill-bg: oklch(0.928 0.03 300);
+  --presence-ink: oklch(0.44 0.105 298);
+  --presence-accent: oklch(0.56 0.13 298);
+  --presence-soft: oklch(0.86 0.058 300);
+}
+[data-presence-tone="coordinating"] {
+  --presence-stage: oklch(0.962 0.014 248);
+  --presence-border: oklch(0.878 0.028 248);
+  --presence-pill-bg: oklch(0.926 0.024 248);
+  --presence-ink: oklch(0.43 0.08 248);
+  --presence-accent: oklch(0.55 0.105 248);
+  --presence-soft: oklch(0.86 0.048 248);
+}
+[data-presence-tone="attention"] {
+  --presence-stage: oklch(0.968 0.026 78);
+  --presence-border: oklch(0.865 0.065 76);
+  --presence-pill-bg: oklch(0.928 0.052 78);
+  --presence-ink: oklch(0.45 0.115 62);
+  --presence-accent: oklch(0.62 0.145 66);
+  --presence-soft: oklch(0.87 0.082 78);
+}
+[data-presence-tone="offline"] {
+  --presence-stage: var(--inset);
+  --presence-border: var(--line);
+  --presence-pill-bg: var(--idle-tint);
+  --presence-ink: var(--ink-3);
+  --presence-accent: var(--idle-mark);
+  --presence-soft: var(--line-strong);
+}
+
+:where(.dark, [data-theme="dark"]) [data-presence-tone="idle"] {
+  --presence-stage: oklch(0.265 0.014 68);
+  --presence-border: oklch(0.35 0.022 68);
+  --presence-pill-bg: oklch(0.31 0.02 68);
+  --presence-ink: oklch(0.83 0.038 72);
+  --presence-accent: oklch(0.75 0.06 70);
+  --presence-soft: oklch(0.38 0.028 68);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="reading"] {
+  --presence-stage: oklch(0.26 0.024 236);
+  --presence-border: oklch(0.36 0.045 236);
+  --presence-pill-bg: oklch(0.31 0.036 236);
+  --presence-ink: oklch(0.84 0.065 232);
+  --presence-accent: oklch(0.74 0.095 232);
+  --presence-soft: oklch(0.39 0.055 236);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="editing"] {
+  --presence-stage: oklch(0.26 0.026 268);
+  --presence-border: oklch(0.36 0.048 268);
+  --presence-pill-bg: oklch(0.31 0.038 268);
+  --presence-ink: oklch(0.84 0.072 268);
+  --presence-accent: oklch(0.74 0.105 268);
+  --presence-soft: oklch(0.39 0.058 268);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="running"] {
+  --presence-stage: oklch(0.26 0.026 158);
+  --presence-border: oklch(0.36 0.048 158);
+  --presence-pill-bg: oklch(0.31 0.038 158);
+  --presence-ink: oklch(0.84 0.072 158);
+  --presence-accent: oklch(0.73 0.10 158);
+  --presence-soft: oklch(0.38 0.058 158);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="searching"] {
+  --presence-stage: oklch(0.26 0.024 194);
+  --presence-border: oklch(0.36 0.044 194);
+  --presence-pill-bg: oklch(0.31 0.035 194);
+  --presence-ink: oklch(0.84 0.065 192);
+  --presence-accent: oklch(0.74 0.095 192);
+  --presence-soft: oklch(0.38 0.052 194);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="thinking"] {
+  --presence-stage: oklch(0.265 0.026 298);
+  --presence-border: oklch(0.365 0.046 298);
+  --presence-pill-bg: oklch(0.315 0.038 298);
+  --presence-ink: oklch(0.85 0.07 298);
+  --presence-accent: oklch(0.75 0.105 298);
+  --presence-soft: oklch(0.39 0.056 298);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="coordinating"] {
+  --presence-stage: oklch(0.26 0.022 248);
+  --presence-border: oklch(0.36 0.04 248);
+  --presence-pill-bg: oklch(0.31 0.032 248);
+  --presence-ink: oklch(0.84 0.058 248);
+  --presence-accent: oklch(0.74 0.088 248);
+  --presence-soft: oklch(0.38 0.048 248);
+}
+:where(.dark, [data-theme="dark"]) [data-presence-tone="attention"] {
+  --presence-stage: oklch(0.275 0.034 72);
+  --presence-border: oklch(0.42 0.068 72);
+  --presence-pill-bg: oklch(0.33 0.048 72);
+  --presence-ink: oklch(0.87 0.082 78);
+  --presence-accent: oklch(0.78 0.115 74);
+  --presence-soft: oklch(0.41 0.068 72);
+}
+
+.presence-stage {
+  background: var(--presence-stage);
+  border-color: var(--presence-border);
+}
+.presence-pill {
+  background: var(--presence-pill-bg);
+  color: var(--presence-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--presence-border) 85%, transparent);
+}
+.presence-card:hover,
+.presence-card:focus-visible {
+  border-color: var(--presence-accent);
+  box-shadow: 0 0 0 1px color-mix(in oklch, var(--presence-accent) 26%, transparent), var(--shadow-hairline);
+}
+.presence-target-chip {
+  background: color-mix(in oklch, var(--surface) 84%, var(--presence-stage));
+  border-color: var(--presence-border);
+  color: var(--presence-ink);
+}
 
 .animate-drawer-in { animation: spawn-drawer-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 .animate-fade-in { animation: spawn-fade-in 160ms ease both; }
@@ -416,6 +614,15 @@ kbd {
   .animate-drawer-in,
   .animate-fade-in,
   .animate-live-edge,
+  .presence-anim-steam,
+  .presence-anim-steam-2,
+  .presence-anim-steam-3,
+  .presence-anim-scan,
+  .presence-anim-write,
+  .presence-anim-spin,
+  .presence-anim-ring,
+  .presence-anim-breathe,
+  .presence-anim-relay,
   .agent-observe-dot[data-attach-dot="connecting"],
   .agent-observe-dot[data-attach-dot="reconnecting"],
   .agent-observe-notice-dot[data-attach-dot="connecting"],

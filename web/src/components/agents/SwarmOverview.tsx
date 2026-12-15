@@ -42,7 +42,12 @@ import {
   stripTerminalMachine,
   terminalSidebarRow,
 } from "./agentConsoleHelpers";
-import { MiniMonitor, type MiniMonitorStatus } from "./MiniMonitor";
+import {
+  deriveAgentPresence,
+  type AgentPresence,
+  type AgentPresenceKind,
+} from "./agentPresence.ts";
+import { AgentPresenceScene, PRESENCE_ACTIVE_KINDS } from "./AgentPresenceScene";
 
 export type SwarmStatusFilter = "all" | "working" | "attention" | "idle" | "error";
 export type SwarmDensityMode = "auto" | "cards" | "compact";
@@ -118,31 +123,97 @@ const ROLE_BADGE_TONE: Record<SwarmRoleKind, BadgeTone> = {
   worker: "neutral",
 };
 
-function guardianMonitorStatus(status: GuardianCardStatus): MiniMonitorStatus {
-  switch (status) {
-    case "running":
-      return "working";
-    case "recovering":
-      return "needs_owner";
+function shortPresenceBadge(kind: AgentPresenceKind, verb: string, locale: Locale): string {
+  switch (kind) {
     case "idle":
-      return "idle";
+      return tr(locale, "待命", "Idle");
+    case "reading":
+      return tr(locale, "看文件", "Read");
+    case "editing":
+      return tr(locale, "写代码", "Edit");
+    case "running":
+      return tr(locale, "跑命令", "Run");
+    case "searching":
+      return tr(locale, "查资料", "Search");
+    case "thinking":
+      return tr(locale, "思考中", "Think");
+    case "coordinating":
+      return verb === tr(locale, "排队待执行", "Queued")
+        ? tr(locale, "排队中", "Queued")
+        : tr(locale, "推进中", "Active");
+    case "attention":
+      return verb === tr(locale, "恢复中", "Recovering")
+        ? tr(locale, "恢复中", "Recover")
+        : verb === tr(locale, "正在召唤上岗…", "Summoning…")
+          ? tr(locale, "召唤中", "Summon")
+          : tr(locale, "待拍板", "Needs You");
     case "offline":
-      return "offline";
+      return verb === tr(locale, "未召唤上岗", "Not summoned")
+        ? tr(locale, "未上岗", "Standby")
+        : tr(locale, "离线", "Offline");
   }
 }
 
-function swarmMonitorStatus(bucket: SwarmPulseBucket): MiniMonitorStatus {
-  switch (bucket) {
-    case "working":
-    case "queued":
-      return "working";
-    case "attention":
-      return "needs_owner";
-    case "idle":
-      return "idle";
-    case "error":
-      return "offline";
-  }
+function PresenceStatusPill({ presence, locale }: { presence: AgentPresence; locale: Locale }) {
+  const active = PRESENCE_ACTIVE_KINDS.has(presence.kind);
+  return (
+    <span
+      className="presence-pill inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
+    >
+      <span
+        aria-hidden="true"
+        className={cx(
+          "size-1.5 shrink-0 rounded-full",
+          active && "animate-pulse",
+        )}
+        style={{ background: "var(--presence-accent)" }}
+      />
+      <span>{shortPresenceBadge(presence.kind, presence.verb, locale)}</span>
+    </span>
+  );
+}
+
+function PresenceStage({ presence, locale }: { presence: AgentPresence; locale: Locale }) {
+  const durationText = presence.durationHint
+    ? presence.kind === "idle"
+      ? tr(locale, `上轮 ${presence.durationHint}`, `last ${presence.durationHint}`)
+      : presence.durationHint
+    : null;
+  return (
+    <div className="presence-stage flex min-w-0 items-center gap-2 rounded-lg border px-2 py-2">
+      <AgentPresenceScene kind={presence.kind} size="md" />
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="truncate text-caption font-semibold text-foreground leading-tight">
+            {presence.verb}
+          </span>
+          {durationText && (
+            <span className="tnum shrink-0 rounded bg-surface/80 px-1 py-px text-[10px] leading-tight text-muted-foreground ring-1 ring-inset ring-surface-border">
+              {durationText}
+            </span>
+          )}
+        </div>
+        {presence.target && (
+          <span
+            data-presence-target=""
+            title={presence.target}
+            className="presence-target-chip inline-block max-w-full self-start truncate rounded border px-1.5 py-[1px] font-mono text-[10px] leading-snug"
+          >
+            {presence.target}
+          </span>
+        )}
+        <p
+          title={presence.detail}
+          className={cx(
+            "min-w-0 text-[11px] leading-snug text-muted-foreground",
+            presence.target ? "line-clamp-1" : "line-clamp-2",
+          )}
+        >
+          {presence.detail}
+        </p>
+      </div>
+    </div>
+  );
 }
 
 function guardianMatchesStatusFilter(status: GuardianCardStatus, filter: SwarmStatusFilter): boolean {
@@ -628,17 +699,6 @@ function PulseDot(p: {
   );
 }
 
-const bucketDotProps = (bucket: SwarmPulseBucket): { tone: "green" | "amber" | "blue" | "slate" | "red"; animated: boolean } =>
-  bucket === "working"
-    ? { tone: "green", animated: true }
-    : bucket === "attention"
-      ? { tone: "amber", animated: true }
-      : bucket === "queued"
-        ? { tone: "blue", animated: false }
-        : bucket === "idle"
-          ? { tone: "slate", animated: false }
-          : { tone: "red", animated: false };
-
 export interface SwarmOverviewProps {
   locale: Locale;
   isReadOnly: boolean;
@@ -805,7 +865,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
 
           <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             {/* Search */}
-            <div className="relative w-full min-w-0 basis-full sm:w-auto sm:min-w-[200px] sm:basis-auto sm:flex-1">
+            <div className="relative w-full min-w-0 sm:w-52">
               <Search
                 size={12}
                 aria-hidden="true"
@@ -947,16 +1007,19 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         </NoticeBanner>
       )}
 
-      {/* Tier 1 — Live Mini-Monitor Workstation Wall (Node Guardians) */}
-      <section data-testid="swarm-node-guardians" aria-label={t("节点实时监控", "Node Guardians")} className="space-y-2">
+      {/* Tier 1 — Node Guardians Semantic Presence Wall */}
+      <section data-testid="swarm-node-guardians" aria-label={t("节点守护", "Node Guardians")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className={cx("flex items-center gap-1.5 font-semibold tracking-wide", CAPS_LABEL)}>
             <Server size={12} aria-hidden="true" />
-            <span>{t("节点实时监控 · NODE GUARDIANS", "NODE GUARDIANS")}</span>
+            <span>{t("节点守护 · NODE GUARDIANS", "NODE GUARDIANS")}</span>
             <span className="tnum font-mono text-faint-foreground">({filteredGuardians.length})</span>
           </h2>
           <span className="text-micro text-faint-foreground">
-            {t("点击实时缩略屏直连或按需召唤终端", "Click any mini-monitor to attach or summon PTY")}
+            {t(
+              "实时语义状态 · 感觉异常时点击进入独立终端",
+              "Live semantic presence · click any card to inspect standalone terminal",
+            )}
           </span>
         </div>
 
@@ -969,22 +1032,37 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             {filteredGuardians.map((card) => {
               const summoning = p.summoningNode === card.nodeName;
               const disabled = summoning || (!card.liveAddress && isReadOnly);
-              const monitorStatus: MiniMonitorStatus = summoning
-                ? "needs_owner"
-                : guardianMonitorStatus(card.status);
-              const hoverLabel = summoning
-                ? undefined
-                : card.liveAddress
-                  ? t("接管终端 ↗", "Attach PTY ↗")
+              const presence = deriveAgentPresence(
+                {
+                  guardianStatus: card.status,
+                  summoning,
+                  nodeOnline: card.nodeOnline,
+                  liveAddress: card.liveAddress,
+                  role: "guardian",
+                  activity: card.activity,
+                  screenPreview: card.screenPreview,
+                  sinceMs: card.updatedAtMs,
+                },
+                locale,
+              );
+              const footerMeta = [
+                card.coresHint,
+                card.liveAddress
+                  ? stripTerminalMachine(card.liveAddress, card.nodeName)
                   : card.nodeOnline
-                    ? t("召唤终端 ↗", "Summon PTY ↗")
-                    : undefined;
+                    ? t("按需召唤", "on-demand")
+                    : t("离线", "offline"),
+              ]
+                .filter(Boolean)
+                .join(" · ");
               return (
                 <button
                   key={card.nodeName}
                   type="button"
                   data-guardian-card={card.nodeName}
                   data-guardian-status={card.status}
+                  data-presence-kind={presence.kind}
+                  data-presence-tone={presence.kind}
                   data-agent-row-address={card.liveAddress ?? undefined}
                   disabled={disabled}
                   onClick={() => {
@@ -992,49 +1070,42 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     else p.onSummonGuardian(card.nodeName);
                   }}
                   className={cx(
-                    "group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2 text-left shadow-hairline transition-colors",
-                    "hover:border-info/50 hover:bg-surface-hover/50 disabled:cursor-not-allowed disabled:opacity-65",
+                    "presence-card group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
                     FOCUS_RING,
                   )}
                 >
-                  <MiniMonitor
-                    node={card.nodeName}
-                    engine={card.engineHint}
-                    status={monitorStatus}
-                    statusLabel={summoning ? t("召唤中", "Summoning") : card.statusLabel}
-                    lines={summoning ? null : card.screenPreview}
-                    fallbackActivity={
-                      summoning
-                        ? t("正在召唤节点终端…", "Summoning node terminal…")
-                        : card.activity
-                    }
-                    hoverLabel={hoverLabel}
-                    locale={locale}
-                  />
+                  {/* Card Header: @node + engine pill + right-aligned semantic badge */}
+                  <div className="flex min-w-0 items-center justify-between gap-1">
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="shrink-0 font-mono text-caption font-semibold text-foreground">
+                        @{card.nodeName}
+                      </span>
+                      {card.engineHint && (
+                        <span className="min-w-0 truncate rounded bg-inset px-1.5 py-px font-mono text-[10px] text-muted-foreground ring-1 ring-inset ring-surface-border">
+                          {card.engineHint}
+                        </span>
+                      )}
+                    </div>
+                    <PresenceStatusPill presence={presence} locale={locale} />
+                  </div>
 
+                  {/* Body: Semantic Presence Stage (Zero Raw Terminal Boxes) */}
+                  <PresenceStage presence={presence} locale={locale} />
+
+                  {/* Footer: compact node metadata + understated right affordance */}
                   <div className="flex min-w-0 items-center justify-between gap-1.5 px-0.5 font-mono text-micro">
                     <span className="flex min-w-0 items-center gap-1 text-faint-foreground">
                       <Cpu size={11} aria-hidden="true" className="shrink-0" />
-                      <span className="truncate">
-                        {[
-                          card.coresHint,
-                          card.liveAddress
-                            ? stripTerminalMachine(card.liveAddress, card.nodeName)
-                            : card.nodeOnline
-                              ? t("按需召唤", "on-demand")
-                              : t("离线", "offline"),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
+                      <span className="truncate">{footerMeta}</span>
                     </span>
                     <span
                       className={cx(
-                        "inline-flex shrink-0 items-center gap-1 font-sans font-medium transition-colors",
+                        "inline-flex shrink-0 items-center gap-1 font-sans text-[11px] font-medium transition-colors",
                         summoning
                           ? "text-warning"
                           : card.liveAddress
-                            ? "text-success group-hover:text-foreground"
+                            ? "text-muted-foreground group-hover:text-foreground"
                             : card.nodeOnline
                               ? "text-info group-hover:text-foreground"
                               : "text-faint-foreground",
@@ -1044,9 +1115,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       {summoning
                         ? t("召唤中", "Summoning")
                         : card.liveAddress
-                          ? t("直连 PTY", "Attach")
+                          ? t("进入终端 ↗", "Terminal ↗")
                           : card.nodeOnline
-                            ? t("召唤终端", "Summon")
+                            ? t("召唤上岗 ↗", "Summon ↗")
                             : t("不可达", "Offline")}
                     </span>
                   </div>
@@ -1067,8 +1138,11 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </h2>
           <span className="text-micro text-faint-foreground">
             {density === "compact"
-              ? t("2 行紧凑缩略条 · 需关注优先排序", "2-line compact strips · attention first")
-              : t("实时缩略屏 · 需关注 > 执行中 > 排队 > 待命", "Live mini-monitors · attention > working > queued > standby")}
+              ? t("紧凑语义状态条 · 等你拍板优先排序", "Compact presence rows · attention first")
+              : t(
+                  "实时语义状态 · 等你拍板 > 正在推进 > 排队 > 待命",
+                  "Live semantic presence · attention > working > queued > standby",
+                )}
           </span>
         </div>
 
@@ -1077,15 +1151,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             icon={<SquareTerminal size={20} />}
             title={t("当前筛选下没有活跃任务代理", "No active swarm agents match this filter")}
             hint={t(
-              "节点守护已集中在上方监控墙；可以切换筛选或点击任意守护屏直连终端。",
-              "Node guardians are shown in the top monitor wall; adjust filters or click any monitor above.",
+              "节点守护已集中在上方语义墙；可以切换筛选或点击任意卡片进入独立终端。",
+              "Node guardians are shown above; adjust filters or click any card to inspect its terminal.",
             )}
             className="rounded-card border border-dashed border-surface-border bg-surface/40 py-10"
           />
         ) : density === "compact" ? (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="flex flex-col gap-1.5">
             {filteredSwarm.map((item) => {
-              const dot = bucketDotProps(item.bucket);
+              const presence = deriveAgentPresence(
+                {
+                  bucket: item.bucket,
+                  liveAddress: item.terminalAddress,
+                  role: item.role,
+                  activity: item.activity,
+                  screenPreview: item.screenPreview,
+                  sinceMs: item.sinceMs,
+                },
+                locale,
+              );
               return (
                 <button
                   key={item.key}
@@ -1093,47 +1177,45 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
                   data-agent-row-address={item.terminalAddress ?? undefined}
                   data-swarm-tile="compact"
+                  data-presence-kind={presence.kind}
+                  data-presence-tone={presence.kind}
                   onClick={() => {
                     if (item.terminalAddress) p.onSelectTerminal(item.terminalAddress);
                     else if (item.sessionId) p.onOpenAgent(item.sessionId);
                   }}
-                  title={`${item.name} · @${item.node} · ${item.activity}`}
+                  title={`${item.name} · @${item.node} · ${presence.verb} — ${presence.detail}`}
                   className={cx(
-                    "group flex min-w-0 flex-col gap-1.5 rounded-card border border-surface-border bg-surface p-2 text-left transition-colors",
-                    "hover:border-info/50 hover:bg-surface-hover/60",
+                    "presence-card group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left",
+                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/40",
                     FOCUS_RING,
                   )}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5 px-0.5">
-                    <PulseDot tone={dot.tone} animated={dot.animated} size="sm" />
-                    <span className="min-w-0 flex-1 truncate font-mono text-caption font-semibold text-foreground">
-                      {item.name}
-                    </span>
-                    <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
-                      {item.roleLabel}
-                    </Badge>
+                  <AgentPresenceScene kind={presence.kind} size="sm" />
+                  <span className="min-w-0 max-w-[160px] shrink truncate font-mono text-caption font-semibold text-foreground sm:max-w-[200px]">
+                    {item.name}
+                  </span>
+                  <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
+                    {item.roleLabel}
+                  </Badge>
+                  <span className="hidden shrink-0 font-mono text-micro text-faint-foreground sm:inline">
+                    @{item.node}
+                  </span>
+                  <PresenceStatusPill presence={presence} locale={locale} />
+                  {presence.target ? (
                     <span
-                      className={cx(
-                        "shrink-0 rounded px-1 py-px font-mono text-[10px]",
-                        item.interactive
-                          ? "bg-ok-tint text-success"
-                          : "bg-surface-hover text-faint-foreground",
-                      )}
+                      data-presence-target=""
+                      className="presence-target-chip hidden min-w-0 max-w-[220px] truncate rounded border px-1.5 py-px font-mono text-[10px] md:inline-block"
                     >
-                      {item.interactive ? "PTY" : t("观测", "Obs")}
+                      {presence.target}
                     </span>
-                  </div>
-                  <MiniMonitor
-                    node={item.node}
-                    engine={item.engineHint}
-                    status={swarmMonitorStatus(item.bucket)}
-                    statusLabel={item.statusLabel}
-                    lines={item.screenPreview}
-                    fallbackActivity={item.activity}
-                    compact
-                    hoverLabel={item.terminalAddress ? t("接管终端 ↗", "Attach PTY ↗") : undefined}
-                    locale={locale}
-                  />
+                  ) : (
+                    <span className="hidden min-w-0 flex-1 truncate text-micro text-muted-foreground md:inline">
+                      {presence.detail}
+                    </span>
+                  )}
+                  <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
+                    {item.terminalAddress ? t("进入终端 ↗", "Terminal ↗") : t("查看 ↗", "Inspect ↗")}
+                  </span>
                 </button>
               );
             })}
@@ -1141,7 +1223,17 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         ) : (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {filteredSwarm.map((item) => {
-              const dot = bucketDotProps(item.bucket);
+              const presence = deriveAgentPresence(
+                {
+                  bucket: item.bucket,
+                  liveAddress: item.terminalAddress,
+                  role: item.role,
+                  activity: item.activity,
+                  screenPreview: item.screenPreview,
+                  sinceMs: item.sinceMs,
+                },
+                locale,
+              );
               return (
                 <button
                   key={item.key}
@@ -1149,68 +1241,68 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
                   data-agent-row-address={item.terminalAddress ?? undefined}
                   data-swarm-tile="card"
+                  data-presence-kind={presence.kind}
+                  data-presence-tone={presence.kind}
                   onClick={() => {
                     if (item.terminalAddress) p.onSelectTerminal(item.terminalAddress);
                     else if (item.sessionId) p.onOpenAgent(item.sessionId);
                   }}
                   className={cx(
-                    "group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline transition-colors",
-                    "hover:border-info/50 hover:bg-surface-hover/50",
+                    "presence-card group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35",
                     FOCUS_RING,
                   )}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5 px-0.5">
-                    <PulseDot tone={dot.tone} animated={dot.animated} />
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground"
-                      title={item.fullId}
-                    >
-                      {item.name}
-                    </span>
-                    <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
-                      {item.roleLabel}
-                    </Badge>
-                    {item.sinceMs !== null && (
-                      <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
-                        {relativeTime(item.sinceMs, locale)}
+                  {/* Header: Role + Name + @node + relative time */}
+                  <div className="flex min-w-0 items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
+                        {item.roleLabel}
+                      </Badge>
+                      <span
+                        className="min-w-0 truncate font-mono text-caption font-semibold text-foreground"
+                        title={item.fullId}
+                      >
+                        {item.name}
                       </span>
-                    )}
+                      <span className="shrink-0 font-mono text-micro text-faint-foreground">
+                        @{item.node}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {item.sinceMs !== null && (
+                        <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
+                          {relativeTime(item.sinceMs, locale)}
+                        </span>
+                      )}
+                      <PresenceStatusPill presence={presence} locale={locale} />
+                    </div>
                   </div>
 
-                  <MiniMonitor
-                    node={item.node}
-                    engine={item.engineHint}
-                    status={swarmMonitorStatus(item.bucket)}
-                    statusLabel={item.statusLabel}
-                    lines={item.screenPreview}
-                    fallbackActivity={item.activity}
-                    hoverLabel={item.terminalAddress ? t("接管终端 ↗", "Attach PTY ↗") : undefined}
-                    locale={locale}
-                  />
+                  {/* Body: Semantic Presence Stage */}
+                  <PresenceStage presence={presence} locale={locale} />
 
+                  {/* Footer: compact terminal/engine metadata + subtle terminal affordance */}
                   <div className="flex min-w-0 items-center justify-between gap-2 px-0.5 text-micro">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <Badge
-                        tone={item.interactive ? "success" : "neutral"}
-                        size="sm"
-                        className="shrink-0"
-                      >
-                        {item.interactive ? t("交互终端", "Interactive PTY") : t("仅观测", "Observe only")}
-                      </Badge>
+                      {item.engineHint && (
+                        <span className="shrink-0 rounded bg-inset px-1.5 py-px font-mono text-[10px] text-muted-foreground ring-1 ring-inset ring-surface-border">
+                          {item.engineHint}
+                        </span>
+                      )}
                       {item.terminalAddress && (
                         <span className="truncate font-mono text-faint-foreground">
-                          {item.terminalAddress}
+                          {stripTerminalMachine(item.terminalAddress, item.node)}
+                        </span>
+                      )}
+                      {item.terminalAddress && !item.interactive && (
+                        <span className="shrink-0 rounded bg-inset px-1 py-px text-[10px] text-faint-foreground">
+                          {t("仅观测", "Observe")}
                         </span>
                       )}
                     </div>
-                    <span
-                      className={cx(
-                        "min-w-0 truncate text-right",
-                        item.bucket === "attention" ? "font-medium text-warning" : "text-faint-foreground",
-                      )}
-                      title={item.activity}
-                    >
-                      {item.activity}
+                    <span className="shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
+                      {item.terminalAddress ? t("进入终端 ↗", "Terminal ↗") : t("查看详情 ↗", "Inspect ↗")}
                     </span>
                   </div>
                 </button>
