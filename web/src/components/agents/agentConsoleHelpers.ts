@@ -198,6 +198,51 @@ export function computeInteractiveGrid(input: InteractiveGridInput): Interactive
   };
 }
 
+export interface InteractiveReadyPlan {
+  initialCols: number;
+  initialRows: number;
+  initialFontSize: number;
+  resizeRequest: { cols: number; rows: number } | null;
+}
+
+/** Plan interactive `onReady`: match `xterm` to the server's initial snapshot grid
+ *  first (temporarily scaling font if wider than the viewport) so initial ANSI
+ *  positioning never collides, while requesting a resize to `fitted` when needed. */
+export function planInteractiveReady(
+  ready: { cols: number; rows: number },
+  fitted: Pick<InteractiveGrid, "cols" | "rows" | "fontSize">,
+  hostWidthPx: number,
+  charAdvanceRatio = MONO_CHAR_ADVANCE_RATIO,
+): InteractiveReadyPlan {
+  const initialFontSize =
+    ready.cols > fitted.cols
+      ? fitScreenFontSize(hostWidthPx, ready.cols, charAdvanceRatio)
+      : fitted.fontSize;
+  const needsResize = ready.cols !== fitted.cols || ready.rows !== fitted.rows;
+  return {
+    initialCols: ready.cols,
+    initialRows: ready.rows,
+    initialFontSize,
+    resizeRequest: needsResize ? { cols: fitted.cols, rows: fitted.rows } : null,
+  };
+}
+
+/** Resolve the font size for an incoming interactive `onSize` event so that once
+ *  the remote PTY confirms `cols <= fitted.cols` (or matches our requested cols),
+ *  fontSize cleanly restores to `fitted.fontSize` instead of staying downscaled. */
+export function resolveInteractiveSizeFont(
+  size: { cols: number; rows: number },
+  fitted: Pick<InteractiveGrid, "cols" | "rows" | "fontSize">,
+  hostWidthPx: number,
+  charAdvanceRatio = MONO_CHAR_ADVANCE_RATIO,
+  requestedCols: number | null = null,
+): number {
+  if (size.cols <= fitted.cols || (requestedCols !== null && size.cols <= requestedCols)) {
+    return fitted.fontSize;
+  }
+  return fitScreenFontSize(hostWidthPx, size.cols, charAdvanceRatio);
+}
+
 export type InteractiveKeyAction = "copy-selection" | "passthrough";
 
 export const interactiveKeyAction = (
