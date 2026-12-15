@@ -18,15 +18,25 @@ pub const DECISION_CAP: usize = 2 * 1024;
 /// Most bytes of a rendered wake, the coordinator view or bundle delta typed
 pub const WAKE_CAP: usize = 12 * 1024;
 
+/// Encode any canonical `spawn-context-v1` value (owned or borrowed) within [`RECORD_CAP`].
+pub(super) fn encode_canonical<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, CoordError> {
+    let mut bytes = MAGIC.to_vec();
+    serde_json::to_writer(&mut bytes, value)
+        .expect("records serialize: no maps, no floats, every field infallible");
+    within_cap(bytes.len())?;
+    Ok(bytes)
+}
+
+/// `sha256:` over the canonical `spawn-context-v1` bytes of `value`.
+pub(super) fn digest_canonical<T: Serialize + ?Sized>(value: &T) -> Result<Sha256, CoordError> {
+    encode_canonical(value).map(|bytes| Sha256::of(&bytes))
+}
+
 /// A coordination record: it has canonical `spawn-context-v1` bytes and,
 pub trait Canonical: Serialize + DeserializeOwned {
     /// The canonical bytes, refused over [`RECORD_CAP`].
     fn encode(&self) -> Result<Vec<u8>, CoordError> {
-        let mut bytes = MAGIC.to_vec();
-        serde_json::to_writer(&mut bytes, self)
-            .expect("records serialize: no maps, no floats, every field infallible");
-        within_cap(bytes.len())?;
-        Ok(bytes)
+        encode_canonical(self)
     }
 
     /// The record `bytes` encode, refused unless they are exactly its
@@ -44,7 +54,7 @@ pub trait Canonical: Serialize + DeserializeOwned {
 
     /// `sha256:` over the canonical bytes.
     fn digest(&self) -> Result<Sha256, CoordError> {
-        self.encode().map(|bytes| Sha256::of(&bytes))
+        digest_canonical(self)
     }
 }
 

@@ -521,10 +521,24 @@ fn build_mission_chain_cache_key(
     tasks: &[&Value],
     ordered_ids: &[i64],
 ) -> Option<MissionChainCacheKey> {
+    let bundles = if ctx_in.thin_mode {
+        Some(ctx_in.store.get_chain_bundles(ordered_ids).ok()?)
+    } else {
+        None
+    };
     let mut task_keys = Vec::with_capacity(tasks.len());
     let mut contract_digests = Vec::with_capacity(tasks.len());
     for (task, &task_id) in tasks.iter().zip(ordered_ids) {
-        let key = resolve_task_cache_key(ctx_in, task, task_id)?;
+        let fp = match &bundles {
+            Some(map) => match map.get(&task_id) {
+                Some((digest, raw_bundle)) => {
+                    Some(persisted_bundle_cache_digest(digest, raw_bundle)?)
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let key = build_proof_cache_key(task, ctx_in.trust_digest, ctx_in.effective_cas_dir, fp)?;
         contract_digests.push(key.contract_digest.parse::<Sha256>().ok()?);
         task_keys.push(key);
     }

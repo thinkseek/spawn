@@ -8,6 +8,7 @@ mod contract;
 pub mod dag;
 mod digest;
 mod drift;
+mod env_hygiene;
 mod error;
 mod extend;
 mod facts;
@@ -31,14 +32,14 @@ pub use chain::{
     AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,
     ChainViolation, FileMode, MergeCandidateBinding, MerkleFileChange, PrincipalRole,
     ProductionSource, ProofInputs, ResultMerge, ReviewAttestationStatement, SplitEdge, TrustPolicy,
-    attestation_statement_bytes, compute_proof_digest, find_test_env_in_production,
-    is_documentation_path, is_pure_binary_asset, merkle_changes_digest,
+    attestation_statement_bytes, compute_proof_digest, merkle_changes_digest,
     review_attestation_statement_bytes, verify_chain,
 };
 pub use classify::classify;
 pub use contract::{Acceptance, BaseRef, ContextRef, ContractSplitRef, Invariant, TaskContract};
 pub use digest::Sha256;
 pub use drift::{DriftAction, DriftCause, DriftRecord, Replan};
+pub use env_hygiene::{find_test_env_in_production, is_documentation_path, is_pure_binary_asset};
 pub use error::CoordError;
 pub use extend::{Extension, extension};
 pub use facts::{cited, fact_digests};
