@@ -38,14 +38,120 @@ export function oneLine(line: string, locale: Locale = "en"): string {
   return clause > 0 && clause < line.length - 2 ? line.slice(0, clause) : line;
 }
 
+const UNDELIVERED_PREFIX = "a human's message could not be delivered (";
+const HUMAN_TOLD_PREFIX = "a human told it:";
+
+export function humanizeEscalationLine(line: string, locale: Locale = "en"): string {
+  const trimmed = line.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith(UNDELIVERED_PREFIX)) {
+    let depth = 1;
+    let end = -1;
+    for (let i = UNDELIVERED_PREFIX.length; i < trimmed.length; i++) {
+      if (trimmed[i] === "(") depth++;
+      else if (trimmed[i] === ")" && --depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    const reason = end > 0 ? trimmed.slice(UNDELIVERED_PREFIX.length, end).trim() : "";
+    const text = end > 0 ? trimmed.slice(end + 1).replace(/^:\s*/, "").trim() : "";
+    const notReady = /pane|ready|expired|busy/i.test(reason);
+    if (locale === "zh") {
+      const head = notReady
+        ? "上次发送给该代理的消息因终端未就绪未能送达"
+        : "上次发送给该代理的消息未能送达";
+      return text ? `${head}：${text}` : head;
+    }
+    const head = notReady
+      ? "Previous message could not be delivered (terminal not ready)"
+      : "Previous message could not be delivered";
+    return text ? `${head}: ${text}` : head;
+  }
+  if (lower.startsWith(HUMAN_TOLD_PREFIX)) {
+    const text = trimmed.slice(HUMAN_TOLD_PREFIX.length).trim();
+    if (locale === "zh") return text ? `已向该代理发送消息：${text}` : "已向该代理发送消息";
+    return text ? `Message sent to agent: ${text}` : "Message sent to agent";
+  }
+  return line;
+}
+
 const ESCALATION_WHY_ZH: Record<string, string> = {
-  attention: "需要人工关注",
+  attention: "需要你关注",
   stalled: "执行停滞",
   blocked: "已阻塞",
   conflict: "存在冲突",
   failed: "执行失败",
   waiting: "等待响应",
+  "human message": "消息投递通知",
+  "delivery failed": "投递重试记录",
+  "nudge failed": "投递重试记录",
+  "nudge did not help": "投递重试记录",
+  "resume failed": "投递重试记录",
+  "completed, review it": "任务完成待审阅",
+  "idle, give it the next step or review it": "代理空闲待安排",
+  "new mission, plan it and assign tasks": "新项目待规划",
+  "report, review it (name its revision)": "报告待审阅",
+  "resident approved": "常驻代理已启用",
+  "stop failed": "停止代理失败",
+  disk: "磁盘告警",
+  "disk space on this host": "磁盘告警",
+  "disk space back on this host": "磁盘空间已恢复",
+  "no room for the gate on this host": "门禁空间不足",
+  "host faults at the gate (the host's, not the work's)": "门禁宿主机故障",
+  "the base disagreed with itself at the gate (the host's)": "门禁基线异常",
+  "main red": "主干红灯",
+  "a source's main is red on a check (its gates wait)": "主干红灯",
+  "a source's main is green again": "主干已恢复绿灯",
+  "source away": "源码目录不可用",
+  "a mission's source is not a directory on this host, or not one git can read (its branches wait)":
+    "源码目录不可用",
+  "a mission's source is back on this host": "源码目录已恢复",
+  "new charter not typed": "新章程待同步",
+  "background job past its bound": "后台任务超时",
+  "a source hold expired": "源码锁定已过期",
+  "an objective ran out of attempts and yielded its slot": "目标已让出配额",
+  "an objective closed: solved on the base (not a rejection)": "目标已在主干解决",
+  "a backlog names an order no task can meet": "待办依赖异常",
+  "a task went over its budget twice": "任务连续超预算",
+  "the integrator's drain reached its bound (gates stopped)": "集成器排空超时",
+  "the model's error ended a worker's engine for good (not revived)": "模型错误致引擎终止",
+  "a task's engine or model label is not available on this host (no start is made)": "引擎或模型不可用",
+  "a mission source's main advanced outside spawn integrate (refresh your view of main)":
+    "主干外部更新通知",
+  "main or a sibling moved under a task and conflicts with it (replan: write its next contract revision, or cancel it)":
+    "分支冲突待重规划",
+  "scheduled follow-up": "定时跟进提醒",
+  "operational alert (supervisor first — handle or escalate with 'for the owner:')": "运维告警",
 };
+
+const LABEL_SEGMENT_ZH: Record<string, string> = {
+  idle: "空闲",
+  stuck: "停滞",
+  stalled: "停滞",
+  working: "工作中",
+  waiting: "等待中",
+  blocked: "已阻塞",
+  completed: "已完成",
+  unreachable: "失联",
+  ended: "已结束",
+  supervisor: "主控",
+};
+
+export function localizeEscalationLabel(label: string, locale: Locale = "en"): string {
+  if (locale !== "zh" || !label) return label;
+  return label
+    .split(" · ")
+    .map((part) => {
+      const trimmed = part.trim();
+      const hit = LABEL_SEGMENT_ZH[trimmed.toLowerCase()];
+      if (hit) return hit;
+      if (/^resident\s+/i.test(trimmed)) return `常驻 ${trimmed.replace(/^resident\s+/i, "")}`;
+      if (/^last:\s*/i.test(trimmed)) return `最近：${trimmed.replace(/^last:\s*/i, "")}`;
+      return trimmed;
+    })
+    .join(" · ");
+}
 
 export const escalationTitle = (why: string, locale: Locale): string =>
   locale === "zh"
@@ -132,6 +238,11 @@ const TASK_LABEL_ZH: Record<string, string> = {
   "waiting for its worker": "等待执行者",
   "in work": "执行中",
   in_progress: "进行中",
+  assigned: "已分配",
+  delivered: "执行中",
+  revise: "待修订",
+  stuck: "停滞",
+  idle: "空闲",
   "sent back": "已打回",
   gating: "门禁中",
   "in review": "评审中",

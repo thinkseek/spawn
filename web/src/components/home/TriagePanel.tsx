@@ -3,7 +3,9 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, type RefObject } f
 import { copyText } from "../../clipboard.ts";
 import { useTypingHold } from "../../composerTypingGuard.ts";
 import { focusOf } from "../../keys.ts";
+import { escalationTitle, humanizeEscalationLine, localizeEscalationLabel } from "../../home.ts";
 import type { HomeActionItem } from "../../homeModel.ts";
+import type { Locale } from "../../i18n.ts";
 import {
   createTriageKeyDownHandler,
   initialTriageState,
@@ -20,7 +22,7 @@ import { FOCUS_RING, cx, useLocale } from "../ui";
 
 export const isAlertJudgeable = (item: HomeActionItem): boolean => isTriageJudgeable(item);
 
-export function fullActionText(item: HomeActionItem): string | null {
+export function fullActionText(item: HomeActionItem, locale: Locale = "en"): string | null {
   const s = item.subject;
   const join = (...parts: Array<string | null | undefined | false>) =>
     parts.filter(Boolean).join("\n");
@@ -28,7 +30,11 @@ export function fullActionText(item: HomeActionItem): string | null {
     case "supervisor_question":
       return s.text;
     case "escalation":
-      return join(s.why, s.line, s.label);
+      return join(
+        escalationTitle(s.why, locale),
+        humanizeEscalationLine(s.line, locale),
+        s.label ? localizeEscalationLabel(s.label, locale) : null,
+      );
     case "mission_halted":
       return join(s.reason, s.gone.length > 0 && `gone: ${s.gone.join(", ")}`);
     case "source_held":
@@ -56,6 +62,7 @@ export function fullActionText(item: HomeActionItem): string | null {
 }
 
 export function TriagePreview({ item }: { item: HomeActionItem }) {
+  const { locale } = useLocale();
   const chain = useMemo(() => chainFromAlertAction(item), [item]);
   if (chain) {
     return (
@@ -64,7 +71,7 @@ export function TriagePreview({ item }: { item: HomeActionItem }) {
       </div>
     );
   }
-  const text = fullActionText(item);
+  const text = fullActionText(item, locale);
   if (!text) return null;
   return (
     <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-chip border border-surface-border/70 bg-inset/30 p-2 font-mono text-micro leading-relaxed text-foreground/85">

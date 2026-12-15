@@ -7,7 +7,16 @@ import type {
   NodeRolloutStatus,
   UpgradeLifecycle,
 } from "./versionSkew.ts";
-import { ageText, alertTitle, escalationTitle, haltWords, oneLine, taskLabelText } from "./home.ts";
+import {
+  ageText,
+  alertTitle,
+  escalationTitle,
+  haltWords,
+  humanizeEscalationLine,
+  localizeEscalationLabel,
+  oneLine,
+  taskLabelText,
+} from "./home.ts";
 import { handlerDisplay, normalizeHandlerKind, type HandlerKind } from "./taskRecovery.ts";
 import { strictSchema } from "./wire.ts";
 
@@ -848,14 +857,15 @@ export function subjectWords(
     case "supervisor_question":
       return { title: t("主控 Agent 向你提问", "The supervisor asks you"), detail: s.text, full: null };
     case "escalation": {
-      const short = oneLine(s.line, locale);
-      const who = s.label || item.agent_id || "";
+      const readable = humanizeEscalationLine(s.line, locale);
+      const short = oneLine(readable, locale);
+      const who = localizeEscalationLabel(s.label || item.agent_id || "", locale);
       const where =
         item.tone === "know" ? t(`${short} · 已通知主控`, `${short} · the supervisor was told`) : short;
       return {
         title: escalationTitle(s.why, locale),
         detail: who ? `${who} · ${where}` : where,
-        full: s.line !== short ? s.line : null,
+        full: readable !== short ? readable : null,
       };
     }
     case "mission_halted": {
