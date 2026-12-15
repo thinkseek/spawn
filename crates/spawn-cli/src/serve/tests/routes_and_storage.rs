@@ -33,7 +33,7 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
     let legacy: Vec<_> = super::ALIASES.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect();
     assert_eq!(doc_aliases, legacy);
 
-    let arch_doc = include_str!("../../../../../docs/architecture.md");
+    let manual_doc = include_str!("../../../../../docs/SPAWN-MANUAL.tree.md");
     let manifest = include_str!("../../../../../Cargo.toml");
     let members: Vec<&str> = manifest
         .split_once("members = [")
@@ -44,10 +44,13 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
         .filter_map(|e| e.trim().strip_prefix("\"crates/")?.strip_suffix('"'))
         .collect();
     for m in &members {
-        assert!(arch_doc.contains(&format!("| `{m}` |")), "missing crate {m}");
+        assert!(manual_doc.contains(&format!("| `{m}` |")), "missing crate {m}");
     }
-    assert!(arch_doc.contains(&format!("用 {} 个 Rust crate", members.len())));
-    assert_eq!(arch_doc.matches(&format!("{gets} 个 GET 路由模式和 {posts} 个 POST 路由")).count(), 2);
+    assert!(manual_doc.contains(&format!("用 {} 个 Rust crate", members.len())));
+    assert_eq!(
+        manual_doc.matches(&format!("{gets} 个 GET 路由模式和 {posts} 个 POST 路由")).count(),
+        1
+    );
 
     for (method, pattern) in super::ROUTES {
         assert!(["GET", "POST"].contains(method) && pattern.starts_with("/api/"));

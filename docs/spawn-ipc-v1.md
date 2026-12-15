@@ -34,7 +34,7 @@ To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats
 | Pool | Default Max Concurrency / Slots | Used By |
 | --- | --- | --- |
 | `reads` | **`6`** | All 37 canonical `GET /api/*` routes (including the Home aggregate `/api/home`, `/api/automations`, and `/api/tasks/<n>/checkpoints`) plus the out-of-table read-only `GET\|HEAD` routes `/api/features/truth`, `/api/episodes` and `/api/hardware`, the agent queue list (`GET /api/agents/<addr>/queue`), and `GET /ipc/v1/hello` (`spawn_reader`) |
-| `writes` | **`2`** | All 14 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the eleven SQL writes (the session/mission/message/approval/attention-triage/automation/checkpoint-action writes and agent queue storage), while PG role `none` backs the two feature-map routes and the read-only session side-chat route |
+| `writes` | **`2`** | All 15 canonical `POST /api/*` routes plus the agent queue mutations (`/api/agents/<addr>/queue...`, which require the human write pool) and `POST /api/agents/<addr>/events/sync`; `spawn_human` backs the eleven SQL writes (the session/mission/message/approval/attention-triage/automation/checkpoint-action writes and agent queue storage), while PG role `none` backs the two feature-map routes, the read-only session side-chat route, and the node guardian ensure bridge route |
 | `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the six ledger bridge endpoints; `/ipc/v1/node/cas` runs with PG role `none`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
 
@@ -113,6 +113,8 @@ This table is locked by compile/unit tests (`crates/spawn-cli/src/serve.rs::ipc_
 | `/api/tasks/<n>/checkpoints/action` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
 | `/api/features/scan` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
 | `/api/features/associate` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
+| `/api/automations/act` | `POST` | `writes` (`2`) | `spawn_human` | **Mandatory** |
+| `/api/nodes/<name>/guardian/ensure` | `POST` | `writes` (`2`) | `none` | **Mandatory** |
 | `/api/agents/<addr>/action` | `POST` | handler path (`HerdrGlobalClient` / `gateway_bridge`; no PG pool) | handler principal (`ipc_agent_principal`) | **Mandatory** (framing rule) |
 | `/api/agents/<addr>/events/sync` | `POST` | `writes` (`2`, human pool) | `spawn_human` (agent event/queue storage) | **Mandatory** (framing rule) |
 | `/api/agents/<addr>/queue` (collection POST, `…/queue/drain`) and `/api/agents/<addr>/queue/<item>` (GET/PATCH/DELETE; item POST `reorder`/`promote`/`requeue`) | `GET` \| `HEAD` \| `POST` \| `PATCH` \| `DELETE` | `reads` (`6`) for GET list; `writes` (`2`, human pool) for mutations | `spawn_reader` for list; `spawn_human` for queue storage | **Mandatory** on every non-GET/HEAD (framing rule) |

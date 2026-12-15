@@ -10,7 +10,7 @@
 
 运行在隔离工作区中的自主编码 agent，以单一防崩溃 PostgreSQL 事件日志为唯一真相。
 
-[English](./README.md) · 简体中文 · [架构总览](./docs/architecture.md) · [API](./docs/api.md) · [配置](./docs/config.md) · [快速开始](#快速开始)
+[English](./README.md) · 简体中文 · [唯一设计手册 (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [配置](./docs/config.md) · [快速开始](#快速开始)
 
 </div>
 
@@ -42,16 +42,16 @@ Spawn 在隔离的 D6 工作区中运行编码 agent，并将每条 transcript�
 
 | 领域 | Spawn 提供什么 |
 | --- | --- |
-| 引擎 | `claude`（`DEFAULT`，未设 `SPAWN_ENGINES` 时默认仅启用它）；`agy` 与 `codex`（`crates/spawn-core/src/driver_codex.rs`）在 `crates/spawn-core/src/driver.rs` 注册（`command.rs` 接受全部三者），可通过 `SPAWN_ENGINES` 启用 |
-| 沙箱 | 自身没有拒绝规则的引擎（agy）仅在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 同样隔离运行 |
+| 引擎 | `claude`（`DEFAULT`，未设 `SPAWN_ENGINES` 时默认仅启用它）；`agy`、`codex` 与 `gemini` 均已在 `crates/spawn-core/src/driver.rs` 注册（`command.rs` 接受全部四者），可通过 `SPAWN_ENGINES` 启用 |
+| 沙箱 | `agy`、`codex` 与 `gemini` 在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 同样隔离运行 |
 | 工作区 | 纯 Rust `d6`（`D6Workspace`：CAS Merkle 树、PG `RefLedger`、可选有界 `tmpfs` L1，见[存储后端](#存储后端)） |
 | Mission 与落地 | `spawn project up` 按 FeatureMap 域创建驻留与带门禁目标 mission（`local\|remote` 放置）；`spawn follow-up` 安排 Wake-on-Record 提醒；`spawn integrate` 运行 `scripts/rsi/gate.sh`、卡顿看门狗、`main_red` 修复账本及门禁中止退避/有界自动恢复，最后 compare-and-swap 推送落地 |
 | 上下文层 | 契约（`spawn task assign --contract-file` / `spawn task contract`）经 `.spawn/context/` 下发，超过 `6144` B 的远端任务简报外置到 ContextPack 的 `brief.md` 以保持 grant `<= 8 KiB`，并通过 `.spawn/handoff.json` 封存交接与可迁移驻留记忆；`spawn decide` / `spawn context` 检校因果链与 DAG，`session.compacted` 后自动重注入协调视图 |
-| 任务分级 | 三级（`l1`/`l2`/`l3`）：按难度路由至性价比最优 preset，屡次返工自动升级（[docs/agent-grading.md](./docs/agent-grading.md)） |
+| 任务分级 | 三级（`l1`/`l2`/`l3`）：按难度路由至性价比最优 preset，屡次返工自动升级（[docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)） |
 | Feature Map | `spawn features` 同步 `docs/feature-map/registry.json` 并用 Rust/TS/Python/Go 代码图检查依赖（`check --deps enforce`）；`implemented` 从 `main` 第一父链推导，镜像型 mission 读取 `main` 注册表，`/api/features` 附带 `iteration` 标签（`iterating`/`stable`/`pending`） |
-| 节点 | 只出站 Go `spawn-node` v1 worker 通过 `spawn node enroll-token` 注册，支持排空/吊销/逐台自动升级（`spawn node release`），承担远端门禁（`SPAWN_GATE_REMOTE=node` 或 fail-closed `node-required`）与实时远端 agent（`spawn task remote`、`spawn remote-agent`、D6 CAS 同步、排空退还次数与自动恢复、`terminal-bridge`；[docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)） |
+| 节点 | 只出站 Go `spawn-node` v1 worker 通过 `spawn node enroll-token` 注册，支持排空/吊销/逐台自动升级（`spawn node release`）、每节点守护终端（`guardian.ensure` / `POST /api/nodes/<name>/guardian/ensure`），并承担远端门禁（`SPAWN_GATE_REMOTE=node` 或 fail-closed `node-required`）与实时远端 agent（`spawn task remote`、`spawn remote-agent`、D6 CAS 同步、排空退还次数与自动恢复、`spawn-node-bridge.v1` 终端桥；[docs/node-protocol-v1.md](./docs/node-protocol-v1.md)） |
 | 看板与 API | `spawn serve` 提供中英双语 PWA 控制台与 HTTP API（[docs/api.md](./docs/api.md)）；`--ipc` 通过 `0600` Unix socket 向 `spawn-node front` 暴露同一 API |
-| 网页 UI | 驾驶舱 Overview（`/api/home`、链路遥测与瞬时缓存、真实 supervisor 注意力、最短语义名称）、Missions、Agents（面向本地与跨节点可控终端的 ttyd 风格原生 `@xterm` 实时交互/IME/自适应尺寸与快捷按键条、viewer 只读观测降级、移动端 Fit/1:1 缩放）、独立 `#/terminal/<addr>`、Features（思维导图、依赖图、States、覆盖率）、Cost、Hardware（`/api/hardware`）、Diagnostics 与 Sessions |
+| 网页 UI | 五主入口控制台：驾驶舱总览（`#/fleet`）、项目（`#/missions` 与 `#/features` 能力导图 / 主干 / 架构 / 四态列 / 覆盖率）、严格双屏 Agents Swarm 控制台（`#/agents` 纯实时 Swarm 与每节点守护总览；`#/agents?terminal=<node>/<local>` 与 `#/terminal/<addr>` 独立满屏 `xterm.js` PTY 零混排）、会话（`#/sessions`）、自动化（`#/automation`）与设置（`#/settings` 只读 Keep 实时订阅与策略、`#/cost`、`#/hardware`、`#/grading`、`#/scorecard`） |
 | 访问控制 | 非回环地址必须配置 `SPAWN_SERVE_TOKEN`；`spawn serve viewer-token` 签发短期只读 token；`spawn serve device-token` 或控制台签发可吊销的单设备持久 cookie（`/api/auth/*`） |
 
 ## 依赖
@@ -111,7 +111,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` 绑定地址 |
 | `SPAWN_SERVE_TOKEN` | 不设 | Bearer token；非回环地址必填 |
 
-`SPAWN_TERMINAL_BACKEND` 只接受 `herdr`，`tmux` 会被拒绝。SIGHUP 重载会重新读取 `SPAWN_RELOAD_FILE`（由各 unit 设置）指向的文件，只改 [docs/config.md](./docs/config.md) 列出的限额（“Limits a SIGHUP reload changes in place”）；改动其他设置会使整次重载被拒绝。其余变量在读取它们的文档中说明：[docs/config.md](./docs/config.md)、[docs/fleet-architecture.md](./docs/fleet-architecture.md)、[docs/storage.md](./docs/storage.md)、[docs/upgrading.md](./docs/upgrading.md)。
+`SPAWN_TERMINAL_BACKEND` 只接受 `herdr`，`tmux` 会被拒绝。SIGHUP 重载会重新读取 `SPAWN_RELOAD_FILE`（由各 unit 设置）指向的文件，只改 [docs/config.md](./docs/config.md) 列出的限额（“Limits a SIGHUP reload changes in place”）；改动其他设置会使整次重载被拒绝。其余变量见 [docs/config.md](./docs/config.md)、[docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)、[docs/storage.md](./docs/storage.md) 与 [docs/upgrading.md](./docs/upgrading.md)。
 
 ## 存储后端
 
@@ -153,34 +153,21 @@ python3 -I scripts/check-docs.py  # 文档链接、锚点、中英文一致、�
 
 ## 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [docs/architecture.md](./docs/architecture.md)、[docs/design.md](./docs/design.md) | 架构与技术方案 |
-| [docs/fleet-architecture.md](./docs/fleet-architecture.md) | 判定、控制、mission、落地、节点、告警（英文） |
-| [docs/api.md](./docs/api.md) | 每个 HTTP 路由及其对应的 CLI 命令（英文） |
-| [docs/config.md](./docs/config.md) | 引擎配置（模型槽固定、默认隔离的 Claude Code 目录 `SPAWN_CLAUDE_CONFIG_DIR`）、连接池、SIGHUP 重载可改的限额、Bridge 吞吐（英文） |
-| [docs/storage.md](./docs/storage.md)、[docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | 存储、工作区后端、CAS 格式（英文） |
-| [docs/agent-grading.md](./docs/agent-grading.md) | 任务分级与路由（英文） |
-| [docs/feature-map.md](./docs/feature-map.md)、[docs/provenance.md](./docs/provenance.md) | Feature 注册表与依赖检查；文件溯源（`spawn prov`）（英文） |
-| [docs/node-protocol-v1.md](./docs/node-protocol-v1.md)、[docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | `spawn-node` 线协议与本地 IPC 契约（英文） |
-| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | 远程 `JobKind::Agent` 契约（`AR-5B` 第一阶段契约与 `AR-5C` / Phase 2A / Phase 3A 已落地能力）（英文） |
-| [deploy/systemd/README.md](./deploy/systemd/README.md) | user unit、socket 激活、排空与重载、部署（英文） |
-| [docs/rsi.md](./docs/rsi.md)、[docs/upgrading.md](./docs/upgrading.md)、[docs/glossary.md](./docs/glossary.md) | 自我迭代循环、升级与共享词汇（后两者英文） |
-
-## 文档索引
-
-上表收录核心契约文档；本索引补充 Web 控制台与视图层、存储与基准、加密端到端通道以及 Feature Map 的专题指南。所有链接均为相对链接，两个语言版本的链接集合完全一致。
+[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) 是 `thinkseek/spawn` **唯一设计权威（SSOT）**，配 8 份严格零重叠的专题契约文档并由 `scripts/check-docs.py` 全自动防漂移机检（编码代理入口规范见 [`AGENTS.md`](./AGENTS.md)）。
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web 控制台蓝图：信息架构、每个 UI 变更都要对照的四层约定，以及九个无头 Chromium 浏览器旅程（`J-UI-01`–`J-UI-09`） |
-| [docs/view-architecture.md](./docs/view-architecture.md) | 视图层（读模型）设计（中文）：SQL 读视图的 L0–L4 分层、粒度、主键、排序键与新鲜度 |
-| [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` 可恢复内容寻址存储与确定性键规范，经 `spawn backup cas` 暴露 |
-| [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On 生产基准套件与 Go/No-Go 记分卡：在 1 CPU / 1 GiB / PostgreSQL 16 的受限包络下运行 |
-| [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` 端到端加密浏览器/节点通道与 PKCS#8 Ed25519 密钥格式矩阵（Phase 0 冻结契约） |
-| [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map 思维导图：交互式能力图谱、纯图/布局引擎与 React 画布分层 |
-| [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature 注册表覆盖率规范：野文件统计、兄弟注册表对齐与发布三元组绑定 |
-| [deploy/backup/README.md](./deploy/backup/README.md) | 离机 PostgreSQL 备份、加密归档包、Cloudflare R2 对象锁与恢复演练 |
+| [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md) | **唯一设计手册（SSOT）**：核心域封闭 ADT、薄控制面与同构节点、每节点守护、L0–L4 事件视图、Web 双屏宪法、历史墓碑与 12 crate 边界 |
+| [docs/api.md](./docs/api.md) | 全部 HTTP 路由（`37` GET + `15` POST + 表外端点）及 CLI 孪生命令（英文） |
+| [docs/node-protocol-v1.md](./docs/node-protocol-v1.md) | `spawn-node` v1 签名线协议、`GuardianBeat`、`spawn-node-bridge.v1` 终端桥（`guardian.ensure`）、远端 `JobKind::Agent`（AR-5B/5C）及 `spawn-e2e-v2` / PKCS#8 Ed25519 矩阵（英文） |
+| [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | 本地 UDS IPC（`core.sock`）契约与静态路由 → PG 角色 → 连接池矩阵（英文） |
+| [docs/config.md](./docs/config.md) | 引擎配置（`claude`/`agy`/`codex`/`gemini`）、模型槽固定、连接池、SIGHUP 原地重载限额与 Bridge 分片（英文） |
+| [docs/storage.md](./docs/storage.md) | D6 工作区存储、盘空间守卫、3 层 Auto-GC（`spawn gc`）、R2 加密备份与 `fm-cas/v1` 可恢复键（英文） |
+| [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | D6 CAS 二进制 / Merkle / FastCDC v1 格式与有界 L1 `tmpfs` 契约（英文） |
+| [docs/upgrading.md](./docs/upgrading.md) | 热/冷升级边界、Expand-Contract 兼容性、平滑自升级与回滚手册（英文） |
+| [docs/feature-map.md](./docs/feature-map.md) | FeatureMap 4 态证据阶梯、能力导图布局引擎、覆盖率/野文件边界与 `spawn prov` 全文件溯源（英文） |
+| [deploy/systemd/README.md](./deploy/systemd/README.md) | systemd user unit、socket 激活、Keep 凭据迁移、排空与重载、部署（英文） |
+| [deploy/backup/README.md](./deploy/backup/README.md) | 离机 PostgreSQL 备份、加密归档包、Cloudflare R2 对象锁与恢复演练（英文） |
 
 ## 许可证
 

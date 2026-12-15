@@ -1,0 +1,142 @@
+# Spawn 唯一设计手册 (SSOT · Zero-Overlap Closed-ADT Manual)
+
+> 结论：Spawn 用 12 个 Rust crate 与出站签名 Go `spawn-node` 连接现成原语，以单一 PostgreSQL 事件账本为唯一状态真相；`spawn serve` 对外提供 37 个 GET 路由模式和 15 个 POST 路由。本文档是 `thinkseek/spawn` 唯一设计权威，也是与 `thinkseek/spawn-node` 的跨仓契约锚点。
+
+```text
+spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT · GOVERNED BY 01-taste/constitution]
+├── 0_Authority_And_Doc_Manifest (唯一权威与文档白名单 · 机检禁增野文档)
+│   ├── Sole_Design_Authority      ──> `docs/SPAWN-MANUAL.tree.md` 为 `thinkseek/spawn` 唯一设计真相与 `thinkseek/spawn-node` 跨仓契约锚点; 其余 8 份专题规格仅承接细粒度协议/配置/存储/运维契约, 与本手册冲突时以本手册 + 实时 `HEAD` 源码为准
+│   ├── Entry_Point_Links          ──> `AGENTS.md`、`README.md`、`README.zh-CN.md` 必须直链 `docs/SPAWN-MANUAL.tree.md` (由 `scripts/check-docs.py` 机检)
+│   └── Allowed_Docs_Manifest      ──> /* 机检唯一白名单: `docs/**/*.md` 仅允许以下 9 份文件, 增删须同步本清单与 `docs/feature-map/registry.json` */
+│       ├── `docs/SPAWN-MANUAL.tree.md`   ──> 唯一设计手册 (SSOT)
+│       ├── `docs/api.md`                 ──> HTTP API 路由表、语义与 CLI 孪生命令
+│       ├── `docs/node-protocol-v1.md`    ──> `spawn-node` v1 线协议、终端桥、远程 Agent 与 `spawn-e2e-v2`
+│       ├── `docs/spawn-ipc-v1.md`        ──> 本地 UDS IPC (`core.sock`) 与静态路由->PG 角色矩阵
+│       ├── `docs/config.md`              ──> 环境变量、连接池、SIGHUP 原地重载限额、Bridge 分片与驱动配置
+│       ├── `docs/storage.md`             ──> 工作区存储、盘空间守卫、3 层 Auto-GC、R2 备份与 `fm-cas/v1`
+│       ├── `docs/d6-cas-v1.md`           ──> D6 CAS 二进制/Merkle/FastCDC 格式与 L1 `tmpfs` 契约
+│       ├── `docs/upgrading.md`           ──> 热/冷升级边界、Expand-Contract 与平滑自升级/回滚手册
+│       └── `docs/feature-map.md`         ──> FeatureMap 4 态证据阶梯、导图/覆盖率规范与 `spawn prov` 溯源
+│
+├── 1_Canonical_Domain_ADT (核心域词汇与封闭和类型 · 一词一义零同义词 · 100% 锚定 HEAD 源码)
+│   ├── Core_Vocabulary (严格一词一义 · 禁止混用近义词)
+│   │   ├── `Node`                 ──> 除控制面外注册接入的算力机 (`spawn-node` v1, DB-blind); 区分本机 OS 适配层 `host` (`spawn-host` / `TerminalHost` / `host_fault`)
+│   │   ├── `Guardian`             ──> 每节点唯一常驻守护代理 (`agent_guardian_<node>` / `session_guardian_<node>`, 标签 `spawn_role=node_guardian`), 待命零 token 消耗, 按需唤醒或直连
+│   │   ├── `Agent`                ──> 具持久身份、独立分支与工作区的执行主体 (`AgentId`); `Worker` 为领任务的执行者 (`Resident` 常驻或临时 worker), `Supervisor` 为全局唯一调度总管
+│   │   ├── `Session`              ──> 某 `Agent` 与引擎的一次持久对话 (`SessionId`), 对应 `spawn_events` 稠密序号 `session_seq`
+│   │   ├── `Mission`              ──> Owner 交付的目标单元 (`mission_missions`), 可绑定 Git `Source`、黑盒门禁 `--gate`、backlog 与 `--features` 映射
+│   │   ├── `Objective`            ──> Mission backlog 中的编号条目 (`<mission>/<objective>`), 带 `ObjectiveKind` 封闭类型
+│   │   ├── `Task`                 ──> 派发给 worker 的单次工作单 (`mission_tasks`), 经审核/门禁后以一父链合并落地到 `Source`
+│   │   ├── `Execution`            ──> 引擎在终端内的一次运行实例 (`ExecutionId`), 以 `source='bridge'` 的 `execution.ended` 为权威结束
+│   │   ├── `Alert`                ──> 系统自检告警 (`alert.fired` / `alert.cleared` / `alert.judged`, 读 `/api/alerts`, CLI `spawn alerts`)
+│   │   ├── `Escalation`           ──> 派发器升级给总管或 Owner 的待决事项 (读 `/api/attention`, 区别于 `Alert` 与人工输入计数 `Intervention`)
+│   │   └── `Store`                ──> PostgreSQL 唯一事实账本 (`PostgresStore` / `StoreError`; 区别于工作区端口 `WorkspaceStore` 与离机归档命令 `spawn store`)
+│   ├── Closed_Rust_ADTs (与 `crates/` 源码 1:1 锁定 · 禁笛卡尔积 bool)
+│   │   ├── `NodeAuthority`        ──> `struct { node_id, boot_id }` (`crates/spawn-core/src/authority.rs`) · 稳定节点身份 + 重启单调化身
+│   │   ├── `FencingToken`         ──> `struct { holder: NodeAuthority, lease_epoch: u64 }` · 唯一有效租约凭证
+│   │   ├── `FencingVerdict` :=    `Accepted {} | StaleEpoch { current_epoch, reported_epoch } | StaleBoot { current_boot_id, reported_boot_id } | NodeMismatch { holder_node_id, reported_node_id }`
+│   │   ├── `ExecutionDriver` :=   `HerdrLocal {} | RemoteSandbox {}` (`authority.rs`) · 与 `VouchFreshness := Fresh {} | Expired {}` 共同绑定执行权证
+│   │   ├── `LoopRole` :=          `Combined {} | ControlPlaneOnly {} | BridgeOnly {}` (`crates/spawn-cli/src/commands/loops.rs`) · 控制面与本地 Bridge 严格拆役
+│   │   ├── `AgentStatus` :=       `Idle | Working | Blocked | Unknown` (`crates/spawn-core/src/port.rs`) · 配合 `TerminalOrigin := SpawnManaged { owner_session, terminal_name, workspace } | External {}` 与 `TerminalLiveState := Live { pid } | Exited { cause }` (`tui.rs`)
+│   │   ├── `GuardianBeat.state`   ──> `"running" | "idle" | "starting" | "recovering" | "stopped" | "disabled" | "error"` (`crates/spawn-node-proto/src/heartbeat.rs`, `activity <= 120 chars`, `last_error <= 256 B`)
+│   │   ├── `NodeState` :=         `Idle | Active | Draining` (`heartbeat.rs`) · `UpgradeState := Upgrading | RolledBack` · `UpgradeReason := FetchFailed | VerifyFailed | CrashLoop | NoBeat`
+│   │   ├── `MissionState` :=      `Open | Active | Done | Dropped` (`crates/spawn-cli/src/integrate.rs`) · `WorkspaceKind := Code | Media | Factory | General` (`mission.rs`)
+│   │   ├── `ObjectiveKind` :=     `OneShot | Recurring { metric, target, dir }` (`crates/spawn-cli/src/objectives.rs`)
+│   │   ├── `TaskState` :=         `Assigned | Delivered | Reported | Revise | Accepted | Cancelled | Landing | Landed` (`crates/spawn-core/src/mission.rs`)
+│   │   ├── `Placement` :=         `Local { session } | Remote` (`crates/spawn-cli/src/supervise.rs`; CLI `PlacementFlag := Local | Remote` 于 `objectives/project.rs`)
+│   │   ├── `CommandAction` :=     `Start | Input | Resume | Stop | Key` (`crates/spawn-core/src/command.rs`; `deny_unknown_fields`, 引擎注册表 `claude` 默认 + `agy` / `codex` / `gemini`)
+│   │   └── `GradingStack`         ──> `SkillGrade := L1 | L2 | L3`, `PresetState := Unexamined | Active | Demoted | Disabled`, Top-Down 三层 (`T3/l3` 顶层决策, `T2/l2` 主力, `T1/l1` 机械卸载, 只升不降), `TaskDualLedger` 将质量返工与 `FrictionBucket` 基础设施故障严格分账
+│   └── Legacy_Compat_Shims (只读兼容旧拼写 · 严禁用于任何新代码/新 UI)
+│       ├── HTTP_Aliases           ──> `serve.rs::ALIASES` 14 条旧路由 (`/api/session/*`, `/api/fleet/<id>/{commands,judgements}`, `/api/pane/*`, `/api/mission/*`, `/api/missions/task/<n>`, `/api/rsi*`) 仅发 `Link: rel="successor-version"` 兼容
+│       └── Web_Redirects          ──> `navigation.ts::RETIRED_ROUTES` (`#/rsi -> #/missions`, `#/coverage -> #/features/coverage`, `#/alerts -> #/fleet`, `#/storage -> #/hardware`) 仅重定向
+│
+├── 2_Control_Plane_And_Isomorphic_Node (薄控制面 × 同构计算节点 × 每节点守护 × 零 ttyd 复用终端)
+│   ├── Thin_Public_Control_Plane  ──> `gcp-edge`: PG17 唯一账本 + `spawn-serve` (或 `spawn-core` UDS + Go `spawn-node-edge`) + `spawn-node-gateway` (或 `spawn-node-gw`) + `spawn-node-out` + Caddy TLS; 运行 `LoopRole::ControlPlaneOnly {}` + `SPAWN_GATE_REMOTE=node-required`; **零本地编译、零本地门禁、零本地 Agent**
+│   ├── Isomorphic_Compute_Nodes   ──> 每台算力机运行同构 Go `spawn-node` (`v0.1.30+`) + 独立 cgroup `spawn-hc.service` (`herdr-core` + 纯 Rust `ghostty-vt`, `KillMode=process`); **严格 DB-blind** (零 PG 凭据/连接串), 仅出站 Ed25519 签名 HTTPS/WS; 无值守 Linux 任务强制 `bwrap` 命名空间沙箱 (`sandbox:namespace`, `/` 只读), 无沙箱主机 (Mac) 仅允许值守会话 (`attended_on`); 浏览器/节点端到端加密通道走 WebCrypto `spawn-e2e-v2` (详见 `docs/node-protocol-v1.md`)
+│   ├── Per_Node_Guardian          ──> `spawn-node` 内 `agentexec.GuardianManager` 统一纳管每节点守护终端:
+│   │   ├── Standard_Labels        ──> `spawn_owner=spawn`, `spawn_role=node_guardian`, `spawn_node=<name>`, `spawn_agent_id=agent_guardian_<name>`, `spawn_session_id=session_guardian_<name>`
+│   │   ├── Orb_Seamless_Adoption  ──> `adopt_session_id` 在 `orb` 无缝接管 `agent_resident_ops` (`serve/home/fleet.rs::project_node_guardians` 合并 `beat.guardian` + 在线 `node_guardian` pane, 零重复幽灵行)
+│   │   └── Runtime_Discipline     ──> 待命零空闲 token 燃烧 (按需召唤/事件唤醒), 异常退避重启 (exponential backoff), 支持 `SIGHUP` 热重载配置
+│   ├── Zero_Ttyd_Terminal_Path    ──> 全链路零 `ttyd`, 单条复用 WebSocket 通道打通实时交互 PTY:
+│   │   ├── Node_To_Gateway        ──> `GET /node/v1/terminal-bridge` (`Sec-WebSocket-Protocol: spawn-node-bridge.v1`), 携带 `inventory` (`current_activity <= 120 chars`), `snapshot`, 允许列表 `BridgeRpcCommand` (`terminal.send` / `terminal.keys` / `terminal.interrupt` / `terminal.wait` / `guardian.ensure`) 与二进制帧 (`WIRE_DATA`/`WIRE_CREDIT`/`WIRE_CLOSE`/`WIRE_RESIZE`)
+│   │   ├── Guardian_Summon_RPC    ──> `POST /api/nodes/<name>/guardian/ensure` (仅 operator/owner; viewer `403`, 非法名 `400`, 离线 `503`) 经回环管理桥 (`/internal/v1/terminals/<node>/_guardian/rpc`) 下发 `BridgeRpcCommand::EnsureGuardian {}` (`guardian.ensure`) 返回 `{node, address, status, agent_id, session_id}`
+│   │   └── Browser_Attach_WS      ──> `spawn-serve` 经 `spawn-herdr-relay.v1` 桥接至浏览器 `Sec-WebSocket-Protocol: spawn-terminal.v1` (`xterm.js` 交互 PTY + 实时 resize + 首帧重放; viewer 强制 fail-closed `observe` 模式, 禁 `WIRE_DATA`/`WIRE_RESIZE`)
+│   └── Unified_Landing_Loop       ──> RSI 无独立控制器, 本质为带 `--gate` 的 objective mission: `spawn integrate` 从 backlog 取目标, 经 `scripts/rsi/gate.sh` (或远端 `JobKind::Gate`) 黑盒裁决后以非快进一父链合并 CAS 推送 `main`
+│
+├── 3_Event_Log_Projections_And_Storage (单一写真相 × L0–L4 读视图 × 角色隔离 × 纯 D6 存储)
+│   ├── Write_Truth_And_Queue      ──> `spawn_events` 唯一只追加事件真值 (双序号 `id` + `session_seq`, 去重键 `(session_id, source, source_event_id)`, `pg_notify('spawn_events', id)`) + `spawn_commands` 单会话串行租约队列 + `spawn_grants` + 触发器 `spawn_gateway_insert` 写入门禁
+│   ├── Read_Views_L0_To_L4        ──> 全读视图无物化视图, 一律 keyset 分页禁 offset (`crates/spawn-postgres/sql/schema.sql`):
+│   │   ├── L0_Facts               ──> `spawn_events`, `spawn_commands` (原子事实)
+│   │   ├── L1_Session_Fold        ──> `agent_state`, `agent_status` (读每会话一行投影表 `spawn_session_state`, 仅在 `spawn_append` 内步进/异常 `spawn_session_fold` 重折)
+│   │   ├── L2_Details             ──> `agent_timeline` (排除 observer), `agent_judgements`, `agent_executions`, `agent_artifacts`, `agent_open_tools`, `agent_open_jobs`
+│   │   ├── L3_Structure           ──> `agent_tasks`, `agent_task_events`, `agent_lineage`, `agent_relations`
+│   │   ├── L4_Freshness           ──> `agent_freshness` (`max(session_seq)`, `max(id)`, `last_event_at_ms`)
+│   │   └── Grant_Filtered_Readers ──> 非 owner/reader 经 `security definer` 函数按 `spawn_grants` 过滤: `spawn_read_{state,status,tasks,freshness}()`, `spawn_read_{timeline,judgements}(session_id)`
+│   ├── PG_Role_Isolation          ──> `spawn-kdf` (PBKDF2-HMAC-SHA256) 按库派生最小权限登录:
+│   │   ├── `spawn_reader`         ──> 全表/视图只读 (`spawn serve` `reads`/`events` 池)
+│   │   ├── `spawn_human`          ──> 仅可执行 11 个 `spawn_human_*` 人工幂等写函数 (`writes` 池)
+│   │   ├── `spawn_supervisor`     ──> 受 `spawn_grants` 约束 (`*` read, `agent_worker_*` all)
+│   │   └── `spawn_node_gateway`   ──> 仅可调用 `spawn_node_gw_*` 先验签再提交函数, 零直查表权限 (`spawn_terminal` 已退役禁登录)
+│   └── Pure_D6_And_Durability     ──> 唯一工作区存储与容灾体系 (详见 `docs/storage.md` & `docs/d6-cas-v1.md`):
+│       ├── D6_CAS_Sole_Backend    ──> `SPAWN_WORKSPACE_BACKEND=d6` (未设默认 `d6`), 根标记 `<root>/.spawn-workspace-backend = d6` + `.d6/cas` + `.gc-fence` + `refs.journal` + PG `RefLedger`; `GitBorderAdapter` 仅在 `.sources/` 与门禁边界投影 (`>100 MiB` 切 `spawn-pointer-v1`)
+│       ├── Adaptive_Tmpfs_L1      ──> `SPAWN_D6_TMPFS_ROOT` 有界 L1 内存层 (`SPAWN_D6_TMPFS_BUDGET_MB=2048`), 宿主机预留底线 + `>=80%`/`>=60s` 自动落盘, 压力超限无缝回退 L1 磁盘
+│       ├── Three_Layer_Auto_GC    ──> `spawn gc` + `spawn-gc.timer` (15m): (1) PG `spawn_gc_sweep` 清理过期分片/队列/终态远端任务; (2) 宿主机发布目录与孤儿产物 GC (`self-upgrade.lock`); (3) 手工 `spawn gc --host` L0 RAM 优先 -> L1 磁盘安全清扫
+│       └── Encrypted_R2_And_FMCAS ──> 每小时 `spawn backup dump` + 每日 `bundle`/`verify`/`restore-drill` 加密入桶锁 R2 (`spawn-store`, 本机无权删改锁定期对象) + `fm-cas/v1` 域分离确定性可恢复键 (`spawn backup cas`)
+│
+├── 4_Web_UI_Mental_Model_Constitution (前端路由单责图 × `#/agents` 严格双屏宪法 × 只读诚实设置)
+│   ├── Top_Level_Routes (锚定 `web/src/navigation.ts::NavView` & `web/src/App.tsx` · 13 视图 / 5 主入口 + 演示屏)
+│   │   ├── Home (`home`)          ──> `#/fleet` (当前裸 `#` 兜底入口: `/api/home` 系统健康、待处理事项、活跃舰队总览)
+│   │   ├── Projects (`projects`)  ──> `#/missions` (项目任务板、检查点与落地状态) + `#/features` (能力导图默认首屏 `viewMode="mindmap"` 全画布 `FeatureMindMap`, 含 `spine`/`architecture`/`columns` 与 `#/features/coverage`; 能力优先着陆面, UI 永不自算状态)
+│   │   ├── Chat (`chat`)          ──> `#/agents` (下方严格双屏 Swarm 控台) + `#/sessions` (事件时间线与调用链) + `#/terminal` (`#/terminal/<addr>` 纯全屏终端直达)
+│   │   ├── Automation (`automation`) ──> `#/automation` (运行中任务线、常驻循环、授权定时与事件触发记录)
+│   │   ├── Settings (`settings`)  ──> `#/settings` (默认 `#/settings/subscriptions` 只读 Keep 实时凭据与配额池 + `#/settings/policies` 访问角色/设备/项目策略) + `#/cost` (费用与预算账本) + `#/hardware` (节点 CPU/内存/磁盘/压力遥测) + `#/grading` (三级预设、系统摩擦账本与 episode 回放) + `#/scorecard` (自治评分卡)
+│   │   └── Presentation           ──> `#/show` (`?present` 全屏无壳大屏看板)
+│   ├── Agents_Two_Screen_Constitution (不可妥协 · 由 `App.tsx::isPureTerminal` 强约束)
+│   │   ├── Screen_1_Swarm_Overview──> `#/agents` **纯粹实时 Swarm 与每节点守护总览 (`AgentsConsoleView` + `SwarmOverview`)**: 顶部 Pulse Bar + 每节点守护卡片 (在线一键直连 / 待命一键召唤 `guardian/ensure`) + 活跃集群按 `attention > working > queued > idle > error` 排序; 自适应密度 (`<= 12` 卡片 / `> 12` 紧凑矩阵, `SWARM_COMPACT_THRESHOLD = 12`, 支持 `自动/卡片/紧凑` 三档切换 `auto|cards|compact`); 外部与已退出历史行默认折叠隐藏
+│   │   └── Screen_2_Pure_Terminal ──> `#/agents?terminal=<node>/<local>` (及 `#/terminal/<addr>`) **100% 独立满屏 `xterm.js` PTY 终端 (`StandaloneTerminalView`)**: 仅保留极简单行顶栏 (`← 返回`、身份标识、在线状态徽章、重连); **严禁**与终端混排任何侧边栏、Swarm 轨、Activity 事件流、Composer 输入面板或 Inspector 抽屉
+│   └── Settings_Honest_Boundary   ──> `#/settings` 及其子入口 (`#/cost`, `#/hardware`, `#/grading`, `#/scorecard`, `#/settings/policies`, `#/settings/subscriptions`) 为费用/预算/访问鉴权/只读 Keep 订阅唯一归属; 订阅页严格只读实时真相, **严禁**假写入表单与裸 Keep ID 输入框
+│
+├── 5_FeatureMap_Verification_And_Auto_Workflow (4 态证据阶梯 × 密码学验真 × 全自动防漂移门禁)
+│   ├── Four_State_Evidence_Ladder ──> 严格单调证据阶梯 `planned -> implemented -> verified -> live` (全部服务端从事件日志推导, UI 仅归一化展示; 正交 `iteration`: `iterating | stable | pending`, 缺失证据以具名 `gaps` 呈现)
+│   ├── Minimal_Verifiable_Proof   ──> Ed25519 `orb-gate` 签名验真 (`spawn context export-chain|verify-chain --trust-anchors <file>` + `trust-anchors.json`) + 最小可验证 DAG 因果链 (`spawn_core::coord::{chain, dag}`) + 发布三元组绑定 (`registry.json` + `feature-coverage.json` + `feature-landings.json`) + 全文件溯源 (`spawn prov`, `prov_changes`/`prov_entries`/`prov_edges`)
+│   └── Automated_CI_Gates         ──> 全自动机器校验, 零主观审阅:
+│       ├── `scripts/check-docs.py`        ──> 链接/锚点、EN/ZH 标题对齐、SHA-256 校验、注册表零野文件、SSOT 清单白名单、Web 路由对齐、Legacy 墓碑禁止、HTTP `ROUTES` 与 `BridgeRpcCommand` 双向校验
+│       ├── `scripts/check-changed.sh`     ──> 提交卫生 (`Co-Authored-By`/`ByteDance User` 零容忍)、按变更路径自动触发 `check-docs.py` / `check-code-health.py` / Web / Rust / `features check`
+│       ├── `scripts/check-code-health.py` ──> 大文件防膨胀、shell 风险、`tagged_unit_variant=0` 与 ADT/clippy 棘轮
+│       └── Rust_Contract_Locks            ──> `routes_and_storage.rs` (锁定 12 crate + `ROUTES` 计数 + `docs/api.md` + 本手册) 与 `spawn_ipc_v1.rs` (锁定 `routes.json` + UDS 契约)
+│
+└── 6_Legacy_Tombstones_And_Hard_Guardrails (机检历史墓碑 × 不可逾越红线)
+    ├── Banned_Legacy_Files (机检禁复活 · `scripts/check-docs.py` 发现任一文件立即失败)
+    │   ├── `web/src/components/agents/AgentDiscoverySidebar.tsx`
+    │   ├── `web/src/components/agents/AgentScreenPanel.tsx`
+    │   ├── `web/src/components/agents/AgentComposerPanel.tsx`
+    │   ├── `web/src/components/agents/AgentQueueList.tsx`
+    │   ├── `web/src/components/agents/AgentObservabilityCard.tsx`
+    │   └── `web/src/agent-runtime/events.ts`
+    ├── Banned_Legacy_Patterns (严禁回流)
+    │   ├── UI_And_API_Shells      ──> 严禁假 `subscriptions.json` 写路由、裸 Keep ID 表单与破坏双屏宪法的 `showActivityView` 混合终端开关
+    │   ├── Retired_CLI_Verbs      ──> 严禁复活已退役 `spawn node` 动词 (`add`, `probe`, `serve`, `register`, `coord`, `connect`; `crates/spawn-cli/src/nodes.rs::RETIRED_VERBS` 锁死拒绝)
+    │   └── Retired_Backends       ──> 严禁复活旧工作区后端 (`git`, `auto`, `cow`, `overlay`, `d6-shadow`)、旧终端后端 (`tmux`, `SPAWN_HERDR_MODE=legacy`) 与 `Spawn-Large` trailer
+    └── Hard_Repo_Guardrails (全仓硬红线)
+        ├── Zero_AI_Trailers       ──> 零 `Co-Authored-By` / AI 署名尾巴, 禁 `ByteDance User` 提交身份
+        ├── Zero_Plaintext_Secrets ──> 零明文密钥入库/入日志 (`check-credential-prints.sh` + `credential-health.sh`), 凭据走 Keep `LoadCredential` 或 `0600` 宿主机文件
+        ├── Serde_UnitVariant_Trap ──> 凡带 `#[serde(tag = "...")]` 的枚举单元变体必须写成空结构体变体 `Variant {}` (`tagged_unit_variant = 0` 棘轮锁死); 全仓 `#![forbid(unsafe_code)]`
+        └── Safe_Ops_And_Ratchets  ──> 严禁 `rm -rf` (用 `git rm` 或 Python `shutil.rmtree`); 严禁修改 `rsi/` 与 `scripts/rsi/`; 严禁调松 `scripts/code-health-watch.json` 棘轮
+```
+
+## 12 个 Rust Workspace Crate 职责边界
+
+| Crate | 核心职责 | 关键依赖与隔离边界 |
+| --- | --- | --- |
+| `spawn-core` | 领域类型、端口、`ControlRecord`/`GradingRecord` ADT、`authority`、`coord::{chain, dag}`、Bridge/Observer、能力图覆盖与依赖纯度引擎 | 零 IO、`#![forbid(unsafe_code)]` (`serde`, `sha2`, `thiserror`) |
+| `spawn-postgres` | `EventLog`/`CommandQueue`/`RefLedger` PG 实现、`sql/schema.sql`、L0–L4 读视图与 `LISTEN spawn_events` | `spawn-core`, `spawn-kdf`, `postgres` (同步阻塞) |
+| `spawn-jev` | 语义判定 HTTP/UDS 客户端 (`SPAWN_OUT_SOCK` + `validate_out_sock`) | `spawn-core`, `serde_json` |
+| `spawn-host` | `HerdrCoreHost`/`HerdrPool`、`herdr_witness`、`BwrapView`/`ContainerView`、纯 Rust `D6Workspace`、`GitBorderAdapter`、transcript 归档 | `spawn-core`, `spawn-cas`, `libc`, `rustix` |
+| `spawn-cas` | 统一 SHA-256 CAS (`objects/sha256`, `chunk-index`, `pins`, FastCDC v1, `spawn-tree-v1`/`spawn-snapshot-v1`) | `sha2`, `sha1` (仅 Git OID 边界投影), `thiserror`, `libc` |
+| `spawn-cli` | `spawn` 主二进制: CLI、控制面 `spawn serve` (HTTP/UDS IPC)、`loop`、`integrate`、`node`、`remote-agent`、`features`、`prov`、`backup`、`gc` | 装配实现层; 不链接 `herdr-core` / `ghostty-vt` |
+| `spawn-kdf` | 受限 PG 登录口令 PBKDF2-HMAC-SHA256 派生 (dev 构建独立 `opt-level=3`) | `sha2`, `hmac` |
+| `spawn-codegraph` | Rust / JS-TS / Python 生产依赖代码图静态抽取 | `spawn-core`, `syn`, `proc-macro2` |
+| `spawn-node-proto` | `spawn-node` v1 签名线协议、心跳/`GuardianBeat`、`terminal_bridge` (`BridgeRpcCommand`)、`spawn-e2e-v2` 与跨语言 golden fixtures | `ring`, `sha2`, `base64`, `serde` |
+| `spawn-node-gateway` | `spawn-node-gateway` 二进制: 同步节点网关 (6 worker + 16 回环管理桥线程), 唯一节点账本入口与持久化终端桥 | `spawn-node-proto`, `spawn-postgres`, `ring`, `zeroize` |
+| `ghostty-vt` | 供 `herdr-core` `[patch]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真层 | 零 Zig / 零 C FFI / 零 `build.rs` |
+| `spawn-hc` | 独立配套 `spawn-hc` 二进制 (`spawn-hc.service`), 进程外隔离 `herdr-core` 与其 async 运行时 | `herdr-core` + patched `ghostty-vt` |

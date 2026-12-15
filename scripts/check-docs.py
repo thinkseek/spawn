@@ -33,6 +33,19 @@ HEADING_HTML_TAG_RE = re.compile(r"<[^>]+>")
 HEADING_CODE_RE = re.compile(r"`+([^`\n]*?)`+")
 ROOT_FEATURE_KINDS = frozenset({"domain", "initiative", "research-initiative"})
 REL_REGISTRY = "docs/feature-map/registry.json"
+REL_MANUAL = "docs/SPAWN-MANUAL.tree.md"
+REL_AGENTS = "AGENTS.md"
+REL_API_DOC = "docs/api.md"
+REL_NODE_PROTO_DOC = "docs/node-protocol-v1.md"
+REL_SERVE_RS = "crates/spawn-cli/src/serve.rs"
+REL_BRIDGE_RS = "crates/spawn-node-proto/src/terminal_bridge.rs"
+TREE_BULLET_RE = re.compile(r"[├└]──\s+")
+BACKTICK_TOK_RE = re.compile(r"`([^`\s]+)`")
+SERVE_ROUTE_RE = re.compile(r'\(\s*"(GET|POST)"\s*,\s*"(/api/[^"]+)"\s*\)')
+SERDE_RENAME_RE = re.compile(r'#\[\s*serde\s*\([^)]*\brename\s*=\s*"([^"]+)"')
+NAV_VIEW_BLOCK_RE = re.compile(r"\bexport\s+type\s+NavView\s*=\s*(.*?);", re.S)
+QUOTED_SLUG_RE = re.compile(r'"([a-z][a-z0-9-]*)"')
+APP_VIEW_EQ_RE = re.compile(r'\bview\s*===\s*"([a-z][a-z0-9-]*)"')
 
 
 class Report:
@@ -593,10 +606,177 @@ def check_registry(root: Path, report: Report) -> None:
     check_wild_files(root, data, report, tracked)
 
 
+def _extract_tree_list(text: str, marker: str) -> tuple[int, list[tuple[int, str]]]:
+    """Extract backticked child entries under a tree node ``marker`` in SPAWN-MANUAL.tree.md."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if marker not in line:
+            continue
+        m_bullet = TREE_BULLET_RE.search(line)
+        marker_col = m_bullet.start() if m_bullet else len(line) - len(line.lstrip())
+        items: list[tuple[int, str]] = []
+        for child_idx in range(idx + 1, len(lines)):
+            child = lines[child_idx]
+            stripped = child.strip()
+            if not stripped or stripped == "│" or stripped.startswith("```"):
+                break
+            c_bullet = TREE_BULLET_RE.search(child)
+            if c_bullet is None:
+                break
+            if c_bullet.start() <= marker_col:
+                break
+            tok = BACKTICK_TOK_RE.search(child, c_bullet.end())
+            if tok:
+                items.append((child_idx + 1, tok.group(1)))
+        return idx + 1, items
+    return 0, []
+
+
+def _extract_braced_block(text: str, start_pos: int) -> str | None:
+    open_brace = text.find("{", start_pos)
+    if open_brace < 0:
+        return None
+    depth = 0
+    for idx in range(open_brace, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1 : idx]
+    return None
+
+
+def _file_links_to_manual(md_path: Path, manual_resolved: Path) -> bool:
+    _h, _a, _u, unfenced = scan_markdown(read_text(md_path))
+    for _ln, raw_line in unfenced:
+        masked = INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
+        for match in LINK_RE.finditer(masked):
+            dest = split_destination(match.group("dest"))
+            if not dest or SCHEME_RE.match(dest):
+                continue
+            path_part = dest.partition("#")[0]
+            if path_part and (md_path.parent / unquote(path_part)).resolve() == manual_resolved:
+                return True
+    return False
+
+
+def check_manual_and_manifest(root: Path, report: Report) -> str | None:
+    """Gates 1, 2, 4: SSOT entry links, strict docs/*.md manifest, and legacy tombstones."""
+    manual_path, agents_path = root / REL_MANUAL, root / REL_AGENTS
+    active = manual_path.is_file() or agents_path.is_file() or (root / "Cargo.toml").is_file()
+    if not active:
+        return None
+    if not agents_path.is_file():
+        report.fail(REL_AGENTS, 1, "AGENTS.md is missing (required coding-agent SSOT entrypoint)")
+    if not manual_path.is_file():
+        report.fail(REL_MANUAL, 1, f"{REL_MANUAL} is missing (required sole design SSOT)")
+        return None
+
+    manual_resolved = manual_path.resolve()
+    for entry_rel in ("README.md", "README.zh-CN.md", REL_AGENTS):
+        entry_path = root / entry_rel
+        if entry_path.is_file() and not _file_links_to_manual(entry_path, manual_resolved):
+            report.fail(entry_path, 1, f"{entry_rel} must link to {REL_MANUAL}")
+
+    manual_text = read_text(manual_path)
+    m_line, manifest_rows = _extract_tree_list(manual_text, "Allowed_Docs_Manifest")
+    if not manifest_rows:
+        report.fail(manual_path, m_line or 1, "Allowed_Docs_Manifest missing or empty")
+    else:
+        declared = {entry for _ln, entry in manifest_rows}
+        actual = {p.relative_to(root).as_posix() for p in (root / "docs").rglob("*.md")}
+        for extra in sorted(actual - declared):
+            report.fail(extra, 1, f"unlisted docs/*.md file not declared in {REL_MANUAL} Allowed_Docs_Manifest")
+        for ln, entry in manifest_rows:
+            if entry not in actual:
+                report.fail(manual_path, ln, f"Allowed_Docs_Manifest declares missing file: {entry}")
+
+    t_line, tombstones = _extract_tree_list(manual_text, "Banned_Legacy_Files")
+    if not tombstones:
+        report.fail(manual_path, t_line or 1, "Banned_Legacy_Files missing or empty")
+    else:
+        for ln, rel in tombstones:
+            candidate = root / rel
+            if candidate.exists() or os.path.islink(candidate):
+                report.fail(rel, 1, f"banned legacy tombstone file reappeared (declared at {REL_MANUAL}:{ln})")
+    return manual_text
+
+
+def check_web_route_parity(root: Path, manual_text: str | None, report: Report) -> None:
+    """Gate 3: every canonical top-level web route in App.tsx / navigation.ts is in SPAWN-MANUAL."""
+    if manual_text is None:
+        return
+    nav_path, app_path = root / "web/src/navigation.ts", root / "web/src/App.tsx"
+    if not nav_path.is_file() and not app_path.is_file():
+        return
+    routes: set[str] = set()
+    if nav_path.is_file():
+        m = NAV_VIEW_BLOCK_RE.search(read_text(nav_path))
+        if m:
+            routes.update(QUOTED_SLUG_RE.findall(m.group(1)))
+    if app_path.is_file():
+        routes.update(APP_VIEW_EQ_RE.findall(read_text(app_path)))
+    if not routes:
+        src = nav_path if nav_path.is_file() else app_path
+        report.fail(src, 1, "web route parity failed closed: parsed 0 top-level routes")
+        return
+    for slug in sorted(routes):
+        if f"#/{slug}" not in manual_text:
+            report.fail(REL_MANUAL, 1, f"missing canonical web route `#/{slug}` in {REL_MANUAL}")
+
+
+def check_http_and_bridge_parity(root: Path, manual_text: str | None, report: Report) -> None:
+    """Gate 5: serve.rs ROUTES <-> docs/api.md and BridgeRpcCommand <-> docs/node-protocol-v1.md."""
+    serve_path = root / REL_SERVE_RS
+    if serve_path.is_file():
+        serve_text = read_text(serve_path)
+        marker = serve_text.find("const ROUTES")
+        end = serve_text.find("];", marker) if marker >= 0 else -1
+        routes = SERVE_ROUTE_RE.findall(serve_text[marker:end]) if marker >= 0 and end > marker else []
+        if not routes:
+            report.fail(serve_path, 1, "HTTP route parity failed closed: parsed 0 routes from ROUTES")
+        else:
+            api_path = root / REL_API_DOC
+            if not api_path.is_file():
+                report.fail(REL_API_DOC, 1, f"{REL_API_DOC} is missing")
+            else:
+                api_text = read_text(api_path)
+                for method, pattern in routes:
+                    row_prefix = f"| {method} | `{pattern}` |"
+                    if row_prefix not in api_text:
+                        report.fail(api_path, 1, f"missing canonical HTTP route in {REL_API_DOC}: {method} {pattern}")
+
+    bridge_path = root / REL_BRIDGE_RS
+    if bridge_path.is_file():
+        bridge_text = read_text(bridge_path)
+        enum_pos = bridge_text.find("pub enum BridgeRpcCommand")
+        body = _extract_braced_block(bridge_text, enum_pos) if enum_pos >= 0 else None
+        methods = SERDE_RENAME_RE.findall(body) if body else []
+        if not methods:
+            report.fail(bridge_path, 1, "BridgeRpcCommand parity failed closed: parsed 0 serde rename methods")
+        else:
+            proto_path = root / REL_NODE_PROTO_DOC
+            if not proto_path.is_file():
+                report.fail(REL_NODE_PROTO_DOC, 1, f"{REL_NODE_PROTO_DOC} is missing")
+            else:
+                proto_text = read_text(proto_path)
+                for method in methods:
+                    if f"`{method}`" not in proto_text:
+                        report.fail(
+                            proto_path,
+                            1,
+                            f"missing BridgeRpcCommand method `{method}` in {REL_NODE_PROTO_DOC}",
+                        )
+            if manual_text is not None and "guardian.ensure" in methods and "`guardian.ensure`" not in manual_text:
+                report.fail(REL_MANUAL, 1, f"missing `guardian.ensure` RPC in {REL_MANUAL}")
+
+
 def run(root: Path) -> Report:
     report = Report(root)
     slug_cache: dict[Path, set[str]] = {}
-    targets = [root / "README.md", root / "README.zh-CN.md"]
+    targets = [root / "README.md", root / "README.zh-CN.md", root / REL_AGENTS]
     targets.extend(sorted((root / "docs").rglob("*.md")))
     targets.extend(sorted((root / "deploy").rglob("*.md")))
     for md_path in (p for p in targets if p.is_file()):
@@ -604,6 +784,9 @@ def run(root: Path) -> Report:
     check_readme_parity(root, report)
     check_checksums(root, report)
     check_registry(root, report)
+    manual_text = check_manual_and_manifest(root, report)
+    check_web_route_parity(root, manual_text, report)
+    check_http_and_bridge_parity(root, manual_text, report)
     return report
 
 

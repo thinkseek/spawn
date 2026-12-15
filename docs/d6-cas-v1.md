@@ -128,9 +128,9 @@ From [`crates/spawn-cas/testdata/d6-cas-v1/manifest.json`](../crates/spawn-cas/t
 ## 8. Multi-CAS Format Boundary (Issue #113 Safeguard #2)
 
 1. **D6 Host CAS (`spawn-cas`)**: `<cas>/{objects,chunk-index,pins,access,tmp}` + `.spawn-cas`; pure-D6 skips legacy `<cas>/<2 hex>` shards ([`docs/upgrading.md`](./upgrading.md)).
-2. **`fm-cas/v1` Backup CAS** ([`docs/recoverable-storage-keys.md`](./recoverable-storage-keys.md)): `<store_root>/fm-cas/v1/` with `spawn.cas.v1.*` tags and own `.cas.lock`/`snapshots.json`.
+2. **`fm-cas/v1` Backup CAS** ([`docs/storage.md#fm-cas-v1`](./storage.md#fm-cas-v1)): `<store_root>/fm-cas/v1/` with `spawn.cas.v1.*` tags and own `.cas.lock`/`snapshots.json`.
 3. **`spawn store` Off-Host Segments**: upload-only encrypted `transcripts/` and `sessions/` under `.json.gpg` manifests, independent of D6 CAS.
-4. **Tombstoned `Spawn-Large` Trailer** ([`docs/provenance.md`](./provenance.md)): permanently forbidden; large files use `spawn-chunks-v1` + `spawn-pointer-v1`.
+4. **Tombstoned `Spawn-Large` Trailer** ([`docs/feature-map.md#universal-file-provenance`](./feature-map.md#universal-file-provenance)): permanently forbidden; large files use `spawn-chunks-v1` + `spawn-pointer-v1`.
 
 ## 9. Runtime Configuration, Backend Compatibility & Bounded L1 `tmpfs` Tier
 

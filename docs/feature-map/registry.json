@@ -215,8 +215,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/architecture.md",
-          "docs/design.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       }
@@ -391,8 +390,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/fleet-architecture.md",
-          "docs/rsi.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       }
@@ -542,7 +540,7 @@
           "2026-11-22-pr82-feature-map"
         ],
         "artifacts": [
-          "docs/view-architecture.md",
+          "docs/SPAWN-MANUAL.tree.md",
           "docs/feature-map.md"
         ],
         "discussions": []
@@ -622,16 +620,15 @@
       "parent": "domain-workspace-foundation",
       "summary": "Repository-wide bilingual READMEs and cross-cutting system architecture and design specifications. This card owns documentation files only; the docs-check CI workflow belongs to cap-workspace-toolchain and scripts/check-docs.py with its fixture suite belong to cap-deploy-and-systemd.",
       "files": [
+        "AGENTS.md",
         "README.md",
         "README.zh-CN.md",
+        "docs/SPAWN-MANUAL.tree.md",
         "docs/api.md",
-        "docs/architecture.md",
         "docs/assets/spawn-architecture.png",
         "docs/assets/spawn-banner-dark.png",
         "docs/assets/spawn-banner-light.png",
-        "docs/config.md",
-        "docs/design.md",
-        "docs/glossary.md"
+        "docs/config.md"
       ],
       "relations": [
         {
@@ -801,8 +798,6 @@
         "deploy/systemd/spawn-loop-bridge.service",
         "deploy/systemd/spawn-loop-control-plane.service",
         "deploy/systemd/spawn-loop.service",
-        "docs/architecture.md",
-        "docs/design.md",
         "docs/spawn-ipc-v1.md",
         "rsi/backlog/015.json",
         "rsi/backlog/023.json",
@@ -1170,8 +1165,6 @@
         "crates/spawn-postgres/tests/storage.rs",
         "deploy/clean-remigrate-db.sh",
         "deploy/test-clean-remigrate-db.sh",
-        "docs/provenance.md",
-        "docs/recoverable-storage-keys.md",
         "docs/storage.md",
         "rsi/backlog/054.json",
         "rsi/backlog/055.json",
@@ -1716,7 +1709,6 @@
         "crates/spawn-cli/src/set_aside.rs",
         "crates/spawn-cli/src/sources.rs",
         "crates/spawn-host/src/workspace.rs",
-        "docs/architecture.md",
         "docs/storage.md"
       ],
       "relations": [
@@ -2099,7 +2091,6 @@
         "crates/spawn-postgres/tests/fixtures/legacy_mission_rows_prefix.sql",
         "crates/spawn-postgres/tests/recovery.rs",
         "crates/spawn-postgres/tests/verification-133-brief.txt",
-        "docs/fleet-architecture.md",
         "rsi/backlog/007.json",
         "rsi/backlog/009.json",
         "rsi/backlog/012.json",
@@ -2196,7 +2187,7 @@
         "tests": [],
         "deploys": [],
         "artifacts": [
-          "docs/fleet-architecture.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },
@@ -2261,8 +2252,6 @@
         "deploy/systemd/spawn-nightly-stale@.timer",
         "deploy/systemd/spawn-nightly@.service",
         "deploy/systemd/spawn-nightly@.timer",
-        "docs/fleet-architecture.md",
-        "docs/rsi.md",
         "rsi/backlog/004.json",
         "rsi/backlog/010.json",
         "rsi/backlog/014.json",
@@ -2426,7 +2415,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/rsi.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },
@@ -2469,7 +2458,6 @@
         "crates/spawn-postgres/src/model_prices.rs",
         "crates/spawn-postgres/tests/first-shapes.sql",
         "crates/spawn-postgres/tests/grading.rs",
-        "docs/agent-grading.md",
         "evals/onboarding/README.md",
         "evals/onboarding/l1-slugify/check.sh",
         "evals/onboarding/l1-slugify/reference/slugify.sh",
@@ -2537,7 +2525,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/agent-grading.md",
+          "docs/SPAWN-MANUAL.tree.md",
           "evals/onboarding/README.md"
         ],
         "discussions": []
@@ -2659,10 +2647,7 @@
         "deploy/systemd/spawn-node-gateway.path",
         "deploy/systemd/spawn-node-gateway.service",
         "deploy/systemd/spawn-node-gateway.socket",
-        "docs/ar-5b-remote-agent-contract.md",
-        "docs/fleet-architecture.md",
         "docs/node-protocol-v1.md",
-        "docs/spawn-e2e-v2.md",
         "web/src/e2e.ts",
         "web/src/nodes.ts",
         "web/test/e2e.test.ts",
@@ -2729,7 +2714,7 @@
           "deploy/systemd/spawn-node-gateway.service"
         ],
         "artifacts": [
-          "docs/fleet-architecture.md",
+          "docs/SPAWN-MANUAL.tree.md",
           "docs/node-protocol-v1.md"
         ],
         "discussions": []
@@ -2785,8 +2770,6 @@
         "crates/spawn-postgres/src/scorecard.rs",
         "crates/spawn-postgres/tests/cost.rs",
         "crates/spawn-postgres/tests/scorecard.rs",
-        "docs/always-on-benchmark.md",
-        "docs/design.md",
         "rsi/backlog/017.json",
         "rsi/backlog/041.json",
         "rsi/backlog/043.json",
@@ -3226,7 +3209,6 @@
         "deploy/systemd/system/spawn-session-backup.service",
         "deploy/systemd/system/spawn-session-backup.timer",
         "deploy/test-session-backup.sh",
-        "docs/recoverable-storage-keys.md",
         "rsi/backlog/031.json",
         "rsi/backlog/082.json",
         "rsi/backlog/087.json",
@@ -3615,7 +3597,6 @@
         "deploy/systemd/spawn-serve.service",
         "deploy/systemd/spawn-serve.socket",
         "docs/api.md",
-        "docs/architecture.md",
         "rsi/backlog/015.json",
         "rsi/backlog/040.json",
         "rsi/backlog/051.json",
@@ -3963,7 +3944,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/fleet-architecture.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },
@@ -4023,10 +4004,8 @@
         "crates/spawn-postgres/sql/feature_ttl.sql",
         "crates/spawn-postgres/src/features.rs",
         "crates/spawn-postgres/tests/features.rs",
-        "docs/feature-map-mindmap.md",
         "docs/feature-map.md",
         "docs/feature-map/translations.zh.json",
-        "docs/landing-notes/2026-11-22-pr82.md",
         "web/src/architectureModel.ts",
         "web/src/components/features/ActiveSpineView.tsx",
         "web/src/components/features/ArchitectureView.tsx",
@@ -4048,7 +4027,6 @@
         "web/test/featureContract.test.ts",
         "web/test/featuresGraph.test.ts",
         "web/test/fixtures/feature-contract.json",
-        "docs/feature-map/coverage-spec.md",
         "docs/feature-map/registry.json",
         "web/src/components/features/CoveragePage.tsx",
         "web/src/components/features/WildFileScanPanel.tsx",
@@ -4111,7 +4089,7 @@
         ],
         "artifacts": [
           "docs/feature-map.md",
-          "docs/landing-notes/2026-11-22-pr82.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },
@@ -4137,7 +4115,6 @@
       "parent": "domain-dashboard-web",
       "summary": "React/Vite/Tailwind app shell, routing (seven listed views, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` among them), ETag fetch client, pnpm frozen install, and contrast verification.",
       "files": [
-        "docs/view-architecture.md",
         "rsi/backlog/119.json",
         "rsi/backlog/120.json",
         "rsi/backlog/131.json",
@@ -4264,7 +4241,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/view-architecture.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },
@@ -4971,7 +4948,6 @@
       "parent": "domain-dashboard-web",
       "summary": "The console's information architecture and four-layer audit standard (`docs/ui-blueprint.md`), and the zero-dependency browser journeys J-UI-01 to J-UI-08 (`scripts/web-e2e.sh`, `web/e2e/`): a headless Chrome driven over the DevTools Protocol at desktop 1440x900 and mobile 390x844, against the built UI and a scenario-switchable fixture `spawn serve` (remote operator, read-only viewer, local operator).",
       "files": [
-        "docs/ui-blueprint.md",
         "scripts/web-e2e.sh",
         "web/e2e/cdp.mjs",
         "web/e2e/fixture-server.mjs",
@@ -5028,7 +5004,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/ui-blueprint.md"
+          "docs/SPAWN-MANUAL.tree.md"
         ],
         "discussions": []
       },

@@ -49,12 +49,13 @@ mapfile -t CHANGED < <(collect_files | sed '/^$/d' | LC_ALL=C sort -u)
 mapfile -t AD_FILES < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
 STAGED=$(git diff --cached --name-only)
 
-NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES=0 NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0
+NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES=0 NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0
 CRATES=() SH_FILES=()
 for f in "${CHANGED[@]}"; do
   case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml) NEED_HEALTH=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
   case "$f" in docs/feature-map/*) NEED_FEATURES=1 ;; esac
+  case "$f" in docs/*|AGENTS.md|README*.md|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
   case "$f" in crates/*) NEED_STATIC_GUARDS=1 ;; esac
   case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/spawn-ipc-v1.md) NEED_CLI_USAGE=1 ;; esac
   case "$f" in scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;; esac
@@ -66,7 +67,7 @@ for f in "${CHANGED[@]}"; do
   fi
 done
 for f in "${AD_FILES[@]}"; do
-  case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|.github/*|Cargo.toml|Cargo.lock) NEED_FEATURES=1 ;; esac
+  case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|AGENTS.md|README*.md|.github/*|Cargo.toml|Cargo.lock) NEED_FEATURES=1 ;; esac
 done
 
 run_cmd() {
@@ -83,7 +84,7 @@ run_cmd() {
 [ -z "$BASE" ] || run_cmd git diff --check "$BASE...HEAD"
 run_cmd git diff --check
 [ -z "$STAGED" ] || run_cmd git diff --cached --check
-if ! git diff --quiet HEAD 2>/dev/null || { [ -n "$BASE" ] && ! git diff --quiet "$BASE...HEAD" 2>/dev/null; }; then
+if [ "$NEED_DOCS" -eq 1 ] || ! git diff --quiet HEAD 2>/dev/null || { [ -n "$BASE" ] && ! git diff --quiet "$BASE...HEAD" 2>/dev/null; }; then
   run_cmd python3 -I scripts/check-docs.py
 fi
 [ "$NEED_HEALTH" -eq 0 ] || run_cmd python3 -I scripts/check-code-health.py --enforce
@@ -94,7 +95,11 @@ if [ "$NEED_WEB" -eq 1 ]; then
 fi
 for crate in "${CRATES[@]}"; do
   run_cmd cargo clippy -p "$crate" --all-targets --locked -- -D warnings
-  run_cmd cargo test -p "$crate" --lib --locked
+  if [ -f "crates/$crate/src/lib.rs" ]; then
+    run_cmd cargo test -p "$crate" --lib --locked
+  else
+    run_cmd cargo test -p "$crate" --bins --no-run --locked
+  fi
 done
 if [ "$NEED_STATIC_GUARDS" -eq 1 ]; then
   run_cmd cargo test -p spawn-core --locked --test dependency_guard
