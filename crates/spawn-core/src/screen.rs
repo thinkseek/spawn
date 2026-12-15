@@ -300,23 +300,26 @@ fn parse_trust_option(line: &str) -> (bool, String) {
     (selected, label.to_lowercase())
 }
 
-fn tail_non_empty_with_footer<'a>(tail: &[&'a str]) -> Option<(Vec<&'a str>, usize)> {
-    let non_empty: Vec<&str> = tail
+fn tail_non_empty_with_footer<'a>(tail: &[&'a str]) -> Option<(Vec<(usize, &'a str)>, usize)> {
+    let non_empty: Vec<(usize, &str)> = tail
         .iter()
-        .map(|line| line.trim())
-        .filter(|trimmed| !trimmed.is_empty())
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then_some((idx, trimmed))
+        })
         .collect();
     let footer_pos = match non_empty.last() {
-        Some(&last) if is_rule(last) => non_empty.len().checked_sub(2)?,
+        Some(&(_, last)) if is_rule(last) => non_empty.len().checked_sub(2)?,
         Some(_) => non_empty.len() - 1,
         None => return None,
     };
     Some((non_empty, footer_pos))
 }
 
-fn native_trust_dialog(tail: &[&str]) -> Option<&'static [&'static str]> {
+fn native_trust_dialog(tail: &[&str]) -> Option<(usize, &'static [&'static str])> {
     let (non_empty, footer_pos) = tail_non_empty_with_footer(tail)?;
-    let footer = non_empty[footer_pos];
+    let footer = non_empty[footer_pos].1;
     let footer_lower = footer.to_lowercase();
     if footer.len() > 80
         || !footer_lower.contains("enter to confirm")
@@ -325,29 +328,34 @@ fn native_trust_dialog(tail: &[&str]) -> Option<&'static [&'static str]> {
         return None;
     }
     let options_start = footer_pos.saturating_sub(4);
-    let mut yes_pos: Option<(usize, bool)> = None;
-    let mut no_pos: Option<(usize, bool)> = None;
-    for (rel, &line) in non_empty[options_start..footer_pos].iter().enumerate() {
+    let mut yes_pos: Option<(usize, usize, bool)> = None;
+    let mut no_pos: Option<(usize, usize, bool)> = None;
+    for (rel, &(orig_idx, line)) in non_empty[options_start..footer_pos].iter().enumerate() {
         let (selected, label) = parse_trust_option(line);
         if label == "yes, i trust this folder" {
-            yes_pos = Some((rel, selected));
+            yes_pos = Some((rel, orig_idx, selected));
         } else if label == "no, exit" {
-            no_pos = Some((rel, selected));
+            no_pos = Some((rel, orig_idx, selected));
         }
     }
-    let (yes_rel, yes_selected) = yes_pos?;
-    let keys = match (yes_selected, no_pos) {
-        (true, Some((_, false)) | None) => &NATIVE_TRUST_ENTER_KEYS[..],
-        (false, Some((no_rel, true))) if yes_rel == no_rel + 1 => &NATIVE_TRUST_DOWN_KEYS[..],
-        (false, Some((no_rel, true))) if no_rel == yes_rel + 1 => &NATIVE_TRUST_UP_KEYS[..],
+    let (yes_rel, yes_orig, yes_selected) = yes_pos?;
+    let (start_orig, keys) = match (yes_selected, no_pos) {
+        (true, Some((_, no_orig, false))) => (yes_orig.min(no_orig), &NATIVE_TRUST_ENTER_KEYS[..]),
+        (true, None) => (yes_orig, &NATIVE_TRUST_ENTER_KEYS[..]),
+        (false, Some((no_rel, no_orig, true))) if yes_rel == no_rel + 1 => {
+            (no_orig, &NATIVE_TRUST_DOWN_KEYS[..])
+        }
+        (false, Some((no_rel, _, true))) if no_rel == yes_rel + 1 => {
+            (yes_orig, &NATIVE_TRUST_UP_KEYS[..])
+        }
         _ => return None,
     };
-    Some(keys)
+    Some((start_orig, keys))
 }
 
-fn native_startup_modal(tail: &[&str]) -> Option<&'static [&'static str]> {
+fn native_startup_modal(tail: &[&str]) -> Option<(usize, &'static [&'static str])> {
     let (non_empty, footer_pos) = tail_non_empty_with_footer(tail)?;
-    let footer = non_empty[footer_pos];
+    let footer = non_empty[footer_pos].1;
     let footer_lower = footer.to_lowercase();
     if footer.len() > 80
         || !footer_lower.contains("enter to confirm")
@@ -356,22 +364,22 @@ fn native_startup_modal(tail: &[&str]) -> Option<&'static [&'static str]> {
         return None;
     }
     let options_start = footer_pos.saturating_sub(6);
-    let has_selected = non_empty[options_start..footer_pos].iter().any(|&line| {
-        let (selected, label) = parse_trust_option(line);
-        selected && !label.is_empty()
-    });
-    if !has_selected {
-        return None;
-    }
+    let selected_orig =
+        non_empty[options_start..footer_pos]
+            .iter()
+            .find_map(|&(orig_idx, line)| {
+                let (selected, label) = parse_trust_option(line);
+                (selected && !label.is_empty()).then_some(orig_idx)
+            })?;
     let body_start = footer_pos.saturating_sub(14);
-    let mentions_compact = non_empty[body_start..footer_pos].iter().any(|&line| {
+    let mentions_compact = non_empty[body_start..footer_pos].iter().any(|&(_, line)| {
         let lower = line.to_lowercase();
         lower.contains("compact") || lower.contains("apply (all models)")
     });
-    mentions_compact.then_some(&NATIVE_TRUST_ENTER_KEYS[..])
+    mentions_compact.then_some((selected_orig, &NATIVE_TRUST_ENTER_KEYS[..]))
 }
 
-fn native_claude_startup_dialog(tail: &[&str]) -> Option<&'static [&'static str]> {
+fn native_claude_startup_dialog(tail: &[&str]) -> Option<(usize, &'static [&'static str])> {
     native_trust_dialog(tail).or_else(|| native_startup_modal(tail))
 }
 
@@ -388,7 +396,7 @@ pub fn claude_trust_answer(pane: &str) -> Option<&'static [&'static str]> {
     }
     let start = lines.len().saturating_sub(TAIL_LINES);
     let tail: Vec<&str> = lines[start..].iter().map(String::as_str).collect();
-    native_claude_startup_dialog(&tail)
+    native_claude_startup_dialog(&tail).map(|(_, keys)| keys)
 }
 
 /// Whether the pane ends with the workspace trust dialog.
@@ -450,10 +458,10 @@ pub fn read_claude_screen(pane: &str) -> ScreenReading {
         return ScreenReading::new(ScreenState::Permission, footer);
     }
 
-    if native_claude_startup_dialog(&tail).is_some() {
-        return ScreenReading::unknown();
-    }
-    let prompt_index = tail.iter().rposition(|line| prompt_body(line).is_some());
+    let search_end = native_claude_startup_dialog(&tail).map_or(tail.len(), |(start, _)| start);
+    let prompt_index = tail[..search_end]
+        .iter()
+        .rposition(|line| prompt_body(line).is_some());
     let Some(index) = prompt_index else {
         return ScreenReading::unknown();
     };
@@ -1190,11 +1198,6 @@ mod tests {
               Apply (Opus 5.5 only)\n\
               Keep 500k\n\n\
             enter to confirm · esc to close\n";
-        const TRUST_PREFIX: &str = "\
-            Claude Code'll be able to read, edit, and execute files here.\n\
-            ❯ Yes, I trust this folder\n\
-              No, exit\n\
-            enter to confirm · esc to cancel\n";
 
         assert!(is_trust_dialog(COMPACT_MODAL));
         assert_eq!(claude_trust_answer(COMPACT_MODAL), Some(&["Enter"][..]));
@@ -1209,14 +1212,13 @@ mod tests {
             ScreenState::Unknown
         );
 
-        let trust_then_compact = format!("{TRUST_PREFIX}\n{COMPACT_MODAL}");
+        // Security guard: an injected modal below a real prompt must still read
+        // Ready from the prompt above the modal options (so launching.rs sets
+        // prompt_seen = true and refuses to auto-press).
+        let ready_then_compact = format!("{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$ \n{COMPACT_MODAL}");
         assert_eq!(
-            claude_trust_answer(&trust_then_compact),
-            Some(&["Enter"][..])
-        );
-        assert_eq!(
-            read_claude_screen(&trust_then_compact).state,
-            ScreenState::Unknown
+            read_claude_screen(&ready_then_compact).state,
+            ScreenState::Ready
         );
 
         let after_compact =
