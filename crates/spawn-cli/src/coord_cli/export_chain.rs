@@ -1,7 +1,10 @@
 //! `spawn context export-chain` and runtime/thin chain verification against Ed25519 trust anchors.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::io;
 use std::path::Path;
+
+use serde::Deserialize;
 
 use spawn_core::coord::{
     BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation,
@@ -23,10 +26,29 @@ pub(crate) const EXPORT_CHAIN_USAGE: &str =
        handoffs, signed acceptance records, D6 Merkle diffs/sources, and protected lists
        for `spawn context verify-chain --trust-anchors <file> -`)";
 
+#[cfg(test)]
 pub(crate) fn build_bundle(
     evidences: &[TaskChainEvidence],
     merkle_by_task: &[Vec<MerkleFileChange>],
     sources_by_task: &[Vec<ProductionSource>],
+    protected_lists: BTreeMap<Sha256, String>,
+    parent_contracts: Vec<TaskContract>,
+    splits: Vec<SplitEdge>,
+) -> Result<ChainBundle, String> {
+    build_bundle_owned(
+        evidences,
+        merkle_by_task.to_vec(),
+        sources_by_task.to_vec(),
+        protected_lists,
+        parent_contracts,
+        splits,
+    )
+}
+
+fn build_bundle_owned(
+    evidences: &[TaskChainEvidence],
+    merkle_by_task: Vec<Vec<MerkleFileChange>>,
+    sources_by_task: Vec<Vec<ProductionSource>>,
     protected_lists: BTreeMap<Sha256, String>,
     parent_contracts: Vec<TaskContract>,
     splits: Vec<SplitEdge>,
@@ -62,8 +84,8 @@ pub(crate) fn build_bundle(
             result_merge: &result_merge,
             producer: &producer,
             attestation: &attestation,
-            merkle_changes,
-            sources,
+            merkle_changes: &merkle_changes,
+            sources: &sources,
         })
         .map_err(|e| format!("task {task} proof digest: {e}"))?;
         links.push(ChainLink {
@@ -74,8 +96,8 @@ pub(crate) fn build_bundle(
             producer,
             attestation,
             proof,
-            merkle_changes: merkle_changes.clone(),
-            touched_production_sources: sources.clone(),
+            merkle_changes,
+            touched_production_sources: sources,
         });
     }
     let links = NonEmpty::new(links).map_err(|e| format!("chain links: {e}"))?;
@@ -239,10 +261,10 @@ fn assemble_cas_bundle(
         sources_by_task.push(sources);
     }
     let protected_lists = load_protected_lists(&context_cas, evidences)?;
-    build_bundle(
+    build_bundle_owned(
         evidences,
-        &merkle_by_task,
-        &sources_by_task,
+        merkle_by_task,
+        sources_by_task,
         protected_lists,
         parent_contracts,
         splits,
@@ -514,22 +536,59 @@ fn cross_bind_persisted_bundle(
     cross_bind_split_provenance(task_id, bundle, expected_parents, expected_splits)
 }
 
+struct BoundedJsonCounter {
+    len: usize,
+    cap: usize,
+}
+
+impl io::Write for BoundedJsonCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.cap {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "json payload exceeds cap",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_json_byte_cap<T: serde::Serialize>(
+    value: &T,
+    cap: usize,
+) -> Result<usize, Result<usize, serde_json::Error>> {
+    let mut counter = BoundedJsonCounter { len: 0, cap };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.len),
+        Err(_) if counter.len > cap => Err(Ok(counter.len)),
+        Err(err) => Err(Err(err)),
+    }
+}
+
 fn decode_persisted_bundle(
     task_id: i64,
     raw_bundle: &serde_json::Value,
 ) -> Result<ChainBundle, TaskChainVerifyError> {
-    let raw_bytes = serde_json::to_vec(raw_bundle)
-        .map_err(|e| crypto_refuse(task_id, format!("persisted ChainBundle serialization: {e}")))?;
-    if raw_bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
-        return Err(crypto_refuse(
-            task_id,
-            format!(
-                "persisted ChainBundle is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",
-                raw_bytes.len()
-            ),
-        ));
+    if let Err(over_or_err) = check_json_byte_cap(raw_bundle, MAX_CHAIN_BUNDLE_BYTES) {
+        return match over_or_err {
+            Ok(len) => Err(crypto_refuse(
+                task_id,
+                format!(
+                    "persisted ChainBundle is at least {len} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit"
+                ),
+            )),
+            Err(e) => Err(crypto_refuse(
+                task_id,
+                format!("persisted ChainBundle serialization: {e}"),
+            )),
+        };
     }
-    serde_json::from_slice(&raw_bytes)
+    ChainBundle::deserialize(raw_bundle)
         .map_err(|e| crypto_refuse(task_id, format!("malformed persisted ChainBundle: {e}")))
 }
 
@@ -575,19 +634,68 @@ pub(crate) fn persist_verified_chain_bundle(
     bundle: &ChainBundle,
     receipt: &ChainReceipt,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(bundle)
-        .map_err(|e| format!("serialize chain bundle for task #{task_id}: {e}"))?;
-    if bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
-        return Err(format!(
-            "chain bundle for task #{task_id} is {} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit",
-            bytes.len()
-        ));
+    if let Err(over_or_err) = check_json_byte_cap(bundle, MAX_CHAIN_BUNDLE_BYTES) {
+        return match over_or_err {
+            Ok(len) => Err(format!(
+                "chain bundle for task #{task_id} is at least {len} bytes, exceeding the {MAX_CHAIN_BUNDLE_BYTES}-byte limit"
+            )),
+            Err(e) => Err(format!("serialize chain bundle for task #{task_id}: {e}")),
+        };
     }
-    let bundle_val: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("decode chain bundle JSON for task #{task_id}: {e}"))?;
+    let bundle_val = serde_json::to_value(bundle)
+        .map_err(|e| format!("encode chain bundle JSON for task #{task_id}: {e}"))?;
     store
         .save_chain_bundle(task_id, &receipt.chain_digest.to_string(), &bundle_val)
         .map_err(|e| format!("persist chain bundle for task #{task_id}: {e}"))
+}
+
+fn project_task_split_provenance(
+    task_digest: Sha256,
+    all_contracts: &BTreeMap<Sha256, &TaskContract>,
+    splits_by_parent: &BTreeMap<Sha256, &SplitEdge>,
+) -> (Vec<TaskContract>, Vec<SplitEdge>) {
+    let mut queue = VecDeque::from([task_digest]);
+    let mut visited = BTreeSet::new();
+    let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
+    let mut collected_splits: BTreeMap<Sha256, SplitEdge> = BTreeMap::new();
+    while let Some(digest) = queue.pop_front() {
+        if !visited.insert(digest) {
+            continue;
+        }
+        let Some(&contract) = all_contracts.get(&digest) else {
+            continue;
+        };
+        if digest != task_digest {
+            collected_contracts.insert(digest, contract.clone());
+        }
+        let Some(split_ref) = &contract.split_from else {
+            continue;
+        };
+        let parent_digest = split_ref.parent_contract;
+        queue.push_back(parent_digest);
+        if collected_splits.contains_key(&parent_digest) {
+            continue;
+        }
+        let Some(&edge) = splits_by_parent.get(&parent_digest) else {
+            continue;
+        };
+        for &sib_digest in &edge.children {
+            if sib_digest != task_digest
+                && !collected_contracts.contains_key(&sib_digest)
+                && let Some(&sib) = all_contracts.get(&sib_digest)
+            {
+                collected_contracts.insert(sib_digest, sib.clone());
+            }
+        }
+        collected_splits.insert(parent_digest, edge.clone());
+    }
+    let mut splits: Vec<SplitEdge> = collected_splits.into_values().collect();
+    splits.sort_by(|l, r| {
+        l.parent_depth
+            .cmp(&r.parent_depth)
+            .then_with(|| l.parent_contract.cmp(&r.parent_contract))
+    });
+    (collected_contracts.into_values().collect(), splits)
 }
 
 fn verify_mission_chain_thin(
@@ -598,28 +706,58 @@ fn verify_mission_chain_thin(
     expected_splits: Vec<SplitEdge>,
     trust: &TrustPolicy,
 ) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
+    let mut persisted_bundles = store
+        .get_chain_bundles(ordered_task_ids)
+        .map_err(|e| TaskChainVerifyError::Transient(format!("chain bundle batch query: {e}")))?;
+
+    if ordered_task_ids.len() == 1 {
+        let task_id = ordered_task_ids[0];
+        let (persisted_digest, raw_bundle) =
+            persisted_bundles.remove(&task_id).ok_or_else(|| {
+                TaskChainVerifyError::Transient(format!(
+                    "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
+                ))
+            })?;
+        return verify_persisted_bundle_against_evidence(
+            task_id,
+            &evidences[0],
+            &expected_parents,
+            &expected_splits,
+            &persisted_digest,
+            &raw_bundle,
+            trust,
+        );
+    }
+
+    let mut all_contracts: BTreeMap<Sha256, &TaskContract> = BTreeMap::new();
+    for ev in evidences {
+        all_contracts.insert(ev.held.digest, &ev.held.contract);
+    }
+    for parent in &expected_parents {
+        if let Ok(d) = parent.digest() {
+            all_contracts.insert(d, parent);
+        }
+    }
+    let splits_by_parent: BTreeMap<Sha256, &SplitEdge> = expected_splits
+        .iter()
+        .map(|edge| (edge.parent_contract, edge))
+        .collect();
+
     let mut links = Vec::with_capacity(ordered_task_ids.len());
     let (mut protected_paths_set, mut protected_lists): (
         BTreeSet<RepoPath>,
         BTreeMap<Sha256, String>,
     ) = (BTreeSet::new(), BTreeMap::new());
     for (&task_id, evidence) in ordered_task_ids.iter().zip(evidences) {
-        let (persisted_digest, raw_bundle) = store
-            .get_chain_bundle(task_id)
-            .map_err(|e| TaskChainVerifyError::Transient(format!("chain bundle query for task #{task_id}: {e}")))?
-            .ok_or_else(|| {
+        let (persisted_digest, raw_bundle) =
+            persisted_bundles.remove(&task_id).ok_or_else(|| {
                 TaskChainVerifyError::Transient(format!(
                     "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
                 ))
             })?;
-        let (task_parents, task_splits) = store
-            .get_split_provenance_for_contracts(&[evidence.held.digest])
-            .map_err(|e| {
-                TaskChainVerifyError::Transient(format!(
-                    "split provenance query for task #{task_id}: {e}"
-                ))
-            })?;
-        let (single_bundle, single_receipt) = verify_persisted_bundle_against_evidence(
+        let (task_parents, task_splits) =
+            project_task_split_provenance(evidence.held.digest, &all_contracts, &splits_by_parent);
+        let (single_bundle, _single_receipt) = verify_persisted_bundle_against_evidence(
             task_id,
             evidence,
             &task_parents,
@@ -628,9 +766,6 @@ fn verify_mission_chain_thin(
             &raw_bundle,
             trust,
         )?;
-        if ordered_task_ids.len() == 1 {
-            return Ok((single_bundle, single_receipt));
-        }
         protected_paths_set.extend(single_bundle.protected_paths);
         for (list_digest, list_body) in single_bundle.protected_lists {
             if protected_lists
@@ -644,7 +779,14 @@ fn verify_mission_chain_thin(
             }
             protected_lists.insert(list_digest, list_body);
         }
-        links.push(single_bundle.links[0].clone());
+        links.push(
+            single_bundle
+                .links
+                .into_inner()
+                .into_iter()
+                .next()
+                .expect("non-empty"),
+        );
     }
     let links = NonEmpty::new(links)
         .map_err(|e| crypto_refuse(ordered_task_ids[0], format!("chain links: {e}")))?;

@@ -795,6 +795,24 @@ impl PostgresStore {
             )?
             .map(|row| (row.get(0), row.get(1))))
     }
+
+    /// Batch-read persisted `(chain_digest, bundle)` rows for `task_ids` in one query.
+    pub fn get_chain_bundles(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<BTreeMap<i64, (String, Value)>, StoreError> {
+        if task_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows = self.query(
+            "select task, chain_digest, bundle from coord_chain_bundles where task = any($1)",
+            &[&task_ids],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.get::<_, i64>(0), (row.get(1), row.get(2))))
+            .collect())
+    }
 }
 
 struct SnapshotMeta {
