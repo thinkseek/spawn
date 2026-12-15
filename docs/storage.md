@@ -110,6 +110,16 @@ dirs/`/run/keep*`/`$HOME`/symlinks).
   Seed files are 0-byte `0444`/`0555` hardlinks, `.fingerprint/` is copied writable, symlinks fail closed, and `Cargo.lock`/`Cargo.toml` drift builds
   cold; `$work/candidate` is never harvested. `rsi/scenarios/check-tests.sh` records per-target `wall_ms` and accepts deterministic LPT weights
   (`--weights <file>` / `SPAWN_CHECK_TESTS_WEIGHTS`, TSV `<pkg>\t<kind>\t<name>\t<ms>`), defaulting to round-robin.
+- **Dev profile split** (`Cargo.toml` `[profile.dev]`): workspace crates build at `opt-level = 0` (about 40% faster dev/test builds) while
+  `[profile.dev.package."*"]` keeps third-party crates at `opt-level = "s"` for the warm `target/` cache; the named `opt-level = 3` overrides
+  (`sha2`, `hmac`, `postgres-protocol`, `spawn-kdf`, `syn`, `proc-macro2`, `spawn-codegraph`) still win.
+- **Gate check-tests weights & times** ([`scripts/rsi/gate.sh`](../scripts/rsi/gate.sh)): a passing sharded run writes its targets' `wall_ms` (`>= 1`)
+  to `SPAWN_CHECK_TESTS_WEIGHTS_OUT`, and the gate merges the valid rows into
+  `<XDG_CACHE_HOME>/spawn/gate-times/<root-commit>/check-tests-weights.tsv` (scoped runs keep the targets they did not run; a red run writes
+  nothing) and binds that file read-only into the next `check-tests.sh` as `SPAWN_CHECK_TESTS_WEIGHTS`. The same directory holds the last runs'
+  scenario times; `SPAWN_GATE_TIMES_READ_DIR` names another one whose `<root-commit>/` entries seed a cache that lacks them (regular files only,
+  never written). Scenario runs get `CARGO_BUILD_JOBS=$SPAWN_GATE_BUILD_JOBS`, and `check-tests.sh` gets `SPAWN_CHECK_TESTS_SHARDS`: forwarded
+  when `1..8`, else `clamp((jobs + 2) / 4, 2, 6)`.
 
 ## Files over the cap
 

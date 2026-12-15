@@ -72,6 +72,11 @@ listenfd = "1"
 incremental = false
 debug = 0
 strip = "symbols"
+opt-level = 0
+
+# Keep third-party crates size-optimized (compiled once into target_cache)
+# while compiling workspace crates at opt-level 0 (~40% faster dev/test builds).
+[profile.dev.package."*"]
 opt-level = "s"
 
 # SCRAM-SHA-256 login runs 4096 PBKDF2 rounds; unoptimized sha2 makes every

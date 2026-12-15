@@ -1061,6 +1061,26 @@ sandbox_once() {
         [ -z "${SPAWN_GATE_RED_UNSOLVED-}" ] && [ -z "${SPAWN_GATE_BASE_CHECK-}" ]; then
         set -- "$@" --setenv SPAWN_GATE_IMPACTED_CRATES "$SPAWN_GATE_IMPACTED_CRATES"
     fi
+    if [ -n "${sandbox_check_tests-}" ]; then
+        # check-tests: shards sized to the build budget, the last green run's per-target weights read-only.
+        case "${SPAWN_CHECK_TESTS_SHARDS-}" in
+            [1-8]) ct_shards=$SPAWN_CHECK_TESTS_SHARDS ;;
+            *) ct_jobs=${gate_build_jobs:-8}; ct_shards=$(( (ct_jobs + 2) / 4 ))
+               [ "$ct_shards" -ge 2 ] || ct_shards=2
+               [ "$ct_shards" -le 6 ] || ct_shards=6 ;;
+        esac
+        ct_weights=${SPAWN_CHECK_TESTS_WEIGHTS-}
+        if [ -z "$ct_weights" ] || [ ! -f "$ct_weights" ] || [ -L "$ct_weights" ] || [ ! -r "$ct_weights" ]; then
+            ct_weights=$(check_tests_weights_src) || ct_weights=""
+        fi
+        [ -z "$ct_weights" ] || set -- "$@" --ro-bind "$ct_weights" /tmp/check-tests-weights.tsv \
+            --setenv SPAWN_CHECK_TESTS_WEIGHTS /tmp/check-tests-weights.tsv
+        set -- "$@" --setenv SPAWN_CHECK_TESTS_SHARDS "$ct_shards"
+    fi
+    if [ -n "${sandbox_weights_out-}" ] && [ -f "$sandbox_weights_out" ] && [ ! -L "$sandbox_weights_out" ]; then
+        set -- "$@" --bind "$sandbox_weights_out" /tmp/check-tests-weights.out \
+            --setenv SPAWN_CHECK_TESTS_WEIGHTS_OUT /tmp/check-tests-weights.out
+    fi
     [ -z "$sandbox_gate_bin" ] || set -- "$@" --setenv SPAWN_GATE_BIN /tmp/spawn-gate-pin/spawn-gate
     [ -n "$sandbox_db_url" ] && set -- "$@" --args 9
     set -- "$@" --chdir "$tree" --
@@ -1328,12 +1348,18 @@ slot_claim() {
 sandbox_hold_at() { [ -n "${SPAWN_GATE_TEST_HOLD-}" ] && sed -n '1p' "$SPAWN_GATE_TEST_HOLD" 2>/dev/null || :; }
 job_run() { # <job> <run> <tree> <scenario>
     sandbox_note=$1/never-started sandbox_hold_here=""
+    sandbox_check_tests="" sandbox_weights_out=""
+    if [ "$(basename "$4")" = check-tests.sh ]; then
+        sandbox_check_tests=1
+        : >"$1/weights.out" 2>/dev/null && sandbox_weights_out=$1/weights.out
+    fi
     [ "$3" = "$work/baseline" ] && [ "$(sandbox_hold_at)" = base-run ] && sandbox_hold_here=1
     [ -n "$slot_kept" ] || slot_claim "$1" || return 125
     {
         {
             run_status=0
-            sandbox "$3" env SPAWN_BIN="$(spawn_bin "$3")" SPAWN_BASELINE_TREE="$work/baseline" \
+            sandbox "$3" env ${gate_build_jobs:+"CARGO_BUILD_JOBS=$gate_build_jobs"} SPAWN_BIN="$(spawn_bin "$3")" \
+                SPAWN_BASELINE_TREE="$work/baseline" \
                 SPAWN_GATE_SCENARIOS="$scenarios" CARGO_TARGET_DIR="$3/target" sh "$4" 6>&- 8>&- &
             printf '%s\n' "$!" >"$1/pid"
             wait "$!" || run_status=$?
@@ -1448,22 +1474,67 @@ quarantine_list=""
 [ ! -f "$scenarios/quarantined" ] || quarantine_list=$(grep -v '^#' "$scenarios/quarantined" | grep . || true)
 is_quarantined() { [ -n "$quarantine_list" ] && [ "$1" != "$scenario" ] && printf '%s\n' "$quarantine_list" | grep -qxF -- "$(basename "$1")"; }
 
-gate_times_dir=""
+gate_times_dir="" gate_times_root=""
+job_times_root() { # -> the repository's root commit, the key of its times and weights in every cache
+    [ -n "$gate_times_root" ] || gate_times_root=$(git --git-dir="$repo" rev-list --max-parents=0 "$base_commit" 2>/dev/null | LC_ALL=C sort | head -n 1)
+    printf '%s' "${gate_times_root:-unknown}"
+}
 job_times_dir() {
     if [ -z "$gate_times_dir" ]; then
-        jt_root=$(git --git-dir="$repo" rev-list --max-parents=0 "$base_commit" 2>/dev/null | LC_ALL=C sort | head -n 1)
-        gate_times_dir=${XDG_CACHE_HOME:-$HOME/.cache}/spawn/gate-times/${jt_root:-unknown}
+        gate_times_dir=${XDG_CACHE_HOME:-$HOME/.cache}/spawn/gate-times/$(job_times_root)
         mkdir -p "$gate_times_dir" 2>/dev/null || :
     fi
     printf '%s' "$gate_times_dir"
 }
+times_seed() { # <file>: its copy under SPAWN_GATE_TIMES_READ_DIR, a read-only fallback for this cache
+    jt_seed=${SPAWN_GATE_TIMES_READ_DIR-}
+    [ -n "$jt_seed" ] && [ -d "$jt_seed" ] && [ ! -L "$jt_seed" ] || return 1
+    jt_seed=$jt_seed/$(job_times_root)/$1
+    [ -f "$jt_seed" ] && [ ! -L "$jt_seed" ] && printf '%s' "$jt_seed"
+}
 job_time() {
     jt_held=$(cat "$(job_times_dir)/$1.$2" 2>/dev/null) || jt_held=""
+    case "$jt_held" in '' | *[!0-9]*) jt_held=$(cat "$(times_seed "$1.$2")" 2>/dev/null) || jt_held="" ;; esac
     case "$jt_held" in '' | *[!0-9]*) ;; *) printf '%s' "$jt_held" ;; esac
+}
+check_tests_weights_src() { # -> the weights a check-tests run starts from, or nothing
+    ct_src=$(job_times_dir)/check-tests-weights.tsv
+    if [ ! -f "$ct_src" ] || [ -L "$ct_src" ] || [ ! -s "$ct_src" ]; then
+        ct_src=$(times_seed check-tests-weights.tsv) || return 1
+        [ -s "$ct_src" ]
+    fi
+    printf '%s' "$ct_src"
+}
+merge_check_tests_weights() { # <job>: a passing check-tests run's rows over the weights it started from
+    [ -s "$1/weights.out" ] && [ ! -L "$1/weights.out" ] && [ "$(basename "$(cat "$1/scenario")")" = check-tests.sh ] || return 0
+    ct_old=$(check_tests_weights_src) || ct_old=""
+    python3 -I - "$1/weights.out" "${ct_old:--}" "$(job_times_dir)/check-tests-weights.tsv" <<'PY' || echo "gate: check-tests weights not kept" >&2
+import os, re, sys
+new, old, dest = sys.argv[1:4]
+ROW = re.compile(r"([A-Za-z0-9._-]+)\t(lib|bin|test|doc)\t([A-Za-z0-9._-]+)\t([1-9][0-9]{0,8})\n")
+def load(path):  # -> {target: ms}, or None when the file is not a short enough list of rows
+    if os.path.getsize(path) > 65536: return None
+    with open(path, encoding="utf-8") as f:
+        rows = {m.group(1, 2, 3): m.group(4) for m in map(ROW.fullmatch, f) if m}
+    return rows if len(rows) <= 512 else None
+rows = load(new)
+if rows:
+    rows = {**((load(old) or {}) if old != "-" else {}), **rows}  # this run's rows win
+    if len(rows) <= 512:
+        tmp = f"{dest}.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("".join("\t".join(t) + "\t" + ms + "\n" for t, ms in sorted(rows.items())))
+            os.replace(tmp, dest)
+        except OSError:
+            os.path.exists(tmp) and os.unlink(tmp)
+            sys.exit(1)
+PY
 }
 job_time_note() {
     case "$(cat "$2/result" 2>/dev/null)" in 0 | solved | unsolved) ;; *) return 0 ;; esac
     [ ! -e "$2/slot-waited" ] && [ ! -s "$2/never-started" ] || return 0
+    merge_check_tests_weights "$2"
     jn_ms=$(awk '$1 == "stage" { ms += $2 } END { print ms + 0 }' "$2/events" 2>/dev/null) || return 0
     jn_last=$(cat "$2/ms" 2>/dev/null) || jn_last=0
     case "$jn_last" in '' | *[!0-9]*) jn_last=0 ;; esac

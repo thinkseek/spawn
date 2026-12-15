@@ -1,6 +1,7 @@
 #!/bin/sh
 # Check: workspace cargo test (sharded round-robin by default; SPAWN_CHECK_TESTS_SHARDS=1..8;
-# optional LPT weighted sharding via --weights <file> or SPAWN_CHECK_TESTS_WEIGHTS=<file>).
+# optional LPT weighted sharding via --weights <file> or SPAWN_CHECK_TESTS_WEIGHTS=<file>;
+# a green sharded run writes its per-target wall_ms to SPAWN_CHECK_TESTS_WEIGHTS_OUT=<file>).
 # Emits FAILED/CRASHED lines via scripts/rsi/failed-tests.awk, checks leftover TMPDIR/DB state,
 # and prints VERIFIED_TESTS lines on success.
 # Test seams: --print-plan [N] [--weights <file>], --aggregate-failures <log>...
@@ -358,6 +359,18 @@ run_sharded() {
     verified_lines $work/shard-*.log
     # shellcheck disable=SC2086
     echo "check-tests: sharded run OK: $active shards, $plan_n targets, totals: $(sum_result_totals $work/shard-*.log)" >&2
+    [ -z "${SPAWN_CHECK_TESTS_WEIGHTS_OUT-}" ] || export_weights
+}
+
+export_weights() { # the passing targets' wall_ms (>= 1), for the next run's weighted plan
+    # shellcheck disable=SC2086
+    awk -v OFS="$TAB" '/^=== shard [0-9]+ target [^/]+\/(lib|bin|test|doc)\/[^ ]+ rc=0 wall_ms=[0-9]+ ===$/ {
+        split($5, t, "/"); ms = substr($7, 9) + 0
+        print t[1], t[2], t[3], (ms < 1 ? 1 : ms)
+    }' $work/shard-*.log >"$work/weights.new" || return 0
+    # Written in place: the path may be a single bind-mounted file, which mv cannot replace.
+    cat "$work/weights.new" >"$SPAWN_CHECK_TESTS_WEIGHTS_OUT" 2>/dev/null ||
+        echo "check-tests: could not write the target weights to $SPAWN_CHECK_TESTS_WEIGHTS_OUT" >&2
 }
 
 main() {
