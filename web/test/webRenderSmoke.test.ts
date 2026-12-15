@@ -64,6 +64,7 @@ const { MasterDrawer } = await import("../src/components/MasterDrawer.tsx");
 const { AutomationView } = await import("../src/components/automation/AutomationView.tsx");
 const { SettingsView } = await import("../src/components/settings/SettingsView.tsx");
 const { NewChatDialog, ProjectContextBar } = await import("../src/components/WorkspaceChrome.tsx");
+const { SwarmOverview } = await import("../src/components/agents/SwarmOverview.tsx");
 const { CAUSAL_STATUS_WORDS, chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -635,5 +636,265 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
     context: { missionId: 6, taskId: 16, from: "#/missions?mission=6&task=16" },
     missions: [mission], onNavigateHash: noop,
   }), ["返回项目：Supply PA"]);
+  i18n.setLocale("en");
+});
+
+test("SwarmOverview renders anonymized production dirty payloads across all 3 engines and states without leaks", () => {
+  const mkNode = (
+    name: string,
+    state: "live" | "lost",
+    cores: number,
+    guardian: AnyProps | null,
+  ): AnyProps => ({
+    name,
+    state,
+    arch: "arm64",
+    os: "linux",
+    labels: [],
+    cores,
+    cpu_limit: null,
+    mem_bytes: null,
+    mem_available_bytes: null,
+    mem_used_bytes: null,
+    mem_used_pct: null,
+    disk_total_bytes: null,
+    disk_free_bytes: null,
+    load1: null,
+    cpu_pct: null,
+    tmpfs_free_mb: null,
+    tmpfs_total_mb: null,
+    gpu: null,
+    sampled_ms: T0,
+    lost_since_ms: state === "lost" ? T0 - 60_000 : null,
+    transport: "tcp",
+    mode: "direct",
+    via: [],
+    power: null,
+    low_battery_drain: false,
+    effective_drained: false,
+    schedulable: state === "live",
+    build_sha: null,
+    node_version: "0.1.32",
+    rollout: null,
+    guardian,
+  });
+
+  const nodes = [
+    mkNode("orb", "live", 16, {
+      enabled: true,
+      state: "idle",
+      live: true,
+      agent_id: "agent_guardian_orb",
+      session_id: "session_guardian_orb",
+      terminal: "orb/t3v",
+      terminal_local: "t3v",
+      engine: "claude",
+      model: null,
+      pid: 1001,
+      restarts: 0,
+      last_error: null,
+      activity: "已做：ack 1124 done。无 mutation。",
+      screen_preview: [
+        "已做：ack 1124 done。无 mutation。",
+        "Cogitated for 5s",
+        "code.claude.com/changelog",
+      ],
+      updated_at_ms: T0,
+      source: "heartbeat",
+    }),
+    mkNode("mac24", "live", 12, {
+      enabled: true,
+      state: "running",
+      live: true,
+      agent_id: "agent_guardian_mac24",
+      session_id: "session_guardian_mac24",
+      terminal: "mac24/t8m",
+      terminal_local: "t8m",
+      engine: "agy",
+      model: null,
+      pid: 1002,
+      restarts: 0,
+      last_error: null,
+      activity: "rg -n foo src/",
+      screen_preview: [
+        "code.claude.com/changelog",
+        "Sautéed for 2s",
+        "rg -n foo src/",
+      ],
+      updated_at_ms: T0,
+      source: "heartbeat",
+    }),
+    mkNode("n199", "live", 64, {
+      enabled: true,
+      state: "recovering",
+      live: true,
+      agent_id: "agent_guardian_n199",
+      session_id: "session_guardian_n199",
+      terminal: "n199/t20",
+      terminal_local: "t20",
+      engine: "codex",
+      model: null,
+      pid: 1003,
+      restarts: 2,
+      last_error: null,
+      activity: "Allow bash tool? [y/n]",
+      screen_preview: ["Sautéed for 2s", "Allow bash tool? [y/n]"],
+      updated_at_ms: T0,
+      source: "heartbeat",
+    }),
+    mkNode("n252", "lost", 32, {
+      enabled: true,
+      state: "offline",
+      live: false,
+      agent_id: "agent_guardian_n252",
+      session_id: "session_guardian_n252",
+      terminal: null,
+      terminal_local: null,
+      engine: "claude",
+      model: null,
+      pid: null,
+      restarts: 0,
+      last_error: null,
+      activity: "code.claude.com/changelog",
+      screen_preview: ["ack 1124 done", "无 mutation"],
+      updated_at_ms: T0 - 120_000,
+      source: "heartbeat",
+    }),
+  ];
+
+  const mkRosterAgent = (o: AnyProps): AnyProps => ({
+    agent: {
+      agent_id: o.agent_id,
+      session_id: o.session_id,
+      role: o.role,
+      live: o.live ?? true,
+      node: o.node,
+      engine: o.engine,
+      terminal: o.terminal,
+      current_activity: o.current_activity,
+      screen_preview: o.screen_preview,
+      status: o.status,
+      activity: { last_event_at_ms: T0, current_tool: null, current_tool_summary: null, jobs: [] },
+      ...o.extra,
+    },
+    terminal: o.terminalObj ?? null,
+  });
+
+  const roster = {
+    agents: [
+      mkRosterAgent({
+        agent_id: "agent_supervisor",
+        session_id: "session_supervisor",
+        role: "supervisor",
+        node: "orb",
+        engine: "claude",
+        terminal: "orb/t31",
+        current_activity: "claude: running cargo test",
+        screen_preview: ["claude: running cargo test", "Cogitated for 5s", "git status"],
+        status: { kind: "working", since_ms: T0 - 5_000 },
+      }),
+      mkRosterAgent({
+        agent_id: "agent_worker_agy_1",
+        session_id: "session_worker_agy_1",
+        role: "worker",
+        node: "mac24",
+        engine: "agy",
+        terminal: "mac24/t9a",
+        current_activity: "tool:bash",
+        screen_preview: ["tool:bash", "git status", "Sautéed for 2s"],
+        status: { kind: "working", since_ms: T0 - 10_000 },
+      }),
+      mkRosterAgent({
+        agent_id: "agent_worker_codex_attn",
+        session_id: "session_worker_codex_attn",
+        role: "worker",
+        node: "n199",
+        engine: "codex",
+        terminal: null,
+        current_activity: "Waiting for permission to run command",
+        screen_preview: ["code.claude.com/changelog", "Do you want to proceed? [y/n]"],
+        status: { kind: "needs_owner", ask: { what: "permission" }, since_ms: T0 - 2_000 },
+      }),
+      mkRosterAgent({
+        agent_id: "agent_worker_idle_1",
+        session_id: "session_worker_idle_1",
+        role: "resident",
+        node: "orb",
+        engine: "codex",
+        terminal: null,
+        current_activity: "ack 1124 done",
+        screen_preview: ["无 mutation", "Cogitated for 5s"],
+        status: { kind: "idle", since_ms: T0 - 30_000 },
+      }),
+      mkRosterAgent({
+        agent_id: "agent_worker_offline_1",
+        session_id: "session_worker_offline_1",
+        role: "worker",
+        node: "n252",
+        engine: "agy",
+        live: false,
+        terminal: null,
+        current_activity: "Sautéed for 2s",
+        screen_preview: ["code.claude.com/changelog", "ack 1124 done"],
+        status: { kind: "unreachable", since_ms: T0 - 60_000 },
+      }),
+    ],
+    terminals: [],
+    agentsRead: { kind: "read" as const },
+    exitedHidden: 0,
+  };
+
+  const baseProps: AnyProps = {
+    isReadOnly: false,
+    nodes,
+    roster,
+    rawAgents: [],
+    terminalsRead: { kind: "read" as const },
+    statusFilter: "all",
+    onStatusFilterChange: noop,
+    nodeFilter: "all",
+    onNodeFilterChange: noop,
+    densityMode: "auto",
+    onDensityModeChange: noop,
+    query: "",
+    onQueryChange: noop,
+    showExternal: false,
+    onShowExternalChange: noop,
+    showExited: false,
+    onShowExitedChange: noop,
+    summoningNode: null,
+    summonError: null,
+    onDismissSummonError: noop,
+    onSummonGuardian: noop,
+    onSelectTerminal: noop,
+    onOpenAgent: noop,
+  };
+
+  const bannedInHtml = [
+    "MiniMonitor",
+    "ack 1124",
+    "mutation",
+    "code.claude.com",
+    "changelog",
+    "Cogitated",
+    "Sautéed",
+    "<pre",
+    "xterm",
+  ] as const;
+  const bannedBarePanes = ["t3v", "t8m", "t20", "t31"] as const;
+
+  for (const locale of ["zh", "en"] as const) {
+    for (const densityMode of ["auto", "compact"] as const) {
+      for (const statusFilter of ["all", "working", "attention", "idle", "error"] as const) {
+        const html = renderAt(locale, SwarmOverview, { ...baseProps, locale, densityMode, statusFilter });
+        lacksAll(html, bannedInHtml);
+        const visibleText = html.replace(/<[^>]+>/g, " ");
+        lacksAll(visibleText, bannedBarePanes);
+        if (statusFilter === "all") {
+          hasAll(visibleText, ["Claude", "Antigravity", "Codex"]);
+        }
+      }
+    }
+  }
   i18n.setLocale("en");
 });

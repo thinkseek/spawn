@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Hermetic mock-SSH / fake-host contract suite for scripts/fleet-rollout.sh.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 fleet_sh=$repo/scripts/fleet-rollout.sh
-# shellcheck source=deploy/test-common.sh
+# shellcheck source=deploy/test-common.sh disable=SC1091
 . "$repo/deploy/test-common.sh"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-rollout-test.XXXXXX")
@@ -77,6 +78,27 @@ code=200 body=""
 case "$url" in
   *"/api/features/truth"*) body=$(jq -cn --arg h "$head" '{schema_version:1,snapshot_head:$h,registry_sha256:"00",purity:{schema_version:1,clean:true,counts:{},findings:[]}}') ;;
   *"/api/features"*) body=$(jq -cn --arg h "$head" '{generated_at_ms:1,live_anchor:{head:$h,ok:true},main_landings:{state:"read",path:"/mock/feature-landings.json",head:$h,cards:12},missions:[]}') ;;
+  *"/api/home"*)
+    calls=0
+    [ -f "$sd/home_calls" ] && calls=$(cat "$sd/home_calls")
+    calls=$((calls + 1))
+    printf '%s\n' "$calls" >"$sd/home_calls"
+    if [ -f "$sd/home_body.$calls" ]; then
+      body=$(cat "$sd/home_body.$calls")
+    elif [ -f "$sd/home_body" ]; then
+      body=$(cat "$sd/home_body")
+    else
+      body='{"system_status":{"tone":"healthy","reasons":[],"host_resources":{"disk":{"label":"root","low":false,"available_bytes":38654705664,"total_bytes":52613349376}}},"always_on":{"running":4,"expected":4}}'
+    fi
+    ;;
+  *"/api/agents"*)
+    [ -f "$sd/agents_code" ] && code=$(cat "$sd/agents_code")
+    if [ -f "$sd/agents_body" ]; then
+      body=$(cat "$sd/agents_body")
+    else
+      body='{"agents":[],"count":0}'
+    fi
+    ;;
   *":18096"*) code=404 ;;
 esac
 [ -n "$out" ] && printf '%s' "$body" >"$out" || { [ -n "$body" ] && printf '%s' "$body"; }
@@ -111,7 +133,12 @@ exit 0
 EOF
 }
 
-write_sums() { (cd "$1" && find . -maxdepth 4 -type f ! -name SHA256SUMS | sed 's#^\./##' | LC_ALL=C sort | xargs sha256sum >SHA256SUMS); }
+write_sums() {
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/fleet-sums.XXXXXX")
+  (cd "$1" && find . -maxdepth 4 -type f ! -name SHA256SUMS | sed 's#^\./##' | LC_ALL=C sort | xargs sha256sum >"$tmp")
+  mv -f "$tmp" "$1/SHA256SUMS"
+}
 
 seed_v1() {
   local rsi=$1 kind=$2
@@ -177,7 +204,7 @@ run_fleet() {
 
 # A. Argument validation (exit 2)
 for args in "" "1.0.0-abcdef01" "v0.1-abcdef01" "v0.1.0-xyz" "v0.1.0-45ef9ea" "not-a-tag" \
-            "v0.1.0-deadbeef extra" "$TAG --no-such-flag" "$TAG --nodes-expected abc" "$TAG --anchor zzz"; do
+            "v0.1.0-deadbeef extra" "$TAG --no-such-flag" "$TAG --nodes-expected abc" "$TAG --home-timeout-secs abc" "$TAG --anchor zzz"; do
   rc=0
   # shellcheck disable=SC2086
   bash "$fleet_sh" $args >/dev/null 2>&1 || rc=$?
@@ -235,7 +262,9 @@ check "(C) events, curls, alignment, truth purity & zero secret leaks" bash -c '
   && grep -Eq "^spawn:$2:mission moved --source .*missions/spawn.git --from [0-9a-f]{40} --to [0-9a-f]{40}$" "$1" \
   && grep -Fq "spawn:$2:mission deployed --head $3" "$1" \
   && grep -qx "curl:http://127.0.0.1:8787/api/features" "$1" && grep -qx "curl:http://127.0.0.1:8787/api/features/truth" "$1" \
+  && grep -qx "curl:http://127.0.0.1:8787/api/home" "$1" && grep -qx "curl:http://127.0.0.1:8787/api/agents" "$1" \
   && grep -q "ALIGNMENT tag=$2" "$4" && grep -q "nodes active=5/5" "$4" && grep -q "ROLLOUT ALIGNED" "$4" \
+  && grep -Eq "ALIGNMENT home tone=healthy recovery=[0-9]+s always_on=4/4 disk=root" "$4" \
   && grep -q "truth alignment ok: snapshot_head=${3:0:12} purity.clean=true" "$4" \
   && ! grep -qE "CANARY_FLEET_DSN_PW|CANARY_FLEET_GCP_TOKEN" "$4" "$5" "$6" "$1" "$7" "$8"
 ' _ "$ev" "$TAG" "$TARGET_FULL" "$scratch/c.out" "$scratch/c.err" "$ssh_log" "$happy/gcp-edge/curl-argv.log" "$happy/orb/events.log"
@@ -265,5 +294,31 @@ check "(E) missing anchor fails closed before controller/moved & leaves main unt
   && ! grep -q "controller.sh\" update" "$3" && ! grep -q "mission moved" "$3" \
   && [ "$(git --git-dir="$4" rev-parse refs/heads/main)" != "$5" ]
 ' _ "$rc" "$scratch/e.err" "$bad/ssh.log" "$bmis" "$TARGET_FULL"
+
+# F. Transient degraded /api/home on attempt 1 converges to healthy on attempt 2
+conv="$scratch/root-conv"; mkdir -p "$conv/gcp-edge/sysctl-state"; build_gcp "$conv"; build_orb_and_arm "$conv"
+printf '%s\n' '{"system_status":{"tone":"degraded","reasons":["supervisor_restarting"],"host_resources":{"disk":{"label":"root","low":false}}},"always_on":{"running":3,"expected":4}}' >"$conv/gcp-edge/sysctl-state/home_body.1"
+rc=0; run_fleet "$conv" "$scratch/f.out" "$scratch/f.err" --skip-backup --home-timeout-secs 6 || rc=$?
+check "(F) transient degraded /api/home converges and passes" bash -c '
+  [ "$1" -eq 0 ] && grep -Eq "ALIGNMENT home tone=healthy recovery=[0-9]+s always_on=4/4 disk=root" "$2" \
+  && [ "$(cat "$3")" = "2" ] && grep -q "ROLLOUT ALIGNED" "$2"
+' _ "$rc" "$scratch/f.out" "$conv/gcp-edge/sysctl-state/home_calls"
+
+# G. Persistent degraded /api/home fails closed with diagnostics
+deg="$scratch/root-deg"; mkdir -p "$deg/gcp-edge/sysctl-state"; build_gcp "$deg"; build_orb_and_arm "$deg"
+printf '%s\n' '{"system_status":{"tone":"degraded","reasons":["supervisor_down"],"host_resources":{"disk":{"label":"root","low":false}}},"always_on":{"running":3,"expected":4}}' >"$deg/gcp-edge/sysctl-state/home_body"
+rc=0; run_fleet "$deg" "$scratch/g.out" "$scratch/g.err" --skip-backup --home-timeout-secs 1 || rc=$?
+check "(G) persistent degraded /api/home fails closed" bash -c '
+  [ "$1" -ne 0 ] && grep -q "home alignment failed" "$2" && grep -q "tone=degraded" "$2" \
+  && grep -q "supervisor_down" "$2" && grep -q "always_on=3/4" "$2"
+' _ "$rc" "$scratch/g.err"
+
+# H. Healthy tmpdir disk misreport fails closed
+tmpd="$scratch/root-tmpdir"; mkdir -p "$tmpd/gcp-edge/sysctl-state"; build_gcp "$tmpd"; build_orb_and_arm "$tmpd"
+printf '%s\n' '{"system_status":{"tone":"healthy","reasons":[],"host_resources":{"disk":{"label":"tmpdir","low":false,"available_bytes":1000000,"total_bytes":2000000}}},"always_on":{"running":4,"expected":4}}' >"$tmpd/gcp-edge/sysctl-state/home_body"
+rc=0; run_fleet "$tmpd" "$scratch/h.out" "$scratch/h.err" --skip-backup --home-timeout-secs 1 || rc=$?
+check "(H) healthy tmpdir disk misreport fails closed" bash -c '
+  [ "$1" -ne 0 ] && grep -q "home alignment failed" "$2" && grep -q "disk=tmpdir(low=false)" "$2"
+' _ "$rc" "$scratch/h.err"
 
 finish_suite "test-fleet-rollout"
