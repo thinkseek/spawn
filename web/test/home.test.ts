@@ -18,6 +18,9 @@ import {
   agentMatches,
   conflictText,
   currentToolText,
+  escalationTitle,
+  humanizeEscalationLine,
+  localizeEscalationLabel,
   oneLine,
   shortAgentId,
 } from "../src/home.ts";
@@ -56,6 +59,21 @@ test("home age/conflict/id/line formatters", () => {
   assert.equal(agentMatches("abc", ["ABC"]), true);
   assert.equal(agentMatches("abc", ["xyz"]), false);
   assert.equal(oneLine("plain note", "en"), "plain note");
+  assert.equal(escalationTitle("human message", "zh"), "消息投递通知");
+  assert.equal(escalationTitle("nudge did not help", "zh"), "投递重试记录");
+  assert.equal(escalationTitle("delivery failed", "zh"), "投递重试记录");
+  assert.equal(escalationTitle("resume failed", "zh"), "投递重试记录");
+  assert.equal(escalationTitle("attention", "zh"), "需要你关注");
+  assert.equal(
+    humanizeEscalationLine(
+      "a human's message could not be delivered (waiting input expired before pane became ready (attempt 16, state Drafted)): hi",
+      "zh",
+    ),
+    "上次发送给该代理的消息因终端未就绪未能送达：hi",
+  );
+  assert.equal(humanizeEscalationLine("a human told it: deploy now", "zh"), "已向该代理发送消息：deploy now");
+  assert.equal(localizeEscalationLabel("resident ops · idle", "zh"), "常驻 ops · 空闲");
+  assert.equal(localizeEscalationLabel("worker x · stuck", "zh"), "worker x · 停滞");
   assert.equal(currentToolText({ current_tool: null } as never), null);
   assert.match(currentToolText({ current_tool: "cargo test" } as never) ?? "", /cargo test/);
 });

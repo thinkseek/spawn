@@ -915,3 +915,54 @@ test("UpgradeNotices NoticeBanner aligns icon and text vertically with zero conf
   lacksAll(html, ["items-start", "mt-0.5"]);
   i18n.setLocale("en");
 });
+
+test("InboxView localizes human message delivery notice in zh without raw engine logs and renders card + dock settle controls", () => {
+  const humanMsgKnow = {
+    key: "attention:human-42:session_resident_ops",
+    tone: "know",
+    since_ms: T0 - 60_000,
+    session_id: "session_resident_ops",
+    agent_id: "agent_resident_ops",
+    subject: {
+      kind: "escalation",
+      why: "human message",
+      line: "a human's message could not be delivered (waiting input expired before pane became ready (attempt 16, state Drafted)): 检查部署状态",
+      label: "resident ops · idle",
+    },
+    capability: { kind: "info_only" },
+    attention: { kind: "active" },
+  };
+  const zh = renderAt("zh", InboxView, {
+    items: [humanMsgKnow],
+    actCount: 0,
+    error: null,
+    onOpenAgent: noop,
+  });
+  hasAll(zh, [
+    "消息投递通知",
+    "常驻 ops · 空闲",
+    "上次发送给该代理的消息因终端未就绪未能送达：检查部署状态",
+    'data-card-settle="attention:human-42:session_resident_ops"',
+    'data-dock-settle="attention:human-42:session_resident_ops"',
+    "结案",
+    "结案（忽略/已处理）",
+  ]);
+  lacksAll(zh, [
+    "waiting input expired before pane became ready",
+    "attempt 16",
+    "state Drafted",
+    "human message",
+    "resident ops · idle",
+  ]);
+
+  // Read-only mode hides card and dock settle controls.
+  const zhRo = renderAt("zh", InboxView, {
+    items: [humanMsgKnow],
+    actCount: 0,
+    error: null,
+    readOnly: true,
+    onOpenAgent: noop,
+  });
+  lacksAll(zhRo, ["data-card-settle", "data-dock-settle"]);
+  i18n.setLocale("en");
+});

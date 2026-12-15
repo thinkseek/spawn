@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Check,
   CheckCircle2,
   CircleAlert,
   CircleCheck,
@@ -36,7 +37,7 @@ import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
 import type { CommandRecord, Fleet, FleetAgent, JudgementRecord } from "../../fleet";
 import { relativeTime } from "../../format";
-import { requestReplyFocus } from "../../home";
+import { requestReplyFocus, taskLabelText } from "../../home";
 import {
   actionDestination,
   homeAgentName,
@@ -165,7 +166,9 @@ function categoryMeta(item: HomeActionItem, locale: Locale): { label: string; to
     case "source_held":
       return { label: zh ? "源码锁定" : "Source held", tone: "info" };
     case "escalation":
-      return { label: zh ? "升级事项" : "Escalation", tone: "warn" };
+      return item.tone === "know"
+        ? { label: zh ? "系统通知" : "Notice", tone: "info" }
+        : { label: zh ? "升级事项" : "Escalation", tone: "warn" };
     case "alert":
       return { label: zh ? "系统告警" : "Alert", tone: "fail" };
   }
@@ -418,7 +421,7 @@ function LinkedTaskContext(p: {
   onOpenTask?: (missionId: number, taskId: number) => void;
 }) {
   const { mission, task, missionId, taskId, onOpenMission, onOpenTask } = p;
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   if (!mission && !task && missionId === null && taskId === null) return null;
 
   const gateReason = task?.last_gate?.reason ?? null;
@@ -443,7 +446,7 @@ function LinkedTaskContext(p: {
         )}
         {task?.state && (
           <Badge tone={task.state === "landed" || task.state === "accepted" ? "success" : task.state === "revise" ? "warning" : "info"}>
-            {task.state}
+            {taskLabelText(task.state, locale)}
           </Badge>
         )}
         <div className="ml-auto flex items-center gap-1.5">
@@ -782,7 +785,12 @@ export function InboxView(p: InboxViewProps) {
   } = p;
   const { locale, t } = useLocale();
   const now = useNow(60_000);
-  const [tab, setTab] = useState<QueueTab>("act");
+  const [tab, setTab] = useState<QueueTab>(() => {
+    const activeItems = items.filter((i) => i.attention.kind === "active");
+    if (selectedKey && activeItems.some((i) => i.key === selectedKey && i.tone === "know")) return "know";
+    if (!activeItems.some((i) => i.tone === "act") && activeItems.some((i) => i.tone === "know")) return "know";
+    return "act";
+  });
   const [localSelectedKey, setLocalSelectedKey] = useState<string | null>(selectedKey);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(selectedKey !== null);
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
@@ -1087,7 +1095,7 @@ export function InboxView(p: InboxViewProps) {
                       <button
                         type="button"
                         onClick={() => pickItem(item, idx)}
-                        className={cx("flex w-full min-w-0 items-start gap-2.5 p-3 text-left", FOCUS_RING_INSET)}
+                        className={cx("flex w-full min-w-0 items-start gap-2.5 p-3 pb-2 text-left", FOCUS_RING_INSET)}
                       >
                         {icon}
                         <div className="min-w-0 flex-1">
@@ -1108,15 +1116,36 @@ export function InboxView(p: InboxViewProps) {
                           <p className="mt-0.5 line-clamp-2 break-words text-caption text-muted-foreground">
                             {preview.subtitle}
                           </p>
-                          <div className="mt-2 flex items-center justify-between gap-2 text-micro text-faint-foreground">
-                            <span>{capabilityBadge(item, locale)}</span>
-                            <span className="inline-flex items-center gap-0.5 text-accent-ink">
-                              {t("查看上下文", "Inspect")}
-                              <ArrowRight size={10} aria-hidden="true" />
-                            </span>
-                          </div>
                         </div>
                       </button>
+                      <div className="flex items-center justify-between gap-2 border-t border-surface-border/50 px-3 py-1.5 text-micro text-faint-foreground">
+                        <span>{capabilityBadge(item, locale)}</span>
+                        <div className="flex items-center gap-2">
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              data-card-settle={item.key}
+                              disabled={attention.busy}
+                              onClick={() => void attention.apply("settle", [item.key])}
+                              className={cx(
+                                "inline-flex h-6 items-center gap-1 rounded-chip border border-surface-border bg-surface px-2 text-micro font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-8",
+                                FOCUS_RING,
+                              )}
+                            >
+                              <Check size={11} aria-hidden="true" />
+                              {t("结案", "Settle")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => pickItem(item, idx)}
+                            className={cx("inline-flex items-center gap-0.5 text-accent-ink hover:underline", FOCUS_RING)}
+                          >
+                            {t("查看上下文", "Inspect")}
+                            <ArrowRight size={10} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
                     </li>
                   );
                 })}
@@ -1415,6 +1444,23 @@ export function InboxView(p: InboxViewProps) {
                           {t("判定：误报 (w)", "Judge: wrong (w)")}
                         </button>
                       </div>
+                    )}
+
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        data-dock-settle={selectedItem.key}
+                        disabled={attention.busy}
+                        onClick={() => void attention.apply("settle", [selectedItem.key])}
+                        className={cx(
+                          BTN_SUBTLE,
+                          "ml-auto h-9 border border-surface-border bg-inset px-3.5 text-foreground pointer-coarse:h-11",
+                          FOCUS_RING,
+                        )}
+                      >
+                        <Check size={13} aria-hidden="true" />
+                        {t("结案（忽略/已处理）", "Settle (dismiss / handled)")}
+                      </button>
                     )}
                   </div>
 

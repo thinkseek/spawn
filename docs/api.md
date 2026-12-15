@@ -635,8 +635,10 @@ goes when another item already names that session. Alerts are the open ones
 that still apply, of a kind worth acting on or naming their command, never a
 low-signal kind (`mission_idle`, `admission_wait`, `backup_stale`,
 `validator_defect`, `message_not_taken`, `source_away`,
-`guardrail_out_of_range`); the dispatcher's escalations not told yet are
-`act`, told ones `know`.
+`guardrail_out_of_range`); the dispatcher's owner-actionable pending escalations
+are `act`, while supervisor-internal coordination/bookkeeping notices (such as
+`human message`, delivery/nudge/resume retries, recovery/completion/idle/report/
+charter/follow-up digests) and told escalations are `know` (`info_only`).
 
 One task's stalled work is one item (#729): its stall-family alerts
 (`task_stalled`, `task_revise_stalled`, `task_gate_wait_stalled`,

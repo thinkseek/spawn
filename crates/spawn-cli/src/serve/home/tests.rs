@@ -306,3 +306,98 @@ fn host_resources_prefers_real_disk_over_healthy_tmpdir_but_surfaces_low_tmpdir(
     assert_eq!(sole_tmpdir.available_bytes, 1_900_000_000);
     assert!(!sole_tmpdir.low);
 }
+
+#[test]
+fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_stay_act() {
+    use super::actions::{ActionCapability, ActionTone};
+    use crate::dispatch::{Why, heading};
+
+    let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    input.attention = Ok(json!({
+        "pending": [{
+            "session_id": "session_resident_ops",
+            "agent_id": "agent_resident_ops",
+            "why": heading(Why::Human),
+            "line": "a human's message could not be delivered (waiting input expired before pane became ready (attempt 16, state Drafted)): check deploy",
+            "label": "resident ops · idle",
+            "tag": "human-42",
+            "since_ms": NOW - 60_000,
+        }],
+        "told": [],
+        "holds": [],
+        "supervisor": null,
+    }));
+    let out = build(&input);
+    assert_eq!(out.action_required.act_count, 0);
+    assert_eq!(out.action_required.know_count, 1);
+    assert_eq!(out.system_status.tone, SystemHealthTone::Healthy);
+    assert_eq!(out.action_required.items[0].tone, ActionTone::Know);
+    assert_eq!(
+        out.action_required.items[0].capability,
+        ActionCapability::InfoOnly {}
+    );
+
+    // Other supervisor bookkeeping pending digests also map to Know, not Act.
+    for why in [
+        Why::Completed,
+        Why::Idle,
+        Why::Mission,
+        Why::Report,
+        Why::Approved,
+        Why::DeliveryFailed,
+        Why::NudgeFailed,
+        Why::ResumeFailed,
+        Why::DiskRecovered,
+        Why::MainGreen,
+        Why::SourceBack,
+        Why::Charter,
+        Why::BackgroundJob,
+        Why::ObjectiveYielded,
+    ] {
+        input.attention = Ok(json!({
+            "pending": [{
+                "session_id": "session_w1",
+                "agent_id": "agent_w1",
+                "why": heading(why),
+                "line": "internal digest note",
+                "tag": format!("internal-{why:?}"),
+                "since_ms": NOW - 30_000,
+            }],
+            "told": [],
+            "holds": [],
+            "supervisor": null,
+        }));
+        let check = build(&input);
+        assert_eq!(check.action_required.act_count, 0, "why={why:?}");
+        assert_eq!(check.action_required.know_count, 1, "why={why:?}");
+        assert_eq!(
+            check.system_status.tone,
+            SystemHealthTone::Healthy,
+            "why={why:?}"
+        );
+    }
+
+    // Owner-actionable pending escalation (`attention`) still stays Act.
+    input.attention = Ok(json!({
+        "pending": [{
+            "session_id": "session_w2",
+            "agent_id": "agent_w2",
+            "why": heading(Why::Attention),
+            "line": "needs owner decision on rollout",
+            "tag": "attn-7",
+            "since_ms": NOW - 30_000,
+        }],
+        "told": [],
+        "holds": [],
+        "supervisor": null,
+    }));
+    let attn = build(&input);
+    assert_eq!(attn.action_required.act_count, 1);
+    assert_eq!(attn.action_required.know_count, 0);
+    assert_eq!(attn.system_status.tone, SystemHealthTone::Attention);
+    assert_eq!(attn.action_required.items[0].tone, ActionTone::Act);
+    assert!(matches!(
+        attn.action_required.items[0].capability,
+        ActionCapability::InlineText { .. }
+    ));
+}

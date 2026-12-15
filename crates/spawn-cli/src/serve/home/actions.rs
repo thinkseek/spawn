@@ -593,16 +593,57 @@ fn question(sources: &Sources) -> Option<HomeActionItem> {
     ))
 }
 
+fn pending_escalation_tone(why: &str) -> ActionTone {
+    use crate::dispatch::{Why, heading};
+    const SUPERVISOR_INTERNAL_WHYS: &[Why] = &[
+        Why::Human,
+        Why::Completed,
+        Why::Idle,
+        Why::Mission,
+        Why::Report,
+        Why::Approved,
+        Why::DeliveryFailed,
+        Why::NudgeFailed,
+        Why::ResumeFailed,
+        Why::DiskRecovered,
+        Why::MainGreen,
+        Why::SourceBack,
+        Why::Charter,
+        Why::BackgroundJob,
+        Why::ObjectiveYielded,
+        Why::ObjectiveSolved,
+        Why::MainAdvanced,
+        Why::FollowUp,
+        Why::Drift,
+        Why::OperationalAlert,
+    ];
+    let normalized = why.trim();
+    if SUPERVISOR_INTERNAL_WHYS
+        .iter()
+        .any(|w| heading(*w).eq_ignore_ascii_case(normalized))
+    {
+        ActionTone::Know
+    } else {
+        ActionTone::Act
+    }
+}
+
 fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<HomeActionItem> {
     let Some(attention) = sources.attention else {
         return Vec::new();
     };
-    [("pending", ActionTone::Act), ("told", ActionTone::Know)]
+    [("pending", true), ("told", false)]
         .into_iter()
-        .flat_map(|(field, tone)| {
+        .flat_map(|(field, is_pending)| {
             items(attention, field)
                 .filter(|esc| !escalation_is_duplicate(esc, sources, halted_mission_ids))
                 .map(move |esc| {
+                    let why = str_or(esc, "why");
+                    let tone = if is_pending {
+                        pending_escalation_tone(&why)
+                    } else {
+                        ActionTone::Know
+                    };
                     let session_id = text(esc, "session_id").unwrap_or_default();
                     let agent = text(esc, "agent_id");
                     let session = agent.map(|_| session_id);
@@ -620,7 +661,7 @@ fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<Hom
                         session.map(str::to_string),
                         agent.map(str::to_string),
                         ActionSubject::Escalation {
-                            why: str_or(esc, "why"),
+                            why,
                             line: str_or(esc, "line"),
                             label: str_opt(esc, "label"),
                         },
