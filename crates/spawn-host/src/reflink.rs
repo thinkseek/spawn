@@ -500,8 +500,11 @@ pub(crate) mod target_cache {
         }
         for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
             let (src, dst) = (ws_target.join(marker), staged_target.join(marker));
-            if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
-                && (clone_or_copy(&src, &dst).is_err() || !set_mode(&dst, 0o644))
+            if let Ok(meta) = fs::symlink_metadata(&src)
+                && meta.file_type().is_file()
+                && (clone_or_copy(&src, &dst).is_err()
+                    || !set_mode(&dst, 0o644)
+                    || !preserve_mtime(&meta, &dst))
             {
                 return false;
             }
@@ -531,7 +534,8 @@ pub(crate) mod target_cache {
                 }
             } else if meta.file_type().is_file()
                 && (clone_or_copy(&src, &dst).is_err()
-                    || !set_mode(&dst, meta.permissions().mode() & 0o777))
+                    || !set_mode(&dst, meta.permissions().mode() & 0o777)
+                    || !preserve_mtime(&meta, &dst))
             {
                 return false;
             }
@@ -563,7 +567,7 @@ pub(crate) mod target_cache {
         has_dir_nofollow(&deps_dir)
             && collect_depinfo_ws_hashes(&deps_dir, &ws_depinfo_prefixes(ws), &mut ws_hashes)
             && prune_fingerprints(&fp_dir, ws_pkgs, &mut ws_hashes)
-            && prune_and_freeze_deps(&deps_dir, &ws_hashes)
+            && prune_and_freeze_deps(&deps_dir, ws_pkgs, &ws_hashes)
             && prune_and_freeze_build(&build_dir, ws_pkgs, &ws_hashes)
             && fs::write(stage_dir.join(MODE_FILE), format!("{MODE_EXT4_3P_RO}\n")).is_ok()
     }
@@ -619,26 +623,40 @@ pub(crate) mod target_cache {
         };
         for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
             let (src, dst) = (cached_target.join(marker), staged_target.join(marker));
-            if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file())
-                && (clone_or_copy(&src, &dst).is_err() || !set_mode(&dst, 0o644))
+            if let Ok(meta) = fs::symlink_metadata(&src)
+                && meta.file_type().is_file()
+                && (clone_or_copy(&src, &dst).is_err()
+                    || !set_mode(&dst, 0o644)
+                    || !preserve_mtime(&meta, &dst))
             {
                 return false;
             }
         }
-        let fp_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
+        let copy_writable = |src: &Path, dst: &Path, m: &fs::Metadata| {
             clone_or_copy(src, dst).is_ok()
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
+                && preserve_mtime(m, dst)
         };
-        let ro_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
+        let fp_op = |src: &Path, dst: &Path, m: &fs::Metadata| copy_writable(src, dst, m);
+        let dep_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
             let src_mode = m.permissions().mode();
-            let frozen = if src_mode & 0o111 != 0 { 0o555 } else { 0o444 };
+            if src.extension().and_then(|e| e.to_str()) == Some("d") {
+                return copy_writable(src, dst, m);
+            }
             if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
                 return true;
             }
-            clone_or_copy(src, dst).is_ok() && set_mode(dst, frozen)
+            copy_writable(src, dst, m)
+        };
+        let ro_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
+            let src_mode = m.permissions().mode();
+            if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
+                return true;
+            }
+            copy_writable(src, dst, m)
         };
         copy_tree_filtered(&c_fp, &s_debug.join(".fingerprint"), &keep_pkg, &fp_op)
-            && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &ro_op)
+            && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &dep_op)
             && (!has_dir_nofollow(&c_build)
                 || copy_tree_filtered(&c_build, &s_debug.join("build"), &keep_pkg, &ro_op))
     }
@@ -840,7 +858,11 @@ pub(crate) mod target_cache {
         true
     }
 
-    fn prune_and_freeze_deps(deps_dir: &Path, ws_hashes: &HashSet<String>) -> bool {
+    fn prune_and_freeze_deps(
+        deps_dir: &Path,
+        ws_pkgs: &HashSet<String>,
+        ws_hashes: &HashSet<String>,
+    ) -> bool {
         let Ok(entries) = fs::read_dir(deps_dir) else {
             return false;
         };
@@ -853,8 +875,12 @@ pub(crate) mod target_cache {
                 remove_tree_forced(&path);
                 continue;
             }
-            let keep = dep_filename_hash(&entry.file_name().to_string_lossy())
-                .is_some_and(|(_, hash)| !ws_hashes.contains(hash));
+            let keep = dep_filename_hash(&entry.file_name().to_string_lossy()).is_some_and(
+                |(pkg, hash)| {
+                    let pkg = pkg.strip_prefix("lib").unwrap_or(pkg);
+                    !is_workspace_pkg(ws_pkgs, pkg) && !ws_hashes.contains(hash)
+                },
+            );
             if !keep {
                 let _ = fs::remove_file(&path);
             } else if !set_mode(
@@ -985,6 +1011,27 @@ pub(crate) mod target_cache {
                 insert_pkg(&dir, &mut pkgs);
             }
         }
+        if let Some(lock) = read_regular_trimmed(&ws.join("Cargo.lock"), MAX_MANIFEST_BYTES) {
+            let packages = parse_lock_packages(&lock);
+            let normalized = |p: &str| p.replace('-', "_");
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (name, deps) in &packages {
+                    if is_workspace_pkg(&pkgs, name) {
+                        continue;
+                    }
+                    let depends_on_ws = deps.iter().any(|dep| {
+                        is_workspace_pkg(&pkgs, dep)
+                            || pkgs.iter().any(|p| normalized(p) == normalized(dep))
+                    });
+                    if depends_on_ws {
+                        pkgs.insert(name.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
         pkgs
     }
 
@@ -1020,6 +1067,79 @@ pub(crate) mod target_cache {
             }
         }
         None
+    }
+
+    fn parse_lock_packages(lock: &str) -> Vec<(String, Vec<String>)> {
+        #[derive(Default)]
+        struct LockPkg {
+            name: Option<String>,
+            deps: Vec<String>,
+            buf: String,
+            in_deps: bool,
+        }
+        fn finish(pkg: LockPkg, out: &mut Vec<(String, Vec<String>)>) {
+            if let Some(name) = pkg.name {
+                out.push((name, pkg.deps));
+            }
+        }
+        fn take_deps(pkg: &mut LockPkg) {
+            for entry in extract_quoted_strings(&pkg.buf) {
+                if let Some(tok) = entry.split_whitespace().next() {
+                    pkg.deps.push(tok.to_string());
+                }
+            }
+            pkg.buf.clear();
+        }
+        let mut out = Vec::new();
+        let mut cur: Option<LockPkg> = None;
+        for raw in lock.lines() {
+            let line = strip_toml_comment(raw).trim();
+            if line == "[[package]]" {
+                if let Some(pkg) = cur.take() {
+                    finish(pkg, &mut out);
+                }
+                cur = Some(LockPkg::default());
+                continue;
+            }
+            let Some(pkg) = cur.as_mut() else { continue };
+            if pkg.in_deps {
+                pkg.buf.push(' ');
+                pkg.buf.push_str(line);
+                if line.contains(']') {
+                    take_deps(pkg);
+                    pkg.in_deps = false;
+                }
+                continue;
+            }
+            if line.starts_with('[') {
+                if let Some(pkg) = cur.take() {
+                    finish(pkg, &mut out);
+                }
+                continue;
+            }
+            if pkg.name.is_none()
+                && let Some(rhs) = line
+                    .strip_prefix("name")
+                    .and_then(|v| v.trim_start().strip_prefix('='))
+                && let Some(name) = extract_quoted_strings(rhs).into_iter().next()
+            {
+                pkg.name = Some(name);
+            } else if let Some(rhs) = line
+                .strip_prefix("dependencies")
+                .and_then(|v| v.trim_start().strip_prefix('='))
+            {
+                pkg.buf.push_str(rhs);
+                if rhs.contains(']') {
+                    take_deps(pkg);
+                } else {
+                    pkg.in_deps = true;
+                }
+            }
+        }
+        if let Some(pkg) = cur.take() {
+            finish(pkg, &mut out);
+        }
+        out
     }
 
     fn parse_workspace_members(toml: &str) -> Vec<String> {
@@ -1179,6 +1299,30 @@ pub(crate) mod target_cache {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).is_ok()
     }
 
+    fn preserve_mtime(src_meta: &fs::Metadata, dst: &Path) -> bool {
+        let Ok(modified) = src_meta.modified() else {
+            return false;
+        };
+        let open = |write: bool| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(write)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dst)
+        };
+        let Ok(file) = open(true).or_else(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                open(false)
+            } else {
+                Err(err)
+            }
+        }) else {
+            return false;
+        };
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .is_ok()
+    }
+
     fn has_dir_nofollow(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     }
@@ -1240,6 +1384,31 @@ pub(crate) mod target_cache {
             w("Cargo.lock", "version = 4\n");
         }
 
+        const RLIB_T: (u64, u32) = (1_650_000_001, 123_456_789);
+        const DEP_T: (u64, u32) = (1_650_000_002, 234_567_890);
+        const FP_T: (u64, u32) = (1_650_000_003, 345_678_901);
+        const BUILD_T: (u64, u32) = (1_650_000_004, 456_789_012);
+        const MARKER_T: (u64, u32) = (1_650_000_005, 567_890_123);
+
+        fn fixed_time(t: (u64, u32)) -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::new(t.0, t.1)
+        }
+
+        fn set_mtime(path: &Path, t: (u64, u32)) {
+            let file = fs::OpenOptions::new().write(true).open(path).expect("open");
+            file.set_times(fs::FileTimes::new().set_modified(fixed_time(t)))
+                .expect("mtime");
+        }
+
+        fn assert_mtime(path: &Path, t: (u64, u32)) {
+            assert_eq!(
+                meta(path).modified().expect("m"),
+                fixed_time(t),
+                "mtime of {}",
+                path.display()
+            );
+        }
+
         fn fake_target(ws: &Path, target: &Path) {
             let d = target.join("debug");
             let dirs = "deps build/serde-0123456789abcdef/out build/app-one-fedcba9876543210 \
@@ -1250,6 +1419,8 @@ pub(crate) mod target_cache {
             let w = |p: &str, b: &[u8]| fs::write(d.join(p), b).expect("w");
             fs::write(target.join(".rustc_info.json"), "{}").expect("w");
             fs::write(target.join("CACHEDIR.TAG"), "tag").expect("w");
+            set_mtime(&target.join(".rustc_info.json"), MARKER_T);
+            set_mtime(&target.join("CACHEDIR.TAG"), MARKER_T);
             w("app-one", b"bin");
             w("deps/libserde-0123456789abcdef.rlib", b"serde");
             w("deps/serde-0123456789abcdef.d", b"/external/serde.rs:\n");
@@ -1266,28 +1437,42 @@ pub(crate) mod target_cache {
             w(fp, b"ts");
             w(".fingerprint/app-one-fedcba9876543210/lib", b"ws");
             symlink("/etc/passwd", d.join("deps/evil-symlink")).expect("l");
+            set_mtime(&d.join("deps/libserde-0123456789abcdef.rlib"), RLIB_T);
+            set_mtime(&d.join("deps/serde-0123456789abcdef.d"), DEP_T);
+            set_mtime(&d.join(fp), FP_T);
+            set_mtime(&d.join("build/serde-0123456789abcdef/out/gen.rs"), BUILD_T);
         }
 
         fn meta(p: &Path) -> fs::Metadata {
             fs::symlink_metadata(p).expect("m")
         }
-        fn assert_pruned(t: &Path) {
+        fn assert_pruned(t: &Path, writable_3p: bool) {
             let d = t.join("debug");
             let md = |p: &Path| meta(p).permissions().mode();
+            let file_mode = if writable_3p { 0o644 } else { 0o444 };
+            let exec_mode = if writable_3p { 0o755 } else { 0o555 };
             let serde = d.join("deps/libserde-0123456789abcdef.rlib");
             assert_eq!(fs::read(&serde).expect("r"), b"serde");
-            assert_eq!(md(&serde) & 0o777, 0o444);
-            assert_eq!(
-                md(&d.join("deps/build-helper-1111222233334444")) & 0o777,
-                0o555
-            );
+            assert_eq!(md(&serde) & 0o777, file_mode);
+            assert_mtime(&serde, RLIB_T);
+            let helper = d.join("deps/build-helper-1111222233334444");
+            assert_eq!(md(&helper) & 0o777, exec_mode);
             let gres = d.join("build/serde-0123456789abcdef/out/gen.rs");
             assert_eq!(fs::read(&gres).expect("r"), b"// gen");
-            assert_eq!(md(&gres) & 0o777, 0o444);
+            assert_eq!(md(&gres) & 0o777, file_mode);
+            assert_mtime(&gres, BUILD_T);
             let fp = d.join(".fingerprint/serde-0123456789abcdef/invoked.timestamp");
             assert_eq!(fs::read(&fp).expect("r"), b"ts");
             assert_ne!(md(&fp) & 0o200, 0);
+            assert_mtime(&fp, FP_T);
+            let depinfo = d.join("deps/serde-0123456789abcdef.d");
+            assert_eq!(fs::read(&depinfo).expect("r"), b"/external/serde.rs:\n");
+            assert_eq!(meta(&depinfo).nlink(), 1);
+            assert_mtime(&depinfo, DEP_T);
             assert_eq!(fs::read(t.join(".rustc_info.json")).expect("r"), b"{}");
+            assert_mtime(&t.join(".rustc_info.json"), MARKER_T);
+            assert_eq!(fs::read(t.join("CACHEDIR.TAG")).expect("r"), b"tag");
+            assert_mtime(&t.join("CACHEDIR.TAG"), MARKER_T);
             let gone = "app-one incremental deps/libapp_one-fedcba9876543210.rlib \
                 deps/custom_path-9999aaaabbbbcccc.rlib deps/custom_path-9999aaaabbbbcccc.d \
                 deps/evil-symlink build/app-one-fedcba9876543210 .fingerprint/app-one-fedcba9876543210";
@@ -1307,25 +1492,41 @@ pub(crate) mod target_cache {
             let pkgs = discover_workspace_packages(&ws);
             assert!(pkgs.contains("app-one"));
             assert!(prepare_ext4_3p_ro(&cache, &ct, &ws, &pkgs));
+            assert_pruned(&ct, false);
+            let dep_rel = "debug/deps/serde-0123456789abcdef.d";
+            assert_eq!(meta(&ct.join(dep_rel)).permissions().mode() & 0o777, 0o444);
             let st = o.0.join("staged");
             write_repo(&st);
             assert!(seed_ext4_3p_ro(&ct, &st.join("target"), false, None));
             let sd = st.join("target");
-            assert_pruned(&sd);
+            assert_pruned(&sd, true);
             let rel = "debug/deps/libserde-0123456789abcdef.rlib";
             let (copied, cached) = (sd.join(rel), ct.join(rel));
             assert_ne!(meta(&copied).ino(), meta(&cached).ino());
             assert_eq!(meta(&copied).nlink(), 1);
+            assert_ne!(meta(&copied).permissions().mode() & 0o200, 0);
+            let copied_dep = sd.join(dep_rel);
+            assert_ne!(meta(&copied_dep).ino(), meta(&ct.join(dep_rel)).ino());
+            assert_eq!(meta(&copied_dep).nlink(), 1);
+            assert_eq!(meta(&copied_dep).permissions().mode() & 0o777, 0o644);
+            assert_mtime(&copied_dep, DEP_T);
             let same = o.0.join("same");
             write_repo(&same);
             assert!(seed_ext4_3p_ro(&ct, &same.join("target"), true, None));
-            let linked = same.join("target").join(rel);
+            let same_target = same.join("target");
+            assert_pruned(&same_target, false);
+            let linked = same_target.join(rel);
             assert_eq!(meta(&linked).ino(), meta(&cached).ino());
             assert!(meta(&linked).nlink() >= 2);
+            let same_dep = same_target.join(dep_rel);
+            assert_eq!(meta(&same_dep).nlink(), 1);
+            assert_eq!(meta(&same_dep).permissions().mode() & 0o777, 0o644);
+            assert_mtime(&same_dep, DEP_T);
             let fp = "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp";
-            let (cfp, sfp) = (ct.join(fp), same.join("target").join(fp));
+            let (cfp, sfp) = (ct.join(fp), same_target.join(fp));
             assert_ne!(meta(&sfp).ino(), meta(&cfp).ino());
             assert_ne!(meta(&sfp).permissions().mode() & 0o200, 0);
+            assert_mtime(&sfp, FP_T);
         }
 
         #[test]
@@ -1347,7 +1548,94 @@ pub(crate) mod target_cache {
             assert!(prepare_ext4_3p_ro(&cache, &st, &ws, &pkgs));
             let mode = fs::read_to_string(cache.join(MODE_FILE)).expect("r");
             assert_eq!(mode, "ext4-3p-ro\n");
-            assert_pruned(&st);
+            assert_pruned(&st, false);
+        }
+
+        #[test]
+        fn cargo_lock_transitive_workspace_deps_are_stripped() {
+            let o = ScratchDir::new("transitive");
+            let ws = o.0.join("ws");
+            write_repo(&ws);
+            fs::write(
+                ws.join("Cargo.lock"),
+                "version = 4\n\n\
+                 [[package]]\nname = \"app-one\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"leaf-wrapper\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"app-one 0.1.0\",\n]\n\n\
+                 [[package]]\nname = \"git-wrapper\"\nversion = \"0.1.0\"\n\
+                 source = \"git+https://example.invalid/git-wrapper#abc\"\n\
+                 dependencies = [\n \"leaf-wrapper\",\n \"serde\",\n]\n\n\
+                 [[package]]\nname = \"other\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"serde\",\n]\n\n\
+                 [[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n",
+            )
+            .expect("lock");
+            let pkgs = discover_workspace_packages(&ws);
+            assert!(pkgs.contains("app-one"));
+            assert!(pkgs.contains("leaf-wrapper"));
+            assert!(pkgs.contains("git-wrapper"));
+            assert!(!pkgs.contains("serde"));
+            assert!(!pkgs.contains("other"));
+            let target = o.0.join("target");
+            let d = target.join("debug");
+            for s in [
+                "deps",
+                "build/git-wrapper-1111222233334444",
+                "build/leaf-wrapper-5555666677778888",
+                "build/serde-0123456789abcdef",
+                ".fingerprint/git-wrapper-1111222233334444",
+                ".fingerprint/leaf-wrapper-5555666677778888",
+                ".fingerprint/serde-0123456789abcdef",
+            ] {
+                fs::create_dir_all(d.join(s)).expect("m");
+            }
+            let w = |p: &str, b: &[u8]| fs::write(d.join(p), b).expect("w");
+            w("deps/libgit_wrapper-1111222233334444.rlib", b"git");
+            w(
+                "deps/git_wrapper-1111222233334444.d",
+                b"/cargo-home/git/checkouts/git-wrapper-abc/src/lib.rs:\n",
+            );
+            w("deps/libleaf_wrapper-5555666677778888.rlib", b"leaf");
+            w(
+                "deps/leaf_wrapper-5555666677778888.d",
+                b"/cargo-home/git/checkouts/leaf-wrapper-def/src/lib.rs:\n",
+            );
+            w("deps/libserde-0123456789abcdef.rlib", b"serde");
+            w("deps/serde-0123456789abcdef.d", b"/external/serde.rs:\n");
+            w("build/git-wrapper-1111222233334444/out", b"g");
+            w("build/leaf-wrapper-5555666677778888/out", b"l");
+            w("build/serde-0123456789abcdef/out", b"s");
+            w(
+                ".fingerprint/git-wrapper-1111222233334444/invoked.timestamp",
+                b"g",
+            );
+            w(
+                ".fingerprint/leaf-wrapper-5555666677778888/invoked.timestamp",
+                b"l",
+            );
+            w(
+                ".fingerprint/serde-0123456789abcdef/invoked.timestamp",
+                b"s",
+            );
+            let cache = o.0.join("cache");
+            fs::create_dir_all(&cache).expect("m");
+            assert!(prepare_ext4_3p_ro(&cache, &target, &ws, &pkgs));
+            for gone in [
+                "deps/libgit_wrapper-1111222233334444.rlib",
+                "deps/git_wrapper-1111222233334444.d",
+                "deps/libleaf_wrapper-5555666677778888.rlib",
+                "deps/leaf_wrapper-5555666677778888.d",
+                "build/git-wrapper-1111222233334444",
+                "build/leaf-wrapper-5555666677778888",
+                ".fingerprint/git-wrapper-1111222233334444",
+                ".fingerprint/leaf-wrapper-5555666677778888",
+            ] {
+                assert!(!d.join(gone).exists(), "{gone} stripped");
+            }
+            assert!(d.join("deps/libserde-0123456789abcdef.rlib").exists());
+            assert!(d.join("deps/serde-0123456789abcdef.d").exists());
+            assert!(d.join("build/serde-0123456789abcdef/out").exists());
+            assert!(d.join(".fingerprint/serde-0123456789abcdef").exists());
         }
     }
 }

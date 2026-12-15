@@ -115,8 +115,10 @@ def remove_path(path):
             if stat.S_ISDIR(st.st_mode): os.chmod(root, stat.S_IMODE(st.st_mode) | 0o700)
     shutil.rmtree(path, ignore_errors=True)
 def copy_file(src, dst, mode):
+    st = os.lstat(src)
     with open(src, "rb") as fi, open(dst, "xb") as fo: shutil.copyfileobj(fi, fo, 1 << 20)
     os.chmod(dst, mode)
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
 def staged(out, suffix, populate):
     staging = os.path.join(os.path.dirname(os.path.abspath(out)), f".{os.path.basename(out)}.{suffix}-{os.getpid()}")
     remove_path(staging)
@@ -151,10 +153,12 @@ def seed_tree(src, dst, fp, dst_dev, stats):
         mode = stat.S_IMODE(st.st_mode)
         if fp: copy_file(e.path, out, mode | 0o200); stats["copies"] += 1; continue
         if mode & 0o222: die(f"writable 3p file in seed: {e.path}")
+        if e.name.endswith(".d"):
+            copy_file(e.path, out, mode | 0o200); stats["copies"] += 1; continue
         if st.st_dev == dst_dev:
             try: os.link(e.path, out, follow_symlinks=False); stats["hardlinks"] += 1; continue
             except OSError: pass
-        copy_file(e.path, out, mode); stats["copies"] += 1
+        copy_file(e.path, out, mode | 0o200); stats["copies"] += 1
 def cmd_seed(seed_root, target_dir, candidate_dir):
     check(seed_root, "seed", True)
     seed_real = os.path.realpath(seed_root)
@@ -210,6 +214,49 @@ def workspace_members(text):
 def read_text(path):
     with suppress(OSError):
         with open(path, encoding="utf-8") as fh: return fh.read()
+def lock_packages(ws):
+    path = os.path.join(ws, "Cargo.lock")
+    try: st = os.lstat(path)
+    except OSError: return []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > (16 << 20): return []
+    text = read_text(path)
+    if text is None: return []
+    def dep_tokens(raw):
+        out = []
+        for entry in re.findall(r'''["']([^"']+)["']''', raw):
+            parts = entry.split()
+            if parts: out.append(parts[0])
+        return out
+    pkgs, cur, in_deps, buf = [], None, False, ""
+    for raw in text.splitlines():
+        line = strip_comment(raw).strip()
+        if line == "[[package]]":
+            if cur is not None and cur["name"]: pkgs.append((cur["name"], cur["deps"]))
+            cur, in_deps, buf = {"name": None, "deps": []}, False, ""
+            continue
+        if cur is None: continue
+        if in_deps:
+            buf += " " + line
+            if "]" in line:
+                cur["deps"].extend(dep_tokens(buf)); in_deps, buf = False, ""
+            continue
+        if line.startswith("["):
+            if cur["name"]: pkgs.append((cur["name"], cur["deps"]))
+            cur = None
+            continue
+        m = re.match(r'''^name\s*=\s*["']([^"']+)["']''', line)
+        if m:
+            if cur["name"] is None: cur["name"] = m.group(1)
+            continue
+        m = re.match(r"^dependencies\s*=(.*)$", line)
+        if m:
+            rhs = m.group(1).strip()
+            if "]" in rhs:
+                cur["deps"].extend(dep_tokens(rhs))
+            else:
+                buf, in_deps = rhs, True
+    if cur is not None and cur["name"]: pkgs.append((cur["name"], cur["deps"]))
+    return pkgs
 def workspace_names(ws):
     names, root = set(), read_text(os.path.join(ws, "Cargo.toml"))
     if root is None: return names
@@ -226,6 +273,15 @@ def workspace_names(ws):
     for path in paths:
         name = package_name(read_text(path) or "")
         if name: names.update((name, name.replace("-", "_")))
+    changed = True
+    packages = lock_packages(ws)
+    while changed:
+        changed = False
+        for pkg, deps in packages:
+            if pkg in names: continue
+            if any(d in names or d.replace("-", "_") in names for d in deps):
+                names.update((pkg, pkg.replace("-", "_")))
+                changed = True
     return names
 def ws_match(pkg, variants):
     return pkg in variants or (pkg.startswith("lib") and pkg[3:] in variants)

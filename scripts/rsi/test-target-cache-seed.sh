@@ -151,6 +151,73 @@ expect "external trusted seed seeds baseline and candidate" \
     "$(judge "$base" "$scen" "$tc_ext_seed")" 'exit=0 {"verdict":"accepted"}'
 expect "external seed baseline log" "$(cat "$work/gate.out")" "baseline from SPAWN_GATE_TARGET_SEED seeded ("
 expect "external seed candidate log" "$(cat "$work/gate.out")" "candidate from trusted 3p seed seeded ("
+git -C "$seed" checkout -q -f -B tc-transitive "$rust_base"
+printf '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\nmembers = ["leaf"]\nexclude = ["vendor/git-wrapper"]\n' >"$seed/Cargo.toml"
+mkdir -p "$seed/leaf/src" "$seed/vendor/git-wrapper/src"
+printf 'pub fn leaf() {}\n' >"$seed/leaf/src/lib.rs"
+printf 'pub fn wrapper() {}\n' >"$seed/vendor/git-wrapper/src/lib.rs"
+printf '[package]\nname = "leaf"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ngit-wrapper = { path = "../vendor/git-wrapper" }\n' >"$seed/leaf/Cargo.toml"
+printf '[package]\nname = "git-wrapper"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nt = { path = "../.." }\n' >"$seed/vendor/git-wrapper/Cargo.toml"
+(cd "$seed" && CARGO_NET_OFFLINE=true cargo generate-lockfile -q)
+printf 'tc-transitive\n' >"$seed/value"
+base=$(commit tc-transitive)
+cat >"$scen/build" <<'EOF'
+set -eu
+if [ "${PWD##*/}" = candidate ]; then
+    rlib=target/debug/deps/libserde-0123456789abcdef.rlib
+    [ -f "$rlib" ] || { echo "rlib missing" >&2; exit 1; }
+    [ "$(cat "$rlib")" = serde ] || { echo "rlib content" >&2; exit 1; }
+    [ "$(stat -c %a "$rlib")" = 444 ] || { echo "rlib mode" >&2; exit 1; }
+    [ "$(stat -c %h "$rlib")" -ge 2 ] || { echo "rlib nlink" >&2; exit 1; }
+    [ "$(stat -c %Y "$rlib")" = 1700000000 ] || { echo "rlib mtime" >&2; exit 1; }
+    depinfo=target/debug/deps/serde-0123456789abcdef.d
+    [ -f "$depinfo" ] || { echo "depinfo missing" >&2; exit 1; }
+    [ "$(cat "$depinfo")" = /external/serde.rs: ] || { echo "depinfo content" >&2; exit 1; }
+    [ "$(stat -c %a "$depinfo")" = 644 ] || { echo "depinfo mode" >&2; exit 1; }
+    [ "$(stat -c %h "$depinfo")" = 1 ] || { echo "depinfo nlink" >&2; exit 1; }
+    [ -w "$depinfo" ] || { echo "depinfo writable" >&2; exit 1; }
+    [ "$(stat -c %Y "$depinfo")" = 1700000001 ] || { echo "depinfo mtime" >&2; exit 1; }
+    fp=target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
+    [ -f "$fp" ] && [ -w "$fp" ] || { echo "fp missing or not writable" >&2; exit 1; }
+    [ "$(stat -c %Y "$fp")" = 1700000002 ] || { echo "fp mtime" >&2; exit 1; }
+    for gone in \
+        deps/libgit_wrapper-1111222233334444.rlib \
+        deps/git_wrapper-1111222233334444.d \
+        deps/libt-2222333344445555.rlib \
+        build/git-wrapper-1111222233334444 \
+        .fingerprint/git-wrapper-1111222233334444 \
+        .fingerprint/t-2222333344445555; do
+        if [ -e "target/debug/$gone" ] || [ -L "target/debug/$gone" ]; then
+            echo "not stripped: $gone" >&2; exit 1
+        fi
+    done
+else
+    mkdir -p target/debug/deps target/debug/build/serde-0123456789abcdef \
+        target/debug/build/git-wrapper-1111222233334444 \
+        target/debug/.fingerprint/serde-0123456789abcdef \
+        target/debug/.fingerprint/git-wrapper-1111222233334444 \
+        target/debug/.fingerprint/t-2222333344445555
+    printf serde > target/debug/deps/libserde-0123456789abcdef.rlib
+    touch -d @1700000000 target/debug/deps/libserde-0123456789abcdef.rlib
+    printf '/external/serde.rs:\n' > target/debug/deps/serde-0123456789abcdef.d
+    touch -d @1700000001 target/debug/deps/serde-0123456789abcdef.d
+    printf ts > target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
+    touch -d @1700000002 target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
+    printf gen > target/debug/build/serde-0123456789abcdef/out
+    printf git > target/debug/deps/libgit_wrapper-1111222233334444.rlib
+    printf '/cargo-home/git/checkouts/git-wrapper-abc/src/lib.rs:\n' > target/debug/deps/git_wrapper-1111222233334444.d
+    printf git > target/debug/build/git-wrapper-1111222233334444/out
+    printf git > target/debug/.fingerprint/git-wrapper-1111222233334444/invoked.timestamp
+    printf ws > target/debug/deps/libt-2222333344445555.rlib
+    printf ws > target/debug/.fingerprint/t-2222333344445555/lib
+fi
+EOF
+expect "transitive Cargo.lock workspace deps stripped, .d writable, mtimes preserved" \
+    "$(judge "$base" "$scen")" 'exit=0 {"verdict":"accepted"}'
+expect "transitive Cargo.lock harvest ran" "$(cat "$work/gate.out")" \
+    "harvested trusted 3p seed from baseline"
+expect "transitive Cargo.lock candidate seeded" "$(cat "$work/gate.out")" \
+    "candidate from trusted 3p seed seeded ("
 mw=$work/rmtest; mkdir -p "$mw/tree/ro-dir/sub" "$mw/victimdir"
 printf data >"$mw/tree/ro-dir/sub/file"; printf keep >"$mw/victimdir/victim"
 ln "$mw/victimdir/victim" "$mw/tree/ro-dir/sub/hardlinked"
