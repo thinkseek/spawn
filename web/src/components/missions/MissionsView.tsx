@@ -1,4 +1,6 @@
 import {
+  CheckCircle2,
+  FileCheck2,
   Hourglass,
   Info,
   Lock,
@@ -13,14 +15,14 @@ import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import type { SourceHold } from "../../attention";
 import { absoluteTitle, formatDuration, relativeTime } from "../../format";
-import { approveCommand, type Mission, type Missions, type Resident } from "../../missions";
+import { approveCommand, isReviewable, type Mission, type Missions, type Resident } from "../../missions";
 import {
   handleHashLinkClick,
   missionTargetFromHash,
   withRouteContext,
   type MissionTarget,
 } from "../../navigation";
-import { effectiveSnapshotFreshness, missionClass, missionName } from "../../ordering";
+import { effectiveSnapshotFreshness, missionClass, missionName, taskTitle } from "../../ordering";
 import { fetchDashboard, peekDashboard } from "../../rsi";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
@@ -282,9 +284,12 @@ function MissionsBody(
 
 type Panel = "info" | "hold";
 const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
+  open: { dot: "bg-success", zh: "进行中", en: "open" },
   active: { dot: "bg-success", zh: "运行中", en: "running" },
   halted: { dot: "bg-warning", zh: "已中止", en: "halted" },
   paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
+  done: { dot: "bg-info", zh: "已完成", en: "done" },
+  dropped: { dot: "bg-faint-foreground", zh: "已取消", en: "dropped" },
 };
 
 function MissionBar(p: {
@@ -305,6 +310,19 @@ function MissionBar(p: {
     missionId: mission.id,
     from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
   });
+  const reviewableTasks = mission.tasks.filter((tk) => isReviewable(tk));
+  const landedTasks = mission.tasks.filter((tk) => tk.state === "landed" || tk.state === "accepted");
+  const inFlightCount = mission.tasks.filter(
+    (tk) => tk.state !== "landed" && tk.state !== "accepted" && tk.state !== "cancelled",
+  ).length;
+  const deliverables = [
+    ...reviewableTasks.map((tk) => ({ task: tk, verify: true })),
+    ...landedTasks
+      .filter((tk) => tk.report !== null || (tk.report_bytes ?? 0) > 0 || tk.candidate !== null)
+      .slice(-3)
+      .reverse()
+      .map((tk) => ({ task: tk, verify: false })),
+  ].slice(0, 4);
   const toggleBtn = (key: Panel, icon: ReactNode, label: string) => (
     <button
       type="button"
@@ -323,7 +341,7 @@ function MissionBar(p: {
       className="rounded-card bg-surface shadow-card"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
-        <h2 className="flex min-w-0 flex-1 basis-56 items-center gap-2">
+        <h2 className="flex min-w-0 flex-1 basis-56 flex-wrap items-center gap-2">
           <span
             className="min-w-0 truncate text-label font-semibold text-foreground"
             title={mission.text ?? undefined}
@@ -333,6 +351,15 @@ function MissionBar(p: {
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-normal text-muted-foreground">
             <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
             {tone ? t(tone.zh, tone.en) : state}
+          </span>
+          <span className="tnum flex shrink-0 items-center gap-1.5 text-micro font-normal text-faint-foreground">
+            <span>{t(`${inFlightCount} 进行中`, `${inFlightCount} active`)}</span>
+            <span>·</span>
+            <span className={reviewableTasks.length > 0 ? "font-semibold text-success" : undefined}>
+              {t(`${reviewableTasks.length} 待验收`, `${reviewableTasks.length} to verify`)}
+            </span>
+            <span>·</span>
+            <span>{t(`${landedTasks.length} 已交付`, `${landedTasks.length} delivered`)}</span>
           </span>
         </h2>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -344,7 +371,7 @@ function MissionBar(p: {
               className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-9", FOCUS_RING)}
             >
               <MessageSquarePlus size={12} aria-hidden="true" />
-              {t("发起任务", "New task")}
+              {t("下需求", "New request")}
             </button>
           )}
           <MissionQuickActions mission={mission} readOnly={readOnly} />
@@ -360,6 +387,41 @@ function MissionBar(p: {
           {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}
         </div>
       </div>
+      {deliverables.length > 0 && (
+        <div
+          data-testid="mission-delivery-strip"
+          className="flex flex-wrap items-center gap-1.5 border-t border-surface-border px-3 py-2 text-caption"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1 text-micro font-medium text-muted-foreground">
+            <FileCheck2 size={12} aria-hidden="true" />
+            {reviewableTasks.length > 0
+              ? t("待验收与最近交付", "Ready to verify & recent")
+              : t("最近交付", "Recent deliverables")}
+          </span>
+          {deliverables.map(({ task, verify }) => {
+            const label = task.label ?? taskTitle(task, { missionName: missionName(mission) }) ?? `T${task.id ?? "?"}`;
+            const taskHash = withRouteContext("#/missions", { missionId: mission.id, taskId: task.id });
+            return (
+              <a
+                key={task.id ?? label}
+                href={taskHash}
+                onClick={(e) => handleHashLinkClick(e, taskHash, p.onNavigateHash)}
+                className={cx(
+                  "inline-flex max-w-xs items-center gap-1.5 rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
+                  verify
+                    ? "bg-ok-tint text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover"
+                    : "bg-inset text-foreground hover:bg-surface-hover",
+                  FOCUS_RING,
+                )}
+              >
+                {verify && <CheckCircle2 size={11} className="shrink-0" aria-hidden="true" />}
+                {task.id !== null && <span className="tnum shrink-0 font-mono opacity-75">T{task.id}</span>}
+                <span className="min-w-0 truncate">{label}</span>
+              </a>
+            );
+          })}
+        </div>
+      )}
       {mission.halted && (
         <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-warning">
           <OctagonAlert size={13} className="mt-px shrink-0" aria-hidden="true" />

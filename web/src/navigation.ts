@@ -3,6 +3,7 @@ import type { Locale } from "./i18n.ts";
 
 export type NavView =
   | "fleet"
+  | "inbox"
   | "missions"
   | "agents"
   | "features"
@@ -29,10 +30,10 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
   {
     id: "home",
     defaultView: "fleet",
-    views: ["fleet"],
+    views: ["fleet", "inbox"],
     description: {
-      zh: "系统状态、待处理事项与活跃执行总览",
-      en: "System health, pending decisions and live fleet overview",
+      zh: "系统状态、待处理中心与活跃执行总览",
+      en: "System health, focused action inbox and live fleet overview",
     },
   },
   {
@@ -87,7 +88,7 @@ export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail
   [
     { hash: "#/rsi", view: "missions", detail: null },
     { hash: "#/coverage", view: "features", detail: "coverage" },
-    { hash: "#/alerts", view: "fleet", detail: null },
+    { hash: "#/alerts", view: "inbox", detail: null },
     { hash: "#/storage", view: "hardware", detail: null },
   ];
 
@@ -235,6 +236,7 @@ export function routeFromHash(hash: string): Route {
     case "agents":
       return { view: "agents", detail: queryParam(hash, "terminal") ?? detail };
     case "fleet":
+    case "inbox":
     case "sessions":
     case "terminal":
       return { view: head, detail };
@@ -267,6 +269,7 @@ export function hashFor(route: Route, current = ""): string {
           : `#/agents?terminal=${encodeURIComponent(route.detail)}`;
       break;
     case "fleet":
+    case "inbox":
     case "sessions":
     case "terminal":
     case "features":

@@ -207,7 +207,7 @@ export function ScorecardView({
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-surface-border px-3 py-2 sm:hidden">
         <span className="text-caption text-muted-foreground">{t("作用域", "Scope")}</span>
-        <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 min-w-0 flex-1" />
+        <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-9 min-w-0 flex-1 pointer-coarse:h-10" />
       </div>
 
       {!data ? (

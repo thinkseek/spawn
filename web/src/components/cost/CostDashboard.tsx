@@ -15,10 +15,10 @@ function Tiles({ view }: { view: Dashboard }) {
     <Card as="section" aria-label={t("费用概览", "Cost at a glance")}>
       <div
         data-cost-tiles
-        className="grid grid-cols-2 gap-y-1 px-2 py-1 lg:grid-cols-4 [&>*]:min-w-0"
+        className="grid grid-cols-2 gap-4 lg:grid-cols-4 [&>*]:min-w-0"
       >
         {tiles.map(([name, tile]) => (
-          <div key={name} title={tile.title} className="min-w-0 px-2 py-2">
+          <div key={name} title={tile.title} className="min-w-0">
             <div className={CAPS_LABEL}>{name}</div>
             <div className="tnum mt-1 truncate text-[1.375rem] font-semibold leading-tight text-foreground">
               {tile.value}
@@ -36,12 +36,11 @@ function Tiles({ view }: { view: Dashboard }) {
 function Trend(p: { bars: TrendBar[]; note: string; unpriced: number }) {
   const { bars, note, unpriced } = p;
   const { t } = useLocale();
-  const ticks = new Set([0, Math.floor((bars.length - 1) / 2), bars.length - 1]);
   const allZero = bars.every((bar) => bar.height === 0);
   return (
     <Card as="section" className="min-w-0">
       <CardHeader titleAs="h2" title={t("支出趋势", "Spend over the window")} description={note} />
-      <div className="px-4 pb-3">
+      <div className="min-w-0">
         {bars.length === 0 ? (
           <p className="text-caption text-faint-foreground">{t("暂无趋势数据。", "No trend in this answer.")}</p>
         ) : (
@@ -64,12 +63,14 @@ function Trend(p: { bars: TrendBar[]; note: string; unpriced: number }) {
                 </div>
               ))}
             </div>
-            <div className="mt-1 flex gap-0.5 text-micro text-faint-foreground">
-              {bars.map((bar, index) => (
-                <span key={index} className="tnum min-w-0 flex-1 overflow-visible whitespace-nowrap text-center">
-                  {ticks.has(index) ? bar.label : ""}
-                </span>
-              ))}
+            <div className="tnum mt-1 flex items-center justify-between gap-2 text-micro text-faint-foreground">
+              {[0, Math.floor((bars.length - 1) / 2), bars.length - 1]
+                .filter((i, pos, arr) => i >= 0 && arr.indexOf(i) === pos)
+                .map((i) => (
+                  <span key={i} className="whitespace-nowrap">
+                    {bars[i]?.label ?? ""}
+                  </span>
+                ))}
             </div>
             {unpriced > 0 && (
               <p className="mt-2 flex items-center gap-1.5 text-micro text-faint-foreground">
@@ -93,7 +94,7 @@ function Budgets({ gauges }: { gauges: BudgetGauge[] }) {
         title={t("日预算", "Daily budgets")}
         description={t("各任务今日（UTC）已用", "each mission's spend of the UTC day so far")}
       />
-      <ul className="px-4 pb-2">
+      <ul className="min-w-0">
         {gauges.map((g) => (
           <li key={g.key} data-cost-budget className="min-w-0 py-1.5 text-caption">
             <div className="flex min-w-0 items-baseline gap-2">
@@ -144,11 +145,11 @@ function TopModels({ bars }: { bars: RankBar[] }) {
         description={t("占本窗口美元支出", "share of the window's dollars")}
       />
       {bars.length === 0 ? (
-        <p className="px-4 pb-3 text-caption text-faint-foreground">
+        <p className="text-caption text-faint-foreground">
           {t("本窗口无记录。", "None in this window.")}
         </p>
       ) : (
-        <ul className="px-4 pb-2">
+        <ul className="min-w-0">
           {bars.map((bar) => {
             const onlyUnpriced = bar.usd === "unpriced";
             return (

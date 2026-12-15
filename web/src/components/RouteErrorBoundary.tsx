@@ -92,7 +92,7 @@ function RouteErrorFallback(p: {
               )}
         </p>
         {message && (
-          <p className="break-all rounded border border-surface-border bg-subtle px-2.5 py-1.5 font-mono text-micro text-faint-foreground">
+          <p className="break-all rounded border border-surface-border bg-inset px-2.5 py-1.5 font-mono text-micro text-faint-foreground">
             {message}
           </p>
         )}
@@ -101,7 +101,7 @@ function RouteErrorFallback(p: {
         <button
           type="button"
           onClick={onRetry}
-          className={cx(ERR_BTN, "border-brand/40 bg-brand/15 text-brand-light hover:bg-brand/25")}
+          className={cx(ERR_BTN, "border-brand/40 bg-brand/15 text-accent-ink hover:bg-brand/25")}
         >
           <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
           <span>{t("重试", "Retry")}</span>
@@ -111,7 +111,7 @@ function RouteErrorFallback(p: {
           onClick={onReload}
           className={cx(
             ERR_BTN,
-            "border-surface-border bg-subtle text-foreground hover:border-foreground/25 hover:bg-surface",
+            "border-surface-border bg-inset text-foreground hover:border-foreground/25 hover:bg-surface",
           )}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

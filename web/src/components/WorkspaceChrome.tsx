@@ -29,6 +29,7 @@ export interface SubnavTab {
   label: string;
   href: string;
   active: boolean;
+  badge?: number | null;
   onSelect: () => void;
 }
 
@@ -48,14 +49,19 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 items-center rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
+              "inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
             )}
           >
-            {tab.label}
+            <span>{tab.label}</span>
+            {tab.badge != null && tab.badge > 0 && (
+              <span className="tnum inline-flex h-4 min-w-4 items-center justify-center rounded-chip bg-wait-tint px-1 text-micro font-semibold text-warning">
+                {tab.badge > 99 ? "99+" : tab.badge}
+              </span>
+            )}
           </a>
         ))}
       </nav>
@@ -203,7 +209,7 @@ export function NewChatDialog(p: {
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <MessageSquarePlus size={16} className="shrink-0 text-foreground" aria-hidden="true" />
           <h2 className="truncate text-body font-semibold text-foreground">
-            {t("新建项目对话", "New project chat")}
+            {t("下发新需求", "New request")}
           </h2>
         </div>
       }
@@ -233,10 +239,99 @@ export function NewChatDialog(p: {
           </select>
         </div>
 
+        {canSubmit && (
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label htmlFor="new-chat-prompt" className="block text-caption font-medium text-foreground">
+                {t("目标、交付物与验收条件", "Goal, deliverable & acceptance criteria")}
+              </label>
+              <textarea
+                id="new-chat-prompt"
+                rows={4}
+                autoFocus
+                value={prompt}
+                onChange={(e) => {
+                  setPrompt(e.target.value);
+                  if (submitError) setSubmitError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void submit();
+                  }
+                }}
+                placeholder={t(
+                  "描述要推进的目标、交付物和验收条件…（⌘/Ctrl+Enter 下发）",
+                  "Describe the goal, deliverable, and acceptance criteria… (⌘/Ctrl+Enter to dispatch)",
+                )}
+                className={cx(
+                  "block w-full resize-y rounded-control border border-surface-border bg-surface",
+                  "px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
+                  FOCUS_RING,
+                )}
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="new-chat-delivery" className="block text-caption font-medium text-foreground">
+                {t("投递方式", "Delivery mode")}
+              </label>
+              <select
+                id="new-chat-delivery"
+                data-testid="new-chat-delivery"
+                value={deliveryMode}
+                onChange={(e) => setDeliveryMode(e.target.value as MasterMode)}
+                className={cx(SELECT_CLS, "text-caption")}
+              >
+                {MASTER_MODES.filter((m) => m !== "restart").map((mode) => (
+                  <option key={mode} value={mode}>
+                    {modeText(mode, locale).label} — {modeText(mode, locale).hint}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {submitError && (
+              <p role="alert" className="text-caption text-destructive">
+                {submitError}
+              </p>
+            )}
+            {delivered && (
+              <div data-testid="new-chat-delivered">
+                <NoticeBanner tone="ok" role="status" icon={<CheckCircle2 size={14} aria-hidden="true" />}>
+                  {delivered.woke
+                    ? t("已唤醒主控并带着项目上下文送达。", "Woke Master and delivered with project context.")
+                    : t(
+                        "已带着项目上下文送达，可在项目或对话中跟进。",
+                        "Delivered with project context; track progress in Projects or Chat.",
+                      )}
+                </NoticeBanner>
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className={cx(BTN_SUBTLE, "h-9 bg-inset px-3 shadow-none pointer-coarse:h-11", FOCUS_RING)}
+              >
+                {t("关闭", "Close")}
+              </button>
+              <button
+                type="button"
+                data-testid="new-chat-submit"
+                disabled={busy || prompt.trim() === ""}
+                onClick={() => void submit()}
+                className={cx(BTN_PRIMARY, "h-9 px-4 pointer-coarse:h-11", FOCUS_RING)}
+              >
+                <SendHorizontal size={13} aria-hidden="true" />
+                {busy ? t("下发中…", "Dispatching…") : t("下发需求", "Dispatch")}
+              </button>
+            </div>
+          </div>
+        )}
+
         <section
           aria-label={t("继承的项目策略", "Inherited project policy")}
           data-testid="inherited-policy-card"
-          className="space-y-2 rounded-card border border-surface-border bg-inset p-3.5 text-caption"
+          className="space-y-2 rounded-card border border-surface-border bg-inset p-3 text-caption"
         >
           <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
             <ShieldCheck size={14} className="shrink-0 text-success" aria-hidden="true" />
@@ -283,100 +378,12 @@ export function NewChatDialog(p: {
             <p className="flex items-center gap-1.5 text-micro text-muted-foreground">
               <Lock size={12} aria-hidden="true" />
               {t(
-                "只读模式：可查看策略，不能发起新对话。",
+                "只读模式：可查看策略，不能下发新需求。",
                 "Read-only mode: policy is visible, submission is disabled.",
               )}
             </p>
           )}
         </section>
-
-        {canSubmit && (
-          <div className="space-y-3">
-            <div className="space-y-1">
-              <label htmlFor="new-chat-delivery" className="block text-caption font-medium text-foreground">
-                {t("投递方式", "Delivery mode")}
-              </label>
-              <select
-                id="new-chat-delivery"
-                data-testid="new-chat-delivery"
-                value={deliveryMode}
-                onChange={(e) => setDeliveryMode(e.target.value as MasterMode)}
-                className={cx(SELECT_CLS, "text-caption")}
-              >
-                {MASTER_MODES.filter((m) => m !== "restart").map((mode) => (
-                  <option key={mode} value={mode}>
-                    {modeText(mode, locale).label} — {modeText(mode, locale).hint}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="space-y-1.5">
-              <label htmlFor="new-chat-prompt" className="block text-caption font-medium text-foreground">
-                {t("目标或指令", "Task or message")}
-              </label>
-              <textarea
-                id="new-chat-prompt"
-                rows={4}
-                value={prompt}
-                onChange={(e) => {
-                  setPrompt(e.target.value);
-                  if (submitError) setSubmitError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void submit();
-                  }
-                }}
-                placeholder={t(
-                  "描述要推进的目标、交付物和验收条件…（Ctrl+Enter 发送）",
-                  "Describe the goal, deliverable, and acceptance criteria… (Ctrl+Enter to send)",
-                )}
-                className={cx(
-                  "block w-full resize-y rounded-control border border-surface-border bg-surface",
-                  "px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
-                  FOCUS_RING,
-                )}
-              />
-            </div>
-            {submitError && (
-              <p role="alert" className="text-caption text-destructive">
-                {submitError}
-              </p>
-            )}
-            {delivered && (
-              <div data-testid="new-chat-delivered">
-                <NoticeBanner tone="ok" role="status" icon={<CheckCircle2 size={14} aria-hidden="true" />}>
-                  {delivered.woke
-                    ? t("已唤醒主控并带着项目上下文送达。", "Woke Master and delivered with project context.")
-                    : t(
-                        "已带着项目上下文送达，可在项目或对话中跟进。",
-                        "Delivered with project context; track progress in Projects or Chat.",
-                      )}
-                </NoticeBanner>
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={onClose}
-                className={cx(BTN_SUBTLE, "h-9 bg-inset px-3 shadow-none pointer-coarse:h-11", FOCUS_RING)}
-              >
-                {t("关闭", "Close")}
-              </button>
-              <button
-                type="button"
-                data-testid="new-chat-submit"
-                disabled={busy || prompt.trim() === ""}
-                onClick={() => void submit()}
-                className={cx(BTN_PRIMARY, "h-9 px-4 pointer-coarse:h-11", FOCUS_RING)}
-              >
-                <SendHorizontal size={13} aria-hidden="true" />
-                {busy ? t("发送中…", "Sending…") : t("发起对话", "Start chat")}
-              </button>
-            </div>
-          </div>
-        )}
       </div>
     </Drawer>
   );

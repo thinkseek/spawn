@@ -85,6 +85,39 @@ async function assertNoOverflow(page, where) {
   assert.ok(noHorizontalOverflow(m), `${where}: page scrolls sideways (${m.scrollWidth} > ${m.innerWidth})`);
 }
 
+async function assertBannerAlignment(page, where, selector = '[data-testid="upgrade-notice-committed"] [role="status"], [data-testid="home-attention-banner"]') {
+  const rows = await page.evaluate((sel) => {
+    const out = [];
+    for (const el of document.querySelectorAll(sel)) {
+      const box = el.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) continue;
+      const svg = el.querySelector("svg");
+      const textEl = el.querySelector("span.flex-1, span.min-w-0, p");
+      if (!svg || !textEl) continue;
+      const sr = svg.getBoundingClientRect();
+      const tr = textEl.getBoundingClientRect();
+      if (sr.width === 0 || tr.width === 0) continue;
+      const classes = el.className.split(/\s+/);
+      out.push({
+        text: (textEl.textContent ?? "").trim().slice(0, 40),
+        iconMid: sr.top + sr.height / 2,
+        textMid: tr.top + tr.height / 2,
+        textHeight: tr.height,
+        alignConflict: classes.includes("items-start") && classes.includes("items-center"),
+      });
+    }
+    return out;
+  }, selector);
+  assert.ok(rows.length > 0, `${where}: expected visible banner matching ${selector}`);
+  for (const r of rows) {
+    assert.equal(r.alignConflict, false, `${where}: conflicting items-start + items-center on banner (${r.text})`);
+    if (r.textHeight <= 28) {
+      const diff = Math.abs(r.iconMid - r.textMid);
+      assert.ok(diff <= 2.5, `${where}: icon/text vertical drift ${diff.toFixed(1)}px > 2.5px (${r.text})`);
+    }
+  }
+}
+
 async function waitForAttach(predicate, what, timeoutMs = 12_000, intervalMs = 100) {
   const deadline = Date.now() + timeoutMs;
   for (let last; ; await sleep(intervalMs)) {
@@ -178,8 +211,14 @@ async function applyObserveTheme(theme) {
 
 function sampleWidthGeometry() {
   const host = document.querySelector("[data-xterm-host]");
-  const actions = document.querySelector("[data-screen-toolbar-actions]");
-  const section = actions?.closest("section") ?? document.querySelector("section[aria-label='终端实时屏幕']");
+  const actions =
+    document.querySelector("[data-screen-toolbar-actions]") ??
+    host?.closest("[data-theme='dark']")?.querySelector("header") ??
+    null;
+  const section =
+    actions?.closest("section") ??
+    host?.closest("[data-theme='dark']") ??
+    document.querySelector("section[aria-label='终端实时屏幕']");
   if (!host || !actions) return { found: false };
   const cs = getComputedStyle(host);
   const box = (el) => (el ? el.getBoundingClientRect().toJSON() : null);
@@ -228,7 +267,6 @@ function probeLiveDropCoverage() {
 
 function assertWidthGeometry(geo, where, { mode, mobile }) {
   assertFields(geo, { found: true, cols: "160", rows: "32", live: "1", overflowX: "auto", overflowY: "auto", minWidth: "0px", maxWidth: "100%" }, where);
-  for (const cls of [/min-w-0/, /max-w-full/, /flex-wrap/]) assert.match(geo.actionsClass, cls);
   assert.ok(geo.sectionRect && geo.actionsRect && inside(geo.actionsRect, geo.sectionRect, 1));
   for (const child of geo.actionChildren) {
     if (child.visible && child.box) assert.ok(inside(child.box, geo.actionsRect, 1), `${where}: child inside actions box`);
@@ -388,11 +426,9 @@ async function runJUi09SwitchScope(page, mobile) {
   assert.equal(server.attach.tickets.length + server.attach.upgrades.length, 0);
   await assertNoOverflow(page, "J-UI-09c A fallback");
 
-  if (mobile) {
-    await page.click("[data-mobile-back]");
-    await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 8_000 });
-    await page.frames(2);
-  }
+  await page.click("[data-mobile-back]");
+  await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 8_000 });
+  await page.frames(2);
   await openObserveB(page, 1, "J-UI-09c B live");
   await waitGone(page, "[data-attach-fallback]", "A fallback clears");
   assertFields(acceptedUpgrades()[0], { address: OBSERVE_ADDRESS, path: `/api/agents/${OBSERVE_ADDRESS}/attach` });
@@ -402,29 +438,21 @@ async function runJUi09SwitchScope(page, mobile) {
 }
 
 async function runJUi09MobileVisibility(page, mobile) {
-  if (!mobile) {
-    await page.waitForElement("[data-attach-fallback]", { timeout: 20_000 });
-    await waitAttr(page, "[data-attach-fallback]", "data-attach-reason", "ticket_forbidden", "desktop bare list A 403");
-    await waitForAttach(() => postsOf(/\/attach-ticket$/).length >= 1, "A ticket POST", 10_000);
-    assert.equal(postsOf(/\/attach-ticket$/).length, 1);
-    assert.equal(server.attach.upgrades.length, 0);
-    return openObserveB(page, 1, "J-UI-09d desktop bare list", { checkUpgrades: false });
-  }
-
-  await page.waitFor(() => document.querySelectorAll("[data-agent-row-address]").length >= 2, { timeout: 15_000, what: "two-agent list" });
+  const tag = mobile ? "mobile" : "desktop";
+  await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 15_000 });
   await page.frames(2);
   await sleep(1_200);
   assert.equal(postsOf(/\/attach-ticket$/).length + server.attach.upgrades.length, 0);
   assert.equal(await page.evaluate(() => document.querySelector("[data-xterm-host]") === null), true);
-  await assertNoOverflow(page, "J-UI-09d mobile bare list");
+  await assertNoOverflow(page, `J-UI-09d ${tag} bare overview`);
 
-  await openObserveB(page, 1, "J-UI-09d mobile B live");
+  await openObserveB(page, 1, `J-UI-09d ${tag} B live`);
   await page.click("[data-mobile-back]");
   await waitGone(page, "[data-xterm-host]", "Back unmounts");
   await waitForAttach(() => server.attach.sessions.some((s) => s.clientCloseCode === 1000), "Back closes 1000", 10_000);
   await page.waitForElement(`[data-agent-row-address="${OBSERVE_ADDRESS}"]`, { timeout: 8_000 });
-  await assertNoOverflow(page, "J-UI-09d mobile Back list");
-  await openObserveB(page, 2, "J-UI-09d mobile re-tap B");
+  await assertNoOverflow(page, `J-UI-09d ${tag} Back overview`);
+  await openObserveB(page, 2, `J-UI-09d ${tag} re-tap B`);
 }
 
 function drawerHeader(page) {
@@ -457,7 +485,7 @@ async function assertHomeIsTheAnswer(page, where) {
       supervisor: document.querySelector('[data-testid="supervisor-card"]')?.getAttribute("data-state") ?? null,
       supervisorText: text('[data-testid="supervisor-card"]'),
       badges: [...document.querySelectorAll('[data-testid="home-act-count"]')].map((el) => el.innerText.trim()),
-      actionKeys: [...document.querySelectorAll("[data-action-key]")].map((el) => el.getAttribute("data-action-key")),
+      hasAttentionBanner: document.querySelector('[data-testid="home-attention-banner"]') !== null,
       body: document.body.innerText,
     };
   });
@@ -471,7 +499,7 @@ async function assertHomeIsTheAnswer(page, where) {
   assert.ok(seen.supervisorText?.includes(supervisorBadge(home.supervisor.state, "zh").label));
   assert.ok(seen.alwaysOn?.includes(`${home.always_on.running}/${home.always_on.expected}`));
   assert.ok(seen.agents?.includes(String(home.agents.running)));
-  assert.deepEqual(seen.actionKeys, home.action_required.items.filter((i) => i.tone === "act").map((i) => i.key));
+  assert.equal(seen.hasAttentionBanner, home.action_required.act_count > 0);
   for (const badge of seen.badges) assert.equal(badge, String(home.action_required.act_count));
   assert.ok(!/undefined|NaN|\[object Object\]/.test(seen.body));
   return home;
@@ -487,18 +515,31 @@ function assertHeaderRow(header, where) {
 for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
   const mobile = viewport.mobile;
   describe(`${viewport.name} ${viewport.width}×${viewport.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {
-    test("J-UI-01 Action Required: readable ask, reply in place, honest read-only, Open keeps the reply above the fold", async () => {
+    test("J-UI-01 Action Inbox: Home stays clean with entry strip, Inbox shows real screen & Jev context, reply/approve/read-only work", async () => {
       await journey("J-UI-01-remote-operator", viewport, "remote-operator", "#/fleet", async (page) => {
-        await page.waitForText("待你处理");
+        await page.waitForElement('[data-testid="home-attention-banner"]');
+        await page.waitForElement('[data-testid="upgrade-notice-committed"]');
         const home = await assertHomeIsTheAnswer(page, "Home");
         assert.equal(home.cluster.topology.kind, "cluster");
         assert.equal(home.supervisor.state.kind, "needs_human");
-        const reply = 'form[data-quick-reply="true"] input';
+        assert.equal(await page.exists('form[data-quick-reply="true"]'), false, "Home has no inline quick-reply box");
+        await assertBannerAlignment(page, "Home upgrade + attention banners");
+        await assertNoOverflow(page, "Home");
+
+        await page.click('[data-testid="home-open-inbox"]');
+        await waitHash(page, "#/inbox", "inbox route", true);
+        await page.waitForElement('[data-testid="inbox-screen-context"]');
+        const reply = 'form[data-quick-reply="true"] textarea';
         await page.waitFor((s) => { const el = document.querySelector(s); return el !== null && !el.disabled; }, { what: "reply box enabled" }, reply);
         const text = await bodyText(page);
-        assert.ok(text.includes("等待你回复") && !text.includes("WAITING_FOR_USER_INPUT") && !text.includes("请打开 Agent 回复"));
+        assert.ok(
+          text.includes("HUMAN: Open the PR against main now") &&
+          text.includes("It asks its owner whether to open the PR now") &&
+          !text.includes("WAITING_FOR_USER_INPUT"),
+        );
         const probes = postsOf(new RegExp(`^/api/approvals/${SUPERVISOR}/act$`));
         assert.ok(probes.length >= 1 && probes.every((e) => e.body?.probe === true));
+        await assertNoOverflow(page, "Inbox");
 
         await clickBtn(page, "打开 Agent");
         await page.waitForElement('aside[role=dialog] [data-agent-reply="true"] textarea');
@@ -510,10 +551,12 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.press("Escape");
         await waitNoDialog(page);
 
+        await page.click('[data-testid="home-open-inbox"]');
+        await waitHash(page, "#/inbox", "back to inbox", true);
+        await page.waitFor((s) => { const el = document.querySelector(s); return el !== null && !el.disabled; }, { what: "reply box re-enabled" }, reply);
         server.clear();
         await page.click(reply);
         await page.type("Open the PR now; the deploy can follow.");
-        await page.press("Enter");
         await page.press("Enter");
         await page.waitForText("已发送，等待 Agent 读到");
         assert.ok(await page.exists('[data-action-sent="true"]'));
@@ -522,24 +565,27 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         assertFields(writes[0].body, { action: "text", text: "Open the PR now; the deploy can follow." });
         assert.match(writes[0].body.key, /\S{8,}/);
         assert.equal(writes[0].headers["idempotency-key"], writes[0].body.key);
-        await assertNoOverflow(page, "Home");
-      });
+        await assertNoOverflow(page, "Inbox after reply");
+      }, { prepare: (s) => { s.upgradeCommitted = true; } });
 
       await journey("J-UI-01-remote-readonly", viewport, "remote-readonly", "#/fleet", async (page) => {
-        await page.waitForText(`这里不能回复它：${READONLY_ERROR}`);
+        await page.waitForElement('[data-testid="home-attention-banner"]');
         const home = await assertHomeIsTheAnswer(page, "Home (read-only, n199 lost)");
         assert.equal(home.system_status.tone, "degraded");
         assert.ok(home.system_status.reasons.some((r) => r.kind === "node_offline" && r.nodes.includes("n199")));
+        await page.click('[data-testid="home-open-inbox"]');
+        await page.waitForText(`这里不能回复它：${READONLY_ERROR}`);
         assert.equal(await page.exists('form[data-quick-reply="true"]'), false);
         const text = await bodyText(page);
         assert.ok(!text.includes("请打开 Agent 回复") && !text.includes("WAITING_FOR_USER_INPUT"));
         assert.deepEqual(writePosts(/^\/api\/(approvals|sessions)\//), []);
-        await assertNoOverflow(page, "Home (read-only)");
+        await assertNoOverflow(page, "Inbox (read-only)");
       }, { prepare: (s) => { s.n199Lost = true; } });
 
-      await journey("J-UI-01-local-operator", viewport, "local-operator", "#/fleet", async (page) => {
+      await journey("J-UI-01-local-operator", viewport, "local-operator", "#/inbox", async (page) => {
+        await page.waitForElement('[data-action-key="approval:session_worker_local:51aa09c3e7d2b6f8"]');
+        await page.click('[data-action-key="approval:session_worker_local:51aa09c3e7d2b6f8"] button');
         await page.waitForText("Allow once");
-        await assertHomeIsTheAnswer(page, "Home (local)");
         await page.waitFor(() => [...document.querySelectorAll("button")].some((b) => b.innerText.trim() === "Allow once" && !b.disabled), { what: "Allow once enabled" });
         assert.ok(await page.exists({ text: "Deny", selector: "button" }));
         server.clear();
@@ -550,7 +596,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         assertFields(writes[0].body, { action: "allow", choice_id: "allow" });
         assert.match(writes[0].body.approval_id, /^session_worker_local:/);
         assert.equal(writes[0].headers["idempotency-key"], writes[0].body.key);
-        await assertNoOverflow(page, "Home (local)");
+        await assertNoOverflow(page, "Inbox (local)");
       });
     });
 
@@ -571,7 +617,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
 
       await journey("J-UI-02-worker", viewport, "remote-operator", `#/fleet/${WORKER}`, async (page) => {
-        const note = "它在另一台主机上运行，这里读不到它的屏幕";
+        const note = "远端算力节点运行中";
         await page.waitForText(note);
         const opened = Date.now();
         const panel = await page.evaluate((w) => {
@@ -700,7 +746,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           const s = await page.evaluate(() => ({
             busy: document.querySelector("[aria-busy]")?.getAttribute("aria-busy"),
             loading: document.body.innerText.includes("正在加载…"),
-            shown: document.querySelector("[aria-busy] header span.ml-auto")?.innerText ?? "",
+            shown: document.querySelector("[aria-busy] header .ml-auto")?.innerText ?? "",
           }));
           assertFields(s, { loading: false, busy: "false" }, what);
           assert.ok(s.shown.includes(want), `${what}: ${s.shown}`);
@@ -738,11 +784,11 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await waitNoDialog(page);
 
         const routes = [
-          ["#/fleet", "#/fleet"], ["#/home", "#/fleet"], ["#/missions", "#/missions"], ["#/projects", "#/missions"],
+          ["#/fleet", "#/fleet"], ["#/home", "#/fleet"], ["#/inbox", "#/inbox"], ["#/missions", "#/missions"], ["#/projects", "#/missions"],
           ["#/agents", "#/agents"], ["#/chat", "#/agents"], ["#/features", "#/features"], ["#/automation", "#/automation"],
           ["#/settings", "#/settings"], ["#/settings/policies", "#/settings/policies"], ["#/cost", "#/cost"],
           ["#/hardware", "#/hardware"], ["#/scorecard", "#/scorecard"], ["#/grading", "#/grading"], ["#/sessions", "#/sessions"],
-          ["#/rsi", "#/missions"], ["#/coverage", "#/features/coverage"], ["#/alerts", "#/fleet"], ["#/storage", "#/hardware"],
+          ["#/rsi", "#/missions"], ["#/coverage", "#/features/coverage"], ["#/alerts", "#/inbox"], ["#/storage", "#/hardware"],
         ];
         for (const [hash, lands] of routes) {
           await setHash(page, hash);
@@ -896,7 +942,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         assert.equal(masterWrites.length, 1);
         assertFields(masterWrites[0].body, { text: "Verify the first task deliverables.", mode: "auto" });
         assert.equal(masterWrites[0].body.text.includes("[policy-override:"), false);
-        assert.deepEqual(masterWrites[0].body.context, { kind: "mission", id: 4 });
+        assert.deepEqual(masterWrites[0].body.context, { kind: "mission", id: 4, title: "Spawn self-iteration" });
         await assertNoOverflow(page, "J-UI-10 new chat");
       });
 

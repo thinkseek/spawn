@@ -309,8 +309,9 @@ export class Page {
   async press(key) {
     const known = KEYS[key] ?? { code: key, keyCode: key.toUpperCase().charCodeAt(0) };
     const base = { key, code: known.code, windowsVirtualKeyCode: known.keyCode, nativeVirtualKeyCode: known.keyCode };
-    await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(known.text ? { text: known.text } : {}) });
+    await this.send("Input.dispatchKeyEvent", { type: known.text ? "keyDown" : "rawKeyDown", ...base, ...(known.text ? { text: known.text } : {}) });
     await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    if (key === "Escape") await this.send("Page.bringToFront");
   }
 
   async screenshot(path) {

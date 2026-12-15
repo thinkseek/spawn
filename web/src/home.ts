@@ -131,6 +131,7 @@ export function conflictText(conflicts: number, earlier = 0, locale: Locale = "e
 const TASK_LABEL_ZH: Record<string, string> = {
   "waiting for its worker": "等待执行者",
   "in work": "执行中",
+  in_progress: "进行中",
   "sent back": "已打回",
   gating: "门禁中",
   "in review": "评审中",

@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Code-health watch (#380), script risk observability (#386), Rust ratchets and unused Cargo dep checker."""
-import argparse, ast, json, os, re, subprocess, sys, tomllib
+from __future__ import annotations
+
+import argparse, ast, json, os, re, subprocess, sys
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None  # type: ignore[assignment]
 
 WATCH_PREFIX = ("crates/", "scripts/", "deploy/", "web/src/")
 WATCH_EXT = (".rs", ".sql", ".sh", ".py", ".ts", ".tsx")
@@ -135,8 +142,51 @@ def rust_adt(masked: str) -> dict[str, int]:
     return out
 
 
+def _strip_toml_comment(line: str) -> str:
+    """Strip an unquoted `#` comment from one TOML line."""
+    quote, esc = "", False
+    for i, ch in enumerate(line):
+        if quote:
+            if quote == '"' and not esc and ch == "\\": esc = True; continue
+            if ch == quote and not esc: quote = ""
+            esc = False
+        elif ch in ('"', "'"): quote = ch
+        elif ch == "#": return line[:i]
+    return line
+
+
+def _cargo_deps_fallback(src: str) -> list[str]:
+    """Minimal stdlib TOML parser for [dependencies] and [target.*.dependencies] on Python < 3.11."""
+    deps: set[str] = set()
+    in_deps, depth = False, 0
+    for raw in src.splitlines():
+        line = _strip_toml_comment(raw).strip()
+        if not line: continue
+        if depth == 0 and line.startswith("[") and not line.startswith("[[") and line.endswith("]"):
+            hdr = line[1:-1].strip()
+            in_deps = hdr == "dependencies" or (hdr.startswith("target.") and hdr.endswith(".dependencies"))
+            continue
+        if in_deps and depth == 0 and "=" in line:
+            lhs = line.split("=", 1)[0].strip()
+            head = lhs.split(".", 1)[0].strip()
+            if len(head) >= 2 and head[0] == head[-1] and head[0] in ('"', "'"): head = head[1:-1]
+            if head: deps.add(head)
+        quote, esc = "", False
+        for ch in line:
+            if quote:
+                if quote == '"' and not esc and ch == "\\": esc = True; continue
+                if ch == quote and not esc: quote = ""
+                esc = False
+            elif ch in ('"', "'"): quote = ch
+            elif ch in "{[": depth += 1
+            elif ch in "}]": depth = max(0, depth - 1)
+    return sorted(deps)
+
+
 def cargo_deps(src: str) -> list[str]:
     """Return sorted unique [dependencies] and [target.*.dependencies] keys from Cargo.toml."""
+    if tomllib is None:
+        return _cargo_deps_fallback(src)
     data = tomllib.loads(src)
     deps = set(data["dependencies"]) if isinstance(data.get("dependencies"), dict) else set()
     targets = data.get("target")

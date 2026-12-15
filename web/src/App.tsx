@@ -110,6 +110,7 @@ import { transportHealth, type LiveStatus } from "./stream";
 import { Loading, Skeleton } from "./components/ui/skeleton";
 import { useLatestRef, useMountedRef } from "./hooks/useCommon";
 import { useStableCallback } from "./hooks/useStableCallback";
+import { useGlobalTheme } from "./theme";
 
 // Only FleetView stays in the entry chunk; secondary views code-split on demand.
 const lazyOf = <M, C extends ComponentType<any>>(load: () => Promise<M>, pick: (m: M) => C) =>
@@ -123,6 +124,7 @@ const LOADERS = {
   features: () => import("./components/features/FeatureMapView"),
   grading: () => import("./components/grading/GradingView"),
   hardware: () => import("./components/hardware/HardwareView"),
+  inbox: () => import("./components/inbox/InboxView"),
   master: () => import("./components/MasterDrawer"),
   missions: () => import("./components/missions/MissionsView"),
   scorecard: () => import("./components/scorecard/ScorecardView"),
@@ -151,6 +153,7 @@ const DeviceAuthModal = lazyOf(LOADERS.devices, (m) => m.DeviceAuthModal);
 const FeatureMapView = lazyOf(LOADERS.features, (m) => m.FeatureMapView);
 const GradingView = lazyOf(LOADERS.grading, (m) => m.GradingView);
 const HardwareView = lazyOf(LOADERS.hardware, (m) => m.HardwareView);
+const InboxView = lazyOf(LOADERS.inbox, (m) => m.InboxView);
 const MasterDrawer = lazyOf(LOADERS.master, (m) => m.MasterDrawer);
 const MissionsView = lazyOf(LOADERS.missions, (m) => m.MissionsView);
 const ScorecardView = lazyOf(LOADERS.scorecard, (m) => m.ScorecardView);
@@ -204,6 +207,12 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
         warmBootRead("/api/fleet", fetchFleet, signal);
         warmBootRead("/api/attention", fetchAttention, signal);
       }
+      return;
+    case "inbox":
+      warmBootRead(HOME_URL, (s) => readApi(HOME_URL, s, normalizeHome), signal);
+      warmBootRead("/api/fleet", fetchFleet, signal);
+      warmBootRead("/api/attention", fetchAttention, signal);
+      warmBootRead("/api/missions", fetchMissions, signal);
       return;
     case "features":
       void LOADERS.features()
@@ -290,6 +299,7 @@ function LazyDrawer(p: {
 }
 
 export default function App() {
+  useGlobalTheme();
   const { t } = useLocale();
   const [auth, setAuth] = useState<AuthGateState>({ kind: "checking" });
   const [probeSeq, setProbeSeq] = useState(0);
@@ -662,13 +672,13 @@ function DashboardShell(p: {
     initial: peekOverview,
     enabled: view === "sessions",
   });
-  const home = useHomePoll(view === "fleet" ? 5_000 : 15_000);
+  const home = useHomePoll(view === "fleet" || view === "inbox" ? 5_000 : 15_000);
   const boardShown = view === "agents" || view === "show" || (view === "fleet" && route.detail !== null);
-  const fleetPoll = useStorePoll("fleet", fetchFleet, boardShown ? 3_000 : 15_000, {
+  const fleetPoll = useStorePoll("fleet", fetchFleet, boardShown || view === "inbox" ? 3_000 : 15_000, {
     live: ["fleet"],
     checked: true,
     initial: peekFleet,
-    enabled: boardShown || view === "scorecard",
+    enabled: boardShown || view === "scorecard" || view === "inbox",
   });
   const attention = useStorePoll("attention", fetchAttention, 3_000, {
     live: ["attention"],
@@ -832,7 +842,7 @@ function DashboardShell(p: {
     [navigateRoute, routeContext],
   );
 
-  const fullMissionsView = view === "missions" || view === "automation";
+  const fullMissionsView = view === "missions" || view === "automation" || view === "inbox";
   const missionsInitial = useCallback(
     () => (fullMissionsView ? (peekMissions() ?? peekMissionsSummary()) : (peekMissionsSummary() ?? peekMissions())),
     [fullMissionsView],
@@ -870,7 +880,7 @@ function DashboardShell(p: {
     const to = actionDestination(item);
     return {
       title: subjectWords(item, locale, Date.now()).title,
-      href: to?.kind === "hash" ? to.href : hashFor({ view: "fleet", detail: to?.sessionId ?? null }),
+      href: to?.kind === "hash" ? to.href : hashFor({ view: "inbox", detail: item.key }),
     };
   });
 
@@ -888,12 +898,21 @@ function DashboardShell(p: {
     },
     [go],
   );
+  const selectTaskInProjects = useCallback(
+    (missionId: number, taskId: number) => {
+      setActiveProjectId(missionId);
+      go("missions", null, { missionId, taskId });
+    },
+    [go],
+  );
   const showAgents = useCallback(() => go("agents"), [go]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
   const showHardware = useCallback((node?: string | null) => go("hardware", node ?? null), [go]);
   const backToSwarmOverview = useCallback(() => go("agents", null), [go]);
   const setCoverage = useCallback((open: boolean) => go("features", open ? "coverage" : null, projectCtx), [projectCtx, go]);
   const selectFleetAgent = useCallback((agent: string | null) => go("fleet", agent), [go]);
+  const openInbox = useCallback((itemKey?: string | null) => go("inbox", itemKey ?? null), [go]);
+  const backToHome = useCallback(() => go("fleet", null), [go]);
 
   useEffect(() => {
     const syncFromLocation = (updateState: boolean) => {
@@ -983,11 +1002,20 @@ function DashboardShell(p: {
     readOnly: isReadOnly,
     onSignOut: canSignOut ? handleSidebarSignOut : undefined,
   };
-  const makeTab = (id: string, zh: string, en: string, target: Route, active: boolean, ctx?: Partial<RouteContext>) => ({
+  const makeTab = (
+    id: string,
+    zh: string,
+    en: string,
+    target: Route,
+    active: boolean,
+    ctx?: Partial<RouteContext>,
+    badge?: number | null,
+  ) => ({
     id,
     label: t(zh, en),
     href: ctx ? withRouteContext(hashFor(target), ctx) : hashFor(target),
     active,
+    badge,
     onSelect: () => navigateRoute(target, ctx),
   });
   const newChatBtn = (testId: string, zh: string, en: string, cls: string, missionId: number | null) =>
@@ -1004,7 +1032,15 @@ function DashboardShell(p: {
     );
   const primaryEntry = primaryEntryOf(view);
   const subnavConfig =
-    primaryEntry === "projects"
+    primaryEntry === "home"
+      ? {
+          label: t("首页分区", "Home sections"),
+          tabs: [
+            makeTab("fleet", "系统总览", "Overview", { view: "fleet", detail: null }, view === "fleet"),
+            makeTab("inbox", "待处理中心", "Action Inbox", { view: "inbox", detail: null }, view === "inbox", undefined, humanCount.count),
+          ],
+        }
+      : primaryEntry === "projects"
       ? {
           label: t("项目分区", "Project sections"),
           tabs: [
@@ -1013,8 +1049,8 @@ function DashboardShell(p: {
           ],
           trailing: newChatBtn(
             "projects-new-chat",
-            "项目对话",
-            "Project chat",
+            "下需求",
+            "New request",
             cx(BTN_SUBTLE, "gap-1.5 bg-inset text-foreground"),
             activeProjectId,
           ),
@@ -1086,7 +1122,7 @@ function DashboardShell(p: {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ServerStallBanner />
         {subnavConfig && <WorkspaceSubnav {...subnavConfig} />}
-        {view !== "missions" && view !== "fleet" && (
+        {view !== "missions" && view !== "fleet" && view !== "inbox" && (
           <ProjectContextBar
             context={routeContext}
             missions={missions.data?.missions ?? []}
@@ -1101,6 +1137,9 @@ function DashboardShell(p: {
             readOnly={isReadOnly}
             onShowMissions={showMissions}
             onOpenMission={selectMissionInProjects}
+            onOpenTask={selectTaskInProjects}
+            onOpenNewTask={isReadOnly ? undefined : openNewChat}
+            onOpenInbox={openInbox}
             onShowAgents={showAgents}
             onOpenMaster={isReadOnly ? undefined : openMaster}
             onShowHardware={showHardware}
@@ -1111,7 +1150,25 @@ function DashboardShell(p: {
         ) : (
           <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
             <Suspense fallback={<PageFrame title={navLabel(view, locale)} />}>
-              {view === "agents" ? (
+              {view === "inbox" ? (
+                <InboxView
+                  items={home.data?.action_required.items ?? []}
+                  agents={home.data?.agents.items ?? []}
+                  actCount={home.data?.action_required.act_count ?? 0}
+                  error={home.error}
+                  home={home.data}
+                  fleet={fleet}
+                  missions={missions}
+                  readOnly={isReadOnly}
+                  selectedKey={route.detail}
+                  onSelectKey={openInbox}
+                  onOpenAgent={selectFleetAgent}
+                  onOpenTimeline={selectSession}
+                  onOpenMission={selectMissionInProjects}
+                  onOpenTask={selectTaskInProjects}
+                  onBackToHome={backToHome}
+                />
+              ) : view === "agents" ? (
                 <AgentsConsoleView
                   role={tokenRole}
                   onSelectAddress={selectAgentAddress}

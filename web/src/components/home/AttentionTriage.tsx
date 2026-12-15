@@ -287,7 +287,7 @@ export function UndoToast({ triage }: { triage: AttentionTriage }) {
       data-undo-toast={token ? token.actionId : "error"}
       className={cx(
         "fixed bottom-4 left-1/2 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2",
-        "items-center gap-3 rounded-card bg-surface px-3 py-2 text-caption text-foreground shadow-pop ring-1 ring-surface-border",
+        "items-center gap-3 rounded-card bg-surface px-3 py-2 text-caption text-foreground shadow-overlay ring-1 ring-surface-border",
       )}
     >
       {token ? (

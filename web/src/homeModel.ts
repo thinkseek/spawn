@@ -618,7 +618,7 @@ export function reasonWords(
       const list = reason.alerts.map((a) => alertTitle({ kind: a.kind, subject: a.subject }, null, locale));
       return {
         text: t(`基础设施告警：${names(list, "zh", 2)}`, `Outage: ${names(list, "en", 2)}`),
-        href: "#action-required",
+        href: "#/inbox",
       };
     }
     case "node_offline":
@@ -664,7 +664,7 @@ export function reasonWords(
     case "human_action_needed":
       return {
         text: t(`${reason.count} 项待你处理`, `${reason.count} to act on`),
-        href: "#action-required",
+        href: "#/inbox",
       };
     case "low_memory":
       return {

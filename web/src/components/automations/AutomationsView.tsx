@@ -1,3 +1,11 @@
+import {
+  Activity,
+  CalendarClock,
+  CircleAlert,
+  CircleDollarSign,
+  History,
+  PackageCheck,
+} from "lucide-react";
 import { useState } from "react";
 
 import {
@@ -5,7 +13,10 @@ import {
   formatUsdMicros,
   isDraftAwaitingPublishDecision,
   type AutomationItem,
+  type AutomationState,
   type AutomationsBoard,
+  type OutboundState,
+  type TimelineRunItem,
 } from "../../automations";
 import {
   approveAutomationPublish,
@@ -14,25 +25,60 @@ import {
   postAutomationAct,
 } from "../../api";
 import { useStorePoll } from "../../storePoll";
-import { NoticeBanner, useLocale } from "../ui";
-import { Badge, type BadgeTone } from "../ui/badge";
-import { Button } from "../ui/button";
-import { Card } from "../ui/card";
+import { Badge, Button, type BadgeTone } from "../aui/kit";
+import { Card, CardHeader, NoticeBanner, StatTile, tr, useLocale, type Locale } from "../ui";
 
 export function warmAutomations(): Promise<AutomationsBoard> {
   return fetchAutomations(new AbortController().signal);
 }
 
-const STATE_TONE: Record<string, BadgeTone> = {
+const STATE_TONE: Record<AutomationState["kind"], BadgeTone> = {
   active: "success",
   paused: "warning",
+  completed: "neutral",
   auth_revoked: "danger",
   cancelled: "danger",
   stopped: "danger",
 };
 
+const STATE_LABEL: Record<AutomationState["kind"], [string, string]> = {
+  active: ["运行中", "active"],
+  paused: ["已暂停", "paused"],
+  completed: ["已完成", "completed"],
+  stopped: ["已停止", "stopped"],
+  cancelled: ["已取消", "cancelled"],
+  auth_revoked: ["授权已撤销", "auth revoked"],
+};
+
+const RUN_STATUS_LABEL: Record<TimelineRunItem["status"], [string, string]> = {
+  queued: ["排队中", "queued"],
+  running: ["执行中", "running"],
+  completed: ["已完成", "completed"],
+  failed: ["失败", "failed"],
+  cancelled: ["已取消", "cancelled"],
+  blocked: ["受阻", "blocked"],
+};
+
+const OUTBOUND_LABEL: Record<OutboundState["kind"], [string, string]> = {
+  not_required: ["无需外发", "no outbound"],
+  draft_ready: ["草稿就绪", "draft ready"],
+  pending_publish: ["待发布", "pending publish"],
+  outcome_unknown: ["结果待确认", "outcome unknown"],
+  verified_published: ["已验证发布", "published"],
+  publish_blocked: ["发布受阻", "publish blocked"],
+};
+
+function labelOf<K extends string>(
+  table: Record<K, [string, string]>,
+  key: string,
+  locale: Locale,
+): string {
+  const pair = table[key as K];
+  return pair ? tr(locale, pair[0], pair[1]) : key;
+}
+
 export function AutomationsView({ canMutate }: { canMutate: boolean }) {
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [busyRunId, setBusyRunId] = useState<number | null>(null);
@@ -72,39 +118,59 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
 
   const data = board.data;
   const stats = data
-    ? [
-        [t("总执行", "Total runs"), data.summary.total_runs],
-        [t("总费用", "Total cost"), formatUsdMicros(data.summary.total_cost_usd_micros)],
-        [t("交付成果", "Deliverables"), data.summary.deliverables.length],
-        [t("需要决定", "Needs decision"), data.summary.decisions_needed.length],
-      ]
+    ? ([
+        [t("总执行", "Total runs"), data.summary.total_runs, <Activity size={12} aria-hidden="true" />],
+        [
+          t("总费用", "Total cost"),
+          formatUsdMicros(data.summary.total_cost_usd_micros),
+          <CircleDollarSign size={12} aria-hidden="true" />,
+        ],
+        [
+          t("交付成果", "Deliverables"),
+          data.summary.deliverables.length,
+          <PackageCheck size={12} aria-hidden="true" />,
+        ],
+        [
+          t("需要决定", "Needs decision"),
+          data.summary.decisions_needed.length,
+          <CircleAlert size={12} aria-hidden="true" />,
+        ],
+      ] as const)
     : [];
 
   return (
-    <section className="space-y-4" aria-label={t("自动化与定时运行", "Automations & Schedules")}>
+    <section
+      className="flex flex-col gap-5"
+      aria-label={t("自动化与定时运行", "Automations & Schedules")}
+    >
       {actError && <NoticeBanner tone="fail">{actError}</NoticeBanner>}
 
       {stats.length > 0 && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {stats.map(([label, val]) => (
-            <Card key={String(label)} className="p-3">
-              <div className="text-micro text-muted-foreground">{label}</div>
-              <div className="text-heading font-semibold">{val}</div>
-            </Card>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 [&>*]:min-w-0">
+          {stats.map(([label, val, icon]) => (
+            <StatTile key={label} icon={icon} label={label} value={val} />
           ))}
         </div>
       )}
 
-      <Card className="space-y-3 p-4">
-        <h2 className="text-body font-semibold">
-          {t("计划、事件与长期任务", "Schedules, Events & Long-Running Goals")}
-        </h2>
+      <Card>
+        <CardHeader
+          icon={<CalendarClock size={14} />}
+          title={t("计划、事件与长期任务", "Schedules, Events & Long-Running Goals")}
+          meta={
+            data && (
+              <span className="tnum text-caption text-faint-foreground">
+                {t(`共 ${data.automations.length} 项`, `${data.automations.length} total`)}
+              </span>
+            )
+          }
+        />
         {!data || data.automations.length === 0 ? (
-          <p className="text-caption text-muted-foreground">
+          <p className="px-4 py-4 text-caption text-muted-foreground">
             {t("暂无已配置的自动化任务。", "No automations configured yet.")}
           </p>
         ) : (
-          <div className="divide-y divide-border">
+          <div className="divide-y divide-surface-border">
             {data.automations.map((item: AutomationItem) => {
               const kind = item.state.kind;
               const actions: ReadonlyArray<
@@ -120,23 +186,25 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                   : []),
               ];
               return (
-                <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
-                  <div className="space-y-1">
+                <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-foreground">{item.name}</span>
-                      <Badge tone={STATE_TONE[kind] ?? "neutral"}>{kind}</Badge>
+                      <Badge tone={STATE_TONE[kind] ?? "neutral"}>
+                        {labelOf(STATE_LABEL, kind, locale)}
+                      </Badge>
                       <Badge tone="neutral">
                         {item.paid_auth.kind === "subscription_only"
                           ? t("仅订阅", "subscription-only")
-                          : `paid <= ${formatUsdMicros(item.paid_auth.max_usd_micros)}`}
+                          : `${t("付费上限", "paid")} <= ${formatUsdMicros(item.paid_auth.max_usd_micros)}`}
                       </Badge>
                       <Badge tone="neutral">
                         {item.outbound_auth.kind === "draft_only"
                           ? t("仅草稿", "draft-only")
-                          : `publish:${item.outbound_auth.channel}`}
+                          : `${t("可发布", "publish")}:${item.outbound_auth.channel}`}
                       </Badge>
                     </div>
-                    <div className="text-caption text-muted-foreground">
+                    <div className="tnum text-caption text-muted-foreground">
                       #{item.id} · mission #{item.mission_id} · {describeTrigger(item.trigger_spec)} ·{" "}
                       {t("轮次", "rounds")} {item.rounds_completed} ·{" "}
                       {formatUsdMicros(item.spent_usd_micros)}
@@ -165,13 +233,21 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
       </Card>
 
       {data && data.summary.decisions_needed.length > 0 && (
-        <Card className="space-y-2 p-4">
-          <h2 className="text-body font-semibold">{t("需要决定的事项", "Decisions Needed")}</h2>
-          <ul className="space-y-1.5 text-caption">
+        <Card>
+          <CardHeader
+            icon={<CircleAlert size={14} />}
+            title={t("需要决定的事项", "Decisions Needed")}
+            meta={
+              <span className="tnum text-caption text-faint-foreground">
+                {data.summary.decisions_needed.length}
+              </span>
+            }
+          />
+          <ul className="divide-y divide-surface-border text-caption">
             {data.summary.decisions_needed.map((item, idx) => (
               <li
                 key={`${item.automation_id}-${item.run_id ?? idx}`}
-                className="flex flex-wrap items-center justify-between gap-2"
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
               >
                 <div className="flex min-w-0 items-start gap-2">
                   <Badge tone="warning">{item.category}</Badge>
@@ -197,19 +273,25 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
       )}
 
       {data && (
-        <Card className="space-y-2 p-4">
-          <h2 className="text-body font-semibold">
-            {t("执行时间线与成果", "Execution Timeline & Deliverables")}
-          </h2>
+        <Card>
+          <CardHeader
+            icon={<History size={14} />}
+            title={t("执行时间线与成果", "Execution Timeline & Deliverables")}
+            meta={
+              <span className="tnum text-caption text-faint-foreground">
+                {t(`${data.timeline.length} 条记录`, `${data.timeline.length} run${data.timeline.length === 1 ? "" : "s"}`)}
+              </span>
+            }
+          />
           {data.timeline.length === 0 ? (
-            <p className="text-caption text-muted-foreground">
+            <p className="px-4 py-4 text-caption text-muted-foreground">
               {t("尚无执行记录。", "No executions recorded yet.")}
             </p>
           ) : (
-            <div className="divide-y divide-border text-caption">
+            <div className="divide-y divide-surface-border text-caption">
               {data.timeline.map((run) => (
-                <div key={run.run_id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                  <div>
+                <div key={run.run_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                  <div className="min-w-0 flex-1">
                     <span className="font-medium text-foreground">{run.automation_name}</span>{" "}
                     <span className="text-muted-foreground">
                       ({run.slot_label ?? run.dedup_key})
@@ -223,20 +305,22 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge
                       tone={
                         run.status === "completed"
                           ? "success"
                           : run.status === "blocked"
                             ? "warning"
-                            : "neutral"
+                            : run.status === "failed"
+                              ? "danger"
+                              : "neutral"
                       }
                     >
-                      {run.status}
+                      {labelOf(RUN_STATUS_LABEL, run.status, locale)}
                     </Badge>
-                    <Badge tone="neutral">{run.outbound_state.kind}</Badge>
-                    <span className="font-mono">{formatUsdMicros(run.cost_usd_micros)}</span>
+                    <Badge tone="neutral">{labelOf(OUTBOUND_LABEL, run.outbound_state.kind, locale)}</Badge>
+                    <span className="tnum font-mono">{formatUsdMicros(run.cost_usd_micros)}</span>
                   </div>
                 </div>
               ))}

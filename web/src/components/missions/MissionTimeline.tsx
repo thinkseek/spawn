@@ -59,7 +59,7 @@ import {
   type VerdictMark,
 } from "../../missionTimeline";
 import type { SourceHold } from "../../attention";
-import { formatTaskGrading, type Mission } from "../../missions";
+import { formatTaskGrading, isReviewable, type Mission } from "../../missions";
 import { SECTION_LABEL, groupTasks, missionClass, taskTitle, type TaskSection } from "../../ordering";
 import { TODAY_MS } from "../../home";
 import { LINEAR, foldIdleSteady } from "../../timeFold";
@@ -139,6 +139,7 @@ const SECTION_ZH: Record<TaskSection, string> = {
 const STATE_FILTER_ZH: Record<(typeof STATE_FILTERS)[number]["id"], string> = {
   all: "全部",
   open: "进行中",
+  review: "待验收",
   landed: "已合入",
   "sent-back": "已退回",
   cancelled: "已取消",
@@ -475,7 +476,17 @@ export function MissionTimeline(p: {
               value={stateFilter}
               onChange={setStateFilter}
               itemClassName="max-w-56 truncate"
-              options={STATE_FILTERS.map((e) => ({ id: e.id, label: locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label }))}
+              options={STATE_FILTERS.map((e) => {
+                const base = locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label;
+                if (e.id !== "review") return { id: e.id, label: base };
+                const reviewCount = timeline.lanes
+                  .filter((l) => missionFilter === null || l.mission.id === missionFilter)
+                  .reduce((n, l) => n + l.bars.filter((b) => isReviewable(b.task)).length, 0);
+                return {
+                  id: e.id,
+                  label: reviewCount > 0 ? `${base} ${reviewCount}` : base,
+                };
+              })}
             />
             <div className="ml-auto flex items-center gap-1">
               <IconButton

@@ -1000,7 +1000,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         </NoticeBanner>
       )}
       {p.summonError && (
-        <NoticeBanner tone="fail" role="alert" className="flex items-center justify-between gap-2">
+        <NoticeBanner tone="fail" role="alert" align="center" className="justify-between">
           <span>
             {t(
               `唤醒节点 ${p.summonError.node} 失败：${p.summonError.message}`,

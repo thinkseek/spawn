@@ -19,7 +19,13 @@ run_check() {
   OUT=$("$PYTHON" -I "$CHECKER" --root "$1" 2>&1) || RC=$?
 }
 hash_of() { sha256sum -- "$1" | awk '{print $1}'; }
-zero_hash() { sed -i "\#$2#s#^[0-9a-fA-F]\{64\}#$ZERO64#" "$1"; }
+py_edit() {
+  "$PYTHON" -I -c "import re, sys; p = sys.argv[1]; s = open(p, encoding='utf-8').read(); $2
+open(p, 'w', encoding='utf-8').write(s)" "$1"
+}
+zero_hash() {
+  py_edit "$1" "s = re.sub(r'^[0-9a-fA-F]{64}(?=.*' + r'''$2''' + r')', '$ZERO64', s, flags=re.M)"
+}
 edit_reg() {
   "$PYTHON" -I -c "import json, sys; p = sys.argv[1]; r = json.load(open(p, encoding='utf-8')); $2
 open(p, 'w', encoding='utf-8').write(json.dumps(r, indent=2) + '\n')" "$1"
@@ -146,13 +152,13 @@ check_case "T13 duplicate feature id" 1 "duplicate feature id" "dup-id"
 run_check "$TMP_BASE/does-not-exist-xyz"; assert_eq "T14 missing --root exits rc2" "$RC" 2
 
 # T15-T19: fail-closed zero checksum sections
-FIX=$(new_fixture); sed -i -E 's/^([0-9a-fA-F]{64}[[:space:]]+)/  \1/' "$FIX/deploy/systemd/README.md"
+FIX=$(new_fixture); py_edit "$FIX/deploy/systemd/README.md" "s = re.sub(r'^([0-9a-fA-F]{64}\s+)', r'  \1', s, flags=re.M)"
 check_case "T15 indented systemd checksums" 1 "deploy/systemd/README.md" "at least one sha256sum"
-FIX=$(new_fixture); sed -i -E '/^[0-9a-fA-F]{64}[[:space:]]/d' "$FIX/deploy/systemd/README.md"
+FIX=$(new_fixture); py_edit "$FIX/deploy/systemd/README.md" "s = re.sub(r'^[0-9a-fA-F]{64}\s+.*\n?', '', s, flags=re.M)"
 check_case "T16 emptied systemd checksums" 1 "at least one sha256sum"
 FIX=$(new_fixture); : >"$FIX/crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256"
 check_case "T17 emptied IPC MANIFEST" 1 "MANIFEST.sha256" "at least one sha256 entry"
-FIX=$(new_fixture); sed -i 's#src/components/ui/affectui\.sha256#src/components/ui/affectui-manifest.txt#g' "$FIX/web/THIRD_PARTY_NOTICES.md"
+FIX=$(new_fixture); py_edit "$FIX/web/THIRD_PARTY_NOTICES.md" "s = s.replace('src/components/ui/affectui.sha256', 'src/components/ui/affectui-manifest.txt')"
 check_case "T18 missing affectui.sha256 ref" 1 "*.sha256" "THIRD_PARTY_NOTICES.md"
 FIX=$(new_fixture); : >"$FIX/web/src/components/ui/affectui.sha256"
 check_case "T19 empty affectui.sha256" 1 "affectui.sha256" "contains zero sha256 entries"
@@ -289,21 +295,20 @@ FIX=$(new_ssot_fixture); check_case "T36 full SSOT + auto-gates fixture passes" 
 FIX=$(new_ssot_fixture); rm "$FIX/AGENTS.md"
 edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].remove("AGENTS.md")'
 check_case "T37 missing AGENTS.md fails closed" 1 "AGENTS.md is missing"
-FIX=$(new_ssot_fixture); sed -i '/SPAWN-MANUAL\.tree\.md/d' "$FIX/README.md"
+FIX=$(new_ssot_fixture); py_edit "$FIX/README.md" "s = ''.join(l for l in s.splitlines(True) if 'SPAWN-MANUAL.tree.md' not in l)"
 check_case "T38 README missing SSOT link fails" 1 "README.md must link to docs/SPAWN-MANUAL.tree.md"
 FIX=$(new_ssot_fixture); printf '# Rogue\n' >"$FIX/docs/rogue.md"
 edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("docs/rogue.md")'
 check_case "T39 unlisted rogue docs/*.md fails manifest guard" 1 "unlisted docs/*.md" "docs/rogue.md"
 FIX=$(new_ssot_fixture)
-# shellcheck disable=SC2016
-sed -i 's#`docs/storage\.md`#`docs/storage.md`\n│       └── `docs/ghost.md`#' "$FIX/docs/SPAWN-MANUAL.tree.md"
+py_edit "$FIX/docs/SPAWN-MANUAL.tree.md" "s = s.replace('\`docs/storage.md\`', '\`docs/storage.md\`\n│       └── \`docs/ghost.md\`', 1)"
 check_case "T40 manifest declaring missing doc fails" 1 "Allowed_Docs_Manifest declares missing file" "docs/ghost.md"
 FIX=$(new_ssot_fixture); printf 'export type NavView = "fleet" | "agents" | "settings" | "unlisted";\n' >"$FIX/web/src/navigation.ts"
 check_case "T41 undocumented web route fails parity" 1 "missing canonical web route" "#/unlisted"
 FIX=$(new_ssot_fixture); printf 'export const dead = 1;\n' >"$FIX/web/src/components/agents/AgentDiscoverySidebar.tsx"
 edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("web/src/components/agents/AgentDiscoverySidebar.tsx")'
 check_case "T42 banned legacy tombstone reappearing fails" 1 "banned legacy tombstone file reappeared" "AgentDiscoverySidebar.tsx"
-FIX=$(new_ssot_fixture); sed -i '/guardian\/ensure/d' "$FIX/docs/api.md"
+FIX=$(new_ssot_fixture); py_edit "$FIX/docs/api.md" "s = ''.join(l for l in s.splitlines(True) if 'guardian/ensure' not in l)"
 check_case "T43 undocumented HTTP ROUTE fails parity" 1 "missing canonical HTTP route" "/api/nodes/<name>/guardian/ensure"
 FIX=$(new_ssot_fixture)
 cat >"$FIX/docs/node-protocol-v1.md" <<'EOF'
@@ -311,7 +316,7 @@ cat >"$FIX/docs/node-protocol-v1.md" <<'EOF'
 Methods: `terminal.send`.
 EOF
 check_case "T44 undocumented BridgeRpcCommand fails parity" 1 "missing BridgeRpcCommand method" "guardian.ensure"
-FIX=$(new_ssot_fixture); sed -i '/guardian\.ensure/d' "$FIX/docs/SPAWN-MANUAL.tree.md"
+FIX=$(new_ssot_fixture); py_edit "$FIX/docs/SPAWN-MANUAL.tree.md" "s = ''.join(l for l in s.splitlines(True) if 'guardian.ensure' not in l)"
 check_case "T45 missing guardian.ensure in SPAWN-MANUAL fails" 1 "missing \`guardian.ensure\` RPC" "docs/SPAWN-MANUAL.tree.md"
 
 finish_suite "check-docs-test"
