@@ -29,6 +29,8 @@ import {
   peekAttention,
   peekOverview,
   probeAuth,
+  readApi,
+  reads,
   reportUnauthorizedStatus,
   setServeToken,
   subscribeAuthEpoch,
@@ -44,7 +46,8 @@ import { MobileNav, Sidebar } from "./components/Sidebar";
 import { AuthGateShell, TokenGate } from "./components/TokenGate";
 import { CommandPalette } from "./components/CommandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
-import { actionDestination, subjectWords, type HomeActionItem } from "./homeModel";
+import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
+import { HOME_URL } from "./homeApi";
 import {
   createSignOutCoordinator,
   isDeviceTokenFormat,
@@ -93,7 +96,9 @@ import { NewChatDialog, ProjectContextBar, WorkspaceSubnav } from "./components/
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
+import { runSpeculativePreload } from "./chunkReloadGuard";
 import {
+  prefetchView,
   registerDataWarmers,
   registerRouteLoaders,
   scheduleIdlePrefetch,
@@ -123,7 +128,10 @@ const LOADERS = {
   scorecard: () => import("./components/scorecard/ScorecardView"),
   sessions: () => import("./components/SessionsView"),
   settings: () => import("./components/subscriptions/SubscriptionsView"),
+  show: () => import("./components/show/ShowView"),
+  terminal: () => import("./components/agents/StandaloneTerminalView"),
 };
+const loadSettingsPolicies = () => import("./components/settings/SettingsView");
 
 registerRouteLoaders(LOADERS);
 registerDataWarmers({
@@ -147,13 +155,99 @@ const MasterDrawer = lazyOf(LOADERS.master, (m) => m.MasterDrawer);
 const MissionsView = lazyOf(LOADERS.missions, (m) => m.MissionsView);
 const ScorecardView = lazyOf(LOADERS.scorecard, (m) => m.ScorecardView);
 const SessionsView = lazyOf(LOADERS.sessions, (m) => m.SessionsView);
-const SettingsView = lazyOf(() => import("./components/settings/SettingsView"), (m) => m.SettingsView);
+const SettingsView = lazyOf(loadSettingsPolicies, (m) => m.SettingsView);
 const SubscriptionsView = lazyOf(LOADERS.settings, (m) => m.SubscriptionsView);
-const ShowView = lazyOf(() => import("./components/show/ShowView"), (m) => m.ShowView);
-const StandaloneTerminalView = lazyOf(
-  () => import("./components/agents/StandaloneTerminalView"),
-  (m) => m.StandaloneTerminalView,
-);
+const ShowView = lazyOf(LOADERS.show, (m) => m.ShowView);
+const StandaloneTerminalView = lazyOf(LOADERS.terminal, (m) => m.StandaloneTerminalView);
+
+const BOOT_WARM_FRESH_MS = 1_500;
+const hasLikelyAuthenticatedSession = (): boolean =>
+  getServeToken() !== null || reads.size > 0 || peekGlobalAgents() !== null;
+
+function preloadRouteChunk(route: Route): void {
+  if (route.view === "fleet") return;
+  if (route.view === "terminal" || (route.view === "agents" && route.detail !== null)) {
+    void prefetchView("terminal");
+    return;
+  }
+  if (route.view === "settings" && route.detail === "policies") {
+    void runSpeculativePreload(loadSettingsPolicies);
+    return;
+  }
+  void prefetchView(route.view);
+}
+
+function warmBootRead<T>(url: string, load: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): void {
+  void load(signal)
+    .then(() => {
+      if (!signal.aborted) reads.markFreshFor(url, BOOT_WARM_FRESH_MS);
+    })
+    .catch(() => undefined);
+}
+
+function warmInitialRouteData(route: Route, signal: AbortSignal): void {
+  if (!hasLikelyAuthenticatedSession()) return;
+  switch (route.view) {
+    case "agents":
+      void warmGlobalAgents();
+      if (route.detail === null) {
+        warmBootRead("/api/fleet", fetchFleet, signal);
+        warmBootRead("/api/attention", fetchAttention, signal);
+      }
+      return;
+    case "terminal":
+      void warmGlobalAgents();
+      return;
+    case "fleet":
+      warmBootRead(HOME_URL, (s) => readApi(HOME_URL, s, normalizeHome), signal);
+      if (route.detail !== null) {
+        warmBootRead("/api/fleet", fetchFleet, signal);
+        warmBootRead("/api/attention", fetchAttention, signal);
+      }
+      return;
+    case "features":
+      void LOADERS.features()
+        .then((m) => m.warmFeatureMap())
+        .then(() => {
+          if (!signal.aborted) reads.markFreshFor("/api/features", BOOT_WARM_FRESH_MS);
+        })
+        .catch(() => undefined);
+      return;
+    case "hardware":
+      void LOADERS.hardware()
+        .then((m) => m.warmHardware())
+        .then(() => {
+          if (!signal.aborted) reads.markFreshFor("/api/hardware?window=24h", BOOT_WARM_FRESH_MS);
+        })
+        .catch(() => undefined);
+      return;
+    case "missions":
+      warmBootRead("/api/missions", fetchMissions, signal);
+      return;
+    case "automation":
+      warmBootRead("/api/missions", fetchMissions, signal);
+      void LOADERS.automation().then((m) => m.warmAutomations()).catch(() => undefined);
+      return;
+    case "cost":
+      void LOADERS.cost().then((m) => m.warmCost()).catch(() => undefined);
+      return;
+    case "grading":
+      void LOADERS.grading().then((m) => m.warmGrading()).catch(() => undefined);
+      return;
+    case "settings":
+      if (route.detail !== "policies") {
+        void LOADERS.settings().then((m) => m.warmSubscriptions()).catch(() => undefined);
+      }
+      return;
+    case "show":
+      warmBootRead("/api/fleet", fetchFleet, signal);
+      warmBootRead("/api/attention", fetchAttention, signal);
+      return;
+    case "scorecard":
+    case "sessions":
+      return;
+  }
+}
 
 const peekMissions = () => peekApi("/api/missions", normalizeMissions);
 const peekMissionsSummary = () => peekApi("/api/missions?summary=1", normalizeMissions);
@@ -337,8 +431,16 @@ export default function App() {
 
   useEffect(() => {
     const op = beginAuthOp();
-    void runProbeWithOp(op);
+    const warmController = new AbortController();
+    const initialRoute = currentRoute();
+    // Kick off lazy view chunk + likely-authenticated data warming in parallel with probeAuth().
+    preloadRouteChunk(initialRoute);
+    warmInitialRouteData(initialRoute, warmController.signal);
+    void runProbeWithOp(op).then((result) => {
+      if (result !== null && result.kind !== "authenticated") warmController.abort();
+    });
     return () => {
+      warmController.abort();
       op.controller.abort();
       if (activeProbeControllerRef.current === op.controller) activeProbeControllerRef.current = null;
     };

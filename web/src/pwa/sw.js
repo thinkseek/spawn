@@ -72,15 +72,22 @@ async function networkFirst(request, key, timeout) {
   }
 }
 
-async function cacheFirst(request) {
+async function cacheFirst(request, key, event) {
   const cache = await caches.open(ASSETS);
-  const kept = await cache.match(request);
+  const kept = await cache.match(key);
   if (kept) return kept;
   const res = await fetch(request);
-  if (res.ok && res.type === "basic") {
-    await cache.put(request, res.clone());
-    const keys = await cache.keys();
-    for (const key of keys.slice(0, Math.max(0, keys.length - ASSETS_MAX))) await cache.delete(key);
+  if (res.ok && (res.type === "basic" || res.type === "cors")) {
+    const copy = res.clone();
+    const persist = cache
+      .put(key, copy)
+      .then(() => cache.keys())
+      .then((keys) =>
+        Promise.all(keys.slice(0, Math.max(0, keys.length - ASSETS_MAX)).map((k) => cache.delete(k))),
+      )
+      .catch(() => undefined);
+    if (event && typeof event.waitUntil === "function") event.waitUntil(persist);
+    else await persist;
   }
   return res;
 }
@@ -92,7 +99,7 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     if (PAGE_PATHS.includes(url.pathname)) event.respondWith(networkFirst(request, "/", NAVIGATION_TIMEOUT_MS));
   } else if (url.pathname.startsWith("/assets/")) {
-    event.respondWith(cacheFirst(request));
+    event.respondWith(cacheFirst(request, url.pathname, event));
   } else if (SHELL_PATHS.includes(url.pathname)) {
     event.respondWith(networkFirst(request, url.pathname, 0));
   }

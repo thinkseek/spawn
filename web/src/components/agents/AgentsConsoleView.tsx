@@ -23,13 +23,12 @@ import {
 } from "../../hooks/useCommon";
 import type { SessionRole } from "../../token.ts";
 import { useLocale } from "../ui";
-import { DISCOVERY_POLL_MS } from "./agentConsoleHelpers";
+import { DISCOVERY_POLL_MS, classifyAgentErrorText } from "./agentConsoleHelpers";
 import {
   SwarmOverview,
   type SwarmDensityMode,
   type SwarmStatusFilter,
 } from "./SwarmOverview";
-import { classifyAgentErrorText } from "./terminalPrimitives";
 
 interface AgentsConsoleViewProps {
   role: SessionRole;

@@ -12,7 +12,6 @@ import {
   snapshotPredatesAction,
   withStaleGuard,
   type ActionCapabilities,
-  type AgentHttpError,
   type LatestSnapshot,
   type SnapshotLoadState,
   type StyledSpan,
@@ -38,7 +37,7 @@ import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { SessionRole } from "../../token.ts";
 import { useStorePoll } from "../../storePoll.ts";
 import { pageHidden } from "../../validated.ts";
-import { CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr, trKey } from "../ui";
+import { CopyTextButton, FOCUS_RING, TONE_CHIP, cx, tr } from "../ui";
 import { spanClassName } from "./agentConsoleHelpers";
 import { AgentObserveViewport, loadXterm } from "./AgentObserveViewport";
 
@@ -49,40 +48,6 @@ export const INITIAL_CONNECTING_STATE: AttachConnectionState = {
   attempt: 1,
   maxAttempts: ATTACH_MAX_ATTEMPTS,
 };
-
-const CONFLICT_COPY: [string, string] = [
-  "终端状态冲突，请刷新后重试（HTTP 409）",
-  "Terminal state conflict; refresh and retry (HTTP 409)",
-];
-const AGENT_ERR_COPY: Record<AgentHttpError["kind"], [string, string]> = {
-  unauthorized: ["会话认证已失效（HTTP 401）", "Session unauthorized (HTTP 401)"],
-  forbidden_readonly: [
-    "当前凭据为只读权限，禁止发送操作（HTTP 403）",
-    "Read-only credentials cannot send actions (HTTP 403)",
-  ],
-  forbidden_external: [
-    "无权查看外部终端（HTTP 403）",
-    "External terminals are hidden for this session (HTTP 403)",
-  ],
-  forbidden_origin: ["来源校验被拒绝（HTTP 403）", "Origin rejected by server (HTTP 403)"],
-  not_found: ["终端不存在或已退出（HTTP 404）", "Terminal not found or exited (HTTP 404)"],
-  guard_mismatch: [
-    "屏幕版本已变化，已拦截误操作（HTTP 409）",
-    "Screen guard changed; action blocked cleanly (HTTP 409)",
-  ],
-  unobservable_selection: [
-    "纯文本快照不支持带选区校验的操作（HTTP 409）",
-    "Plain-text screen cannot verify selection (HTTP 409)",
-  ],
-  idempotency_conflict: CONFLICT_COPY,
-  state_conflict: CONFLICT_COPY,
-  bad_request: ["请求参数无效（HTTP 400）", "Invalid request parameters (HTTP 400)"],
-  unavailable: ["终端服务暂不可用（HTTP 503）", "Terminal service unavailable (HTTP 503)"],
-  network: ["网络连接失败，请稍后重试", "Network request failed; retry shortly"],
-};
-
-export const classifyAgentErrorText = (error: AgentHttpError, locale: Locale): string =>
-  trKey(locale, AGENT_ERR_COPY, error.kind);
 
 export function useXtermPreload(): void {
   useEffect(() => {

@@ -77,13 +77,27 @@ export default defineConfig({
       output: {
         codeSplitting: {
           groups: [
-            { name: "vendor-react", test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
-            { name: "vendor-icons", test: /node_modules[\\/]lucide-react[\\/]/ },
-            { name: "vendor-motion", test: /node_modules[\\/](?:motion|framer-motion)[\\/]/ },
-            { name: "vendor-d3", test: /node_modules[\\/]d3-/ },
+            {
+              name: "vendor-react",
+              test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: "vendor-motion",
+              test: /node_modules[\\/](?:motion|framer-motion)[\\/]/,
+              priority: 30,
+            },
+            { name: "vendor-d3", test: /node_modules[\\/]d3-/, priority: 30 },
             // @xterm/xterm is dynamically imported by xtermLoader.ts only, so
             // this group is an async chunk never loaded by the entry.
-            { name: "vendor-xterm", test: /node_modules[\\/]@xterm[\\/]/ },
+            { name: "vendor-xterm", test: /node_modules[\\/]@xterm[\\/]/, priority: 30 },
+            // Collapse remaining static entry dependencies (preload helper, shared
+            // app core, and initial shell icons) into the eager app bundle so cold
+            // index.html loads <= 5 files instead of 15 tiny micro-chunks.
+            { name: "app-core", tags: ["$initial"], priority: 20 },
+            // Group lazy-only lucide-react icons into one compact async chunk so
+            // lazy routes never fan out into 20+ 200-byte icon micro-requests.
+            { name: "vendor-icons-lazy", test: /node_modules[\\/]lucide-react[\\/]/, priority: 10 },
           ],
         },
       },
