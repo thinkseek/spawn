@@ -34,7 +34,7 @@ export interface AgentPresenceInput {
 const BLOCK_ART_RE = /[▐▛█▝▜▀▄▘▗▖▙▟░▒▓]{2,}/;
 const BOX_RULE_RE = /[─═│┌┐└┘├┤┬┴┼╭╮╰╯┃━┏┓┗┛┠┨┯┷┿]{3,}/;
 const ONLY_CHROME_RE =
-  /^[\s▐▛█▝▜▀▄▘▗▖▙▟░▒▓─═│┌┐└┘├┤┬┴┼╭╮╰╯┃━┏┓┗┛■□▪▫❯>$#%λ·•●⏺▸►▶✻✽✶✳\-_=~|*]+$/;
+  /^[\s▐▛█▝▜▀▄▘▗▖▙▟░▒▓─═│┌┐└┘├┤┬┴┼╭╮╰╯┃━┏┓┗┛■□▪▫❯>$#%λ·•●⏺▸►▶✻✽✶✳✢✷✸✹\-_=~|*]+$/;
 const BARE_SHELL_PROMPT_RE = /^[a-z0-9._-]+@[a-z0-9._-]+:[^\s]*[$#%❯>]\s*$/i;
 const BARE_HOME_DIR_RE = /^~\/[\w./-]*$/;
 
@@ -75,10 +75,19 @@ const GENERIC_ACTIVITY_SET = new Set([
   "idle",
 ]);
 
-const DURATION_RE =
-  /\b(?:brewed|cooked|thought|churned|baked|worked|crunched|pondered|simmered)\s+for\s+(\d+[hms](?:\s*\d+[ms])?)/i;
-const DURATION_ONLY_RE =
-  /^[\s✻✽✶✳·•●⏺▸►▶*]*(?:brewed|cooked|thought|churned|baked|worked|crunched|pondered|simmered)\s+for\s+\d+[hms](?:\s*\d+[ms])?[\s.…]*$/i;
+const DURATION_VERBS =
+  "brewed|cooked|thought|churned|baked|worked|crunched|pondered|simmered|cogitated|saut[eé]ed|stewed|marinated|percolated|ruminated|mused|deliberated|tinkered|crafted|forged|blended|distilled|fermented|roasted|toasted|steeped|noodled|clauded|vibed|whisked|flamb[eé]ed";
+const DURATION_SPAN = "(?:\\d+h(?:\\s*\\d+m)?(?:\\s*\\d+s)?|\\d+m(?:\\s*\\d+s)?|\\d+s)";
+const DURATION_RE = new RegExp(
+  `(?:\\b(?:${DURATION_VERBS})\\s+for\\s+(${DURATION_SPAN})|[\\p{L}-]+\\s+for\\s+(${DURATION_SPAN})\\s*·\\s*done\\b)`,
+  "iu",
+);
+const DURATION_META_TAIL =
+  "(?:(?:\\s*[,·]\\s*\\d[\\d,]*\\s+tokens?|\\s*\\(\\d[\\d,]*\\s+tokens?\\))?(?:\\s*·\\s*(?:done\\b[^·]*|\\d+\\s+shells?\\s+still\\s+running))*)[\\s.…]*";
+const DURATION_ONLY_RE = new RegExp(
+  `^[\\s✻✽✶✳✢✷✸✹·•●⏺▸►▶*]*(?:(?:${DURATION_VERBS})\\s+for\\s+${DURATION_SPAN}${DURATION_META_TAIL}|[\\p{L}-]+\\s+for\\s+${DURATION_SPAN}\\s*·\\s*done\\b.*)$`,
+  "iu",
+);
 
 const ATTENTION_PATTERNS: readonly RegExp[] = [
   /\bwaiting\s+for\s+permission\b/i,
@@ -91,17 +100,23 @@ const ATTENTION_PATTERNS: readonly RegExp[] = [
   /允许执行|等待授权|需要确认|是否允许|请确认/,
 ];
 
-const LEADING_DECOR_RE = /^[\s│┃├└╰╭─━]*[●⏺▸►▶•*✻✽✶✳❯>$]\s*/;
+const LEADING_DECOR_RE = /^[\s│┃├└╰╭─━]*[●⏺▸►▶•*✻✽✶✳✢✷✸✹❯>$]\s*/;
 
 const EXPLICIT_TOOL_CALL_RE =
-  /^(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch|Read|View|list_dir|Bash|Grep|Glob|WebSearch|WebFetch)\s*(?:\(|[·:])|^(?:Running\s+|运行[:：])/i;
+  /^(?:tool:\s*)?(?:(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch|Read|View|list_dir|Bash|Grep|Glob|WebSearch|WebFetch)\s*(?:\(|[·:])|(?:Running\s+|运行[:：]))/i;
 
-function stripDecor(raw: string): string {
+function stripDecor(raw: string | undefined): string {
+  if (!raw) return "";
   return raw.trim().replace(LEADING_DECOR_RE, "").trim();
 }
 
-function isBoilerplateLine(raw: string): boolean {
-  const trimmed = raw.trim();
+function stripClaudePrefix(raw: string | undefined): string {
+  if (!raw) return "";
+  return stripDecor(stripDecor(raw).replace(/^claude:\s*/i, ""));
+}
+
+function isBoilerplateLine(raw: string | undefined): boolean {
+  const trimmed = raw?.trim() ?? "";
   if (!trimmed) return true;
   if (ONLY_CHROME_RE.test(trimmed)) return true;
   if (BLOCK_ART_RE.test(trimmed)) return true;
@@ -111,21 +126,25 @@ function isBoilerplateLine(raw: string): boolean {
   return BOILERPLATE_PATTERNS.some((re) => re.test(trimmed));
 }
 
-function isGenericActivity(raw: string): boolean {
+function isGenericActivity(raw: string | undefined): boolean {
+  if (!raw) return false;
   return GENERIC_ACTIVITY_SET.has(raw.trim().toLowerCase());
 }
 
-function truncateText(text: string, maxLen: number): string {
+function truncateText(text: string | undefined, maxLen: number): string {
+  if (!text) return "";
   const normalized = text.replace(/\s+/g, " ").trim();
   if (normalized.length <= maxLen) return normalized;
   return `${normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
-function stripQuotes(raw: string): string {
+function stripQuotes(raw: string | undefined): string {
+  if (!raw) return "";
   return raw.trim().replace(/^["'`]+|["'`]+$/g, "").trim();
 }
 
-function shortenFilePath(raw: string): string | undefined {
+function shortenFilePath(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
   const firstArg = raw.split(",")[0] ?? raw;
   const cleaned = stripQuotes(firstArg)
     .replace(/[):;]+$/, "")
@@ -142,7 +161,8 @@ function shortenFilePath(raw: string): string | undefined {
   return truncateText(segments[segments.length - 1], 30);
 }
 
-function extractPathAfterShellFlags(rest: string): string | undefined {
+function extractPathAfterShellFlags(rest: string | undefined): string | undefined {
+  if (!rest) return undefined;
   const tokens = rest.trim().split(/\s+/);
   let skipNext = false;
   for (const tok of tokens) {
@@ -162,18 +182,23 @@ function extractPathAfterShellFlags(rest: string): string | undefined {
   return undefined;
 }
 
-function cleanCommand(raw: string): string | undefined {
+function cleanCommand(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
   let cmd = stripQuotes(raw.replace(/\s+/g, " ").trim());
   if (!cmd) return undefined;
   // Strip leading KEY=VALUE env assignments.
   cmd = cmd.replace(/^(?:[A-Z_][A-Z0-9_]*=\S+\s+)+/, "");
   // Strip absolute binary paths like `/home/ckl/.local/share/spawn-rsi/bin/spawn verify` -> `spawn verify`.
   cmd = cmd.replace(/(^|\s)(?:\/[^\s/]+)+\/([A-Za-z0-9_.-]+)(?=\s|$)/g, "$1$2");
+  // Strip trailing truncated chaining (`; ...`, `&& …`) and `2>&1` redirection noise.
+  cmd = cmd.replace(/\s*(?:;|&&|\|\|)\s*(?:\.{3}|…)\s*$/, "");
+  cmd = cmd.replace(/\s*2>&1\b\s*$/, "");
   cmd = cmd.replace(/\s+/g, " ").trim();
   return cmd ? truncateText(cmd, 38) : undefined;
 }
 
-function cleanSearchTarget(raw: string): string | undefined {
+function cleanSearchTarget(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
   const firstArg = raw.split(",")[0] ?? raw;
   const tokens = firstArg.trim().split(/\s+/);
   const filtered: string[] = [];
@@ -186,10 +211,17 @@ function cleanSearchTarget(raw: string): string | undefined {
   return joined ? truncateText(joined, 34) : undefined;
 }
 
+function extractDuration(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const match = DURATION_RE.exec(raw);
+  const span = match?.[1] ?? match?.[2];
+  return span ? span.replace(/\s+/g, " ").trim() : undefined;
+}
+
 function extractDurationHint(lines: readonly string[]): string | undefined {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const match = DURATION_RE.exec(lines[i]);
-    if (match?.[1]) return match[1].replace(/\s+/g, " ").trim();
+    const span = extractDuration(lines[i]);
+    if (span) return span;
   }
   return undefined;
 }
@@ -200,12 +232,12 @@ interface ActiveClassification {
   durationHint?: string;
 }
 
-function classifyActiveLine(raw: string): ActiveClassification | null {
-  const line = stripDecor(raw);
+function classifyActiveLine(raw: string | undefined): ActiveClassification | null {
+  const line = stripDecor(raw).replace(/^tool:\s*/i, "").trim();
   if (!line) return null;
 
   // 1. Editing
-  const editParen = /^(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch)\s*\(([^)]+)\)/i.exec(line);
+  const editParen = /^(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch)\s*\(([^)]+)\)?/i.exec(line);
   if (editParen) return { kind: "editing", target: shortenFilePath(editParen[1]) };
   const editDelim = /^(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch)\s*[·:\s]\s*(.+)/i.exec(line);
   if (editDelim) return { kind: "editing", target: shortenFilePath(editDelim[1]) };
@@ -214,7 +246,7 @@ function classifyActiveLine(raw: string): ActiveClassification | null {
   if (/\b(?:MultiEdit|NotebookEdit|apply_patch)\b/i.test(line)) return { kind: "editing" };
 
   // 2. Reading
-  const readParen = /^(?:Read|View|list_dir)\s*\(([^)]+)\)/i.exec(line);
+  const readParen = /^(?:Read|View|list_dir)\s*\(([^)]+)\)?/i.exec(line);
   if (readParen) return { kind: "reading", target: shortenFilePath(readParen[1]) };
   const readDelim = /^(?:Read|View|list_dir)\s*[·:\s]\s*(.+)/i.exec(line);
   if (readDelim) return { kind: "reading", target: shortenFilePath(readDelim[1]) };
@@ -224,20 +256,20 @@ function classifyActiveLine(raw: string): ActiveClassification | null {
   if (readVerb) return { kind: "reading", target: shortenFilePath(readVerb[1]) };
 
   // 3. Running
-  const bashParen = /^Bash\s*\(([^)]+)\)/i.exec(line);
+  const bashParen = /^Bash\s*\(([^)]+)\)?/i.exec(line);
   if (bashParen) return { kind: "running", target: cleanCommand(bashParen[1]) };
   const bashDelim = /^Bash\s*[·:\s]\s*(.+)/i.exec(line);
   if (bashDelim) return { kind: "running", target: cleanCommand(bashDelim[1]) };
   const runningPrefix = /^(?:Running|运行[:：])\s*(.+)/i.exec(line);
   if (runningPrefix) return { kind: "running", target: cleanCommand(runningPrefix[1]) };
   const directCmd =
-    /^(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:(?:\/[^\s/]+)+\/)?(?:cargo|npm|pnpm|node|pytest|git|ssh|spawn)\b.+)/i.exec(
+    /^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:(?:\/[^\s/]+)+\/)?(?:cargo|npm|pnpm|node|pytest|git|ssh|spawn)\s+\S.+/i.exec(
       line,
     );
-  if (directCmd) return { kind: "running", target: cleanCommand(directCmd[1]) };
+  if (directCmd) return { kind: "running", target: cleanCommand(directCmd[0]) };
 
   // 4. Searching
-  const searchParen = /^(?:Grep|Glob|WebSearch|WebFetch)\s*\(([^)]+)\)/i.exec(line);
+  const searchParen = /^(?:Grep|Glob|WebSearch|WebFetch)\s*\(([^)]+)\)?/i.exec(line);
   if (searchParen) return { kind: "searching", target: cleanSearchTarget(searchParen[1]) };
   const searchDelim = /^(?:Grep|Glob|WebSearch|WebFetch)\s*[·:\s]\s*(.+)/i.exec(line);
   if (searchDelim) return { kind: "searching", target: cleanSearchTarget(searchDelim[1]) };
@@ -252,8 +284,7 @@ function classifyActiveLine(raw: string): ActiveClassification | null {
       line,
     )
   ) {
-    const dur = DURATION_RE.exec(line)?.[1]?.replace(/\s+/g, " ").trim();
-    return { kind: "thinking", durationHint: dur };
+    return { kind: "thinking", durationHint: extractDuration(line) };
   }
 
   return null;
@@ -301,10 +332,11 @@ function buildActivePresence(hit: ActiveClassification, locale: Locale): AgentPr
 
 function findCleanSummaryLine(lines: readonly string[]): string | null {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const cleaned = stripDecor(lines[i]);
+    const rawLine = lines[i];
+    if (!rawLine || /^[❯>$#%]\s*/.test(rawLine.trim())) continue;
+    const cleaned = stripClaudePrefix(rawLine);
     if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
     if (EXPLICIT_TOOL_CALL_RE.test(cleaned)) continue;
-    if (/^[❯>$#%]\s*/.test(lines[i].trim())) continue;
     if (isGenericActivity(cleaned)) continue;
     return truncateText(cleaned, 72);
   }
@@ -313,7 +345,7 @@ function findCleanSummaryLine(lines: readonly string[]): string | null {
 
 function findAttentionLine(candidates: readonly string[]): string | null {
   for (const raw of candidates) {
-    const cleaned = stripDecor(raw);
+    const cleaned = stripClaudePrefix(raw);
     if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
     if (ATTENTION_PATTERNS.some((re) => re.test(cleaned))) {
       return truncateText(cleaned, 72);
@@ -329,17 +361,27 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     rawActivity && !isBoilerplateLine(rawActivity) && !isGenericActivity(rawActivity)
       ? stripDecor(rawActivity)
       : "";
+  const cleanActivityBody = cleanActivity ? stripClaudePrefix(cleanActivity) : "";
+  const cleanActivitySummary =
+    cleanActivityBody &&
+    !DURATION_ONLY_RE.test(cleanActivityBody) &&
+    !EXPLICIT_TOOL_CALL_RE.test(cleanActivityBody) &&
+    !isGenericActivity(cleanActivityBody)
+      ? truncateText(cleanActivityBody, 72)
+      : null;
   const meaningfulPreview = (input.screenPreview ?? []).filter((line) => !isBoilerplateLine(line));
-  const durationHint = extractDurationHint(meaningfulPreview);
+  const durationHint =
+    extractDurationHint(meaningfulPreview) ??
+    (cleanActivity ? extractDuration(cleanActivity) : undefined);
 
   // 1. Offline / unstarted guardian
   if (input.nodeOnline === false || input.guardianStatus === "offline") {
     return {
       kind: "offline",
       verb: tr(locale, "节点离线", "Node offline"),
-      detail: cleanActivity
-        ? truncateText(cleanActivity, 72)
-        : tr(locale, "等待节点重新连线", "Waiting for node to reconnect"),
+      detail:
+        cleanActivitySummary ??
+        tr(locale, "等待节点重新连线", "Waiting for node to reconnect"),
     };
   }
   if (isGuardian && !input.liveAddress && !input.summoning) {
@@ -353,9 +395,9 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     return {
       kind: "offline",
       verb: tr(locale, "离线失联", "Unreachable"),
-      detail: cleanActivity
-        ? truncateText(cleanActivity, 72)
-        : tr(locale, "代理当前不可达，点击查看状态", "Agent currently unreachable"),
+      detail:
+        cleanActivitySummary ??
+        tr(locale, "代理当前不可达，点击查看状态", "Agent currently unreachable"),
     };
   }
 
@@ -369,7 +411,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
   }
   if (input.guardianStatus === "recovering") {
     const detail =
-      cleanActivity ||
+      cleanActivitySummary ||
       findCleanSummaryLine(meaningfulPreview) ||
       tr(locale, "守护终端正在重启恢复，可点击介入", "Guardian recovering — click to inspect");
     return {
@@ -386,7 +428,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
   if (input.bucket === "attention" || permissionLine !== null) {
     const detail =
       permissionLine ||
-      (cleanActivity ? truncateText(cleanActivity, 72) : null) ||
+      cleanActivitySummary ||
       findCleanSummaryLine(meaningfulPreview) ||
       tr(locale, "等待你的确认或拍板后继续", "Waiting for your confirmation to continue");
     return {
@@ -423,7 +465,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
         kind: "coordinating",
         verb: tr(locale, "排队待执行", "Queued"),
         detail:
-          (cleanActivity ? truncateText(cleanActivity, 72) : null) ||
+          cleanActivitySummary ||
           findCleanSummaryLine(meaningfulPreview) ||
           tr(locale, "任务已入队，等待执行槽位", "Queued and waiting for an execution slot"),
       };
@@ -433,7 +475,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
         kind: "coordinating",
         verb: tr(locale, "协作推进中", "Coordinating"),
         detail:
-          (cleanActivity ? truncateText(cleanActivity, 72) : null) ||
+          cleanActivitySummary ||
           findCleanSummaryLine(meaningfulPreview) ||
           tr(locale, "推进任务线与状态同步", "Advancing task pipeline and syncing state"),
       };
@@ -441,11 +483,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
   }
 
   // 4. Idle / Standby
-  const lastSummary =
-    findCleanSummaryLine(meaningfulPreview) ||
-    (cleanActivity && !EXPLICIT_TOOL_CALL_RE.test(cleanActivity)
-      ? truncateText(cleanActivity, 72)
-      : null);
+  const lastSummary = findCleanSummaryLine(meaningfulPreview) || cleanActivitySummary;
 
   return {
     kind: "idle",

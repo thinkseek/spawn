@@ -453,6 +453,127 @@ test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and ex
   assert.equal(seenKinds.size, 9);
 });
 
+test("deriveAgentPresence handles directCmd, tool:/claude: prefixes, and Claude/Agy timing footers without crashing", () => {
+  // Exact live P0 crash regression: direct shell command + `spawn:` log line while working
+  const directCmdWorking = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "orb/t31",
+      screenPreview: ["spawn: ack of message #1125 (done)", "cargo test --workspace"],
+    },
+    "zh",
+  );
+  assert.equal(directCmdWorking.kind, "running");
+  assert.equal(directCmdWorking.verb, "正在跑命令");
+  assert.equal(directCmdWorking.target, "cargo test --workspace");
+
+  // Output log lines like `spawn: ...` / `git: ...` must NOT misclassify as running commands
+  const spawnLogOnly = deriveAgentPresence(
+    {
+      bucket: "working",
+      liveAddress: "orb/t31",
+      screenPreview: ["spawn: ack of message #1125 (done)"],
+    },
+    "zh",
+  );
+  assert.equal(spawnLogOnly.kind, "coordinating");
+  assert.equal(spawnLogOnly.target, undefined);
+  assert.equal(spawnLogOnly.detail, "spawn: ack of message #1125 (done)");
+
+  // `tool: Bash (...)` with absolute binary path and optional `2>&1; ...` tail
+  for (const line of [
+    "tool: Bash (/home/ckl/.local/share/spawn-rsi/bin/spawn ack 1125 done)",
+    "tool: Bash (/home/ckl/.local/share/spawn-rsi/bin/spawn ack 1125 done 2>&1; ...)",
+  ]) {
+    const toolBash = deriveAgentPresence(
+      {
+        bucket: "working",
+        liveAddress: "orb/t31",
+        screenPreview: [line],
+      },
+      "zh",
+    );
+    assert.equal(toolBash.kind, "running");
+    assert.equal(toolBash.verb, "正在跑命令");
+    assert.equal(toolBash.target, "spawn ack 1125 done");
+  }
+
+  // `claude:` speaker prefix stripped cleanly in idle summary alongside Cogitated timing footer
+  const claudeSummary = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "orb/t3v",
+      role: "guardian",
+      screenPreview: ["claude: 结论：无变化。", "Cogitated for 1m 25s · done 3:20 PM"],
+    },
+    "zh",
+  );
+  assert.equal(claudeSummary.kind, "idle");
+  assert.equal(claudeSummary.durationHint, "1m 25s");
+  assert.equal(claudeSummary.detail, "结论：无变化。");
+
+  // `@orb` Sautéed timing footer is skipped so clean Chinese summary surfaces
+  const orbSauteed = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "orb/t3v",
+      role: "guardian",
+      screenPreview: [
+        "● 待你处理：spawn verify 核 T#85/T#93；M#1 补目标或关闭。",
+        "✻ Sautéed for 1m 28s · done 3:19 PM",
+        "❯ ",
+      ],
+    },
+    "zh",
+  );
+  assert.equal(orbSauteed.kind, "idle");
+  assert.equal(orbSauteed.durationHint, "1m 28s");
+  assert.equal(orbSauteed.detail, "待你处理：spawn verify 核 T#85/T#93；M#1 补目标或关闭。");
+
+  // Timing-only footers (`Cooked`, `Brewed`, `Thought for 8s, 21 tokens`) extract durationHint
+  // and never leak raw English timing text into guardian standby detail
+  const timingFooters: ReadonlyArray<[string, string]> = [
+    ["Cogitated for 1m 25s · done 3:20 PM", "1m 25s"],
+    ["Sautéed for 1m 28s · done 3:19 PM", "1m 28s"],
+    ["Cooked for 5s · done 1:41 PM", "5s"],
+    ["Brewed for 1m 17s · done 2:32 PM", "1m 17s"],
+    ["Thought for 8s, 21 tokens", "8s"],
+  ];
+  for (const [footer, expectedDuration] of timingFooters) {
+    const fromPreview = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "mac24/g1",
+        role: "guardian",
+        activity: "守护终端已就绪，点击直连",
+        screenPreview: [footer, "❯ "],
+      },
+      "zh",
+    );
+    assert.equal(fromPreview.kind, "idle");
+    assert.equal(fromPreview.durationHint, expectedDuration);
+    assert.equal(fromPreview.detail, "节点守护正常 · 随时可派活");
+
+    const fromActivity = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "n199/g1",
+        role: "guardian",
+        activity: footer,
+        screenPreview: [],
+      },
+      "zh",
+    );
+    assert.equal(fromActivity.kind, "idle");
+    assert.equal(fromActivity.durationHint, expectedDuration);
+    assert.equal(fromActivity.detail, "节点守护正常 · 随时可派活");
+  }
+});
+
 test("swarm overview deduplicates node guardians, propagates screen_preview, and keeps honest counts", () => {
   assert.equal(SWARM_COMPACT_THRESHOLD, 12);
   assert.equal(effectiveSwarmDensity("auto", 12), "cards");
