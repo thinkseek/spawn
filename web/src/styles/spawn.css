@@ -266,11 +266,21 @@ kbd {
   left: 14px;
   z-index: 2;
   display: flex;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   border-radius: 6px;
   background: transparent;
   pointer-events: none;
+}
+
+@media (max-width: 639px) {
+  .agent-observe-layer {
+    top: 8px;
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+  }
 }
 
 .agent-observe-host {
@@ -288,6 +298,8 @@ kbd {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
+.agent-observe-host[data-interactive="true"] { overflow-x: hidden; }
+.agent-observe-host[data-interactive="true"] .xterm { max-width: 100%; overflow: hidden; }
 .agent-observe-host[data-xterm-live="1"] { visibility: visible; pointer-events: auto; }
 .agent-observe-host[data-xterm-live="0"] { visibility: hidden; pointer-events: none; }
 .agent-observe-host .xterm { min-height: 100%; height: auto; }

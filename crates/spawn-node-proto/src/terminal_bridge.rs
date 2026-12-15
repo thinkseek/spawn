@@ -47,6 +47,10 @@ pub const ATTACH_MODE_INTERACTIVE: &str = "interactive";
 pub const MAX_ATTACH_INPUT_PAYLOAD: usize = 64 * 1024;
 /// Maximum character count for [`NodeTerminalSummary::current_activity`].
 pub const MAX_ACTIVITY_CHARS: usize = 120;
+/// Maximum number of tail lines carried in [`NodeTerminalSummary::screen_preview`].
+pub const MAX_SCREEN_PREVIEW_LINES: usize = 8;
+/// Maximum character count per line in [`NodeTerminalSummary::screen_preview`].
+pub const MAX_SCREEN_PREVIEW_LINE_CHARS: usize = 120;
 /// Reserved node-local target accepted exclusively for [`BridgeRpcCommand::EnsureGuardian`].
 pub const GUARDIAN_RPC_LOCAL: &str = "_guardian";
 
@@ -235,6 +239,9 @@ pub struct NodeTerminalSummary {
     /// Concise human-readable current activity line (<= 120 chars, no NUL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_activity: Option<String>,
+    /// Bounded plain-text tail lines from the live terminal screen (<= 8 lines, <= 120 chars each).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_preview: Option<Vec<String>>,
     /// Discovered native session attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionAttachment>,
@@ -265,6 +272,12 @@ impl NodeTerminalSummary {
                     .current_activity
                     .as_deref()
                     .is_none_or(|a| a.chars().count() <= MAX_ACTIVITY_CHARS)
+                && self.screen_preview.as_ref().is_none_or(|lines| {
+                    lines.len() <= MAX_SCREEN_PREVIEW_LINES
+                        && lines.iter().all(|line| {
+                            !has_nul(line) && line.chars().count() <= MAX_SCREEN_PREVIEW_LINE_CHARS
+                        })
+                })
                 && !self.argv.iter().any(|a| has_nul(a))
                 && !self.labels.iter().any(|(k, v)| has_nul(k) || has_nul(v)),
             "invalid terminal summary field",
@@ -288,6 +301,7 @@ impl NodeTerminalSummary {
             agent: self.agent.clone(),
             agent_status: self.agent_status,
             current_activity: self.current_activity.clone(),
+            screen_preview: self.screen_preview.clone(),
             session: self.session.clone(),
             telemetry: self.telemetry.clone(),
             turn: self.turn,

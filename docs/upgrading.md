@@ -39,9 +39,9 @@ Which Spawn components replace hot without interrupting live engines, which requ
 5. **Engine transcripts**: `claude_line` and `agy_line` (`transcript_full.jsonl`) skip unknown line types; renamed fields silently drop events.
 6. **Commands (`deny_unknown_fields`)**: `CommandAction` rejects unknown fields (`model`, `model_label`, `discard`); drain queued commands carrying new fields
    before rolling back to older Bridges (`select id from spawn_commands where state <> 'finished' and action ? 'model_label'`).
-7. **Hooks & prompt contract**: Spawn configures no Claude hooks; `.spawn/report.md` is plain text (hot for dispatcher, cold for in-flight turn).
+7. **Hooks, prompt contract & native Claude TUI**: Spawn configures no Claude hooks; `.spawn/report.md` is plain text (hot for dispatcher, cold for in-flight turn). Claude launches use native TUI over `spawn-hc` (`--ax-screen-reader` dropped), while `screen.rs` preserves backward-compatible screen-reader markers for already-running panes.
 8. **Herdr (`spawn-hc`)**: `SPAWN_HERDR_MODE=core` (default; `legacy` retired/refused), `EXPECTED_GENERATION = 1`, host-side `herdr_witness`, surfaced on `GET
-   /api/capabilities`. Incompatible generation upgrades require stopping executions.
+   /api/capabilities`. Incompatible generation upgrades require stopping executions. `NodeTerminalSummary.screen_preview` (`v0.1.31+`) is additive (`#[serde(default)]`) so pre-`v0.1.31` nodes continue connecting without screen previews.
 9. **`agy` versions**: `major.minor` outside `AGY_TESTED` (`driver.rs`) emits `agy_version_untested` without refusing starts.
 10. **Engine filesystem views (`BwrapView`/`ContainerView`)**: `SPAWN_ENGINE_VIEW=required` (default for `agy`; opt-in Claude via `SPAWN_CLAUDE_SANDBOX=1`),
     `container` (container-only fallback, never on bare host or missing `bwrap`), `off` (explicit opt-out). Host toolchain inheritance defaults to

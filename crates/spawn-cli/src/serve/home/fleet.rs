@@ -1312,6 +1312,12 @@ fn pane_activity_line(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<Stri
         .or_else(|| sanitize_activity_line(&pane.title))
 }
 
+fn pane_screen_preview(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<Vec<String>> {
+    pane.screen_preview
+        .as_deref()
+        .and_then(spawn_core::tui::sanitize_screen_preview)
+}
+
 fn pane_session_id(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<&str> {
     pane.labels
         .get("spawn_session_id")
@@ -1386,6 +1392,7 @@ fn orb_resident_ops_guardian(
         "restarts": 0,
         "last_error": Value::Null,
         "activity": activity,
+        "screen_preview": matched_pane.and_then(pane_screen_preview),
         "updated_at_ms": updated_at_ms,
         "source": "resident_ops",
     }))
@@ -1465,6 +1472,7 @@ fn merged_guardian_json(
         "restarts": beat_g.and_then(|g| g["restarts"].as_u64()).unwrap_or(0),
         "last_error": beat_g.and_then(|g| text(g, "last_error")).filter(|s| !s.is_empty()),
         "activity": activity,
+        "screen_preview": pane.and_then(pane_screen_preview),
         "updated_at_ms": beat_g.and_then(|g| int(g, "updated_at_ms")).or_else(|| int(node, "last_beat_ms")),
     })
 }
@@ -1526,6 +1534,7 @@ fn surface_live_guardians_in_roster(
             .agent
             .clone()
             .or_else(|| beat_g.and_then(|g| str_opt(g, "engine")));
+        let preview = pane_screen_preview(pane);
 
         if let Some(existing) = rows.iter_mut().find(|r| {
             text(r, "session_id") == Some(session_id.as_str())
@@ -1539,6 +1548,9 @@ fn surface_live_guardians_in_roster(
             existing["terminal"] = json!(terminal);
             if let Some(ref act) = activity {
                 existing["current_activity"] = json!(act);
+            }
+            if let Some(ref lines) = preview {
+                existing["screen_preview"] = json!(lines);
             }
             if existing["engine"].is_null()
                 && let Some(ref eng) = engine
@@ -1563,6 +1575,7 @@ fn surface_live_guardians_in_roster(
                 "engine": engine,
                 "terminal": terminal,
                 "current_activity": activity,
+                "screen_preview": preview,
                 "label": format!("guardian · {node_name}"),
                 "status": status,
                 "activity": {
@@ -1573,6 +1586,41 @@ fn surface_live_guardians_in_roster(
                     "turn_open": working,
                 },
             }));
+        }
+    }
+}
+
+fn attach_live_previews_to_roster(
+    agents: &mut Value,
+    live_terminals: &[spawn_core::tui::DiscoveredTerminal],
+) {
+    let Some(rows) = agents.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        if row
+            .get("screen_preview")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            continue;
+        }
+        let session = text(row, "session_id");
+        let agent_id = text(row, "agent_id");
+        let term = text(row, "terminal");
+        let matched = live_terminals.iter().find(|t| {
+            matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
+                && (term.is_some_and(|addr| {
+                    t.address == addr
+                        || pane_local(t) == addr
+                        || matches!(&t.origin, spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } if terminal_name == addr)
+                }) || session.is_some_and(|s| pane_session_id(t) == Some(s))
+                    || agent_id.is_some_and(|a| {
+                        t.labels.get("spawn_agent_id").map(String::as_str) == Some(a)
+                    }))
+        });
+        if let Some(preview) = matched.and_then(pane_screen_preview) {
+            row["screen_preview"] = json!(preview);
         }
     }
 }
@@ -1611,7 +1659,18 @@ pub(in crate::serve) fn project_node_guardians(
         if let Some(ref bg) = beat_g {
             beat_by_node.insert(name.clone(), bg.clone());
         }
-        let pane = guardian_panes.get(&name).copied();
+        let pane = guardian_panes.get(&name).copied().or_else(|| {
+            let local = beat_g
+                .as_ref()
+                .and_then(|g| text(g, "terminal_local"))
+                .filter(|s| !s.is_empty())?;
+            let full = format!("{name}/{local}");
+            live_terminals.iter().find(|t| {
+                matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
+                    && (t.address == full
+                        || (guardian_pane_node(t) == name && pane_local(t) == local))
+            })
+        });
         let is_orb = name == "orb" || name == CONTROL_PLANE;
         let beat_missing_or_off = beat_g
             .as_ref()
@@ -1630,6 +1689,7 @@ pub(in crate::serve) fn project_node_guardians(
     }
 
     surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node);
+    attach_live_previews_to_roster(agents, live_terminals);
 }
 
 #[cfg(test)]
@@ -1661,6 +1721,10 @@ mod guardian_tests {
             agent: Some("claude".into()),
             agent_status: status,
             current_activity: Some("Watching node health".into()),
+            screen_preview: Some(vec![
+                "❯ watching node health".into(),
+                "● all 32 cores nominal".into(),
+            ]),
             session: None,
             telemetry: None,
             turn: 3,
@@ -1709,6 +1773,10 @@ mod guardian_tests {
         assert_eq!(n252_g["model"], "claude-sonnet-4");
         assert_eq!(n252_g["restarts"], 2);
         assert_eq!(n252_g["activity"], "Watching node health");
+        assert_eq!(
+            n252_g["screen_preview"],
+            json!(["❯ watching node health", "● all 32 cores nominal"])
+        );
 
         // orb maps agent_resident_ops cleanly with zero duplication in agents.
         let orb_g = &nodes[1]["guardian"];
@@ -1734,5 +1802,9 @@ mod guardian_tests {
         assert_eq!(n252_row["terminal"], "n252/guardian-n252");
         assert_eq!(n252_row["status"]["kind"], "working");
         assert_eq!(n252_row["current_activity"], "Watching node health");
+        assert_eq!(
+            n252_row["screen_preview"],
+            json!(["❯ watching node health", "● all 32 cores nominal"])
+        );
     }
 }

@@ -6,6 +6,8 @@ import "./harness/tsxLoader.ts";
 const {
   FIT_FONT_MIN_PX,
   FIT_FONT_MAX_PX,
+  INTERACTIVE_FONT_SIZE_PX,
+  MOBILE_INTERACTIVE_FONT_PX,
   fitScreenFontSize,
   estimateTextCols,
   observePassiveKey,
@@ -24,6 +26,8 @@ const {
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
+const { classifyPreviewLine } = await import("../src/components/agents/MiniMonitor.tsx");
+import { parseDiscoveredTerminal } from "../src/agent-runtime/validators.ts";
 import { forHowLong } from "../src/agentPage.ts";
 import {
   MOVES,
@@ -73,9 +77,18 @@ test("observe passive key only forwards copy chords with selection", () => {
   assert.equal(observePassiveKey({ key: "Escape" } as never, false), false);
 });
 
-test("interactive grid clamps and key/attach mode gating", () => {
+test("interactive grid clamps, uses 11px on mobile (<640px) vs desktop 13px, and gates key/attach mode", () => {
   const grid = computeInteractiveGrid({ cols: 10000, rows: 9999, widthPx: 2000, heightPx: 2000 } as never);
   assert.ok(grid.cols <= 500 && grid.rows <= 200);
+  assert.equal(grid.fontSize, INTERACTIVE_FONT_SIZE_PX);
+
+  const mobile = computeInteractiveGrid({ widthPx: 374, heightPx: 760, viewportWidthPx: 390 });
+  assert.equal(mobile.fontSize, MOBILE_INTERACTIVE_FONT_PX);
+  assert.ok(mobile.cols >= 40 && mobile.cols * mobile.cellWidthPx <= 374);
+  const desktop = computeInteractiveGrid({ widthPx: 1252, heightPx: 740, viewportWidthPx: 1280 });
+  assert.equal(desktop.fontSize, 13);
+  assert.ok(desktop.cols * desktop.cellWidthPx <= 1252);
+
   assert.equal(interactiveKeyAction({ key: "c", ctrlKey: true } as never, true), "copy-selection");
   assert.equal(interactiveKeyAction({ key: "a" } as never, false), "passthrough");
   assert.equal(shouldUseInteractiveAttach(false, false), false);
@@ -154,7 +167,41 @@ test("agents route uses #/agents?terminal= and preserves legacy #/agents/<addr>"
   assert.deepEqual(routeFromHash("#/agents/n252%2Ft7"), { view: "agents", detail: "n252/t7" });
 });
 
-test("swarm overview derives node guardians, deterministic active ordering, and adaptive density", () => {
+test("MiniMonitor classifies semantic lines and validator handles optional screen_preview", () => {
+  assert.equal(classifyPreviewLine("❯ cargo test -p spawn-core"), "prompt");
+  assert.equal(classifyPreviewLine("  $ git status"), "prompt");
+  assert.equal(classifyPreviewLine("▸ Bash(cargo clippy)"), "tool");
+  assert.equal(classifyPreviewLine("Running checks..."), "tool");
+  assert.equal(classifyPreviewLine("+  pub screen_preview: Option<Vec<String>>,"), "diff_add");
+  assert.equal(classifyPreviewLine("-  \"--ax-screen-reader\".to_string(),"), "diff_del");
+  assert.equal(classifyPreviewLine("error: assertion failed"), "error");
+  assert.equal(classifyPreviewLine("all checks passed"), "default");
+
+  const base = {
+    address: "n252/t1",
+    machine: "n252",
+    name: "t1",
+    origin: { kind: "external" },
+    state: { state: "live", pid: 42 },
+    cwd: "/ws",
+    title: "Claude",
+    argv: ["claude"],
+    labels: {},
+    cols: 120,
+    rows: 40,
+    agent: "claude",
+    agent_status: "working",
+    turn: 1,
+    keep: true,
+  };
+  assert.equal(parseDiscoveredTerminal(base, "legacy").screen_preview, undefined);
+  assert.deepEqual(
+    parseDiscoveredTerminal({ ...base, screen_preview: ["❯ ls", "README.md"] }, "v31").screen_preview,
+    ["❯ ls", "README.md"],
+  );
+});
+
+test("swarm overview deduplicates node guardians, propagates screen_preview, and keeps honest counts", () => {
   assert.equal(SWARM_COMPACT_THRESHOLD, 12);
   assert.equal(effectiveSwarmDensity("auto", 12), "cards");
   assert.equal(effectiveSwarmDensity("auto", 13), "compact");
@@ -162,8 +209,24 @@ test("swarm overview derives node guardians, deterministic active ordering, and 
   assert.equal(effectiveSwarmDensity("compact", 3), "compact");
 
   const nodes = [
-    { name: "n252", state: "alive", cores: 32, sampled_ms: 1000, guardian: { state: "working", live: true, terminal: "n252/g1", engine: "codex", activity: "watching build", restarts: 0, last_error: null, updated_at_ms: 1000 } },
-    { name: "n199", state: "alive", cores: 16, sampled_ms: 1000, guardian: null },
+    {
+      name: "n252",
+      state: "live",
+      cores: 32,
+      sampled_ms: 1000,
+      guardian: {
+        state: "working",
+        live: true,
+        terminal: "n252/g1",
+        engine: "codex",
+        activity: "watching build",
+        screen_preview: ["❯ cargo clippy", "● checking spawn-cli"],
+        restarts: 0,
+        last_error: null,
+        updated_at_ms: 1000,
+      },
+    },
+    { name: "n199", state: "live", cores: 16, sampled_ms: 1000, guardian: null },
   ] as never;
   const guardianPane = {
     address: "n252/g1",
@@ -178,7 +241,8 @@ test("swarm overview derives node guardians, deterministic active ordering, and 
     agent: "codex",
     agent_status: "working",
     current_activity: "running cargo clippy",
-    labels: { spawn_role: "node_guardian", spawn_node: "n252" },
+    screen_preview: ["❯ cargo clippy --workspace", "● 0 warnings"],
+    labels: { spawn_role: "node_guardian", spawn_node: "n252", spawn_agent_id: "agent_guardian_n252" },
     origin: { kind: "spawn_managed", owner_session: "session_guardian_n252", terminal_name: "g1", workspace: null },
     state: { state: "live", pid: 42 },
   } as never;
@@ -190,10 +254,26 @@ test("swarm overview derives node guardians, deterministic active ordering, and 
         role: "rsi",
         live: true,
         node: "orb",
-        terminal: "orb/t31",
+        terminal: "orb/t3v",
         current_activity: "checking fleet health",
+        screen_preview: ["❯ spawn fleet status", "● 5/5 nodes live"],
         status: { kind: "working", since_ms: 500 },
         activity: { last_event_at_ms: 900, tool: null },
+      },
+      terminal: null,
+    },
+    {
+      agent: {
+        agent_id: "agent_supervisor",
+        session_id: "session_supervisor",
+        role: "supervisor",
+        live: true,
+        node: "orb",
+        terminal: "orb/t31",
+        current_activity: "coordinating wave",
+        screen_preview: ["❯ dispatch wave #811"],
+        status: { kind: "working", since_ms: 600 },
+        activity: { last_event_at_ms: 950, tool: null },
       },
       terminal: null,
     },
@@ -225,16 +305,24 @@ test("swarm overview derives node guardians, deterministic active ordering, and 
   const guardians = deriveNodeGuardians(nodes, opsRoster, [guardianPane], "zh");
   assert.deepEqual(guardians.map((g) => g.nodeName), ["orb", "n199", "n252"]);
   assert.equal(guardians.find((g) => g.nodeName === "n252")?.activity, "running cargo clippy");
+  assert.deepEqual(guardians.find((g) => g.nodeName === "n252")?.screenPreview, ["❯ cargo clippy --workspace", "● 0 warnings"]);
   assert.equal(guardians.find((g) => g.nodeName === "n199")?.liveAddress, null);
-  assert.equal(guardians.find((g) => g.nodeName === "orb")?.liveAddress, "orb/t31");
+  assert.equal(guardians.find((g) => g.nodeName === "orb")?.liveAddress, "orb/t3v");
+  assert.deepEqual(guardians.find((g) => g.nodeName === "orb")?.screenPreview, ["❯ spawn fleet status", "● 5/5 nodes live"]);
 
-  const swarm = deriveActiveSwarm(opsRoster, [guardianPane], "zh");
-  assert.equal(swarm.length, 3);
+  // Active Swarm excludes orb/t3v (agent_resident_ops) and n252/g1 (guardian-n252); keeps Supervisor + worker.
+  const swarm = deriveActiveSwarm(opsRoster, [guardianPane], "zh", guardians);
+  assert.equal(swarm.length, 2);
+  assert.deepEqual(swarm.map((s) => s.fullId), ["agent_worker_1", "agent_supervisor"]);
   assert.equal(swarm[0].bucket, "attention");
   assert.equal(swarm[1].bucket, "working");
-  const counts = countSwarmBuckets(swarm);
-  assert.equal(counts.all, 3);
+  assert.deepEqual(swarm[1].screenPreview, ["❯ dispatch wave #811"]);
+
+  // Honest top counter pills count unique monitors across both sections (3 guardians + 2 swarm = 5).
+  const counts = countSwarmBuckets(swarm, guardians);
+  assert.equal(counts.all, 5);
   assert.equal(counts.attention, 1);
-  assert.equal(counts.working, 2);
-  assert.equal(filterSwarmItems(swarm, "all", "n252", "").length, 2);
+  assert.equal(counts.working, 3);
+  assert.equal(counts.idle, 1);
+  assert.equal(filterSwarmItems(swarm, "all", "n252", "").length, 1);
 });

@@ -519,23 +519,25 @@ impl HerdrGlobalClient {
                 .as_ref()
                 .map_or_else(crate::herdr_witness::no_agent, osc_fallback_reading)
         };
-        let reading = if is_live && machine.is_none() {
+        let (reading, screen_preview) = if is_live && machine.is_none() {
             match self.call_rpc_raw(
                 "terminal.read",
                 &json!({ "terminal": address, "lines": 0 }),
                 CAPTURE_LIMIT,
             ) {
-                Ok(read) => resolve_reading_in(
-                    procs,
-                    pid,
-                    read["text"].as_str().unwrap_or_default(),
-                    osc_status.as_ref(),
-                ),
-                Err(err) if err.is_transient_missing() => fallback(),
+                Ok(read) => {
+                    let raw_text = read["text"].as_str().unwrap_or_default();
+                    let preview = spawn_core::tui::extract_screen_preview(raw_text);
+                    (
+                        resolve_reading_in(procs, pid, raw_text, osc_status.as_ref()),
+                        preview,
+                    )
+                }
+                Err(err) if err.is_transient_missing() => (fallback(), None),
                 Err(err) => return Err(RpcFailure::Other(err.into_error("terminal.read"))),
             }
         } else {
-            fallback()
+            (fallback(), None)
         };
         let engine_hint = reading.agent.as_deref().and_then(AgentEngine::generic);
         let (session, telemetry) = build_terminal_telemetry_in(
@@ -566,6 +568,7 @@ impl HerdrGlobalClient {
             agent: reading.agent,
             agent_status: reading.status,
             current_activity: None,
+            screen_preview,
             session,
             telemetry,
             turn: item["turn"].as_u64().unwrap_or(0),

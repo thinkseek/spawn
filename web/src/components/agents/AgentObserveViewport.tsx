@@ -22,7 +22,10 @@ import { FOCUS_RING, cx, useLocale } from "../ui";
 import {
   FIT_FONT_MAX_PX,
   INTERACTIVE_FONT_MIN_PX,
+  INTERACTIVE_FONT_SIZE_PX,
   INTERACTIVE_LINE_HEIGHT,
+  MOBILE_INTERACTIVE_FONT_PX,
+  MOBILE_VIEWPORT_MAX_PX,
   MONO_CHAR_ADVANCE_RATIO,
   MONO_FONT_STACK,
   computeInteractiveGrid,
@@ -94,8 +97,45 @@ const BUFFER_HOOK_THROTTLE_MS = 150;
 const ACK_COALESCE_BYTES = 8 * 1024;
 const ACK_COALESCE_MS = 60;
 const GRID_RESIZE_DEBOUNCE_MS = 80;
-const INTERACTIVE_FONT_FALLBACK = 14;
 const FIT_PROBE_DELAY_MS = 700;
+
+function readRenderedCellRatios(
+  term: XtermTerminal,
+  fontSize: number,
+): { charRatio: number; lineHeightRatio: number } | null {
+  try {
+    const core = (
+      term as unknown as {
+        _core?: {
+          _renderService?: {
+            dimensions?: { css?: { cell?: { width?: number; height?: number } } };
+          };
+        };
+      }
+    )._core;
+    const cell = core?._renderService?.dimensions?.css?.cell;
+    const cellW = cell?.width;
+    const cellH = cell?.height;
+    if (
+      typeof cellW === "number" &&
+      typeof cellH === "number" &&
+      Number.isFinite(cellW) &&
+      Number.isFinite(cellH) &&
+      cellW > 0 &&
+      cellH > 0 &&
+      fontSize > 0
+    ) {
+      const charRatio = cellW / fontSize;
+      const lineHeightRatio = cellH / fontSize;
+      if (charRatio > 0.3 && charRatio < 1.2 && lineHeightRatio >= 1.0 && lineHeightRatio < 2.5) {
+        return { charRatio, lineHeightRatio };
+      }
+    }
+  } catch {
+    /* ignore xterm internal access errors */
+  }
+  return null;
+}
 
 function readLinkRow(term: XtermTerminal, y: number): TerminalLinkRow | undefined {
   const line = term.buffer.active.getLine(y);
@@ -222,12 +262,35 @@ export function AgentObserveViewport({
       host.dataset.xtermRows = String(rows);
       if (fontSize !== undefined) host.dataset.xtermFontSize = String(fontSize);
     };
-    const measureGrid = () =>
-      computeInteractiveGrid({
+    const viewportWidth = () =>
+      typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+        ? window.innerWidth
+        : host.clientWidth;
+    const interactiveMinFont = () =>
+      viewportWidth() < MOBILE_VIEWPORT_MAX_PX ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_MIN_PX;
+    const measureGrid = () => {
+      const vw = viewportWidth();
+      const targetFont = vw < MOBILE_VIEWPORT_MAX_PX ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_SIZE_PX;
+      const rendered = activeSession
+        ? readRenderedCellRatios(activeSession.term, activeSession.term.options.fontSize ?? targetFont)
+        : null;
+      const ratio = rendered?.charRatio ?? measureCharAdvanceRatio(targetFont);
+      // Before xterm renders, account for its integer cell-height rounding so initial
+      // ?rows= matches the viewport cleanly without scrolling past row 0.
+      const estLineHeight = Math.max(
+        INTERACTIVE_LINE_HEIGHT,
+        (Math.ceil(targetFont * INTERACTIVE_LINE_HEIGHT) + 2) / targetFont,
+      );
+      const lineHeight = rendered?.lineHeightRatio ?? estLineHeight;
+      charRatioRef.current = ratio;
+      return computeInteractiveGrid({
         widthPx: host.clientWidth,
         heightPx: host.clientHeight,
-        charAdvanceRatio: charRatioRef.current,
+        viewportWidthPx: vw,
+        charAdvanceRatio: ratio,
+        lineHeight,
       });
+    };
 
     const setFollowState = (next: FollowState) => {
       if (!disposed && next !== followState) {
@@ -278,7 +341,11 @@ export function AgentObserveViewport({
     // The interactive grid: the full viewport, or the pinned window while one
     // is fitted. Called on boot, on ResizeObserver debounce and when a fit
     // starts or ends.
-    const applyInteractiveGrid = (s: ViewSession | null = activeSession, notify = true) => {
+    const applyInteractiveGrid = (
+      s: ViewSession | null = activeSession,
+      notify = true,
+      forceNotify = false,
+    ) => {
       if (!s) return;
       const grid: InteractiveGrid = pinnedFit
         ? computeTerminalFitGrid({
@@ -288,7 +355,7 @@ export function AgentObserveViewport({
             heightPx: host.clientHeight,
             charAdvanceRatio: charRatioRef.current,
             lineHeight: INTERACTIVE_LINE_HEIGHT,
-            minFontSize: INTERACTIVE_FONT_MIN_PX,
+            minFontSize: interactiveMinFont(),
           })
         : measureGrid();
       const unchanged =
@@ -301,7 +368,7 @@ export function AgentObserveViewport({
       host.dataset.xtermFit = pinnedFit ? "pinned" : "full";
       if (s.term.options.fontSize !== grid.fontSize) s.term.options.fontSize = grid.fontSize;
       if (s.term.cols !== grid.cols || s.term.rows !== grid.rows) s.term.resize(grid.cols, grid.rows);
-      if (notify && !unchanged) controller?.sendResize(grid.cols, grid.rows);
+      if (notify && (forceNotify || !unchanged)) controller?.sendResize(grid.cols, grid.rows);
     };
 
     const applyCurrentFont = () => {
@@ -415,7 +482,17 @@ export function AgentObserveViewport({
       try {
         const { Terminal: TerminalCtor } = await loadXterm();
         if (disposed) return;
-        charRatioRef.current = measureCharAdvanceRatio();
+        // Wait one layout frame if the host hasn't received its measured box yet,
+        // so the WS attach URL carries fitted initial `?cols=&rows=` on mobile/desktop.
+        if (host.clientWidth === 0 || host.clientHeight === 0) {
+          await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+          if (disposed) return;
+        }
+        const initialFontHint =
+          viewportWidth() < MOBILE_VIEWPORT_MAX_PX
+            ? MOBILE_INTERACTIVE_FONT_PX
+            : INTERACTIVE_FONT_SIZE_PX;
+        charRatioRef.current = measureCharAdvanceRatio(initialFontHint);
         const theme = resolveXtermTheme(host);
         const bootGrid = interactive ? measureGrid() : null;
 
@@ -509,38 +586,66 @@ export function AgentObserveViewport({
               pinnedFit = null;
               gridDebounceTimer = clearTimer(gridDebounceTimer);
               fitProbeTimer = clearTimer(fitProbeTimer);
+              setDims(msg.cols, msg.rows);
+              if (readyCount === 1 && activeSession && !interactive) {
+                const s = activeSession;
+                s.term.reset();
+                s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
+              } else {
+                if (activeSession) teardownSession(activeSession);
+                host.replaceChildren();
+                activeSession = createSession(msg.cols, msg.rows, {
+                  interactive: false,
+                  fontSize: FIT_FONT_MAX_PX,
+                });
+              }
+              host.dataset.xtermLive = "1";
+              syncLayout();
+              return;
             }
-            setDims(msg.cols, msg.rows);
-            if (readyCount === 1 && activeSession && !(interactive && !confirmedInteractive)) {
+            // Interactive ready: fit immediately to the measured viewport and push
+            // a WS resize frame so wider remote PTYs (e.g. 200-col on 390px mobile)
+            // reflow cleanly instead of clipping off the right edge.
+            pinnedFit = null;
+            appliedGrid = null;
+            const fitted = measureGrid();
+            if (readyCount === 1 && activeSession) {
               const s = activeSession;
               s.term.reset();
-              s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
+              s.writer.enqueueSize(fitted.cols, fitted.rows, (c, r) => resizeKeepingBottom(s, c, r));
             } else {
               if (activeSession) teardownSession(activeSession);
               host.replaceChildren();
-              const useGrid = readyCount > 1 && confirmedInteractive;
-              activeSession = createSession(
-                useGrid ? (appliedGrid?.cols ?? msg.cols) : msg.cols,
-                useGrid ? (appliedGrid?.rows ?? msg.rows) : msg.rows,
-                {
-                  interactive: confirmedInteractive,
-                  fontSize: useGrid
-                    ? (appliedGrid?.fontSize ?? INTERACTIVE_FONT_FALLBACK)
-                    : FIT_FONT_MAX_PX,
-                },
-              );
-              if (useGrid) applyInteractiveGrid(activeSession, false);
+              activeSession = createSession(fitted.cols, fitted.rows, {
+                interactive: true,
+                fontSize: fitted.fontSize,
+              });
             }
             host.dataset.xtermLive = "1";
-            syncLayout();
-            if (confirmedInteractive) scheduleFitProbe();
+            applyInteractiveGrid(activeSession, true, true);
+            pinHostToBottom();
+            publishBufferHook();
+            scheduleFitProbe();
           },
           onSize: (msg: AttachSizeMessage) => {
             if (disposed || !activeSession) return;
-            setDims(msg.cols, msg.rows);
             const s = activeSession;
+            if (!sessionInteractive) {
+              setDims(msg.cols, msg.rows);
+              s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
+              syncLayout();
+              return;
+            }
+            const current = appliedGrid ?? measureGrid();
+            // Never let a stale wider remote PTY size blow past the fitted interactive viewport.
+            if (msg.cols > current.cols) {
+              applyInteractiveGrid(s, false);
+              return;
+            }
+            setDims(msg.cols, msg.rows, current.fontSize);
             s.writer.enqueueSize(msg.cols, msg.rows, (c, r) => resizeKeepingBottom(s, c, r));
-            syncLayout();
+            pinHostToBottom();
+            publishBufferHook();
           },
           onBinary: (bytes: ArrayBuffer, ctx) => {
             if (disposed || !activeSession) return;

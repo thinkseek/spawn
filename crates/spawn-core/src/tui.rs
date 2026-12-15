@@ -765,6 +765,9 @@ pub struct DiscoveredTerminal {
     /// Concise human-readable current activity line (<= 120 chars, no NUL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_activity: Option<String>,
+    /// Bounded plain-text tail lines from the live terminal screen (<= 8 lines, <= 120 chars each).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_preview: Option<Vec<String>>,
     /// Auto-discovered native session attachment when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::agent_events::SessionAttachment>,
@@ -785,6 +788,59 @@ impl DiscoveredTerminal {
             TerminalLiveState::Exited { .. } => None,
         }
     }
+}
+
+/// Maximum number of lines kept in [`DiscoveredTerminal::screen_preview`].
+pub const SCREEN_PREVIEW_MAX_LINES: usize = 8;
+/// Maximum character count per line in [`DiscoveredTerminal::screen_preview`].
+pub const SCREEN_PREVIEW_MAX_LINE_CHARS: usize = 120;
+
+/// Extracts up to 8 bounded plain-text tail lines (`<= 120` chars, NUL-free) for Mini-Monitor display.
+pub fn extract_screen_preview(raw_text: &str) -> Option<Vec<String>> {
+    let clean = strip_ansi(raw_text);
+    let mut non_empty: Vec<String> = clean
+        .lines()
+        .map(|line| {
+            line.replace('\0', "")
+                .trim_end()
+                .chars()
+                .take(SCREEN_PREVIEW_MAX_LINE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    if non_empty.len() > SCREEN_PREVIEW_MAX_LINES {
+        let drain_end = non_empty.len() - SCREEN_PREVIEW_MAX_LINES;
+        non_empty.drain(..drain_end);
+    }
+    Some(non_empty)
+}
+
+/// Bounds and sanitizes an existing preview slice (`<= 8` lines, `<= 120` chars, NUL-free).
+pub fn sanitize_screen_preview(lines: &[String]) -> Option<Vec<String>> {
+    let mut cleaned: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            strip_ansi(line)
+                .replace('\0', "")
+                .trim_end()
+                .chars()
+                .take(SCREEN_PREVIEW_MAX_LINE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() > SCREEN_PREVIEW_MAX_LINES {
+        let drain_end = cleaned.len() - SCREEN_PREVIEW_MAX_LINES;
+        cleaned.drain(..drain_end);
+    }
+    Some(cleaned)
 }
 
 /// How a snapshot's underlying terminal screen buffer was captured.

@@ -524,7 +524,6 @@ fn native_session_launch_arguments_match_the_pre_refactor_launch() {
     let settings =
         spawn_core::bridge::claude_settings_in(None, ModelProfile::Default, Some("/cfg"));
     let claude_base = [
-        "--ax-screen-reader",
         "--allow-dangerously-skip-permissions",
         "--settings",
         settings.as_str(),
