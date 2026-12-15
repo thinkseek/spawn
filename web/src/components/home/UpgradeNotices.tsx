@@ -112,12 +112,12 @@ function Notice(p: {
     <div data-testid={p.testId}>
       <NoticeBanner
         tone={p.tone}
+        align="center"
         role="status"
         icon={<Icon size={14} aria-hidden="true" />}
-        className="items-center text-foreground"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="min-w-0 flex-1 break-words">{p.text}</span>
+        <div className="flex flex-wrap items-center gap-2 text-foreground">
+          <span className="min-w-0 flex-1 break-words leading-snug">{p.text}</span>
           {p.action && (
             <button type="button" onClick={p.action.run} className={cx(BTN_PRIMARY, "h-7 px-2.5", FOCUS_RING)}>
               {p.action.label}

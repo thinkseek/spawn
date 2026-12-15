@@ -49,6 +49,7 @@ const TASK_STATE_META: Record<string, { zh: string; en: string; tone: Tone }> = 
   revise: { zh: "返工中", en: "Revising", tone: "warn" },
   assigned: { zh: "执行中", en: "In flight", tone: "info" },
   cancelled: { zh: "已取消", en: "Cancelled", tone: "idle" },
+  unknown: { zh: "未知", en: "Unknown", tone: "idle" },
 };
 
 function taskStateMeta(state: MissionTask["state"], locale: Locale): { label: string; tone: Tone } {

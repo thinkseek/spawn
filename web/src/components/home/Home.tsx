@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
   ArrowRight,
@@ -6,13 +6,18 @@ import {
   CheckCircle2,
   CircleAlert,
   Crown,
+  MessageSquarePlus,
   MessageSquareText,
+  SendHorizontal,
   Server,
   ShieldAlert,
+  SlidersHorizontal,
   Target,
 } from "lucide-react";
 
-import { peekApi } from "../../api";
+import { peekApi, postMaster } from "../../api";
+import { newKey, textProblem } from "../../input";
+import { masterBody, masterVerdict } from "../../master";
 import { relativeTime } from "../../format";
 import { formatPct, hardwareUrl, normalizeHardware, type HardwareNode } from "../../hardware";
 import { conflictText, taskLabelText } from "../../home";
@@ -27,11 +32,13 @@ import {
   nodeAvailability,
   reasonTone,
   reasonWords,
+  subjectWords,
   supervisorBadge,
   supervisorLine,
   type AgentsSummary,
   type AlwaysOnSummary,
   type ClusterNodesSummary,
+  type HomeActionItem,
   type HomeFreshness,
   type HomeNodeSummary,
   type HomeSystemStatus,
@@ -44,6 +51,8 @@ import { HomeCard } from "../aui/HomeCard";
 import { Badge, Button } from "../aui/kit";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import {
+  BTN_PRIMARY,
+  BTN_SUBTLE,
   FOCUS_RING,
   FOCUS_RING_INSET,
   LINK_MUTED,
@@ -59,10 +68,11 @@ import {
 } from "../ui";
 
 const TILE = cx(
-  "block rounded-control border border-surface-border/70 bg-inset px-4 py-3 text-left transition-colors hover:bg-surface-hover",
+  "block rounded-control border border-surface-border/70 bg-inset px-3 py-2 text-left transition-colors hover:bg-surface-hover",
   FOCUS_RING_INSET,
 );
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
+const REVIEW_STATE_LABELS = new Set(["in review", "reported", "gating", "landing", "accepted"]);
 
 function StatusTile(p: {
   href?: string;
@@ -120,10 +130,59 @@ function nodeStateTone(node: HomeNodeSummary) {
   return { dot: TONE_DOT.fail, zh: "失联", en: "Lost", text: "text-destructive" };
 }
 
-function scrollActionRequired(e: MouseEvent<HTMLAnchorElement>, href: string) {
-  if (href !== "#action-required") return;
-  e.preventDefault();
-  document.getElementById("action-required")?.scrollIntoView({ behavior: "smooth", block: "start" });
+export function AttentionEntryBanner(p: {
+  items: readonly HomeActionItem[];
+  actCount: number;
+  supervisor: SupervisorSummary;
+  onOpenInbox: (itemKey?: string | null) => void;
+}) {
+  const { items, actCount, supervisor, onOpenInbox } = p;
+  const { locale, t } = useLocale();
+  const now = useNow(60_000);
+  const activeActs = items.filter((i) => i.tone === "act" && i.attention.kind === "active");
+  const count = Math.max(actCount, activeActs.length);
+  if (count <= 0) return null;
+  const lead = activeActs[0] ?? null;
+  const words = lead ? subjectWords(lead, locale, now) : null;
+  const supQuestion =
+    lead &&
+    supervisor.state.kind === "needs_human" &&
+    lead.session_id === supervisor.state.session_id &&
+    supervisor.state.question
+      ? supervisor.state.question
+      : null;
+  const summary = supQuestion ?? (words ? [words.title, words.detail].filter(Boolean).join(" · ") : null);
+
+  return (
+    <section
+      aria-label={t("待处理事项提醒", "Pending actions reminder")}
+      data-testid="home-attention-banner"
+      className="flex flex-wrap items-center gap-2.5 rounded-card border border-warning/30 bg-wait-tint/70 px-3.5 py-2.5 shadow-card sm:px-4"
+    >
+      <CircleAlert size={15} className="shrink-0 text-warning" aria-hidden="true" />
+      <span className="tnum shrink-0 text-label font-semibold text-foreground">
+        {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
+      </span>
+      {summary && (
+        <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={summary}>
+          {summary}
+        </span>
+      )}
+      <button
+        type="button"
+        data-testid="home-open-inbox"
+        onClick={() => onOpenInbox(lead?.key ?? null)}
+        className={cx(
+          BTN_PRIMARY,
+          "ml-auto h-8 shrink-0 gap-1.5 px-3 pointer-coarse:h-10",
+          FOCUS_RING,
+        )}
+      >
+        <span>{t("去待处理中心", "Open Inbox")}</span>
+        <ArrowRight size={12} aria-hidden="true" />
+      </button>
+    </section>
+  );
 }
 
 const SYSTEM_TONE_META = {
@@ -169,22 +228,31 @@ export function SystemStatusHero(p: {
   return (
     <section
       aria-label={t("系统状态总览", "System status overview")}
-      className="rounded-card border border-surface-border bg-surface p-4 shadow-card sm:p-5"
+      className="rounded-card border border-surface-border bg-surface p-3.5 shadow-card sm:p-4"
     >
-      <div className="flex flex-wrap items-center gap-3 border-b border-surface-border pb-4">
+      <div className="flex flex-wrap items-center gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-          <h2 className="text-title-sm font-semibold text-foreground">{t("系统状态", "System Status")}</h2>
+          <Activity size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 className="text-body font-semibold text-foreground">{t("系统状态", "System Status")}</h2>
           <span
             data-testid="system-tone"
-            className={cx("inline-flex items-center gap-1 rounded-chip px-2.5 py-0.5 text-caption font-semibold", toneMeta.pill)}
+            className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
           >
             {toneMeta.icon}
             {t(toneMeta.zh, toneMeta.en)}
           </span>
         </div>
-        {hostSummary && (
-          <div className="ml-auto flex flex-wrap items-center gap-2">
+        {!hasDiagIssue && (
+          <span
+            data-testid="system-diagnostics"
+            className="tnum hidden items-center gap-1 text-micro text-faint-foreground sm:inline-flex"
+          >
+            <CheckCircle2 size={11} className="shrink-0 text-success" aria-hidden="true" />
+            {t(`实时通道在线 · ${linkHealth.lastRttMs ?? "—"}ms`, `SSE live · ${linkHealth.lastRttMs ?? "—"}ms`)}
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {hostSummary && (
             <a
               href="#/hardware"
               title={t("查看硬件与资源", "Open Hardware")}
@@ -192,12 +260,14 @@ export function SystemStatusHero(p: {
             >
               {hostSummary}
             </a>
-          </div>
-        )}
+          )}
+          <a href="#/hardware" className={cx("text-micro", diagLinkCls)}>{t("硬件", "Hardware")}</a>
+          <button type="button" onClick={onShowAgents} className={cx("text-micro", diagLinkCls)}>{t("终端", "Agents")}</button>
+        </div>
       </div>
 
       {status.reasons.length > 0 && (
-        <ul aria-label={t("原因", "Reasons")} data-testid="system-reasons" className="mt-4 flex flex-wrap gap-1.5">
+        <ul aria-label={t("原因", "Reasons")} data-testid="system-reasons" className="mt-2.5 flex flex-wrap gap-1.5">
           {status.reasons.map((reason, index) => {
             const words = reasonWords(reason, locale);
             const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn);
@@ -207,7 +277,6 @@ export function SystemStatusHero(p: {
                   <a
                     href={words.href}
                     title={words.text}
-                    onClick={(e) => scrollActionRequired(e, words.href!)}
                     className={cx(pill, "hover:underline", FOCUS_RING)}
                   >
                     {words.text}
@@ -223,91 +292,73 @@ export function SystemStatusHero(p: {
         </ul>
       )}
 
-      <div
-        data-testid="system-diagnostics"
-        className={cx(
-          "mt-4 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
-          safeReadError || linkTone === "offline"
-            ? "border border-destructive/25 bg-fail-tint/60 text-destructive"
-            : hasDiagIssue
-              ? "border border-warning/25 bg-wait-tint/60 text-warning"
-              : "bg-inset text-muted-foreground",
-        )}
-      >
-        {!hasDiagIssue ? (
-          <>
-            <CheckCircle2 size={12} className="shrink-0 text-success" aria-hidden="true" />
-            <span className="tnum">
-              {t(
-                `SSE 实时通道在线 · HTTP ${linkHealth.lastRttMs ?? "—"}ms · 全部数据源完整`,
-                `SSE connected · HTTP ${linkHealth.lastRttMs ?? "—"}ms · All sources complete`,
-              )}
+      {hasDiagIssue && (
+        <div
+          data-testid="system-diagnostics"
+          className={cx(
+            "mt-2.5 flex flex-wrap items-center gap-1.5 rounded-control px-3 py-1.5 text-micro",
+            safeReadError || linkTone === "offline"
+              ? "border border-destructive/25 bg-fail-tint/60 text-destructive"
+              : "border border-warning/25 bg-wait-tint/60 text-warning",
+          )}
+        >
+          {safeReadError && (
+            <span className={cx(PILL, TONE_CHIP.fail)} title={safeReadError}>
+              {t(`控制面拉取异常（${safeReadError}）`, `Control-plane read error (${safeReadError})`)}
             </span>
-          </>
-        ) : (
-          <>
-            {safeReadError && (
-              <span className={cx(PILL, TONE_CHIP.fail)} title={safeReadError}>
-                {t(`控制面拉取异常（${safeReadError}）`, `Control-plane read error (${safeReadError})`)}
-              </span>
-            )}
-            {incomplete.map((entry) => {
-              const err = sanitizeLinkError(entry.error);
-              const label = err
-                ? t(`数据源 ${entry.source} 未完整（${err}）`, `Source ${entry.source} incomplete (${err})`)
-                : t(`数据源 ${entry.source} 暂未完整`, `Source ${entry.source} incomplete`);
-              return entry.source === "nodes" || entry.source === "alerts" ? (
-                <a key={entry.source} href="#/hardware" className={waitPillCls}>
-                  {label}
-                </a>
-              ) : (
-                <button
-                  key={entry.source}
-                  type="button"
-                  onClick={entry.source === "missions" ? onShowMissions : onShowAgents}
-                  className={waitPillCls}
-                >
-                  {label}
-                </button>
-              );
-            })}
-            {hasTransportIssue && (
-              <span
-                className={cx(PILL, linkTone === "offline" ? TONE_CHIP.fail : TONE_CHIP.warn)}
-                title={safeSseError ?? safeLastError ?? undefined}
+          )}
+          {incomplete.map((entry) => {
+            const err = sanitizeLinkError(entry.error);
+            const label = err
+              ? t(`数据源 ${entry.source} 未完整（${err}）`, `Source ${entry.source} incomplete (${err})`)
+              : t(`数据源 ${entry.source} 暂未完整`, `Source ${entry.source} incomplete`);
+            return entry.source === "nodes" || entry.source === "alerts" ? (
+              <a key={entry.source} href="#/hardware" className={waitPillCls}>
+                {label}
+              </a>
+            ) : (
+              <button
+                key={entry.source}
+                type="button"
+                onClick={entry.source === "missions" ? onShowMissions : onShowAgents}
+                className={waitPillCls}
               >
-                {linkTone === "offline"
+                {label}
+              </button>
+            );
+          })}
+          {hasTransportIssue && (
+            <span
+              className={cx(PILL, linkTone === "offline" ? TONE_CHIP.fail : TONE_CHIP.warn)}
+              title={safeSseError ?? safeLastError ?? undefined}
+            >
+              {linkTone === "offline"
+                ? t(
+                    `链路离线（${safeSseError ?? safeLastError ?? "网络不可达"}）`,
+                    `Link offline (${safeSseError ?? safeLastError ?? "unreachable"})`,
+                  )
+                : linkTone === "slow"
                   ? t(
-                      `链路离线（${safeSseError ?? safeLastError ?? "网络不可达"}）`,
-                      `Link offline (${safeSseError ?? safeLastError ?? "unreachable"})`,
+                      `接口响应偏慢 ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
+                      `Slow API ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
                     )
-                  : linkTone === "slow"
-                    ? t(
-                        `接口响应偏慢 ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
-                        `Slow API ${linkHealth.lastRttMs ?? linkHealth.avgRttMs ?? SLOW_RTT_MS}ms`,
-                      )
-                    : t(
-                        `实时连接${linkHealth.sseState === "reconnecting" ? "重连中" : "建立中"}${safeSseError ? `（${safeSseError}）` : ""}`,
-                        `SSE ${linkHealth.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
-                      )}
-              </span>
-            )}
-          </>
-        )}
-        <div className="ml-auto flex shrink-0 items-center gap-2 text-micro">
-          <a href="#/hardware" className={diagLinkCls}>{t("节点硬件", "Hardware")}</a>
-          <button type="button" onClick={onShowAgents} className={diagLinkCls}>{t("Agents 控制台", "Agents")}</button>
+                  : t(
+                      `实时连接${linkHealth.sseState === "reconnecting" ? "重连中" : "建立中"}${safeSseError ? `（${safeSseError}）` : ""}`,
+                      `SSE ${linkHealth.sseState}${safeSseError ? ` (${safeSseError})` : ""}`,
+                    )}
+            </span>
+          )}
         </div>
-      </div>
+      )}
 
-      <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <StatusTile
           href="#/hardware"
           testId="tile-nodes"
           icon={<Server size={12} aria-hidden="true" />}
           label={t("节点", "Nodes")}
           figure={
-            <div className={cx("tnum mt-1.5 text-display-sm font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
+            <div className={cx("tnum mt-1 text-title-lg font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
               {nodes.figure}
             </div>
           }
@@ -322,7 +373,7 @@ export function SystemStatusHero(p: {
           figure={
             <div
               className={cx(
-                "tnum mt-1.5 text-display-sm font-semibold",
+                "tnum mt-1 text-title-lg font-semibold",
                 alwaysOn.expected === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success",
               )}
             >
@@ -343,8 +394,8 @@ export function SystemStatusHero(p: {
           icon={<Bot size={12} aria-hidden="true" />}
           label={t("活跃 Agents", "Active Agents")}
           figure={
-            <div className="tnum mt-1.5 flex items-baseline gap-1.5">
-              <span className="text-display-sm font-semibold text-foreground">{agents.running}</span>
+            <div className="tnum mt-1 flex items-baseline gap-1.5">
+              <span className="text-title-lg font-semibold text-foreground">{agents.running}</span>
               <span className="text-caption text-muted-foreground">{t("运行中", "working")}</span>
             </div>
           }
@@ -367,27 +418,200 @@ export function SystemStatusHero(p: {
         <StatusTile
           onClick={onShowMissions}
           icon={<Target size={12} aria-hidden="true" />}
-          label={t("任务推进", "Tasks")}
+          label={t("交付进展", "Delivery")}
           figure={
-            <div className="tnum mt-1.5 flex items-baseline gap-1.5">
-              <span className="text-display-sm font-semibold text-foreground">{missions.tasks.in_flight}</span>
+            <div className="tnum mt-1 flex items-baseline gap-1.5">
+              <span className="text-title-lg font-semibold text-foreground">{missions.tasks.in_flight}</span>
               <span className="text-caption text-muted-foreground">{t("进行中", "in flight")}</span>
             </div>
           }
           sub={
             <>
               <span className={missions.tasks.landed_today > 0 ? "text-success" : undefined}>
-                {t(`今日落地 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
+                {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
               </span>
               {missions.halted > 0 && (
                 <span className="ml-1 font-medium text-destructive">
-                  · {t(`${missions.halted} 个任务阻断`, `${missions.halted} halted`)}
+                  · {t(`${missions.halted} 个阻断`, `${missions.halted} halted`)}
                 </span>
               )}
             </>
           }
         />
       </div>
+    </section>
+  );
+}
+
+export function QuickRequestBar(p: {
+  missions: MissionsSummary["items"];
+  onOpenDetailed?: (missionId: number | null) => void;
+  onOpenMission?: (missionId: number) => void;
+}) {
+  const { missions, onOpenDetailed, onOpenMission } = p;
+  const { t } = useLocale();
+  const selectable = missions.filter((m): m is MissionsSummary["items"][number] & { id: number } => m.id !== null);
+  const defaultId =
+    selectable.find((m) => m.status.kind === "active")?.id ?? selectable[0]?.id ?? null;
+  const [missionId, setMissionId] = useState<number | null>(defaultId);
+  const [prompt, setPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sent, setSent] = useState<{ missionId: number | null; woke: boolean } | null>(null);
+
+  const effectiveId =
+    missionId !== null && selectable.some((m) => m.id === missionId) ? missionId : defaultId;
+  const chosen = selectable.find((m) => m.id === effectiveId) ?? null;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    const problem = textProblem(prompt);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSent(null);
+    const context = chosen ? ({ kind: "mission", id: chosen.id, title: chosen.name } as const) : undefined;
+    try {
+      const reply = await postMaster(masterBody(prompt.trim(), "auto", newKey(), context));
+      const verdict = masterVerdict(reply.status, reply.body);
+      if (verdict.state === "sent") {
+        setPrompt("");
+        setSent({ missionId: chosen?.id ?? null, woke: verdict.woke });
+      } else {
+        setError(verdict.error);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : t("下发失败，请稍后重试。", "Dispatch failed; please retry."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section
+      aria-label={t("快速下需求", "Quick requirement dispatch")}
+      data-testid="home-quick-request"
+      className="rounded-card border border-surface-border bg-surface p-3 shadow-card sm:px-4"
+    >
+      <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 text-caption font-semibold text-foreground">
+            <MessageSquarePlus size={14} className="shrink-0 text-accent-ink" aria-hidden="true" />
+            <span>{t("下需求", "New request")}</span>
+          </div>
+          {selectable.length > 0 && (
+            <select
+              aria-label={t("所属项目", "Project")}
+              value={effectiveId ?? ""}
+              onChange={(e) => {
+                setMissionId(e.target.value ? Number(e.target.value) : null);
+                setSent(null);
+              }}
+              className={cx(
+                "h-8 min-w-0 max-w-48 flex-1 truncate rounded-control border border-surface-border bg-inset px-2 text-caption text-foreground sm:flex-none pointer-coarse:h-10",
+                FOCUS_RING,
+              )}
+            >
+              {selectable.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+              <option value="">{t("自动路由", "Auto route")}</option>
+            </select>
+          )}
+          {onOpenDetailed && (
+            <span className="ml-auto inline-flex sm:hidden">
+              <button
+                type="button"
+                onClick={() => onOpenDetailed(effectiveId)}
+                title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
+                className={cx(
+                  BTN_SUBTLE,
+                  "h-8 bg-inset px-2.5 text-muted-foreground pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <SlidersHorizontal size={12} aria-hidden="true" />
+                <span>{t("策略", "Options")}</span>
+              </button>
+            </span>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <input
+            type="text"
+            value={prompt}
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              if (error) setError(null);
+              if (sent) setSent(null);
+            }}
+            placeholder={t(
+              "描述目标、交付物和验收条件…（回车立即派发给主控）",
+              "Describe the goal, deliverable, and acceptance criteria… (Enter to dispatch)",
+            )}
+            className={cx(
+              "h-8 min-w-0 flex-1 rounded-control border border-surface-border bg-page-canvas px-3 text-label text-foreground placeholder:text-faint-foreground pointer-coarse:h-10",
+              FOCUS_RING,
+            )}
+          />
+          <button
+            type="submit"
+            disabled={busy || prompt.trim() === ""}
+            className={cx(BTN_PRIMARY, "h-8 px-3 pointer-coarse:h-10", FOCUS_RING)}
+          >
+            <SendHorizontal size={12} aria-hidden="true" />
+            {busy ? t("派发中…", "Sending…") : t("派发", "Dispatch")}
+          </button>
+          {onOpenDetailed && (
+            <span className="hidden sm:inline-flex">
+              <button
+                type="button"
+                onClick={() => onOpenDetailed(effectiveId)}
+                title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
+                className={cx(
+                  BTN_SUBTLE,
+                  "h-8 bg-inset px-2.5 text-muted-foreground pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <SlidersHorizontal size={12} aria-hidden="true" />
+                <span>{t("策略与详单", "Options")}</span>
+              </button>
+            </span>
+          )}
+        </div>
+      </form>
+      {error && (
+        <p role="alert" className="mt-2 text-caption text-destructive">
+          {error}
+        </p>
+      )}
+      {sent && (
+        <p role="status" className="mt-2 flex flex-wrap items-center gap-2 text-caption text-success">
+          <CheckCircle2 size={13} className="shrink-0" aria-hidden="true" />
+          <span>
+            {sent.woke
+              ? t("已唤醒主控并下发需求。", "Woke Master and dispatched request.")
+              : t("需求已下发给主控，可在项目中跟进进展与交付。", "Dispatched to Master; track progress and delivery in Projects.")}
+          </span>
+          {sent.missionId !== null && onOpenMission && (
+            <button
+              type="button"
+              onClick={() => onOpenMission(sent.missionId!)}
+              className={cx("ml-auto inline-flex items-center gap-1 rounded-chip font-medium text-accent-ink hover:underline", FOCUS_RING)}
+            >
+              {t("查看项目进展", "Open project")}
+              <ArrowRight size={11} aria-hidden="true" />
+            </button>
+          )}
+        </p>
+      )}
     </section>
   );
 }
@@ -512,6 +736,10 @@ export function SupervisorCard(p: {
   const since =
     state.kind === "active" || state.kind === "idle" || state.kind === "needs_human" ? state.since_ms : null;
 
+  const lastSeen =
+    state.kind !== "not_started" && state.last_seen_ms !== null ? sinceText(state.last_seen_ms, locale) : null;
+  const stateAge = since !== null ? sinceText(since, locale) : null;
+
   return (
     <HomeCard
       icon={<Crown size={14} />}
@@ -536,10 +764,10 @@ export function SupervisorCard(p: {
         {state.kind !== "not_started" && (
           <span className="tnum min-w-0 truncate text-micro text-faint-foreground" title={state.session_id}>
             {state.host} · {state.session_id}
-            {state.last_seen_ms !== null && ` · ${t("最近活动", "seen")} ${sinceText(state.last_seen_ms, locale)}`}
+            {lastSeen !== null && ` · ${t("最近活动", "seen")} ${lastSeen}`}
+            {stateAge !== null && stateAge !== lastSeen && ` · ${stateAge}`}
           </span>
         )}
-        {since !== null && <span className="tnum text-micro text-faint-foreground">{sinceText(since, locale)}</span>}
       </div>
       <p
         className={cx(
@@ -608,8 +836,10 @@ export function MissionCompletionCard(p: {
   model: MissionsSummary;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
+  onOpenTask?: (missionId: number, taskId: number) => void;
+  onOpenNewTask?: (missionId: number | null) => void;
 }) {
-  const { model, onShowMissions, onOpenMission } = p;
+  const { model, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
   const { locale, t } = useLocale();
   const now = useNow();
   const visible = model.items.filter(
@@ -620,10 +850,10 @@ export function MissionCompletionCard(p: {
   return (
     <HomeCard
       icon={<Target size={14} />}
-      title={t("任务完成度", "Mission Completion")}
+      title={t("进展与交付", "Progress & Deliverables")}
       meta={
         <Button variant="ghost" size="sm" onClick={onShowMissions} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
-          {t("查看全部", "All")}
+          {t("项目板", "Projects")}
         </Button>
       }
     >
@@ -641,51 +871,82 @@ export function MissionCompletionCard(p: {
           {visible.map((row) => {
             const pct = row.completion_pct ?? 0;
             const meta = MISSION_BADGE[row.status.kind];
-            const shown = row.in_flight.slice(0, 4);
+            const shown = row.in_flight.slice(0, 5);
             const hiddenCount = row.in_flight.length - shown.length;
+            const openProject = () =>
+              row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions();
             return (
               <li key={row.id ?? row.name} className="py-3 first:pt-0 last:pb-0">
-                <button
-                  type="button"
-                  onClick={() => (row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions())}
-                  title={t("在项目中查看", "Open in Projects")}
-                  className={cx(
-                    "-mx-2 block w-[calc(100%+1rem)] rounded-control px-2 py-1.5 text-left hover:bg-surface-hover",
-                    FOCUS_RING_INSET,
-                  )}
-                >
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="min-w-0 truncate text-label font-semibold text-foreground">{row.name}</span>
-                    <Badge tone={meta.tone}>{t(meta.zh, meta.en)}</Badge>
-                    <div className="ml-auto flex shrink-0 items-baseline gap-2.5">
-                      {row.landed_today > 0 && (
-                        <span className="tnum text-micro text-success">
-                          {t(`今日 +${row.landed_today}`, `+${row.landed_today} today`)}
-                        </span>
-                      )}
-                      <span className="tnum text-caption font-semibold text-foreground">
-                        {row.completion_pct !== null ? `${row.completion_pct}%` : "—"}
-                        <span className="ml-1 font-normal text-muted-foreground">
-                          ({row.completed_tasks}/{row.total_tasks})
-                        </span>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={openProject}
+                    title={t("在项目中查看", "Open in Projects")}
+                    className={cx(
+                      "min-w-0 truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {row.name}
+                  </button>
+                  <Badge tone={meta.tone}>{t(meta.zh, meta.en)}</Badge>
+                  <div className="ml-auto flex shrink-0 items-center gap-2">
+                    {row.landed_today > 0 && (
+                      <span className="tnum text-micro text-success">
+                        {t(`今日 +${row.landed_today}`, `+${row.landed_today} today`)}
                       </span>
-                    </div>
+                    )}
+                    <span className="tnum text-caption font-semibold text-foreground">
+                      {row.completion_pct !== null ? `${row.completion_pct}%` : "—"}
+                      <span className="ml-1 font-normal text-muted-foreground">
+                        ({row.completed_tasks}/{row.total_tasks})
+                      </span>
+                    </span>
+                    {onOpenNewTask && row.id !== null && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenNewTask(row.id)}
+                        className={cx(
+                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                          FOCUS_RING,
+                        )}
+                      >
+                        + {t("下需求", "Add")}
+                      </button>
+                    )}
                   </div>
-                  <ProgressBar
-                    pct={pct}
-                    trackClass="mt-2 h-2 bg-inset"
-                    fillClass={row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info"}
-                  />
-                  {row.status.kind === "halted" && (
-                    <p className="mt-1.5 truncate text-caption text-destructive">{row.status.reason}</p>
-                  )}
-                  {shown.length > 0 && (
-                    <ul className="mt-2 space-y-1">
-                      {shown.map((task) => {
-                        const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
-                        const disp = task.handler ? handlerDisplay(task.handler, locale, now) : null;
-                        return (
-                          <li key={task.task_id ?? task.title} className="flex min-w-0 items-baseline gap-2 text-caption">
+                </div>
+                <ProgressBar
+                  pct={pct}
+                  trackClass="mt-2 h-1.5 bg-inset"
+                  fillClass={row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info"}
+                />
+                {row.status.kind === "halted" && (
+                  <p className="mt-1.5 truncate text-caption text-destructive">{row.status.reason}</p>
+                )}
+                {shown.length > 0 && (
+                  <ul className="mt-2 space-y-0.5">
+                    {shown.map((task) => {
+                      const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
+                      const disp = task.handler ? handlerDisplay(task.handler, locale, now) : null;
+                      const readyToVerify = REVIEW_STATE_LABELS.has(task.state_label);
+                      const openTask = () => {
+                        if (row.id !== null && task.task_id !== null && onOpenTask) {
+                          onOpenTask(row.id, task.task_id);
+                        } else {
+                          openProject();
+                        }
+                      };
+                      return (
+                        <li key={task.task_id ?? task.title}>
+                          <button
+                            type="button"
+                            onClick={openTask}
+                            className={cx(
+                              "-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-control px-2 py-1 text-left text-caption transition-colors hover:bg-surface-hover",
+                              FOCUS_RING_INSET,
+                            )}
+                          >
                             <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
                               {task.task_id !== null ? `T${task.task_id}` : "T?"}
                             </span>
@@ -703,25 +964,32 @@ export function MissionCompletionCard(p: {
                               </span>
                             )}
                             {conflict && (
-                              <span className="min-w-0 max-w-[45%] truncate font-medium text-warning" title={conflict}>
+                              <span className="min-w-0 max-w-[35%] truncate font-medium text-warning" title={conflict}>
                                 {conflict}
                               </span>
                             )}
-                            <span className="tnum shrink-0 text-muted-foreground">
-                              {taskLabelText(task.state_label, locale)}
-                              {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
-                            </span>
-                          </li>
-                        );
-                      })}
-                      {hiddenCount > 0 && (
-                        <li className="tnum text-micro text-faint-foreground">
-                          {t(`还有 ${hiddenCount} 项进行中任务…`, `+${hiddenCount} more in flight…`)}
+                            {readyToVerify ? (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-chip bg-ok-tint px-1.5 py-0.5 text-micro font-semibold text-success">
+                                {t("验交付", "Verify")}
+                                <ArrowRight size={10} aria-hidden="true" />
+                              </span>
+                            ) : (
+                              <span className="tnum shrink-0 text-muted-foreground">
+                                {taskLabelText(task.state_label, locale)}
+                                {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
+                              </span>
+                            )}
+                          </button>
                         </li>
-                      )}
-                    </ul>
-                  )}
-                </button>
+                      );
+                    })}
+                    {hiddenCount > 0 && (
+                      <li className="tnum px-1 pt-0.5 text-micro text-faint-foreground">
+                        {t(`还有 ${hiddenCount} 项进行中任务…`, `+${hiddenCount} more in flight…`)}
+                      </li>
+                    )}
+                  </ul>
+                )}
               </li>
             );
           })}

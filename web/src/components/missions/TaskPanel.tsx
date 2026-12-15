@@ -4,13 +4,17 @@ import {
   FileText,
   GitBranch,
   Layers,
+  MessageSquareText,
   RotateCcw,
   ShieldCheck,
   SquareTerminal,
 } from "lucide-react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 
+import { postMaster } from "../../api";
 import { clockTime, formatDuration, relativeTime, stageDuration } from "../../format";
+import { newKey, textProblem } from "../../input";
+import { masterBody, masterVerdict } from "../../master";
 import { openMasterWithContext } from "../../masterContext";
 import { PHASE_COLOR, PHASE_LABEL, verdictColor, type Lane, type TaskBar } from "../../missionTimeline";
 import {
@@ -114,10 +118,19 @@ export function TaskPanel(p: {
   const { bar, lane, now, readOnly = false, onNavigateHash } = p;
   const { locale, t } = useLocale();
   const reportRef = useRef<HTMLDivElement | null>(null);
+  const [reviseOpen, setReviseOpen] = useState(false);
+  const [reviseReason, setReviseReason] = useState("");
+  const [verifyState, setVerifyState] = useState<
+    | { kind: "idle" }
+    | { kind: "sending"; op: "accept" | "revise" }
+    | { kind: "done"; message: string }
+    | { kind: "error"; message: string }
+  >({ kind: "idle" });
   const task = bar.task;
   const grading = formatTaskGrading(task);
   const terminal = task.state === "landed" || task.state === "cancelled";
-  const reviewCommands = isReviewable(task) ? taskReviewCommands(task.id, locale) : [];
+  const reviewable = isReviewable(task);
+  const reviewCommands = reviewable ? taskReviewCommands(task.id, locale) : [];
   const texts = useTaskTexts(task, true);
   const lastVerdict = [...bar.verdicts].reverse().find((v) => v.by === "gated") ?? null;
   const reason = lastVerdict?.reason ?? task.last_gate?.reason ?? null;
@@ -137,6 +150,55 @@ export function TaskPanel(p: {
   const traceHash = task.session_id ? withRouteContext(`#/sessions/${encodeURIComponent(task.session_id)}`, ctx) : null;
   const gradingHash = withRouteContext("#/grading", ctx);
   const evidenceHash = withRouteContext("#/features", { missionId: lane.mission.id, from: returnHash });
+
+  const sendVerification = async (op: "accept" | "revise") => {
+    if (readOnly || verifyState.kind === "sending") return;
+    const taskTag = task.id !== null ? `T#${task.id}` : title;
+    let bodyText: string;
+    if (op === "accept") {
+      bodyText = t(
+        `验收通过 ${taskTag}（${title}）：交付成果已核验通过，请推进合入落地。`,
+        `Accept ${taskTag} (${title}): deliverable verified, proceed to land.`,
+      );
+    } else {
+      const problem = textProblem(reviseReason);
+      if (problem) {
+        setVerifyState({ kind: "error", message: problem });
+        return;
+      }
+      bodyText = t(
+        `退回修改 ${taskTag}（${title}）：${reviseReason.trim()}`,
+        `Send back ${taskTag} (${title}) for revision: ${reviseReason.trim()}`,
+      );
+    }
+    setVerifyState({ kind: "sending", op });
+    const masterCtx =
+      lane.mission.id !== null
+        ? ({ kind: "mission", id: lane.mission.id, title: `${lane.name} · ${title}` } as const)
+        : undefined;
+    try {
+      const reply = await postMaster(masterBody(bodyText, "auto", newKey(), masterCtx));
+      const verdict = masterVerdict(reply.status, reply.body);
+      if (verdict.state === "sent") {
+        setReviseOpen(false);
+        setReviseReason("");
+        setVerifyState({
+          kind: "done",
+          message:
+            op === "accept"
+              ? t("已向主控发出「验收通过」指令。", "Sent acceptance decision to Master.")
+              : t("已向主控发出「退回修改」意见。", "Sent revision request to Master."),
+        });
+      } else {
+        setVerifyState({ kind: "error", message: verdict.error });
+      }
+    } catch (cause) {
+      setVerifyState({
+        kind: "error",
+        message: cause instanceof Error ? cause.message : t("发送失败，请重试。", "Send failed; please retry."),
+      });
+    }
+  };
 
   const navLinks = [
     { href: evidenceHash, testId: "task-open-evidence", icon: ShieldCheck, label: t("验证证据", "Evidence") },
@@ -233,26 +295,52 @@ export function TaskPanel(p: {
               {t("接管对话", "Take over")}
             </a>
           )}
-          {!readOnly && isReviewable(task) && lane.mission.id !== null && (
-            <button
-              type="button"
-              data-testid="task-accept-master"
-              onClick={() =>
-                openMasterWithContext({
-                  kind: "mission",
-                  id: lane.mission.id!,
-                  title: `${lane.name} · ${title}`,
-                })
-              }
-              className={cx(
-                "inline-flex h-8 items-center gap-1.5 rounded-control bg-ok-tint px-3 text-caption",
-                "font-semibold text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover pointer-coarse:h-10",
-                FOCUS_RING,
-              )}
-            >
-              <CheckCircle2 size={13} aria-hidden="true" />
-              {t("确认验收", "Accept")}
-            </button>
+          {!readOnly && reviewable && lane.mission.id !== null && (
+            <>
+              <button
+                type="button"
+                data-testid="task-accept-master"
+                disabled={verifyState.kind === "sending"}
+                onClick={() => void sendVerification("accept")}
+                className={cx(
+                  "inline-flex h-8 items-center gap-1.5 rounded-control bg-ok-tint px-3 text-caption",
+                  "font-semibold text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover disabled:opacity-50 pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <CheckCircle2 size={13} aria-hidden="true" />
+                {verifyState.kind === "sending" && verifyState.op === "accept"
+                  ? t("提交中…", "Sending…")
+                  : t("确认验收", "Accept")}
+              </button>
+              <button
+                type="button"
+                disabled={verifyState.kind === "sending"}
+                onClick={() => setReviseOpen((v) => !v)}
+                className={cx(
+                  "inline-flex h-8 items-center gap-1.5 rounded-control bg-wait-tint px-2.5 text-caption",
+                  "font-medium text-warning ring-1 ring-inset ring-warning/25 hover:bg-surface-hover pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <RotateCcw size={12} aria-hidden="true" />
+                {t("退回修改", "Request changes")}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openMasterWithContext({
+                    kind: "mission",
+                    id: lane.mission.id!,
+                    title: `${lane.name} · ${title}`,
+                  })
+                }
+                className={INSET_LINK}
+              >
+                <MessageSquareText size={13} aria-hidden="true" />
+                {t("问主控", "Ask Master")}
+              </button>
+            </>
           )}
           {hasReport && (
             <button
@@ -262,7 +350,7 @@ export function TaskPanel(p: {
               className={cx(INSET_LINK, "gap-1.5")}
             >
               <FileText size={13} aria-hidden="true" />
-              {t("打开成果", "Deliverable")}
+              {t("交付成果", "Deliverable")}
             </button>
           )}
           {navLinks.map(({ href, testId, icon: Icon, label }) => (
@@ -279,6 +367,47 @@ export function TaskPanel(p: {
           ))}
         </section>
 
+        {!readOnly && reviseOpen && reviewable && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void sendVerification("revise");
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-control border border-warning/30 bg-wait-tint/40 p-2.5"
+          >
+            <input
+              type="text"
+              value={reviseReason}
+              onChange={(e) => {
+                setReviseReason(e.target.value);
+                if (verifyState.kind === "error") setVerifyState({ kind: "idle" });
+              }}
+              placeholder={t("写明需要修改的具体问题…", "Describe what needs to be changed…")}
+              className={cx(
+                "h-8 min-w-[12rem] flex-1 rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground placeholder:text-faint-foreground",
+                FOCUS_RING,
+              )}
+            />
+            <button
+              type="submit"
+              disabled={verifyState.kind === "sending" || reviseReason.trim() === ""}
+              className={cx(BTN_PRIMARY, "h-8 px-3", FOCUS_RING)}
+            >
+              {t("发送退回意见", "Send back")}
+            </button>
+          </form>
+        )}
+        {verifyState.kind === "done" && (
+          <p role="status" className="rounded-control bg-ok-tint px-3 py-2 text-caption text-success">
+            {verifyState.message}
+          </p>
+        )}
+        {verifyState.kind === "error" && (
+          <p role="alert" className="rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
+            {verifyState.message}
+          </p>
+        )}
+
         {!terminal && <HaltGuardChips guards={p.guards} />}
         {task.recovery && <TaskRecoverySection recovery={task.recovery} now={now} />}
 
@@ -293,6 +422,20 @@ export function TaskPanel(p: {
             </div>
             {reason && <p className="mt-1.5 text-label text-foreground/85">{reason}</p>}
           </section>
+        )}
+
+        {hasReport && (
+          <div ref={reportRef}>
+            <FoldSection boxed title={t("交付报告", "Deliverable report")} defaultOpen>
+              <TaskText
+                what="report"
+                excerpt={task.report}
+                bytes={task.report_bytes}
+                full={texts.texts?.report}
+                read={texts}
+              />
+            </FoldSection>
+          </div>
         )}
 
         {task.review_note && (
@@ -435,19 +578,6 @@ export function TaskPanel(p: {
           <FoldSection boxed title={t("任务说明", "Brief")}>
             <TaskText what="brief" excerpt={task.brief} bytes={task.brief_bytes} full={texts.texts?.brief} read={texts} />
           </FoldSection>
-        )}
-        {hasReport && (
-          <div ref={reportRef}>
-            <FoldSection boxed title={t("交付报告", "Report")} defaultOpen>
-              <TaskText
-                what="report"
-                excerpt={task.report}
-                bytes={task.report_bytes}
-                full={texts.texts?.report}
-                read={texts}
-              />
-            </FoldSection>
-          </div>
         )}
       </div>
     </SideDetailAside>

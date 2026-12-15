@@ -122,6 +122,24 @@ function stateTone(state: string): [string, string] {
   return ["text-muted-foreground", "bg-idle-mark"];
 }
 
+function nodeStateLabel(state: string, locale: Locale): string {
+  switch (state) {
+    case "live":
+    case "active":
+      return tr(locale, "在线", "live");
+    case "degraded":
+      return tr(locale, "降级", "degraded");
+    case "drained":
+      return tr(locale, "已排空", "drained");
+    case "lost":
+      return tr(locale, "失联", "lost");
+    case "revoked":
+      return tr(locale, "已撤销", "revoked");
+    default:
+      return state;
+  }
+}
+
 const Meter = (p: { pct: number | null; tone: keyof typeof METER_FILL; peak?: number | null }) => (
   <ProgressBar pct={p.pct} fillClass={METER_FILL[p.tone]} trackClass="h-1.5 bg-inset shadow-hairline" peak={p.peak} />
 );
@@ -294,7 +312,7 @@ function NodeCard(p: { node: HardwareNode; selected: boolean; onPick: () => void
             <span className={INSET_CHIP}>{node.kind}</span>
             <span className={cx("inline-flex items-center gap-1 font-medium", toneText)}>
               <span aria-hidden="true" className={cx("size-1.5 rounded-full", toneDot)} />
-              {node.state}
+              {nodeStateLabel(node.state, locale)}
             </span>
             {!node.always_on && (
               <span
@@ -519,7 +537,7 @@ function HardwareBootstrap(p: {
                     <span className="truncate text-label font-semibold text-foreground">{node.name}</span>
                     <span className={cx("inline-flex items-center gap-1 font-medium", toneText)}>
                       <span aria-hidden="true" className={cx("size-1.5 rounded-full", toneDot)} />
-                      {node.state}
+                      {nodeStateLabel(node.state, locale)}
                     </span>
                   </div>
                   <div className="space-y-1.5">

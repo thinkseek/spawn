@@ -54,11 +54,13 @@ export function SubscriptionsView() {
       <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-4">
         {data === null ? (
           <Card>
-            <div className="space-y-2 p-4">
+            <Loading
+              label={t("正在读取运行时订阅状态…", "Reading live subscription state…")}
+              className="space-y-2 p-4"
+            >
               <Skeleton width={220} height={16} />
               <Skeleton width="100%" height={80} radius={10} />
-            </div>
-            <Loading label={t("正在读取运行时订阅状态…", "Reading live subscription state…")} />
+            </Loading>
           </Card>
         ) : (
           <>

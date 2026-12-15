@@ -4,7 +4,7 @@ import type { PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
 import { agentNames, nameTask } from "../../home";
-import { copyFreshness, type Home } from "../../homeModel";
+import { copyFreshness, nodeAvailability, type Home } from "../../homeModel";
 import { sanitizeLinkError } from "../../linkHealth";
 import type { FleetContext } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
@@ -17,11 +17,12 @@ import {
   useNow,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
-import { ActionRequired } from "../home/ActionRequired";
 import {
   AgentsNowCard,
+  AttentionEntryBanner,
   ClusterNodesStrip,
   MissionCompletionCard,
+  QuickRequestBar,
   SupervisorCard,
   SystemStatusHero,
 } from "../home/Home";
@@ -42,6 +43,9 @@ interface FleetViewProps {
   readOnly?: boolean;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
+  onOpenTask?: (missionId: number, taskId: number) => void;
+  onOpenNewTask?: (missionId: number | null) => void;
+  onOpenInbox: (itemKey?: string | null) => void;
   onShowAgents: () => void;
   onOpenMaster?: () => void;
   onShowHardware?: (nodeName?: string) => void;
@@ -56,7 +60,7 @@ function HomeSkeleton({ error }: { error: string | null }) {
   return (
     <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-4 sm:p-6">
       {safeError && (
-        <NoticeBanner role="alert" tone="fail" className="items-center justify-between">
+        <NoticeBanner role="alert" tone="fail" align="center" className="justify-between">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
               {t(`无法获取控制面状态（${safeError}）`, `Could not read Home (${safeError})`)}
@@ -115,6 +119,9 @@ export function FleetView(p: FleetViewProps) {
     onOpenTimeline,
     onShowMissions,
     onOpenMission,
+    onOpenTask,
+    onOpenNewTask,
+    onOpenInbox,
     onShowAgents,
     onOpenMaster,
     onShowHardware,
@@ -180,54 +187,69 @@ export function FleetView(p: FleetViewProps) {
         {!data ? (
           <HomeSkeleton error={safeHomeError} />
         ) : (
-          <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-4 sm:p-6">
-            {freshness?.level === "frozen" && (
-              <NoticeBanner role="status" tone="fail">
-                {t(
-                  `快照冻结：控制面状态已 ${Math.floor(freshness.ageMs / 60_000)} 分钟未更新，请先核实节点健康后再派单。`,
-                  `Frozen snapshot: the control plane's state is ${Math.floor(freshness.ageMs / 60_000)}m old. Verify node health before dispatching.`,
+          (() => {
+            const allNodesWell = data.cluster.nodes.every(
+              (n) => n.state === "live" || (n.state === "lost" && nodeAvailability(n).kind === "intermittent"),
+            );
+            return (
+              <div className="mx-auto flex max-w-[1360px] flex-col gap-4 p-4 sm:p-5">
+                {freshness?.level === "frozen" && (
+                  <NoticeBanner role="status" tone="fail">
+                    {t(
+                      `快照冻结：控制面状态已 ${Math.floor(freshness.ageMs / 60_000)} 分钟未更新，请先核实节点健康后再派单。`,
+                      `Frozen snapshot: the control plane's state is ${Math.floor(freshness.ageMs / 60_000)}m old. Verify node health before dispatching.`,
+                    )}
+                  </NoticeBanner>
                 )}
-              </NoticeBanner>
-            )}
-            <UpgradeNotices home={data} />
-            <SystemStatusHero
-              status={data.system_status}
-              cluster={data.cluster}
-              alwaysOn={data.always_on}
-              agents={data.agents}
-              missions={data.missions}
-              freshness={data.freshness}
-              error={safeHomeError}
-              onShowMissions={onShowMissions}
-              onShowAgents={onShowAgents}
-            />
-            <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />
-            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
-              <div className="flex min-w-0 flex-col gap-5 lg:col-span-7">
-                <ActionRequired
-                  items={data.action_required.items}
-                  agents={data.agents.items}
-                  actCount={data.action_required.act_count}
+                <UpgradeNotices home={data} />
+                {!readOnly && (
+                  <QuickRequestBar
+                    missions={data.missions.items}
+                    onOpenDetailed={onOpenNewTask}
+                    onOpenMission={onOpenMission}
+                  />
+                )}
+                <SystemStatusHero
+                  status={data.system_status}
+                  cluster={data.cluster}
+                  alwaysOn={data.always_on}
+                  agents={data.agents}
+                  missions={data.missions}
+                  freshness={data.freshness}
                   error={safeHomeError}
-                  readOnly={readOnly}
-                  onOpenAgent={openAgent}
-                />
-                <MissionCompletionCard
-                  model={data.missions}
                   onShowMissions={onShowMissions}
-                  onOpenMission={onOpenMission}
+                  onShowAgents={onShowAgents}
                 />
-              </div>
-              <div className="flex min-w-0 flex-col gap-5 lg:col-span-5">
-                <SupervisorCard
+                <AttentionEntryBanner
+                  items={data.action_required.items}
+                  actCount={data.action_required.act_count}
                   supervisor={data.supervisor}
-                  onOpenAgent={openAgent}
-                  onOpenMaster={onOpenMaster}
+                  onOpenInbox={onOpenInbox}
                 />
-                <AgentsNowCard model={data.agents} onOpenAgent={openAgent} />
+                {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
+                <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+                  <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+                    <MissionCompletionCard
+                      model={data.missions}
+                      onShowMissions={onShowMissions}
+                      onOpenMission={onOpenMission}
+                      onOpenTask={onOpenTask}
+                      onOpenNewTask={readOnly ? undefined : onOpenNewTask}
+                    />
+                  </div>
+                  <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
+                    <AgentsNowCard model={data.agents} onOpenAgent={openAgent} />
+                    <SupervisorCard
+                      supervisor={data.supervisor}
+                      onOpenAgent={openAgent}
+                      onOpenMaster={onOpenMaster}
+                    />
+                  </div>
+                </div>
+                {allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
               </div>
-            </div>
-          </div>
+            );
+          })()
         )}
       </PageShell>
       {selected && (

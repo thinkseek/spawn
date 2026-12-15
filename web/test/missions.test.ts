@@ -37,7 +37,8 @@ test("timeline empty-state guards, filters and labels", () => {
   assert.equal(TL.phaseAt({ segments: [seg] } as never, 150, 300), seg);
   assert.equal(TL.phaseAt({ segments: [seg] } as never, 50, 300), null);
   assert.ok(TL.taskAgent({ agent_id: "agent_worker_1", kind: "worker" }, "en").length > 0);
-  assert.equal(TL.earlierLabel(3, 1, 1000, "en"), "3 tasks ended before 00:00");
+  const midnight = new Date(2026, 0, 1, 0, 0).getTime();
+  assert.equal(TL.earlierLabel(3, midnight, midnight + 1000, "en"), "3 tasks ended before 00:00");
   assert.equal(TL.LANE_DAY_MS, 86_400_000);
 });
 

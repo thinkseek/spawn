@@ -1,6 +1,6 @@
 // Pure timeline derivation for missions: lanes, phase-segmented task bars, verdicts, and send-backs.
 import { ageText } from "./home.ts";
-import type { Mission, MissionTask } from "./missions";
+import { isReviewable, type Mission, type MissionTask } from "./missions.ts";
 import { compareMissions, missionName } from "./ordering.ts";
 
 export { missionName };
@@ -8,7 +8,7 @@ export { missionName };
 export type Phase = "queued" | "working" | "review" | "gate" | "landing" | "revise";
 export type Outcome = "landed" | "accepted" | "cancelled" | "aborted" | "open";
 export type LaneState = "active" | "paused" | "halted" | "done" | "closed";
-export type StateFilter = "all" | "open" | "landed" | "sent-back" | "cancelled";
+export type StateFilter = "all" | "open" | "review" | "landed" | "sent-back" | "cancelled";
 export type VerdictReasons = ReadonlyMap<number, ReadonlyArray<string | null>>;
 
 export interface Segment {
@@ -84,6 +84,7 @@ export const PHASE_LABEL = {
 export const STATE_FILTERS: ReadonlyArray<{ id: StateFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "open", label: "Open" },
+  { id: "review", label: "To verify" },
   { id: "landed", label: "Landed" },
   { id: "sent-back", label: "Sent back" },
   { id: "cancelled", label: "Cancelled" },
@@ -348,6 +349,7 @@ export function deriveMissionTimeline(
 export function matchesState(bar: TaskBar, filter: StateFilter): boolean {
   if (filter === "all") return true;
   if (filter === "open") return bar.outcome === "open";
+  if (filter === "review") return isReviewable(bar.task);
   if (filter === "landed") return isLanded(bar.outcome);
   if (filter === "sent-back") return bar.returns.length > 0;
   return bar.outcome === "cancelled" || bar.outcome === "aborted";

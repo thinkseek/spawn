@@ -246,20 +246,18 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             </span>
           )}
           {statusPill && !capabilities.terminalExited && statusPill.label !== t("未知", "Unknown") && (
-            <Badge
-              tone={statusPill.tone}
-              dot
-              live={statusPill.live}
-              size="sm"
-              className="hidden sm:inline-flex"
-            >
-              {statusPill.label}
-            </Badge>
+            <span className="hidden sm:inline-flex">
+              <Badge tone={statusPill.tone} dot live={statusPill.live} size="sm">
+                {statusPill.label}
+              </Badge>
+            </span>
           )}
           {activeAddress && !interactiveCapable && (
-            <Badge tone="neutral" size="sm" data-attach-mode="observe" className="hidden sm:inline-flex">
-              {attachModeBadgeLabel(false, locale)}
-            </Badge>
+            <span className="hidden sm:inline-flex">
+              <Badge tone="neutral" size="sm" data-attach-mode="observe">
+                {attachModeBadgeLabel(false, locale)}
+              </Badge>
+            </span>
           )}
           {canReconnect && (
             <button

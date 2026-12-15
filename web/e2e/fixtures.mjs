@@ -35,7 +35,21 @@ function rebased(value, now) {
 }
 
 const homeVariant = (scenario, state) => (scenario !== "local-operator" && state?.n199Lost ? `${scenario}-n199-lost` : scenario);
-const home = (now, scenario, state) => rebased(HOME.answers[homeVariant(scenario, state)], now);
+function home(now, scenario, state) {
+  const data = rebased(HOME.answers[homeVariant(scenario, state)], now);
+  if (state?.upgradeCommitted) {
+    data.upgrade = {
+      ...(data.upgrade ?? { nodes: [] }),
+      last: {
+        kind: "committed",
+        update_id: "upd-e2e-align",
+        version: "v0.1.1578-f3227bc2",
+        at_ms: now - 60_000,
+      },
+    };
+  }
+  return data;
+}
 
 const judgement = ({ state, reason, screen = null, needsHuman = null, attention = false, attentionReason = null }) => ({
   state, confidence: 0.86, judge: "jev", reason, based_on_seq: 412, ambiguity: "turn_stopped_idle",

@@ -81,7 +81,7 @@ export function CostCoverage({ view }: { view: CoverageView }) {
           "The remote agent executions that finished this window, joined to the cost record by execution id",
         )}
       />
-      <div className="px-4 pb-2">
+      <div className="min-w-0">
         {view.total === 0 ? (
           <p className="text-caption text-faint-foreground">
             {t("本窗口无远端 Agent 执行。", "No remote agent execution in this window.")}

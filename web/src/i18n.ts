@@ -77,6 +77,7 @@ const NAV_LABELS: Record<string, readonly [string, string]> = {
   automation: ["自动化", "Automation"],
   settings: ["设置", "Settings"],
   fleet: ["首页", "Home"],
+  inbox: ["待处理", "Inbox"],
   missions: ["项目", "Projects"],
   agents: ["对话", "Chat"],
   features: ["能力地图", "Feature Map"],

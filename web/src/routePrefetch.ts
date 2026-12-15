@@ -5,6 +5,7 @@ export type ModuleLoader = () => Promise<unknown>;
 export type PrefetchTarget = NavView | "devices" | "master";
 
 export const PRIMARY_PREFETCH_ORDER: ReadonlyArray<PrefetchTarget> = [
+  "inbox",
   "missions",
   "agents",
   "features",

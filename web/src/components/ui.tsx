@@ -81,7 +81,7 @@ export function CardHeader(p: {
         p.className,
       )}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="flex min-w-[min(100%,8rem)] flex-1 items-center gap-2">
         {p.icon && <span className="flex shrink-0 text-faint-foreground">{p.icon}</span>}
         <h2 className="min-w-0 break-words text-label font-semibold text-foreground">{p.title}</h2>
       </div>
@@ -103,7 +103,11 @@ export function PageHeader(p: {
   return (
     <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5">
       <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "sr-only md:not-sr-only md:flex" : "flex")}>
-        {p.title}
+        {typeof p.title === "string" ? (
+          <h1 className="truncate text-body font-semibold text-foreground">{p.title}</h1>
+        ) : (
+          p.title
+        )}
       </div>
       {p.leading}
       <div className={cx("flex min-w-0 flex-wrap items-center gap-2", p.leading ? "md:ml-auto" : "ml-auto")}>
@@ -381,7 +385,9 @@ export function PageFrame({ title }: { title: ReactNode }) {
       <div className="grid min-h-0 flex-1 content-start gap-3 overflow-hidden p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-3">
         <Skeleton height={112} radius={12} />
         <Skeleton height={112} radius={12} />
-        <Skeleton height={112} radius={12} className="hidden xl:block" />
+        <div className="hidden xl:block">
+          <Skeleton height={112} radius={12} />
+        </div>
         <Skeleton height={260} radius={12} className="sm:col-span-2 xl:col-span-3" />
       </div>
     </div>
@@ -594,7 +600,7 @@ export const ToneChip = (p: { tone: Tone; children: ReactNode; title?: string; c
   <span
     title={p.title}
     className={cx(
-      "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium",
+      "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro font-medium",
       TONE_CHIP[p.tone],
       p.className,
     )}
@@ -605,23 +611,37 @@ export const ToneChip = (p: { tone: Tone; children: ReactNode; title?: string; c
 
 export const NoticeBanner = (p: {
   tone?: Tone;
+  align?: "center" | "start";
   icon?: ReactNode;
   children: ReactNode;
   className?: string;
   role?: "alert" | "status" | "note";
-}) => (
-  <div
-    role={p.role}
-    className={cx(
-      "flex items-start gap-2 rounded-control border px-3 py-2 text-caption",
-      TONE_BANNER[p.tone ?? "fail"],
-      p.className,
-    )}
-  >
-    {p.icon && <span className="mt-0.5 shrink-0">{p.icon}</span>}
-    <div className="min-w-0 flex-1">{p.children}</div>
-  </div>
-);
+}) => {
+  const align = p.align ?? "center";
+  return (
+    <div
+      role={p.role}
+      className={cx(
+        "flex gap-2 rounded-control border px-3 py-2 text-caption",
+        align === "start" ? "items-start" : "items-center",
+        TONE_BANNER[p.tone ?? "fail"],
+        p.className,
+      )}
+    >
+      {p.icon && (
+        <span
+          className={cx(
+            "inline-flex shrink-0 items-center justify-center",
+            align === "start" && "h-[1.25em]",
+          )}
+        >
+          {p.icon}
+        </span>
+      )}
+      <div className="min-w-0 flex-1">{p.children}</div>
+    </div>
+  );
+};
 
 export const PageShell = (p: {
   title: ReactNode;
@@ -629,13 +649,22 @@ export const PageShell = (p: {
   leading?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
+  scroll?: "auto" | "none";
   bodyClassName?: string;
 }) => (
   <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
     <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
       {p.actions}
     </PageHeader>
-    <div className={cx("min-h-0 flex-1 overflow-y-auto", p.bodyClassName)}>{p.children}</div>
+    <div
+      className={cx(
+        "min-h-0 flex-1",
+        p.scroll === "none" ? "overflow-hidden" : "overflow-y-auto",
+        p.bodyClassName,
+      )}
+    >
+      {p.children}
+    </div>
   </main>
 );
 
@@ -773,7 +802,7 @@ export const SelectFilter = (p: {
       value={p.value}
       onChange={(e) => p.onChange(e.target.value)}
       className={cx(
-        "rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground",
+        "min-h-8 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground pointer-coarse:min-h-10",
         FOCUS_RING,
       )}
     >

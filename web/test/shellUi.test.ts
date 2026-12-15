@@ -19,7 +19,7 @@ test("navigation vocabulary and hash helpers", () => {
   assert.ok(NAV.ALL_NAV_VIEWS.length >= 5);
   assert.ok(NAV.FIVE_ENTRIES.length >= 1);
   assert.ok(Array.isArray(NAV.RETIRED_ROUTES));
-  assert.deepEqual(NAV.retiredRoute("#/alerts"), { view: "fleet", detail: null });
+  assert.deepEqual(NAV.retiredRoute("#/alerts"), { view: "inbox", detail: null });
   assert.equal(NAV.retiredRoute("#/fleet"), null);
   assert.equal(NAV.routeContextFromHash("#/cost?mission=4").missionId, 4);
   assert.equal(NAV.missionTargetFromHash("#/missions?mission=7").missionId, 7);

@@ -45,7 +45,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   └── `GradingStack`         ──> `SkillGrade := L1 | L2 | L3`, `PresetState := Unexamined | Active | Demoted | Disabled`, Top-Down 三层 (`T3/l3` 顶层决策, `T2/l2` 主力, `T1/l1` 机械卸载, 只升不降), `TaskDualLedger` 将质量返工与 `FrictionBucket` 基础设施故障严格分账
 │   └── Legacy_Compat_Shims (只读兼容旧拼写 · 严禁用于任何新代码/新 UI)
 │       ├── HTTP_Aliases           ──> `serve.rs::ALIASES` 14 条旧路由 (`/api/session/*`, `/api/fleet/<id>/{commands,judgements}`, `/api/pane/*`, `/api/mission/*`, `/api/missions/task/<n>`, `/api/rsi*`) 仅发 `Link: rel="successor-version"` 兼容
-│       └── Web_Redirects          ──> `navigation.ts::RETIRED_ROUTES` (`#/rsi -> #/missions`, `#/coverage -> #/features/coverage`, `#/alerts -> #/fleet`, `#/storage -> #/hardware`) 仅重定向
+│       └── Web_Redirects          ──> `navigation.ts::RETIRED_ROUTES` (`#/rsi -> #/missions`, `#/coverage -> #/features/coverage`, `#/alerts -> #/inbox`, `#/storage -> #/hardware`) 仅重定向
 │
 ├── 2_Control_Plane_And_Isomorphic_Node (薄控制面 × 同构计算节点 × 每节点守护 × 零 ttyd 复用终端)
 │   ├── Thin_Public_Control_Plane  ──> `gcp-edge`: PG17 唯一账本 + `spawn-serve` (或 `spawn-core` UDS + Go `spawn-node-edge`) + `spawn-node-gateway` (或 `spawn-node-gw`) + `spawn-node-out` + Caddy TLS; 运行 `LoopRole::ControlPlaneOnly {}` + `SPAWN_GATE_REMOTE=node-required`; **零本地编译、零本地门禁、零本地 Agent**
@@ -81,8 +81,8 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │       └── Encrypted_R2_And_FMCAS ──> 每小时 `spawn backup dump` + 每日 `bundle`/`verify`/`restore-drill` 加密入桶锁 R2 (`spawn-store`, 本机无权删改锁定期对象) + `fm-cas/v1` 域分离确定性可恢复键 (`spawn backup cas`)
 │
 ├── 4_Web_UI_Mental_Model_Constitution (前端路由单责图 × `#/agents` 严格双屏宪法 × 只读诚实设置)
-│   ├── Top_Level_Routes (锚定 `web/src/navigation.ts::NavView` & `web/src/App.tsx` · 13 视图 / 5 主入口 + 演示屏)
-│   │   ├── Home (`home`)          ──> `#/fleet` (当前裸 `#` 兜底入口: `/api/home` 系统健康、待处理事项、活跃舰队总览)
+│   ├── Top_Level_Routes (锚定 `web/src/navigation.ts::NavView` & `web/src/App.tsx` · 14 视图 / 5 主入口 + 演示屏)
+│   │   ├── Home (`home`)          ──> `#/fleet` (当前裸 `#` 兜底入口: `/api/home` 快速下需求、系统健康、进展与交付、活跃舰队总览与单行待处理提醒) + `#/inbox` (`#/inbox/<key>` 独立聚焦待处理中心: 队列与现场全上下文分栏，集成 Agent 实时/判断截屏、Jev 推理、最近工具/指令、关联任务与因果证据及底部决策栏)
 │   │   ├── Projects (`projects`)  ──> `#/missions` (项目任务板、检查点与落地状态) + `#/features` (能力导图默认首屏 `viewMode="mindmap"` 全画布 `FeatureMindMap`, 含 `spine`/`architecture`/`columns` 与 `#/features/coverage`; 能力优先着陆面, UI 永不自算状态)
 │   │   ├── Chat (`chat`)          ──> `#/agents` (下方严格双屏 Swarm 控台) + `#/sessions` (事件时间线与调用链) + `#/terminal` (`#/terminal/<addr>` 纯全屏终端直达)
 │   │   ├── Automation (`automation`) ──> `#/automation` (运行中任务线、常驻循环、授权定时与事件触发记录)

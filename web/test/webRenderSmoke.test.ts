@@ -52,7 +52,9 @@ const React = (ReactNs as { default?: typeof ReactNs }).default ?? ReactNs;
 const { renderToStaticMarkup } = await import("react-dom/server");
 const i18n = await import("../src/i18n.ts");
 const { CausalStatusBadge, CausalChain } = await import("../src/components/causal/CausalChain.tsx");
-const { ActionRequired } = await import("../src/components/home/ActionRequired.tsx");
+const { InboxView } = await import("../src/components/inbox/InboxView.tsx");
+const { AttentionEntryBanner } = await import("../src/components/home/Home.tsx");
+const { UpgradeNotices } = await import("../src/components/home/UpgradeNotices.tsx");
 const { TriageArmBar, TriagePreview } = await import("../src/components/home/TriagePanel.tsx");
 const { TraceView } = await import("../src/components/trace/TraceView.tsx");
 const { MissionTimeline } = await import("../src/components/missions/MissionTimeline.tsx");
@@ -302,28 +304,31 @@ test("SessionStreamView bounds a 45-step turn to the first 40 and offers the res
   lacksAll(en, ["step-44.ts"]);
 });
 
-test("ActionRequired renders the alert triage queue with causal badge and key hint in zh/en", () => {
+test("InboxView renders the focused alert triage workspace with expanded causal chain and key hint in zh/en", () => {
   const props = { items: [alertItemFixture()], actCount: 1, error: null, onOpenAgent: noop };
-  hasAll(renderAt("zh", ActionRequired, props), [
-    "待你处理", 'data-triage-list="acts"', 'data-action-key="alert:command_failed:123"',
-    'data-causal-status="main_red"', "主线红灯", "data-triage-hint", "展开预览", "属实", "误报",
-    'data-triage-toggle="alert:command_failed:123"', "因果 / 证据",
-    "spawn alert judge command_failed:123 right", "cargo test",
+  hasAll(renderAt("zh", InboxView, props), [
+    "待处理中心", 'data-triage-list="acts"', 'data-action-key="alert:command_failed:123"',
+    'data-causal-status="main_red"', "主线红灯", "data-triage-hint", "属实", "误报",
+    "因果链与判定证据", "spawn alert judge command_failed:123 right", "cargo test",
   ]);
-  hasAll(renderAt("en", ActionRequired, props), [
-    "Action Required", "1 to act on", 'data-causal-status="main_red"', "Main red", "toggle preview",
-    'data-triage-toggle="alert:command_failed:123"', "Causal / evidence",
-    "spawn alert judge command_failed:123 right",
+  hasAll(renderAt("en", InboxView, props), [
+    "Action Inbox", "1 to act on", 'data-causal-status="main_red"', "Main red",
+    "Causal chain &amp; evidence", "spawn alert judge command_failed:123 right",
   ]);
 });
 
-test("ActionRequired renders nothing for an empty healthy queue and the error banner alone on failure", () => {
-  assert.equal(renderAt("zh", ActionRequired, { items: [], actCount: 0, error: null, onOpenAgent: noop }), "");
+test("InboxView renders calm empty state on inbox zero and error banner on failure; AttentionEntryBanner hides when empty", () => {
+  const supIdle = { state: { kind: "not_started", reason: { kind: "not_configured" } }, latest_notes: [], all_notes: [], all_notes_count: 0 };
+  assert.equal(renderAt("zh", AttentionEntryBanner, { items: [], actCount: 0, supervisor: supIdle, onOpenInbox: noop }), "");
+  hasAll(renderAt("zh", AttentionEntryBanner, { items: [alertItemFixture()], actCount: 1, supervisor: supIdle, onOpenInbox: noop }), [
+    'data-testid="home-attention-banner"', "1 项待你处理", "去待处理中心",
+  ]);
+  hasAll(renderAt("zh", InboxView, { items: [], actCount: 0, error: null, onOpenAgent: noop }), ["所有待处理事项已清空"]);
   const errProps = { items: [], actCount: 0, error: "smoke-boom", onOpenAgent: noop };
-  const errorEn = renderAt("en", ActionRequired, errProps);
+  const errorEn = renderAt("en", InboxView, errProps);
   hasAll(errorEn, ['role="status"', "Not updated: smoke-boom"]);
   lacksAll(errorEn, ["data-triage-hint", "data-triage-list"]);
-  const errorZh = renderAt("zh", ActionRequired, errProps);
+  const errorZh = renderAt("zh", InboxView, errProps);
   hasAll(errorZh, ["待处理列表未更新：smoke-boom"]);
   lacksAll(errorZh, ["data-triage-hint"]);
 });
@@ -356,14 +361,14 @@ test("TriageArmBar shows the exact right/false CLI commands bilingually and null
   assert.equal(renderAt("en", TriageArmBar, { item: nonAlertItemFixture(), verdict: "right", onCancel: noop }), "");
 });
 
-test("#620 ActionRequired queues only active items, with Settle/Snooze, and folds Working, Snoozed and Settled", () => {
+test("#620 InboxView queues only active items, with Settle/Snooze, and folds Working, Snoozed and Settled", () => {
   const settled = { ...nonAlertItemFixture(), key: "q:settled", attention: { kind: "settled", settled_at_ms: T0 } };
   const snoozed = { ...nonAlertItemFixture(), key: "q:snoozed", attention: { kind: "snoozed", wake_at_ms: T0 + 1 } };
   const agents = [
     { session_id: "session_busy", agent_id: "agent_busy", bucket: "running", label: "busy worker" },
     { session_id: "session_idle", agent_id: "agent_idle", bucket: "idle", label: "idle worker" },
   ];
-  const html = renderAt("en", ActionRequired, {
+  const html = renderAt("en", InboxView, {
     items: [alertItemFixture(), settled, snoozed], agents, actCount: 1, error: null, onOpenAgent: noop,
   });
   hasAll(html, [
@@ -372,7 +377,7 @@ test("#620 ActionRequired queues only active items, with Settle/Snooze, and fold
     'data-triage-fold="settled"', "Settled 1",
   ]);
   lacksAll(html, ['data-action-key="q:settled"', 'data-action-key="q:snoozed"']);
-  hasAll(renderAt("en", ActionRequired, { items: [settled], actCount: 0, error: null, onOpenAgent: noop }), [
+  hasAll(renderAt("en", InboxView, { items: [settled], actCount: 0, error: null, onOpenAgent: noop }), [
     'data-triage-fold="settled"',
   ]);
 });
@@ -383,7 +388,7 @@ test("P1-5 a judged alert renders owner_judged badge with no judge command or ar
     capability: { kind: "info_only" },
   });
   for (const [loc, word] of [["zh", "Owner 已判定"], ["en", "Owner judged"]] as const) {
-    const html = renderAt(loc, ActionRequired, { items: [judged], actCount: 1, error: null, onOpenAgent: noop });
+    const html = renderAt(loc, InboxView, { items: [judged], actCount: 1, error: null, onOpenAgent: noop });
     hasAll(html, ['data-causal-status="owner_judged"', word]);
     lacksAll(html, ["spawn alert judge", "data-triage-arm"]);
   }
@@ -896,5 +901,23 @@ test("SwarmOverview renders anonymized production dirty payloads across all 3 en
       }
     }
   }
+  i18n.setLocale("en");
+});
+
+test("UpgradeNotices NoticeBanner aligns icon and text vertically with zero conflicting Tailwind utilities", () => {
+  const upgradeHome = {
+    generated_at_ms: T0,
+    agents: { running: 0, items: [] },
+    missions: { tasks: { in_flight: 0 } },
+    cluster: { nodes: [] },
+    upgrade: {
+      server_build_sha: null,
+      nodes: [],
+      last: { kind: "committed", update_id: "upd-smoke", version: "v0.1.1578", at_ms: Date.now() - 10_000 },
+    },
+  };
+  const html = renderAt("zh", UpgradeNotices, { home: upgradeHome });
+  hasAll(html, ['data-testid="upgrade-notice-committed"', "已成功升级至 v0.1.1578", "items-center"]);
+  lacksAll(html, ["items-start", "mt-0.5"]);
   i18n.setLocale("en");
 });

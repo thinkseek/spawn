@@ -44,9 +44,15 @@ collect_files() {
   git diff "${args[@]}"; git diff --cached "${args[@]}"; git ls-files --others --exclude-standard
 }
 
-mapfile -t CHANGED < <(collect_files | sed '/^$/d' | LC_ALL=C sort -u)
+CHANGED=()
+while IFS= read -r f; do
+  [ -n "$f" ] && CHANGED+=("$f")
+done < <(collect_files | sed '/^$/d' | LC_ALL=C sort -u)
 [ "${#CHANGED[@]}" -gt 0 ] || { echo "check-changed: no changed files" >&2; exit 0; }
-mapfile -t AD_FILES < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
+AD_FILES=()
+while IFS= read -r f; do
+  [ -n "$f" ] && AD_FILES+=("$f")
+done < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
 STAGED=$(git diff --cached --name-only)
 
 NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES=0 NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0
@@ -66,9 +72,11 @@ for f in "${CHANGED[@]}"; do
     fi
   fi
 done
-for f in "${AD_FILES[@]}"; do
-  case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|AGENTS.md|README*.md|.github/*|Cargo.toml|Cargo.lock) NEED_FEATURES=1 ;; esac
-done
+if [ "${#AD_FILES[@]}" -gt 0 ]; then
+  for f in "${AD_FILES[@]}"; do
+    case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|AGENTS.md|README*.md|.github/*|Cargo.toml|Cargo.lock) NEED_FEATURES=1 ;; esac
+  done
+fi
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -93,14 +101,16 @@ if [ "$NEED_WEB" -eq 1 ]; then
   run_cmd node web/scripts/checkDeadExports.mjs --enforce
   run_cmd npm --prefix web test
 fi
-for crate in "${CRATES[@]}"; do
-  run_cmd cargo clippy -p "$crate" --all-targets --locked -- -D warnings
-  if [ -f "crates/$crate/src/lib.rs" ]; then
-    run_cmd cargo test -p "$crate" --lib --locked
-  else
-    run_cmd cargo test -p "$crate" --bins --no-run --locked
-  fi
-done
+if [ "${#CRATES[@]}" -gt 0 ]; then
+  for crate in "${CRATES[@]}"; do
+    run_cmd cargo clippy -p "$crate" --all-targets --locked -- -D warnings
+    if [ -f "crates/$crate/src/lib.rs" ]; then
+      run_cmd cargo test -p "$crate" --lib --locked
+    else
+      run_cmd cargo test -p "$crate" --bins --no-run --locked
+    fi
+  done
+fi
 if [ "$NEED_STATIC_GUARDS" -eq 1 ]; then
   run_cmd cargo test -p spawn-core --locked --test dependency_guard
   run_cmd cargo test -p spawn-postgres --locked --test env_boundary_guard
