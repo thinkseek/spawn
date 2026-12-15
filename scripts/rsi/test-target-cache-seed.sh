@@ -218,6 +218,75 @@ expect "transitive Cargo.lock harvest ran" "$(cat "$work/gate.out")" \
     "harvested trusted 3p seed from baseline"
 expect "transitive Cargo.lock candidate seeded" "$(cat "$work/gate.out")" \
     "candidate from trusted 3p seed seeded ("
+# Gate -> check-tests.sh: shards from the build budget, weights bound read-only, a green run's rows merged,
+# and SPAWN_GATE_TIMES_READ_DIR seeding a cache that has neither yet.
+printf '#!/bin/sh\nexit 0\n' >"$scen/build"
+cat >"$scen/check-tests.sh" <<'EOF'
+#!/bin/sh
+# Stands in for check-tests.sh: reports what the gate forwarded, emits the rows kept next to it.
+d=$(dirname "$0")
+echo "ct-env shards=${SPAWN_CHECK_TESTS_SHARDS-unset} weights=${SPAWN_CHECK_TESTS_WEIGHTS-unset} out=${SPAWN_CHECK_TESTS_WEIGHTS_OUT-unset} jobs=${CARGO_BUILD_JOBS-unset}"
+if [ -n "${SPAWN_CHECK_TESTS_WEIGHTS-}" ]; then
+    [ ! -w "$SPAWN_CHECK_TESTS_WEIGHTS" ] || { echo "ct-weights writable"; exit 3; }
+    echo "ct-weights $(tr '\n\t' '@ ' <"$SPAWN_CHECK_TESTS_WEIGHTS")"
+fi
+if [ -n "${SPAWN_CHECK_TESTS_WEIGHTS_OUT-}" ] && [ -f "$d/ct-rows" ]; then
+    cp "$d/ct-rows" "$SPAWN_CHECK_TESTS_WEIGHTS_OUT"
+    echo "ct-out $(tr '\n\t' '@ ' <"$SPAWN_CHECK_TESTS_WEIGHTS_OUT")"
+fi
+[ ! -e "$d/ct-fail" ] || exit 1
+EOF
+chmod +x "$scen/check-tests.sh"
+ct_w=$XDG_CACHE_HOME/spawn/gate-times/$rust_base/check-tests-weights.tsv
+ct_dump() { tr '\n\t' '@ ' <"$1"; }  # -> a weights file as one line
+ct_rows() { [ ! -e "$ct_w" ] || ct_dump "$ct_w"; }
+printf 't\tlib\tt\t5\nnot a row\nt\ttest\textra\t9\n' >"$scen/ct-rows"
+expect "gate: check-tests gets build-budget shards, CARGO_BUILD_JOBS, no weights yet, a writable weights out" \
+    "$(export SPAWN_GATE_BUILD_JOBS=24; judge "$base" "$scen")" 'exit=0 {"verdict":"accepted"}'
+expect "gate: check-tests first run's environment" "$(cat "$work/gate.out")" \
+    "ct-env shards=6 weights=unset out=/tmp/check-tests-weights.out jobs=24"
+expect "gate: a green check-tests keeps its valid rows only" "$(ct_rows)" 't lib t 5@t test extra 9@'
+printf 't\ttest\textra\t12\n' >"$scen/ct-rows"
+expect "gate: default build budget halves the shards" "$(judge "$base" "$scen")" 'exit=0 {"verdict":"accepted"}'
+expect "gate: check-tests starts from the kept weights, read-only" "$(cat "$work/gate.out")" \
+    "ct-env shards=2 weights=/tmp/check-tests-weights.tsv out=/tmp/check-tests-weights.out jobs=unset"
+expect "gate: check-tests reads the kept weights through a read-only bind" "$(cat "$work/gate.out")" "ct-weights t lib t 5@t test extra 9"
+expect "gate: the scoped run wrote only its own targets' rows" "$(cat "$work/gate.out")" "ct-out t test extra 12@"
+expect "gate: a scoped run keeps the targets it did not run" "$(ct_rows)" 't lib t 5@t test extra 12@'
+: >"$scen/ct-fail"
+expect "gate: a check red on both trees is a host fault, not a verdict" "$(judge "$base" "$scen")" \
+    'exit=6 {"host_fault":true,"scenario":"check-tests.sh"'
+expect "gate: a red check-tests leaves the weights alone" "$(ct_rows)" 't lib t 5@t test extra 12@'
+rm -f "$scen/ct-fail"
+expect "gate: SPAWN_CHECK_TESTS_SHARDS is forwarded, a fresh cache reads the last gate's weights under SPAWN_GATE_TIMES_READ_DIR" \
+    "$(ct_seed=$XDG_CACHE_HOME/spawn/gate-times
+      export SPAWN_CHECK_TESTS_SHARDS=5 XDG_CACHE_HOME=$work/ct-cache SPAWN_GATE_TIMES_READ_DIR=$ct_seed; \
+      judge "$base" "$scen")" 'exit=0 {"verdict":"accepted"}'
+expect "gate: forwarded shard count, seeded weights bound read-only" "$(cat "$work/gate.out")" \
+    "ct-env shards=5 weights=/tmp/check-tests-weights.tsv"
+expect "gate: the seeded rows reach check-tests" "$(cat "$work/gate.out")" "ct-weights t lib t 5@t test extra 12"
+expect "gate: the fresh cache keeps its own copy" "$(ct_dump "$work/ct-cache/spawn/gate-times/$rust_base/check-tests-weights.tsv")" \
+    't lib t 5@t test extra 12@'
+expect "gate: the read-only seed is never written" "$(ct_dump "$ct_w")" 't lib t 5@t test extra 12@'
+sed -n '/^job_times_root() {/,/^}/p; /^times_seed() {/,/^}/p; /^job_time() {/,/^}/p' "$gate" >"$work/job-time.sh"
+ct_time() { # <own cache dir> <read dir> -> the ms job_time reports for candidate.050.sh, or none
+    ct_own=$1
+    ( job_times_dir() { printf '%s' "$ct_own"; }
+      # shellcheck disable=SC2034  # job_times_root, sourced below, caches the root here
+      SPAWN_GATE_TIMES_READ_DIR=$2 gate_times_root=r
+      ct_v=$(. "$work/job-time.sh" && job_time candidate 050.sh) || return
+      echo "${ct_v:-none}" )
+}
+mkdir -p "$work/ct-seed/r"; printf '4321\n' >"$work/ct-seed/r/candidate.050.sh"
+expect "gate: a time the cache lacks comes from the read-only seed" "$(ct_time "$work/ct-empty" "$work/ct-seed")" "4321"
+mkdir -p "$work/ct-own"; printf '77\n' >"$work/ct-own/candidate.050.sh"
+expect "gate: the cache's own time wins over the seed" "$(ct_time "$work/ct-own" "$work/ct-seed")" "77"
+printf 'soon\n' >"$work/ct-own/candidate.050.sh"
+expect "gate: an invalid own time falls back to the seed" "$(ct_time "$work/ct-own" "$work/ct-seed")" "4321"
+ln -s "$work/ct-seed" "$work/ct-seed-link"
+expect "gate: a symlinked seed directory is ignored" "$(ct_time "$work/ct-empty" "$work/ct-seed-link")" "none"
+rm -f "$work/ct-seed/r/candidate.050.sh"; ln -s "$work/ct-own/candidate.050.sh" "$work/ct-seed/r/candidate.050.sh"
+expect "gate: a symlinked seed file is ignored" "$(ct_time "$work/ct-empty" "$work/ct-seed")" "none"
 mw=$work/rmtest; mkdir -p "$mw/tree/ro-dir/sub" "$mw/victimdir"
 printf data >"$mw/tree/ro-dir/sub/file"; printf keep >"$mw/victimdir/victim"
 ln "$mw/victimdir/victim" "$mw/tree/ro-dir/sub/hardlinked"

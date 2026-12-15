@@ -2,7 +2,8 @@
 # Hermetic verification for R4 check-tests.sh sharding:
 #   A. Deterministic 100%-coverage zero-overlap round-robin partition (N=1,2,4,default) + bad args.
 #   B. Shard failure aggregation (--aggregate-failures) vs failed-tests.awk.
-#   C. End-to-end exit codes (green 2-shard, injected failure, DB error, SHARDS=1) with fake cargo/psql.
+#   C. End-to-end exit codes (green 2-shard, injected failure, DB error, SHARDS=1) with fake cargo/psql;
+#      one upfront --no-run build, and SPAWN_CHECK_TESTS_WEIGHTS_OUT rows that plan a valid next run.
 #   D. Exactly-once mutation proof (dropped-shard, duplicate-bleed) on byte copies.
 set -u
 
@@ -183,7 +184,11 @@ exit 0
 EOF
 mk_exec "$TMP_ROOT/bin/cargo" <<'EOF'
 #!/bin/sh
-case " $* " in *" --no-run "*) exit 0 ;; esac
+printf '%s\n' "$*" >>"${FAKE_CARGO_LOG:-/dev/null}"
+case " $* " in *" --no-run "*)
+    [ "${FAKE_CARGO_MODE-}" != build-fail ] || { echo "error: could not compile `t` (lib)"; exit 101; }
+    exit 0 ;;
+esac
 if [ "${FAKE_CARGO_MODE-}" = fail ]; then
     case " $* " in *" -p spawn-kdf "*) case " $* " in *" --lib "*)
         mkdir -p "$TMPDIR/fake-retained" 2>/dev/null || true
@@ -196,22 +201,49 @@ fi
 printf 'test fake_ok ... ok\ntest result: ok. 1 passed; 0 failed\n'
 EOF
 
-run_e2e() {
-    local lbl=$1 want_rc=$2 env_kv=$3 out_want=$4 err_want=$5
+run_e2e() { # <label> <want rc> <stdout want> <stderr want> [<VAR=value>...]
+    local lbl=$1 want_rc=$2 out_want=$3 err_want=$4
+    shift 4
     local rc=0
+    rm -f "$TMP_ROOT/cargo.log"
     (cd "$REPO_ROOT" && env PATH="$TMP_ROOT/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="$TMP_ROOT/e2e-tmp" \
-        SPAWN_TEST_DATABASE_URL="postgres://u:p@127.0.0.1:59999/ct" ${env_kv:+"$env_kv"} \
+        SPAWN_TEST_DATABASE_URL="postgres://u:p@127.0.0.1:59999/ct" FAKE_CARGO_LOG="$TMP_ROOT/cargo.log" "$@" \
         sh "$CHECK" >"$TMP_ROOT/e2e.out" 2>"$TMP_ROOT/e2e.err") || rc=$?
     assert_eq "e2e $lbl rc" "$rc" "$want_rc"
     [ -z "$out_want" ] || assert_grep "e2e $lbl stdout" "$out_want" "$TMP_ROOT/e2e.out"
     [ -z "$err_want" ] || assert_grep "e2e $lbl stderr" "$err_want" "$TMP_ROOT/e2e.err"
 }
-run_e2e "green 2-shard" 0 "" 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
-run_e2e "weighted 2-shard" 0 "SPAWN_CHECK_TESTS_WEIGHTS=$TMP_ROOT/weights.tsv" 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
-run_e2e "injected fail" 1 "FAKE_CARGO_MODE=fail" 'FAILED fake_fail: crates/spawn-kdf/src/lib.rs:10:5: injected failure' ""
+run_e2e "green 2-shard" 0 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
+assert_eq "e2e green: one upfront --no-run build, before every shard target" \
+    "$(grep -n -- '--no-run' "$TMP_ROOT/cargo.log" | cut -d: -f1 | tr '\n' ' ')" "1 "
+run_e2e "build fail" 1 'could not compile' '' "FAKE_CARGO_MODE=build-fail"
+assert_eq "e2e build fail: no shard target ran" "$(grep -c -- ' --lib \| --test \| --bin ' "$TMP_ROOT/cargo.log")" 0
+run_e2e "weighted 2-shard" 0 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards' "SPAWN_CHECK_TESTS_WEIGHTS=$TMP_ROOT/weights.tsv"
+: >"$TMP_ROOT/weights.out"
+run_e2e "weights out" 0 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards' "SPAWN_CHECK_TESTS_WEIGHTS_OUT=$TMP_ROOT/weights.out"
+cat >"$TMP_ROOT/validate_emitted.py" <<'PY'
+import re, sys
+ROW = re.compile(r"([A-Za-z0-9._-]+)\t(lib|bin|test|doc)\t([A-Za-z0-9._-]+)\t([1-9][0-9]*)\n")
+rows = open(sys.argv[1], encoding="utf-8").readlines()
+bad = [line for line in rows if not ROW.fullmatch(line)]
+if bad: sys.exit(f"EMITTED_FAIL rows: {bad[:2]}")
+keys = [ROW.fullmatch(line).groups()[:3] for line in rows]
+plan = {tuple(line.rstrip("\n").split("\t")[1:]) for line in open(sys.argv[2], encoding="utf-8") if line.strip()}
+if len(set(keys)) != len(keys): sys.exit("EMITTED_FAIL duplicate target")
+if set(keys) != plan: sys.exit(f"EMITTED_FAIL coverage: {len(set(keys))} of {len(plan)} planned targets")
+print(f"EMITTED_OK rows={len(keys)}")
+PY
+eout=$(python3 -I "$TMP_ROOT/validate_emitted.py" "$TMP_ROOT/weights.out" "$TMP_ROOT/plan-2.tsv" 2>&1) \
+    && pass "emitted weights: $eout" || fail "emitted weights: $eout"
+(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 4 --weights "$TMP_ROOT/weights.out") >"$TMP_ROOT/epl.tsv" 2>"$TMP_ROOT/epl.err"
+vout=$(python3 -I "$TMP_ROOT/validate_weighted.py" "$TMP_ROOT/epl.tsv" "$TMP_ROOT/oracle.tsv" "$TMP_ROOT/weights.out" 4 2>&1) \
+    && pass "emitted weights plan a valid LPT run: $vout" || fail "emitted weights plan: $vout"
+run_e2e "injected fail" 1 'FAILED fake_fail: crates/spawn-kdf/src/lib.rs:10:5: injected failure' "" \
+    "FAKE_CARGO_MODE=fail" "SPAWN_CHECK_TESTS_WEIGHTS_OUT=$TMP_ROOT/absent.out"
+[ ! -e "$TMP_ROOT/absent.out" ] && pass "a failed run writes no weights" || fail "a failed run wrote weights"
 ! grep -q '^FAILED leftover-' "$TMP_ROOT/e2e.out" && pass "fail path omits leftover lines" || fail "unexpected leftover"
-run_e2e "db create fail" 2 "FAKE_PSQL_CREATE_FAIL=1" "" "cannot create the run's database"
-run_e2e "SHARDS=1 legacy" 0 "SPAWN_CHECK_TESTS_SHARDS=1" 'VERIFIED_TESTS fake_ok' 'unsharded run (SPAWN_CHECK_TESTS_SHARDS=1)'
+run_e2e "db create fail" 2 "" "cannot create the run's database" "FAKE_PSQL_CREATE_FAIL=1"
+run_e2e "SHARDS=1 legacy" 0 'VERIFIED_TESTS fake_ok' 'unsharded run (SPAWN_CHECK_TESTS_SHARDS=1)' "SPAWN_CHECK_TESTS_SHARDS=1"
 
 # D. Mutation proof (drop & dup) on byte copies
 for mode in drop dup; do
