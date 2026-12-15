@@ -10,7 +10,7 @@
 
 Autonomous coding agents in isolated workspaces, backed by one crash-safe PostgreSQL event log.
 
-English · [简体中文](./README.zh-CN.md) · [Architecture](./docs/architecture.md) · [API](./docs/api.md) · [Config](./docs/config.md) · [Quick start](#quick-start)
+English · [简体中文](./README.zh-CN.md) · [Design Manual (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [Config](./docs/config.md) · [Quick start](#quick-start)
 
 </div>
 
@@ -42,16 +42,16 @@ The standalone repositories have no path/git Cargo dependency or submodule edge 
 
 | Area | What Spawn provides |
 | --- | --- |
-| Engines | `claude` (`DEFAULT`, enabled alone when `SPAWN_ENGINES` is unset); `agy` and `codex` (`crates/spawn-core/src/driver_codex.rs`) are registered in `crates/spawn-core/src/driver.rs` (`command.rs` accepts all three) and enabled via `SPAWN_ENGINES` |
-| Sandbox | `agy` runs only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`); `SPAWN_CLAUDE_SANDBOX=1` isolates Claude Code the same way |
+| Engines | `claude` (`DEFAULT`, enabled alone when `SPAWN_ENGINES` is unset); `agy`, `codex`, and `gemini` are registered in `crates/spawn-core/src/driver.rs` (`command.rs` accepts all four) and enabled via `SPAWN_ENGINES` |
+| Sandbox | `agy`, `codex`, and `gemini` run inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`); `SPAWN_CLAUDE_SANDBOX=1` isolates Claude Code the same way |
 | Workspaces | Pure-Rust `d6` (`D6Workspace`: CAS Merkle trees, PG `RefLedger`, optional bounded `tmpfs` L1; see [Storage](#storage-backends)) |
 | Missions & landing | `spawn project up` provisions resident + gated objective missions per FeatureMap domain (`local\|remote` placement); `spawn follow-up` schedules Wake-on-Record reminders; `spawn integrate` runs `scripts/rsi/gate.sh`, stall watchdogs, `main_red` repair tracking, and gate-abort backoff with bounded auto-resume before compare-and-swap push |
 | Context plane | Contracts (`spawn task assign --contract-file` / `spawn task contract`) arrive under `.spawn/context/`, externalized `> 6144` B remote briefs ride in the ContextPack (`brief.md`) keeping grants `<= 8 KiB`, and `.spawn/handoff.json` seals results with Phase 2A Git-backed packs and portable resident memory; `spawn decide` and `spawn context` inspect and verify chains/DAGs, and `session.compacted` re-injects coordinator views |
-| Task grading | Three difficulty tiers (`l1`/`l2`/`l3`) route tasks to the cheapest graded preset and escalate on repeated rework ([docs/agent-grading.md](./docs/agent-grading.md)) |
+| Task grading | Three difficulty tiers (`l1`/`l2`/`l3`) route tasks to the cheapest graded preset and escalate on repeated rework ([docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)) |
 | Feature map | `spawn features` syncs `docs/feature-map/registry.json` and checks Rust/TypeScript/Python/Go dependencies (`check --deps enforce`); `implemented` derives from `main` history, mirror-backed missions read `main`, and `/api/features` adds `iteration` tags (`iterating`/`stable`/`pending`) |
-| Nodes | Outbound-only Go `spawn-node` v1 workers join via `spawn node enroll-token`, support drain/revoke/one-at-a-time auto-upgrade (`spawn node release`), and run remote gates (`SPAWN_GATE_REMOTE=node` or fail-closed `node-required`) plus live remote agents (`spawn task remote`, `spawn remote-agent`, D6 CAS sync, drain-refund & auto-undegrade recovery, terminal bridge; [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)) |
+| Nodes | Outbound-only Go `spawn-node` v1 workers join via `spawn node enroll-token`, support drain/revoke/one-at-a-time auto-upgrade (`spawn node release`), host per-node guardians (`guardian.ensure` / `POST /api/nodes/<name>/guardian/ensure`), and run remote gates (`SPAWN_GATE_REMOTE=node` or fail-closed `node-required`) plus live remote agents (`spawn task remote`, `spawn remote-agent`, D6 CAS sync, drain-refund & auto-undegrade recovery, `spawn-node-bridge.v1` terminal bridge; [docs/node-protocol-v1.md](./docs/node-protocol-v1.md)) |
 | Dashboard & API | `spawn serve` serves the bilingual PWA and HTTP API ([docs/api.md](./docs/api.md)); `--ipc` exposes the same API over a `0600` Unix socket for `spawn-node front` |
-| Web UI | Cockpit Overview (`/api/home`, link telemetry, instant cache, honest supervisor attention, semantic names), Missions, Agents (live `@xterm` attach with native ttyd-style input/IME/resize + quick-key bar for operators on controllable local & remote terminals, fail-closed observe mode for viewers, mobile Fit/1:1 scaling), `#/terminal/<addr>`, Features (Mind Map, Dependencies, States, Coverage), Cost, Hardware (`/api/hardware`), Diagnostics, and Sessions |
+| Web UI | Five-entry console: Cockpit Overview (`#/fleet`), Projects (`#/missions` & `#/features` Mind Map / Spine / Architecture / Columns / Coverage), Two-Screen Agents Swarm Console (`#/agents` live Swarm & Per-Node Guardians; `#/agents?terminal=<node>/<local>` and `#/terminal/<addr>` standalone full-bleed `xterm.js` PTY with zero mixed chrome), Sessions (`#/sessions`), Automation (`#/automation`), and Settings (`#/settings` read-only Keep subscriptions & policies, `#/cost`, `#/hardware`, `#/grading`, `#/scorecard`) |
 | Access | Off-loopback requires `SPAWN_SERVE_TOKEN`; `spawn serve viewer-token` mints short-lived read-only tokens; `spawn serve device-token` or the console binds revocable persistent device cookies (`/api/auth/*`) |
 
 ## Requirements
@@ -111,7 +111,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` bind address |
 | `SPAWN_SERVE_TOKEN` | unset | Bearer token; required off loopback |
 
-`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. A SIGHUP reload reads the file in `SPAWN_RELOAD_FILE` (set by each unit) again and changes only the limits [docs/config.md](./docs/config.md) lists ("Limits a SIGHUP reload changes in place"); any other change refuses the reload. Every other variable is documented where it is read: [docs/config.md](./docs/config.md), [docs/fleet-architecture.md](./docs/fleet-architecture.md), [docs/storage.md](./docs/storage.md), [docs/upgrading.md](./docs/upgrading.md).
+`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. A SIGHUP reload reads the file in `SPAWN_RELOAD_FILE` (set by each unit) again and changes only the limits [docs/config.md](./docs/config.md) lists ("Limits a SIGHUP reload changes in place"); any other change refuses the reload. Every other variable is documented in [docs/config.md](./docs/config.md), [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md), [docs/storage.md](./docs/storage.md), and [docs/upgrading.md](./docs/upgrading.md).
 
 ## Storage backends
 
@@ -153,34 +153,21 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 
 ## Documentation
 
-| Document | Content |
-| --- | --- |
-| [docs/architecture.md](./docs/architecture.md), [docs/design.md](./docs/design.md) | Architecture and design (Chinese) |
-| [docs/fleet-architecture.md](./docs/fleet-architecture.md) | Observation, control, missions, landing, nodes, alerts |
-| [docs/api.md](./docs/api.md) | Every HTTP route and its CLI twin |
-| [docs/config.md](./docs/config.md) | Engine configuration (model pinning, default-isolated Claude Code directory `SPAWN_CLAUDE_CONFIG_DIR`), connection pools, limits a SIGHUP reload changes, Bridge throughput |
-| [docs/storage.md](./docs/storage.md), [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | Storage, workspace backends, CAS format |
-| [docs/agent-grading.md](./docs/agent-grading.md) | Task grading and routing |
-| [docs/feature-map.md](./docs/feature-map.md), [docs/provenance.md](./docs/provenance.md) | Feature registry and dependency checks; file provenance (`spawn prov`) |
-| [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | `spawn-node` wire protocol and local IPC contract |
-| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | Remote `JobKind::Agent` contract (`AR-5B` stage 1 contract + `AR-5C` / Phase 2A / Phase 3A live delivery status) |
-| [deploy/systemd/README.md](./deploy/systemd/README.md) | User units, socket activation, drain and reload, deploys |
-| [docs/rsi.md](./docs/rsi.md), [docs/upgrading.md](./docs/upgrading.md), [docs/glossary.md](./docs/glossary.md) | Self-improvement loop (Chinese), upgrades, shared vocabulary |
-
-## Documentation map
-
-The table above indexes the core contracts. This map adds the specialized public guides for the web console and view layer, storage and benchmarks, the encrypted end-to-end channel and the feature map. Every link is relative.
+[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) is the **sole design authority (SSOT)** for `thinkseek/spawn`, accompanied by 8 strictly non-overlapping contract sheets enforced by `scripts/check-docs.py` (see [`AGENTS.md`](./AGENTS.md) for coding-agent workflow rules).
 
 | Document | Content |
 | --- | --- |
-| [docs/ui-blueprint.md](./docs/ui-blueprint.md) | Web console blueprint: information architecture, the four layers every UI change is checked against, and the nine headless-Chromium browser journeys (`J-UI-01`–`J-UI-09`) |
-| [docs/view-architecture.md](./docs/view-architecture.md) | View-layer read-model design (written in Chinese): the L0–L4 layers, granularity, primary keys, sort keys and freshness of the SQL read views |
-| [docs/recoverable-storage-keys.md](./docs/recoverable-storage-keys.md) | `fm-cas/v1` specification for recoverable content-addressed storage and deterministic keys, exposed through `spawn backup cas` |
-| [docs/always-on-benchmark.md](./docs/always-on-benchmark.md) | Always-On production benchmark suite and go/no-go scorecard under a constrained 1 CPU / 1 GiB / PostgreSQL 16 envelope |
-| [docs/spawn-e2e-v2.md](./docs/spawn-e2e-v2.md) | `spawn-e2e-v2` end-to-end encrypted browser/node channel and the PKCS#8 Ed25519 key-format matrix (Phase 0 frozen contract) |
-| [docs/feature-map-mindmap.md](./docs/feature-map-mindmap.md) | Feature Map mind map: the interactive capability graph, its pure graph/layout engine and the React canvas seams |
-| [docs/feature-map/coverage-spec.md](./docs/feature-map/coverage-spec.md) | Feature registry coverage specification: wild-file accounting, sibling-registry parity and release-triple binding |
-| [deploy/backup/README.md](./deploy/backup/README.md) | Off-host PostgreSQL backups, encrypted bundles, Cloudflare R2 object lock and restore drills |
+| [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md) | **Sole Design Manual (SSOT)**: canonical domain ADTs, thin control plane & isomorphic nodes, per-node guardians, L0–L4 event log views, Web UI Two-Screen constitution, legacy tombstones, and 12-crate boundaries |
+| [docs/api.md](./docs/api.md) | Every HTTP route (`37` GET + `15` POST + out-of-table endpoints) and its CLI twin |
+| [docs/node-protocol-v1.md](./docs/node-protocol-v1.md) | `spawn-node` v1 signed wire protocol, `GuardianBeat`, `spawn-node-bridge.v1` terminal bridge (`guardian.ensure`), remote `JobKind::Agent` (AR-5B/5C), and `spawn-e2e-v2` / PKCS#8 Ed25519 matrix |
+| [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | Local UDS IPC (`core.sock`) contract and static Route → PG Role → Pool matrix |
+| [docs/config.md](./docs/config.md) | Engine configuration (`claude`/`agy`/`codex`/`gemini`), model pinning, connection pools, SIGHUP-reloadable limits, and Bridge sharding |
+| [docs/storage.md](./docs/storage.md) | D6 workspace storage, disk guards, 3-layer Auto-GC (`spawn gc`), encrypted R2 backups, and `fm-cas/v1` recoverable keys |
+| [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | D6 CAS binary/Merkle/FastCDC v1 format and bounded L1 `tmpfs` contract |
+| [docs/upgrading.md](./docs/upgrading.md) | Hot/cold upgrade boundaries, Expand-Contract compatibility, smooth self-upgrade, and rollback runbook |
+| [docs/feature-map.md](./docs/feature-map.md) | FeatureMap 4-state evidence ladder, Mind Map graph engine, coverage/wild-file boundary, and `spawn prov` universal file provenance |
+| [deploy/systemd/README.md](./deploy/systemd/README.md) | User systemd units, socket activation, Keep credential migration, drain/reload, and deploys |
+| [deploy/backup/README.md](./deploy/backup/README.md) | Off-host PostgreSQL dumps, encrypted bundles, Cloudflare R2 object lock, and restore drills |
 
 ## License
 

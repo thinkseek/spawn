@@ -11,7 +11,7 @@ the deployed controller tree.
 | `spawn-integrate` | `spawn integrate`: lands gated missions via controller `scripts/rsi/gate.sh` and assigns objective tasks | `Restart=always`; per-mission halts clear via `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI/API (`spawn_reader` reads; `spawn_human` canonical POSTs; [docs/api.md](../../docs/api.md)); off-loopback requires `SPAWN_SERVE_TOKEN` | `Restart=always` |
 | `spawn-jev-relay` (`.path`, `-reload.service`) | `scripts/jev-relay.py` on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
-| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([fleet-architecture.md §3.3](../../docs/fleet-architecture.md#33-engine-models)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
+| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([config.md](../../docs/config.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
 | `spawn-node-gateway` | Signed node ledger front on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`; [node-protocol-v1.md](../../docs/node-protocol-v1.md)) using restricted `spawn_node_gateway` login in `~/.config/spawn/node-gateway.env` (`0600`) | `Restart=always` |
 | `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)), zero TCP exposure | `Restart=always` |
 | `spawn-node-edge` (`.path`) | Phase 2 (`go-uds`): `spawn-node front --serve edge` HTTP/SSE/PWA front (zero `spawn.env`/`*DATABASE_URL*`; Keep `spawn-serve.token` ready) | `RestartPreventExitStatus=243 78` once cut over |
@@ -188,7 +188,7 @@ sudo SPAWN_SESSION_BACKUP_ROOT=/var/backups/spawn-sessions SPAWN_SESSION_HOMES=/
 Workers use an isolated user-level PostgreSQL 16 cluster (`spawn-fleet-test-db`, non-superuser `spawn_fleet` login,
 `fsync=off`), never the live DB or gate cluster. `spawn-loop` validates `system_identifier` separation fail-closed
 before passing `SPAWN_FLEET_TEST_DATABASE_URL` as `SPAWN_TEST_DATABASE_URL` via private pane env files; binaries install
-`CREDENTIAL_DENY` (`crates/spawn-core/src/bridge/deny.rs`; [design.md](../../docs/design.md)) and mark daemons
+`CREDENTIAL_DENY` (`crates/spawn-core/src/bridge/deny.rs`; [SPAWN-MANUAL.tree.md](../../docs/SPAWN-MANUAL.tree.md)) and mark daemons
 undumpable.
 
 ```sh

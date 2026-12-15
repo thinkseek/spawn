@@ -34,7 +34,7 @@ is JSON so never forced to `LC_ALL=C`).
   - *At start/resume (unmounted)*: Bridge fetches `main` (at most every 30 s) and merges cleanly via `merkle_merge::merge_snapshots` (`main` `.gitattributes`
     rules) → `artifact.committed` (`base_merged`); conflicts leave branch untouched and record `merge.conflicted {files, marked: false}`.
   - *Into idle mounted workspace* (`merge_base_when` under branch lock, verified idle on latest fact): runs on integrator `conflict` verdict, dispatcher
-    delivery into a live worker, and ephemeral task fork from predecessor work ([fleet-architecture.md](fleet-architecture.md) §10.4). Content conflicts write
+    delivery into a live worker, and ephemeral task fork from predecessor work ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)). Content conflicts write
     markers and leave `main` pending in `<root>/.merge/<agent>` (`marked: true`; checkpoint after markers clear takes `main` as 2nd parent; no stacked merges).
     Non-text/rename/delete conflicts copy `main`'s version into `.spawn/main/` tracked in `<root>/.main-copies/<agent>` (restored across remounts until branch
     contains `main`, `marked: false`).
@@ -124,7 +124,7 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
 - **Progress & settling**: `<root>/.transcripts-progress/<agent>/<native>.json` (`ArchiveProgress`: `known_ms`, `behind_ms`) drives scorecard `settling: true`
   and `tokens_short` (`"window"` / `"previous"` / `null`, `tokens_from_ms`).
 - **Restore & cost**: missing transcripts restore atomically on `resume` (missing with no archive fails resume instead of starting blank); startup archive
-  thread backfills `spawn_cost_messages` tracked in `spawn_cost_archive_files` ([fleet-architecture.md](fleet-architecture.md) §3.5). Host-local, never
+  thread backfills `spawn_cost_messages` tracked in `spawn_cost_archive_files` ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)). Host-local, never
   auto-pruned.
 
 ## Disk room
@@ -184,7 +184,7 @@ Reconciles transient runtime/release state safely without touching immutable led
 
 ## Alerts
 
-Control-stream alert lifecycle ([fleet-architecture.md](fleet-architecture.md) §3.4): `alert.fired`, `alert.cleared`, and owner `alert.judged` (`spawn alert
+Control-stream alert lifecycle ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)): `alert.fired`, `alert.cleared`, and owner `alert.judged` (`spawn alert
 judge <key>... right|false|stale|duplicate`: `right` keeps alert open; others clear it). Written owner-only via `spawn_alert_record` and folded into
 `spawn_alerts` (PK `key`; refuses duplicate fires/clears); read identically by `spawn alerts --once|--follow` and `/api/alerts`.
 
@@ -204,7 +204,7 @@ judge <key>... right|false|stale|duplicate`: `right` keeps alert open; others cl
 | Transcripts | `~/.claude/projects/...`, mirrored to `<root>/.transcripts/` + 14 d daily R2 bundle | From archive / bundles |
 | Mission sources & work | Bare repos (`missions/*.git`) + D6 `.d6/cas` + PG `RefLedger`, published to local sources as `spawn/<agent>` | Local dir sources: yes; remote/scratch: no |
 | Oversized files | Workspace-only above `SPAWN_MAX_FILE_MB` (100 MiB) | No |
-| Mission config | `mission_missions` folded from `mission.configured` ([fleet-architecture.md](fleet-architecture.md) §10.3) | Yes, from log |
+| Mission config | `mission_missions` folded from `mission.configured` ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)) | Yes, from log |
 | Backlog / scenarios / gate | Controller checkout paths | Host-local |
 | Secrets | `spawn.env`, `~/.config/spawn/*` (`0600`) | Never stored centrally |
 
@@ -245,3 +245,15 @@ inbound port; alternatives: Tailscale/WireGuard or managed PG + R2).
 `spawn loop` records `host.core_lines {values}` on startup and every `SPAWN_CORE_LINES_SAMPLE_SECS` (`3600` s) on a dedicated read-only thread (5 min cap,
 indexed by `spawn_events_host_core_lines`). `GET /api/core-lines` attaches a 7-day UTC `trend: [{day, value}]` per figure (informational only; no gate/deploy
 reads it).
+
+<a id="fm-cas-v1"></a>
+
+## Recoverable Storage Keys (`fm-cas/v1`, `spawn backup cas`)
+
+Additive content-addressed snapshot store in `crates/spawn-cli/src/backup/recoverable.rs` living under `<store_root>/fm-cas/v1/` (never alters legacy `postgres/`, `bundles/`, `transcripts/`, or `sessions/`).
+
+- **Deterministic domain-separated SHA-256 keys** (binary kinds prepend `u64_be(len)` after NUL; zero random UUIDs):
+  - `fm-cas/v1/blob/sha256/<hex>` (`"spawn.cas.v1.blob\0"`), `chunk` (`4 MiB` fixed chunks, `"spawn.cas.v1.chunk\0"`), `symlink` (`"spawn.cas.v1.symlink\0"`), `logical` (`"spawn.cas.v1.logical\0"` + canonical POSIX path), `fm-graph` (`"spawn.cas.v1.fm-graph\0"` + canonical JSON), `snapshot` (`"spawn.cas.v1.snapshot\0"` + canonical manifest body; wall clock stays in `snapshots.json` only).
+  - Optional remote transport blinding: `HMAC-SHA256(master_key, "spawn.cas.v1.transport\0" || canonical_key)` for `PUT If-None-Match: *` deduplication without leaking inner hashes.
+- **Integrity & restore contract**: preserves canonical POSIX paths, `regular`/`directory`/`symlink`, `mode & 0o777`, nanosecond `mtime_ns`, rename detection via `--parent`, and embedded `FmGraphSnapshot` (`parent_of`/`depends_on`/`implements`/`verifies`/`related_to`); explicitly records unsupported semantics (ACLs, `xattr`, hardlink sharing, specials in `skipped_specials`, UID/GID, `ctime`). `verify` and `restore` open `--store` strictly read-only, pre-flight verify all digests/acyclicity, refuse non-empty/escaping targets, and roll back partial restores on error.
+- **CLI**: `spawn backup cas snapshot|verify|restore|key-of` (`--source`, `--store`, `--snapshot`, `--into`, `--fm-graph`, `--parent`, `--restore-fm`, `--json`).

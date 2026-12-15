@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scratch-fixture contract tests for scripts/check-docs.py (T1-T35).
+# Scratch-fixture contract tests for scripts/check-docs.py (T1-T45).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -223,5 +223,95 @@ check_case "T34 undeclared intent fails" 1 "derives from undeclared intent \`int
 FIX=$(new_fixture)
 edit_reg "$FIX/docs/feature-map/registry.json" "r['intent']=$INTENT_TWO; r['features'][0]['derives_from']=['intent-x']"
 check_case "T35 unused intent clause fails" 1 "intent clause \`intent-unused\` is not derived by any feature"
+
+# T36-T45: SSOT manual, docs/*.md manifest, web routes, legacy tombstones, HTTP ROUTES & BridgeRpcCommand parity
+build_ssot_fixture() {
+  local d=$1
+  build_fixture "$d"
+  mkdir -p "$d/crates/spawn-cli/src" "$d/crates/spawn-node-proto/src" "$d/web/src/components/agents"
+  printf '[workspace]\nmembers = []\n' >"$d/Cargo.toml"
+  printf '\nSee [Design Manual](./docs/SPAWN-MANUAL.tree.md).\n' >>"$d/README.md"
+  printf '\n见[设计手册](./docs/SPAWN-MANUAL.tree.md)。\n' >>"$d/README.zh-CN.md"
+  printf '# Agents\nRead [manual](./docs/SPAWN-MANUAL.tree.md).\n' >"$d/AGENTS.md"
+  cat >"$d/docs/SPAWN-MANUAL.tree.md" <<'EOF'
+# Spawn Manual
+```text
+spawn/SPAWN-MANUAL
+├── 0_Authority_And_Doc_Manifest
+│   └── Allowed_Docs_Manifest
+│       ├── `docs/SPAWN-MANUAL.tree.md`
+│       ├── `docs/api.md`
+│       ├── `docs/guide.md`
+│       ├── `docs/node-protocol-v1.md`
+│       └── `docs/storage.md`
+├── 2_Control_Plane_And_Isomorphic_Node
+│   └── `guardian.ensure`
+├── 4_Web_UI_Mental_Model_Constitution
+│   └── `#/fleet`, `#/agents`, `#/settings`
+└── 6_Legacy_Tombstones_And_Hard_Guardrails
+    └── Banned_Legacy_Files
+        └── `web/src/components/agents/AgentDiscoverySidebar.tsx`
+```
+EOF
+  cat >"$d/docs/api.md" <<'EOF'
+# API
+| GET | `/api/home` | home |
+| POST | `/api/nodes/<name>/guardian/ensure` | ensure |
+EOF
+  cat >"$d/docs/node-protocol-v1.md" <<'EOF'
+# Node Proto
+Methods: `terminal.send`, `guardian.ensure`.
+EOF
+  printf 'export type NavView = "fleet" | "agents" | "settings";\n' >"$d/web/src/navigation.ts"
+  printf 'export default function App(view: string) { return view === "fleet" || view === "agents"; }\n' >"$d/web/src/App.tsx"
+  cat >"$d/crates/spawn-cli/src/serve.rs" <<'EOF'
+pub(super) const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/api/home"),
+    ("POST", "/api/nodes/<name>/guardian/ensure"),
+];
+EOF
+  cat >"$d/crates/spawn-node-proto/src/terminal_bridge.rs" <<'EOF'
+pub enum BridgeRpcCommand {
+    #[serde(rename = "terminal.send")]
+    Send { text: String },
+    #[serde(rename = "guardian.ensure")]
+    EnsureGuardian {},
+}
+EOF
+  edit_reg "$d/docs/feature-map/registry.json" 'r["features"][0]["files"].extend([
+    "Cargo.toml","AGENTS.md","docs/SPAWN-MANUAL.tree.md","docs/api.md","docs/node-protocol-v1.md",
+    "web/src/navigation.ts","web/src/App.tsx",
+    "crates/spawn-cli/src/serve.rs","crates/spawn-node-proto/src/terminal_bridge.rs"])'
+}
+new_ssot_fixture() { local d; d=$(mktemp -d "$TMP_BASE/ssot.XXXXXX"); build_ssot_fixture "$d"; printf '%s\n' "$d"; }
+
+FIX=$(new_ssot_fixture); check_case "T36 full SSOT + auto-gates fixture passes" 0 "check-docs: OK"
+FIX=$(new_ssot_fixture); rm "$FIX/AGENTS.md"
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].remove("AGENTS.md")'
+check_case "T37 missing AGENTS.md fails closed" 1 "AGENTS.md is missing"
+FIX=$(new_ssot_fixture); sed -i '/SPAWN-MANUAL\.tree\.md/d' "$FIX/README.md"
+check_case "T38 README missing SSOT link fails" 1 "README.md must link to docs/SPAWN-MANUAL.tree.md"
+FIX=$(new_ssot_fixture); printf '# Rogue\n' >"$FIX/docs/rogue.md"
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("docs/rogue.md")'
+check_case "T39 unlisted rogue docs/*.md fails manifest guard" 1 "unlisted docs/*.md" "docs/rogue.md"
+FIX=$(new_ssot_fixture)
+# shellcheck disable=SC2016
+sed -i 's#`docs/storage\.md`#`docs/storage.md`\n│       └── `docs/ghost.md`#' "$FIX/docs/SPAWN-MANUAL.tree.md"
+check_case "T40 manifest declaring missing doc fails" 1 "Allowed_Docs_Manifest declares missing file" "docs/ghost.md"
+FIX=$(new_ssot_fixture); printf 'export type NavView = "fleet" | "agents" | "settings" | "unlisted";\n' >"$FIX/web/src/navigation.ts"
+check_case "T41 undocumented web route fails parity" 1 "missing canonical web route" "#/unlisted"
+FIX=$(new_ssot_fixture); printf 'export const dead = 1;\n' >"$FIX/web/src/components/agents/AgentDiscoverySidebar.tsx"
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("web/src/components/agents/AgentDiscoverySidebar.tsx")'
+check_case "T42 banned legacy tombstone reappearing fails" 1 "banned legacy tombstone file reappeared" "AgentDiscoverySidebar.tsx"
+FIX=$(new_ssot_fixture); sed -i '/guardian\/ensure/d' "$FIX/docs/api.md"
+check_case "T43 undocumented HTTP ROUTE fails parity" 1 "missing canonical HTTP route" "/api/nodes/<name>/guardian/ensure"
+FIX=$(new_ssot_fixture)
+cat >"$FIX/docs/node-protocol-v1.md" <<'EOF'
+# Node Proto
+Methods: `terminal.send`.
+EOF
+check_case "T44 undocumented BridgeRpcCommand fails parity" 1 "missing BridgeRpcCommand method" "guardian.ensure"
+FIX=$(new_ssot_fixture); sed -i '/guardian\.ensure/d' "$FIX/docs/SPAWN-MANUAL.tree.md"
+check_case "T45 missing guardian.ensure in SPAWN-MANUAL fails" 1 "missing \`guardian.ensure\` RPC" "docs/SPAWN-MANUAL.tree.md"
 
 finish_suite "check-docs-test"

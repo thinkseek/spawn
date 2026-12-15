@@ -161,3 +161,29 @@ recomputes state.
 | Bounded deploys, full-log live anchor, halt/pause/red-main blockers, `objectives.features` path | `crates/spawn-postgres/tests/features.rs` |
 | UI normalization, 4 columns, live-without-verified, deploy anchor, backlog banner, keyed truth | `web/test/features.test.ts`, `featureTruth.test.ts`, `check-web.sh` |
 | Release-triple head/digest/card-set/deliverables binding & negatives (106 shell checks) | `main_landings.rs`, `feature_{landings,inventory}.rs`, `features_sync.rs`, `test-fleet-build-manifest.sh` |
+
+## 8. Mind Map View & Graph Engine (`#/features`)
+
+`#/features` defaults to `viewMode = "mindmap"` (`FeatureMindMap.tsx`) alongside `spine` (`ActiveSpineView`), `architecture` (`ArchitectureView`), `columns` (4-state audit), and `#/features/coverage` (`CoveragePage.tsx`).
+
+- **Seams**: server validation (`serve/feature_map/{mapping,fields,graph,answer}.rs`), client normalization (`web/src/features.ts`), zero-DOM pure graph/layout engine (`web/src/featuresGraph.ts` + `web/src/features-graph/`), pan/zoom canvas (`FeatureMindMap.tsx`), and unified inspector (`FeatureInspector.tsx`).
+- **Typed relations**: `depends_on` (acyclic), `contains` (acyclic), `blocks`, `implements`, `extends`, `relates_to`, `supersedes`, `verifies`, `documented_by`. `parent` + `depends_on` + `contains` cycles, self-links, dangling targets, and unsafe paths are rejected fail-closed.
+- **Dense layout**: flat missions (`> 12` roots) auto-cluster by `tags[0]` / title prefix / `files[0]` dir / server state with deterministic left-to-right Bezier layout and root-intent highlight filtering.
+
+## 9. Coverage & Wild-File ("野文件") Boundary
+
+`spawn features scan|check|associate`, `GET /api/features/coverage`, `POST /api/features/{scan,associate}`, and `#/features/coverage` enforce 100% in-scope file ownership (`crates/spawn-core/src/feature_coverage.rs`, `crates/spawn-cli/src/feature_inventory.rs`).
+
+- **Accounting identities**: `covered + unassociated_wild == in_scope`; `in_scope + explicit_exclusions == total_seen`. Wild files, stale references, and explicit exclusions are never conflated.
+- **Disclosed `BoundaryPolicy` exclusions** (never counted in scope or linked): `vcs` (`.git/**`), `build-cache` (`target/**`, `web/dist/**`, `**/.cache/**`, `**/__pycache__/**`), `dependency-cache` (`**/node_modules/**`, `**/.pnpm-store/**`), `runtime-state` (`.spawn/**`, `.claude/**`, `rsi/.gate-owner/**`, `.controller`), `secrets` (`**/*.env`, `**/*.key`, `**/*.pem`, `**/*.gpg`, `**/secrets/**`), `editor-temp`, and `transient` (`**/*.log`, `**/*.tmp`, `**/*.part`).
+- **Semantic rules**: `domain` roots own zero direct files; no catch-all buckets; `spawn features check --purity enforce --deps enforce` exits `0` iff wild files, stale refs, graph issues, purity violations, and undeclared production import edges are all zero.
+
+<a id="universal-file-provenance"></a>
+
+## 10. Universal File Provenance (`spawn prov`)
+
+Append-only attribution index over Git history (`git:<source>`) and non-Git CAS data snapshots (`data:<ref>`) backed by `prov_changes`, `prov_entries`, `prov_edges`, and owner-only `spawn_prov_record_change` (`crates/spawn-cli/src/provenance/`).
+
+- **Deterministic identity**: `change_id = 'c' + base32_lower26(sha256("spawn-change-v1\0" || domain || "\0" || key))` (`edit:task:<id>`, `edit:branch:<ref>:<base>`, `land:<task>:<Spawn-Head>`, `import:<commit>`, `data:<ref>`). Landings append `Spawn-Change: <change_id>` and invoke `record_land` asynchronously without ever blocking a push.
+- **Queries & plans**: `spawn prov index|who|show|blast` (HTTP `GET /api/prov/{who,change/<id>,blast}` on `spawn_reader`); `spawn prov revert|split|compose --plan` computes exact target Git tree OIDs in throwaway views (file granularity only).
+- **Data snapshots & durability**: `spawn prov snapshot|refs|rollback [--plan]` stores `manifest-v1` (`tree_sha256_v1`, `sha256:<hex>`) in `spawn-cas` `data` namespace (pins file bytes for newest 3 snapshots per ref, all manifests forever; keeps Git commits 100% self-contained with `Spawn-Large` permanently tombstoned). `spawn prov durability` emits a shadow defect-attribution report (`level1_revert`/`level2_bisect` within min(50 landings, 14 days)) without mutating grading calibration.
