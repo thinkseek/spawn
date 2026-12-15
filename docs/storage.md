@@ -99,6 +99,18 @@ dirs/`/run/keep*`/`$HOME`/symlinks).
 - **Sandbox & accounting**: mounted as writable `ExtraMount` in `BwrapView`/`ContainerView`; measured by
   [`build_cache_roots_for`](../crates/spawn-cli/src/storage_bytes.rs) in `host.storage_bytes`; inspected read-only by `spawn doctor [--json]`.
 
+### Warm `target/` cache & trusted gate 3p seeding
+
+- **Workspace `target/` cache** ([`crates/spawn-host/src/reflink.rs`](../crates/spawn-host/src/reflink.rs) `target_cache`, zero env switches):
+  `<root>/.d6/target-cache/<sha256(Cargo.lock\0Cargo.toml)>` uses `cow-full` (same-dev reflink) or `ext4-3p-ro` (strips workspace crates/incremental,
+  freezes 3rd-party `debug/{deps,build}` to `0444`/`0555`, keeps `.fingerprint/` writable); cross-dev workspaces copy only the stripped `3p-ro` subset
+  on harvest and copy the frozen tree plus writable `.fingerprint/` on seed.
+- **Gate trusted 3p seeding** ([`scripts/rsi/gate.sh`](../scripts/rsi/gate.sh)): seeds `target/` only from read-only `SPAWN_GATE_TARGET_SEED`
+  (non-symlink `.mode = 3p-ro`, keyed by `spawn-node` for baseline `Cargo.lock` + `Cargo.toml` + toolchain) or the baseline's harvested 3p subset.
+  Seed files are 0-byte `0444`/`0555` hardlinks, `.fingerprint/` is copied writable, symlinks fail closed, and `Cargo.lock`/`Cargo.toml` drift builds
+  cold; `$work/candidate` is never harvested. `rsi/scenarios/check-tests.sh` records per-target `wall_ms` and accepts deterministic LPT weights
+  (`--weights <file>` / `SPAWN_CHECK_TESTS_WEIGHTS`, TSV `<pkg>\t<kind>\t<name>\t<ms>`), defaulting to round-robin.
+
 ## Files over the cap
 
 - **Capture cap**: `SPAWN_MAX_FILE_MB` (default `100` MiB, `max_file_bytes`). Regular files `> max_file_bytes` are skipped before hashing

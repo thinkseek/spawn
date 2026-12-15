@@ -42,9 +42,8 @@ for ln, line in enumerate(open(plan_path, encoding="utf-8"), 1):
     rows.append((int(p[0]), p[1], p[2], p[3]))
 keys = [(p, k, nm) for _, p, k, nm in rows]
 errs = []
-if oracle - set(keys): errs.append(f"missing: {sorted(oracle - set(keys))[:5]}")
-if set(keys) - oracle: errs.append(f"extra: {sorted(set(keys) - oracle)[:5]}")
-if len(keys) != len(set(keys)): errs.append("duplicate/overlap target")
+if oracle != set(keys) or len(keys) != len(set(keys)):
+    errs.append(f"coverage: missing={sorted(oracle - set(keys))[:5]} extra={sorted(set(keys) - oracle)[:5]}")
 if sorted({s for s, *_ in rows}) != list(range(1, n + 1)): errs.append("empty/dropped shard")
 exp = {k: i % n + 1 for i, k in enumerate(sorted(set(keys)))}
 if any(exp[(p, k, nm)] != s for s, p, k, nm in rows): errs.append("not round-robin")
@@ -63,8 +62,73 @@ done
 cmp -s <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2) <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2) \
     && pass "plan byte-deterministic" || fail "plan non-deterministic"
 
+# A2. Optional weighted LPT sharding (--weights <file> and SPAWN_CHECK_TESTS_WEIGHTS)
+awk -F '\t' '{print $2 "\t" $3 "\t" $4}' "$TMP_ROOT/plan-2.tsv" | LC_ALL=C sort -u >"$TMP_ROOT/oracle.tsv"
+cat >"$TMP_ROOT/weights_probe.py" <<'PY'
+import sys
+keys = sorted(tuple(line.rstrip("\n").split("\t")) for line in open(sys.argv[1], encoding="utf-8") if line.strip())
+heavy = list(zip((1000, 700, 200, 100), keys[:4]))
+if len(heavy) < 2: sys.exit("WEIGHTS_FAIL: need at least 2 targets")
+rows = "".join(f"{p}\t{k}\t{n}\t{w}\n" for w, (p, k, n) in heavy)
+open(sys.argv[2], "w", encoding="utf-8").write("# pkg\tkind\tname\tms\n" + rows + "no-such-pkg\tlib\tnope\t999999\nbad-line\n")
+print(f"WEIGHTS_OK heavy={len(heavy)}")
+PY
+cat >"$TMP_ROOT/validate_weighted.py" <<'PY'
+import sys
+plan_path, oracle_path, weights_path, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+oracle = {tuple(line.rstrip("\n").split("\t")) for line in open(oracle_path, encoding="utf-8") if line.strip()}
+weights = {}
+for line in open(weights_path, encoding="utf-8"):
+    p = line.rstrip("\n").split("\t")
+    if len(p) == 4 and p[3].isdigit() and int(p[3]) > 0: weights[(p[0], p[1], p[2])] = int(p[3])
+raw, rows = [], []
+for ln, line in enumerate(open(plan_path, encoding="utf-8"), 1):
+    line = line.rstrip("\n")
+    if not line: continue
+    raw.append(line)
+    p = line.split("\t")
+    if len(p) != 4 or not (p[0].isdigit() and 1 <= int(p[0]) <= n):
+        sys.exit(f"VALIDATE_WEIGHTED_FAIL line {ln}: {line!r}")
+    rows.append((int(p[0]), p[1], p[2], p[3]))
+keys = [(p, k, nm) for _, p, k, nm in rows]
+errs = []
+if oracle != set(keys) or len(keys) != len(set(keys)):
+    errs.append(f"coverage: missing={sorted(oracle - set(keys))[:5]} extra={sorted(set(keys) - oracle)[:5]}")
+if sorted({s for s, *_ in rows}) != list(range(1, n + 1)): errs.append("empty/dropped shard")
+loads, exp = [0] * n, {}
+for key in sorted(oracle, key=lambda x: (weights.get(x, 1), x[0], x[1], x[2]), reverse=True):
+    best = min(range(n), key=lambda s: (loads[s], s))
+    loads[best] += weights.get(key, 1); exp[key] = best + 1
+if any(exp[(p, k, nm)] != s for s, p, k, nm in rows): errs.append("not LPT")
+if raw != sorted(raw): errs.append("rows not sorted deterministically")
+heavy = [k for k in sorted(weights, key=lambda k: (-weights[k], k)) if k in oracle][:2]
+if n >= 2 and len(heavy) == 2 and exp[heavy[0]] == exp[heavy[1]]: errs.append("heavy targets share a shard")
+if errs: sys.exit("VALIDATE_WEIGHTED_FAIL: " + "; ".join(errs))
+print(f"VALIDATE_WEIGHTED_OK n={n} rows={len(rows)} oracle={len(oracle)}")
+PY
+wout=$(python3 -I "$TMP_ROOT/weights_probe.py" "$TMP_ROOT/oracle.tsv" "$TMP_ROOT/weights.tsv" 2>&1) \
+    && pass "weights fixture: $wout" || fail "weights fixture: $wout"
+for n in 1 2 4; do
+    (cd "$REPO_ROOT" && sh "$CHECK" --print-plan "$n" --weights "$TMP_ROOT/weights.tsv") \
+        >"$TMP_ROOT/wplan-$n.tsv" 2>"$TMP_ROOT/wplan-$n.err" \
+        && vout=$(python3 -I "$TMP_ROOT/validate_weighted.py" "$TMP_ROOT/wplan-$n.tsv" "$TMP_ROOT/oracle.tsv" \
+            "$TMP_ROOT/weights.tsv" "$n" 2>&1) \
+        && pass "weighted n=$n: $vout" || fail "weighted n=$n failed: $vout"
+done
+cmp -s <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2 --weights "$TMP_ROOT/weights.tsv") \
+    <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2 --weights "$TMP_ROOT/weights.tsv") \
+    && pass "weighted plan byte-deterministic" || fail "weighted plan non-deterministic"
+cmp -s <(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2 --weights "$TMP_ROOT/weights.tsv") \
+    <(cd "$REPO_ROOT" && SPAWN_CHECK_TESTS_WEIGHTS="$TMP_ROOT/weights.tsv" sh "$CHECK" --print-plan 2) \
+    && pass "weights flag equals env" || fail "weights flag/env mismatch"
+(cd "$REPO_ROOT" && sh "$CHECK" --print-plan 2 --weights "$TMP_ROOT/no-such.tsv") \
+    >"$TMP_ROOT/wfallback.tsv" 2>/dev/null
+cmp -s "$TMP_ROOT/plan-2.tsv" "$TMP_ROOT/wfallback.tsv" \
+    && pass "unreadable weights falls back to round-robin" || fail "unreadable weights changed plan"
+
 for bad_case in \
     "print-plan 0|--print-plan 0|" "print-plan abc|--print-plan abc|" \
+    "weights missing arg|--print-plan --weights|" \
     "env shards=0||SPAWN_CHECK_TESTS_SHARDS=0" "missing DB url||UNSET_DB"; do
     IFS='|' read -r lbl arg envopt <<<"$bad_case"
     rc=0
@@ -143,6 +207,7 @@ run_e2e() {
     [ -z "$err_want" ] || assert_grep "e2e $lbl stderr" "$err_want" "$TMP_ROOT/e2e.err"
 }
 run_e2e "green 2-shard" 0 "" 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
+run_e2e "weighted 2-shard" 0 "SPAWN_CHECK_TESTS_WEIGHTS=$TMP_ROOT/weights.tsv" 'VERIFIED_TESTS fake_ok' 'sharded run OK: 2 shards'
 run_e2e "injected fail" 1 "FAKE_CARGO_MODE=fail" 'FAILED fake_fail: crates/spawn-kdf/src/lib.rs:10:5: injected failure' ""
 ! grep -q '^FAILED leftover-' "$TMP_ROOT/e2e.out" && pass "fail path omits leftover lines" || fail "unexpected leftover"
 run_e2e "db create fail" 2 "FAKE_PSQL_CREATE_FAIL=1" "" "cannot create the run's database"
