@@ -1,5 +1,6 @@
 // Closed HTTP error classification and fetch-injectable client for Agent Runtime.
 import { FORBIDDEN_HOST_OR_ORIGIN_MESSAGE, isAbortError } from "../token.ts";
+import { FRESH, SHARED_FOR } from "../validated.ts";
 import { GUARD_MISMATCH_RE } from "./constants.ts";
 import type {
   AgentEtagEntry,
@@ -98,7 +99,7 @@ async function requestAgentJson<T>(
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...baseHeaders,
-    ...(isRead ? { "Cache-Control": opts.bypassEtag ? "no-cache" : "max-age=1" } : {}),
+    ...(isRead ? { "Cache-Control": opts.bypassEtag ? FRESH : SHARED_FOR } : {}),
     ...(cached ? { "If-None-Match": cached.etag } : {}),
     ...(opts.idempotencyKey !== undefined ? { "Idempotency-Key": opts.idempotencyKey } : {}),
     ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),

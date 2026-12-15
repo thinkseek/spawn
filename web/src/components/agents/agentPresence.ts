@@ -53,13 +53,42 @@ const BOILERPLATE_PATTERNS: readonly RegExp[] = [
   /GUARDIAN_[A-Z0-9_]*_OK/i,
   /\[REDACTED\]/i,
   /<defunct>/i,
+  /code\.claude\.com/i,
+  /docs\.anthropic\.com/i,
+  /\bchangelog\b/i,
+  /\bfor\s+details\b/i,
+  /\bhttps?:\/\/\S+/i,
+  /\bupdate\s+available\b/i,
+  /\bnpm\s+install\b/i,
+  /\bbrew\s+upgrade\b/i,
+  /\bclaude\s+update\b/i,
+  /\bwhat's\s+new\b/i,
+  /\brelease\s+notes\b/i,
 ];
+
+const ROUTINE_OPS_PATTERNS: readonly RegExp[] = [
+  /\back(?:'?d|ed)?\b(?:\s+(?:of\s+message\s+)?#?\d+(?:\s*(?:\(done\)|done|ok))?|\s*\([^)]*\)|\s+done\b)/i,
+  /无\s*mutation/i,
+  /\bno\s+mutation\b/i,
+  /\bno\s+action(?:\s+(?:needed|required|taken))?\b/i,
+  /\bM#?\d+\s+active\b.*\bhalted\s*=\s*no\b/i,
+  /\bhalted\s*=\s*no\b/i,
+  /\bmission\s*#\d+\s+active\s*[;,·.]?\s*no\s+action\b/i,
+];
+
+const RAW_SHA_VERSION_PARENS_RE =
+  /\s*\((?:(?:[0-9a-f]{7,40}|v\d+\.\d+(?:\.\d+)*)(?:\s*,\s*(?:[0-9a-f]{7,40}|v\d+\.\d+(?:\.\d+)*))*)\)/gi;
+const ONLY_SHA_OR_VERSION_RE = /^(?:[0-9a-f]{7,40}|v\d+\.\d+(?:\.\d+)*)[\s.,;:·-]*$/i;
 
 const GENERIC_ACTIVITY_SET = new Set([
   "守护终端已就绪，点击直连",
   "guardian ready — click to attach",
+  "守护服务在线，点击打开终端",
+  "guardian ready · click to open terminal",
   "尚未启动守护终端，点击一键召唤",
   "idle — click to summon guardian",
+  "尚未上岗，点击一键唤醒",
+  "standby · click to wake up",
   "守护终端在线，点击直连",
   "guardian live — click to attach",
   "控制面常驻守护在线",
@@ -69,6 +98,7 @@ const GENERIC_ACTIVITY_SET = new Set([
   "终端执行中",
   "running in terminal",
   "节点未在线，恢复后可召唤",
+  "节点离线，恢复后可唤醒",
   "node offline",
   "待命",
   "standby",
@@ -330,15 +360,29 @@ function buildActivePresence(hit: ActiveClassification, locale: Locale): AgentPr
   }
 }
 
-function findCleanSummaryLine(lines: readonly string[]): string | null {
+function productizeSummaryLine(raw: string | undefined, locale: Locale): string | null {
+  const cleaned = stripClaudePrefix(raw);
+  if (!cleaned || DURATION_ONLY_RE.test(cleaned)) return null;
+  if (EXPLICIT_TOOL_CALL_RE.test(cleaned)) return null;
+  if (isGenericActivity(cleaned)) return null;
+  if (ROUTINE_OPS_PATTERNS.some((re) => re.test(cleaned))) {
+    return tr(locale, "已完成本轮巡检，一切正常", "Latest check complete · all healthy");
+  }
+  const sanitized = cleaned
+    .replace(RAW_SHA_VERSION_PARENS_RE, "")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([。，、；：.,;:])/g, "$1")
+    .trim();
+  if (!sanitized || ONLY_SHA_OR_VERSION_RE.test(sanitized)) return null;
+  return truncateText(sanitized, 72);
+}
+
+function findCleanSummaryLine(lines: readonly string[], locale: Locale): string | null {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const rawLine = lines[i];
     if (!rawLine || /^[❯>$#%]\s*/.test(rawLine.trim())) continue;
-    const cleaned = stripClaudePrefix(rawLine);
-    if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
-    if (EXPLICIT_TOOL_CALL_RE.test(cleaned)) continue;
-    if (isGenericActivity(cleaned)) continue;
-    return truncateText(cleaned, 72);
+    const summary = productizeSummaryLine(rawLine, locale);
+    if (summary) return summary;
   }
   return null;
 }
@@ -361,14 +405,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     rawActivity && !isBoilerplateLine(rawActivity) && !isGenericActivity(rawActivity)
       ? stripDecor(rawActivity)
       : "";
-  const cleanActivityBody = cleanActivity ? stripClaudePrefix(cleanActivity) : "";
-  const cleanActivitySummary =
-    cleanActivityBody &&
-    !DURATION_ONLY_RE.test(cleanActivityBody) &&
-    !EXPLICIT_TOOL_CALL_RE.test(cleanActivityBody) &&
-    !isGenericActivity(cleanActivityBody)
-      ? truncateText(cleanActivityBody, 72)
-      : null;
+  const cleanActivitySummary = cleanActivity ? productizeSummaryLine(cleanActivity, locale) : null;
   const meaningfulPreview = (input.screenPreview ?? []).filter((line) => !isBoilerplateLine(line));
   const durationHint =
     extractDurationHint(meaningfulPreview) ??
@@ -378,26 +415,26 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
   if (input.nodeOnline === false || input.guardianStatus === "offline") {
     return {
       kind: "offline",
-      verb: tr(locale, "节点离线", "Node offline"),
+      verb: tr(locale, "离线", "Offline"),
       detail:
         cleanActivitySummary ??
-        tr(locale, "等待节点重新连线", "Waiting for node to reconnect"),
+        tr(locale, "节点暂时离线，等待重新连接", "Node offline · waiting to reconnect"),
     };
   }
   if (isGuardian && !input.liveAddress && !input.summoning) {
     return {
       kind: "offline",
-      verb: tr(locale, "未召唤上岗", "Not summoned"),
-      detail: tr(locale, "点击即可一键召唤守护上岗", "Click to summon guardian on demand"),
+      verb: tr(locale, "未上岗", "Standby"),
+      detail: tr(locale, "点击一键唤醒上岗", "Click to wake up on demand"),
     };
   }
   if (input.bucket === "error" && !input.summoning) {
     return {
       kind: "offline",
-      verb: tr(locale, "离线失联", "Unreachable"),
+      verb: tr(locale, "离线", "Offline"),
       detail:
         cleanActivitySummary ??
-        tr(locale, "代理当前不可达，点击查看状态", "Agent currently unreachable"),
+        tr(locale, "当前离线，点击查看状态", "Currently offline · click to inspect"),
     };
   }
 
@@ -405,15 +442,15 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
   if (input.summoning) {
     return {
       kind: "attention",
-      verb: tr(locale, "正在召唤上岗…", "Summoning…"),
-      detail: tr(locale, "正在节点上拉起守护终端，马上就绪", "Starting guardian terminal on node"),
+      verb: tr(locale, "正在唤醒…", "Waking up…"),
+      detail: tr(locale, "正在节点上启动守护服务，马上就绪", "Starting node guardian · ready shortly"),
     };
   }
   if (input.guardianStatus === "recovering") {
     const detail =
       cleanActivitySummary ||
-      findCleanSummaryLine(meaningfulPreview) ||
-      tr(locale, "守护终端正在重启恢复，可点击介入", "Guardian recovering — click to inspect");
+      findCleanSummaryLine(meaningfulPreview, locale) ||
+      tr(locale, "守护服务正在自动恢复，可点击查看", "Guardian recovering · click to inspect");
     return {
       kind: "attention",
       verb: tr(locale, "恢复中", "Recovering"),
@@ -429,7 +466,7 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     const detail =
       permissionLine ||
       cleanActivitySummary ||
-      findCleanSummaryLine(meaningfulPreview) ||
+      findCleanSummaryLine(meaningfulPreview, locale) ||
       tr(locale, "等待你的确认或拍板后继续", "Waiting for your confirmation to continue");
     return {
       kind: "attention",
@@ -463,10 +500,10 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     if (input.bucket === "queued") {
       return {
         kind: "coordinating",
-        verb: tr(locale, "排队待执行", "Queued"),
+        verb: tr(locale, "排队中", "Queued"),
         detail:
           cleanActivitySummary ||
-          findCleanSummaryLine(meaningfulPreview) ||
+          findCleanSummaryLine(meaningfulPreview, locale) ||
           tr(locale, "任务已入队，等待执行槽位", "Queued and waiting for an execution slot"),
       };
     }
@@ -476,18 +513,18 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
         verb: tr(locale, "协作推进中", "Coordinating"),
         detail:
           cleanActivitySummary ||
-          findCleanSummaryLine(meaningfulPreview) ||
+          findCleanSummaryLine(meaningfulPreview, locale) ||
           tr(locale, "推进任务线与状态同步", "Advancing task pipeline and syncing state"),
       };
     }
   }
 
   // 4. Idle / Standby
-  const lastSummary = findCleanSummaryLine(meaningfulPreview) || cleanActivitySummary;
+  const lastSummary = findCleanSummaryLine(meaningfulPreview, locale) || cleanActivitySummary;
 
   return {
     kind: "idle",
-    verb: tr(locale, "待命休息中", "Standby · Idle"),
+    verb: tr(locale, "待命休息中", "Standby"),
     detail:
       lastSummary ??
       (isGuardian

@@ -35,10 +35,18 @@ const listEtagCache = new Map<string, AgentEtagEntry<AgentsListResponse>>();
 const snapshotEtagCache = new Map<string, AgentEtagEntry<TuiSnapshot>>();
 const ALL_ETAG_CACHES = [listEtagCache, snapshotEtagCache] as const;
 
+const WARM_FRESH_MS = 1_500;
+
 let latestGlobalAgents: AgentsListResponse | null = null;
 let hydratedAgentsScope: string | null = null;
 let warmAgentsPromise: Promise<void> | null = null;
 let warmAgentsController: AbortController | null = null;
+let warmAgentsInflight: {
+  epoch: number;
+  generation: number;
+  promise: Promise<AgentResult<AgentsListResponse>>;
+} | null = null;
+let warmAgentsFreshUntilMs = 0;
 let cacheGeneration = 0;
 
 /** Strip sensitive fields before persisting `/api/agents` in browser storage. */
@@ -83,6 +91,8 @@ function clearAgentRuntimeCaches(): void {
   warmAgentsController?.abort();
   warmAgentsController = null;
   warmAgentsPromise = null;
+  warmAgentsInflight = null;
+  warmAgentsFreshUntilMs = 0;
 }
 
 subscribeAuthEpoch(clearAgentRuntimeCaches);
@@ -132,7 +142,25 @@ export function peekGlobalAgents(): AgentsListResponse | null {
   return latestGlobalAgents;
 }
 
-export async function fetchGlobalAgents(
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchGlobalAgentsNetwork(
   includeAll: boolean,
   signal: AbortSignal,
 ): Promise<AgentResult<AgentsListResponse>> {
@@ -189,15 +217,58 @@ export async function fetchGlobalAgents(
   }
 }
 
+export async function fetchGlobalAgents(
+  includeAll: boolean,
+  signal: AbortSignal,
+): Promise<AgentResult<AgentsListResponse>> {
+  if (!includeAll) {
+    const requestEpoch = getAuthEpoch();
+    const requestGeneration = cacheGeneration;
+    const requestScope = tokenScope(getServeToken());
+    if (signal.aborted) throw abortError();
+    if (
+      latestGlobalAgents !== null &&
+      hydratedAgentsScope === requestScope &&
+      warmAgentsFreshUntilMs > Date.now()
+    ) {
+      warmAgentsFreshUntilMs = 0;
+      return { ok: true, data: latestGlobalAgents };
+    }
+    if (
+      warmAgentsInflight &&
+      warmAgentsInflight.epoch === requestEpoch &&
+      warmAgentsInflight.generation === requestGeneration
+    ) {
+      const result = await awaitWithSignal(warmAgentsInflight.promise, signal);
+      if (getAuthEpoch() !== requestEpoch || cacheGeneration !== requestGeneration) throw abortError();
+      warmAgentsFreshUntilMs = 0;
+      return result;
+    }
+  }
+  return fetchGlobalAgentsNetwork(includeAll, signal);
+}
+
 export function warmGlobalAgents(): Promise<void> {
   if (warmAgentsPromise) return warmAgentsPromise;
   const controller = new AbortController();
+  const epoch = getAuthEpoch();
+  const generation = cacheGeneration;
   warmAgentsController = controller;
   const timer = typeof window !== "undefined" ? window.setTimeout(() => controller.abort(), 10_000) : null;
-  const run = fetchGlobalAgents(false, controller.signal)
-    .then(() => undefined, () => undefined)
+  const req = fetchGlobalAgentsNetwork(false, controller.signal);
+  warmAgentsInflight = { epoch, generation, promise: req };
+  const run = req
+    .then(
+      (res) => {
+        if (res.ok && getAuthEpoch() === epoch && cacheGeneration === generation) {
+          warmAgentsFreshUntilMs = Date.now() + WARM_FRESH_MS;
+        }
+      },
+      () => undefined,
+    )
     .finally(() => {
       if (timer !== null && typeof window !== "undefined") window.clearTimeout(timer);
+      if (warmAgentsInflight?.promise === req) warmAgentsInflight = null;
       if (warmAgentsController === controller) {
         warmAgentsController = null;
         warmAgentsPromise = null;
@@ -341,6 +412,7 @@ export async function postNodeGuardianEnsure(
     return { ok: false, error: { kind: "unavailable", message: "invalid guardian ensure payload" } };
   }
   const rec = body as Record<string, unknown>;
+  warmAgentsFreshUntilMs = 0;
   return {
     ok: true,
     data: {

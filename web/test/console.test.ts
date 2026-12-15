@@ -25,10 +25,12 @@ const {
   isObserveOnlyTerminal,
   preferredDefaultTerminal,
   terminalSizeLabel,
+  formatEngineLabel,
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
 } = await import("../src/components/agents/agentConsoleHelpers.ts");
 import { deriveAgentPresence, type AgentPresenceKind } from "../src/components/agents/agentPresence.ts";
+import { fetchAgentsWithFetch } from "../src/agent-runtime/http.ts";
 import { parseDiscoveredTerminal } from "../src/agent-runtime/validators.ts";
 import { forHowLong } from "../src/agentPage.ts";
 import {
@@ -47,6 +49,7 @@ import { findTerminalLinks } from "../src/terminalLinks.ts";
 import { buildXtermTheme, normalizeThemeColor, parseColorToRgba, rgbaToCss } from "../src/components/agents/xtermTheme.ts";
 const {
   SWARM_COMPACT_THRESHOLD,
+  SwarmOverview,
   countSwarmBuckets,
   deriveActiveSwarm,
   deriveNodeGuardians,
@@ -239,7 +242,7 @@ test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and ex
     "zh",
   );
   assert.equal(offlineNode.kind, "offline");
-  assert.equal(offlineNode.verb, "节点离线");
+  assert.equal(offlineNode.verb, "离线");
   seenKinds.add(offlineNode.kind);
 
   const unstarted = deriveAgentPresence(
@@ -247,8 +250,8 @@ test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and ex
     "zh",
   );
   assert.equal(unstarted.kind, "offline");
-  assert.equal(unstarted.verb, "未召唤上岗");
-  assert.match(unstarted.detail, /召唤/);
+  assert.equal(unstarted.verb, "未上岗");
+  assert.match(unstarted.detail, /唤醒/);
 
   // 2. attention: summoning, recovering, explicit attention bucket, and approval prompts
   const summoning = deriveAgentPresence(
@@ -256,7 +259,7 @@ test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and ex
     "zh",
   );
   assert.equal(summoning.kind, "attention");
-  assert.match(summoning.verb, /召唤/);
+  assert.match(summoning.verb, /唤醒/);
   seenKinds.add(summoning.kind);
 
   const recovering = deriveAgentPresence(
@@ -394,7 +397,7 @@ test("deriveAgentPresence classifies all 9 semantic states, scrubs noise, and ex
     "zh",
   );
   assert.equal(queued.kind, "coordinating");
-  assert.equal(queued.verb, "排队待执行");
+  assert.equal(queued.verb, "排队中");
 
   // 9. idle: scrubs ASCII art, Claude chrome, bypass permissions, liveness probes, and extracts summary + durationHint
   const idleWithSummary = deriveAgentPresence(
@@ -467,7 +470,8 @@ test("deriveAgentPresence handles directCmd, tool:/claude: prefixes, and Claude/
   assert.equal(directCmdWorking.verb, "正在跑命令");
   assert.equal(directCmdWorking.target, "cargo test --workspace");
 
-  // Output log lines like `spawn: ...` / `git: ...` must NOT misclassify as running commands
+  // Output log lines like `spawn: ...` / `git: ...` must NOT misclassify as running commands,
+  // and raw internal ack protocol output is productized instead of leaked verbatim.
   const spawnLogOnly = deriveAgentPresence(
     {
       bucket: "working",
@@ -478,7 +482,7 @@ test("deriveAgentPresence handles directCmd, tool:/claude: prefixes, and Claude/
   );
   assert.equal(spawnLogOnly.kind, "coordinating");
   assert.equal(spawnLogOnly.target, undefined);
-  assert.equal(spawnLogOnly.detail, "spawn: ack of message #1125 (done)");
+  assert.equal(spawnLogOnly.detail, "已完成本轮巡检，一切正常");
 
   // `tool: Bash (...)` with absolute binary path and optional `2>&1; ...` tail
   for (const line of [
@@ -698,4 +702,286 @@ test("swarm overview deduplicates node guardians, propagates screen_preview, and
   assert.equal(counts.working, 3);
   assert.equal(counts.idle, 1);
   assert.equal(filterSwarmItems(swarm, "all", "n252", "").length, 1);
+  assert.equal(swarm.find((s) => s.role === "supervisor")?.name, "总管");
+});
+
+test("deriveAgentPresence scrubs CLI updater/URL/changelog noise and productizes ops protocol lines", () => {
+  // Real @mac24 changelog line completely scrubbed -> clean guardian standby fallback
+  const mac24Zh = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "mac24/t8",
+      role: "guardian",
+      screenPreview: ["code.claude.com/docs/en/changelog for details", "❯ "],
+    },
+    "zh",
+  );
+  assert.equal(mac24Zh.kind, "idle");
+  assert.equal(mac24Zh.detail, "节点守护正常 · 随时可派活");
+
+  const mac24En = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "mac24/t8",
+      role: "guardian",
+      screenPreview: ["code.claude.com/docs/en/changelog for details"],
+    },
+    "en",
+  );
+  assert.equal(mac24En.detail, "Guardian healthy · ready for tasks");
+
+  // CLI updater / doc / URL lines scrubbed completely
+  for (const noisy of [
+    "See https://docs.anthropic.com/en/docs/claude-code for details",
+    "Update available — run claude update",
+    "Run npm install -g @anthropic-ai/claude-code",
+    "Run brew upgrade claude-code",
+    "What's new in v2.2: release notes",
+  ]) {
+    const res = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "mac24/t8",
+        role: "guardian",
+        screenPreview: [noisy],
+      },
+      "zh",
+    );
+    assert.equal(res.detail, "节点守护正常 · 随时可派活", `expected scrubbed fallback for: ${noisy}`);
+  }
+
+  // Internal loop/ops protocol lines productized into calm user-facing copy
+  for (const opsLine of [
+    "已做：ack 1124 done。无 mutation。",
+    "ack 1124 done",
+    "Ack'd (1673c03ed, v0.1.1577). Mission #1 active; no action.",
+    "无 mutation",
+    "no mutation",
+    "M#1 active halted=no",
+  ]) {
+    const zh = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "orb/t3v",
+        role: "guardian",
+        screenPreview: [opsLine],
+      },
+      "zh",
+    );
+    assert.equal(zh.detail, "已完成本轮巡检，一切正常", `ZH productize failed for: ${opsLine}`);
+
+    const en = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "orb/t3v",
+        role: "guardian",
+        activity: opsLine,
+      },
+      "en",
+    );
+    assert.equal(en.detail, "Latest check complete · all healthy", `EN productize failed for: ${opsLine}`);
+  }
+
+  // Meaningful human-readable summaries remain intact while stripping raw `(sha, v0.1.xxxx)` and `claude:` noise
+  const humanSummary = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "n252/t1",
+      role: "guardian",
+      screenPreview: ["claude: 已完成冷启动分包优化 (1673c03ed, v0.1.1577)。"],
+    },
+    "zh",
+  );
+  assert.equal(humanSummary.detail, "已完成冷启动分包优化。");
+});
+
+test("formatEngineLabel normalizes product engine names cleanly", () => {
+  assert.equal(formatEngineLabel("claude"), "Claude");
+  assert.equal(formatEngineLabel("CLAUDE"), "Claude");
+  assert.equal(formatEngineLabel("agy"), "Antigravity");
+  assert.equal(formatEngineLabel("codex"), "Codex");
+  assert.equal(formatEngineLabel("gemini"), "Gemini");
+  assert.equal(formatEngineLabel("customEngine"), "CustomEngine");
+  assert.equal(formatEngineLabel(null), null);
+  assert.equal(formatEngineLabel("   "), null);
+});
+
+test("SwarmOverview renders productized headings, engine labels, and hides raw pane IDs from visible text", async () => {
+  const ReactNs = await import("react");
+  const React = (ReactNs as { default?: typeof ReactNs }).default ?? ReactNs;
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const noop = () => {};
+
+  const nodes = [
+    {
+      name: "orb",
+      state: "live",
+      cores: 16,
+      sampled_ms: 1000,
+      guardian: {
+        state: "idle",
+        live: true,
+        terminal: "orb/t3v",
+        engine: "claude",
+        activity: "已做：ack 1124 done。无 mutation。",
+        screen_preview: ["已做：ack 1124 done。无 mutation。"],
+        restarts: 0,
+        last_error: null,
+        updated_at_ms: 1000,
+      },
+    },
+    {
+      name: "mac24",
+      state: "live",
+      cores: 9,
+      sampled_ms: 1000,
+      guardian: {
+        state: "idle",
+        live: true,
+        terminal: "mac24/t8m",
+        engine: "agy",
+        activity: "code.claude.com/docs/en/changelog for details",
+        screen_preview: ["code.claude.com/docs/en/changelog for details"],
+        restarts: 0,
+        last_error: null,
+        updated_at_ms: 1000,
+      },
+    },
+    { name: "n199", state: "live", cores: 64, sampled_ms: 1000, guardian: null },
+  ] as never;
+
+  const roster = {
+    agents: [
+      {
+        agent: {
+          agent_id: "agent_supervisor",
+          session_id: "session_supervisor",
+          role: "supervisor",
+          live: true,
+          node: "orb",
+          engine: "claude",
+          terminal: "orb/t31",
+          current_activity: "Ack'd (1673c03ed, v0.1.1577). Mission #1 active; no action.",
+          screen_preview: ["Ack'd (1673c03ed, v0.1.1577). Mission #1 active; no action."],
+          status: { kind: "idle", since_ms: 900 },
+          activity: { last_event_at_ms: 950, tool: null },
+        },
+        terminal: null,
+      },
+    ],
+    terminals: [],
+    agentsRead: { kind: "ready" },
+    exitedHidden: 0,
+  } as never;
+
+  const baseProps = {
+    isReadOnly: false,
+    nodes,
+    roster,
+    rawAgents: [],
+    terminalsRead: { kind: "ready" as const },
+    statusFilter: "all" as const,
+    onStatusFilterChange: noop,
+    nodeFilter: "all",
+    onNodeFilterChange: noop,
+    densityMode: "auto" as const,
+    onDensityModeChange: noop,
+    query: "",
+    onQueryChange: noop,
+    showExternal: false,
+    onShowExternalChange: noop,
+    showExited: false,
+    onShowExitedChange: noop,
+    summoningNode: null,
+    summonError: null,
+    onDismissSummonError: noop,
+    onSummonGuardian: noop,
+    onSelectTerminal: noop,
+    onOpenAgent: noop,
+  };
+
+  const zhHtml = renderToStaticMarkup(React.createElement(SwarmOverview, { ...baseProps, locale: "zh" }));
+  const zhVisibleText = zhHtml.replace(/<[^>]+>/g, " ");
+  for (const expected of [
+    "节点守护",
+    "协作代理",
+    "其他会话 (0)",
+    "历史记录 (0)",
+    "Claude",
+    "Antigravity",
+    "16 核",
+    "9 核",
+    "64 核",
+    "打开终端 ↗",
+    "唤醒上岗 ↗",
+    "总管",
+    "已完成本轮巡检，一切正常",
+    "节点守护正常 · 随时可派活",
+  ]) {
+    assert.ok(zhVisibleText.includes(expected), `ZH visible text missing: ${expected}`);
+  }
+  for (const forbidden of [
+    "NODE GUARDIANS",
+    "ACTIVE SWARM",
+    "Supervisor 总管",
+    "外部进程",
+    "历史已退出",
+    "changelog",
+    "code.claude.com",
+    "ack 1124",
+    "mutation",
+    "1673c03ed",
+    "t3v",
+    "t8m",
+    "t31",
+    "@orb",
+    "@mac24",
+  ]) {
+    assert.ok(!zhVisibleText.includes(forbidden), `ZH visible text leaked raw token: ${forbidden}`);
+  }
+  // Raw addresses remain available in data attributes and tooltips for power users & tests
+  assert.ok(zhHtml.includes('data-agent-row-address="orb/t3v"'));
+  assert.ok(zhHtml.includes('data-agent-row-address="mac24/t8m"'));
+  assert.ok(zhHtml.includes('data-agent-row-address="orb/t31"'));
+
+  const enHtml = renderToStaticMarkup(React.createElement(SwarmOverview, { ...baseProps, locale: "en" }));
+  const enVisibleText = enHtml.replace(/<[^>]+>/g, " ");
+  for (const expected of [
+    "Node Guardians",
+    "Active Agents",
+    "Other (0)",
+    "History (0)",
+    "16 cores",
+    "9 cores",
+    "64 cores",
+    "Open Terminal ↗",
+    "Wake Up ↗",
+    "Latest check complete · all healthy",
+    "Guardian healthy · ready for tasks",
+  ]) {
+    assert.ok(enVisibleText.includes(expected), `EN visible text missing: ${expected}`);
+  }
+});
+
+test("fetchAgentsWithFetch sends Cache-Control: max-age=1 on reads for server coalescing", async () => {
+  const seenHeaders: Array<Record<string, string>> = [];
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
+    return new Response(JSON.stringify({ agents: [], count: 0 }), {
+      status: 200,
+      headers: { ETag: 'W/"a1"' },
+    });
+  };
+  const r1 = await fetchAgentsWithFetch(fakeFetch, {}, false);
+  assert.equal(r1.ok, true);
+  assert.equal(seenHeaders[0]["Cache-Control"], "max-age=1");
+  const r2 = await fetchAgentsWithFetch(fakeFetch, {}, false, { bypassEtag: true });
+  assert.equal(r2.ok, true);
+  assert.equal(seenHeaders[1]["Cache-Control"], "no-cache");
 });

@@ -16,6 +16,7 @@ import {
   useElementWidth,
   useVisiblePoll,
 } from "../../hooks/useCommon";
+import { shortAgentId } from "../../home.ts";
 import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { SessionRole } from "../../token.ts";
 import { EmptyState, FOCUS_RING, NoticeBanner, cx, useLocale } from "../ui";
@@ -29,6 +30,7 @@ import {
   SNAPSHOT_POLL_MS,
   attachModeBadgeLabel,
   fitScreenFontSize,
+  formatEngineLabel,
   isObserveOnlyTerminal,
   shouldUseInteractiveAttach,
   stripTerminalMachine,
@@ -131,14 +133,29 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const machine = activeAddress
     ? (selectedSummary?.machine?.trim() || terminalMachine(activeAddress) || "orb")
     : null;
+  const engineLabel = useMemo(
+    () => formatEngineLabel(selectedSummary?.agent),
+    [selectedSummary?.agent],
+  );
   const titleLabel = useMemo(() => {
     if (!activeAddress) return "";
     if (selectedSummary) {
+      if (selectedSummary.labels?.["spawn_role"] === "node_guardian") {
+        return t("节点守护", "Node Guardian");
+      }
+      const labelAgentId = selectedSummary.labels?.["spawn_agent_id"];
+      const labelSessionId = selectedSummary.labels?.["spawn_session_id"];
+      if (labelAgentId === "agent_supervisor" || labelSessionId === "session_supervisor") {
+        return t("总管", "Supervisor");
+      }
+      if (labelAgentId) {
+        return shortAgentId(labelAgentId);
+      }
       const row = terminalSidebarRow(selectedSummary, locale);
       return row.title;
     }
     return stripTerminalMachine(activeAddress, machine);
-  }, [activeAddress, selectedSummary, machine, locale]);
+  }, [activeAddress, selectedSummary, machine, locale, t]);
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
   const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary);
   const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
@@ -194,16 +211,21 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
 
         {activeAddress ? (
           <div
-            className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-caption"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-caption"
             title={activeAddress}
           >
             <SquareTerminal size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
             <span className="shrink-0 font-semibold text-info">{machine}</span>
             <span className="shrink-0 text-faint-foreground">·</span>
-            <span className="min-w-0 truncate text-foreground">{titleLabel}</span>
+            <span className="min-w-0 truncate font-medium text-foreground">{titleLabel}</span>
+            {engineLabel && engineLabel.toLowerCase() !== titleLabel.toLowerCase() && (
+              <span className="hidden shrink-0 rounded bg-white/[0.08] px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-white/10 sm:inline">
+                {engineLabel}
+              </span>
+            )}
           </div>
         ) : (
-          <div className="min-w-0 flex-1 font-mono text-caption text-muted-foreground">
+          <div className="min-w-0 flex-1 text-caption text-muted-foreground">
             {t("独立终端", "Terminal")}
           </div>
         )}
@@ -267,11 +289,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 ? t(`终端地址无效：${address}`, `Invalid terminal address: ${address}`)
                 : t("未指定终端", "No terminal selected")
             }
-            hint={t("返回蜂群总览选择任意节点或智能体打开终端。", "Return to Swarm Overview to open a terminal.")}
+            hint={t("返回总览选择任意节点或代理打开终端。", "Return to overview to open a terminal.")}
           />
           <button type="button" onClick={onBackToConsole} className={DARK_BTN}>
             <ArrowLeft size={12} aria-hidden="true" />
-            {t("返回蜂群总览", "Back to Swarm Overview")}
+            {t("返回总览", "Back to Overview")}
           </button>
         </div>
       ) : (
