@@ -3434,6 +3434,7 @@
         "scripts/test-maintenance.sh",
         "scripts/test-ops-patrol.sh",
         "scripts/test-release-spawn.sh",
+        "scripts/verify-live-ui.mjs",
         "scripts/lib-common.sh"
       ],
       "relations": [],
