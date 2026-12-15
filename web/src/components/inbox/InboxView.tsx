@@ -37,7 +37,7 @@ import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
 import type { CommandRecord, Fleet, FleetAgent, JudgementRecord } from "../../fleet";
 import { relativeTime } from "../../format";
-import { requestReplyFocus, taskLabelText } from "../../home";
+import { localizeHaltReason, requestReplyFocus, taskLabelText } from "../../home";
 import {
   actionDestination,
   homeAgentName,
@@ -490,7 +490,7 @@ function LinkedTaskContext(p: {
       {mission?.halted && (
         <p className="mt-2 rounded-control bg-fail-tint/60 px-2.5 py-1.5 text-caption text-destructive">
           {t("项目阻断原因：", "Mission halt: ")}
-          {mission.halted}
+          {localizeHaltReason(mission.halted, locale)}
         </p>
       )}
     </section>
@@ -1170,7 +1170,7 @@ export function InboxView(p: InboxViewProps) {
           </div>
 
           {acts.length > 0 && (
-            <div className="shrink-0 border-t border-surface-border px-3 py-2">
+            <div className="hidden shrink-0 border-t border-surface-border px-3 py-2 md:flex pointer-coarse:hidden">
               <TriageKeyHint />
             </div>
           )}

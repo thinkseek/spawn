@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Contract suite for scripts/ops-patrol.sh (fake spawn/systemctl/psql + /proc).
+# shellcheck disable=SC1091,SC2016
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -139,11 +140,21 @@ check "fresh WORKING resident not interrupted" bash -c '! grep -q "\"key\": \"es
 patrol_run "$root/st-w3" "$root/proc-norm" "" FLEET="$root/f-quiet.json"
 check "healthy stale-looking resident not interrupted" bash -c '! grep -q "\"key\": \"escape\"" "$1"' _ "$root/log"
 
-echo '[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"idle"}]' >"$root/sup-stuck.json"
+cat >"$root/sup-stuck.json" <<'JSON'
+[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"idle"},
+ {"state":"open","kind":"command_failed","subject":"session_worker_1","key":"command_failed:88","text":"worker command failed"}]
+JSON
+cat >"$root/sup-owner-only.json" <<'JSON'
+[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"idle"},
+ {"state":"open","kind":"mission_halted","subject":"mission #1","key":"mission_halted:1:900","text":"3 gate aborts in a row"},
+ {"state":"open","kind":"unverified_landings","subject":"mission #1","key":"unverified_landings:1","text":"needs owner verify"}]
+JSON
 fleet_json sup "$root/f-sup.json" 4502000 0.9 no-ops
 fleet_json sup "$root/f-sup-fresh.json" 60000 0.1 live
+patrol_run "$root/st-s0" "$root/proc-norm" "$root/sup-owner-only.json" FLEET="$root/f-sup.json" 2>"$root/sup-owner-only.err"
+check "owner-only alerts + self agent_stuck skips supervisor nudge" bash -c '[ "$1" = 0 ] && grep -q "skipping supervisor nudge" "$2"' _ "$(nudges)" "$root/sup-owner-only.err"
 patrol_run "$root/st-s1" "$root/proc-norm" "$root/sup-stuck.json" FLEET="$root/f-sup.json"
-check "idle supervisor with agent_stuck nudged without ops" bash -c '[ "$1" = 1 ] && [ "$(grep -c "^submit" "$2")" = 1 ] && grep -q "turn stopped idle for 75 min and has open work .*Resume it" "$2"' _ "$(nudges)" "$root/log"
+check "idle supervisor with agent_stuck + actionable alert nudged without ops" bash -c '[ "$1" = 1 ] && [ "$(grep -c "^submit" "$2")" = 1 ] && grep -q "turn stopped idle for 75 min and has open work .*Resume it" "$2"' _ "$(nudges)" "$root/log"
 patrol_run "$root/st-s1" "$root/proc-norm" "$root/sup-stuck.json" FLEET="$root/f-sup.json"
 check "supervisor nudge deduped inside 15 min" test "$(nudges)" = 0
 patrol_run "$root/st-s2" "$root/proc-norm" "" FLEET="$root/f-sup.json"

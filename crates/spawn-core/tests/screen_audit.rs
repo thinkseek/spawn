@@ -144,6 +144,15 @@ Files here can run code and change settings without asking. Security guide
   No, exit
 enter to confirm · esc to cancel
 ";
+    const AUTO_COMPACT_MODAL: &str = "\
+Auto will now compact near 400k tokens instead of 1M. Quality should stay the same for most tasks at lower usage and cost, especially on long sessions. You can change your model's compaction threshold at any time with /autocompact.
+
+❯ Apply (all models)
+  Apply (Opus 5.5 only)
+  Keep 500k
+
+enter to confirm · esc to close
+";
 
     struct Keys {
         inner: Arc<MemoryStore>,
@@ -298,6 +307,15 @@ enter to confirm · esc to cancel
 
         assert!(
             start_on(&format!("{READY}\n{NATIVE_NO_FIRST}"))
+                .0
+                .is_empty()
+        );
+
+        let (pressed_compact, started_compact) = start_on(AUTO_COMPACT_MODAL);
+        assert_eq!(pressed_compact, ["Enter"]);
+        assert!(started_compact);
+        assert!(
+            start_on(&format!("{READY}\n{AUTO_COMPACT_MODAL}"))
                 .0
                 .is_empty()
         );

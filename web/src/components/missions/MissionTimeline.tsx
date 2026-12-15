@@ -31,6 +31,7 @@ import { useKeyScrollAnchor } from "../../framework/useKeyScrollAnchor.ts";
 import { retainTreeFocus } from "../../framework/treeFocus.ts";
 import { activityLine } from "../../taskActivity";
 import { clockTime, formatDuration } from "../../format";
+import { localizeHaltReason } from "../../ordering";
 import {
   PHASE_LABEL,
   STATE_FILTERS,
@@ -953,8 +954,11 @@ function LaneLabel(p: {
         </span>
       )}
       {lane.halted && (
-        <span className="min-w-0 truncate text-caption text-warning/90" title={lane.halted}>
-          · {lane.halted}
+        <span
+          className="min-w-0 truncate text-caption text-warning/90"
+          title={localizeHaltReason(lane.halted, locale)}
+        >
+          · {localizeHaltReason(lane.halted, locale)}
         </span>
       )}
       <span

@@ -35,28 +35,28 @@ function upgradeText(last: UpgradeLifecycle, home: Home, locale: Locale): string
       const impact = upgradeImpact(home);
       return tr(
         locale,
-        `升级 ${last.update_id} 进行中：${last.from_version} → ${last.to_version}。` +
+        `升级进行中：${last.from_version} → ${last.to_version}。` +
           `影响：${impact.runningAgents} 个运行中智能体、${impact.inFlightTasks} 个在途任务，` +
           `节点 ${impact.nodes.join("、")}；重启期间界面短暂中断，重启后自动续跑，探针失败将自动回滚。`,
-        `Upgrade ${last.update_id} under way: ${last.from_version} → ${last.to_version}. ` +
+        `Upgrade under way: ${last.from_version} → ${last.to_version}. ` +
           `Impact: ${impact.runningAgents} running agents, ${impact.inFlightTasks} tasks in flight, ` +
           `nodes ${impact.nodes.join(", ")}; the UI pauses briefly while units restart, ` +
           `work resumes afterwards, and a failed probe rolls back.`,
       );
     }
     case "committed":
-      return tr(locale, `已成功升级至 ${last.version}（${last.update_id}）。`, `Upgraded to ${last.version} (${last.update_id}).`);
+      return tr(locale, `已成功升级至 ${last.version}。`, `Upgraded to ${last.version}.`);
     case "rolled_back":
       return tr(
         locale,
-        `升级至 ${last.failed_version} 失败，已自动回滚至 ${last.restored_version}（${last.update_id}）：${last.reason}`,
-        `Upgrade to ${last.failed_version} failed and was rolled back to ${last.restored_version} (${last.update_id}): ${last.reason}`,
+        `升级至 ${last.failed_version} 失败，已自动回滚至 ${last.restored_version}：${last.reason}`,
+        `Upgrade to ${last.failed_version} failed and was rolled back to ${last.restored_version}: ${last.reason}`,
       );
     case "rollback_failed":
       return tr(
         locale,
-        `升级至 ${last.failed_version} 失败，且自动回滚也失败（${last.update_id}）：${last.reason}。需要人工处理。`,
-        `Upgrade to ${last.failed_version} failed and so did its rollback (${last.update_id}): ${last.reason}. Needs the owner.`,
+        `升级至 ${last.failed_version} 失败，且自动回滚也失败：${last.reason}。需要人工处理。`,
+        `Upgrade to ${last.failed_version} failed and so did its rollback: ${last.reason}. Needs the owner.`,
       );
   }
 }
@@ -103,6 +103,7 @@ function Notice(p: {
   tone: Tone;
   testId: string;
   text: string;
+  title?: string;
   onClose: () => void;
   action?: { label: string; run: () => void };
 }) {
@@ -117,7 +118,7 @@ function Notice(p: {
         icon={<Icon size={14} aria-hidden="true" />}
       >
         <div className="flex flex-wrap items-center gap-2 text-foreground">
-          <span className="min-w-0 flex-1 break-words leading-snug">{p.text}</span>
+          <span className="min-w-0 flex-1 break-words leading-snug" title={p.title}>{p.text}</span>
           {p.action && (
             <button type="button" onClick={p.action.run} className={cx(BTN_PRIMARY, "h-7 px-2.5", FOCUS_RING)}>
               {p.action.label}
@@ -146,6 +147,7 @@ export function UpgradeNotices({ home }: { home: Home }) {
           tone={LIFECYCLE_TONE[last.kind]}
           testId={`upgrade-notice-${last.kind}`}
           text={upgradeText(last, home, locale)}
+          title={last.update_id}
           onClose={() => close(upgradeNoticeKey(last))}
         />
       )}

@@ -22,7 +22,7 @@ import {
   withRouteContext,
   type MissionTarget,
 } from "../../navigation";
-import { effectiveSnapshotFreshness, missionClass, missionName, taskTitle } from "../../ordering";
+import { effectiveSnapshotFreshness, localizeHaltReason, missionClass, missionName, taskTitle } from "../../ordering";
 import { fetchDashboard, peekDashboard } from "../../rsi";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
@@ -300,7 +300,7 @@ function MissionBar(p: {
   onNavigateHash?: (hash: string) => void;
 }) {
   const { mission, holds, readOnly } = p;
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   const [panel, setPanel] = useState<Panel | null>(null);
   const hold = mission.hold !== null ? (holds.find((e) => e.hold === mission.hold) ?? null) : null;
   const state = mission.halted ? "halted" : mission.paused ? "paused" : (mission.state ?? "unknown");
@@ -425,7 +425,7 @@ function MissionBar(p: {
       {mission.halted && (
         <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-warning">
           <OctagonAlert size={13} className="mt-px shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{mission.halted}</span>
+          <span className="min-w-0 break-words">{localizeHaltReason(mission.halted, locale)}</span>
         </p>
       )}
       {mission.paused && !mission.halted && (
