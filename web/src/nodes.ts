@@ -26,6 +26,54 @@ export interface NodePower {
   remaining_mins: number | null;
 }
 
+export interface NodeGuardian {
+  enabled: boolean;
+  state: string;
+  live: boolean;
+  agent_id: string | null;
+  session_id: string | null;
+  terminal: string | null;
+  terminal_local: string | null;
+  engine: string | null;
+  model: string | null;
+  pid: number | null;
+  restarts: number;
+  last_error: string | null;
+  activity: string | null;
+  updated_at_ms: number | null;
+  source: string | null;
+}
+
+export function guardianOf(raw: unknown): NodeGuardian | null {
+  const g = object(raw);
+  if (!g) return null;
+  const state = trimmedText(g.state);
+  if (!state && g.enabled !== true && !trimmedText(g.terminal) && !trimmedText(g.terminal_local)) return null;
+  const effectiveState = state ?? (g.live === true ? "running" : "stopped");
+  const live =
+    typeof g.live === "boolean"
+      ? g.live
+      : effectiveState === "running" || effectiveState === "working" || effectiveState === "idle";
+  const restarts = number(g.restarts);
+  return {
+    enabled: g.enabled === true || live,
+    state: effectiveState,
+    live,
+    agent_id: trimmedText(g.agent_id),
+    session_id: trimmedText(g.session_id),
+    terminal: trimmedText(g.terminal),
+    terminal_local: trimmedText(g.terminal_local),
+    engine: trimmedText(g.engine),
+    model: trimmedText(g.model),
+    pid: number(g.pid),
+    restarts: restarts !== null && restarts >= 0 ? Math.floor(restarts) : 0,
+    last_error: trimmedText(g.last_error),
+    activity: trimmedText(g.activity),
+    updated_at_ms: number(g.updated_at_ms),
+    source: trimmedText(g.source),
+  };
+}
+
 const STATES: readonly NodeState[] = ["live", "lost", "drained"];
 const TRANSPORTS: readonly NodeTransport[] = ["ssh", "tcp", "udp"];
 const MODES: readonly NodeMode[] = ["direct", "relay", "hole_punch"];
@@ -129,6 +177,7 @@ function normalizeNodeRow(entry: unknown) {
     build_sha: trimmedText(node.build_sha) ?? trimmedText(beat?.build_sha),
     node_version: trimmedText(node.node_version) ?? trimmedText(beat?.node_version),
     rollout: rolloutOf(node.rollout),
+    guardian: guardianOf(node.guardian),
   };
 }
 export type NodeRow = NonNullable<ReturnType<typeof normalizeNodeRow>>;

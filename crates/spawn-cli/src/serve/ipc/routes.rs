@@ -140,7 +140,10 @@ pub(super) fn canonical_ipc_routes() -> Vec<IpcRoute> {
         } else {
             let role = if matches!(
                 pattern,
-                "/api/features/scan" | "/api/features/associate" | "/api/sessions/<id>/side-chat"
+                "/api/features/scan"
+                    | "/api/features/associate"
+                    | "/api/sessions/<id>/side-chat"
+                    | "/api/nodes/<name>/guardian/ensure"
             ) {
                 PgRole::None
             } else {
@@ -605,7 +608,7 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
             &req.query,
             accepted,
             Some(&state.pools.reader),
-            None,
+            state.gateway_bridge.as_ref(),
         )
         .as_ref()
         .clone()
@@ -652,6 +655,18 @@ fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) 
                 serve::feature_associate_for_query(&req.query, &req.body)
             });
             return IpcResponse::json(status, &value);
+        }
+        "/api/nodes/<name>/guardian/ensure" => {
+            if !ipc_agent_principal(req).can_mutate() {
+                return IpcResponse::json(
+                    403,
+                    &json!({ "error": serve::auth_token::READONLY_MUTATION_ERROR }),
+                );
+            }
+            return ipc_result_json(serve::node_guardian_ensure(
+                id,
+                state.gateway_bridge.as_ref(),
+            ));
         }
         _ => {}
     }
@@ -916,5 +931,58 @@ mod truth_tests {
         assert_eq!(dispatch_buffered(&act, &state).status, 403);
 
         let _state_with_sock = state.with_test_agent_socket(dir.join("hc.sock"));
+    }
+
+    #[test]
+    fn ipc_routes_node_guardian_ensure_rbac_and_validation() {
+        let dir = short_uds_sock_dir("ipc-r-guardian");
+        std::fs::create_dir_all(dir.join("docs/feature-map")).unwrap();
+        let state = IpcState::with_test_wait_timeout(
+            RoleUrls::from_explicit(
+                "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
+                "postgres://spawn_human@127.0.0.1:1/spawn".into(),
+                "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
+            ),
+            dir.join("cas"),
+            None,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_req(
+                    "POST",
+                    "/api/nodes/n252/guardian/ensure",
+                    "",
+                    vec![("x-spawn-role", "viewer")],
+                ),
+                &state,
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_req("POST", "/api/nodes/..bad/guardian/ensure", "", vec![]),
+                &state,
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_req("POST", "/api/nodes/n252/guardian/ensure", "", vec![]),
+                &state,
+            )
+            .status,
+            503
+        );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_req("GET", "/api/nodes/n252/guardian/ensure", "", vec![]),
+                &state,
+            )
+            .status,
+            405
+        );
     }
 }

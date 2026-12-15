@@ -789,8 +789,7 @@ function DashboardShell(p: {
   const showAgents = useCallback(() => go("agents"), [go]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
   const showHardware = useCallback((node?: string | null) => go("hardware", node ?? null), [go]);
-  const selectTerminalAddress = useCallback((address: string | null) => go("terminal", address), [go]);
-  const openAgentsConsole = useCallback((address: string | null) => go("agents", address), [go]);
+  const backToSwarmOverview = useCallback(() => go("agents", null), [go]);
   const setCoverage = useCallback((open: boolean) => go("features", open ? "coverage" : null, projectCtx), [projectCtx, go]);
   const selectFleetAgent = useCallback((agent: string | null) => go("fleet", agent), [go]);
 
@@ -827,7 +826,7 @@ function DashboardShell(p: {
           (e) => e.state.state === "live" && e.origin.kind === "spawn_managed" && e.origin.owner_session === sid,
         )?.address ?? null;
       return withRouteContext(
-        liveAddr ? `#/agents/${encodeURIComponent(liveAddr)}` : `#/fleet/${encodeURIComponent(sid)}`,
+        liveAddr ? hashFor({ view: "agents", detail: liveAddr }) : hashFor({ view: "fleet", detail: sid }),
         { missionId, taskId, from },
       );
     },
@@ -847,21 +846,20 @@ function DashboardShell(p: {
   const summary = overview.data?.sessions.find((e) => e.session_id === selectedId) ?? null;
   const sessionId = detail?.session_id ?? selectedId;
 
-  if ((view === "show" && presenting()) || view === "terminal") {
-    const isTerminal = view === "terminal";
+  const isPureTerminal = view === "terminal" || (view === "agents" && route.detail !== null);
+  if ((view === "show" && presenting()) || isPureTerminal) {
     return (
       <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
         <RouteErrorBoundary
-          resetKey={isTerminal ? `terminal:${sessionRefreshSeq}:${route.detail ?? ""}` : "show"}
+          resetKey={isPureTerminal ? `terminal:${sessionRefreshSeq}:${route.detail ?? ""}` : "show"}
         >
-          <Suspense fallback={isTerminal ? <PageFrame title={navLabel("terminal", locale)} /> : null}>
-            {isTerminal ? (
+          <Suspense fallback={isPureTerminal ? <PageFrame title={navLabel("terminal", locale)} /> : null}>
+            {isPureTerminal ? (
               <StandaloneTerminalView
                 key={sessionRefreshSeq}
                 address={route.detail}
                 role={tokenRole}
-                onSelectAddress={selectTerminalAddress}
-                onBackToConsole={openAgentsConsole}
+                onBackToConsole={backToSwarmOverview}
               />
             ) : (
               <ShowView fleet={fleet} present />
@@ -1014,12 +1012,15 @@ function DashboardShell(p: {
               {view === "agents" ? (
                 <AgentsConsoleView
                   role={tokenRole}
-                  selectedAddress={route.detail}
                   onSelectAddress={selectAgentAddress}
-                  fleet={{ agents: fleet.data?.agents ?? null, error: fleet.error, checkedAt: fleet.checkedAt ?? null }}
+                  fleet={{
+                    agents: fleet.data?.agents ?? null,
+                    nodes: fleet.data?.nodes ?? null,
+                    error: fleet.error,
+                    checkedAt: fleet.checkedAt ?? null,
+                  }}
                   onOpenAgent={selectFleetAgent}
                   initialAgents={peekGlobalAgents()}
-                  authSession={authSession}
                 />
               ) : view === "missions" ? (
                 <MissionsView

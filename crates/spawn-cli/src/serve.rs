@@ -2173,6 +2173,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
     ("POST", "/api/automations/act"),
+    ("POST", "/api/nodes/<name>/guardian/ensure"),
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -2503,6 +2504,9 @@ fn dispatch_pattern_route(
         "/api/features/scan" => finish(guarded, |r| feature_scan_post(r, query, access, shared)),
         "/api/features/associate" => finish(guarded, |r| {
             feature_associate_post(r, query, access, shared)
+        }),
+        "/api/nodes/<name>/guardian/ensure" => finish(guarded, |r| {
+            node_guardian_ensure_post(r, id, access, shared)
         }),
         _ => Ok(Some(guarded)),
     }
@@ -2870,10 +2874,56 @@ pub(crate) fn agent_list_payload(terminals: &[spawn_core::tui::DiscoveredTermina
         && let Ok(Some(store)) = open_optional_store()
         && let Ok(mut board) = store.fleet_board()
     {
+        if let Ok(context) = label_context(Freshness::Shared) {
+            labels::label_fleet(&mut board, &context);
+        }
         agent_status::with_status(&mut board);
+        if let Ok(remote_agents) = store.home_remote_agents()
+            && let Some(rows) = board.as_array_mut()
+        {
+            home::merge_remote_agents(rows, &remote_agents);
+        }
         agent_status::attach_runtime(&mut payload["agents"], &board);
     }
     payload
+}
+
+pub(super) fn node_guardian_ensure(
+    raw_name: &str,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<(u16, Value), (u16, String)> {
+    let name = percent_decode_strict(raw_name)
+        .filter(|n| spawn_node_proto::terminal_bridge::is_safe_node_name(n))
+        .ok_or_else(|| (400, format!("{BAD_REQUEST}invalid node name: {raw_name}")))?;
+    let Some(bridge) = gateway_bridge else {
+        return Err((
+            503,
+            format!("node {name} is offline: gateway terminal bridge is not configured"),
+        ));
+    };
+    let (local, status) = bridge.ensure_guardian(&name)?;
+    Ok((
+        200,
+        json!({
+            "node": name,
+            "address": format!("{name}/{local}"),
+            "status": status,
+            "agent_id": format!("agent_guardian_{name}"),
+            "session_id": format!("session_guardian_{name}"),
+        }),
+    ))
+}
+
+fn node_guardian_ensure_post(
+    request: Request,
+    raw_name: &str,
+    access: &AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    respond_post(request, |req| {
+        let _ = optional_json_mutation_body(req, access, shared, "a node guardian summon")?;
+        node_guardian_ensure(raw_name, shared.gateway_bridge.as_ref())
+    })
 }
 
 fn local_herdr_client(
@@ -3374,7 +3424,7 @@ fn reader_with_bridge<'a>(
             Box::new(move || rsi_objective(rest))
         }
         "/api/home" => Box::new(move || home::home(freshness)),
-        "/api/fleet" => Box::new(move || fleet(freshness)),
+        "/api/fleet" => Box::new(move || fleet_with_bridge(freshness, gateway_bridge)),
         "/api/attention" => Box::new(move || attention::attention(freshness)),
         "/api/automations" => Box::new(move || automations::list(query)),
         "/api/missions" => Box::new(move || missions(query)),
@@ -4748,6 +4798,7 @@ fn v1_node_json(
         "disk_free": hw.disk_free_bytes, "disks": hw.disks, "gpu": hw.gpu,
         "heartbeat": heartbeat, "cpu_pct": hw.cpu_pct,
         "mem_used_bytes": hw.mem_used_bytes, "mem_used_pct": hw.mem_used_pct,
+        "guardian": node.guardian,
     })
 }
 
@@ -6245,7 +6296,38 @@ fn rsi_pane_with_bridge(
     Ok(body)
 }
 
-fn fleet(freshness: Freshness) -> Result<Value, String> {
+fn live_managed_terminals_for_fleet(
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Vec<spawn_core::tui::DiscoveredTerminal> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(bridge) = gateway_bridge
+        && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
+    {
+        for t in remote {
+            if seen.insert(t.address.clone()) {
+                out.push(t);
+            }
+        }
+    }
+    let discovery_env = crate::config::herdr_discovery_env();
+    if let Ok(scope) = SocketScope::resolve(None, &discovery_env)
+        && let Ok(local) =
+            HerdrGlobalClient::discover_in_scope(&scope, false, DiscoveryScope::SpawnManagedOnly)
+    {
+        for t in local {
+            if seen.insert(t.address.clone()) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+fn fleet_with_bridge(
+    freshness: Freshness,
+    gateway_bridge: Option<&attach::GatewayBridgeClient>,
+) -> Result<Value, String> {
     let disk = host_disk(freshness)?;
     let backups = backups(freshness)?;
     let context = label_context(freshness)?;
@@ -6274,9 +6356,10 @@ fn fleet(freshness: Freshness) -> Result<Value, String> {
     if let Some(rows) = agents.as_array_mut() {
         home::merge_remote_agents(rows, &remote_agents);
     }
-    Ok(
-        json!({ "generated_at_ms": until, "agents": agents, "health": health, "nodes": merged_nodes(&store)? }),
-    )
+    let mut nodes = merged_nodes(&store)?;
+    let live_terminals = live_managed_terminals_for_fleet(gateway_bridge);
+    home::project_node_guardians(&mut nodes, &mut agents, &live_terminals);
+    Ok(json!({ "generated_at_ms": until, "agents": agents, "health": health, "nodes": nodes }))
 }
 
 const fn ttl_json(ttl: Duration) -> TtlCache<Value> {

@@ -352,32 +352,171 @@ pub(super) fn apply_status(row: &mut Value) {
     }
 }
 
+const MAX_ACTIVITY_CHARS: usize = 120;
+
+pub(crate) fn sanitize_activity_line(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_ACTIVITY_CHARS).collect();
+    if chars.next().is_some() {
+        let mut trimmed: String = head.chars().take(MAX_ACTIVITY_CHARS - 1).collect();
+        trimmed.push('…');
+        Some(trimmed)
+    } else {
+        Some(head)
+    }
+}
+
+pub(crate) fn board_activity_line(row: &Value) -> Option<String> {
+    if row.pointer("/status/kind").and_then(Value::as_str) == Some("needs_owner") {
+        return match row.pointer("/status/ask/what").and_then(Value::as_str) {
+            Some("permission") => Some("Waiting for permission".to_string()),
+            Some("end_stalled") => Some("End stalled — needs owner".to_string()),
+            Some("question") => row
+                .pointer("/status/ask/text")
+                .and_then(Value::as_str)
+                .and_then(sanitize_activity_line)
+                .or_else(|| Some("Waiting for answer".to_string())),
+            _ => None,
+        };
+    }
+    let tool = row
+        .pointer("/activity/current_tool")
+        .and_then(Value::as_str)
+        .and_then(sanitize_activity_line);
+    let summary = row
+        .pointer("/activity/current_tool_summary")
+        .and_then(Value::as_str)
+        .and_then(sanitize_activity_line);
+    match (tool, summary) {
+        (Some(t), Some(s)) if s.starts_with(&t) => return Some(s),
+        (Some(t), Some(s)) => return sanitize_activity_line(&format!("{t} · {s}")),
+        (None, Some(s)) => return Some(s),
+        (Some(t), None) => return Some(t),
+        (None, None) => {}
+    }
+    for candidate in [
+        row["task_title"].as_str(),
+        row.pointer("/remote/task_title").and_then(Value::as_str),
+        row.pointer("/activity/last_event_name")
+            .and_then(Value::as_str),
+        row["label"].as_str(),
+    ] {
+        if let Some(line) = candidate.and_then(sanitize_activity_line) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn board_agent_status(row: &Value) -> Option<&'static str> {
+    match row.pointer("/status/kind").and_then(Value::as_str)? {
+        "working" => Some("working"),
+        "needs_owner" => Some("blocked"),
+        "idle" | "queued" => Some("idle"),
+        _ => None,
+    }
+}
+
+fn row_matches_machine(row: &Value, machine: Option<&str>) -> bool {
+    let Some(m) = machine else {
+        return true;
+    };
+    if row["node"].as_str().is_some_and(|n| n != m) {
+        return false;
+    }
+    if row["terminal"]
+        .as_str()
+        .and_then(|t| t.split_once('/').map(|(n, _)| n))
+        .is_some_and(|n| n != m)
+    {
+        return false;
+    }
+    true
+}
+
+fn match_board_row<'a>(terminal: &Value, rows: &'a [Value]) -> Option<&'a Value> {
+    let machine = terminal["machine"].as_str().filter(|s| !s.is_empty());
+    if let (Some(node), Some(job)) = (machine, terminal["labels"]["spawn_job_id"].as_str()) {
+        let target = format!("{node}/{job}");
+        let exec = format!("exec_{job}");
+        return rows.iter().find(|r| {
+            r["live"] == true
+                && (r["terminal"] == target
+                    || (r.pointer("/remote/node").and_then(Value::as_str) == Some(node)
+                        && (r.pointer("/remote/job_id").and_then(Value::as_str) == Some(job)
+                            || r["execution_id"].as_str() == Some(exec.as_str()))))
+        });
+    }
+    let addr = terminal["address"].as_str().unwrap_or_default();
+    let term_name = terminal["origin"]["terminal_name"]
+        .as_str()
+        .unwrap_or_default();
+    let owner_session = terminal["origin"]["owner_session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            terminal["labels"]["spawn_session_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        });
+    let agent_id = terminal["labels"]["spawn_agent_id"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+
+    let live_same_node = || {
+        rows.iter()
+            .filter(|r| r["live"] == true && row_matches_machine(r, machine))
+    };
+    live_same_node()
+        .find(|r| {
+            (!addr.is_empty() && r["terminal"] == addr)
+                || (!term_name.is_empty() && r["terminal"] == term_name)
+        })
+        .or_else(|| {
+            owner_session
+                .and_then(|s| live_same_node().find(|r| r["session_id"].as_str() == Some(s)))
+        })
+        .or_else(|| {
+            agent_id.and_then(|a| live_same_node().find(|r| r["agent_id"].as_str() == Some(a)))
+        })
+}
+
 pub(super) fn attach_runtime(terminals: &mut Value, board: &Value) {
+    let Some(rows) = board.as_array() else {
+        return;
+    };
     for terminal in terminals.as_array_mut().into_iter().flatten() {
         if terminal["origin"]["kind"] != "spawn_managed" {
             continue;
         }
-        let target = match (
-            terminal["machine"].as_str(),
-            terminal["labels"]["spawn_job_id"].as_str(),
-        ) {
-            (Some(node), Some(job)) => format!("{node}/{job}"),
-            (Some(_), None) => terminal["address"].as_str().unwrap_or_default().to_owned(),
-            (None, _) => terminal["origin"]["terminal_name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+        let Some(row) = match_board_row(terminal, rows) else {
+            continue;
         };
-        if !target.is_empty()
-            && let Some(row) = board
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|r| r["live"] == true && r["terminal"] == target)
+        for key in ["execution_id", "live", "watched", "status", "authority"] {
+            terminal[key] = row[key].clone();
+        }
+        if terminal
+            .get("agent_status")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s == "unknown")
+            && let Some(derived) = board_agent_status(row)
         {
-            for key in ["execution_id", "live", "watched", "status", "authority"] {
-                terminal[key] = row[key].clone();
-            }
+            terminal["agent_status"] = json!(derived);
+        }
+        let empty_activity = terminal
+            .get("current_activity")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty());
+        if empty_activity && let Some(activity) = board_activity_line(row) {
+            terminal["current_activity"] = json!(activity);
         }
     }
 }
@@ -856,5 +995,73 @@ mod tests {
                 "session_term_n252_agent_0123456789abcdef"
             ]
         );
+    }
+
+    #[test]
+    fn attach_runtime_populates_agent_status_and_current_activity_for_managed_terminals() {
+        let mut board = json!([
+            row_with(2 * MIN, |r| {
+                r["session_id"] = json!("session_supervisor");
+                r["agent_id"] = json!("agent_supervisor");
+                r["terminal"] = json!("orb/t31");
+                r["task_title"] = json!("Coordinate Swarm release");
+                r["activity"]["turn_open"] = json!(true);
+                r["activity"]["current_tool"] = json!("Bash");
+                r["activity"]["current_tool_summary"] = json!("cargo test -p spawn-cli");
+            }),
+            row_with(3 * MIN, |r| {
+                r["session_id"] = json!("session_resident_ops");
+                r["agent_id"] = json!("agent_resident_ops");
+                r["terminal"] = json!("t3v");
+                r["activity"]["turn_open"] = json!(false);
+                r["activity"]["last_event_name"] = json!("turn.completed");
+            }),
+            row_with(MIN, |r| {
+                r["session_id"] = json!("session_guardian_n252");
+                r["agent_id"] = json!("agent_guardian_n252");
+                r["terminal"] = json!("n252/guardian-n252");
+                r["activity"]["turn_open"] = json!(true);
+                r["judgement"]["reason"] = json!(PERMISSION_REASON);
+                r["judgement"]["evidence"]["permission_pending"] = json!(true);
+            }),
+        ]);
+        with_status(&mut board);
+
+        let mut terminals = json!([
+            {
+                "address": "orb/t31", "machine": "orb",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_supervisor", "terminal_name": "t31"},
+                "labels": {}, "agent_status": "unknown"
+            },
+            {
+                "address": "orb/t3v", "machine": "orb",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_resident_ops", "terminal_name": "spawn-exec_ops"},
+                "labels": {}, "agent_status": "unknown", "current_activity": ""
+            },
+            {
+                "address": "n252/guardian-n252", "machine": "n252",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_guardian_n252", "terminal_name": "guardian-n252"},
+                "labels": {"spawn_role": "node_guardian"}, "agent_status": "unknown"
+            },
+            {
+                "address": "orb/keep-existing", "machine": "orb",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_supervisor", "terminal_name": "keep"},
+                "labels": {}, "agent_status": "idle", "current_activity": "Custom node activity"
+            },
+        ]);
+        attach_runtime(&mut terminals, &board);
+
+        assert_eq!(terminals[0]["agent_status"], "working");
+        assert_eq!(
+            terminals[0]["current_activity"],
+            "Bash · cargo test -p spawn-cli"
+        );
+        assert_eq!(terminals[1]["agent_status"], "idle");
+        assert_eq!(terminals[1]["current_activity"], "turn.completed");
+        assert_eq!(terminals[2]["agent_status"], "blocked");
+        assert_eq!(terminals[2]["current_activity"], "Waiting for permission");
+        // Non-unknown agent_status & non-empty current_activity are preserved.
+        assert_eq!(terminals[3]["agent_status"], "idle");
+        assert_eq!(terminals[3]["current_activity"], "Custom node activity");
     }
 }

@@ -983,6 +983,8 @@ pub struct NodeV1 {
     pub disks: Vec<NodeDisk>,
     /// Auto-upgrade progress from last beat.
     pub upgrade: Option<NodeUpgrade>,
+    /// Optional per-node guardian status from `beat.guardian`.
+    pub guardian: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for NodeV1 {
@@ -1032,7 +1034,7 @@ impl<'de> Deserialize<'de> for NodeV1 {
                  load1_milli, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
                  tmpfs_total_mb, capacities, spec_matched, beat_state, unready_reasons,
                  root_disk_misuse, scratch_free_mb, scratch_total_mb, ephemeral_ram_budget_bytes,
-                 disks, upgrade
+                 disks, upgrade, guardian
         )
     }
 }
@@ -1101,7 +1103,8 @@ const NODE_V1_BEAT_FIELDS: &str = concat!(
         and ((n.beat -> 'upgrade' ->> 'state') = 'upgrading' or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
         and (n.beat -> 'upgrade' -> 'reason' is null or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
       then jsonb_build_object('seq', (n.beat -> 'upgrade' ->> 'seq')::bigint, 'state', n.beat -> 'upgrade' -> 'state', 'build_sha', n.beat -> 'upgrade' -> 'build_sha',
-        'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat') then n.beat -> 'upgrade' -> 'reason' end) end)"
+        'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat') then n.beat -> 'upgrade' -> 'reason' end) end,
+      'guardian', case when jsonb_typeof(n.beat -> 'guardian') = 'object' then n.beat -> 'guardian' end)"
 );
 
 /// Arguments for `POST /node/v1/enroll`.

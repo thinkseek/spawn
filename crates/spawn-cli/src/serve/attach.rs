@@ -1202,6 +1202,37 @@ impl GatewayBridgeClient {
         Self::decode_rpc_result(node, res)
     }
 
+    pub(crate) fn ensure_guardian(&self, node: &str) -> Result<(String, String), (u16, String)> {
+        if !is_safe_node_name(node) {
+            return Err((400, format!("invalid node name: {node}")));
+        }
+        let req_body = serde_json::to_vec(&AdminRpcBody {
+            scope: BridgeScope::All,
+            command: BridgeRpcCommand::EnsureGuardian {},
+        })
+        .map_err(|e| (500, format!("encode guardian.ensure rpc body: {e}")))?;
+        let resp_bytes = self.request_json(
+            "POST",
+            &format!(
+                "/internal/v1/terminals/{node}/{}/rpc",
+                spawn_node_proto::terminal_bridge::GUARDIAN_RPC_LOCAL
+            ),
+            Some(&req_body),
+            Duration::from_secs(20),
+        )?;
+        let res: BridgeRpcResult = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| (502, format!("decode guardian.ensure rpc result: {e}")))?;
+        res.validate()
+            .map_err(|e| (502, format!("invalid guardian.ensure rpc result: {e}")))?;
+        match res {
+            BridgeRpcResult::EnsureGuardian { terminal, status } => Ok((terminal, status)),
+            _ => Err((
+                502,
+                "unexpected rpc result kind for guardian.ensure".to_string(),
+            )),
+        }
+    }
+
     fn build_rpc_command(
         &self,
         node: &str,
@@ -1311,6 +1342,10 @@ impl GatewayBridgeClient {
                     turn,
                 }))
             }
+            BridgeRpcResult::EnsureGuardian { .. } => Err((
+                502,
+                "unexpected guardian.ensure result for terminal action".to_string(),
+            )),
         }
     }
 

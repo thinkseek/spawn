@@ -1,9 +1,7 @@
 // Wire-level Agent Runtime domain types derived from validators plus request/HTTP types.
 import type * as V from "./validators.ts";
 
-export type SessionAttachment = ReturnType<typeof V.parseSessionAttachment>;
 export type SessionDiscoveryStatus = ReturnType<typeof V.parseDiscoveryStatus>;
-export type TerminalOrigin = ReturnType<typeof V.parseTerminalOrigin>;
 export type TerminalLiveState = ReturnType<typeof V.parseLiveState>;
 export type DiscoveredTerminal = ReturnType<typeof V.parseDiscoveredTerminal>;
 export type AgentStatus = DiscoveredTerminal["agent_status"];
@@ -14,37 +12,11 @@ export type TuiChoice = TuiSnapshot["choices"][number];
 
 export type TuiActionOutcome = ReturnType<typeof V.parseTuiActionOutcome>;
 
-export type ProcessTreeTelemetry = ReturnType<typeof V.parseProcessTree>;
 export type AgentHealth = ReturnType<typeof V.parseAgentHealth>;
-export type AgentObservabilitySummary = ReturnType<typeof V.parseObservabilitySummary>;
-
-export type FusedEventsReport = ReturnType<typeof V.parseFusedEventsReport>;
-export type FusedAgentEvent = FusedEventsReport["events"][number];
-export type EventFidelity = FusedEventsReport["fidelity"];
 
 export type AgentQueueItem = ReturnType<typeof V.parseAgentQueueItem>;
 export type AgentQueueMode = AgentQueueItem["mode"];
 export type AgentQueueStatus = AgentQueueItem["status"];
-export type AgentQueueList = ReturnType<typeof V.parseAgentQueueList>;
-export type AgentQueueReorderResult = ReturnType<typeof V.parseAgentQueueReorderResult>;
-export type AgentQueueDispatchOutcome = ReturnType<typeof V.parseAgentQueueDispatchOutcome>;
-export type AgentQueueDrainOutcome = ReturnType<typeof V.parseAgentQueueDrainOutcome>;
-
-export interface AgentQueueDispatchRequest {
-  mode: AgentQueueMode;
-  text?: string;
-  key?: string;
-  expected_guard?: string;
-  force?: boolean;
-}
-export interface AgentQueuePromoteRequest {
-  expected_guard?: string;
-  force?: boolean;
-}
-export interface AgentQueueDrainRequest {
-  expected_guard?: string;
-  force?: boolean;
-}
 
 export type StatusPrecondition = "idle" | "working";
 export type SendPolicy =

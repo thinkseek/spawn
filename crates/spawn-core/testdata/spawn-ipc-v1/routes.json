@@ -65,6 +65,7 @@
     { "method": "POST", "pattern": "/api/features/scan", "pool": "writes", "pg_role": "none", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/features/associate", "pool": "writes", "pg_role": "none", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/automations/act", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
+    { "method": "POST", "pattern": "/api/nodes/<name>/guardian/ensure", "pool": "writes", "pg_role": "none", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/key", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/enroll", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/beat", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },

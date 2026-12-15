@@ -36,8 +36,17 @@ import {
   statusWords,
 } from "../src/agentStatus.ts";
 import { agentRoster, compareTerminalListOrder, matchAgentTerminal } from "../src/agentRoster.ts";
+import { hashFor, routeFromHash } from "../src/navigation.ts";
 import { findTerminalLinks } from "../src/terminalLinks.ts";
 import { buildXtermTheme, normalizeThemeColor, parseColorToRgba, rgbaToCss } from "../src/components/agents/xtermTheme.ts";
+const {
+  SWARM_COMPACT_THRESHOLD,
+  countSwarmBuckets,
+  deriveActiveSwarm,
+  deriveNodeGuardians,
+  effectiveSwarmDensity,
+  filterSwarmItems,
+} = await import("../src/components/agents/SwarmOverview.tsx");
 
 test("font fit clamps into [9.5,12] and estimates columns", () => {
   assert.equal(FIT_FONT_MIN_PX, 9.5);
@@ -135,4 +144,97 @@ test("xterm color parsing and theme normalization round-trip", () => {
   assert.equal(normalizeThemeColor("", () => null), "#000000");
   const theme = buildXtermTheme((name) => (name === "--bg" ? "#111111" : null), () => null);
   assert.ok(theme.background && theme.background.startsWith("#"));
+});
+
+test("agents route uses #/agents?terminal= and preserves legacy #/agents/<addr>", () => {
+  assert.equal(hashFor({ view: "agents", detail: null }), "#/agents");
+  assert.equal(hashFor({ view: "agents", detail: "n252/t7" }), "#/agents?terminal=n252%2Ft7");
+  assert.deepEqual(routeFromHash("#/agents"), { view: "agents", detail: null });
+  assert.deepEqual(routeFromHash("#/agents?terminal=n252%2Ft7"), { view: "agents", detail: "n252/t7" });
+  assert.deepEqual(routeFromHash("#/agents/n252%2Ft7"), { view: "agents", detail: "n252/t7" });
+});
+
+test("swarm overview derives node guardians, deterministic active ordering, and adaptive density", () => {
+  assert.equal(SWARM_COMPACT_THRESHOLD, 12);
+  assert.equal(effectiveSwarmDensity("auto", 12), "cards");
+  assert.equal(effectiveSwarmDensity("auto", 13), "compact");
+  assert.equal(effectiveSwarmDensity("cards", 30), "cards");
+  assert.equal(effectiveSwarmDensity("compact", 3), "compact");
+
+  const nodes = [
+    { name: "n252", state: "alive", cores: 32, sampled_ms: 1000, guardian: { state: "working", live: true, terminal: "n252/g1", engine: "codex", activity: "watching build", restarts: 0, last_error: null, updated_at_ms: 1000 } },
+    { name: "n199", state: "alive", cores: 16, sampled_ms: 1000, guardian: null },
+  ] as never;
+  const guardianPane = {
+    address: "n252/g1",
+    machine: "n252",
+    name: "guardian-n252",
+    title: "guardian",
+    argv: ["codex"],
+    cwd: "/work",
+    cols: 120,
+    rows: 40,
+    turn: 1,
+    agent: "codex",
+    agent_status: "working",
+    current_activity: "running cargo clippy",
+    labels: { spawn_role: "node_guardian", spawn_node: "n252" },
+    origin: { kind: "spawn_managed", owner_session: "session_guardian_n252", terminal_name: "g1", workspace: null },
+    state: { state: "live", pid: 42 },
+  } as never;
+  const opsRoster = [
+    {
+      agent: {
+        agent_id: "agent_resident_ops",
+        session_id: "session_resident_ops",
+        role: "rsi",
+        live: true,
+        node: "orb",
+        terminal: "orb/t31",
+        current_activity: "checking fleet health",
+        status: { kind: "working", since_ms: 500 },
+        activity: { last_event_at_ms: 900, tool: null },
+      },
+      terminal: null,
+    },
+    {
+      agent: {
+        agent_id: "agent_worker_1",
+        session_id: "session_worker_1",
+        role: "worker",
+        live: true,
+        node: "n252",
+        status: { kind: "needs_owner", since_ms: 400, ask: { what: "permission", summary: "approve deploy" } },
+        activity: { last_event_at_ms: 800, tool: null },
+      },
+      terminal: null,
+    },
+    {
+      agent: {
+        agent_id: "agent_done",
+        session_id: "session_done",
+        role: "worker",
+        live: false,
+        status: { kind: "ended" },
+        activity: { last_event_at_ms: 100, tool: null },
+      },
+      terminal: null,
+    },
+  ] as never;
+
+  const guardians = deriveNodeGuardians(nodes, opsRoster, [guardianPane], "zh");
+  assert.deepEqual(guardians.map((g) => g.nodeName), ["orb", "n199", "n252"]);
+  assert.equal(guardians.find((g) => g.nodeName === "n252")?.activity, "running cargo clippy");
+  assert.equal(guardians.find((g) => g.nodeName === "n199")?.liveAddress, null);
+  assert.equal(guardians.find((g) => g.nodeName === "orb")?.liveAddress, "orb/t31");
+
+  const swarm = deriveActiveSwarm(opsRoster, [guardianPane], "zh");
+  assert.equal(swarm.length, 3);
+  assert.equal(swarm[0].bucket, "attention");
+  assert.equal(swarm[1].bucket, "working");
+  const counts = countSwarmBuckets(swarm);
+  assert.equal(counts.all, 3);
+  assert.equal(counts.attention, 1);
+  assert.equal(counts.working, 2);
+  assert.equal(filterSwarmItems(swarm, "all", "n252", "").length, 2);
 });

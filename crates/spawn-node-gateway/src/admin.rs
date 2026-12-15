@@ -18,7 +18,8 @@ use spawn_cas::Digest;
 use spawn_node_proto::codec::{hex, parse_decimal};
 use spawn_node_proto::terminal_bridge::{
     ADMIN_RELAY_SUBPROTOCOL, AdminRpcBody, BridgeAttachMode, BridgeRpcCommand, BridgeRpcError,
-    BridgeScope, MAX_BRIDGE_WS_PAYLOAD, is_safe_local_terminal, is_safe_node_name,
+    BridgeScope, GUARDIAN_RPC_LOCAL, MAX_BRIDGE_WS_PAYLOAD, is_safe_local_terminal,
+    is_safe_node_name,
 };
 use spawn_node_proto::{is_job_id, json as proto_json};
 
@@ -1027,7 +1028,14 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
     let rest = path.strip_prefix(TERMINALS_PREFIX)?;
     let (node, after_node) = rest.split_once('/')?;
     let (local, action) = after_node.split_once('/')?;
-    if !is_safe_node_name(node) || !is_safe_local_terminal(local) {
+    if !is_safe_node_name(node) {
+        return None;
+    }
+    if action == "rpc" && query.is_empty() {
+        return (is_safe_local_terminal(local) || local == GUARDIAN_RPC_LOCAL)
+            .then_some(TerminalAdminRoute::Rpc { node, local });
+    }
+    if !is_safe_local_terminal(local) {
         return None;
     }
     match action {
@@ -1036,7 +1044,6 @@ fn parse_terminal_route(target: &str) -> Option<TerminalAdminRoute<'_>> {
             local,
             scope: parse_scope_query(query).ok()?,
         }),
-        "rpc" if query.is_empty() => Some(TerminalAdminRoute::Rpc { node, local }),
         "attach" => {
             let scope = parse_scope_query(query).ok()?;
             let cols = query_param(query, "cols")
@@ -1085,6 +1092,7 @@ fn rpc_timeout(command: &BridgeRpcCommand) -> Duration {
         } => *ms,
         BridgeRpcCommand::Interrupt { timeout_ms } => timeout_ms.unwrap_or(10_000),
         BridgeRpcCommand::Wait { timeout_ms, .. } => *timeout_ms,
+        BridgeRpcCommand::EnsureGuardian {} => return Duration::from_secs(15),
         _ => return Duration::from_secs(10),
     };
     Duration::from_millis(wait_ms.min(120_000)).saturating_add(Duration::from_secs(5))

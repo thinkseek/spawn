@@ -221,7 +221,10 @@ export function routeFromHash(hash: string): Route {
       if (detail === "sessions") return { view: "sessions", detail: null };
       if (detail?.startsWith("sessions/"))
         return { view: "sessions", detail: detail.slice(9) || null };
-      return { view: "agents", detail: detail === "agents" ? null : detail };
+      return {
+        view: "agents",
+        detail: queryParam(hash, "terminal") ?? (detail === "agents" ? null : detail),
+      };
     case "subscriptions":
     case "policies":
       return { view: "settings", detail: head };
@@ -229,8 +232,9 @@ export function routeFromHash(hash: string): Route {
       if (detail === "cost") return { view: "cost", detail: null };
       if (detail === "hardware") return { view: "hardware", detail: queryParam(hash, "node") };
       return { view: "settings", detail: SETTINGS_TABS.find((t) => t === detail) ?? null };
-    case "fleet":
     case "agents":
+      return { view: "agents", detail: queryParam(hash, "terminal") ?? detail };
+    case "fleet":
     case "sessions":
     case "terminal":
       return { view: head, detail };
@@ -256,8 +260,13 @@ export function hashFor(route: Route, current = ""): string {
           ? "#/hardware"
           : `#/hardware?node=${encodeURIComponent(route.detail)}`;
       break;
-    case "fleet":
     case "agents":
+      base =
+        route.detail === null
+          ? "#/agents"
+          : `#/agents?terminal=${encodeURIComponent(route.detail)}`;
+      break;
+    case "fleet":
     case "sessions":
     case "terminal":
     case "features":

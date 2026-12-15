@@ -11,7 +11,7 @@ pub(super) mod test_fixtures;
 mod tests;
 mod upgrade;
 
-pub(in crate::serve) use fleet::merge_remote_agents;
+pub(in crate::serve) use fleet::{merge_remote_agents, project_node_guardians};
 
 use serde::Serialize;
 use serde_json::Value;

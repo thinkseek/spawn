@@ -762,6 +762,9 @@ pub struct DiscoveredTerminal {
     pub agent: Option<String>,
     /// Observed coarse agent activity status.
     pub agent_status: AgentStatus,
+    /// Concise human-readable current activity line (<= 120 chars, no NUL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_activity: Option<String>,
     /// Auto-discovered native session attachment when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::agent_events::SessionAttachment>,

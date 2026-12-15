@@ -21,7 +21,6 @@ export * from "./agent-runtime/validators.ts";
 export * from "./agent-runtime/urls.ts";
 export * from "./agent-runtime/http.ts";
 export * from "./agent-runtime/snapshot.ts";
-export * from "./agent-runtime/events.ts";
 export * from "./agent-runtime/format.ts";
 export * from "./agent-runtime/queue.ts";
 export * from "./agent-runtime/actions.ts";

@@ -5,18 +5,9 @@ import type {
   AgentEtagEntry,
   AgentFetch,
   AgentHttpError,
-  AgentQueueDispatchOutcome,
-  AgentQueueDispatchRequest,
-  AgentQueueDrainOutcome,
-  AgentQueueDrainRequest,
-  AgentQueueItem,
-  AgentQueueList,
-  AgentQueuePromoteRequest,
-  AgentQueueReorderResult,
   AgentResponseLike,
   AgentResult,
   AgentsListResponse,
-  FusedEventsReport,
   TuiAction,
   TuiActionOutcome,
   TuiSnapshot,
@@ -88,29 +79,7 @@ const badRequest = (message: string): AgentResult<never> => ({
 });
 const invalidAddress = (address: string): AgentResult<never> | null =>
   V.validateTerminalAddress(address) ? null : badRequest(`非法终端地址：${address}`);
-const guardForceConflict = (req: { expected_guard?: string; force?: boolean }) =>
-  req.expected_guard !== undefined && req.force
-    ? badRequest("expected_guard 与 force=true 不能同时使用")
-    : null;
-const guardBody = (req: { expected_guard?: string; force?: boolean }) => ({
-  ...(req.expected_guard !== undefined ? { expected_guard: req.expected_guard } : {}),
-  ...(req.force ? { force: true } : {}),
-});
 const staleAbort = (): DOMException => new DOMException("The operation was aborted.", "AbortError");
-
-function withBuiltUrl<T>(
-  build: () => string,
-  fallback: string,
-  run: (url: string) => Promise<AgentResult<T>>,
-): Promise<AgentResult<T>> {
-  let url: string;
-  try {
-    url = build();
-  } catch (err) {
-    return Promise.resolve(badRequest(err instanceof Error ? err.message : fallback));
-  }
-  return run(url);
-}
 
 async function requestAgentJson<T>(
   fetcher: AgentFetch,
@@ -215,19 +184,6 @@ export const fetchAgentSnapshotWithFetch = async (
   invalidAddress(address) ??
   requestAgentJson(fetcher, headers, urls.agentSnapshotUrl(address), "GET", V.parseTuiSnapshot, options);
 
-export const fetchAgentEventsWithFetch = async (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  options: GetOpts<FusedEventsReport> & { limit?: number; afterKey?: string | null } = {},
-): Promise<AgentResult<FusedEventsReport>> =>
-  invalidAddress(address) ??
-  withBuiltUrl(
-    () => urls.agentEventsUrl(address, { limit: options.limit, afterKey: options.afterKey }),
-    "非法事件流查询参数",
-    (url) => requestAgentJson(fetcher, headers, url, "GET", V.parseFusedEventsReport, options),
-  );
-
 export const postAgentActionWithFetch = async (
   fetcher: AgentFetch,
   headers: Record<string, string>,
@@ -240,147 +196,4 @@ export const postAgentActionWithFetch = async (
     body: action,
     ...options,
     invalidJsonMessage: "服务端返回了无法解析的操作结果",
-  });
-
-export const fetchAgentQueueListWithFetch = async (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  options: GetOpts<AgentQueueList> & { all?: boolean; limit?: number } = {},
-): Promise<AgentResult<AgentQueueList>> =>
-  invalidAddress(address) ??
-  withBuiltUrl(
-    () => urls.agentQueueListUrl(address, { all: options.all, limit: options.limit }),
-    "非法队列查询参数",
-    (url) => requestAgentJson(fetcher, headers, url, "GET", V.parseAgentQueueList, options),
-  );
-
-export async function postAgentQueueDispatchWithFetch(
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  request: AgentQueueDispatchRequest,
-  options: MutOpts & { extraHeaders?: Record<string, string> } = {},
-): Promise<AgentResult<AgentQueueDispatchOutcome>> {
-  const bad = invalidAddress(address) ?? guardForceConflict(request);
-  if (bad) return bad;
-  if (request.mode === "queue" && (request.expected_guard !== undefined || request.force))
-    return badRequest("queue 模式不接受 expected_guard 或 force");
-  const key = request.key ?? V.generateQueueIdempotencyKey("webq");
-  const keyCheck = V.validateQueueKey(key);
-  if (!keyCheck.ok) return badRequest(keyCheck.message);
-  const allowEmpty = request.mode === "interrupt";
-  const rawText = request.text ?? "";
-  if (!(allowEmpty && rawText.length === 0)) {
-    const textCheck = V.validateQueueText(rawText, allowEmpty);
-    if (!textCheck.ok) return badRequest(textCheck.message);
-  }
-  const payload: AgentQueueDispatchRequest = {
-    mode: request.mode,
-    key,
-    ...(request.text !== undefined ? { text: request.text } : {}),
-    ...guardBody(request),
-  };
-  return requestAgentJson(
-    fetcher,
-    options.extraHeaders ? { ...headers, ...options.extraHeaders } : headers,
-    urls.agentQueueListUrl(address),
-    "POST",
-    V.parseAgentQueueDispatchOutcome,
-    { body: payload, idempotencyKey: key, signal: options.signal, onUnauthorized: options.onUnauthorized },
-  );
-}
-
-const queueItemMut = <T>(
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  buildUrl: () => string,
-  fallback: string,
-  method: "POST" | "PATCH" | "DELETE",
-  parse: (raw: unknown) => T,
-  options: MutOpts & { body?: unknown; validate?: () => AgentResult<never> | null },
-): Promise<AgentResult<T>> =>
-  withBuiltUrl(buildUrl, fallback, (url) => {
-    const err = options.validate?.();
-    return err ? Promise.resolve(err) : requestAgentJson(fetcher, headers, url, method, parse, options);
-  });
-
-export const patchAgentQueueItemWithFetch = (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  id: number,
-  text: string,
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueItem>> =>
-  queueItemMut(fetcher, headers, () => urls.agentQueueItemUrl(address, id), "非法队列项参数", "PATCH", V.parseAgentQueueItemEnvelope, {
-    ...options,
-    body: { text },
-    validate: () => {
-      const check = V.validateQueueText(text, false);
-      return check.ok ? null : badRequest(check.message);
-    },
-  });
-
-export const deleteAgentQueueItemWithFetch = (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  id: number,
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueItem>> =>
-  queueItemMut(fetcher, headers, () => urls.agentQueueItemUrl(address, id), "非法队列项参数", "DELETE", V.parseAgentQueueItemEnvelope, options);
-
-export const postAgentQueueReorderWithFetch = (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  id: number,
-  beforeId: number | null,
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueReorderResult>> =>
-  queueItemMut(fetcher, headers, () => urls.agentQueueReorderUrl(address, id), "非法重排参数", "POST", V.parseAgentQueueReorderResult, {
-    ...options,
-    body: { before_id: beforeId },
-    validate: () =>
-      beforeId !== null && (!V.validateQueueItemId(beforeId) || beforeId === id)
-        ? badRequest(beforeId === id ? "不能将队列项移动到自身之前" : `无效的 before_id: ${beforeId}`)
-        : null,
-  });
-
-export const postAgentQueuePromoteWithFetch = (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  id: number,
-  request: AgentQueuePromoteRequest = {},
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueDispatchOutcome>> =>
-  queueItemMut(fetcher, headers, () => urls.agentQueuePromoteUrl(address, id), "非法置顶插队参数", "POST", V.parseAgentQueueDispatchOutcome, {
-    ...options,
-    body: guardBody(request),
-    validate: () => guardForceConflict(request),
-  });
-
-export const postAgentQueueRequeueWithFetch = (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  id: number,
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueItem>> =>
-  queueItemMut(fetcher, headers, () => urls.agentQueueRequeueUrl(address, id), "非法重入队参数", "POST", V.parseAgentQueueItemEnvelope, options);
-
-export const postAgentQueueDrainWithFetch = async (
-  fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  request: AgentQueueDrainRequest = {},
-  options: MutOpts = {},
-): Promise<AgentResult<AgentQueueDrainOutcome>> =>
-  invalidAddress(address) ??
-  guardForceConflict(request) ??
-  requestAgentJson(fetcher, headers, urls.agentQueueDrainUrl(address), "POST", V.parseAgentQueueDrainOutcome, {
-    body: guardBody(request),
-    ...options,
   });

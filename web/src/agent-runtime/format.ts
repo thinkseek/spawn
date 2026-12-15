@@ -1,6 +1,6 @@
 // Observability formatting and view-model helpers (ZH / EN).
 import { tr, type Locale } from "../i18n.ts";
-import type { AgentHealth, FusedAgentEvent, SessionDiscoveryStatus } from "./types.ts";
+import type { AgentHealth, SessionDiscoveryStatus } from "./types.ts";
 
 export type ObservabilityBadgeTone =
   | "neutral"
@@ -100,73 +100,5 @@ export function describeSessionDiscovery(
       );
     case "read_failed":
       return mk("读取失败", "Read Failed", "warning", status.reason);
-  }
-}
-
-export function describeFusedEvent(
-  event: FusedAgentEvent,
-  locale: Locale,
-): { badge: string; tone: ObservabilityBadgeTone; text: string; detail: string | null } {
-  const t = (zh: string, en: string) => tr(locale, zh, en);
-  const ev = (
-    badge: string,
-    tone: ObservabilityBadgeTone,
-    text: string,
-    detail: string | null = null,
-  ) => ({ badge, tone, text, detail });
-  const optDur = (ms: number | null, fallback: string | null = null) =>
-    ms !== null ? formatDurationCompact(ms) : fallback;
-  const k = event.kind;
-  switch (k.kind) {
-    case "session_meta":
-      return ev(
-        "meta",
-        "purple",
-        [k.engine, k.model, k.cli_version].filter(Boolean).join(" · ") || t("会话元数据", "Session metadata"),
-        k.cwd,
-      );
-    case "turn_started":
-      return ev("turn+", "info", t("回合开始", "Turn started"), k.turn_id);
-    case "turn_completed":
-      return ev(
-        k.error ? "turn!" : "turn✓",
-        k.error ? "danger" : "success",
-        k.error ? t(`回合失败：${k.error}`, `Turn failed: ${k.error}`) : t("回合完成", "Turn completed"),
-        optDur(k.duration_ms, k.turn_id),
-      );
-    case "user_input":
-      return ev(t("输入", "input"), "neutral", k.summary);
-    case "thinking":
-      return ev(t("思考", "think"), "purple", k.summary, optDur(k.duration_ms));
-    case "assistant_message":
-      return ev(t("回复", "reply"), "info", k.summary);
-    case "tool_started":
-      return ev(`⚙ ${k.tool_name}`, "info", k.summary || k.tool_name, k.tool_call_id);
-    case "tool_completed":
-      return ev(
-        `${k.ok ? "✓" : "✕"} ${k.tool_name}`,
-        k.ok ? "success" : "danger",
-        k.summary || k.tool_name,
-        optDur(k.duration_ms, k.tool_call_id),
-      );
-    case "usage_recorded": {
-      const total = `${formatTokenCount(k.input_tokens)}/${formatTokenCount(k.output_tokens)}`;
-      const cache = k.cache_read_tokens > 0 ? formatTokenCount(k.cache_read_tokens) : null;
-      return ev(
-        k.cumulative ? "usage∑" : "usage",
-        "neutral",
-        t(
-          `输入/输出 ${total}${cache ? ` · 缓存读 ${cache}` : ""}`,
-          `in/out ${total}${cache ? ` · cache ${cache}` : ""}`,
-        ),
-        k.model,
-      );
-    }
-    case "prompt_blocked":
-      return ev(t("阻塞", "blocked"), "warning", `${k.rule} (${k.choices_count})`);
-    case "process_state":
-      return ev("proc", k.status === "exited" ? "neutral" : "info", k.rule ? `${k.status} (${k.rule})` : k.status);
-    case "error_observed":
-      return ev(t("错误", "error"), "danger", k.message);
   }
 }

@@ -11,23 +11,6 @@ export function useLatestRef<T>(value: T): RefObject<T> {
   return ref;
 }
 
-/** State paired with an always-synchronous ref. */
-export function useRefState<T>(
-  initial: T | (() => T),
-): [T, RefObject<T>, (next: T | ((cur: T) => T)) => void] {
-  const [value, setValue] = useState(initial);
-  const ref = useRef(value);
-  ref.current = value;
-  const set = useCallback((next: T | ((cur: T) => T)) => {
-    setValue((cur) => {
-      const resolved = typeof next === "function" ? (next as (c: T) => T)(cur) : next;
-      ref.current = resolved;
-      return resolved;
-    });
-  }, []);
-  return [value, ref, set];
-}
-
 /** Visibility-aware polling loop with AbortController & single-flight guard. */
 export function useVisiblePoll(
   enabled: boolean,
@@ -137,51 +120,6 @@ export function useAuthReset(onReset: () => void): void {
   }, [stable]);
 }
 
-/** Match a CSS media query reactively (defaults to desktop viewport >= 768px). */
-export function useMediaQuery(query = "(min-width: 768px)", fallback = true): boolean {
-  const [matches, setMatches] = useState<boolean>(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(query).matches
-      : fallback,
-  );
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia(query);
-    setMatches(mql.matches);
-    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, [query]);
-  return matches;
-}
-
-export interface VersionedDraft {
-  text: string;
-  set(text: string): void;
-  version(): number;
-  release(version: number): boolean;
-}
-
-/** Versioned text draft that only clears if untouched since submit. */
-export function useVersionedDraft(initial = ""): VersionedDraft {
-  const [text, setText] = useState(initial);
-  const versionRef = useRef(0);
-  const set = useCallback((next: string) => {
-    versionRef.current += 1;
-    setText(next);
-  }, []);
-  const version = useCallback(() => versionRef.current, []);
-  const release = useCallback(
-    (submitted: number) => {
-      if (versionRef.current !== submitted) return false;
-      set("");
-      return true;
-    },
-    [set],
-  );
-  return { text, set, version, release };
-}
-
 function keepOrder<T>(items: readonly T[], key: (item: T) => string, locked: readonly string[]): T[] {
   const rank = new Map(locked.map((k, index) => [k, index]));
   const known = items.filter((item) => rank.has(key(item)));
@@ -211,41 +149,6 @@ const KEY_OWNER_SELECTOR =
 
 export const keyOwnedBy = (element: Element | null): boolean =>
   typeof element?.closest === "function" && element.closest(KEY_OWNER_SELECTOR) !== null;
-
-export function usePasteToFocusComposer(composer: RefObject<HTMLTextAreaElement | null>, enabled: boolean): void {
-  useEffect(() => {
-    if (!enabled) return;
-    let inlineAt = -Infinity;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
-        inlineAt = event.timeStamp;
-      }
-    };
-    const onPaste = (event: ClipboardEvent) => {
-      const area = composer.current;
-      const text = event.clipboardData?.getData("text/plain") ?? "";
-      if (!area || area.disabled || event.defaultPrevented || text === "" || event.target === area) return;
-      if (keyOwnedBy(document.activeElement) || keyOwnedBy(event.target as Element | null)) return;
-      event.preventDefault();
-      area.focus();
-      area.setSelectionRange(area.value.length, area.value.length);
-      if (event.timeStamp - inlineAt > 1000) {
-        const clipboardData = new DataTransfer();
-        clipboardData.setData("text/plain", text);
-        if (!area.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }))) {
-          return;
-        }
-      }
-      document.execCommand("insertText", false, text);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("paste", onPaste);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("paste", onPaste);
-    };
-  }, [composer, enabled]);
-}
 
 type DelayedState<A> =
   | { readonly phase: "idle"; readonly key: string }
