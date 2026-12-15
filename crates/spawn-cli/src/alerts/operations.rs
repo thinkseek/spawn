@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 
-use super::scrub::scrub;
 use super::state::{Backup, Event, Monitor, Pending};
+use super::util::scrub;
 
 pub(super) fn deploy_cursor(rows: &Value) -> i64 {
     rows.as_array()

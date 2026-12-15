@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::state::{Event, Mission, MissionGate, MissionPause, MissionWorkSource, Monitor};
-use super::time::idle_words;
+use super::util::idle_words;
 
 const MISSION_FIELDS: [&str; 5] = [
     "state",

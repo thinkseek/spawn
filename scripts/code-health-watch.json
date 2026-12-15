@@ -5,8 +5,6 @@
     "crates/spawn-cli/src/agent_jobs.rs": 2953,
     "crates/spawn-cli/src/agent_jobs/tests.rs": 176,
     "crates/spawn-cli/src/alerts/guardrails.rs": 571,
-    "crates/spawn-cli/src/alerts/tests/mod.rs": 204,
-    "crates/spawn-cli/src/alerts/tests/through_the_store.rs": 106,
     "crates/spawn-cli/src/auth.rs": 2658,
     "crates/spawn-cli/src/backup.rs": 4241,
     "crates/spawn-cli/src/backup/recoverable.rs": 4349,

@@ -103,7 +103,7 @@ impl Monitor {
             .then(|| {
                 store
                     .alert_periodic(
-                        now.saturating_sub(super::gates::GATE_JOB_WINDOW_MS),
+                        now.saturating_sub(super::delivery_rules::GATE_JOB_WINDOW_MS),
                         self.settings.task_stalled_ms > 0,
                     )
                     .ok()

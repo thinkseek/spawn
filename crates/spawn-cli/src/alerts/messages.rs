@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
-use super::scrub::scrub;
 use super::state::{Event, Monitor};
+use super::util::scrub;
 
 pub(super) const MESSAGES_MARGIN_MS: i64 = 60_000;
 
