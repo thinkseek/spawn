@@ -483,14 +483,12 @@ test("LiveBadge displays explicit connecting/reconnecting labels even when known
   assert.match(detailSrc, /colsHint=\{live \? \(matchedTerminal\?\.cols \?\? null\) : null\}/);
 });
 
-test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 FeatureTruth variants and flag unverified_live_drift honestly", async () => {
+test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants and flag unverified_live_drift honestly", async () => {
   const { normalizeFeatureMap } = await import("../src/features.ts");
   const { buildFeatureMindMapTree, buildFileIndex, buildRelationIndex, buildActiveSpineModel } =
     await import("../src/featuresGraph.ts");
-  const { buildArchitectureModel } = await import("../src/architectureModel.ts");
   const { FeatureInspector } = await import("../src/components/features/FeatureInspector.tsx");
   const { ActiveSpineView } = await import("../src/components/features/ActiveSpineView.tsx");
-  const { ArchitectureView } = await import("../src/components/features/ArchitectureView.tsx");
   const { RootIntentBar } = await import("../src/components/features/RootIntentBar.tsx");
 
   const commitA = "a1b2c3d4".repeat(5);
@@ -565,10 +563,6 @@ test("FeatureInspector, ActiveSpineView, and ArchitectureView render all 5 Featu
     mission, model: buildActiveSpineModel(mission, relationIndex, null),
     selectedNodeId: null, onSelectFeature: noop, onResetFocus: noop, onOpenSession: noop,
   }), ['data-single-truth="unverified_live_drift"', 'data-single-truth="verified"']);
-  hasAll(renderAt("zh", ArchitectureView, {
-    model: buildArchitectureModel(mission, relationIndex),
-    selectedNodeId: null, onSelectFeature: noop, onJumpToMindMap: noop,
-  }), ['data-drift-warning="true"', "1 漂移"]);
 });
 
 test("issue #622: with the live stream up, a board's failed read is that board's alone; the sidebar stays online", async (t) => {

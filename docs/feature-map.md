@@ -164,7 +164,7 @@ recomputes state.
 
 ## 8. Mind Map View & Graph Engine (`#/features`)
 
-`#/features` defaults to `viewMode = "mindmap"` (`FeatureMindMap.tsx`) alongside `spine` (`ActiveSpineView`), `architecture` (`ArchitectureView`), `columns` (4-state audit), and `#/features/coverage` (`CoveragePage.tsx`).
+`#/features` defaults to `viewMode = "mindmap"` (`FeatureMindMap.tsx`) alongside `spine` (`ActiveSpineView`), `columns` (4-state audit), and `#/features/coverage` (`CoveragePage.tsx`).
 
 - **Seams**: server validation (`serve/feature_map/{mapping,fields,graph,answer}.rs`), client normalization (`web/src/features.ts`), zero-DOM pure graph/layout engine (`web/src/featuresGraph.ts` + `web/src/features-graph/`), pan/zoom canvas (`FeatureMindMap.tsx`), and unified inspector (`FeatureInspector.tsx`).
 - **Typed relations**: `depends_on` (acyclic), `contains` (acyclic), `blocks`, `implements`, `extends`, `relates_to`, `supersedes`, `verifies`, `documented_by`. `parent` + `depends_on` + `contains` cycles, self-links, dangling targets, and unsafe paths are rejected fail-closed.

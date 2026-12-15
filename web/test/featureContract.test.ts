@@ -155,7 +155,6 @@ test("view/api/config/source wiring implements the contract end to end", () => {
       /ReleaseEvidenceGrid/, /data-evidence-next-step="true"/,
     ]],
     ["../src/components/features/ActiveSpineView.tsx", [/data-single-truth=\{truth\.kind\}/]],
-    ["../src/components/features/ArchitectureView.tsx", [/entity\.truthCounts/]],
     ["../src/components/features/FeatureMindMap.tsx", [/data-single-truth=\{feature\.single_truth\.kind\}/]],
     ["../src/featuresApi.ts", [/mission\.truth_supported === false/, /kind: "unsupported"/]],
     ["../vite.config.ts", [/__SPAWN_BUILD_HEAD__/, /SPAWN_BUILD_HEAD/, /git", \["rev-parse", "HEAD"\]/]],
@@ -173,7 +172,6 @@ test("view/api/config/source wiring implements the contract end to end", () => {
     "../src/components/features/FeatureMapView.tsx",
     "../src/components/features/FeatureInspector.tsx",
     "../src/components/features/ActiveSpineView.tsx",
-    "../src/components/features/ArchitectureView.tsx",
     "../src/components/features/FeatureMindMap.tsx",
   ]) {
     assert.doesNotMatch(readRel(path), legacyToken, `${path} must not reference removed legacy truth fields`);

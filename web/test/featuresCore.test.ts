@@ -1,9 +1,8 @@
-// Feature domain formatting, grouping, single-truth, status visuals, and architecture contracts.
+// Feature domain formatting, grouping, single-truth, and status visual contracts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as F from "../src/features.ts";
 import * as SV from "../src/featureStatusVisual.ts";
-import * as AM from "../src/architectureModel.ts";
 import * as FA from "../src/featuresApi.ts";
 
 test("closed feature vocabularies are non-empty and finite", () => {
@@ -108,7 +107,7 @@ test("status visual tables and summaries", () => {
   assert.ok(Array.isArray(widths));
 });
 
-test("architecture model, feature api cache, and backlog explanation", () => {
+test("feature api cache and backlog explanation", () => {
   const emptyMission = {
     id: 1,
     text: "Ship",
@@ -118,9 +117,6 @@ test("architecture model, feature api cache, and backlog explanation", () => {
     mapping: { kind: "objectives" },
     backlog: "docs/backlog.md",
   } as never;
-  const arch = AM.buildArchitectureModel(emptyMission, { outgoing: {}, incoming: {} } as never);
-  assert.equal(arch.layers.length, 0);
-  assert.equal(AM.entityRelationRole(null, "e1", arch), "neutral");
   assert.equal(FA.peekFeatureMap(), null);
   assert.equal(FA.peekFeatureTruth(999999), null);
   assert.deepEqual(FA.keyedTruthForMission(1, null), { missionId: 1, read: null });
