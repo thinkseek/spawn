@@ -130,6 +130,20 @@ n. No, exit\n\
 Enter y/n:\n\
 Enter to confirm · Esc to cancel\n";
     const READY: &str = "deepseek-ai/DeepSeek-V4.1-Flash · 余量未知\nbypass permissions on\n$ ";
+    const NATIVE_NO_FIRST: &str = "\
+Claude Code'll be able to read, edit, and execute files here.
+Files here can run code and change settings without asking. Security guide
+❯ No, exit
+  Yes, I trust this folder
+enter to confirm · esc to cancel
+";
+    const NATIVE_YES_FIRST: &str = "\
+Claude Code'll be able to read, edit, and execute files here.
+Files here can run code and change settings without asking. Security guide
+❯ Yes, I trust this folder
+  No, exit
+enter to confirm · esc to cancel
+";
 
     struct Keys {
         inner: Arc<MemoryStore>,
@@ -273,5 +287,27 @@ Enter to confirm · Esc to cancel\n";
             assert_eq!(pressed, expected);
             assert!(resumed);
         }
+
+        let (pressed_no, started_no) = start_on(NATIVE_NO_FIRST);
+        assert_eq!(pressed_no, ["Down", "Enter"]);
+        assert!(started_no);
+
+        let (pressed_yes, started_yes) = start_on(NATIVE_YES_FIRST);
+        assert_eq!(pressed_yes, ["Enter"]);
+        assert!(started_yes);
+
+        assert!(
+            start_on(&format!("{READY}\n{NATIVE_NO_FIRST}"))
+                .0
+                .is_empty()
+        );
+
+        let (pressed_resume, resumed_native, resume_args) = resume_on(NATIVE_NO_FIRST);
+        assert!(
+            resume_args.iter().any(|a| a == "--resume"),
+            "{resume_args:?}"
+        );
+        assert_eq!(pressed_resume, ["Down", "Enter"]);
+        assert!(resumed_native);
     }
 }

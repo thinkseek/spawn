@@ -14,9 +14,8 @@ use crate::ingest::{
 use crate::message::markers;
 use crate::redact::redact;
 use crate::screen::{
-    AGY_TRUST_KEYS, ScreenReading, ScreenState, TAIL_LINES, TRUST_KEYS, agy_unknown_model,
-    drop_agy_account_lines, is_agy_trust_dialog, is_trust_dialog, read_agy_screen,
-    read_claude_screen, strip_ansi,
+    AGY_TRUST_KEYS, ScreenReading, ScreenState, TAIL_LINES, agy_unknown_model, claude_trust_answer,
+    drop_agy_account_lines, is_agy_trust_dialog, read_agy_screen, read_claude_screen, strip_ansi,
 };
 
 /// The engine a record or a command that names none runs, and the one an
@@ -289,13 +288,12 @@ impl LineCursor {
     }
 }
 
-/// Declarative startup trust dialog match and keys (`#113` D1).
+/// Declarative startup trust dialog resolver (`#113` D1).
 #[derive(Debug, Clone, Copy)]
 pub struct StartupDialogRule {
-    /// Pure predicate checking whether the trailing pane shows this dialog.
-    pub matches: fn(&str) -> bool,
-    /// Keys (tmux / Herdr names) pressed in order when `matches` holds.
-    pub keys: &'static [&'static str],
+    /// Pure classifier returning the keys (tmux / Herdr names) to press when the
+    /// trailing pane shows a startup trust dialog.
+    pub answer: fn(&str) -> Option<&'static [&'static str]>,
 }
 
 /// Declarative fatal startup refusal evaluation rule (`#113` D1).
@@ -346,8 +344,7 @@ impl ScreenSpec {
 
     /// Keys answering a startup dialog on `pane`, if configured and shown.
     pub fn startup_answer(&self, pane: &str) -> Option<&'static [&'static str]> {
-        self.startup_dialog
-            .and_then(|rule| (rule.matches)(pane).then_some(rule.keys))
+        self.startup_dialog.and_then(|rule| (rule.answer)(pane))
     }
 
     /// Pane masked per this engine's fail-closed excerpt policy.
@@ -975,8 +972,7 @@ pub const CLAUDE_SPEC: DriverSpec = DriverSpec {
     screen: ScreenSpec {
         read_screen: read_claude_screen,
         startup_dialog: Some(StartupDialogRule {
-            matches: is_trust_dialog,
-            keys: &TRUST_KEYS,
+            answer: claude_trust_answer,
         }),
         excerpt_mask: None,
         start_refusal: StartRefusalRule::None,
@@ -1096,6 +1092,10 @@ fn agy_reported_session(_line: &str) -> Option<String> {
     None
 }
 
+fn agy_trust_answer(pane: &str) -> Option<&'static [&'static str]> {
+    is_agy_trust_dialog(pane).then_some(&AGY_TRUST_KEYS[..])
+}
+
 /// Declarative specification for [`AgyDriver`].
 pub const AGY_SPEC: DriverSpec = DriverSpec {
     id: "agy",
@@ -1109,8 +1109,7 @@ pub const AGY_SPEC: DriverSpec = DriverSpec {
     screen: ScreenSpec {
         read_screen: read_agy_screen,
         startup_dialog: Some(StartupDialogRule {
-            matches: is_agy_trust_dialog,
-            keys: &AGY_TRUST_KEYS,
+            answer: agy_trust_answer,
         }),
         excerpt_mask: Some(drop_agy_account_lines),
         start_refusal: StartRefusalRule::Classifier {

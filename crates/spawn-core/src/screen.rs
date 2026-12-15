@@ -272,18 +272,102 @@ const TRUST_FOOTER: [&str; 4] = [
     "Enter to confirm · Esc to cancel",
 ];
 
-/// Whether the pane ends with the workspace trust dialog.
-pub fn is_trust_dialog(pane: &str) -> bool {
+/// Keys that accept the legacy screen-reader trust dialog.
+pub const TRUST_KEYS: [&str; 2] = ["y", "Enter"];
+
+const NATIVE_TRUST_DOWN_KEYS: [&str; 2] = ["Down", "Enter"];
+const NATIVE_TRUST_UP_KEYS: [&str; 2] = ["Up", "Enter"];
+const NATIVE_TRUST_ENTER_KEYS: [&str; 1] = ["Enter"];
+
+fn is_legacy_trust_dialog(lines: &[String]) -> bool {
+    lines.len() >= TRUST_FOOTER.len() && lines[lines.len() - TRUST_FOOTER.len()..] == TRUST_FOOTER
+}
+
+fn parse_trust_option(line: &str) -> (bool, String) {
+    let trimmed = line.trim();
+    let (selected, rest) = match trimmed.strip_prefix('❯') {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            (true, rest.trim())
+        }
+        _ => (false, trimmed),
+    };
+    let label = match rest.split_once('.') {
+        Some((num, after)) if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) => {
+            after.trim()
+        }
+        _ => rest,
+    };
+    (selected, label.to_lowercase())
+}
+
+fn native_trust_dialog(tail: &[&str]) -> Option<(usize, &'static [&'static str])> {
+    let non_empty: Vec<(usize, &str)> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then_some((idx, trimmed))
+        })
+        .collect();
+    let footer_pos = match non_empty.last() {
+        Some((_, last)) if is_rule(last) => non_empty.len().checked_sub(2)?,
+        Some(_) => non_empty.len() - 1,
+        None => return None,
+    };
+    let footer = non_empty[footer_pos].1;
+    let footer_lower = footer.to_lowercase();
+    if footer.len() > 80
+        || !footer_lower.contains("enter to confirm")
+        || !footer_lower.contains("esc to cancel")
+    {
+        return None;
+    }
+    let options_start = footer_pos.saturating_sub(4);
+    let mut yes_pos: Option<(usize, usize, bool)> = None;
+    let mut no_pos: Option<(usize, usize, bool)> = None;
+    for (rel, &(orig_idx, line)) in non_empty[options_start..footer_pos].iter().enumerate() {
+        let (selected, label) = parse_trust_option(line);
+        if label == "yes, i trust this folder" {
+            yes_pos = Some((rel, orig_idx, selected));
+        } else if label == "no, exit" {
+            no_pos = Some((rel, orig_idx, selected));
+        }
+    }
+    let (yes_rel, yes_orig, yes_selected) = yes_pos?;
+    let (start_orig, keys) = match (yes_selected, no_pos) {
+        (true, Some((_, no_orig, false))) => (yes_orig.min(no_orig), &NATIVE_TRUST_ENTER_KEYS[..]),
+        (true, None) => (yes_orig, &NATIVE_TRUST_ENTER_KEYS[..]),
+        (false, Some((no_rel, no_orig, true))) if yes_rel == no_rel + 1 => {
+            (no_orig, &NATIVE_TRUST_DOWN_KEYS[..])
+        }
+        (false, Some((no_rel, _, true))) if no_rel == yes_rel + 1 => {
+            (yes_orig, &NATIVE_TRUST_UP_KEYS[..])
+        }
+        _ => return None,
+    };
+    Some((start_orig, keys))
+}
+
+/// Keys that accept Claude Code's workspace trust dialog (legacy screen-reader
+/// or native TUI), if the pane tail shows it.
+pub fn claude_trust_answer(pane: &str) -> Option<&'static [&'static str]> {
     let lines: Vec<String> = pane
         .lines()
         .map(|line| strip_ansi(line).trim().to_string())
         .filter(|line| !line.is_empty())
         .collect();
-    lines.len() >= TRUST_FOOTER.len() && lines[lines.len() - TRUST_FOOTER.len()..] == TRUST_FOOTER
+    if is_legacy_trust_dialog(&lines) {
+        return Some(&TRUST_KEYS);
+    }
+    let start = lines.len().saturating_sub(TAIL_LINES);
+    let tail: Vec<&str> = lines[start..].iter().map(String::as_str).collect();
+    native_trust_dialog(&tail).map(|(_, keys)| keys)
 }
 
-/// Keys that accept the trust dialog.
-pub const TRUST_KEYS: [&str; 2] = ["y", "Enter"];
+/// Whether the pane ends with the workspace trust dialog.
+pub fn is_trust_dialog(pane: &str) -> bool {
+    claude_trust_answer(pane).is_some()
+}
 
 const CHOICE_FOOTER_START: &str = "Select with numbers [";
 
@@ -339,7 +423,10 @@ pub fn read_claude_screen(pane: &str) -> ScreenReading {
         return ScreenReading::new(ScreenState::Permission, footer);
     }
 
-    let prompt_index = tail.iter().rposition(|line| prompt_body(line).is_some());
+    let search_end = native_trust_dialog(&tail).map_or(tail.len(), |(start, _)| start);
+    let prompt_index = tail[..search_end]
+        .iter()
+        .rposition(|line| prompt_body(line).is_some());
     let Some(index) = prompt_index else {
         return ScreenReading::unknown();
     };
@@ -622,9 +709,10 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
 #[cfg(test)]
 mod tests {
     use super::{
-        ScreenState, activity_region, agy_unknown_model, drop_agy_account_lines,
-        is_agy_trust_dialog, is_choice_footer, is_trust_dialog, prompt_body, read_agy_screen,
-        read_claude_screen, shows_background_shells, spinner_word, strip_ansi,
+        ScreenState, activity_region, agy_unknown_model, claude_trust_answer,
+        drop_agy_account_lines, is_agy_trust_dialog, is_choice_footer, is_trust_dialog,
+        prompt_body, read_agy_screen, read_claude_screen, shows_background_shells, spinner_word,
+        strip_ansi,
     };
 
     const RULE: &str = "────────────────────────────────────────────────────────";
@@ -987,6 +1075,81 @@ mod tests {
         assert_eq!(
             read_claude_screen(&format!("{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$\u{a0}")).state,
             ScreenState::Ready
+        );
+    }
+
+    #[test]
+    fn claude_native_tui_trust_dialog_contract() {
+        const NATIVE_NO_FIRST: &str = "\
+            Claude Code'll be able to read, edit, and execute files here.\n\
+            Files here can run code and change settings without asking. Security guide\n\
+            ❯ No, exit\n\
+              Yes, I trust this folder\n\
+            enter to confirm · esc to cancel\n";
+        const NATIVE_YES_FIRST: &str = "\
+            Claude Code'll be able to read, edit, and execute files here.\n\
+            Files here can run code and change settings without asking. Security guide\n\
+            ❯ Yes, I trust this folder\n\
+              No, exit\n\
+            enter to confirm · esc to cancel\n";
+        const NATIVE_NO_SECOND: &str = "\
+            Claude Code'll be able to read, edit, and execute files here.\n\
+              Yes, I trust this folder\n\
+            ❯ No, exit\n\n\
+            Enter to confirm · Esc to cancel\n";
+        const NATIVE_NUMBERED: &str = "\
+            Accessing workspace: /tmp/ws/agent_a\n\
+            \x1b[36m❯ 1. Yes, I trust this folder\x1b[0m\n\
+              2. No, exit\n\
+            Enter to confirm · Esc to cancel\n";
+
+        assert!(is_trust_dialog(NATIVE_NO_FIRST));
+        assert_eq!(
+            claude_trust_answer(NATIVE_NO_FIRST),
+            Some(&["Down", "Enter"][..])
+        );
+        assert_eq!(
+            read_claude_screen(NATIVE_NO_FIRST).state,
+            ScreenState::Unknown
+        );
+
+        assert!(is_trust_dialog(NATIVE_YES_FIRST));
+        assert_eq!(claude_trust_answer(NATIVE_YES_FIRST), Some(&["Enter"][..]));
+        assert_eq!(
+            read_claude_screen(NATIVE_YES_FIRST).state,
+            ScreenState::Unknown
+        );
+
+        assert!(is_trust_dialog(NATIVE_NO_SECOND));
+        assert_eq!(
+            claude_trust_answer(NATIVE_NO_SECOND),
+            Some(&["Up", "Enter"][..])
+        );
+        assert_eq!(
+            read_claude_screen(NATIVE_NO_SECOND).state,
+            ScreenState::Unknown
+        );
+
+        assert!(is_trust_dialog(NATIVE_NUMBERED));
+        assert_eq!(claude_trust_answer(NATIVE_NUMBERED), Some(&["Enter"][..]));
+        assert_eq!(
+            read_claude_screen(NATIVE_NUMBERED).state,
+            ScreenState::Unknown
+        );
+
+        let after_trust =
+            format!("{NATIVE_NO_FIRST}Claude Code v2.1.335\n❯ \n{CLAUDE_STATUS}\n{CLAUDE_MODE}\n");
+        assert!(!is_trust_dialog(&after_trust));
+        assert_eq!(claude_trust_answer(&after_trust), None);
+        assert_eq!(read_claude_screen(&after_trust).state, ScreenState::Ready);
+
+        let regular_perm =
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\nenter to confirm · esc to cancel\n";
+        assert!(!is_trust_dialog(regular_perm));
+        assert_eq!(claude_trust_answer(regular_perm), None);
+        assert_eq!(
+            read_claude_screen(regular_perm).state,
+            ScreenState::Permission
         );
     }
 

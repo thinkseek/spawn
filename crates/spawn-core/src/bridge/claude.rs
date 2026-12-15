@@ -97,16 +97,21 @@ pub fn claude_settings_in(
     if let Some(dir) = config_dir {
         deny.extend(claude_dir_deny(dir));
     }
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".to_string(),
+        json!("false"),
+    );
     let mut settings = json!({
         "permissions": {
             "defaultMode": "bypassPermissions",
             "deny": deny,
         },
         "skipDangerousModePermissionPrompt": true,
+        "promptSuggestionEnabled": false,
         "crossSessionInbound": CROSS_SESSION_INBOUND,
     });
     if let Some(relay) = relay {
-        let mut env = serde_json::Map::new();
         let mut pin = |slot: &str, model: Option<&str>| {
             env.insert(slot.to_string(), json!(model.unwrap_or_default()));
         };
@@ -126,9 +131,9 @@ pub fn claude_settings_in(
         pin("CLAUDE_CODE_SUBAGENT_MODEL", subagent);
         pin("ANTHROPIC_DEFAULT_HAIKU_MODEL", Some(&relay.small_model));
         pin("ANTHROPIC_SMALL_FAST_MODEL", Some(&relay.small_model));
-        settings["env"] = serde_json::Value::Object(env);
         settings["model"] = json!(main.unwrap_or_default());
     }
+    settings["env"] = serde_json::Value::Object(env);
     settings.to_string()
 }
 
@@ -168,4 +173,40 @@ pub fn claude_session_id(execution: &ExecutionId) -> String {
         low >> 48,
         low & 0xffff_ffff_ffff
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelRelay, claude_settings_in};
+    use crate::event::ModelProfile;
+
+    #[test]
+    fn claude_settings_always_disables_prompt_suggestions() {
+        let relay = ModelRelay {
+            url: "http://127.0.0.1:8791".to_string(),
+            cheap_model: "deepseek-v4-pro".to_string(),
+            small_model: "deepseek-flash".to_string(),
+            ..ModelRelay::default()
+        };
+        for (relay_opt, profile) in [
+            (None, ModelProfile::Default),
+            (None, ModelProfile::Cheap),
+            (Some(&relay), ModelProfile::Default),
+            (Some(&relay), ModelProfile::Cheap),
+        ] {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&claude_settings_in(relay_opt, profile, None))
+                    .expect("valid settings JSON");
+            assert_eq!(parsed["promptSuggestionEnabled"], false);
+            assert_eq!(
+                parsed["env"]["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"],
+                "false"
+            );
+            if relay_opt.is_none() {
+                assert_eq!(parsed["env"].as_object().expect("env").len(), 1);
+            } else {
+                assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], relay.url);
+            }
+        }
+    }
 }
