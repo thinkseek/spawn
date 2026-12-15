@@ -1,0 +1,227 @@
+# Operations, Configuration & Upgrading (`ops`)
+
+Operator configuration (engine isolation, model-slot pinning, PostgreSQL pool bounds, SIGHUP-reloadable limits, Bridge sharding, watchdog thresholds, and engine drivers) plus hot/cold upgrade boundaries, Expand-Contract compatibility, and smooth self-upgrade/rollback runbooks.
+
+Module-specific wire or storage variables remain co-located with their owning contracts ([`docs/api.md`](./api.md), [`docs/node-protocol-v1.md`](./node-protocol-v1.md), [`docs/storage.md`](./storage.md)); this sheet owns host-wide runtime configuration and deployment lifecycle.
+
+---
+
+## Part I · Runtime Configuration & Engine Drivers
+
+Claude Code merges inline `--settings` over `~/.claude/settings.json`; omitted keys inherit host edits (issue #79). Spawn defends via model-slot pinning and config-dir isolation.
+
+`SPAWN_ENGINES` defaults to `claude` (`driver.rs::DEFAULT`); registered drivers (`agy`, `codex`, `gemini`) run only when listed. See [Gemini CLI driver](#gemini-cli-driver-issue-383) for `gemini`.
+
+### 1. Model-slot pinning when a relay is configured
+
+With `SPAWN_MODEL_RELAY` set, inline `env` pins `ANTHROPIC_BASE_URL` and all six slots:
+
+| Slot | Cheap profile | Default profile |
+| --- | --- | --- |
+| `ANTHROPIC_MODEL` | `SPAWN_CHEAP_MODEL` | `SPAWN_DEFAULT_MODEL`, else empty |
+| `ANTHROPIC_DEFAULT_OPUS_MODEL` | `SPAWN_CHEAP_MODEL` | `SPAWN_OPUS_MODEL`, else `SPAWN_DEFAULT_MODEL`, else empty |
+| `ANTHROPIC_DEFAULT_SONNET_MODEL` | `SPAWN_CHEAP_MODEL` | `SPAWN_SONNET_MODEL`, else `SPAWN_DEFAULT_MODEL`, else empty |
+| `CLAUDE_CODE_SUBAGENT_MODEL` | `SPAWN_CHEAP_MODEL` | `SPAWN_SUBAGENT_MODEL`, else `SPAWN_DEFAULT_MODEL`, else empty |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `SPAWN_SMALL_MODEL` | `SPAWN_SMALL_MODEL` |
+| `ANTHROPIC_SMALL_FAST_MODEL` | `SPAWN_SMALL_MODEL` | `SPAWN_SMALL_MODEL` |
+
+Empty slots and empty `"model"` fall back to Claude Code's built-in model, never host `~/.claude/settings.json`. Spawn never sets credentials (`ANTHROPIC_AUTH_TOKEN` stays in the config dir); without a relay, no model keys are set. `spawn doctor --json` reports `model_endpoints.pinned_slots`.
+
+### 2. Default-isolated Claude Code directory (with `inherit` opt-out)
+
+By default Spawn isolates engines from host `~/.claude` (relative paths fail `spawn loop`):
+
+1. `SPAWN_CLAUDE_CONFIG_DIR=/abs/path` or `spawn.toml` `[engines.claude].config_dir = "~/.claude-spawn"`.
+2. Unset/empty (and ambient `CLAUDE_CONFIG_DIR` unset or `~/.claude`): `$SPAWN_CLAUDE_DATA_DIR/config`, else `$XDG_STATE_HOME/spawn/claude-config`, else `$HOME/.local/state/spawn/claude-config`.
+3. `SPAWN_CLAUDE_CONFIG_DIR=inherit` (or `host`): opts out to host `~/.claude` (`doctor` warns).
+
+On first `spawn loop` start, the managed dir (`0700`) performs a one-time noclobber bootstrap from `~/.claude/settings.json` (`0600`), copying only auth keys (`apiKeyHelper`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY`, plus `env.ANTHROPIC_BASE_URL` when relay unset) and `.credentials.json` — never model slots or plugins. Engines receive `CLAUDE_CONFIG_DIR`, `BwrapView` (`SPAWN_CLAUDE_SANDBOX=1`) bind-mounts settings/creds/plugins RO, non-Claude engines mask managed dirs, deny rules guard sensitive files, transcripts default to `<dir>/projects`.
+
+`spawn doctor` prints metadata only (`claude_config: source=..., path=..., isolated=..., settings_json=...`). `BwrapView` defaults to `Blacklist` `$HOME` isolation; set `SPAWN_SANDBOX_HOME_ISOLATION=whitelist` with `SPAWN_SANDBOX_CANONICAL_WORKSPACE` for strict allowlist isolation.
+
+### 3. Control-plane PostgreSQL connection pools (1C/1G safe defaults)
+
+`spawn serve` and `spawn-node-gateway` bound PG pools at startup to **<= 22 connections** (below 1C/1G `max_connections = 30`):
+
+| Variable | Default | Component | Role / purpose |
+| --- | --- | --- | --- |
+| `SPAWN_SERVE_READS_POOL` | `6` | `spawn serve` (TCP & `--ipc`) | `spawn_reader` read queries |
+| `SPAWN_SERVE_WRITES_POOL` | `2` | `spawn serve` (TCP & `--ipc`) | `spawn_human` UI/API mutations |
+| `SPAWN_SERVE_NODE_POOL` | `6` | `spawn serve --ipc` | `spawn_node_gateway` / CAS IPC calls |
+| `SPAWN_SERVE_EVENTS_POOL` | `2` | `spawn serve` (TCP & `--ipc`) | Bounded shared event-hub `LISTEN spawn_events` pool (isolated from `READS_POOL`; releases connections when idle) |
+| `SPAWN_SERVE_POOL_WAIT_MS` | `10000` | `spawn serve` (TCP & `--ipc`) | Max milliseconds a request waits for a free pooled connection before the bounded pool answers `503 busy`; whole number `1..=600000` (issue #553) |
+| `SPAWN_NODE_GATEWAY_WORKERS` | `6` | `spawn-node-gateway` | Synchronous worker threads (one warm DB connection per worker) |
+
+Pool sizes must be integers `>= 1` (`SPAWN_SERVE_POOL_WAIT_MS` in `1..=600000`); invalid values fail closed before binding sockets.
+
+#### PostgreSQL sizing for high-concurrency dashboards (issue #553)
+
+- `max_connections`: sum of `READS + WRITES + NODE + EVENTS` per `spawn serve` replica + `GATEWAY_WORKERS` per gateway + ~20 headroom (defaults: ~16 serve conns; `reads=16` needs ~26).
+- `shared_buffers`: ~25% of dedicated DB RAM (e.g. `512MB` on 2 GiB, `2–4 GB` on 16 GiB).
+- Hot SQL runs `<= 3 ms`; single-flight `answers::ANSWERS` (1 s window, ETag/gzip) + `TtlCache` absorb herds (500-client N252 runs: 0 errors, p99 ≈ 0.58 s at `reads=6`). Raise `READS_POOL` only when `503 busy` or `pg_stat_activity` queueing appears.
+
+#### Limits a SIGHUP reload changes in place
+
+`systemctl --user reload <unit>` re-reads `SPAWN_RELOAD_FILE` and swaps only these limits; any other edit refuses the reload (`deploy/systemd/README.md`).
+
+| Variable | Default | Component | Role / purpose |
+| --- | --- | --- | --- |
+| `SPAWN_SSE_MAX_SLOTS` | `64` | `spawn serve` | Canonical startup cap on concurrent `/api/stream` SSE streams per process (whole number `1..=4096`; `0`, negative, non-integer or `>4096` fail closed at start). The effective value is logged as `sse_slots=`/`sse_per_peer=` in the startup line. The 65th concurrent stream past the cap gets the fixed `503 busy: too many streams at once` contract; admitted streams lose no frames and clients reconnect. |
+| `SPAWN_SERVE_SSE_SLOTS` | `64` | `spawn serve` | SIGHUP-reload file key for the same cap (`1..=4096`); accepted at startup as a backward-compatible alias of `SPAWN_SSE_MAX_SLOTS`. When both are set, `SPAWN_SSE_MAX_SLOTS` wins. |
+| `SPAWN_SERVE_STREAMS_PER_PEER` | `16` | `spawn serve` | Streams from one address that is not loopback (1 to the slots) |
+| `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | `spawn-node-gateway` | API requests per 10 s, per source address and per node |
+| `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | `spawn-node-gateway` | Artifact and manifest GETs per 10 s |
+| `SPAWN_RELOAD_FILE` | unset | all three | The environment file a SIGHUP reads again; unset, a reload fails and changes nothing |
+
+`SPAWN_SSE_MAX_SLOTS` is **per-process** (no cross-process counter); scale via `N` replicas or raise up to `4096`. Overflow returns `503` with zero frame loss on admitted streams.
+
+### 4. Bridge throughput, session scanning, and horizontal sharding
+
+Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` vs `N/M`), or duplicate live shard slots (PG advisory locks) fail closed (`StoreError::Rejected`):
+
+| Variable | Default | Bounds / values | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_MAX_COMMANDS_PER_TICK` | `64` | `1..=1024` | Max commands claimed per Bridge `work()` tick |
+| `SPAWN_BACKSTOPS_PER_PASS` | `8` | `1..=256` | Max idle session screen/transcript backstops per tick |
+| `SPAWN_MAX_CONCURRENT_MOUNTS` | `16` | `1..=256` | Max workspace mounts allowed in flight concurrently |
+| `SPAWN_MAX_CONCURRENT_CHECKPOINTS` | `16` | `1..=256` | Max turn checkpoints allowed in flight concurrently |
+| `SPAWN_LIST_DIRS_LIMIT` | `4096` | `1..=16384` | Max directory entries scanned when discovering reported-binding sessions via `TerminalHost::list_dirs_up_to`; parse default `spawn_core::port::DEFAULT_SESSION_SCAN_LIMIT = 4096` |
+| `SPAWN_BRIDGE_SHARD` | unset (`All`) | `<index>/<total>` (`0 <= index < total <= 65535`) | Horizontal partition (`64`-bit FNV-1a of `session_id`); auto-sets default `SPAWN_WORKER` to `spawn-worker-shard-<index>-of-<total>` when unset |
+| `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` | `false` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` | When `false` (`RequireComplete`), sharded `Bridge::work` refuses to run with `total > 1` until all `[0..total)` partition workers hold live registrations |
+
+### 5. Watchdog stall alerts, server-error spool & gateway admin bridge
+
+| Variable | Default | Component | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_ALERT_TASK_REVISE_STALL_SECS` | `3600` | `spawn loop` alerts | Seconds a task may stay in `revise` without a new `task.delivered` before `task_revise_stalled` fires (`0` disables; see [SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)) |
+| `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS` | `7800` | `spawn loop` alerts | Seconds a gated-mission task may stay in `reported` with no `task.gated` before `task_gate_wait_stalled` fires (`0` disables; above default 120-min gate wall clock) |
+| `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` | `1800` | `spawn loop` alerts | Quiet seconds without new HTTP `>=500` / caught-panic spool entries before an open `server_error:*` alert auto-clears |
+| `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset | `spawn serve` / `integrate` | Loopback admin base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) for the gateway's persistent terminal bridge ([node-protocol-v1.md](./node-protocol-v1.md) §3.8) |
+| `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | `spawn serve` / `spawn-node-gateway` | Mode `0400`/`0600` bearer-token file (>= 16 bytes) shared between `spawn serve` and `spawn-node-gateway`'s loopback admin bridge |
+
+### 6. Self-healing dispatch, gate recovery & node compatibility
+
+| Variable | Default | Component | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_GATE_ABORT_BACKOFF_SECS` | `15,60,180` | `spawn integrate` | Comma-separated backoff delays (seconds, `0` allowed) between repeated infrastructure gate aborts (`exit 3`) before tripping a mission halt |
+| `SPAWN_MISSION_AUTO_RESUME_MAX` | `3` | `spawn integrate` / `loop` | Maximum automatic `mission.resumed(by='auto-recovery')` recoveries permitted per human-reset episode after an abort-streak halt (values `< 1` keep default) |
+| `SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS` | `600` | `spawn integrate` / `loop` | Minimum cooldown (seconds, default 10 min) between consecutive automatic mission resumes |
+| `SPAWN_NODE_DEGRADED_COOLDOWN_SECS` | `900` | `spawn loop` / `integrate` | Healthy-beat cooldown (seconds, default 15 min) before `spawn_node_auto_undegrade` clears a degraded node whose `build_sha`/`spec_sha256` is unchanged (a changed build/spec recovers immediately without waiting) |
+| `SPAWN_REMOTE_GATE_NEW_ENV` | unset | `spawn integrate` | Rollout compatibility switch for newer gate env hints: unset strips `SPAWN_GATE_IMPACTED_CRATES` from remote grants so older `spawn-node` allowlists do not refuse; `1` enables forwarding |
+| `SPAWN_EXTERNAL_MAIN_POLL_SECS` | `15` | `spawn loop` | Independent cadence (seconds) for polling external mission `main` updates outside the `control.recorded`-gated dispatch planner pass |
+| `SPAWN_IDLE_REMINDER_SECS` | `300` | `spawn loop` dispatch | Base delay (seconds) after the supervisor has been idle with an empty pending digest while unresolved non-news items remain in `plan.told` (or a finished ephemeral worker leaves un-reclaimed worktrees/branches/temp databases/subagents): the default "finish or durably record" idle-drain reminder (`dispatch-idle-reminder-<obs_id>-<bucket>`). Each later bucket doubles the base (`base * 2^bucket`; doublings capped at 6 and ceiling at 1 h, though an explicit base above 1 h is honored as the floor); the bucket is read back from queued reminder commands so restarts compute the same schedule with no in-memory state. `0` disables cleanly; invalid values keep 300 s. Suppresses itself while supervisor is busy, backlog is clean, or items reach terminal state / durable `follow_up`. |
+
+### 7. Gemini CLI driver (issue #383)
+
+<a id="gemini-cli-driver-issue-383"></a>
+
+The native `gemini` driver (`crates/spawn-core/src/driver_gemini.rs`, registered as the fourth driver in `crates/spawn-core/src/driver.rs`) adapts Google's Gemini CLI to the same 3-hook `AgentDriver` seam as Claude Code, agy and Codex. It is selected by `engine: "gemini"` on a start command (the `CommandAction::Start` engine allowlist is the driver registry) and enabled on a host with `SPAWN_ENGINES` naming it.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SPAWN_ENGINES` | `claude` | Comma-separated engine list; add `gemini` to enable the driver (`SPAWN_ENGINES=claude,gemini`). |
+| `SPAWN_GEMINI_PROGRAM` | `gemini` | The Gemini CLI executable the Bridge launches. |
+| `SPAWN_GEMINI_HOME` | `$HOME/.gemini` | The Gemini global directory (upstream `Storage::getGlobalGeminiDir`; Gemini has no `GEMINI_HOME` override). Holds `settings.json`, `oauth_creds.json` and the `tmp/<project>/chats/` session tree. |
+| `SPAWN_GEMINI_MODEL` | unset | The engine's own model label passed as `gemini --model <label>` (a start's `model_label` overrides it). Without one, Gemini uses its own default model. |
+
+Launch arguments are `gemini [--resume <session-uuid>] [--model <label>] --approval-mode yolo --skip-trust`: the fixed flags skip Gemini's own tool-approval and workspace-trust gates for the session, because Spawn's filesystem view is the security boundary — the driver declares `Guard::Sandbox` and, like agy/Codex, runs only inside the host `bwrap` view (or is refused `engine_unavailable` when `SPAWN_ENGINE_VIEW=required`, the default, and no view exists; `SPAWN_ENGINE_VIEW=off` runs it on the host as is). Only a non-secret environment allowlist (`HOME`, `PATH`, `TERM`, `LANG`, `LC_ALL`, `NO_COLOR`, `TMPDIR`) is forwarded through the driver's filter; `GEMINI_API_KEY`/`GOOGLE_API_KEY` and OAuth material are never passed by the driver and stay in the configured Gemini home behind the view.
+
+Session binding is `Reported`: Gemini chooses the session UUID (the `init` stream event and the chat metadata record name it; plain `Session id:` / `gemini --resume <id>` lines are also read), and transcripts are the append-only JSONL chat logs under `<SPAWN_GEMINI_HOME>/tmp/<project>/chats/` (`session-<timestamp>-<first-8-of-uuid>.jsonl` for main sessions, `<uuid>.jsonl` for subagents). `gemini_line` parses both the `--output-format stream-json` event vocabulary (`init/message/tool_use/tool_result/error/result`) and the chat `MessageRecord`/`$patch` records into canonical `Normalized` events, reusing shared redaction, bounded-summary, marker and UTC helpers; upstream tool names are canonicalized (`run_shell_command`→`Bash`, `replace`→`Edit`, `glob`→`Glob`, `google_web_search`→`WebSearch`).
+
+The declarative `GEMINI_DIALOG_RULES` (`folder_trust`, `tool_confirmation`, `permission_prompt`, `loop_detection`) and `GEMINI_HARD_BLOCK_RULES` (login/expiry/rate/quota/update needles including `gemini_api_key`, `api_key_invalid`, `invalid_grant`, `resource has been exhausted`) are fail-closed: every unverified dialog escalates to a person, and the screen classifier recognizes real TUI states while returning `Unknown` for anything it cannot read. Offline contract tests live in `crates/spawn-core/tests/gemini_driver.rs`.
+
+---
+
+## Part II · Upgrading a Running Spawn
+
+Which Spawn components replace hot without interrupting live engines, which require stopping executions, and how releases roll out and roll back safely.
+
+### Processes
+
+| Process | Started by | Lifetime | In-memory state |
+| --- | --- | --- | --- |
+| Engine | `spawn run` in `spawn-hc` terminal | 1 execution | Native session context |
+| Terminal host | `spawn-hc serve` (`spawn-hc.service`) | Host (survives `spawn-loop` restarts; `KillMode=process` + holder adoption) | Open PTYs |
+| Runner | Bridge `launch` | Engine parent; writes exit file | None |
+| Bridge / Observer | `spawn tick` / `spawn loop` | Tick / loop | Rebuilt from `spawn_events` |
+| Dispatcher / Liveness / Integrator | `spawn loop` / `spawn integrate` | Process | None (idempotent log state) |
+| UI server / Model relay | `spawn serve` (or `spawn-core` + `spawn-node-edge`) / `spawn-model-relay` | Process | None (SSE resumes via `Last-Event-ID`; relay restart drops in-flight streams) |
+
+### Hot: replace and restart
+
+- **Bridge, Observer, Dispatcher, Liveness**: `recover()` replays `spawn_events` and reattaches live `spawn-hc` executions; idempotency keys prevent duplicate commands.
+- **Integrator**: stateless over control stream; verdicts record before git push.
+- **UI server**: stateless (`spawn_human_*` idempotent; SSE reconnects via `Last-Event-ID`).
+- **Model relay**: install `scripts/model-relay.py` and `systemctl --user restart spawn-model-relay` (cuts in-flight streams, retried by Claude; `default` falls back while down, `cheap` retries). Changing `SPAWN_{MODEL_RELAY,CHEAP_MODEL,SMALL_MODEL}` needs a `spawn-loop` restart for subsequent starts.
+
+### Cold: needs the execution to end
+
+- **Engine, runner, and engine models**: binary/parent/model slots are fixed per execution; new engine binary or model profile requires stop + `CommandAction::Resume` (preserves transcript, drops in-flight turn).
+
+### Version-coupled boundaries
+
+1. **`EventKind` forward tolerance (`row.rs` `decode_event_kind`)**: closed enum on write; PG reader skips unknown syntactically valid dotted ASCII names (`[a-z0-9_]+(\.[a-z0-9_]+)+`, incl. `RETIRED_EVENTS`) once with warning (`Ok(None)`), while failing closed (`StoreError::Corrupt`) on malformed rows or undecodable known variants. Unknown `source` skips with warning; additive fields use `serde(default)`. Forward-only: rolling back to pre-tolerance binaries or pre-`session.compacted` builds fails on newer events (see [Deploying](#deploying)).
+2. **Schema**: `migrate()` is additive (`create or replace`); `spawn loop` picks up changes on next connection. Never drop/rename live columns in-place.
+3. **SQL functions**: preserve ordering/guard contracts (`spawn_append` rejects concurrent `execution.started` → `StoreError::Rejected`).
+4. **Runner files**: `.spawn/exit-<execution>` path/format and `HerdrCoreHost` launch-file attribution (`spawn-launch-<terminal>-...`) must stay compatible.
+5. **Engine transcripts**: `claude_line` and `agy_line` (`transcript_full.jsonl`) skip unknown line types; renamed fields silently drop events.
+6. **Commands (`deny_unknown_fields`)**: `CommandAction` rejects unknown fields (`model`, `model_label`, `discard`); drain queued commands carrying new fields before rolling back to older Bridges (`select id from spawn_commands where state <> 'finished' and action ? 'model_label'`).
+7. **Hooks, prompt contract & native Claude TUI**: Spawn configures no Claude hooks; `.spawn/report.md` is plain text (hot for dispatcher, cold for in-flight turn). Claude launches use native TUI over `spawn-hc` (`--ax-screen-reader` dropped), while `screen.rs` preserves backward-compatible screen-reader markers for already-running panes.
+8. **Herdr (`spawn-hc`)**: `SPAWN_HERDR_MODE=core` (default; `legacy` retired/refused), `EXPECTED_GENERATION = 1`, host-side `herdr_witness`, surfaced on `GET /api/capabilities`. Incompatible generation upgrades require stopping executions. `NodeTerminalSummary.screen_preview` (`v0.1.31+`) is additive (`#[serde(default)]`) so pre-`v0.1.31` nodes continue connecting without screen previews.
+9. **`agy` versions**: `major.minor` outside `AGY_TESTED` (`driver.rs`) emits `agy_version_untested` without refusing starts.
+10. **Engine filesystem views (`BwrapView`/`ContainerView`)**: `SPAWN_ENGINE_VIEW=required` (default for `agy`; opt-in Claude via `SPAWN_CLAUDE_SANDBOX=1`), `container` (container-only fallback, never on bare host or missing `bwrap`), `off` (explicit opt-out). Host toolchain inheritance defaults to `SPAWN_SANDBOX_INHERIT_HOST=auto`. Resolved per launch.
+
+### Self-improvement guardrails
+
+- **Loop may improve by itself**: Integrator, dispatcher, Observer/judge thresholds, UI, and documentation.
+- **Candidate must not change**: `EventKind` variants (until every reader decodes them); destructive changes to `crates/spawn-postgres/sql/schema.sql`; replacing installed engine screen-reader markers (extending is safe).
+
+## Deploying
+
+### Single-Herdr migration (`tmux` removal)
+
+`tmux` is removed (PR #150); `SPAWN_TERMINAL_BACKEND=tmux` / `[terminal].backend = "tmux"` and `SPAWN_HERDR_MODE=legacy` fail closed. Before upgrading: strip legacy tmux/herdr-legacy settings, stop tmux executions, and install sibling `spawn-hc` (`SPAWN_HERDR_SHARDS=1..=64`).
+
+### Phase 2 opt-in UDS + Go front cutover (`SPAWN_DEPLOY_EDGE_MODE=go-uds`) & rollback
+
+`deploy/deploy.sh` defaults to `legacy` (see [deploy/systemd/README.md](../deploy/systemd/README.md#deploying)):
+
+1. **Preflight (read-only)**: `bash deploy/deploy.sh --check-phase2-cutover [<units-dir>]` verifies `spawn-node`, all 4 units (`spawn-core`, `spawn-node-{edge,gw,out}`), zero `spawn.env`/`*DATABASE_URL*` in Go units/drop-ins, and `LoadCredential` + `RestartPreventExitStatus=243 78` on `spawn-node-out`.
+2. **Cutover**: `SPAWN_DEPLOY_EDGE_MODE=go-uds bash deploy/deploy.sh <verdict|--main|--landed>` waits up to `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (`15`, `1..=300`) for `GET /ipc/v1/hello` on `${XDG_RUNTIME_DIR}/spawn/core.sock` before stopping legacy units (`spawn-serve`, `spawn-node-gateway`, `spawn-jev-relay` + sockets/paths); aborts fail-closed without stopping legacy if core fails. Verify with `systemctl --user status` and `scripts/keep/credential-health.sh`; disable legacy units for boot persistence.
+3. **Rollback**: `SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict|--main>` stops Phase 2 units (incl. `.path`/`.socket`) before restarting legacy units (avoids `:8787`/`:18096` collisions; `phase2-rollback.pending` tracks retries). Manual fast rollback:
+   ```sh
+   systemctl --user stop spawn-node-edge spawn-node-edge.path spawn-node-gw spawn-node-out spawn-core spawn-core.socket
+   systemctl --user restart spawn-loop spawn-integrate spawn-serve spawn-node-gateway spawn-jev-relay.path spawn-jev-relay
+   ```
+
+### Pure-D6 workspace backend (`SPAWN_WORKSPACE_BACKEND=d6`)
+
+- **Default & only backend**: `d6` (unset/empty). Claims `.spawn-workspace-backend` (`d6`), initializes `.d6/cas`, binds `.gc-fence`. Optional overrides: `SPAWN_D6_CAS_DIR`, `SPAWN_D6_TMPFS_ROOT`, `SPAWN_D6_TMPFS_BUDGET_MB=2048` (full format and L1 `tmpfs` policy in [`docs/storage.md#d6-cas-v1`](./storage.md#d6-cas-v1)).
+- **Fail-closed rejections**: retired backend names/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`), unmarked legacy `.cow/`/`.overlay/`/`.d6-shadow/` or per-agent `.git` dirs, and removed `spawn.toml` keys (`[storage].cas_dedup`, `[storage.d6].strict_fail_closed`). Legacy env vars `SPAWN_D6_STRICT_FAIL_CLOSED` and `SPAWN_CAS_DEDUP` are ignored.
+- **Migration paths** (see [storage.md#d6-cas-v1](./storage.md#d6-cas-v1)):
+  1. *Fresh root (recommended)*: point `SPAWN_WORKSPACE_ROOT` at a clean dir (preserving `.sources/` and `.transcripts/` only), start `spawn`, verify with `spawn storage {reconcile,gc,verify-bundle} --json`.
+  2. *Two-step historical bridge (`5fc1aeaa`)*: run `spawn storage cutover --to d6` then `--verify` on `5fc1aeaa`, manually remove leftover legacy dirs (`.d6-shadow/`, `.cow/`, `.overlay/`, per-agent `.git`), then upgrade to Pure-D6 and verify.
+- **Standard deploy (`deploy/deploy.sh <verdict>`)**: verifies accepted gate verdict for `HEAD` over `main`, runs `pg_dump`, builds release, swaps `spawn` (`spawn.prev` kept), stops `spawn-integrate`, migrates schema, advances `main` (optional non-forced `SPAWN_DEPLOY_MIRROR` push, credential-free URL), and restarts services.
+- **Roll-forward-only notes**: `session.compacted` (`EventKind::SessionCompacted`) breaks pre-PR-3 / pre-tolerance binaries on first compaction — upgrade all log readers first and roll forward. Rolling back from unit-isolated gates requires stopping `spawn-gate-*` and clearing `$SPAWN_WORKSPACE_ROOT/judgings/` with `spawn-integrate` stopped.
+
+## AI-era smooth self-upgrade (`deploy/self-upgrade.sh` & external watchdog)
+
+Promotes immutable releases (`$SPAWN_RSI_DIR/releases/<tag>/` with `SHA256SUMS` + binaries + `web/dist/` or `web.tar.gz`):
+
+1. **Fail-closed verification**: `self-upgrade.sh --role <control-plane|worker-node> --version <tag>` takes `self-upgrade.lock` (FD closed before spawning), verifies complete `SHA256SUMS` coverage (rejects traversal, escaping symlinks, unlisted files, setuid/setgid, bad `web.tar.gz` members), extracts web safely to `web-extracted/<tag>`, snapshots legacy non-symlink layouts to `releases/pre-upgrade-<ts>/`, targets only currently active units (`--job-mode=ignore-requirements` so owner-stopped units stay down; zero active fails unless `--allow-no-active-units`), and redacts all URLs/tokens/secrets from logs and state files.
+2. **DB-blind canary (`--role worker-node --db-blind`)**: fails closed if any target unit's `ExecStartPre` invokes `init-db`; upgrade stateless edge/worker nodes first.
+3. **Control-plane (`--role control-plane`)**: runs pre-backup hook, flips `current`/`previous`/`bin`/`web` symlinks atomically (`mv -Tf`), runs `spawn init-db`, restarts `spawn-node-gateway` + `spawn-serve`, probes unit health (`NRestarts == 0`) & HTTP readiness, and rolls back automatically on failure (exit `3`).
+4. **Fleet-loop worker (`--role worker-node`)**: drains `spawn-integrate --drain` before switching (never kills `spawn-hc` PTYs; `spawn-loop` runs `init-db`), enforces `--worker-settle-secs` (`5` s) stability window.
+5. **External watchdog (`deploy/upgrade-watchdog.sh`)**: installed outside `current/` in `~/.local/share/spawn-rsi/ops/` with `spawn-upgrade-watchdog.{service,timer}` (never invokes `bin/spawn`). Within `watch_window_until`, polls every 30 s: transitions to `superseded` if another deploy replaced symlinks; ignores cleanly owner-stopped units (`inactive`/`dead`/`success`); after `--failure-threshold` (`3`) failures rolls back `current -> previous` and sets `status = "rolled_back"`. Rollback stops `.socket`/`.path` units atomically alongside services and tracks role-scoped states (`stopping`/`stopped`/`restarted`) in `$SPAWN_RSI_DIR/rollback-stopped-units` so retries recover rollback-stopped units while respecting clean owner stops.
+
+### Activation gate, `update_id` and self-hosted runs (#623)
+
+- **`update_id`**: each run writes `update_id` (`--update-id` or `upd-<utc>-<rand>`) across `upgrade-state.json` and `upgrade-audit.jsonl` (`upgrading` → `trial_prepared` → `active` / `rolled_back` / `rollback_failed`); surfaced once on Home via `GET /api/home` `upgrade.last` ([api](./api.md)).
+- **Impact summary & self-hosted handoff**: prints `impact:` before switching; if invoked inside a unit it would restart (checked via `/proc/self/cgroup`), re-execs via `systemd-run --user --collect --wait --unit spawn-self-upgrade-<update_id>` logging to `<rsi>/upgrade-logs/<update_id>.log`.
+- **Version skew & slow-link guard (`#606`)**: Home evaluates UI vs control-plane `SPAWN_BUILD_SHA` and worker-node `rollout` verdicts separately (`web/src/versionSkew.ts`). Rollout downloads stream to disk (`curl -o`) with `--speed-limit 32768 --speed-time 60` matching gateway `body_min_rate`.
+
+### Expand-Contract forward and backward compatibility (`N-1 <-> N`)
+
+Adjacent releases (`N-1 <-> N`) must follow Expand-Contract (see [Version-coupled boundaries](#version-coupled-boundaries)):
+- **Expand (`N` understands `N-1`)**: additive nullable/defaulted SQL columns, `#[serde(default)]` JSON fields, ignored/capability-gated HTTP/IPC fields, mutually tolerated `EventKind` variants during the watch window.
+- **Contract (`N+1+`)**: drop columns, tighten constraints, or remove legacy paths only after `N` is established fleet-wide past the rollback window.

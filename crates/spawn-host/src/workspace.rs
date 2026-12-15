@@ -162,7 +162,7 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
                 Ok(b) => Ok(Some(b)),
                 Err(BackendNameError::Retired(r)) => Err(invalid_data(format!(
                     "{} names retired workspace backend {r:?} \
-                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/ops.md)",
                     marker.display()
                 ))),
                 Err(BackendNameError::Unsupported(u)) => Err(invalid_data(format!(
@@ -187,7 +187,7 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
             if let Some((_, retired)) = RETIRED_BACKEND_DIRS.iter().find(|(d, _)| *d == s) {
                 return Err(invalid_data(format!(
                     "workspace root {} contains retired {retired} backend directory {} \
-                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+                     (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/ops.md)",
                     root.display(),
                     entry.path().display()
                 )));
@@ -210,7 +210,7 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
     } else if let Some(entry_path) = legacy_ws {
         Err(invalid_data(format!(
             "workspace root {} contains non-D6 workspace directory {} without .d6/ \
-             (refusing unmarked legacy root; use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+             (refusing unmarked legacy root; use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/ops.md)",
             root.display(),
             entry_path.display()
         )))

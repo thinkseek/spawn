@@ -591,7 +591,7 @@ The page compares `server_build_sha` against its own browser bundle
 (`thinkseek/spawn`), while worker nodes (`thinkseek/spawn-node`) are checked
 via their `rollout` verdict (when a `spawn_node_release` is active) or
 fleet-wide build divergence (`web/src/versionSkew.ts`) and tells a skew, a
-commit or a rollback once per event ([upgrading](upgrading.md)).
+commit or a rollback once per event ([ops](ops.md)).
 
 Invariants the server keeps: `agents.running + idle + waiting_human +
 unreachable == total` (every agent that has not ended, in the one bucket
@@ -747,3 +747,81 @@ when `may_reassign`, and otherwise says why in plain words.
 - **`spawn context show|export-chain|verify-chain|plan-waves|verify-dag|preflight`** (PR #535): Inspects context records and exports/verifies causal acceptance chains and DAG wave plans.
 - **`spawn node release <tag> [--dir <path>] [--build-sha <sha>]` / `off`** (PR #464): Stages signed node binaries and arms/disarms the fleet-wide one-at-a-time heartbeat auto-upgrade offer.
 - **`spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]`** (PR #614; source [`coord_cli/split.rs`](../crates/spawn-cli/src/coord_cli/split.rs)): Splits an open contracted parent into a monotonic atomic fork of `1..=4` revision-1 children from a strict JSON split file (`deny_unknown_fields`; each child declares `goal`, a non-empty `acceptance`, and a positive `budget`, with leases contained in the parent's leases and pairwise disjoint across siblings, while inheriting every parent invariant). One Postgres transaction cancels the parent, inserts the children with `split_from` bound to the parent contract digest (the sum of child budgets is at most the parent budget and fission depth is capped at `MAX_FISSION_DEPTH = 2`), and persists the `SplitEdge` provenance (`parent_contract`, `parent_depth`, `parent_budget`, `children` digests, `child_budgets`) in the immutable `coord_splits` table, the split graph verified by `spawn context verify-chain`. That chain evidence feeds the closed five-variant `single_truth` ADT attached to every feature row of `GET /api/features` ([`feature_map/chain_proof.rs`](../crates/spawn-cli/src/serve/feature_map/chain_proof.rs)): an internally tagged enum (`"kind"`, `snake_case`, `deny_unknown_fields`) with exactly the variants `undefined` (the registry feature has no `verification` proposition), `unproven` (defined but without a cryptographic proof, or with unverified children/dependencies), `verified` (the candidate commit and all children/dependencies pass `verify_chain`), `live` (the verified commit matches the live deploy anchor), and `unverified_live_drift` (a legacy `live` claim with no chain proof); the mission `graph` also carries `single_truth_counts` over all five kinds and `single_truth_root_proof_hash`.
+
+---
+
+<a id="local-ipc-v1"></a>
+
+## Local IPC Protocol Contract (`spawn-ipc-v1`, Option B2)
+
+> **Status**: Frozen Wire Contract, Live Split Deployment (Master Issue [#113](https://github.com/thinkseek/spawn/issues/113) Decision D3, Option B2 — deployed via `spawn-core.service`, `spawn-node-edge.service`, `spawn-node-gw.service`, and `spawn-node-out.service`).
+> **Golden Fixtures**: [`crates/spawn-core/testdata/spawn-ipc-v1/`](../crates/spawn-core/testdata/spawn-ipc-v1/). Every `/api/*` route's response schema and status semantics remain owned by the HTTP tables above and Rust `serve`.
+
+### 1. Transport, Socket Lifecycle & Authentication
+
+HTTP/1.1 over UNIX domain stream socket (`AF_UNIX`, `SOCK_STREAM`) at `$XDG_RUNTIME_DIR/spawn/core.sock` (dir `0700`; **never TCP**):
+
+- **Atomic Bind (`serve/ipc/mod.rs::bind_uds`)**: acquire exclusive `.lock` `flock`, bind temp socket, chmod `0600`, publish via `link(2)` (`EEXIST` fails closed), unlink temp name.
+- **Mutual UID Auth (No Bearer Token)**: Go dialer `Lstat`s `core.sock` (rejects symlink, non-socket, foreign UID, `mode & 0o077 != 0`); Rust checks `SO_PEERCRED` (`peer_uid == geteuid()`).
+- **No `ActorContext`**: DB principal comes strictly from the static Route → PG Role matrix (§4 below).
+- **Split Systemd Discipline**: `spawn-core.service` derives `spawn_reader`/`spawn_human`/`spawn_node_gateway` URLs and drops owner `SPAWN_DATABASE_URL`; `spawn-node-edge.service` and `spawn-node-gw.service` front HTTP/SSE/node gateway; `spawn-node-out.service` serves `POST /out/v1/jev/call` over `out.sock` (`0600`, `LoadCredential=typesafe.api-key`, validated by `spawn-jev::validate_out_sock`). Go units never load `spawn.env` or `*DATABASE_URL*` (`scripts/keep/credential-health.sh::go_unit_pg_isolation`).
+
+### 2. Framing, Connection Pools & Hard Size Caps
+
+| Rule | Value | Refusal Status |
+| --- | --- | --- |
+| Protocol | HTTP/1.1 over UDS | `400 bad_request` |
+| Transfer encoding on requests | **Forbidden** (`Content-Length` mandatory on all non-empty bodies and all non-GET requests) | `411 length_required` |
+| Max request body size | **`4 MiB` (`4_194_304` bytes)** (`MAX_IPC_BODY_BYTES`) | `413 payload_too_large` |
+| Max NDJSON line size (`/ipc/v1/events`) | **`4 MiB` (`4_194_304` bytes)** (reuses `MAX_IPC_BODY_BYTES` in `serve/ipc/http.rs` & `serve/ipc/events.rs`; golden fixture key `max_ndjson_line_bytes: 4194304`) | Close stream with `resync` / `slow_consumer` |
+| `Idempotency-Key` header | **Mandatory on every non-GET request** (`1..=256` bytes, no control characters; must equal JSON `key` when both are sent) | `400 bad_request` |
+| Go UDS `IdleConnTimeout` | **`30s`** (strictly less than Rust server idle timeout **`60s`** to avoid half-closed keep-alive races) | — |
+| Rust UDS stream write timeout | **`10s`** (`WRITE_TIMEOUT`) + bounded `SyncSender` channel | Drop slow consumer (`slow_consumer`) |
+
+#### Admission Pool Sizes (`crates/spawn-cli/src/serve/ipc/mod.rs`)
+
+| Pool | Default Slots | Used By |
+| --- | --- | --- |
+| `reads` | **`6`** | All 37 canonical `GET /api/*` routes, out-of-table `GET\|HEAD` read routes (`/api/features/truth`, `/api/episodes`, `/api/hardware`), `GET /api/agents/<addr>/queue`, and `GET /ipc/v1/hello` (`spawn_reader`) |
+| `writes` | **`2`** | All 15 canonical `POST /api/*` routes plus agent queue mutations (`/api/agents/<addr>/queue*`) and `POST /api/agents/<addr>/events/sync` (`spawn_human` backs the 11 SQL writes + queue storage; PG role `none` backs the two feature-map routes, side-chat, and node guardian ensure bridge) |
+| `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the 6 ledger bridges; `none` for `/ipc/v1/node/cas`) |
+| `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
+
+`SPAWN_SERVE_{READS,WRITES,NODE,EVENTS}_POOL` override defaults (`>= 1`, fail closed). With 6 `SPAWN_NODE_GATEWAY_WORKERS`, total PG connections stay `<= 22` ([ops.md](./ops.md)).
+
+### 3. Canonical IPC Endpoints
+
+- **`GET /ipc/v1/hello`**: `{"proto":"spawn-ipc-v1","build":"<ver|rev>","schema":1,"epoch":"<boot>","latest_id":12345}`.
+- **`GET|POST /api/*`**: Exact byte passthrough via Go `httputil.ReverseProxy` over UDS (37 GET + 15 POST canonical patterns, 3 out-of-table `GET|HEAD` routes, 14 legacy aliases, and the `/api/agents*` / queue family with 16 KiB body cap and `ipc_agent_principal` RBAC).
+- **`POST /ipc/v1/node/*`** (7 typed bridges requiring `Idempotency-Key` and `Content-Length <= 4 MiB`, with stricter `256 KiB` `Limit::AgentEvents` on `agent-events`; large artifacts stream directly from host CAS/results dirs without crossing `core.sock`):
+
+| Endpoint | Request Body | Purpose / PG Procedure |
+| --- | --- | --- |
+| `/ipc/v1/node/key` | `{"node_id": "<64 hex>"}` | Cached/ledger node public-key lookup (`spawn_reader` / `spawn_node_gateway`) |
+| `/ipc/v1/node/enroll` | `{"token_sha256_hex", "pubkey_b64", "boot_id", "spec_sha256", "spec"}` | `spawn_node_gw_enroll` |
+| `/ipc/v1/node/beat` | `{"node_id", "boot_id", "seq", "beat"}` | `spawn_node_gw_beat` (heartbeat, lease fencing, up to 2 grants) |
+| `/ipc/v1/node/spec` | `{"node_id", "boot_id", "spec_sha256", "spec"}` | `spawn_node_gw_spec` |
+| `/ipc/v1/node/result` | `{"node_id", "job_id", "lease_epoch", "result"}` | `spawn_node_gw_result` |
+| `/ipc/v1/node/agent-events` | `{"node_id", "boot_id", "terminal", "events"}` | `spawn_node_gw_agent_events` (`<node_name>/<terminal>` authoritative prefix) |
+| `/ipc/v1/node/cas` | `{"action": "register" \| "pin" \| "stat", "digest": "sha256:<64 hex>", "namespace": "artifacts", ...}` | Host-side CAS metadata/pin registration under `spawn-cas` `pins/.lock` |
+
+- **`GET /ipc/v1/events?after=<id>|tail=<n>`**: Long-lived NDJSON upstream stream (`<= 4 MiB`/line) feeding Go `front` edge SSE fan-out (`>= 4096`-entry ring buffer). Frames: `ready`, `event` (identical shape to `/api/events`), `resync` (`behind|cursor_ahead|stream_reset|slow_consumer`), and `hb` (every `5s`). Cursors carry `(id, recorded_at_ms)`; aborted PG txns skip `id` without triggering `resync`.
+
+### 4. Static Route → PostgreSQL Role → Pool Matrix
+
+Locked by `crates/spawn-cli/src/serve.rs::ipc_route_table_covers_every_canonical_route` and `crates/spawn-core/tests/spawn_ipc_v1.rs` against `crates/spawn-core/testdata/spawn-ipc-v1/routes.json`. Neither `owner` nor `spawn_supervisor` is ever valid in `routes.json`.
+
+| Pool (`Slots`) | Method | Route Pattern(s) | PG Role | `Idempotency-Key` |
+| --- | --- | --- | --- | --- |
+| `reads` (`6`) | `GET` | `/ipc/v1/hello` | `spawn_reader` | Not required |
+| `reads` (`6`) | `GET` | All 37 canonical `GET /api/*` routes (`ROUTES`, incl. `/api/home`, `/api/subscriptions`, `/api/automations`, `/api/tasks/<n>/checkpoints`) | `spawn_reader` | Not required |
+| `reads` (`6`) | `GET` \| `HEAD` | `/api/features/truth`, `/api/episodes`, `/api/hardware` (out-of-table contract) | `spawn_reader` | Not required (`405 Allow: GET` otherwise) |
+| handler path | `GET` \| `HEAD` | `/api/agents`, `/api/agents/<addr>/snapshot`, `/api/agents/<addr>/events` (`HerdrGlobalClient` / `gateway_bridge`; no PG-pool slot) | – (no PG login) | Not required |
+| `events` (`2`) | `GET` | `/ipc/v1/events` | `spawn_reader` | Not required |
+| `writes` (`2`) | `POST` | `/api/sessions/<id>/input`, `.../key`, `.../restart`, `.../reassign`, `/api/missions/<id>/{resume,pause}`, `/api/master/message`, `/api/approvals/<session_id>/act`, `/api/attention/triage`, `/api/tasks/<n>/checkpoints/action`, `/api/automations/act` | `spawn_human` | **Mandatory** |
+| `writes` (`2`) | `POST` | `/api/sessions/<id>/side-chat`, `/api/features/scan`, `/api/features/associate`, `/api/nodes/<name>/guardian/ensure` | `none` | **Mandatory** |
+| handler path | `POST` | `/api/agents/<addr>/action` (`HerdrGlobalClient` / `gateway_bridge`; no PG pool) | handler principal (`ipc_agent_principal`) | **Mandatory** (framing rule) |
+| `writes` (`2`) | `POST` | `/api/agents/<addr>/events/sync` | `spawn_human` | **Mandatory** (framing rule) |
+| `reads` (`6`) / `writes` (`2`) | `GET` \| `HEAD` \| `POST` \| `PATCH` \| `DELETE` | `/api/agents/<addr>/queue` (incl. `…/queue/drain`) and `…/queue/<item>` (`reorder`/`promote`/`requeue`) | `spawn_reader` (GET) / `spawn_human` (mutations) | **Mandatory** on every non-GET/HEAD |
+| `node` (`6`) | `POST` | `/ipc/v1/node/{key,enroll,beat,spec,result,agent-events}` | `spawn_node_gateway` | **Mandatory** |
+| `node` (`6`) | `POST` | `/ipc/v1/node/cas` | `none` | **Mandatory** |

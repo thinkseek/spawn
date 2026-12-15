@@ -57,7 +57,7 @@ for f in "${CHANGED[@]}"; do
   case "$f" in docs/feature-map/*) NEED_FEATURES=1 ;; esac
   case "$f" in docs/*|AGENTS.md|README*.md|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
   case "$f" in crates/*) NEED_STATIC_GUARDS=1 ;; esac
-  case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/spawn-ipc-v1.md) NEED_CLI_USAGE=1 ;; esac
+  case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/api.md) NEED_CLI_USAGE=1 ;; esac
   case "$f" in scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;; esac
   if [[ "$f" == crates/*/* ]]; then
     crate=${f#crates/}; crate=${crate%%/*}

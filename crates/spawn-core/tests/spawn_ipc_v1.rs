@@ -1,4 +1,4 @@
-//! Contract validation for `docs/spawn-ipc-v1.md` and `testdata/spawn-ipc-v1/`.
+//! Contract validation for `docs/api.md#local-ipc-v1` (`spawn-ipc-v1`) and `testdata/spawn-ipc-v1/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

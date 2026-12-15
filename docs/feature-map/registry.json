@@ -448,7 +448,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/upgrading.md"
+          "docs/ops.md"
         ],
         "discussions": []
       }
@@ -628,7 +628,7 @@
         "docs/assets/spawn-architecture.png",
         "docs/assets/spawn-banner-dark.png",
         "docs/assets/spawn-banner-light.png",
-        "docs/config.md"
+        "docs/ops.md"
       ],
       "relations": [
         {
@@ -798,7 +798,7 @@
         "deploy/systemd/spawn-loop-bridge.service",
         "deploy/systemd/spawn-loop-control-plane.service",
         "deploy/systemd/spawn-loop.service",
-        "docs/spawn-ipc-v1.md",
+        "docs/api.md",
         "rsi/backlog/015.json",
         "rsi/backlog/023.json",
         "rsi/backlog/025.json",
@@ -1646,7 +1646,7 @@
         "crates/spawn-host/src/workspace.rs",
         "crates/spawn-host/tests/d6_border.rs",
         "crates/spawn-host/tests/d6_workspace.rs",
-        "docs/d6-cas-v1.md"
+        "docs/storage.md"
       ],
       "relations": [
         {
@@ -1676,7 +1676,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/d6-cas-v1.md"
+          "docs/storage.md"
         ],
         "discussions": []
       },
@@ -3407,7 +3407,7 @@
         "deploy/test-self-upgrade.sh",
         "deploy/test-sync-units.sh",
         "deploy/upgrade-watchdog.sh",
-        "docs/upgrading.md",
+        "docs/ops.md",
         "rsi/backlog/149.json",
         "rsi/backlog/186.json",
         "rsi/scenarios/186.sh",
@@ -3459,7 +3459,7 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/upgrading.md"
+          "docs/ops.md"
         ],
         "discussions": []
       },

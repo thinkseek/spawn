@@ -11,9 +11,9 @@ the deployed controller tree.
 | `spawn-integrate` | `spawn integrate`: lands gated missions via controller `scripts/rsi/gate.sh` and assigns objective tasks | `Restart=always`; per-mission halts clear via `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI/API (`spawn_reader` reads; `spawn_human` canonical POSTs; [docs/api.md](../../docs/api.md)); off-loopback requires `SPAWN_SERVE_TOKEN` | `Restart=always` |
 | `spawn-jev-relay` (`.path`, `-reload.service`) | `scripts/jev-relay.py` on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
-| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([config.md](../../docs/config.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
+| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([ops.md](../../docs/ops.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
 | `spawn-node-gateway` | Signed node ledger front on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`; [node-protocol-v1.md](../../docs/node-protocol-v1.md)) using restricted `spawn_node_gateway` login in `~/.config/spawn/node-gateway.env` (`0600`) | `Restart=always` |
-| `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([spawn-ipc-v1.md](../../docs/spawn-ipc-v1.md)), zero TCP exposure | `Restart=always` |
+| `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([api.md#local-ipc-v1](../../docs/api.md#local-ipc-v1)), zero TCP exposure | `Restart=always` |
 | `spawn-node-edge` (`.path`) | Phase 2 (`go-uds`): `spawn-node front --serve edge` HTTP/SSE/PWA front (zero `spawn.env`/`*DATABASE_URL*`; Keep `spawn-serve.token` ready) | `RestartPreventExitStatus=243 78` once cut over |
 | `spawn-node-gw` | Phase 2 (`go-uds`): `spawn-node front --serve node` signed gateway front (zero PG env) | `Restart=always` |
 | `spawn-node-out` | Phase 2 (`go-uds`): `spawn-node front --serve outbound` Jev relay with Keep `typesafe.api-key` (zero PG env) | `RestartPreventExitStatus=243 78` |
@@ -144,7 +144,7 @@ disabling the outgoing mode's units so reboots do not collide on `:8787`/`:18096
 
 ### Smooth self-upgrade and external watchdog
 
-Install standalone `ops/` scripts outside `current/` ([docs/upgrading.md](../../docs/upgrading.md)):
+Install standalone `ops/` scripts outside `current/` ([docs/ops.md](../../docs/ops.md)):
 
 ```sh
 install -d -m 755 ~/.local/share/spawn-rsi/ops
@@ -228,7 +228,7 @@ without stopping `spawn-integrate`, run the gate, then run `deploy/deploy.sh <ve
 init-db`, swaps `spawn`/`web` (keeping `.prev`), switches the controller, advances `missions/spawn.git` `main` + `spawn
 mission moved` (tracking via `deploy.pending`), releases the hold, and optionally pushes to `SPAWN_DEPLOY_MIRROR`
 (credential-free URLs only). Rollback requires matching controller switch
-([docs/upgrading.md](../../docs/upgrading.md#deploying)).
+([docs/ops.md](../../docs/ops.md#deploying)).
 
 ### Phase 2 opt-in cutover and rollback
 
