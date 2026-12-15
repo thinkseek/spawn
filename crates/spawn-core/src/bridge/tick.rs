@@ -14,6 +14,12 @@ use crate::event::EventRecord;
 use crate::id::{ExecutionId, TerminalName};
 use crate::port::{READ_BATCH, Runner, ShardCoveragePolicy, StoreError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmptyCheckPolicy {
+    Record {},
+    SkipIfEmpty {},
+}
+
 impl Bridge {
     /// Handle queued commands and advance running executions: the whole
     pub fn tick(&mut self) -> Result<TickReport, StoreError> {
@@ -200,10 +206,19 @@ impl Bridge {
         running
     }
 
-    fn record_engine_check(
+    pub(super) fn record_engine_check(
         &mut self,
         runners: Option<&HashMap<TerminalName, Runner>>,
         report: &mut TickReport,
+    ) -> Result<(), StoreError> {
+        self.record_engine_check_with(runners, report, EmptyCheckPolicy::Record {})
+    }
+
+    pub(super) fn record_engine_check_with(
+        &mut self,
+        runners: Option<&HashMap<TerminalName, Runner>>,
+        report: &mut TickReport,
+        empty_policy: EmptyCheckPolicy,
     ) -> Result<(), StoreError> {
         if self.ownership.is_none() {
             return Ok(());
@@ -213,6 +228,9 @@ impl Bridge {
             report
                 .warnings
                 .push("a runner lookup failed this pass; no engine check is recorded".to_string());
+            return Ok(());
+        }
+        if matches!(empty_policy, EmptyCheckPolicy::SkipIfEmpty {}) && running.is_empty() {
             return Ok(());
         }
         let now = self.clock.now().0;

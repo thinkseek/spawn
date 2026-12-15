@@ -253,3 +253,56 @@ fn home_projects_authority_across_drivers_and_marks_expired_remote_vouch_unreach
         .expect("expired");
     assert_eq!(expired["bucket"], json!("unreachable"));
 }
+
+#[test]
+fn host_resources_prefers_real_disk_over_healthy_tmpdir_but_surfaces_low_tmpdir() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let place = |label: &str, free: u64, total: u64, warn: u64| {
+        json!({
+            "label": label,
+            "free_bytes": free,
+            "total_bytes": total,
+            "warn_bytes": warn,
+            "floor_bytes": warn / 2,
+        })
+    };
+
+    // Healthy 1.9 GiB tmpfs tmpdir + healthy 36 GiB root/workspace -> picks tightest real disk.
+    let mut input = inputs(json!([]));
+    input.disk = json!([
+        place("tmpdir", 1_900_000_000, 1_900_000_000, 475_000_000),
+        place("root", 40 * GIB, 49 * GIB, 10 * GIB),
+        place("workspace", 36 * GIB, 49 * GIB, 10 * GIB),
+    ]);
+    let healthy_disk = build(&input).system_status.host_resources.disk.unwrap();
+    assert_eq!(healthy_disk.label, "workspace");
+    assert_eq!(healthy_disk.available_bytes, 36 * GIB);
+    assert!(!healthy_disk.low);
+
+    // Genuinely low 0.2 GiB tmpdir + healthy 36 GiB root -> still surfaces low tmpdir!
+    input.disk = json!([
+        place("root", 36 * GIB, 49 * GIB, 10 * GIB),
+        place("tmpdir", 200_000_000, 1_900_000_000, 475_000_000),
+    ]);
+    let low_tmpdir = build(&input).system_status.host_resources.disk.unwrap();
+    assert_eq!(low_tmpdir.label, "tmpdir");
+    assert_eq!(low_tmpdir.available_bytes, 200_000_000);
+    assert!(low_tmpdir.low);
+
+    // When both tmpdir and root are low, picks the smallest available_bytes among low mounts.
+    input.disk = json!([
+        place("root", 1_000_000_000, 49 * GIB, 10 * GIB),
+        place("tmpdir", 200_000_000, 1_900_000_000, 475_000_000),
+    ]);
+    let both_low = build(&input).system_status.host_resources.disk.unwrap();
+    assert_eq!(both_low.label, "tmpdir");
+    assert_eq!(both_low.available_bytes, 200_000_000);
+    assert!(both_low.low);
+
+    // Only tmpdir present -> falls back cleanly to tmpdir.
+    input.disk = json!([place("tmpdir", 1_900_000_000, 1_900_000_000, 475_000_000)]);
+    let sole_tmpdir = build(&input).system_status.host_resources.disk.unwrap();
+    assert_eq!(sole_tmpdir.label, "tmpdir");
+    assert_eq!(sole_tmpdir.available_bytes, 1_900_000_000);
+    assert!(!sole_tmpdir.low);
+}

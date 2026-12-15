@@ -106,16 +106,13 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     let root_path = Path::new(&root);
     let settings = WorkspaceSettings::from_env(root_path)?;
     let default_store = settings.store_with_pg(Path::new(&repo), root_path, store.clone())?;
-    let missions = sources::MissionWorkspaces::new(
+    let missions = Arc::new(sources::MissionWorkspaces::new(
         &default_store,
         root_path,
         store.clone(),
         settings.factory(root_path),
-    );
-    if let Err(e) = missions.republish() {
-        eprintln!("sources: {e}; a push lost with the last process waits for its next");
-    }
-    let workspaces: Arc<dyn WorkspaceStore> = Arc::new(missions);
+    ));
+    let workspaces: Arc<dyn WorkspaceStore> = missions.clone();
     let mut host = crate::config::terminal_host()?;
     let mut config = bridge_config_for(true, root_path)?;
     let judge_url = resolve_judge_url(flags, env_value);
@@ -170,7 +167,11 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
             store.clone(),
         )));
     }
-    Runtime::recovered(bridge, observer, store)
+    let recovered = Runtime::recovered(bridge, observer, store)?;
+    if let Err(e) = missions.republish() {
+        eprintln!("sources: {e}; a push lost with the last process waits for its next");
+    }
+    Ok(recovered)
 }
 
 fn context_start_hook(
@@ -1866,7 +1867,6 @@ mod tests {
         )
         .unwrap();
         assert!(log.records.swap(0, std::sync::atomic::Ordering::SeqCst) >= 300);
-        rt.bridge.poll().unwrap();
 
         let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
         client
@@ -1894,6 +1894,12 @@ mod tests {
             (r.get(0), r.get(1))
         };
         let lost = holders(&mut client);
+        assert_eq!(
+            checked(&mut client),
+            (Some(lost[0]), true),
+            "Runtime::recovered must vouch recovered engines immediately before the first poll"
+        );
+        rt.bridge.poll().unwrap();
         assert_eq!(checked(&mut client), (Some(lost[0]), true));
         client
             .execute("select pg_terminate_backend($1)", &[&lost[0]])

@@ -440,6 +440,28 @@ fn outage_reason(alerts: Option<&Value>, rows: &[Value]) -> Option<HealthReason>
     (!alerts.is_empty()).then_some(HealthReason::OutageAlert { alerts })
 }
 
+const TMPDIR_LABEL: &str = "tmpdir";
+
+fn select_host_disk(disk: &Value) -> Option<DiskCapacity> {
+    places(disk)
+        .filter_map(|place| {
+            let free = bytes(place, "free_bytes")?;
+            Some(DiskCapacity {
+                label: str_or(place, "label"),
+                available_bytes: free,
+                total_bytes: bytes(place, "total_bytes").unwrap_or(0),
+                low: bytes(place, "warn_bytes").is_some_and(|warn| free < warn),
+            })
+        })
+        .min_by_key(|place| {
+            (
+                !place.low,
+                !place.low && place.label == TMPDIR_LABEL,
+                place.available_bytes,
+            )
+        })
+}
+
 fn host_resources(memory: &Value, disk: &Value) -> HostResources {
     let memory = match (
         bytes(memory, "available_bytes"),
@@ -452,18 +474,10 @@ fn host_resources(memory: &Value, disk: &Value) -> HostResources {
         }),
         _ => None,
     };
-    let disk = places(disk)
-        .filter_map(|place| {
-            let free = bytes(place, "free_bytes")?;
-            Some(DiskCapacity {
-                label: str_or(place, "label"),
-                available_bytes: free,
-                total_bytes: bytes(place, "total_bytes").unwrap_or(0),
-                low: bytes(place, "warn_bytes").is_some_and(|warn| free < warn),
-            })
-        })
-        .min_by_key(|place| place.available_bytes);
-    HostResources { memory, disk }
+    HostResources {
+        memory,
+        disk: select_host_disk(disk),
+    }
 }
 
 fn places(disk: &Value) -> impl Iterator<Item = &Value> {
