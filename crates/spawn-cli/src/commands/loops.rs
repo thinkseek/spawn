@@ -499,20 +499,11 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         eprintln!("spawn loop warning: {w}");
     }
     let root = workspace_root(flags).map(std::path::PathBuf::from);
-    if role.has_control_plane() {
-        match open_store() {
-            Ok(store) => match cost::backfill_unpriced(&store, &prices) {
-                Ok(Some(line)) => eprintln!("spawn loop: {line}"),
-                Ok(None) => {}
-                Err(e) => eprintln!("spawn loop warning: {e}"),
-            },
-            Err(e) => eprintln!("spawn loop warning: cost backfill skipped: {e}"),
-        }
-    }
+    let interval = loop_interval();
+    let host = LocalHost::open(flags, role)?;
     if role.has_local_bridge() {
         LocalHost::start_local_services(root.as_deref(), &prices)?;
     }
-    let interval = loop_interval();
     let housekeeping = role.has_control_plane().then(|| Housekeeping {
         storage: crate::storage::Sampler::new(root.as_deref()),
         storage_bytes: crate::storage_bytes::Sampler::default(),
@@ -521,11 +512,11 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         alerting,
         prices,
         workspace_root: root.clone(),
+        backfill: StartupBackfill::Pending {},
         cost: Step::new(),
         alerts: Step::new(),
         interval,
     });
-    let host = LocalHost::open(flags, role)?;
     let supervision = if supervised() {
         LoopSupervision::Supervised
     } else {
@@ -726,23 +717,55 @@ impl Fleet {
     }
 
     fn pass(&mut self) -> Result<(), String> {
+        self.run_pass().map(|_| ())
+    }
+
+    fn poll_bridge(
+        &mut self,
+        warnings: &mut Vec<String>,
+        notes: &mut Vec<String>,
+        errors: &mut Vec<String>,
+        laps: &mut Laps,
+    ) {
+        if self.sessions == Sessions::Open
+            && let Some(runtime) = self.host.runtime_mut()
+        {
+            match runtime.bridge.poll() {
+                Ok(report) => {
+                    warnings.extend(report.warnings);
+                    notes.extend(report.notes);
+                }
+                Err(error) => {
+                    self.sessions = self.sessions.after(&error);
+                    Fleet::fail(errors, "bridge", &error.to_string());
+                }
+            }
+            laps.lap("bridge.poll");
+        }
+    }
+
+    fn run_pass(&mut self) -> Result<Laps, String> {
         let now = now_ms();
         let mut laps = Laps::start();
         let (mut lines, mut warnings, mut notes, mut errors) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let watermarks = self.prepare_pass(&mut errors);
         laps.lap("open+watermark");
-        if let (Some(open), Some((wm, queue))) = (self.store.clone(), watermarks) {
-            if self.host.is_local() {
-                self.bridge_work(
-                    &open,
-                    (wm.dispatch_watermark, queue),
-                    now,
-                    (&mut warnings, &mut notes),
-                    &mut errors,
-                );
-                laps.lap("bridge.work");
-            }
+        let open = self.store.clone();
+        if let (Some(open), Some((wm, queue))) = (&open, watermarks)
+            && self.host.is_local()
+        {
+            self.bridge_work(
+                open,
+                (wm.dispatch_watermark, queue),
+                now,
+                (&mut warnings, &mut notes),
+                &mut errors,
+            );
+            laps.lap("bridge.work");
+        }
+        self.poll_bridge(&mut warnings, &mut notes, &mut errors, &mut laps);
+        if let (Some(open), Some((wm, _))) = (open, watermarks) {
             let frontier = if self.host.is_local() {
                 &self.schedule.observer
             } else {
@@ -761,21 +784,6 @@ impl Fleet {
                     &mut laps,
                 );
             }
-        }
-        if self.sessions == Sessions::Open
-            && let Some(runtime) = self.host.runtime_mut()
-        {
-            match runtime.bridge.poll() {
-                Ok(report) => {
-                    warnings.extend(report.warnings);
-                    notes.extend(report.notes);
-                }
-                Err(error) => {
-                    self.sessions = self.sessions.after(&error);
-                    Fleet::fail(&mut errors, "bridge", &error.to_string());
-                }
-            }
-            laps.lap("bridge.poll");
         }
         if let Some(host) = self.host.local_terminals()
             && self.resolver.runs()
@@ -811,7 +819,7 @@ impl Fleet {
                 self.sessions = Sessions::Lost;
             }
         }
-        Ok(())
+        Ok(laps)
     }
 
     fn bridge_work(
@@ -1200,6 +1208,27 @@ fn said(total: Duration, laps: &[(&str, Duration)], at_least: Duration) -> Optio
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupBackfill {
+    Pending {},
+    Done {},
+}
+
+fn run_startup_backfill(
+    state: &mut StartupBackfill,
+    backfill: impl FnOnce() -> Result<Option<String>, String>,
+) -> Option<Result<Option<String>, String>> {
+    if !matches!(state, StartupBackfill::Pending {}) {
+        return None;
+    }
+    let result = backfill();
+    let keep_pending = matches!(&result, Err(error) if spawn_core::port::is_unreachable(error));
+    if !keep_pending {
+        *state = StartupBackfill::Done {};
+    }
+    Some(result)
+}
+
 struct Housekeeping {
     storage: crate::storage::Sampler,
     storage_bytes: crate::storage_bytes::Sampler,
@@ -1208,6 +1237,7 @@ struct Housekeeping {
     alerting: alerts::Monitor,
     prices: cost::Prices,
     workspace_root: Option<std::path::PathBuf>,
+    backfill: StartupBackfill,
     cost: Step,
     alerts: Step,
     interval: Duration,
@@ -1226,6 +1256,19 @@ impl Housekeeping {
 
     fn run_steps(&mut self, open: &Arc<PostgresStore>) -> Passed {
         let mut passed = Passed::default();
+        if let Some(outcome) = run_startup_backfill(&mut self.backfill, || {
+            cost::backfill_unpriced(open, &self.prices)
+        }) {
+            match outcome {
+                Ok(Some(line)) => eprintln!("spawn loop: {line}"),
+                Ok(None) => {}
+                Err(error) if spawn_core::port::is_unreachable(&error) => {
+                    passed.said(Err(error));
+                    return passed;
+                }
+                Err(error) => eprintln!("spawn loop warning: {error}"),
+            }
+        }
         let watermark = match open.dispatch_watermark() {
             Ok(wm) => wm,
             Err(error) => {
@@ -1440,7 +1483,8 @@ mod tests {
 
     use super::{
         Beside, COST_RETRY_MS, Lease, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule,
-        Step, WATERMARK_HELD_WAIT, Worked, backoff, beside, bridge_due, cost_step, held_wait, said,
+        StartupBackfill, Step, WATERMARK_HELD_WAIT, Worked, backoff, beside, bridge_due, cost_step,
+        held_wait, run_startup_backfill, said,
     };
 
     #[derive(Debug)]
@@ -1902,6 +1946,100 @@ mod tests {
         assert_eq!(
             fleet.schedule.bridge.mark(),
             Some(watermarks.dispatch_watermark)
+        );
+    }
+
+    #[test]
+    fn startup_backfill_runs_once_in_housekeeping_and_retries_only_when_unreachable() {
+        let mut state = StartupBackfill::Pending {};
+        let transient = format!(
+            "cost backfill: {}",
+            spawn_core::port::StoreError::Unreachable("pg down".into())
+        );
+        assert_eq!(
+            run_startup_backfill(&mut state, || Err(transient.clone())),
+            Some(Err(transient))
+        );
+        assert_eq!(
+            state,
+            StartupBackfill::Pending {},
+            "unreachable DB error must keep backfill pending for retry"
+        );
+        assert_eq!(
+            run_startup_backfill(&mut state, || Ok(Some("cost: backfilled 3".into()))),
+            Some(Ok(Some("cost: backfilled 3".into())))
+        );
+        assert_eq!(state, StartupBackfill::Done {});
+        assert_eq!(
+            run_startup_backfill(&mut state, || panic!("must not rerun after done")),
+            None
+        );
+
+        let mut err_state = StartupBackfill::Pending {};
+        assert_eq!(
+            run_startup_backfill(&mut err_state, || Err(
+                "cost backfill: permission denied".into()
+            )),
+            Some(Err("cost backfill: permission denied".into()))
+        );
+        assert_eq!(
+            err_state,
+            StartupBackfill::Done {},
+            "non-transient error must not spin-spam on every housekeeping pass"
+        );
+    }
+
+    #[test]
+    fn fleet_pass_polls_bridge_before_steps_and_vouches_immediately_on_recovery() {
+        const WORKER: &str = "spawn-loop-fast-poll";
+        let schema = spawn_postgres::testing::TestSchema::new("loop_poll_before_steps");
+        let loop_store = Arc::new(schema.store());
+        let rt_store = Arc::new(schema.store());
+        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let bridge = Bridge::new(
+            rt_store.clone(),
+            rt_store.clone(),
+            memory.clone(),
+            memory,
+            BridgeConfig::new(WORKER),
+        );
+        let observer = spawn_core::observe::Observer::new(rt_store.clone());
+        let runtime =
+            crate::runtime::Runtime::recovered(bridge, observer, rt_store).expect("recovered");
+
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .unwrap();
+        let checked_ms = |c: &mut postgres::Client| -> Option<i64> {
+            c.query_one(
+                "select checked_ms from spawn_bridge_shards where worker = $1",
+                &[&WORKER],
+            )
+            .unwrap()
+            .get(0)
+        };
+        assert!(
+            checked_ms(&mut client).is_some(),
+            "Runtime::recovered must populate spawn_bridge_shards.checked_ms immediately"
+        );
+
+        let mut fleet = fleet_over(runtime, std::path::Path::new("/tmp"));
+        fleet.store = Some(loop_store);
+        let laps = fleet.run_pass().expect("pass");
+        let names: Vec<&str> = laps.phases.iter().map(|(name, _)| *name).collect();
+        let poll_idx = names
+            .iter()
+            .position(|&n| n == "bridge.poll")
+            .expect("bridge.poll lap");
+        let observer_idx = names
+            .iter()
+            .position(|&n| n == "observer")
+            .expect("observer lap");
+        let disk_idx = names.iter().position(|&n| n == "disk").expect("disk lap");
+        assert!(
+            poll_idx < observer_idx && poll_idx < disk_idx,
+            "bridge.poll must run before steps (observer/disk/dispatch/supervise); got {names:?}"
         );
     }
 }

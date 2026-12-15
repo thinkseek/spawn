@@ -1,10 +1,12 @@
 //! Recovery at start: orphan mounts released, unrecorded commits
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 use super::report::TickReport;
 use super::state::Bridge;
 use super::steps_state::mount_released_key;
+use super::tick::EmptyCheckPolicy;
 use super::view::SessionView;
 use crate::event::{
     ArtifactRef, CheckpointReason, CommandStep, EventKind, EventRecord, GlobalPosition, NewEvent,
@@ -12,6 +14,12 @@ use crate::event::{
 };
 use crate::id::{AgentId, BranchName, CommitId, ExecutionId, SessionId, WorkspaceId};
 use crate::port::StoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VouchPhase {
+    PreReplaySnapshots {},
+    PostReplay {},
+}
 
 impl Bridge {
     /// Rebuild state from the whole log. The first recovery exclusively owns
@@ -41,12 +49,41 @@ impl Bridge {
         self.sessions.clear();
         self.preexisting.clear();
         self.restore_fold_snapshots()?;
+        self.vouch_recovered_engines(VouchPhase::PreReplaySnapshots {})?;
         self.catch_up_beside(beside)?;
+        self.vouch_recovered_engines(VouchPhase::PostReplay {})?;
         self.recover_archives();
         self.rederive_unrecorded();
         self.release_orphan_mounts()?;
         if let Err(error) = self.flush_fold_snapshots(false) {
             eprintln!("spawn: fold snapshot flush after recovery failed: {error}");
+        }
+        Ok(())
+    }
+
+    fn vouch_recovered_engines(&mut self, phase: VouchPhase) -> Result<(), StoreError> {
+        if self.ownership.is_none() {
+            return Ok(());
+        }
+        let empty_policy = match phase {
+            VouchPhase::PreReplaySnapshots {} => {
+                if self.fold_watermarks.is_empty()
+                    || !self.sessions.iter().any(|(session, view)| {
+                        self.config.shard.owns_session(session) && view.active.is_some()
+                    })
+                {
+                    return Ok(());
+                }
+                EmptyCheckPolicy::SkipIfEmpty {}
+            }
+            VouchPhase::PostReplay {} => EmptyCheckPolicy::Record {},
+        };
+        let mut report = TickReport::default();
+        self.lookup_failed.store(false, Ordering::SeqCst);
+        let runners = self.fleet_runners();
+        self.record_engine_check_with(runners.as_ref(), &mut report, empty_policy)?;
+        for warning in &report.warnings {
+            eprintln!("spawn: {warning}");
         }
         Ok(())
     }
@@ -195,5 +232,155 @@ impl Bridge {
             self.record_waiting_commits(&session, report)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::bridge::{Bridge, BridgeConfig};
+    use crate::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
+    use crate::id::{AgentId, CommandId, ExecutionId, SessionId, TerminalName, WorkspaceId};
+    use crate::memory::MemoryStore;
+    use crate::port::{
+        EventLog, FoldSnapshotRow, Launch, SessionFoldSnapshotStore, StoreError, TerminalHost,
+    };
+    use crate::time::SystemClock;
+
+    #[derive(Default)]
+    struct MemoryFoldSnapshots(Mutex<HashMap<String, FoldSnapshotRow>>);
+
+    impl SessionFoldSnapshotStore for MemoryFoldSnapshots {
+        fn load_fold_snapshots(&self) -> Result<Vec<FoldSnapshotRow>, StoreError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("snapshots")
+                .values()
+                .cloned()
+                .collect())
+        }
+
+        fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
+            self.0
+                .lock()
+                .expect("snapshots")
+                .insert(row.session_id.clone(), row.clone());
+            Ok(())
+        }
+    }
+
+    fn record_live_execution(
+        store: &Arc<MemoryStore>,
+        agent: &str,
+        session: &str,
+        exec: &str,
+        workspace: &str,
+    ) -> ExecutionId {
+        let execution_id = ExecutionId::new(exec).expect("exec");
+        let workspace_id = WorkspaceId::new(workspace).expect("workspace");
+        let terminal = TerminalName::for_execution(&execution_id);
+        store
+            .start(&Launch {
+                terminal: terminal.clone(),
+                workspace: workspace_id.clone(),
+                cwd: "/tmp".to_string(),
+                program: ENGINE.to_string(),
+                arguments: Vec::new(),
+                environment: Vec::new(),
+            })
+            .expect("start terminal");
+        store.set_pane(&terminal, "❯ ");
+        store
+            .append(NewEvent {
+                agent_id: AgentId::new(agent).expect("agent"),
+                session_id: SessionId::new(session).expect("session"),
+                execution_id: Some(execution_id.clone()),
+                source: Source::Bridge,
+                source_event_id: Some(format!("{exec}:started")),
+                kind: EventKind::ExecutionStarted {
+                    engine: ENGINE.to_string(),
+                    workspace: workspace_id,
+                    command_id: CommandId(1),
+                    fork: None,
+                    model: ModelProfile::Default,
+                    transcript_from: None,
+                    launch: None,
+                },
+            })
+            .expect("append started");
+        execution_id
+    }
+
+    #[test]
+    fn recover_beside_vouches_snapshotted_engines_before_replay_and_updates_after_replay() {
+        const WORKER: &str = "orb-fast-recovery";
+        let store = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let snapshots = Arc::new(MemoryFoldSnapshots::default());
+
+        let exec_sup = record_live_execution(
+            &store,
+            "agent_supervisor",
+            "session_supervisor",
+            "exec_sup_1",
+            "agent_supervisor:/tmp/ws_sup",
+        );
+
+        // First bridge recovers and flushes the fold snapshot for exec_sup.
+        let mut first = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            BridgeConfig::new(WORKER),
+        )
+        .with_fold_snapshot_store(snapshots.clone());
+        first.recover().expect("first recover");
+        assert_eq!(store.engine_checks(WORKER), vec![vec![exec_sup.clone()]]);
+        drop(first);
+
+        // A second live execution starts AFTER the snapshot was flushed.
+        let exec_ops = record_live_execution(
+            &store,
+            "agent_resident_ops",
+            "session_resident_ops",
+            "exec_ops_2",
+            "agent_resident_ops:/tmp/ws_ops",
+        );
+
+        // Restarted bridge vouches exec_sup from the fold snapshot BEFORE replay
+        // delivers events to `beside`, then updates to include exec_ops after replay.
+        let mut restarted = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            BridgeConfig::new(WORKER),
+        )
+        .with_fold_snapshot_store(snapshots);
+        let mut checks_during_replay = Vec::new();
+        restarted
+            .recover_beside(&mut |_batch| {
+                checks_during_replay.push(store.engine_checks(WORKER));
+            })
+            .expect("restarted recover");
+        assert!(
+            !checks_during_replay.is_empty(),
+            "replay must observe at least one batch"
+        );
+        assert_eq!(
+            checks_during_replay[0],
+            vec![vec![exec_sup.clone()]],
+            "snapshotted live execution must be vouched BEFORE log replay runs"
+        );
+        let mut expected_all = vec![exec_ops, exec_sup];
+        expected_all.sort();
+        assert_eq!(
+            store.engine_checks(WORKER).last(),
+            Some(&expected_all),
+            "post-replay vouch must include executions started after the last snapshot"
+        );
     }
 }
