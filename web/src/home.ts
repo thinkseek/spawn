@@ -4,7 +4,9 @@ import type { Activity, FleetAgent } from "./fleet";
 import { statusWords } from "./agentStatus.ts";
 import type { Locale } from "./i18n.ts";
 import type { FleetContext, TaskRef } from "./ordering";
-import { heldTask, residentName } from "./ordering.ts";
+import { heldTask, localizeHaltReason, residentName } from "./ordering.ts";
+
+export { localizeHaltReason };
 
 export const TODAY_MS = 24 * 3_600_000;
 export const GONE_SHOWN = 5;
@@ -163,10 +165,11 @@ export function haltWords(
   gone: readonly string[] | null,
   locale: Locale = "en",
 ): { detail: string; full: string | null } {
-  if (!gone || gone.length === 0) return { detail: reason, full: null };
+  const localized = localizeHaltReason(reason, locale);
+  if (!gone || gone.length === 0) return { detail: localized, full: null };
   const shown = gone.slice(0, GONE_SHOWN).join(", ");
   const rest = gone.length - GONE_SHOWN;
-  const prefix = locale === "zh" ? `${reason}；缺失场景：` : `${reason}; gone: `;
+  const prefix = locale === "zh" ? `${localized}；缺失场景：` : `${localized}; gone: `;
   const suffix = rest > 0 ? (locale === "zh" ? ` 等其余 ${rest} 项` : ` and ${rest} more`) : "";
   return { detail: `${prefix}${shown}${suffix}`, full: rest > 0 ? `${prefix}${gone.join(", ")}` : null };
 }

@@ -448,3 +448,16 @@ export function effectiveSnapshotFreshness(
   }
   return snapshotFreshness(freshnessAt, now, latestNodeBeatMs, locale);
 }
+
+const GATE_ABORTS_RE = /^(\d+)\s+gate aborts in a row$/i;
+const GATE_REJECTIONS_RE = /^(\d+)\s+(?:gate\s+)?rejections in a row$/i;
+
+export function localizeHaltReason(reason: string, locale: Locale = "en"): string {
+  if (locale !== "zh") return reason;
+  const trimmed = reason.trim();
+  const aborts = GATE_ABORTS_RE.exec(trimmed);
+  if (aborts) return `门禁连续 ${aborts[1]} 次异常中止`;
+  const rejections = GATE_REJECTIONS_RE.exec(trimmed);
+  if (rejections) return `门禁连续 ${rejections[1]} 次未通过`;
+  return reason;
+}

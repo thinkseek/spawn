@@ -907,12 +907,24 @@ test("UpgradeNotices NoticeBanner aligns icon and text vertically with zero conf
     upgrade: {
       server_build_sha: null,
       nodes: [],
-      last: { kind: "committed", update_id: "upd-smoke", version: "v0.1.1578", at_ms: Date.now() - 10_000 },
+      last: {
+        kind: "committed",
+        update_id: "upd-20261215T154611Z-4d5d7c3c",
+        version: "v0.1.1589-89e457df",
+        at_ms: Date.now() - 10_000,
+      },
     },
   };
   const html = renderAt("zh", UpgradeNotices, { home: upgradeHome });
-  hasAll(html, ['data-testid="upgrade-notice-committed"', "已成功升级至 v0.1.1578", "items-center"]);
+  hasAll(html, [
+    'data-testid="upgrade-notice-committed"',
+    "已成功升级至 v0.1.1589-89e457df。",
+    'title="upd-20261215T154611Z-4d5d7c3c"',
+    "items-center",
+  ]);
   lacksAll(html, ["items-start", "mt-0.5"]);
+  const visibleText = html.replace(/<[^>]+>/g, " ");
+  lacksAll(visibleText, ["upd-20261215T154611Z-4d5d7c3c"]);
   i18n.setLocale("en");
 });
 
@@ -964,5 +976,71 @@ test("InboxView localizes human message delivery notice in zh without raw engine
     onOpenAgent: noop,
   });
   lacksAll(zhRo, ["data-card-settle", "data-dock-settle"]);
+  i18n.setLocale("en");
+});
+
+test("InboxView hides TriageKeyHint on mobile/touch viewports and localizes mission halt reasons in zh", () => {
+  const haltedItem = {
+    key: "mission:halted:1",
+    tone: "act",
+    since_ms: T0 - 60_000,
+    session_id: null,
+    agent_id: null,
+    subject: {
+      kind: "mission_halted",
+      mission_id: 1,
+      mission_name: "rsi",
+      reason: "3 gate aborts in a row",
+      gone: [],
+    },
+    capability: { kind: "resume_mission", mission: 1, halt: 42 },
+    attention: { kind: "active" },
+  };
+  const rejectedItem = {
+    ...haltedItem,
+    key: "mission:halted:2",
+    subject: {
+      kind: "mission_halted",
+      mission_id: 2,
+      mission_name: "core",
+      reason: "4 rejections in a row",
+      gone: [],
+    },
+  };
+  const customItem = {
+    ...haltedItem,
+    key: "mission:halted:3",
+    subject: {
+      kind: "mission_halted",
+      mission_id: 3,
+      mission_name: "custom",
+      reason: "owner requested pause",
+      gone: [],
+    },
+  };
+
+  const zh = renderAt("zh", InboxView, {
+    items: [haltedItem, rejectedItem, customItem],
+    actCount: 3,
+    error: null,
+    onOpenAgent: noop,
+  });
+  hasAll(zh, [
+    "hidden shrink-0 border-t border-surface-border px-3 py-2 md:flex pointer-coarse:hidden",
+    "data-triage-hint",
+    "门禁连续 3 次异常中止",
+    "门禁连续 4 次未通过",
+    "owner requested pause",
+  ]);
+  lacksAll(zh, ["3 gate aborts in a row", "4 rejections in a row"]);
+
+  const en = renderAt("en", InboxView, {
+    items: [haltedItem, rejectedItem],
+    actCount: 2,
+    error: null,
+    onOpenAgent: noop,
+  });
+  hasAll(en, ["3 gate aborts in a row", "4 rejections in a row"]);
+  lacksAll(en, ["门禁连续"]);
   i18n.setLocale("en");
 });

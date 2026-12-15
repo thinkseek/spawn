@@ -14,7 +14,7 @@ import { relativeTime } from "../../format";
 import type { Home } from "../../homeModel";
 import type { Mission, MissionTask, Missions } from "../../missions";
 import { handleHashLinkClick, withRouteContext } from "../../navigation";
-import { missionClass, missionName, taskTitle } from "../../ordering";
+import { localizeHaltReason, missionClass, missionName, taskTitle } from "../../ordering";
 import type { PollResult } from "../../storePoll";
 import { AutomationsView, warmAutomations } from "../automations/AutomationsView";
 import { MissionQuickActions, MissionRetryButtons } from "../missions/MissionActions";
@@ -252,7 +252,9 @@ export function AutomationView(p: {
                           </span>
                         </div>
                         {m.halted && (
-                          <p className="mt-1 truncate text-caption text-destructive">{m.halted}</p>
+                          <p className="mt-1 truncate text-caption text-destructive">
+                            {localizeHaltReason(m.halted, locale)}
+                          </p>
                         )}
                         {!m.halted && m.objectives?.resident && (
                           <p className="mt-0.5 text-micro text-muted-foreground">

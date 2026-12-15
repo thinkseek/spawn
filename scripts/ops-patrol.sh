@@ -284,26 +284,34 @@ resident_live = bool(ops_row and ops_row.get("live"))
 resident_state = ops_row.get("state") if resident_live else None
 
 SUPERVISOR_NUDGE_SECS, SUPERVISOR_STALE_MS = 900, 900_000
+OWNER_ONLY_ALERT_KINDS = frozenset({"mission_halted", "unverified_landings"})
 if mode == "patrol" and supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING":
     sup_stuck, sup_amb, sup_last_ms = row_signals(supervisor)
     sup_idle_ms = now_s * 1000 - sup_last_ms if sup_last_ms is not None else None
     sup_wedged = sup_stuck >= 0.70 or (sup_amb == "turn_stopped_idle" and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
     if sup_wedged and any(kind == "agent_stuck" and subj == sup_session for kind, subj in open_alerts):
-        nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
-        last_nudge = int(load_json_dict(nudge_path).get("last_nudge") or 0)
-        if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
-            waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
-            nudge_text = (
-                f"[ops-patrol] {sup_session} is WAITING with its turn stopped idle{waited}"
-                f" and has open work ({len(open_keys)} open alert(s))."
-                " Resume it: handle the unhandled escalations and the missions they name."
-            )
-            rc, _, sup_err = submit(sup_agent, sup_session, nudge_text, f"ops-patrol-supervisor-nudge-{now_s}")
-            if rc == 0:
-                atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
-                print(f"ops-patrol: {sup_session} was idle-waiting with its agent_stuck open: nudged it", file=sys.stderr)
-            else:
-                print(f"ops-patrol: nudging {sup_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
+        actionable_alerts = [
+            (k, s) for (k, s) in open_alerts
+            if k not in OWNER_ONLY_ALERT_KINDS and not (k == "agent_stuck" and s == sup_session)
+        ]
+        if not actionable_alerts:
+            print("ops-patrol: skipping supervisor nudge (only owner-only alerts open)", file=sys.stderr)
+        else:
+            nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
+            last_nudge = int(load_json_dict(nudge_path).get("last_nudge") or 0)
+            if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
+                waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
+                nudge_text = (
+                    f"[ops-patrol] {sup_session} is WAITING with its turn stopped idle{waited}"
+                    f" and has open work ({len(actionable_alerts)} actionable alert(s))."
+                    " Resume it: handle the unhandled escalations and the missions they name."
+                )
+                rc, _, sup_err = submit(sup_agent, sup_session, nudge_text, f"ops-patrol-supervisor-nudge-{now_s}")
+                if rc == 0:
+                    atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
+                    print(f"ops-patrol: {sup_session} was idle-waiting with its agent_stuck open: nudged it", file=sys.stderr)
+                else:
+                    print(f"ops-patrol: nudging {sup_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
 
 STALE_MS = 1_800_000
 failed, interrupted = False, False

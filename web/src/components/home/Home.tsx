@@ -20,7 +20,7 @@ import { newKey, textProblem } from "../../input";
 import { masterBody, masterVerdict } from "../../master";
 import { relativeTime } from "../../format";
 import { formatPct, hardwareUrl, normalizeHardware, type HardwareNode } from "../../hardware";
-import { conflictText, taskLabelText } from "../../home";
+import { conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass } from "../../taskRecovery";
 import {
   MISSION_BADGE,
@@ -922,7 +922,9 @@ export function MissionCompletionCard(p: {
                   fillClass={row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info"}
                 />
                 {row.status.kind === "halted" && (
-                  <p className="mt-1.5 truncate text-caption text-destructive">{row.status.reason}</p>
+                  <p className="mt-1.5 truncate text-caption text-destructive">
+                    {localizeHaltReason(row.status.reason, locale)}
+                  </p>
                 )}
                 {shown.length > 0 && (
                   <ul className="mt-2 space-y-0.5">

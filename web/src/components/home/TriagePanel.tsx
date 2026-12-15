@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, type RefObject } f
 import { copyText } from "../../clipboard.ts";
 import { useTypingHold } from "../../composerTypingGuard.ts";
 import { focusOf } from "../../keys.ts";
-import { escalationTitle, humanizeEscalationLine, localizeEscalationLabel } from "../../home.ts";
+import { escalationTitle, humanizeEscalationLine, localizeEscalationLabel, localizeHaltReason } from "../../home.ts";
 import type { HomeActionItem } from "../../homeModel.ts";
 import type { Locale } from "../../i18n.ts";
 import {
@@ -36,7 +36,7 @@ export function fullActionText(item: HomeActionItem, locale: Locale = "en"): str
         s.label ? localizeEscalationLabel(s.label, locale) : null,
       );
     case "mission_halted":
-      return join(s.reason, s.gone.length > 0 && `gone: ${s.gone.join(", ")}`);
+      return join(localizeHaltReason(s.reason, locale), s.gone.length > 0 && `gone: ${s.gone.join(", ")}`);
     case "source_held":
       return join(s.reason, s.waiting != null && `waiting: ${s.waiting}`);
     case "alert":

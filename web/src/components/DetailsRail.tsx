@@ -5,7 +5,7 @@ import type { Execution, Observation, RsiSummary, SessionDetail } from "../api";
 import { executionFields, executionLine } from "../executionFacts";
 import { relativeTime } from "../format";
 import { stateLabelUpper, type FleetState } from "../fleet";
-import { stateWords } from "../ordering";
+import { localizeHaltReason, stateWords } from "../ordering";
 import { Card, CardHeader, INSET_BOX, ProgressBar, cx, useLocale } from "./ui";
 
 interface DetailsRailProps {
@@ -186,7 +186,9 @@ export function RailContent(p: Omit<DetailsRailProps, "className"> & { withExecu
                 </span>
               }
             />
-            {residentRsi.halted && <RowField label={t("已暂停", "Halted")} value={residentRsi.halted} />}
+            {residentRsi.halted && (
+              <RowField label={t("已暂停", "Halted")} value={localizeHaltReason(residentRsi.halted, locale)} />
+            )}
             <RowField
               label={t("当前任务", "Task")}
               value={
