@@ -10,7 +10,7 @@
 
 运行在隔离工作区中的自主编码 agent，以单一防崩溃 PostgreSQL 事件日志为唯一真相。
 
-[English](./README.md) · 简体中文 · [唯一设计手册 (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [配置](./docs/config.md) · [快速开始](#快速开始)
+[English](./README.md) · 简体中文 · [唯一设计手册 (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [运维配置](./docs/ops.md) · [快速开始](#快速开始)
 
 </div>
 
@@ -111,15 +111,15 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` 绑定地址 |
 | `SPAWN_SERVE_TOKEN` | 不设 | Bearer token；非回环地址必填 |
 
-`SPAWN_TERMINAL_BACKEND` 只接受 `herdr`，`tmux` 会被拒绝。SIGHUP 重载会重新读取 `SPAWN_RELOAD_FILE`（由各 unit 设置）指向的文件，只改 [docs/config.md](./docs/config.md) 列出的限额（“Limits a SIGHUP reload changes in place”）；改动其他设置会使整次重载被拒绝。其余变量见 [docs/config.md](./docs/config.md)、[docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)、[docs/storage.md](./docs/storage.md) 与 [docs/upgrading.md](./docs/upgrading.md)。
+`SPAWN_TERMINAL_BACKEND` 只接受 `herdr`，`tmux` 会被拒绝。SIGHUP 重载会重新读取 `SPAWN_RELOAD_FILE`（由各 unit 设置）指向的文件，只改 [docs/ops.md](./docs/ops.md) 列出的限额（“Limits a SIGHUP reload changes in place”）；改动其他设置会使整次重载被拒绝。各模块专属变量归属对应契约文档（[docs/ops.md](./docs/ops.md)、[docs/storage.md](./docs/storage.md)、[docs/node-protocol-v1.md](./docs/node-protocol-v1.md) 与 [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)）。
 
 ## 存储后端
 
 | 后端 | 说明 |
 | --- | --- |
-| `d6`（默认且唯一） | 内容寻址存储：SHA-256 对象、大文件 FastCDC 分块、Merkle 树、ref 存于 PostgreSQL + `.gc-fence`、可选有界 `tmpfs` 层（`SPAWN_D6_TMPFS_ROOT`）、存放协调记录的 `context` 命名空间及外部 Git 边界投影（[docs/d6-cas-v1.md](./docs/d6-cas-v1.md)） |
+| `d6`（默认且唯一） | 内容寻址存储：SHA-256 对象、大文件 FastCDC 分块、Merkle 树、ref 存于 PostgreSQL + `.gc-fence`、可选有界 `tmpfs` 层（`SPAWN_D6_TMPFS_ROOT`）、存放协调记录的 `context` 命名空间及外部 Git 边界投影（[docs/storage.md#d6-cas-v1](./docs/storage.md#d6-cas-v1)） |
 
-工作区根目录在首次启动时写入 `<root>/.spawn-workspace-backend`（`d6`）；已退役的后端取值或标记（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）以及未标记的遗留根目录会 fail-closed 拒绝（[docs/upgrading.md](./docs/upgrading.md)）。可选项：`SPAWN_SHARED_BUILD_CACHES=1` 让各工作区共享 npm、pip、uv、Go、ccache、sccache 与 zig 缓存。
+工作区根目录在首次启动时写入 `<root>/.spawn-workspace-backend`（`d6`）；已退役的后端取值或标记（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）以及未标记的遗留根目录会 fail-closed 拒绝（[docs/ops.md#deploying](./docs/ops.md#deploying)）。可选项：`SPAWN_SHARED_BUILD_CACHES=1` 让各工作区共享 npm、pip、uv、Go、ccache、sccache 与 zig 缓存。
 
 `spawn loop` 每分钟检查工作区根目录、`TMPDIR`、根盘及每块数据盘的剩余空间。`spawn storage disks [--json]` 显示内存（L0 层）、每块盘属于根盘还是数据盘，以及放置建议：重负载路径在根盘上而某块数据盘宽裕得多，或临时路径在磁盘上而内存闲置。`spawn gc` 清理数据库与旧发布；`spawn gc --host` 清扫本机临时目录，内存优先（`--all`：两者都做），不加 `--apply` 时只演练（[docs/storage.md](./docs/storage.md)，“Disk room”与“Systemic Auto-GC”）。
 
@@ -153,19 +153,16 @@ python3 -I scripts/check-docs.py  # 文档链接、锚点、中英文一致、�
 
 ## 文档
 
-[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) 是 `thinkseek/spawn` **唯一设计权威（SSOT）**，配 8 份严格零重叠的专题契约文档并由 `scripts/check-docs.py` 全自动防漂移机检（编码代理入口规范见 [`AGENTS.md`](./AGENTS.md)）。
+[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) 是 `thinkseek/spawn` **唯一设计权威（SSOT）**，配 5 份正交专题契约文档并由 `scripts/check-docs.py` 全自动防漂移机检（编码代理入口规范见 [`AGENTS.md`](./AGENTS.md)）。
 
 | 文档 | 内容 |
 | --- | --- |
 | [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md) | **唯一设计手册（SSOT）**：核心域封闭 ADT、薄控制面与同构节点、每节点守护、L0–L4 事件视图、Web 双屏宪法、历史墓碑与 12 crate 边界 |
-| [docs/api.md](./docs/api.md) | 全部 HTTP 路由（`37` GET + `15` POST + 表外端点）及 CLI 孪生命令（英文） |
+| [docs/api.md](./docs/api.md) | 控制面入口契约：全部 HTTP 路由（`37` GET + `15` POST + 表外端点）、本地 UDS IPC（`core.sock`、`spawn-ipc-v1`）静态路由 → PG 角色 → 连接池矩阵及 CLI 孪生命令（英文） |
 | [docs/node-protocol-v1.md](./docs/node-protocol-v1.md) | `spawn-node` v1 签名线协议、`GuardianBeat`、`spawn-node-bridge.v1` 终端桥（`guardian.ensure`）、远端 `JobKind::Agent`（AR-5B/5C）及 `spawn-e2e-v2` / PKCS#8 Ed25519 矩阵（英文） |
-| [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | 本地 UDS IPC（`core.sock`）契约与静态路由 → PG 角色 → 连接池矩阵（英文） |
-| [docs/config.md](./docs/config.md) | 引擎配置（`claude`/`agy`/`codex`/`gemini`）、模型槽固定、连接池、SIGHUP 原地重载限额与 Bridge 分片（英文） |
-| [docs/storage.md](./docs/storage.md) | D6 工作区存储、盘空间守卫、3 层 Auto-GC（`spawn gc`）、R2 加密备份与 `fm-cas/v1` 可恢复键（英文） |
-| [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | D6 CAS 二进制 / Merkle / FastCDC v1 格式与有界 L1 `tmpfs` 契约（英文） |
-| [docs/upgrading.md](./docs/upgrading.md) | 热/冷升级边界、Expand-Contract 兼容性、平滑自升级与回滚手册（英文） |
+| [docs/storage.md](./docs/storage.md) | 统一存储契约：纯 D6 工作区存储、D6 CAS 二进制 / Merkle / FastCDC v1 格式与有界 L1 `tmpfs`（`#d6-cas-v1`）、盘空间守卫、3 层 Auto-GC（`spawn gc`）、R2 加密备份与 `fm-cas/v1` 可恢复键（英文） |
 | [docs/feature-map.md](./docs/feature-map.md) | FeatureMap 4 态证据阶梯、能力导图布局引擎、覆盖率/野文件边界与 `spawn prov` 全文件溯源（英文） |
+| [docs/ops.md](./docs/ops.md) | 运维配置与升级契约：引擎配置（`claude`/`agy`/`codex`/`gemini`）、模型槽固定、连接池、SIGHUP 原地重载限额、Bridge 分片、热/冷升级边界、Expand-Contract 兼容性、平滑自升级与回滚手册（英文） |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | systemd user unit、socket 激活、Keep 凭据迁移、排空与重载、部署（英文） |
 | [deploy/backup/README.md](./deploy/backup/README.md) | 离机 PostgreSQL 备份、加密归档包、Cloudflare R2 对象锁与恢复演练（英文） |
 

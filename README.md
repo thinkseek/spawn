@@ -10,7 +10,7 @@
 
 Autonomous coding agents in isolated workspaces, backed by one crash-safe PostgreSQL event log.
 
-English · [简体中文](./README.zh-CN.md) · [Design Manual (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [Config](./docs/config.md) · [Quick start](#quick-start)
+English · [简体中文](./README.zh-CN.md) · [Design Manual (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [Ops](./docs/ops.md) · [Quick start](#quick-start)
 
 </div>
 
@@ -111,15 +111,15 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` bind address |
 | `SPAWN_SERVE_TOKEN` | unset | Bearer token; required off loopback |
 
-`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. A SIGHUP reload reads the file in `SPAWN_RELOAD_FILE` (set by each unit) again and changes only the limits [docs/config.md](./docs/config.md) lists ("Limits a SIGHUP reload changes in place"); any other change refuses the reload. Every other variable is documented in [docs/config.md](./docs/config.md), [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md), [docs/storage.md](./docs/storage.md), and [docs/upgrading.md](./docs/upgrading.md).
+`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. A SIGHUP reload reads the file in `SPAWN_RELOAD_FILE` (set by each unit) again and changes only the limits [docs/ops.md](./docs/ops.md) lists ("Limits a SIGHUP reload changes in place"); any other change refuses the reload. Module-specific variables live in their owning contract sheets ([docs/ops.md](./docs/ops.md), [docs/storage.md](./docs/storage.md), [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), and [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)).
 
 ## Storage backends
 
 | Backend | What it is |
 | --- | --- |
-| `d6` (default, only backend) | Content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL + `.gc-fence`, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`), a `context` namespace for coordination records, and external Git border export ([docs/d6-cas-v1.md](./docs/d6-cas-v1.md)) |
+| `d6` (default, only backend) | Content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL + `.gc-fence`, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`), a `context` namespace for coordination records, and external Git border export ([docs/storage.md#d6-cas-v1](./docs/storage.md#d6-cas-v1)) |
 
-A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start; retired backend values/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) and unmarked legacy roots fail closed ([docs/upgrading.md](./docs/upgrading.md)). Opt-in: `SPAWN_SHARED_BUILD_CACHES=1` shares npm, pip, uv, Go, ccache, sccache and zig caches across workspaces.
+A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start; retired backend values/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) and unmarked legacy roots fail closed ([docs/ops.md#deploying](./docs/ops.md#deploying)). Opt-in: `SPAWN_SHARED_BUILD_CACHES=1` shares npm, pip, uv, Go, ccache, sccache and zig caches across workspaces.
 
 `spawn loop` watches the free space of the workspace root, `TMPDIR`, the root disk and every data disk once a minute. `spawn storage disks [--json]` shows RAM (the L0 tier), each disk as root or data, and placement findings: a heavy path on the root disk while a data disk is much roomier, or an ephemeral path on disk while RAM sits idle. `spawn gc` cleans the database and old releases; `spawn gc --host` sweeps the host's scratch, RAM first (`--all`: both), dry-run unless `--apply` ([docs/storage.md](./docs/storage.md), "Disk room" and "Systemic Auto-GC").
 
@@ -153,19 +153,16 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 
 ## Documentation
 
-[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) is the **sole design authority (SSOT)** for `thinkseek/spawn`, accompanied by 8 strictly non-overlapping contract sheets enforced by `scripts/check-docs.py` (see [`AGENTS.md`](./AGENTS.md) for coding-agent workflow rules).
+[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md) is the **sole design authority (SSOT)** for `thinkseek/spawn`, accompanied by 5 orthogonal contract sheets enforced by `scripts/check-docs.py` (see [`AGENTS.md`](./AGENTS.md) for coding-agent workflow rules).
 
 | Document | Content |
 | --- | --- |
 | [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md) | **Sole Design Manual (SSOT)**: canonical domain ADTs, thin control plane & isomorphic nodes, per-node guardians, L0–L4 event log views, Web UI Two-Screen constitution, legacy tombstones, and 12-crate boundaries |
-| [docs/api.md](./docs/api.md) | Every HTTP route (`37` GET + `15` POST + out-of-table endpoints) and its CLI twin |
+| [docs/api.md](./docs/api.md) | Control-plane interface contract: every HTTP route (`37` GET + `15` POST + out-of-table endpoints), local UDS IPC (`core.sock`, `spawn-ipc-v1`) static Route → PG Role → Pool matrix, and CLI twins |
 | [docs/node-protocol-v1.md](./docs/node-protocol-v1.md) | `spawn-node` v1 signed wire protocol, `GuardianBeat`, `spawn-node-bridge.v1` terminal bridge (`guardian.ensure`), remote `JobKind::Agent` (AR-5B/5C), and `spawn-e2e-v2` / PKCS#8 Ed25519 matrix |
-| [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | Local UDS IPC (`core.sock`) contract and static Route → PG Role → Pool matrix |
-| [docs/config.md](./docs/config.md) | Engine configuration (`claude`/`agy`/`codex`/`gemini`), model pinning, connection pools, SIGHUP-reloadable limits, and Bridge sharding |
-| [docs/storage.md](./docs/storage.md) | D6 workspace storage, disk guards, 3-layer Auto-GC (`spawn gc`), encrypted R2 backups, and `fm-cas/v1` recoverable keys |
-| [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | D6 CAS binary/Merkle/FastCDC v1 format and bounded L1 `tmpfs` contract |
-| [docs/upgrading.md](./docs/upgrading.md) | Hot/cold upgrade boundaries, Expand-Contract compatibility, smooth self-upgrade, and rollback runbook |
+| [docs/storage.md](./docs/storage.md) | Unified storage contract: Pure-D6 workspace storage, D6 CAS binary/Merkle/FastCDC v1 format & bounded L1 `tmpfs` (`#d6-cas-v1`), disk guards, 3-layer Auto-GC (`spawn gc`), encrypted R2 backups, and `fm-cas/v1` recoverable keys |
 | [docs/feature-map.md](./docs/feature-map.md) | FeatureMap 4-state evidence ladder, Mind Map graph engine, coverage/wild-file boundary, and `spawn prov` universal file provenance |
+| [docs/ops.md](./docs/ops.md) | Operations contract: engine configuration (`claude`/`agy`/`codex`/`gemini`), model pinning, connection pools, SIGHUP-reloadable limits, Bridge sharding, hot/cold upgrade boundaries, Expand-Contract compatibility, and smooth self-upgrade/rollback runbook |
 | [deploy/systemd/README.md](./deploy/systemd/README.md) | User systemd units, socket activation, Keep credential migration, drain/reload, and deploys |
 | [deploy/backup/README.md](./deploy/backup/README.md) | Off-host PostgreSQL dumps, encrypted bundles, Cloudflare R2 object lock, and restore drills |
 

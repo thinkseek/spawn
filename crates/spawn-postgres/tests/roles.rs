@@ -1397,7 +1397,7 @@ fn spawn_reader_reads_the_coordinator_view_chain_but_not_mutators() {
     let second = contract(task, mission, READER_VIEW_SOURCE, 2, &leases);
     store.task_contract(&second).expect("revision 2");
     let d2 = second.digest().expect("d2 digest");
-    leases.push(lease("docs/upgrading.md", Shared));
+    leases.push(lease("docs/ops.md", Shared));
     let third = contract(task, mission, READER_VIEW_SOURCE, 3, &leases);
     store.task_contract(&third).expect("revision 3");
     let d3 = third.digest().expect("d3 digest");

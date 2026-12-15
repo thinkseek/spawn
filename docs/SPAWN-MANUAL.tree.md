@@ -5,18 +5,15 @@
 ```text
 spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT · GOVERNED BY 01-taste/constitution]
 ├── 0_Authority_And_Doc_Manifest (唯一权威与文档白名单 · 机检禁增野文档)
-│   ├── Sole_Design_Authority      ──> `docs/SPAWN-MANUAL.tree.md` 为 `thinkseek/spawn` 唯一设计真相与 `thinkseek/spawn-node` 跨仓契约锚点; 其余 8 份专题规格仅承接细粒度协议/配置/存储/运维契约, 与本手册冲突时以本手册 + 实时 `HEAD` 源码为准
+│   ├── Sole_Design_Authority      ──> `docs/SPAWN-MANUAL.tree.md` 为 `thinkseek/spawn` 唯一设计真相与 `thinkseek/spawn-node` 跨仓契约锚点; 其余 5 份正交专题契约仅承接细粒度边界规格, 与本手册冲突时以本手册 + 实时 `HEAD` 源码为准
 │   ├── Entry_Point_Links          ──> `AGENTS.md`、`README.md`、`README.zh-CN.md` 必须直链 `docs/SPAWN-MANUAL.tree.md` (由 `scripts/check-docs.py` 机检)
-│   └── Allowed_Docs_Manifest      ──> /* 机检唯一白名单: `docs/**/*.md` 仅允许以下 9 份文件, 增删须同步本清单与 `docs/feature-map/registry.json` */
+│   └── Allowed_Docs_Manifest      ──> /* 机检唯一白名单: `docs/**/*.md` 仅允许以下 6 份文件 (1 总纲 + 5 正交专题), 增删须同步本清单与 `docs/feature-map/registry.json` */
 │       ├── `docs/SPAWN-MANUAL.tree.md`   ──> 唯一设计手册 (SSOT)
-│       ├── `docs/api.md`                 ──> HTTP API 路由表、语义与 CLI 孪生命令
-│       ├── `docs/node-protocol-v1.md`    ──> `spawn-node` v1 线协议、终端桥、远程 Agent 与 `spawn-e2e-v2`
-│       ├── `docs/spawn-ipc-v1.md`        ──> 本地 UDS IPC (`core.sock`) 与静态路由->PG 角色矩阵
-│       ├── `docs/config.md`              ──> 环境变量、连接池、SIGHUP 原地重载限额、Bridge 分片与驱动配置
-│       ├── `docs/storage.md`             ──> 工作区存储、盘空间守卫、3 层 Auto-GC、R2 备份与 `fm-cas/v1`
-│       ├── `docs/d6-cas-v1.md`           ──> D6 CAS 二进制/Merkle/FastCDC 格式与 L1 `tmpfs` 契约
-│       ├── `docs/upgrading.md`           ──> 热/冷升级边界、Expand-Contract 与平滑自升级/回滚手册
-│       └── `docs/feature-map.md`         ──> FeatureMap 4 态证据阶梯、导图/覆盖率规范与 `spawn prov` 溯源
+│       ├── `docs/api.md`                 ──> 控制面入口契约: HTTP API 路由表、本地 UDS IPC (`core.sock`) 与 CLI 孪生命令
+│       ├── `docs/node-protocol-v1.md`    ──> 跨仓节点协议: `spawn-node` v1 线协议、终端桥、远程 Agent 与 `spawn-e2e-v2`
+│       ├── `docs/storage.md`             ──> 统一存储契约: 纯 D6 工作区存储、D6 CAS 二进制/FastCDC/Merkle 格式、L1 `tmpfs`、3 层 Auto-GC、R2 备份与 `fm-cas/v1`
+│       ├── `docs/feature-map.md`         ──> 客观验证与图谱: FeatureMap 4 态证据阶梯、导图/覆盖率规范与 `spawn prov` 溯源
+│       └── `docs/ops.md`                 ──> 运维配置与升级: 引擎驱动/连接池/SIGHUP 原地重载限额、Bridge 分片、热/冷升级边界、Expand-Contract 与平滑自升级/回滚手册
 │
 ├── 1_Canonical_Domain_ADT (核心域词汇与封闭和类型 · 一词一义零同义词 · 100% 锚定 HEAD 源码)
 │   ├── Core_Vocabulary (严格一词一义 · 禁止混用近义词)
@@ -77,7 +74,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── `spawn_human`          ──> 仅可执行 11 个 `spawn_human_*` 人工幂等写函数 (`writes` 池)
 │   │   ├── `spawn_supervisor`     ──> 受 `spawn_grants` 约束 (`*` read, `agent_worker_*` all)
 │   │   └── `spawn_node_gateway`   ──> 仅可调用 `spawn_node_gw_*` 先验签再提交函数, 零直查表权限 (`spawn_terminal` 已退役禁登录)
-│   └── Pure_D6_And_Durability     ──> 唯一工作区存储与容灾体系 (详见 `docs/storage.md` & `docs/d6-cas-v1.md`):
+│   └── Pure_D6_And_Durability     ──> 唯一工作区存储与容灾体系 (详见 `docs/storage.md`):
 │       ├── D6_CAS_Sole_Backend    ──> `SPAWN_WORKSPACE_BACKEND=d6` (未设默认 `d6`), 根标记 `<root>/.spawn-workspace-backend = d6` + `.d6/cas` + `.gc-fence` + `refs.journal` + PG `RefLedger`; `GitBorderAdapter` 仅在 `.sources/` 与门禁边界投影 (`>100 MiB` 切 `spawn-pointer-v1`)
 │       ├── Adaptive_Tmpfs_L1      ──> `SPAWN_D6_TMPFS_ROOT` 有界 L1 内存层 (`SPAWN_D6_TMPFS_BUDGET_MB=2048`), 宿主机预留底线 + `>=80%`/`>=60s` 自动落盘, 压力超限无缝回退 L1 磁盘
 │       ├── Three_Layer_Auto_GC    ──> `spawn gc` + `spawn-gc.timer` (15m): (1) PG `spawn_gc_sweep` 清理过期分片/队列/终态远端任务; (2) 宿主机发布目录与孤儿产物 GC (`self-upgrade.lock`); (3) 手工 `spawn gc --host` L0 RAM 优先 -> L1 磁盘安全清扫

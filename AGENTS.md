@@ -4,9 +4,9 @@
 Read [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md) **before** designing or editing anything in `thinkseek/spawn`.
 It is the sole design authority for this repository (and the cross-repo wire anchor with `thinkseek/spawn-node`).
 
-Only the **9 markdown files** declared in `docs/SPAWN-MANUAL.tree.md` (`0_Authority_And_Doc_Manifest::Allowed_Docs_Manifest`) may exist under `docs/`:
+Only the **6 markdown files** declared in `docs/SPAWN-MANUAL.tree.md` (`0_Authority_And_Doc_Manifest::Allowed_Docs_Manifest`) may exist under `docs/`:
 - Design SSOT: [docs/SPAWN-MANUAL.tree.md](./docs/SPAWN-MANUAL.tree.md)
-- Specialized contracts: [docs/api.md](./docs/api.md), [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md), [docs/config.md](./docs/config.md), [docs/storage.md](./docs/storage.md), [docs/d6-cas-v1.md](./docs/d6-cas-v1.md), [docs/upgrading.md](./docs/upgrading.md), [docs/feature-map.md](./docs/feature-map.md)
+- Five orthogonal specialized contracts: [docs/api.md](./docs/api.md), [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), [docs/storage.md](./docs/storage.md), [docs/feature-map.md](./docs/feature-map.md), [docs/ops.md](./docs/ops.md)
 
 **Never** create extra or overlapping `.md` files under `docs/`.
 
