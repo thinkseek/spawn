@@ -101,6 +101,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │       ├── `scripts/check-docs.py`        ──> 链接/锚点、EN/ZH 标题对齐、SHA-256 校验、注册表零野文件、SSOT 清单白名单、Web 路由对齐、Legacy 墓碑禁止、HTTP `ROUTES` 与 `BridgeRpcCommand` 双向校验
 │       ├── `scripts/check-changed.sh`     ──> 提交卫生 (`Co-Authored-By`/`ByteDance User` 零容忍)、Linux 直连 `spawn-gate verify --manifest gate.toml --profile pr` 并按变更动态执行单 crate `clippy`/`test`、`shellcheck` 与新增/删除文件 `features check`
 │       ├── `scripts/check-code-health.py` ──> 大文件防膨胀、shell 风险、`tagged_unit_variant=0` 与 ADT/clippy 棘轮
+│       ├── `evals/runtime-stress/`        ──> 全真引擎 Runtime 压测套件 (`run_stress.py` S1–S6 + `README.md` `Before/After` 基线成绩单; 独立 PG16/`spawn-hc`/D6 隔离运行, 零 Mock/零 Stub)
 │       ├── Gate_Test_Isolation           ──> PG16 门禁关闭 JIT；统一可重定位工具链包 (`deploy/gate/toolchain-manifest.json` 声明版本/摘要，由 `spawn-node >= v0.1.35` 内置 `gate_toolchain` (`version`/`url`/`sha256`/`size`/`dir`/`keep`) + `spawn-node toolchain sync|doctor --config <file> --json` 校验安装、`bwrap` 探针验活并自动派生 `gate_path`/`gate_pg_bin`/`rustup_home`/`git`；控制面 `spawn node toolchain set|off|status` 经 `spawn_node_gate_toolchain` 与心跳 `gate_toolchain` 双向自动推送、检测失败/漂移、指数退避自动重推并在 `attempts >= 3` 触发 `gate_toolchain_unhealthy` 自愈告警) 锁定跨节点一致 `toolchain_probe`；独立 schema 仅在本库角色、盐、授权与网关超时就绪后并行迁移，否则走完整加锁迁移。分片复用工作区测试产物，默认每片 2–8 线程；种子副本权限见 `docs/storage.md`
 │       └── Rust_Contract_Locks            ──> `routes_and_storage.rs` (锁定 12 crate + `ROUTES` 计数 + `docs/api.md` + 本手册) 与 `spawn_ipc_v1.rs` (锁定 `routes.json` + UDS 契约)
 │
