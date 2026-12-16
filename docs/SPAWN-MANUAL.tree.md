@@ -97,11 +97,11 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   ├── Four_State_Evidence_Ladder ──> 严格单调证据阶梯 `planned -> implemented -> verified -> live` (全部服务端从事件日志推导, UI 仅归一化展示; 正交 `iteration`: `iterating | stable | pending`, 缺失证据以具名 `gaps` 呈现)
 │   ├── Minimal_Verifiable_Proof   ──> Ed25519 `orb-gate` 签名验真 (`spawn context export-chain|verify-chain --trust-anchors <file>` + `trust-anchors.json`) + 最小可验证 DAG 因果链 (`spawn_core::coord::{chain, dag}`) + 发布三元组绑定 (`registry.json` + `feature-coverage.json` + `feature-landings.json`) + 全文件溯源 (`spawn prov`, `prov_changes`/`prov_entries`/`prov_edges`)
 │   └── Automated_CI_Gates         ──> 全自动机器校验, 零主观审阅:
-│       ├── `gate.toml`                    ──> 声明式验证 DAG (`schema = "spawn.gate.v1"`, 经 `spawn-gate v0.2.0` `verify` 按波次并行调度 `pr` 增量 / `gate-static` 静态审计 / `live` 发布后只读探针)
+│       ├── `gate.toml`                    ──> 声明式验证 DAG (`schema = "spawn.gate.v1"`, 经 `spawn-gate v0.2.0` `verify` 按波次并行调度 `pr` 增量 / `gate-static` 静态审计 / `live` 发布后只读探针; 含 `pin_manifest` 与统一工具链清单 `toolchain_manifest`)
 │       ├── `scripts/check-docs.py`        ──> 链接/锚点、EN/ZH 标题对齐、SHA-256 校验、注册表零野文件、SSOT 清单白名单、Web 路由对齐、Legacy 墓碑禁止、HTTP `ROUTES` 与 `BridgeRpcCommand` 双向校验
 │       ├── `scripts/check-changed.sh`     ──> 提交卫生 (`Co-Authored-By`/`ByteDance User` 零容忍)、Linux 直连 `spawn-gate verify --manifest gate.toml --profile pr` 并按变更动态执行单 crate `clippy`/`test`、`shellcheck` 与新增/删除文件 `features check`
 │       ├── `scripts/check-code-health.py` ──> 大文件防膨胀、shell 风险、`tagged_unit_variant=0` 与 ADT/clippy 棘轮
-│       ├── Gate_Test_Isolation           ──> PG16 门禁关闭 JIT；独立 schema 仅在本库角色、盐、授权与网关超时就绪后并行迁移，否则走完整加锁迁移。分片复用工作区测试产物，默认每片 2–8 线程；种子副本权限见 `docs/storage.md`
+│       ├── Gate_Test_Isolation           ──> PG16 门禁关闭 JIT；统一可重定位工具链包 (`deploy/gate/toolchain-manifest.json` + `scripts/rsi/gate-toolchain.sh`, SHA-256 校验安装与 `bwrap` 探针验活) 锁定跨节点一致 `toolchain_probe`；独立 schema 仅在本库角色、盐、授权与网关超时就绪后并行迁移，否则走完整加锁迁移。分片复用工作区测试产物，默认每片 2–8 线程；种子副本权限见 `docs/storage.md`
 │       └── Rust_Contract_Locks            ──> `routes_and_storage.rs` (锁定 12 crate + `ROUTES` 计数 + `docs/api.md` + 本手册) 与 `spawn_ipc_v1.rs` (锁定 `routes.json` + UDS 契约)
 │
 └── 6_Legacy_Tombstones_And_Hard_Guardrails (机检历史墓碑 × 不可逾越红线)

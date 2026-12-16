@@ -55,6 +55,17 @@ cmd = ["sh", "scripts/rsi/gate-fetch.sh", "--check-manifest"]
 timeout_s = 30
 
 [[stage]]
+id = "toolchain_manifest"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "deploy/gate/toolchain-manifest.json",
+  "scripts/rsi/gate-toolchain.sh",
+]
+cmd = ["sh", "scripts/rsi/gate-toolchain.sh", "--check-manifest"]
+timeout_s = 30
+
+[[stage]]
 id = "credential_prints"
 kind = "static_audit"
 profiles = ["pr", "gate-static"]
