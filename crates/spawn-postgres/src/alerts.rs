@@ -50,20 +50,12 @@ pub(crate) const SELF_HEAL_CONTEXT: &str = "select jsonb_build_object( \
              and e.recorded_at_ms >= $1 \
            order by e.id desc limit 200) t), '[]'::jsonb))";
 
-macro_rules! xid_cursor_for {
+/// Commit xid of event `$param` (or the newest below it, optionally under `$guard`).
+macro_rules! xid_for {
     ($param:literal) => {
-        concat!(
-            "case when ", $param, "::bigint <= 0::bigint then '0'::xid8 else coalesce( \
-              (select w.commit_xid from spawn_events w where w.id = ", $param, "::bigint), \
-              (select w.commit_xid from spawn_events w where w.id < ", $param,
-            "::bigint and w.commit_xid < wm.safe_xid order by w.commit_xid desc, w.id desc limit 1), \
-              '0'::xid8) end"
-        )
+        xid_for!($param, "")
     };
-}
-
-macro_rules! xid_bound_for {
-    ($param:literal) => {
+    ($param:literal, $guard:literal) => {
         concat!(
             "case when ",
             $param,
@@ -73,8 +65,9 @@ macro_rules! xid_bound_for {
             "::bigint), \
               (select w.commit_xid from spawn_events w where w.id < ",
             $param,
-            "::bigint order by w.commit_xid desc, w.id desc limit 1), \
-              '0'::xid8) end"
+            "::bigint",
+            $guard,
+            " order by w.commit_xid desc, w.id desc limit 1), '0'::xid8) end"
         )
     };
 }
@@ -285,7 +278,7 @@ pub(crate) const CONTROL: &str = concat!(
     ", top as (select coalesce(t.commit_xid, '0'::xid8) as commit_xid, coalesce(t.id, 0::bigint) as id \
                  from wm left join lateral (select e.commit_xid, e.id from spawn_events e where e.commit_xid < wm.safe_xid order by e.commit_xid desc, e.id desc limit 1) t on true), \
      pos as (select ",
-    xid_cursor_for!("$1"),
+    xid_for!("$1", " and w.commit_xid < wm.safe_xid"),
     " as after_xid, greatest($1::bigint, 0::bigint) as after_id from wm), \
      batch as (select e.commit_xid, e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record from spawn_events e, wm, pos \
                 where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
@@ -308,7 +301,7 @@ pub(crate) const ARCHIVES: &str = concat!(
     "with ",
     commit_watermark_cte!(),
     ", pos as (select ",
-    xid_cursor_for!("$1"),
+    xid_for!("$1", " and w.commit_xid < wm.safe_xid"),
     " as after_xid, greatest($1::bigint, 0::bigint) as after_id from wm) \
      select coalesce((select jsonb_agg(jsonb_build_object( \
        'event_id', e.id, 'name', e.event_name, 'agent_id', e.agent_id, 'session_id', e.session_id, \
@@ -403,9 +396,9 @@ select jsonb_build_object('streaks', coalesce((
 
 pub(crate) const DEPLOYS: &str = concat!(
     "with bounds as (select ",
-    xid_bound_for!("$1"),
+    xid_for!("$1"),
     " as after_xid, greatest($1::bigint, 0::bigint) as after_id, ",
-    xid_bound_for!("$2"),
+    xid_for!("$2"),
     " as upto_xid, greatest($2::bigint, 0::bigint) as upto_id) \
      select coalesce(jsonb_agg(jsonb_build_object('event_id', x.id, 'at_ms', x.recorded_at_ms, 'record', x.record) \
        order by x.commit_xid, x.id), '[]'::jsonb) \
@@ -459,23 +452,28 @@ pub(crate) const FAILED_COMMANDS: &str = "select coalesce(jsonb_agg(jsonb_build_
     'finished_at_ms', c.finished_at_ms) order by c.id), '[]'::jsonb) \
     from spawn_commands c where c.succeeded = false and c.finished_at_ms > $1";
 
-pub(crate) const ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
+macro_rules! alerts_window {
+    ($pred:literal) => {
+        concat!(
+            "select coalesce(jsonb_agg(jsonb_build_object( \
     'key', a.key, 'kind', a.kind, 'subject', a.subject, 'state', a.state, \
     'fired_event_id', a.fired_event_id, 'fired_at_ms', a.fired_at_ms, 'evidence', a.evidence, \
     'cleared_event_id', a.cleared_event_id, 'cleared_at_ms', a.cleared_at_ms, \
     'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
     'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
     'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
-    from spawn_alerts a where a.state = 'open' or a.fired_at_ms >= $1::bigint or $1::bigint <= 0::bigint or a.cleared_at_ms >= $1::bigint";
+    from spawn_alerts a where ",
+            $pred
+        )
+    };
+}
 
-pub(crate) const ACTIVE_ALERTS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
-    'key', a.key, 'kind', a.kind, 'subject', a.subject, 'state', a.state, \
-    'fired_event_id', a.fired_event_id, 'fired_at_ms', a.fired_at_ms, 'evidence', a.evidence, \
-    'cleared_event_id', a.cleared_event_id, 'cleared_at_ms', a.cleared_at_ms, \
-    'cleared_evidence', a.cleared_evidence, 'text', a.text, 'verdict', a.verdict, 'judged_at_ms', a.judged_at_ms, \
-    'outcome', case when a.verdict is not null then a.verdict when a.state = 'cleared' then 'cleared' end, \
-    'scored_at_ms', (select s.scored_at_ms from spawn_alert_scores s where s.key = a.key)) order by a.fired_at_ms, a.key), '[]'::jsonb) \
-    from spawn_alerts a where a.state = 'open' or (a.state <> 'cleared' and ($1::bigint <= 0::bigint or a.fired_at_ms >= $1::bigint))";
+pub(crate) const ALERTS: &str = alerts_window!(
+    "a.state = 'open' or a.fired_at_ms >= $1::bigint or $1::bigint <= 0::bigint or a.cleared_at_ms >= $1::bigint"
+);
+pub(crate) const ACTIVE_ALERTS: &str = alerts_window!(
+    "a.state = 'open' or (a.state <> 'cleared' and ($1::bigint <= 0::bigint or a.fired_at_ms >= $1::bigint))"
+);
 
 pub(crate) const NEEDS_JUDGED: &str = "select jsonb_build_object( \
     'fired', count(*), 'judged', count(a.verdict), 'right', count(*) filter (where a.verdict = 'right')) \

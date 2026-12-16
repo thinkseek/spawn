@@ -1462,7 +1462,10 @@ mod tests {
             tmpfs_free_mb: Some(250_000),
             tmpfs_total_mb: Some(262_144),
             capacities: Some(json!({"gate_sandbox": {"free": 3, "total": 4}})),
-            spec_matched: true,
+            beat_check: spawn_postgres::NodeBeatCheck {
+                spec_matched: true,
+                root_disk_misuse: false,
+            },
             beat_state: Some("idle".into()),
             ..NodeV1::default()
         }

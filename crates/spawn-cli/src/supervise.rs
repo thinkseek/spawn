@@ -333,7 +333,7 @@ impl NodeHealth {
             || node.degraded
             || !unready(node).is_empty()
             || self_draining(node)
-            || !node.spec_matched
+            || !node.beat_check.spec_matched
         {
             Self::Draining
         } else {
@@ -520,7 +520,10 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
             bounded_list(reasons.into_iter().map(str::to_string))
         ));
     }
-    let misuse = beating.iter().filter(|n| n.root_disk_misuse).count();
+    let misuse = beating
+        .iter()
+        .filter(|n| n.beat_check.root_disk_misuse)
+        .count();
     if misuse > 0 {
         alerts.push(format!("root_disk_misuse {misuse}"));
     }
@@ -567,7 +570,7 @@ fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
         ),
         (
             "spec_pending",
-            dr.iter().filter(|n| !n.spec_matched).count(),
+            dr.iter().filter(|n| !n.beat_check.spec_matched).count(),
         ),
     ];
     let named: Vec<_> = causes
@@ -1184,7 +1187,10 @@ mod tests {
                 "gate_sandbox": {"free": free, "total": 4},
                 "agent_claude": {"free": 1, "total": 2}
             })),
-            spec_matched: true,
+            beat_check: spawn_postgres::NodeBeatCheck {
+                spec_matched: true,
+                root_disk_misuse: false,
+            },
             beat_state: Some("idle".to_string()),
             ..NodeV1::default()
         }
@@ -1257,13 +1263,13 @@ scratch_mb 10/40\n\
             "mem_low".into(),
             "bad_reason_rm_rf".into(),
         ];
-        unready.root_disk_misuse = true;
+        unready.beat_check.root_disk_misuse = true;
         let mut degraded = node("n-degraded", 4);
         degraded.degraded = true;
         degraded.drained = true;
         let mut other_build = node("n-new", 1);
         other_build.build_sha = Some("fedcba9876543210".into());
-        other_build.root_disk_misuse = true;
+        other_build.beat_check.root_disk_misuse = true;
         let shown = text(&[
             node("n-ok", 2),
             other_build,
@@ -1293,7 +1299,7 @@ scratch_mb 10/40\n\
         );
 
         let mut owing = node("n-spec", 4);
-        owing.spec_matched = false;
+        owing.beat_check.spec_matched = false;
         let spec_shown = text(&[node("n252", 1), owing]);
         let sl: Vec<&str> = spec_shown.trim().lines().collect();
         assert_eq!(
@@ -1356,7 +1362,7 @@ scratch_mb 10/40\n\
                 }
                 one.build_sha = Some(format!("{i:07x}{}", "0".repeat(33)));
                 one.degraded = i % 11 == 0;
-                one.root_disk_misuse = i % 13 == 0;
+                one.beat_check.root_disk_misuse = i % 13 == 0;
                 one.beat_state = Some(if i % 17 == 0 { "draining" } else { "idle" }.into());
                 one.last_beat_ms = Some(NOW - if i % 5 == 0 { LOST * 2 } else { 0 });
                 one
@@ -1575,12 +1581,11 @@ scratch_mb 10/40\n\
             unready.unready_reasons,
             ["disk_low_root", "edge_10_0_0_5", "mem_low"]
         );
-        assert!(unready.root_disk_misuse);
+        assert!(unready.beat_check.root_disk_misuse);
         assert_eq!(row("n-null").beat_state, None);
         assert!(row("n-null").last_beat_ms.is_some());
-        assert!(
-            row("n252").spec_matched && !row("n-spec").spec_matched && !row("n-null").spec_matched
-        );
+        let matched = |name| row(name).beat_check.spec_matched;
+        assert!(matched("n252") && !matched("n-spec") && !matched("n-null"));
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\

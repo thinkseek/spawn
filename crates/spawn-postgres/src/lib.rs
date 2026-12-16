@@ -231,14 +231,14 @@ pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateTmpfsSample, HeldReturn,
     MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction,
-    NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy, NodeGateToolchain,
+    NodeBeatCheck, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy, NodeGateToolchain,
     NodeGateToolchainAsset, NodeGateToolchainBackoff, NodeGateToolchainBeat,
-    NodeGateToolchainReason, NodeGateToolchainState, NodeRelease, NodeReturn, NodeStatus,
-    NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
-    RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
-    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, RemotePlacementTask,
-    RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState, ReturnWriter,
-    SweepOutcome,
+    NodeGateToolchainReason, NodeGateToolchainState, NodeOutage, NodeRelease, NodeReturn,
+    NodeStatus, NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication,
+    RemoteAgentCompleted, RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob,
+    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState,
+    RemotePlacementTask, RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState,
+    ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

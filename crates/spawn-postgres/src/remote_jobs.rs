@@ -881,18 +881,6 @@ pub enum NodeDiskRole {
     Other,
 }
 
-impl NodeDiskRole {
-    /// Canonical lowercase role label.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Root => "root",
-            Self::Data => "data",
-            Self::Memory => "memory",
-            Self::Other => "other",
-        }
-    }
-}
-
 /// One mounted filesystem entry from `beat.disks`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDisk {
@@ -913,9 +901,27 @@ pub struct NodeDisk {
     pub used_pct: u8,
 }
 
+/// Whether `node.lost` was recorded for the node's current outage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeOutage {
+    /// No outage recorded.
+    #[default]
+    Clear,
+    /// `node.lost` recorded; cleared by the next accepted beat.
+    LostRecorded,
+}
+
+/// Checks derived from the node's last beat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NodeBeatCheck {
+    /// Whether the last beat's `spec_sha256` matches the ledger's.
+    pub spec_matched: bool,
+    /// Whether the last beat carried a root-disk misuse advisory.
+    pub root_disk_misuse: bool,
+}
+
 /// A v1 node as the ledger holds it.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct NodeV1 {
     /// Unique node name.
     pub name: String,
@@ -929,8 +935,8 @@ pub struct NodeV1 {
     pub drained: bool,
     /// Degraded by consecutive strikes.
     pub degraded: bool,
-    /// Whether `node.lost` was recorded for the current outage.
-    pub lost_recorded: bool,
+    /// Outage bookkeeping (`lost_recorded` column).
+    pub outage: NodeOutage,
     /// Consecutive host-fault strikes.
     pub host_fault_strikes: i32,
     /// Node boot identifier.
@@ -965,14 +971,12 @@ pub struct NodeV1 {
     pub tmpfs_total_mb: Option<u64>,
     /// Available capacity pools map.
     pub capacities: Option<Value>,
-    /// Whether the last beat's `spec_sha256` matches the ledger's.
-    pub spec_matched: bool,
+    /// Last-beat checks (`spec_matched`, `root_disk_misuse`).
+    pub beat_check: NodeBeatCheck,
     /// Last beat state, if present.
     pub beat_state: Option<String>,
     /// Sorted distinct reasons the node takes no new grant.
     pub unready_reasons: Vec<String>,
-    /// Whether the last beat carried a root-disk misuse advisory.
-    pub root_disk_misuse: bool,
     /// Free scratch budget in MiB.
     pub scratch_free_mb: Option<u64>,
     /// Total scratch budget in MiB.
@@ -1037,18 +1041,27 @@ impl<'de> Deserialize<'de> for NodeV1 {
                 "node host_fault_strikes {host_fault_strikes} must be non-negative"
             )));
         }
+        let outage = if req(&mut m, "lost_recorded")? {
+            NodeOutage::LostRecorded
+        } else {
+            NodeOutage::Clear
+        };
+        let beat_check = NodeBeatCheck {
+            spec_matched: def(&mut m, "spec_matched")?,
+            root_disk_misuse: def(&mut m, "root_disk_misuse")?,
+        };
         macro_rules! fields {
             (req: $($r:ident),*; def: $($d:ident),*) => {
-                Ok(Self { status, node_id, host_fault_strikes, $($r: req(&mut m, stringify!($r))?,)* $($d: def(&mut m, stringify!($d))?,)* })
+                Ok(Self { status, node_id, host_fault_strikes, outage, beat_check, $($r: req(&mut m, stringify!($r))?,)* $($d: def(&mut m, stringify!($d))?,)* })
             };
         }
         fields!(
-            req: name, cell_id, drained, degraded, lost_recorded, beat_seq, warm_bases;
+            req: name, cell_id, drained, degraded, beat_seq, warm_bases;
             def: boot_id, last_beat_ms, spec_sha256, spec, power, build_sha, node_version,
                  load1_milli, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
-                 tmpfs_total_mb, capacities, spec_matched, beat_state, unready_reasons,
-                 root_disk_misuse, scratch_free_mb, scratch_total_mb, ephemeral_ram_budget_bytes,
-                 disks, upgrade, guardian, gate_toolchain
+                 tmpfs_total_mb, capacities, beat_state, unready_reasons, scratch_free_mb,
+                 scratch_total_mb, ephemeral_ram_budget_bytes, disks, upgrade, guardian,
+                 gate_toolchain
         )
     }
 }
@@ -2213,17 +2226,19 @@ impl PostgresStore {
     /// Open remote-agent alerts no longer describing a live wait.
     pub fn stale_dead_letter_alerts(&self) -> Result<Vec<DeadLetterAlert>, StoreError> {
         self.query_map(
-            "select a.key, a.kind, a.subject, a.evidence from spawn_alerts a where a.state = 'open' and (\
+            "with blockers as materialized (select value as b from jsonb_array_elements(spawn_remote_queue_blockers())) \
+             select a.key, a.kind, a.subject, a.evidence from spawn_alerts a \
+             cross join lateral (select coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) as qjob) q where a.state = 'open' and (\
               (a.kind in ('remote_agent_dead_letter', 'remote_agent_unreported') and jsonb_typeof(a.evidence -> 'task') = 'number' \
                 and (not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered') \
                   or spawn_task_remote_job((a.evidence ->> 'task')::bigint) is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), \
                     case a.kind when 'remote_agent_dead_letter' then substring(a.key from '^remote_agent_dead:(.+)$') else substring(a.key from '^remote_agent_unreported:(.+)$') end))) \
               or (a.kind = 'remote_queue_admission_blocked' and (\
-                not exists (select 1 from spawn_remote_jobs j where j.job_id = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) and j.kind = 'agent' and j.state = 'queued' and j.attempts = 0) \
+                not exists (select 1 from spawn_remote_jobs j where j.job_id = q.qjob and j.kind = 'agent' and j.state = 'queued' and j.attempts = 0) \
                 or (jsonb_typeof(a.evidence -> 'task') = 'number' and (not exists (select 1 from mission_tasks t where t.id = (a.evidence ->> 'task')::bigint and t.state = 'delivered') \
-                  or spawn_task_remote_job((a.evidence ->> 'task')::bigint) is distinct from coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')))) \
-                or not exists (select 1 from jsonb_array_elements(spawn_remote_queue_blockers()) b \
-                  where b ->> 'job_id' = coalesce(nullif(a.evidence ->> 'job_id', ''), substring(a.key from '^remote_queue_blocked:([^:]+):')) \
+                  or spawn_task_remote_job((a.evidence ->> 'task')::bigint) is distinct from q.qjob)) \
+                or not exists (select 1 from blockers \
+                  where b ->> 'job_id' = q.qjob \
                     and b -> 'blocker' is not null and b -> 'blocker' <> 'null'::jsonb and b -> 'blocker' ->> 'kind' is distinct from 'ready' \
                     and (a.evidence -> 'blocker' is null or b -> 'blocker' = a.evidence -> 'blocker'))))) order by a.key",
             &[],
@@ -2585,8 +2600,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        FaultNext, FaultOutcome, FaultStrike, NodeDiskRole, NodeStatus, NodeV1, RemoteJob,
-        RemoteJobProgress, RemoteJobState,
+        FaultNext, FaultOutcome, FaultStrike, NodeBeatCheck, NodeDiskRole, NodeStatus, NodeV1,
+        RemoteJob, RemoteJobProgress, RemoteJobState,
     };
 
     fn patch(mut base: Value, fields: &[(&str, Value)]) -> Value {
@@ -2684,8 +2699,7 @@ mod tests {
         assert!(
             parsed.unready_reasons.is_empty()
                 && parsed.beat_state.is_none()
-                && !parsed.spec_matched
-                && !parsed.root_disk_misuse
+                && parsed.beat_check == NodeBeatCheck::default()
         );
         assert_eq!(
             (
@@ -2745,7 +2759,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
         assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
-        assert!(parsed.spec_matched && parsed.root_disk_misuse);
+        assert!(parsed.beat_check.spec_matched && parsed.beat_check.root_disk_misuse);
         assert_eq!(
             (
                 parsed.scratch_free_mb,

@@ -67,7 +67,10 @@ pub(super) fn v1_node(name: &str) -> spawn_postgres::NodeV1 {
         beat_seq: 1,
         last_beat_ms: Some(1_000_000),
         spec_sha256: Some("b".repeat(64)),
-        spec_matched: true,
+        beat_check: spawn_postgres::NodeBeatCheck {
+            spec_matched: true,
+            root_disk_misuse: false,
+        },
         beat_state: Some("idle".to_string()),
         ..spawn_postgres::NodeV1::default()
     }
