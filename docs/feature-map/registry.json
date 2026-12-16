@@ -1389,7 +1389,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-host --test branches --test identity"
+          "command": "cargo test -p spawn-core --test branches && cargo test -p spawn-host --test d6_border"
         },
         "invariants": [
           "leases_respected",
@@ -1475,7 +1475,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-host --test runner"
+          "command": "cargo test -p spawn-host --test herdr_core --test engine_view"
         },
         "invariants": [
           "leases_respected",
@@ -1542,7 +1542,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-host --test resume_copies"
+          "command": "cargo test -p spawn-core --lib transcripts && cargo test -p spawn-cli --bin spawn scorecard::tests::transcript_archive"
         },
         "invariants": [
           "leases_respected",
@@ -1752,7 +1752,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-host --test local_workspace"
+          "command": "cargo test -p spawn-host --test d6_workspace && cargo test -p spawn-cli --test storage"
         },
         "invariants": [
           "leases_respected",
@@ -1810,7 +1810,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-core --test observe_tiers --test screen_audit"
+          "command": "cargo test -p spawn-core --test screen_audit --test reply --test models"
         },
         "invariants": [
           "leases_respected",
@@ -3029,7 +3029,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-postgres --test alerts --test acks"
+          "command": "cargo test -p spawn-postgres --test alerts --test alert_reds"
         },
         "invariants": [
           "leases_respected",
@@ -4554,7 +4554,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-cli --bin spawn subscriptions::tests && node --test web/test/subscriptions.test.ts"
+          "command": "cargo test -p spawn-cli --bin spawn subscriptions::tests && node --test web/test/alerts.test.ts"
         },
         "invariants": [
           "leases_respected"
@@ -4913,7 +4913,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "node --test web/test/sessionStream.test.ts web/test/trace.test.ts web/test/timelineNoise.test.ts web/test/sideChat.test.ts web/test/streamFind.test.ts web/test/selectionToolbar.test.ts"
+          "command": "node --test web/test/traceSessions.test.ts"
         },
         "invariants": [
           "leases_respected"

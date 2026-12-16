@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use spawn_core::coord::BaselineAttestationStatement;
+use spawn_core::coord::{BaselineAttestationStatement, BaselineCheckResult, Sha256};
 use spawn_core::feature_coverage::FeatureCheck;
 
 use crate::serve::trimmed;
@@ -201,6 +201,141 @@ pub(super) fn load_mission_baseline(
     }
 }
 
+struct VerifiedRow {
+    baseline: VerifiedBaseline,
+    text: String,
+}
+
+enum VerifiedRowOutcome {
+    Valid(VerifiedRow),
+    Stale(StaleBaseline),
+    Rejected(String),
+}
+
+fn verify_attestation_row(
+    row: &Value,
+    target: &str,
+    at: &str,
+    trust: &spawn_core::coord::TrustPolicy,
+    rollback_anchor: Option<&LiveAnchor>,
+    clock: VerifyClock,
+) -> VerifiedRowOutcome {
+    let Some(text) = row.get("statement").and_then(Value::as_str) else {
+        return VerifiedRowOutcome::Rejected(format!("stored baseline at {at} has no statement"));
+    };
+    let Ok(statement) = BaselineAttestationStatement::decode(text.as_bytes()) else {
+        return VerifiedRowOutcome::Rejected(format!(
+            "stored baseline at {at} is not a canonical statement"
+        ));
+    };
+    let sig = row["signature"].as_str().unwrap_or_default();
+    if !statement.verify_trusted(sig, trust, crate::coord_store::keys::verify_ed25519_raw) {
+        return VerifiedRowOutcome::Rejected(format!(
+            "stored baseline at {at} is not signed by a trusted gate verifier"
+        ));
+    }
+    if statement.commit.as_str() != target {
+        return VerifiedRowOutcome::Rejected(format!(
+            "stored baseline at {at} names another commit"
+        ));
+    }
+    let at_ms = row["at_ms"].as_i64();
+    match evaluate_baseline_ttl(
+        &statement,
+        at_ms,
+        rollback_anchor,
+        clock.now_ms,
+        clock.ttl_policy,
+    ) {
+        BaselineTtlOutcome::Valid {
+            ttl_state,
+            expires_at_ms,
+        } => VerifiedRowOutcome::Valid(VerifiedRow {
+            baseline: VerifiedBaseline {
+                statement,
+                digest: Sha256::of(text.as_bytes()),
+                at_ms,
+                ttl_state,
+                expires_at_ms,
+            },
+            text: text.to_string(),
+        }),
+        BaselineTtlOutcome::Stale(expired) => VerifiedRowOutcome::Stale(expired),
+        BaselineTtlOutcome::Rejected(reason) => VerifiedRowOutcome::Rejected(reason),
+    }
+}
+
+fn merge_verified_rows(rows: Vec<VerifiedRow>, at: &str) -> Result<VerifiedBaseline, String> {
+    if rows.len() == 1 {
+        return Ok(rows.into_iter().next().expect("checked len == 1").baseline);
+    }
+    let first_reg = rows[0].baseline.statement.registry_digest;
+    if rows
+        .iter()
+        .any(|r| r.baseline.statement.registry_digest != first_reg)
+    {
+        return Err(format!(
+            "stored baselines at {at} disagree on registry_digest"
+        ));
+    }
+    let mut by_id: BTreeMap<String, BaselineCheckResult> = BTreeMap::new();
+    for row in &rows {
+        for res in &row.baseline.statement.results {
+            by_id
+                .entry(res.id.clone())
+                .and_modify(|prev| {
+                    if prev.passed && !res.passed {
+                        *prev = res.clone();
+                    }
+                })
+                .or_insert_with(|| res.clone());
+        }
+    }
+    let issued_at_ms = rows
+        .iter()
+        .filter_map(|r| r.baseline.statement.issued_at_ms)
+        .min();
+    let expires_at_ms = rows
+        .iter()
+        .map(|r| r.baseline.expires_at_ms)
+        .min()
+        .unwrap_or_default();
+    let at_ms = rows.iter().filter_map(|r| r.baseline.at_ms).max();
+    let ttl_state = match rows
+        .iter()
+        .filter_map(|r| r.baseline.ttl_state.rollback_grace_until_ms())
+        .min()
+    {
+        Some(grace_until_ms) => BaselineTtlState::RollbackGrace { grace_until_ms },
+        None => BaselineTtlState::Fresh,
+    };
+    let mut texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+    texts.sort_unstable();
+    let mut preimage = Vec::new();
+    for (i, t) in texts.iter().enumerate() {
+        if i > 0 {
+            preimage.push(b'\n');
+        }
+        preimage.extend_from_slice(t.as_bytes());
+    }
+    let digest = Sha256::of(&preimage);
+    let mut base = rows
+        .into_iter()
+        .next()
+        .expect("checked len > 1")
+        .baseline
+        .statement;
+    base.issued_at_ms = issued_at_ms;
+    base.results = by_id.into_values().collect();
+    Ok(VerifiedBaseline {
+        statement: base,
+        digest,
+        at_ms,
+        ttl_state,
+        expires_at_ms,
+    })
+}
+
 pub(super) fn load_verified_baseline(
     store: &spawn_postgres::PostgresStore,
     missions: &[i64],
@@ -215,59 +350,33 @@ pub(super) fn load_verified_baseline(
     let at = short_commit(target);
     let (mut stale, mut rejected) = (None, None);
     for &mission in missions {
-        let Ok(Some(row)) = store.feature_attestation_get(mission, target) else {
+        let Ok(rows) = store.feature_attestations_list(mission, target) else {
             continue;
         };
-        let Some(text) = row.get("statement").and_then(Value::as_str) else {
-            rejected.get_or_insert_with(|| format!("stored baseline at {at} has no statement"));
-            continue;
-        };
-        let Ok(statement) = BaselineAttestationStatement::decode(text.as_bytes()) else {
-            rejected.get_or_insert_with(|| {
-                format!("stored baseline at {at} is not a canonical statement")
-            });
-            continue;
-        };
-        let sig = row["signature"].as_str().unwrap_or_default();
-        if !statement.verify_trusted(sig, trust, crate::coord_store::keys::verify_ed25519_raw) {
-            rejected.get_or_insert_with(|| {
-                format!("stored baseline at {at} is not signed by a trusted gate verifier")
-            });
-            continue;
-        }
-        if statement.commit.as_str() != target {
-            rejected.get_or_insert_with(|| format!("stored baseline at {at} names another commit"));
-            continue;
-        }
-        let at_ms = row["at_ms"].as_i64();
-        match evaluate_baseline_ttl(
-            &statement,
-            at_ms,
-            rollback_anchor,
-            clock.now_ms,
-            clock.ttl_policy,
-        ) {
-            BaselineTtlOutcome::Valid {
-                ttl_state,
-                expires_at_ms,
-            } => {
-                return LoadedBaseline {
-                    valid: Some(VerifiedBaseline {
-                        statement,
-                        digest: spawn_core::coord::Sha256::of(text.as_bytes()),
-                        at_ms,
-                        ttl_state,
-                        expires_at_ms,
-                    }),
-                    stale: None,
-                    rejected: None,
-                };
+        let mut valid_rows = Vec::new();
+        for row in &rows {
+            match verify_attestation_row(row, target, at, trust, rollback_anchor, clock) {
+                VerifiedRowOutcome::Valid(v) => valid_rows.push(v),
+                VerifiedRowOutcome::Stale(expired) => {
+                    stale.get_or_insert(expired);
+                }
+                VerifiedRowOutcome::Rejected(reason) => {
+                    rejected.get_or_insert(reason);
+                }
             }
-            BaselineTtlOutcome::Stale(expired) => {
-                stale.get_or_insert(expired);
-            }
-            BaselineTtlOutcome::Rejected(reason) => {
-                rejected.get_or_insert(reason);
+        }
+        if !valid_rows.is_empty() {
+            match merge_verified_rows(valid_rows, at) {
+                Ok(baseline) => {
+                    return LoadedBaseline {
+                        valid: Some(baseline),
+                        stale: None,
+                        rejected: None,
+                    };
+                }
+                Err(reason) => {
+                    rejected.get_or_insert(reason);
+                }
             }
         }
     }

@@ -339,11 +339,13 @@ fn verifier_digest_dry_run_external_gate_and_nightly_contract() {
 
 #[test]
 fn in_tree_skip_and_nightly_staging_contract() {
-    // 3. In-tree scripts never get SPAWN_BASELINE_TREE; nightly scenarios stage at scenarios root.
+    // 3. In-tree scripts never get SPAWN_BASELINE_TREE; nightly scenarios using ../.. stage at
+    // scenarios root while those using ../../.. run in place under rsi/scenarios/nightly/.
     let d3 = scratch("in-tree-base");
     let reg_opt = json!({"features": [
         {"id": "cap-opt", "verification": {"check": {"kind": "check", "name": "opt"}}},
         {"id": "cap-nightly", "verification": {"check": {"kind": "scenario", "name": "nightly/demo"}}},
+        {"id": "cap-nightly-deep", "verification": {"check": {"kind": "scenario", "name": "nightly/deep"}}},
     ]}).to_string();
     let repo3 = init_repo(
         &d3.path,
@@ -357,6 +359,10 @@ fn in_tree_skip_and_nightly_staging_contract() {
                 "rsi/scenarios/nightly/demo.sh",
                 "ctl=$(cd \"$(dirname \"$0\")/../..\" && pwd)\n[ -f \"$ctl/docs/feature-map/registry.json\" ]\necho nightly-ok\n",
             ),
+            (
+                "rsi/scenarios/nightly/deep.sh",
+                "ctl=$(cd \"$(dirname \"$0\")/../../..\" && pwd)\n[ \"$(basename \"$(dirname \"$0\")\")\" = nightly ] && [ -f \"$ctl/docs/feature-map/registry.json\" ]\necho nightly-deep-ok\n",
+            ),
             ("scripts/rsi/gate.sh", "#!/bin/sh\n"),
             ("version", "one\n"),
         ],
@@ -369,6 +375,15 @@ fn in_tree_skip_and_nightly_staging_contract() {
     );
     assert_eq!(
         cmd_verify(&verify_args(&repo3, "HEAD", &["--only", "cap-nightly"])).unwrap(),
+        0
+    );
+    assert_eq!(
+        cmd_verify(&verify_args(
+            &repo3,
+            "HEAD",
+            &["--only", "cap-nightly-deep"]
+        ))
+        .unwrap(),
         0
     );
 }

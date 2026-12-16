@@ -204,23 +204,8 @@ fn live_feature_map_rows_backlog_attestations_and_runtime_probes() {
         Value::Null
     );
 
-    // Attestations keyed by (mission, commit).
-    assert_eq!(store.feature_attestation_get(9, &h1).unwrap(), None);
-    assert_eq!(
-        store
-            .feature_attestation_upsert(9, &h1, "s1", "sig1")
-            .unwrap(),
-        1
-    );
-    store
-        .feature_attestation_upsert(9, &h1, "s2", "sig2")
-        .unwrap();
-    let att = store.feature_attestation_get(9, &h1).unwrap().unwrap();
-    assert_eq!(
-        (att["statement"].as_str(), att["signature"].as_str()),
-        (Some("s2"), Some("sig2"))
-    );
-    assert_eq!(store.feature_attestation_get(10, &h1).unwrap(), None);
+    // Attestations keyed by (mission, commit, signer), with legacy signer='' compatibility.
+    assert_multi_signer_attestations(&store, &h1);
 
     // Runtime probes upsert and read back.
     assert_eq!(store.feature_runtime_probes_get(&[9]).unwrap(), json!([]));
@@ -253,4 +238,78 @@ fn live_feature_map_rows_backlog_attestations_and_runtime_probes() {
         (1, &json!("red"), &json!(20_000))
     );
     assert_eq!(store.feature_runtime_probes_get(&[10]).unwrap(), json!([]));
+}
+
+fn assert_multi_signer_attestations(store: &PostgresStore, commit: &str) {
+    assert_eq!(store.feature_attestation_get(9, commit).unwrap(), None);
+    assert!(
+        store
+            .feature_attestations_list(9, commit)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .feature_attestation_upsert(9, commit, "s1", "sig1")
+            .unwrap(),
+        1
+    );
+    store
+        .feature_attestation_upsert(9, commit, "s2", "sig2")
+        .unwrap();
+    let att = store.feature_attestation_get(9, commit).unwrap().unwrap();
+    assert_eq!(
+        (
+            att["statement"].as_str(),
+            att["signature"].as_str(),
+            att["signer"].as_str()
+        ),
+        (Some("s2"), Some("sig2"), Some(""))
+    );
+    assert_eq!(store.feature_attestation_get(10, commit).unwrap(), None);
+
+    assert_eq!(
+        store
+            .feature_attestation_upsert_for_signer(9, commit, "orb-gate", "s-orb", "sig-orb")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .feature_attestation_upsert_for_signer(9, commit, "n252-gate", "s-n252", "sig-n252")
+            .unwrap(),
+        1
+    );
+    store
+        .feature_attestation_upsert_for_signer(9, commit, "n252-gate", "s-n252-v2", "sig-n252-v2")
+        .unwrap();
+    let n252 = store
+        .feature_attestation_get_for_signer(9, commit, "n252-gate")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            n252["statement"].as_str(),
+            n252["signature"].as_str(),
+            n252["signer"].as_str()
+        ),
+        (Some("s-n252-v2"), Some("sig-n252-v2"), Some("n252-gate"))
+    );
+    assert_eq!(
+        store
+            .feature_attestation_get_for_signer(9, commit, "missing")
+            .unwrap(),
+        None
+    );
+    let listed = store.feature_attestations_list(9, commit).unwrap();
+    let signers: Vec<Option<&str>> = listed.iter().map(|r| r["signer"].as_str()).collect();
+    assert_eq!(signers, vec![Some(""), Some("n252-gate"), Some("orb-gate")]);
+    assert_eq!(listed[1]["statement"].as_str(), Some("s-n252-v2"));
+    assert_eq!(listed[2]["statement"].as_str(), Some("s-orb"));
+    assert!(
+        store
+            .feature_attestations_list(10, commit)
+            .unwrap()
+            .is_empty()
+    );
 }

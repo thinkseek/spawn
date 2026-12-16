@@ -112,20 +112,40 @@ impl PostgresStore {
                    from mission_feature_maps"
             )
         }
-        /// Upsert `mission`'s signed baseline `statement` at `commit`.
-        pub fn feature_attestation_upsert(&self, mission: i64, commit: &str, statement: &str, signature: &str) -> Result<u64, StoreError> {
+        /// Upsert `mission`'s signed baseline `statement` at `commit` for `signer`.
+        pub fn feature_attestation_upsert_for_signer(&self, mission: i64, commit: &str, signer: &str, statement: &str, signature: &str) -> Result<u64, StoreError> {
             execute(
-                "insert into mission_feature_attestations values ($1, $2, $3, $4, spawn_now_ms()) \
-                 on conflict (mission_id, commit) do update set (statement, signature, at_ms) \
+                "insert into mission_feature_attestations (mission_id, commit, signer, statement, signature, at_ms) \
+                 values ($1, $2, $3, $4, $5, spawn_now_ms()) \
+                 on conflict (mission_id, commit, signer) do update set (statement, signature, at_ms) \
                  = (excluded.statement, excluded.signature, excluded.at_ms)",
-                &mission, &commit, &statement, &signature
+                &mission, &commit, &signer, &statement, &signature
             )
         }
-        /// Fetch `mission`'s signed baseline at `commit`.
+        /// Fetch `mission`'s signed baseline at `commit` for `signer`.
+        pub fn feature_attestation_get_for_signer(&self, mission: i64, commit: &str, signer: &str) -> Result<Option<Value>, StoreError> {
+            query_opt_json(
+                "select jsonb_build_object('statement', statement, 'signature', signature, 'at_ms', at_ms, 'signer', signer) \
+                   from mission_feature_attestations where mission_id = $1 and commit = $2 and signer = $3",
+                &mission, &commit, &signer
+            )
+        }
+        /// Fetch all signed baselines for `mission` at `commit`, ordered by `signer` ascending.
+        pub fn feature_attestations_list(&self, mission: i64, commit: &str) -> Result<Vec<Value>, StoreError> {
+            query_decoded(
+                "select coalesce(jsonb_agg( \
+                    jsonb_build_object('statement', statement, 'signature', signature, 'at_ms', at_ms, 'signer', signer) \
+                    order by signer asc), '[]'::jsonb) \
+                   from mission_feature_attestations where mission_id = $1 and commit = $2",
+                &mission, &commit
+            )
+        }
+        /// Fetch `mission`'s signed baseline at `commit` (legacy single-row helper).
         pub fn feature_attestation_get(&self, mission: i64, commit: &str) -> Result<Option<Value>, StoreError> {
             query_opt_json(
-                "select jsonb_build_object('statement', statement, 'signature', signature, 'at_ms', at_ms) \
-                   from mission_feature_attestations where mission_id = $1 and commit = $2",
+                "select jsonb_build_object('statement', statement, 'signature', signature, 'at_ms', at_ms, 'signer', signer) \
+                   from mission_feature_attestations where mission_id = $1 and commit = $2 \
+                  order by signer asc, at_ms desc limit 1",
                 &mission, &commit
             )
         }
@@ -180,6 +200,17 @@ impl PostgresStore {
                 &mission, &commit, &task, &attempts
             )
         }
+    }
+
+    /// Upsert `mission`'s signed baseline `statement` at `commit` under the legacy `""` signer.
+    pub fn feature_attestation_upsert(
+        &self,
+        mission: i64,
+        commit: &str,
+        statement: &str,
+        signature: &str,
+    ) -> Result<u64, StoreError> {
+        self.feature_attestation_upsert_for_signer(mission, commit, "", statement, signature)
     }
 
     /// Store `mission`'s feature-map snapshot at `head` (`FEATURE_MAP_UPSERT`).
