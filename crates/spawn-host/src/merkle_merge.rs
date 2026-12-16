@@ -413,8 +413,7 @@ impl AttrRule {
                 .unwrap_or(scoped_rel);
             return match_glob_segment(&self.segments[0], base);
         }
-        let path_segs: Vec<&[u8]> = scoped_rel.split(|&b| b == b'/').collect();
-        match_glob_segments(&self.segments, &path_segs)
+        match_glob_segments(&self.segments, scoped_rel.split(|&b| b == b'/'))
     }
 }
 
@@ -476,18 +475,30 @@ fn parse_attr_token(tok: &str) -> (String, AttrState) {
     }
 }
 
-pub(crate) fn match_glob_segments(pat: &[Vec<u8>], path: &[&[u8]]) -> bool {
+pub(crate) fn match_glob_segments<'a, I>(pat: &[Vec<u8>], mut path: I) -> bool
+where
+    I: Iterator<Item = &'a [u8]> + Clone,
+{
     let Some((head, tail)) = pat.split_first() else {
-        return path.is_empty();
+        return path.next().is_none();
     };
     if head.as_slice() == b"**" {
-        return if tail.is_empty() {
-            !path.is_empty()
-        } else {
-            (0..=path.len()).any(|s| match_glob_segments(tail, &path[s..]))
-        };
+        if tail.is_empty() {
+            return path.next().is_some();
+        }
+        loop {
+            if match_glob_segments(tail, path.clone()) {
+                return true;
+            }
+            if path.next().is_none() {
+                return false;
+            }
+        }
     }
-    !path.is_empty() && match_glob_segment(head, path[0]) && match_glob_segments(tail, &path[1..])
+    match path.next() {
+        Some(seg) => match_glob_segment(head, seg) && match_glob_segments(tail, path),
+        None => false,
+    }
 }
 
 pub(crate) fn match_glob_segment(pat: &[u8], text: &[u8]) -> bool {

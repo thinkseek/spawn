@@ -1692,15 +1692,12 @@ fn git() -> Command {
     crate::sources::controller_git()
 }
 
-fn run_git(mut command: Command, what: &str) -> Result<String, String> {
-    command.env("GIT_TERMINAL_PROMPT", "0");
-    run_ok(command, what, what)
+fn run_git(command: Command, what: &str) -> Result<String, String> {
+    crate::sources::git_command_checked(command, what)
 }
 
 fn git_dir_run(mirror: &Path, args: &[&str], what: &str) -> Result<String, String> {
-    let mut cmd = git();
-    cmd.arg("--git-dir").arg(mirror).args(args);
-    run_git(cmd, what)
+    crate::sources::git_checked(mirror, args, what)
 }
 
 fn restore_repo(

@@ -170,6 +170,34 @@ fn env_secs_ms(var: &str, default_secs: u64) -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000)
 }
 
+/// Auto-undegrade cooled-off nodes, returning `(name, reason)` for each recovered node.
+pub(crate) fn auto_undegrade_nodes(store: &PostgresStore) -> Result<Vec<(String, String)>, String> {
+    let value = store
+        .node_auto_undegrade(env_secs_ms("SPAWN_NODE_DEGRADED_COOLDOWN_SECS", 15 * 60))
+        .map_err(|e| e.to_string())?;
+    Ok(value
+        .get("recovered")
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .map(|node| {
+                    (
+                        node.get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        node.get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 fn gate_wall_clock() -> Duration {
     Duration::from_mins(parse_pos_u64(
         crate::config::env_value("SPAWN_GATE_WALL_CLOCK_MINUTES").as_deref(),
@@ -2863,18 +2891,11 @@ impl Integrator {
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);
-        match store.node_auto_undegrade(env_secs_ms("SPAWN_NODE_DEGRADED_COOLDOWN_SECS", 15 * 60)) {
-            Ok(value) => {
-                for node in value
-                    .get("recovered")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+        match auto_undegrade_nodes(store) {
+            Ok(nodes) => {
+                for (name, reason) in nodes {
                     println!(
-                        "integrate: node {} auto-undegraded ({}); it is schedulable again",
-                        node.get("name").and_then(Value::as_str).unwrap_or("?"),
-                        node.get("reason").and_then(Value::as_str).unwrap_or("?"),
+                        "integrate: node {name} auto-undegraded ({reason}); it is schedulable again"
                     );
                 }
             }
@@ -4299,19 +4320,6 @@ fn git_rev_parse_quiet(mirror: &Path, spec: &str, ctx: &str) -> Result<Option<St
     ))
 }
 
-fn git_checked_mirror(mirror: &Path, args: &[&str], ctx: &str) -> Result<String, String> {
-    let out = sources::git_out(mirror, args, ctx)?;
-    if !out.status.success() || !out.stderr.is_empty() {
-        return Err(format!(
-            "{ctx} in mirror {} failed with {}: {}",
-            mirror.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 impl Judge {
     fn judging_env(&self, scenarios: &Path, jobs: Option<usize>) -> Vec<(String, String)> {
         let owner = self.owner_database_url.as_deref();
@@ -4460,34 +4468,7 @@ impl Judge {
         ancestor: &Digest,
         desc: &Digest,
     ) -> Result<bool, String> {
-        let mut seen = HashSet::from([desc.clone()]);
-        let mut queue = VecDeque::from([desc.clone()]);
-        while let Some(id) = queue.pop_front() {
-            if &id == ancestor {
-                return Ok(true);
-            }
-            let parents = match d6.store().cas().get_commit_object(&id) {
-                Ok(obj) => obj.parents().to_vec(),
-                Err(e) if e.is_not_found() => {
-                    d6.ledger()
-                        .get_snapshot(&id)
-                        .se()?
-                        .ok_or_else(|| {
-                            format!(
-                                "commit {id} is absent from both the local CAS and the D6 RefLedger"
-                            )
-                        })?
-                        .parents
-                }
-                Err(e) => return Err(e.to_string()),
-            };
-            for parent in parents {
-                if seen.insert(parent.clone()) {
-                    queue.push_back(parent);
-                }
-            }
-        }
-        Ok(false)
+        d6.is_ancestor(ancestor, desc).se()
     }
 
     pub(super) fn d6_landing_candidate<L: RefLedger>(
@@ -4650,26 +4631,13 @@ impl Judge {
         candidate: &str,
         limit: usize,
     ) -> Result<usize, String> {
-        let base_flat = d6
-            .store()
-            .flatten_tree(&Self::resolve_d6_snapshot(d6, base)?.tree)
-            .se()?;
-        let cand_flat = d6
-            .store()
-            .flatten_tree(&Self::resolve_d6_snapshot(d6, candidate)?.tree)
-            .se()?;
+        let base_tree = Self::resolve_d6_snapshot(d6, base)?.tree;
+        let cand_tree = Self::resolve_d6_snapshot(d6, candidate)?.tree;
         let mut total = 0usize;
-        for path in base_flat
-            .keys()
-            .chain(cand_flat.keys())
-            .collect::<BTreeSet<_>>()
-        {
-            let (old_e, new_e) = (base_flat.get(path), cand_flat.get(path));
-            if old_e == new_e {
-                continue;
-            }
-            total = total.saturating_add(path.len().saturating_mul(2).saturating_add(96));
-            match (old_e, new_e) {
+        for (path, old_e, new_e) in d6.store().diff_tree_entries(&base_tree, &cand_tree).se()? {
+            total =
+                total.saturating_add(path.as_bytes().len().saturating_mul(2).saturating_add(96));
+            match (old_e.as_ref(), new_e.as_ref()) {
                 (None, Some(e)) | (Some(e), None) => {
                     let bytes = Self::entry_blob_bytes(d6.store(), e)?;
                     total =
@@ -4994,30 +4962,6 @@ impl Judge {
         }))
     }
 
-    fn peel_nested_judge_tag(mirror: &Path, tag_oid: &str) -> Result<Option<GitOid>, String> {
-        let final_oid = git_checked_mirror(
-            mirror,
-            &["rev-parse", "--verify", &format!("{tag_oid}^{{}}")],
-            &format!("resolve nested judge tag {tag_oid}"),
-        )?
-        .trim()
-        .to_string();
-        let kind = git_checked_mirror(
-            mirror,
-            &["cat-file", "-t", &final_oid],
-            &format!("inspect nested judge tag {tag_oid}"),
-        )?;
-        match kind.trim() {
-            "commit" => GitOid::parse_hex(&final_oid)
-                .map(Some)
-                .ctx(format_args!("invalid nested judge tag tip {final_oid}")),
-            "tree" | "blob" => Ok(None),
-            other => Err(format!(
-                "nested judge tag {tag_oid} peeled to unsupported object type {other:?}"
-            )),
-        }
-    }
-
     fn pinned_judge_branch_ref(
         mirror: &Path,
         branch: &str,
@@ -5028,49 +4972,23 @@ impl Judge {
         {
             return Ok(Some(pin));
         }
-        let stdout = git_checked_mirror(
-            mirror,
-            &[
-                "for-each-ref",
-                "--count=1",
-                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
-                &format!("--contains={branch}"),
-                "refs/heads",
-                "refs/tags",
-            ],
-            &format!("find a head or tag containing {branch}"),
-        )?;
-        let Some(line) = stdout.lines().find(|l| !l.is_empty()) else {
+        let adapter = spawn_host::GitBorderAdapter::new();
+        let contains = format!("--contains={branch}");
+        let refs = adapter
+            .for_each_ref_peeled(
+                mirror,
+                &[contains.as_str(), "refs/heads", "refs/tags"],
+                Some(1),
+            )
+            .se()?;
+        let Some(rec) = refs.into_iter().next() else {
             return Ok(None);
         };
-        let fields: Vec<&str> = line.split('\0').collect();
-        let [ref_name, object_type, object_hex, peeled_type, peeled_hex] = fields.as_slice() else {
-            return Err(format!(
-                "malformed for-each-ref output while finding a public ref containing {branch}"
-            ));
-        };
-        let tip_oid = match (*object_type, *peeled_type) {
-            ("commit", _) => GitOid::parse_hex(object_hex).ctx(format_args!(
-                "invalid public ref tip {object_hex} for {ref_name}"
-            ))?,
-            ("tag", "commit") => GitOid::parse_hex(peeled_hex).ctx(format_args!(
-                "invalid public tag tip {peeled_hex} for {ref_name}"
-            ))?,
-            ("tag", "tag") => {
-                let Some(oid) = Self::peel_nested_judge_tag(mirror, peeled_hex)? else {
-                    return Ok(None);
-                };
-                oid
-            }
-            ("tag", "tree" | "blob") | ("tree" | "blob", _) => return Ok(None),
-            _ => {
-                return Err(format!(
-                    "unsupported public ref object types {object_type:?}/{peeled_type:?} for {ref_name}"
-                ));
-            }
+        let Some(tip_oid) = rec.commit_oid(&adapter, mirror, true).se()? else {
+            return Ok(None);
         };
         Ok(Some(JudgeBranchPin::PublicRef {
-            ref_name: (*ref_name).to_string(),
+            ref_name: rec.name,
             tip_oid,
         }))
     }

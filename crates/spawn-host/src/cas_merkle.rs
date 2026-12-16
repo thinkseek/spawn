@@ -29,7 +29,8 @@ use crate::git_border::{GitBorderAdapter, git_status_err};
 use crate::tree_path::TreePath;
 use crate::workspace_rules::{ENGINE_RUNTIME_FILES, LARGE_FILE_TRAILER};
 
-pub(crate) type DiffTreeEntry = (TreePath, Option<TreeEntry>, Option<TreeEntry>);
+/// One changed leaf: `(path, old entry, new entry)` (`None` on the deleted/added side).
+pub type DiffTreeEntry = (TreePath, Option<TreeEntry>, Option<TreeEntry>);
 
 /// Root-level build directories excluded from D6 workspace checkpoints
 /// unless tracked in both `base_tree` and `main_tree`.
@@ -992,8 +993,11 @@ pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn bounded_insert<V>(map: &mut HashMap<Digest, V>, cap: usize, key: Digest, val: V) {
-    if map.len() >= cap && !map.contains_key(&key) {
-        map.clear();
+    if map.len() >= cap
+        && !map.contains_key(&key)
+        && let Some(evict) = map.keys().next().cloned()
+    {
+        map.remove(&evict);
     }
     map.insert(key, val);
 }
@@ -1337,12 +1341,14 @@ impl CasMerkleStore {
         &self,
         root: &Digest,
     ) -> Result<Arc<BTreeMap<Vec<u8>, TreeEntry>>, D6StoreError> {
-        if let Some(hit) = lock_unpoison(&self.flatten_cache)
-            .iter()
-            .find(|(d, _)| d == root)
-            .map(|(_, map)| Arc::clone(map))
         {
-            return Ok(hit);
+            let mut guard = lock_unpoison(&self.flatten_cache);
+            if let Some(pos) = guard.iter().position(|(d, _)| d == root) {
+                let entry = guard.remove(pos).expect("flatten cache position");
+                let flat = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(flat);
+            }
         }
         let mut out = BTreeMap::new();
         self.flatten_recursive(root, &[], &mut out)?;
@@ -1421,7 +1427,8 @@ impl CasMerkleStore {
         Ok(changed)
     }
 
-    pub(crate) fn diff_tree_entries(
+    /// Return only the `(path, old, new)` leaves that differ between `left` and `right`.
+    pub fn diff_tree_entries(
         &self,
         left: &Digest,
         right: &Digest,
@@ -1569,37 +1576,42 @@ impl CasMerkleStore {
         let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
         for rel_bytes in self.flatten_tree_arc(candidate_tree)?.keys() {
-            let rel_str = String::from_utf8_lossy(rel_bytes).into_owned();
             if rel_bytes
                 .split(|&b| b == b'/')
                 .any(|c| !is_valid_entry_name(c))
             {
                 return Err(D6StoreError::IgnoredLeak {
-                    path: rel_str,
+                    path: String::from_utf8_lossy(rel_bytes).into_owned(),
                     rule: ".git internal component".into(),
                 });
             }
-            let in_base = base_map.contains_key(rel_bytes) || pending_has(rel_bytes);
-            let in_both = (in_base && main_map.contains_key(rel_bytes))
-                || (recovery && pending_has(rel_bytes));
-            if let Some(rule) = excluded_rule_name(rel_bytes)
-                && !in_both
-            {
+            if base_map.contains_key(rel_bytes) || pending_has(rel_bytes) {
+                // A tracked path is never an untracked leak; only an excluded name promoted out
+                // of the main tree must still fail closed.
+                if !(main_map.contains_key(rel_bytes) || recovery && pending_has(rel_bytes))
+                    && let Some(rule) = excluded_rule_name(rel_bytes)
+                {
+                    return Err(D6StoreError::IgnoredLeak {
+                        path: String::from_utf8_lossy(rel_bytes).into_owned(),
+                        rule: rule.into(),
+                    });
+                }
+                continue;
+            }
+            if let Some(rule) = excluded_rule_name(rel_bytes) {
                 return Err(D6StoreError::IgnoredLeak {
-                    path: rel_str,
+                    path: String::from_utf8_lossy(rel_bytes).into_owned(),
                     rule: rule.into(),
                 });
             }
-            if !in_base
-                && let Some(rule) = matcher.check_with_ancestors_on_disk(
-                    workspace_dir,
-                    rel_bytes,
-                    &base_map,
-                    &pending_maps,
-                )?
-            {
+            if let Some(rule) = matcher.check_with_ancestors_on_disk(
+                workspace_dir,
+                rel_bytes,
+                &base_map,
+                &pending_maps,
+            )? {
                 return Err(D6StoreError::IgnoredLeak {
-                    path: rel_str,
+                    path: String::from_utf8_lossy(rel_bytes).into_owned(),
                     rule,
                 });
             }
@@ -1767,54 +1779,18 @@ impl CasMerkleStore {
         id: &Digest,
         seen: &mut HashMap<Digest, GitOid>,
     ) -> Result<GitOid, D6StoreError> {
-        if let Some(&oid) = seen.get(id) {
-            return Ok(oid);
-        }
-        let mut active: HashSet<Digest> = HashSet::new();
-        let mut stack = vec![AncestryStep::Enter(id.clone())];
-        while let Some(step) = stack.pop() {
-            match step {
-                AncestryStep::Enter(cur) => {
-                    if seen.contains_key(&cur) {
-                        continue;
-                    }
-                    if !active.insert(cur.clone()) {
-                        return Err(D6StoreError::InvalidInput(format!(
-                            "cycle detected in snapshot ancestry at {cur}"
-                        )));
-                    }
-                    if let Some(l) = ledger
-                        && let Some(row) = l.get_snapshot(&cur)?
-                    {
-                        active.remove(&cur);
-                        seen.insert(cur, row.git_oid);
-                        continue;
-                    }
-                    let commit = self.cas.get_commit_object(&cur)?;
-                    let parents: Vec<Digest> = commit.parents().to_vec();
-                    stack.push(AncestryStep::Exit(cur, Box::new(commit)));
-                    for parent in parents.into_iter().rev() {
-                        stack.push(AncestryStep::Enter(parent));
-                    }
-                }
-                AncestryStep::Exit(cur, commit) => {
-                    let parent_oids: Vec<GitOid> = commit
-                        .parents()
-                        .iter()
-                        .map(|p| {
-                            seen.get(p).copied().ok_or_else(|| {
-                                D6StoreError::InvalidInput(format!(
-                                    "missing resolved parent snapshot {p} for {cur}"
-                                ))
-                            })
-                        })
-                        .collect::<Result<_, _>>()?;
-                    let oid = self.project_commit_object_oid(&commit, &parent_oids)?;
-                    active.remove(&cur);
-                    seen.insert(cur, oid);
-                }
-            }
-        }
+        walk_ancestry(
+            self,
+            id,
+            seen,
+            false,
+            |cur| match ledger {
+                Some(l) => Ok(l.get_snapshot(cur)?.map(|row| row.git_oid)),
+                None => Ok(None),
+            },
+            |_, _, _| Ok(()),
+            "missing resolved parent snapshot",
+        )?;
         seen.get(id).copied().ok_or_else(|| {
             D6StoreError::InvalidInput(format!("failed to resolve snapshot oid for {id}"))
         })
@@ -2181,10 +2157,10 @@ impl WorkspaceScanner<'_> {
                     ));
                     continue;
                 }
-                let has_base_or_pending =
-                    has_descendant(self.base_map, &rel_path) || self.pending_below(&rel_path);
+                let pending_below = self.pending_below(&rel_path);
+                let has_base_or_pending = has_descendant(self.base_map, &rel_path) || pending_below;
                 let in_both = (has_base_or_pending && has_descendant(self.main_map, &rel_path))
-                    || (self.recovery && self.pending_below(&rel_path));
+                    || (self.recovery && pending_below);
                 if excluded_rule_name(&rel_path).is_some() && !in_both {
                     continue;
                 }
@@ -2261,10 +2237,10 @@ impl WorkspaceScanner<'_> {
 }
 
 pub(crate) fn has_descendant(map: &BTreeMap<Vec<u8>, TreeEntry>, rel_dir: &[u8]) -> bool {
-    let prefix = [rel_dir, b"/"].concat();
-    map.range(prefix.clone()..)
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(&prefix))
+    use std::ops::Bound;
+    map.range::<[u8], _>((Bound::Included(rel_dir), Bound::Unbounded))
+        .take_while(|(k, _)| k.starts_with(rel_dir))
+        .any(|(k, _)| k.len() > rel_dir.len() && k[rel_dir.len()] == b'/')
 }
 
 const RULE_NEGATED: u8 = 1 << 0;
@@ -2352,7 +2328,7 @@ impl IgnoreMatcher {
     }
 
     fn is_ignored(&self, rel_path: &[u8], is_dir: bool) -> Option<String> {
-        let mut matched: Option<(bool, String)> = None;
+        let mut matched: Option<(bool, &IgnoreLayer, &IgnoreRule)> = None;
         for layer in &self.layers {
             let scoped = if layer.base_dir.is_empty() {
                 rel_path
@@ -2366,14 +2342,13 @@ impl IgnoreMatcher {
             };
             for rule in &layer.rules {
                 if rule.matches(scoped, is_dir) {
-                    matched = Some((
-                        rule.flags & RULE_NEGATED == 0,
-                        format!("{}:{}", layer.source_name, rule.raw),
-                    ));
+                    matched = Some((rule.flags & RULE_NEGATED == 0, layer, rule));
                 }
             }
         }
-        matched.and_then(|(ign, desc)| ign.then_some(desc))
+        matched.and_then(|(ignored, layer, rule)| {
+            ignored.then(|| format!("{}:{}", layer.source_name, rule.raw))
+        })
     }
 
     fn check_with_ancestors_on_disk(
@@ -2554,8 +2529,7 @@ impl IgnoreRule {
                 .unwrap_or(scoped_rel);
             return crate::merkle_merge::match_glob_segment(&self.segments[0], basename);
         }
-        let path_segs: Vec<&[u8]> = scoped_rel.split(|&b| b == b'/').collect();
-        crate::merkle_merge::match_glob_segments(&self.segments, &path_segs)
+        crate::merkle_merge::match_glob_segments(&self.segments, scoped_rel.split(|&b| b == b'/'))
     }
 }
 
@@ -2588,13 +2562,33 @@ pub fn reconcile_refs_journal<L: RefLedger + ?Sized>(
     reason_prefix: &str,
 ) -> Result<ReconcileReport, D6StoreError> {
     let _journal_lock = store.lock_refs_journal()?;
+    // One journal read: derive the tail, the latest seq and the at_ms map from the same parse.
     let all_entries = store.cas().read_ref_journal()?;
-    let last_journal_seq = all_entries.iter().map(|e| e.seq).max().unwrap_or(0);
-    let journal_ts: HashMap<Digest, i64> = all_entries
-        .into_iter()
-        .map(|e| (e.new_snapshot, e.at_ms))
-        .collect();
-    let suffix = store.cas().reconcile_entries_after(pg_latest_ref_seq)?;
+    let mut last_journal_seq = 0u64;
+    let mut prev_seq: Option<u64> = None;
+    let mut journal_ts: HashMap<Digest, i64> = HashMap::new();
+    let mut latest_per_ref: HashMap<(&str, &str), &Digest> = HashMap::new();
+    let mut suffix: Vec<JournalEntry> = Vec::new();
+    for entry in &all_entries {
+        if prev_seq.is_some_and(|prev| entry.seq <= prev) {
+            return Err(CasError::BadFormat("non-monotonic seq in refs.journal").into());
+        }
+        prev_seq = Some(entry.seq);
+        last_journal_seq = last_journal_seq.max(entry.seq);
+        journal_ts.insert(entry.new_snapshot.clone(), entry.at_ms);
+        if entry.seq > pg_latest_ref_seq {
+            if let Some(prev) = latest_per_ref.insert(
+                (entry.project.as_str(), entry.name.as_str()),
+                &entry.new_snapshot,
+            ) && entry.old_snapshot.as_ref() != Some(prev)
+            {
+                return Err(
+                    CasError::BadFormat("broken fast-forward ref chain in refs.journal").into(),
+                );
+            }
+            suffix.push(entry.clone());
+        }
+    }
     if suffix.is_empty() {
         return Ok(ReconcileReport {
             last_journal_seq,
@@ -2710,26 +2704,25 @@ enum AncestryStep {
     Exit(Digest, Box<CommitObject>),
 }
 
-fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
+/// Iteratively project `root` and its unrecorded ancestry in postorder. `lookup` returns a
+/// ledger-known OID for a snapshot (skipping `root` itself when `skip_root_lookup`), and
+/// `on_project` observes each resolved node (`Some(commit)` when newly projected, `None` when the
+/// ledger supplied it) so callers can record rows without re-walking.
+fn walk_ancestry(
     store: &CasMerkleStore,
-    ledger: &L,
-    project: &str,
-    snapshot_id: &Digest,
-    override_at_ms: Option<i64>,
-    journal_ts: &HashMap<Digest, i64>,
-    oid_cache: &mut HashMap<Digest, GitOid>,
-) -> Result<GitOid, D6StoreError> {
-    if let Some(row) = ledger.get_snapshot(snapshot_id)? {
-        oid_cache.insert(snapshot_id.clone(), row.git_oid);
-        return Ok(row.git_oid);
-    }
+    root: &Digest,
+    seen: &mut HashMap<Digest, GitOid>,
+    skip_root_lookup: bool,
+    mut lookup: impl FnMut(&Digest) -> Result<Option<GitOid>, D6StoreError>,
+    mut on_project: impl FnMut(&Digest, Option<&CommitObject>, GitOid) -> Result<(), D6StoreError>,
+    parent_msg: &str,
+) -> Result<(), D6StoreError> {
     let mut active: HashSet<Digest> = HashSet::new();
-    let mut recorded: HashMap<Digest, GitOid> = HashMap::new();
-    let mut stack = vec![AncestryStep::Enter(snapshot_id.clone())];
+    let mut stack = vec![AncestryStep::Enter(root.clone())];
     while let Some(step) = stack.pop() {
         match step {
             AncestryStep::Enter(cur) => {
-                if recorded.contains_key(&cur) {
+                if seen.contains_key(&cur) {
                     continue;
                 }
                 if !active.insert(cur.clone()) {
@@ -2737,12 +2730,12 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
                         "cycle detected in snapshot ancestry at {cur}"
                     )));
                 }
-                if &cur != snapshot_id
-                    && let Some(row) = ledger.get_snapshot(&cur)?
+                if !(skip_root_lookup && &cur == root)
+                    && let Some(oid) = lookup(&cur)?
                 {
                     active.remove(&cur);
-                    oid_cache.insert(cur.clone(), row.git_oid);
-                    recorded.insert(cur, row.git_oid);
+                    seen.insert(cur.clone(), oid);
+                    on_project(&cur, None, oid)?;
                     continue;
                 }
                 let commit = store.cas().get_commit_object(&cur)?;
@@ -2757,34 +2750,63 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
                     .parents()
                     .iter()
                     .map(|p| {
-                        recorded.get(p).copied().ok_or_else(|| {
-                            D6StoreError::InvalidInput(format!(
-                                "missing recorded parent snapshot {p} for {cur}"
-                            ))
+                        seen.get(p).copied().ok_or_else(|| {
+                            D6StoreError::InvalidInput(format!("{parent_msg} {p} for {cur}"))
                         })
                     })
                     .collect::<Result<_, _>>()?;
-                let commit_oid = store.project_commit_object_oid(&commit, &parent_oids)?;
-                let at_ms = (&cur == snapshot_id)
+                let oid = store.project_commit_object_oid(&commit, &parent_oids)?;
+                on_project(&cur, Some(&commit), oid)?;
+                active.remove(&cur);
+                seen.insert(cur, oid);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
+    store: &CasMerkleStore,
+    ledger: &L,
+    project: &str,
+    snapshot_id: &Digest,
+    override_at_ms: Option<i64>,
+    journal_ts: &HashMap<Digest, i64>,
+    oid_cache: &mut HashMap<Digest, GitOid>,
+) -> Result<GitOid, D6StoreError> {
+    if let Some(row) = ledger.get_snapshot(snapshot_id)? {
+        oid_cache.insert(snapshot_id.clone(), row.git_oid);
+        return Ok(row.git_oid);
+    }
+    let mut recorded: HashMap<Digest, GitOid> = HashMap::new();
+    walk_ancestry(
+        store,
+        snapshot_id,
+        &mut recorded,
+        true,
+        |cur| Ok(ledger.get_snapshot(cur)?.map(|row| row.git_oid)),
+        |cur, commit, commit_oid| {
+            if let Some(commit) = commit {
+                let at_ms = (cur == snapshot_id)
                     .then_some(override_at_ms)
                     .flatten()
-                    .or_else(|| journal_ts.get(&cur).copied())
+                    .or_else(|| journal_ts.get(cur).copied())
                     .or_else(|| commit.created_at_ms())
                     .unwrap_or(0);
                 let _ = ledger.record_snapshot(
-                    &cur,
+                    cur,
                     &commit_oid,
                     commit.tree(),
                     commit.parents(),
                     project,
                     at_ms,
                 )?;
-                active.remove(&cur);
-                oid_cache.insert(cur.clone(), commit_oid);
-                recorded.insert(cur, commit_oid);
             }
-        }
-    }
+            oid_cache.insert(cur.clone(), commit_oid);
+            Ok(())
+        },
+        "missing recorded parent snapshot",
+    )?;
     recorded.get(snapshot_id).copied().ok_or_else(|| {
         D6StoreError::InvalidInput(format!("failed to record snapshot {snapshot_id} in ledger"))
     })
@@ -2960,47 +2982,10 @@ pub(crate) fn mirror_ref_oids(mirror: &Path) -> Result<HashSet<GitOid>, D6StoreE
         return Ok(HashSet::new());
     }
     let adapter = GitBorderAdapter::new();
-    let output = adapter
-        .git_bare(mirror)
-        .args([
-            "for-each-ref",
-            "--format=%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
-        ])
-        .output()?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(git_status_err("for-each-ref", &output));
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|e| {
-        D6StoreError::InvalidInput(format!("for-each-ref returned non-UTF-8 fields: {e}"))
-    })?;
     let mut oids = HashSet::new();
-    for record in stdout.lines().filter(|l| !l.is_empty()) {
-        let fields: Vec<&str> = record.split('\0').collect();
-        let [object_type, object_name, peeled_type, peeled_name] = fields.as_slice() else {
-            return Err(D6StoreError::GitBorder {
-                command: "for-each-ref".to_string(),
-                detail: "malformed NUL-delimited ref record".to_string(),
-            });
-        };
-        match (*object_type, *peeled_type) {
-            ("commit", _) => {
-                oids.insert(GitOid::parse_hex(object_name.trim())?);
-            }
-            ("tag", "commit") => {
-                oids.insert(GitOid::parse_hex(peeled_name.trim())?);
-            }
-            ("tag", "tag") => {
-                if let Some(oid) = adapter.peel_nested_bare_tag(mirror, peeled_name.trim())? {
-                    oids.insert(oid);
-                }
-            }
-            ("tag", "tree" | "blob") => {}
-            ("tag", other) => {
-                return Err(D6StoreError::InvalidInput(format!(
-                    "tag {object_name} has unsupported peeled object type {other:?}"
-                )));
-            }
-            _ => {}
+    for rec in adapter.for_each_ref_peeled(mirror, &[], None)? {
+        if let Some(oid) = rec.commit_oid(&adapter, mirror, true)? {
+            oids.insert(oid);
         }
     }
     if let Some(text) = read_mirror_text(&mirror.join("HEAD"))?

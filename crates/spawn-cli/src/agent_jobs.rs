@@ -2097,19 +2097,7 @@ fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
 }
 
 fn git_exit_bool(mirror: &str, args: &[&str], label: &str) -> Result<bool, String> {
-    let output = crate::sources::controller_git()
-        .args(["--git-dir", mirror])
-        .args(args)
-        .output()
-        .map_err(|e| format!("run git {}: {e}", args.first().copied().unwrap_or_default()))?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        code => Err(format!(
-            "git {label} in {mirror} ended {code:?}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-    }
+    crate::sources::git_exit_bool(std::path::Path::new(mirror), args, label)
 }
 
 pub(crate) fn is_ancestor(mirror: &str, ancestor: &str, of: &str) -> Result<bool, String> {
@@ -2179,21 +2167,27 @@ pub(crate) fn classify_branch_tip(
     if tip == target {
         return Ok(BranchRelation::ContainsTarget { tip: s });
     }
-    if !mirror_holds(mirror, tip)? || !mirror_holds(mirror, target)? {
-        return Ok(BranchRelation::SameHistoryDiverged { tip: s });
-    }
-    if is_ancestor(mirror, target, tip)? {
-        return Ok(BranchRelation::ContainsTarget { tip: s });
-    }
-    if is_ancestor(mirror, tip, target)? {
-        return Ok(BranchRelation::FastForwardable { tip: s });
-    }
-    Ok(match commit_lineage(mirror, tip, target)? {
-        CommitLineage::Unrelated {} => BranchRelation::UnrelatedOrphan { tip: s },
-        CommitLineage::Shared {} | CommitLineage::Absent {} => {
-            BranchRelation::SameHistoryDiverged { tip: s }
+    // One merge-base fork decides direction: equal to `tip` (fast-forward), equal to `target`
+    // (contains), otherwise diverged; exit 1 means no common ancestor, other codes a missing
+    // object or git fault (conservatively reported as diverged).
+    let output = crate::sources::controller_git()
+        .args(["--git-dir", mirror, "merge-base", tip, target])
+        .output()
+        .map_err(|e| format!("run git merge-base {tip} {target}: {e}"))?;
+    match output.status.code() {
+        Some(0) => {
+            let base = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if base == tip {
+                BranchRelation::FastForwardable { tip: s }
+            } else if base == target {
+                BranchRelation::ContainsTarget { tip: s }
+            } else {
+                BranchRelation::SameHistoryDiverged { tip: s }
+            })
         }
-    })
+        Some(1) => Ok(BranchRelation::UnrelatedOrphan { tip: s }),
+        _ => Ok(BranchRelation::SameHistoryDiverged { tip: s }),
+    }
 }
 
 enum Pushing {

@@ -120,12 +120,132 @@ pub(crate) fn git_bytes(dir: &Path, args: &[&str], ctx: &str) -> Result<Vec<u8>,
     Ok(out.stdout)
 }
 
+/// Run `git --git-dir <dir> <args>`, requiring success, returning trimmed stdout.
+pub(crate) fn git_checked(dir: &Path, args: &[&str], ctx: &str) -> Result<String, String> {
+    let out = git_out(dir, args, ctx)?;
+    if !out.status.success() {
+        return Err(format!(
+            "{ctx}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Run `git --git-dir <dir> <args>`; `Ok(true)` on exit 0, `Ok(false)` on exit 1, else error.
+pub(crate) fn git_exit_bool(dir: &Path, args: &[&str], label: &str) -> Result<bool, String> {
+    let out = git_out(dir, args, label)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        code => Err(format!(
+            "git {label} in {} ended {code:?}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Run `git <flag> <dir> <args>` (e.g. `--git-dir` or `-C`), returning trimmed stdout.
+pub(crate) fn git_with_flag(flag: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let shown = dir.display().to_string();
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend([flag, shown.as_str()]);
+    full.extend_from_slice(args);
+    let out = controller_git()
+        .args(&full)
+        .output()
+        .map_err(|e| format!("run git {}: {e}", args.first().copied().unwrap_or("")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            full.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Run a prepared git [`std::process::Command`], requiring success, returning trimmed stdout.
+pub(crate) fn git_command_checked(
+    mut command: std::process::Command,
+    what: &str,
+) -> Result<String, String> {
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let out = command.output().map_err(|e| format!("{what}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 pub(crate) fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) fn is_full_hash(text: &str) -> bool {
     is_lower_hex(text, 40) || is_lower_hex(text, 64)
+}
+
+pub(crate) fn push_unique_project(candidates: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
+        candidates.push(value.to_string());
+    }
+}
+
+pub(crate) fn push_path_candidates(candidates: &mut Vec<String>, path: &Path) {
+    push_unique_project(candidates, &path.to_string_lossy());
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        push_unique_project(candidates, &canonical.to_string_lossy());
+    }
+}
+
+/// D6 project keys that may hold refs for `source`, in lookup order.
+pub(crate) fn d6_project_candidates(
+    source: Option<&str>,
+    git_dir: Option<&Path>,
+    root: Option<&Path>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = git_dir {
+        push_path_candidates(&mut candidates, dir);
+    }
+    if let Some(src) = source {
+        push_unique_project(&mut candidates, src);
+        push_unique_project(&mut candidates, src.trim_end_matches('/'));
+        if src.starts_with('/') && !src.contains("://") {
+            let src_path = Path::new(src);
+            push_path_candidates(&mut candidates, src_path);
+            let dot_git = src_path.join(".git");
+            if dot_git.is_dir() {
+                push_path_candidates(&mut candidates, &dot_git);
+            }
+        }
+    }
+    if let Some(root_dir) = root
+        && let Ok(mirror) = mirror_path(root_dir, source)
+    {
+        push_path_candidates(&mut candidates, &mirror);
+    }
+    candidates
+}
+
+pub(crate) fn load_d6_project_refs(
+    store: &PostgresStore,
+    candidates: &[String],
+) -> Result<Option<(String, Vec<spawn_postgres::RefRow>)>, String> {
+    for project in candidates {
+        let rows = store
+            .list_refs(Some(project))
+            .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
+        if !rows.is_empty() {
+            return Ok(Some((project.clone(), rows)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

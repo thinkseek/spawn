@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{BufRead as _, IoSlice, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -338,9 +338,14 @@ impl HerdrGlobalClient {
                 Self::at_socket(sock).discover_scoped(include_exited, visibility)
             }
             SocketScope::Discovered(socks) => {
+                let procs = ProcSnapshot::capture();
                 let mut merged = Vec::new();
                 for sock in socks {
-                    match Self::at_socket(sock).discover_raw(include_exited, visibility) {
+                    match Self::at_socket(sock).discover_raw_with(
+                        include_exited,
+                        visibility,
+                        &procs,
+                    ) {
                         Ok(items) => merged.extend(items),
                         Err(RpcFailure::ConnectUnreachable(_)) => {}
                         Err(err) => return Err(err.into_error("terminal.list")),
@@ -465,6 +470,15 @@ impl HerdrGlobalClient {
         include_exited: bool,
         visibility: DiscoveryScope,
     ) -> Result<Vec<DiscoveredTerminal>, RpcFailure> {
+        self.discover_raw_with(include_exited, visibility, &ProcSnapshot::capture())
+    }
+
+    fn discover_raw_with(
+        &self,
+        include_exited: bool,
+        visibility: DiscoveryScope,
+        procs: &ProcSnapshot,
+    ) -> Result<Vec<DiscoveredTerminal>, RpcFailure> {
         let listed = self.call_rpc_raw(
             "terminal.list",
             &json!({ "all": include_exited }),
@@ -475,10 +489,9 @@ impl HerdrGlobalClient {
                 "terminal.list missing terminals array: {listed}"
             ))));
         };
-        let procs = ProcSnapshot::capture();
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            if let Some(entry) = self.build_discovered_terminal(item, visibility, &procs)? {
+            if let Some(entry) = self.build_discovered_terminal(item, visibility, procs)? {
                 out.push(entry);
             }
         }
@@ -1773,6 +1786,7 @@ fn read_attach_first_paint(
         }
         if target_channel == Some(channel) {
             if kind == WIRE_DATA {
+                let start = paint_bytes.len();
                 let take = payload
                     .len()
                     .min(MAX_PAINT_BYTES.saturating_sub(paint_bytes.len()));
@@ -1786,9 +1800,10 @@ fn read_attach_first_paint(
                     deadline,
                     ctx,
                 );
-                if contains_bytes(&paint_bytes, b"\x1b[?9001h")
-                    || contains_bytes(&paint_bytes, b"\x1b[?9001l")
-                    || paint_bytes.len() >= MAX_PAINT_BYTES
+                // Only the bytes appended since the last frame (plus the 7-byte overlap a marker
+                // may straddle) need scanning, keeping this linear in total paint bytes.
+                if paint_bytes.len() >= MAX_PAINT_BYTES
+                    || contains_paint_marker(&paint_bytes[start.saturating_sub(7)..])
                 {
                     return Ok(Some(String::from_utf8_lossy(&paint_bytes).into_owned()));
                 }
@@ -1800,8 +1815,10 @@ fn read_attach_first_paint(
     Ok((!paint_bytes.is_empty()).then(|| String::from_utf8_lossy(&paint_bytes).into_owned()))
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+fn contains_paint_marker(bytes: &[u8]) -> bool {
+    bytes
+        .windows(8)
+        .any(|w| w.starts_with(b"\x1b[?9001") && matches!(w[7], b'h' | b'l'))
 }
 
 fn read_line_unbuffered_deadline(
@@ -1864,10 +1881,33 @@ fn write_wire_frame_deadline(
 ) -> Result<(), GlobalHerdrError> {
     let len = u32::try_from(payload.len())
         .map_err(|_| GlobalHerdrError::invalid(format!("{context}: frame too large")))?;
-    let mut frame = Vec::with_capacity(WIRE_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&encode_wire_header(channel, kind, len));
-    frame.extend_from_slice(payload);
-    write_all_deadline(stream, &frame, deadline, context)
+    let header = encode_wire_header(channel, kind, len);
+    let (mut head_done, mut body_done) = (0usize, 0usize);
+    while head_done < header.len() || body_done < payload.len() {
+        let rem = remaining_until(deadline, context)?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|err| classify_io_error(&err, context))?;
+        let head = &header[head_done..];
+        let body = &payload[body_done..];
+        let written = match stream.write_vectored(&[IoSlice::new(head), IoSlice::new(body)]) {
+            Ok(0) => {
+                return Err(GlobalHerdrError::unavailable(format!(
+                    "{context}: socket write returned 0 bytes"
+                )));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(classify_io_error(&err, context)),
+        };
+        if written < head.len() {
+            head_done += written;
+        } else {
+            head_done = header.len();
+            body_done += (written - head.len()).min(body.len());
+        }
+    }
+    Ok(())
 }
 
 fn read_exact_or_eof_start(

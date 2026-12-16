@@ -42,14 +42,6 @@ fn backoff(interval: Duration, failures: u32) -> Duration {
 
 use crate::verify::now_ms;
 
-fn node_degraded_cooldown_ms() -> i64 {
-    const DEFAULT_SECS: u64 = 15 * 60;
-    let secs = env_value("SPAWN_NODE_DEGRADED_COOLDOWN_SECS")
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SECS);
-    i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000)
-}
-
 fn tick_bridge(
     bridge: &mut spawn_core::bridge::Bridge,
 ) -> Result<spawn_core::bridge::TickReport, String> {
@@ -308,7 +300,9 @@ fn wait_unless_stopped(
         if watch_files && let Some(bridge) = bridge {
             match bridge.wait_for_change(remaining.min(Duration::from_millis(25))) {
                 Ok(Some(true)) => return Waited::FilesChanged,
-                Ok(Some(false)) => continue,
+                // No file change within the slice: fall through to the real blocking wait
+                // instead of spinning here at ~40 Hz.
+                Ok(Some(false)) => {}
                 Ok(None) => watch_files = false,
                 Err(error) => {
                     eprintln!("spawn loop warning: {error}; file wakeup disabled for this wait");
@@ -977,15 +971,9 @@ impl Fleet {
             .is_none_or(|at| now_inst.saturating_duration_since(at) >= NODE_AUTO_UNDEGRADE_EVERY)
         {
             self.node_undegrade_at = Some(now_inst);
-            match open.node_auto_undegrade(node_degraded_cooldown_ms()) {
-                Ok(value) => {
-                    for node in value
-                        .get("recovered")
-                        .and_then(|v| v.as_array())
-                        .map_or(&[][..], Vec::as_slice)
-                    {
-                        let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                        let reason = node.get("reason").and_then(|v| v.as_str()).unwrap_or("?");
+            match crate::integrate::auto_undegrade_nodes(open) {
+                Ok(nodes) => {
+                    for (name, reason) in nodes {
                         lines.push(format!(
                             "loop: node {name} auto-undegraded ({reason}); it is schedulable again"
                         ));
