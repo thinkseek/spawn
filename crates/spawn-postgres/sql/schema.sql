@@ -86,9 +86,10 @@ create table if not exists spawn_events (
 alter table spawn_events add column if not exists commit_xid xid8 not null default '3'::xid8;
 do $$ begin
     if exists (
-        select 1 from information_schema.columns
-         where table_schema = current_schema() and table_name = 'spawn_events' and column_name = 'commit_xid'
-           and column_default is distinct from 'pg_current_xact_id()') then
+        select 1 from pg_attribute a
+          left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+         where a.attrelid = 'spawn_events'::regclass and a.attname = 'commit_xid' and not a.attisdropped
+           and pg_get_expr(d.adbin, d.adrelid) is distinct from 'pg_current_xact_id()') then
         alter table spawn_events alter column commit_xid set default pg_current_xact_id();
     end if;
 end $$;
@@ -1986,12 +1987,12 @@ begin
         return;
     end if;
     select exists (
-        select 1 from information_schema.columns
-         where table_schema = current_schema() and table_name = 'mission_source_reds' and column_name = 'probed_ms'
+        select 1 from pg_attribute
+         where attrelid = 'mission_source_reds'::regclass and attname = 'probed_ms' and not attisdropped
     ) into v_has_probed_ms;
     select exists (
-        select 1 from information_schema.columns
-         where table_schema = current_schema() and table_name = 'mission_source_reds' and column_name = 'probed_candidates'
+        select 1 from pg_attribute
+         where attrelid = 'mission_source_reds'::regclass and attname = 'probed_candidates' and not attisdropped
     ) into v_has_probed_candidates;
     -- 1) Backfill the source-level probe ledger from the fused columns.
     if v_has_probed_ms and v_has_probed_candidates then
@@ -5198,6 +5199,7 @@ declare
     v_restart jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is null then
@@ -11037,10 +11039,14 @@ do $$
 declare
     v_row record;
 begin
+    -- The schema migration lock already excludes writers. Empty schemas
+    -- need no repair and must not queue on another schema's control locks.
+    if not exists (select 1 from mission_missions union all select 1 from mission_residents) then
+        return;
+    end if;
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
-    if exists (select 1 from spawn_events where session_id = 'session_control')
-       or not exists (select 1 from mission_missions union all select 1 from mission_residents) then
+    if exists (select 1 from spawn_events where session_id = 'session_control') then
         return;
     end if;
     create temporary table spawn_legacy_rows on commit drop as
@@ -11093,6 +11099,7 @@ do $$
 declare
     v_task bigint;
 begin
+    if not exists (select 1 from mission_tasks) then return; end if;
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     for v_task in
@@ -11111,6 +11118,7 @@ do $$
 declare
     v_task bigint;
 begin
+    if not exists (select 1 from mission_tasks) then return; end if;
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     for v_task in
@@ -12190,17 +12198,15 @@ update spawn_agent_queue set initial_mode = coalesce(initial_mode, mode), initia
 do $$
 begin
     if exists (
-        select 1
-          from information_schema.columns
-         where table_schema = current_schema() and table_name = 'spawn_agent_queue' and column_name = 'initial_mode'
-           and is_nullable = 'YES') then
+        select 1 from pg_attribute
+         where attrelid = 'spawn_agent_queue'::regclass and attname = 'initial_mode'
+           and not attisdropped and not attnotnull) then
         alter table spawn_agent_queue alter column initial_mode set not null;
     end if;
     if exists (
-        select 1
-          from information_schema.columns
-         where table_schema = current_schema() and table_name = 'spawn_agent_queue' and column_name = 'initial_body_sha256'
-           and is_nullable = 'YES') then
+        select 1 from pg_attribute
+         where attrelid = 'spawn_agent_queue'::regclass and attname = 'initial_body_sha256'
+           and not attisdropped and not attnotnull) then
         alter table spawn_agent_queue alter column initial_body_sha256 set not null;
     end if;
 end

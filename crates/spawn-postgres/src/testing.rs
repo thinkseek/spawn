@@ -376,11 +376,19 @@ impl Drop for TestSchema {
             );
             return;
         }
+        let lit = self.name.replace('\'', "''");
         let dropped = client(self.url.expose_secret()).and_then(|mut client| {
             client
                 .batch_execute(&format!(
-                    "set lock_timeout = '5s'; drop schema if exists \"{}\" cascade",
-                    self.name.replace('"', "\"\"")
+                    "set lock_timeout = '5s'; \
+                     do $$ declare v_oid oid; v_key integer; begin \
+                       select oid into v_oid from pg_namespace where nspname = '{lit}'; \
+                       if v_oid is not null then \
+                         v_key := (v_oid::bigint - case when v_oid::bigint >= 2147483648 then 4294967296 else 0 end)::integer; \
+                         perform pg_advisory_xact_lock(1399957400, v_key); \
+                         execute format('drop schema if exists %I cascade', '{lit}'); \
+                       end if; \
+                     end $$"
                 ))
                 .map_err(|error| error.to_string())
         });
@@ -1028,13 +1036,17 @@ mod tests {
                     return;
                 }
             };
-            let locked = h.batch_execute("begin").and_then(|()| {
-                h.query_one(
-                    "select oid from pg_database where datname = $1 for update",
-                    &[&holder_name],
-                )
-                .map(|_| ())
-            });
+            // Tag the synthetic pg_database hold with sentinel ns_oid=0 so concurrent
+            // schemas' commit_watermark_cte queries do not mistake it for an in-schema writer.
+            let locked = h
+                .batch_execute("begin; select pg_advisory_xact_lock(1399957400, 0)")
+                .and_then(|()| {
+                    h.query_one(
+                        "select oid from pg_database where datname = $1 for update",
+                        &[&holder_name],
+                    )
+                    .map(|_| ())
+                });
             let _ = locked_tx.send(locked.map_err(|e| e.to_string()));
             while !holder_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(20));

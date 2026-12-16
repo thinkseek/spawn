@@ -74,14 +74,14 @@ class Upstream:
                 elif req.get("stream") and up.plan:
                     step = up.plan.pop(0)
                     if step == "silent":
-                        time.sleep(3); self.close_connection = True
+                        time.sleep(0.9); self.close_connection = True
                     elif step == "fail":
                         time.sleep(up.failure_delay)
                         self._json(up.failure_status, {"type": "error", "error": {"type": "x"}})
                     else:
                         up.cuts.insert(0, step); self._stream()
                 elif req.get("stream") and up.silences:
-                    up.silences -= 1; time.sleep(3); self.close_connection = True
+                    up.silences -= 1; time.sleep(0.9); self.close_connection = True
                 elif req.get("stream") and up.failures:
                     up.failures -= 1
                     self._json(up.failure_status, {"type": "error", "error": {"type": "x"}})
@@ -112,12 +112,12 @@ class Upstream:
 
                 cut = up.cuts.pop(0) if up.cuts else None
                 if cut in ("stall", "keepalive_close", "late_start"):
-                    for _ in range(25 if cut == "stall" else 3):
+                    for _ in range(8 if cut == "stall" else 3):
                         try:
                             chunk(KEEP_ALIVE)
                         except OSError:
                             return
-                        time.sleep(up.keepalive_every if cut == "stall" else 0.2)
+                        time.sleep(up.keepalive_every if cut == "stall" else 0.03)
                     if cut != "late_start":
                         self.close_connection = True; return
                 chunk(b"event: message_start\ndata: {}\n\n")
@@ -144,7 +144,7 @@ class Upstream:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
 
     def close(self):
         self.server.shutdown()
@@ -170,7 +170,7 @@ class RelayTest(unittest.TestCase):
             "MODEL_RELAY_MAX_BODY": str(max_body), "MODEL_RELAY_CLIENT_TIMEOUT": str(client_timeout),
             "MODEL_RELAY_EVERY_MODEL_AS": every_model_as,
         }))
-        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
         return srv
 
@@ -204,7 +204,7 @@ class RelayTest(unittest.TestCase):
         return attempts
 
     def fast_retries(self):
-        self.patch("STREAM_BACKOFF", (0, 0, 0, 0)); self.patch("DEEPSEEK_SILENCE", 1)
+        self.patch("STREAM_BACKOFF", (0, 0, 0, 0)); self.patch("DEEPSEEK_SILENCE", 0.6)
 
     @contextlib.contextmanager
     def relay_log(self):
@@ -332,31 +332,31 @@ class RelayTest(unittest.TestCase):
         c.close()
 
         # Keep-alives within silence bound wait through; non-stream slow answer > silence succeeds
-        self.patch("DEEPSEEK_SILENCE", 3); self.deepseek.requests.clear(); self.deepseek.cuts = ["late_start"]
+        self.patch("DEEPSEEK_SILENCE", 0.45); self.deepseek.requests.clear(); self.deepseek.cuts = ["late_start"]
         c, r = self.stream()
         self.assertEqual((r.status, r.read(), len(self.deepseek.requests)), (200, KEEP_ALIVE * 3 + WHOLE, 1))
         c.close()
-        self.patch("DEEPSEEK_SILENCE", 1); self.deepseek.slow = 2
+        self.patch("DEEPSEEK_SILENCE", 0.15); self.deepseek.slow = 0.3
         self.assertEqual(self.req("POST", "/v1/messages", {"model": "deepseek-flash"})[0], 200)
         self.deepseek.slow = 0
 
-        # Stall ends at silence bound (2s), not next keep-alive (3.8s)
-        self.patch("DEEPSEEK_SILENCE", 2); self.deepseek.keepalive_every = 1.9; self.deepseek.cuts = ["stall"]
+        # Stall ends at silence bound, before the next keep-alive
+        self.patch("DEEPSEEK_SILENCE", 0.3); self.deepseek.keepalive_every = 0.285; self.deepseek.cuts = ["stall"]
         attempts = self.record_attempts()
         c, r = self.stream(); self.assertEqual(r.read(), WHOLE); c.close()
-        self.assertLess(attempts[1][1] - attempts[0][1], 2 * 1.45)
+        self.assertLess(attempts[1][1] - attempts[0][1], relay.DEEPSEEK_SILENCE * 1.45)
 
         # Budget caps retries before 180s across worst-case plans
         self.assertLess(relay.STREAM_BUDGET, 180)
-        scale = 0.5 / orig_silence
-        self.patch("DEEPSEEK_SILENCE", 0.5); self.patch("STREAM_BUDGET", relay.STREAM_BUDGET * scale)
-        self.patch("STREAM_BACKOFF", (0.05,) * 4)
-        self.deepseek.keepalive_every = 0.4; self.deepseek.failure_delay = 0.25
+        scale = 0.1 / orig_silence
+        self.patch("DEEPSEEK_SILENCE", 0.1); self.patch("STREAM_BUDGET", relay.STREAM_BUDGET * scale)
+        self.patch("STREAM_BACKOFF", (0.01,) * 4)
+        self.deepseek.keepalive_every = 0.08; self.deepseek.failure_delay = 0.05
         for plan in (["silent"] * 5, ["stall"] * 5, ["silent", "stall", "stall"], ["stall", "fail", "silent", "stall", "stall"]):
             self.deepseek.requests.clear(); attempts.clear(); self.deepseek.plan = list(plan)
             t0 = time.monotonic(); c, r = self.stream(); pay = r.read(); took = time.monotonic() - t0; c.close()
             self.assertEqual((r.status, json.loads(pay)["error"]["type"]), (529, "overloaded_error"), plan)
-            self.assertLess(took, relay.STREAM_BUDGET + 0.3, plan)
+            self.assertLess(took, relay.STREAM_BUDGET + 0.15, plan)
             self.assertTrue(all(at - arr < relay.STREAM_BUDGET for arr, at in attempts), plan)
 
     def test_faults_redirects_limits_and_paths(self):
@@ -381,7 +381,7 @@ class RelayTest(unittest.TestCase):
 
         # Stalled client timed out
         self.gateway.requests.clear()
-        fast = self.start_relay(self.gateway.url, self.deepseek.url, client_timeout=0.5)
+        fast = self.start_relay(self.gateway.url, self.deepseek.url, client_timeout=0.1)
         with socket.create_connection(("127.0.0.1", fast.server_port), timeout=5) as s:
             s.sendall(b"POST /v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\n{"); s.settimeout(5)
             try: closed_ok = s.recv(1) == b""

@@ -73,10 +73,10 @@
       "summary_zh": "承接顶层命令参数解析、全局环境变量读取、进程安全加固与各子模块组装入口。",
       "source": "seed"
     },
-    "134a3758e43aa064": {
+    "6dea85b7d3863e7c": {
       "id": "cap-postgres-event-log",
       "title_zh": "PostgreSQL 事件账本、命令队列与角色密钥派生",
-      "summary_zh": "提供只追加事件账本、单会话串行命令租约、受限角色隔离与 PBKDF2 口令派生。",
+      "summary_zh": "提供只追加事件账本、单会话串行命令租约、受限角色隔离与 PBKDF2 口令派生，独立 schema 复用本库已就绪的角色。",
       "source": "seed"
     },
     "08e36e296e20d490": {
@@ -139,10 +139,10 @@
       "summary_zh": "调度任务目标与常驻智能体，自动检测卡顿与重试，执行跨机工作窃取与独立验证记录（节点标签亲和调度见 cap-mission-node-labels）。",
       "source": "seed"
     },
-    "47494eb3cf149f8d": {
+    "ea5254770215949f": {
       "id": "cap-rsi-integration-gate",
       "title_zh": "自主集成循环与黑盒门禁引擎",
-      "summary_zh": "在隔离环境并行跑通本地与远端黑盒门禁场景，通过后自动提交主干并推进内容寻址基线。",
+      "summary_zh": "本地与远端黑盒门禁用可写副本复用构建缓存，分片运行工作区测试，通过后自动提交主干并推进内容寻址基线。",
       "source": "seed"
     },
     "0e1608d4dc7a7c19": {

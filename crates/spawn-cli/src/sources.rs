@@ -1278,8 +1278,10 @@ impl MissionWorkspaces {
             .name("spawn-export-retry".to_string())
             .spawn(move || {
                 let agent = retry_agent;
+                // Tests join this worker on scratch teardown, including all five failed retries.
+                let delay = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
                 for attempt in 0..5u32 {
-                    std::thread::sleep(Duration::from_secs(1 << attempt.min(4)));
+                    std::thread::sleep(delay * (1 << attempt));
                     let exported = Self::ensure_border(&root, &repo, &source, None)
                         .and_then(|()| Self::export_branch(&routed, &repo, &source, &agent));
                     match exported {

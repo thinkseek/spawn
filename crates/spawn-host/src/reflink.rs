@@ -458,7 +458,7 @@ pub(crate) mod target_cache {
                     }
                 } else {
                     let ws_pkgs = discover_workspace_packages(staged);
-                    if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, Some(&ws_pkgs)) {
+                    if seed_ext4_3p_ro(&cached_target, &staged_target, Some(&ws_pkgs)) {
                         Ok(true)
                     } else {
                         Err("cow_unsupported")
@@ -466,7 +466,7 @@ pub(crate) mod target_cache {
                 }
             }
             MODE_EXT4_3P_RO => {
-                if seed_ext4_3p_ro(&cached_target, &staged_target, same_dev, None) {
+                if seed_ext4_3p_ro(&cached_target, &staged_target, None) {
                     Ok(true)
                 } else {
                     Err("ext4_seed_failed")
@@ -575,7 +575,6 @@ pub(crate) mod target_cache {
     fn seed_ext4_3p_ro(
         cached_target: &Path,
         staged_target: &Path,
-        same_dev: bool,
         ws_pkgs: Option<&HashSet<String>>,
     ) -> bool {
         let (c_debug, s_debug) = (cached_target.join("debug"), staged_target.join("debug"));
@@ -637,22 +636,12 @@ pub(crate) mod target_cache {
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
                 && preserve_mtime(m, dst)
         };
-        let dep_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
-            let src_mode = m.permissions().mode();
-            if src.extension().and_then(|e| e.to_str()) == Some("d") {
-                return copy_writable(src, dst, m);
-            }
-            if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
-                return true;
-            }
-            copy_writable(src, dst, m)
-        };
         copy_tree_filtered(
             &c_fp,
             &s_debug.join(".fingerprint"),
             &keep_pkg,
             &copy_writable,
-        ) && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &dep_op)
+        ) && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &copy_writable)
             && (!has_dir_nofollow(&c_build)
                 || copy_tree_filtered(&c_build, &s_debug.join("build"), &keep_pkg, &copy_writable))
     }
@@ -1503,7 +1492,7 @@ pub(crate) mod target_cache {
             assert_eq!(meta(&ct.join(dep_rel)).permissions().mode() & 0o777, 0o444);
             let st = o.0.join("staged");
             write_repo(&st);
-            assert!(seed_ext4_3p_ro(&ct, &st.join("target"), false, None));
+            assert!(seed_ext4_3p_ro(&ct, &st.join("target"), None));
             let sd = st.join("target");
             assert_pruned(&sd, true, true);
             let rel = "debug/deps/libserde-0123456789abcdef.rlib";
@@ -1516,26 +1505,14 @@ pub(crate) mod target_cache {
             assert_eq!(meta(&copied_dep).nlink(), 1);
             assert_eq!(meta(&copied_dep).permissions().mode() & 0o777, 0o644);
             assert_mtime(&copied_dep, DEP_T);
-            let same = o.0.join("same");
-            write_repo(&same);
-            assert!(seed_ext4_3p_ro(&ct, &same.join("target"), true, None));
-            let same_target = same.join("target");
-            assert_pruned(&same_target, false, true);
-            let linked = same_target.join(rel);
-            assert_eq!(meta(&linked).ino(), meta(&cached).ino());
-            assert!(meta(&linked).nlink() >= 2);
-            let same_dep = same_target.join(dep_rel);
-            assert_eq!(meta(&same_dep).nlink(), 1);
-            assert_eq!(meta(&same_dep).permissions().mode() & 0o777, 0o644);
-            assert_mtime(&same_dep, DEP_T);
             let build_ts = "debug/build/serde-0123456789abcdef/invoked.timestamp";
-            let (cbt, sbt) = (ct.join(build_ts), same_target.join(build_ts));
+            let (cbt, sbt) = (ct.join(build_ts), sd.join(build_ts));
             assert_ne!(meta(&sbt).ino(), meta(&cbt).ino());
             assert_eq!(meta(&sbt).nlink(), 1);
             assert_ne!(meta(&sbt).permissions().mode() & 0o200, 0);
             assert_mtime(&sbt, BUILD_T);
             let fp = "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp";
-            let (cfp, sfp) = (ct.join(fp), same_target.join(fp));
+            let (cfp, sfp) = (ct.join(fp), sd.join(fp));
             assert_ne!(meta(&sfp).ino(), meta(&cfp).ino());
             assert_ne!(meta(&sfp).permissions().mode() & 0o200, 0);
             assert_mtime(&sfp, FP_T);

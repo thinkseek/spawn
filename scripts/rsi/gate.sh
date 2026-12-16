@@ -123,7 +123,7 @@ def staged(out, suffix, populate):
     staging = os.path.join(os.path.dirname(os.path.abspath(out)), f".{os.path.basename(out)}.{suffix}-{os.getpid()}")
     remove_path(staging)
     try:
-        os.mkdir(staging, 0o755); populate(staging, os.lstat(staging).st_dev); os.rename(staging, out)
+        os.mkdir(staging, 0o755); populate(staging); os.rename(staging, out)
     except SystemExit:
         remove_path(staging); raise
     except OSError as exc:
@@ -138,7 +138,7 @@ def scan_seed(root):
             rel = os.path.relpath(p, root)
             if stat.S_ISLNK(st.st_mode): die(f"symlink in seed: {rel}")
             if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)): die(f"special file in seed: {rel}")
-def seed_tree(src, dst, fp, dst_dev, stats):
+def seed_tree(src, dst, frozen, stats):
     os.mkdir(dst, 0o755)
     try:
         with os.scandir(src) as it: items = sorted(it, key=lambda e: e.name)
@@ -149,15 +149,10 @@ def seed_tree(src, dst, fp, dst_dev, stats):
         if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
             die(f"symlink in seed: {e.path}")
         out = os.path.join(dst, e.name)
-        if stat.S_ISDIR(st.st_mode): seed_tree(e.path, out, fp, dst_dev, stats); continue
+        if stat.S_ISDIR(st.st_mode): seed_tree(e.path, out, frozen, stats); continue
         mode = stat.S_IMODE(st.st_mode)
-        if fp: copy_file(e.path, out, mode | 0o200); stats["copies"] += 1; continue
-        if mode & 0o222: die(f"writable 3p file in seed: {e.path}")
-        if e.name.endswith(".d"):
-            copy_file(e.path, out, mode | 0o200); stats["copies"] += 1; continue
-        if st.st_dev == dst_dev:
-            try: os.link(e.path, out, follow_symlinks=False); stats["hardlinks"] += 1; continue
-            except OSError: pass
+        if frozen and mode & 0o222: die(f"writable 3p file in seed: {e.path}")
+        # Cargo may rebuild in place even with identical manifests (build-script env).
         copy_file(e.path, out, mode | 0o200); stats["copies"] += 1
 def cmd_seed(seed_root, target_dir, candidate_dir):
     check(seed_root, "seed", True)
@@ -183,22 +178,28 @@ def cmd_seed(seed_root, target_dir, candidate_dir):
         if not isdir: die("target path is not a directory", 3)
         try: os.rmdir(target_dir)
         except OSError: die("target already exists", 3)
-    stats = {"hardlinks": 0, "copies": 0}
-    def populate(staging, dst_dev):
+    stats = {"copies": 0}
+    def populate(staging):
         for marker in (".rustc_info.json", "CACHEDIR.TAG"):
             src = os.path.join(seed_target, marker)
             if os.path.lexists(src):
                 check(src, f"seed {marker}", False); copy_file(src, os.path.join(staging, marker), 0o644); stats["copies"] += 1
         sdebug = os.path.join(staging, "debug"); os.mkdir(sdebug, 0o755)
-        seed_tree(seed_deps, os.path.join(sdebug, "deps"), False, dst_dev, stats)
+        seed_tree(seed_deps, os.path.join(sdebug, "deps"), True, stats)
         for name, required in ((".fingerprint", True), ("build", False)):
             src, out = os.path.join(seed_debug, name), os.path.join(sdebug, name)
             if os.path.lexists(src):
                 check(src, f"seed {name}", True)
-                seed_tree(src, out, True, dst_dev, stats)
+                seed_tree(src, out, False, stats)
             elif required: os.mkdir(out, 0o755)
-    staged(target_dir, "seed", populate)
-    print(f"hardlinks={stats['hardlinks']} copies={stats['copies']}")
+    def seed_targets(staging):
+        populate(staging)
+        # env_boundary_guard runs nested Clippy in its own target directory.
+        guard = os.path.join(staging, "clippy-env-guard")
+        os.mkdir(guard, 0o755)
+        populate(guard)
+    staged(target_dir, "seed", seed_targets)
+    print(f"copies={stats['copies']}")
 def strip_comment(line):
     return re.match(r'''^(?:[^"'#]|"(?:\\.|[^"\\])*"|'[^']*')*''', line).group(0)
 def toml_section(text, name):
@@ -308,32 +309,18 @@ def depinfo_touches(text, prefixes):
             if any(touches(t) for t in line.split(": ", 1)[1].split()): return True
         elif line.endswith(":") and touches(line[:-1].strip()): return True
     return False
-def harvest_copy_ro(src, dst, dst_dev, stats):
-    try: st = os.lstat(src)
-    except OSError: return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): return
-    frozen = 0o555 if stat.S_IMODE(st.st_mode) & 0o111 else 0o444
-    if st.st_dev == dst_dev:
-        with suppress(OSError):
-            os.link(src, dst, follow_symlinks=False); os.chmod(dst, frozen)
-            stats["hardlinks"] += 1; return
-        with suppress(OSError): os.unlink(dst)
-    with suppress(OSError):
-        copy_file(src, dst, frozen); stats["copies"] += 1
-def harvest_tree(src, dst, dst_dev, stats, writable):
+def harvest_tree(src, dst, stats):
     os.mkdir(dst, 0o755)
     for e in list_dir(src) or []:
         try: st = e.stat(follow_symlinks=False)
         except OSError: continue
         if stat.S_ISLNK(st.st_mode): continue
         out = os.path.join(dst, e.name)
-        if stat.S_ISDIR(st.st_mode): harvest_tree(e.path, out, dst_dev, stats, writable)
-        elif stat.S_ISREG(st.st_mode) and not writable:
-            harvest_copy_ro(e.path, out, dst_dev, stats)
+        if stat.S_ISDIR(st.st_mode): harvest_tree(e.path, out, stats)
         elif stat.S_ISREG(st.st_mode):
             with suppress(OSError):
                 copy_file(e.path, out, (stat.S_IMODE(st.st_mode) & 0o777) | 0o200); stats["copies"] += 1
-def harvest_section(entries, dst, dst_dev, stats, variants, hashes, kind):
+def harvest_section(entries, dst, stats, variants, hashes, kind):
     os.mkdir(dst, 0o755); is_dep = kind == "deps"
     for e in entries:
         try: st = e.stat(follow_symlinks=False)
@@ -343,8 +330,11 @@ def harvest_section(entries, dst, dst_dev, stats, variants, hashes, kind):
             stats["stripped"] += 0 if is_dep else 1; continue
         if not keep_entry(e.name, variants, hashes, is_dep): stats["stripped"] += 1; continue
         out = os.path.join(dst, e.name)
-        if is_dep: harvest_copy_ro(e.path, out, dst_dev, stats)
-        else: harvest_tree(e.path, out, dst_dev, stats, kind in ("fp", "build"))
+        if is_dep:
+            # Never chmod a hardlink to a baseline that may still run Cargo.
+            with suppress(OSError):
+                copy_file(e.path, out, 0o555 if st.st_mode & 0o111 else 0o444); stats["copies"] += 1
+        else: harvest_tree(e.path, out, stats)
 def cmd_harvest(baseline_target, ws_root, out_seed):
     src_debug = os.path.join(baseline_target, "debug")
     src_deps = os.path.join(src_debug, "deps")
@@ -368,8 +358,8 @@ def cmd_harvest(baseline_target, ws_root, out_seed):
     for e in fp_entries:
         if (sh := split_pkg_hash(e.name)) and ws_match(sh[0], variants): ws_hashes.add(sh[1])
     if os.path.lexists(out_seed): die("harvest output already exists", 3)
-    stats = {"hardlinks": 0, "copies": 0, "stripped": 0}
-    def populate(staging, dst_dev):
+    stats = {"copies": 0, "stripped": 0}
+    def populate(staging):
         target = os.path.join(staging, "target"); os.mkdir(target, 0o755)
         for marker in (".rustc_info.json", "CACHEDIR.TAG"):
             src = os.path.join(baseline_target, marker)
@@ -377,14 +367,14 @@ def cmd_harvest(baseline_target, ws_root, out_seed):
                 if stat.S_ISREG(os.lstat(src).st_mode):
                     copy_file(src, os.path.join(target, marker), 0o644); stats["copies"] += 1
         dst_debug = os.path.join(target, "debug"); os.mkdir(dst_debug, 0o755)
-        harvest_section(dep_entries, os.path.join(dst_debug, "deps"), dst_dev, stats, variants, ws_hashes, "deps")
-        harvest_section(fp_entries, os.path.join(dst_debug, ".fingerprint"), dst_dev, stats, variants, ws_hashes, "fp")
+        harvest_section(dep_entries, os.path.join(dst_debug, "deps"), stats, variants, ws_hashes, "deps")
+        harvest_section(fp_entries, os.path.join(dst_debug, ".fingerprint"), stats, variants, ws_hashes, "fp")
         build_entries = list_dir(src_build)
         if build_entries is not None:
-            harvest_section(build_entries, os.path.join(dst_debug, "build"), dst_dev, stats, variants, ws_hashes, "build")
+            harvest_section(build_entries, os.path.join(dst_debug, "build"), stats, variants, ws_hashes, "build")
         with open(os.path.join(staging, ".mode"), "w", encoding="utf-8") as fh: fh.write("3p-ro\n")
     staged(out_seed, "stage", populate)
-    print(f"hardlinks={stats['hardlinks']} copies={stats['copies']} stripped={stats['stripped']}")
+    print(f"copies={stats['copies']} stripped={stats['stripped']}")
 if len(sys.argv) == 5 and sys.argv[1] == "seed": cmd_seed(*sys.argv[2:])
 elif len(sys.argv) == 5 and sys.argv[1] == "harvest": cmd_harvest(*sys.argv[2:])
 else: die("usage: target-cache.py seed <seed> <target> <candidate> | harvest <target> <ws> <out>")

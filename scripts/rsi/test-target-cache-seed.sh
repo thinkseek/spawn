@@ -78,7 +78,7 @@ cat >"$scen/build" <<'EOF'
 set -eu
 if [ "${PWD##*/}" = candidate ]; then
     f=target/debug/deps/libserde-0123456789abcdef.rlib
-    [ "$(cat "$f")" = serde ] && [ "$(stat -c %a "$f")" = 444 ] && [ "$(stat -c %h "$f")" -ge 2 ]
+    [ "$(cat "$f")" = serde ] && [ "$(stat -c %a "$f")" = 644 ] && [ "$(stat -c %h "$f")" = 1 ]
     fp=target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
     [ -f "$fp" ] && [ -w "$fp" ]
     [ ! -e target/debug/deps/libt-1111222233334444.rlib ] && [ ! -e target/debug/.fingerprint/t-1111222233334444 ]
@@ -93,10 +93,10 @@ else
 fi
 EOF
 case_ref tc-same
-expect "intra-gate trusted seed hardlinks 3p into candidate" \
+expect "intra-gate trusted seed copies writable 3p into candidate" \
     "$(judge "$base" "$scen")" 'exit=0 {"verdict":"accepted"}'
 expect "baseline 3p seed harvested" "$(cat "$work/gate.out")" "harvested trusted 3p seed from baseline"
-expect "candidate seeded from trusted hardlinks" "$(cat "$work/gate.out")" "candidate from trusted 3p seed seeded (hardlinks="
+expect "candidate seeded from trusted copies" "$(cat "$work/gate.out")" "candidate from trusted 3p seed seeded (copies="
 cat >"$scen/build" <<'EOF'
 set -eu
 if [ "${PWD##*/}" = candidate ]; then [ ! -e target/debug/deps/libserde-0123456789abcdef.rlib ]
@@ -143,8 +143,8 @@ cat >"$scen/build" <<'EOF'
 set -eu
 f=target/debug/deps/libserde-2222222222222222.rlib
 fp=target/debug/.fingerprint/serde-2222222222222222/invoked.timestamp
-[ -f "$f" ] && [ "$(cat "$f")" = serde ] && [ "$(stat -c %a "$f")" = 444 ] && [ -w "$fp" ]
-if [ "${PWD##*/}" = candidate ]; then [ "$(stat -c %h "$f")" -ge 2 ]; fi
+[ -f "$f" ] && [ "$(cat "$f")" = serde ] && [ "$(stat -c %a "$f")" = 644 ] && [ -w "$fp" ]
+if [ "${PWD##*/}" = candidate ]; then [ "$(stat -c %h "$f")" = 1 ]; fi
 EOF
 case_ref tc-ext
 expect "external trusted seed seeds baseline and candidate" \
@@ -167,8 +167,8 @@ if [ "${PWD##*/}" = candidate ]; then
     rlib=target/debug/deps/libserde-0123456789abcdef.rlib
     [ -f "$rlib" ] || { echo "rlib missing" >&2; exit 1; }
     [ "$(cat "$rlib")" = serde ] || { echo "rlib content" >&2; exit 1; }
-    [ "$(stat -c %a "$rlib")" = 444 ] || { echo "rlib mode" >&2; exit 1; }
-    [ "$(stat -c %h "$rlib")" -ge 2 ] || { echo "rlib nlink" >&2; exit 1; }
+    [ "$(stat -c %a "$rlib")" = 644 ] || { echo "rlib mode" >&2; exit 1; }
+    [ "$(stat -c %h "$rlib")" = 1 ] || { echo "rlib nlink" >&2; exit 1; }
     [ "$(stat -c %Y "$rlib")" = 1700000000 ] || { echo "rlib mtime" >&2; exit 1; }
     depinfo=target/debug/deps/serde-0123456789abcdef.d
     [ -f "$depinfo" ] || { echo "depinfo missing" >&2; exit 1; }
@@ -324,13 +324,14 @@ mkdir -p "$hb/target/debug/deps" "$hb/target/debug/.fingerprint/ring-0123456789a
     "$hb/target/debug/build/ring-0123456789abcdef"
 printf '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n' >"$hb/Cargo.toml"
 printf 'version = 3\n\n[[package]]\nname = "t"\nversion = "0.1.0"\n' >"$hb/Cargo.lock"
-printf ring >"$hb/target/debug/deps/libring-0123456789abcdef.rlib"
+rmeta=debug/deps/libring-0123456789abcdef.rmeta
+printf ring >"$hb/target/$rmeta"
 printf fp >"$hb/target/debug/.fingerprint/ring-0123456789abcdef/invoked.timestamp"
 printf ts >"$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp"
 chmod 644 "$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp"
 hb_seed=$work/harvest-build-seed
 hb_out=$(python3 -I "$work/target-cache.py" harvest "$hb/target" "$hb" "$hb_seed" 2>&1)
-expect "cmd_harvest succeeds on baseline with debug/build" "$hb_out" "hardlinks="
+expect "cmd_harvest succeeds on baseline with debug/build" "$hb_out" "copies="
 hb_orig=$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp
 hb_harv=$hb_seed/target/debug/build/ring-0123456789abcdef/invoked.timestamp
 expect "cmd_harvest keeps baseline and harvested debug/build invoked.timestamp writable and unlinked" \
@@ -345,9 +346,16 @@ print(
     "orig_w=True orig_nlink=1 harv_w=True harv_nlink=1"
 hb_seeded=$work/harvest-build-seeded
 hb_seed_out=$(python3 -I "$work/target-cache.py" seed "$hb_seed" "$hb_seeded" "" 2>&1)
-expect "cmd_seed accepts harvested seed with writable debug/build" "$hb_seed_out" "hardlinks="
+expect "cmd_seed accepts harvested seed with writable debug/build" "$hb_seed_out" "copies="
 expect "cmd_seed keeps seeded debug/build invoked.timestamp writable" \
     "$(python3 -I -c 'import os, stat, sys; s = os.lstat(sys.argv[1]); print(bool(stat.S_IMODE(s.st_mode) & 0o200), s.st_nlink)' \
         "$hb_seeded/debug/build/ring-0123456789abcdef/invoked.timestamp")" \
     "True 1"
+printf rebuilt >"$hb_seeded/$rmeta"
+expect "nested Clippy gets its own writable ring metadata" \
+    "$(stat -c '%a %h' "$hb_seeded/clippy-env-guard/$rmeta") $(cat "$hb_seeded/clippy-env-guard/$rmeta")" \
+    "644 1 ring"
+expect "rebuilding ring leaves baseline writable and seed frozen" \
+    "$(stat -c '%a %h' "$hb/target/$rmeta" "$hb_seed/target/$rmeta" "$hb_seeded/$rmeta" | tr '\n' ' ')$(cat "$hb_seed/target/$rmeta")" \
+    "644 1 444 1 644 1 ring"
 echo "target cache seed: all cases pass"

@@ -100,6 +100,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │       ├── `scripts/check-docs.py`        ──> 链接/锚点、EN/ZH 标题对齐、SHA-256 校验、注册表零野文件、SSOT 清单白名单、Web 路由对齐、Legacy 墓碑禁止、HTTP `ROUTES` 与 `BridgeRpcCommand` 双向校验
 │       ├── `scripts/check-changed.sh`     ──> 提交卫生 (`Co-Authored-By`/`ByteDance User` 零容忍)、按变更路径自动触发 `check-docs.py` / `check-code-health.py` / Web / Rust / `features check`
 │       ├── `scripts/check-code-health.py` ──> 大文件防膨胀、shell 风险、`tagged_unit_variant=0` 与 ADT/clippy 棘轮
+│       ├── Gate_Test_Isolation           ──> PG16 门禁关闭 JIT；独立 schema 仅在本库角色、盐、授权与网关超时就绪后并行迁移，否则走完整加锁迁移。分片复用工作区测试产物，默认每片 2–8 线程；种子副本权限见 `docs/storage.md`
 │       └── Rust_Contract_Locks            ──> `routes_and_storage.rs` (锁定 12 crate + `ROUTES` 计数 + `docs/api.md` + 本手册) 与 `spawn_ipc_v1.rs` (锁定 `routes.json` + UDS 契约)
 │
 └── 6_Legacy_Tombstones_And_Hard_Guardrails (机检历史墓碑 × 不可逾越红线)

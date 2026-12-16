@@ -184,7 +184,7 @@ gate_pg_prepare() {
                 exit 1
             }
             echo 'CREATE DATABASE spawn_test' | gate_pg_bwrap "$made_root" "$made/users" "$made/template" - - \
-                postgres --single -D /var/lib/postgresql/data postgres >>"$made/initdb.log" 2>&1 || {
+                postgres --single -c jit=off -D /var/lib/postgresql/data postgres >>"$made/initdb.log" 2>&1 || {
                 echo "gate: the template of $gate_pg has no spawn_test" >&2
                 exit 1
             }

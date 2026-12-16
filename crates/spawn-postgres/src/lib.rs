@@ -67,7 +67,7 @@ macro_rules! lost_before_ready {
     };
 }
 
-pub(crate) const WATERMARK_RACE_ATTEMPTS: usize = 5;
+pub(crate) const WATERMARK_RACE_ATTEMPTS: usize = 16;
 
 macro_rules! commit_watermark_cte {
     () => {
@@ -103,6 +103,8 @@ macro_rules! commit_watermark_cte {
                          left join pg_namespace n on n.oid = c.relnamespace
                         where rl.virtualtransaction = xip.vtx and rl.granted
                           and ((rl.locktype = 'relation' and rl.database is not null and rl.database <> 0::oid and rl.database <> snap.db_oid)
+                               or (rl.locktype = 'relation' and rl.database = 0::oid and rl.relation = 'pg_database'::regclass
+                                   and rl.mode in ('RowExclusiveLock', 'ShareUpdateExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'))
                                or (rl.locktype = 'relation' and rl.database = snap.db_oid and c.oid is not null
                                    and c.relnamespace <> snap.ns_oid and n.nspname not in ('pg_catalog', 'information_schema')
                                    and left(n.nspname, 8) <> 'pg_temp_' and left(n.nspname, 14) <> 'pg_toast_temp_')
@@ -520,7 +522,7 @@ impl PostgresStore {
         let mut store = Self::connect_with_options(url, options)?;
         enter_schema(&mut store.lock(), &validated)?;
         store.schema = SchemaScope::Isolated(validated);
-        store.migrate()?;
+        store.migrate_isolated()?;
         Ok(store)
     }
 
@@ -613,6 +615,24 @@ impl PostgresStore {
             .map_err(|error| backend(&error))?;
         store.schema = resolved_scope;
         Ok(store)
+    }
+
+    // Only isolated schemas may reuse database-wide logins. Bootstrap and repair
+    // still run under both migration locks on a separate connection.
+    fn migrate_isolated(&self) -> Result<(), StoreError> {
+        let mut client = self.lock();
+        if !db_logins_ready(&mut client, !self.password.is_empty())? {
+            drop(client);
+            return self.migrate();
+        }
+        retry_lost_race(|| {
+            let mut transaction = client.transaction()?;
+            transaction.batch_execute(SCHEMA)?;
+            transaction.batch_execute(ADMISSION_SCHEMA)?;
+            Self::isolated_indexes(&mut transaction)?;
+            transaction.commit()
+        })
+        .map_err(|error| backend(&error))
     }
 
     /// Install or refresh the schema and set derived login passwords.
@@ -967,6 +987,27 @@ fn maintenance_config_for_db(
 #[cfg(test)]
 fn maintenance_config(url: &str) -> Result<postgres::Config, StoreError> {
     maintenance_config_for_db(url, "postgres", None)
+}
+
+fn db_logins_ready(client: &mut Client, expect_login: bool) -> Result<bool, StoreError> {
+    let timeouts = remote_jobs::GATEWAY_TIMEOUTS.map(|(key, value)| format!("{key}={value}"));
+    // A fresh schema has no spawn_login_role() yet. Match its naming rule and
+    // require direct CONNECT grants (PUBLIC access would mask a missing grant).
+    client.query_one(
+        "with db as (select datname::text d, datacl from pg_database where datname = current_database())
+         select count(*) = cardinality($1::text[])
+            and not exists (select from pg_roles where rolname = 'spawn_terminal' and rolcanlogin)
+         from db cross join unnest($1::text[]) base
+         join pg_roles r on r.rolname = case
+            when d ~ '^[a-z0-9_]+$' and length(base) + 1 + length(d) <= 63 then base || '_' || d
+            else left(base || '_' || regexp_replace(lower(d), '[^a-z0-9_]+', '_', 'g'), 54)
+                 || '_' || left(md5(d), 8) end
+         where r.rolcanlogin = $2
+           and shobj_description(r.oid, 'pg_authid') ~ '^spawn login salt [0-9a-f]{64}$'
+           and exists (select from aclexplode(datacl) where grantee = r.oid and privilege_type = 'CONNECT')
+           and (base <> $3 or r.rolconfig @> $4::text[])",
+        &[&&LOGINS[..], &expect_login, &remote_jobs::GATEWAY_LOGIN, &&timeouts[..]],
+    ).map(|row| row.get(0)).map_err(|error| backend(&error))
 }
 
 fn login_row(
@@ -2122,6 +2163,36 @@ mod tests {
                 .get(0);
             assert_eq!(passwords, 4, "no password is left");
         }
+    }
+
+    #[test]
+    fn isolated_schemas_reuse_logins_and_repair_disabled_roles() {
+        let db = crate::testing::TestDatabase::new("reuse");
+        let owner = db.store();
+        let reader = role_url_with_passfile(db.url(), "spawn_reader", None).expect("reader");
+        let connect = |schema| {
+            super::PostgresStore::connect_in_schema_with_options(
+                db.url(),
+                schema,
+                &ConnectOptions::default(),
+            )
+            .expect("isolated migration")
+        };
+        assert!(super::db_logins_ready(&mut owner.lock(), true).expect("ready"));
+        let check = |schema| {
+            drop(connect(schema));
+            Client::connect(&reader, NoTls)
+                .expect("reader login")
+                .batch_execute(&format!("select * from {schema}.spawn_events limit 0"))
+                .expect("reader grant");
+        };
+        check("second");
+        owner
+            .lock()
+            .batch_execute("select spawn_logins_off()")
+            .expect("disable");
+        assert!(!super::db_logins_ready(&mut owner.lock(), true).expect("disabled"));
+        check("repaired");
     }
 
     #[test]

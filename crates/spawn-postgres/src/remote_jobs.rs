@@ -10,7 +10,7 @@ use crate::{PostgresStore, backend};
 
 pub(crate) const GATEWAY_LOGIN: &str = "spawn_node_gateway";
 
-const GATEWAY_TIMEOUTS: [(&str, &str); 3] = [
+pub(super) const GATEWAY_TIMEOUTS: [(&str, &str); 3] = [
     ("statement_timeout", "5s"),
     ("lock_timeout", "2s"),
     ("idle_in_transaction_session_timeout", "5s"),
