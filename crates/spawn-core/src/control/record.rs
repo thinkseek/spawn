@@ -1,4 +1,4 @@
-//! The [`ControlRecord`] ADT (74 variants) and its compatible reading.
+//! The [`ControlRecord`] ADT (75 variants) and its compatible reading.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +14,7 @@ use super::host_records::{
     DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
     HostDiskRecord, HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
     HostStorageBytesRecord, HostStorageRecord, IntegratorDrainRecord, IntegratorStartedRecord,
+    SelfHealTriggeredRecord,
 };
 use super::legacy_records::LegacyImportedRecord;
 use super::mission_records::{
@@ -37,7 +38,7 @@ use super::task_records::{
 use super::task_reported::TaskReportedRecord;
 
 tagged_record_enum! {
-    kind: ControlRecordKind (74),
+    kind: ControlRecordKind (75),
     record: ControlRecord,
     variants: {
         MissionAdded("mission.added") => MissionAddedRecord,
@@ -95,6 +96,7 @@ tagged_record_enum! {
         HostGc("host.gc") => Box<HostGcRecord>,
         HostMessagesMarked("host.messages_marked") => HostMessagesMarkedRecord,
         HostLoopStarted("host.loop_started") => HostLoopStartedRecord,
+        SelfHealTriggered("self_heal.triggered") => SelfHealTriggeredRecord,
         ExecutionInterrupted("execution.interrupted") => Box<ExecutionInterruptedRecord>,
         ExecutionCleared("execution.cleared") => ExecutionClearedRecord,
         AlertFired("alert.fired") => Box<AlertFiredRecord>,

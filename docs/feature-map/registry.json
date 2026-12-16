@@ -2899,6 +2899,7 @@
         "crates/spawn-cli/src/alerts/notices.rs",
         "crates/spawn-cli/src/alerts/operations.rs",
         "crates/spawn-cli/src/alerts/record.rs",
+        "crates/spawn-cli/src/alerts/self_heal.rs",
         "crates/spawn-cli/src/alerts/util.rs",
         "crates/spawn-cli/src/alerts/server_errors.rs",
         "crates/spawn-cli/src/alerts/settings.rs",

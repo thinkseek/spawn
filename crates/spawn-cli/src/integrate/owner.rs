@@ -1252,11 +1252,11 @@ impl super::Judge {
                 }
                 Some(Ok(believed.verdict))
             }
-            PrimaryOutcome::Local { why } => {
+            PrimaryOutcome::Local { why, .. } => {
                 println!("integrate: {whose}: judged on this host (fallback_local): {why}");
                 None
             }
-            PrimaryOutcome::Refused { why } => Some(Err(why)),
+            PrimaryOutcome::Refused { why, .. } => Some(Err(why)),
             PrimaryOutcome::Unjudged(unjudged) => Some(Err(unjudged.why)),
             PrimaryOutcome::Stopped => Some(Err(crate::gate::STOPPED.to_string())),
         }

@@ -20,6 +20,36 @@ pub(crate) const GATE_JOBS: &str = "select coalesce(jsonb_agg(jsonb_build_object
     order by j.task_id, j.enqueued_at_ms), '[]'::jsonb) from spawn_remote_jobs j \
     where j.kind in ('gate', 'gate_shadow') and j.task_id is not null and j.enqueued_at_ms >= $1";
 
+pub(crate) const SELF_HEAL_CONTEXT: &str = "select jsonb_build_object( \
+    'latest_gated', coalesce((select jsonb_agg(row_to_json(g) order by g.event_id desc) from ( \
+        select distinct on (k.mission_id) k.mission_id as mission, k.id as task, e.id as event_id, \
+               e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' ->> 'verdict' as verdict, \
+               e.kind -> 'detail' -> 'record' ->> 'reason' as reason, \
+               right(coalesce(e.kind -> 'detail' -> 'record' ->> 'log', ''), 8192) as log_tail \
+          from spawn_events e \
+          join mission_tasks k on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id' \
+          join mission_missions m on m.id = k.mission_id \
+         where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' \
+           and m.state in ('open', 'active') \
+         order by k.mission_id, e.id desc) g), '[]'::jsonb), \
+    'halted_missions', coalesce((select jsonb_agg(jsonb_build_object( \
+        'id', m.id, 'paused', m.pause_event is not null, \
+        'auto_resume_count', m.auto_resume_count, 'halt_at_ms', m.halt_at_ms) order by m.id) \
+        from mission_missions m where m.state in ('open', 'active') and m.halted is not null), '[]'::jsonb), \
+    'triggers', coalesce((select jsonb_agg(jsonb_build_object( \
+        'event_id', t.id, 'fingerprint', t.record ->> 'fingerprint', \
+        'kind', t.record ->> 'kind', 'action', t.record ->> 'action', \
+        'at_ms', case when jsonb_typeof(t.record -> 'at_ms') = 'number' \
+                      then (t.record ->> 'at_ms')::numeric::bigint else t.recorded_at_ms end) \
+        order by t.id desc) from ( \
+          select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as record \
+            from spawn_events e \
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+             and e.kind -> 'detail' -> 'record' ->> 'type' = 'self_heal.triggered' \
+             and e.recorded_at_ms >= $1 \
+           order by e.id desc limit 200) t), '[]'::jsonb))";
+
 macro_rules! xid_cursor_for {
     ($param:literal) => {
         concat!(
@@ -626,6 +656,8 @@ impl PostgresStore {
         pub fn needs_judged(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(NEEDS_JUDGED, &since_ms) }
         /// Alert transitions recorded after `since`.
         pub fn alert_transitions(&self, since: i64, limit: i64) -> Result<Value, StoreError> { query_json(TRANSITIONS, &since, &limit) }
+        /// Latest gated tasks, halted missions, and recent `self_heal.triggered` records since `since_ms`.
+        pub fn self_heal_context(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(SELF_HEAL_CONTEXT, &since_ms) }
     }
 
     /// Record an owner verdict on alert `key`.

@@ -100,9 +100,8 @@ def iso(ts): return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.u
 def parse_retry_after(text):
     m = RETRY_AFTER_RE.search(text or "")
     return int(m.group(1)) if m else None
-def submit_action(agent, session, action, key):
-    return run([spawn_bin, "submit", "--agent", agent, "--session", session, "--principal", "spawn-ops-patrol", "--key", key, "--action", json.dumps(action)])
-def submit(agent, session, text, key): return submit_action(agent, session, {"type": "input", "text": text}, key)
+def submit(agent, session, text, key):
+    return run([spawn_bin, "submit", "--agent", agent, "--session", session, "--principal", "spawn-ops-patrol", "--key", key, "--action", json.dumps({"type": "input", "text": text})])
 def command_id(out):
     for token in out.split():
         if token.startswith("command="):
@@ -132,7 +131,7 @@ jobs_text = "(SPAWN_DATABASE_URL unset; remote jobs skipped)" if not db_url else
     )
 )
 
-open_keys, alert_lines, self_not_taken, open_alerts, self_not_taken_keys = [], [], False, [], []
+open_keys, alert_lines, self_not_taken, self_not_taken_keys = [], [], False, []
 rc, al_out, al_err = run([spawn_bin, "alerts", "--once", "--json"])
 if rc == 0 and al_out:
     try:
@@ -144,7 +143,6 @@ if rc == 0 and al_out:
                 key = str(item.get("key") or f"{kind}:{subj}")
                 text = " ".join(str(item.get("text") or "").split())
                 alert_lines.append(f"[{kind}] {key} | {subj or '-'} | {text}")
-                open_alerts.append((kind, subj))
                 if kind == "message_not_taken" and subj in (ops_session, ops_agent):
                     self_not_taken = True
                     self_not_taken_keys.append(key)
@@ -230,12 +228,6 @@ try: rows = json.loads(fl_out) if rc == 0 and fl_out else []
 except (ValueError, TypeError): rows = []
 rows = [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
 
-def row_signals(row):
-    j = row.get("judgement") if isinstance(row.get("judgement"), dict) else {}
-    a = row.get("activity") if isinstance(row.get("activity"), dict) else {}
-    stuck, last_ms = j.get("stuck", row.get("stuck")), a.get("last_event_at_ms", row.get("last_event_at_ms"))
-    return (float(stuck) if isinstance(stuck, (int, float)) else 0.0, j.get("ambiguity", row.get("ambiguity")), last_ms if isinstance(last_ms, (int, float)) else None)
-
 def format_escalation(esc):
     key, attempts = esc.get("key") or "unknown", int(esc.get("attempts") or 0)
     if esc.get("at"):
@@ -279,54 +271,9 @@ def escalate(key, why):
 ops_row = next((r for r in rows if r.get("session_id") == ops_session), None)
 sup_row = (next((r for r in rows if r.get("session_id") == sup_session and r.get("live")), None)
            or next((r for r in rows if r.get("agent_id") == sup_agent and r.get("live")), None))
-supervisor = next((r for r in rows if r.get("session_id") == sup_session), None)
 resident_live = bool(ops_row and ops_row.get("live"))
 resident_state = ops_row.get("state") if resident_live else None
-
-SUPERVISOR_NUDGE_SECS, SUPERVISOR_STALE_MS = 900, 900_000
-OWNER_ONLY_ALERT_KINDS = frozenset({"mission_halted", "unverified_landings"})
-if mode == "patrol" and supervisor and supervisor.get("live") and supervisor.get("state") == "WAITING":
-    sup_stuck, sup_amb, sup_last_ms = row_signals(supervisor)
-    sup_idle_ms = now_s * 1000 - sup_last_ms if sup_last_ms is not None else None
-    sup_wedged = sup_stuck >= 0.70 or (sup_amb == "turn_stopped_idle" and sup_idle_ms is not None and sup_idle_ms >= SUPERVISOR_STALE_MS)
-    if sup_wedged and any(kind == "agent_stuck" and subj == sup_session for kind, subj in open_alerts):
-        actionable_alerts = [
-            (k, s) for (k, s) in open_alerts
-            if k not in OWNER_ONLY_ALERT_KINDS and not (k == "agent_stuck" and s == sup_session)
-        ]
-        if not actionable_alerts:
-            print("ops-patrol: skipping supervisor nudge (only owner-only alerts open)", file=sys.stderr)
-        else:
-            nudge_path = os.path.join(state_dir, "supervisor-nudge.state.json")
-            last_nudge = int(load_json_dict(nudge_path).get("last_nudge") or 0)
-            if now_s - last_nudge >= SUPERVISOR_NUDGE_SECS:
-                waited = f" for {int(sup_idle_ms // 60_000)} min" if sup_idle_ms is not None else ""
-                nudge_text = (
-                    f"[ops-patrol] {sup_session} is WAITING with its turn stopped idle{waited}"
-                    f" and has open work ({len(actionable_alerts)} actionable alert(s))."
-                    " Resume it: handle the unhandled escalations and the missions they name."
-                )
-                rc, _, sup_err = submit(sup_agent, sup_session, nudge_text, f"ops-patrol-supervisor-nudge-{now_s}")
-                if rc == 0:
-                    atomic_write(nudge_path, json.dumps({"last_nudge": now_s}, indent=2, sort_keys=True) + "\n")
-                    print(f"ops-patrol: {sup_session} was idle-waiting with its agent_stuck open: nudged it", file=sys.stderr)
-                else:
-                    print(f"ops-patrol: nudging {sup_session} failed (rc={rc}): {sup_err}", file=sys.stderr)
-
-STALE_MS = 1_800_000
-failed, interrupted = False, False
-if mode == "patrol" and resident_state == "WORKING":
-    stuck, amb, last_ms = row_signals(ops_row)
-    if last_ms is not None and now_s * 1000 - last_ms >= STALE_MS and (stuck >= 0.75 or amb == "quiet_live"):
-        idle_min = int((now_s * 1000 - last_ms) // 60_000)
-        print(f"ops-patrol: {ops_session} is WORKING with no event for {idle_min} min "
-              f"(stuck {stuck:.2f}, ambiguity {amb or '-'}): interrupting the wedged turn", file=sys.stderr)
-        rc, _, key_err = submit_action(ops_agent, ops_session, {"type": "key", "key": "escape"}, f"ops-patrol-escape-{now_s}")
-        if rc != 0:
-            print(f"ops-patrol: interrupting {ops_session} failed (rc={rc}): {key_err}", file=sys.stderr)
-            failed = True
-        interrupted = True
-resident_busy = resident_state == "WORKING" and not interrupted
+failed, resident_busy = False, resident_state == "WORKING"
 
 wake_lines, confirmed_this_pass = [], False
 if wake:

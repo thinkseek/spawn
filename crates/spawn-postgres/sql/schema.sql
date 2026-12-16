@@ -3000,6 +3000,9 @@ begin
     when 'host.loop_started' then
         -- `spawn loop` started (its boot id and start time).
         null;
+    when 'self_heal.triggered' then
+        -- Native Rust self-heal audit & cooldown record (fingerprint, kind, action, at_ms).
+        null;
     when 'execution.interrupted' then
         -- One interruption of one execution: how it ended (or how a turn failed) with its cause, its evidence and the path back.
         null;
@@ -7152,6 +7155,12 @@ begin
     elsif v_type = 'host.loop_started' then
         if p_record ->> 'boot_id' is null or jsonb_typeof(p_record -> 'started_at_ms') is distinct from 'number' then
             raise exception 'a host.loop_started record has a boot_id and started_at_ms: %', p_record;
+        end if;
+    elsif v_type = 'self_heal.triggered' then
+        if p_record ->> 'fingerprint' is null or p_record ->> 'kind' is null
+           or p_record ->> 'action' is null
+           or jsonb_typeof(p_record -> 'at_ms') is distinct from 'number' then
+            raise exception 'a self_heal.triggered record has fingerprint, kind, action and at_ms: %', p_record;
         end if;
     elsif v_type = 'execution.interrupted' then
         if p_record ->> 'agent_id' is null or p_record ->> 'session_id' is null or p_record ->> 'execution_id' is null then

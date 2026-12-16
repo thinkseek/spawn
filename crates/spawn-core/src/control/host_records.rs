@@ -120,6 +120,16 @@ record_struct! {
 }
 
 record_struct! {
+    /// Payload for `self_heal.triggered`.
+    pub struct SelfHealTriggeredRecord {
+        fingerprint: String,
+        kind: String,
+        action: String,
+        at_ms: i64,
+    }
+}
+
+record_struct! {
     /// Payload for `execution.interrupted`.
     pub struct ExecutionInterruptedRecord {
         agent_id: String,

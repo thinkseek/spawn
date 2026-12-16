@@ -76,6 +76,7 @@ pub(super) const GATE_REMOTE_ENV: &str = "SPAWN_GATE_REMOTE";
 pub(super) const BELIEVE_REJECT_ENV: &str = "SPAWN_GATE_REMOTE_BELIEVE_REJECT";
 pub(super) const REMOTE_REQUIRED: &str =
     "no node's verdict, and this control plane judges no gate itself (remote_required)";
+pub(super) const REMOTE_LOG_TAIL_BYTES: usize = 8 * 1024;
 
 const ADMIN_CONNECT: Duration = Duration::from_secs(10);
 const ADMIN_IO: Duration = Duration::from_mins(2);
@@ -3725,19 +3726,37 @@ pub(super) enum Fallback {
 impl Fallback {
     pub(super) fn apply(self, outcome: PrimaryOutcome) -> PrimaryOutcome {
         match (self, outcome) {
-            (Self::RemoteRequired, PrimaryOutcome::Local { why }) => {
-                PrimaryOutcome::Refused { why }
+            (Self::RemoteRequired, PrimaryOutcome::Local { why, log }) => {
+                PrimaryOutcome::Refused { why, log }
             }
             (_, outcome) => outcome,
         }
     }
 }
 
-pub(super) fn remote_required(why: &str) -> GateFailure {
+pub(super) fn redacted_log_tail(raw: &[u8]) -> String {
+    const SCAN_LIMIT: usize = REMOTE_LOG_TAIL_BYTES * 2;
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut start = raw.len().saturating_sub(SCAN_LIMIT);
+    while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let redacted = spawn_core::redact::redact(&text);
+    super::retained::tail(&redacted, REMOTE_LOG_TAIL_BYTES).to_string()
+}
+
+pub(super) fn remote_required_with_log(why: &str, log: String) -> GateFailure {
     GateFailure::Aborted {
         reason: format!("{REMOTE_REQUIRED}: {why}"),
-        log: String::new(),
+        log,
     }
+}
+
+pub(super) fn remote_required(why: &str) -> GateFailure {
+    remote_required_with_log(why, String::new())
 }
 
 #[derive(Clone)]
@@ -3927,9 +3946,9 @@ pub(super) struct HeadRequest<'a> {
 #[derive(Debug)]
 pub(super) enum PrimaryOutcome {
     Believed(Box<Believed>),
-    Local { why: String },
+    Local { why: String, log: String },
     Stopped,
-    Refused { why: String },
+    Refused { why: String, log: String },
     Unjudged(Box<Unjudged>),
 }
 
@@ -3940,6 +3959,7 @@ pub(super) struct Unjudged {
     pub(super) why: String,
     pub(super) failure: Option<GateFailure>,
     pub(super) base_check: Option<String>,
+    pub(super) log: String,
 }
 
 #[derive(Debug)]
@@ -4032,7 +4052,7 @@ fn of_the_base(failure: &GateFailure) -> bool {
 pub(super) enum Settled {
     Believed(PrimaryOutcome),
     Requeued,
-    Local(String),
+    Local { why: String, log: String },
     Stopped,
 }
 
@@ -4467,10 +4487,12 @@ impl Primary {
                 _ if stopped() => PrimaryOutcome::Stopped,
                 Err(e) => PrimaryOutcome::Local {
                     why: format!("not queued for a node: {e}"),
+                    log: String::new(),
                 },
                 Ok(job) => match enqueue(store, &job) {
                     Err(e) => PrimaryOutcome::Local {
                         why: format!("not queued for a node: {e}"),
+                        log: String::new(),
                     },
                     Ok(job_id) => {
                         println!(
@@ -4523,6 +4545,7 @@ impl Primary {
                 Self::abandon(store, job_id);
                 return PrimaryOutcome::Local {
                     why: format!("no node's result for {job_id} within {} s", limit.as_secs()),
+                    log: String::new(),
                 };
             }
             let looked = store.remote_job(job_id).se().and_then(|opt| {
@@ -4537,6 +4560,7 @@ impl Primary {
                 Ok(None) => {
                     return PrimaryOutcome::Local {
                         why: format!("{job_id} is gone from the ledger"),
+                        log: String::new(),
                     };
                 }
                 Err(e) => {
@@ -4546,6 +4570,7 @@ impl Primary {
                         Self::abandon(store, job_id);
                         return PrimaryOutcome::Local {
                             why: format!("the ledger cannot be read: {e}"),
+                            log: String::new(),
                         };
                     }
                     std::thread::sleep(self.settings.every);
@@ -4575,6 +4600,7 @@ impl Primary {
                             "no node leased {job_id} within {} s: taken back (fallback_local)",
                             queue_wait.as_secs()
                         ),
+                        log: String::new(),
                     };
                 }
                 Look::Completed => match self.completed(&ctx, &row, deadline) {
@@ -4583,7 +4609,7 @@ impl Primary {
                         since = Instant::now();
                         deadline = since + queue_wait + limit;
                     }
-                    Settled::Local(why) => return PrimaryOutcome::Local { why },
+                    Settled::Local { why, log } => return PrimaryOutcome::Local { why, log },
                     Settled::Stopped => {
                         Self::abandon(store, job_id);
                         return PrimaryOutcome::Stopped;
@@ -4592,6 +4618,7 @@ impl Primary {
                 Look::Ended(state) => {
                     return PrimaryOutcome::Local {
                         why: format!("{job_id} ended {state:?}"),
+                        log: String::new(),
                     };
                 }
             }
@@ -4645,13 +4672,19 @@ impl Primary {
                 {
                     return Settled::Stopped;
                 }
-                return Settled::Local(format!("{job_id}'s result cannot be read: {e}"));
+                return Settled::Local {
+                    why: format!("{job_id}'s result cannot be read: {e}"),
+                    log: String::new(),
+                };
             }
             Err(Unread::Unreached(e)) => {
-                return Settled::Local(format!(
-                    "{job_id}'s result could not be fetched through the admin bridge before the \
-                     judging's deadline (its node is not struck): {e}"
-                ));
+                return Settled::Local {
+                    why: format!(
+                        "{job_id}'s result could not be fetched through the admin bridge before the \
+                         judging's deadline (its node is not struck): {e}"
+                    ),
+                    log: String::new(),
+                };
             }
             Err(Unread::Stopped) => return Settled::Stopped,
         };
@@ -4668,9 +4701,12 @@ impl Primary {
                     ctx.whose
                 );
                 if self.settings.fallback == Fallback::RemoteRequired {
-                    return Settled::Local(format!(
-                        "node {node}'s rejection on {job_id} names no failure of the work's"
-                    ));
+                    return Settled::Local {
+                        why: format!(
+                            "node {node}'s rejection on {job_id} names no failure of the work's"
+                        ),
+                        log: redacted_log_tail(&stored.log),
+                    };
                 }
             } else if self
                 .settle_and_reclaim(ctx, row, &judged, Some(&node))
@@ -4702,10 +4738,13 @@ impl Primary {
                             .and_then(gate::seen_base_check),
                     })))
                 }
-                None => Settled::Local(format!(
-                    "node {node} rejected it on {job_id}, a valid run (M3a believes only an \
-                     acceptance): judged again here"
-                )),
+                None => Settled::Local {
+                    why: format!(
+                        "node {node} rejected it on {job_id}, a valid run (M3a believes only an \
+                         acceptance): judged again here"
+                    ),
+                    log: redacted_log_tail(&stored.log),
+                },
             };
         }
         let Some(settled) = self.settle_and_reclaim(ctx, row, &judged, None) else {
@@ -4750,6 +4789,7 @@ impl Primary {
         ) {
             return Settled::Requeued;
         }
+        let log = redacted_log_tail(&stored.log);
         let why = format!(
             "node {node} gave no verdict to believe on {job_id}: {} ({})",
             judged.evidence, judged.reason
@@ -4757,7 +4797,7 @@ impl Primary {
         if self.settings.fallback != Fallback::RemoteRequired
             || !inputs_verified(&stored.meta, ctx.given)
         {
-            return Settled::Local(why);
+            return Settled::Local { why, log };
         }
         let failure = judged.failure.filter(of_the_base);
         let base_check = stored
@@ -4766,7 +4806,7 @@ impl Primary {
             .as_deref()
             .and_then(gate::seen_base_check);
         if failure.is_none() && base_check.is_none() {
-            return Settled::Local(why);
+            return Settled::Local { why, log };
         }
         Settled::Believed(PrimaryOutcome::Unjudged(Box::new(Unjudged {
             given: ctx.given.clone(),
@@ -4774,6 +4814,7 @@ impl Primary {
             why,
             failure,
             base_check,
+            log,
         })))
     }
 
@@ -5636,7 +5677,7 @@ pub(super) mod tests {
         let never = || false;
         assert!(matches!(
             primary(Fallback::RemoteRequired).judge(&ledger.store, &request, &never),
-            PrimaryOutcome::Refused { why } if why.contains("not queued")
+            PrimaryOutcome::Refused { why, .. } if why.contains("not queued")
         ));
         assert!(matches!(
             primary(Fallback::FallbackLocal).judge(&ledger.store, &request, &never),
@@ -5648,7 +5689,7 @@ pub(super) mod tests {
             remote_required.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &never);
         assert!(matches!(
             remote_required.settings.fallback.apply(followed),
-            PrimaryOutcome::Refused { why } if why.contains("taken back")
+            PrimaryOutcome::Refused { why, .. } if why.contains("taken back")
         ));
         assert_eq!(
             ledger.store.remote_job(&job).unwrap().unwrap().state(),

@@ -1984,12 +1984,13 @@ fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
         why,
         failure,
         base_check,
+        log,
     } = unjudged;
     println!("integrate: task {task}: not judged (remote_required): {why}");
     RemoteJudged {
         judged: Err(match failure {
             Some(red @ GateFailure::MainRed { .. }) => red,
-            _ => remote::remote_required(&why),
+            _ => remote::remote_required_with_log(&why, log),
         }),
         given,
         env,
@@ -5662,19 +5663,19 @@ impl Judge {
                     base_check: b.base_check,
                 })
             }
-            remote::PrimaryOutcome::Local { why } => {
+            remote::PrimaryOutcome::Local { why, .. } => {
                 println!(
                     "integrate: task {}: judged on this host (fallback_local): {why}",
                     req.task.id
                 );
                 None
             }
-            remote::PrimaryOutcome::Refused { why } => {
+            remote::PrimaryOutcome::Refused { why, log } => {
                 println!(
                     "integrate: task {}: not judged (remote_required): {why}",
                     req.task.id
                 );
-                Some(refused(remote::remote_required(&why)))
+                Some(refused(remote::remote_required_with_log(&why, log)))
             }
             remote::PrimaryOutcome::Stopped => Some(refused(GateFailure::Aborted {
                 reason: gate::STOPPED.to_string(),
@@ -5709,13 +5710,13 @@ impl Judge {
             required_labels: head.required_labels,
             d6_border: None,
         };
-        let refused_head = |why: &str| {
+        let refused_head = |why: &str, log: String| {
             println!(
                 "integrate: task {}: the head {} alone not judged (remote_required): {why}",
                 task.id,
                 short_commit(head.head)
             );
-            Err(remote::remote_required(why))
+            Err(remote::remote_required_with_log(why, log))
         };
         Some(match primary.judge(store, &request, &self.stop_flag()) {
             remote::PrimaryOutcome::Believed(b) => Ok((b.verdict, b.given)),
@@ -5724,11 +5725,13 @@ impl Judge {
                 log: String::new(),
             }),
             remote::PrimaryOutcome::Unjudged(u) => {
-                u.failure.map_or_else(|| refused_head(&u.why), Err)
+                let remote::Unjudged {
+                    failure, why, log, ..
+                } = *u;
+                failure.map_or_else(|| refused_head(&why, log), Err)
             }
-            remote::PrimaryOutcome::Refused { why } | remote::PrimaryOutcome::Local { why } => {
-                refused_head(&why)
-            }
+            remote::PrimaryOutcome::Refused { why, log }
+            | remote::PrimaryOutcome::Local { why, log } => refused_head(&why, log),
         })
     }
 
