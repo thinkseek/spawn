@@ -1960,7 +1960,7 @@ impl PostgresStore {
         /// Task facts for remote delivery and collection, or `None`.
         pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
             query_scalar(
-                "select (select jsonb_build_object('id', k.id, 'mission_id', k.mission_id, 'state', k.state, 'revisions', k.revisions, 'review_note', k.review_note, 'brief', k.brief, 'agent_id', k.agent_id, 'session_id', k.session_id, 'source', m.sources ->> 0, 'node_labels', to_jsonb(m.node_labels), 'remote_job', spawn_task_remote_job(k.id), 'contracted', exists (select 1 from coord_contracts c where c.task = k.id), 'draft_only', case when k.state = 'revise' then exists (select 1 from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind #>> '{detail,record,type}' = 'task.reviewed' and e.kind #>> '{detail,record,id}' = k.id::text and e.kind #>> '{detail,record,quality}' = 'false' and coalesce(e.kind #>> '{detail,record,refusal_kind}', 'draft_only') = 'draft_only' and e.kind #>> '{detail,record,revision}' = (k.revisions - 1)::text) else false end) from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = $1)",
+                "select (select jsonb_build_object('id', k.id, 'mission_id', k.mission_id, 'state', k.state, 'revisions', k.revisions, 'review_note', k.review_note, 'brief', k.brief, 'agent_id', k.agent_id, 'session_id', k.session_id, 'source', m.sources ->> 0, 'node_labels', to_jsonb(m.node_labels), 'placement', coalesce(k.placement, m.objectives ->> 'placement', 'local'), 'remote_job', spawn_task_remote_job(k.id), 'contracted', exists (select 1 from coord_contracts c where c.task = k.id), 'draft_only', case when k.state = 'revise' then exists (select 1 from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind #>> '{detail,record,type}' = 'task.reviewed' and e.kind #>> '{detail,record,id}' = k.id::text and e.kind #>> '{detail,record,quality}' = 'false' and coalesce(e.kind #>> '{detail,record,refusal_kind}', 'draft_only') = 'draft_only' and e.kind #>> '{detail,record,revision}' = (k.revisions - 1)::text) else false end) from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = $1)",
                 &task
             )
         }
@@ -2234,10 +2234,16 @@ impl PostgresStore {
     /// Unattended remote `revise` tasks eligible for automatic re-dispatch.
     pub fn remote_agent_revisions_waiting(&self) -> Result<Vec<RemoteAgentRevision>, StoreError> {
         self.query_map(
-            "select k.id, k.mission_id, k.revisions, k.updated_at_ms, j.spec->'inputs'->>'engine', j.spec->'inputs'->>'model', (j.spec->>'timeout_s')::bigint \
-               from mission_tasks k join mission_missions m on m.id = k.mission_id join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id) \
+            "select k.id, k.mission_id, k.revisions, k.updated_at_ms, \
+                    coalesce(j.spec->'inputs'->>'engine', k.engine, gp.engine_label), \
+                    coalesce(j.spec->'inputs'->>'model', nullif(btrim(k.model_label), ''), nullif(btrim(gp.model_label), '')), \
+                    (j.spec->>'timeout_s')::bigint \
+               from mission_tasks k join mission_missions m on m.id = k.mission_id \
+               left join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id) \
+               left join grading_presets gp on gp.preset_id = k.preset_id \
               where k.state = 'revise' and m.state in ('open', 'active') and m.pause_event is null and m.halted is null \
-                and j.kind = 'agent' and j.state = 'completed' and j.attended_on is null \
+                and ((j.kind = 'agent' and j.state = 'completed' and j.attended_on is null) \
+                  or (j.job_id is null and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote')) \
                 and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
                 and not exists (select 1 from mission_tasks sib where sib.session_id = k.session_id and sib.id <> k.id and sib.state = 'delivered') \
               order by k.updated_at_ms asc, k.id asc",

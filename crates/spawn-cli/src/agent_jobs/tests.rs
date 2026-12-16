@@ -124,6 +124,7 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
     };
     let unatt = mk(&remote(None, Some(CHEAP)));
     assert_eq!(unatt.kind, RemoteJobKind::Agent);
+    assert_eq!(unatt.max_attempts, Some(DEFAULT_AGENT_MAX_ATTEMPTS));
     assert_eq!(unatt.cost.get(TMPFS_MB), Some(&UNATTENDED_TMPFS_MB));
     assert_eq!(unatt.required_labels, labels);
     let g: Grant = serde_json::from_value(json!({

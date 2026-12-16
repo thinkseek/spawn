@@ -132,6 +132,58 @@ pub(crate) fn parse_draft(bytes: &[u8]) -> Result<HandoffDraft, SealRefusal> {
     }
 }
 
+const MAX_SEAL_SUMMARY_BYTES: usize = 2048;
+const MAX_AUTO_TRUNCATE_SUMMARY_BYTES: usize = 16 * 1024;
+const SUMMARY_ELLIPSIS: &str = "...";
+
+fn truncate_summary_prose(text: &str) -> Option<String> {
+    if text.len() <= MAX_SEAL_SUMMARY_BYTES || text.len() > MAX_AUTO_TRUNCATE_SUMMARY_BYTES {
+        return None;
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return None;
+    }
+    let keep = text.floor_char_boundary(MAX_SEAL_SUMMARY_BYTES - SUMMARY_ELLIPSIS.len());
+    let prefix = text[..keep].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}{SUMMARY_ELLIPSIS}"))
+}
+
+/// Parse a handoff draft for sealing: accepts valid drafts directly, safely
+/// fits moderately oversized `summary` prose (`2048 < len <= 16 KiB`) to the
+/// 2048-byte wire cap when every other field is valid, and surfaces per-field
+/// diagnostics when a draft is still refused.
+pub(crate) fn parse_draft_for_seal(bytes: &[u8]) -> Result<HandoffDraft, SealRefusal> {
+    let refusal = match parse_draft(bytes) {
+        Ok(draft) => return Ok(draft),
+        Err(refusal) => refusal,
+    };
+    if bytes.len() <= RECORD_CAP {
+        let json = bytes.strip_prefix(MAGIC).unwrap_or(bytes);
+        if let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(json)
+            && let Some(fitted) = obj
+                .get("summary")
+                .and_then(Value::as_str)
+                .and_then(truncate_summary_prose)
+        {
+            obj.insert("summary".to_string(), Value::String(fitted));
+            if let Ok(draft) = serde_json::from_value::<HandoffDraft>(Value::Object(obj)) {
+                return Ok(draft);
+            }
+        }
+        let fields = field_violations(bytes);
+        if !fields.is_empty() {
+            return Err(SealRefusal::Draft(fields.join("; ")));
+        }
+    }
+    Err(refusal)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum HandoffPreflight {

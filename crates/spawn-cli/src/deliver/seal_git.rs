@@ -22,7 +22,7 @@ use super::prompts::HANDOFF;
 use super::reports::context_store;
 use super::seal::{
     CommitView, Entry, MAX_SEAL_BLOB_BYTES, REGISTRY, RegistryFile, SealRefusal, Sealing, Sources,
-    Violation, added, check, fits, parse_draft, seal,
+    Violation, added, check, fits, parse_draft_for_seal, seal,
 };
 use crate::coord_store::cas::ContextCas;
 
@@ -1061,7 +1061,7 @@ pub(super) fn fresh_draft(
              holds: a contracted task writes its handoff afresh for each delivery"
         )));
     }
-    Ok(parse_draft(&bytes).map_err(|r| r.describe()))
+    Ok(parse_draft_for_seal(&bytes).map_err(|r| r.describe()))
 }
 
 pub(super) fn touched(

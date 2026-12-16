@@ -19,7 +19,7 @@ use spawn_host::CasMerkleStore;
 use super::super::invariants::{REGISTRY, RegistryFile, Sources, Violation, added, check};
 use super::super::seal::{
     CommitView, Entry, HandoffPreflight, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, parse_draft,
-    preflight, preflight_file, seal,
+    parse_draft_for_seal, preflight, preflight_file, seal,
 };
 use super::super::seal_d6::{D6Tree, main_parent};
 use super::super::seal_git::{
@@ -247,6 +247,41 @@ fn handoff_draft_parser_and_preflight_contract() {
         .is_err()
     );
     assert!(parse_draft(&vec![b' '; RECORD_CAP + 1]).is_err());
+
+    // Seal-time parser auto-fits moderately oversized summary prose (ASCII & UTF-8)
+    // to 2048 bytes when every other field is valid, while strict parse_draft/preflight
+    // still flag it and field-named diagnostics surface for non-summary violations.
+    let over_ascii = edited(|v| v["summary"] = "a".repeat(2200).into());
+    assert!(parse_draft(&over_ascii).is_err());
+    let fitted_ascii = parse_draft_for_seal(&over_ascii).expect("auto-fit 2200B ASCII summary");
+    assert!(fitted_ascii.summary.as_str().len() <= 2048);
+    assert!(fitted_ascii.summary.as_str().ends_with("..."));
+
+    let over_zh = edited(|v| v["summary"] = "中".repeat(750).into()); // 2250 UTF-8 bytes
+    let fitted_zh = parse_draft_for_seal(&over_zh).expect("auto-fit 2250B UTF-8 summary");
+    assert!(fitted_zh.summary.as_str().len() <= 2048);
+    assert!(fitted_zh.summary.as_str().ends_with("..."));
+
+    let bad_claim = edited(|v| v["facts"][1]["claim"] = "c".repeat(301).into());
+    let err_claim = parse_draft_for_seal(&bad_claim)
+        .expect_err("oversized claim still refused")
+        .describe();
+    assert!(
+        err_claim.contains("`facts[1]`"),
+        "expected field name in refusal: {err_claim}"
+    );
+
+    let summary_and_bad_artifact = edited(|v| {
+        v["summary"] = "a".repeat(2200).into();
+        v["artifacts"] = serde_json::json!(["/etc/passwd"]);
+    });
+    let err_both = parse_draft_for_seal(&summary_and_bad_artifact)
+        .expect_err("invalid artifact not masked by summary auto-fit")
+        .describe();
+    assert!(
+        err_both.contains("`artifacts[0]`"),
+        "expected artifact field in refusal: {err_both}"
+    );
 
     let s = Scratch::new("preflight-file");
     let f = s.0.join("handoff.json");
