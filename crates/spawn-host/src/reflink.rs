@@ -637,7 +637,6 @@ pub(crate) mod target_cache {
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
                 && preserve_mtime(m, dst)
         };
-        let fp_op = |src: &Path, dst: &Path, m: &fs::Metadata| copy_writable(src, dst, m);
         let dep_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
             let src_mode = m.permissions().mode();
             if src.extension().and_then(|e| e.to_str()) == Some("d") {
@@ -648,17 +647,14 @@ pub(crate) mod target_cache {
             }
             copy_writable(src, dst, m)
         };
-        let ro_op = |src: &Path, dst: &Path, m: &fs::Metadata| {
-            let src_mode = m.permissions().mode();
-            if same_dev && (src_mode & 0o222) == 0 && fs::hard_link(src, dst).is_ok() {
-                return true;
-            }
-            copy_writable(src, dst, m)
-        };
-        copy_tree_filtered(&c_fp, &s_debug.join(".fingerprint"), &keep_pkg, &fp_op)
-            && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &dep_op)
+        copy_tree_filtered(
+            &c_fp,
+            &s_debug.join(".fingerprint"),
+            &keep_pkg,
+            &copy_writable,
+        ) && copy_tree_filtered(&c_deps, &s_debug.join("deps"), &keep_dep, &dep_op)
             && (!has_dir_nofollow(&c_build)
-                || copy_tree_filtered(&c_build, &s_debug.join("build"), &keep_pkg, &ro_op))
+                || copy_tree_filtered(&c_build, &s_debug.join("build"), &keep_pkg, &copy_writable))
     }
 
     fn copy_tree_filtered(
@@ -1432,6 +1428,7 @@ pub(crate) mod target_cache {
             let dep = format!("{}/crates/app-one/src/lib.rs:\n", ws.display());
             w("deps/custom_path-9999aaaabbbbcccc.d", dep.as_bytes());
             w("build/serde-0123456789abcdef/out/gen.rs", b"// gen");
+            w("build/serde-0123456789abcdef/invoked.timestamp", b"ts");
             w("build/app-one-fedcba9876543210/out", b"ws-build");
             let fp = ".fingerprint/serde-0123456789abcdef/invoked.timestamp";
             w(fp, b"ts");
@@ -1441,16 +1438,21 @@ pub(crate) mod target_cache {
             set_mtime(&d.join("deps/serde-0123456789abcdef.d"), DEP_T);
             set_mtime(&d.join(fp), FP_T);
             set_mtime(&d.join("build/serde-0123456789abcdef/out/gen.rs"), BUILD_T);
+            set_mtime(
+                &d.join("build/serde-0123456789abcdef/invoked.timestamp"),
+                BUILD_T,
+            );
         }
 
         fn meta(p: &Path) -> fs::Metadata {
             fs::symlink_metadata(p).expect("m")
         }
-        fn assert_pruned(t: &Path, writable_3p: bool) {
+        fn assert_pruned(t: &Path, writable_3p: bool, writable_build: bool) {
             let d = t.join("debug");
             let md = |p: &Path| meta(p).permissions().mode();
             let file_mode = if writable_3p { 0o644 } else { 0o444 };
             let exec_mode = if writable_3p { 0o755 } else { 0o555 };
+            let build_mode = if writable_build { 0o644 } else { 0o444 };
             let serde = d.join("deps/libserde-0123456789abcdef.rlib");
             assert_eq!(fs::read(&serde).expect("r"), b"serde");
             assert_eq!(md(&serde) & 0o777, file_mode);
@@ -1459,8 +1461,12 @@ pub(crate) mod target_cache {
             assert_eq!(md(&helper) & 0o777, exec_mode);
             let gres = d.join("build/serde-0123456789abcdef/out/gen.rs");
             assert_eq!(fs::read(&gres).expect("r"), b"// gen");
-            assert_eq!(md(&gres) & 0o777, file_mode);
+            assert_eq!(md(&gres) & 0o777, build_mode);
             assert_mtime(&gres, BUILD_T);
+            let build_ts = d.join("build/serde-0123456789abcdef/invoked.timestamp");
+            assert_eq!(fs::read(&build_ts).expect("r"), b"ts");
+            assert_eq!(md(&build_ts) & 0o777, build_mode);
+            assert_mtime(&build_ts, BUILD_T);
             let fp = d.join(".fingerprint/serde-0123456789abcdef/invoked.timestamp");
             assert_eq!(fs::read(&fp).expect("r"), b"ts");
             assert_ne!(md(&fp) & 0o200, 0);
@@ -1492,14 +1498,14 @@ pub(crate) mod target_cache {
             let pkgs = discover_workspace_packages(&ws);
             assert!(pkgs.contains("app-one"));
             assert!(prepare_ext4_3p_ro(&cache, &ct, &ws, &pkgs));
-            assert_pruned(&ct, false);
+            assert_pruned(&ct, false, false);
             let dep_rel = "debug/deps/serde-0123456789abcdef.d";
             assert_eq!(meta(&ct.join(dep_rel)).permissions().mode() & 0o777, 0o444);
             let st = o.0.join("staged");
             write_repo(&st);
             assert!(seed_ext4_3p_ro(&ct, &st.join("target"), false, None));
             let sd = st.join("target");
-            assert_pruned(&sd, true);
+            assert_pruned(&sd, true, true);
             let rel = "debug/deps/libserde-0123456789abcdef.rlib";
             let (copied, cached) = (sd.join(rel), ct.join(rel));
             assert_ne!(meta(&copied).ino(), meta(&cached).ino());
@@ -1514,7 +1520,7 @@ pub(crate) mod target_cache {
             write_repo(&same);
             assert!(seed_ext4_3p_ro(&ct, &same.join("target"), true, None));
             let same_target = same.join("target");
-            assert_pruned(&same_target, false);
+            assert_pruned(&same_target, false, true);
             let linked = same_target.join(rel);
             assert_eq!(meta(&linked).ino(), meta(&cached).ino());
             assert!(meta(&linked).nlink() >= 2);
@@ -1522,6 +1528,12 @@ pub(crate) mod target_cache {
             assert_eq!(meta(&same_dep).nlink(), 1);
             assert_eq!(meta(&same_dep).permissions().mode() & 0o777, 0o644);
             assert_mtime(&same_dep, DEP_T);
+            let build_ts = "debug/build/serde-0123456789abcdef/invoked.timestamp";
+            let (cbt, sbt) = (ct.join(build_ts), same_target.join(build_ts));
+            assert_ne!(meta(&sbt).ino(), meta(&cbt).ino());
+            assert_eq!(meta(&sbt).nlink(), 1);
+            assert_ne!(meta(&sbt).permissions().mode() & 0o200, 0);
+            assert_mtime(&sbt, BUILD_T);
             let fp = "debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp";
             let (cfp, sfp) = (ct.join(fp), same_target.join(fp));
             assert_ne!(meta(&sfp).ino(), meta(&cfp).ino());
@@ -1548,7 +1560,7 @@ pub(crate) mod target_cache {
             assert!(prepare_ext4_3p_ro(&cache, &st, &ws, &pkgs));
             let mode = fs::read_to_string(cache.join(MODE_FILE)).expect("r");
             assert_eq!(mode, "ext4-3p-ro\n");
-            assert_pruned(&st, false);
+            assert_pruned(&st, false, false);
         }
 
         #[test]

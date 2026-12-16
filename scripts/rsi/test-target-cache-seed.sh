@@ -180,6 +180,17 @@ if [ "${PWD##*/}" = candidate ]; then
     fp=target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
     [ -f "$fp" ] && [ -w "$fp" ] || { echo "fp missing or not writable" >&2; exit 1; }
     [ "$(stat -c %Y "$fp")" = 1700000002 ] || { echo "fp mtime" >&2; exit 1; }
+    build_ts=target/debug/build/serde-0123456789abcdef/invoked.timestamp
+    [ -f "$build_ts" ] || { echo "build_ts missing" >&2; exit 1; }
+    [ "$(cat "$build_ts")" = ts ] || { echo "build_ts content" >&2; exit 1; }
+    [ "$(stat -c %a "$build_ts")" = 644 ] || { echo "build_ts mode" >&2; exit 1; }
+    [ "$(stat -c %h "$build_ts")" = 1 ] || { echo "build_ts nlink" >&2; exit 1; }
+    [ -w "$build_ts" ] || { echo "build_ts writable" >&2; exit 1; }
+    [ "$(stat -c %Y "$build_ts")" = 1700000003 ] || { echo "build_ts mtime" >&2; exit 1; }
+    build_out=target/debug/build/serde-0123456789abcdef/out
+    [ -f "$build_out" ] && [ -w "$build_out" ] || { echo "build_out missing or not writable" >&2; exit 1; }
+    [ "$(stat -c %h "$build_out")" = 1 ] || { echo "build_out nlink" >&2; exit 1; }
+    [ "$(stat -c %Y "$build_out")" = 1700000004 ] || { echo "build_out mtime" >&2; exit 1; }
     for gone in \
         deps/libgit_wrapper-1111222233334444.rlib \
         deps/git_wrapper-1111222233334444.d \
@@ -203,7 +214,10 @@ else
     touch -d @1700000001 target/debug/deps/serde-0123456789abcdef.d
     printf ts > target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
     touch -d @1700000002 target/debug/.fingerprint/serde-0123456789abcdef/invoked.timestamp
+    printf ts > target/debug/build/serde-0123456789abcdef/invoked.timestamp
+    touch -d @1700000003 target/debug/build/serde-0123456789abcdef/invoked.timestamp
     printf gen > target/debug/build/serde-0123456789abcdef/out
+    touch -d @1700000004 target/debug/build/serde-0123456789abcdef/out
     printf git > target/debug/deps/libgit_wrapper-1111222233334444.rlib
     printf '/cargo-home/git/checkouts/git-wrapper-abc/src/lib.rs:\n' > target/debug/deps/git_wrapper-1111222233334444.d
     printf git > target/debug/build/git-wrapper-1111222233334444/out

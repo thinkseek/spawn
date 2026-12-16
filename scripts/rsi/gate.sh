@@ -191,12 +191,12 @@ def cmd_seed(seed_root, target_dir, candidate_dir):
                 check(src, f"seed {marker}", False); copy_file(src, os.path.join(staging, marker), 0o644); stats["copies"] += 1
         sdebug = os.path.join(staging, "debug"); os.mkdir(sdebug, 0o755)
         seed_tree(seed_deps, os.path.join(sdebug, "deps"), False, dst_dev, stats)
-        for name, fp in ((".fingerprint", True), ("build", False)):
+        for name, required in ((".fingerprint", True), ("build", False)):
             src, out = os.path.join(seed_debug, name), os.path.join(sdebug, name)
             if os.path.lexists(src):
                 check(src, f"seed {name}", True)
-                seed_tree(src, out, fp, dst_dev, stats)
-            elif fp: os.mkdir(out, 0o755)
+                seed_tree(src, out, True, dst_dev, stats)
+            elif required: os.mkdir(out, 0o755)
     staged(target_dir, "seed", populate)
     print(f"hardlinks={stats['hardlinks']} copies={stats['copies']}")
 def strip_comment(line):
