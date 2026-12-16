@@ -1,0 +1,102 @@
+name: A/B PR Gate
+
+# Four-stage gradient verification (L1 contract hygiene -> L1.5 static A/B ->
+# L2 scoped build -> L3 paired A/B). The heavy compile stage is skipped on the
+# runner; L1, L1.5 and L3 benchmarks still execute. The scorecard is always
+# posted as a sticky PR comment so a rejection is visible even when the gate
+# exits non-zero.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ab-pr-gate:
+    name: Gradient A/B PR verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch base ref
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Run 4-stage A/B PR gate (L1 + L1.5 + L3, skip L2)
+        id: gate
+        run: |
+          set +e
+          python3 -I scripts/ab-pr-gate.py \
+            --base origin/main --skip-l2 \
+            --json-out ab-report.json --md-out ab-report.md
+          rc=$?
+          echo "gate_rc=${rc}" >> "$GITHUB_OUTPUT"
+          echo "ab-pr-gate exit code: ${rc}"
+          exit 0
+
+      - name: Run gate fixture self-test
+        run: bash scripts/test-ab-pr-gate.sh
+
+      - name: Upsert sticky PR scorecard
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- spawn-ab-pr-gate -->';
+            let body = '';
+            try {
+              body = fs.readFileSync('ab-report.md', 'utf8');
+            } catch (err) {
+              body = `${marker}\n\n_A/B gate scorecard unavailable: ${err.message}_`;
+            }
+            if (!body.includes(marker)) body = `${marker}\n\n${body}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            try {
+              const { data: comments } = await github.rest.issues.listComments({
+                owner, repo, issue_number, per_page: 100,
+              });
+              const existing = comments.find(
+                (c) => c.body && c.body.includes(marker),
+              );
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner, repo, comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number, body,
+                });
+              }
+            } catch (err) {
+              // Fork PRs run with a read-only token: commenting is denied.
+              core.warning(`Could not upsert PR scorecard (fork/read-only token?): ${err.message}`);
+            }
+
+      - name: Upload scorecard artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-pr-gate-report
+          path: |
+            ab-report.json
+            ab-report.md
+          if-no-files-found: warn
+
+      - name: Fail job when the gate rejected
+        if: always()
+        run: |
+          rc="${{ steps.gate.outputs.gate_rc }}"
+          if [ "${rc:-1}" != "0" ]; then
+            echo "ab-pr-gate returned ${rc} (rejected)"
+            exit 1
+          fi
