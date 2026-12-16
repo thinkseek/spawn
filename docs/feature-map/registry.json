@@ -2251,6 +2251,7 @@
         "deploy/systemd/spawn-nightly-stale@.timer",
         "deploy/systemd/spawn-nightly@.service",
         "deploy/systemd/spawn-nightly@.timer",
+        "gate.toml",
         "rsi/backlog/004.json",
         "rsi/backlog/010.json",
         "rsi/backlog/014.json",

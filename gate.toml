@@ -1,0 +1,180 @@
+# Declarative verification DAG for thinkseek/spawn (spawn-gate v0.2.0+).
+# Run incremental PR checks:     spawn-gate verify --manifest gate.toml --profile pr --git-base origin/main
+# Run all static audits:         spawn-gate verify --manifest gate.toml --profile gate-static --all
+# Run post-deploy live probes:   spawn-gate verify --manifest gate.toml --profile live --all
+schema = "spawn.gate.v1"
+pipeline = "spawn"
+default_profile = "pr"
+
+# ---------------------------------------------------------------------------
+# Static audits (pr + gate-static)
+# ---------------------------------------------------------------------------
+
+[[stage]]
+id = "docs"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "docs/**",
+  "AGENTS.md",
+  "README*.md",
+  "gate.toml",
+  "web/src/App.tsx",
+  "web/src/navigation.ts",
+  "crates/spawn-cli/src/serve.rs",
+  "crates/spawn-node-proto/src/terminal_bridge.rs",
+  "scripts/check-docs.py",
+]
+cmd = ["python3", "-I", "scripts/check-docs.py"]
+timeout_s = 120
+
+[[stage]]
+id = "code_health"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "crates/**",
+  "scripts/**",
+  "deploy/**",
+  "web/src/**",
+  "Cargo.toml",
+  "gate.toml",
+]
+cmd = ["python3", "-I", "scripts/check-code-health.py", "--enforce"]
+timeout_s = 120
+
+[[stage]]
+id = "pin_manifest"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "deploy/gate/pin-manifest.json",
+  "scripts/rsi/gate-fetch.sh",
+]
+cmd = ["sh", "scripts/rsi/gate-fetch.sh", "--check-manifest"]
+timeout_s = 30
+
+[[stage]]
+id = "credential_prints"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "crates/**",
+  "scripts/**",
+  "deploy/**",
+]
+cmd = ["sh", "rsi/scenarios/check-credential-prints.sh"]
+timeout_s = 120
+
+[[stage]]
+id = "features_check"
+kind = "static_audit"
+profiles = ["pr", "gate-static"]
+when_changed = [
+  "docs/feature-map/**",
+  "gate.toml",
+]
+cmd = [
+  "cargo", "run", "--bin", "spawn", "--locked", "--",
+  "features", "check", "--purity", "enforce", "--deps", "enforce",
+]
+timeout_s = 240
+
+# ---------------------------------------------------------------------------
+# Web checks (pr)
+# ---------------------------------------------------------------------------
+
+[[stage]]
+id = "web_typecheck"
+kind = "build"
+profiles = ["pr"]
+when_changed = ["web/**"]
+cmd = ["pnpm", "--dir", "web", "exec", "tsc", "--noEmit"]
+timeout_s = 180
+
+[[stage]]
+id = "web_dead_exports"
+kind = "static_audit"
+profiles = ["pr"]
+when_changed = ["web/**"]
+cmd = ["node", "web/scripts/checkDeadExports.mjs", "--enforce"]
+timeout_s = 60
+
+[[stage]]
+id = "web_test"
+kind = "scenario"
+profiles = ["pr"]
+when_changed = ["web/**"]
+cmd = ["npm", "--prefix", "web", "test"]
+timeout_s = 180
+
+# ---------------------------------------------------------------------------
+# Rust boundary & CLI contract guards (pr)
+# ---------------------------------------------------------------------------
+
+[[stage]]
+id = "dependency_guard"
+kind = "scenario"
+profiles = ["pr"]
+when_changed = ["crates/**"]
+cmd = ["cargo", "test", "-p", "spawn-core", "--locked", "--test", "dependency_guard"]
+timeout_s = 180
+
+[[stage]]
+id = "env_boundary_guard"
+kind = "scenario"
+profiles = ["pr"]
+when_changed = ["crates/**"]
+cmd = ["cargo", "test", "-p", "spawn-postgres", "--locked", "--test", "env_boundary_guard"]
+timeout_s = 300
+
+[[stage]]
+id = "cli_usage"
+kind = "scenario"
+profiles = ["pr"]
+when_changed = [
+  "crates/spawn-cli/src/main.rs",
+  "crates/spawn-cli/src/serve.rs",
+  "docs/api.md",
+]
+cmd = [
+  "cargo", "test", "-p", "spawn-cli", "--bin", "spawn", "--locked", "--",
+  "tests::the_table_holds_every_command_of_the_usage_once_and_no_retired_word",
+  "tests::every_verb_of_a_command_after_the_contracts_line_is_on_its_lines",
+  "tests::every_line_after_the_contracts_line_is_its_commands_own_usage",
+]
+timeout_s = 240
+
+# ---------------------------------------------------------------------------
+# Opt-in post-deploy live probes (explicit: --profile live --all)
+# ---------------------------------------------------------------------------
+
+[[stage]]
+id = "live_home_health"
+kind = "scenario"
+profiles = ["live"]
+cmd = [
+  "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "gcp-edge",
+  "sh -eu -c 'f=\"$HOME/.local/share/spawn-rsi/spawn.env\"; tok=$(sed -nE \"s/^[[:space:]]*(export[[:space:]]+)?SPAWN_SERVE_TOKEN[[:space:]]*=//p\" \"$f\" 2>/dev/null | tail -n 1 | tr -d \"\\r\\047\\042\" | sed -E \"s/^[[:space:]]+//; s/[[:space:]]+$//\"); body=$(if [ -n \"$tok\" ]; then printf \"header = \\\"Authorization: Bearer %s\\\"\\n\" \"$tok\" | curl -fsS --connect-timeout 5 --max-time 15 -K - http://127.0.0.1:8787/api/home; else curl -fsS --connect-timeout 5 --max-time 15 http://127.0.0.1:8787/api/home; fi); printf \"%s\" \"$body\" | jq -e \".system_status.tone == \\\"healthy\\\"\" >/dev/null'",
+]
+timeout_s = 30
+
+[[stage]]
+id = "live_features_truth"
+kind = "scenario"
+profiles = ["live"]
+cmd = [
+  "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "gcp-edge",
+  "sh -eu -c 'f=\"$HOME/.local/share/spawn-rsi/spawn.env\"; tok=$(sed -nE \"s/^[[:space:]]*(export[[:space:]]+)?SPAWN_SERVE_TOKEN[[:space:]]*=//p\" \"$f\" 2>/dev/null | tail -n 1 | tr -d \"\\r\\047\\042\" | sed -E \"s/^[[:space:]]+//; s/[[:space:]]+$//\"); body=$(if [ -n \"$tok\" ]; then printf \"header = \\\"Authorization: Bearer %s\\\"\\n\" \"$tok\" | curl -fsS --connect-timeout 5 --max-time 15 -K - http://127.0.0.1:8787/api/features/truth; else curl -fsS --connect-timeout 5 --max-time 15 http://127.0.0.1:8787/api/features/truth; fi); printf \"%s\" \"$body\" | jq -e \".purity.clean == true\" >/dev/null'",
+]
+timeout_s = 30
+
+[[stage]]
+id = "live_active_nodes"
+kind = "scenario"
+profiles = ["live"]
+cmd = [
+  "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "gcp-edge",
+  "sh -eu -c '\"$HOME/.local/share/spawn-rsi/bin/spawn\" node list --json | jq -e \"[.[] | select(.status == \\\"active\\\" or .state == \\\"active\\\")] | length >= 1\" >/dev/null'",
+]
+timeout_s = 30
