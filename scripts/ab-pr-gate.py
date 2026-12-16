@@ -137,6 +137,15 @@ def classify_ab_policy(commit_subjects, changed_files):
 def viol(rule, path, detail, line=None, stage="contract_hygiene"):
     return {"stage": stage, "rule": rule, "path": path or "", "line": line, "detail": detail}
 
+def ledger_append_only(root, base):
+    """True when LEDGER keeps every base line as an exact prefix and only appends JSON objects."""
+    bl = glines(root, "show", f"{base}:{LEDGER}")
+    try: cl = (root / LEDGER).read_text(encoding="utf-8").splitlines()
+    except OSError: return False
+    if cl[:len(bl)] != bl: return False
+    try: return all(not ln.strip() or isinstance(json.loads(ln), dict) for ln in cl[len(bl):])
+    except ValueError: return False
+
 def run_l1(root, base, allow_protected, spawn_bin=None):
     vs, shas = [], glines(root, "rev-list", base + "..HEAD")
     for sha in shas:
@@ -161,7 +170,9 @@ def run_l1(root, base, allow_protected, spawn_bin=None):
             # The corpus is protected once frozen at base; its initial bootstrap
             # addition is the authorizing freeze and is allowed (CI passes no flag).
             if rel.startswith(CORPUS_DIR + "/") and git(root, "cat-file", "-e", f"{base}:{rel}")["rc"] == 0:
-                vs.append(viol("frozen-corpus-tampered", rel, "frozen calibration corpus modified without --allow-protected"))
+                if rel == LEDGER and ledger_append_only(root, base): continue
+                rule = "ledger-history-tampered" if rel == LEDGER else "frozen-corpus-tampered"
+                vs.append(viol(rule, rel, "ledger history must stay strict append-only JSONL" if rel == LEDGER else "frozen calibration corpus modified without --allow-protected"))
     for rel in files:
         if not (rel.startswith("crates/") and rel.endswith(".rs")) or is_test_rust(rel): continue
         fp = root / rel

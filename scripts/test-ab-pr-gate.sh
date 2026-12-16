@@ -472,6 +472,49 @@ if [ "$GATE_RC" -eq 0 ]; then ok "bootstrap corpus add passes without flag"; els
 check_eq "100" "$(jget "$OUT/c10b.json" stage_progress.rank 2>/dev/null || echo NA)" "bootstrap rank=100"
 
 # --------------------------------------------------------------------------- #
+# Case 12: ledger.jsonl is strict append-only; history edits are L1 violations.
+# --------------------------------------------------------------------------- #
+echo "case 12: ledger.jsonl append-only"
+LEDGER_REG='{"boundary":{"exclusions":[{"pattern":".git/**"},{"pattern":"target/**"}]},"features":[{"id":"l","files":["README.md","evals/ab-gate-calibration/ledger.jsonl"]}]}'
+LEDGER_BASE='{"pr":847,"scope_stage":"L1","local_before_ms":100,"local_after_ms":80}
+{"pr":848,"scope_stage":"L1_5","local_before_ms":200,"local_after_ms":90}'
+
+# 12a: appending one valid JSON-object row passes L1 with no --allow-protected.
+D12="$WORK/ledger-append"
+make_repo "$D12"
+write_file "$D12/README.md" "# Ledger"
+write_file "$D12/docs/feature-map/registry.json" "$LEDGER_REG"
+write_file "$D12/evals/ab-gate-calibration/ledger.jsonl" "$LEDGER_BASE"
+commit_all "$D12" "base"
+git -C "$D12" checkout -q -b candidate
+printf '%s\n' '{"pr":851,"scope_stage":"L3","local_before_ms":300,"local_after_ms":120}' >>"$D12/evals/ab-gate-calibration/ledger.jsonl"
+commit_all "$D12" "feat: append gain ledger row"
+run_gate "$D12" --base main --skip-l2 --json-out "$OUT/c12a.json"
+if [ "$GATE_RC" -eq 0 ]; then ok "pure valid-JSONL ledger append passes L1 (exit 0)"; else fail "ledger append should pass, got $GATE_RC: $(cat "$WORK/last.err")"; fi
+
+# 12b: modifying a historical line fails L1 with ledger-history-tampered (exit 1).
+D12B="$WORK/ledger-tamper"
+make_repo "$D12B"
+write_file "$D12B/README.md" "# Ledger"
+write_file "$D12B/docs/feature-map/registry.json" "$LEDGER_REG"
+write_file "$D12B/evals/ab-gate-calibration/ledger.jsonl" "$LEDGER_BASE"
+commit_all "$D12B" "base"
+git -C "$D12B" checkout -q -b candidate
+write_file "$D12B/evals/ab-gate-calibration/ledger.jsonl" '{"pr":847,"scope_stage":"L1","local_before_ms":999,"local_after_ms":80}
+{"pr":848,"scope_stage":"L1_5","local_before_ms":200,"local_after_ms":90}'
+commit_all "$D12B" "tamper ledger history"
+run_gate "$D12B" --base main --skip-l2 --json-out "$OUT/c12b.json"
+if [ "$GATE_RC" -eq 1 ]; then ok "ledger history modification fails L1 (exit 1)"; else fail "ledger tamper should exit 1, got $GATE_RC"; fi
+if "$PY" -I - "$OUT/c12b.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+hit = [v for v in d["violations"] if v["rule"] == "ledger-history-tampered" and v["path"] == "evals/ab-gate-calibration/ledger.jsonl"]
+assert hit and hit[0]["stage"] == "contract_hygiene", d["violations"]
+print("ledger-history-tampered at L1")
+PY
+then ok "ledger-history-tampered rule reported"; else fail "missing ledger-history-tampered rule"; fi
+
+# --------------------------------------------------------------------------- #
 echo
 if [ "$fail_count" -ne 0 ]; then
   echo "ab-pr-gate tests: $fail_count failure(s), $pass_count passed" >&2
