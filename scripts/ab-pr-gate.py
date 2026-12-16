@@ -150,7 +150,7 @@ def viol(rule, path, detail, line=None, stage="contract_hygiene"):
     return {"stage": stage, "rule": rule, "path": path or "", "line": line, "detail": detail}
 
 
-def run_l1(root, base, allow_protected):
+def run_l1(root, base, allow_protected, spawn_bin=None):
     vs = []
     shas = glines(root, "rev-list", base + "..HEAD")
     for sha in shas:
@@ -200,7 +200,36 @@ def run_l1(root, base, allow_protected):
         for rel in ac:
             if not excluded(rel, reg["exclusions"]) and rel not in reg["registered"]:
                 vs.append(viol("registry-uncovered", rel, "added/copied file is not registered in registry.json"))
-    return vs, {"commits_scanned": len(shas), "changed_files": len(files), "added_files": len(ac)}
+    spawn_meta = run_spawn_preflight(root, base, spawn_bin, vs)
+    meta = {"commits_scanned": len(shas), "changed_files": len(files), "added_files": len(ac)}
+    if spawn_meta is not None:
+        meta["spawn_preflight"] = spawn_meta
+    return vs, meta
+
+
+def run_spawn_preflight(root, base, spawn_bin, vs):
+    """Optional live cross-check: run the Rust 1-command L1 preflight and fold
+    its violations into L1. Inert unless ``--spawn-bin`` is supplied."""
+    if not spawn_bin:
+        return None
+    r = run([spawn_bin, "context", "preflight", "--repo-root", str(root), "--git-base", base],
+            cwd=root, timeout=120)
+    try:
+        data = json.loads(r["out"])
+    except ValueError:
+        data = None
+    if data is None:
+        vs.append(viol("spawn-preflight-unavailable", spawn_bin,
+                       f"preflight returned no JSON (rc={r['rc']}): {(r['err'] or r['out'])[-160:]}"))
+        return {"ran": True, "ok": False, "rc": r["rc"]}
+    for pv in data.get("violations", []):
+        vs.append(viol("spawn-preflight:" + str(pv.get("code", "violation")),
+                       pv.get("path") or "", str(pv.get("message", ""))[:200]))
+    sp = data.get("stage_progress") or {}
+    reached = sp.get("reached")
+    return {"ran": True, "ok": bool(data.get("ok")), "rc": r["rc"], "elapsed_ms": data.get("elapsed_ms"),
+            "reached": reached.get("stage") if isinstance(reached, dict) else reached,
+            "failed_checks": sp.get("failed_checks")}
 
 
 # --- base worktree ---------------------------------------------------------- #
@@ -324,7 +353,12 @@ def run_l2(root, files, skip):
                      and (root / "crates" / p.split("/")[1] / "Cargo.toml").is_file()})
     for c in crates:
         rec(f"clippy:{c}", ["cargo", "clippy", "-p", c, "--all-targets", "--locked", "--", "-D", "warnings"])
-        rec(f"test-lib:{c}", ["cargo", "test", "-p", c, "--lib", "--locked"], tests=True)
+        # spawn-cli is bin-only (no src/lib.rs); run its unit tests via --bins.
+        if (root / "crates" / c / "src" / "lib.rs").is_file():
+            test_argv = ["cargo", "test", "-p", c, "--lib", "--locked"]
+        else:
+            test_argv = ["cargo", "test", "-p", c, "--bins", "--locked"]
+        rec(f"test-lib:{c}", test_argv, tests=True)
     if any(p.startswith("web/") for p in files):
         rec("web-tsc", ["pnpm", "--dir", "web", "exec", "tsc", "--noEmit"])
         rec("web-dead-exports", ["node", "web/scripts/checkDeadExports.mjs", "--enforce"])
@@ -509,6 +543,7 @@ def main(argv=None):
     ap.add_argument("--bench-runs", type=int, default=5)
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--md-out", default=None)
+    ap.add_argument("--spawn-bin", default=None, help="optional spawn binary for the live L1 preflight cross-check")
     ap.add_argument("--no-strict-regression", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -553,7 +588,7 @@ def main(argv=None):
         return finish()
 
     t0 = time.perf_counter()
-    l1v, l1meta = run_l1(root, a.base, a.allow_protected)
+    l1v, l1meta = run_l1(root, a.base, a.allow_protected, a.spawn_bin)
     l1ms = int((time.perf_counter() - t0) * 1000)
     if l1v:
         return stop("contract_hygiene", R1, l1v, "contract_hygiene", "fail", l1ms, {"meta": l1meta, "violations": l1v})

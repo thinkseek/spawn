@@ -2245,6 +2245,7 @@
         "crates/spawn-cli/src/integrate/warm.rs",
         "crates/spawn-cli/src/integrate/watchdog.rs",
         "crates/spawn-cli/src/remote_redispatch.rs",
+        "crates/spawn-core/src/stage_progress.rs",
         "deploy/gate-env.sh",
         "deploy/gate/pin-manifest.json",
         "deploy/gate/toolchain-manifest.json",

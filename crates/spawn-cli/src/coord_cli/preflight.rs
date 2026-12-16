@@ -14,6 +14,7 @@ use spawn_core::coord::{
     is_documentation_path, is_pure_binary_asset,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
+use spawn_core::stage_progress::{GateStage, GateStageProgress};
 use spawn_host::agent_files::read_regular;
 use spawn_host::tree_path::TreePath;
 
@@ -21,9 +22,11 @@ use super::revision::ContractInput;
 use super::{print_json, read_capped, read_source_capped};
 use crate::coord_store::dag::{WorkspaceImpact, compute_workspace_impact};
 
-pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]
+pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>]
       (offline coordination and crate-impact preflight with zero DB, Cargo, or env reads;
-       emits {ok, elapsed_ms, elapsed_us, dag, dag_impact, workspace_impact, violations}
+       with --repo-root and no --touched it auto-discovers changed/untracked paths via git
+       and checks docs/feature-map/registry.json coverage; emits
+       {ok, stage_progress, elapsed_ms, elapsed_us, dag, dag_impact, workspace_impact, violations}
        and exits 0 when clear or 1 on violations)";
 
 const MAX_DAG_BYTES: usize = 16 * 1024 * 1024;
@@ -38,6 +41,7 @@ struct PreflightArgs {
     protected: Option<PathBuf>,
     touched: Vec<RepoPath>,
     repo_root: Option<PathBuf>,
+    git_base: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +89,7 @@ impl PreflightViolation {
 #[derive(Debug, Serialize)]
 struct PreflightResponse {
     ok: bool,
+    stage_progress: GateStageProgress,
     elapsed_ms: u64,
     elapsed_us: u64,
     dag: Option<DagPreflightSummary>,
@@ -112,8 +117,15 @@ fn parse_touched_list(raw: &str) -> Result<Vec<RepoPath>, String> {
 }
 
 fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
-    let (mut plan, mut changed_node, mut contract, mut protected, mut touched_raw, mut repo_root) =
-        (None, None, None, None, None, None);
+    let (
+        mut plan,
+        mut changed_node,
+        mut contract,
+        mut protected,
+        mut touched_raw,
+        mut repo_root,
+        mut git_base,
+    ) = (None, None, None, None, None, None, None);
     let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
@@ -125,6 +137,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
             "--protected" => &mut protected,
             "--touched" => &mut touched_raw,
             "--repo-root" => &mut repo_root,
+            "--git-base" => &mut git_base,
             _ => return Err(format!("unexpected argument {arg:?}\n{PREFLIGHT_USAGE}")),
         };
         if slot.is_some() {
@@ -150,11 +163,14 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
             .transpose()?
             .unwrap_or_default(),
         repo_root: repo_root.map(PathBuf::from),
+        git_base,
     };
     if args.plan.is_none()
         && args.contract.is_none()
         && args.protected.is_none()
         && args.touched.is_empty()
+        && args.repo_root.is_none()
+        && args.git_base.is_none()
     {
         return Err(PREFLIGHT_USAGE.to_string());
     }
@@ -333,13 +349,31 @@ fn scan_touched_sources(
     inventory
 }
 
+/// Path-only inventory for auto-discovered changes: registry association needs
+/// no file contents, and avoiding the ADR content lexer keeps the 1-command L1
+/// under its sub-50 ms budget.
+fn inventory_from_paths(repo_root: &Path, paths: &[RepoPath]) -> Vec<InventoryEntry> {
+    paths
+        .iter()
+        .map(|path| InventoryEntry {
+            path: path.as_str().to_owned(),
+            tracked: true,
+            size_bytes: std::fs::metadata(repo_root.join(path.as_str())).map_or(0, |m| m.len()),
+            sha256: None,
+        })
+        .collect()
+}
+
 fn check_registry_coverage(
     repo_root: &Path,
     contract: Option<&ContractInput>,
     inventory: &[InventoryEntry],
     violations: &mut Vec<PreflightViolation>,
+    auto: bool,
 ) -> Result<(), String> {
-    if !contract.is_some_and(|c| c.invariants.contains(&Invariant::RegistryCoversFiles {})) {
+    let declared =
+        contract.is_some_and(|c| c.invariants.contains(&Invariant::RegistryCoversFiles {}));
+    if !declared && !auto {
         return Ok(());
     }
     let rel = "docs/feature-map/registry.json";
@@ -347,12 +381,16 @@ fn check_registry_coverage(
     let Some((bytes, _, more)) = read_regular(repo_root, &TreePath::from(rel), reg_limit)
         .map_err(|e| format!("read {rel}: {e}"))?
     else {
-        violations.push(PreflightViolation::new(
-            "registry_covers_files",
-            "missing_feature_registry",
-            Some(rel),
-            "contract declares registry_covers_files but docs/feature-map/registry.json is missing",
-        ));
+        // Automatic mode only enforces when the registry is present; an
+        // explicit contract invariant still turns a missing file into a violation.
+        if declared {
+            violations.push(PreflightViolation::new(
+                "registry_covers_files",
+                "missing_feature_registry",
+                Some(rel),
+                "contract declares registry_covers_files but docs/feature-map/registry.json is missing",
+            ));
+        }
         return Ok(());
     };
     if more {
@@ -360,6 +398,30 @@ fn check_registry_coverage(
     }
     let registry: FeatureRegistry =
         serde_json::from_slice(&bytes).map_err(|e| format!("parse {rel}: {e}"))?;
+    if auto {
+        // Fast changed-path membership: canonical git paths and registry paths
+        // are already normalized, so a set lookup plus boundary exclusions is
+        // equivalent to the full scan for this small inventory.
+        let registered: BTreeSet<&str> = registry
+            .features
+            .iter()
+            .flat_map(|f| f.files.iter().map(String::as_str))
+            .collect();
+        for entry in inventory {
+            let excluded =
+                spawn_core::feature_coverage::match_exclusion(&registry.boundary, &entry.path)
+                    .is_some();
+            if !registered.contains(entry.path.as_str()) && !excluded {
+                violations.push(PreflightViolation::new(
+                    "registry_covers_files",
+                    "unregistered_file",
+                    Some(&entry.path),
+                    "changed file has no feature association in the registry",
+                ));
+            }
+        }
+        return Ok(());
+    }
     if !inventory.is_empty() {
         for finding in scan_coverage(&registry, inventory, 0).unassociated_files {
             violations.push(PreflightViolation::new(
@@ -371,6 +433,83 @@ fn check_registry_coverage(
         }
     }
     Ok(())
+}
+
+/// Run a git command in `root`, returning its stdout or a concise error.
+fn git_capture(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let rendered = args.join(" ");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git {rendered}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {rendered}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// Parse `git status --porcelain -z` into present, non-deleted repo paths.
+/// Rename/copy records carry a second NUL-terminated original path, which is
+/// consumed and discarded because coverage targets the new path.
+fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
+    let tokens: Vec<&[u8]> = bytes.split(|b| *b == 0).filter(|t| !t.is_empty()).collect();
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        if token.len() >= 4 {
+            let (x, y) = (token[0], token[1]);
+            let renamed = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+            let deleted = x == b'D' || y == b'D';
+            if !deleted && let Ok(path) = std::str::from_utf8(&token[3..]) {
+                paths.push(path.to_owned());
+            }
+            if renamed {
+                i += 1; // skip the original (source) path token
+            }
+        }
+        i += 1;
+    }
+    paths
+}
+
+/// Auto-discover changed/untracked paths: working-tree status plus, when
+/// `git_base` is supplied, the committed `base...HEAD` diff. Deleted paths
+/// are filtered out by the diff-filter and the status parser.
+fn discover_changed_paths(root: &Path, git_base: Option<&str>) -> Result<Vec<RepoPath>, String> {
+    let status = git_capture(
+        root,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?;
+    let mut raw = parse_porcelain_z(&status);
+    if let Some(base) = git_base {
+        let spec = format!("{base}...HEAD");
+        let diff = git_capture(
+            root,
+            &["diff", "--name-only", "-z", "--diff-filter=ACMR", &spec],
+        )?;
+        raw.extend(
+            diff.split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned)),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for candidate in raw {
+        let Ok(path) = RepoPath::new(&candidate) else {
+            continue;
+        };
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
@@ -401,7 +540,30 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         }
     }
     let workspace_impact = if args.touched.is_empty() {
-        None
+        let discovered = discover_changed_paths(repo_root, args.git_base.as_deref())?;
+        if discovered.is_empty() {
+            None
+        } else {
+            check_scope_and_protected(
+                &discovered,
+                contract.as_ref(),
+                &protected_lists,
+                &mut violations,
+            );
+            let inventory = inventory_from_paths(repo_root, &discovered);
+            check_registry_coverage(
+                repo_root,
+                contract.as_ref(),
+                &inventory,
+                &mut violations,
+                true,
+            )?;
+            repo_root
+                .join("Cargo.toml")
+                .is_file()
+                .then(|| compute_workspace_impact(repo_root, &discovered).ok())
+                .flatten()
+        }
     } else {
         check_scope_and_protected(
             &args.touched,
@@ -410,7 +572,13 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             &mut violations,
         );
         let inventory = scan_touched_sources(repo_root, &args.touched, &mut violations);
-        check_registry_coverage(repo_root, contract.as_ref(), &inventory, &mut violations)?;
+        check_registry_coverage(
+            repo_root,
+            contract.as_ref(),
+            &inventory,
+            &mut violations,
+            false,
+        )?;
         repo_root
             .join("Cargo.toml")
             .is_file()
@@ -418,8 +586,17 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             .flatten()
     };
     let elapsed = started.elapsed();
+    let stage_progress = if violations.is_empty() {
+        GateStageProgress::accepted()
+    } else {
+        GateStageProgress {
+            reached: GateStage::ContractHygiene {},
+            failed_checks: violations.len(),
+        }
+    };
     let response = PreflightResponse {
         ok: violations.is_empty(),
+        stage_progress,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         elapsed_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
         dag,
@@ -485,6 +662,15 @@ mod tests {
             vs.iter()
                 .any(|v| v.code == "protected_path_touched"
                     && v.path.as_deref() == Some("secret.txt"))
+        );
+    }
+
+    #[test]
+    fn porcelain_z_parser_keeps_present_paths_and_skips_deletes_and_rename_origins() {
+        let raw = b" M src/a.rs\0?? src/new.rs\0D  old/gone.rs\0R  src/renamed.rs\0src/orig.rs\0";
+        assert_eq!(
+            parse_porcelain_z(raw),
+            vec!["src/a.rs", "src/new.rs", "src/renamed.rs"]
         );
     }
 }

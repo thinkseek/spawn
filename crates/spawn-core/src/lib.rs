@@ -146,6 +146,7 @@ pub mod redact;
 pub mod screen;
 pub mod server_error;
 pub mod shell;
+pub mod stage_progress;
 pub mod task_recovery;
 pub mod time;
 pub mod transcripts;

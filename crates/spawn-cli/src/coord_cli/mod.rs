@@ -55,7 +55,7 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        spawn context verify-chain --trust-anchors <file> <file|->
        spawn context plan-waves <file|->
        spawn context verify-dag <file|->
-       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>]
+       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>]
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from
        the log (a contract, a decision or a sealed handoff) and written back. The bytes are

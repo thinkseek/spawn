@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
+use spawn_core::stage_progress::{GateStage, GateStageProgress};
 
 use super::runner::Run;
 use super::{BASE_DISAGREES_EXIT, HOST_FAULT_EXIT, NO_ROOM_EXIT};
@@ -127,6 +128,7 @@ pub(crate) struct Verdict {
     pub(crate) reused: Vec<String>,
     pub(crate) verified_tests: Vec<String>,
     pub(crate) output: String,
+    pub(crate) stage_progress: GateStageProgress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +571,66 @@ fn host_fact(file: &str, log: String) -> Option<GateFailure> {
 
 // --- Decide ---
 
+/// Classify a rejected verdict's furthest stage from its reason and the
+/// extracted failing test/check names. The gate fact carries no explicit stage
+/// field, so the check vocabulary in the reason is the signal.
+pub(crate) fn rejected_stage_progress(reason: &str, failing: &[String]) -> GateStageProgress {
+    let haystack = format!("{reason} {}", failing.join(" ")).to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| haystack.contains(n));
+    let reached = if has(&[
+        "registry",
+        "hygiene",
+        "contract",
+        "lease",
+        "protected",
+        "unregistered",
+        "wild file",
+        "whitespace",
+        "trailer",
+        "identity",
+        "adr-013",
+        "test env",
+    ]) {
+        GateStage::ContractHygiene {}
+    } else if has(&[
+        "check-docs",
+        "code-health",
+        "ratchet",
+        "static audit",
+        "markdown",
+        "docs/",
+    ]) {
+        GateStage::StaticAudit {}
+    } else if has(&[
+        "clippy",
+        "compile",
+        "build",
+        "rustc",
+        "cargo ",
+        "type error",
+    ]) {
+        GateStage::Build {}
+    } else if has(&[
+        "test-list",
+        "test list",
+        "list-tests",
+        "no tests",
+        "discover",
+    ]) {
+        GateStage::TestList {}
+    } else if has(&["check-tests", "full regression", "regression suite"]) {
+        GateStage::FullRegression {}
+    } else if has(&["scenario", ".sh", "task"]) {
+        GateStage::TaskScenario {}
+    } else {
+        GateStage::FullRegression {}
+    };
+    GateStageProgress {
+        reached,
+        failed_checks: failing.len().max(1),
+    }
+}
+
 pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFailure> {
     let record = |stdout: &str| {
         let mut out = stdout.to_string();
@@ -637,12 +699,23 @@ pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFa
     let mut output = record(head);
     let _ = writeln!(output, "{line}");
     let mut reason = text("reason").unwrap_or_else(|| "gate rejected the candidate".to_string());
-    if !accepted && reason.trim() != CHECK_TESTS_REGRESSION {
-        let failing = extract_failing_tests(&output);
-        if !failing.is_empty() && !failing.iter().any(|t| reason.contains(t)) {
-            let _ = write!(reason, " (failing tests: {})", failing.join(", "));
-        }
+    let failing = if accepted {
+        Vec::new()
+    } else {
+        extract_failing_tests(&output)
+    };
+    if !accepted
+        && reason.trim() != CHECK_TESTS_REGRESSION
+        && !failing.is_empty()
+        && !failing.iter().any(|t| reason.contains(t))
+    {
+        let _ = write!(reason, " (failing tests: {})", failing.join(", "));
     }
+    let stage_progress = if accepted {
+        GateStageProgress::accepted()
+    } else {
+        rejected_stage_progress(&reason, &failing)
+    };
     Ok(Verdict {
         accepted,
         reason,
@@ -655,5 +728,69 @@ pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFa
         reused: script_names(&val, "reused"),
         verified_tests: verified_tests_of(&val, &output),
         output,
+        stage_progress,
     })
+}
+
+#[cfg(test)]
+mod stage_progress_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn run(stdout: &str) -> Run {
+        Run {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn rejected_progress_classifies_stage_and_failure_count() {
+        let cases = [
+            (
+                "registry unregistered wild file",
+                &[][..],
+                GateStage::ContractHygiene {},
+                1,
+            ),
+            (
+                "check-docs link broken",
+                &["a::b".to_owned()],
+                GateStage::StaticAudit {},
+                1,
+            ),
+            ("clippy denied", &[][..], GateStage::Build {}, 1),
+            (
+                "regression: check-tests.sh fails",
+                &[][..],
+                GateStage::FullRegression {},
+                1,
+            ),
+            (
+                "012.sh scenario failed",
+                &["t1".to_owned(), "t2".to_owned()],
+                GateStage::TaskScenario {},
+                2,
+            ),
+        ];
+        for (reason, failing, stage, count) in cases {
+            let p = rejected_stage_progress(reason, failing);
+            assert_eq!((p.reached, p.failed_checks), (stage, count));
+        }
+    }
+
+    #[test]
+    fn decide_populates_accepted_or_rejected_stage_progress() {
+        let verdict = r#"{"verdict":"accepted","reason":"ok"}"#;
+        assert_eq!(
+            decide(&run(verdict), Some(verdict)).unwrap().stage_progress,
+            GateStageProgress::accepted()
+        );
+        let line = r#"{"verdict":"rejected","reason":"regression: check-tests.sh fails"}"#;
+        let bad = decide(&run(&format!("test a::one ... FAILED\n{line}")), Some(line)).unwrap();
+        assert!(!bad.accepted);
+        assert_eq!(bad.stage_progress.reached, GateStage::FullRegression {});
+        assert!(bad.stage_progress.failed_checks >= 1);
+    }
 }
