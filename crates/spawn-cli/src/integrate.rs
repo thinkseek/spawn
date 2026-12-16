@@ -5486,7 +5486,8 @@ impl Judge {
             Ok(verdict) if verdict.accepted => {
                 sink.gated(
                     "accepted",
-                    json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric}),
+                    json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
+                           "stage_progress": verdict.stage_progress}),
                 )?;
                 let landing = Task {
                     state: TaskState::Landing,
@@ -6815,8 +6816,9 @@ pub(super) fn evaluate_pre_gate_contract_hygiene(
     merkle_changes: &[spawn_core::coord::MerkleFileChange],
     protected_lists: &BTreeMap<spawn_core::coord::Sha256, spawn_core::coord::ProtectedList>,
     production_sources: &[spawn_core::coord::ProductionSource],
+    registry_json: Option<&[u8]>,
 ) -> Vec<PreGateHygieneViolation> {
-    use spawn_core::coord::{Invariant, find_test_env_in_production};
+    use spawn_core::coord::{Invariant, MerkleFileChange, find_test_env_in_production};
 
     let mut violations = Vec::new();
     for change in merkle_changes {
@@ -6853,6 +6855,52 @@ pub(super) fn evaluate_pre_gate_contract_hygiene(
             });
         }
     }
+    if contract
+        .invariants
+        .contains(&Invariant::RegistryCoversFiles {})
+    {
+        let registry_rel = "docs/feature-map/registry.json";
+        let registry_path = spawn_core::coord::RepoPath::new(registry_rel).ok();
+        match registry_json {
+            None => violations.push(PreGateHygieneViolation {
+                invariant: "registry_covers_files",
+                path: registry_path,
+                detail: format!("contract declares registry_covers_files but {registry_rel} is absent from the candidate tree"),
+            }),
+            Some(bytes) => match serde_json::from_slice::<spawn_core::feature_coverage::FeatureRegistry>(bytes) {
+                Err(error) => violations.push(PreGateHygieneViolation {
+                    invariant: "registry_covers_files",
+                    path: registry_path,
+                    detail: format!("parse {registry_rel}: {error}"),
+                }),
+                Ok(registry) => {
+                    let inventory: Vec<spawn_core::feature_coverage::InventoryEntry> = merkle_changes
+                        .iter()
+                        .filter(|c| !matches!(c, MerkleFileChange::Deleted { .. }))
+                        .map(|c| spawn_core::feature_coverage::InventoryEntry {
+                            path: c.path().as_str().to_owned(),
+                            tracked: true,
+                            size_bytes: 0,
+                            sha256: None,
+                        })
+                        .collect();
+                    for finding in
+                        spawn_core::feature_coverage::scan_coverage(&registry, &inventory, 0)
+                            .unassociated_files
+                    {
+                        let path = spawn_core::coord::RepoPath::new(&finding.path)
+                            .ok()
+                            .or_else(|| registry_path.clone());
+                        violations.push(PreGateHygieneViolation {
+                            invariant: "registry_covers_files",
+                            path,
+                            detail: finding.reason,
+                        });
+                    }
+                }
+            },
+        }
+    }
     for src in production_sources {
         if let Some(var) = find_test_env_in_production(&src.path, &src.content) {
             violations.push(PreGateHygieneViolation {
@@ -6883,6 +6931,81 @@ fn format_hygiene_violations(violations: &[PreGateHygieneViolation]) -> String {
             "pre-gate contract hygiene violation: {}; (+{extra} more)",
             shown.join("; ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod registry_hygiene_tests {
+    use super::*;
+    use spawn_core::coord::{MerkleFileChange, RepoPath, Sha256};
+
+    fn contract() -> spawn_core::coord::TaskContract {
+        let sha = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+        serde_json::from_value(serde_json::json!({
+            "task": 1, "revision": 1, "mission": 1, "source": "repo",
+            "base": {"commit": "0123456789abcdef0123456789abcdef01234567", "snapshot": sha},
+            "goal": "g", "non_goals": [], "leases": [{"path": {"dir": "src"}, "mode": "exclusive"}],
+            "invariants": [{"type": "registry_covers_files"}],
+            "acceptance": [{"type": "check", "name": "clippy"}],
+            "context": {"bundle": sha, "through_event": 1}
+        }))
+        .expect("task contract")
+    }
+
+    fn added(path: &str) -> MerkleFileChange {
+        MerkleFileChange::Added {
+            path: RepoPath::new(path).unwrap(),
+            result_blob: Sha256::of(b"x"),
+        }
+    }
+
+    const REGISTRY: &[u8] = br#"{"schema_version":1,"initiative_id":"t",
+      "boundary":{"project_name":"t","description":"d","included_categories":[],"exclusions":[]},
+      "features":[{"id":"f","title":"F","kind":"capability","summary":"s",
+        "files":["src/registered.rs"],"relations":[],"provenance":{}}],"intent":[]}"#;
+
+    #[test]
+    fn evaluate_pre_gate_registry_covers_flags_unregistered_and_passes_when_registered() {
+        let contract = contract();
+        let protected = BTreeMap::new();
+        let wild = evaluate_pre_gate_contract_hygiene(
+            &contract,
+            &[added("src/wild.rs")],
+            &protected,
+            &[],
+            Some(REGISTRY),
+        );
+        let reg: Vec<_> = wild
+            .iter()
+            .filter(|v| v.invariant == "registry_covers_files")
+            .collect();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(
+            reg[0].path.as_ref().map(RepoPath::as_str),
+            Some("src/wild.rs")
+        );
+
+        let clean = evaluate_pre_gate_contract_hygiene(
+            &contract,
+            &[added("src/registered.rs")],
+            &protected,
+            &[],
+            Some(REGISTRY),
+        );
+        assert!(clean.is_empty(), "expected no violations, got {clean:?}");
+
+        let missing = evaluate_pre_gate_contract_hygiene(
+            &contract,
+            &[added("src/wild.rs")],
+            &protected,
+            &[],
+            None,
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|v| v.invariant == "registry_covers_files" && v.path.is_some())
+        );
     }
 }
 
@@ -7110,6 +7233,7 @@ type HygieneData = (
     Vec<spawn_core::coord::MerkleFileChange>,
     Vec<spawn_core::coord::ProductionSource>,
     Vec<String>,
+    Option<Vec<u8>>,
 );
 
 fn git_fallback_merkle_and_impact(req: &PreGateHygieneRequest<'_>) -> Result<HygieneData, String> {
@@ -7147,7 +7271,15 @@ fn git_fallback_merkle_and_impact(req: &PreGateHygieneRequest<'_>) -> Result<Hyg
     let impacted = compute_impact(&changes, |rel| {
         read_git_candidate_manifest(req.mirror, req.candidate, rel)
     });
-    Ok((changes, prod_sources, impacted))
+    let registry_json = match read_git_candidate_manifest(
+        req.mirror,
+        req.candidate,
+        "docs/feature-map/registry.json",
+    ) {
+        Ok(Some(text)) => Some(text.into_bytes()),
+        Ok(None) | Err(_) => None,
+    };
+    Ok((changes, prod_sources, impacted, registry_json))
 }
 
 fn try_pre_gate_contract_hygiene(
@@ -7182,17 +7314,28 @@ fn try_pre_gate_contract_hygiene(
                 .filter(|c| !spawn_core::coord::is_pure_binary_asset(c.path()))
                 .cloned()
                 .collect();
+            let registry_path = spawn_core::coord::RepoPath::new("docs/feature-map/registry.json")
+                .expect("static registry path is valid");
+            let registry_json = match crate::coord_store::keys::read_d6_tree_text_file(
+                cas,
+                &cand_tree,
+                &registry_path,
+                crate::coord_store::dag::MAX_MANIFEST_BYTES,
+            ) {
+                Ok(Some(text)) => Some(text.into_bytes()),
+                Ok(None) | Err(_) => None,
+            };
             crate::coord_store::keys::read_d6_production_sources(
                 cas,
                 req.task_id,
                 &cand_tree,
                 &text_changes,
             )
-            .map(|prod_sources| (changes, prod_sources, impacted))
+            .map(|prod_sources| (changes, prod_sources, impacted, registry_json))
         }
         _ => git_fallback_merkle_and_impact(req),
     };
-    let (merkle_changes, prod_sources, impacted) = match data {
+    let (merkle_changes, prod_sources, impacted, registry_json) = match data {
         Ok(v) => v,
         Err(msg) => return Ok(reject(msg)),
     };
@@ -7208,6 +7351,7 @@ fn try_pre_gate_contract_hygiene(
         &merkle_changes,
         &protected_lists,
         &prod_sources,
+        registry_json.as_deref(),
     );
     Ok(if violations.is_empty() {
         PreGateHygieneOutcome::Pass { impacted }
@@ -7502,6 +7646,10 @@ mod adt_tests {
             reused: Vec::new(),
             verified_tests: Vec::new(),
             output: String::new(),
+            stage_progress: spawn_core::stage_progress::GateStageProgress {
+                reached: spawn_core::stage_progress::GateStage::TaskScenario {},
+                failed_checks: 1,
+            },
         };
         let measured = Some("METRIC modern_share x=0.41");
         assert!(metric_only(&verdict(
