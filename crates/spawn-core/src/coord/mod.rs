@@ -12,7 +12,6 @@ mod env_hygiene;
 mod error;
 mod extend;
 mod facts;
-mod feature_proof;
 pub mod fission;
 pub mod handoff;
 mod lease;
@@ -43,10 +42,6 @@ pub use env_hygiene::{find_test_env_in_production, is_documentation_path, is_pur
 pub use error::CoordError;
 pub use extend::{Extension, extension};
 pub use facts::{cited, fact_digests};
-pub use feature_proof::{
-    FeatureChainNodeInput, FeatureChainStatus, LeafChainProof, compute_feature_tree_chain_proofs,
-    compute_leaf_proof_hash, compute_mission_root_proof_hash, compute_rollup_proof_hash,
-};
 pub use fission::{
     AdmittedSplit, BudgetField, CONFLICT_TRAILER, FissionContext, Lineage,
     MAX_ACTIVE_SUBTASKS_PER_RESIDENT, MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, RESIDENT_ID_CAP,
