@@ -61,6 +61,16 @@ for part in sys.argv[2].split("."):
 print(d)' "$1" "$2"
 }
 
+# policy_class <subjects(|sep)> <files(|sep)> -> policy name
+policy_class() {
+  "$PY" -I - "$GATE" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("abpg", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+subs = [s for s in sys.argv[2].split("|") if s]; files = [f for f in sys.argv[3].split("|") if f]
+print(m.classify_ab_policy(subs, files)[0])
+PY
+}
+
 make_repo() {
   local dir="$1"
   mkdir -p "$dir"
@@ -113,6 +123,9 @@ check_eq "100" "$(jget "$OUT/c1.json" stage_progress.rank 2>/dev/null || echo NA
 check_eq "0" "$(jget "$OUT/c1.json" stage_progress.failed_checks 2>/dev/null || echo NA)" "failed_checks=0"
 if grep -q '<!-- spawn-ab-pr-gate -->' "$OUT/c1.md"; then ok "markdown marker present"; else fail "missing markdown marker"; fi
 if "$PY" -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$OUT/c1.json"; then ok "valid JSON"; else fail "invalid JSON"; fi
+check_eq "direct_verify" "$(jget "$OUT/c1.json" ab_policy.policy 2>/dev/null || echo NA)" "report carries auto ab_policy"
+if grep -q 'Verification Policy:' "$OUT/c1.md"; then ok "markdown shows Verification Policy"; else fail "markdown missing Verification Policy"; fi
+if grep -q 'DirectVerify — L3 A/B not required' "$OUT/c1.md"; then ok "direct L3 note rendered"; else fail "missing direct L3 note"; fi
 
 # --------------------------------------------------------------------------- #
 # Case 2: trailer + unregistered wild file + ADR-013 env all at once (L1=10).
@@ -216,6 +229,23 @@ check_eq "stalled" "$(jget "$OUT/delta-stall.json" progress_delta)" "stalled"
 run_gate "$D2" --base main --prev-json "$WORK/prev-ok.json" \
   --json-out "$OUT/delta-reg.json" --md-out "$OUT/delta-reg.md"
 check_eq "regressed" "$(jget "$OUT/delta-reg.json" progress_delta)" "regressed"
+
+# --------------------------------------------------------------------------- #
+# Case 5: auto 3-class A/B policy classification (mirrors the Rust ADT).
+# --------------------------------------------------------------------------- #
+echo "case 5: auto ab_policy classification"
+check_eq "direct_verify" "$(policy_class 'feat: add a widget' 'crates/spawn-cli/src/w.rs')" "auto direct_verify"
+check_eq "paired_ab_required" "$(policy_class 'perf: speed up scan' 'crates/spawn-cli/src/scan.rs')" "auto paired (perf)"
+check_eq "paired_ab_required" "$(policy_class 'rework routing' 'crates/spawn-cli/src/dispatch.rs')" "auto paired (hot path)"
+check_eq "meta_ab_locked" "$(policy_class 'feat: gate tweak' 'scripts/ab-pr-gate.py')" "auto meta"
+check_eq "meta_ab_locked" "$(policy_class 'fix(stage): tidy' 'crates/spawn-core/src/stage_progress.rs')" "meta beats fix()"
+check_eq "direct_verify" "$(policy_class 'fix(dispatch): oob' 'crates/spawn-cli/src/dispatch.rs')" "fix() overrides hot-path"
+
+# A paired policy without --bench renders the L3 recommendation note.
+run_gate "$D3" --base main --skip-l2 \
+  --json-out "$OUT/policy-paired.json" --md-out "$OUT/policy-paired.md"
+check_eq "paired_ab_required" "$(jget "$OUT/policy-paired.json" ab_policy.policy 2>/dev/null || echo NA)" "D3 perf commit is paired"
+if grep -q 'Paired A/B recommended for L3' "$OUT/policy-paired.md"; then ok "paired-without-bench note"; else fail "missing paired L3 recommendation note"; fi
 
 # --------------------------------------------------------------------------- #
 echo

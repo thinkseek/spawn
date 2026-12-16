@@ -37,6 +37,19 @@ impl GateStage {
             Self::Accepted {} => 100,
         }
     }
+
+    /// Stable snake_case wire label used in worker prompts.
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::ContractHygiene {} => "contract_hygiene",
+            Self::StaticAudit {} => "static_audit",
+            Self::Build {} => "build",
+            Self::TestList {} => "test_list",
+            Self::TaskScenario {} => "task_scenario",
+            Self::FullRegression {} => "full_regression",
+            Self::Accepted {} => "accepted",
+        }
+    }
 }
 
 /// Direction of progress relative to a previous gate round.
@@ -61,6 +74,15 @@ pub struct GateStageProgress {
     pub failed_checks: usize,
 }
 
+impl Default for GateStageProgress {
+    fn default() -> Self {
+        Self {
+            reached: GateStage::ContractHygiene {},
+            failed_checks: 0,
+        }
+    }
+}
+
 impl GateStageProgress {
     /// The fully accepted terminal position.
     pub const fn accepted() -> Self {
@@ -83,6 +105,17 @@ impl GateStageProgress {
             ProgressDelta::Regressed {}
         } else {
             ProgressDelta::Stalled {}
+        }
+    }
+}
+
+impl ProgressDelta {
+    /// Stable snake_case wire label used in worker prompts.
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Advanced {} => "advanced",
+            Self::Stalled {} => "stalled",
+            Self::Regressed {} => "regressed",
         }
     }
 }
@@ -126,6 +159,119 @@ impl AbBenchVerdict {
             Self::Regressed { speedup_bps }
         })
     }
+}
+
+/// Why a change is bound to a paired or meta A/B policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AbReason {
+    /// Touches the verification/gate/health surface itself.
+    MetaVerificationSurface {},
+    /// Recurring metric objective rather than a one-shot fix.
+    RecurringMetricObjective {},
+    /// Performance, latency or tuning claim.
+    PerformanceOrTuningClaim {},
+    /// Policy, routing, scheduling or hot-path refactor.
+    PolicyOrHotPathRefactor {},
+}
+
+/// Closed 3-class verification boundary; see [`classify_ab_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AbPolicy {
+    /// Feature, reproducer-backed fix, or cleanup: deterministic checks only.
+    DirectVerify {},
+    /// Needs paired Base A vs Candidate B evidence.
+    PairedAbRequired {
+        /// The signal mandating paired evidence.
+        reason: AbReason,
+    },
+    /// Verification-surface edit: frozen calibration + Meta-A/B, PR-only.
+    MetaAbLocked {
+        /// Always [`AbReason::MetaVerificationSurface`].
+        reason: AbReason,
+    },
+}
+
+/// Verification/gate/health/preflight paths that lock Meta-A/B.
+const META_SURFACE_PATHS: &[&str] = &[
+    "scripts/ab-pr-gate.py",
+    "scripts/check-code-health.py",
+    "scripts/meta-ab-eval.py",
+    "evals/ab-gate-calibration",
+    "crates/spawn-cli/src/coord_cli/preflight.rs",
+    "crates/spawn-cli/src/gate",
+    "crates/spawn-core/src/stage_progress.rs",
+];
+
+/// Policy/routing/scheduling/hot-path modules requiring paired evidence.
+const POLICY_HOTPATH_PATHS: &[&str] = &[
+    "crates/spawn-cli/src/dispatch",
+    "crates/spawn-cli/src/grading",
+    "crates/spawn-core/src/grading",
+    "crates/spawn-core/src/coord/fission.rs",
+    "crates/spawn-core/src/feature_coverage.rs",
+    "crates/spawn-cli/src/supervise",
+];
+
+/// True when `path` is `needle`, inside `needle/`, or the `needle.rs` file.
+fn path_touches(path: &str, needle: &str) -> bool {
+    path == needle
+        || path.starts_with(&format!("{needle}/"))
+        || path.starts_with(&format!("{needle}.rs"))
+}
+
+/// Lowercased summary carries a performance/tuning/benchmark claim.
+fn is_performance_summary(lower: &str) -> bool {
+    ["perf", "tune", "bench"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || [
+            "perf(",
+            "benchmark",
+            "speedup",
+            "latency",
+            "throughput",
+            "ab test",
+            "a/b",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// Classify with strict precedence: meta surface > recurring > perf > policy > direct.
+/// Explicit `fix(`/`docs(` scopes opt out of the claim/policy branches.
+pub fn classify_ab_policy(is_recurring: bool, summary: &str, changed_paths: &[&str]) -> AbPolicy {
+    if changed_paths
+        .iter()
+        .any(|p| META_SURFACE_PATHS.iter().any(|n| path_touches(p, n)))
+    {
+        return AbPolicy::MetaAbLocked {
+            reason: AbReason::MetaVerificationSurface {},
+        };
+    }
+    if is_recurring {
+        return AbPolicy::PairedAbRequired {
+            reason: AbReason::RecurringMetricObjective {},
+        };
+    }
+    let lower = summary.to_lowercase();
+    let exempt = lower.starts_with("fix(") || lower.starts_with("docs(");
+    if !exempt && is_performance_summary(&lower) {
+        return AbPolicy::PairedAbRequired {
+            reason: AbReason::PerformanceOrTuningClaim {},
+        };
+    }
+    if !exempt
+        && changed_paths
+            .iter()
+            .any(|p| POLICY_HOTPATH_PATHS.iter().any(|n| path_touches(p, n)))
+    {
+        return AbPolicy::PairedAbRequired {
+            reason: AbReason::PolicyOrHotPathRefactor {},
+        };
+    }
+    AbPolicy::DirectVerify {}
 }
 
 #[cfg(test)]
@@ -253,5 +399,100 @@ mod tests {
         ] {
             assert_eq!(AbBenchVerdict::classify(base, cand), None);
         }
+    }
+
+    #[test]
+    fn ab_policy_serde_and_deny() {
+        use AbPolicy::*;
+        use AbReason::*;
+        for (r, w) in [
+            (MetaVerificationSurface {}, "meta_verification_surface"),
+            (RecurringMetricObjective {}, "recurring_metric_objective"),
+            (PerformanceOrTuningClaim {}, "performance_or_tuning_claim"),
+            (PolicyOrHotPathRefactor {}, "policy_or_hot_path_refactor"),
+        ] {
+            let v = json!({"reason": w});
+            assert_eq!(serde_json::to_value(r).unwrap(), v);
+            assert_eq!(serde_json::from_value::<AbReason>(v).unwrap(), r);
+            deny_bogus(r);
+        }
+        let cases = [
+            (DirectVerify {}, json!({"policy":"direct_verify"})),
+            (
+                PairedAbRequired {
+                    reason: PerformanceOrTuningClaim {},
+                },
+                json!({"policy":"paired_ab_required","reason":{"reason":"performance_or_tuning_claim"}}),
+            ),
+            (
+                MetaAbLocked {
+                    reason: MetaVerificationSurface {},
+                },
+                json!({"policy":"meta_ab_locked","reason":{"reason":"meta_verification_surface"}}),
+            ),
+        ];
+        for (p, w) in cases {
+            assert_eq!(serde_json::to_value(p).unwrap(), w);
+            assert_eq!(serde_json::from_value::<AbPolicy>(w).unwrap(), p);
+            deny_bogus(p);
+        }
+    }
+
+    #[test]
+    fn classify_ab_policy_all_branches() {
+        use AbPolicy::*;
+        use AbReason::*;
+        let meta = MetaAbLocked {
+            reason: MetaVerificationSurface {},
+        };
+        let perf = PairedAbRequired {
+            reason: PerformanceOrTuningClaim {},
+        };
+        let hot = PairedAbRequired {
+            reason: PolicyOrHotPathRefactor {},
+        };
+        // 1. meta surface wins even over fix(; exact file + dir prefix + eval dir.
+        for p in [
+            "scripts/ab-pr-gate.py",
+            "crates/spawn-cli/src/gate/x.rs",
+            "evals/ab-gate-calibration/c.json",
+        ] {
+            assert_eq!(classify_ab_policy(false, "fix(x)", &[p]), meta);
+        }
+        // 2. recurring objective.
+        assert_eq!(
+            classify_ab_policy(true, "x", &[]),
+            PairedAbRequired {
+                reason: RecurringMetricObjective {}
+            }
+        );
+        // 3. perf claims; fix(/docs( scopes exempt.
+        for s in ["perf:x", "tune", "bench", "latency", "speedup", "a/b"] {
+            assert_eq!(classify_ab_policy(false, s, &[]), perf);
+        }
+        assert_eq!(
+            classify_ab_policy(false, "fix(perf):x", &[]),
+            DirectVerify {}
+        );
+        assert_eq!(
+            classify_ab_policy(false, "docs(perf):x", &[]),
+            DirectVerify {}
+        );
+        // 4. hot-path modules; fix( overrides to direct.
+        for p in [
+            "crates/spawn-cli/src/dispatch.rs",
+            "crates/spawn-core/src/coord/fission.rs",
+        ] {
+            assert_eq!(classify_ab_policy(false, "rework", &[p]), hot);
+            assert_eq!(
+                classify_ab_policy(false, "fix(dispatch):x", &[p]),
+                DirectVerify {}
+            );
+        }
+        // 5. otherwise direct.
+        assert_eq!(
+            classify_ab_policy(false, "feat:w", &["crates/x.rs"]),
+            DirectVerify {}
+        );
     }
 }

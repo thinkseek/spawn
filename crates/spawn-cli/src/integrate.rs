@@ -5470,6 +5470,33 @@ impl Judge {
         )
     }
 
+    fn record_rejection(
+        &self,
+        sink: &VerdictSink<'_>,
+        said: &str,
+        mut extra: Value,
+        verdict: &gate::Verdict,
+        req: &JudgeTask<'_>,
+    ) -> Result<(), String> {
+        if said == "rejected" {
+            crate::objectives::attach_progress_delta(
+                &mut extra,
+                req.store,
+                req.mission.id,
+                req.task.objective,
+                verdict.stage_progress,
+            );
+            if metric_only(verdict)
+                && req.task.objective.is_some_and(|obj| {
+                    crate::objectives::recurring(Some(self.root.as_path()), req.mission, obj)
+                })
+            {
+                extra["metric_only"] = json!(true);
+            }
+        }
+        sink.gated(said, extra)
+    }
+
     fn finish_judging(
         &self,
         sink: &VerdictSink<'_>,
@@ -5546,20 +5573,8 @@ impl Judge {
                     &verdict,
                     &run_head,
                 )? {
-                    Rejection::Record(said, mut extra) => {
-                        if said == "rejected"
-                            && metric_only(&verdict)
-                            && req.task.objective.is_some_and(|obj| {
-                                crate::objectives::recurring(
-                                    Some(self.root.as_path()),
-                                    req.mission,
-                                    obj,
-                                )
-                            })
-                        {
-                            extra["metric_only"] = json!(true);
-                        }
-                        sink.gated(said, extra)
+                    Rejection::Record(said, extra) => {
+                        self.record_rejection(sink, said, extra, &verdict, req)
                     }
                     Rejection::HeadFailure { failure, head } => sink.record_gate_failure(
                         failure,

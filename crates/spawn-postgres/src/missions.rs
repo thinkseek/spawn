@@ -878,6 +878,8 @@ select coalesce(jsonb_agg(z.h order by z.seq desc), '[]'::jsonb)
   from (select e.session_seq as seq,
                jsonb_build_object('task', (r ->> 'id')::bigint, 'verdict', r ->> 'verdict',
                                   'reason', r ->> 'reason', 'metric', r ->> 'metric',
+                                  'stage_progress', r -> 'stage_progress',
+                                  'progress_delta', r -> 'progress_delta',
                                   'at_ms', e.recorded_at_ms) as h
           from spawn_events e
          cross join lateral (select e.kind -> 'detail' -> 'record' as r) x

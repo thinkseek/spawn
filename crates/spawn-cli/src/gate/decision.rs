@@ -115,7 +115,7 @@ pub(crate) enum RoomFailure {
 
 // --- Verdict & GateFailure ---
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Verdict {
     pub(crate) accepted: bool,
     pub(crate) reason: String,

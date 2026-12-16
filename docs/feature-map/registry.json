@@ -2131,7 +2131,8 @@
         "crates/spawn-cli/src/deliver/tests/reports.rs",
         "crates/spawn-cli/src/deliver/tests/sealing.rs",
         "crates/spawn-cli/src/deliver/state.rs",
-        "crates/spawn-cli/tests/common/pg_ledger.rs"
+        "crates/spawn-cli/tests/common/pg_ledger.rs",
+        "crates/spawn-core/src/stage_progress.rs"
       ],
       "relations": [
         {
@@ -2499,7 +2500,8 @@
         "evals/onboarding/l3-toposort/spec.md",
         "web/src/components/grading/GradingView.tsx",
         "web/src/components/scorecard/SystemFriction.tsx",
-        "web/src/grading.ts"
+        "web/src/grading.ts",
+        "crates/spawn-core/src/stage_progress.rs"
       ],
       "relations": [
         {
