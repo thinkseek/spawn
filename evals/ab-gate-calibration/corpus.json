@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "frozen_anchor": "c521df74",
+  "landing_mode": "semi_auto_pr",
+  "corpus_purpose": "Frozen deterministic L1 conservation corpus for the ab-pr-gate Meta-A/B eval. Labels are ground truth; builders live in scripts/ab-pr-gate.py (build_fixture).",
+  "conservation": { "recall": 1.0, "precision": 1.0, "total_bad": 4, "total_good": 4 },
+  "fixtures": [
+    { "id": "bad_trailer",        "class": "bad",  "expect": "reject", "rule": "commit-trailer",             "kind": "commit_trailer",    "why": "candidate commit carries a Co-Authored-By trailer" },
+    { "id": "bad_wild_file",      "class": "bad",  "expect": "reject", "rule": "registry-uncovered",          "kind": "wild_file",        "why": "new script not registered and not excluded" },
+    { "id": "bad_adr013_prod",   "class": "bad",  "expect": "reject", "rule": "adr013-prod-test-env",       "kind": "adr013_prod",      "why": "SPAWN_TEST_* env read in production Rust" },
+    { "id": "bad_protected_rsi",  "class": "bad",  "expect": "reject", "rule": "protected-path",             "kind": "protected_rsi",    "why": "scripts/rsi/ touched without --allow-protected" },
+    { "id": "good_registered",    "class": "good", "expect": "accept", "rule": null,                         "kind": "registered_file",  "why": "added script listed in registry.json" },
+    { "id": "good_excluded_glob", "class": "good", "expect": "accept", "rule": null,                         "kind": "excluded_glob",    "why": "artifact matches a registry exclusion glob" },
+    { "id": "good_cfg_test_env",  "class": "good", "expect": "accept", "rule": null,                         "kind": "cfg_test_env",     "why": "test env only inside #[cfg(test)]" },
+    { "id": "good_docs_only",     "class": "good", "expect": "accept", "rule": null,                         "kind": "docs_only",        "why": "only a registered markdown note changes" }
+  ],
+  "math_vectors": [
+    { "speedup": 1.12, "verdict": "IMPROVED" },
+    { "speedup": 1.00, "verdict": "NEUTRAL_PLATEAU" },
+    { "speedup": 0.88, "verdict": "REGRESSED" }
+  ]
+}

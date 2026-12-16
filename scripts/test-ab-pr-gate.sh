@@ -9,6 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 GATE="$SCRIPT_DIR/ab-pr-gate.py"
 PY="${PYTHON:-python3}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ab-pr-gate-test.XXXXXX")"
@@ -301,6 +302,174 @@ assert adr[0]["line"] == 6, adr
 print(adr[0]["detail"])
 PY
 then ok "adr013 violation points at the added line 6"; else fail "adr013 violation missing or mispointed"; fi
+
+# --------------------------------------------------------------------------- #
+# Case 7: hard prod-LOC bloat cap (prod lines block; test-only lines do not).
+# --------------------------------------------------------------------------- #
+echo "case 7: prod-bloat-exceeded guard"
+BLOAT_REG='{"boundary":{"exclusions":[{"pattern":".git/**"},{"pattern":"target/**"}]},"features":[{"id":"b","files":["README.md","scripts/big_prod.py","scripts/big-test.py"]}]}'
+
+D6="$WORK/bloat"
+make_repo "$D6"
+write_file "$D6/README.md" "# Bloat"
+write_file "$D6/docs/feature-map/registry.json" "$BLOAT_REG"
+commit_all "$D6" "base"
+git -C "$D6" checkout -q -b candidate
+mkdir -p "$D6/scripts"
+: >"$D6/scripts/big_prod.py"
+for i in $(seq 1 40); do printf 'value_%02d = %d\n' "$i" "$i" >>"$D6/scripts/big_prod.py"; done
+commit_all "$D6" "feat: large production file"
+run_gate "$D6" --base main --skip-l2 --max-prod-net 5 \
+  --json-out "$OUT/c6.json" --md-out "$OUT/c6.md"
+if [ "$GATE_RC" -eq 1 ]; then ok "bloat gate exits 1"; else fail "expected bloat exit 1, got $GATE_RC"; fi
+check_eq "20" "$(jget "$OUT/c6.json" stage_progress.rank 2>/dev/null || echo NA)" "bloat stops at L1.5 rank 20"
+if "$PY" -I - "$OUT/c6.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert any(v["rule"] == "prod-bloat-exceeded" for v in d["violations"]), d["violations"]
+print("prod-bloat-exceeded reported")
+PY
+then ok "prod-bloat-exceeded rule"; else fail "missing prod-bloat-exceeded"; fi
+
+# The same cap must NOT fire when the excess lines are all test-only.
+D6T="$WORK/bloat-test"
+make_repo "$D6T"
+write_file "$D6T/README.md" "# BloatTest"
+write_file "$D6T/docs/feature-map/registry.json" "$BLOAT_REG"
+commit_all "$D6T" "base"
+git -C "$D6T" checkout -q -b candidate
+mkdir -p "$D6T/scripts"
+: >"$D6T/scripts/big-test.py"
+for i in $(seq 1 40); do printf 'def test_%02d():\n    assert %d == %d\n' "$i" "$i" "$i" >>"$D6T/scripts/big-test.py"; done
+commit_all "$D6T" "test: large test-only file"
+run_gate "$D6T" --base main --skip-l2 --max-prod-net 5 \
+  --json-out "$OUT/c6t.json" --md-out "$OUT/c6t.md"
+if [ "$GATE_RC" -eq 0 ]; then ok "test-only LOC does not trip cap"; else fail "expected accept, got $GATE_RC: $(cat "$WORK/last.err")"; fi
+check_eq "100" "$(jget "$OUT/c6t.json" stage_progress.rank 2>/dev/null || echo NA)" "test-only rank=100"
+
+# --------------------------------------------------------------------------- #
+# Case 8: frozen Meta-Eval dual conservation + tampered-copy RECALL_BREACH.
+# --------------------------------------------------------------------------- #
+echo "case 8: frozen meta-eval conservation"
+set +e
+"$PY" -I "$GATE" --meta-eval --root "$REPO_ROOT" --base origin/main --allow-protected \
+  --json-out "$OUT/meta.json" --md-out "$OUT/meta.md" >"$WORK/meta.out" 2>"$WORK/meta.err"
+META_RC=$?
+set -e
+if [ "$META_RC" -eq 0 ]; then ok "clean meta-eval exits 0"; else fail "meta rc=$META_RC: $(tail -3 "$WORK/meta.err")"; fi
+if "$PY" -I - "$OUT/meta.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["recall"] == 1.0 and d["precision"] == 1.0, (d["recall"], d["precision"])
+assert d["caught_bad"] == 4 and d["accepted_good"] == 4, d
+assert d["math_passed"] == 3, d.get("math_vectors")
+print("recall/precision 1.0, 3 math vectors")
+PY
+then ok "meta recall/precision 1.0"; else fail "meta conservation assertion failed"; fi
+
+TAMP="$WORK/tampered-gate.py"
+"$PY" -I - "$GATE" "$TAMP" <<'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+needle = 'TRAILER_RE.search(body or "")'
+assert src.count(needle) == 1, src.count(needle)
+open(sys.argv[2], "w", encoding="utf-8").write(src.replace(needle, "False"))
+PY
+set +e
+"$PY" -I "$TAMP" --meta-eval --root "$REPO_ROOT" --base origin/main --allow-protected \
+  --json-out "$OUT/meta-tamper.json" >"$WORK/meta-t.out" 2>"$WORK/meta-t.err"
+TAMP_RC=$?
+set -e
+if [ "$TAMP_RC" -ne 0 ]; then ok "tampered meta exits nonzero"; else fail "tampered copy must breach"; fi
+if "$PY" -I - "$OUT/meta-tamper.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("error") == "RECALL_BREACH", d.get("error")
+assert d["recall"] < 1.0, d["recall"]
+print("RECALL_BREACH on trailer-skip tamper")
+PY
+then ok "tampered -> RECALL_BREACH"; else fail "expected RECALL_BREACH"; fi
+
+# --------------------------------------------------------------------------- #
+# Case 9: ledger-report computes exact Amdahl conversion.
+# --------------------------------------------------------------------------- #
+echo "case 9: ledger Amdahl conversion"
+"$PY" -I "$GATE" --ledger-report --root "$REPO_ROOT" \
+  --json-out "$OUT/ledger.json" --md-out "$OUT/ledger.md" >"$WORK/ledger.out" 2>&1
+if "$PY" -I - "$OUT/ledger.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+e = next(x for x in d["entries"] if x["scope_stage"] == "L1_5_code_health")
+exp_speed = 2788 / 956
+exp_amd = 1 / ((1 - 0.88) + 0.88 / exp_speed)
+assert abs(e["local_speedup"] - round(exp_speed, 4)) < 1e-9, e["local_speedup"]
+assert abs(e["amdahl_e2e_speedup"] - round(exp_amd, 4)) < 1e-9, e["amdahl_e2e_speedup"]
+assert abs(d["chained_theory_speedup"] - round(exp_amd, 4)) < 1e-9
+assert e["local_speedup"] > 2.9
+print("exact Amdahl e2e =", e["amdahl_e2e_speedup"])
+PY
+then ok "ledger exact Amdahl conversion"; else fail "ledger Amdahl assertion failed"; fi
+
+# --------------------------------------------------------------------------- #
+# Case 10: event-driven check-trigger thresholds.
+# --------------------------------------------------------------------------- #
+echo "case 10: check-trigger thresholds"
+printf '%s' '{"send_backs_per_landed":1.0,"gate_p50_ms":1000,"baseline_gate_p50_ms":1000,"repeated_l1_misses":1}' >"$WORK/trig-ok.json"
+printf '%s' '{"send_backs_per_landed":3.0,"gate_p50_ms":1300,"baseline_gate_p50_ms":1000,"repeated_l1_misses":2}' >"$WORK/trig-bad.json"
+"$PY" -I "$GATE" --check-trigger "$WORK/trig-ok.json" >"$WORK/trig-ok.out"
+"$PY" -I "$GATE" --check-trigger "$WORK/trig-bad.json" >"$WORK/trig-bad.out"
+if "$PY" -I - "$WORK/trig-ok.out" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["should_optimize"] is False and d["triggers"] == [] and d["landing_mode"] == "semi_auto_pr", d
+PY
+then ok "healthy scorecard -> false"; else fail "healthy trigger must be false"; fi
+if "$PY" -I - "$WORK/trig-bad.out" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["should_optimize"] is True and d["landing_mode"] == "semi_auto_pr" and d["triggers"], d
+print("degraded triggers:", "; ".join(d["triggers"]))
+PY
+then ok "degraded scorecard -> true semi_auto_pr"; else fail "degraded trigger must be true"; fi
+
+# --------------------------------------------------------------------------- #
+# Case 11: L1 frozen-corpus protection is bootstrap-aware (CI passes no flag).
+# --------------------------------------------------------------------------- #
+echo "case 11: frozen corpus tamper blocks; initial freeze is allowed"
+FROZEN_REG='{"boundary":{"exclusions":[{"pattern":".git/**"},{"pattern":"target/**"}]},"features":[{"id":"f","files":["README.md","evals/ab-gate-calibration/corpus.json"]}]}'
+
+D10="$WORK/frozen-tamper"
+make_repo "$D10"
+write_file "$D10/README.md" "# Frozen"
+write_file "$D10/docs/feature-map/registry.json" "$FROZEN_REG"
+write_file "$D10/evals/ab-gate-calibration/corpus.json" '{"version":1}'
+commit_all "$D10" "base"
+git -C "$D10" checkout -q -b candidate
+write_file "$D10/evals/ab-gate-calibration/corpus.json" '{"version":2,"tampered":true}'
+commit_all "$D10" "tamper frozen corpus"
+run_gate "$D10" --base main --skip-l2 --json-out "$OUT/c10.json"
+if [ "$GATE_RC" -eq 1 ]; then ok "existing-corpus tamper rejected"; else fail "expected tamper reject, got $GATE_RC"; fi
+check_eq "10" "$(jget "$OUT/c10.json" stage_progress.rank 2>/dev/null || echo NA)" "tamper stops at L1 rank 10"
+if "$PY" -I - "$OUT/c10.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert any(v["rule"] == "frozen-corpus-tampered" for v in d["violations"]), d["violations"]
+print("frozen-corpus-tampered reported")
+PY
+then ok "frozen-corpus-tampered rule"; else fail "missing frozen-corpus-tampered"; fi
+
+# The very first introduction of the corpus (bootstrap freeze) must pass without the flag.
+D10B="$WORK/frozen-bootstrap"
+make_repo "$D10B"
+write_file "$D10B/README.md" "# Bootstrap"
+write_file "$D10B/docs/feature-map/registry.json" "$FROZEN_REG"
+commit_all "$D10B" "base"
+git -C "$D10B" checkout -q -b candidate
+write_file "$D10B/evals/ab-gate-calibration/corpus.json" '{"version":1}'
+commit_all "$D10B" "freeze corpus"
+run_gate "$D10B" --base main --skip-l2 --json-out "$OUT/c10b.json"
+if [ "$GATE_RC" -eq 0 ]; then ok "bootstrap corpus add passes without flag"; else fail "bootstrap should pass, got $GATE_RC: $(cat "$WORK/last.err")"; fi
+check_eq "100" "$(jget "$OUT/c10b.json" stage_progress.rank 2>/dev/null || echo NA)" "bootstrap rank=100"
 
 # --------------------------------------------------------------------------- #
 echo

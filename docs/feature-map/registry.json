@@ -5443,6 +5443,9 @@
       "parent": "domain-observability-ops",
       "summary": "Deterministic CI and RSI gate ratchets (file caps, Rust allow/expect ceilings, Web dead-export/orphan graph) plus scheduled Seed semantic bloat patrol and owner alert lifecycle.",
       "files": [
+        "evals/ab-gate-calibration/SHA256SUMS",
+        "evals/ab-gate-calibration/corpus.json",
+        "evals/ab-gate-calibration/ledger.jsonl",
         "rsi/scenarios/check-code-health.sh",
         "scripts/ab-pr-gate.py",
         "scripts/check-changed.sh",
