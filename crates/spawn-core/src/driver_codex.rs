@@ -2,21 +2,23 @@
 
 use serde_json::{Value, json};
 
-use crate::command::is_model_label;
 use crate::driver::{
     AgentDriver, DialogRule, DriverSpec, DriverTraits, EngineHome, EngineLaunch, Guard,
     HardBlockRule, LaunchPlan, LineCursor, LineFacts, MAX_EVIDENCE_CHARS, NativeSessionHook,
     RuleMatch, ScreenSpec, SessionBinding, StartRefusalRule, TailScreenDetector, TurnSource,
     clean_error, driver_scan_dir, driver_transcript_path, filter_env_allowlist, find_footer_prompt,
-    has_braille_spinner, has_key_assignment, has_prefixed_token, is_safe_driver_session_id, keyed,
-    mask_pane_lines, parse_cli_version, push_model_usage, push_tool_started,
-    push_user_message_events, reported_plain_session, tail_non_empty_lines, tool_end_event,
-    version_matches_tested,
+    has_braille_spinner, has_key_assignment, has_prefixed_token, json_str, keyed, mask_pane_lines,
+    parse_cli_version, push_model_usage, push_tool_started, push_user_message_events,
+    reported_plain_session, tool_end_event, version_matches_tested,
+};
+pub use crate::driver::{
+    is_safe_driver_model as is_safe_codex_model,
+    is_safe_driver_session_id as is_safe_codex_session_id,
 };
 use crate::event::EventKind;
 use crate::id::WorkspaceId;
 use crate::ingest::{Normalized, output_preview_of, output_preview_str, tool_summary, utc_ms};
-use crate::screen::ScreenReading;
+use crate::screen::{ScreenReading, tail_lines};
 use crate::server_error::fnv1a64;
 
 /// Wire identifier for the Codex CLI driver.
@@ -53,29 +55,17 @@ pub const CODEX_DIALOG_RULES: &[DialogRule] = &[
     DialogRule::uncaptured(CODEX_ID, RuleMatch::Exact("approval_prompt"), None),
 ];
 
-/// Declarative hard-block tail rules evaluated on Codex panes (`#113` D1).
+/// Codex-specific hard-block tail rules, on top of [`crate::driver::HARD_BLOCK_RULES`].
 pub const CODEX_HARD_BLOCK_RULES: &[HardBlockRule] = &[
-    HardBlockRule::new("please run /login", "login required"),
-    HardBlockRule::new("login required", "login required"),
-    HardBlockRule::new("not logged in", "login required"),
     HardBlockRule::new("codex login", "login required"),
     HardBlockRule::new("sign in with chatgpt", "login required"),
     HardBlockRule::new("invalid_api_key", "login required"),
     HardBlockRule::new("incorrect api key", "login required"),
-    HardBlockRule::new("oauth token has expired", "login expired"),
-    HardBlockRule::new("authentication_error", "login expired"),
     HardBlockRule::new("token_expired", "login expired"),
-    HardBlockRule::new("rate limit reached", "rate limit"),
-    HardBlockRule::new("rate_limit_error", "rate limit"),
     HardBlockRule::new("rate_limit_exceeded", "rate limit"),
     HardBlockRule::new("too many requests", "rate limit"),
-    HardBlockRule::new("usage limit reached", "quota reached"),
-    HardBlockRule::new("quota exceeded", "quota reached"),
     HardBlockRule::new("insufficient_quota", "quota reached"),
-    HardBlockRule::new("resource_exhausted", "quota reached"),
     HardBlockRule::new("billing hard limit", "quota reached"),
-    HardBlockRule::new("update required", "update required"),
-    HardBlockRule::new("please update to continue", "update required"),
 ];
 
 const CODEX_START_REFUSALS: [&str; 7] = [
@@ -116,21 +106,11 @@ const CODEX_FOOTER_HINTS: [&str; 10] = [
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexDriver;
 
-/// Validate that `native` is safe to embed in paths and CLI positional resume arguments.
-pub fn is_safe_codex_session_id(native: &str) -> bool {
-    is_safe_driver_session_id(native)
-}
-
 /// Validate that `name` (file basename) belongs to Codex session `native`,
 pub fn is_codex_rollout_filename(name: &str, native: &str) -> bool {
     is_safe_codex_session_id(native)
         && (name == format!("{native}.jsonl")
             || (name.starts_with("rollout-") && name.ends_with(&format!("-{native}.jsonl"))))
-}
-
-/// Validate that `model` is a safe Codex model identifier for `--model`.
-pub fn is_safe_codex_model(model: &str) -> bool {
-    is_model_label(model.trim())
 }
 
 /// Filter `(key, value)` environment pairs to [`CODEX_ENV_ALLOWLIST`], dropping empty
@@ -197,7 +177,7 @@ pub const CODEX_SPEC: DriverSpec = DriverSpec {
     screen: ScreenSpec {
         read_screen: read_codex_screen,
         startup_dialog: None,
-        excerpt_mask: Some(mask_codex_pane),
+        excerpt_mask: Some(|pane| mask_pane_lines(pane, codex_secret_line)),
         start_refusal: StartRefusalRule::TailNeedles {
             needles: &CODEX_START_REFUSALS,
             prefix: "codex refused to start",
@@ -309,15 +289,9 @@ pub fn codex_line(line: &str, cursor: &mut LineCursor) -> LineFacts {
     facts
 }
 
-fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| val.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-}
-
 fn parse_exec_item_started(value: &Value) -> Option<Normalized> {
     let item = value.get("item")?;
-    let id = non_empty_str(item, &["id"])?;
+    let id = json_str(item, &["id"])?;
     let (tool_name, input) = match item.get("type").and_then(Value::as_str)? {
         "command_execution" => (
             "Bash".to_string(),
@@ -334,7 +308,7 @@ fn parse_exec_item_started(value: &Value) -> Option<Normalized> {
             ("Edit".to_string(), path.map(|p| json!({ "file_path": p })))
         }
         "mcp_tool_call" => (
-            non_empty_str(item, &["tool", "name"])
+            json_str(item, &["tool", "name"])
                 .unwrap_or("mcp")
                 .to_string(),
             decode_args_value(item.get("arguments")),
@@ -386,7 +360,7 @@ fn parse_exec_item_completed(value: &Value, line_key: &str) -> Option<Normalized
     ) {
         return None;
     }
-    let id = non_empty_str(item, &["id"])?;
+    let id = json_str(item, &["id"])?;
     let failed = item.get("status").and_then(Value::as_str) == Some("failed")
         || item
             .get("exit_code")
@@ -462,7 +436,7 @@ fn parse_exec_turn_completed(value: &Value, line_key: &str, events: &mut Vec<Nor
             .and_then(Value::as_str)
             .and_then(utc_ms),
     ) {
-        let model = non_empty_str(value, &["model"]).unwrap_or(CODEX_ID);
+        let model = json_str(value, &["model"]).unwrap_or(CODEX_ID);
         push_model_usage(
             events,
             format!("{line_key}:usage"),
@@ -582,7 +556,7 @@ fn parse_rollout_event_msg(value: &Value, line_key: &str, events: &mut Vec<Norma
                 return;
             };
             let u = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-            let model = non_empty_str(payload, &["model"]).unwrap_or(CODEX_ID);
+            let model = json_str(payload, &["model"]).unwrap_or(CODEX_ID);
             push_model_usage(
                 events,
                 format!("{line_key}:tokens"),
@@ -611,20 +585,20 @@ fn parse_rollout_response_item(value: &Value, line_key: &str, events: &mut Vec<N
             );
         }
         Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            let Some(call_id) = non_empty_str(payload, &["call_id", "id"]) else {
+            let Some(call_id) = json_str(payload, &["call_id", "id"]) else {
                 return;
             };
             let raw_name = if kind == "local_shell_call" {
                 "local_shell_call"
             } else {
-                non_empty_str(payload, &["name"]).unwrap_or("unknown")
+                json_str(payload, &["name"]).unwrap_or("unknown")
             };
             let tool_name = normalize_codex_tool_name(raw_name);
             let input = extract_call_input(kind, payload);
             push_tool_started(events, tool_name, call_id, input.as_ref());
         }
         Some("function_call_output" | "custom_tool_call_output") => {
-            if let Some(call_id) = non_empty_str(payload, &["call_id", "id"]) {
+            if let Some(call_id) = json_str(payload, &["call_id", "id"]) {
                 events.push(classify_call_output(call_id, payload));
             }
         }
@@ -772,31 +746,32 @@ fn classify_call_output(call_id: &str, payload: &Value) -> Normalized {
     }
 }
 
-fn mask_codex_pane(pane: &str) -> String {
-    mask_pane_lines(pane, |line| {
-        has_key_assignment(&line.to_lowercase(), "openai_api_key")
-            || has_prefixed_token(line.as_bytes(), b"sk-", 8)
-    })
+fn codex_secret_line(line: &str) -> bool {
+    has_key_assignment(&line.to_lowercase(), "openai_api_key")
+        || has_prefixed_token(line.as_bytes(), b"sk-", 8)
 }
 
 /// Whether the pane shows Codex's interactive directory trust prompt with no prompt below.
 pub fn is_codex_trust_dialog(pane: &str) -> bool {
-    let lines = tail_non_empty_lines(pane);
+    codex_trust_shown(&tail_lines(pane, |_| true))
+}
+
+fn codex_trust_shown(lines: &[String]) -> bool {
     let text = lines[lines.len().saturating_sub(10)..]
         .join("\n")
         .to_lowercase();
     (text.contains("do you trust the contents of this directory")
         || text.contains("trust this directory"))
         && text.contains("1. yes")
-        && find_codex_prompt(&lines).is_none()
+        && find_codex_prompt(lines).is_none()
 }
 
 /// Read the live Codex terminal tail deterministically into [`ScreenReading`].
 pub fn read_codex_screen(pane: &str) -> ScreenReading {
     const DETECTOR: TailScreenDetector = TailScreenDetector {
-        mask: mask_codex_pane,
+        secret: codex_secret_line,
         permission: detect_permission_prompt,
-        trust: is_codex_trust_dialog,
+        trust: codex_trust_shown,
         busy: is_codex_busy_line,
         error: is_codex_error_line,
         prompt: find_codex_prompt,

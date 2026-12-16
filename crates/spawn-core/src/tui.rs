@@ -1,5 +1,6 @@
 //! Pure Agent Runtime TUI & zero-invasion Herdr control domain types.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -8,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::command::NamedKey;
 use crate::port::{AgentReading, AgentStatus};
-use crate::screen::strip_ansi;
+use crate::screen::{AnsiEvent, scan_ansi, strip_ansi};
 
 /// Label key written by Spawn's managed `HerdrCoreHost` on owned terminals
 pub const SPAWN_OWNER_LABEL: &str = "spawn_owner";
@@ -1444,19 +1445,19 @@ impl TuiSnapshot {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TuiSnapshotWire {
-    address: String,
+struct TuiSnapshotWire<'a> {
+    address: Cow<'a, str>,
     cols: u16,
     rows: u16,
-    live_state: TerminalLiveState,
-    title: Option<String>,
-    fidelity: SnapshotFidelity,
-    plain_lines: Vec<String>,
-    agent: Option<String>,
+    live_state: Cow<'a, TerminalLiveState>,
+    title: Option<Cow<'a, str>>,
+    fidelity: Cow<'a, SnapshotFidelity>,
+    plain_lines: Cow<'a, [String]>,
+    agent: Option<Cow<'a, str>>,
     agent_status: AgentStatus,
-    rule: Option<String>,
+    rule: Option<Cow<'a, str>>,
     blocker_visible: bool,
-    choices: Vec<TuiChoice>,
+    choices: Cow<'a, [TuiChoice]>,
     guard: ScreenGuard,
     snapshot_hash: u64,
 }
@@ -1464,18 +1465,18 @@ struct TuiSnapshotWire {
 impl Serialize for TuiSnapshot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let wire = TuiSnapshotWire {
-            address: self.address.clone(),
+            address: Cow::Borrowed(&self.address),
             cols: self.cols,
             rows: self.rows,
-            live_state: self.live_state.clone(),
-            title: self.title.clone(),
-            fidelity: self.fidelity.clone(),
-            plain_lines: self.plain_lines.clone(),
-            agent: self.agent.clone(),
+            live_state: Cow::Borrowed(&self.live_state),
+            title: self.title.as_deref().map(Cow::Borrowed),
+            fidelity: Cow::Borrowed(&self.fidelity),
+            plain_lines: Cow::Borrowed(&self.plain_lines),
+            agent: self.agent.as_deref().map(Cow::Borrowed),
             agent_status: self.agent_status,
-            rule: self.rule.clone(),
+            rule: self.rule.as_deref().map(Cow::Borrowed),
             blocker_visible: self.blocker_visible,
-            choices: self.choices.clone(),
+            choices: Cow::Borrowed(&self.choices),
             guard: self.guard(),
             snapshot_hash: self.snapshot_hash,
         };
@@ -1502,18 +1503,18 @@ impl<'de> Deserialize<'de> for TuiSnapshot {
             )));
         }
         Ok(Self {
-            address: wire.address,
+            address: wire.address.into_owned(),
             cols: wire.cols,
             rows: wire.rows,
-            live_state: wire.live_state,
-            title: wire.title,
-            fidelity: wire.fidelity,
-            plain_lines: wire.plain_lines,
-            agent: wire.agent,
+            live_state: wire.live_state.into_owned(),
+            title: wire.title.map(Cow::into_owned),
+            fidelity: wire.fidelity.into_owned(),
+            plain_lines: wire.plain_lines.into_owned(),
+            agent: wire.agent.map(Cow::into_owned),
             agent_status: wire.agent_status,
-            rule: wire.rule,
+            rule: wire.rule.map(Cow::into_owned),
             blocker_visible: wire.blocker_visible,
-            choices: wire.choices,
+            choices: wire.choices.into_owned(),
             snapshot_hash: wire.snapshot_hash,
         })
     }
@@ -1869,72 +1870,9 @@ fn extract_last_cup(body: &str) -> Option<CursorPos> {
     last
 }
 
-enum AnsiEvent<'a> {
-    Sgr(&'a str),
-    Char(char),
-}
-
-fn scan_ansi_line(raw: &str, mut on_event: impl FnMut(AnsiEvent<'_>)) {
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            on_event(AnsiEvent::Char(ch));
-            continue;
-        }
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                let mut params = String::new();
-                let mut final_ch = None;
-                for next in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        final_ch = Some(next);
-                        break;
-                    }
-                    params.push(next);
-                }
-                if final_ch == Some('m') {
-                    on_event(AnsiEvent::Sgr(&params));
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
-                chars.next();
-                while chars
-                    .peek()
-                    .is_some_and(|n| ('\u{20}'..='\u{2f}').contains(n))
-                {
-                    chars.next();
-                }
-                if chars
-                    .peek()
-                    .is_some_and(|n| ('\u{30}'..='\u{7e}').contains(n))
-                {
-                    chars.next();
-                }
-            }
-            Some(c) if ('\u{30}'..='\u{7e}').contains(&c) => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-}
-
 fn canonicalize_styled_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    scan_ansi_line(raw, |ev| match ev {
+    scan_ansi(raw, |ev| match ev {
         AnsiEvent::Sgr(params) => {
             out.push_str("\x1b[");
             out.push_str(params);
@@ -2014,7 +1952,7 @@ fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {
 
 fn line_has_reverse_video_text(raw_line: &str, inverse: &mut bool) -> bool {
     let mut saw_inverse_text = false;
-    scan_ansi_line(raw_line, |ev| match ev {
+    scan_ansi(raw_line, |ev| match ev {
         AnsiEvent::Sgr(params) => sgr_updates_inverse(params, inverse),
         AnsiEvent::Char(ch) if *inverse && !ch.is_whitespace() && !ch.is_control() => {
             saw_inverse_text = true;
@@ -2104,13 +2042,11 @@ struct Fnv(u64);
 
 impl Fnv {
     const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+        Self(crate::server_error::FNV1A64_BASIS)
     }
 
     fn bytes(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        self.0 = crate::server_error::fnv1a64_from(self.0, bytes);
     }
 
     fn u64(&mut self, value: u64) {

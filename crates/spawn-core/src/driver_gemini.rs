@@ -2,21 +2,23 @@
 
 use serde_json::Value;
 
-use crate::command::is_model_label;
 use crate::driver::{
     AgentDriver, DialogRule, DriverSpec, DriverTraits, EngineHome, EngineLaunch, Guard,
     HardBlockRule, LaunchPlan, LineCursor, LineFacts, MAX_EVIDENCE_CHARS, NativeSessionHook,
     RuleMatch, ScreenSpec, SessionBinding, StartRefusalRule, TailScreenDetector, TurnSource,
     clean_error, driver_scan_dir, driver_transcript_path, filter_env_allowlist, find_footer_prompt,
-    has_braille_spinner, has_key_assignment, has_prefixed_token, is_safe_driver_session_id, keyed,
-    mask_pane_lines, parse_cli_version, push_model_usage, push_tool_started,
-    push_user_message_events, reported_plain_session, tail_non_empty_lines, tool_end_event,
-    version_matches_tested,
+    has_braille_spinner, has_key_assignment, has_prefixed_token, json_str, keyed, mask_pane_lines,
+    parse_cli_version, push_model_usage, push_tool_started, push_user_message_events,
+    reported_plain_session, tool_end_event, version_matches_tested,
+};
+pub use crate::driver::{
+    is_safe_driver_model as is_safe_gemini_model,
+    is_safe_driver_session_id as is_safe_gemini_session_id,
 };
 use crate::event::EventKind;
 use crate::id::WorkspaceId;
 use crate::ingest::{Normalized, output_preview_of, utc_ms};
-use crate::screen::ScreenReading;
+use crate::screen::{ScreenReading, tail_lines};
 use crate::server_error::fnv1a64;
 
 /// Wire identifier for the Gemini CLI driver.
@@ -52,30 +54,18 @@ pub const GEMINI_DIALOG_RULES: &[DialogRule] = &[
     ),
 ];
 
-/// Declarative hard-block tail rules evaluated on Gemini panes (`#383`).
+/// Gemini-specific hard-block tail rules, on top of [`crate::driver::HARD_BLOCK_RULES`].
 pub const GEMINI_HARD_BLOCK_RULES: &[HardBlockRule] = &[
-    HardBlockRule::new("please run /login", "login required"),
-    HardBlockRule::new("login required", "login required"),
-    HardBlockRule::new("not logged in", "login required"),
     HardBlockRule::new("gemini_api_key", "login required"),
     HardBlockRule::new("api_key_invalid", "login required"),
     HardBlockRule::new("api key not valid", "login required"),
     HardBlockRule::new("invalid api key", "login required"),
-    HardBlockRule::new("oauth token has expired", "login expired"),
-    HardBlockRule::new("authentication_error", "login expired"),
     HardBlockRule::new("invalid_grant", "login expired"),
-    HardBlockRule::new("rate limit reached", "rate limit"),
     HardBlockRule::new("rate limit exceeded", "rate limit"),
-    HardBlockRule::new("rate_limit_error", "rate limit"),
     HardBlockRule::new("rate_limit_exceeded", "rate limit"),
     HardBlockRule::new("too many requests", "rate limit"),
-    HardBlockRule::new("usage limit reached", "quota reached"),
-    HardBlockRule::new("quota exceeded", "quota reached"),
     HardBlockRule::new("exceeded your quota", "quota reached"),
-    HardBlockRule::new("resource_exhausted", "quota reached"),
     HardBlockRule::new("resource has been exhausted", "quota reached"),
-    HardBlockRule::new("update required", "update required"),
-    HardBlockRule::new("please update to continue", "update required"),
 ];
 
 const GEMINI_START_REFUSALS: [&str; 6] = [
@@ -105,18 +95,6 @@ const GEMINI_FOOTER_HINTS: [&str; 6] = [
 /// Gemini CLI driver registered alongside Claude Code, agy and Codex.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GeminiDriver;
-
-/// Validate that `native` is safe to embed in paths and CLI resume arguments.
-#[must_use]
-pub fn is_safe_gemini_session_id(native: &str) -> bool {
-    is_safe_driver_session_id(native)
-}
-
-/// Validate that `model` is a safe Gemini model identifier for `--model`.
-#[must_use]
-pub fn is_safe_gemini_model(model: &str) -> bool {
-    is_model_label(model.trim())
-}
 
 /// Filter `(key, value)` environment pairs to [`GEMINI_ENV_ALLOWLIST`],
 pub fn filter_gemini_env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -194,7 +172,7 @@ pub const GEMINI_SPEC: DriverSpec = DriverSpec {
     screen: ScreenSpec {
         read_screen: read_gemini_screen,
         startup_dialog: None,
-        excerpt_mask: Some(mask_gemini_pane),
+        excerpt_mask: Some(|pane| mask_pane_lines(pane, gemini_secret_line)),
         start_refusal: StartRefusalRule::TailNeedles {
             needles: &GEMINI_START_REFUSALS,
             prefix: "gemini refused to start",
@@ -363,24 +341,17 @@ pub fn gemini_line(line: &str, cursor: &mut LineCursor) -> LineFacts {
     facts
 }
 
-fn non_empty_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
 fn parse_stream_tool_use(value: &Value, events: &mut Vec<Normalized>) {
-    let Some(id) = non_empty_field(value, "tool_id") else {
+    let Some(id) = json_str(value, &["tool_id"]) else {
         return;
     };
     let tool_name =
-        normalize_gemini_tool_name(non_empty_field(value, "tool_name").unwrap_or("unknown"));
+        normalize_gemini_tool_name(json_str(value, &["tool_name"]).unwrap_or("unknown"));
     push_tool_started(events, tool_name, id, value.get("parameters"));
 }
 
 fn parse_stream_tool_result(value: &Value, events: &mut Vec<Normalized>) {
-    let Some(id) = non_empty_field(value, "tool_id") else {
+    let Some(id) = json_str(value, &["tool_id"]) else {
         return;
     };
     let failed = value.get("status").and_then(Value::as_str) == Some("error")
@@ -480,7 +451,7 @@ fn parse_chat_message(value: &Value, line_key: &str, events: &mut Vec<Normalized
                     .and_then(utc_ms)
             {
                 let u = |k: &str| tokens.get(k).and_then(Value::as_u64).unwrap_or(0);
-                let model = non_empty_field(value, "model").unwrap_or(GEMINI_ID);
+                let model = json_str(value, &["model"]).unwrap_or(GEMINI_ID);
                 push_model_usage(
                     events,
                     format!("{line_key}:usage"),
@@ -507,10 +478,10 @@ fn parse_chat_message(value: &Value, line_key: &str, events: &mut Vec<Normalized
 }
 
 fn push_tool_call_record(call: &Value, events: &mut Vec<Normalized>) {
-    let Some(id) = non_empty_field(call, "id") else {
+    let Some(id) = json_str(call, &["id"]) else {
         return;
     };
-    let tool_name = normalize_gemini_tool_name(non_empty_field(call, "name").unwrap_or("unknown"));
+    let tool_name = normalize_gemini_tool_name(json_str(call, &["name"]).unwrap_or("unknown"));
     push_tool_started(events, tool_name, id, call.get("args"));
     let status = call.get("status").and_then(Value::as_str);
     let result = call.get("result");
@@ -553,7 +524,7 @@ fn parse_patch_record(value: &Value, events: &mut Vec<Normalized>) {
         );
     }
     for patch_call in patches {
-        let Some(id) = non_empty_field(patch_call, "id") else {
+        let Some(id) = json_str(patch_call, &["id"]) else {
             continue;
         };
         let Some(result) = patch_call.get("result").filter(|r| !r.is_null()) else {
@@ -614,22 +585,23 @@ fn normalize_gemini_tool_name(raw: &str) -> &str {
     }
 }
 
-fn mask_gemini_pane(pane: &str) -> String {
-    mask_pane_lines(pane, |line| {
-        let lower = line.to_lowercase();
-        let bytes = line.as_bytes();
-        has_key_assignment(&lower, "gemini_api_key")
-            || has_key_assignment(&lower, "google_api_key")
-            || has_prefixed_token(bytes, b"AIza", 30)
-            || lower.contains("ya29.")
-            || has_prefixed_token(bytes, b"sk-", 8)
-    })
+fn gemini_secret_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let bytes = line.as_bytes();
+    has_key_assignment(&lower, "gemini_api_key")
+        || has_key_assignment(&lower, "google_api_key")
+        || has_prefixed_token(bytes, b"AIza", 30)
+        || lower.contains("ya29.")
+        || has_prefixed_token(bytes, b"sk-", 8)
 }
 
 /// Whether the pane tail shows Gemini's folder trust dialog with no input
 #[must_use]
 pub fn is_gemini_trust_dialog(pane: &str) -> bool {
-    let lines = tail_non_empty_lines(pane);
+    gemini_trust_shown(&tail_lines(pane, |_| true))
+}
+
+fn gemini_trust_shown(lines: &[String]) -> bool {
     let text = lines[lines.len().saturating_sub(12)..]
         .join("\n")
         .to_lowercase();
@@ -637,16 +609,16 @@ pub fn is_gemini_trust_dialog(pane: &str) -> bool {
         && ["trust folder", "trust parent folder", "don't trust"]
             .iter()
             .any(|needle| text.contains(needle))
-        && find_gemini_prompt(&lines).is_none()
+        && find_gemini_prompt(lines).is_none()
 }
 
 /// Read the live Gemini terminal tail deterministically into a
 #[must_use]
 pub fn read_gemini_screen(pane: &str) -> ScreenReading {
     const DETECTOR: TailScreenDetector = TailScreenDetector {
-        mask: mask_gemini_pane,
+        secret: gemini_secret_line,
         permission: detect_permission_prompt,
-        trust: is_gemini_trust_dialog,
+        trust: gemini_trust_shown,
         busy: is_gemini_busy_line,
         error: is_gemini_error_line,
         prompt: find_gemini_prompt,

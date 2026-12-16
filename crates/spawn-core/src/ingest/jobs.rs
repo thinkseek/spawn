@@ -50,10 +50,7 @@ fn job_ended(id: &str, how: JobEnd, what: &str) -> Normalized {
 }
 
 fn notification_key(body: &str) -> String {
-    let digest = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("ended:{digest:016x}")
+    format!("ended:{:016x}", crate::server_error::fnv1a64(body))
 }
 
 fn agent_paused(body: &str) -> bool {

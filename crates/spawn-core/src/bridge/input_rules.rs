@@ -92,12 +92,8 @@ pub const MAY_HAVE_TYPED: &str =
     "may have been typed and the log cannot tell; it is not typed again";
 
 pub(super) fn files_digest(files: &[String]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for file in files {
-        for byte in file.bytes().chain(std::iter::once(0)) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    hash
+    use crate::server_error::{FNV1A64_BASIS, fnv1a64_from};
+    files.iter().fold(FNV1A64_BASIS, |hash, file| {
+        fnv1a64_from(fnv1a64_from(hash, file.as_bytes()), &[0])
+    })
 }

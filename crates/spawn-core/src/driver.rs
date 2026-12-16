@@ -14,8 +14,9 @@ use crate::ingest::{
 use crate::message::markers;
 use crate::redact::redact;
 use crate::screen::{
-    AGY_TRUST_KEYS, ScreenReading, ScreenState, TAIL_LINES, agy_unknown_model, claude_trust_answer,
-    drop_agy_account_lines, is_agy_trust_dialog, read_agy_screen, read_claude_screen, strip_ansi,
+    AGY_TRUST_KEYS, ScreenReading, ScreenState, agy_unknown_model, claude_trust_answer,
+    drop_agy_account_lines, holds_email, is_agy_trust_dialog, read_agy_screen, read_claude_screen,
+    strip_ansi, tail_lines,
 };
 
 /// The engine a record or a command that names none runs, and the one an
@@ -332,7 +333,7 @@ pub struct ScreenSpec {
     pub start_refusal: StartRefusalRule,
     /// Declarative run-time dialog resolution rows for this engine.
     pub dialog_rules: &'static [DialogRule],
-    /// Declarative hard-block tail rules for this engine.
+    /// Engine-specific hard-block tail rules, checked on top of [`HARD_BLOCK_RULES`].
     pub hard_block_rules: &'static [HardBlockRule],
 }
 
@@ -365,7 +366,7 @@ impl ScreenSpec {
                 max_chars,
             } => {
                 let masked = self.excerpt_source(pane);
-                tail_non_empty_lines(&masked)
+                tail_lines(&masked, |_| true)
                     .into_iter()
                     .find(|line| {
                         let lower = line.to_lowercase();
@@ -606,7 +607,7 @@ impl dyn AgentDriver + '_ {
         self.spec().screen.dialog_rules
     }
 
-    /// Declarative hard-block tail rules evaluated on panes from this engine.
+    /// Engine-specific hard-block tail rules, checked on top of [`HARD_BLOCK_RULES`].
     pub fn hard_block_rules(&self) -> &'static [HardBlockRule] {
         self.spec().screen.hard_block_rules
     }
@@ -615,23 +616,6 @@ impl dyn AgentDriver + '_ {
     pub fn hard_block(&self, pane: &str, choices: &[String]) -> Option<&'static str> {
         self.spec().screen.hard_block(pane, choices)
     }
-}
-
-pub(crate) fn tail_non_empty_lines(pane: &str) -> Vec<String> {
-    let all: Vec<String> = pane
-        .lines()
-        .map(|line| strip_ansi(line).trim_end().to_string())
-        .collect();
-    let end = all
-        .iter()
-        .rposition(|line| !line.trim().is_empty())
-        .map_or(0, |at| at + 1);
-    let start = end.saturating_sub(TAIL_LINES);
-    all[start..end]
-        .iter()
-        .filter(|line| !line.trim().is_empty())
-        .cloned()
-        .collect()
 }
 
 /// Parse a dotted semantic version (`1.5.17`, `0.171.0`) from CLI `--version` output.
@@ -892,7 +876,7 @@ pub fn table_answer(engine: &str, dialog: &Dialog<'_>, workspace: &WorkspaceId) 
     }
 }
 
-/// Screens no key may answer: the engine cannot go on without a person
+/// Screens no key may answer, for every engine, ordered by reason precedence.
 pub const HARD_BLOCK_RULES: &[HardBlockRule] = &[
     HardBlockRule::new("please run /login", "login required"),
     HardBlockRule::new("login required", "login required"),
@@ -908,7 +892,8 @@ pub const HARD_BLOCK_RULES: &[HardBlockRule] = &[
     HardBlockRule::new("please update to continue", "update required"),
 ];
 
-/// Evaluate [`HARD_BLOCK_RULES`] (or exit-only dialog choices) on `pane`.
+/// Evaluate [`HARD_BLOCK_RULES`] plus engine `rules` (or exit-only dialog choices) on
+/// `pane`; the earliest reason in [`HARD_BLOCK_RULES`] order wins.
 pub fn eval_hard_block_rules(
     rules: &[HardBlockRule],
     pane: &str,
@@ -918,7 +903,17 @@ pub fn eval_hard_block_rules(
     let tail = lines[lines.len().saturating_sub(crate::screen::TAIL_LINES)..]
         .join("\n")
         .to_lowercase();
-    if let Some(rule) = rules.iter().find(|rule| tail.contains(rule.needle)) {
+    let rank = |reason: &str| {
+        HARD_BLOCK_RULES
+            .iter()
+            .position(|rule| rule.reason == reason)
+    };
+    if let Some(rule) = HARD_BLOCK_RULES
+        .iter()
+        .chain(rules)
+        .filter(|rule| tail.contains(rule.needle))
+        .min_by_key(|rule| rank(rule.reason).unwrap_or(usize::MAX))
+    {
         return Some(rule.reason);
     }
     let exits = |label: &String| {
@@ -934,7 +929,7 @@ pub fn eval_hard_block_rules(
 
 /// Why the pane's tail is a hard block, if it is one: a login required or
 pub fn hard_block(pane: &str, choices: &[String]) -> Option<&'static str> {
-    eval_hard_block_rules(HARD_BLOCK_RULES, pane, choices)
+    eval_hard_block_rules(&[], pane, choices)
 }
 
 /// Evaluate hard-block rules using `engine`'s [`ScreenSpec`] when registered,
@@ -977,7 +972,7 @@ pub const CLAUDE_SPEC: DriverSpec = DriverSpec {
         excerpt_mask: None,
         start_refusal: StartRefusalRule::None,
         dialog_rules: CLAUDE_DIALOG_RULES,
-        hard_block_rules: HARD_BLOCK_RULES,
+        hard_block_rules: &[],
     },
 };
 
@@ -1117,7 +1112,7 @@ pub const AGY_SPEC: DriverSpec = DriverSpec {
             prefix: "agy does not know the model it was started on, and would run its own",
         },
         dialog_rules: AGY_DIALOG_RULES,
-        hard_block_rules: HARD_BLOCK_RULES,
+        hard_block_rules: &[],
     },
 };
 
@@ -1249,8 +1244,23 @@ pub fn driver_or_default(id: &str) -> &'static dyn AgentDriver {
     driver(id).unwrap_or(&CLAUDE)
 }
 
-pub(crate) fn is_safe_driver_session_id(native: &str) -> bool {
+/// Whether `native` is safe to embed in paths and CLI resume arguments.
+#[must_use]
+pub fn is_safe_driver_session_id(native: &str) -> bool {
     plain_session_id(native) && !native.starts_with('-') && !native.starts_with('.')
+}
+
+/// Whether `model` is a safe model identifier for an engine's `--model`.
+#[must_use]
+pub fn is_safe_driver_model(model: &str) -> bool {
+    crate::command::is_model_label(model.trim())
+}
+
+/// The first string under `keys` in `val`, if non-empty.
+pub(crate) fn json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| val.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn filter_env_allowlist(
@@ -1408,11 +1418,11 @@ pub(crate) fn tool_end_event(
     keyed(kind, format!("{id}:ended"))
 }
 
-pub(crate) fn mask_pane_lines(pane: &str, drop_line: impl Fn(&str) -> bool) -> String {
+pub(crate) fn mask_pane_lines(pane: &str, secret: fn(&str) -> bool) -> String {
     let no_account = drop_agy_account_lines(pane);
     let mut kept = String::with_capacity(no_account.len());
     for line in no_account.lines() {
-        if !drop_line(&strip_ansi(line)) {
+        if !secret(&strip_ansi(line)) {
             kept.push_str(line);
             kept.push('\n');
         }
@@ -1452,9 +1462,9 @@ pub(crate) fn has_braille_spinner(trimmed: &str) -> bool {
 }
 
 pub(crate) struct TailScreenDetector {
-    pub mask: fn(&str) -> String,
+    pub secret: fn(&str) -> bool,
     pub permission: fn(&[String]) -> Option<&str>,
-    pub trust: fn(&str) -> bool,
+    pub trust: fn(&[String]) -> bool,
     pub busy: fn(&str) -> bool,
     pub error: fn(&str) -> bool,
     pub prompt: for<'a> fn(&'a [String]) -> Option<(usize, &'a str)>,
@@ -1463,15 +1473,14 @@ pub(crate) struct TailScreenDetector {
 
 impl TailScreenDetector {
     pub(crate) fn read(&self, pane: &str) -> ScreenReading {
-        let masked = (self.mask)(pane);
-        let lines = tail_non_empty_lines(&masked);
+        let lines = tail_lines(pane, |line| !holds_email(line) && !(self.secret)(line));
         if lines.is_empty() {
             return ScreenReading::unknown();
         }
         if let Some(perm) = (self.permission)(&lines) {
             return screen_reading(ScreenState::Permission, perm);
         }
-        if (self.trust)(&masked) {
+        if (self.trust)(&lines) {
             return ScreenReading::unknown();
         }
         if let Some(busy) = lines[lines.len().saturating_sub(4)..]
