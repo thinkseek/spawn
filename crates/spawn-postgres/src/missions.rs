@@ -1508,9 +1508,6 @@ select exists (
      and l.objid = hashtext(current_schema())::oid
      and l.objsubid = 2)";
 
-pub(crate) const TOOL_CALLS_SINCE: &str = "select count(*) from spawn_events
-                  where session_id = $1 and event_name = 'tool.started' and recorded_at_ms > $2";
-
 pub(crate) const SESSION_ACTIVITY: &str = "select id, recorded_at_ms, event_name,
                         coalesce(kind -> 'detail' ->> 'tool_use_id',
                                  kind -> 'detail' ->> 'job_id')
@@ -1945,10 +1942,6 @@ impl PostgresStore {
         /// Milliseconds the fleet was alive between `from_id` and `to_id`, gaps capped at `gap_ms`.
         pub fn fleet_alive_ms(&self, from_id: i64, to_id: i64, gap_ms: i64) -> Result<i64, StoreError> {
             query_scalar(FLEET_ALIVE, &from_id, &to_id, &gap_ms)
-        }
-        /// Tool calls `session` started after `since_ms`.
-        pub fn tool_calls_since(&self, session: &str, since_ms: i64) -> Result<i64, StoreError> {
-            query_scalar(TOOL_CALLS_SINCE, &session, &since_ms)
         }
         /// When `task` went over budget, or `None`.
         pub fn overrun_at(&self, task: i64) -> Result<Option<i64>, StoreError> {

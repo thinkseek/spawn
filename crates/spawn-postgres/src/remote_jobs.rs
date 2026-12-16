@@ -1644,20 +1644,12 @@ pub enum FaultOutcome {
 }
 
 impl FaultOutcome {
-    /// Whether this fault judgement applied.
-    pub const fn is_applied(self) -> bool {
-        matches!(self, Self::Applied { .. })
-    }
     /// Destination state after an applied fault.
     pub const fn next(self) -> Option<FaultNext> {
         match self {
             Self::NotApplied => None,
             Self::Applied { next, .. } => Some(next),
         }
-    }
-    /// Whether classified as a poison-pill job.
-    pub const fn is_poison(self) -> bool {
-        matches!(self, Self::Applied { poison: true, .. })
     }
     /// Strike state recorded for the faulted node, if any.
     pub const fn strike(self) -> Option<FaultStrike> {

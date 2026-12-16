@@ -203,7 +203,7 @@ pub use device_tokens::{
     MAX_DEVICE_LABEL_CHARS, MAX_DEVICE_UA_CHARS, sanitize_user_agent, validate_device_id,
     validate_device_label, validate_token_hash,
 };
-pub use features::{FeatureMapUpsert, FeatureRuntimeProbe};
+pub use features::FeatureRuntimeProbe;
 pub use follow_ups::FollowUpRow;
 pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanPause, HumanResume, HumanTask, HumanWrite,
@@ -459,6 +459,26 @@ pub struct ConnectOptions {
     pub passfile: Option<std::path::PathBuf>,
     /// Optional per-session `statement_timeout` (with 5 s connect timeout).
     pub statement_timeout: Option<std::time::Duration>,
+}
+
+/// One mission's feature-map snapshot stored in `mission_feature_maps`
+/// (kept here, beside [`PostgresStore`], so its sync callers depend only on the store).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureMapUpsert<'a> {
+    /// Owning mission id.
+    pub mission: i64,
+    /// Source head the snapshot was taken at.
+    pub head: &'a str,
+    /// Registry path inside the source.
+    pub path: &'a str,
+    /// Registry text, if present at `head`.
+    pub registry: Option<&'a str>,
+    /// Coverage counts.
+    pub counts: &'a serde_json::Value,
+    /// Whether the map is clean (resets sync attempts).
+    pub clean: bool,
+    /// Backlog snapshot, if the mission has one.
+    pub backlog: Option<&'a serde_json::Value>,
 }
 
 /// PostgreSQL store.
