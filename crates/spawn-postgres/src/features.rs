@@ -68,6 +68,25 @@ pub(crate) const FEATURE_MAP_UPSERT: &str = "insert into mission_feature_maps \
     (excluded.head_commit, excluded.registry_path, excluded.registry, excluded.counts, \
      excluded.updated_at_ms, case when $6 then 0 else mission_feature_maps.sync_attempts end, excluded.backlog)";
 
+/// One mission's feature-map snapshot stored in `mission_feature_maps`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureMapUpsert<'a> {
+    /// Owning mission id.
+    pub mission: i64,
+    /// Source head the snapshot was taken at.
+    pub head: &'a str,
+    /// Registry path inside the source.
+    pub path: &'a str,
+    /// Registry text, if present at `head`.
+    pub registry: Option<&'a str>,
+    /// Coverage counts.
+    pub counts: &'a Value,
+    /// Whether the map is clean (resets sync attempts).
+    pub clean: bool,
+    /// Backlog snapshot, if the mission has one.
+    pub backlog: Option<&'a Value>,
+}
+
 /// One online runtime probe observation stored in `mission_feature_runtime_probes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRuntimeProbe<'a> {
@@ -213,21 +232,19 @@ impl PostgresStore {
         self.feature_attestation_upsert_for_signer(mission, commit, "", statement, signature)
     }
 
-    /// Store `mission`'s feature-map snapshot at `head` (`FEATURE_MAP_UPSERT`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn feature_map_upsert(
-        &self,
-        mission: i64,
-        head: &str,
-        path: &str,
-        registry: Option<&str>,
-        counts: &Value,
-        clean: bool,
-        backlog: Option<&Value>,
-    ) -> Result<u64, StoreError> {
+    /// Store one mission's feature-map snapshot (`FEATURE_MAP_UPSERT`).
+    pub fn feature_map_upsert(&self, map: &FeatureMapUpsert<'_>) -> Result<u64, StoreError> {
         self.execute(
             FEATURE_MAP_UPSERT,
-            &[&mission, &head, &path, &registry, counts, &clean, &backlog],
+            &[
+                &map.mission,
+                &map.head,
+                &map.path,
+                &map.registry,
+                map.counts,
+                &map.clean,
+                &map.backlog,
+            ],
         )
     }
 }

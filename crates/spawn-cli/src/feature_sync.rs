@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
     BoundaryPolicy, FeatureRegistry, InventoryEntry, SCHEMA_VERSION, ScanCounts, scan_coverage,
 };
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{FeatureMapUpsert, PostgresStore};
 
 use crate::dispatch::digest::{read_local_main, watched_local_sources};
 use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
@@ -133,15 +133,15 @@ fn sync_source(
             .as_deref()
             .map(|d| backlog_snapshot(source, d))
             .transpose()?;
-        store.feature_map_upsert(
-            m.id,
-            &head,
-            REGISTRY,
-            found.as_deref(),
-            &json!(counts),
+        store.feature_map_upsert(&FeatureMapUpsert {
+            mission: m.id,
+            head: &head,
+            path: REGISTRY,
+            registry: found.as_deref(),
+            counts: &json!(counts),
             clean,
-            backlog.as_ref(),
-        )?;
+            backlog: backlog.as_ref(),
+        })?;
     }
     let in_flight = members.iter().any(|m| m.pending.is_in_flight());
     let synced_head = members

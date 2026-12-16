@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use spawn_core::event::{EventKind, GlobalPosition, ModelProfile};
 use spawn_core::grading::{PresetState, SkillGrade, TaskDifficulty, route_preset_at};
 use spawn_core::port::EventLog;
-use spawn_postgres::{DeliveryFence, PostgresStore, RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{
+    Assignment, DeliveryFence, ObjectiveAssignment, PostgresStore, RemoteJobKind, RemoteJobSpec,
+};
 
 mod common;
 use common::{admin, login_store, store};
@@ -40,17 +42,11 @@ fn reported(
     cmd: i64,
 ) -> i64 {
     let t = store
-        .task_assign_routed(
-            m,
-            "ephemeral",
-            "w",
-            brief,
-            profile,
-            false,
-            false,
-            diff,
-            Some(preset),
-        )
+        .task_assign_as(&Assignment {
+            difficulty: i32::from(diff.rank()),
+            preset: Some(preset),
+            ..Assignment::new(m, "ephemeral", "w", brief, profile)
+        })
         .unwrap();
     store.task_delivered(t, cmd).unwrap();
     assert!(store.task_reported(t, "done").unwrap());
@@ -174,17 +170,17 @@ fn routed_classified_objective_assignments_and_atomic_rerouting() {
 
     let cls = json!({"difficulty": "l1", "score": -2, "signals": ["typo"], "rationale": "typo"});
     let obj_t = store
-        .objective_assign_classified(
-            m,
-            4,
-            Some("/s/4.sh"),
-            "Obj 4",
-            None,
-            "cheap",
-            1,
-            Some("small"),
-            Some(&cls),
-        )
+        .objective_assign_as(&ObjectiveAssignment {
+            mission: m,
+            objective: 4,
+            scenario: Some("/s/4.sh"),
+            brief: "Obj 4",
+            continues: None,
+            model: "cheap",
+            difficulty: 1,
+            preset: Some("small"),
+            classification: Some(&cls),
+        })
         .unwrap();
     let rec: Value = client
         .query_one("select kind -> 'detail' -> 'record' from spawn_events where session_id='session_control' and kind -> 'detail' -> 'record' ->> 'type' = 'task.assigned' and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1", &[&obj_t])
@@ -366,17 +362,11 @@ fn calibration_windows_frictions_pv5_cooling_and_degrade() {
 
 fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
     let task = store
-        .task_assign_routed(
-            m,
-            "ephemeral",
-            "w",
-            "degrade",
-            "default",
-            false,
-            false,
-            TaskDifficulty::L3,
-            Some("agy-l3"),
-        )
+        .task_assign_as(&Assignment {
+            difficulty: i32::from(TaskDifficulty::L3.rank()),
+            preset: Some("agy-l3"),
+            ..Assignment::new(m, "ephemeral", "w", "degrade", "default")
+        })
         .unwrap();
     let facts = store.task_remote_facts(task).unwrap().unwrap();
     let job = format!("agent-deg-{task:04}");

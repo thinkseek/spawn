@@ -184,7 +184,7 @@ pub use checkpoints::{
 };
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
-pub use coord_assign::{Assignment, Contracted};
+pub use coord_assign::{Assignment, Contracted, ObjectiveAssignment};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{
     AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskAcceptanceEvidence,
@@ -203,7 +203,7 @@ pub use device_tokens::{
     MAX_DEVICE_LABEL_CHARS, MAX_DEVICE_UA_CHARS, sanitize_user_agent, validate_device_id,
     validate_device_label, validate_token_hash,
 };
-pub use features::FeatureRuntimeProbe;
+pub use features::{FeatureMapUpsert, FeatureRuntimeProbe};
 pub use follow_ups::FollowUpRow;
 pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanPause, HumanResume, HumanTask, HumanWrite,

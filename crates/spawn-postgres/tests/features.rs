@@ -3,7 +3,7 @@
 //! validation, feature/source missions, live map rows & backlog, attestations, and runtime probes.
 
 use serde_json::{Value, json};
-use spawn_postgres::{FeatureRuntimeProbe, PostgresStore};
+use spawn_postgres::{FeatureMapUpsert, FeatureRuntimeProbe, PostgresStore};
 
 mod common;
 use common::{admin, store};
@@ -170,15 +170,26 @@ fn live_feature_map_rows_backlog_attestations_and_runtime_probes() {
     let counts = json!({"in_scope": 2, "unassociated_wild": 2, "stale_references": 0});
     let backlog =
         json!({"path": "rsi/backlog", "files": [{"path": "rsi/backlog/1.json", "text": "é\n"}]});
-    store
-        .feature_map_upsert(9, &h1, path, None, &counts, false, Some(&backlog))
-        .unwrap();
+    let map = FeatureMapUpsert {
+        mission: 9,
+        head: &h1,
+        path,
+        registry: None,
+        counts: &counts,
+        clean: false,
+        backlog: Some(&backlog),
+    };
+    store.feature_map_upsert(&map).unwrap();
     store
         .feature_map_sync_mark(9, Some(&h1), Some(77), 2)
         .unwrap();
-    store
-        .feature_map_upsert(9, &h2, path, Some("{}"), &counts, false, None)
-        .unwrap();
+    let map = FeatureMapUpsert {
+        head: &h2,
+        registry: Some("{}"),
+        backlog: None,
+        ..map
+    };
+    store.feature_map_upsert(&map).unwrap();
     let row = &store.feature_map_rows().unwrap()["9"];
     assert_eq!(
         (
@@ -190,8 +201,15 @@ fn live_feature_map_rows_backlog_attestations_and_runtime_probes() {
         (&json!(h2), &json!(2), &json!(77), &Value::Null)
     );
 
+    let counts = json!({});
     store
-        .feature_map_upsert(9, &h3, path, Some("{}"), &json!({}), true, Some(&backlog))
+        .feature_map_upsert(&FeatureMapUpsert {
+            head: &h3,
+            counts: &counts,
+            clean: true,
+            backlog: Some(&backlog),
+            ..map
+        })
         .unwrap();
     let row = &store.feature_map_rows().unwrap()["9"];
     assert_eq!(

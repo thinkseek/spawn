@@ -12,7 +12,7 @@ use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::FeatureRegistry;
 use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficulty};
 use spawn_core::id::CommitId;
-use spawn_postgres::PostgresStore;
+use spawn_postgres::{ObjectiveAssignment, PostgresStore};
 
 use crate::coord_cli::revision::acceptance_from_feature_check;
 use crate::coord_store::cas::ContextCas;
@@ -1130,16 +1130,8 @@ pub(crate) fn assign_next(
 struct ObjectiveContractParams<'a> {
     store: &'a PostgresStore,
     root: Option<&'a Path>,
-    mission_id: i64,
-    objective: i32,
     feature_id: Option<&'a str>,
-    scenario: Option<&'a str>,
-    brief: &'a str,
-    continues: Option<i64>,
-    model: &'a str,
-    difficulty: i32,
-    preset: Option<&'a str>,
-    classification: Option<&'a Value>,
+    assignment: ObjectiveAssignment<'a>,
 }
 
 fn load_feature_registry_bytes(
@@ -1239,18 +1231,18 @@ fn assign_contracted_objective(
 ) -> Result<i64, String> {
     let src_str = p
         .store
-        .mission_source(p.mission_id)
+        .mission_source(p.assignment.mission)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
             format!(
                 "mission {} has no source: cannot derive contract for feature `{feature_id}`",
-                p.mission_id
+                p.assignment.mission
             )
         })?;
     let source = Text::<200>::new(src_str.clone()).map_err(|e| {
         format!(
             "mission {}'s source cannot be a contract's ({e})",
-            p.mission_id
+            p.assignment.mission
         )
     })?;
     let (bytes, label) = load_feature_registry_bytes(&src_str, p.root)?;
@@ -1259,12 +1251,16 @@ fn assign_contracted_objective(
     let spec = derive_feature_contract_spec(feature_id, &registry, &label)?;
     let cas = resolve_objective_cas(p.root)?;
     let base = resolve_objective_base(p.store, cas.as_ref().map(ContextCas::root), &src_str)?;
-    let folded =
-        crate::coord_store::bundle::fold(p.store, p.mission_id, 0, spec.invariants.clone())?;
+    let folded = crate::coord_store::bundle::fold(
+        p.store,
+        p.assignment.mission,
+        0,
+        spec.invariants.clone(),
+    )?;
     if folded.omitted.any() {
         eprintln!(
             "context: mission {}'s bundle names {} fact(s), {} sibling lease(s) and {} decision(s); {} (at most {} facts, and the record cap)",
-            p.mission_id,
+            p.assignment.mission,
             folded.facts.len(),
             folded.bundle.siblings.len(),
             folded.bundle.decisions.len(),
@@ -1279,7 +1275,7 @@ fn assign_contracted_objective(
     let build = |task: i64| TaskContract {
         task,
         revision: 1,
-        mission: p.mission_id,
+        mission: p.assignment.mission,
         source: source.clone(),
         base: base.clone(),
         goal: spec.goal.clone(),
@@ -1297,18 +1293,7 @@ fn assign_contracted_objective(
     };
     let contracted = p
         .store
-        .objective_assign_contracted(
-            p.mission_id,
-            p.objective,
-            p.scenario,
-            p.brief,
-            p.continues,
-            p.model,
-            p.difficulty,
-            p.preset,
-            p.classification,
-            |t| Ok(build(t)),
-        )
+        .objective_assign_contracted(&p.assignment, |t| Ok(build(t)))
         .map_err(|e| {
             let msg = e.to_string();
             if msg.contains(" collide with those task ") {
@@ -1326,7 +1311,7 @@ fn assign_contracted_objective(
     {
         eprintln!(
             "integrate: mission {} objective {} task {}: context store publish warning ({e})",
-            p.mission_id, p.objective, contracted.task
+            p.assignment.mission, p.assignment.objective, contracted.task
         );
     }
     Ok(contracted.task)
@@ -1433,32 +1418,24 @@ fn assign(
     let params = ObjectiveContractParams {
         store,
         root,
-        mission_id: mission.id,
-        objective: id,
         feature_id: task.feature.as_deref(),
-        scenario: scenario.as_deref(),
-        brief: &text,
-        continues: continues.map(|o| o.task),
-        model,
-        difficulty,
-        preset,
-        classification: classification.as_ref(),
+        assignment: ObjectiveAssignment {
+            mission: mission.id,
+            objective: id,
+            scenario: scenario.as_deref(),
+            brief: &text,
+            continues: continues.map(|o| o.task),
+            model,
+            difficulty,
+            preset,
+            classification: classification.as_ref(),
+        },
     };
     let assigned = if let Some(fid) = params.feature_id {
         assign_contracted_objective(&params, fid)?
     } else {
         store
-            .objective_assign_classified(
-                params.mission_id,
-                params.objective,
-                params.scenario,
-                params.brief,
-                params.continues,
-                params.model,
-                params.difficulty,
-                params.preset,
-                params.classification,
-            )
+            .objective_assign_as(&params.assignment)
             .map_err(|e| e.to_string())?
     };
     log_assignment(

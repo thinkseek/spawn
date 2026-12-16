@@ -1844,11 +1844,6 @@ impl PostgresStore {
         pub fn mission_reconfigure(&self, mission: i64, change: &Value) -> Result<Value, StoreError> {
             query_json("select spawn_mission_reconfigure($1, $2)", &mission, change)
         }
-        /// Assign an objective task with grading metadata.
-        #[allow(clippy::too_many_arguments)]
-        pub fn objective_assign_classified(&self, mission: i64, objective: i32, scenario: Option<&str>, brief: &str, continues: Option<i64>, model: &str, difficulty: i32, preset: Option<&str>, classification: Option<&Value>) -> Result<i64, StoreError> {
-            query_scalar("select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)", &mission, &objective, &scenario, &masked(brief), &continues, &model, &difficulty, &preset, &classification)
-        }
         /// An objective mission's task outcomes, oldest first.
         pub fn objective_outcomes(&self, mission: i64) -> Result<Value, StoreError> { query_json(OBJECTIVE_OUTCOMES, &mission) }
         /// Objective yields not told to the supervisor yet.
@@ -2111,21 +2106,17 @@ impl PostgresStore {
         scenario: Option<&str>,
         brief: &str,
     ) -> Result<i64, StoreError> {
-        self.objective_assign_continuing(mission, objective, scenario, brief, None)
-    }
-
-    /// Assign an objective task, optionally continuing an overrun task.
-    pub fn objective_assign_continuing(
-        &self,
-        mission: i64,
-        objective: i32,
-        scenario: Option<&str>,
-        brief: &str,
-        continues: Option<i64>,
-    ) -> Result<i64, StoreError> {
-        self.objective_assign_classified(
-            mission, objective, scenario, brief, continues, "default", 2, None, None,
-        )
+        self.objective_assign_as(&crate::ObjectiveAssignment {
+            mission,
+            objective,
+            scenario,
+            brief,
+            continues: None,
+            model: "default",
+            difficulty: 2,
+            preset: None,
+            classification: None,
+        })
     }
 
     /// Name this connection and take the integrator's advisory lock.
@@ -2199,62 +2190,7 @@ impl PostgresStore {
         brief: &str,
         model: &str,
     ) -> Result<i64, StoreError> {
-        self.task_assign_again(mission, kind, worker, brief, model, false)
-    }
-
-    /// Assign a task, optionally allowing duplicate in-flight briefs.
-    pub fn task_assign_again(
-        &self,
-        mission: i64,
-        kind: &str,
-        worker: &str,
-        brief: &str,
-        model: &str,
-        again: bool,
-    ) -> Result<i64, StoreError> {
-        self.task_assign_with(mission, kind, worker, brief, model, again, false)
-    }
-
-    /// Assign a task with optional duplicate override and worker pinning.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_assign_with(
-        &self,
-        mission: i64,
-        kind: &str,
-        worker: &str,
-        brief: &str,
-        model: &str,
-        again: bool,
-        pin: bool,
-    ) -> Result<i64, StoreError> {
-        self.task_assign_as(&crate::Assignment {
-            again,
-            pin,
-            ..crate::Assignment::new(mission, kind, worker, brief, model)
-        })
-    }
-
-    /// Assign a task with direct engine and model label overrides.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_assign_direct(
-        &self,
-        mission: i64,
-        kind: &str,
-        worker: &str,
-        brief: &str,
-        model: &str,
-        again: bool,
-        pin: bool,
-        engine: Option<&str>,
-        model_label: Option<&str>,
-    ) -> Result<i64, StoreError> {
-        self.task_assign_as(&crate::Assignment {
-            again,
-            pin,
-            engine,
-            model_label,
-            ..crate::Assignment::new(mission, kind, worker, brief, model)
-        })
+        self.task_assign_as(&crate::Assignment::new(mission, kind, worker, brief, model))
     }
 
     /// Release a parked task and return its parked metadata.

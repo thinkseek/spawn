@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
+use spawn_postgres::{FeatureMapUpsert, PostgresStore};
 
 use super::{REGISTRY, sync_source};
 use crate::sources::test_git;
@@ -59,6 +59,20 @@ impl Repo {
     }
 }
 
+fn stale_map(store: &PostgresStore, mission: i64, head: &str) {
+    store
+        .feature_map_upsert(&FeatureMapUpsert {
+            mission,
+            head,
+            path: REGISTRY,
+            registry: None,
+            counts: &json!({}),
+            clean: false,
+            backlog: None,
+        })
+        .unwrap();
+}
+
 fn registry(files: &[&str]) -> String {
     json!({
         "schema_version": 1, "initiative_id": "demo",
@@ -107,9 +121,7 @@ fn pending(
     let mut m = mission(store, id);
     m["gate"] = gate;
     m["tasks"] = json!([{"id": 7, "state": "accepted", "agent_id": agent}]);
-    store
-        .feature_map_upsert(id, base, REGISTRY, None, &json!({}), false, None)
-        .unwrap();
+    stale_map(store, id, base);
     store
         .feature_map_sync_mark(id, Some(at), Some(7), 1)
         .unwrap();
@@ -387,17 +399,7 @@ fn shared_source_and_stale_sync_contract() {
         ),
         (0, 0, &json!(head), &json!(head))
     );
-    store
-        .feature_map_upsert(
-            gate,
-            &"0".repeat(40),
-            REGISTRY,
-            None,
-            &json!({}),
-            false,
-            None,
-        )
-        .unwrap();
+    stale_map(&store, gate, &"0".repeat(40));
     both(false);
     assert_eq!((tasks(&store, review), tasks(&store, gate)), (0, 1));
     assert!(
@@ -503,9 +505,7 @@ fn relative_backlog_owner_and_snapshot_contract() {
         .unwrap();
     let mut bm = mission(&store, bid);
     bm["objectives"] = json!({"backlog": "rsi/backlog/"});
-    store
-        .feature_map_upsert(bid, &bhead, REGISTRY, None, &json!({}), false, None)
-        .unwrap();
+    stale_map(&store, bid, &bhead);
     store
         .feature_map_sync_mark(bid, Some(&bhead), None, 1)
         .unwrap();
