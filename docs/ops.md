@@ -232,11 +232,12 @@ Adjacent releases (`N-1 <-> N`) must follow Expand-Contract (see [Version-couple
 - **Expand (`N` understands `N-1`)**: additive nullable/defaulted SQL columns, `#[serde(default)]` JSON fields, ignored/capability-gated HTTP/IPC fields, mutually tolerated `EventKind` variants during the watch window.
 - **Contract (`N+1+`)**: drop columns, tighten constraints, or remove legacy paths only after `N` is established fleet-wide past the rollback window.
 
-### Unified gate toolchain bundle (`deploy/gate/toolchain-manifest.json` & `scripts/rsi/gate-toolchain.sh`)
+### Unified gate toolchain bundle (`deploy/gate/toolchain-manifest.json` & `spawn-node >= v0.1.35`)
 
-Compute nodes running remote gates share a single relocatable, glibc-2.28-compatible `linux-x86_64` toolchain bundle pinned in [`deploy/gate/toolchain-manifest.json`](../deploy/gate/toolchain-manifest.json) (published on `thinkseek/spawn-gate` tag `toolchain-v1`) so every node produces an identical `toolchain_probe` signature and `gate_pg_id`:
+Compute nodes running remote gates share a single relocatable, glibc-2.28-compatible `linux-x86_64` toolchain bundle pinned in [`deploy/gate/toolchain-manifest.json`](../deploy/gate/toolchain-manifest.json) (published on `thinkseek/spawn-gate` tag `toolchain-v1`) so every node produces an identical `toolchain_probe` signature and `gate_pg_id`. Lifecycle management is built natively into `spawn-node >= v0.1.35` (zero external installer scripts):
 
-- **Validate manifest**: `sh scripts/rsi/gate-toolchain.sh --check-manifest` (wired into `gate.toml` `toolchain_manifest` stage).
-- **Install atomically**: `sh scripts/rsi/gate-toolchain.sh install --dest /data00/spawn-gate-toolchain [--tarball <file>]` verifies exact byte size, SHA-256, and tar member safety before extracting, runs `doctor` on the staged release, and atomically flips `<dest>/current -> releases/<version>`.
-- **Verify in `bwrap`**: `sh scripts/rsi/gate-toolchain.sh doctor --root /data00/spawn-gate-toolchain/current` verifies all pinned tools (`rustc`, `postgres`, `node`, `pnpm`, `git`, `jq`, `python3`, `bwrap`), boots a disposable PG16 `jit=off` server via `gate-pg.sh`, and prints `toolchain_probe_sha256`.
-- **Node config snippet**: `sh scripts/rsi/gate-toolchain.sh config-snippet --root /data00/spawn-gate-toolchain/current` emits `gate_path`, `gate_pg_bin`, `rustup_home`, `git`, and `holds` for `spawn-node/config.json`.
+- **Validate manifest**: wired into `gate.toml`'s self-contained `toolchain_manifest` stage (`spawn-gate verify --manifest gate.toml --profile pr`).
+- **Node config (`gate_toolchain`)**: configure `gate_toolchain` in `spawn-node` `--config <file>` with `version`, `url`, `sha256`, `size`, `dir`, and `keep` (matching [`deploy/gate/toolchain-manifest.json`](../deploy/gate/toolchain-manifest.json)). On boot `spawn-node` fails closed on `Ensure` (streaming download, exact size + SHA-256 verification before untar, pre-activation `bwrap` + PG16 `jit=off` probe, atomic `<dir>/current -> releases/<version>` flip, GC keeping `keep` releases) and automatically derives `gate_path`, `gate_pg_bin`, `rustup_home`, and `git` (explicit config fields override derived paths).
+- **Manual sync & verify**:
+  - `spawn-node toolchain sync --config <file> --json` — synchronize and atomically activate the pinned bundle.
+  - `spawn-node toolchain doctor --config <file> --json` — run read-only `bwrap` + PG16 `jit=off` probe verification and emit `probe_sha256` without mutating state.

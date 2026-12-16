@@ -2319,7 +2319,6 @@
         "scripts/rsi/gate-bin.sh",
         "scripts/rsi/gate-fetch.sh",
         "scripts/rsi/gate-pg.sh",
-        "scripts/rsi/gate-toolchain.sh",
         "scripts/rsi/gate.sh",
         "scripts/rsi/nightly.sh",
         "scripts/rsi/templates/check-tests-python.sh",
