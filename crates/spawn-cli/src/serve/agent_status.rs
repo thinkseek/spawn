@@ -1,6 +1,6 @@
 //! Closed agent status derived from fleet board records and execution authority vouching.
 
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
 use spawn_core::authority::{
     ExecutionAuthority, ExecutionDriver, ExecutionVouch, FencingToken, FencingVerdict,
@@ -295,8 +295,8 @@ impl Facts {
 }
 
 fn eval_vouch(row: &Value) -> (VouchFreshness, Option<ExecutionAuthority>) {
-    let vouch = serde_json::from_value::<ExecutionVouch>(row["vouch"].clone()).ok();
-    let current_token = serde_json::from_value::<FencingToken>(row["authority"].clone()).ok();
+    let vouch = ExecutionVouch::deserialize(&row["vouch"]).ok();
+    let current_token = FencingToken::deserialize(&row["authority"]).ok();
     match (&vouch, &current_token, row["as_of_ms"].as_i64()) {
         (Some(evidence), Some(current), Some(now))
             if matches!(
@@ -305,8 +305,11 @@ fn eval_vouch(row: &Value) -> (VouchFreshness, Option<ExecutionAuthority>) {
             ) =>
         {
             let driver_ok = row["authority"].get("driver").is_none_or(|driver| {
-                serde_json::from_value::<ExecutionDriver>(json!({"driver": driver}))
-                    .is_ok_and(|claimed| claimed == evidence.driver)
+                matches!(
+                    (driver.as_str(), evidence.driver),
+                    (Some("herdr_local"), ExecutionDriver::HerdrLocal {})
+                        | (Some("remote_sandbox"), ExecutionDriver::RemoteSandbox {})
+                )
             });
             if driver_ok {
                 (
@@ -319,7 +322,7 @@ fn eval_vouch(row: &Value) -> (VouchFreshness, Option<ExecutionAuthority>) {
         }
         _ if row.get("vouch").is_none() && row["watched"] == true => (
             VouchFreshness::Fresh {},
-            serde_json::from_value::<ExecutionAuthority>(row["authority"].clone()).ok(),
+            ExecutionAuthority::deserialize(&row["authority"]).ok(),
         ),
         _ => (VouchFreshness::Expired {}, None),
     }

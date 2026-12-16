@@ -476,6 +476,30 @@ impl PostgresStore {
         )
     }
 
+    /// List up to `limit` newest `spawn_ref_log` entries for one `project`, newest first.
+    pub fn list_ref_log_for_project(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<RefLogRow>, StoreError> {
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.query_vec(
+            "select seq, project, name, kind, old_snapshot, new_snapshot, reason, at_ms \
+               from spawn_ref_log where project = $1 order by seq desc limit $2",
+            &[&project, &cap],
+            ref_log_row,
+        )
+    }
+
+    /// List distinct projects that have any row in `spawn_ref_log`.
+    pub fn list_ref_log_projects(&self) -> Result<Vec<String>, StoreError> {
+        self.query_map(
+            "select distinct project from spawn_ref_log order by project",
+            &[],
+            |row| row.get(0),
+        )
+    }
+
     /// Highest committed `spawn_ref_log.seq`, or `0` when empty.
     pub fn latest_ref_log_seq(&self) -> Result<u64, StoreError> {
         let latest: i64 =

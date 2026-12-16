@@ -1,6 +1,6 @@
 //! Home's fleet parts: cluster nodes, supervisor, always-on agents, and live buckets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,7 +20,6 @@ struct Resident {
 }
 
 struct MissionTask {
-    resident: String,
     task: i64,
     session_id: Option<String>,
     agent_id: Option<String>,
@@ -41,8 +40,10 @@ pub(in crate::serve) struct HomeTaskRef {
 
 pub(in crate::serve) struct Context {
     residents: Vec<Resident>,
+    resident_by_session: HashMap<String, usize>,
+    resident_by_agent: HashMap<String, usize>,
     open_tasks: BTreeMap<String, HomeTaskRef>,
-    mission_tasks: Vec<MissionTask>,
+    mission_tasks_by_resident: HashMap<String, Vec<MissionTask>>,
     open: Option<usize>,
 }
 
@@ -76,13 +77,17 @@ impl Context {
 
     pub(in crate::serve) fn new(board: Option<&Value>) -> Self {
         let mut residents = Vec::new();
+        let mut resident_by_session = HashMap::new();
+        let mut resident_by_agent = HashMap::new();
         let mut open_tasks: BTreeMap<String, HomeTaskRef> = BTreeMap::new();
-        let mut mission_tasks = Vec::new();
+        let mut mission_tasks_by_resident: HashMap<String, Vec<MissionTask>> = HashMap::new();
         let Some(board) = board else {
             return Self {
                 residents,
+                resident_by_session,
+                resident_by_agent,
                 open_tasks,
-                mission_tasks,
+                mission_tasks_by_resident,
                 open: None,
             };
         };
@@ -98,6 +103,13 @@ impl Context {
                 .or_else(|| agent_id.clone())
                 .or_else(|| session_id.clone())
                 .unwrap_or_else(|| "resident".to_string());
+            let idx = residents.len();
+            if let Some(ref sid) = session_id {
+                resident_by_session.entry(sid.clone()).or_insert(idx);
+            }
+            if let Some(ref aid) = agent_id {
+                resident_by_agent.entry(aid.clone()).or_insert(idx);
+            }
             residents.push(Resident {
                 remote: remote.contains(name.as_str()),
                 name,
@@ -119,12 +131,14 @@ impl Context {
                 }
                 open += 1;
                 if let (Some(resident), Some(id)) = (resident, int(raw, "id")) {
-                    mission_tasks.push(MissionTask {
-                        resident: resident.to_string(),
-                        task: id,
-                        session_id: str_opt(raw, "session_id"),
-                        agent_id: str_opt(raw, "agent_id"),
-                    });
+                    mission_tasks_by_resident
+                        .entry(resident.to_string())
+                        .or_default()
+                        .push(MissionTask {
+                            task: id,
+                            session_id: str_opt(raw, "session_id"),
+                            agent_id: str_opt(raw, "agent_id"),
+                        });
                 }
                 let held = HomeTaskRef {
                     mission_id: int(mission, "id"),
@@ -150,8 +164,10 @@ impl Context {
         }
         Self {
             residents,
+            resident_by_session,
+            resident_by_agent,
             open_tasks,
-            mission_tasks,
+            mission_tasks_by_resident,
             open: Some(open),
         }
     }
@@ -203,12 +219,11 @@ impl Context {
             return ResidentState::Working { task };
         }
         let children: Vec<i64> = self
-            .mission_tasks
-            .iter()
-            .filter(|open| {
-                open.resident == resident.name
-                    && !mine(open.session_id.as_ref(), open.agent_id.as_ref())
-            })
+            .mission_tasks_by_resident
+            .get(&resident.name)
+            .into_iter()
+            .flatten()
+            .filter(|open| !mine(open.session_id.as_ref(), open.agent_id.as_ref()))
             .map(|open| open.task)
             .collect();
         if children.is_empty() {
@@ -218,13 +233,18 @@ impl Context {
         }
     }
 
+    fn resident_idx_of(&self, row: &Value) -> Option<usize> {
+        let s_idx = text(row, "session_id").and_then(|s| self.resident_by_session.get(s).copied());
+        let a_idx = text(row, "agent_id").and_then(|a| self.resident_by_agent.get(a).copied());
+        match (s_idx, a_idx) {
+            (Some(si), Some(ai)) => Some(si.min(ai)),
+            (Some(i), None) | (None, Some(i)) => Some(i),
+            (None, None) => None,
+        }
+    }
+
     fn resident_of(&self, row: &Value) -> Option<&Resident> {
-        let session = text(row, "session_id");
-        let agent = text(row, "agent_id");
-        self.residents.iter().find(|r| {
-            (session.is_some() && r.session_id.as_deref() == session)
-                || (agent.is_some() && r.agent_id.as_deref() == agent)
-        })
+        self.resident_idx_of(row).map(|idx| &self.residents[idx])
     }
 
     fn held_task(&self, row: &Value) -> Option<&HomeTaskRef> {
@@ -1078,15 +1098,17 @@ pub(in crate::serve) fn always_on(
             missing_reason(supervisor),
         );
     }
-    for resident in &context.residents {
-        let row = rows
-            .iter()
-            .filter(|row| {
-                context
-                    .resident_of(row)
-                    .is_some_and(|found| std::ptr::eq(found, resident))
-            })
-            .min_by_key(|row| liveness_rank(row));
+    let mut best_row: Vec<Option<(u8, &Value)>> = vec![None; context.residents.len()];
+    for row in rows {
+        if let Some(idx) = context.resident_idx_of(row) {
+            let rank = liveness_rank(row);
+            if best_row[idx].is_none_or(|(best_rank, _)| rank < best_rank) {
+                best_row[idx] = Some((rank, row));
+            }
+        }
+    }
+    for (idx, resident) in context.residents.iter().enumerate() {
+        let row = best_row[idx].map(|(_, r)| r);
         if !resident.approved && row.is_none() {
             continue;
         }
@@ -1224,18 +1246,21 @@ pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSumma
         })
         .collect();
     items.sort_by(|left, right| {
-        let key = |agent: &HomeAgentSummary| {
-            (
-                agent.bucket,
-                agent.role.rank(),
-                agent
-                    .task
+        left.bucket
+            .cmp(&right.bucket)
+            .then_with(|| left.role.rank().cmp(&right.role.rank()))
+            .then_with(|| {
+                left.task
                     .as_ref()
-                    .map(|t| (t.mission_name.clone(), t.task_id)),
-                agent.session_id.clone(),
-            )
-        };
-        key(left).cmp(&key(right))
+                    .map(|t| (t.mission_name.as_str(), t.task_id))
+                    .cmp(
+                        &right
+                            .task
+                            .as_ref()
+                            .map(|t| (t.mission_name.as_str(), t.task_id)),
+                    )
+            })
+            .then_with(|| left.session_id.as_str().cmp(right.session_id.as_str()))
     });
     let count = |b: AgentLiveBucket| items.iter().filter(|a| a.bucket == b).count();
     AgentsSummary {
@@ -1590,10 +1615,79 @@ fn surface_live_guardians_in_roster(
     }
 }
 
-fn attach_live_previews_to_roster(
-    agents: &mut Value,
-    live_terminals: &[spawn_core::tui::DiscoveredTerminal],
-) {
+struct LiveTerminalIndex<'a> {
+    address: HashMap<&'a str, &'a spawn_core::tui::DiscoveredTerminal>,
+    local: HashMap<&'a str, &'a spawn_core::tui::DiscoveredTerminal>,
+    terminal_name: HashMap<&'a str, &'a spawn_core::tui::DiscoveredTerminal>,
+    session: HashMap<&'a str, &'a spawn_core::tui::DiscoveredTerminal>,
+    agent: HashMap<&'a str, &'a spawn_core::tui::DiscoveredTerminal>,
+    node_local: HashMap<(String, &'a str), &'a spawn_core::tui::DiscoveredTerminal>,
+}
+
+impl<'a> LiveTerminalIndex<'a> {
+    fn build(live_terminals: &'a [spawn_core::tui::DiscoveredTerminal]) -> Self {
+        let mut idx = Self {
+            address: HashMap::new(),
+            local: HashMap::new(),
+            terminal_name: HashMap::new(),
+            session: HashMap::new(),
+            agent: HashMap::new(),
+            node_local: HashMap::new(),
+        };
+        for t in live_terminals {
+            if !matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. }) {
+                continue;
+            }
+            idx.address.entry(t.address.as_str()).or_insert(t);
+            let local = pane_local(t);
+            idx.local.entry(local).or_insert(t);
+            if let spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } = &t.origin {
+                idx.terminal_name.entry(terminal_name.as_str()).or_insert(t);
+            }
+            if let Some(sid) = pane_session_id(t) {
+                idx.session.entry(sid).or_insert(t);
+            }
+            if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str) {
+                idx.agent.entry(aid).or_insert(t);
+            }
+            idx.node_local
+                .entry((guardian_pane_node(t), local))
+                .or_insert(t);
+        }
+        idx
+    }
+
+    fn find_for_roster(
+        &self,
+        term: Option<&str>,
+        session: Option<&str>,
+        agent_id: Option<&str>,
+    ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
+        term.and_then(|addr| {
+            self.address
+                .get(addr)
+                .or_else(|| self.local.get(addr))
+                .or_else(|| self.terminal_name.get(addr))
+                .copied()
+        })
+        .or_else(|| session.and_then(|s| self.session.get(s).copied()))
+        .or_else(|| agent_id.and_then(|a| self.agent.get(a).copied()))
+    }
+
+    fn find_by_node_local(
+        &self,
+        node: &str,
+        local: &str,
+    ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
+        let full = format!("{node}/{local}");
+        self.address
+            .get(full.as_str())
+            .copied()
+            .or_else(|| self.node_local.get(&(node.to_string(), local)).copied())
+    }
+}
+
+fn attach_live_previews_to_roster(agents: &mut Value, index: &LiveTerminalIndex<'_>) {
     let Some(rows) = agents.as_array_mut() else {
         return;
     };
@@ -1605,20 +1699,11 @@ fn attach_live_previews_to_roster(
         {
             continue;
         }
-        let session = text(row, "session_id");
-        let agent_id = text(row, "agent_id");
-        let term = text(row, "terminal");
-        let matched = live_terminals.iter().find(|t| {
-            matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
-                && (term.is_some_and(|addr| {
-                    t.address == addr
-                        || pane_local(t) == addr
-                        || matches!(&t.origin, spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } if terminal_name == addr)
-                }) || session.is_some_and(|s| pane_session_id(t) == Some(s))
-                    || agent_id.is_some_and(|a| {
-                        t.labels.get("spawn_agent_id").map(String::as_str) == Some(a)
-                    }))
-        });
+        let matched = index.find_for_roster(
+            text(row, "terminal"),
+            text(row, "session_id"),
+            text(row, "agent_id"),
+        );
         if let Some(preview) = matched.and_then(pane_screen_preview) {
             row["screen_preview"] = json!(preview);
         }
@@ -1632,6 +1717,7 @@ pub(in crate::serve) fn project_node_guardians(
     agents: &mut Value,
     live_terminals: &[spawn_core::tui::DiscoveredTerminal],
 ) {
+    let terminal_index = LiveTerminalIndex::build(live_terminals);
     let mut guardian_panes: BTreeMap<String, &spawn_core::tui::DiscoveredTerminal> =
         BTreeMap::new();
     for t in live_terminals {
@@ -1664,12 +1750,7 @@ pub(in crate::serve) fn project_node_guardians(
                 .as_ref()
                 .and_then(|g| text(g, "terminal_local"))
                 .filter(|s| !s.is_empty())?;
-            let full = format!("{name}/{local}");
-            live_terminals.iter().find(|t| {
-                matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
-                    && (t.address == full
-                        || (guardian_pane_node(t) == name && pane_local(t) == local))
-            })
+            terminal_index.find_by_node_local(&name, local)
         });
         let is_orb = name == "orb" || name == CONTROL_PLANE;
         let beat_missing_or_off = beat_g
@@ -1689,7 +1770,7 @@ pub(in crate::serve) fn project_node_guardians(
     }
 
     surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node);
-    attach_live_previews_to_roster(agents, live_terminals);
+    attach_live_previews_to_roster(agents, &terminal_index);
 }
 
 #[cfg(test)]

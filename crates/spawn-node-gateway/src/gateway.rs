@@ -589,12 +589,15 @@ impl Gateway {
         })
     }
 
-    pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
+    pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<Option<PublicKey>, Answer> {
         match self.keys.get(&checked.envelope.node_id) {
-            Some(cached) => checked
-                .verify(&cached.key)
-                .map_err(|_| Refusal::BadSignature.into()),
-            None => Ok(()),
+            Some(cached) => {
+                checked
+                    .verify(&cached.key)
+                    .map_err(|_| Answer::from(Refusal::BadSignature))?;
+                Ok(Some(cached.key))
+            }
+            None => Ok(None),
         }
     }
 
@@ -635,16 +638,17 @@ impl Gateway {
     pub(crate) fn verified_ledger_call<E: std::fmt::Display>(
         &self,
         checked: &Checked<'_>,
+        cached_key: Option<PublicKey>,
         insert_key: bool,
         call: impl FnOnce(&PostgresStore, &mut dyn FnMut(&Value) -> bool) -> Result<Committed<Value>, E>,
-    ) -> Result<Committed<Value>, (bool, Answer)> {
+    ) -> Result<(Committed<Value>, PublicKey), (bool, Answer)> {
         let env = &checked.envelope;
         let _auth = self.lock_node_auth(&env.node_id);
         let mut verified = None;
         let called = self
             .ledger(|ledger| {
                 let mut commit = |answer: &Value| {
-                    let Some(key) = ledger_key(answer).filter(|k| checked.verify(k).is_ok()) else {
+                    let Some(key) = verify_with_cached(checked, cached_key, answer) else {
                         return false;
                     };
                     verified = Some(key);
@@ -664,7 +668,7 @@ impl Gateway {
             self.keys
                 .refresh_if_present(&env.node_id, key, &env.boot_id);
         }
-        Ok(called)
+        Ok((called, key))
     }
 
     pub(crate) fn refused(
@@ -733,18 +737,18 @@ impl Gateway {
             spec_sha256: &spec_sha,
             spec: &spec,
         };
+        let enrolled = self.ledger(|l| l.node_gw_enroll(&call, |a| a["ok"] == true))?;
+        if !enrolled.committed {
+            return Err(
+                match enrolled.answer["error"].as_str().unwrap_or_default() {
+                    "bad_request" => BAD,
+                    "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
+                    _ => Refusal::Unavailable.into(),
+                },
+            );
+        }
         {
             let _auth = self.lock_enroll_auth();
-            let enrolled = self.ledger(|l| l.node_gw_enroll(&call, |a| a["ok"] == true))?;
-            if !enrolled.committed {
-                return Err(
-                    match enrolled.answer["error"].as_str().unwrap_or_default() {
-                        "bad_request" => BAD,
-                        "bad_token" | "key_in_use" => Refusal::UnknownNode.into(),
-                        _ => Refusal::Unavailable.into(),
-                    },
-                );
-            }
             self.evict_enrolled_node(
                 &envelope.node_id,
                 enrolled.answer.get("name").and_then(Value::as_str),
@@ -763,13 +767,13 @@ impl Gateway {
         if !self.serves(&beat.cell_id) {
             return Err(BAD);
         }
-        self.verify_cached(checked)?;
+        let cached_key = self.verify_cached(checked)?;
         let value: Value = serde_json::from_slice(checked.signed_body).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
-        let body = {
+        let answer = {
             let _auth = self.lock_node_auth(&envelope.node_id);
-            let (mut verified, mut built) = (None, None);
+            let mut verified = None;
             let called = self.ledger(|ledger| {
                 ledger.node_gw_beat(
                     &envelope.node_id,
@@ -777,29 +781,16 @@ impl Gateway {
                     seq,
                     &value,
                     |answer| {
-                        let Some(key) = ledger_key(answer).filter(|k| checked.verify(k).is_ok())
-                        else {
+                        let Some(key) = verify_with_cached(checked, cached_key, answer) else {
                             return false;
                         };
                         verified = Some(key);
-                        if answer["ok"] != true {
-                            return false;
-                        }
-                        match self.ack(answer, &envelope.node_id, now) {
-                            Ok(body) => {
-                                built = Some(body);
-                                true
-                            }
-                            Err(err) => {
-                                eprintln!("spawn-node-gateway: beat answer: {err}");
-                                false
-                            }
-                        }
+                        answer["ok"] == true
                     },
                 )
             })?;
             self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
-            let (Some(key), Some(body), true) = (verified, built, called.committed) else {
+            let (Some(key), true) = (verified, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
             self.publish_verified_key(
@@ -808,8 +799,12 @@ impl Gateway {
                 &envelope.boot_id,
                 called.answer.get("name").and_then(Value::as_str),
             );
-            body
+            called.answer
         };
+        let body = self.ack(&answer, &envelope.node_id, now).map_err(|err| {
+            eprintln!("spawn-node-gateway: beat answer: {err}");
+            Answer::Refuse(Refusal::Unavailable)
+        })?;
         Ok(self.signed(200, rid, now, body))
     }
 
@@ -879,12 +874,12 @@ impl Gateway {
         if !self.serves(&spec.cell_id) {
             return Err(BAD);
         }
-        self.verify_cached(checked)?;
+        let cached_key = self.verify_cached(checked)?;
         let value: Value = serde_json::from_slice(body).map_err(|_| BAD)?;
         let sha = spec_sha256(body);
         let env = &checked.envelope;
-        let called = self
-            .verified_ledger_call(checked, false, |l, c| {
+        let (called, _) = self
+            .verified_ledger_call(checked, cached_key, false, |l, c| {
                 l.node_gw_spec(&env.node_id, &env.boot_id, &sha, &value, c)
             })
             .map_err(|(_, err)| err)?;
@@ -902,11 +897,11 @@ impl Gateway {
         if !self.serves(&push.cell_id) {
             return Err(BAD);
         }
-        self.verify_cached(checked)?;
+        let cached_key = self.verify_cached(checked)?;
         let payload = ledger_payload(&push.events).map_err(|e| Answer::Refuse(e.refusal()))?;
         let env = &checked.envelope;
-        let called = self
-            .verified_ledger_call(checked, false, |l, c| {
+        let (called, _) = self
+            .verified_ledger_call(checked, cached_key, false, |l, c| {
                 l.node_gw_agent_events(&env.node_id, &env.boot_id, &push.terminal, &payload, c)
             })
             .map_err(|(_, err)| err)?;
@@ -1154,6 +1149,15 @@ pub fn build_grant_with_offload(
         return Err(format!("{}: {} bytes", grant.job_id, bytes.len()));
     }
     Ok(bytes)
+}
+
+fn verify_with_cached(
+    checked: &Checked<'_>,
+    cached_key: Option<PublicKey>,
+    answer: &Value,
+) -> Option<PublicKey> {
+    let key = ledger_key(answer)?;
+    (cached_key == Some(key) || checked.verify(&key).is_ok()).then_some(key)
 }
 
 pub(crate) fn ledger_key(answer: &Value) -> Option<PublicKey> {

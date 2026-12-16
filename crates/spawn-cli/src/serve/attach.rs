@@ -1137,6 +1137,9 @@ impl GatewayBridgeClient {
         local: &str,
         scope: DiscoveryScope,
     ) -> Option<String> {
+        if local.starts_with("agent-") {
+            return Some(format!("exec_{local}"));
+        }
         self.list_terminals(true, scope)
             .ok()
             .and_then(|list| {
@@ -1144,7 +1147,6 @@ impl GatewayBridgeClient {
                     .find(|t| t.address == address)
                     .and_then(|t| t.labels.get(SPAWN_JOB_ID_LABEL).cloned())
             })
-            .or_else(|| local.starts_with("agent-").then(|| local.to_string()))
             .map(|j| format!("exec_{j}"))
     }
 
@@ -1610,6 +1612,62 @@ pub(crate) fn match_remote_pane_terminal<'a>(
     best.map(|(_, t)| t)
 }
 
+enum PaneLocation {
+    Local { live: bool },
+    Remote { active: bool },
+}
+
+struct PaneExecution {
+    exec_id: String,
+    location: PaneLocation,
+    engine: Option<String>,
+}
+
+fn resolve_pane_execution(
+    store: &spawn_postgres::PostgresStore,
+    id: &str,
+    session: &spawn_core::id::SessionId,
+) -> Result<Option<PaneExecution>, String> {
+    let latest = store.executions(session).map_err(err)?.into_iter().next();
+    match latest {
+        Some(ex) if ex.ended_at.is_none() => Ok(Some(PaneExecution {
+            exec_id: ex.execution_id.as_str().to_string(),
+            location: PaneLocation::Local { live: true },
+            engine: ex.engine,
+        })),
+        other => match store.latest_session_remote_execution(id).map_err(err)? {
+            Some(rem) => {
+                let job = rem
+                    .strip_prefix("exec_")
+                    .and_then(|j| store.remote_job(j).ok().flatten());
+                let active = job.as_ref().is_some_and(|j| {
+                    matches!(
+                        j.state(),
+                        spawn_postgres::RemoteJobState::Queued
+                            | spawn_postgres::RemoteJobState::Leased
+                            | spawn_postgres::RemoteJobState::ResultPending
+                    )
+                });
+                let engine = job
+                    .as_ref()
+                    .and_then(|j| j.spec.pointer("/inputs/engine").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .or_else(|| other.and_then(|ex| ex.engine));
+                Ok(Some(PaneExecution {
+                    exec_id: rem,
+                    location: PaneLocation::Remote { active },
+                    engine,
+                }))
+            }
+            None => Ok(other.map(|ex| PaneExecution {
+                exec_id: ex.execution_id.as_str().to_string(),
+                location: PaneLocation::Local { live: false },
+                engine: ex.engine,
+            })),
+        },
+    }
+}
+
 pub(super) fn pane_with_bridge(
     id: &str,
     owner: Option<&str>,
@@ -1617,35 +1675,27 @@ pub(super) fn pane_with_bridge(
 ) -> Result<Value, String> {
     let store = open_store()?;
     let session = session_id(id)?;
-    let latest = store.executions(&session).map_err(err)?.into_iter().next();
-    let (exec_id, mut live, is_remote) = match latest {
-        Some(ex) if ex.ended_at.is_none() => (ex.execution_id.as_str().to_string(), true, false),
-        other => match store.latest_session_remote_execution(id).map_err(err)? {
-            Some(rem) => {
-                let active = rem
-                    .strip_prefix("exec_")
-                    .and_then(|j| store.remote_job(j).ok().flatten())
-                    .is_some_and(|j| {
-                        matches!(
-                            j.state(),
-                            spawn_postgres::RemoteJobState::Queued
-                                | spawn_postgres::RemoteJobState::Leased
-                                | spawn_postgres::RemoteJobState::ResultPending
-                        )
-                    });
-                (rem, active, true)
-            }
-            None => match other {
-                Some(ex) => (ex.execution_id.as_str().to_string(), false, false),
-                None => return Ok(pane_json_payload(false, None, &[], false)),
-            },
-        },
+    let Some(PaneExecution {
+        exec_id,
+        location,
+        mut engine,
+    }) = resolve_pane_execution(&store, id, &session)?
+    else {
+        return Ok(pane_json_payload(false, None, &[], false));
     };
-    let Some(agent) = store
-        .state(&session)
-        .map_err(err)?
-        .map(|s| s.agent_id.to_string())
-        .or_else(|| owner.map(str::to_string))
+    let (mut live, is_remote) = match location {
+        PaneLocation::Local { live } => (live, false),
+        PaneLocation::Remote { active } => (active, true),
+    };
+    let Some(agent) = owner
+        .map(str::to_string)
+        .or_else(|| {
+            store
+                .state(&session)
+                .ok()
+                .flatten()
+                .map(|s| s.agent_id.to_string())
+        })
         .or_else(|| {
             is_remote.then(|| {
                 id.strip_prefix("session_")
@@ -1655,8 +1705,13 @@ pub(super) fn pane_with_bridge(
     else {
         return Err(format!("{id} has no owner"));
     };
-    let engine = store.latest_engine(&session).ok().flatten();
     let terminal_str = format!("spawn-{exec_id}");
+    if !live && !is_remote {
+        return Ok(pane_json_payload(false, Some(&terminal_str), &[], false));
+    }
+    if engine.is_none() {
+        engine = store.latest_engine(&session).ok().flatten();
+    }
     let mut lines: Vec<String> = Vec::new();
     if live && !is_remote {
         let terminal = TerminalName::for_execution(
@@ -1670,10 +1725,12 @@ pub(super) fn pane_with_bridge(
         lines = excerpt_lines(engine.as_deref(), &raw);
     }
     let mut matched_addr = None;
+    let mut store_opt = Some(store);
     if (live || is_remote)
         && lines.is_empty()
         && let Some(bridge) = gateway_bridge
     {
+        drop(store_opt.take());
         give_back_reader();
         let (addr, remote_lines) = bridge.capture_remote_pane(
             id,
@@ -1690,8 +1747,8 @@ pub(super) fn pane_with_bridge(
     }
     let mut from_observed = false;
     if (live || is_remote) && lines.is_empty() {
-        let obs = open_store()
-            .ok()
+        let obs = store_opt
+            .or_else(|| open_store().ok())
             .and_then(|s| {
                 s.recent_agent_observed(Some(&exec_id), matched_addr.as_deref(), 40)
                     .ok()

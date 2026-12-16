@@ -791,15 +791,16 @@ fn capture_panes_with_engines(
 }
 
 pub(super) fn approvals() -> Result<Value, String> {
-    approvals_with(None, None)
+    approvals_with(None, None, None)
 }
 
 pub(super) fn approvals_with(
     prefetched_board: Option<&Value>,
     prefetched_missions: Option<&Value>,
+    prefetched_now_ms: Option<i64>,
 ) -> Result<Value, String> {
     let mut warnings = Vec::new();
-    let (targets, engines, board, ledger, clock, now) = {
+    let (targets, engines, loaded_board, ledger, clock, now) = {
         let store = super::open_store()?;
         let board_owned;
         let fleet = if let Some(board) = prefetched_board {
@@ -811,13 +812,17 @@ pub(super) fn approvals_with(
             &board_owned
         };
         let (targets, session_ids) = collect_live_targets(fleet, &mut warnings);
-        let engines = store.latest_engines(&session_ids).unwrap_or_default();
-        let board = match prefetched_missions {
-            Some(board) => board.clone(),
-            None => store.mission_board(50).unwrap_or_else(|error| {
+        let engines = if session_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            store.latest_engines(&session_ids).unwrap_or_default()
+        };
+        let loaded_board = match prefetched_missions {
+            Some(_) => None,
+            None => Some(store.mission_board(50).unwrap_or_else(|error| {
                 warnings.push(format!("approvals: the missions: {error}"));
                 Value::Null
-            }),
+            })),
         };
         let now = now_ms();
         let ledger = store
@@ -829,12 +834,15 @@ pub(super) fn approvals_with(
                 },
                 |commands| crate::resolve::Ledger::from_json(&commands),
             );
-        let clock = store.now_ms().unwrap_or(now);
-        (targets, engines, board, ledger, clock, now)
+        let clock = prefetched_now_ms.unwrap_or_else(|| store.now_ms().unwrap_or(now));
+        (targets, engines, loaded_board, ledger, clock, now)
     };
+    let board = prefetched_missions
+        .or(loaded_board.as_ref())
+        .unwrap_or(&Value::Null);
     let host = crate::config::terminal_host()?;
     let panes = capture_panes_with_engines(&host, targets, &engines);
-    let mut listed = items(&panes, &board, now);
+    let mut listed = items(&panes, board, now);
     let (mode, _) = crate::resolve::Mode::from_env();
     for item in &mut listed {
         if let Some(session) = item["session_id"].as_str().map(str::to_string) {

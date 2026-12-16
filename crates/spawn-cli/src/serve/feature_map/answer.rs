@@ -11,7 +11,7 @@ use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, param
 use super::ControlPlaneFallback;
 use super::chain_proof::{
     SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth, merge_single_truth_into_graph,
-    mission_release_evidence, verify_mission_tasks_crypto,
+    mission_release_evidence, trust_policy_digest, verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
 use super::model::{Native, Spec};
@@ -125,11 +125,30 @@ pub(crate) fn read_map(
         .ok()
         .filter(|dir| dir.join(spawn_cas::CAS_MARKER).is_file());
     let now = now_ms();
+    let trust_digest = trust.as_ref().map(trust_policy_digest);
+    let all_mission_ids: Vec<i64> = siblings
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let prefetched_probes = (!all_mission_ids.is_empty())
+        .then(|| store.feature_runtime_probes_get(&all_mission_ids).ok())
+        .flatten();
+    let prefetched_source_reds = (!sources.is_empty())
+        .then(|| store.feature_source_reds(&sources).ok())
+        .flatten();
     let verify_env = VerifyEnv {
         cas_dir: cas_dir.as_deref(),
         trust: trust.as_ref(),
+        trust_digest: trust_digest.as_deref(),
         config_error: trust_err.as_deref(),
         clock: VerifyClock::from_env(now),
+        prefetched_probes: prefetched_probes
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        prefetched_source_reds: prefetched_source_reds.as_ref(),
     };
     let single_truth: BTreeMap<i64, SingleTruthContext> = missions
         .iter()

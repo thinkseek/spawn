@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Inputs, int, str_or, text};
+use super::{int, str_or, text};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -62,14 +62,6 @@ pub(in crate::serve) struct HomeUpgrade {
     pub(in crate::serve) server_build_sha: Option<String>,
     pub(in crate::serve) nodes: Vec<NodeBuild>,
     pub(in crate::serve) last: Option<UpgradeLifecycle>,
-}
-
-pub(super) fn from_inputs(inputs: &Inputs, nodes: Option<&Value>) -> HomeUpgrade {
-    upgrade(
-        inputs.server_build_sha.as_deref(),
-        nodes,
-        inputs.upgrade_state.as_ref(),
-    )
 }
 
 fn non_empty_text(value: &Value, key: &str) -> Option<String> {

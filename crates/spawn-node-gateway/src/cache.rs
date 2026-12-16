@@ -1,7 +1,7 @@
 //! Bounded in-memory node Ed25519 key cache (`node_id -> (key, boot_id, node_name)`).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use spawn_node_proto::PublicKey;
@@ -31,7 +31,7 @@ struct Entry {
 /// Thread-safe TTL + capacity-bounded node key cache.
 #[derive(Debug)]
 pub struct KeyCache {
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: RwLock<HashMap<String, Entry>>,
     ttl: Duration,
     cap: usize,
 }
@@ -46,45 +46,87 @@ impl KeyCache {
     /// Creates an empty key cache with entry lifetime `ttl` and capacity `cap`.
     pub fn new(ttl: Duration, cap: usize) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: RwLock::new(HashMap::new()),
             ttl,
             cap: cap.max(1),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<String, Entry>> {
         self.entries
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<String, Entry>> {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn evict_if_expired(&self, node_id: &str) {
+        let mut entries = self.write();
+        if entries
+            .get(node_id)
+            .is_some_and(|e| e.at.elapsed() >= self.ttl)
+        {
+            entries.remove(node_id);
+        }
+    }
+
+    /// Returns true iff `node_id` holds an unexpired entry matching `boot_id` without cloning.
+    pub fn is_authorized(&self, node_id: &str, boot_id: &str) -> bool {
+        let expired = {
+            let entries = self.read();
+            match entries.get(node_id) {
+                Some(entry) if entry.at.elapsed() < self.ttl => {
+                    return entry.cached.boot_id == boot_id;
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if expired {
+            self.evict_if_expired(node_id);
+        }
+        false
     }
 
     /// Returns the unexpired cached key for `node_id`, evicting expired entries.
     pub fn get(&self, node_id: &str) -> Option<CachedKey> {
-        let mut entries = self.lock();
-        match entries.get(node_id) {
-            Some(entry) if entry.at.elapsed() < self.ttl => Some(entry.cached.clone()),
-            Some(_) => {
-                entries.remove(node_id);
-                None
+        let expired = {
+            let entries = self.read();
+            match entries.get(node_id) {
+                Some(entry) if entry.at.elapsed() < self.ttl => {
+                    return Some(entry.cached.clone());
+                }
+                Some(_) => true,
+                None => false,
             }
-            None => None,
+        };
+        if expired {
+            self.evict_if_expired(node_id);
         }
+        None
     }
 
-    /// Runs `op` under the cache lock iff `node_id` holds an unexpired entry matching `boot_id`.
+    /// Runs `op` under a shared read lock iff `node_id` holds an unexpired entry matching `boot_id`.
     pub fn while_authorized(&self, node_id: &str, boot_id: &str, op: impl FnOnce()) -> bool {
-        let mut entries = self.lock();
-        match entries.get(node_id) {
-            Some(entry) if entry.at.elapsed() < self.ttl && entry.cached.boot_id == boot_id => {
-                op();
-                true
+        let expired = {
+            let entries = self.read();
+            match entries.get(node_id) {
+                Some(entry) if entry.at.elapsed() < self.ttl && entry.cached.boot_id == boot_id => {
+                    op();
+                    return true;
+                }
+                Some(entry) if entry.at.elapsed() >= self.ttl => true,
+                _ => false,
             }
-            Some(entry) if entry.at.elapsed() >= self.ttl => {
-                entries.remove(node_id);
-                false
-            }
-            _ => false,
+        };
+        if expired {
+            self.evict_if_expired(node_id);
         }
+        false
     }
 
     /// Inserts or updates a verified key for `(node_id, boot_id)`.
@@ -100,7 +142,7 @@ impl KeyCache {
         boot_id: &str,
         node_name: Option<String>,
     ) -> Vec<String> {
-        let mut entries = self.lock();
+        let mut entries = self.write();
         let preserved_name = node_name.or_else(|| {
             entries
                 .get(node_id)
@@ -146,7 +188,7 @@ impl KeyCache {
 
     /// Refreshes `key` and timestamp iff `node_id` is present, unexpired, and matches `boot_id`.
     pub fn refresh_if_present(&self, node_id: &str, key: PublicKey, boot_id: &str) -> bool {
-        let mut entries = self.lock();
+        let mut entries = self.write();
         let Some(entry) = entries.get_mut(node_id) else {
             return false;
         };
@@ -164,12 +206,12 @@ impl KeyCache {
 
     /// Removes any cached key for `node_id`.
     pub fn evict(&self, node_id: &str) {
-        self.lock().remove(node_id);
+        self.write().remove(node_id);
     }
 
     /// Removes `node_id` and every entry bound to `node_name`, returning all evicted IDs.
     pub fn evict_by_id_or_name(&self, node_id: &str, node_name: Option<&str>) -> Vec<String> {
-        let mut entries = self.lock();
+        let mut entries = self.write();
         let mut evicted_ids = Vec::new();
         entries.retain(|id, entry| {
             let drop_it = id == node_id
@@ -184,7 +226,7 @@ impl KeyCache {
 
     /// Number of entries currently stored.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.read().len()
     }
 
     /// True when the cache has no entries.

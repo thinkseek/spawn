@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use spawn_host::systemd::{Notice, Notify};
+pub(super) use spawn_host::reload::Outcome;
+use spawn_host::systemd::Notify;
 
 use super::Slots;
 use super::stream::{SSE_SLOTS, STREAMS_PER_PEER};
@@ -115,48 +116,6 @@ impl Immutable {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Outcome {
-    Reloaded {
-        generation: u64,
-        keys: Vec<&'static str>,
-    },
-    Refused {
-        keys: Vec<&'static str>,
-    },
-    Failed {
-        reason: String,
-    },
-}
-
-impl Outcome {
-    pub(super) fn line(&self) -> String {
-        match self {
-            Self::Reloaded { generation, keys } => {
-                format!(
-                    "config.reloaded generation={generation} keys={}",
-                    names(keys)
-                )
-            }
-            Self::Refused { keys } => format!(
-                "config.reload_refused keys={} (a restart changes them; the settings in force stay)",
-                names(keys)
-            ),
-            Self::Failed { reason } => {
-                format!("config.reload_failed: {reason} (the settings in force stay)")
-            }
-        }
-    }
-}
-
-fn names(keys: &[&str]) -> String {
-    if keys.is_empty() {
-        "none".to_string()
-    } else {
-        keys.join(",")
-    }
-}
-
 pub(super) struct Reloader {
     file: Option<PathBuf>,
     immutable: Immutable,
@@ -218,17 +177,11 @@ impl Reloader {
     }
 
     pub(super) fn hangup(&mut self, who: &str, notify: &Notify, environment: Lookup<'_>) {
-        notify.tell(Notice::Reloading);
-        let line = self.reload(environment).line();
-        eprintln!("{who}: {line}");
-        notify.tell(Notice::Ready(&line));
+        spawn_host::reload::notify_reload(who, notify, || self.reload(environment));
     }
 
     fn read(&self) -> Result<BTreeMap<String, String>, String> {
-        let Some(path) = &self.file else {
-            return Err("SPAWN_RELOAD_FILE is not set: there is no file to read again".to_string());
-        };
-        spawn_host::env_file::read(path).map_err(|rule| format!("SPAWN_RELOAD_FILE {rule}"))
+        spawn_host::reload::read_file(self.file.as_deref())
     }
 }
 
