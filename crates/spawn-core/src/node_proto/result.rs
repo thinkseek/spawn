@@ -171,6 +171,14 @@ impl AgentHandoff {
 /// The largest report an agent returns: 64 KiB.
 pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
 
+/// `spawn-node agent-wrap`'s `WrapFailedExit` status code.
+pub const WRAP_FAILED_EXIT: i64 = 125;
+
+/// Elapsed runtime floor (seconds) above which `exit_code = 125` with
+/// `wrapper_error = "sandbox_failed"` indicates a post-run `agent-wrap`
+/// hand-back failure rather than a sandbox startup failure.
+pub const POST_RUN_HANDBACK_MIN_SECONDS: u64 = 60;
+
 /// Upper bound on reported `tmpfs_peak_mb` (16 TiB in MiB; strictly below
 pub const MAX_TMPFS_MB: u64 = 16 * 1024 * 1024;
 
@@ -341,6 +349,23 @@ impl ResultMeta {
             return Err(Error::Body("tmpfs_peak_mb"));
         }
         self.outcome().map(|_| ())
+    }
+
+    /// True when `wrapper_error = "sandbox_failed"` happened after the agent
+    /// already ran inside the sandbox (either `agent-wrap` exited 125 during
+    /// post-run hand-back after running >= [`POST_RUN_HANDBACK_MIN_SECONDS`],
+    /// or the engine exited 0 and post-run result/usage settlement failed).
+    /// These are not host sandbox-startup failures and should not strike the
+    /// compute node.
+    pub fn is_post_run_handback_failure(&self) -> bool {
+        matches!(
+            self.wrapper_error
+                .as_deref()
+                .map(WrapperErrorKind::classify),
+            Some(WrapperErrorKind::SandboxFailed {})
+        ) && (self.exit_code == Some(0)
+            || (self.exit_code == Some(WRAP_FAILED_EXIT)
+                && self.seconds >= POST_RUN_HANDBACK_MIN_SECONDS))
     }
 
     /// The length of the bundle that follows the log: an agent's return's,

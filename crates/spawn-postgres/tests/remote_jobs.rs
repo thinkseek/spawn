@@ -835,3 +835,39 @@ fn reboot_surviving_result_pending_completes_after_new_boot_id() {
     assert!(gw_result(&store, &node, "job-reboot-pend", 1, &res));
     assert_state(&store, "job-reboot-pend", RemoteJobState::Completed);
 }
+
+#[test]
+fn remote_placement_revise_without_prior_remote_job_is_eligible_for_redispatch() {
+    let (store, _schema, mut client) = rj_fixture("rj_revise_remote_placement");
+    let mission = store
+        .mission_add(
+            "remote placement revise test",
+            &json!(["https://example.invalid/repo.git"]),
+            "human",
+        )
+        .unwrap();
+    client
+        .execute(
+            "update mission_missions set objectives = '{\"placement\":\"remote\"}'::jsonb where id = $1",
+            &[&mission],
+        )
+        .unwrap();
+    let task = store
+        .task_assign(mission, "ephemeral", "w_910", "fix conflict", "default")
+        .unwrap();
+    client
+        .execute(
+            "update mission_tasks set state = 'revise', revisions = 1, placement = 'remote', engine = 'claude', model_label = 'claude-sonnet' where id = $1",
+            &[&task],
+        )
+        .unwrap();
+    let facts = store.task_remote_facts(task).unwrap().expect("task facts");
+    assert_eq!(facts["placement"], json!("remote"));
+    assert!(facts["remote_job"].is_null());
+
+    let waiting = store.remote_agent_revisions_waiting().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].task_id, task);
+    assert_eq!(waiting[0].engine.as_deref(), Some("claude"));
+    assert_eq!(waiting[0].model.as_deref(), Some("claude-sonnet"));
+}

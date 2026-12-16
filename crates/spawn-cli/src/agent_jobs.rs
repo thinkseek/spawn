@@ -42,6 +42,7 @@ const MAX_TIMEOUT: Duration = Duration::from_hours(24);
 pub(crate) const MAX_PROMPT_BYTES: usize = 6 * 1024;
 pub(crate) const MAX_AUTO_REMOTE_REVISIONS: i32 = 6;
 pub(crate) const MAX_REVISIONS_ENV: &str = "SPAWN_REMOTE_AGENT_MAX_REVISIONS";
+pub(crate) const DEFAULT_AGENT_MAX_ATTEMPTS: i32 = 3;
 pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
 
 pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this workspace (every \
@@ -54,7 +55,7 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      you may change), invariants and acceptance are the task. The records it names are in \
      `.spawn/context/records/`, your earlier sealed handoffs in `.spawn/context/memory.json` when \
      present. When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
-     once: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
+     afresh for each delivery: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
      {\"type\": \"blocked\", \"on\": [<blocker>, ...]} / {\"type\": \"failed\", \"failure\": \
      {\"type\": \"infeasible\", \"why\": \"...\"}}), \"summary\": \"...\", \"facts\": \
      [{\"claim\": \"...\", \"evidence\": {\"type\": \"blob\", \"path\": \"<file>\"} | \
@@ -413,7 +414,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
         requires: BTreeMap::new(),
         cost,
         base_commit: Some(job.base.to_string()),
-        max_attempts: None,
+        max_attempts: Some(DEFAULT_AGENT_MAX_ATTEMPTS),
         queue_wait_ms: None,
         attended_on: remote.attended_on.clone(),
         required_labels: job.required_labels.to_vec(),
@@ -1018,6 +1019,16 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
                 AUTH_REVOKED,
                 "the engine's account authorization was revoked (auth_revoked)",
             ),
+            WrapperErrorKind::SandboxFailed {} if meta.is_post_run_handback_failure() => {
+                Failure::requeue(
+                    "agent_handback_failed",
+                    format!(
+                        "the agent ran for {}s and its wrapper failed hand-back (exit {:?}, \
+                         sandbox_failed): check `.spawn/context/` or bundle size limits",
+                        meta.seconds, meta.exit_code
+                    ),
+                )
+            }
             _ => Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}")),
         },
         Ok(outcome @ (RunOutcome::Signalled(_) | RunOutcome::Exited { .. })) => {
@@ -1025,10 +1036,14 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
                 Some(returned) => {
                     let zero_work = returned.head == returned.base && returned.bundle_bytes == 0;
                     match outcome {
-                        RunOutcome::Exited { code, .. } if code != 0 && zero_work => Failure::node(
-                            "agent_failed_no_work",
-                            format!("the agent exited with code {code} and produced no commits"),
-                        ),
+                        RunOutcome::Exited { code, .. } if code != 0 && zero_work => {
+                            Failure::requeue(
+                                "agent_failed_no_work",
+                                format!(
+                                    "the agent exited with code {code} and produced no commits"
+                                ),
+                            )
+                        }
                         RunOutcome::Signalled(sig) if zero_work => Failure::node(
                             "agent_failed_no_work",
                             format!("the agent died of signal {sig:?} and produced no commits"),
@@ -2568,6 +2583,25 @@ fn fault(
     job: &RemoteAgentCompleted,
     failure: Failure,
 ) -> Collected {
+    fault_with_alert(store, results, job, failure, true)
+}
+
+fn fault_quiet(
+    store: &PostgresStore,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    failure: Failure,
+) -> Collected {
+    fault_with_alert(store, results, job, failure, false)
+}
+
+fn fault_with_alert(
+    store: &PostgresStore,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    failure: Failure,
+    emit_alert: bool,
+) -> Collected {
     match store.remote_job_fault(
         &job.job_id,
         job.lease_epoch,
@@ -2578,7 +2612,7 @@ fn fault(
         Ok(outcome) => {
             results.remove(&job.job_id, job.lease_epoch);
             let next = outcome.next();
-            if next == Some(FaultNext::DeadLetter) {
+            if emit_alert && next == Some(FaultNext::DeadLetter) {
                 alert_dead_letter(store, &job.job_id, job.task_id, &failure.reason);
             }
             Collected::Faulted { failure, next }

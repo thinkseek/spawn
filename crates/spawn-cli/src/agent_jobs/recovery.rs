@@ -17,7 +17,7 @@ use spawn_core::task_recovery::{
 use spawn_postgres::{FaultNext, PostgresStore, RemoteAgentCompleted, RoutedTask};
 
 use super::{
-    Collected, Dest, DispatchMode, Failure, Remote, alert_dead_letter, dispatch, fault,
+    Collected, Dest, DispatchMode, Failure, Remote, alert_dead_letter, dispatch, fault_quiet,
     fire_alert_once,
 };
 use crate::integrate::AgentResults;
@@ -241,17 +241,21 @@ fn handle_exit_no_commits(
     exit_code: Option<i32>,
     max_retries: u32,
 ) -> Collected {
-    let outcome = fault(ctx.store, ctx.results, ctx.job, failure);
+    let outcome = fault_quiet(ctx.store, ctx.results, ctx.job, failure);
     if let Collected::Faulted {
         next: Some(FaultNext::DeadLetter),
         ref failure,
     } = outcome
     {
         let state = load_task_state(ctx.store, ctx.task);
-        if !matches!(
+        if matches!(
             state.phase,
             RecoveryPhase::StoppedByControl { .. } | RecoveryPhase::NeedsVerification { .. }
         ) {
+            if matches!(state.phase, RecoveryPhase::NeedsVerification { .. }) {
+                alert_dead_letter(ctx.store, &ctx.job.job_id, Some(ctx.task), &failure.reason);
+            }
+        } else {
             let req = ScheduleReq {
                 preset_id: None,
                 quota_pool: None,
@@ -261,7 +265,7 @@ fn handle_exit_no_commits(
                 recheck_at_ms: None,
                 max_retries,
             };
-            let _ = schedule_or_escalate(
+            if schedule_or_escalate(
                 ctx.store,
                 ctx.task,
                 &ctx.job.job_id,
@@ -269,7 +273,9 @@ fn handle_exit_no_commits(
                 &state,
                 &req,
                 ctx.now_ms,
-            );
+            ) {
+                alert_dead_letter(ctx.store, &ctx.job.job_id, Some(ctx.task), &failure.reason);
+            }
         }
     }
     outcome

@@ -17,7 +17,9 @@ use spawn_postgres::{HeldContract, PostgresStore, TaskMerge};
 
 use super::context_pack::ContextPack;
 use super::prompts::{CONTEXT_DIR, HANDOFF, one_line};
-use super::seal::{D6Tree, SealRefusal, Sealing, Violation, added, check, parse_draft, seal};
+use super::seal::{
+    D6Tree, SealRefusal, Sealing, Violation, added, check, parse_draft_for_seal, seal,
+};
 use super::state::{NOT_READY_FREE, TaskRow, Waits, Work, not_ready_streak_diagnostic};
 use super::unfinished;
 use super::{Mounts, REPORT};
@@ -497,7 +499,7 @@ fn decide_handoff(
     workspace: &Path,
     bytes: &[u8],
 ) -> Result<Decided, String> {
-    let draft = match parse_draft(bytes) {
+    let draft = match parse_draft_for_seal(bytes) {
         Ok(d) => d,
         Err(r) => return Ok(Decided::Refused(NotTaken::Seal(r))),
     };

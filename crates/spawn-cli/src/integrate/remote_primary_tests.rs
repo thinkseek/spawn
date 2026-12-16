@@ -13,6 +13,7 @@ use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState};
 use super::Integrator;
 use super::remote::tests::{self as fixtures, Ledger, Scratch};
 use super::remote::{self, Primary, PrimaryOutcome, PrimaryRequest, PrimarySettings};
+use crate::gate::GateFailure;
 
 const BOOT: &str = "00000000000000018796a5b4c3d2e1f0";
 const ADMIN_TOKEN: &str = "admin-bridge-test-token-0123456789";
@@ -437,10 +438,10 @@ const FAULT_ROWS: &[FaultRow] = &[
             r#"{"v":1,"host_fault":true,"scenario":"check-a.sh","on":"base","runs":"2","reason":"r"}"#,
         ),
         1,
-        FL,
+        Q,
     ),
     FaultRow::new("aborted", Some(2), None, 1, Q),
-    FaultRow::new("aborted", Some(3), None, 1, FL),
+    FaultRow::new("aborted", Some(3), None, 1, Q),
     FaultRow::new("base_disagrees", Some(4), None, 1, Q).stdout(
         "| check-x.sh exited 1, then 0 on the base: a harness error, not a verdict; \
          the gate aborts\n| stage gate aborted 12ms base: check-x.sh again \
@@ -456,8 +457,8 @@ const FAULT_ROWS: &[FaultRow] = &[
         1,
         Q,
     ),
-    FaultRow::new("aborted", Some(5), None, 1, FL),
-    FaultRow::new("aborted", Some(6), None, 1, FL),
+    FaultRow::new("aborted", Some(5), None, 1, Q),
+    FaultRow::new("aborted", Some(6), None, 1, Q),
     FaultRow::new("wrapper_error", None, None, 1, Q).tweak(Tweak::WrapperErr("digest_mismatch")),
     FaultRow::new("signal", None, None, 1, Q).tweak(Tweak::Signal(9)),
     FaultRow::new("signal", Some(137), None, 1, Q),
@@ -1105,4 +1106,109 @@ fn host_fault_under_remote_required_retains_bounded_redacted_log_tail() {
         assert!(!log.contains("sk-ant-api03-"), "on={on}: {log}");
         assert!(gated["reason"].as_str().unwrap().contains("host_fault"));
     }
+}
+
+#[test]
+fn base_host_fault_and_exit_3_retry_peer_and_poison_refunds_strikes() {
+    // 1. Single-node exit 6 (on="base", 056.sh) and single-node exit 3 retry on peer node and succeed.
+    for (tag, first_exit, first_fact) in [
+        (
+            "base_hf_retry",
+            Some(6),
+            Some(
+                r#"{"v":1,"host_fault":true,"scenario":"056.sh","on":"base","runs":"2","reason":"056.sh exited 2 on the base"}"#,
+            ),
+        ),
+        ("exit3_retry", Some(3), None),
+    ] {
+        let mut world = Fixture::new(tag, true, Duration::from_secs(5));
+        world.primary.settings.fallback = remote::Fallback::RemoteRequired;
+        let (_, results) = shared_paths(&world.primary.settings);
+        let mut sick = world.node("n199");
+        let mut healthy = world.node("n252");
+        let res1 = results.clone();
+        let t1 = std::thread::spawn(move || {
+            let grant = sick.lease(Duration::from_secs(5)).expect("sick lease");
+            sick.finish(&res1, &grant, first_exit, first_fact, "bad host\n", |_| {});
+            grant["job_id"].as_str().unwrap().to_string()
+        });
+        let res2 = results.clone();
+        let t2 = std::thread::spawn(move || {
+            let grant = healthy
+                .lease(Duration::from_secs(10))
+                .expect("healthy peer lease after requeue");
+            let v = verdict_for("accepted", &grant);
+            healthy.finish(&res2, &grant, Some(0), Some(&v), "ok\n", |_| {});
+        });
+        let outcome = world
+            .primary
+            .judge(&world.ledger.store, &world.request(), &|| false);
+        let job_id = t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(
+            matches!(outcome, PrimaryOutcome::Believed(ref b) if b.verdict.accepted),
+            "{tag}: expected Believed(accepted), got {outcome:?}"
+        );
+        let row = world.ledger.store.remote_job(&job_id).unwrap().unwrap();
+        assert_eq!(row.state(), RemoteJobState::Completed, "{tag}");
+        assert_eq!(world.ledger.strikes("n199"), (1, false), "{tag}");
+        assert_eq!(world.ledger.strikes("n252"), (0, false), "{tag}");
+    }
+
+    // 2. Shared base host_fault across two nodes triggers poison-pill strike refund
+    //    and preserves structured HostFault under RemoteRequired.
+    let mut world = Fixture::new("base_hf_poison", true, Duration::from_secs(5));
+    world.primary.settings.fallback = remote::Fallback::RemoteRequired;
+    let (_, results) = shared_paths(&world.primary.settings);
+    let n1 = world.node("n199");
+    let n2 = world.node("n252");
+    let run_fault = |mut node: NodeSim, res: PathBuf| {
+        std::thread::spawn(move || {
+            let grant = node.lease(Duration::from_secs(10)).expect("lease");
+            let given = granted_inputs(&grant);
+            let verdict = json!({
+                "v": 1,
+                "host_fault": true,
+                "scenario": "056.sh",
+                "on": "base",
+                "runs": "2",
+                "reason": "056.sh exited 2 on the base",
+                "base": given["base"],
+                "candidate": given["candidate"],
+            })
+            .to_string();
+            node.finish(
+                &res,
+                &grant,
+                Some(6),
+                Some(&verdict),
+                "056.sh base harness fault\n",
+                |_| {},
+            );
+            grant["job_id"].as_str().unwrap().to_string()
+        })
+    };
+    let h1 = run_fault(n1, results.clone());
+    let h2 = run_fault(n2, results);
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| false);
+    let job_id = h1.join().unwrap();
+    let job_id2 = h2.join().unwrap();
+    assert_eq!(job_id, job_id2);
+    assert_eq!(world.ledger.strikes("n199"), (0, false));
+    assert_eq!(world.ledger.strikes("n252"), (0, false));
+    let PrimaryOutcome::Unjudged(u) = outcome else {
+        panic!("expected Unjudged preserving HostFault, got {outcome:?}");
+    };
+    assert!(
+        matches!(
+            u.failure,
+            Some(GateFailure::HostFault { ref scenario, ref on, .. })
+                if scenario == "056.sh" && on == "base"
+        ),
+        "expected structured HostFault(056.sh, base), got {:?}",
+        u.failure
+    );
+    assert!(u.log.contains("056.sh base harness fault"), "{}", u.log);
 }

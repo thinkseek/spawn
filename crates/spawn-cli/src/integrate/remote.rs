@@ -60,6 +60,7 @@ pub(super) const RESULTS_ENV: &str = "SPAWN_NODE_RESULTS";
 pub(super) const ADMIN_URL_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_URL";
 pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE";
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
+pub(super) const DEFAULT_GATE_MAX_ATTEMPTS: i32 = 3;
 pub(super) const GATE_TMPFS_MB: i64 = 81_920;
 pub(super) const ADAPTIVE_TMPFS_FLOOR_MB: i64 = 24_576;
 pub(super) const ADAPTIVE_TMPFS_DEFAULT_MB: i64 = GATE_TMPFS_MB;
@@ -3097,7 +3098,7 @@ impl GateJob {
                 ("tmpfs_mb".to_string(), tmpfs_mb),
             ]),
             base_commit: self.inputs["base"].as_str().map(str::to_string),
-            max_attempts: None,
+            max_attempts: Some(DEFAULT_GATE_MAX_ATTEMPTS),
             queue_wait_ms: None,
             attended_on: None,
             required_labels: self.required_labels.clone(),
@@ -3600,7 +3601,7 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
         (GateFailure::HostFault { on, scenario, .. }, _) => Judged::fault(
             "host_fault",
             true,
-            if on == "sandbox" || on == "test server" {
+            if on == "sandbox" || on == "test server" || on == "base" {
                 FaultNext::Queued
             } else {
                 FaultNext::FallbackLocal
@@ -3628,13 +3629,13 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
         (_, Some(3)) => Judged::fault(
             "aborted",
             true,
-            FaultNext::FallbackLocal,
+            FaultNext::Queued,
             "the node's gate refused its setup (exit 3)",
         ),
         (_, Some(gate::NO_ROOM_EXIT | gate::HOST_FAULT_EXIT)) => Judged::fault(
             "aborted",
             true,
-            FaultNext::FallbackLocal,
+            FaultNext::Queued,
             format!("the node's gate exited {} with no fact", code.unwrap_or(-1)),
         ),
         (_, Some(code)) if code >= 128 => Judged::fault(
@@ -4044,14 +4045,19 @@ fn inputs_verified(meta: &ResultMeta, given: &Value) -> bool {
 }
 
 fn of_the_base(failure: &GateFailure) -> bool {
-    matches!(failure, GateFailure::MainRed { .. })
-        || matches!(failure, GateFailure::HostFault { on, .. } if on == "candidate and base")
+    matches!(
+        failure,
+        GateFailure::MainRed { .. } | GateFailure::ValidatorDefect { .. }
+    ) || matches!(
+        failure,
+        GateFailure::HostFault { on, .. } if on == "base" || on == "candidate and base"
+    )
 }
 
 #[derive(Debug)]
 pub(super) enum Settled {
     Believed(PrimaryOutcome),
-    Requeued,
+    Requeued { why: String, log: String },
     Local { why: String, log: String },
     Stopped,
 }
@@ -4515,6 +4521,19 @@ impl Primary {
         self.settings.fallback.apply(outcome)
     }
 
+    fn with_last_fault(base_why: String, last_fault: Option<(String, String)>) -> PrimaryOutcome {
+        match last_fault {
+            Some((prev_why, prev_log)) => PrimaryOutcome::Local {
+                why: format!("{base_why}; last fault: {prev_why}"),
+                log: prev_log,
+            },
+            None => PrimaryOutcome::Local {
+                why: base_why,
+                log: String::new(),
+            },
+        }
+    }
+
     pub(super) fn follow(
         &self,
         store: &PostgresStore,
@@ -4536,6 +4555,7 @@ impl Primary {
         let mut deadline = since + queue_wait + limit;
         let mut leased: Option<i64> = None;
         let mut failures = 0u32;
+        let mut last_fault: Option<(String, String)> = None;
         loop {
             if stopped() {
                 Self::abandon(store, job_id);
@@ -4543,10 +4563,10 @@ impl Primary {
             }
             if Instant::now() >= deadline {
                 Self::abandon(store, job_id);
-                return PrimaryOutcome::Local {
-                    why: format!("no node's result for {job_id} within {} s", limit.as_secs()),
-                    log: String::new(),
-                };
+                return Self::with_last_fault(
+                    format!("no node's result for {job_id} within {} s", limit.as_secs()),
+                    last_fault,
+                );
             }
             let looked = store.remote_job(job_id).se().and_then(|opt| {
                 opt.map(|row| look(store, &row, since, queue_wait).map(|l| (l, row)))
@@ -4558,20 +4578,20 @@ impl Primary {
                     v
                 }
                 Ok(None) => {
-                    return PrimaryOutcome::Local {
-                        why: format!("{job_id} is gone from the ledger"),
-                        log: String::new(),
-                    };
+                    return Self::with_last_fault(
+                        format!("{job_id} is gone from the ledger"),
+                        last_fault,
+                    );
                 }
                 Err(e) => {
                     failures += 1;
                     eprintln!("integrate: {whose}'s node gate {job_id}: {e}");
                     if failures >= PRIMARY_READ_FAILURES {
                         Self::abandon(store, job_id);
-                        return PrimaryOutcome::Local {
-                            why: format!("the ledger cannot be read: {e}"),
-                            log: String::new(),
-                        };
+                        return Self::with_last_fault(
+                            format!("the ledger cannot be read: {e}"),
+                            last_fault,
+                        );
                     }
                     std::thread::sleep(self.settings.every);
                     continue;
@@ -4595,17 +4615,18 @@ impl Primary {
                     since = Instant::now();
                 }
                 Look::TakenLocal => {
-                    return PrimaryOutcome::Local {
-                        why: format!(
+                    return Self::with_last_fault(
+                        format!(
                             "no node leased {job_id} within {} s: taken back (fallback_local)",
                             queue_wait.as_secs()
                         ),
-                        log: String::new(),
-                    };
+                        last_fault,
+                    );
                 }
                 Look::Completed => match self.completed(&ctx, &row, deadline) {
                     Settled::Believed(outcome) => return outcome,
-                    Settled::Requeued => {
+                    Settled::Requeued { why, log } => {
+                        last_fault = Some((why, log));
                         since = Instant::now();
                         deadline = since + queue_wait + limit;
                     }
@@ -4616,10 +4637,7 @@ impl Primary {
                     }
                 },
                 Look::Ended(state) => {
-                    return PrimaryOutcome::Local {
-                        why: format!("{job_id} ended {state:?}"),
-                        log: String::new(),
-                    };
+                    return Self::with_last_fault(format!("{job_id} ended {state:?}"), last_fault);
                 }
             }
         }
@@ -4780,6 +4798,11 @@ impl Primary {
             Ok(_) => {}
             Err(e) => eprintln!("integrate: {}'s node gate {job_id}: {e}", ctx.whose),
         }
+        let log = redacted_log_tail(&stored.log);
+        let why = format!(
+            "node {node} gave no verdict to believe on {job_id}: {} ({})",
+            judged.evidence, judged.reason
+        );
         if matches!(
             settled,
             Ok(Settlement::Fault(FaultOutcome::Applied {
@@ -4787,13 +4810,8 @@ impl Primary {
                 ..
             }))
         ) {
-            return Settled::Requeued;
+            return Settled::Requeued { why, log };
         }
-        let log = redacted_log_tail(&stored.log);
-        let why = format!(
-            "node {node} gave no verdict to believe on {job_id}: {} ({})",
-            judged.evidence, judged.reason
-        );
         if self.settings.fallback != Fallback::RemoteRequired
             || !inputs_verified(&stored.meta, ctx.given)
         {
@@ -5120,7 +5138,7 @@ pub(super) mod tests {
                 None,
                 "",
                 "no bwrap\n",
-                ("aborted", true, Some(FaultNext::FallbackLocal)),
+                ("aborted", true, Some(FaultNext::Queued)),
             ),
             (
                 Some(4),
@@ -5538,15 +5556,12 @@ pub(super) mod tests {
 
         let room = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
         let (judged, outcome) = run_on(&ledger, &results.0, &node, &room, Some(5), None);
-        assert_eq!(
-            row(&judged),
-            ("aborted", true, Some(FaultNext::FallbackLocal))
-        );
+        assert_eq!(row(&judged), ("aborted", true, Some(FaultNext::Queued)));
         assert!(matches!(judged.failure, Some(GateFailure::Aborted { .. })));
         assert_eq!(outcome.unwrap().strike(), FaultStrike::new(1));
         assert_eq!(
             ledger.store.remote_job(&room).unwrap().unwrap().state(),
-            RemoteJobState::FallbackLocal
+            RemoteJobState::Queued
         );
 
         let two = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
@@ -5562,7 +5577,7 @@ pub(super) mod tests {
         assert_eq!(
             outcome.unwrap(),
             FaultOutcome::Applied {
-                next: FaultNext::FallbackLocal,
+                next: FaultNext::Queued,
                 poison: false,
                 strike: FaultStrike::new(3),
             }

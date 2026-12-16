@@ -1990,7 +1990,11 @@ fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
     println!("integrate: task {task}: not judged (remote_required): {why}");
     RemoteJudged {
         judged: Err(match failure {
-            Some(red @ GateFailure::MainRed { .. }) => red,
+            Some(
+                f @ (GateFailure::MainRed { .. }
+                | GateFailure::ValidatorDefect { .. }
+                | GateFailure::HostFault { .. }),
+            ) => f,
             _ => remote::remote_required_with_log(&why, log),
         }),
         given,
@@ -5177,16 +5181,19 @@ impl Judge {
                 "integrate: task {}: main into its workspace: {merge:?}",
                 req.task.id
             );
-            let is_remote = req
+            let is_remote = matches!(
+                &self.remote,
+                remote::Route::Nodes(p) if p.settings.fallback == remote::Fallback::RemoteRequired
+            ) || req
                 .store
                 .task_remote_facts(req.task.id)
                 .se()?
-                .and_then(|f| {
+                .is_some_and(|f| {
                     f.get("remote_job")
                         .and_then(Value::as_str)
-                        .map(|s| !s.is_empty())
-                })
-                .unwrap_or(false);
+                        .is_some_and(|s| !s.is_empty())
+                        || f.get("placement").and_then(Value::as_str) == Some("remote")
+                });
             let note = if is_remote {
                 main_merge::conflict_note_remote(req.main, &merge)
             } else {

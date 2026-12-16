@@ -246,6 +246,11 @@ pub fn classify_remote_fault(
             WrapperErrorKind::AuthFailure {} => Some(RemoteFaultKind::AuthFailure {
                 auth_cause: auth_cause_from_env(env_get("auth_cause")),
             }),
+            WrapperErrorKind::SandboxFailed {} if meta.is_post_run_handback_failure() => {
+                Some(RemoteFaultKind::ExitNoCommits {
+                    exit_code: meta.exit_code.and_then(|c| i32::try_from(c).ok()),
+                })
+            }
             _ => None,
         },
         RunOutcome::TimedOut => {
