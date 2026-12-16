@@ -315,4 +315,39 @@ expect "rm_tree leaves symlink targets untouched" \
         [ "$(stat -c %a "$mw/victimdir/victim")" = 444 ] && echo yes || echo no)" 'yes'
 expect "rm_tree never chmods regular files (hardlinked 0444 inode keeps its mode)" \
     "$(stat -c %a "$mw/victimdir/victim")" '444'
+sed -n '/^target_cache_helper() {/,/^}/p' "$gate" >"$work/tc-helper.sh"
+# shellcheck source=/dev/null
+. "$work/tc-helper.sh"
+target_cache_helper
+hb=$work/harvest-build
+mkdir -p "$hb/target/debug/deps" "$hb/target/debug/.fingerprint/ring-0123456789abcdef" \
+    "$hb/target/debug/build/ring-0123456789abcdef"
+printf '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n' >"$hb/Cargo.toml"
+printf 'version = 3\n\n[[package]]\nname = "t"\nversion = "0.1.0"\n' >"$hb/Cargo.lock"
+printf ring >"$hb/target/debug/deps/libring-0123456789abcdef.rlib"
+printf fp >"$hb/target/debug/.fingerprint/ring-0123456789abcdef/invoked.timestamp"
+printf ts >"$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp"
+chmod 644 "$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp"
+hb_seed=$work/harvest-build-seed
+hb_out=$(python3 -I "$work/target-cache.py" harvest "$hb/target" "$hb" "$hb_seed" 2>&1)
+expect "cmd_harvest succeeds on baseline with debug/build" "$hb_out" "hardlinks="
+hb_orig=$hb/target/debug/build/ring-0123456789abcdef/invoked.timestamp
+hb_harv=$hb_seed/target/debug/build/ring-0123456789abcdef/invoked.timestamp
+expect "cmd_harvest keeps baseline and harvested debug/build invoked.timestamp writable and unlinked" \
+    "$(python3 -I -c 'import os, stat, sys
+so, sh = os.lstat(sys.argv[1]), os.lstat(sys.argv[2])
+print(
+    f"orig_w={bool(stat.S_IMODE(so.st_mode) & 0o200)}",
+    f"orig_nlink={so.st_nlink}",
+    f"harv_w={bool(stat.S_IMODE(sh.st_mode) & 0o200)}",
+    f"harv_nlink={sh.st_nlink}",
+)' "$hb_orig" "$hb_harv")" \
+    "orig_w=True orig_nlink=1 harv_w=True harv_nlink=1"
+hb_seeded=$work/harvest-build-seeded
+hb_seed_out=$(python3 -I "$work/target-cache.py" seed "$hb_seed" "$hb_seeded" "" 2>&1)
+expect "cmd_seed accepts harvested seed with writable debug/build" "$hb_seed_out" "hardlinks="
+expect "cmd_seed keeps seeded debug/build invoked.timestamp writable" \
+    "$(python3 -I -c 'import os, stat, sys; s = os.lstat(sys.argv[1]); print(bool(stat.S_IMODE(s.st_mode) & 0o200), s.st_nlink)' \
+        "$hb_seeded/debug/build/ring-0123456789abcdef/invoked.timestamp")" \
+    "True 1"
 echo "target cache seed: all cases pass"
