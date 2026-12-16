@@ -65,7 +65,8 @@ const { AgentDetail } = await import("../src/components/fleet/AgentDetail.tsx");
 const { MasterDrawer } = await import("../src/components/MasterDrawer.tsx");
 const { AutomationView } = await import("../src/components/automation/AutomationView.tsx");
 const { SettingsView } = await import("../src/components/settings/SettingsView.tsx");
-const { NewChatDialog, ProjectContextBar } = await import("../src/components/WorkspaceChrome.tsx");
+const { ProjectContextBar } = await import("../src/components/WorkspaceChrome.tsx");
+const { NewChatDialog } = await import("../src/components/NewChatDialog.tsx");
 const { SwarmOverview } = await import("../src/components/agents/SwarmOverview.tsx");
 const { CAUSAL_STATUS_WORDS, chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 

@@ -17,7 +17,7 @@
 // This module imports neither React nor the DOM nor @xterm/xterm, so it runs
 // under `node --test`.
 
-import { ATTACH_RESIZE_COLS_MIN, ATTACH_RESIZE_ROWS_MIN, clampAttachGrid } from "../../agentAttach.ts";
+import { ATTACH_RESIZE_COLS_MIN, ATTACH_RESIZE_ROWS_MIN, clampAttachGrid } from "../../terminalGeometry.ts";
 
 /** A cell's text as the terminal buffer reports it; blank cells are `""`. */
 export type TerminalCellReader = (x: number, y: number) => string;

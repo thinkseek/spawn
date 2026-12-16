@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
   ArrowRight,
@@ -15,11 +15,11 @@ import {
   Target,
 } from "lucide-react";
 
-import { peekApi, postMaster } from "../../api";
+import { postMaster } from "../../api";
 import { newKey, textProblem } from "../../input";
 import { masterBody, masterVerdict } from "../../master";
-import { relativeTime } from "../../format";
-import { formatPct, hardwareUrl, normalizeHardware, type HardwareNode } from "../../hardware";
+import { formatPct, relativeTime } from "../../format";
+import type { HardwareNode, HardwareResponse } from "../../hardware";
 import { conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass } from "../../taskRecovery";
 import {
@@ -48,7 +48,8 @@ import {
 import { deriveLinkTone, sanitizeLinkError, SLOW_RTT_MS } from "../../linkHealth";
 import { tr } from "../../i18n";
 import { HomeCard } from "../aui/HomeCard";
-import { Badge, Button } from "../aui/kit";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import {
   BTN_PRIMARY,
@@ -120,6 +121,11 @@ const MetricBar = (p: { label: string; value: string; pct: number | null; fill: 
 
 const compactHeartbeatAge = (ms: number | null, locale: Locale): string =>
   ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, "未上报", "never") : relativeTime(ms, locale);
+
+function HeartbeatAge({ ms, locale }: { ms: number | null; locale: Locale }) {
+  useNow(1_000);
+  return compactHeartbeatAge(ms, locale);
+}
 
 function nodeStateTone(node: HomeNodeSummary) {
   if (node.state === "lost" && nodeAvailability(node).kind === "intermittent") {
@@ -622,9 +628,17 @@ export function ClusterNodesStrip(p: {
 }) {
   const { cluster, onShowHardware } = p;
   const { locale, t } = useLocale();
-  useNow(1_000);
   if (cluster.nodes.length === 0) return null;
-  const cachedHardware = peekApi(hardwareUrl("24h", null), normalizeHardware);
+  const [cachedHardware, setCachedHardware] = useState<HardwareResponse | null>(null);
+  useEffect(() => {
+    let active = true;
+    void import("../../hardware").then(({ peekHardware }) => {
+      if (active) setCachedHardware(peekHardware());
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
   const hwByName = new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e]));
   const liveCount = cluster.nodes.filter((n) => n.state === "live").length;
   const allWell = cluster.nodes.every(
@@ -688,7 +702,7 @@ export function ClusterNodesStrip(p: {
                 <span className={cx("font-medium", tone.text)}>{t(tone.zh, tone.en)}</span>
                 <span className="text-faint-foreground">
                   {t("心跳 ", "seen ")}
-                  {compactHeartbeatAge(node.last_seen_ms, locale)}
+                  <HeartbeatAge ms={node.last_seen_ms} locale={locale} />
                 </span>
               </div>
               {hw ? (

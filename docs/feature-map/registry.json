@@ -2211,7 +2211,7 @@
       "title": "RSI Integrator, Black-Box Gate Runner & Timing Harness",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, writable target seeds, sharded workspace tests, move-check verifier, and timing shims.",
+      "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, writable target seeds, sharded workspace tests, and timing harnesses.",
       "files": [
         ".github/workflows/ab-pr-gate.yml",
         ".github/workflows/docs-check.yml",
@@ -2317,8 +2317,6 @@
         "scripts/blackbox/test-serve-accept.sh",
         "scripts/blackbox/test-serve-log-restart.sh",
         "scripts/e2e.sh",
-        "scripts/move-check-test.py",
-        "scripts/move-check.py",
         "scripts/rsi/check-credential-prints.py",
         "scripts/rsi/failed-tests.awk",
         "scripts/rsi/gate-bin.sh",
@@ -2337,7 +2335,6 @@
         "scripts/rsi/test-target-cache-seed.sh",
         "scripts/test-e2e-waits.sh",
         "scripts/timing/lib.sh",
-        "scripts/timing/minimize.sh",
         "scripts/timing/mirror.py",
         "scripts/timing/relay.py",
         "scripts/timing/run.sh",
@@ -3774,18 +3771,18 @@
         "web/src/agentRuntime.ts",
         "web/src/agent-runtime/actions.ts",
         "web/src/agent-runtime/constants.ts",
-        "web/src/agent-runtime/format.ts",
         "web/src/agent-runtime/http.ts",
-        "web/src/agent-runtime/keychord.ts",
-        "web/src/agent-runtime/queue.ts",
         "web/src/agent-runtime/snapshot.ts",
         "web/src/agent-runtime/types.ts",
         "web/src/agent-runtime/urls.ts",
         "web/src/agent-runtime/validators.ts",
         "web/src/agentRuntimeApi.ts",
+        "web/src/globalAgents.ts",
+        "web/src/terminalGeometry.ts",
         "web/src/agentAttach.ts",
         "web/src/api.ts",
         "web/src/approvals.ts",
+        "web/src/sessionContext.ts",
         "web/src/components/MasterDrawer.tsx",
         "web/src/components/agents/agentPresence.ts",
         "web/src/components/agents/AgentPresenceScene.tsx",
@@ -3831,6 +3828,7 @@
         "web/src/terminalInput.ts",
         "web/src/terminalLinks.ts",
         "web/src/projectPolicy.ts",
+        "web/src/components/NewChatDialog.tsx",
         "web/src/components/WorkspaceChrome.tsx",
         "web/src/components/automation/AutomationView.tsx",
         "web/src/components/settings/SettingsView.tsx",
@@ -4007,6 +4005,7 @@
         "web/src/components/features/FeatureMindMap.tsx",
         "web/src/components/features/RootIntentBar.tsx",
         "web/src/featureStatusVisual.ts",
+        "web/src/objectiveAdt.ts",
         "web/src/features.ts",
         "web/src/featuresApi.ts",
         "web/src/featuresGraph.ts",
@@ -4137,6 +4136,7 @@
         "web/src/components/DeviceAuthModal.tsx",
         "web/src/components/RouteErrorBoundary.tsx",
         "web/src/components/Sidebar.tsx",
+        "web/src/components/AuthGateShell.tsx",
         "web/src/components/TokenGate.tsx",
         "web/src/components/ViewToggle.tsx",
         "web/src/components/aui/HomeCard.tsx",
@@ -4146,16 +4146,15 @@
         "web/src/components/ui/badge.tsx",
         "web/src/components/ui/button.tsx",
         "web/src/components/ui/card.tsx",
-        "web/src/components/ui/empty-state.tsx",
         "web/src/components/ui/hugeicon.tsx",
         "web/src/components/ui/kpi-chart.tsx",
         "web/src/components/ui/segmented-control.tsx",
         "web/src/components/ui/skeleton.tsx",
-        "web/src/components/ui/tooltip.tsx",
         "web/src/chunkReloadGuard.ts",
         "web/src/coreLines.ts",
         "web/src/deviceAuth.ts",
         "web/src/format.ts",
+        "web/src/taskGrading.ts",
         "web/src/grading.ts",
         "web/src/i18n.ts",
         "web/src/index.css",
@@ -4187,7 +4186,6 @@
         "web/vite.config.ts",
         "web/src/framework/VirtualViewport.tsx",
         "web/src/framework/decoders.ts",
-        "web/src/framework/index.ts",
         "web/src/framework/react.ts",
         "web/src/framework/store.ts",
         "web/src/framework/treeFocus.ts",
@@ -4440,14 +4438,6 @@
         {
           "kind": "depends_on",
           "target": "cap-web-session-trace-views"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-agent-grading"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-feature-map-status"
         }
       ],
       "provenance": {
@@ -4486,13 +4476,12 @@
       "title": "Web Notice Folding",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Notice folding client logic (`notices.ts`: current notices, source-main advances). The Alerts log page was retired (`#/alerts` redirects to Overview, whose Action Required card carries the open alerts that need the owner).",
+      "summary": "Notice and approval contracts for the retired Alerts log page (`#/alerts` redirects to Overview, whose Action Required card carries the open alerts that need the owner).",
       "files": [
         "rsi/backlog/080.json",
         "rsi/backlog/151.json",
         "rsi/scenarios/nightly/080.sh",
         "rsi/scenarios/nightly/matrix-alerts.sh",
-        "web/src/notices.ts",
         "web/test/alerts.test.ts"
       ],
       "relations": [
@@ -4804,7 +4793,7 @@
       "title": "Web RSI Read Model, Metric Chart & Gate Log",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "The RSI read model (`rsi.ts`: `/api/objectives`, `/api/tasks/<n>/gate`, panes and whole prompts; `rsiProgress.ts`) and the pieces the Missions page draws from it: the metric ratchet chart, the gate log and verdict badges. The RSI page itself was folded into Missions (`#/rsi` redirects there).",
+      "summary": "The RSI read model (`rsi.ts`: `/api/objectives`, `/api/tasks/<n>/gate`, panes and whole prompts; `objectiveAdt.ts`) and the pieces the Missions page draws from it: the metric ratchet chart, the gate log and verdict badges. The RSI page itself was folded into Missions (`#/rsi` redirects there).",
       "files": [
         "rsi/backlog/052.json",
         "rsi/backlog/063.json",
@@ -4813,8 +4802,7 @@
         "web/src/components/rsi/MetricChart.tsx",
         "web/src/components/rsi/Phase.tsx",
         "web/src/fleet.ts",
-        "web/src/rsi.ts",
-        "web/src/rsiProgress.ts"
+        "web/src/rsi.ts"
       ],
       "relations": [
         {

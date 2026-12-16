@@ -12,12 +12,6 @@ export type TuiChoice = TuiSnapshot["choices"][number];
 
 export type TuiActionOutcome = ReturnType<typeof V.parseTuiActionOutcome>;
 
-export type AgentHealth = ReturnType<typeof V.parseAgentHealth>;
-
-export type AgentQueueItem = ReturnType<typeof V.parseAgentQueueItem>;
-export type AgentQueueMode = AgentQueueItem["mode"];
-export type AgentQueueStatus = AgentQueueItem["status"];
-
 export type StatusPrecondition = "idle" | "working";
 export type SendPolicy =
   | { kind: "when_unblocked" }

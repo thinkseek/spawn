@@ -8,8 +8,6 @@ export { Badge } from "../ui/badge";
 export type { BadgeTone } from "../ui/badge";
 export { Button } from "../ui/button";
 export { Card, CardContent, CardHeader } from "../ui/card";
-export { EmptyState } from "../ui/empty-state";
 export { KpiChart } from "../ui/kpi-chart";
 export { Loading, Skeleton } from "../ui/skeleton";
-export { Tooltip } from "../ui/tooltip";
 export { SegmentedControl } from "../ui/segmented-control";

@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as A from "../src/attention.ts";
 import * as AP from "../src/approvals.ts";
-import * as N from "../src/notices.ts";
 import * as OB from "../src/outbox.ts";
 import * as SUB from "../src/subscriptions.ts";
 import * as AU from "../src/automations.ts";
@@ -29,27 +28,6 @@ test("approvals body/url/verdict/label grammar", () => {
   assert.ok(AP.actVerdict(409, {}) !== undefined);
   assert.equal(AP.probeWritable(200, { writable: true }).writable, true);
   assert.equal(AP.probeWritable(403, { error: "read only" }).writable, false);
-});
-
-test("notices classification, titles and counts", () => {
-  const alert = {
-    id: "a1",
-    state: "open",
-    kind: "source_main_advanced",
-    subject: "main",
-    text: "origin/main moved",
-    evidence: { count: 2 },
-    created_at_ms: 1000,
-  } as never;
-  const notices = N.currentNotices([alert]);
-  assert.ok(Array.isArray(notices));
-  assert.equal(N.earlierWords(0), null);
-  assert.equal(N.earlierWords(3), "3 earlier");
-  assert.equal(N.missionListText([1, 2]).length > 0, true);
-  assert.ok(N.noticeTitle(alert, "en").length > 0);
-  assert.ok(N.safeNoticeEvidence(alert) !== undefined);
-  assert.ok(N.sourceMainNotice(alert) !== undefined);
-  assert.equal(N.externalMainAdvanceCount([]), 0);
 });
 
 test("outbox constants and queue key helpers", () => {

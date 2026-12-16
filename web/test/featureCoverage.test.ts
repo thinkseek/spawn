@@ -9,12 +9,13 @@ import { test } from "node:test";
 import {
   accountingIdentitiesHold, canSubmitWildFileAssociation, consistencyIssueCount,
   featureAssociatedFiles, fileAssociatedFeatures, filterTruthFindings, filterPurityFindings,
-  formatBytes, initialWildFileSelection, isCurrentCoverageScope, isEnforcedTruthFinding,
+  initialWildFileSelection, isCurrentCoverageScope, isEnforcedTruthFinding,
   isRegistryReadOnlyRefusal, isScanClean, nextCoverageScope, normalizeCoverageProjects,
   normalizeScanReport, parseFeatureCoverageResponse, parseFeatureTruthResponse,
   registryReadOnlyNotice, toggleWildFileSelection, truthVerdict, truthCodeLabel, purityCodeLabel,
   coverageUrl, INITIAL_COVERAGE_SCOPE, REGISTRY_READ_ONLY_CODE,
 } from "../src/featureCoverage.ts";
+import { formatBytes } from "../src/validated.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/feature-contract.json", import.meta.url), "utf8"));
 
@@ -37,9 +38,9 @@ test("locked truth fixture reports zero enforced violations and clean purity", (
 });
 
 test("formatBytes humanizes sizes", () => {
-  assert.equal(formatBytes(0), "0 B");
-  assert.match(formatBytes(1024), /1(\.0)? ?KiB/);
-  assert.match(formatBytes(1024 * 1024), /MiB/);
+  assert.equal(formatBytes(0, 1024), "0 B");
+  assert.match(formatBytes(1024, 1024), /1(\.0)? ?KiB/);
+  assert.match(formatBytes(1024 * 1024, 1024), /MiB/);
 });
 
 test("coverageUrl encodes mission and path", () => {

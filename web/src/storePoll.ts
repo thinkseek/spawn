@@ -49,7 +49,7 @@ interface PollProjection<T> {
   result: PollResult<T>;
 }
 
-const subscribeAppStore = (onChange: () => void) => appStore.subscribe(onChange);
+const subscribeAppStoreReset = (onChange: () => void) => appStore.subscribeReset(onChange);
 
 function projectPollResult<T>(
   key: string,
@@ -143,12 +143,10 @@ export function useStorePoll<T>(
     const snapshot: ResourceSnapshot<T> = {
       url: storeKey,
       data: appStore.isSuspended ? null : options.initial ? options.initial() : null,
-      serverData: null,
       status: "idle",
       error: null,
       etag: null,
       updatedAt: null,
-      optimistic: false,
       revision: 0,
     };
     syntheticRef.current.set(storeKey, { resetCount, snapshot });
@@ -211,9 +209,13 @@ export function useStorePoll<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey, enabled]);
 
-  return useSyncExternalStore(subscribeAppStore, getSnapshot, getSnapshot);
+  return useSyncExternalStore(
+    (onChange) => appStore.subscribe(onChange, storeKey),
+    getSnapshot,
+    getSnapshot,
+  );
 }
 
 export function useStoreResetCount(): number {
-  return useSyncExternalStore(subscribeAppStore, () => appStore.resetCount, () => appStore.resetCount);
+  return useSyncExternalStore(subscribeAppStoreReset, () => appStore.resetCount, () => appStore.resetCount);
 }

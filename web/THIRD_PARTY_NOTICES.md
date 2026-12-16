@@ -69,10 +69,9 @@ LICENSE-MULTICA in this directory.
 
 affectUI (https://www.affectui.com)
 -----------------------------------
-src/components/ui/*.tsx (8 files — badge.tsx, button.tsx, card.tsx,
-empty-state.tsx, kpi-chart.tsx, segmented-control.tsx, skeleton.tsx,
-tooltip.tsx; all eight hashes in src/components/ui/affectui.sha256 verify
-OK): affectUI's free components, each taken
+src/components/ui/*.tsx (6 files — badge.tsx, button.tsx, card.tsx,
+kpi-chart.tsx, segmented-control.tsx, skeleton.tsx; all six hashes in
+src/components/ui/affectui.sha256 verify OK): affectUI's free components, each taken
 unchanged from its registry item at https://www.affectui.com/r/<name>.json
 on 2026-11-13 (the item's one file, byte for byte). The sha256 of each file
 as taken is in src/components/ui/affectui.sha256. affectUI states these

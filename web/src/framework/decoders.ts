@@ -255,8 +255,3 @@ export function decodeTaggedUnion<K extends string>(
     return decoder(raw, ctx);
   };
 }
-
-export const decodeObjectList = <S extends Record<string, Decoder<unknown>>>(
-  spec: S,
-  options?: { maxLength?: number },
-): Decoder<Decoded<S>[]> => decodeArray(decodeShape(spec), options);

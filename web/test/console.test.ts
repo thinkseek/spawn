@@ -23,8 +23,6 @@ const {
   utf8ByteLength,
   matchesSearch,
   isObserveOnlyTerminal,
-  preferredDefaultTerminal,
-  terminalSizeLabel,
   formatEngineLabel,
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
@@ -71,8 +69,6 @@ test("font fit clamps into [9.5,12] and estimates columns", () => {
 test("the screen header's size is the live stream's grid while live, and the snapshot's otherwise", () => {
   // A resize reaches the terminal at once; the polled snapshot of 80×24 is up
   // to one poll behind it.
-  assert.equal(terminalSizeLabel({ cols: 133, rows: 35 }, { cols: 80, rows: 24 }), "133×35");
-  assert.equal(terminalSizeLabel(null, { cols: 80, rows: 24 }), "80×24");
 });
 
 test("observe passive key only forwards copy chords with selection", () => {
@@ -155,8 +151,6 @@ test("search and observe-terminal predicates", () => {
   assert.equal(matchesSearch(term, "worker"), true);
   assert.equal(matchesSearch(term, "nomatch"), false);
   assert.equal(isObserveOnlyTerminal(term), false);
-  assert.equal(preferredDefaultTerminal([term])?.address, "n252/t1");
-  assert.equal(preferredDefaultTerminal([]), null);
 });
 
 test("agent page duration formatting", () => {

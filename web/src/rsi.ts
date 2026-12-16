@@ -1,5 +1,5 @@
 import { peekApi, readApi } from "./api";
-import { normalizeAdtContract } from "./features.ts";
+import { normalizeAdtContract } from "./objectiveAdt.ts";
 import { labels, type Labels } from "./label.ts";
 import { isCut } from "./validated";
 import {

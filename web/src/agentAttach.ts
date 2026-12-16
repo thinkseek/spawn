@@ -4,6 +4,23 @@ import { validateTerminalAddress } from "./agentRuntime.ts";
 import { tr, type Locale } from "./i18n.ts";
 import { isAbortError } from "./token.ts";
 import { isRecord } from "./wire.ts";
+import {
+  ATTACH_RESIZE_COLS_MIN,
+  ATTACH_RESIZE_COLS_MAX,
+  ATTACH_RESIZE_ROWS_MIN,
+  ATTACH_RESIZE_ROWS_MAX,
+  clampAttachGrid,
+  terminalMachine,
+} from "./terminalGeometry.ts";
+
+export {
+  ATTACH_RESIZE_COLS_MIN,
+  ATTACH_RESIZE_COLS_MAX,
+  ATTACH_RESIZE_ROWS_MIN,
+  ATTACH_RESIZE_ROWS_MAX,
+  clampAttachGrid,
+  terminalMachine,
+} from "./terminalGeometry.ts";
 
 export const ATTACH_WS_PROTOCOL = "spawn-terminal.v1";
 export const ATTACH_TICKET_PROTOCOL_PREFIX = "spawn-attach-ticket-";
@@ -14,11 +31,6 @@ export const ATTACH_MODE_OBSERVE: AttachMode = "observe";
 export const ATTACH_MODE_INTERACTIVE: AttachMode = "interactive";
 
 export const ATTACH_INPUT_MAX_UTF8_BYTES = 64 * 1024;
-export const ATTACH_RESIZE_COLS_MIN = 2;
-export const ATTACH_RESIZE_COLS_MAX = 500;
-export const ATTACH_RESIZE_ROWS_MIN = 2;
-export const ATTACH_RESIZE_ROWS_MAX = 200;
-
 export const ATTACH_MAX_ATTEMPTS = 6;
 export const ATTACH_BACKOFF_BASE_MS = 250;
 export const ATTACH_BACKOFF_CAP_MS = 8_000;
@@ -222,11 +234,6 @@ export function buildResizeFrame(
   }
   return { type: "resize", cols, rows };
 }
-
-export const clampAttachGrid = (cols: number, rows: number): { cols: number; rows: number } => ({
-  cols: Math.min(ATTACH_RESIZE_COLS_MAX, Math.max(ATTACH_RESIZE_COLS_MIN, Math.round(cols))),
-  rows: Math.min(ATTACH_RESIZE_ROWS_MAX, Math.max(ATTACH_RESIZE_ROWS_MIN, Math.round(rows))),
-});
 
 export class AckCreditTracker {
   private credit = 0;
@@ -896,15 +903,6 @@ export function normalizeBinary(data: unknown): ArrayBuffer | null {
     return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength) as ArrayBuffer;
   }
   return null;
-}
-
-export function terminalMachine(address: string): string | null {
-  const trimmed = address.trim();
-  if (!trimmed) return null;
-  const slash = trimmed.indexOf("/");
-  if (slash > 0) return trimmed.slice(0, slash);
-  const colon = trimmed.indexOf(":");
-  return colon > 0 ? trimmed.slice(0, colon) : null;
 }
 
 export interface AttachDiagnostic {

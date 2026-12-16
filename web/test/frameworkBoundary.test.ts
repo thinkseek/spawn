@@ -234,27 +234,3 @@ test("api.ts is the low-level reader leaf: no framework/appStore/storePoll edge 
   assert.deepEqual(violations, [], "api.ts must stay a leaf below the unified poll stack");
   assert.equal(refs.some((r) => r.kind === "import" && r.specifier === "react"), false, 'api.ts must have zero "react" imports');
 });
-
-test("framework/index.ts exports useKeyScrollAnchor directly and drops the keys/theme re-exports", () => {
-  const indexFile = join(FRAMEWORK_DIR, "index.ts");
-  const source = readFileSync(indexFile, "utf8");
-  const refs = extractModuleRefs(indexFile);
-  assert.ok(refs.some((r) => r.kind === "export" && r.specifier === "./useKeyScrollAnchor.ts"));
-  let exportsHook = false;
-  const visit = (n: ts.Node): void => {
-    if (
-      ts.isExportDeclaration(n) &&
-      (n.moduleSpecifier as ts.StringLiteral | undefined)?.text === "./useKeyScrollAnchor.ts" &&
-      n.exportClause &&
-      ts.isNamedExports(n.exportClause) &&
-      n.exportClause.elements.some((el) => el.name.text === "useKeyScrollAnchor")
-    ) {
-      exportsHook = true;
-    }
-    ts.forEachChild(n, visit);
-  };
-  visit(parseFile(indexFile, source));
-  assert.ok(exportsHook, "useKeyScrollAnchor value export must be present");
-  assert.deepEqual(refs.filter((r) => r.specifier.includes("../") && /(keys|theme)/.test(r.specifier)), []);
-  assert.ok(!/export\s*\{[^}]*\}\s*from\s*["']\.\.\/(keys|theme)(\.ts)?["']/.test(source));
-});

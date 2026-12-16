@@ -17,11 +17,8 @@ import {
   type StyledSpan,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
-import {
-  fetchGlobalAgents,
-  fetchGlobalAgentSnapshot,
-  peekGlobalAgents,
-} from "../../agentRuntimeApi.ts";
+import { fetchGlobalAgentSnapshot } from "../../agentRuntimeApi.ts";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents.ts";
 import { getServeToken, live, type AuthSessionInfo } from "../../api.ts";
 import {
   draftIdentityScope,
@@ -538,6 +535,6 @@ export function useGlobalAgentsPoll(key: string, ignoreUnauthorized = false) {
       throw new Error(res.error.message);
     },
     10_000,
-    { initial: () => peekGlobalAgents()?.agents ?? null },
+    { initial: () => peekGlobalAgents()?.agents ?? null, live: ["fleet"] },
   );
 }

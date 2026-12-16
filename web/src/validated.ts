@@ -203,44 +203,20 @@ export class Validated {
   }
 }
 
-export class OnDemand<V> {
-  private readonly values = new Map<string, Promise<V>>();
-  private readonly limit: number;
-
-  constructor(limit = KEPT_URLS) {
-    this.limit = limit;
-  }
-
-  get(key: string, read: () => Promise<V>): Promise<V> {
-    const kept = this.values.get(key);
-    if (kept) return kept;
-    const value = read();
-    this.values.set(key, value);
-    value.catch(() => {
-      if (this.values.get(key) === value) this.values.delete(key);
-    });
-    while (this.values.size > this.limit) {
-      const oldest = this.values.keys().next().value;
-      if (oldest === undefined) break;
-      this.values.delete(oldest);
-    }
-    return value;
-  }
-
-  get size(): number {
-    return this.values.size;
-  }
-}
-
-export const utf8Bytes = (text: string): number => new TextEncoder().encode(text).length;
+const UTF8_ENCODER = new TextEncoder();
+export const utf8Bytes = (text: string): number => UTF8_ENCODER.encode(text).length;
 
 export const isCut = (excerpt: string | null, bytes: number | null): boolean =>
   bytes !== null && utf8Bytes(excerpt ?? "") < bytes;
 
-export function formatBytes(bytes: number): string {
-  if (bytes < 1000) return `${bytes} B`;
-  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(bytes < 10_000 ? 1 : 0)} KB`;
-  return `${(bytes / 1_000_000).toFixed(1)} MB`;
+export function formatBytes(bytes: number, base: 1000 | 1024 = 1000): string {
+  if (bytes < base) return `${bytes} B`;
+  const binary = base === 1024;
+  if (bytes < base * base) {
+    const digits = binary || bytes < 10 * base ? 1 : 0;
+    return `${(bytes / base).toFixed(digits)} ${binary ? "KiB" : "KB"}`;
+  }
+  return `${(bytes / (base * base)).toFixed(1)} ${binary ? "MiB" : "MB"}`;
 }
 
 export const pageHidden = (doc: { visibilityState?: string } | undefined): boolean =>

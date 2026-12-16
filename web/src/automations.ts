@@ -1,5 +1,5 @@
-/** Domain types and normalizers for the Spawn Automations panel (`#/automation`).
- * Pure TypeScript so `node --test` verifies it directly without browser globals. */
+/** Domain types, normalizers and API for the Spawn Automations panel (`#/automation`). */
+import { apiError, apiHeaders, peekApi, readApi, sameOriginFetch } from "./api.ts";
 
 export type MisfirePolicy = { kind: "skip" } | { kind: "catch_up_once" };
 
@@ -161,6 +161,29 @@ export function normalizeAutomationsBoard(raw: unknown): AutomationsBoard {
     },
   };
 }
+
+export const fetchAutomations = (signal: AbortSignal): Promise<AutomationsBoard> =>
+  readApi("/api/automations", signal, normalizeAutomationsBoard);
+export const peekAutomations = (): AutomationsBoard | null =>
+  peekApi("/api/automations", normalizeAutomationsBoard);
+
+export async function postAutomationAct(
+  payload: Record<string, unknown>,
+  idempotencyKey: string,
+): Promise<unknown> {
+  const response = await sameOriginFetch("/api/automations/act", {
+    method: "POST",
+    headers: { ...apiHeaders(), "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw apiError(response.status, await response.text(), "write");
+  return response.json();
+}
+
+export const approveAutomationPublish = (
+  runId: number,
+  idempotencyKey = `ui-auto-approve-publish-${runId}-${Date.now()}`,
+): Promise<unknown> => postAutomationAct(approvePublishPayload(runId), idempotencyKey);
 
 export const formatUsdMicros = (micros: number): string =>
   `$${((Number.isFinite(micros) ? micros : 0) / 1_000_000).toFixed(4)}`;

@@ -1,21 +1,12 @@
-import { peekApi, readApi } from "./api.ts";
-import { parseFeatureTruthResponse, truthUrl, type FeatureTruthResponse } from "./featureCoverage.ts";
-import { normalizeFeatureMap, type FeatureMap, type FeatureMission } from "./features.ts";
+import { readApi } from "./api.ts";
+import { parseFeatureTruthResponse, truthUrl } from "./featureCoverage.ts";
+import type { FeatureMission } from "./features.ts";
 
-export async function fetchFeatureMap(signal: AbortSignal): Promise<FeatureMap> {
-  return readApi("/api/features", signal, normalizeFeatureMap);
-}
-
-export function peekFeatureMap(): FeatureMap | null {
-  return peekApi("/api/features", normalizeFeatureMap);
-}
-
-export function peekFeatureTruth(mission: number | null): FeatureTruthResponse | null {
-  return peekApi(truthUrl({ mission }), parseFeatureTruthResponse);
-}
+export { fetchFeatureMap, peekFeatureMap } from "./features.ts";
+export { peekFeatureTruth } from "./featureCoverage.ts";
 
 export type TruthRead =
-  | { kind: "loaded"; truth: FeatureTruthResponse }
+  | { kind: "loaded"; truth: import("./featureCoverage.ts").FeatureTruthResponse }
   | { kind: "unavailable"; reason: string }
   | { kind: "unsupported"; reason: string };
 

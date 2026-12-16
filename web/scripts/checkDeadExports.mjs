@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 const ts = createRequire(import.meta.url)("typescript");
 
 // Files kept alive by scenarios, contracts or tests rather than the app graph.
-const ALLOWLIST = ["framework/index.ts", "e2e.ts", "notices.ts", "rsiProgress.ts"];
+const ALLOWLIST = ["e2e.ts"];
 const MODULE_RE = /\.(?:tsx?|css)$/;
 const EXTENSIONS = ["", ".ts", ".tsx", ".css", "/index.ts", "/index.tsx"];
 

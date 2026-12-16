@@ -172,7 +172,10 @@ export function FeatureMapView({
   // The columns view's root-intent slice and its own single-truth counts: a
   // filtered column header must never show the whole mission's totals, while
   // the unfiltered view keeps the server's own counts.
-  const intentFeatures = mission ? featuresForIntent(mission.features, intentFilter) : [];
+  const intentFeatures = useMemo(
+    () => (mission ? featuresForIntent(mission.features, intentFilter) : []),
+    [mission, intentFilter],
+  );
   const activeIntentClause =
     mission && intentFilter.kind === "clause"
       ? (mission.intent.find((clause) => clause.id === intentFilter.clause_id) ?? null)

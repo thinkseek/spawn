@@ -1,3 +1,8 @@
+import { peekApi, readApi } from "./api.ts";
+import { normalizeAdtContract } from "./objectiveAdt.ts";
+
+export { normalizeAdtContract } from "./objectiveAdt.ts";
+export type { ObjectiveAdtContract } from "./objectiveAdt.ts";
 import {
   isRecord,
   readBool as bool,
@@ -354,20 +359,6 @@ export interface FeatureRuntimeEvidence {
   unobserved_features?: number;
 }
 
-export interface ObjectiveAdtContract {
-  summary: string;
-  types: string[];
-  invariants: string[];
-}
-
-export function normalizeAdtContract(value: unknown): ObjectiveAdtContract | null {
-  if (!isRecord(value)) return null;
-  const summary = optText(value.summary)?.trim();
-  return summary
-    ? { summary, types: strings(value.types), invariants: strings(value.invariants) }
-    : null;
-}
-
 const normalizeObjective = (v: unknown) => {
   const r = obj(v);
   return {
@@ -708,6 +699,10 @@ export const normalizeFeatureMap = wObj({
   i18n: readI18n,
 });
 export type FeatureMap = ReturnType<typeof normalizeFeatureMap>;
+
+export const fetchFeatureMap = (signal: AbortSignal): Promise<FeatureMap> =>
+  readApi("/api/features", signal, normalizeFeatureMap);
+export const peekFeatureMap = (): FeatureMap | null => peekApi("/api/features", normalizeFeatureMap);
 
 export type MissionFeatureModel =
   | {

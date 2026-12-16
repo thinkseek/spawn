@@ -12,12 +12,13 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
-import { fetchSessionTail, getServeToken, postKey, postTaskMove, type SessionDetail } from "../../api";
+import { getServeToken, postKey, postTaskMove, type SessionDetail } from "../../api";
+import { useSessionContextPoll } from "../../sessionContext";
 import { useStorePoll } from "../../storePoll";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
 import type { TerminalInputWriter } from "../../terminalInput";
 import { matchAgentTerminal } from "../../agentRoster";
-import { peekGlobalAgents } from "../../agentRuntimeApi";
+import { peekGlobalAgents } from "../../globalAgents";
 import { useToggleSet } from "../../hooks/useCommon";
 import { hashFor } from "../../navigation";
 import { classifyTokenRole } from "../../token";
@@ -58,7 +59,6 @@ interface AgentDetailProps {
   onOpenTimeline: (sessionId: string) => void;
 }
 
-const TAIL_EVENTS = 200;
 const TOOL_ROWS = 8;
 type ScreenView = "live" | "judged";
 
@@ -66,21 +66,7 @@ export function AgentDetail(p: AgentDetailProps) {
   const { agent, name = null, held = null, onClose, onOpenTimeline } = p;
   const sessionId = agent.session_id;
   const shownName = name ?? (agent.agent_id || sessionId);
-  const judgements = useStorePoll<JudgementRecord[]>(
-    `judgements:${sessionId}`,
-    (s) => fleet.fetchJudgements(sessionId, s),
-    4_000,
-  );
-  const commands = useStorePoll<CommandRecord[]>(
-    `commands:${sessionId}`,
-    (s) => fleet.fetchCommands(sessionId, s),
-    5_000,
-  );
-  const tail = useStorePoll<SessionDetail>(
-    `tail:${sessionId}`,
-    (s) => fetchSessionTail(sessionId, TAIL_EVENTS, s),
-    5_000,
-  );
+  const { judgements, commands, tail } = useSessionContextPoll(sessionId);
   const [pinnedSeq, setPinnedSeq] = useState<number | null>(null);
   const [screenView, setScreenView] = useState<ScreenView>("live");
   const backToLatest = () => {
@@ -877,8 +863,9 @@ function AgentScreen(p: {
   const { locale, t } = useLocale();
   const terminalControllerRef = useRef<TerminalInputWriter | null>(null);
   const [intervalMs, setIntervalMs] = useState(3_000);
-  const pane = useStorePoll(`pane:${sessionId}`, (s) => fleet.fetchAgentPane(sessionId, s), intervalMs, {
+  const pane = useStorePoll(`session:pane:${sessionId}`, (s) => fleet.fetchAgentPane(sessionId, s), intervalMs, {
     checked: true,
+    live: ["fleet", "overview"],
   });
   const terminals = useGlobalAgentsPoll(`agent-terminals:${sessionId}`);
   const matchedTerminal = terminals.data
@@ -902,10 +889,10 @@ function AgentScreen(p: {
   const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
   const [streamView, setStreamView] = useState<StreamScopeState>(() => makeInitialStreamScope(scopeKey));
   const [preferRawPty, setPreferRawPty] = useState(false);
-  if (streamView.scopeKey !== scopeKey) {
-    setStreamView((c) => syncStreamScope(c, scopeKey));
-    if (preferRawPty) setPreferRawPty(false);
-  }
+  useEffect(() => {
+    setStreamView((current) => syncStreamScope(current, scopeKey));
+    setPreferRawPty(false);
+  }, [scopeKey]);
   const effectiveStreamView = syncStreamScope(streamView, scopeKey);
   const rawPtyPreferred = streamView.scopeKey === scopeKey && preferRawPty;
   const attachState = effectiveStreamView.attach;
@@ -944,7 +931,7 @@ function AgentScreen(p: {
     : streamLive
       ? 30_000
       : agentStatus.paneIntervalMs(data, keysTo !== null);
-  if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
+  useEffect(() => setIntervalMs(nextInterval), [nextInterval]);
 
   const screen = agentStatus.liveScreen(data, judged);
   const keys = useAgentKeys(sessionId, live && !mountObserveLayer && screen.kind === "live" ? keysTo : null);
