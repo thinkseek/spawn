@@ -239,7 +239,7 @@ gate_pg_start() { # <dir> <jobs> [<option>]
     gate_pg_bwrap "$gate_pg_root" "$1/users" "$1/data" "$1/socket" - \
         postgres -c listen_addresses= -c unix_socket_directories=/run/postgresql \
         -c max_connections=$((100 + 50 * $2)) -c fsync=off -c synchronous_commit=off \
-        -c full_page_writes=off -c max_wal_size=4GB ${3:+-c "$3"} </dev/null >"$1/server.log" 2>&1 &
+        -c full_page_writes=off -c max_wal_size=4GB -c jit=off ${3:+-c "$3"} </dev/null >"$1/server.log" 2>&1 &
     gate_pg_pid=$!
     gate_pg_socket=$1/socket/.s.PGSQL.5432
     waited=0

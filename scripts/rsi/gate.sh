@@ -344,7 +344,7 @@ def harvest_section(entries, dst, dst_dev, stats, variants, hashes, kind):
         if not keep_entry(e.name, variants, hashes, is_dep): stats["stripped"] += 1; continue
         out = os.path.join(dst, e.name)
         if is_dep: harvest_copy_ro(e.path, out, dst_dev, stats)
-        else: harvest_tree(e.path, out, dst_dev, stats, kind == "fp")
+        else: harvest_tree(e.path, out, dst_dev, stats, kind in ("fp", "build"))
 def cmd_harvest(baseline_target, ws_root, out_seed):
     src_debug = os.path.join(baseline_target, "debug")
     src_deps = os.path.join(src_debug, "deps")

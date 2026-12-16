@@ -59,17 +59,8 @@ const ENV_BOUNDARY_ALLOWLIST: &[&str] = &[
     "crates/spawn-cli/src/config.rs",
     "crates/spawn-node-gateway/src/main.rs",
     "crates/spawn-postgres/src/testing.rs",
-    // Rebase union onto latest origin/main (post-#448 server_error, #444):
-    // `spawn-core/src/server_error.rs` is the build-stamp / RSI-spool boundary
-    // reader (`build_sha` reads the operator `SPAWN_BUILD_SHA` runtime override
-    // over the leaf-binary `option_env!("SPAWN_BUILD_SHA")` registration;
-    // `resolve_spool_path` reads `SPAWN_LOG_PATH` and `$HOME`) with targeted
-    // `#[allow(clippy::disallowed_methods)]` and a documented reason that
-    // spawn-core cannot route config through the spawn-cli boundary it does
-    // not depend on. These are reviewed top-level boundary reads, so the file
-    // path joins the registry exactly like the other audited boundary files.
-    // The former `crates/spawn-core/build.rs` was deleted to restore the
-    // gate's `NoBuildTimeCode` invariant; it is no longer an audited path.
+    // Build-stamp / RSI-spool boundary reader (spawn-core cannot depend on spawn-cli);
+    // audited with targeted `#[allow(clippy::disallowed_methods)]`.
     "crates/spawn-core/src/server_error.rs",
 ];
 
@@ -1978,11 +1969,16 @@ mod trailing_test_mod {}
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn workspace_production_clippy_force_warn_finds_zero_unallowlisted_disallowed_methods() {
     let root = workspace_root();
+    let clippy_target = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| root.join("target"), |v| root.join(v))
+        .join("clippy-env-guard");
     let audit = run_clippy_force_warn_disallowed_methods(
         &root.join("Cargo.toml"),
-        None,
+        Some(&clippy_target),
         ENV_BOUNDARY_ALLOWLIST,
     );
     assert!(
