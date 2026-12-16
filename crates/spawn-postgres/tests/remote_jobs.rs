@@ -871,3 +871,44 @@ fn remote_placement_revise_without_prior_remote_job_is_eligible_for_redispatch()
     assert_eq!(waiting[0].engine.as_deref(), Some("claude"));
     assert_eq!(waiting[0].model.as_deref(), Some("claude-sonnet"));
 }
+
+#[test]
+fn structured_grant_negotiates_only_with_the_actual_holder() {
+    for enabled in [false, true] {
+        let (store, _schema, mut client) = rj_fixture("structured_grant");
+        let mut spec = agent_spec("node");
+        if enabled {
+            spec["versions"]["structured-driver"] = json!("1");
+        }
+        let node = enroll_with(&store, "node", 61, &spec);
+        let mission = store.mission_add("work", &json!([]), "human").unwrap();
+        seed_task(
+            &mut client,
+            42,
+            mission,
+            "ephemeral",
+            "agent_worker_p",
+            "session_worker_p",
+            "delivered",
+        );
+        let mut job = agent_job("agent-structured", None);
+        job.spec["inputs"]["initial_prompt"] = json!("work");
+        store.remote_job_enqueue(&job).unwrap();
+        let answer = beat_once(
+            &store,
+            &node,
+            &boot(1),
+            1,
+            &agent_beat("idle", 8, 1_000_000, &[]),
+        );
+        let inputs = &answer["grants"][0]["spec"]["inputs"];
+        assert_eq!(inputs["engine"], "claude");
+        if enabled {
+            assert_eq!(inputs["structured_driver"], true);
+            assert_eq!(inputs["driver_kind"], "claude_stream");
+            assert_eq!(inputs["session_id"], "session_worker_p");
+        } else {
+            assert_eq!(inputs, &job.spec["inputs"]);
+        }
+    }
+}

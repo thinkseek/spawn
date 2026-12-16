@@ -156,6 +156,17 @@ The two feature writes do not touch the database and do not use the
 (`docs/feature-map/registry.json` of the project read), and both need the
 token or this page's own `Origin`; `?mission=<id>` names the project.
 
+## 结构化会话的 MCP 工具
+
+仅已鉴权节点的当前 Agent 租约可经 [终端桥](node-protocol-v1.md) 调用。会话身份来自签名 grant。终端 inventory 可返回 `structured_driver` 与 `driver_kind`。原有远程发送、打断和会话输入队列共用结构化回执。活跃回合使用 steer，空闲或带 `followup` 标签的输入排队，Stop 和 Escape 打断当前回合。结构化终端的队列 auto 与 steer 不读取屏幕、不预先打断，显式 queue 继续保留到 drain 或 promote。要求屏幕 guard 的队列请求返回 409。
+
+| 工具 | arguments | 结果 |
+| --- | --- | --- |
+| `spawn_report` | `status` 取 `progress`、`blocked`、`done`。阻塞必填 `question`，其余可带 `summary` | `status, released`。阻塞时立即暂停推理，保留工作区。done 通知父任务，原有报告和验收流程继续执行 |
+| `spawn_delegate_task` | `task` 为子任务说明 | 同一开放 Mission 下的远程临时任务，返回 `task_id, session_id`。每个无人值守父任务最多 8 个直接子任务，禁止递归派发 |
+| `spawn_wait` | `task_id` 为直接子任务句柄 | `status=waiting, released=true` 时停驻，已完成则返回 `notified`。由控制面主动下发 followup |
+| `spawn_read_thread` | 可选 `session_id`（默认自身，或直接父子）、`cursor`（默认 0，开区间）、`through`（闭区间）、`limit`（默认 32，最多 100） | `session_id, items, next_cursor`，按持久化 id 正序，空页表示已读到末尾。单页事件总计最多 240000 字节，超长单项保留 kind 并标注 truncated |
+
 ## Aliases
 
 Every route above has one canonical path. Issue 98 renamed 11 of them

@@ -1967,7 +1967,7 @@ impl PostgresStore {
         /// Bounded accepted prose reports from the same unattended resident and placement.
         pub fn resident_remote_reports(&self, task: i64, agent: &str, labels: &[String]) -> Result<Option<Value>, StoreError> {
             query_scalar(
-                "select jsonb_agg(row_to_json(r) order by r.id desc) from (select p.id, left(p.report, 2048) as summary from mission_tasks k join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(p.id) where k.id = $1 and k.kind = 'resident' and k.agent_id = $2 and p.id < k.id and p.report_contract is null and p.report is not null and p.state in ('accepted', 'landed') and j.state = 'completed' and j.attended_on is null and j.required_labels = $3 order by p.id desc limit 4) r",
+                "select jsonb_agg(row_to_json(r) order by r.id desc) from (select p.id, left(p.report, 2048) as summary from mission_tasks k join mission_tasks p on p.mission_id = k.mission_id and p.agent_id = k.agent_id join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(p.id) where k.id = $1 and k.kind = 'resident' and k.agent_id = $2 and p.id < k.id and p.report_contract is null and p.report is not null and p.state in ('accepted', 'landed') and j.state = 'completed' and j.attended_on is null and j.required_labels = $3 order by p.id desc limit 1) r",
                 &task, &agent, &labels
             )
         }
@@ -2561,6 +2561,21 @@ impl PostgresStore {
                 requested_mb: row.get(1),
                 overflowed: row.get(2),
             },
+        )
+    }
+}
+
+impl PostgresStore {
+    /// Process one operation from an authenticated structured bridge.
+    pub fn node_gw_runtime(
+        &self,
+        node: &str,
+        boot: &str,
+        frame: &Value,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            "select spawn_node_gw_runtime($1,$2,$3)",
+            &[&node, &boot, frame],
         )
     }
 }

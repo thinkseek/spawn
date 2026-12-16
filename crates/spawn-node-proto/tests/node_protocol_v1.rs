@@ -382,6 +382,9 @@ fn verify_agent_context_pack(key: &SigningKey, node_id: &str) {
         cost: None,
         timeout_s: Some(600),
         inputs: Some(GrantInputs::Agent(AgentInputs {
+            structured_driver: false,
+            driver_kind: None,
+            session_id: None,
             engine: "claude".into(),
             terminal: None,
             workspace: Some(AgentWorkspace {
@@ -505,6 +508,7 @@ fn grant_32kib_limit_env_urls_and_context_pack_contract() {
         Err(Error::Base64)
     );
 
+    assert!(NODE_OWNED_ENV.contains(&"SPAWN_TEST_DATABASE_URL"));
     for name in NODE_OWNED_ENV {
         let mut bad = mk_grant();
         bad.env = Some([(name, "x".into())].into_iter().collect());
@@ -756,6 +760,8 @@ fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
     let inv = BridgeFrame::Inventory(TerminalInventoryPush {
         seq: 1,
         terminals: vec![NodeTerminalSummary {
+            structured_driver: false,
+            driver_kind: None,
             local: "t1".into(),
             name: Some("t1".into()),
             origin: TerminalOrigin::External {},
@@ -1105,5 +1111,68 @@ fn gate_toolchain_ack_offer_wire_contract() {
     ];
     for (bad, expected) in cases {
         assert_eq!(bad.validate().unwrap_err(), Error::Body(expected));
+    }
+}
+
+#[test]
+fn structured_runtime_and_legacy_golden_frames() {
+    use serde_json::json;
+    let roundtrip = |v: Value| {
+        let f = parse_bridge_frame(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&f).unwrap(), v);
+        assert_eq!(
+            parse_bridge_frame(&encode_bridge_frame(&f).unwrap()).unwrap(),
+            f
+        );
+    };
+    roundtrip(json!({"kind":"inventory","seq":1,"terminals":[]}));
+    roundtrip(json!({"kind":"ping","ts_ms":9}));
+    roundtrip(json!({"type":"turn.steer","session_id":"s","turn_id":"t","msg_id":"m","text":"x"}));
+    roundtrip(json!({"type":"turn.followup","session_id":"s","msg_id":"m","text":"x"}));
+    roundtrip(json!({"type":"turn.interrupt","session_id":"s","turn_id":"t","reason":"stop"}));
+    roundtrip(
+        json!({"type":"mcp.response","session_id":"s","call_id":"c","ok":true,"result":{},"error":null}),
+    );
+    roundtrip(
+        json!({"type":"mcp.response","session_id":"s","call_id":"c","ok":false,"result":null,"error":"denied"}),
+    );
+    for disposition in ["steered", "queued", "interrupted", "rejected"] {
+        roundtrip(
+            json!({"type":"turn.ack","session_id":"s","msg_id":"m","disposition":disposition,"reason":null}),
+        );
+    }
+    for kind in [
+        "assistant_delta",
+        "assistant_message",
+        "tool_call",
+        "tool_result",
+        "reasoning",
+        "blocked",
+        "completed",
+        "failed",
+    ] {
+        roundtrip(
+            json!({"type":"turn.item","session_id":"s","turn_id":"t","seq":1,"ts_ms":0,
+            "item":{"kind":kind,"text":"x","tool_name":"tool","call_id":"c","payload":{}}}),
+        );
+    }
+    for tool in [
+        "spawn_report",
+        "spawn_delegate_task",
+        "spawn_wait",
+        "spawn_read_thread",
+    ] {
+        roundtrip(
+            json!({"type":"mcp.request","session_id":"s","call_id":"c","tool":tool,"arguments":{}}),
+        );
+    }
+    for invalid in [
+        json!({"type":"turn.ack","session_id":"s","msg_id":"m","disposition":"busy"}),
+        json!({"type":"turn.item","session_id":"s","turn_id":"t","seq":1,"ts_ms":0,"item":{"kind":"shell"}}),
+        json!({"type":"mcp.request","session_id":"s","call_id":"c","tool":"exec","arguments":{}}),
+        json!({"type":"mcp.response","session_id":"s","call_id":"c","ok":true,"result":{},"error":"oops"}),
+        json!({"type":"turn.followup","session_id":"s","msg_id":"","text":"oops"}),
+    ] {
+        assert!(parse_bridge_frame(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 }

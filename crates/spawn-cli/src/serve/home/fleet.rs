@@ -1703,6 +1703,8 @@ mod guardian_tests {
         labels.insert("spawn_role".into(), "node_guardian".into());
         labels.insert("spawn_node".into(), node.into());
         DiscoveredTerminal {
+            structured_driver: false,
+            driver_kind: None,
             address: format!("{node}/{local}"),
             machine: Some(node.into()),
             name: Some(local.into()),

@@ -386,6 +386,9 @@ fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
         attended_on: p.attended_on.clone(),
         timeout_s: 3600,
         inputs: AgentInputs {
+            structured_driver: false,
+            driver_kind: None,
+            session_id: None,
             engine: engine.to_string(),
             terminal: Some(job_id.clone()),
             workspace: Some(AgentWorkspace {
@@ -1437,6 +1440,9 @@ mod tests {
             ])),
             timeout_s: Some(14_400),
             inputs: Some(GrantInputs::Agent(AgentInputs {
+                structured_driver: false,
+                driver_kind: None,
+                session_id: None,
                 engine: "claude".into(),
                 terminal: Some(JOB.into()),
                 workspace: Some(AgentWorkspace {

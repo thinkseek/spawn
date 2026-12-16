@@ -97,7 +97,7 @@ pub struct Gateway {
     pub(crate) cas_grants: Arc<JobGrants>,
     s3_offload: Option<Arc<S3Offload>>,
     clock: Clock,
-    db_pool: PgPool,
+    db_pool: Arc<PgPool>,
     pub(crate) keys: Arc<KeyCache>,
     auth_epoch_lock: RwLock<()>,
     node_auth_locks: Box<[Mutex<()>]>,
@@ -256,7 +256,10 @@ impl Gateway {
             spawn_cas::Store::open(dir).ok().map(Arc::new)
         });
         let keys = Arc::new(KeyCache::default());
-        let terminal_bridge = Arc::new(TerminalBridge::with_key_cache(Arc::clone(&keys)));
+        let db_pool = Arc::new(PgPool::new(settings.connector, settings.db_pool));
+        let terminal_bridge = Arc::new(
+            TerminalBridge::with_key_cache(Arc::clone(&keys)).with_runtime(Arc::clone(&db_pool)),
+        );
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -268,7 +271,7 @@ impl Gateway {
             cas_grants: Arc::new(JobGrants::new()),
             s3_offload: settings.s3_offload,
             clock: settings.clock,
-            db_pool: PgPool::new(settings.connector, settings.db_pool),
+            db_pool,
             keys,
             auth_epoch_lock: RwLock::new(()),
             node_auth_locks: (0..NODE_AUTH_LOCK_STRIPES)
@@ -1404,6 +1407,18 @@ mod tests {
         }
         body.truncate(clen);
         (status, body)
+    }
+
+    #[test]
+    fn structured_grant_preserves_session_and_driver() {
+        let mut lease = agent_lease();
+        let inputs = &mut lease["spec"]["inputs"];
+        inputs["structured_driver"] = true.into();
+        inputs["driver_kind"] = "claude_stream".into();
+        inputs["session_id"] = "session_worker_p".into();
+        let bytes = build_grant(&lease, &"a".repeat(64), 9).unwrap();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["inputs"], lease["spec"]["inputs"]);
     }
 
     #[test]

@@ -137,6 +137,13 @@ dirs/`/run/keep*`/`$HOME`/symlinks).
 are filtered in-process by `matches_engine_runtime` before `.gitignore` and verified fail-closed (`D6StoreError::IgnoredLeak`). Files already tracked on `main`
 remain tracked; branch-only legacy copies drop at next checkpoint without conflicting on `main`. Other `.claude/` project files commit normally.
 
+## 结构化会话与增量交接
+
+- `spawn_session_turn_items` 按 `(session_id, turn_id, seq)` 去重，以 `(session_id, id)` 分页。网关经 `spawn_node_gw_runtime` 核验节点、boot 与有效作业租约，禁止直读表。
+- `spawn_notification_mailbox` 持久化父任务、调用标识和子任务，记录 `subscribed → waiting → notified`。子任务结束时在同一事务内提交幂等唤醒指令。`LISTEN spawn_runtime` 仅传会话标识，实际文本走 `spawn_commands` 租约。重连时重新绑定库存并补发待处理指令。
+- `spawn_remote_jobs.runtime_phase` 区分 starting、active、blocked、waiting 和 done。签发后须由结构化 inventory 绑定相同作业与租约代次才接管指令。保留作业租约与 scratch，节点在停驻后释放推理份额。调度按 heartbeat 报告的 free 计费。
+- `.spawn/context/memory.json` 仅携带最新封存的 handoff 摘要、未解 blockers、changed_files 和可直接传给 `spawn_read_thread` 的 thread_ref。采用 4096 token 预算，以编码后每个 UTF-8 字节最多一个 byte-level BPE token 保守计费，含头部与转义。优先保留指针和 blocker，按字符、整条路径裁剪，`truncated` 标示省略。契约、bundle 与其引用记录继续按摘要完整校验。
+
 ## The transcript archive
 
 Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_host::transcripts`) immune to Claude's `cleanupPeriodDays` sweep:

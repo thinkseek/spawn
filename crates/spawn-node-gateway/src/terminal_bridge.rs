@@ -26,6 +26,8 @@ use spawn_node_proto::terminal_bridge::{
 use crate::http::BridgeSocket;
 use crate::lock;
 
+mod runtime;
+
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OPCODE_CONT: u8 = 0x0;
 const OPCODE_TEXT: u8 = 0x1;
@@ -338,6 +340,10 @@ impl Drop for PendingAttach {
 enum WaiterAnswer {
     Snapshot(Box<RemoteRawSnapshot>),
     Rpc(BridgeRpcResult),
+    Turn(
+        spawn_node_proto::terminal_bridge::TurnDisposition,
+        Option<String>,
+    ),
     Attach(BridgeAttachReady),
     Err(BridgeRpcError),
 }
@@ -458,6 +464,8 @@ struct BridgeInner {
     waiters: Mutex<HashMap<(u64, String), mpsc::Sender<WaiterAnswer>>>,
     threads: Mutex<Vec<(u64, JoinHandle<()>)>>,
     auth: BridgeAuth,
+    runtime: Option<Arc<crate::dbpool::PgPool>>,
+    listener: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl BridgeInner {
@@ -580,6 +588,8 @@ impl TerminalBridge {
                 waiters: Mutex::new(HashMap::new()),
                 threads: Mutex::new(Vec::new()),
                 auth,
+                runtime: None,
+                listener: Mutex::default(),
             }),
         }
     }
@@ -956,6 +966,9 @@ impl TerminalBridge {
                     "bridge request waiter capacity exceeded",
                 ));
             }
+            if waiters.contains_key(&waiter_key) {
+                return Err(rpc_err(409, "busy", "request already pending"));
+            }
             waiters.insert(waiter_key.clone(), tx);
         }
         if !session.send_cmd(SessionCmd::SendFrame(frame)) {
@@ -1040,6 +1053,9 @@ impl TerminalBridge {
             return Err(rpc_err(400, "invalid_params", "invalid remote rpc request"));
         }
         self.precheck_scope(node_name, local, scope)?;
+        if let Some(result) = self.structured_rpc(node_name, local, &command, timeout) {
+            return result;
+        }
         let id = self.inner.next_ident("rpc_");
         let frame = BridgeFrame::RpcReq(BridgeRpcRequest {
             id: id.clone(),
@@ -1443,9 +1459,16 @@ impl NodeLoopState {
             return false;
         };
         match frame {
+            BridgeFrame::Runtime(frame) => return self.runtime_frame(frame),
             BridgeFrame::Inventory(mut push) => {
+                let mut bound = Vec::new();
                 for item in &mut push.terminals {
                     normalize_terminal_origin(&mut item.origin, &item.labels);
+                    if item.structured_driver
+                        && let Some(sid) = self.bind_runtime(item)
+                    {
+                        bound.push(sid);
+                    }
                 }
                 let mut reg = lock(&self.inner.registry);
                 if reg
@@ -1461,6 +1484,13 @@ impl NodeLoopState {
                             terminals: push.terminals,
                         },
                     );
+                    drop(reg);
+                    for sid in bound {
+                        TerminalBridge {
+                            inner: Arc::clone(&self.inner),
+                        }
+                        .dispatch_pending(&sid, true);
+                    }
                 }
             }
             BridgeFrame::SnapshotResp(resp) => {
@@ -1989,6 +2019,8 @@ mod tests {
             TerminalOrigin::External {}
         };
         NodeTerminalSummary {
+            structured_driver: false,
+            driver_kind: None,
             local: local.into(),
             name: Some(local.into()),
             origin,
@@ -2057,6 +2089,240 @@ mod tests {
         .unwrap();
     }
 
+    mod structured {
+        use super::*;
+        use serde_json::{Value, json};
+        use spawn_postgres::testing::common::{Schema, admin, as_login, login_store, store};
+        fn setup() -> (Schema, TerminalBridge, UnixStream) {
+            let (owner, schema) = store("runtime_bridge");
+            owner.migrate().unwrap();
+            let mut db = admin(&schema);
+            db.batch_execute(r#"
+            insert into spawn_node_state(name,node_id,pubkey,status,boot_id)
+              values('node',repeat('a',64),decode(repeat('ab',32),'hex'),'active',repeat('b',32));
+            insert into mission_missions(text,origin,sources,created_at_ms,updated_at_ms)
+              values('mission','human','["repo"]',1,1);
+            insert into mission_tasks(mission_id,kind,agent_id,session_id,brief,state,created_by,created_at_ms,updated_at_ms)
+              values(1,'ephemeral','agent_worker_p','session_worker_p','parent','delivered','human',1,1);
+            insert into spawn_remote_jobs(job_id,kind,state,mission_id,task_id,spec,node_id,boot_id,lease_epoch,lease_expires_ms,enqueued_at_ms,runtime_phase)
+              values('agent-123','agent','leased',1,1,'{"inputs":{"engine":"codex"}}',repeat('a',64),repeat('b',32),1,spawn_now_ms()+90000,1,'starting');
+        "#).unwrap();
+            owner.migrate().unwrap(); // import the seeded mission into the control stream
+            let schema_name = schema.to_string();
+            let pool = Arc::new(crate::dbpool::PgPool::new(
+                Arc::new(move || Ok(login_store(&schema_name, "spawn_node_gateway"))),
+                3,
+            ));
+            let bridge = TerminalBridge::new().with_runtime(pool);
+            let mut socket = attach_timed(&bridge, "a", "b", "node");
+            let mut terminal = sample_terminal("agent-123", true);
+            terminal.labels.insert("spawn_job_epoch".into(), "1".into());
+            terminal
+                .labels
+                .insert("spawn_job_id".into(), "agent-123".into());
+            terminal.structured_driver = true;
+            terminal.driver_kind = Some("codex_appserver".into());
+            send_bridge_text(
+                &mut socket,
+                &BridgeFrame::Inventory(TerminalInventoryPush {
+                    seq: 1,
+                    terminals: vec![terminal],
+                }),
+            );
+            wait_for_term(&bridge, BridgeScope::All, "node/agent-123");
+            (schema, bridge, socket)
+        }
+        const SID: &str = "session_worker_p";
+        fn send(socket: &mut UnixStream, v: &Value) {
+            send_bridge_text(
+                socket,
+                &parse_bridge_frame(&serde_json::to_vec(v).unwrap()).unwrap(),
+            );
+        }
+        fn read(socket: &mut UnixStream) -> Value {
+            serde_json::from_slice::<Value>(&read_server_ws_frame(socket).1).unwrap()
+        }
+        fn call(socket: &mut UnixStream, tool: &str, args: &Value) -> Value {
+            send(
+                socket,
+                &json!({"type":"mcp.request","session_id":SID,"call_id":tool,"tool":tool,"arguments":args}),
+            );
+            let r = read(socket);
+            assert_eq!(r["call_id"], tool);
+            r
+        }
+        fn ack(socket: &mut UnixStream, msg: &Value, disposition: &str) {
+            send(
+                socket,
+                &json!({"type":"turn.ack","session_id":SID,"msg_id":msg,"disposition":disposition,"reason":null}),
+            );
+        }
+        fn verify_timeline(socket: &mut UnixStream) {
+            for seq in [1, 1, 2] {
+                send(
+                    socket,
+                    &json!({"type":"turn.item","session_id":SID,"turn_id":"turn","seq":seq,"ts_ms":0,"item":{"kind":"assistant_delta","text":"hi"}}),
+                );
+            }
+            let page = call(socket, "spawn_read_thread", &json!({"limit":1}));
+            let cur = &page["result"]["next_cursor"];
+            assert_eq!(page["result"]["items"][0]["seq"], 1);
+            let next = call(socket, "spawn_read_thread", &json!({"cursor":cur}));
+            assert_eq!(next["result"]["items"].as_array().unwrap().len(), 1);
+            assert_eq!(next["result"]["items"][0]["seq"], 2);
+            assert_eq!(
+                call(
+                    socket,
+                    "spawn_read_thread",
+                    &json!({"session_id":"session_control"})
+                )["ok"],
+                false
+            );
+        }
+        #[test]
+        fn structured_rpc_correlates_rejection_without_pty_retry() {
+            let (_schema, bridge, mut socket) = setup();
+            thread::scope(|scope| {
+                let rpc = scope.spawn(|| {
+                    bridge.rpc(
+                        "node",
+                        "agent-123",
+                        BridgeScope::All,
+                        BridgeRpcCommand::Send {
+                            text: "resume".into(),
+                            force: false,
+                            only_if: None,
+                            wait_timeout_ms: None,
+                        },
+                        Duration::from_secs(3),
+                    )
+                });
+                let msg = read(&mut socket);
+                assert_eq!(msg["type"], "turn.followup");
+                send(
+                    &mut socket,
+                    &json!({"type":"turn.ack","session_id":"other","msg_id":msg["msg_id"],"disposition":"queued","reason":null}),
+                );
+                ack(&mut socket, &msg["msg_id"], "rejected");
+                assert_eq!(rpc.join().unwrap().unwrap_err().status, 409);
+            });
+        }
+        fn verify_commands(schema: &Schema, socket: &mut UnixStream) {
+            let mut db = admin(schema);
+            let mut human = as_login(schema, "spawn_human");
+            human
+                .batch_execute(
+                    "select spawn_human_input('session_worker_p','first','fix');
+            select spawn_human_key('session_worker_p','second','escape')",
+                )
+                .unwrap();
+            assert!(
+                db.query("select * from spawn_claim('pty',1000)", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            let steer = read(socket);
+            assert_eq!(steer["type"], "turn.steer");
+            assert_eq!(steer["turn_id"], "turn");
+            ack(socket, &steer["msg_id"], "steered");
+            let interrupt = read(socket);
+            assert_eq!(interrupt["type"], "turn.interrupt");
+            ack(socket, &interrupt["turn_id"], "interrupted");
+        }
+        #[test]
+        fn structured_queue_mailbox_and_timeline_pg16() {
+            let (schema, _bridge, mut socket) = setup();
+            let owner = schema.store();
+            let mut db = admin(&schema);
+            let sid = SID;
+            verify_timeline(&mut socket);
+
+            verify_commands(&schema, &mut socket);
+            let report = call(
+                &mut socket,
+                "spawn_report",
+                &json!({"status":"blocked","question":"which?"}),
+            );
+            assert_eq!(report["result"]["released"], true);
+            assert_eq!(
+                db.query_one(
+                    "select state from spawn_agent_runtime where session_id=$1",
+                    &[&sid]
+                )
+                .unwrap()
+                .get::<_, String>(0),
+                "BLOCKED"
+            );
+            assert_eq!(
+                call(
+                    &mut socket,
+                    "spawn_report",
+                    &json!({"status":"progress","summary":"ok"})
+                )["ok"],
+                true
+            );
+            let child = call(&mut socket, "spawn_delegate_task", &json!({"task":"child"}));
+            assert_eq!(child["result"]["task_id"], 2, "{child}");
+            assert_eq!(
+                child,
+                call(&mut socket, "spawn_delegate_task", &json!({"task":"child"}))
+            );
+            assert_eq!(owner.remote_placement_assigned_waiting().unwrap().len(), 1);
+            assert_eq!(
+                call(&mut socket, "spawn_wait", &json!({"task_id":2}))["result"]["released"],
+                true
+            );
+            send(
+                &mut socket,
+                &json!({"type":"turn.item","session_id":SID,"turn_id":"turn","seq":3,"ts_ms":1,"item":{"kind":"blocked"}}),
+            );
+            assert_eq!(
+                call(&mut socket, "spawn_read_thread", &json!({}))["ok"],
+                true
+            );
+            assert_eq!(
+                db.query_one(
+                    "select state from spawn_agent_runtime where session_id=$1",
+                    &[&sid]
+                )
+                .unwrap()
+                .get::<_, String>(0),
+                "WAITING"
+            );
+            db.batch_execute("select spawn_control_refold()").unwrap();
+            db.batch_execute("update mission_tasks set state='cancelled' where id=2")
+                .unwrap();
+            let wake = read(&mut socket);
+            assert_eq!(wake["type"], "turn.followup");
+            assert!(wake["text"].as_str().unwrap().contains("cancelled"));
+            let mut events = owner.listen().unwrap();
+            ack(&mut socket, &wake["msg_id"], "queued");
+            assert!(events.wait(Duration::from_secs(2)).unwrap() > 0);
+            assert_eq!(
+                db.query_one("select count(*) from spawn_commands where succeeded", &[])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                3
+            );
+            assert_eq!(
+                call(&mut socket, "spawn_wait", &json!({"task_id":2}))["result"]["status"],
+                "notified"
+            );
+            assert_eq!(
+                call(&mut socket, "spawn_report", &json!({"status":"done"}))["result"]["released"],
+                false
+            );
+            assert!(
+                owner
+                    .node_gw_runtime(
+                        &"a".repeat(64),
+                        &"c".repeat(32),
+                        &json!({"type":"claim","session_id":sid})
+                    )
+                    .is_err()
+            );
+        }
+    }
     fn req_attach(
         scope: BridgeScope,
         mode: BridgeAttachMode,

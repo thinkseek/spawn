@@ -784,8 +784,8 @@ const SUPERVISOR_FUNCTIONS: [&str; 23] = [
 /// The functions granted to a database's spawn-node v1 gateway login
 /// (schema.sql, "spawn-node v1 ledger"): its five verbs, the read-only
 /// check of a result already acknowledged, and the two cross-host CAS
-/// sync verbs (`spawn_node_gw_cas_auth`, `spawn_node_gw_checkpoint`).
-const GATEWAY_FUNCTIONS: [&str; 8] = [
+/// sync verbs, plus the authenticated structured runtime bridge.
+const GATEWAY_FUNCTIONS: [&str; 9] = [
     "spawn_node_gw_agent_events(text,text,text,jsonb) EXECUTE",
     "spawn_node_gw_beat(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_cas_auth(text,text,text,bigint,boolean) EXECUTE",
@@ -793,6 +793,7 @@ const GATEWAY_FUNCTIONS: [&str; 8] = [
     "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb) EXECUTE",
     "spawn_node_gw_result(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_result_preflight(text,text,bigint,text) EXECUTE",
+    "spawn_node_gw_runtime(text,text,jsonb) EXECUTE",
     "spawn_node_gw_spec(text,text,text,jsonb) EXECUTE",
 ];
 
@@ -1048,7 +1049,7 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
     assert_eq!(held_supervisor.selects, SUPERVISOR_SELECTS);
     assert_eq!(held_supervisor.writes, gateway);
 
-    // The node gateway's login executes its four verbs and selects nothing;
+    // The node gateway's login executes the listed verbs and selects nothing;
     // its CONNECT, USAGE and plain login are checked with the others below.
     let held_node_gateway = held(&mut client, &node_gateway);
     assert_eq!(held_node_gateway.functions, GATEWAY_FUNCTIONS);

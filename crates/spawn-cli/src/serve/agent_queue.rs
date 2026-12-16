@@ -225,12 +225,30 @@ fn ensure_viewer_origin(
     }
 }
 
+enum QueueState {
+    Structured,
+    Screen(Box<TuiSnapshot>),
+}
+
+impl QueueState {
+    fn live(&self) -> bool {
+        match self {
+            Self::Structured => true,
+            Self::Screen(s) => matches!(s.live_state(), TerminalLiveState::Live { .. }),
+        }
+    }
+
+    fn pty_busy(&self) -> bool {
+        matches!(self, Self::Screen(s) if s.agent_status() != AgentStatus::Idle)
+    }
+}
+
 fn inspect_live_client(
     target: QueueHerdrTarget<'_>,
 ) -> Result<
     (
         QueueTargetClient<'_>,
-        TuiSnapshot,
+        QueueState,
         spawn_core::tui::TerminalOrigin,
     ),
     (u16, String),
@@ -240,42 +258,63 @@ fn inspect_live_client(
     let local_err = match HerdrGlobalClient::client_for_address(&scope, target.address.as_str()) {
         Ok(client) => {
             match client.inspect_terminal_scoped(target.address.as_str(), DiscoveryScope::All) {
-                Ok((snap, origin)) => return Ok((QueueTargetClient::Local(client), snap, origin)),
+                Ok((snap, origin)) => {
+                    return Ok((
+                        QueueTargetClient::Local(client),
+                        QueueState::Screen(Box::new(snap)),
+                        origin,
+                    ));
+                }
                 Err(err) => err,
             }
         }
         Err(err) => err,
     };
     let (bridge, node, local) = remote_bridge_for(target, local_err)?;
-    if bridge.is_observe_only_remote(node, local) {
-        return Err((
-            409,
-            format!(
-                "observe_only: terminal {} has no controllable input channel",
-                target.address
-            ),
-        ));
+    let client = QueueTargetClient::Remote {
+        bridge,
+        node,
+        local,
+    };
+    if let Some(t) = bridge
+        .list_terminals(true, DiscoveryScope::All)?
+        .into_iter()
+        .find(|t| t.address == target.address.as_str())
+    {
+        if t.labels
+            .get("spawn.control")
+            .is_some_and(|s| s == "observe_only")
+        {
+            return Err((
+                409,
+                format!(
+                    "observe_only: terminal {} has no controllable input channel",
+                    target.address
+                ),
+            ));
+        }
+        if t.structured_driver && matches!(t.state, TerminalLiveState::Live { .. }) {
+            return Ok((client, QueueState::Structured, t.origin));
+        }
     }
     let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
     let origin = raw.origin.clone();
     let snap = super::attach::GatewayBridgeClient::raw_snapshot_to_tui(node, raw);
-    Ok((
-        QueueTargetClient::Remote {
-            bridge,
-            node,
-            local,
-        },
-        snap,
-        origin,
-    ))
+    Ok((client, QueueState::Screen(Box::new(snap)), origin))
 }
 
 fn verify_guard(
-    snap: &TuiSnapshot,
+    state: &QueueState,
     expected_guard: Option<ScreenGuard>,
 ) -> Result<(), (u16, String)> {
     let Some(want) = expected_guard else {
         return Ok(());
+    };
+    let QueueState::Screen(snap) = state else {
+        return Err((
+            409,
+            "screen guard unavailable on a structured session".into(),
+        ));
     };
     if !snap.selection_observable() {
         return Err((
@@ -416,7 +455,7 @@ fn dispatch_queue_with_target(
 
     let (client, snap, origin) = inspect_live_client(target)?;
     verify_expected_target_session(target.address, &origin, expected_owner_session)?;
-    let is_live = matches!(snap.live_state(), TerminalLiveState::Live { .. });
+    let is_live = snap.live();
     if is_live {
         verify_guard(&snap, req.expected_guard)?;
     }
@@ -467,7 +506,7 @@ fn dispatch_outcome(
 fn should_claim_immediately(
     access: QueueStoreAccess<'_>,
     addr: &TerminalAddress,
-    snap: &TuiSnapshot,
+    snap: &QueueState,
     req: &AgentQueueDispatchRequest,
 ) -> Result<bool, (u16, String)> {
     match req.mode {
@@ -478,10 +517,7 @@ fn should_claim_immediately(
                 s.count_open_agent_queue(addr)
                     .map_err(|e| store_error_tuple(&e))
             })?;
-            Ok(open == 0
-                && (snap.agent_status() == AgentStatus::Idle
-                    || req.force
-                    || req.expected_guard.is_some()))
+            Ok(open == 0 && (!snap.pty_busy() || req.force || req.expected_guard.is_some()))
         }
     }
 }
@@ -522,7 +558,7 @@ fn execute_claimed_dispatch(
     access: QueueStoreAccess<'_>,
     client: &QueueTargetClient<'_>,
     addr: &TerminalAddress,
-    snap: &TuiSnapshot,
+    snap: &QueueState,
     item: AgentQueueItem,
     req: &AgentQueueDispatchRequest,
     text: &str,
@@ -537,7 +573,7 @@ fn execute_claimed_dispatch(
                 addr,
                 item.id,
                 &action,
-                req.expected_guard.is_none() && !req.force,
+                matches!(snap, QueueState::Screen(_)) && req.expected_guard.is_none() && !req.force,
             )? {
                 Ok((done, delivery)) => {
                     Ok((200, dispatch_outcome(done, false, Some(delivery), None)))
@@ -555,7 +591,7 @@ fn execute_claimed_dispatch(
                     &InterruptSend {
                         addr,
                         item_id: item.id,
-                        do_interrupt: !is_steer || snap.agent_status() != AgentStatus::Idle,
+                        do_interrupt: !is_steer || snap.pty_busy(),
                         expected_guard: is_steer.then_some(req.expected_guard).flatten(),
                         force: req.force,
                         text,
@@ -655,7 +691,7 @@ fn check_live_target(
     target: QueueHerdrTarget<'_>,
     expected_guard: Option<ScreenGuard>,
     force: bool,
-) -> Result<(QueueTargetClient<'_>, TuiSnapshot), (u16, String)> {
+) -> Result<(QueueTargetClient<'_>, QueueState), (u16, String)> {
     if expected_guard.is_some() && force {
         return Err((
             400,
@@ -663,7 +699,7 @@ fn check_live_target(
         ));
     }
     let (client, snap, _) = inspect_live_client(target)?;
-    if !matches!(snap.live_state(), TerminalLiveState::Live { .. }) {
+    if !snap.live() {
         return Err((409, format!("terminal {} is not live", target.address)));
     }
     Ok((client, snap))
@@ -687,7 +723,7 @@ pub(crate) fn promote_queue_item(
         &InterruptSend {
             addr: target.address,
             item_id: item.id,
-            do_interrupt: snap.agent_status() != AgentStatus::Idle,
+            do_interrupt: snap.pty_busy(),
             expected_guard: req.expected_guard,
             force: req.force,
             text: &item.text,
@@ -702,7 +738,7 @@ pub(crate) fn drain_queue(
     req: &AgentQueueDrainRequest,
 ) -> Result<AgentQueueDrainOutcome, (u16, String)> {
     let (client, snap) = check_live_target(target, req.expected_guard, req.force)?;
-    if snap.agent_status() != AgentStatus::Idle && !req.force {
+    if snap.pty_busy() && !req.force {
         return Ok(empty_drain("agent_busy"));
     }
     verify_guard(&snap, req.expected_guard)?;
@@ -736,7 +772,7 @@ pub(crate) fn drain_queue(
         target.address,
         claimed.id,
         &action,
-        req.expected_guard.is_none() && !req.force,
+        matches!(snap, QueueState::Screen(_)) && req.expected_guard.is_none() && !req.force,
     )? {
         Ok((done, delivery)) => Ok(AgentQueueDrainOutcome {
             drained: true,
@@ -974,6 +1010,53 @@ mod tests {
         MockAgentServerState, execution_starts, in_test_schema, raw_method, short_uds_sock_dir,
         spawn_mock_agent_uds, stop_mock_agent_uds, with_live_viewer_server_with_agent_socket,
     };
+
+    #[test]
+    fn structured_queue_uses_inventory_without_a_screen_or_preemptive_interrupt() {
+        use super::{
+            QueueHerdrTarget, QueueState, ScreenGuard, TerminalAddress, inspect_live_client,
+            verify_guard,
+        };
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = crate::serve::attach::GatewayBridgeClient::from_config(
+            crate::config::GatewayAdminBridgeConfig {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                token: crate::config::SecretString::new("test-queue"),
+            },
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"GET /internal/v1/terminals?"));
+            let body = json!({"terminals":[{"address":"orb/t1","origin":{"kind":"external"},
+                "state":{"state":"live","pid":7},"cwd":"","title":"","argv":[],"labels":{},
+                "cols":80,"rows":24,"agent_status":"working","turn":1,"keep":true,"structured_driver":true}]}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let (_, state, _) = inspect_live_client(QueueHerdrTarget {
+            address: &TerminalAddress::parse("orb/t1").unwrap(),
+            agent_socket: Some(std::path::Path::new("/no-spawn-socket/absent.sock")),
+            discovery_env: &spawn_host::HerdrDiscoveryEnv::default(),
+            gateway_bridge: Some(&bridge),
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert!(matches!(state, QueueState::Structured) && state.live() && !state.pty_busy());
+        assert_eq!(
+            verify_guard(&state, Some(ScreenGuard::from_raw(1)))
+                .unwrap_err()
+                .0,
+            409
+        );
+    }
 
     fn assert_issue_739_guards(
         port: u16,

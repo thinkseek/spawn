@@ -87,7 +87,9 @@ from (
       where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
       order by k.id desc limit 1) as delivered_task,
     coalesce(s.state, 'UNKNOWN') as state,
-    p.observation as judgement,
+    case when s.remote_job_id is not null and s.state='BLOCKED'
+         then jsonb_build_object('state',s.state,'human_question',s.reason,'based_on_seq',coalesce(s.last_session_seq,0))
+         else p.observation end as judgement,
     p.observation_at_ms as judged_at_ms,
     ",
     supervisor_attention_expr!(),
@@ -134,7 +136,7 @@ from (
       'screen_state', sc.state,
       'screen_seq', sc.session_seq,
       'screen_at_ms', sc.recorded_at_ms,
-      'turn_open', case when s.remote_job_id is not null then true when s.live then coalesce(t.event_name = 'message.received', false) end,
+      'turn_open', case when s.remote_job_id is not null then s.state = 'WORKING' when s.live then coalesce(t.event_name = 'message.received', false) end,
       'turn_at_ms', case when s.remote_job_id is not null then s.started_at_ms else t.recorded_at_ms end,
       'turn_seq', t.session_seq,
       'event_count', coalesce(p.event_count, 0),

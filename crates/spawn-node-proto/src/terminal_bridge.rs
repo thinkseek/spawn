@@ -206,6 +206,12 @@ impl BridgeOscStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTerminalSummary {
+    /// Supports structured turns without PTY input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_driver: bool,
+    /// Driver advertised by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_kind: Option<String>,
     /// Node-local terminal address.
     pub local: String,
     /// Optional human-assigned terminal name.
@@ -263,6 +269,7 @@ impl NodeTerminalSummary {
             is_safe_local_terminal(&self.local)
                 && !any_opt_nul(&[
                     self.name.as_deref(),
+                    self.driver_kind.as_deref(),
                     Some(&self.cwd),
                     Some(&self.title),
                     self.agent.as_deref(),
@@ -287,6 +294,8 @@ impl NodeTerminalSummary {
     /// Stamp gateway-verified `node_name` to produce a [`DiscoveredTerminal`].
     pub fn to_discovered(&self, node_name: &str) -> DiscoveredTerminal {
         DiscoveredTerminal {
+            structured_driver: self.structured_driver,
+            driver_kind: self.driver_kind.clone(),
             address: format!("{node_name}/{}", self.local),
             machine: Some(node_name.to_string()),
             name: self.name.clone(),
@@ -854,6 +863,229 @@ impl BridgeAttachClose {
     }
 }
 
+/// Outcome of a structured driver submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnDisposition {
+    /// Applied to an active turn.
+    Steered,
+    /// Accepted for the next turn.
+    Queued,
+    /// Stopped the requested turn.
+    Interrupted,
+    /// Refused without falling back to PTY.
+    Rejected,
+}
+
+/// Timeline vocabulary shared with the node driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnItemKind {
+    /// Streaming text.
+    AssistantDelta,
+    /// Complete message.
+    AssistantMessage,
+    /// Invocation.
+    ToolCall,
+    /// Invocation output.
+    ToolResult,
+    /// Reasoning summary.
+    Reasoning,
+    /// Waiting for intervention.
+    Blocked,
+    /// Successful end.
+    Completed,
+    /// Failed end.
+    Failed,
+}
+
+/// Closed MCP allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolName {
+    /// Report progress or yield.
+    SpawnReport,
+    /// Assign a child.
+    SpawnDelegateTask,
+    /// Subscribe to an event.
+    SpawnWait,
+    /// Read a bounded timeline page.
+    SpawnReadThread,
+}
+
+/// One typed event. Tool metadata may be omitted for plain messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnItem {
+    /// Event kind.
+    pub kind: TurnItemKind,
+    /// Display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Invoked tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Correlates call and result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// Driver-specific details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+/// Additive frames use `type`; legacy PTY frames retain `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum RuntimeFrame {
+    /// Amend an active turn.
+    #[serde(rename = "turn.steer")]
+    Steer {
+        /// Managed session.
+        session_id: String,
+        /// Active turn.
+        turn_id: String,
+        /// Idempotency key.
+        msg_id: String,
+        /// Instruction.
+        text: String,
+    },
+    /// Queue the next turn.
+    #[serde(rename = "turn.followup")]
+    Followup {
+        /// Managed session.
+        session_id: String,
+        /// Idempotency key.
+        msg_id: String,
+        /// Instruction.
+        text: String,
+    },
+    /// Interrupt; the turn id correlates the ack.
+    #[serde(rename = "turn.interrupt")]
+    Interrupt {
+        /// Managed session.
+        session_id: String,
+        /// Active turn.
+        turn_id: String,
+        /// Reason for stopping.
+        reason: String,
+    },
+    /// Driver receipt.
+    #[serde(rename = "turn.ack")]
+    Ack {
+        /// Managed session.
+        session_id: String,
+        /// Corresponding message.
+        msg_id: String,
+        /// Delivery outcome.
+        disposition: TurnDisposition,
+        /// Optional refusal detail.
+        reason: Option<String>,
+    },
+    /// Append-only timeline event.
+    #[serde(rename = "turn.item")]
+    Item {
+        /// Managed session.
+        session_id: String,
+        /// Producing turn.
+        turn_id: String,
+        /// Per-turn sequence.
+        seq: u64,
+        /// Node timestamp.
+        ts_ms: u64,
+        /// Event contents.
+        item: TurnItem,
+    },
+    /// Node-side MCP invocation.
+    #[serde(rename = "mcp.request")]
+    Request {
+        /// Managed session.
+        session_id: String,
+        /// Correlation key.
+        call_id: String,
+        /// Allowed operation.
+        tool: McpToolName,
+        /// Tool parameters.
+        arguments: serde_json::Map<String, serde_json::Value>,
+    },
+    /// Control-plane MCP result.
+    #[serde(rename = "mcp.response")]
+    Response {
+        /// Managed session.
+        session_id: String,
+        /// Correlation key.
+        call_id: String,
+        /// True only for a successful result.
+        ok: bool,
+        /// Success value.
+        result: Option<serde_json::Value>,
+        /// Error detail.
+        error: Option<String>,
+    },
+}
+
+impl RuntimeFrame {
+    /// Session whose authority must be checked against the authenticated node.
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Steer { session_id, .. }
+            | Self::Followup { session_id, .. }
+            | Self::Interrupt { session_id, .. }
+            | Self::Ack { session_id, .. }
+            | Self::Item { session_id, .. }
+            | Self::Request { session_id, .. }
+            | Self::Response { session_id, .. } => session_id,
+        }
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let id =
+            |s: &str| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+        let valid = match self {
+            Self::Steer {
+                turn_id,
+                msg_id,
+                text,
+                ..
+            } => id(turn_id) && id(msg_id) && !text.trim().is_empty() && !has_nul(text),
+            Self::Followup { msg_id, text, .. } => {
+                id(msg_id) && !text.trim().is_empty() && !has_nul(text)
+            }
+            Self::Interrupt {
+                turn_id, reason, ..
+            } => id(turn_id) && !has_nul(reason),
+            Self::Ack { msg_id, reason, .. } => {
+                id(msg_id) && !reason.as_deref().is_some_and(has_nul)
+            }
+            Self::Item {
+                turn_id,
+                seq,
+                ts_ms,
+                ..
+            } => {
+                id(turn_id)
+                    && *seq > 0
+                    && *seq <= crate::codec::MAX_SAFE
+                    && *ts_ms <= crate::codec::MAX_SAFE
+            }
+            Self::Request { call_id, .. } => id(call_id),
+            Self::Response {
+                call_id,
+                ok,
+                result,
+                error,
+                ..
+            } => {
+                id(call_id)
+                    && matches!(
+                        (ok, result, error),
+                        (true, Some(_), None) | (false, None, Some(_))
+                    )
+            }
+        };
+        crate::ensure_body(id(self.session_id()) && valid, "invalid runtime frame")
+    }
+}
+
 /// Multiplexed JSON control frame carried over the terminal bridge WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -886,6 +1118,9 @@ pub enum BridgeFrame {
         /// Echoed `ts_ms`.
         ts_ms: u64,
     },
+    /// Structured driver and MCP frames have their own discriminator.
+    #[serde(untagged)]
+    Runtime(RuntimeFrame),
 }
 
 impl BridgeFrame {
@@ -893,6 +1128,7 @@ impl BridgeFrame {
     pub fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Inventory(v) => v.validate(),
+            Self::Runtime(v) => v.validate(),
             Self::SnapshotReq(v) => v.validate(),
             Self::SnapshotResp(v) => v.validate(),
             Self::RpcReq(v) => v.validate(),

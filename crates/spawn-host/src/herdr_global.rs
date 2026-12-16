@@ -549,6 +549,8 @@ impl HerdrGlobalClient {
         );
 
         Ok(Some(DiscoveredTerminal {
+            structured_driver: false,
+            driver_kind: None,
             address,
             machine,
             name: item["name"].as_str().map(str::to_string),

@@ -12,17 +12,8 @@ use super::{Error, VERSION};
 /// The first line of the grant signing input.
 pub const GRANT_PREFIX: &str = "spawn-node-grant-v1";
 
-/// Variables a grant's `env` may not name: the node sets them itself, and
-pub const NODE_OWNED_ENV: [&str; 8] = [
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "SPAWN_TEST_DATABASE_URL",
-    "SPAWN_GATE_PG_IMAGE",
-    "SPAWN_GATE_PG_BIN",
-];
+/// Protocol denylist shared by every job kind. The node supplies these values.
+pub const NODE_OWNED_ENV: [&str; 8] = include!("node_owned_env.json");
 
 /// The signed bytes of a grant.
 pub fn grant_signing_input(grant: &[u8]) -> Vec<u8> {
@@ -125,6 +116,15 @@ impl AgentWorkspace {
 /// The inputs of an agent job (Go `proto.AgentGrantInputs`, field for
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInputs {
+    /// Enable structured turns on capable nodes only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_driver: bool,
+    /// Driver selected for the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_kind: Option<String>,
+    /// Managed session bound by the signed grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Engine name, `^[a-z0-9][a-z0-9_-]{0,31}$` (`claude`, `codex`, ...).
     pub engine: String,
     /// Node-local terminal name; the node picks one from the job id when
@@ -252,6 +252,18 @@ pub fn is_engine(name: &str) -> bool {
 impl AgentInputs {
     /// The checks the Go node makes (`ParseAgentGrantInputs`), and one it
     pub fn validate(&self) -> Result<(), Error> {
+        if self.structured_driver
+            && (self.session_id.as_deref().is_none_or(|id| {
+                id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+            }) || !matches!(
+                (self.engine.as_str(), self.driver_kind.as_deref()),
+                ("claude", Some("claude_stream"))
+                    | ("codex", Some("codex_appserver"))
+                    | ("agy", Some("acp"))
+            ))
+        {
+            return Err(Error::Grant("structured agent inputs"));
+        }
         if !is_engine(&self.engine) {
             return Err(Error::Grant("agent engine"));
         }
