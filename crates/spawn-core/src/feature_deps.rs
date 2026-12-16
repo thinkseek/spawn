@@ -209,10 +209,6 @@ pub struct FileInfo {
     pub unit: Option<String>,
     /// Semantic role classification of the file.
     pub class: FileClass,
-    /// A target root (binary, library, test, build script).
-    pub is_entry: bool,
-    /// Reached by a module tree from a target root.
-    pub in_module_tree: bool,
     /// The extractor parsed it; `false` lists an `unparsed` diagnostic.
     pub parsed: bool,
 }

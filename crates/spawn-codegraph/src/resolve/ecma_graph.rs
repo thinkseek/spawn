@@ -12,8 +12,7 @@ use crate::manifest::{self, Json, pattern_match};
 use super::MAX_REEXPORT_DEPTH;
 use super::graph::{
     Follow, UnitNaming, assign_unique_units, declared_prefixed_units, diagnostic,
-    dynamic_unresolved, entry_file_set, file_infos, finish as finish_graph, parse_file,
-    too_deep_reexport,
+    dynamic_unresolved, file_infos, finish as finish_graph, parse_file, too_deep_reexport,
 };
 use super::paths::{dir_of, is_relative_spec, join, nearest, normalize};
 
@@ -677,14 +676,12 @@ impl EcmaGraph<'_> {
                 })
             })
             .collect();
-        let entries = entry_file_set(&units);
         let files = file_infos(
             sources,
             crate::ecma::is_ecma_source,
             crate::ecma::is_test_path,
             crate::ecma::language_of,
             |path| nearest(&self.packages, dir_of(path)).and_then(|(_, p)| p.unit.clone()),
-            |path| entries.contains(path),
             |path| self.facts.contains_key(path),
         );
         finish_graph(

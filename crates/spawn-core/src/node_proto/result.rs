@@ -250,10 +250,9 @@ pub struct ResultMeta {
     pub exit_code: Option<i64>,
     /// Signal that terminated the job, if any.
     pub signal: Option<Signal>,
-    /// Whether execution timed out.
-    pub timed_out: bool,
-    /// Whether the node fenced itself before running or reporting.
-    pub self_fenced: bool,
+    /// How the node ended the job (wire: `timed_out` / `self_fenced`).
+    #[serde(flatten)]
+    pub termination: Termination,
     /// Elapsed runtime in whole seconds.
     pub seconds: u64,
     /// The verdict file's bytes (at most 64 KiB), or null.
@@ -282,6 +281,48 @@ pub struct ResultMeta {
     /// Peak tmpfs usage in MiB observed by the node watchdog (L0 gates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmpfs_peak_mb: Option<u64>,
+}
+
+/// Who ended a job besides the gate itself: closed over the wire's two
+/// mutually exclusive flags `timed_out` and `self_fenced`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TerminationWire", into = "TerminationWire")]
+pub enum Termination {
+    /// Neither flag: the gate ran to its own end (or never started).
+    #[default]
+    Ran,
+    /// `timed_out`: the node stopped the gate at its wall clock.
+    TimedOut,
+    /// `self_fenced`: the node fenced itself before running or reporting.
+    SelfFenced,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TerminationWire {
+    timed_out: bool,
+    self_fenced: bool,
+}
+
+impl TryFrom<TerminationWire> for Termination {
+    type Error = &'static str;
+
+    fn try_from(wire: TerminationWire) -> Result<Self, Self::Error> {
+        match (wire.timed_out, wire.self_fenced) {
+            (false, false) => Ok(Self::Ran),
+            (true, false) => Ok(Self::TimedOut),
+            (false, true) => Ok(Self::SelfFenced),
+            (true, true) => Err("timed_out and self_fenced"),
+        }
+    }
+}
+
+impl From<Termination> for TerminationWire {
+    fn from(t: Termination) -> Self {
+        Self {
+            timed_out: t == Termination::TimedOut,
+            self_fenced: t == Termination::SelfFenced,
+        }
+    }
 }
 
 /// How a job ended, read from a [`ResultMeta`] in the order of section 6.2
@@ -389,23 +430,22 @@ impl ResultMeta {
             (None, Some(signal)) => Some(Status::Signalled(signal)),
             (None, None) => None,
         };
-        if self.timed_out && self.self_fenced {
-            return Err(Error::Body("timed_out and self_fenced"));
-        }
         let wrapper = match self.wrapper_error.as_deref() {
             Some("") => return Err(Error::Body("wrapper_error")),
             wrapper => wrapper,
         };
-        Ok(match (self.self_fenced, wrapper, self.timed_out, status) {
-            (true, _, _, _) => RunOutcome::SelfFenced,
-            (false, Some(error), _, _) => RunOutcome::WrapperError(error),
-            (false, None, true, _) => RunOutcome::TimedOut,
-            (false, None, false, Some(Status::Signalled(signal))) => RunOutcome::Signalled(signal),
-            (false, None, false, Some(Status::Exited(code))) => RunOutcome::Exited {
+        Ok(match (self.termination, wrapper, status) {
+            (Termination::SelfFenced, _, _) => RunOutcome::SelfFenced,
+            (_, Some(error), _) => RunOutcome::WrapperError(error),
+            (Termination::TimedOut, None, _) => RunOutcome::TimedOut,
+            (Termination::Ran, None, Some(Status::Signalled(signal))) => {
+                RunOutcome::Signalled(signal)
+            }
+            (Termination::Ran, None, Some(Status::Exited(code))) => RunOutcome::Exited {
                 code,
                 verdict: self.verdict_raw.as_deref(),
             },
-            (false, None, false, None) => return Err(Error::Body("no outcome")),
+            (Termination::Ran, None, None) => return Err(Error::Body("no outcome")),
         })
     }
 

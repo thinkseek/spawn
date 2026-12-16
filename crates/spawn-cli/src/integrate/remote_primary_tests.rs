@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use spawn_core::node_proto::result::{ResultMeta, Signal};
+use spawn_core::node_proto::result::{ResultMeta, Signal, Termination};
 use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState};
 
 use super::Integrator;
@@ -358,8 +358,8 @@ impl Tweak {
             Self::None => {}
             Self::WrapperErr(e) => meta.wrapper_error = Some(e.into()),
             Self::Signal(s) => meta.signal = Some(Signal::Number(s)),
-            Self::TimedOut => meta.timed_out = true,
-            Self::SelfFenced => meta.self_fenced = true,
+            Self::TimedOut => meta.termination = Termination::TimedOut,
+            Self::SelfFenced => meta.termination = Termination::SelfFenced,
         }
     }
 }

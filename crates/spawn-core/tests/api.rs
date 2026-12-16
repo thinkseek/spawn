@@ -1378,7 +1378,7 @@ fn lease_recovery_worker_ownership_and_no_recovery_bridge_contracts() {
     submit(&s3, "crash_recovery", start_cmd("run once"));
     let held = claim_2m(&s3).expect("first claim");
     let mut config = BridgeConfig::new("spawn-worker");
-    config.recover_worker_leases = false;
+    config.lease_recovery = spawn_core::bridge::LeaseRecovery::Skip;
     let mut tick_bridge = bridge_cfg(&s3, config);
     tick_bridge
         .recover()

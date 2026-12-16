@@ -33,7 +33,9 @@ impl Bridge {
         beside: &mut dyn FnMut(&[EventRecord]),
     ) -> Result<(), StoreError> {
         self.validate_config()?;
-        if self.config.recover_worker_leases && self.ownership.is_none() {
+        if self.config.lease_recovery == super::config::LeaseRecovery::TakeOver
+            && self.ownership.is_none()
+        {
             let (ownership, recovered) = self
                 .queue
                 .recover_worker_for_shard(&self.config.worker, self.config.shard)?;

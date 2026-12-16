@@ -103,9 +103,9 @@ pub struct BridgeConfig {
     /// Environment decided again at every engine launch, after
     pub launch_environment: Option<Arc<dyn LaunchEnvironment>>,
     /// Whether the first [`Bridge::recover`](super::state::Bridge::recover) takes ownership of `worker` and
-    pub recover_worker_leases: bool,
-    /// Whether the Bridge answers an engine's startup trust dialog itself
-    pub auto_trust: bool,
+    pub lease_recovery: LeaseRecovery,
+    /// Who answers an engine's startup trust dialog.
+    pub trust_dialog: TrustDialog,
     /// Maximum workspace mounts allowed to run concurrently (`SPAWN_MAX_CONCURRENT_MOUNTS`).
     pub max_concurrent_mounts: usize,
     /// Maximum checkpoint commits allowed in parallel (`SPAWN_MAX_CONCURRENT_CHECKPOINTS`).
@@ -121,7 +121,7 @@ pub struct BridgeConfig {
     /// Whether an engine with no deny rules of its own
     pub engine_view: EngineViewPolicy,
     /// Opt-in filesystem view (`BwrapView` / `ContainerView`) wrapping for
-    pub claude_sandbox: bool,
+    pub claude_view: ClaudeView,
     /// Maximum release interval for an input waiting on a busy pane (#109).
     pub input_wait_max_retry: Duration,
     /// Maximum claim attempts before an unready waiting input expires (#109).
@@ -147,6 +147,33 @@ impl EngineViewPolicy {
     pub fn unconfigured() -> Self {
         Self::Required(Err("no filesystem view is configured".to_string()))
     }
+}
+
+/// Whether the first recover takes over the worker's leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseRecovery {
+    /// Take ownership of `worker` and recover its leases (the default).
+    TakeOver,
+    /// Leave the leases to their current owner.
+    Skip,
+}
+
+/// Who answers an engine's startup trust dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustDialog {
+    /// The Bridge answers it itself (the default).
+    Bridge,
+    /// It is left for the owner (`SPAWN_MODE=off`).
+    Owner,
+}
+
+/// Whether Claude Code runs inside the engine view (`SPAWN_CLAUDE_SANDBOX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeView {
+    /// Outside any view (the default).
+    Off,
+    /// Inside the configured [`EngineViewPolicy`] view.
+    Sandboxed,
 }
 
 /// Environment an engine gets only when it is safe at its launch (see
@@ -177,8 +204,8 @@ impl BridgeConfig {
             engines: Vec::new(),
             watch: None,
             launch_environment: None,
-            recover_worker_leases: true,
-            auto_trust: true,
+            lease_recovery: LeaseRecovery::TakeOver,
+            trust_dialog: TrustDialog::Bridge,
             max_concurrent_mounts: MAX_CONCURRENT_MOUNTS,
             max_concurrent_checkpoints: MAX_CONCURRENT_CHECKPOINTS,
             backstops_per_pass: BACKSTOPS_PER_PASS,
@@ -186,7 +213,7 @@ impl BridgeConfig {
             shard: BridgeShard::All,
             shard_coverage_policy: ShardCoveragePolicy::AllowIncomplete,
             engine_view: EngineViewPolicy::unconfigured(),
-            claude_sandbox: false,
+            claude_view: ClaudeView::Off,
             input_wait_max_retry: Duration::from_mins(1),
             input_wait_max_attempts: 30,
             input_wait_ttl: Duration::from_mins(15),

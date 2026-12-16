@@ -11,8 +11,8 @@ use crate::scaffold::push_unique;
 use super::MAX_REEXPORT_DEPTH;
 use super::graph::{
     Follow, UnitNaming, assign_unique_units, declared_prefixed_units, diagnostic,
-    dynamic_unresolved, entry_file_set, file_infos, finish as finish_graph, manifest_unread,
-    parse_file, too_deep_reexport,
+    dynamic_unresolved, file_infos, finish as finish_graph, manifest_unread, parse_file,
+    too_deep_reexport,
 };
 use super::paths::{dir_of, join, nearest, normalize};
 
@@ -658,14 +658,12 @@ impl PythonGraph<'_> {
                 })
             })
             .collect();
-        let entries = entry_file_set(&units);
         let files = file_infos(
             sources,
             crate::python::is_python_source,
             crate::python::is_test_path,
             |_| crate::python::language(),
             |path| nearest(&self.units, dir_of(path)).and_then(|(_, u)| u.id.clone()),
-            |path| entries.contains(path),
             |path| self.facts.contains_key(path),
         );
         finish_graph(

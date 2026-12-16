@@ -20,7 +20,7 @@ use spawn_core::node_proto::artifact_path;
 use spawn_core::node_proto::grant::{ArtifactRole, ArtifactUrl, NODE_OWNED_ENV};
 use spawn_core::node_proto::result::{
     AUTH_FAILURE, AUTH_REVOKED, QUOTA_EXHAUSTED, RATE_LIMITED, ResultMeta, SCRATCH_BUDGET_EXCEEDED,
-    Signal, TMPFS_BUDGET_EXCEEDED, WrapperErrorKind,
+    Signal, TMPFS_BUDGET_EXCEEDED, Termination, WrapperErrorKind,
 };
 use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
@@ -3520,7 +3520,7 @@ pub(super) fn judge_stored(stored: &Stored, inputs: &Value) -> Judged {
 }
 
 fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
-    if meta.self_fenced {
+    if meta.termination == Termination::SelfFenced {
         return Some(Judged {
             evidence: "self_fenced",
             verdict: None,
@@ -3571,7 +3571,7 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
         };
         return Some(Judged::fault(evidence, strike, FaultNext::Queued, reason));
     }
-    meta.timed_out.then(|| {
+    (meta.termination == Termination::TimedOut).then(|| {
         Judged::fault(
             "timed_out",
             true,
@@ -4936,8 +4936,7 @@ pub(super) mod tests {
             lease_epoch: u64::try_from(epoch).unwrap(),
             exit_code: exit,
             signal: None,
-            timed_out: false,
-            self_fenced: false,
+            termination: Termination::Ran,
             seconds: 42,
             verdict_raw: verdict.map(|line| format!("{line}\n")),
             stdout_bytes: stdout.len() as u64,

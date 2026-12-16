@@ -944,7 +944,6 @@ impl Graph<'_> {
                 .or_default()
                 .push(scope);
         }
-        let entries: BTreeSet<&str> = self.crates.iter().map(|k| k.root.as_str()).collect();
         let (mut files, mut orphans) = (BTreeMap::new(), Vec::new());
         for path in sources.keys().filter(|p| crate::is_rust_source(p)) {
             let unit = self.unit_of(path);
@@ -968,8 +967,6 @@ impl Graph<'_> {
                     } else {
                         FileClass::Source
                     },
-                    is_entry: entries.contains(path.as_str()),
-                    in_module_tree: scopes.is_some(),
                     parsed: self.facts.contains_key(path),
                 },
             );

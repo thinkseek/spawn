@@ -7,8 +7,8 @@ use spawn_core::feature_deps::{
 use crate::manifest::{self, GoModManifest};
 
 use super::graph::{
-    UnitNaming, assign_unique_units, diagnostic, entry_file_set, file_infos,
-    finish as finish_graph, manifest_unread,
+    UnitNaming, assign_unique_units, diagnostic, file_infos, finish as finish_graph,
+    manifest_unread,
 };
 use super::paths::{dir_of, is_relative_spec, join, nearest, normalize};
 
@@ -276,14 +276,12 @@ impl GoGraph<'_> {
                 })
             })
             .collect();
-        let entries = entry_file_set(&units);
         let files = file_infos(
             sources,
             crate::go::is_go_source,
             crate::go::is_test_path,
             |_| Language::Go,
             |path| nearest(&self.units, dir_of(path)).and_then(|(_, u)| u.id.clone()),
-            |path| entries.contains(path),
             |path| self.facts.contains_key(path),
         );
         finish_graph(
