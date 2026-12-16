@@ -11523,7 +11523,23 @@ create table if not exists mission_feature_attestations (
     statement  text   not null,
     signature  text   not null,
     at_ms      bigint not null,
-    primary key (mission_id, commit));
+    signer     text   not null default '',
+    primary key (mission_id, commit, signer));
+alter table mission_feature_attestations add column if not exists signer text not null default '';
+do $$
+begin
+    if exists (
+        select 1
+          from pg_constraint c
+         where c.conrelid = 'mission_feature_attestations'::regclass
+           and c.contype = 'p'
+           and array_length(c.conkey, 1) = 2
+    ) then
+        alter table mission_feature_attestations drop constraint mission_feature_attestations_pkey;
+        alter table mission_feature_attestations add constraint mission_feature_attestations_pkey
+            primary key (mission_id, commit, signer);
+    end if;
+end $$;
 
 -- `spawn serve` connects with this login.
 do $$

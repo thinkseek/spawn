@@ -247,10 +247,9 @@ fn run_checks(
             }
         }
         let script = scenarios.join(script_name(kind, check));
-        let staged = match check
-            .strip_prefix("nightly/")
-            .filter(|_| *kind == "scenario" && gate.is_none())
-        {
+        let staged = match check.strip_prefix("nightly/").filter(|_| {
+            *kind == "scenario" && gate.is_none() && !text(kind, check).contains("/../../..")
+        }) {
             Some(rest) => {
                 let top =
                     scenarios.join(format!("check-nightly-{}-run.sh", rest.replace('/', "-")));
@@ -361,14 +360,20 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     };
     let store = store.ok_or(USAGE)?;
     let row = store
-        .feature_attestation_get(mission, &commit)
+        .feature_attestation_get_for_signer(mission, &commit, statement.signer.as_str())
         .map_err(err)?
         .filter(|_| !only.is_empty());
     let statement = merge(&row.unwrap_or_default(), statement, &key.public_key().0)?;
     let text = String::from_utf8(statement.encode().map_err(err)?).map_err(err)?;
     let sig = key.sign_b64u(text.as_bytes());
     store
-        .feature_attestation_upsert(mission, &commit, &text, &sig)
+        .feature_attestation_upsert_for_signer(
+            mission,
+            &commit,
+            statement.signer.as_str(),
+            &text,
+            &sig,
+        )
         .map_err(err)?;
     println!("{text}");
     Ok(code)
