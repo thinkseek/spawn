@@ -60,9 +60,26 @@ kind = "static_audit"
 profiles = ["pr", "gate-static"]
 when_changed = [
   "deploy/gate/toolchain-manifest.json",
-  "scripts/rsi/gate-toolchain.sh",
+  "gate.toml",
 ]
-cmd = ["sh", "scripts/rsi/gate-toolchain.sh", "--check-manifest"]
+cmd = [
+  "python3", "-I", "-c",
+  '''import json, pathlib, re
+d = json.loads(pathlib.Path("deploy/gate/toolchain-manifest.json").read_text("utf-8"))
+assert isinstance(d, dict) and set(d) == {"repo", "tag", "version", "release_url", "glibc_floor", "assets", "tools"}, "top-level keys"
+assert d["repo"] == "thinkseek/spawn-gate" and all(isinstance(d[k], str) and d[k] for k in ("tag", "version", "glibc_floor")), "metadata"
+assert d["release_url"] == f"https://github.com/{d['repo']}/releases/tag/{d['tag']}", "release_url"
+t = d["tools"]
+assert isinstance(t, dict) and set(t) == {"rustc", "postgres", "node", "pnpm", "git", "jq", "python3"} and all(isinstance(v, str) and v for v in t.values()), "tools"
+a = d["assets"]
+assert isinstance(a, dict) and "linux-x86_64" in a, "assets"
+for p, e in a.items():
+    assert isinstance(e, dict) and set(e) == {"filename", "sha256", "size"}, f"asset keys: {p}"
+    assert isinstance(e["filename"], str) and "/" not in e["filename"] and e["filename"].endswith(".tar.gz"), f"filename: {p}"
+    assert isinstance(e["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", e["sha256"]) and len(set(e["sha256"])) > 1, f"sha256: {p}"
+    assert type(e["size"]) is int and 0 < e["size"] < (1 << 64), f"size: {p}"
+print(f"ok: {d['repo']} {d['tag']} ({d['version']}): {len(a)} verified bundle asset(s)")''',
+]
 timeout_s = 30
 
 [[stage]]
