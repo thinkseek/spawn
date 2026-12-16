@@ -19,7 +19,7 @@ use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
 use spawn_node_proto::heartbeat::{
-    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, Release,
+    Ack, Beat, FEATURE_USAGE_REPORT, FEATURE_USAGE_REPORT_VERSION, GateToolchainOffer, Release,
 };
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
@@ -235,6 +235,16 @@ fn release_from_answer(answer: &Value) -> Result<Option<Release>, String> {
         release.validate().map_err(|e| format!("release: {e:?}"))?;
     }
     Ok(release)
+}
+
+fn gate_toolchain_from_answer(answer: &Value) -> Result<Option<GateToolchainOffer>, String> {
+    let offer = field_as::<Option<GateToolchainOffer>>(answer, "gate_toolchain")?;
+    if let Some(offer) = &offer {
+        offer
+            .validate()
+            .map_err(|e| format!("gate_toolchain: {e:?}"))?;
+    }
+    Ok(offer)
 }
 
 impl Gateway {
@@ -838,6 +848,7 @@ impl Gateway {
                 FEATURE_USAGE_REPORT.to_string(),
                 FEATURE_USAGE_REPORT_VERSION,
             )])),
+            gate_toolchain: gate_toolchain_from_answer(answer)?,
         };
         Ok(ack.to_bytes())
     }
@@ -1468,6 +1479,27 @@ mod tests {
         );
         assert!(release_from_answer(&json!({"release": {"seq": 0}})).is_err());
         assert!(release_from_answer(&json!({"release": "nope"})).is_err());
+
+        let tc_sha = "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec";
+        let tc = gate_toolchain_from_answer(&json!({
+            "gate_toolchain": {
+                "seq": 2,
+                "version": "v1-20261216",
+                "url": "https://github.com/thinkseek/spawn-gate/releases/download/toolchain-v1/bundle.tar.gz",
+                "sha256": tc_sha,
+                "size": 409_025_030
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!((tc.seq, tc.version.as_str()), (2, "v1-20261216"));
+        assert_eq!(gate_toolchain_from_answer(&json!({})).unwrap(), None);
+        assert_eq!(
+            gate_toolchain_from_answer(&json!({"gate_toolchain": Value::Null})).unwrap(),
+            None
+        );
+        assert!(gate_toolchain_from_answer(&json!({"gate_toolchain": {"seq": 0}})).is_err());
+        assert!(gate_toolchain_from_answer(&json!({"gate_toolchain": "bad"})).is_err());
     }
 
     fn assert_s3_offload_grant_rewrites() {

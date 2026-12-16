@@ -91,10 +91,10 @@ up to `max(grace_ms, 180_000)` ms past `lease_expires_ms`. Outages `> lease_ttl_
 ### 3.1 Heartbeat
 
 Request (`<= 4096 B`; drops `phase`/`elapsed_s` then `disks`/`root_disk_misuse` to fit): `v`, `cell_id`, `state` (`idle|active|draining`), `spec_sha256`, `capacities`, `tmpfs_budget_mb`, optional `scratch_budget_mb`, `leases`, `lease_results_pending`,
-`warm_bases` (`<= 4`), optional `load1_milli`, `power`, `build_sha` (7–64 hex), `node_version`, `unready_reasons` (sorted distinct, `draining` only), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none), `disks` (`<= 8`), `root_disk_misuse`, `edge`, optional `upgrade` ([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), and optional `guardian` (`GuardianBeat`, `v0.1.30+`: `{enabled, state, agent_id?, session_id?, terminal_local?, engine?, model?, pid?, restarts, last_error? <= 256 B, activity? <= 120 chars, updated_at_ms?}`; `state` ∈ `running|idle|starting|recovering|stopped|disabled|error`).
+`warm_bases` (`<= 4`), optional `load1_milli`, `power`, `build_sha` (7–64 hex), `node_version`, `unready_reasons` (sorted distinct, `draining` only), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none), `disks` (`<= 8`), `root_disk_misuse`, `edge`, optional `upgrade` ([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), optional `guardian` (`GuardianBeat`, `v0.1.30+`: `{enabled, state, agent_id?, session_id?, terminal_local?, engine?, model?, pid?, restarts, last_error? <= 256 B, activity? <= 120 chars, updated_at_ms?}`; `state` ∈ `running|idle|starting|recovering|stopped|disabled|error`), and optional `gate_toolchain` ([§3.1.2](#gate-toolchain-auto-push-and-failure-recovery)).
 
 Signed `200`: `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced`, `acked_results`, `grants` (`<= 2`), `drain`, optional `release`
-([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), optional `features` (e.g. `features["usage-report"] = 1`, [§3.7](#37-remote-agent-observations-post-nodev1agent-events)).
+([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), optional `features` (e.g. `features["usage-report"] = 1`, [§3.7](#37-remote-agent-observations-post-nodev1agent-events)), and optional `gate_toolchain` ([§3.1.2](#gate-toolchain-auto-push-and-failure-recovery)).
 New boot fences old boot leases; missing granted leases return as `grant_lost`.
 
 #### Grants
@@ -111,6 +111,14 @@ Owner-only `spawn node release <tag>|off` writes singleton `spawn_node_release` 
 
 Optional beat `upgrade`: `{"seq": 1..2^53-1, "state": "upgrading"|"rolled_back", "build_sha": "<7-64 hex>", "reason"?: "fetch_failed"|"verify_failed"|"crash_loop"|"no_beat"}` (`reason` required on
 `rolled_back`; malformed blocks dropped). Rollout verdict wording: `current`, `upgrading to <tag>`, `rolled back from <tag>: <reason>`, `behind` (stale seqs do not override active release).
+
+#### Gate toolchain auto-push and failure recovery
+
+Owner-only `spawn node toolchain set --manifest <path>` / `off` arms or disarms singleton `spawn_node_gate_toolchain` (`seq` monotonic, `version`, `assets` mapping canonical `spawn_node_platform` to `{url, sha256, size}`, per-node `backoff` map reset on every arm).
+
+- **Optional beat `gate_toolchain` (`GateToolchainBeat`, omitted by `<= v0.1.35` nodes)**: `{"version"?, "sha256"?, "state": "ready"|"syncing"|"failed", "seq"?: 1..2^53-1, "probe_sha256"?, "reason"?: "download_failed"|"hash_mismatch"|"extract_failed"|"probe_failed"|"drift_detected", "attempts": 0..10000}` (`reason` required when `state = "failed"`).
+- **Optional ack `gate_toolchain` (`GateToolchainOffer`, omitted when none)**: `{"seq": 1..2^53-1, "version", "url" (http/https <= 512 B), "sha256" (64 hex), "size": 1..4 GiB}`.
+- **Auto-push & failure recovery (`spawn_node_gw_beat`)**: Evaluated only for gate-capable nodes (`capacities_total.gate_sandbox > 0`) whose `spawn_node_platform` matches an armed asset. A node is **healthy-current** when `state = "ready"`, `version` and `sha256` match the armed target, and `unready_reasons` excludes `gate_toolchain_unhealthy` and `executor_missing`; healthy-current beats clear `backoff[node_id]`, emit `node.gate_toolchain_ready` on transition, and omit the offer. Active `syncing` beats with matching `seq` suppress re-offers for a 10-minute TTL (re-offering if stuck). `failed` beats increment per-node `attempts` on each new failure, record `node.gate_toolchain_failed`, apply capped exponential backoff (`30s -> 60s -> 2m -> 4m -> 8m -> 16m -> 30m`), and automatically re-push the offer once `next_offer_ms` elapses. Active gate nodes failing with `attempts >= 3` fire alert `gate_toolchain_unhealthy` (auto-clearing when `state = "ready"`).
 
 ### 3.2 Backoff and timeouts
 

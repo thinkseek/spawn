@@ -432,6 +432,155 @@ impl Monitor {
             }
         }
     }
+
+    pub(super) fn read_gate_toolchain(
+        &mut self,
+        store: &PostgresStore,
+        now: i64,
+        out: &mut Vec<Event>,
+        lines: &mut Vec<String>,
+    ) {
+        let target = match store.get_node_gate_toolchain() {
+            Ok(t) => t,
+            Err(error) => {
+                lines.push(format!("alerts: gate toolchain: {error}"));
+                return;
+            }
+        };
+        let has_open = self
+            .known
+            .values()
+            .any(|row| row.open() && row.kind == GATE_TOOLCHAIN_ALERT_KIND);
+        if target.is_none() && !has_open {
+            return;
+        }
+        match store.nodes_v1() {
+            Ok(nodes) => self.gate_toolchain_health(now, target.as_ref(), &nodes, out),
+            Err(error) => lines.push(format!("alerts: gate toolchain nodes: {error}")),
+        }
+    }
+
+    pub(super) fn gate_toolchain_health(
+        &mut self,
+        now: i64,
+        target: Option<&spawn_postgres::NodeGateToolchain>,
+        nodes: &[spawn_postgres::NodeV1],
+        out: &mut Vec<Event>,
+    ) {
+        const ATTEMPT_THRESHOLD: u64 = 3;
+        let mut unhealthy = BTreeSet::new();
+        if let Some(tc) = target {
+            for node in nodes {
+                if let Some((key, event)) = gate_toolchain_failure(node, tc, now, ATTEMPT_THRESHOLD)
+                {
+                    unhealthy.insert(key);
+                    self.push_fire_or_update(
+                        event,
+                        |a, b| {
+                            (
+                                a["target_seq"].as_i64(),
+                                a["reason"].as_str(),
+                                a["attempts"].as_u64(),
+                            ) == (
+                                b["target_seq"].as_i64(),
+                                b["reason"].as_str(),
+                                b["attempts"].as_u64(),
+                            )
+                        },
+                        out,
+                    );
+                }
+            }
+        }
+        for (key, row) in &self.known {
+            if !row.open() || row.kind != GATE_TOOLCHAIN_ALERT_KIND || unhealthy.contains(key) {
+                continue;
+            }
+            if target.is_none() {
+                out.push(Event::clear(
+                    key.clone(),
+                    json!({"armed": false, "reading_ms": now}),
+                ));
+                continue;
+            }
+            let Some(name) = key.strip_prefix(&format!("{GATE_TOOLCHAIN_ALERT_KIND}:")) else {
+                continue;
+            };
+            let node = nodes.iter().find(|n| n.name == name);
+            match node {
+                None => out.push(Event::clear(
+                    key.clone(),
+                    json!({"node_active": false, "reading_ms": now}),
+                )),
+                Some(n) if n.status != spawn_postgres::NodeStatus::Active => {
+                    out.push(Event::clear(
+                        key.clone(),
+                        json!({"node_active": false, "reading_ms": now}),
+                    ));
+                }
+                Some(n)
+                    if n.gate_toolchain.as_ref().is_some_and(|bt| {
+                        bt.state == spawn_postgres::NodeGateToolchainState::Ready
+                    }) =>
+                {
+                    let bt = n.gate_toolchain.as_ref();
+                    out.push(Event::clear(
+                        key.clone(),
+                        json!({
+                            "state": "ready",
+                            "version": bt.and_then(|b| b.version.as_deref()),
+                            "probe_sha256": bt.and_then(|b| b.probe_sha256.as_deref()),
+                            "reading_ms": now,
+                        }),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+pub(super) const GATE_TOOLCHAIN_ALERT_KIND: &str = "gate_toolchain_unhealthy";
+
+fn gate_toolchain_failure(
+    node: &spawn_postgres::NodeV1,
+    tc: &spawn_postgres::NodeGateToolchain,
+    now: i64,
+    attempt_threshold: u64,
+) -> Option<(String, Event)> {
+    if node.status != spawn_postgres::NodeStatus::Active || !node.is_gate_capable() {
+        return None;
+    }
+    let bt = node.gate_toolchain.as_ref()?;
+    if bt.state != spawn_postgres::NodeGateToolchainState::Failed || bt.attempts < attempt_threshold
+    {
+        return None;
+    }
+    let key = format!("{GATE_TOOLCHAIN_ALERT_KIND}:{}", node.name);
+    let reason = bt.reason.map_or("unknown", |r| r.as_wire());
+    let evidence = json!({
+        "node": node.name,
+        "target_version": tc.version,
+        "target_seq": tc.seq,
+        "reported_version": bt.version,
+        "state": bt.state.as_wire(),
+        "reason": reason,
+        "attempts": bt.attempts,
+        "unready_reasons": node.unready_reasons,
+        "reading_ms": now,
+    });
+    let text = format!(
+        "gate node {} failed to sync gate toolchain {} (seq {}) after {} attempts (reason: {}); check `spawn node toolchain status`",
+        node.name, tc.version, tc.seq, bt.attempts, reason
+    );
+    let event = Event::fire(
+        key.clone(),
+        GATE_TOOLCHAIN_ALERT_KIND,
+        format!("node {}", node.name),
+        evidence,
+        text,
+    );
+    Some((key, event))
 }
 
 fn streak_signature(ev: &Value) -> Value {

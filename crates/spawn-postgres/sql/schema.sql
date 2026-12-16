@@ -8005,6 +8005,83 @@ begin
     return jsonb_build_object('cleared', true, 'seq', v_seq, 'server_time_ms', v_now);
 end $$;
 
+-- Control-plane gate toolchain auto-push & failure recovery singleton.
+create sequence if not exists spawn_node_gate_toolchain_seq;
+
+create table if not exists spawn_node_gate_toolchain (
+    id integer primary key check (id = 1),
+    seq bigint not null check (seq >= 1),
+    version text not null check (version ~ '^[A-Za-z0-9._-]{1,64}$'),
+    assets jsonb not null default '{}'::jsonb check (jsonb_typeof(assets) = 'object'),
+    backoff jsonb not null default '{}'::jsonb check (jsonb_typeof(backoff) = 'object'),
+    updated_at_ms bigint not null default 0
+);
+revoke all on spawn_node_gate_toolchain from public;
+
+-- Owner side (never granted to the gateway): arm the active gate toolchain target.
+create or replace function spawn_node_set_gate_toolchain(p_version text, p_assets jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+    v_key text;
+    v_value jsonb;
+    v_count integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner sets the gate toolchain; % may not', session_user using errcode = '42501';
+    end if;
+    if p_version is null or p_version !~ '^[A-Za-z0-9._-]{1,64}$' then
+        raise exception 'version must be 1..=64 [A-Za-z0-9._-] chars' using errcode = '22023';
+    end if;
+    if jsonb_typeof(p_assets) is distinct from 'object' then
+        raise exception 'assets must be a JSON object of platform -> {url, sha256, size}' using errcode = '22023';
+    end if;
+    for v_key, v_value in select key, value from jsonb_each(p_assets) loop
+        v_count := v_count + 1;
+        if v_key !~ '^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$'
+           or jsonb_typeof(v_value) is distinct from 'object'
+           or exists (select 1 from jsonb_object_keys(v_value) k where k not in ('url', 'sha256', 'size'))
+           or jsonb_typeof(v_value -> 'url') is distinct from 'string'
+           or octet_length(v_value ->> 'url') > 512
+           or (v_value ->> 'url') !~ '^https?://[^[:space:]/?#]+'
+           or (v_value ->> 'url') ~ '[[:space:]\x00-\x1f\x7f]'
+           or jsonb_typeof(v_value -> 'sha256') is distinct from 'string'
+           or (v_value ->> 'sha256') !~ '^[0-9a-f]{64}$'
+           or jsonb_typeof(v_value -> 'size') is distinct from 'number'
+           or (v_value ->> 'size') !~ '^[1-9][0-9]{0,10}$'
+           or (v_value ->> 'size')::bigint not between 1 and 4294967296 then
+            raise exception 'gate toolchain asset % must be {url, sha256, size}', v_key using errcode = '22023';
+        end if;
+    end loop;
+    if v_count not between 1 and 16 then
+        raise exception 'assets must contain 1..=16 platform entries (got %)', v_count using errcode = '22023';
+    end if;
+    v_seq := nextval('spawn_node_gate_toolchain_seq');
+    insert into spawn_node_gate_toolchain (id, seq, version, assets, backoff, updated_at_ms)
+    values (1, v_seq, p_version, p_assets, '{}'::jsonb, v_now)
+    on conflict (id) do update set seq = excluded.seq, version = excluded.version,
+           assets = excluded.assets, backoff = '{}'::jsonb, updated_at_ms = excluded.updated_at_ms;
+    return jsonb_build_object('seq', v_seq, 'version', p_version, 'assets', p_assets,
+                              'backoff', '{}'::jsonb, 'updated_at_ms', v_now);
+end $$;
+
+-- Owner side: disarm the active gate toolchain target.
+create or replace function spawn_node_clear_gate_toolchain() returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner clears the gate toolchain; % may not', session_user using errcode = '42501';
+    end if;
+    select seq into v_seq from spawn_node_gate_toolchain where id = 1;
+    delete from spawn_node_gate_toolchain where id = 1;
+    return jsonb_build_object('cleared', true, 'seq', v_seq, 'server_time_ms', v_now);
+end $$;
+
 -- The canonical release platform for a node's spec labels.
 create or replace function spawn_node_platform(p_labels jsonb) returns text language sql immutable as $$
     select case when jsonb_typeof(p_labels) = 'array' then
@@ -8156,6 +8233,36 @@ begin
                and (jsonb_typeof(p_beat -> 'upgrade' -> 'reason') is distinct from 'string'
                     or (p_beat -> 'upgrade' ->> 'reason') not in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
            or ((p_beat -> 'upgrade' ->> 'state') = 'rolled_back' and not (p_beat -> 'upgrade' ? 'reason')) then
+            return false;
+        end if;
+    end if;
+    -- Optional gate toolchain status block (spawn-node-proto `GateToolchainBeat`).
+    if p_beat ? 'gate_toolchain' and p_beat -> 'gate_toolchain' <> 'null'::jsonb then
+        v := p_beat -> 'gate_toolchain';
+        if jsonb_typeof(v) is distinct from 'object'
+           or jsonb_typeof(v -> 'state') is distinct from 'string'
+           or (v ->> 'state') not in ('ready', 'syncing', 'failed')
+           or (v ? 'version' and v -> 'version' <> 'null'::jsonb
+               and (jsonb_typeof(v -> 'version') is distinct from 'string'
+                    or (v ->> 'version') !~ '^[A-Za-z0-9._-]{1,64}$'))
+           or (v ? 'sha256' and v -> 'sha256' <> 'null'::jsonb
+               and (jsonb_typeof(v -> 'sha256') is distinct from 'string'
+                    or (v ->> 'sha256') !~ '^[0-9a-f]{64}$'))
+           or (v ? 'seq' and v -> 'seq' <> 'null'::jsonb
+               and (jsonb_typeof(v -> 'seq') is distinct from 'number'
+                    or (v ->> 'seq') !~ '^[0-9]{1,16}$'
+                    or (v ->> 'seq')::numeric not between 1 and c_max))
+           or (v ? 'probe_sha256' and v -> 'probe_sha256' <> 'null'::jsonb
+               and (jsonb_typeof(v -> 'probe_sha256') is distinct from 'string'
+                    or (v ->> 'probe_sha256') !~ '^[0-9a-f]{64}$'))
+           or (v ? 'reason' and v -> 'reason' <> 'null'::jsonb
+               and (jsonb_typeof(v -> 'reason') is distinct from 'string'
+                    or (v ->> 'reason') not in ('download_failed', 'hash_mismatch', 'extract_failed', 'probe_failed', 'drift_detected')))
+           or ((v ->> 'state') = 'failed' and (not (v ? 'reason') or v -> 'reason' = 'null'::jsonb))
+           or (v ? 'attempts'
+               and (jsonb_typeof(v -> 'attempts') is distinct from 'number'
+                    or (v ->> 'attempts') !~ '^[0-9]{1,5}$'
+                    or (v ->> 'attempts')::numeric not between 0 and 10000)) then
             return false;
         end if;
     end if;
@@ -8315,6 +8422,25 @@ declare
     v_progress boolean := false;
     v_holder_progress boolean := false;
     v_cooldowns jsonb := '{}'::jsonb;
+    -- Control-plane gate toolchain auto-push & failure recovery.
+    c_tc_sync_ttl_ms constant bigint := 600000;
+    v_tc spawn_node_gate_toolchain;
+    v_tc_platform text;
+    v_tc_asset jsonb;
+    v_tc_beat jsonb;
+    v_tc_prev jsonb;
+    v_tc_healthy boolean := false;
+    v_tc_prev_healthy boolean := false;
+    v_tc_entry jsonb;
+    v_tc_beat_seq bigint;
+    v_tc_beat_attempts bigint;
+    v_tc_prev_fseq bigint;
+    v_tc_prev_fatt bigint;
+    v_tc_attempts bigint;
+    v_tc_delay_ms bigint;
+    v_tc_syncing_since bigint;
+    v_tc_skip_offer boolean := false;
+    v_tc_offer jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000) into v_ttl_ms, v_grace_ms
@@ -8568,6 +8694,140 @@ begin
         end if;
         end if;
     end if;
+    -- Control-plane gate toolchain auto-push, failure detection, and backoff-paced re-push.
+    v_tc_platform := spawn_node_platform(v_n.spec -> 'labels');
+    if v_tc_platform is not null
+       and (case when (v_n.spec -> 'capacities_total' ->> 'gate_sandbox') ~ '^[0-9]{1,18}$'
+                 then (v_n.spec -> 'capacities_total' ->> 'gate_sandbox')::bigint else 0 end) > 0 then
+        select * into v_tc from spawn_node_gate_toolchain where id = 1;
+        if found and v_tc.assets ? v_tc_platform then
+            v_tc_asset := v_tc.assets -> v_tc_platform;
+            v_tc_beat := case when jsonb_typeof(p_beat -> 'gate_toolchain') = 'object'
+                              then p_beat -> 'gate_toolchain' end;
+            v_tc_prev := case when jsonb_typeof(v_n.beat -> 'gate_toolchain') = 'object'
+                              then v_n.beat -> 'gate_toolchain' end;
+            v_tc_healthy := v_tc_beat is not null
+                and (v_tc_beat ->> 'state') = 'ready'
+                and (v_tc_beat ->> 'version') = v_tc.version
+                and (v_tc_beat ->> 'sha256') = (v_tc_asset ->> 'sha256')
+                and not (coalesce(case when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
+                                       then p_beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
+                         ?| array['gate_toolchain_unhealthy', 'executor_missing']);
+            v_tc_prev_healthy := v_tc_prev is not null
+                and (v_tc_prev ->> 'state') = 'ready'
+                and (v_tc_prev ->> 'version') = v_tc.version
+                and (v_tc_prev ->> 'sha256') = (v_tc_asset ->> 'sha256')
+                and not (coalesce(case when jsonb_typeof(v_n.beat -> 'unready_reasons') = 'array'
+                                       then v_n.beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
+                         ?| array['gate_toolchain_unhealthy', 'executor_missing']);
+            if v_tc_healthy and not (v_tc.backoff ? p_node_id) then
+                if not v_tc_prev_healthy then
+                    v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+                        'name', v_n.name, 'type', 'node.gate_toolchain_ready',
+                        'fields', jsonb_build_object(
+                            'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
+                            'sha256', v_tc_asset ->> 'sha256', 'probe_sha256', v_tc_beat -> 'probe_sha256')));
+                end if;
+            else
+                select * into v_tc from spawn_node_gate_toolchain where id = 1 for update;
+                if found and v_tc.assets ? v_tc_platform then
+                    v_tc_asset := v_tc.assets -> v_tc_platform;
+                    v_tc_healthy := v_tc_beat is not null
+                        and (v_tc_beat ->> 'state') = 'ready'
+                        and (v_tc_beat ->> 'version') = v_tc.version
+                        and (v_tc_beat ->> 'sha256') = (v_tc_asset ->> 'sha256')
+                        and not (coalesce(case when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
+                                               then p_beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
+                                 ?| array['gate_toolchain_unhealthy', 'executor_missing']);
+                    v_tc_prev_healthy := v_tc_prev is not null
+                        and (v_tc_prev ->> 'state') = 'ready'
+                        and (v_tc_prev ->> 'version') = v_tc.version
+                        and (v_tc_prev ->> 'sha256') = (v_tc_asset ->> 'sha256')
+                        and not (coalesce(case when jsonb_typeof(v_n.beat -> 'unready_reasons') = 'array'
+                                               then v_n.beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
+                                 ?| array['gate_toolchain_unhealthy', 'executor_missing']);
+                    if v_tc_healthy then
+                        if v_tc.backoff ? p_node_id then
+                            update spawn_node_gate_toolchain set backoff = backoff - p_node_id where id = 1;
+                        end if;
+                        if not v_tc_prev_healthy then
+                            v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+                                'name', v_n.name, 'type', 'node.gate_toolchain_ready',
+                                'fields', jsonb_build_object(
+                                    'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
+                                    'sha256', v_tc_asset ->> 'sha256', 'probe_sha256', v_tc_beat -> 'probe_sha256')));
+                        end if;
+                    else
+                        v_tc_entry := coalesce(v_tc.backoff -> p_node_id, '{}'::jsonb);
+                        v_tc_beat_seq := case when (v_tc_beat ->> 'seq') ~ '^[0-9]{1,16}$'
+                                              then (v_tc_beat ->> 'seq')::bigint end;
+                        v_tc_beat_attempts := case when (v_tc_beat ->> 'attempts') ~ '^[0-9]{1,5}$'
+                                                   then (v_tc_beat ->> 'attempts')::bigint else 0 end;
+                        v_tc_skip_offer := false;
+                        if v_tc_beat is not null and (v_tc_beat ->> 'state') = 'syncing'
+                           and v_tc_beat_seq = v_tc.seq then
+                            v_tc_syncing_since := case when (v_tc_entry ->> 'syncing_since_ms') ~ '^[0-9]{1,18}$'
+                                                       then (v_tc_entry ->> 'syncing_since_ms')::bigint end;
+                            if v_tc_syncing_since is null then
+                                v_tc_syncing_since := v_now;
+                                v_tc_entry := v_tc_entry || jsonb_build_object('syncing_since_ms', v_now);
+                                update spawn_node_gate_toolchain
+                                   set backoff = jsonb_set(backoff, array[p_node_id], v_tc_entry, true)
+                                 where id = 1;
+                            end if;
+                            if v_now - v_tc_syncing_since < c_tc_sync_ttl_ms then
+                                v_tc_skip_offer := true;
+                            end if;
+                        elsif v_tc_beat is not null and (v_tc_beat ->> 'state') = 'failed' then
+                            v_tc_prev_fseq := case when (v_tc_entry ->> 'last_failed_seq') ~ '^[0-9]{1,16}$'
+                                                   then (v_tc_entry ->> 'last_failed_seq')::bigint end;
+                            v_tc_prev_fatt := case when (v_tc_entry ->> 'last_failed_attempts') ~ '^[0-9]{1,10}$'
+                                                   then (v_tc_entry ->> 'last_failed_attempts')::bigint end;
+                            if v_tc_prev_fseq is null
+                               or (v_tc_entry ? 'syncing_since_ms')
+                               or coalesce(v_tc_beat_seq, 0) > v_tc_prev_fseq
+                               or (coalesce(v_tc_beat_seq, 0) = v_tc_prev_fseq
+                                   and v_tc_beat_attempts > coalesce(v_tc_prev_fatt, -1)) then
+                                v_tc_attempts := coalesce(case when (v_tc_entry ->> 'attempts') ~ '^[0-9]{1,10}$'
+                                                               then (v_tc_entry ->> 'attempts')::bigint end, 0) + 1;
+                                v_tc_delay_ms := least(1800000::bigint,
+                                    30000::bigint * power(2::numeric, least(v_tc_attempts - 1, 6))::bigint);
+                                v_tc_entry := (v_tc_entry - 'syncing_since_ms') || jsonb_build_object(
+                                    'attempts', v_tc_attempts,
+                                    'next_offer_ms', v_now + v_tc_delay_ms,
+                                    'last_reason', v_tc_beat ->> 'reason',
+                                    'last_failed_seq', coalesce(v_tc_beat_seq, 0),
+                                    'last_failed_attempts', v_tc_beat_attempts);
+                                update spawn_node_gate_toolchain
+                                   set backoff = jsonb_set(backoff, array[p_node_id], v_tc_entry, true)
+                                 where id = 1;
+                                v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+                                    'name', v_n.name, 'type', 'node.gate_toolchain_failed',
+                                    'fields', jsonb_build_object(
+                                        'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
+                                        'reason', v_tc_beat ->> 'reason', 'attempts', v_tc_attempts,
+                                        'next_offer_ms', v_now + v_tc_delay_ms)));
+                            end if;
+                        end if;
+                        if not v_tc_skip_offer
+                           and v_now >= coalesce(case when (v_tc_entry ->> 'next_offer_ms') ~ '^[0-9]{1,18}$'
+                                                      then (v_tc_entry ->> 'next_offer_ms')::bigint end, 0) then
+                            if v_tc_entry ? 'syncing_since_ms' then
+                                v_tc_entry := v_tc_entry - 'syncing_since_ms';
+                                update spawn_node_gate_toolchain
+                                   set backoff = jsonb_set(backoff, array[p_node_id], v_tc_entry, true)
+                                 where id = 1;
+                            end if;
+                            v_tc_offer := jsonb_build_object(
+                                'seq', v_tc.seq, 'version', v_tc.version,
+                                'url', v_tc_asset ->> 'url', 'sha256', v_tc_asset ->> 'sha256',
+                                'size', (v_tc_asset ->> 'size')::bigint);
+                        end if;
+                    end if;
+                end if;
+            end if;
+        end if;
+    end if;
     -- Rows are done: the recorded transitions, under the append lock, last.
     if v_n.lost_recorded then
         v_facts := v_facts || jsonb_build_array(jsonb_build_object('name', v_n.name, 'type', 'node.back',
@@ -8595,6 +8855,8 @@ begin
         'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', v_acked, 'grants', v_grants, 'drain', v_n.drained)
         -- Absent key (not a null) when no offer: the golden heartbeat answer and old-node parsers stay byte/shape stable.
         || case when v_release is not null then jsonb_build_object('release', v_release)
+                else '{}'::jsonb end
+        || case when v_tc_offer is not null then jsonb_build_object('gate_toolchain', v_tc_offer)
                 else '{}'::jsonb end;
 end $$;
 
@@ -10373,6 +10635,7 @@ begin
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
         'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)', 'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_set_release(text, text, jsonb)', 'spawn_node_clear_release()',
+        'spawn_node_set_gate_toolchain(text, jsonb)', 'spawn_node_clear_gate_toolchain()',
         'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)', 'spawn_remote_job_take_local(text, bigint)',
@@ -10399,10 +10662,11 @@ begin
     end loop;
     -- Additive merge of PR#399 (spawn_remote_checkpoints D6 ledger) and PR#464 (spawn_node_release auto-upgrade ledger).
     revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
-        spawn_node_failover_policy, spawn_node_release from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy, spawn_node_release from %I', v_role);
+        spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
     execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
+    execute format('grant select on spawn_node_gate_toolchain to %I', spawn_login_role('spawn_reader'));
 end
 $$;
 -- spawn-node v1 ledger: end (PR S1).

@@ -985,6 +985,20 @@ pub struct NodeV1 {
     pub upgrade: Option<NodeUpgrade>,
     /// Optional per-node guardian status from `beat.guardian`.
     pub guardian: Option<Value>,
+    /// Optional gate toolchain status from `beat.gate_toolchain`.
+    pub gate_toolchain: Option<NodeGateToolchainBeat>,
+}
+
+impl NodeV1 {
+    /// Whether this node's spec advertises gate sandbox capacity (`capacities_total.gate_sandbox > 0`).
+    #[must_use]
+    pub fn is_gate_capable(&self) -> bool {
+        self.spec
+            .as_ref()
+            .and_then(|s| s.pointer("/capacities_total/gate_sandbox"))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    }
 }
 
 impl<'de> Deserialize<'de> for NodeV1 {
@@ -1034,7 +1048,7 @@ impl<'de> Deserialize<'de> for NodeV1 {
                  load1_milli, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
                  tmpfs_total_mb, capacities, spec_matched, beat_state, unready_reasons,
                  root_disk_misuse, scratch_free_mb, scratch_total_mb, ephemeral_ram_budget_bytes,
-                 disks, upgrade, guardian
+                 disks, upgrade, guardian, gate_toolchain
         )
     }
 }
@@ -1104,7 +1118,18 @@ const NODE_V1_BEAT_FIELDS: &str = concat!(
         and (n.beat -> 'upgrade' -> 'reason' is null or (jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
       then jsonb_build_object('seq', (n.beat -> 'upgrade' ->> 'seq')::bigint, 'state', n.beat -> 'upgrade' -> 'state', 'build_sha', n.beat -> 'upgrade' -> 'build_sha',
         'reason', case when jsonb_typeof(n.beat -> 'upgrade' -> 'reason') = 'string' and (n.beat -> 'upgrade' ->> 'reason') in ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat') then n.beat -> 'upgrade' -> 'reason' end) end,
-      'guardian', case when jsonb_typeof(n.beat -> 'guardian') = 'object' then n.beat -> 'guardian' end)"
+      'guardian', case when jsonb_typeof(n.beat -> 'guardian') = 'object' then n.beat -> 'guardian' end,
+      'gate_toolchain', case when jsonb_typeof(n.beat -> 'gate_toolchain') = 'object'
+        and jsonb_typeof(n.beat -> 'gate_toolchain' -> 'state') = 'string'
+        and (n.beat -> 'gate_toolchain' ->> 'state') in ('ready', 'syncing', 'failed')
+      then jsonb_build_object(
+        'version', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'version') = 'string' then n.beat -> 'gate_toolchain' -> 'version' end,
+        'sha256', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'sha256') = 'string' then n.beat -> 'gate_toolchain' -> 'sha256' end,
+        'state', n.beat -> 'gate_toolchain' -> 'state',
+        'seq', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'seq') = 'number' and (n.beat -> 'gate_toolchain' ->> 'seq') ~ '^[0-9]{1,16}$' then (n.beat -> 'gate_toolchain' ->> 'seq')::bigint end,
+        'probe_sha256', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'probe_sha256') = 'string' then n.beat -> 'gate_toolchain' -> 'probe_sha256' end,
+        'reason', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'reason') = 'string' and (n.beat -> 'gate_toolchain' ->> 'reason') in ('download_failed', 'hash_mismatch', 'extract_failed', 'probe_failed', 'drift_detected') then n.beat -> 'gate_toolchain' -> 'reason' end,
+        'attempts', coalesce(case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'attempts') = 'number' and (n.beat -> 'gate_toolchain' ->> 'attempts') ~ '^[0-9]{1,5}$' then (n.beat -> 'gate_toolchain' ->> 'attempts')::bigint end, 0)) end)"
 );
 
 /// Arguments for `POST /node/v1/enroll`.
@@ -1327,6 +1352,185 @@ pub struct NodeUpgrade {
     /// Closed failure reason (required for `rolled_back`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NodeUpgradeReason>,
+}
+
+/// Gate toolchain lifecycle state reported in a node's latest beat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeGateToolchainState {
+    /// Target toolchain installed and passing probe checks.
+    Ready,
+    /// Downloading, verifying, or activating an offered toolchain.
+    Syncing,
+    /// Last sync or probe failed.
+    Failed,
+}
+
+impl NodeGateToolchainState {
+    /// Snake-case wire word.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Syncing => "syncing",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Closed failure reason vocabulary for a node's gate toolchain beat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeGateToolchainReason {
+    /// Downloading the toolchain tarball failed.
+    DownloadFailed,
+    /// Checksum or byte size mismatched the offer.
+    HashMismatch,
+    /// Extracting or activating the tarball failed.
+    ExtractFailed,
+    /// Pre-activation or live probe failed.
+    ProbeFailed,
+    /// Installed toolchain drifted from the target digest.
+    DriftDetected,
+}
+
+impl NodeGateToolchainReason {
+    /// Snake-case wire word.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::DownloadFailed => "download_failed",
+            Self::HashMismatch => "hash_mismatch",
+            Self::ExtractFailed => "extract_failed",
+            Self::ProbeFailed => "probe_failed",
+            Self::DriftDetected => "drift_detected",
+        }
+    }
+}
+
+/// Projection of a beat's optional `gate_toolchain` block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGateToolchainBeat {
+    /// Installed or attempted toolchain version tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Installed tarball SHA-256 (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Current toolchain lifecycle state.
+    pub state: NodeGateToolchainState,
+    /// Offered toolchain sequence number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Latest probe digest (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_sha256: Option<String>,
+    /// Closed failure reason when failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<NodeGateToolchainReason>,
+    /// Consecutive failed attempts reported by the node.
+    #[serde(default)]
+    pub attempts: u64,
+}
+
+/// Platform bundle asset entry in `spawn_node_gate_toolchain.assets`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGateToolchainAsset {
+    /// HTTP(S) download URL (`<= 512` bytes).
+    pub url: String,
+    /// Expected tarball SHA-256 (64 lowercase hex).
+    pub sha256: String,
+    /// Expected tarball size in bytes (`1..=4 GiB`).
+    pub size: u64,
+}
+
+/// Per-node backoff/syncing tracking entry in `spawn_node_gate_toolchain.backoff`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGateToolchainBackoff {
+    /// Control-plane recorded failure count for this target.
+    #[serde(default)]
+    pub attempts: u64,
+    /// Earliest Unix ms at which the next offer may be emitted.
+    #[serde(default)]
+    pub next_offer_ms: i64,
+    /// Latest failure reason reported by the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
+    /// Unix ms when the current in-flight sync began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syncing_since_ms: Option<i64>,
+}
+
+/// Active control-plane gate toolchain target row (`spawn_node_gate_toolchain`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGateToolchain {
+    /// Monotonic toolchain target sequence.
+    pub seq: i64,
+    /// Target toolchain version tag (`<= 64` tag chars).
+    pub version: String,
+    /// Canonical platform (`os/arch`) to bundle asset descriptor.
+    pub assets: BTreeMap<String, NodeGateToolchainAsset>,
+    /// Per-node backoff and sync progress map keyed by `node_id`.
+    #[serde(default)]
+    pub backoff: BTreeMap<String, NodeGateToolchainBackoff>,
+    /// Epoch ms of last update.
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+fn validate_gate_toolchain_inputs(
+    version: &str,
+    assets: &BTreeMap<String, NodeGateToolchainAsset>,
+) -> Result<(), StoreError> {
+    if !is_release_token(version) {
+        return Err(StoreError::Backend(format!(
+            "gate toolchain version {version:?} must match ^[A-Za-z0-9._-]{{1,64}}$"
+        )));
+    }
+    if !(1..=16).contains(&assets.len()) {
+        return Err(StoreError::Backend(
+            "gate toolchain assets must contain 1..=16 platform entries".to_string(),
+        ));
+    }
+    for (platform, asset) in assets {
+        let mut parts = platform.split('/');
+        let (Some(os), Some(arch), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(StoreError::Backend(format!(
+                "gate toolchain platform {platform:?} must be `os/arch`"
+            )));
+        };
+        if !is_release_token(os) || !is_release_token(arch) {
+            return Err(StoreError::Backend(format!(
+                "gate toolchain platform {platform:?} has an invalid os/arch token"
+            )));
+        }
+        let host_ok = asset
+            .url
+            .strip_prefix("https://")
+            .or_else(|| asset.url.strip_prefix("http://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .is_some_and(|h| !h.is_empty());
+        if !host_ok
+            || asset.url.len() > 512
+            || asset.url.bytes().any(|b| b <= b' ' || b == 0x7f)
+            || asset.url.chars().any(char::is_whitespace)
+        {
+            return Err(StoreError::Backend(format!(
+                "gate toolchain asset {platform} url is invalid"
+            )));
+        }
+        if !is_lower_hex_range(&asset.sha256, 64..=64) {
+            return Err(StoreError::Backend(format!(
+                "gate toolchain asset {platform} sha256 must be 64 lowercase hex"
+            )));
+        }
+        if !(1..=(4_u64 << 30)).contains(&asset.size) {
+            return Err(StoreError::Backend(format!(
+                "gate toolchain asset {platform} size must be in 1..=4 GiB"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Active fleet release row (`spawn_node_release`).
@@ -1729,6 +1933,10 @@ impl PostgresStore {
         pub fn node_release(&self) -> Result<Option<NodeRelease>, StoreError> {
             query_opt_decode_backend("select jsonb_build_object('seq', seq, 'tag', tag, 'build_sha', build_sha, 'assets', assets, 'updated_at_ms', updated_at_ms) from spawn_node_release where id = 1")
         }
+        /// Active control-plane gate toolchain target row (`id = 1`), or `None`.
+        pub fn get_node_gate_toolchain(&self) -> Result<Option<NodeGateToolchain>, StoreError> {
+            query_opt_decode_backend("select jsonb_build_object('seq', seq, 'version', version, 'assets', assets, 'backoff', backoff, 'updated_at_ms', updated_at_ms) from spawn_node_gate_toolchain where id = 1")
+        }
         /// Take back a queued remote job to run locally (`FALLBACK_LOCAL`).
         pub fn remote_job_take_local(&self, job_id: &str, lease_epoch: i64) -> Result<bool, StoreError> {
             query_scalar("select spawn_remote_job_take_local($1, $2)", &job_id, &lease_epoch)
@@ -1877,6 +2085,29 @@ impl PostgresStore {
     pub fn clear_node_release(&self) -> Result<Option<i64>, StoreError> {
         Ok(self
             .query_json("select spawn_node_clear_release()", &[])?
+            .get("seq")
+            .and_then(Value::as_i64))
+    }
+
+    /// Arm or replace the active control-plane gate toolchain target.
+    pub fn set_node_gate_toolchain(
+        &self,
+        version: &str,
+        assets: &BTreeMap<String, NodeGateToolchainAsset>,
+    ) -> Result<NodeGateToolchain, StoreError> {
+        validate_gate_toolchain_inputs(version, assets)?;
+        let assets_json =
+            serde_json::to_value(assets).map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.query_decode_backend(
+            "select spawn_node_set_gate_toolchain($1, $2)",
+            &[&version, &assets_json],
+        )
+    }
+
+    /// Disarm the active control-plane gate toolchain target, returning its cleared sequence if any.
+    pub fn clear_node_gate_toolchain(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .query_json("select spawn_node_clear_gate_toolchain()", &[])?
             .get("seq")
             .and_then(Value::as_i64))
     }

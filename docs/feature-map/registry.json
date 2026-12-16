@@ -2568,6 +2568,7 @@
         "crates/spawn-cli/src/nodes/release.rs",
         "crates/spawn-cli/src/nodes/rollout.rs",
         "crates/spawn-cli/src/nodes/tests.rs",
+        "crates/spawn-cli/src/nodes/toolchain.rs",
         "crates/spawn-cli/src/nodes/v1.rs",
         "crates/spawn-cli/src/remote_agent.rs",
         "crates/spawn-cli/src/remote_agent/checkpoint_cli.rs",
