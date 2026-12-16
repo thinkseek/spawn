@@ -1693,34 +1693,48 @@ pub(crate) fn ledger_ref_to_git_ref(kind: D6RefKind, name: &str) -> String {
     }
 }
 
-fn dfs_topo(
-    id: &Digest,
-    commits: &HashMap<Digest, CommitObject>,
+fn dfs_topo<'a>(
+    id: &'a Digest,
+    commits: &'a HashMap<Digest, CommitObject>,
     terminal: &HashSet<Digest>,
     state: &mut HashMap<Digest, u8>,
     out: &mut Vec<Digest>,
 ) -> Result<(), D6StoreError> {
-    if terminal.contains(id) {
-        return Ok(());
+    enum Step<'a> {
+        Enter(&'a Digest),
+        Exit(&'a Digest),
     }
-    match state.get(id).copied() {
-        Some(2) => return Ok(()),
-        Some(1) => {
-            return Err(D6StoreError::InvalidInput(format!(
-                "cycle detected in snapshot ancestry at {id}"
-            )));
+    let mut stack = vec![Step::Enter(id)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(cur) => {
+                if terminal.contains(cur) {
+                    continue;
+                }
+                match state.get(cur).copied() {
+                    Some(2) => continue,
+                    Some(1) => {
+                        return Err(D6StoreError::InvalidInput(format!(
+                            "cycle detected in snapshot ancestry at {cur}"
+                        )));
+                    }
+                    _ => {}
+                }
+                state.insert(cur.clone(), 1);
+                let commit = commits
+                    .get(cur)
+                    .ok_or_else(|| D6StoreError::InvalidInput(format!("missing snapshot {cur}")))?;
+                stack.push(Step::Exit(cur));
+                for parent in commit.parents().iter().rev() {
+                    stack.push(Step::Enter(parent));
+                }
+            }
+            Step::Exit(cur) => {
+                state.insert(cur.clone(), 2);
+                out.push(cur.clone());
+            }
         }
-        _ => {}
     }
-    state.insert(id.clone(), 1);
-    let commit = commits
-        .get(id)
-        .ok_or_else(|| D6StoreError::InvalidInput(format!("missing snapshot {id}")))?;
-    for parent in commit.parents() {
-        dfs_topo(parent, commits, terminal, state, out)?;
-    }
-    state.insert(id.clone(), 2);
-    out.push(id.clone());
     Ok(())
 }
 
@@ -2045,4 +2059,73 @@ pub(crate) struct ParsedGitCommit {
     pub(crate) parent_oids: Vec<GitOid>,
     pub(crate) commit_body: Vec<u8>,
     pub(crate) committer_ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spawn_cas::empty_tree_digest;
+
+    fn digest_for(n: u64) -> Digest {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        Digest::from_raw_sha256(bytes)
+    }
+
+    fn snap_commit(tree: &Digest, parents: Vec<Digest>) -> CommitObject {
+        CommitObject::V1(Snapshot {
+            tree: tree.clone(),
+            parents,
+            commit_body: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn dfs_topo_handles_deep_chain_on_2mib_stack_and_detects_cycles() {
+        let handle = std::thread::Builder::new()
+            .name("test-dfs-topo-2mib".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 5_000;
+                let tree = empty_tree_digest();
+                let mut commits = HashMap::with_capacity(DEPTH);
+                let mut expected: Vec<Digest> = Vec::with_capacity(DEPTH);
+                for i in 0..DEPTH {
+                    let id = digest_for(i as u64);
+                    let parents = if i == 0 {
+                        Vec::new()
+                    } else {
+                        vec![expected[i - 1].clone()]
+                    };
+                    commits.insert(id.clone(), snap_commit(&tree, parents));
+                    expected.push(id);
+                }
+
+                let tip = expected.last().expect("non-empty chain");
+                let terminal = HashSet::new();
+                let mut state = HashMap::new();
+                let mut out = Vec::with_capacity(DEPTH);
+                dfs_topo(tip, &commits, &terminal, &mut state, &mut out)
+                    .expect("iterative dfs_topo succeeds on 5,000-commit chain");
+                assert_eq!(out.len(), DEPTH);
+                assert_eq!(out, expected);
+
+                // Verify cycle detection still returns InvalidInput.
+                let a = digest_for(100_001);
+                let b = digest_for(100_002);
+                let mut cyclic = HashMap::new();
+                cyclic.insert(a.clone(), snap_commit(&tree, vec![b.clone()]));
+                cyclic.insert(b.clone(), snap_commit(&tree, vec![a.clone()]));
+                let mut cyc_state = HashMap::new();
+                let mut cyc_out = Vec::new();
+                let err = dfs_topo(&a, &cyclic, &terminal, &mut cyc_state, &mut cyc_out)
+                    .expect_err("cycle must error");
+                assert!(
+                    matches!(err, D6StoreError::InvalidInput(ref msg) if msg.contains("cycle detected in snapshot ancestry")),
+                    "unexpected cycle error: {err:?}"
+                );
+            })
+            .expect("spawn 2 MiB test thread");
+        handle.join().expect("2 MiB stack thread panicked");
+    }
 }

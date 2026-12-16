@@ -1748,7 +1748,7 @@ impl CasMerkleStore {
     }
 
     /// Resolve Git commit OIDs for an ordered parent slice using the ledger first,
-    /// falling back recursively to [`Store::get_commit_object`].
+    /// falling back iteratively to [`Store::get_commit_object`].
     pub fn resolve_parent_oids(
         &self,
         ledger: &dyn RefLedger,
@@ -1770,21 +1770,54 @@ impl CasMerkleStore {
         if let Some(&oid) = seen.get(id) {
             return Ok(oid);
         }
-        if let Some(l) = ledger
-            && let Some(row) = l.get_snapshot(id)?
-        {
-            seen.insert(id.clone(), row.git_oid);
-            return Ok(row.git_oid);
+        let mut active: HashSet<Digest> = HashSet::new();
+        let mut stack = vec![AncestryStep::Enter(id.clone())];
+        while let Some(step) = stack.pop() {
+            match step {
+                AncestryStep::Enter(cur) => {
+                    if seen.contains_key(&cur) {
+                        continue;
+                    }
+                    if !active.insert(cur.clone()) {
+                        return Err(D6StoreError::InvalidInput(format!(
+                            "cycle detected in snapshot ancestry at {cur}"
+                        )));
+                    }
+                    if let Some(l) = ledger
+                        && let Some(row) = l.get_snapshot(&cur)?
+                    {
+                        active.remove(&cur);
+                        seen.insert(cur, row.git_oid);
+                        continue;
+                    }
+                    let commit = self.cas.get_commit_object(&cur)?;
+                    let parents: Vec<Digest> = commit.parents().to_vec();
+                    stack.push(AncestryStep::Exit(cur, Box::new(commit)));
+                    for parent in parents.into_iter().rev() {
+                        stack.push(AncestryStep::Enter(parent));
+                    }
+                }
+                AncestryStep::Exit(cur, commit) => {
+                    let parent_oids: Vec<GitOid> = commit
+                        .parents()
+                        .iter()
+                        .map(|p| {
+                            seen.get(p).copied().ok_or_else(|| {
+                                D6StoreError::InvalidInput(format!(
+                                    "missing resolved parent snapshot {p} for {cur}"
+                                ))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let oid = self.project_commit_object_oid(&commit, &parent_oids)?;
+                    active.remove(&cur);
+                    seen.insert(cur, oid);
+                }
+            }
         }
-        let commit = self.cas.get_commit_object(id)?;
-        let parent_oids: Vec<GitOid> = commit
-            .parents()
-            .iter()
-            .map(|p| self.resolve_snapshot_oid_cached(ledger, p, seen))
-            .collect::<Result<_, _>>()?;
-        let oid = self.project_commit_object_oid(&commit, &parent_oids)?;
-        seen.insert(id.clone(), oid);
-        Ok(oid)
+        seen.get(id).copied().ok_or_else(|| {
+            D6StoreError::InvalidInput(format!("failed to resolve snapshot oid for {id}"))
+        })
     }
 
     /// Materialize a canonical `spawn-tree-v1` root into `dest_dir` with `0644`/`0755` permissions
@@ -2672,6 +2705,11 @@ fn replay_reconcile_entry<L: RefLedger + ?Sized>(
     }
 }
 
+enum AncestryStep {
+    Enter(Digest),
+    Exit(Digest, Box<CommitObject>),
+}
+
 fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
     store: &CasMerkleStore,
     ledger: &L,
@@ -2685,31 +2723,71 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
         oid_cache.insert(snapshot_id.clone(), row.git_oid);
         return Ok(row.git_oid);
     }
-    let commit = store.cas().get_commit_object(snapshot_id)?;
-    let parent_oids: Vec<GitOid> = commit
-        .parents()
-        .iter()
-        .map(|p| {
-            ensure_snapshot_recorded_in_ledger(
-                store, ledger, project, p, None, journal_ts, oid_cache,
-            )
-        })
-        .collect::<Result<_, _>>()?;
-    let commit_oid = store.project_commit_object_oid(&commit, &parent_oids)?;
-    let at_ms = override_at_ms
-        .or_else(|| journal_ts.get(snapshot_id).copied())
-        .or_else(|| commit.created_at_ms())
-        .unwrap_or(0);
-    let _ = ledger.record_snapshot(
-        snapshot_id,
-        &commit_oid,
-        commit.tree(),
-        commit.parents(),
-        project,
-        at_ms,
-    )?;
-    oid_cache.insert(snapshot_id.clone(), commit_oid);
-    Ok(commit_oid)
+    let mut active: HashSet<Digest> = HashSet::new();
+    let mut recorded: HashMap<Digest, GitOid> = HashMap::new();
+    let mut stack = vec![AncestryStep::Enter(snapshot_id.clone())];
+    while let Some(step) = stack.pop() {
+        match step {
+            AncestryStep::Enter(cur) => {
+                if recorded.contains_key(&cur) {
+                    continue;
+                }
+                if !active.insert(cur.clone()) {
+                    return Err(D6StoreError::InvalidInput(format!(
+                        "cycle detected in snapshot ancestry at {cur}"
+                    )));
+                }
+                if &cur != snapshot_id
+                    && let Some(row) = ledger.get_snapshot(&cur)?
+                {
+                    active.remove(&cur);
+                    oid_cache.insert(cur.clone(), row.git_oid);
+                    recorded.insert(cur, row.git_oid);
+                    continue;
+                }
+                let commit = store.cas().get_commit_object(&cur)?;
+                let parents: Vec<Digest> = commit.parents().to_vec();
+                stack.push(AncestryStep::Exit(cur, Box::new(commit)));
+                for parent in parents.into_iter().rev() {
+                    stack.push(AncestryStep::Enter(parent));
+                }
+            }
+            AncestryStep::Exit(cur, commit) => {
+                let parent_oids: Vec<GitOid> = commit
+                    .parents()
+                    .iter()
+                    .map(|p| {
+                        recorded.get(p).copied().ok_or_else(|| {
+                            D6StoreError::InvalidInput(format!(
+                                "missing recorded parent snapshot {p} for {cur}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                let commit_oid = store.project_commit_object_oid(&commit, &parent_oids)?;
+                let at_ms = (&cur == snapshot_id)
+                    .then_some(override_at_ms)
+                    .flatten()
+                    .or_else(|| journal_ts.get(&cur).copied())
+                    .or_else(|| commit.created_at_ms())
+                    .unwrap_or(0);
+                let _ = ledger.record_snapshot(
+                    &cur,
+                    &commit_oid,
+                    commit.tree(),
+                    commit.parents(),
+                    project,
+                    at_ms,
+                )?;
+                active.remove(&cur);
+                oid_cache.insert(cur.clone(), commit_oid);
+                recorded.insert(cur, commit_oid);
+            }
+        }
+    }
+    recorded.get(snapshot_id).copied().ok_or_else(|| {
+        D6StoreError::InvalidInput(format!("failed to record snapshot {snapshot_id} in ledger"))
+    })
 }
 
 fn parse_ledger_ref_kind(raw: &str) -> Result<D6RefKind, D6StoreError> {
@@ -3018,4 +3096,88 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
         pg_latest_ref_seq,
         grace,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Scratch;
+
+    #[test]
+    fn iterative_snapshot_oid_and_ledger_recording_handle_deep_chain_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .name("test-cas-merkle-2mib".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 2_500;
+                let scratch = Scratch::new("cas-merkle-deep");
+                let store = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+                let empty_tree = store.cas().put_empty_tree().expect("put empty tree");
+
+                let mut chain = Vec::with_capacity(DEPTH);
+                for i in 0..DEPTH {
+                    let parents = chain.last().cloned().into_iter().collect();
+                    let body = format_commit_body(
+                        "Bot <bot@local> 1700000000 +0000",
+                        "Bot <bot@local> 1700000000 +0000",
+                        &format!("commit {i}\n"),
+                    );
+                    let digest = store
+                        .cas()
+                        .put_merkle_snapshot_with_barrier(
+                            &Snapshot {
+                                tree: empty_tree.clone(),
+                                parents,
+                                commit_body: body,
+                            },
+                            WriteBarrier::DeferredToSyncStore,
+                        )
+                        .expect("put snapshot");
+                    chain.push(digest);
+                }
+
+                let tip = chain.last().expect("non-empty chain");
+                let mut seen = HashMap::new();
+                let resolved_tip = store
+                    .resolve_snapshot_oid_cached(None, tip, &mut seen)
+                    .expect("resolve_snapshot_oid_cached succeeds on 2,500-commit chain");
+                assert_eq!(seen.len(), DEPTH);
+
+                let ledger = InMemoryRefLedger::new();
+                let mut journal_ts = HashMap::new();
+                journal_ts.insert(chain[0].clone(), 1_700_000_000_123);
+                let mut oid_cache = HashMap::new();
+                let recorded_tip = ensure_snapshot_recorded_in_ledger(
+                    &store,
+                    &ledger,
+                    "deep-test",
+                    tip,
+                    Some(1_700_000_999_999),
+                    &journal_ts,
+                    &mut oid_cache,
+                )
+                .expect("ensure_snapshot_recorded_in_ledger succeeds on 2,500-commit chain");
+
+                assert_eq!(recorded_tip, resolved_tip);
+                assert_eq!(oid_cache.len(), DEPTH);
+                let root_row = ledger
+                    .get_snapshot(&chain[0])
+                    .expect("get root")
+                    .expect("root recorded");
+                assert_eq!(root_row.created_at_ms, 1_700_000_000_123);
+                let mid_row = ledger
+                    .get_snapshot(&chain[1])
+                    .expect("get mid")
+                    .expect("mid recorded");
+                assert_eq!(mid_row.created_at_ms, 1_700_000_000_000);
+                let tip_row = ledger
+                    .get_snapshot(tip)
+                    .expect("get tip")
+                    .expect("tip recorded");
+                assert_eq!(tip_row.created_at_ms, 1_700_000_999_999);
+                assert_eq!(tip_row.git_oid, resolved_tip);
+            })
+            .expect("spawn 2 MiB test thread");
+        handle.join().expect("2 MiB stack thread panicked");
+    }
 }

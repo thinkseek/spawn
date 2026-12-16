@@ -89,6 +89,7 @@ pub(crate) const DEFAULT_GATES: usize = 1;
 pub(crate) const PER_GATE_SERVER: &str = "SPAWN_TEST_DATABASE_PER_GATE";
 pub(crate) const GATE_NO_DB: &str = "SPAWN_GATE_NO_DB";
 pub(crate) const MAX_GATES: usize = 64;
+const GATE_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 const ABORT_BACKOFF_DEFAULT_SECS: [u64; 3] = [15, 60, 180];
 pub(crate) const SCENARIO_OWNERS: &str = "scenario-owners";
 
@@ -3123,6 +3124,7 @@ impl Integrator {
         let (thread_halt, thread_stop) = (Arc::clone(&halt), Arc::clone(&stop.flag));
         let handle = std::thread::Builder::new()
             .name(meta.thread_name)
+            .stack_size(GATE_THREAD_STACK_BYTES)
             .spawn(move || {
                 gate::halt_with(thread_halt);
                 gate::stop_with(thread_stop);
@@ -7774,5 +7776,10 @@ mod adt_tests {
         assert_eq!(owner_gate.kind().task(), None);
         assert_eq!(owner_gate.kind().owner(), Some(99));
         let _ = owner_gate.handle.join();
+    }
+
+    #[test]
+    fn gate_thread_stack_is_at_least_8_mib() {
+        const { assert!(GATE_THREAD_STACK_BYTES >= 8 * 1024 * 1024) };
     }
 }
