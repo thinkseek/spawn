@@ -695,6 +695,7 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
         drain: false,
         release: Some(rel),
         features: Some(BTreeMap::from([(FEATURE_USAGE_REPORT.into(), 1)])),
+        gate_toolchain: None,
     };
     assert_eq!(Ack::parse(&ack.to_bytes()).unwrap(), ack);
 }
@@ -974,4 +975,93 @@ fn screen_preview_inventory_bounds_and_compat() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn gate_toolchain_beat_wire_contract() {
+    use spawn_node_proto::heartbeat::{
+        GateToolchainBeat, GateToolchainReason, GateToolchainState, MAX_GATE_TOOLCHAIN_ATTEMPTS,
+    };
+
+    let raw_beat = read_td("node-protocol-v1", "heartbeat.req.json");
+    let mut beat = Beat::parse(&raw_beat).unwrap();
+    assert!(beat.gate_toolchain.is_none());
+    assert!(!String::from_utf8_lossy(&beat.to_bytes().unwrap()).contains("gate_toolchain"));
+
+    let sha = "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec".to_string();
+    let probe = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+    beat.gate_toolchain = Some(GateToolchainBeat {
+        version: Some("v1-20261216".into()),
+        sha256: Some(sha),
+        state: GateToolchainState::Ready,
+        seq: Some(3),
+        probe_sha256: Some(probe),
+        reason: None,
+        attempts: 0,
+    });
+    assert_eq!(Beat::parse(&beat.to_bytes().unwrap()).unwrap(), beat);
+
+    beat.gate_toolchain = Some(GateToolchainBeat {
+        version: None,
+        sha256: None,
+        state: GateToolchainState::Failed,
+        seq: Some(3),
+        probe_sha256: None,
+        reason: Some(GateToolchainReason::ProbeFailed),
+        attempts: 2,
+    });
+    assert_eq!(Beat::parse(&beat.to_bytes().unwrap()).unwrap(), beat);
+
+    beat.gate_toolchain.as_mut().unwrap().reason = None;
+    assert_eq!(
+        beat.validate().unwrap_err(),
+        Error::Body("gate_toolchain.reason")
+    );
+    beat.gate_toolchain.as_mut().unwrap().reason = Some(GateToolchainReason::DriftDetected);
+    beat.gate_toolchain.as_mut().unwrap().attempts = MAX_GATE_TOOLCHAIN_ATTEMPTS + 1;
+    assert_eq!(
+        beat.validate().unwrap_err(),
+        Error::Body("gate_toolchain.attempts")
+    );
+    beat.gate_toolchain.as_mut().unwrap().attempts = 1;
+    beat.gate_toolchain.as_mut().unwrap().sha256 = Some("not-hex".into());
+    assert_eq!(
+        beat.validate().unwrap_err(),
+        Error::Body("gate_toolchain.sha256")
+    );
+}
+
+#[test]
+fn gate_toolchain_ack_offer_wire_contract() {
+    use spawn_node_proto::heartbeat::{GateToolchainOffer, MAX_GATE_TOOLCHAIN_SIZE};
+
+    let raw_ack = read_td("node-protocol-v1", "heartbeat.resp.json");
+    let mut ack = Ack::parse(&raw_ack).unwrap();
+    assert!(ack.gate_toolchain.is_none());
+    assert!(!String::from_utf8_lossy(&ack.to_bytes()).contains("gate_toolchain"));
+
+    let offer = GateToolchainOffer {
+        seq: 4,
+        version: "v1-20261216".into(),
+        url: "https://github.com/thinkseek/spawn-gate/releases/download/toolchain-v1/bundle.tar.gz"
+            .into(),
+        sha256: "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec".into(),
+        size: 409_025_030,
+    };
+    ack.gate_toolchain = Some(offer.clone());
+    assert_eq!(Ack::parse(&ack.to_bytes()).unwrap(), ack);
+
+    let cases = [
+        (GateToolchainOffer { seq: 0, ..offer.clone() }, "gate_toolchain.seq"),
+        (GateToolchainOffer { version: "bad/ver".into(), ..offer.clone() }, "gate_toolchain.version"),
+        (GateToolchainOffer { url: "ftp://example.com/a.tar.gz".into(), ..offer.clone() }, "gate_toolchain.url"),
+        (GateToolchainOffer { url: "https://example.com/a b.tar.gz".into(), ..offer.clone() }, "gate_toolchain.url"),
+        (GateToolchainOffer { url: "https:///no-host".into(), ..offer.clone() }, "gate_toolchain.url"),
+        (GateToolchainOffer { size: 0, ..offer.clone() }, "gate_toolchain.size"),
+        (GateToolchainOffer { size: MAX_GATE_TOOLCHAIN_SIZE + 1, ..offer }, "gate_toolchain.size"),
+    ];
+    for (bad, expected) in cases {
+        assert_eq!(bad.validate().unwrap_err(), Error::Body(expected));
+    }
 }

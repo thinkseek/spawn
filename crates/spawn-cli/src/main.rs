@@ -85,6 +85,9 @@ const MORE_USAGE: &str = concat!(
      spawn node revoke <name>\n       \
      spawn node release <tag> [--dir <path>] [--build-sha <sha>]\n       \
      spawn node release off\n       \
+     spawn node toolchain set --manifest <path>\n       \
+     spawn node toolchain off\n       \
+     spawn node toolchain status [--json]\n       \
      spawn remote-agent enqueue --engine <engine> --base-commit <40-hex> [--workspace-repo <repo>] [--attendance unattended|attended] [--target-node <name-or-id>] [--model <model>] [--prompt <text>] [--json]\n       \
      spawn remote-agent status [--job-id <id>] [--json]\n       \
      spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--checkpoint-turn <n>] [--target-engine <eng>] [--target-model <model>] [--cas-dir <dir>] [--json]\n       \

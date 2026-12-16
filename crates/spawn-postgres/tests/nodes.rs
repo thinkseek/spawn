@@ -12,7 +12,10 @@ use postgres::error::SqlState;
 use serde_json::{Value, json};
 use spawn_core::event::{EventKind, GlobalPosition};
 use spawn_core::port::EventLog;
-use spawn_postgres::{NodeEnroll, PostgresStore, RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{
+    NodeEnroll, NodeGateToolchainAsset, NodeGateToolchainReason, NodeGateToolchainState,
+    PostgresStore, RemoteJobKind, RemoteJobSpec,
+};
 
 mod common;
 use common::{admin, as_login, store};
@@ -359,4 +362,225 @@ fn native_resume_capability_lookup_previous_job_and_admission() {
         sql.query_one("select spawn_node_admits(n.name,n.spec,(select j from spawn_remote_jobs j where j.job_id=$2)) from spawn_node_state n where n.name=$1", &[&name, &prev]).unwrap().get(0)
     };
     assert!(admits(&mut sql, "n252") && !admits(&mut sql, "n253"));
+}
+
+const TC_SHA: &str = "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec";
+const TC_PROBE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const TC_URL: &str =
+    "https://github.com/thinkseek/spawn-gate/releases/download/toolchain-v1/bundle.tar.gz";
+
+fn tc_assets() -> BTreeMap<String, NodeGateToolchainAsset> {
+    BTreeMap::from([(
+        "linux/amd64".into(),
+        NodeGateToolchainAsset {
+            url: TC_URL.into(),
+            sha256: TC_SHA.into(),
+            size: 409_025_030,
+        },
+    )])
+}
+
+fn enroll_gate_node(
+    store: &PostgresStore,
+    name: &str,
+    seed: u8,
+    labels: &[&str],
+    gate_cap: u64,
+) -> String {
+    let (tok, pk) = ([seed; 32], [seed.wrapping_add(100); 32]);
+    store.node_enroll_token(name, None, &tok, 600_000).unwrap();
+    let spec = json!({
+        "v": 1, "name": name, "labels": labels,
+        "capacities_total": {"gate_sandbox": gate_cap}
+    });
+    let req = NodeEnroll {
+        token_sha256: &tok,
+        pubkey: &pk,
+        boot_id: BOOT_ID,
+        spec_sha256: SPEC_SHA,
+        spec: &spec,
+    };
+    let res = store.node_gw_enroll(&req, |a| a["ok"] == true).unwrap();
+    assert!(res.committed);
+    res.answer["node_id"].as_str().unwrap().into()
+}
+
+fn beat_tc(
+    store: &PostgresStore,
+    nid: &str,
+    seq: i64,
+    state: &str,
+    unready: &[&str],
+    tc_val: Option<Value>,
+) -> Value {
+    let mut b = json!({
+        "v": 1, "cell_id": "c0", "state": state, "spec_sha256": SPEC_SHA,
+        "capacities": {"gate_sandbox": {"free": 1, "total": 2}},
+        "tmpfs_budget_mb": {"free": 1, "total": 2},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    });
+    if !unready.is_empty() {
+        b["unready_reasons"] = json!(unready);
+    }
+    if let Some(v) = tc_val {
+        b["gate_toolchain"] = v;
+    }
+    store
+        .node_gw_beat(nid, BOOT_ID, seq, &b, |_| true)
+        .unwrap()
+        .answer
+}
+
+#[test]
+fn gate_toolchain_ledger_monotonic_seq_validation_and_rbac() {
+    let (store, schema) = store("gate_tc_rbac");
+    let mut db = admin(&schema);
+    assert!(store.get_node_gate_toolchain().unwrap().is_none());
+    let tc1 = store
+        .set_node_gate_toolchain("v1-20261216", &tc_assets())
+        .unwrap();
+    let tc2 = store
+        .set_node_gate_toolchain("v1-20261217", &tc_assets())
+        .unwrap();
+    assert_eq!(
+        (
+            tc1.seq,
+            tc2.seq,
+            store.clear_node_gate_toolchain().unwrap(),
+            store.clear_node_gate_toolchain().unwrap()
+        ),
+        (1, 2, Some(2), None)
+    );
+    assert_eq!(
+        store
+            .set_node_gate_toolchain("v1-20261216", &tc_assets())
+            .unwrap()
+            .seq,
+        3
+    );
+    assert!(
+        store
+            .set_node_gate_toolchain("bad/ver", &tc_assets())
+            .is_err()
+    );
+    assert!(
+        store
+            .set_node_gate_toolchain("v1", &BTreeMap::new())
+            .is_err()
+    );
+
+    let (gw, rdr) = (
+        common::login(&schema, "spawn_node_gateway"),
+        common::login(&schema, "spawn_reader"),
+    );
+    assert!(
+        !db.query_one(
+            "select has_function_privilege($1,'spawn_node_set_gate_toolchain(text,jsonb)','execute')",
+            &[&gw]
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    assert!(
+        !db.query_one(
+            "select has_table_privilege($1,'spawn_node_gate_toolchain','select')",
+            &[&gw]
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    assert!(
+        db.query_one(
+            "select has_table_privilege($1,'spawn_node_gate_toolchain','select')",
+            &[&rdr]
+        )
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+}
+
+#[test]
+fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
+    let (store, schema) = store("gate_tc_autopush");
+    let mut db = admin(&schema);
+    let tc = store
+        .set_node_gate_toolchain("v1-20261216", &tc_assets())
+        .unwrap();
+    let gate_node = enroll_gate_node(&store, "tc-gate", 11, &["os:linux", "arch:x86_64"], 2);
+    let non_gate = enroll_gate_node(&store, "tc-nogate", 12, &["os:linux", "arch:x86_64"], 0);
+    let wrong_plat = enroll_gate_node(&store, "tc-mac", 13, &["os:darwin", "arch:arm64"], 2);
+
+    assert!(beat_tc(&store, &non_gate, 1, "idle", &[], None).get("gate_toolchain").is_none());
+    assert!(beat_tc(&store, &wrong_plat, 1, "idle", &[], None).get("gate_toolchain").is_none());
+    assert_eq!(
+        beat_tc(&store, &gate_node, 1, "idle", &[], None)["gate_toolchain"],
+        json!({"seq": tc.seq, "version": "v1-20261216", "url": TC_URL, "sha256": TC_SHA, "size": 409_025_030})
+    );
+
+    // Syncing within 10m TTL suppresses offer; expiring TTL re-offers.
+    let syncing = json!({"state": "syncing", "seq": tc.seq, "attempts": 0});
+    assert!(beat_tc(&store, &gate_node, 2, "idle", &[], Some(syncing.clone())).get("gate_toolchain").is_none());
+    db.execute(
+        "update spawn_node_gate_toolchain set backoff = jsonb_set(backoff, array[$1, 'syncing_since_ms'], '1'::jsonb) where id = 1",
+        &[&gate_node],
+    )
+    .unwrap();
+    assert_eq!(
+        beat_tc(&store, &gate_node, 3, "idle", &[], Some(syncing))["gate_toolchain"]["seq"],
+        tc.seq
+    );
+
+    // Failure records backoff, deduplicates identical beats, re-pushes once elapsed.
+    let fail1 = json!({"state": "failed", "seq": tc.seq, "reason": "probe_failed", "attempts": 1});
+    assert!(beat_tc(&store, &gate_node, 4, "draining", &["gate_toolchain_unhealthy"], Some(fail1.clone())).get("gate_toolchain").is_none());
+    assert!(beat_tc(&store, &gate_node, 5, "draining", &["gate_toolchain_unhealthy"], Some(fail1.clone())).get("gate_toolchain").is_none());
+    assert_eq!(store.get_node_gate_toolchain().unwrap().unwrap().backoff[&gate_node].attempts, 1);
+    db.execute(
+        "update spawn_node_gate_toolchain set backoff = jsonb_set(backoff, array[$1, 'next_offer_ms'], '1'::jsonb) where id = 1",
+        &[&gate_node],
+    )
+    .unwrap();
+    assert_eq!(
+        beat_tc(&store, &gate_node, 6, "draining", &["gate_toolchain_unhealthy"], Some(fail1))["gate_toolchain"]["seq"],
+        tc.seq
+    );
+
+    // Second failure advances attempts=2 and projects onto NodeV1.
+    let fail2 = json!({"state": "failed", "seq": tc.seq, "reason": "hash_mismatch", "attempts": 2});
+    assert!(beat_tc(&store, &gate_node, 7, "draining", &["gate_toolchain_unhealthy"], Some(fail2)).get("gate_toolchain").is_none());
+    let node_row = store.node_v1("tc-gate").unwrap().unwrap();
+    let proj = node_row.gate_toolchain.as_ref().unwrap();
+    assert!(
+        node_row.is_gate_capable()
+            && proj.state == NodeGateToolchainState::Failed
+            && proj.reason == Some(NodeGateToolchainReason::HashMismatch)
+            && proj.attempts == 2
+    );
+
+    // Healthy-current clears backoff and emits ready once; unready reason re-triggers offer.
+    let ready = json!({"version": "v1-20261216", "sha256": TC_SHA, "state": "ready", "seq": tc.seq, "probe_sha256": TC_PROBE, "attempts": 0});
+    assert!(beat_tc(&store, &gate_node, 8, "idle", &[], Some(ready.clone())).get("gate_toolchain").is_none());
+    assert!(!store.get_node_gate_toolchain().unwrap().unwrap().backoff.contains_key(&gate_node));
+    assert!(beat_tc(&store, &gate_node, 9, "idle", &[], Some(ready.clone())).get("gate_toolchain").is_none());
+    assert_eq!(
+        beat_tc(&store, &gate_node, 10, "draining", &["gate_toolchain_unhealthy"], Some(ready))["gate_toolchain"]["seq"],
+        tc.seq
+    );
+
+    let fact_types: Vec<String> = db
+        .query(
+            "select kind #>> '{detail,record,type}' from spawn_events
+              where event_name = 'node.recorded'
+                and kind #>> '{detail,record,type}' in ('node.gate_toolchain_failed', 'node.gate_toolchain_ready')
+              order by id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        fact_types,
+        vec!["node.gate_toolchain_failed", "node.gate_toolchain_failed", "node.gate_toolchain_ready"]
+    );
 }

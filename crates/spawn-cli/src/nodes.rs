@@ -9,9 +9,10 @@ pub(crate) mod availability;
 pub(crate) mod power;
 mod release;
 pub(crate) mod rollout;
+mod toolchain;
 mod v1;
 
-pub(crate) const USAGE: &str = "usage: spawn node list [--json]\n       spawn node drain|undrain|remove <name>   (owner only)\n       spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]   (owner only; spawn-node v1)\n       spawn node revoke <name>   (owner only; spawn-node v1)\n       spawn node release <tag> [--dir <path>] [--build-sha <sha>]   (owner only; stage a fleet release)\n       spawn node release off   (owner only; disarm the active release)";
+pub(crate) const USAGE: &str = "usage: spawn node list [--json]\n       spawn node drain|undrain|remove <name>   (owner only)\n       spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]   (owner only; spawn-node v1)\n       spawn node revoke <name>   (owner only; spawn-node v1)\n       spawn node release <tag> [--dir <path>] [--build-sha <sha>]   (owner only; stage a fleet release)\n       spawn node release off   (owner only; disarm the active release)\n       spawn node toolchain set --manifest <path>   (owner only; arm gate toolchain auto-push)\n       spawn node toolchain off   (owner only; disarm gate toolchain auto-push)\n       spawn node toolchain status [--json]   (show armed gate toolchain & per-node state)";
 
 pub(crate) const RETIRED_VERBS: [&str; 6] =
     ["add", "probe", "serve", "register", "coord", "connect"];
@@ -154,6 +155,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "revoke" => v1::revoke_command(words),
         "list" => v1::list_command(words),
         "release" => release::release_command(words),
+        "toolchain" => toolchain::toolchain_command(words),
         "drain" | "undrain" | "remove" => {
             let (name, more) = name_word(words)?;
             if let Some(word) = more.first() {

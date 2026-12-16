@@ -241,3 +241,7 @@ Compute nodes running remote gates share a single relocatable, glibc-2.28-compat
 - **Manual sync & verify**:
   - `spawn-node toolchain sync --config <file> --json` — synchronize and atomically activate the pinned bundle.
   - `spawn-node toolchain doctor --config <file> --json` — run read-only `bwrap` + PG16 `jit=off` probe verification and emit `probe_sha256` without mutating state.
+- **Control-plane auto-push & failure recovery (`spawn node toolchain`)**:
+  - `spawn node toolchain set --manifest deploy/gate/toolchain-manifest.json` — owner-only; validates manifest digests/sizes, converts `linux-x86_64` to canonical `linux/amd64`, and arms singleton `spawn_node_gate_toolchain` so `spawn_node_gw_beat` pushes `gate_toolchain` offers to gate-capable nodes automatically (suppressing offers during active 10m `syncing` TTL, recording `node.gate_toolchain_failed`/`node.gate_toolchain_ready` facts, and re-pushing failed nodes with capped exponential backoff `30s..30m`; persistent failures with `attempts >= 3` raise `gate_toolchain_unhealthy` alerts until `state == "ready"`).
+  - `spawn node toolchain status [--json]` — displays the armed target and per-gate-node `version`, `state`, `probe_sha256`, `attempts`, `reason`, and `unready` reasons.
+  - `spawn node toolchain off` — owner-only; disarms control-plane gate toolchain auto-push.

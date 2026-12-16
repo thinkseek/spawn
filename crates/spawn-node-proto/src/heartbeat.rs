@@ -55,6 +55,175 @@ pub const ASSET_DIGEST_PREFIX: &str = "sha256:";
 pub const MAX_GUARDIAN_ACTIVITY_CHARS: usize = 120;
 /// Maximum byte length for a guardian beat error diagnostic.
 pub const MAX_GUARDIAN_ERROR_LEN: usize = 256;
+/// Maximum failed gate toolchain sync attempts accepted in a beat.
+pub const MAX_GATE_TOOLCHAIN_ATTEMPTS: u64 = 10_000;
+/// Maximum byte length for a gate toolchain offer URL.
+pub const MAX_GATE_TOOLCHAIN_URL_LEN: usize = 512;
+/// Maximum byte size for a gate toolchain bundle (4 GiB).
+pub const MAX_GATE_TOOLCHAIN_SIZE: u64 = 4 << 30;
+
+/// Gate toolchain lifecycle state reported by a node in a beat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateToolchainState {
+    /// Target toolchain is installed and passes probe verification.
+    Ready,
+    /// Node is downloading, verifying, or extracting a toolchain offer.
+    Syncing,
+    /// Last sync or probe failed.
+    Failed,
+}
+
+/// Closed vocabulary for why a gate toolchain sync or probe failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateToolchainReason {
+    /// Downloading the toolchain tarball failed.
+    DownloadFailed,
+    /// Downloaded tarball digest or size mismatched the offer.
+    HashMismatch,
+    /// Extracting or activating the tarball failed.
+    ExtractFailed,
+    /// Pre-activation or live `bwrap`/PG probe failed.
+    ProbeFailed,
+    /// Installed toolchain drifted from the expected digest/probe.
+    DriftDetected,
+}
+
+impl GateToolchainReason {
+    /// Wire snake_case token.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::DownloadFailed => "download_failed",
+            Self::HashMismatch => "hash_mismatch",
+            Self::ExtractFailed => "extract_failed",
+            Self::ProbeFailed => "probe_failed",
+            Self::DriftDetected => "drift_detected",
+        }
+    }
+
+    /// Human-readable diagnostic description.
+    pub fn human(self) -> &'static str {
+        match self {
+            Self::DownloadFailed => "download failed",
+            Self::HashMismatch => "hash mismatch",
+            Self::ExtractFailed => "extract failed",
+            Self::ProbeFailed => "probe failed",
+            Self::DriftDetected => "drift detected",
+        }
+    }
+}
+
+/// Optional gate toolchain status reported in a [`Beat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateToolchainBeat {
+    /// Installed or attempted toolchain version tag (`<= 64` tag chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Installed bundle SHA-256 (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Current toolchain lifecycle state.
+    pub state: GateToolchainState,
+    /// Offered toolchain sequence number (`1..=MAX_UPGRADE_SEQ`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Latest `bwrap`/PG toolchain probe SHA-256 (64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_sha256: Option<String>,
+    /// Closed failure reason (required when `state == GateToolchainState::Failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<GateToolchainReason>,
+    /// Consecutive sync/probe failure attempts (`<= 10_000`).
+    #[serde(default)]
+    pub attempts: u64,
+}
+
+impl GateToolchainBeat {
+    /// Validate gate toolchain beat fields and bounds.
+    pub fn validate(&self) -> Result<(), Error> {
+        crate::ensure_body(
+            self.version
+                .as_deref()
+                .is_none_or(|v| is_tag_token(v, MAX_RELEASE_TAG_LEN)),
+            "gate_toolchain.version",
+        )?;
+        crate::ensure_body(
+            self.sha256.as_deref().is_none_or(|s| is_lower_hex(s, 64)),
+            "gate_toolchain.sha256",
+        )?;
+        crate::ensure_body(
+            self.seq.is_none_or(|s| (1..=MAX_UPGRADE_SEQ).contains(&s)),
+            "gate_toolchain.seq",
+        )?;
+        crate::ensure_body(
+            self.probe_sha256
+                .as_deref()
+                .is_none_or(|s| is_lower_hex(s, 64)),
+            "gate_toolchain.probe_sha256",
+        )?;
+        crate::ensure_body(
+            self.state != GateToolchainState::Failed || self.reason.is_some(),
+            "gate_toolchain.reason",
+        )?;
+        crate::ensure_body(
+            self.attempts <= MAX_GATE_TOOLCHAIN_ATTEMPTS,
+            "gate_toolchain.attempts",
+        )
+    }
+}
+
+/// Optional gate toolchain auto-push offer carried in an [`Ack`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateToolchainOffer {
+    /// Monotonic toolchain target sequence (`1..=MAX_UPGRADE_SEQ`).
+    pub seq: u64,
+    /// Target toolchain version tag (`<= 64` tag chars).
+    pub version: String,
+    /// HTTP(S) download URL for this node's platform bundle (`<= 512` bytes).
+    pub url: String,
+    /// Expected tarball SHA-256 (64 lowercase hex).
+    pub sha256: String,
+    /// Expected tarball byte size (`1..=MAX_GATE_TOOLCHAIN_SIZE`).
+    pub size: u64,
+}
+
+fn is_toolchain_url(url: &str) -> bool {
+    if url.len() > MAX_GATE_TOOLCHAIN_URL_LEN
+        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
+        || url.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+}
+
+impl GateToolchainOffer {
+    /// Validate gate toolchain offer shape and bounds.
+    pub fn validate(&self) -> Result<(), Error> {
+        crate::ensure_body(
+            (1..=MAX_UPGRADE_SEQ).contains(&self.seq),
+            "gate_toolchain.seq",
+        )?;
+        crate::ensure_body(
+            is_tag_token(&self.version, MAX_RELEASE_TAG_LEN),
+            "gate_toolchain.version",
+        )?;
+        crate::ensure_body(is_toolchain_url(&self.url), "gate_toolchain.url")?;
+        crate::ensure_body(is_lower_hex(&self.sha256, 64), "gate_toolchain.sha256")?;
+        crate::ensure_body(
+            (1..=MAX_GATE_TOOLCHAIN_SIZE).contains(&self.size),
+            "gate_toolchain.size",
+        )
+    }
+}
 
 /// Optional per-node guardian status and activity reported in a beat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +670,9 @@ pub struct Beat {
     /// Optional per-node guardian health and activity block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian: Option<GuardianBeat>,
+    /// Optional gate toolchain status block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_toolchain: Option<GateToolchainBeat>,
 }
 
 impl Beat {
@@ -550,6 +722,9 @@ impl Beat {
         }
         if let Some(guardian) = &self.guardian {
             guardian.validate()?;
+        }
+        if let Some(gate_toolchain) = &self.gate_toolchain {
+            gate_toolchain.validate()?;
         }
         self.validate_hardware()
     }
@@ -675,6 +850,9 @@ pub struct Ack {
     /// Optional advertised gateway capability map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<BTreeMap<String, u64>>,
+    /// Optional gate toolchain sync offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_toolchain: Option<GateToolchainOffer>,
 }
 
 impl Ack {
@@ -685,6 +863,9 @@ impl Ack {
         crate::ensure_body(ack.grants.len() <= MAX_GRANTS_PER_ANSWER, "grants")?;
         if let Some(release) = &ack.release {
             release.validate()?;
+        }
+        if let Some(gate_toolchain) = &ack.gate_toolchain {
+            gate_toolchain.validate()?;
         }
         Ok(ack)
     }

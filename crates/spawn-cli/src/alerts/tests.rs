@@ -395,6 +395,80 @@ fn host_fault_streak_threshold_update_and_clear_contract() {
 }
 
 #[test]
+fn gate_toolchain_unhealthy_fire_update_and_clear_contract() {
+    use spawn_postgres::{
+        NodeGateToolchain, NodeGateToolchainBeat, NodeGateToolchainReason, NodeGateToolchainState,
+        NodeStatus, NodeV1,
+    };
+    let mut m = Monitor::with(settings());
+    let target = NodeGateToolchain {
+        seq: 4,
+        version: "v1-20261216".into(),
+        assets: std::collections::BTreeMap::new(),
+        backoff: std::collections::BTreeMap::new(),
+        updated_at_ms: 1,
+    };
+    let mk_node = |state: NodeGateToolchainState,
+                   reason: Option<NodeGateToolchainReason>,
+                   attempts: u64| NodeV1 {
+        name: "n252".into(),
+        status: NodeStatus::Active,
+        spec: Some(json!({"capacities_total": {"gate_sandbox": 4}})),
+        gate_toolchain: Some(NodeGateToolchainBeat {
+            version: Some("v1-20261216".into()),
+            sha256: None,
+            state,
+            seq: Some(4),
+            probe_sha256: None,
+            reason,
+            attempts,
+        }),
+        ..NodeV1::default()
+    };
+    let mut run = |tc: Option<&NodeGateToolchain>, nodes: &[NodeV1]| -> Vec<Event> {
+        let mut out = Vec::new();
+        m.gate_toolchain_health(20_000, tc, nodes, &mut out);
+        let evs = decided(&m, out);
+        commit(&mut m, &evs);
+        evs
+    };
+    // Below attempts threshold (<3) does not fire.
+    let low = [mk_node(
+        NodeGateToolchainState::Failed,
+        Some(NodeGateToolchainReason::ProbeFailed),
+        2,
+    )];
+    assert!(run(Some(&target), &low).is_empty());
+    // At attempts >= 3 fires gate_toolchain_unhealthy.
+    let failed3 = [mk_node(
+        NodeGateToolchainState::Failed,
+        Some(NodeGateToolchainReason::ProbeFailed),
+        3,
+    )];
+    let fired = run(Some(&target), &failed3);
+    assert!(
+        fired.iter().any(|e| matches!(
+            e,
+            Event::Fire { key, kind, .. }
+            if key == "gate_toolchain_unhealthy:n252" && *kind == "gate_toolchain_unhealthy"
+        ))
+    );
+    // Syncing retry keeps alert open without flapping.
+    let syncing = [mk_node(NodeGateToolchainState::Syncing, None, 3)];
+    assert!(run(Some(&target), &syncing).is_empty());
+    // Further failure updates evidence.
+    let failed4 = [mk_node(
+        NodeGateToolchainState::Failed,
+        Some(NodeGateToolchainReason::HashMismatch),
+        4,
+    )];
+    assert!(run(Some(&target), &failed4).iter().any(|e| matches!(e, Event::Update { .. })));
+    // Ready auto-clears the open alert.
+    let ready = [mk_node(NodeGateToolchainState::Ready, None, 0)];
+    assert!(run(Some(&target), &ready).iter().any(|e| matches!(e, Event::Clear { .. })));
+}
+
+#[test]
 fn monitor_restart_rebuilds_open_alerts_and_clears_on_recovery_contract() {
     in_schema("alerts_restart_s36b", |store, client| {
         let source = "/live/missions/spawn.git";

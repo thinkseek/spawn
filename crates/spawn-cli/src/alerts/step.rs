@@ -137,6 +137,7 @@ impl Monitor {
                 self.read_source_reds(store, now, &mut events, &mut lines);
                 self.read_host_fault_streaks(store, now, &mut events, &mut lines);
             }
+            self.read_gate_toolchain(store, now, &mut events, &mut lines);
             self.read_idle(now, &mut events);
             if now >= self.database_due_ms {
                 self.database_due_ms = now.saturating_add(self.settings.database_ms);
