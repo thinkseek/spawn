@@ -23,7 +23,10 @@ case "$test_tmp" in
 *) echo "check-test-gate: SPAWN_GATE_TEST_TMPDIR must be absolute: $test_tmp" >&2; exit 3 ;;
 esac
 mkdir -p "$test_tmp/test-gate" "$HOME/test-gate"
-exec bwrap --dev-bind / / --bind "$test_tmp/test-gate" "$HOME/test-gate" --chdir "$PWD" \
+set -- --dev-bind / /
+[ "${SPAWN_GATE_SANDBOX:-}" = 1 ] || set -- "$@" --tmpfs /tmp
+# shellcheck disable=SC2016
+exec bwrap "$@" --bind "$test_tmp/test-gate" "$HOME/test-gate" --chdir "$PWD" \
     sh -c '
     set -eu
     umask 077
