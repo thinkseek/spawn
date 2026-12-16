@@ -296,18 +296,18 @@ if [ -n "$release_ready" ]; then
     # Cache safety failure matrix
     mkdir -p "$cache_work/unsafe-parent"; set_mode "$cache_work/unsafe-parent" 0777
     mkdir -p "$cache_work/real-cache"; ln -s -- "$cache_work/real-cache" "$cache_work/linked-cache"
-    mkdir -p "$cache_work/dir-dest/v0.1.1/$release_asset"; chmod 0700 "$cache_work/dir-dest/v0.1.1"
-    mkdir -p "$cache_work/link-dest/v0.1.1"; chmod 0700 "$cache_work/link-dest/v0.1.1"
-    ln -s -- "$work/existing-dir" "$cache_work/link-dest/v0.1.1/$release_asset"
-    mkdir -p "$cache_work/final-1777/v0.1.1"; set_mode "$cache_work/final-1777/v0.1.1" 1777
-    mkdir -p "$cache_work/final-0777/v0.1.1"; set_mode "$cache_work/final-0777/v0.1.1" 0777
-    mkdir -p "$cache_work/writable-asset/v0.1.1"; chmod 0700 "$cache_work/writable-asset/v0.1.1"
-    cp -- "$release_bin" "$cache_work/writable-asset/v0.1.1/$release_asset"
-    set_mode "$cache_work/writable-asset/v0.1.1/$release_asset" 0666
-    mkdir -p "$cache_work/hardlink-asset/v0.1.1"; chmod 0700 "$cache_work/hardlink-asset/v0.1.1"
-    cp -- "$release_bin" "$cache_work/hardlink-asset/v0.1.1/$release_asset"
-    chmod 0755 "$cache_work/hardlink-asset/v0.1.1/$release_asset"
-    ln -- "$cache_work/hardlink-asset/v0.1.1/$release_asset" "$cache_work/hardlink-asset/v0.1.1/second-link"
+    mkdir -p "$cache_work/dir-dest/v0.2.0/$release_asset"; chmod 0700 "$cache_work/dir-dest/v0.2.0"
+    mkdir -p "$cache_work/link-dest/v0.2.0"; chmod 0700 "$cache_work/link-dest/v0.2.0"
+    ln -s -- "$work/existing-dir" "$cache_work/link-dest/v0.2.0/$release_asset"
+    mkdir -p "$cache_work/final-1777/v0.2.0"; set_mode "$cache_work/final-1777/v0.2.0" 1777
+    mkdir -p "$cache_work/final-0777/v0.2.0"; set_mode "$cache_work/final-0777/v0.2.0" 0777
+    mkdir -p "$cache_work/writable-asset/v0.2.0"; chmod 0700 "$cache_work/writable-asset/v0.2.0"
+    cp -- "$release_bin" "$cache_work/writable-asset/v0.2.0/$release_asset"
+    set_mode "$cache_work/writable-asset/v0.2.0/$release_asset" 0666
+    mkdir -p "$cache_work/hardlink-asset/v0.2.0"; chmod 0700 "$cache_work/hardlink-asset/v0.2.0"
+    cp -- "$release_bin" "$cache_work/hardlink-asset/v0.2.0/$release_asset"
+    chmod 0755 "$cache_work/hardlink-asset/v0.2.0/$release_asset"
+    ln -- "$cache_work/hardlink-asset/v0.2.0/$release_asset" "$cache_work/hardlink-asset/v0.2.0/second-link"
 
     for ccase in \
         "writable non-sticky ancestor|$cache_work/unsafe-parent/cache|group/other-writable and non-sticky" \
@@ -559,10 +559,10 @@ if [ -n "$release_ready" ]; then
         check_result "cross-arch --platform fails pin" 1 "" "does not match the pinned size and SHA-256" "$po" "$pe" "$rc"
 
         mk_exec "$work/b11-fake-ov/spawn-gate" 'not pinned release'
-        mkdir -p "$work/b11-pinstall" "$cache_work/b11-seed/v0.1.1"
-        chmod 0700 "$cache_work/b11-seed/v0.1.1"
-        cp -- "$release_bin" "$cache_work/b11-seed/v0.1.1/spawn-gate-$native_platform"
-        chmod 0755 "$cache_work/b11-seed/v0.1.1/spawn-gate-$native_platform"
+        mkdir -p "$work/b11-pinstall" "$cache_work/b11-seed/v0.2.0"
+        chmod 0700 "$cache_work/b11-seed/v0.2.0"
+        cp -- "$release_bin" "$cache_work/b11-seed/v0.2.0/spawn-gate-$native_platform"
+        chmod 0755 "$cache_work/b11-seed/v0.2.0/spawn-gate-$native_platform"
         rc=0; SPAWN_GATE_BIN=$work/b11-fake-ov/spawn-gate SPAWN_GATE_CACHE=$cache_work/b11-seed \
             "$release_fetcher" --platform "$native_platform" --install-to spawn-gate "$work/b11-pinstall/spawn-gate" >"$po" 2>"$pe" || rc=$?
         check_result "--platform install ignores SPAWN_GATE_BIN" 0 "$work/b11-pinstall/spawn-gate" "" "$po" "$pe" "$rc"

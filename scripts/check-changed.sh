@@ -55,16 +55,20 @@ while IFS= read -r f; do
 done < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
 STAGED=$(git diff --cached --name-only)
 
-NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES=0 NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0
-CRATES=() SH_FILES=()
+NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES_MANIFEST=0 NEED_AD_FEATURES=0
+NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0
+CRATES=() SH_FILES=() RSI_SH_FILES=()
 for f in "${CHANGED[@]}"; do
-  case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml) NEED_HEALTH=1 ;; esac
+  case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml|gate.toml) NEED_HEALTH=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
-  case "$f" in docs/feature-map/*) NEED_FEATURES=1 ;; esac
-  case "$f" in docs/*|AGENTS.md|README*.md|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
+  case "$f" in docs/feature-map/*|gate.toml) NEED_FEATURES_MANIFEST=1 ;; esac
+  case "$f" in docs/*|AGENTS.md|README*.md|gate.toml|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
   case "$f" in crates/*) NEED_STATIC_GUARDS=1 ;; esac
   case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/api.md) NEED_CLI_USAGE=1 ;; esac
-  case "$f" in scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;; esac
+  case "$f" in
+    scripts/rsi/*.sh) [ -f "$f" ] && RSI_SH_FILES+=("$f") ;;
+    scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;;
+  esac
   if [[ "$f" == crates/*/* ]]; then
     crate=${f#crates/}; crate=${crate%%/*}
     if [ -f "crates/$crate/Cargo.toml" ]; then
@@ -74,7 +78,7 @@ for f in "${CHANGED[@]}"; do
 done
 if [ "${#AD_FILES[@]}" -gt 0 ]; then
   for f in "${AD_FILES[@]}"; do
-    case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|AGENTS.md|README*.md|.github/*|Cargo.toml|Cargo.lock) NEED_FEATURES=1 ;; esac
+    case "$f" in crates/*|scripts/*|deploy/*|web/*|rsi/*|docs/*|AGENTS.md|README*.md|.github/*|Cargo.toml|Cargo.lock|gate.toml) NEED_AD_FEATURES=1 ;; esac
   done
 fi
 
@@ -92,15 +96,62 @@ run_cmd() {
 [ -z "$BASE" ] || run_cmd git diff --check "$BASE...HEAD"
 run_cmd git diff --check
 [ -z "$STAGED" ] || run_cmd git diff --cached --check
-if [ "$NEED_DOCS" -eq 1 ] || ! git diff --quiet HEAD 2>/dev/null || { [ -n "$BASE" ] && ! git diff --quiet "$BASE...HEAD" 2>/dev/null; }; then
-  run_cmd python3 -I scripts/check-docs.py
+
+# Dispatch declarative static/web/guard stages via spawn-gate verify on Linux;
+# fall back gracefully only on non-Linux hosts or minimal test trees without gate.toml.
+GATE_BIN=""
+if [ -f gate.toml ]; then
+  if [ -n "${SPAWN_GATE_BIN:-}" ]; then
+    if [ -L "$SPAWN_GATE_BIN" ] || [ ! -f "$SPAWN_GATE_BIN" ] || [ ! -x "$SPAWN_GATE_BIN" ]; then
+      echo "check-changed: SPAWN_GATE_BIN must be a regular executable file: $SPAWN_GATE_BIN" >&2
+      exit 2
+    fi
+    GATE_BIN=$SPAWN_GATE_BIN
+  elif [ "$(uname -s)" = "Linux" ] && [ -f scripts/rsi/gate-fetch.sh ]; then
+    GATE_BIN=$(sh scripts/rsi/gate-fetch.sh spawn-gate)
+  fi
 fi
-[ "$NEED_HEALTH" -eq 0 ] || run_cmd python3 -I scripts/check-code-health.py --enforce
-if [ "$NEED_WEB" -eq 1 ]; then
-  run_cmd pnpm --dir web exec tsc --noEmit
-  run_cmd node web/scripts/checkDeadExports.mjs --enforce
-  run_cmd npm --prefix web test
+
+CHANGED_NUL=""
+trap '[ -z "$CHANGED_NUL" ] || rm -f -- "$CHANGED_NUL"' EXIT
+
+if [ -n "$GATE_BIN" ]; then
+  verify_args=(verify --manifest gate.toml --profile pr)
+  if [ -n "$BASE" ]; then
+    verify_args+=(--git-base "$BASE")
+  else
+    CHANGED_NUL=$(mktemp "${TMPDIR:-/tmp}/check-changed.XXXXXX")
+    printf '%s\0' "${CHANGED[@]}" >"$CHANGED_NUL"
+    verify_args+=(--changed-nul "$CHANGED_NUL")
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    "$GATE_BIN" "${verify_args[@]}" --dry-run
+  else
+    printf '+ %s %s\n' "$GATE_BIN" "${verify_args[*]}" >&2
+    "$GATE_BIN" "${verify_args[@]}"
+  fi
+else
+  if [ "$NEED_DOCS" -eq 1 ] || ! git diff --quiet HEAD 2>/dev/null || { [ -n "$BASE" ] && ! git diff --quiet "$BASE...HEAD" 2>/dev/null; }; then
+    run_cmd python3 -I scripts/check-docs.py
+  fi
+  [ "$NEED_HEALTH" -eq 0 ] || run_cmd python3 -I scripts/check-code-health.py --enforce
+  if [ "$NEED_WEB" -eq 1 ]; then
+    run_cmd pnpm --dir web exec tsc --noEmit
+    run_cmd node web/scripts/checkDeadExports.mjs --enforce
+    run_cmd npm --prefix web test
+  fi
+  if [ "$NEED_STATIC_GUARDS" -eq 1 ]; then
+    run_cmd cargo test -p spawn-core --locked --test dependency_guard
+    run_cmd cargo test -p spawn-postgres --locked --test env_boundary_guard
+  fi
+  if [ "$NEED_CLI_USAGE" -eq 1 ]; then
+    run_cmd cargo test -p spawn-cli --bin spawn --locked -- \
+      tests::the_table_holds_every_command_of_the_usage_once_and_no_retired_word \
+      tests::every_verb_of_a_command_after_the_contracts_line_is_on_its_lines \
+      tests::every_line_after_the_contracts_line_is_its_commands_own_usage
+  fi
 fi
+
 if [ "${#CRATES[@]}" -gt 0 ]; then
   for crate in "${CRATES[@]}"; do
     run_cmd cargo clippy -p "$crate" --all-targets --locked -- -D warnings
@@ -111,15 +162,12 @@ if [ "${#CRATES[@]}" -gt 0 ]; then
     fi
   done
 fi
-if [ "$NEED_STATIC_GUARDS" -eq 1 ]; then
-  run_cmd cargo test -p spawn-core --locked --test dependency_guard
-  run_cmd cargo test -p spawn-postgres --locked --test env_boundary_guard
-fi
-if [ "$NEED_CLI_USAGE" -eq 1 ]; then
-  run_cmd cargo test -p spawn-cli --bin spawn --locked -- \
-    tests::the_table_holds_every_command_of_the_usage_once_and_no_retired_word \
-    tests::every_verb_of_a_command_after_the_contracts_line_is_on_its_lines \
-    tests::every_line_after_the_contracts_line_is_its_commands_own_usage
-fi
 [ "${#SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck "${SH_FILES[@]}"
-[ "$NEED_FEATURES" -eq 0 ] || run_cmd cargo run --bin spawn --locked -- features check --purity enforce --deps enforce
+[ "${#RSI_SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck -S error "${RSI_SH_FILES[@]}"
+if [ -n "$GATE_BIN" ]; then
+  if [ "$NEED_AD_FEATURES" -eq 1 ] && [ "$NEED_FEATURES_MANIFEST" -eq 0 ]; then
+    run_cmd cargo run --bin spawn --locked -- features check --purity enforce --deps enforce
+  fi
+elif [ "$NEED_FEATURES_MANIFEST" -eq 1 ] || [ "$NEED_AD_FEATURES" -eq 1 ]; then
+  run_cmd cargo run --bin spawn --locked -- features check --purity enforce --deps enforce
+fi

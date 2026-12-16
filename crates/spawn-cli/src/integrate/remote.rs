@@ -2355,13 +2355,13 @@ struct GatePin {
 
 const GATE_PIN_MANIFEST_SCALARS: [(&str, &str); 6] = [
     ("repo", "thinkseek/spawn-gate"),
-    ("version", "v0.1.1"),
+    ("version", "v0.2.0"),
     (
         "release_url",
-        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1",
+        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
     ),
-    ("commit_sha", "a7ed7202c44538d7b07eef2c6751f139f8ea12c4"),
-    ("tag_object_sha", "7b7e3febba945a878ed7bdc2803443b50fb985f4"),
+    ("commit_sha", "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21"),
+    ("tag_object_sha", "5f0c59ea7bf8491b30a434b6b94709ffee1864b0"),
     ("linking", "static-musl"),
 ];
 const GATE_PIN_MANIFEST_TOP_KEYS: [&str; 7] = [
@@ -5816,7 +5816,7 @@ pub(super) mod tests {
             ),
             (
                 manifest.clone(),
-                br#"{"schema":1,"version":"v0.1.1"}"#,
+                br#"{"schema":1,"version":"v0.2.0"}"#,
                 &manifest_bytes[..],
             ),
         ] {
@@ -5871,19 +5871,19 @@ pub(super) mod tests {
     fn cr2_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "repo": "thinkseek/spawn-gate",
-            "version": "v0.1.1",
-            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.1.1",
-            "commit_sha": "a7ed7202c44538d7b07eef2c6751f139f8ea12c4",
-            "tag_object_sha": "7b7e3febba945a878ed7bdc2803443b50fb985f4",
+            "version": "v0.2.0",
+            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
+            "commit_sha": "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21",
+            "tag_object_sha": "5f0c59ea7bf8491b30a434b6b94709ffee1864b0",
             "linking": "static-musl",
             "assets": {
                 "linux-x86_64": {
                     "spawn-gate": { "sha256": x86_sha, "size": x86_size },
-                    "spawn-check": { "sha256": "c91c06ffb8461dcbd0c72134df8b33a153ebe58fb234e19b24c50d1693b7357d", "size": 3_730_656u64 }
+                    "spawn-check": { "sha256": "3fb703e2b8a367d76c70def2d3e792a362c168981981f7d9eaf46f9fd5e736fa", "size": 3_730_648u64 }
                 },
                 "linux-aarch64": {
                     "spawn-gate": { "sha256": arm_sha, "size": arm_size },
-                    "spawn-check": { "sha256": "c90fd63ae2b99887bdc538af3cc34ad0f1587e0c9b72443c05d003a22e24bc42", "size": 3_289_088u64 }
+                    "spawn-check": { "sha256": "4e1c308983c118926585de3409f8ab468b886710d7a1d2a8548fc629c9189b4c", "size": 3_289_072u64 }
                 }
             }
         }))
@@ -5913,20 +5913,20 @@ pub(super) mod tests {
         }
 
         let good = cr2_pin_manifest(
-            "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f",
-            4_350_224,
-            "9c27746044c6099674170dc4c82b65397834de9bc83cb9d4494d97655ff99b21",
-            3_874_496,
+            "aafb3ee2573759f39c0e0364b3b6d3869f7b2cdbdad2e164c73e9a03bc0c7053",
+            4_604_368,
+            "e4c3de9d8bb6748dcf5c555712ec8e5c0925408e338687c9584ca28223da0425",
+            4_105_192,
         );
         let pins = parse_gate_pin_manifest(&good).unwrap();
         let x86 = &pins[&GateTargetArch::X86_64];
         assert_eq!(
             x86.sha256,
-            "03cc6d33a3602585f486cd4e63d1b45368600564b29b4ce921841ee67b25643f"
+            "aafb3ee2573759f39c0e0364b3b6d3869f7b2cdbdad2e164c73e9a03bc0c7053"
         );
         assert_eq!(
             (x86.size, pins[&GateTargetArch::Aarch64].size),
-            (4_350_224, 3_874_496)
+            (4_604_368, 4_105_192)
         );
         for (raw, needle) in [
             (b"not json".to_vec(), "not valid JSON"),
