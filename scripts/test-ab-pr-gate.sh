@@ -248,6 +248,61 @@ check_eq "paired_ab_required" "$(jget "$OUT/policy-paired.json" ab_policy.policy
 if grep -q 'Paired A/B recommended for L3' "$OUT/policy-paired.md"; then ok "paired-without-bench note"; else fail "missing paired L3 recommendation note"; fi
 
 # --------------------------------------------------------------------------- #
+# Case 6: adr013-prod-test-env fires only on NEWLY ADDED production lines.
+# A pre-existing scrub guard on base must not reject an unrelated edit.
+# --------------------------------------------------------------------------- #
+echo "case 6: adr013 scans only added production lines"
+D6="$WORK/adr013"
+make_repo "$D6"
+write_file "$D6/README.md" "# Fixture"
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    1
+}'
+REG_ADR='{"boundary":{"exclusions":[{"pattern":".git/**"}]},"features":[{"id":"a","files":["README.md","crates/demo/src/scrub.rs"]}]}'
+write_file "$D6/docs/feature-map/registry.json" "$REG_ADR"
+commit_all "$D6" "base"
+git -C "$D6" checkout -q -b candidate
+
+# 6a: edit an unrelated line; the pre-existing SPAWN_TEST_ reference is untouched.
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    2
+}'
+commit_all "$D6" "feat: unrelated tweak"
+run_gate "$D6" --base main --skip-l2 --json-out "$OUT/c6a.json" --md-out "$OUT/c6a.md"
+if [ "$GATE_RC" -eq 0 ]; then ok "unrelated edit passes L1"; else fail "expected exit 0, got $GATE_RC: $(cat "$WORK/last.err")"; fi
+check_eq "0" "$(jget "$OUT/c6a.json" stage_progress.failed_checks 2>/dev/null || echo NA)" "no adr013 violation for pre-existing line"
+
+# 6b: introduce a new SPAWN_TEST_ reference in production code.
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    std::env::var("SPAWN_TEST_API_KEY").is_ok() as u8
+}'
+commit_all "$D6" "feat: leak test env"
+run_gate "$D6" --base main --skip-l2 --json-out "$OUT/c6b.json" --md-out "$OUT/c6b.md"
+if [ "$GATE_RC" -eq 1 ]; then ok "new SPAWN_TEST_ line fails L1"; else fail "expected exit 1, got $GATE_RC"; fi
+if "$PY" -I - "$OUT/c6b.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+adr = [v for v in d["violations"] if v["rule"] == "adr013-prod-test-env"]
+assert len(adr) == 1, adr
+assert adr[0]["path"] == "crates/demo/src/scrub.rs", adr
+assert adr[0]["line"] == 6, adr
+print(adr[0]["detail"])
+PY
+then ok "adr013 violation points at the added line 6"; else fail "adr013 violation missing or mispointed"; fi
+
+# --------------------------------------------------------------------------- #
 echo
 if [ "$fail_count" -ne 0 ]; then
   echo "ab-pr-gate tests: $fail_count failure(s), $pass_count passed" >&2

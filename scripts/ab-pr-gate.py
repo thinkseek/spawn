@@ -32,6 +32,7 @@ IMPROVED_AT, REGRESSED_AT = 1.05, 0.95
 ENV_RE = re.compile(r"SPAWN_TEST_[A-Z0-9_]+")
 CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 TRAILER_RE = re.compile(r"(?im)^co-authored-by:")
+HUNK_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 # --- process / git --------------------------------------------------------- #
@@ -140,6 +141,25 @@ def added_copied(root, base):
     return sorted(f for f in out if f)
 
 
+def added_line_numbers(root, base, rel):
+    """Line numbers of ``rel`` that are new relative to ``base`` (base vs the
+    working tree, so committed and uncommitted edits are both covered). Returns
+    None when the delta is unknown -- untracked file, or absent from ``base``
+    (added/renamed) -- which means "scan every production line"."""
+    if git(root, "ls-files", "--error-unmatch", "--", rel)["rc"] != 0:
+        return None
+    if git(root, "cat-file", "-e", f"{base}:{rel}")["rc"] != 0:
+        return None
+    r = git(root, "diff", "--unified=0", "--no-color", base, "--", rel)
+    if r["rc"] != 0:
+        return None
+    added = set()
+    for m in HUNK_RE.finditer(r["out"]):
+        start, count = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
+        added.update(range(start, start + count))
+    return added
+
+
 def is_test_rust(rel):
     name = rel.rsplit("/", 1)[-1]
     return "/tests/" in rel or name == "tests.rs" or name.endswith("_tests.rs")
@@ -220,7 +240,10 @@ def run_l1(root, base, allow_protected, spawn_bin=None):
             continue
         src = fp.read_text(encoding="utf-8", errors="replace")
         m = CFG_TEST_RE.search(src)
+        added = added_line_numbers(root, base, rel)
         for i, raw in enumerate(src[:m.start()].splitlines() if m else src.splitlines(), 1):
+            if added is not None and i not in added:
+                continue
             hit = ENV_RE.search(raw)
             if hit:
                 vs.append(viol("adr013-prod-test-env", rel, f"production code references {hit.group(0)} test env", i))
