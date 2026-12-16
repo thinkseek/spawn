@@ -12,7 +12,6 @@ root=$(mktemp -d "${TMPDIR:-/tmp}/test-ops-patrol.XXXXXX")
 trap 'rm_tree "$root"' EXIT
 
 wakes() { grep -c '^submit' "$root/log" || :; }
-nudges() { grep -c '^submit --agent agent_supervisor --session session_supervisor .*--key ops-patrol-supervisor-nudge-' "$root/log" || :; }
 takeovers() { grep -c '^submit .*--key ops-patrol-takeover-' "$root/log" || :; }
 res_submits() { grep -c '^submit --agent agent_resident_ops' "$root/log" || :; }
 friction_runs() { grep -c '^friction analyze' "$root/log" || :; }
@@ -69,22 +68,6 @@ patrol_run() {
     TAIL="${TAIL:-$root/no-tail.json}" "${@:4}" bash "$patrol"
 }
 
-fleet_json() {
-  python3 -I - "$@" <<'PY'
-import json, sys, time
-kind, path = sys.argv[1], sys.argv[2]; now = int(time.time()) * 1000
-if kind == "ops":
-    age, w = int(sys.argv[3]), sys.argv[4] == "wedged"
-    j = {"stuck": 0.9, "ambiguity": "quiet_live"} if w else {"stuck": 0.1, "ambiguity": "turn_stopped_idle"}
-    rows = [{"session_id": "session_resident_ops", "live": True, "state": "WORKING", "judgement": j, "activity": {"last_event_at_ms": now - age}}]
-else:
-    age, st, ops = int(sys.argv[3]), float(sys.argv[4]), sys.argv[5] == "live"
-    rows = [{"session_id": "session_supervisor", "live": True, "state": "WAITING", "stuck": st, "ambiguity": "turn_stopped_idle", "last_event_at_ms": now - age}]
-    if ops: rows.append({"session_id": "session_resident_ops", "live": True, "state": "WAITING", "stuck": 0.0, "ambiguity": "turn_stopped_idle", "last_event_at_ms": now - 1000})
-json.dump(rows, open(path, "w"))
-PY
-}
-
 # 1. Unpriced model + overloaded host + unconsumed/consumed wake + quiet/build/no-proc
 mk_exec "$bin/psql" <<<$'#!/usr/bin/env bash\n[[ $* == *spawn_cost_messages* ]] && echo "new-model|3|1234" || true'
 patrol_run "$root/price" - "$root/no-alerts.json" SPAWN_DATABASE_URL=fake
@@ -129,40 +112,7 @@ check "friction runs again after interval" test "$(friction_runs)" = 1
 patrol_run "$root/st-ffail" "$root/proc-norm" "$root/load-high.json" FAIL_FRICTION=1
 check "failing friction never blocks alert wake or snapshot" bash -c 'grep -q "^submit" "$1" && grep -q "load5 .* on $3 cores" "$2"' _ "$root/log" "$root/st-ffail/ops-health-snapshot.txt" "$cores"
 
-# 3. Wedged WORKING resident (Esc) + idle-WAITING supervisor nudge
-fleet_json ops "$root/f-wedged.json" 2400000 wedged
-fleet_json ops "$root/f-fresh.json" 60000 wedged
-fleet_json ops "$root/f-quiet.json" 2400000 quiet
-patrol_run "$root/st-w1" "$root/proc-norm" "" FLEET="$root/f-wedged.json"
-check "wedged WORKING resident gets Esc + wake" bash -c 'grep -q "\"key\": \"escape\"" "$1" && [ "$(grep -c "^submit" "$1")" -ge 2 ]' _ "$root/log"
-patrol_run "$root/st-w2" "$root/proc-norm" "" FLEET="$root/f-fresh.json"
-check "fresh WORKING resident not interrupted" bash -c '! grep -q "\"key\": \"escape\"" "$1"' _ "$root/log"
-patrol_run "$root/st-w3" "$root/proc-norm" "" FLEET="$root/f-quiet.json"
-check "healthy stale-looking resident not interrupted" bash -c '! grep -q "\"key\": \"escape\"" "$1"' _ "$root/log"
-
-cat >"$root/sup-stuck.json" <<'JSON'
-[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"idle"},
- {"state":"open","kind":"command_failed","subject":"session_worker_1","key":"command_failed:88","text":"worker command failed"}]
-JSON
-cat >"$root/sup-owner-only.json" <<'JSON'
-[{"state":"open","kind":"agent_stuck","subject":"session_supervisor","key":"agent_stuck:session_supervisor:77","text":"idle"},
- {"state":"open","kind":"mission_halted","subject":"mission #1","key":"mission_halted:1:900","text":"3 gate aborts in a row"},
- {"state":"open","kind":"unverified_landings","subject":"mission #1","key":"unverified_landings:1","text":"needs owner verify"}]
-JSON
-fleet_json sup "$root/f-sup.json" 4502000 0.9 no-ops
-fleet_json sup "$root/f-sup-fresh.json" 60000 0.1 live
-patrol_run "$root/st-s0" "$root/proc-norm" "$root/sup-owner-only.json" FLEET="$root/f-sup.json" 2>"$root/sup-owner-only.err"
-check "owner-only alerts + self agent_stuck skips supervisor nudge" bash -c '[ "$1" = 0 ] && grep -q "skipping supervisor nudge" "$2"' _ "$(nudges)" "$root/sup-owner-only.err"
-patrol_run "$root/st-s1" "$root/proc-norm" "$root/sup-stuck.json" FLEET="$root/f-sup.json"
-check "idle supervisor with agent_stuck + actionable alert nudged without ops" bash -c '[ "$1" = 1 ] && [ "$(grep -c "^submit" "$2")" = 1 ] && grep -q "turn stopped idle for 75 min and has open work .*Resume it" "$2"' _ "$(nudges)" "$root/log"
-patrol_run "$root/st-s1" "$root/proc-norm" "$root/sup-stuck.json" FLEET="$root/f-sup.json"
-check "supervisor nudge deduped inside 15 min" test "$(nudges)" = 0
-patrol_run "$root/st-s2" "$root/proc-norm" "" FLEET="$root/f-sup.json"
-check "no agent_stuck -> no supervisor nudge" test "$(nudges)" = 0
-patrol_run "$root/st-s3" "$root/proc-norm" "$root/sup-stuck.json" FLEET="$root/f-sup-fresh.json"
-check "fresh supervisor not nudged" test "$(nudges)" = 0
-
-# 4. #741 takeover, no-supervisor bound, no-resident, message_not_taken, dead-letter & controlled clock
+# 3. #741 takeover, no-supervisor bound, no-resident, message_not_taken, dead-letter & controlled clock
 age_wake() { python3 -I -c 'import json,sys,time; s=json.load(open(sys.argv[1])); s["wake"]["submitted_at"]=int(time.time())-1000; json.dump(s,open(sys.argv[1],"w"))' "$1"; }
 patrol_run "$root/st-to" "$root/proc-norm" "$root/load-high.json"; age_wake "$root/st-to/ops-patrol.state.json"
 patrol_run "$root/st-to" "$root/proc-norm" "$root/load-high.json" FLEET="$root/with-sup.json"

@@ -204,7 +204,7 @@ pub use host_records::{
     DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
     HostDiskRecord, HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
     HostStorageBytesRecord, HostStorageRecord, IntegratorDrainRecord, IntegratorStartedRecord,
-    ProcessAncestor,
+    ProcessAncestor, SelfHealTriggeredRecord,
 };
 pub use kind::ControlRecordKind;
 pub use legacy_records::{LegacyImportedRecord, LegacyTable};

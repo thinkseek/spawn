@@ -11,6 +11,7 @@ mod missions;
 mod notices;
 mod operations;
 mod record;
+pub(crate) mod self_heal;
 mod server_errors;
 mod settings;
 mod sources;

@@ -506,7 +506,7 @@ fn every_fault_row_is_settled_on_the_ledger_and_judged_here() {
             .primary
             .judge(&world.ledger.store, &world.request(), &|| false);
         let job = ran.join().unwrap();
-        let PrimaryOutcome::Local { why } = outcome else {
+        let PrimaryOutcome::Local { why, .. } = outcome else {
             panic!("not judged locally: {outcome:?}");
         };
         let row = world.ledger.store.remote_job(&job).unwrap().unwrap();
@@ -1040,5 +1040,69 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
         (404, r#"{"error":"not_found"}"#.to_string(), true, "404"),
     ] {
         check(scripted_answer(code, &body), unreadable, Some(shown));
+    }
+}
+
+#[test]
+fn host_fault_under_remote_required_retains_bounded_redacted_log_tail() {
+    let secret = "postgres://spawn:s3cr3tpass@db.internal:5432/spawn";
+    let token = "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+    let head_padding = "A".repeat(remote::REMOTE_LOG_TAIL_BYTES * 2);
+    let tail_marker = "FAILED check-tests.sh: Permission denied (os error 13)";
+    let huge = format!("{head_padding}\nurl={secret}\nauth: {token}\n{tail_marker}\n");
+    let tailed = remote::redacted_log_tail(huge.as_bytes());
+    assert!(tailed.len() <= remote::REMOTE_LOG_TAIL_BYTES);
+    assert!(tailed.contains(tail_marker), "{tailed}");
+    assert!(tailed.contains(spawn_core::redact::REDACTED), "{tailed}");
+    assert!(!tailed.contains("s3cr3tpass"), "{tailed}");
+    assert!(!tailed.contains("sk-ant-api03-"), "{tailed}");
+
+    for on in ["candidate and base", "base"] {
+        let mut world = Fixture::new("host_fault_log", true, Duration::from_secs(5));
+        world.primary.settings.fallback = remote::Fallback::RemoteRequired;
+        let (_, results) = shared_paths(&world.primary.settings);
+        let mut node = world.node("n199");
+        let stdout_log = huge.clone();
+        let on_owned = on.to_string();
+        let ran = std::thread::spawn(move || {
+            let grant = node.lease(Duration::from_secs(5)).expect("lease");
+            let given = granted_inputs(&grant);
+            let verdict = json!({
+                "v": 1,
+                "host_fault": true,
+                "scenario": "check-tests.sh",
+                "on": on_owned,
+                "runs": "1, then 1 on the candidate; 1, then 1 on the base",
+                "reason": "check-tests.sh failed twice: host fault",
+                "base": given["base"],
+                "candidate": given["candidate"],
+            })
+            .to_string();
+            node.finish(
+                &results,
+                &grant,
+                Some(6),
+                Some(&verdict),
+                &stdout_log,
+                |_| {},
+            );
+        });
+        let outcome = world
+            .primary
+            .judge(&world.ledger.store, &world.request(), &|| false);
+        ran.join().unwrap();
+        let failure = match outcome {
+            PrimaryOutcome::Unjudged(u) => remote::remote_required_with_log(&u.why, u.log),
+            PrimaryOutcome::Refused { why, log } => remote::remote_required_with_log(&why, log),
+            other => panic!("expected Unjudged or Refused for on={on:?}, got {other:?}"),
+        };
+        let gated = super::verdicts::aborted(&failure);
+        let log = gated["log"].as_str().expect("log string");
+        assert!(!log.is_empty(), "on={on}");
+        assert!(log.len() <= remote::REMOTE_LOG_TAIL_BYTES, "on={on}");
+        assert!(log.contains(tail_marker), "on={on}: {log}");
+        assert!(!log.contains("s3cr3tpass"), "on={on}: {log}");
+        assert!(!log.contains("sk-ant-api03-"), "on={on}: {log}");
+        assert!(gated["reason"].as_str().unwrap().contains("host_fault"));
     }
 }

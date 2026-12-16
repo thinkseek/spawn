@@ -488,6 +488,8 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     warnings.extend(m);
     let (alerting, m) = alerts::Monitor::from_env();
     warnings.extend(m);
+    let (self_heal, m) = alerts::self_heal::SelfHealer::from_env();
+    warnings.extend(m);
     let (core_lines, m) = crate::core_lines_sample::Sampler::from_env();
     warnings.extend(m);
     let (grading, m) = crate::grading::Upkeep::from_env();
@@ -510,6 +512,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         core_lines,
         grading,
         alerting,
+        self_heal,
         prices,
         workspace_root: root.clone(),
         backfill: StartupBackfill::Pending {},
@@ -1235,6 +1238,7 @@ struct Housekeeping {
     core_lines: crate::core_lines_sample::Sampler,
     grading: crate::grading::Upkeep,
     alerting: alerts::Monitor,
+    self_heal: alerts::self_heal::SelfHealer,
     prices: cost::Prices,
     workspace_root: Option<std::path::PathBuf>,
     backfill: StartupBackfill,
@@ -1291,11 +1295,19 @@ impl Housekeeping {
         let _ = open.budget_reconcile();
         if self.alerts.runs(watermark, now) {
             let checked = self.alerting.check(open);
-            self.alerts.ran(watermark, Some(self.alerting.due_ms()));
+            let mut due = self.alerting.due_ms();
             match checked {
                 Ok(more) => passed.lines.extend(more),
                 Err(error) => passed.said(Err(format!("alerts: {error}"))),
             }
+            match self.self_heal.check(open, now) {
+                Ok(more) => passed.lines.extend(more),
+                Err(error) => passed.said(Err(format!("self_heal: {error}"))),
+            }
+            if let Some(heal_due) = self.self_heal.due_ms() {
+                due = due.min(heal_due);
+            }
+            self.alerts.ran(watermark, Some(due));
         }
         passed
             .lines
