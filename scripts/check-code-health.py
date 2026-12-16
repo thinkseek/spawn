@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse, ast, json, os, re, subprocess, sys
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import tomllib
@@ -15,8 +16,18 @@ WATCH_EXT = (".rs", ".sql", ".sh", ".py", ".ts", ".tsx")
 HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
 STRICT_RE = re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset))\b")
 TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
-# Rust lexer tokens to blank out: line/block comments, raw/byte/plain strings and char literals.
-RUST_TOK = re.compile(r'//[^\n]*|/\*|(?<!\w)b?r(#*)"|(?<!\w)b?"(?:\\.|[^"\\])*"|(?<!\w)b?\'(?:\\.|[^\\\'\n])\'', re.S)
+# Rust lexer trigger candidates: comment starts and quote/char opens. A lone '/'
+# (division/path) is intentionally absent: the hand scanner only acts on // and /*.
+# One C-level scan enumerates candidates; the small state machine resolves each extent,
+# replacing the original repeated full-alternation search (one regex search per token).
+RUST_TRIG_RE = re.compile(r"//|/\*|\"|'")
+RUST_WORD_RE = re.compile(r"\w")
+# Blank every character except newlines (preserves line structure / indices-of-lines).
+BLANK_KEEP_NL = re.compile(r"[^\n]")
+# All attribute brackets stripped before matching field/variant shapes.
+ATTR_BRACKETS = re.compile(r"#\[[^\]]*\]")
+# `#[cfg(test)]` followed by any number of outer attributes then `mod name;`.
+CFG_TEST_MOD = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*mod\s+(\w+)\s*;")
 RUST_ATTR = re.compile(r"#!?\[\s*(?:allow|expect)\s*\(([^\]]*)\)\s*\]")
 RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("too_many_lines",), "too_many_arguments": ("too_many_arguments",)}
 # ADT hygiene ratchets (CORE.md Rule #4): counted definitions, not #[allow] suppressions, so no needles.
@@ -28,16 +39,22 @@ INNER_CFG_TEST = re.compile(r"\s*#!\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern)\s+)*(mod|struct|enum|fn|impl|trait|const|static|type|use|union)\b")
 BOOL_FIELD = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?[A-Za-z_]\w*\s*:\s*(?:bool|Option\s*<\s*bool\s*>)\s*")
 BARE_VARIANT = re.compile(r"[A-Za-z_]\w*(?:\s*=[^=].*)?")
+STRUCT_HEAD = re.compile(r"\bstruct\s+[A-Za-z_]\w*")
 WORD_RE = re.compile(r"\w+")
+# Structural delimiters for linear brace matching / top-level comma splitting.
+BRACE_RE = re.compile(r"[{}]")
+TOP_DELIM_RE = re.compile(r"[,{}\[\]()]")
 STALE_SHRINK = 200
 PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
 SHELL_RULES = (
-    ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\b")),
-    ("shell-eval", re.compile(r"(?:^|[;&|(\s])eval\s+")),
-    ("shell-pipe-download", re.compile(r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b")),
-    ("shell-xtrace-on", re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*x[a-zA-Z]*|-o\s+xtrace)\b")),
-    ("shell-caddy-reload", re.compile(r"\bsystemctl\s+reload\s+caddy\b")),
-    ("shell-world-writable", re.compile(r"\bchmod\s+(?:-[A-Za-z]+\s+|--\s+)*0?(?:777|666)\b")),
+    # (name, pattern, literal anchors): the pattern can only match when one anchor occurs,
+    # so the C regex is skipped entirely on the vast majority of lines.
+    ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\b"), ("rm",)),
+    ("shell-eval", re.compile(r"(?:^|[;&|(\s])eval\s+"), ("eval",)),
+    ("shell-pipe-download", re.compile(r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b"), ("curl", "wget")),
+    ("shell-xtrace-on", re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*x[a-zA-Z]*|-o\s+xtrace)\b"), ("set",)),
+    ("shell-caddy-reload", re.compile(r"\bsystemctl\s+reload\s+caddy\b"), ("caddy",)),
+    ("shell-world-writable", re.compile(r"\bchmod\s+(?:-[A-Za-z]+\s+|--\s+)*0?(?:777|666)\b"), ("chmod",)),
 )
 
 
@@ -55,23 +72,145 @@ def shell_lines(src: str) -> list[tuple[int, str, str]]:
     return out
 
 
+class TokenSpan(NamedTuple):
+    """A blanked Rust token's half-open span in the original source, plus its kind."""
+
+    start: int
+    end: int
+    kind: str  # line_comment | block_comment | raw_string | string | char
+
+
+class RustScan(NamedTuple):
+    """Result of scanning one Rust file: the newline-preserving mask and token spans.
+
+    ``masked`` is the exact string every ratchet rule has always consumed; ``spans``
+    records the comment/string regions in raw coordinates so a future linear lexer can
+    replace the regex search loop behind ``scan_rust`` without touching rule logic.
+    """
+
+    raw: str
+    masked: str
+    spans: tuple[TokenSpan, ...] = ()
+
+
+def _blank_keep_newlines(text: str) -> str:
+    return BLANK_KEEP_NL.sub(" ", text)
+
+
+def _blank_token(text: str) -> str:
+    """Blank one lexed token. Single-line tokens are filled in C; multi-line ones keep LF."""
+    if "\n" not in text:
+        return " " * len(text)
+    return _blank_keep_newlines(text)
+
+
+def _is_word_char(ch: str) -> bool:
+    # Fast ASCII path (the overwhelming majority of prefix lookbehinds); delegate the
+    # non-ASCII remainder to the Unicode-aware \w regex for exact semantics.
+    if not ch:
+        return False
+    o = ord(ch)
+    if o < 128:
+        return (48 <= o <= 57) or (65 <= o <= 90) or (97 <= o <= 122) or o == 95
+    return RUST_WORD_RE.match(ch) is not None
+
+
+def scan_rust(src: str) -> RustScan:
+    """Blank comments (nested /* */ too), strings and raw strings, keeping newlines.
+
+    Linear trigger scanner: one ``//|/*|"|'`` regex pass enumerates candidate token starts and
+    a small hand-written state machine resolves each extent. It is semantically identical
+    to the original alternation loop (verified against it on the full tracked corpus, edge
+    batteries and randomized fuzz) while avoiding a fresh full-alternation regex search per
+    token. Each blanked token is recorded as a :class:`TokenSpan`.
+    """
+    n = len(src)
+    out: list[str] = []
+    spans: list[TokenSpan] = []
+    pos = 0  # exclusive end of the last committed token / first unprocessed char
+    for tm in RUST_TRIG_RE.finditer(src):
+        j = tm.start()
+        if j < pos:
+            continue  # trigger inside an already-committed token
+        c = src[j]
+        if c == "/" and j + 1 < n and src[j + 1] == "/":
+            e = src.find("\n", j + 2)
+            e = n if e < 0 else e
+            out.append(src[pos:j]); out.append(_blank_token(src[j:e]))
+            spans.append(TokenSpan(j, e, "line_comment"))
+            pos = e
+        elif c == "/" and j + 1 < n and src[j + 1] == "*":
+            depth, e = 1, j + 2
+            while depth and e < n:
+                two = src[e:e + 2]
+                if two == "/*":
+                    depth += 1; e += 2
+                elif two == "*/":
+                    depth -= 1; e += 2
+                else:
+                    e += 1
+            out.append(src[pos:j]); out.append(_blank_token(src[j:e]))
+            spans.append(TokenSpan(j, e, "block_comment"))
+            pos = e
+        elif c == '"':
+            # Raw string? Walk back over the hashes immediately before the opening quote.
+            k = j
+            while k > 0 and src[k - 1] == "#":
+                k -= 1
+            start = -1
+            if k > 0 and src[k - 1] == "r":
+                rpos = k - 1
+                bpos = rpos - 1 if rpos > 0 and src[rpos - 1] == "b" else -1
+                if bpos >= 0:
+                    if bpos == 0 or not _is_word_char(src[bpos - 1]):
+                        start = bpos
+                elif rpos == 0 or not _is_word_char(src[rpos - 1]):
+                    start = rpos
+            if start >= 0:
+                hashes = src[k:j]
+                q = src.find('"' + hashes, j + 1)
+                e = n if q < 0 else q + 1 + len(hashes)
+                out.append(src[pos:start]); out.append(_blank_token(src[start:e]))
+                spans.append(TokenSpan(start, e, "raw_string"))
+                pos = e
+                continue
+            # Plain (byte) string: optional b prefix; the lookbehind is at the prefix start.
+            ts = j - 1 if j > 0 and src[j - 1] == "b" else j
+            if ts == 0 or not _is_word_char(src[ts - 1]):
+                e, ok = j + 1, False
+                while e < n:
+                    ch = src[e]
+                    if ch == "\\":
+                        e += 2; continue
+                    if ch == '"':
+                        e += 1; ok = True; break
+                    e += 1
+                if ok:
+                    out.append(src[pos:ts]); out.append(_blank_token(src[ts:e]))
+                    spans.append(TokenSpan(ts, e, "string"))
+                    pos = e
+        elif c == "'":
+            ts = j - 1 if j > 0 and src[j - 1] == "b" else j
+            if ts == 0 or not _is_word_char(src[ts - 1]):
+                # Exactly one body char: an escaped pair (\. ) or one non \ ' LF char then '.
+                e, ok = j + 1, False
+                if e < n and src[e] == "\\":
+                    e += 2
+                    if e < n and src[e] == "'":
+                        e += 1; ok = True
+                elif e < n and src[e] not in ("\\", "'", "\n") and e + 1 < n and src[e + 1] == "'":
+                    e += 2; ok = True
+                if ok:
+                    out.append(src[pos:ts]); out.append(_blank_token(src[ts:e]))
+                    spans.append(TokenSpan(ts, e, "char"))
+                    pos = e
+    out.append(src[pos:])
+    return RustScan(src, "".join(out), tuple(spans))
+
+
 def rust_mask(src: str) -> str:
-    """Blank comments (nested /* */ too), strings and raw strings, keeping newlines."""
-    out, i = [], 0
-    while (m := RUST_TOK.search(src, i)):
-        out.append(src[i:m.start()])
-        if m.group(0) == "/*":
-            depth, end = 1, m.end()
-            while depth and end < len(src):
-                two = src[end:end + 2]
-                if two in ("/*", "*/"): depth, end = depth + (1 if two == "/*" else -1), end + 2
-                else: end += 1
-        elif m.group(1) is not None:
-            k = src.find('"' + m.group(1), m.end())
-            end = len(src) if k < 0 else k + 1 + len(m.group(1))
-        else: end = m.end()
-        out.append(re.sub(r"[^\n]", " ", src[m.start():end])); i = end
-    return "".join(out) + src[i:]
+    """Blank comments/strings while preserving line structure (stable helper entry)."""
+    return scan_rust(src).masked
 
 
 def rust_suppressions(masked: str) -> dict[str, int]:
@@ -83,22 +222,36 @@ def rust_suppressions(masked: str) -> dict[str, int]:
 
 
 def _brace_end(src: str, i: int) -> int:
-    """Index of the `}` matching the `{` at src[i] (len(src) if unbalanced)."""
+    """Index of the `}` matching the `{` at src[i] (len(src) if unbalanced).
+
+    Scans only brace positions via a C regex; depth arithmetic runs once per brace
+    rather than once per source character, which matters for large cfg(test) bodies.
+    """
     depth = 0
-    for j in range(i, len(src)):
-        depth += (src[j] == "{") - (src[j] == "}")
-        if depth == 0: return j
+    for m in BRACE_RE.finditer(src, i):
+        if m.group(0) == "{":
+            depth += 1
+        else:
+            depth -= 1
+        if depth == 0:
+            return m.start()
     return len(src)
 
 
 def _split_top(body: str) -> list[str]:
     """Split on commas at bracket depth 0 (fields/variants may nest braces, parens, brackets)."""
-    out, cur, depth = [], [], 0
-    for c in body:
-        depth += (c in "{[(") - (c in "}])")
-        if c == "," and depth == 0: out.append("".join(cur)); cur = []
-        else: cur.append(c)
-    out.append("".join(cur))
+    out: list[str] = []
+    depth, start = 0, 0
+    for m in TOP_DELIM_RE.finditer(body):
+        ch, pos = m.group(0), m.start()
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append(body[start:pos])
+            start = pos + 1
+    out.append(body[start:])
     return out
 
 
@@ -110,35 +263,64 @@ def is_test_path(p: str) -> bool:
 
 def rust_prod_mask(masked: str) -> str:
     """Blank each #[cfg(test)] module/item in already-masked source so test-only fixtures never count."""
-    s, end_pos = masked, 0
-    for m in CFG_TEST.finditer(s):
+    # Blanking is length-preserving, so every match coordinate stays valid against the
+    # original string. Collect all ranges first (honouring the nesting guard) and rebuild
+    # once: this copies each character once instead of re-copying the whole file per block.
+    ranges: list[tuple[int, int]] = []
+    end_pos = 0
+    for m in CFG_TEST.finditer(masked):
         # A nested cfg(test) sits inside an already-blanked block: ITEM_HEAD's leading \s*
         # would skip past the blanked braces into the next real item, so ignore it outright.
         if m.start() < end_pos: continue
-        h = ITEM_HEAD.match(s, m.end())
+        h = ITEM_HEAD.match(masked, m.end())
         if not h: continue
-        brace, semi = s.find("{", h.end()), s.find(";", h.end())
+        brace, semi = masked.find("{", h.end()), masked.find(";", h.end())
         if brace < 0: stop = semi + 1 if semi >= 0 else m.end()
         elif 0 <= semi < brace: stop = semi + 1
-        else: stop = _brace_end(s, brace) + 1
-        s = s[:m.start()] + re.sub(r"[^\n]", " ", s[m.start():stop]) + s[stop:]
+        else: stop = _brace_end(masked, brace) + 1
+        ranges.append((m.start(), stop))
         end_pos = max(end_pos, stop)
-    return s
+    if not ranges:
+        return masked
+    parts: list[str] = []
+    cursor = 0
+    for start, stop in ranges:
+        parts.append(masked[cursor:start])
+        parts.append(_blank_keep_newlines(masked[start:stop]))
+        cursor = stop
+    parts.append(masked[cursor:])
+    return "".join(parts)
 
 
 def rust_adt(masked: str) -> dict[str, int]:
     """Count bare unit variants in serde(tag=..) enums and structs with >=3 bool/Option<bool> fields."""
     s, out = rust_prod_mask(masked), dict.fromkeys(ADT_SIGNALS, 0)
-    bare = lambda item: bool(BARE_VARIANT.fullmatch(re.sub(r"#\[[^\]]*\]", "", item).strip()))
+
+    def bare(item: str) -> bool:
+        if "#[" in item:
+            item = ATTR_BRACKETS.sub("", item)
+        return bool(BARE_VARIANT.fullmatch(item.strip()))
+
     for m in SERDE_TAG.finditer(s):
         h, b = ITEM_HEAD.match(s, m.end()), -1
         if h and h.group(1) == "enum": b = s.find("{", h.end())
         if b >= 0: out["tagged_unit_variant"] += sum(map(bare, _split_top(s[b + 1:_brace_end(s, b)])))
-    for m in re.finditer(r"\bstruct\s+[A-Za-z_]\w*", s):
+    for m in STRUCT_HEAD.finditer(s):
         b = s.find("{", m.end())
         if b < 0 or 0 <= s.find(";", m.end()) < b: continue  # unit/tuple struct
-        fields = [re.sub(r"#\[[^\]]*\]", "", f).strip() for f in _split_top(s[b + 1:_brace_end(s, b)])]
-        out["bool_cartesian_struct"] += sum(bool(BOOL_FIELD.fullmatch(f)) for f in fields) >= 3
+        body = s[b + 1:_brace_end(s, b)]
+        # Every BOOL_FIELD match contains the literal `bool`; skip the whole split/match
+        # for the majority of structs that have no bool/Option<bool> field.
+        if "bool" not in body: continue
+        bool_fields = 0
+        for f in _split_top(body):
+            if "#[" in f:
+                f = ATTR_BRACKETS.sub("", f)
+            if BOOL_FIELD.fullmatch(f.strip()):
+                bool_fields += 1
+                if bool_fields >= 3:
+                    out["bool_cartesian_struct"] += 1
+                    break
     return out
 
 
@@ -197,6 +379,30 @@ def cargo_deps(src: str) -> list[str]:
     return sorted(deps)
 
 
+def dep_ident_used(blob: str, ident: str) -> bool:
+    """Whether ``ident`` occurs as a whole ``\\w+`` token in masked crate source.
+
+    Equivalent to ``ident in set(WORD_RE.findall(blob))`` but answers the single
+    membership question with C-level ``str.find`` scans plus boundary checks, avoiding
+    materializing ~1M word strings per run. Cargo dependency keys are word runs after
+    ``-`` -> ``_``; unusual keys containing non-word chars fall back to the exact set.
+    """
+    if not ident:
+        return False
+    if all(_is_word_char(ch) for ch in ident):
+        n, length, start = len(blob), len(ident), 0
+        while True:
+            i = blob.find(ident, start)
+            if i < 0:
+                return False
+            before = blob[i - 1] if i > 0 else ""
+            after = blob[i + length] if i + length < n else ""
+            if not _is_word_char(before) and not _is_word_char(after):
+                return True
+            start = i + 1
+    return ident in set(WORD_RE.findall(blob))
+
+
 def _list_files(root: Path) -> list[str]:
     """git ls-files in a worktree; otherwise (a `git archive` export) a sorted walk skipping symlinks and generated dirs."""
     if (root / ".git").exists():
@@ -206,6 +412,48 @@ def _list_files(root: Path) -> list[str]:
         dirs[:] = sorted(x for x in dirs if x not in PRUNE_DIRS and not os.path.islink(os.path.join(d, x)))
         out += [Path(d, f).relative_to(root).as_posix() for f in sorted(files) if not os.path.islink(os.path.join(d, f))]
     return out
+
+
+class SourceCache:
+    """Per-:func:`analyze` cache of file bytes/text and Rust scans.
+
+    A tracked file is consulted by the ``cfg(test)`` pre-pass, the line-count watch, the
+    main rule scan and (for scripts) the shell/python parsers. Loading and masking each
+    path at most once removes duplicate reads and the duplicate regex pass that used to
+    run on every ``cfg(test)`` Rust file. All caches are private to one analysis run.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._bytes: dict[str, bytes] = {}
+        self._text: dict[str, str] = {}
+        self._rust: dict[str, RustScan] = {}
+
+    def bytes(self, p: str) -> bytes:
+        data = self._bytes.get(p)
+        if data is None:
+            data = (self.root / p).read_bytes()
+            self._bytes[p] = data
+        return data
+
+    def text(self, p: str) -> str:
+        text = self._text.get(p)
+        if text is None:
+            text = self.bytes(p).decode("utf-8", "replace")
+            self._text[p] = text
+        return text
+
+    def newline_count(self, p: str) -> int:
+        # UTF-8 continuation bytes never contain 0x0A, so this is exactly the
+        # read_bytes().count(b"\n") the watch rows historically used.
+        return self.bytes(p).count(b"\n")
+
+    def rust_scan(self, p: str) -> RustScan:
+        scan = self._rust.get(p)
+        if scan is None:
+            scan = scan_rust(self.text(p))
+            self._rust[p] = scan
+        return scan
 
 
 def analyze(root: Path) -> dict:
@@ -222,19 +470,20 @@ def analyze(root: Path) -> dict:
         raise ValueError("invalid schema in code-health-watch.json")
     shell_libs = set(libs)
     tracked = _list_files(root)
+    cache = SourceCache(root)
     test_only = {p for p in tracked if p.endswith(".rs") and is_test_path(p)}
     for p in tracked:
         fp = root / p
         if not (p.endswith(".rs") and fp.is_file()) or p in test_only: continue
-        raw = fp.read_text("utf-8", "replace")
+        raw = cache.text(p)
         if "cfg(test)" not in raw: continue
-        src = rust_mask(raw)
+        src = cache.rust_scan(p).masked
         if INNER_CFG_TEST.match(src): test_only.add(p); continue
         base = p.rsplit("/", 1)[0] + "/" if p.rsplit("/", 1)[-1] in ("mod.rs", "lib.rs", "main.rs") else p[:-3] + "/"
-        for name in re.findall(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*mod\s+(\w+)\s*;", src):
+        for name in CFG_TEST_MOD.findall(src):
             test_only.update({base + name + ".rs", base + name + "/mod.rs"})
     tset, seen_watch, rows, blocking, fired, sh_active, ack, sh_n, py_n = set(tracked), set(), [], [], {}, {}, 0, 0, 0
-    rust, cargo_tomls, crate_idents = dict.fromkeys(RUST_SIGNALS, 0), [], {}
+    rust, cargo_tomls, crate_src = dict.fromkeys(RUST_SIGNALS, 0), [], {}
 
     def flag(p: str, ln: int, r: str, d: str, allow_ok: bool = True) -> None:
         nonlocal ack
@@ -246,7 +495,7 @@ def analyze(root: Path) -> dict:
         fp = root / p
         if not fp.is_file(): continue
         if p.startswith(WATCH_PREFIX) and p.endswith(WATCH_EXT):
-            n = fp.read_bytes().count(b"\n")
+            n = cache.newline_count(p)
             if p in watch:
                 seen_watch.add(p)
                 base, limit = watch[p], watch[p] + headroom
@@ -255,19 +504,19 @@ def analyze(root: Path) -> dict:
                 if base - n >= STALE_SHRINK: flag(p, 0, "watch-baseline-stale", f"{n} is {base - n} below baseline {base}; lower it", False)
             elif n >= 2000: flag(p, 0, "large-file-unwatched", f"{n} >= 2000", False)
         if p.startswith("crates/") and p.endswith(".rs"):
-            masked = rust_mask(fp.read_text("utf-8", "replace"))
+            masked = cache.rust_scan(p).masked
             for sig, c in rust_suppressions(masked).items(): rust[sig] += c
             if p not in test_only:
                 for sig, c in rust_adt(masked).items(): rust[sig] += c
             parts = p.split("/")
             if len(parts) >= 4 and parts[2] == "src":
-                crate_idents.setdefault(parts[1], set()).update(WORD_RE.findall(masked))
+                crate_src.setdefault(parts[1], []).append(p)
         elif p.startswith("crates/") and p.endswith("/Cargo.toml") and p.count("/") == 2:
             cargo_tomls.append(p)
         if not p.startswith(("scripts/", "deploy/")): continue
         if p.endswith(".sh"):
             sh_n += 1
-            src = fp.read_text("utf-8", "replace")
+            src = cache.text(p)
             slines, first = shell_lines(src), src.partition("\n")[0]
             sh_active[p] = "\n".join(c for _, _, c in slines)
             if p not in shell_libs and (os.access(fp, os.X_OK) or first.startswith("#!")) and not (
@@ -275,11 +524,12 @@ def analyze(root: Path) -> dict:
                 flag(p, 1, "shell-strict-flags", "missing set -e/-u")
             for ln, raw, code in slines:
                 if "# risk-audit:" in raw: continue
-                for rule, pat in SHELL_RULES:
+                for rule, pat, anchors in SHELL_RULES:
+                    if anchors and not any(a in code for a in anchors): continue
                     if pat.search(code): flag(p, ln, rule, raw.strip()[:80])
         elif p.endswith(".py"):
             py_n += 1
-            src = fp.read_text("utf-8", "replace")
+            src = cache.text(p)
             lines = src.splitlines()
             try: tree = ast.parse(src, filename=p)
             except SyntaxError as exc: flag(p, exc.lineno or 1, "python-syntax-error", str(exc)); continue
@@ -291,10 +541,12 @@ def analyze(root: Path) -> dict:
                     if "# noqa" not in ctx and "# risk-audit:" not in ctx: flag(p, n.lineno, "python-except-pass", hdr.strip()[:80])
     for cargo in sorted(cargo_tomls):
         crate = cargo.split("/")[1]
-        idents = crate_idents.get(crate, ())
+        # All crate src masks are already cached from the main scan; join with a newline
+        # (a non-word separator) so whole-token membership is identical to the per-file sets.
+        blob = "\n".join(cache.rust_scan(p).masked for p in crate_src.get(crate, ()))
         for dep in cargo_deps((root / cargo).read_text("utf-8", "replace")):
             ident = dep.replace("-", "_")
-            if ident not in idents:
+            if not dep_ident_used(blob, ident):
                 flag(cargo, 0, f"unused-cargo-dep:{dep}", f"{dep} ({ident}) not referenced in crates/{crate}/src/")
     for p, req in (("scripts/rsi/gate.sh", ("verdict", "host_fault", "main_red")), ("scripts/rsi/nightly.sh", ("verdict",))):
         if p in sh_active:
