@@ -713,11 +713,6 @@ impl PostgresStore {
         )
     }
 
-    /// Assemble [`TaskChainEvidence`] for `task`, or `None`.
-    pub fn task_chain_evidence(&self, task: i64) -> Result<Option<TaskChainEvidence>, StoreError> {
-        Ok(self.task_chain_evidences(&[task])?.pop().flatten())
-    }
-
     /// Whether `task` has a signed post-report acceptance review bound to `handoff_digest` by another reviewer.
     pub fn has_signed_review_for_handoff(
         &self,

@@ -713,22 +713,6 @@ impl PostgresStore {
             .get(0))
     }
 
-    /// Alert-family records since `since_ms`.
-    pub fn alert_history(&self, since_ms: i64, limit: i64) -> Result<Value, StoreError> {
-        self.alert_history_in_snapshot(since_ms, limit, None)
-    }
-
-    /// `deploy.finished` records in `(after, upto]` since `since_ms`.
-    pub fn alert_deploys(
-        &self,
-        after: i64,
-        upto: i64,
-        since_ms: i64,
-        limit: i64,
-    ) -> Result<Value, StoreError> {
-        self.alert_deploys_in_snapshot(after, upto, since_ms, limit, None)
-    }
-
     /// Transcript archive events after `after`, oldest first.
     pub fn alert_archives(&self, after: i64) -> Result<Value, StoreError> {
         Ok(self.query_one_watermark(ARCHIVES, &[&after])?.get(0))

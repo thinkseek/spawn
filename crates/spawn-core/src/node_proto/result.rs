@@ -155,19 +155,6 @@ pub struct AgentHandoff {
     pub latest_key: Option<String>,
 }
 
-impl AgentHandoff {
-    /// The `agent_handoff` of a metadata line ([`ResultMeta::parse`]'s
-    pub fn of_line(line: &[u8]) -> Result<Option<Self>, Error> {
-        #[derive(Deserialize)]
-        struct Carrier {
-            #[serde(default)]
-            agent_handoff: Option<AgentHandoff>,
-        }
-        ResultMeta::parse(line)?;
-        Ok(json::parse::<Carrier>(line)?.agent_handoff)
-    }
-}
-
 /// The largest report an agent returns: 64 KiB.
 pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
 
@@ -479,13 +466,6 @@ pub fn build_body(meta_line: &[u8], log: &[u8]) -> Vec<u8> {
     body.extend_from_slice(meta_line);
     body.push(b'\n');
     body.extend_from_slice(log);
-    body
-}
-
-/// An agent's result body: the metadata line, `\n`, the log, the bundle.
-pub fn build_agent_body(meta_line: &[u8], log: &[u8], bundle: &[u8]) -> Vec<u8> {
-    let mut body = build_body(meta_line, log);
-    body.extend_from_slice(bundle);
     body
 }
 

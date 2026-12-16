@@ -596,23 +596,6 @@ impl TerminalAddress {
             .split_once('/')
             .map_or(self.0.as_str(), |(_, term)| term)
     }
-
-    /// Encodes the address as a single RFC 3986 path segment (`n252/t1` -> `n252%2Ft1`).
-    #[must_use]
-    pub fn encoded_path_segment(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut out = String::with_capacity(self.0.len() + 4);
-        for byte in self.0.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                out.push(byte as char);
-            } else {
-                out.push('%');
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0F) as usize] as char);
-            }
-        }
-        out
-    }
 }
 
 impl fmt::Display for TerminalAddress {
@@ -1424,19 +1407,6 @@ impl TuiSnapshot {
         find_bordered_dialog_span(&self.plain_lines, anchor_start, anchor_end)
     }
 
-    /// Recomputes the canonical snapshot digest from this snapshot's fields.
-    pub fn compute_hash(&self) -> u64 {
-        hash_snapshot_parts(
-            &self.address,
-            self.cols,
-            self.rows,
-            &self.live_state,
-            &self.fidelity,
-            &self.plain_lines,
-            &self.choices,
-        )
-    }
-
     /// Returns `true` when visual selection state is reliably observable for guarded writes.
     pub const fn selection_observable(&self) -> bool {
         matches!(self.fidelity, SnapshotFidelity::StyledVt { .. })
@@ -1899,12 +1869,6 @@ fn line_has_non_reset_sgr(line: &str) -> bool {
         }
     }
     false
-}
-
-/// Extracts interactive menu / prompt choices from raw VT or plain lines.
-pub fn parse_tui_choices(raw_text: &str) -> Vec<TuiChoice> {
-    let lines: Vec<String> = raw_text.lines().map(str::to_string).collect();
-    parse_tui_choices_from_lines(&lines)
 }
 
 fn parse_tui_choices_from_lines(lines: &[String]) -> Vec<TuiChoice> {

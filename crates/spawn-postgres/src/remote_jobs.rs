@@ -1563,10 +1563,6 @@ pub struct NodeRelease {
 }
 
 impl NodeRelease {
-    /// Staged digest for a canonical platform key.
-    pub fn platform_digest(&self, platform: &str) -> Option<&str> {
-        self.assets.get(platform).map(String::as_str)
-    }
     /// Every referenced asset digest (`sha256:<hex>`).
     pub fn asset_digests(&self) -> impl Iterator<Item = &str> {
         self.assets.values().map(String::as_str)
@@ -1928,10 +1924,6 @@ impl PostgresStore {
         pub fn node_auto_undegrade(&self, cooldown_ms: i64) -> Result<Value, StoreError> {
             query_json("select spawn_node_auto_undegrade($1)", &cooldown_ms)
         }
-        /// Control-stream watermark (`max(id)` of `control.recorded` events).
-        pub fn control_watermark(&self) -> Result<i64, StoreError> {
-            query_scalar("select coalesce(max(id), 0) from spawn_events where event_name = 'control.recorded'")
-        }
         /// Repair signals for bounded auto-resume of an abort-streak-halted mission.
         pub fn mission_auto_resume_signals(&self, mission_id: i64, halt_at_ms: i64) -> Result<Value, StoreError> {
             query_json("select spawn_mission_auto_resume_signals($1, $2)", &mission_id, &halt_at_ms)
@@ -2009,10 +2001,6 @@ impl PostgresStore {
         /// Release a task's `publishing` return reservation.
         pub fn remote_return_release(&self, task: i64, job_id: &str, lease_epoch: i64, writer: &ReturnWriter) -> Result<bool, StoreError> {
             query_scalar("select spawn_task_remote_return_release($1, $2, $3, $4)", &task, &job_id, &lease_epoch, &writer.fence)
-        }
-        /// Generation of `agent`'s work returned from a node (`0` when none).
-        pub fn agent_remote_return_gen(&self, agent: &str) -> Result<i64, StoreError> {
-            query_scalar("select spawn_agent_remote_return_gen($1)", &agent)
         }
         /// Active remote agent jobs for Home and Fleet views.
         pub fn home_remote_agents(&self) -> Result<Value, StoreError> { query_json(HOME_REMOTE_AGENTS) }
@@ -2298,27 +2286,6 @@ impl PostgresStore {
                 model: row.get(6),
             },
         )
-    }
-
-    /// Record a node-returned artifact checkpoint event.
-    pub fn node_return_record(
-        &self,
-        agent: &str,
-        session: &str,
-        job_id: &str,
-        lease_epoch: i64,
-        artifact: spawn_core::event::ArtifactRef,
-    ) -> Result<bool, StoreError> {
-        use spawn_core::port::EventLog as _;
-        Ok(self
-            .append(node_return_event(
-                agent,
-                session,
-                job_id,
-                lease_epoch,
-                artifact,
-            )?)?
-            .inserted)
     }
 
     /// Reserve publication of `job_id`'s return for `task`.

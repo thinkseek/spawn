@@ -105,12 +105,6 @@ fn clean_root_path(raw: &str) -> std::path::PathBuf {
 }
 
 impl EngineHome {
-    /// Directory under which engine transcripts and session logs are scanned
-    #[must_use]
-    pub fn transcript_root(&self) -> &str {
-        self.data_dir.as_deref().unwrap_or(&self.sessions)
-    }
-
     /// The deterministic per-worker `brain/` directory under [`Self::data_dir`]
     #[must_use]
     pub fn worker_brain_dir(&self, worker_id: &str) -> Option<std::path::PathBuf> {

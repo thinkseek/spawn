@@ -2072,10 +2072,6 @@ impl PostgresStore {
         pub fn task_reported_with(&self, task: i64, report: &str, commit: Option<&str>) -> Result<bool, StoreError> {
             query_scalar("select spawn_task_reported($1, $2, $3)", &task, &masked(report), &commit)
         }
-        /// Store a remote agent's report for `task`.
-        pub fn task_reported_remote(&self, task: i64, job: &str, report: &str, commit: &str) -> Result<bool, StoreError> {
-            query_scalar("select spawn_task_reported_remote($1, $2, $3, $4)", &task, &job, &masked(report), &commit)
-        }
         /// Whether an unfinished report digest was already recorded for `task`.
         pub fn report_unfinished_recorded(&self, task: i64, digest: &str) -> Result<bool, StoreError> {
             query_scalar("select spawn_task_report_unfinished_recorded($1, $2)", &task, &digest)
@@ -2251,16 +2247,6 @@ impl PostgresStore {
     /// Agents with an open task and their workspace source.
     pub fn publishing_agents(&self) -> Result<Vec<(String, Option<String>)>, StoreError> {
         self.query_map(PUBLISHING_AGENTS, &[], |row| (row.get(0), row.get(1)))
-    }
-
-    /// Submit a local delivery command for `task`.
-    pub fn task_delivery_submit(
-        &self,
-        task: i64,
-        principal: &spawn_core::id::Principal,
-        submission: &spawn_core::command::Submission,
-    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
-        self.task_delivery_submit_fenced(task, principal, submission, None)
     }
 
     /// Submit a local delivery command fenced on `expected_remote_gen`.
