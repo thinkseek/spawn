@@ -471,56 +471,25 @@ impl Monitor {
         let mut unhealthy = BTreeSet::new();
         if let Some(tc) = target {
             for node in nodes {
-                if node.status != spawn_postgres::NodeStatus::Active || !node.is_gate_capable() {
-                    continue;
-                }
-                let Some(bt) = node.gate_toolchain.as_ref() else {
-                    continue;
-                };
-                if bt.state != spawn_postgres::NodeGateToolchainState::Failed
-                    || bt.attempts < ATTEMPT_THRESHOLD
+                if let Some((key, event)) = gate_toolchain_failure(node, tc, now, ATTEMPT_THRESHOLD)
                 {
-                    continue;
+                    unhealthy.insert(key);
+                    self.push_fire_or_update(
+                        event,
+                        |a, b| {
+                            (
+                                a["target_seq"].as_i64(),
+                                a["reason"].as_str(),
+                                a["attempts"].as_u64(),
+                            ) == (
+                                b["target_seq"].as_i64(),
+                                b["reason"].as_str(),
+                                b["attempts"].as_u64(),
+                            )
+                        },
+                        out,
+                    );
                 }
-                let key = format!("{GATE_TOOLCHAIN_ALERT_KIND}:{}", node.name);
-                unhealthy.insert(key.clone());
-                let reason = bt.reason.map_or("unknown", |r| r.as_wire());
-                let evidence = json!({
-                    "node": node.name,
-                    "target_version": tc.version,
-                    "target_seq": tc.seq,
-                    "reported_version": bt.version,
-                    "state": bt.state.as_wire(),
-                    "reason": reason,
-                    "attempts": bt.attempts,
-                    "unready_reasons": node.unready_reasons,
-                    "reading_ms": now,
-                });
-                let text = format!(
-                    "gate node {} failed to sync gate toolchain {} (seq {}) after {} attempts (reason: {}); check `spawn node toolchain status`",
-                    node.name, tc.version, tc.seq, bt.attempts, reason
-                );
-                self.push_fire_or_update(
-                    Event::fire(
-                        key,
-                        GATE_TOOLCHAIN_ALERT_KIND,
-                        format!("node {}", node.name),
-                        evidence,
-                        text,
-                    ),
-                    |a, b| {
-                        (
-                            a["target_seq"].as_i64(),
-                            a["reason"].as_str(),
-                            a["attempts"].as_u64(),
-                        ) == (
-                            b["target_seq"].as_i64(),
-                            b["reason"].as_str(),
-                            b["attempts"].as_u64(),
-                        )
-                    },
-                    out,
-                );
             }
         }
         for (key, row) in &self.known {
@@ -547,7 +516,7 @@ impl Monitor {
                     out.push(Event::clear(
                         key.clone(),
                         json!({"node_active": false, "reading_ms": now}),
-                    ))
+                    ));
                 }
                 Some(n)
                     if n.gate_toolchain.as_ref().is_some_and(|bt| {
@@ -572,6 +541,47 @@ impl Monitor {
 }
 
 pub(super) const GATE_TOOLCHAIN_ALERT_KIND: &str = "gate_toolchain_unhealthy";
+
+fn gate_toolchain_failure(
+    node: &spawn_postgres::NodeV1,
+    tc: &spawn_postgres::NodeGateToolchain,
+    now: i64,
+    attempt_threshold: u64,
+) -> Option<(String, Event)> {
+    if node.status != spawn_postgres::NodeStatus::Active || !node.is_gate_capable() {
+        return None;
+    }
+    let bt = node.gate_toolchain.as_ref()?;
+    if bt.state != spawn_postgres::NodeGateToolchainState::Failed || bt.attempts < attempt_threshold
+    {
+        return None;
+    }
+    let key = format!("{GATE_TOOLCHAIN_ALERT_KIND}:{}", node.name);
+    let reason = bt.reason.map_or("unknown", |r| r.as_wire());
+    let evidence = json!({
+        "node": node.name,
+        "target_version": tc.version,
+        "target_seq": tc.seq,
+        "reported_version": bt.version,
+        "state": bt.state.as_wire(),
+        "reason": reason,
+        "attempts": bt.attempts,
+        "unready_reasons": node.unready_reasons,
+        "reading_ms": now,
+    });
+    let text = format!(
+        "gate node {} failed to sync gate toolchain {} (seq {}) after {} attempts (reason: {}); check `spawn node toolchain status`",
+        node.name, tc.version, tc.seq, bt.attempts, reason
+    );
+    let event = Event::fire(
+        key.clone(),
+        GATE_TOOLCHAIN_ALERT_KIND,
+        format!("node {}", node.name),
+        evidence,
+        text,
+    );
+    Some((key, event))
+}
 
 fn streak_signature(ev: &Value) -> Value {
     json!({

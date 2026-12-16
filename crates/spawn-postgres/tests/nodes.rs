@@ -499,36 +499,33 @@ fn gate_toolchain_ledger_monotonic_seq_validation_and_rbac() {
     );
 }
 
-#[test]
-fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
-    let (store, schema) = store("gate_tc_autopush");
-    let mut db = admin(&schema);
-    let tc = store
-        .set_node_gate_toolchain("v1-20261216", &tc_assets())
-        .unwrap();
-    let gate_node = enroll_gate_node(&store, "tc-gate", 11, &["os:linux", "arch:x86_64"], 2);
-    let non_gate = enroll_gate_node(&store, "tc-nogate", 12, &["os:linux", "arch:x86_64"], 0);
-    let wrong_plat = enroll_gate_node(&store, "tc-mac", 13, &["os:darwin", "arch:arm64"], 2);
-
+fn assert_gate_toolchain_offer_scope_and_syncing_ttl(
+    store: &PostgresStore,
+    db: &mut Client,
+    gate_node: &str,
+    non_gate: &str,
+    wrong_plat: &str,
+    tc: &spawn_postgres::NodeGateToolchain,
+) {
     assert!(
-        beat_tc(&store, &non_gate, 1, "idle", &[], None)
+        beat_tc(store, non_gate, 1, "idle", &[], None)
             .get("gate_toolchain")
             .is_none()
     );
     assert!(
-        beat_tc(&store, &wrong_plat, 1, "idle", &[], None)
+        beat_tc(store, wrong_plat, 1, "idle", &[], None)
             .get("gate_toolchain")
             .is_none()
     );
     assert_eq!(
-        beat_tc(&store, &gate_node, 1, "idle", &[], None)["gate_toolchain"],
+        beat_tc(store, gate_node, 1, "idle", &[], None)["gate_toolchain"],
         json!({"seq": tc.seq, "version": "v1-20261216", "url": TC_URL, "sha256": TC_SHA, "size": 409_025_030})
     );
 
     // Syncing within 10m TTL suppresses offer; expiring TTL re-offers.
     let syncing = json!({"state": "syncing", "seq": tc.seq, "attempts": 0});
     assert!(
-        beat_tc(&store, &gate_node, 2, "idle", &[], Some(syncing.clone()))
+        beat_tc(store, gate_node, 2, "idle", &[], Some(syncing.clone()))
             .get("gate_toolchain")
             .is_none()
     );
@@ -538,16 +535,23 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
     )
     .unwrap();
     assert_eq!(
-        beat_tc(&store, &gate_node, 3, "idle", &[], Some(syncing))["gate_toolchain"]["seq"],
+        beat_tc(store, gate_node, 3, "idle", &[], Some(syncing))["gate_toolchain"]["seq"],
         tc.seq
     );
+}
 
+fn assert_gate_toolchain_failure_backoff_and_repush(
+    store: &PostgresStore,
+    db: &mut Client,
+    gate_node: &str,
+    tc: &spawn_postgres::NodeGateToolchain,
+) {
     // Failure records backoff, deduplicates identical beats, re-pushes once elapsed.
     let fail1 = json!({"state": "failed", "seq": tc.seq, "reason": "probe_failed", "attempts": 1});
     assert!(
         beat_tc(
-            &store,
-            &gate_node,
+            store,
+            gate_node,
             4,
             "draining",
             &["gate_toolchain_unhealthy"],
@@ -558,8 +562,8 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
     );
     assert!(
         beat_tc(
-            &store,
-            &gate_node,
+            store,
+            gate_node,
             5,
             "draining",
             &["gate_toolchain_unhealthy"],
@@ -569,7 +573,7 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         .is_none()
     );
     assert_eq!(
-        store.get_node_gate_toolchain().unwrap().unwrap().backoff[&gate_node].attempts,
+        store.get_node_gate_toolchain().unwrap().unwrap().backoff[gate_node].attempts,
         1
     );
     db.execute(
@@ -579,8 +583,8 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
     .unwrap();
     assert_eq!(
         beat_tc(
-            &store,
-            &gate_node,
+            store,
+            gate_node,
             6,
             "draining",
             &["gate_toolchain_unhealthy"],
@@ -588,13 +592,19 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         )["gate_toolchain"]["seq"],
         tc.seq
     );
+}
 
+fn assert_gate_toolchain_second_failure_projects(
+    store: &PostgresStore,
+    gate_node: &str,
+    tc: &spawn_postgres::NodeGateToolchain,
+) {
     // Second failure advances attempts=2 and projects onto NodeV1.
     let fail2 = json!({"state": "failed", "seq": tc.seq, "reason": "hash_mismatch", "attempts": 2});
     assert!(
         beat_tc(
-            &store,
-            &gate_node,
+            store,
+            gate_node,
             7,
             "draining",
             &["gate_toolchain_unhealthy"],
@@ -611,11 +621,17 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
             && proj.reason == Some(NodeGateToolchainReason::HashMismatch)
             && proj.attempts == 2
     );
+}
 
+fn assert_gate_toolchain_ready_recovery_and_reoffer(
+    store: &PostgresStore,
+    gate_node: &str,
+    tc: &spawn_postgres::NodeGateToolchain,
+) {
     // Healthy-current clears backoff and emits ready once; unready reason re-triggers offer.
     let ready = json!({"version": "v1-20261216", "sha256": TC_SHA, "state": "ready", "seq": tc.seq, "probe_sha256": TC_PROBE, "attempts": 0});
     assert!(
-        beat_tc(&store, &gate_node, 8, "idle", &[], Some(ready.clone()))
+        beat_tc(store, gate_node, 8, "idle", &[], Some(ready.clone()))
             .get("gate_toolchain")
             .is_none()
     );
@@ -625,17 +641,17 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
             .unwrap()
             .unwrap()
             .backoff
-            .contains_key(&gate_node)
+            .contains_key(gate_node)
     );
     assert!(
-        beat_tc(&store, &gate_node, 9, "idle", &[], Some(ready.clone()))
+        beat_tc(store, gate_node, 9, "idle", &[], Some(ready.clone()))
             .get("gate_toolchain")
             .is_none()
     );
     assert_eq!(
         beat_tc(
-            &store,
-            &gate_node,
+            store,
+            gate_node,
             10,
             "draining",
             &["gate_toolchain_unhealthy"],
@@ -643,6 +659,30 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         )["gate_toolchain"]["seq"],
         tc.seq
     );
+}
+
+#[test]
+fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
+    let (store, schema) = store("gate_tc_autopush");
+    let mut db = admin(&schema);
+    let tc = store
+        .set_node_gate_toolchain("v1-20261216", &tc_assets())
+        .unwrap();
+    let gate_node = enroll_gate_node(&store, "tc-gate", 11, &["os:linux", "arch:x86_64"], 2);
+    let non_gate = enroll_gate_node(&store, "tc-nogate", 12, &["os:linux", "arch:x86_64"], 0);
+    let wrong_plat = enroll_gate_node(&store, "tc-mac", 13, &["os:darwin", "arch:arm64"], 2);
+
+    assert_gate_toolchain_offer_scope_and_syncing_ttl(
+        &store,
+        &mut db,
+        &gate_node,
+        &non_gate,
+        &wrong_plat,
+        &tc,
+    );
+    assert_gate_toolchain_failure_backoff_and_repush(&store, &mut db, &gate_node, &tc);
+    assert_gate_toolchain_second_failure_projects(&store, &gate_node, &tc);
+    assert_gate_toolchain_ready_recovery_and_reoffer(&store, &gate_node, &tc);
 
     let fact_types: Vec<String> = db
         .query(
