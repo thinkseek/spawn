@@ -1,9 +1,10 @@
 use super::{
-    ACTIVE_MEASURE, Attempts, Landing, Outcome, PriorWork, Task, attempt_limit, attempts, brief,
-    choose, grading_text, holds, is_open, load_backlog, metric_lines, next_open, order_problems,
-    overruns, recurring, workers, yields,
+    ACTIVE_MEASURE, Attempts, GateRecord, Landing, Outcome, PriorWork, Task, attempt_limit,
+    attempts, brief, choose, grading_text, holds, is_open, load_backlog, metric_lines, next_open,
+    order_problems, overruns, recurring, verification_policy_line, workers, yields,
 };
 use serde_json::json;
+use spawn_core::stage_progress::{AbPolicy, AbReason, GateStage, GateStageProgress, ProgressDelta};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -695,4 +696,90 @@ fn contracted_objective_assignment_pg_cas_fail_closed_and_lease_collision() {
         "{err}"
     );
     assert_eq!(f1.task_count(), before);
+}
+
+fn rec(task: i64, reached: GateStage, failed: usize, d: Option<ProgressDelta>) -> GateRecord {
+    GateRecord {
+        task,
+        verdict: "rejected".into(),
+        stage_progress: Some(GateStageProgress {
+            reached,
+            failed_checks: failed,
+        }),
+        progress_delta: d,
+        ..GateRecord::default()
+    }
+}
+
+#[test]
+fn verification_policy_renders_all_three_classes() {
+    let line = |p| verification_policy_line(p).to_string();
+    assert!(line(AbPolicy::DirectVerify {}).contains("direct_verify"));
+    assert!(
+        line(AbPolicy::PairedAbRequired {
+            reason: AbReason::PerformanceOrTuningClaim {}
+        })
+        .contains(">=1.05x improved or >=0.95x neutral plateau")
+    );
+    let meta = line(AbPolicy::MetaAbLocked {
+        reason: AbReason::MetaVerificationSurface {},
+    });
+    assert!(meta.contains("meta_ab_locked") && meta.contains("never edit calibration fixtures"));
+    let d = brief(&objective(1, false), None, &[], &[], None);
+    assert!(
+        d.contains("Verification policy: direct_verify")
+            && d.contains("spawn context preflight --repo-root .")
+            && d.contains("(<50ms L1 check)")
+    );
+    assert!(brief(&objective(2, true), None, &[], &[], None).contains("paired_ab_required"));
+    let mut perf = objective(3, false);
+    perf.title = "perf: cut latency".into();
+    assert!(brief(&perf, None, &[], &[], None).contains("paired_ab_required"));
+    let mut fix = objective(4, false);
+    fix.title = "fix(dispatch): x".into();
+    assert!(brief(&fix, None, &[], &[], None).contains("direct_verify"));
+}
+
+#[test]
+fn gradient_render_and_repeated_stall_stop_loss() {
+    let stalled = vec![
+        rec(9, GateStage::Build {}, 2, Some(ProgressDelta::Stalled {})),
+        rec(8, GateStage::Build {}, 2, Some(ProgressDelta::Stalled {})),
+    ];
+    let t = brief(&objective(9, false), None, &[], &stalled, None);
+    assert!(
+        t.contains("[stage=build, failed=2, delta=stalled]")
+            && t.contains("Previous attempts stalled/regressed")
+    );
+    let regressed = vec![
+        rec(
+            9,
+            GateStage::ContractHygiene {},
+            4,
+            Some(ProgressDelta::Regressed {}),
+        ),
+        rec(8, GateStage::Build {}, 1, Some(ProgressDelta::Regressed {})),
+    ];
+    let t = brief(&objective(9, false), None, &[], &regressed, None);
+    assert!(
+        t.contains("[stage=contract_hygiene, failed=4, delta=regressed]")
+            && t.contains("Stop-loss")
+    );
+    let one = vec![rec(
+        9,
+        GateStage::Build {},
+        2,
+        Some(ProgressDelta::Stalled {}),
+    )];
+    assert!(!brief(&objective(9, false), None, &[], &one, None).contains("Stop-loss"));
+    let mixed = vec![
+        rec(
+            10,
+            GateStage::TestList {},
+            0,
+            Some(ProgressDelta::Advanced {}),
+        ),
+        rec(9, GateStage::Build {}, 2, Some(ProgressDelta::Stalled {})),
+    ];
+    assert!(!brief(&objective(9, false), None, &[], &mixed, None).contains("Stop-loss"));
 }

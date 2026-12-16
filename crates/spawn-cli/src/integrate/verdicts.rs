@@ -653,6 +653,7 @@ pub(super) fn rejection(
     run_gate: &dyn Fn(&str, &str) -> Result<gate::Verdict, GateFailure>,
 ) -> Result<Rejection, String> {
     let mut fields = rejected_fields(&merged.reason, &merged.output);
+    fields["stage_progress"] = json!(merged.stage_progress);
     let Some(head_base) = head_base(mirror_path, main, head) else {
         return Ok(Rejection::Record("rejected", fields));
     };
@@ -667,7 +668,8 @@ pub(super) fn rejection(
             extend_json(
                 &mut rec,
                 &json!({"head_verdict": "accepted", "main_commits": hashes,
-                        "reason": merged.reason, "log": merged.output, "note": note}),
+                        "reason": merged.reason, "log": merged.output, "note": note,
+                        "stage_progress": merged.stage_progress}),
             );
             Rejection::Record("incompatible", rec)
         }
@@ -832,4 +834,58 @@ pub(crate) fn main_red_fields(
         "backoff_ms": 0,
         "escalate": false,
     })
+}
+
+#[cfg(test)]
+mod rejection_progress_tests {
+    use super::*;
+    use spawn_core::stage_progress::{GateStage, GateStageProgress, ProgressDelta};
+
+    fn verdict_at(stage: GateStage, failed: usize) -> gate::Verdict {
+        gate::Verdict {
+            stage_progress: GateStageProgress {
+                reached: stage,
+                failed_checks: failed,
+            },
+            ..gate::Verdict::default()
+        }
+    }
+
+    #[test]
+    fn rejection_carries_stage_progress_and_compare_gradient() {
+        let merged = verdict_at(GateStage::Build {}, 2);
+        let out = rejection(
+            "__no_such_mirror__",
+            "main",
+            "c",
+            "h",
+            &merged,
+            &|_, _| -> Result<gate::Verdict, GateFailure> { unreachable!() },
+        )
+        .unwrap();
+        let Rejection::Record(said, rec) = out else {
+            panic!("Record expected")
+        };
+        assert_eq!(said, "rejected");
+        assert_eq!(
+            rec["stage_progress"],
+            json!({"reached":{"stage":"build"},"failed_checks":2})
+        );
+        let p = |s: GateStage, n: usize| GateStageProgress {
+            reached: s,
+            failed_checks: n,
+        };
+        assert_eq!(
+            p(GateStage::Build {}, 1).compare(p(GateStage::Build {}, 2)),
+            ProgressDelta::Advanced {}
+        );
+        assert_eq!(
+            p(GateStage::Build {}, 2).compare(p(GateStage::Build {}, 2)),
+            ProgressDelta::Stalled {}
+        );
+        assert_eq!(
+            p(GateStage::ContractHygiene {}, 3).compare(p(GateStage::Build {}, 2)),
+            ProgressDelta::Regressed {}
+        );
+    }
 }
