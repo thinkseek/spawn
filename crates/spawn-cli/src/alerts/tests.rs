@@ -446,13 +446,11 @@ fn gate_toolchain_unhealthy_fire_update_and_clear_contract() {
         3,
     )];
     let fired = run(Some(&target), &failed3);
-    assert!(
-        fired.iter().any(|e| matches!(
-            e,
-            Event::Fire { key, kind, .. }
-            if key == "gate_toolchain_unhealthy:n252" && *kind == "gate_toolchain_unhealthy"
-        ))
-    );
+    assert!(fired.iter().any(|e| matches!(
+        e,
+        Event::Fire { key, kind, .. }
+        if key == "gate_toolchain_unhealthy:n252" && *kind == "gate_toolchain_unhealthy"
+    )));
     // Syncing retry keeps alert open without flapping.
     let syncing = [mk_node(NodeGateToolchainState::Syncing, None, 3)];
     assert!(run(Some(&target), &syncing).is_empty());
@@ -462,10 +460,18 @@ fn gate_toolchain_unhealthy_fire_update_and_clear_contract() {
         Some(NodeGateToolchainReason::HashMismatch),
         4,
     )];
-    assert!(run(Some(&target), &failed4).iter().any(|e| matches!(e, Event::Update { .. })));
+    assert!(
+        run(Some(&target), &failed4)
+            .iter()
+            .any(|e| matches!(e, Event::Update { .. }))
+    );
     // Ready auto-clears the open alert.
     let ready = [mk_node(NodeGateToolchainState::Ready, None, 0)];
-    assert!(run(Some(&target), &ready).iter().any(|e| matches!(e, Event::Clear { .. })));
+    assert!(
+        run(Some(&target), &ready)
+            .iter()
+            .any(|e| matches!(e, Event::Clear { .. }))
+    );
 }
 
 #[test]

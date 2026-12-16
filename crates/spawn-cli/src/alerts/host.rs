@@ -509,8 +509,15 @@ impl Monitor {
                         text,
                     ),
                     |a, b| {
-                        (a["target_seq"].as_i64(), a["reason"].as_str(), a["attempts"].as_u64())
-                            == (b["target_seq"].as_i64(), b["reason"].as_str(), b["attempts"].as_u64())
+                        (
+                            a["target_seq"].as_i64(),
+                            a["reason"].as_str(),
+                            a["attempts"].as_u64(),
+                        ) == (
+                            b["target_seq"].as_i64(),
+                            b["reason"].as_str(),
+                            b["attempts"].as_u64(),
+                        )
                     },
                     out,
                 );
@@ -536,14 +543,16 @@ impl Monitor {
                     key.clone(),
                     json!({"node_active": false, "reading_ms": now}),
                 )),
-                Some(n) if n.status != spawn_postgres::NodeStatus::Active => out.push(Event::clear(
-                    key.clone(),
-                    json!({"node_active": false, "reading_ms": now}),
-                )),
+                Some(n) if n.status != spawn_postgres::NodeStatus::Active => {
+                    out.push(Event::clear(
+                        key.clone(),
+                        json!({"node_active": false, "reading_ms": now}),
+                    ))
+                }
                 Some(n)
-                    if n.gate_toolchain
-                        .as_ref()
-                        .is_some_and(|bt| bt.state == spawn_postgres::NodeGateToolchainState::Ready) =>
+                    if n.gate_toolchain.as_ref().is_some_and(|bt| {
+                        bt.state == spawn_postgres::NodeGateToolchainState::Ready
+                    }) =>
                 {
                     let bt = n.gate_toolchain.as_ref();
                     out.push(Event::clear(

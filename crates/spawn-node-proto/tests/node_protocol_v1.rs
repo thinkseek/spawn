@@ -1053,13 +1053,55 @@ fn gate_toolchain_ack_offer_wire_contract() {
     assert_eq!(Ack::parse(&ack.to_bytes()).unwrap(), ack);
 
     let cases = [
-        (GateToolchainOffer { seq: 0, ..offer.clone() }, "gate_toolchain.seq"),
-        (GateToolchainOffer { version: "bad/ver".into(), ..offer.clone() }, "gate_toolchain.version"),
-        (GateToolchainOffer { url: "ftp://example.com/a.tar.gz".into(), ..offer.clone() }, "gate_toolchain.url"),
-        (GateToolchainOffer { url: "https://example.com/a b.tar.gz".into(), ..offer.clone() }, "gate_toolchain.url"),
-        (GateToolchainOffer { url: "https:///no-host".into(), ..offer.clone() }, "gate_toolchain.url"),
-        (GateToolchainOffer { size: 0, ..offer.clone() }, "gate_toolchain.size"),
-        (GateToolchainOffer { size: MAX_GATE_TOOLCHAIN_SIZE + 1, ..offer }, "gate_toolchain.size"),
+        (
+            GateToolchainOffer {
+                seq: 0,
+                ..offer.clone()
+            },
+            "gate_toolchain.seq",
+        ),
+        (
+            GateToolchainOffer {
+                version: "bad/ver".into(),
+                ..offer.clone()
+            },
+            "gate_toolchain.version",
+        ),
+        (
+            GateToolchainOffer {
+                url: "ftp://example.com/a.tar.gz".into(),
+                ..offer.clone()
+            },
+            "gate_toolchain.url",
+        ),
+        (
+            GateToolchainOffer {
+                url: "https://example.com/a b.tar.gz".into(),
+                ..offer.clone()
+            },
+            "gate_toolchain.url",
+        ),
+        (
+            GateToolchainOffer {
+                url: "https:///no-host".into(),
+                ..offer.clone()
+            },
+            "gate_toolchain.url",
+        ),
+        (
+            GateToolchainOffer {
+                size: 0,
+                ..offer.clone()
+            },
+            "gate_toolchain.size",
+        ),
+        (
+            GateToolchainOffer {
+                size: MAX_GATE_TOOLCHAIN_SIZE + 1,
+                ..offer
+            },
+            "gate_toolchain.size",
+        ),
     ];
     for (bad, expected) in cases {
         assert_eq!(bad.validate().unwrap_err(), Error::Body(expected));

@@ -1498,9 +1498,7 @@ mod tests {
             gate_toolchain_from_answer(&json!({"gate_toolchain": Value::Null})).unwrap(),
             None
         );
-        assert!(
-            gate_toolchain_from_answer(&json!({"gate_toolchain": {"seq": 0}})).is_err()
-        );
+        assert!(gate_toolchain_from_answer(&json!({"gate_toolchain": {"seq": 0}})).is_err());
         assert!(gate_toolchain_from_answer(&json!({"gate_toolchain": "bad"})).is_err());
     }
 

@@ -193,11 +193,8 @@ pub(super) fn status_json(target: Option<&NodeGateToolchain>, nodes: &[NodeV1]) 
         .into_iter()
         .map(|n| {
             let tc = n.gate_toolchain.as_ref();
-            let backoff = target.and_then(|t| {
-                n.node_id
-                    .as_deref()
-                    .and_then(|id| t.backoff.get(id))
-            });
+            let backoff =
+                target.and_then(|t| n.node_id.as_deref().and_then(|id| t.backoff.get(id)));
             json!({
                 "name": n.name,
                 "status": n.status,
@@ -294,9 +291,7 @@ pub(super) fn toolchain_command(words: &[String]) -> Result<i32, String> {
         }
         ToolchainArgs::Status { json: as_json } => {
             let store = open_store()?;
-            let target = store
-                .get_node_gate_toolchain()
-                .map_err(|e| e.to_string())?;
+            let target = store.get_node_gate_toolchain().map_err(|e| e.to_string())?;
             let nodes = store.nodes_v1().map_err(|e| e.to_string())?;
             if as_json {
                 let out = status_json(target.as_ref(), &nodes);
@@ -332,7 +327,10 @@ mod tests {
                 manifest: "deploy/gate/toolchain-manifest.json".into()
             }
         );
-        assert_eq!(parse_toolchain_args(&words("off")).unwrap(), ToolchainArgs::Off);
+        assert_eq!(
+            parse_toolchain_args(&words("off")).unwrap(),
+            ToolchainArgs::Off
+        );
         assert_eq!(
             parse_toolchain_args(&words("status")).unwrap(),
             ToolchainArgs::Status { json: false }
@@ -341,7 +339,14 @@ mod tests {
             parse_toolchain_args(&words("status --json")).unwrap(),
             ToolchainArgs::Status { json: true }
         );
-        for bad in ["", "set", "set --manifest", "off extra", "status --bad", "nope"] {
+        for bad in [
+            "",
+            "set",
+            "set --manifest",
+            "off extra",
+            "status --bad",
+            "nope",
+        ] {
             assert!(parse_toolchain_args(&words(bad)).is_err(), "{bad}");
         }
 
@@ -393,9 +398,16 @@ mod tests {
         };
         let lines = status_lines(Some(&target), std::slice::from_ref(&n));
         assert!(lines[0].contains("version=v1-20261216 seq=2 platforms=linux/amd64"));
-        assert!(lines[2].contains("n252") && lines[2].contains("failed") && lines[2].contains("probe_failed"));
+        assert!(
+            lines[2].contains("n252")
+                && lines[2].contains("failed")
+                && lines[2].contains("probe_failed")
+        );
         let j = status_json(Some(&target), std::slice::from_ref(&n));
-        assert_eq!((&j["target"]["seq"], &j["nodes"][0]["attempts"]), (&json!(2), &json!(3)));
+        assert_eq!(
+            (&j["target"]["seq"], &j["nodes"][0]["attempts"]),
+            (&json!(2), &json!(3))
+        );
         n.spec = None;
         n.gate_toolchain = None;
         assert!(status_lines(None, &[n])[1].contains("no gate-capable"));

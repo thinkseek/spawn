@@ -510,8 +510,16 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
     let non_gate = enroll_gate_node(&store, "tc-nogate", 12, &["os:linux", "arch:x86_64"], 0);
     let wrong_plat = enroll_gate_node(&store, "tc-mac", 13, &["os:darwin", "arch:arm64"], 2);
 
-    assert!(beat_tc(&store, &non_gate, 1, "idle", &[], None).get("gate_toolchain").is_none());
-    assert!(beat_tc(&store, &wrong_plat, 1, "idle", &[], None).get("gate_toolchain").is_none());
+    assert!(
+        beat_tc(&store, &non_gate, 1, "idle", &[], None)
+            .get("gate_toolchain")
+            .is_none()
+    );
+    assert!(
+        beat_tc(&store, &wrong_plat, 1, "idle", &[], None)
+            .get("gate_toolchain")
+            .is_none()
+    );
     assert_eq!(
         beat_tc(&store, &gate_node, 1, "idle", &[], None)["gate_toolchain"],
         json!({"seq": tc.seq, "version": "v1-20261216", "url": TC_URL, "sha256": TC_SHA, "size": 409_025_030})
@@ -519,7 +527,11 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
 
     // Syncing within 10m TTL suppresses offer; expiring TTL re-offers.
     let syncing = json!({"state": "syncing", "seq": tc.seq, "attempts": 0});
-    assert!(beat_tc(&store, &gate_node, 2, "idle", &[], Some(syncing.clone())).get("gate_toolchain").is_none());
+    assert!(
+        beat_tc(&store, &gate_node, 2, "idle", &[], Some(syncing.clone()))
+            .get("gate_toolchain")
+            .is_none()
+    );
     db.execute(
         "update spawn_node_gate_toolchain set backoff = jsonb_set(backoff, array[$1, 'syncing_since_ms'], '1'::jsonb) where id = 1",
         &[&gate_node],
@@ -532,22 +544,65 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
 
     // Failure records backoff, deduplicates identical beats, re-pushes once elapsed.
     let fail1 = json!({"state": "failed", "seq": tc.seq, "reason": "probe_failed", "attempts": 1});
-    assert!(beat_tc(&store, &gate_node, 4, "draining", &["gate_toolchain_unhealthy"], Some(fail1.clone())).get("gate_toolchain").is_none());
-    assert!(beat_tc(&store, &gate_node, 5, "draining", &["gate_toolchain_unhealthy"], Some(fail1.clone())).get("gate_toolchain").is_none());
-    assert_eq!(store.get_node_gate_toolchain().unwrap().unwrap().backoff[&gate_node].attempts, 1);
+    assert!(
+        beat_tc(
+            &store,
+            &gate_node,
+            4,
+            "draining",
+            &["gate_toolchain_unhealthy"],
+            Some(fail1.clone())
+        )
+        .get("gate_toolchain")
+        .is_none()
+    );
+    assert!(
+        beat_tc(
+            &store,
+            &gate_node,
+            5,
+            "draining",
+            &["gate_toolchain_unhealthy"],
+            Some(fail1.clone())
+        )
+        .get("gate_toolchain")
+        .is_none()
+    );
+    assert_eq!(
+        store.get_node_gate_toolchain().unwrap().unwrap().backoff[&gate_node].attempts,
+        1
+    );
     db.execute(
         "update spawn_node_gate_toolchain set backoff = jsonb_set(backoff, array[$1, 'next_offer_ms'], '1'::jsonb) where id = 1",
         &[&gate_node],
     )
     .unwrap();
     assert_eq!(
-        beat_tc(&store, &gate_node, 6, "draining", &["gate_toolchain_unhealthy"], Some(fail1))["gate_toolchain"]["seq"],
+        beat_tc(
+            &store,
+            &gate_node,
+            6,
+            "draining",
+            &["gate_toolchain_unhealthy"],
+            Some(fail1)
+        )["gate_toolchain"]["seq"],
         tc.seq
     );
 
     // Second failure advances attempts=2 and projects onto NodeV1.
     let fail2 = json!({"state": "failed", "seq": tc.seq, "reason": "hash_mismatch", "attempts": 2});
-    assert!(beat_tc(&store, &gate_node, 7, "draining", &["gate_toolchain_unhealthy"], Some(fail2)).get("gate_toolchain").is_none());
+    assert!(
+        beat_tc(
+            &store,
+            &gate_node,
+            7,
+            "draining",
+            &["gate_toolchain_unhealthy"],
+            Some(fail2)
+        )
+        .get("gate_toolchain")
+        .is_none()
+    );
     let node_row = store.node_v1("tc-gate").unwrap().unwrap();
     let proj = node_row.gate_toolchain.as_ref().unwrap();
     assert!(
@@ -559,11 +614,33 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
 
     // Healthy-current clears backoff and emits ready once; unready reason re-triggers offer.
     let ready = json!({"version": "v1-20261216", "sha256": TC_SHA, "state": "ready", "seq": tc.seq, "probe_sha256": TC_PROBE, "attempts": 0});
-    assert!(beat_tc(&store, &gate_node, 8, "idle", &[], Some(ready.clone())).get("gate_toolchain").is_none());
-    assert!(!store.get_node_gate_toolchain().unwrap().unwrap().backoff.contains_key(&gate_node));
-    assert!(beat_tc(&store, &gate_node, 9, "idle", &[], Some(ready.clone())).get("gate_toolchain").is_none());
+    assert!(
+        beat_tc(&store, &gate_node, 8, "idle", &[], Some(ready.clone()))
+            .get("gate_toolchain")
+            .is_none()
+    );
+    assert!(
+        !store
+            .get_node_gate_toolchain()
+            .unwrap()
+            .unwrap()
+            .backoff
+            .contains_key(&gate_node)
+    );
+    assert!(
+        beat_tc(&store, &gate_node, 9, "idle", &[], Some(ready.clone()))
+            .get("gate_toolchain")
+            .is_none()
+    );
     assert_eq!(
-        beat_tc(&store, &gate_node, 10, "draining", &["gate_toolchain_unhealthy"], Some(ready))["gate_toolchain"]["seq"],
+        beat_tc(
+            &store,
+            &gate_node,
+            10,
+            "draining",
+            &["gate_toolchain_unhealthy"],
+            Some(ready)
+        )["gate_toolchain"]["seq"],
         tc.seq
     );
 
@@ -581,6 +658,10 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         .collect();
     assert_eq!(
         fact_types,
-        vec!["node.gate_toolchain_failed", "node.gate_toolchain_failed", "node.gate_toolchain_ready"]
+        vec![
+            "node.gate_toolchain_failed",
+            "node.gate_toolchain_failed",
+            "node.gate_toolchain_ready"
+        ]
     );
 }
