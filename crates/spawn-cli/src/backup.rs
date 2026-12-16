@@ -1862,13 +1862,47 @@ fn heads_of(source: &str) -> Result<BTreeMap<String, String>, String> {
         .collect())
 }
 
+/// Which of `commits` exist in `source`, resolved through one `cat-file --batch-check` process.
+fn holds_many(source: &str, commits: &[&str]) -> std::collections::HashSet<String> {
+    use std::io::BufRead as _;
+    if commits.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let mut cmd = crate::sources::controller_git();
+    cmd.args(["-C", source, "cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return std::collections::HashSet::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for commit in commits {
+            if writeln!(stdin, "{commit}").is_err() {
+                break;
+            }
+        }
+    }
+    let mut held = std::collections::HashSet::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if !line.ends_with(" missing")
+                && let Some((oid, _)) = line.split_once(' ')
+            {
+                held.insert(oid.to_string());
+            }
+        }
+    }
+    let _ = child.wait();
+    held
+}
+
+#[cfg(test)]
 fn holds(source: &str, commit: &str) -> bool {
-    crate::sources::controller_git()
-        .args(["-C", source, "cat-file", "-e", commit])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    holds_many(source, &[commit]).contains(commit)
 }
 
 fn source_name(source: &str, taken: &mut BTreeSet<String>, index: usize) -> String {
@@ -1996,10 +2030,11 @@ fn stage_repos(
         let not: Vec<String> = if full {
             Vec::new()
         } else {
-            base_heads
-                .values()
-                .filter_map(Value::as_str)
-                .filter(|c| holds(git_dir, c))
+            let candidates: Vec<&str> = base_heads.values().filter_map(Value::as_str).collect();
+            let held = holds_many(git_dir, &candidates);
+            candidates
+                .into_iter()
+                .filter(|commit| held.contains(*commit))
                 .map(str::to_string)
                 .collect()
         };
@@ -3057,19 +3092,24 @@ fn restore_into(
         .arg(&script)
         .arg(dump);
     run_ok(cmd, "pg_restore", "pg_restore")?;
-    let sql = fs::read_to_string(&script).map_err(|e| format!("{}: {e}", script.display()))?;
-    let filtered = scratch.join("restore.filtered.sql");
-    fs::write(
-        &filtered,
-        without_transaction_timeout(&sql, server_major(&version)),
-    )
-    .map_err(|e| format!("{}: {e}", filtered.display()))?;
+    let major = server_major(&version);
+    // PG >= 17 understands `SET transaction_timeout`, so feed the dump straight to psql instead
+    // of loading it twice through in-memory Strings for a rewrite that changes nothing.
+    let filtered = if major >= 17 {
+        None
+    } else {
+        let sql = fs::read_to_string(&script).map_err(|e| format!("{}: {e}", script.display()))?;
+        let filtered = scratch.join("restore.filtered.sql");
+        fs::write(&filtered, without_transaction_timeout(&sql, major))
+            .map_err(|e| format!("{}: {e}", filtered.display()))?;
+        Some(filtered)
+    };
     psql_ok(
         settings,
         url,
         database,
         None,
-        Some(&filtered),
+        filtered.as_deref(),
         "the restore failed",
     )?;
     let counts = psql_ok(

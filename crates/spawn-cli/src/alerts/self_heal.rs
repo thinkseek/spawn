@@ -194,49 +194,84 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct FleetMember {
+    #[serde(default)]
     pub(crate) agent_id: String,
     pub(crate) session_id: String,
+    #[serde(default)]
     pub(crate) live: bool,
+    #[serde(default)]
     pub(crate) state: String,
+    #[serde(default)]
     pub(crate) stuck: f64,
+    #[serde(default)]
     pub(crate) ambiguity: Option<String>,
+    #[serde(default)]
     pub(crate) last_event_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct OpenAlert {
     pub(crate) key: String,
+    #[serde(default = "default_alert_kind")]
     pub(crate) kind: String,
+    #[serde(default)]
     pub(crate) subject: String,
+    #[serde(default)]
     pub(crate) text: String,
+    #[serde(default)]
     pub(crate) fired_at_ms: i64,
+    #[serde(default)]
     pub(crate) evidence: Value,
 }
 
-#[derive(Debug, Clone)]
+fn default_alert_kind() -> String {
+    "alert".to_string()
+}
+
+fn default_unknown() -> String {
+    "unknown".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct GatedSnapshot {
     pub(crate) mission: i64,
     pub(crate) task: i64,
+    #[serde(default)]
     pub(crate) event_id: i64,
+    #[serde(default = "default_unknown")]
     pub(crate) verdict: String,
+    #[serde(default)]
     pub(crate) reason: String,
+    #[serde(default)]
     pub(crate) log_tail: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct HaltedMission {
     pub(crate) id: i64,
+    #[serde(default)]
     pub(crate) paused: bool,
+    #[serde(default)]
     pub(crate) auto_resume_count: u32,
+    #[serde(default)]
     pub(crate) halt_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct TriggerRecord {
     pub(crate) fingerprint: String,
     pub(crate) at_ms: i64,
+}
+
+/// One `rows` record: the row-level `state` gate plus the flattened alert payload.
+#[derive(Deserialize)]
+struct OpenAlertRow {
+    #[serde(default)]
+    state: String,
+    #[serde(flatten)]
+    alert: OpenAlert,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -947,91 +982,37 @@ fn build_supervisor_summary(
     msg
 }
 
-fn parse_open_alerts(value: &Value) -> Vec<OpenAlert> {
-    value["rows"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .filter(|r| r["state"].as_str() == Some("open"))
-        .filter_map(|r| {
-            Some(OpenAlert {
-                key: r["key"].as_str()?.to_string(),
-                kind: r["kind"].as_str().unwrap_or("alert").to_string(),
-                subject: r["subject"].as_str().unwrap_or_default().to_string(),
-                text: r["text"].as_str().unwrap_or_default().to_string(),
-                fired_at_ms: r["fired_at_ms"].as_i64().unwrap_or(0),
-                evidence: r["evidence"].clone(),
-            })
-        })
-        .collect()
-}
-
-fn parse_fleet(value: &Value) -> Vec<FleetMember> {
+fn parse_rows<T: serde::de::DeserializeOwned>(value: &Value) -> Vec<T> {
     value
         .as_array()
         .map_or(&[][..], Vec::as_slice)
         .iter()
-        .filter_map(|r| {
-            Some(FleetMember {
-                agent_id: r["agent_id"].as_str().unwrap_or_default().to_string(),
-                session_id: r["session_id"].as_str()?.to_string(),
-                live: r["live"].as_bool().unwrap_or(false),
-                state: r["state"].as_str().unwrap_or_default().to_string(),
-                stuck: r["stuck"].as_f64().unwrap_or(0.0),
-                ambiguity: r["ambiguity"].as_str().map(str::to_string),
-                last_event_at_ms: r["last_event_at_ms"].as_i64(),
-            })
-        })
+        .filter_map(|row| serde_json::from_value(row.clone()).ok())
         .collect()
+}
+
+fn parse_open_alerts(value: &Value) -> Vec<OpenAlert> {
+    parse_rows::<OpenAlertRow>(&value["rows"])
+        .into_iter()
+        .filter(|row| row.state == "open")
+        .map(|row| row.alert)
+        .collect()
+}
+
+fn parse_fleet(value: &Value) -> Vec<FleetMember> {
+    parse_rows(value)
 }
 
 fn parse_latest_gated(ctx: &Value) -> Vec<GatedSnapshot> {
-    ctx["latest_gated"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .filter_map(|r| {
-            Some(GatedSnapshot {
-                mission: r["mission"].as_i64()?,
-                task: r["task"].as_i64()?,
-                event_id: r["event_id"].as_i64().unwrap_or(0),
-                verdict: r["verdict"].as_str().unwrap_or("unknown").to_string(),
-                reason: r["reason"].as_str().unwrap_or_default().to_string(),
-                log_tail: r["log_tail"].as_str().unwrap_or_default().to_string(),
-            })
-        })
-        .collect()
+    parse_rows(&ctx["latest_gated"])
 }
 
 fn parse_halted_missions(ctx: &Value) -> Vec<HaltedMission> {
-    ctx["halted_missions"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .filter_map(|r| {
-            Some(HaltedMission {
-                id: r["id"].as_i64()?,
-                paused: r["paused"].as_bool().unwrap_or(false),
-                auto_resume_count: u32::try_from(r["auto_resume_count"].as_i64().unwrap_or(0))
-                    .unwrap_or(0),
-                halt_at_ms: r["halt_at_ms"].as_i64(),
-            })
-        })
-        .collect()
+    parse_rows(&ctx["halted_missions"])
 }
 
 fn parse_triggers(ctx: &Value) -> Vec<TriggerRecord> {
-    ctx["triggers"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .filter_map(|r| {
-            Some(TriggerRecord {
-                fingerprint: r["fingerprint"].as_str()?.to_string(),
-                at_ms: r["at_ms"].as_i64()?,
-            })
-        })
-        .collect()
+    parse_rows(&ctx["triggers"])
 }
 
 #[cfg(test)]

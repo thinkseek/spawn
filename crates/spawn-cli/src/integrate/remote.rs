@@ -1814,7 +1814,6 @@ impl Artifacts {
             label: b"controller-pack-key-v4",
             controller,
             controller_commit,
-            scenarios,
             scenarios_at,
             scenarios_sha256,
             verified: Some(&verified),
@@ -2863,7 +2862,6 @@ struct ControllerKeyInputs<'a> {
     label: &'static [u8],
     controller: &'a Path,
     controller_commit: &'a str,
-    scenarios: &'a Path,
     scenarios_at: &'a Path,
     scenarios_sha256: &'a str,
     verified: Option<&'a VerifiedControllerGates>,
@@ -2903,11 +2901,7 @@ fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String
     } else {
         key_field(&mut key, b"scripts:absent");
     }
-    key_field(&mut key, b"scenarios:present");
-    key_field(
-        &mut key,
-        pack_tree_digest(inputs.scenarios, Path::new("scenarios"))?.as_bytes(),
-    );
+    // `scenarios_sha256` (hashed once by the caller) already identifies the scenarios tree.
     if let Some((rel_path, mut lock)) = open_web_lock(inputs.controller)? {
         let (mode, size, digest) = file_key_desc(&mut lock, &inputs.controller.join(rel_path))?;
         key_field(&mut key, b"web-lock:present");
@@ -2953,7 +2947,7 @@ fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String
 pub(super) fn controller_pack_key(
     controller: &Path,
     controller_commit: &str,
-    scenarios: &Path,
+    _scenarios: &Path,
     scenarios_at: &Path,
     scenarios_sha256: &str,
 ) -> Result<String, String> {
@@ -2961,7 +2955,6 @@ pub(super) fn controller_pack_key(
         label: b"controller-pack-key-v4",
         controller,
         controller_commit,
-        scenarios,
         scenarios_at,
         scenarios_sha256,
         verified: None,
@@ -2972,7 +2965,7 @@ pub(super) fn controller_pack_key(
 pub(super) fn controller_pack_key_legacy_v3(
     controller: &Path,
     controller_commit: &str,
-    scenarios: &Path,
+    _scenarios: &Path,
     scenarios_at: &Path,
     scenarios_sha256: &str,
 ) -> Result<String, String> {
@@ -2980,11 +2973,66 @@ pub(super) fn controller_pack_key_legacy_v3(
         label: b"controller-pack-key-v3",
         controller,
         controller_commit,
-        scenarios,
         scenarios_at,
         scenarios_sha256,
         verified: None,
     })
+}
+
+/// Digest a path and its subtree by `(len, mode, mtime, ino)` only -- never file content.
+fn metadata_fingerprint(path: &Path, hasher: &mut Sha256) {
+    hasher.update(path.as_os_str().as_bytes());
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(meta.mode().to_le_bytes());
+            hasher.update(meta.mtime().to_le_bytes());
+            hasher.update(meta.mtime_nsec().to_le_bytes());
+            hasher.update(meta.ino().to_le_bytes());
+            if meta.is_dir()
+                && let Ok(entries) = std::fs::read_dir(path)
+            {
+                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in &children {
+                    metadata_fingerprint(child, hasher);
+                }
+            }
+        }
+        Err(_) => {
+            hasher.update(b"missing");
+        }
+    }
+}
+
+/// Metadata-only fingerprint of every controller-pack input: `(controller_commit, file
+/// mtime/size/ino)` for the scenarios, scripts, gate slots, manifest and web lock.
+fn pack_fingerprint(
+    controller: &Path,
+    scenarios: &Path,
+    controller_commit: &str,
+) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"controller-pack-fingerprint-v1");
+    hasher.update(controller_commit.as_bytes());
+    metadata_fingerprint(scenarios, &mut hasher);
+    match controller_scripts(controller)? {
+        Some(scripts) => metadata_fingerprint(&scripts, &mut hasher),
+        None => {
+            hasher.update(b"scripts:absent");
+        }
+    }
+    for slot in GATE_SLOTS {
+        metadata_fingerprint(&controller.join(slot.relative), &mut hasher);
+    }
+    metadata_fingerprint(
+        &controller.join("deploy/gate/pin-manifest.json"),
+        &mut hasher,
+    );
+    if let Some((rel_path, _lock)) = open_web_lock(controller)? {
+        metadata_fingerprint(&controller.join(rel_path), &mut hasher);
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 fn pack_tree_digest(root: &Path, label: &Path) -> Result<String, String> {
@@ -4087,6 +4135,15 @@ pub(super) struct Primary {
     artifacts: Artifacts,
     work: PathBuf,
     registry: std::sync::Mutex<Option<(Instant, RegistryManifest)>>,
+    pack_cache: std::sync::Mutex<Option<PackCache>>,
+}
+
+/// The last controller pack, keyed by a metadata fingerprint so repeated gates skip the
+/// scenarios copy, the multi-MiB gate-binary reads and the pack key hash.
+struct PackCache {
+    fingerprint: String,
+    scenarios_sha256: String,
+    pack: ControllerPack,
 }
 
 fn bounded_diagnostic(text: &str, max_bytes: usize) -> String {
@@ -4140,6 +4197,7 @@ impl Primary {
             artifacts,
             work,
             registry: std::sync::Mutex::new(None),
+            pack_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -4382,6 +4440,58 @@ impl Primary {
         Ok((delta_file, baseline_source))
     }
 
+    /// The controller pack and its scenarios digest, served from the metadata cache when the
+    /// inputs are unchanged so no scenarios copy, gate-binary read, or key hash is repeated.
+    fn gate_pack(
+        &self,
+        request: &PrimaryRequest<'_>,
+        controller: &Path,
+        scenarios_at: &Path,
+        controller_commit: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<(ControllerPack, String), String> {
+        let scenarios = request.scenarios;
+        let fingerprint = pack_fingerprint(controller, scenarios, controller_commit)?;
+        if let Some(cache) = lock_unpoison(&self.pack_cache).as_ref()
+            && cache.fingerprint == fingerprint
+        {
+            return Ok((cache.pack.clone(), cache.scenarios_sha256.clone()));
+        }
+        std::fs::create_dir_all(&self.work).ctx(self.work.display())?;
+        let snapshot = self.work.join(unique(
+            &request
+                .task
+                .map_or_else(|| request.prefix.to_string(), |t| format!("task-{t}")),
+        ));
+        let snap_guard = Discard::dir(&snapshot);
+        ran(
+            Command::new("cp")
+                .arg("-R")
+                .arg("--")
+                .arg(scenarios)
+                .arg(&snapshot),
+            "cp",
+        )
+        .ctx(format_args!("cannot copy {}", scenarios.display()))?;
+        let sha = super::inputs::scenarios_sha256(&snapshot)
+            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
+        let pack = self.artifacts.controller_pack_publish(
+            controller,
+            &snapshot,
+            scenarios_at,
+            controller_commit,
+            &sha,
+            stopped,
+        )?;
+        drop(snap_guard);
+        *lock_unpoison(&self.pack_cache) = Some(PackCache {
+            fingerprint,
+            scenarios_sha256: sha.clone(),
+            pack: pack.clone(),
+        });
+        Ok((pack, sha))
+    }
+
     pub(super) fn publish(
         &self,
         request: &PrimaryRequest<'_>,
@@ -4401,33 +4511,13 @@ impl Primary {
             .map_err(|_| format!("{} is not inside its controller", scenarios.display()))?
             .to_path_buf();
         let registry = self.registry(stopped)?;
-        std::fs::create_dir_all(&self.work).ctx(self.work.display())?;
-        let snapshot = self.work.join(unique(
-            &request
-                .task
-                .map_or_else(|| request.prefix.to_string(), |t| format!("task-{t}")),
-        ));
-        let snap_guard = Discard::dir(&snapshot);
-        ran(
-            Command::new("cp")
-                .arg("-R")
-                .arg("--")
-                .arg(scenarios)
-                .arg(&snapshot),
-            "cp",
-        )
-        .ctx(format_args!("cannot copy {}", scenarios.display()))?;
-        let scenarios_sha256 = super::inputs::scenarios_sha256(&snapshot)
-            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
-        let pack = self.artifacts.controller_pack_publish(
+        let (pack, scenarios_sha256) = self.gate_pack(
+            request,
             &controller,
-            &snapshot,
             &scenarios_at,
             &controller_commit,
-            &scenarios_sha256,
             stopped,
         )?;
-        drop(snap_guard);
         let (delta, baseline) = self.publish_bundles(request, stopped)?;
         let inputs = json!({
             "base": request.base,

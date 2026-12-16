@@ -444,10 +444,16 @@ pub(crate) mod target_cache {
                     if let Some(base) = read_regular_trimmed(&cache_dir.join(BASE_TREE_FILE), 256)
                         .and_then(|hex| Digest::parse(&hex).ok())
                     {
-                        if copy_tree_with(&cached_target, &staged_target, &|src, dst, m| {
-                            reflink_file(src, dst).is_ok()
-                                && set_mode(dst, m.permissions().mode() & 0o777)
-                        }) && touch_changed_paths(store, staged, &base, head_tree)
+                        if copy_tree(
+                            &cached_target,
+                            &staged_target,
+                            None,
+                            false,
+                            &|src, dst, m| {
+                                reflink_file(src, dst).is_ok()
+                                    && set_mode(dst, m.permissions().mode() & 0o777)
+                            },
+                        ) && touch_changed_paths(store, staged, &base, head_tree)
                         {
                             Ok(true)
                         } else {
@@ -498,16 +504,8 @@ pub(crate) mod target_cache {
         {
             return false;
         }
-        for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
-            let (src, dst) = (ws_target.join(marker), staged_target.join(marker));
-            if let Ok(meta) = fs::symlink_metadata(&src)
-                && meta.file_type().is_file()
-                && (clone_or_copy(&src, &dst).is_err()
-                    || !set_mode(&dst, 0o644)
-                    || !preserve_mtime(&meta, &dst))
-            {
-                return false;
-            }
+        if !copy_markers(ws_target, staged_target) {
+            return false;
         }
         copy_target_tree(&src_deps, &dst_debug.join("deps"))
             && copy_target_tree(&src_fp, &dst_debug.join(".fingerprint"))
@@ -515,32 +513,23 @@ pub(crate) mod target_cache {
                 || copy_target_tree(&src_build, &dst_debug.join("build")))
     }
 
-    fn copy_target_tree(src_dir: &Path, dst_dir: &Path) -> bool {
-        if fs::create_dir(dst_dir).is_err() || !set_mode(dst_dir, 0o755) {
-            return false;
-        }
-        let Ok(entries) = fs::read_dir(src_dir) else {
-            return false;
-        };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else { return false };
-            let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
-            let Ok(meta) = fs::symlink_metadata(&src) else {
-                return false;
-            };
-            if meta.file_type().is_dir() {
-                if !copy_target_tree(&src, &dst) {
-                    return false;
-                }
-            } else if meta.file_type().is_file()
-                && (clone_or_copy(&src, &dst).is_err()
-                    || !set_mode(&dst, meta.permissions().mode() & 0o777)
-                    || !preserve_mtime(&meta, &dst))
+    fn copy_markers(src_root: &Path, dst_root: &Path) -> bool {
+        for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
+            let (src, dst) = (src_root.join(marker), dst_root.join(marker));
+            if let Ok(meta) = fs::symlink_metadata(&src)
+                && meta.file_type().is_file()
+                && (clone_or_copy(&src, &dst).is_err() || !set_mode(&dst, 0o644))
             {
                 return false;
             }
         }
         true
+    }
+
+    fn copy_target_tree(src_dir: &Path, dst_dir: &Path) -> bool {
+        copy_tree(src_dir, dst_dir, None, true, &|src, dst, meta| {
+            clone_or_copy(src, dst).is_ok() && set_mode(dst, meta.permissions().mode() & 0o777)
+        })
     }
 
     fn prepare_ext4_3p_ro(
@@ -617,24 +606,16 @@ pub(crate) mod target_cache {
         let keep_dep = |name: &str| match ws_pkgs {
             None => true,
             Some(pkgs) => dep_filename_hash(name).is_some_and(|(pkg, hash)| {
+                let pkg = pkg.strip_prefix("lib").unwrap_or(pkg);
                 !is_workspace_pkg(pkgs, pkg) && !ws_hashes.contains(hash)
             }),
         };
-        for marker in [".rustc_info.json", "CACHEDIR.TAG"] {
-            let (src, dst) = (cached_target.join(marker), staged_target.join(marker));
-            if let Ok(meta) = fs::symlink_metadata(&src)
-                && meta.file_type().is_file()
-                && (clone_or_copy(&src, &dst).is_err()
-                    || !set_mode(&dst, 0o644)
-                    || !preserve_mtime(&meta, &dst))
-            {
-                return false;
-            }
+        if !copy_markers(cached_target, staged_target) {
+            return false;
         }
         let copy_writable = |src: &Path, dst: &Path, m: &fs::Metadata| {
             clone_or_copy(src, dst).is_ok()
                 && set_mode(dst, (m.permissions().mode() & 0o777) | 0o200)
-                && preserve_mtime(m, dst)
         };
         copy_tree_filtered(
             &c_fp,
@@ -652,39 +633,17 @@ pub(crate) mod target_cache {
         keep_top: &impl Fn(&str) -> bool,
         file_op: &impl Fn(&Path, &Path, &fs::Metadata) -> bool,
     ) -> bool {
-        if fs::create_dir(dst_dir).is_err() || !set_mode(dst_dir, 0o755) {
-            return false;
-        }
-        let Ok(entries) = fs::read_dir(src_dir) else {
-            return false;
-        };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else { return false };
-            let (src, dst) = (entry.path(), dst_dir.join(entry.file_name()));
-            let Ok(meta) = fs::symlink_metadata(&src) else {
-                return false;
-            };
-            if !keep_top(&entry.file_name().to_string_lossy()) {
-                if meta.file_type().is_symlink() {
-                    return false;
-                }
-                continue;
-            }
-            if meta.file_type().is_dir() {
-                if !copy_tree_with(&src, &dst, file_op) {
-                    return false;
-                }
-            } else if !meta.file_type().is_file() || !file_op(&src, &dst, &meta) {
-                return false;
-            }
-        }
-        true
+        copy_tree(src_dir, dst_dir, Some(keep_top), false, file_op)
     }
 
-    fn copy_tree_with(
+    /// Copy a tree, optionally filtering top-level names. `allow_special` skips non-file,
+    /// non-directory entries (as the 3p-subset copier does) instead of failing.
+    fn copy_tree(
         src_dir: &Path,
         dst_dir: &Path,
-        file_op: &impl Fn(&Path, &Path, &fs::Metadata) -> bool,
+        skip_top: Option<&dyn Fn(&str) -> bool>,
+        allow_special: bool,
+        file_op: &dyn Fn(&Path, &Path, &fs::Metadata) -> bool,
     ) -> bool {
         if fs::create_dir(dst_dir).is_err() || !set_mode(dst_dir, 0o755) {
             return false;
@@ -698,11 +657,23 @@ pub(crate) mod target_cache {
             let Ok(meta) = fs::symlink_metadata(&src) else {
                 return false;
             };
-            if meta.file_type().is_dir() {
-                if !copy_tree_with(&src, &dst, file_op) {
+            if let Some(skip) = skip_top
+                && !skip(&entry.file_name().to_string_lossy())
+            {
+                if meta.file_type().is_symlink() {
                     return false;
                 }
-            } else if !meta.file_type().is_file() || !file_op(&src, &dst, &meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                if !copy_tree(&src, &dst, None, allow_special, file_op) {
+                    return false;
+                }
+            } else if meta.file_type().is_file() {
+                if !file_op(&src, &dst, &meta) {
+                    return false;
+                }
+            } else if !allow_special {
                 return false;
             }
         }
@@ -960,10 +931,12 @@ pub(crate) mod target_cache {
 
     fn discover_workspace_packages(ws: &Path) -> HashSet<String> {
         let mut pkgs = HashSet::new();
+        // Index both crate-name spellings so `is_workspace_pkg` is a single zero-alloc lookup.
         let insert_pkg = |dir: &Path, pkgs: &mut HashSet<String>| {
             if let Some(t) = read_regular_trimmed(&dir.join("Cargo.toml"), MAX_MANIFEST_BYTES)
                 && let Some(name) = parse_package_name(&t)
             {
+                pkgs.insert(name.replace('-', "_"));
                 pkgs.insert(name);
             }
         };
@@ -972,6 +945,7 @@ pub(crate) mod target_cache {
             return pkgs;
         };
         if let Some(name) = parse_package_name(&root_toml) {
+            pkgs.insert(name.replace('-', "_"));
             pkgs.insert(name);
         }
         for member in parse_workspace_members(&root_toml) {
@@ -998,7 +972,6 @@ pub(crate) mod target_cache {
         }
         if let Some(lock) = read_regular_trimmed(&ws.join("Cargo.lock"), MAX_MANIFEST_BYTES) {
             let packages = parse_lock_packages(&lock);
-            let normalized = |p: &str| p.replace('-', "_");
             let mut changed = true;
             while changed {
                 changed = false;
@@ -1006,11 +979,8 @@ pub(crate) mod target_cache {
                     if is_workspace_pkg(&pkgs, name) {
                         continue;
                     }
-                    let depends_on_ws = deps.iter().any(|dep| {
-                        is_workspace_pkg(&pkgs, dep)
-                            || pkgs.iter().any(|p| normalized(p) == normalized(dep))
-                    });
-                    if depends_on_ws {
+                    if deps.iter().any(|dep| is_workspace_pkg(&pkgs, dep)) {
+                        pkgs.insert(name.replace('-', "_"));
                         pkgs.insert(name.clone());
                         changed = true;
                     }
@@ -1185,7 +1155,7 @@ pub(crate) mod target_cache {
     }
 
     fn is_workspace_pkg(ws_pkgs: &HashSet<String>, pkg: &str) -> bool {
-        ws_pkgs.contains(pkg) || ws_pkgs.iter().any(|p| p.replace('-', "_") == pkg)
+        ws_pkgs.contains(pkg)
     }
 
     fn split_pkg_hash(name: &str) -> Option<(&str, &str)> {
@@ -1282,30 +1252,6 @@ pub(crate) mod target_cache {
 
     fn set_mode(path: &Path, mode: u32) -> bool {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).is_ok()
-    }
-
-    fn preserve_mtime(src_meta: &fs::Metadata, dst: &Path) -> bool {
-        let Ok(modified) = src_meta.modified() else {
-            return false;
-        };
-        let open = |write: bool| {
-            fs::OpenOptions::new()
-                .read(true)
-                .write(write)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(dst)
-        };
-        let Ok(file) = open(true).or_else(|err| {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                open(false)
-            } else {
-                Err(err)
-            }
-        }) else {
-            return false;
-        };
-        file.set_times(fs::FileTimes::new().set_modified(modified))
-            .is_ok()
     }
 
     fn has_dir_nofollow(path: &Path) -> bool {

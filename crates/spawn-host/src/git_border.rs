@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_cas::{
@@ -26,7 +26,7 @@ use crate::cas_merkle::{
     VerifiedCasObjects, is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
-use crate::tree_path::{TreePath, nul_fields};
+use crate::tree_path::TreePath;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_IMPORT_ATTEMPTS: usize = 3;
@@ -156,6 +156,44 @@ pub struct ImportReport {
     pub snapshots_imported: usize,
     /// All imported branch/tag refs with verified OIDs.
     pub refs: Vec<ImportedRef>,
+}
+
+/// One `for-each-ref` record produced by [`GitBorderAdapter::for_each_ref_peeled`].
+#[derive(Debug, Clone)]
+pub struct PeeledRef {
+    /// Full ref name (`refs/heads/...` or `refs/tags/...`).
+    pub name: String,
+    /// Git object type the ref points at (`commit`, `tag`, `tree`, `blob`).
+    pub object_type: String,
+    /// Object OID the ref points at.
+    pub object_oid: String,
+    /// Peeled type of an annotated tag (`""` when the ref is not a tag).
+    pub peeled_type: String,
+    /// Peeled OID of an annotated tag (`""` when the ref is not a tag).
+    pub peeled_oid: String,
+}
+
+impl PeeledRef {
+    /// Resolve this record to the commit it names, peeling annotated tags recursively. `strict`
+    /// rejects an annotated tag whose peeled type is neither commit, tag, tree nor blob.
+    pub fn commit_oid(
+        &self,
+        adapter: &GitBorderAdapter,
+        repo: &Path,
+        strict: bool,
+    ) -> Result<Option<GitOid>, D6StoreError> {
+        match (self.object_type.as_str(), self.peeled_type.as_str()) {
+            ("commit", _) => Ok(Some(GitOid::parse_hex(self.object_oid.trim())?)),
+            ("tag", "commit") => Ok(Some(GitOid::parse_hex(self.peeled_oid.trim())?)),
+            ("tag", "tag") => adapter.peel_nested_bare_tag(repo, self.peeled_oid.trim()),
+            ("tag", "tree" | "blob") | ("tree" | "blob", _) => Ok(None),
+            ("tag", other) if strict => Err(D6StoreError::InvalidInput(format!(
+                "tag {} has unsupported peeled object type {other:?}",
+                self.object_oid
+            ))),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Bidirectional border translator between internal D6 CAS/PG state and external Git bare repos.
@@ -527,6 +565,20 @@ impl GitBorderAdapter {
         GitOid::parse_hex(String::from_utf8_lossy(&out.stdout).trim()).map_err(D6StoreError::from)
     }
 
+    /// Resolve every revision spec with a bounded number of `git rev-parse` forks (not one per
+    /// commit).
+    fn batch_resolve(&self, repo: &Path, specs: &[String]) -> Result<Vec<GitOid>, D6StoreError> {
+        let mut oids = Vec::with_capacity(specs.len());
+        for chunk in specs.chunks(2048) {
+            let out = self.git_bare(repo).arg("rev-parse").args(chunk).output()?;
+            ensure_git_ok("rev-parse", &out)?;
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                oids.push(GitOid::parse_hex(line.trim())?);
+            }
+        }
+        Ok(oids)
+    }
+
     fn verify_source_ref_oid(
         &self,
         source_repo: &Path,
@@ -633,7 +685,8 @@ impl GitBorderAdapter {
         Ok(snapshots_imported)
     }
 
-    pub(crate) fn peel_nested_bare_tag(
+    /// Peel a nested annotated tag to its commit (or `None` for tree/blob targets).
+    pub fn peel_nested_bare_tag(
         &self,
         repo: &Path,
         tag_oid: &str,
@@ -666,19 +719,24 @@ impl GitBorderAdapter {
         }
     }
 
-    pub(crate) fn list_bare_commit_refs(
+    /// One `for-each-ref` record: the ref name, its Git object type/OID, and the peeled (`*`)
+    /// type/OID for annotated tags.
+    pub fn for_each_ref_peeled(
         &self,
         repo: &Path,
-    ) -> Result<Vec<SourceRef>, D6StoreError> {
-        let out = self
-            .git_bare(repo)
-            .args([
-                "for-each-ref",
-                "--format=%(refname)%09%(objecttype)%09%(*objecttype)%09%(*objectname)%09%(objectname)%00",
-                "refs/heads",
-                "refs/tags",
-            ])
-            .output()?;
+        patterns: &[&str],
+        count: Option<usize>,
+    ) -> Result<Vec<PeeledRef>, D6StoreError> {
+        let mut cmd = self.git_bare(repo);
+        cmd.arg("for-each-ref");
+        if let Some(count) = count {
+            cmd.arg(format!("--count={count}"));
+        }
+        cmd.arg(
+            "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)%00",
+        );
+        cmd.args(patterns);
+        let out = cmd.output()?;
         ensure_git_ok("for-each-ref", &out)?;
         if !out.stderr.is_empty() {
             return Err(D6StoreError::GitBorder {
@@ -689,47 +747,52 @@ impl GitBorderAdapter {
                 ),
             });
         }
-        let mut items = Vec::new();
-        for raw_rec in out.stdout.split(|&b| b == 0) {
-            let rec = raw_rec.strip_prefix(b"\n").unwrap_or(raw_rec);
-            if rec.is_empty() {
-                continue;
-            }
-            let fields: Vec<&[u8]> = rec.splitn(5, |&b| b == b'\t').collect();
-            if fields.len() != 5 {
+        let stdout = String::from_utf8(out.stdout).map_err(|_| {
+            D6StoreError::InvalidInput("for-each-ref returned non-UTF-8 ref data".to_string())
+        })?;
+        let mut refs = Vec::new();
+        for line in stdout.lines().filter(|line| !line.is_empty()) {
+            // Empty peeled fields are legitimate, so keep the trailing NULs and take the first
+            // five fields rather than trimming them away.
+            let fields: Vec<&str> = line.split('\0').collect();
+            if fields.len() < 5 {
                 return Err(D6StoreError::InvalidInput(
                     "malformed for-each-ref record".to_string(),
                 ));
             }
-            let git_ref = std::str::from_utf8(fields[0])
-                .map_err(|_| D6StoreError::InvalidInput("non-utf8 git refname".to_string()))?
-                .trim()
-                .to_string();
-            let field = |i: usize| std::str::from_utf8(fields[i]).unwrap_or("").trim();
-            let commit_oid = match (field(1), field(2)) {
-                ("tag", "commit") => GitOid::parse_hex(field(3))?,
-                ("tag", "tag") => {
-                    let Some(oid) = self.peel_nested_bare_tag(repo, field(3))? else {
-                        continue;
-                    };
-                    oid
-                }
-                ("commit", _) => GitOid::parse_hex(field(4))?,
-                _ => continue,
+            refs.push(PeeledRef {
+                name: fields[0].to_string(),
+                object_type: fields[1].to_string(),
+                object_oid: fields[2].to_string(),
+                peeled_type: fields[3].to_string(),
+                peeled_oid: fields[4].to_string(),
+            });
+        }
+        Ok(refs)
+    }
+
+    pub(crate) fn list_bare_commit_refs(
+        &self,
+        repo: &Path,
+    ) -> Result<Vec<SourceRef>, D6StoreError> {
+        let mut items = Vec::new();
+        for rec in self.for_each_ref_peeled(repo, &["refs/heads", "refs/tags"], None)? {
+            let Some(commit_oid) = rec.commit_oid(self, repo, false)? else {
+                continue;
             };
-            let (ledger_name, kind) = if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
+            let (ledger_name, kind) = if let Some(branch) = rec.name.strip_prefix("refs/heads/") {
                 if branch == "main" {
                     ("main".to_string(), D6RefKind::Main)
                 } else {
                     (branch.to_string(), D6RefKind::Branch)
                 }
-            } else if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
+            } else if let Some(tag) = rec.name.strip_prefix("refs/tags/") {
                 (format!("tags/{tag}"), D6RefKind::Tag)
             } else {
                 continue;
             };
             items.push(SourceRef {
-                git_ref,
+                git_ref: rec.name,
                 ledger_name,
                 kind,
                 commit_oid,
@@ -775,42 +838,7 @@ impl GitBorderAdapter {
             .args(["cat-file", "commit", &commit_oid.to_hex()])
             .output()?;
         ensure_git_ok("cat-file commit", &out)?;
-        let raw = out.stdout;
-        let mut pos = 0_usize;
-
-        let tree_line = next_line(&raw, &mut pos).ok_or_else(|| {
-            D6StoreError::InvalidInput("missing tree line in git commit".to_string())
-        })?;
-        let tree_hex = std::str::from_utf8(tree_line.strip_prefix(b"tree ").ok_or_else(|| {
-            D6StoreError::InvalidInput("expected tree header in git commit".to_string())
-        })?)
-        .map_err(|_| D6StoreError::InvalidInput("non-utf8 tree header".to_string()))?;
-        let tree_oid = GitOid::parse_hex(tree_hex)?;
-
-        let mut parent_oids = Vec::new();
-        loop {
-            let line_start = pos;
-            let Some(line) = next_line(&raw, &mut pos) else {
-                break;
-            };
-            if let Some(p_bytes) = line.strip_prefix(b"parent ") {
-                let p_hex = std::str::from_utf8(p_bytes).map_err(|_| {
-                    D6StoreError::InvalidInput("non-utf8 parent header".to_string())
-                })?;
-                parent_oids.push(GitOid::parse_hex(p_hex)?);
-            } else {
-                pos = line_start;
-                break;
-            }
-        }
-        let commit_body = raw[pos..].to_vec();
-        let committer_ms = extract_committer_ms(&commit_body);
-        Ok(ParsedGitCommit {
-            tree_oid,
-            parent_oids,
-            commit_body,
-            committer_ms,
-        })
+        parse_git_commit_bytes(&out.stdout)
     }
 
     pub(crate) fn import_git_tree_with_opts(
@@ -822,37 +850,37 @@ impl GitBorderAdapter {
         blob_cache: &mut ImportBlobCache,
         tree_cache: &mut ImportTreeCache,
     ) -> Result<(Digest, Vec<LargeTreeEntry>), D6StoreError> {
+        let mut batch = GitCatFileBatch::spawn(self, repo)?;
+        Self::import_git_tree_batch(
+            &mut batch,
+            store,
+            tree_oid,
+            tolerate_missing_large,
+            blob_cache,
+            tree_cache,
+        )
+    }
+
+    fn import_git_tree_batch(
+        batch: &mut GitCatFileBatch,
+        store: &CasMerkleStore,
+        tree_oid: GitOid,
+        tolerate_missing_large: bool,
+        blob_cache: &mut ImportBlobCache,
+        tree_cache: &mut ImportTreeCache,
+    ) -> Result<(Digest, Vec<LargeTreeEntry>), D6StoreError> {
         if let Some(cached) = tree_cache.get(&tree_oid) {
             return Ok(cached.clone());
         }
-        let out = self
-            .git_bare(repo)
-            .args(["ls-tree", "-z", &tree_oid.to_hex()])
-            .output()?;
-        ensure_git_ok("ls-tree -z", &out)?;
-
+        let body = batch.read_body("tree", tree_oid)?;
         let mut entries = Vec::new();
         let mut missing_large = Vec::new();
-        for record in nul_fields(&out.stdout) {
-            let tab_pos = record.iter().position(|&b| b == b'\t').ok_or_else(|| {
-                D6StoreError::InvalidInput("malformed ls-tree record missing tab".to_string())
-            })?;
-            let meta = std::str::from_utf8(&record[..tab_pos])
-                .map_err(|_| D6StoreError::InvalidInput("non-utf8 ls-tree header".to_string()))?;
-            let name = record[tab_pos + 1..].to_vec();
-            let parts: Vec<&str> = meta.split(' ').collect();
-            if parts.len() != 3 {
-                return Err(D6StoreError::InvalidInput(format!(
-                    "unexpected ls-tree metadata: {meta:?}"
-                )));
-            }
-            let (mode, obj_type, obj_oid) = (parts[0], parts[1], GitOid::parse_hex(parts[2])?);
-
-            match (mode, obj_type) {
-                ("040000", "tree") => {
-                    let (sub_digest, sub_missing) = self.import_git_tree_with_opts(
+        for (mode, name, obj_oid) in raw_tree_entries(&body)? {
+            match mode {
+                "40000" | "040000" => {
+                    let (sub_digest, sub_missing) = Self::import_git_tree_batch(
+                        batch,
                         store,
-                        repo,
                         obj_oid,
                         tolerate_missing_large,
                         blob_cache,
@@ -868,19 +896,17 @@ impl GitBorderAdapter {
                     }
                     entries.push(TreeEntry::dir(name, &sub_digest));
                 }
-                ("160000", "commit") => {
-                    entries.push(TreeEntry::gitlink(name, obj_oid.as_bytes())?);
-                }
-                ("100644" | "100755" | "120000", "blob") => {
+                "160000" => entries.push(TreeEntry::gitlink(name, obj_oid.as_bytes())?),
+                mode @ ("100644" | "100755" | "120000") => {
                     let allow_pointer = mode != "120000";
                     let cache_key = (obj_oid, allow_pointer);
                     let (digest, size, missing_local) =
                         if let Some(hit) = blob_cache.get(&cache_key) {
                             hit.clone()
                         } else {
-                            let imported = self.import_git_blob_ex(
+                            let imported = Self::import_git_blob_batch(
+                                batch,
                                 store.cas(),
-                                repo,
                                 obj_oid,
                                 allow_pointer,
                                 tolerate_missing_large,
@@ -898,60 +924,39 @@ impl GitBorderAdapter {
                     let entry = match mode {
                         "100644" => TreeEntry::file(name, &digest, size),
                         "100755" => TreeEntry::executable(name, &digest, size),
-                        "120000" => TreeEntry::symlink(name, &digest, size),
-                        _ => unreachable!(),
+                        _ => TreeEntry::symlink(name, &digest, size),
                     };
                     entries.push(entry);
                 }
-                _ => {
+                other => {
                     return Err(D6StoreError::InvalidInput(format!(
-                        "unsupported ls-tree entry mode={mode} type={obj_type}"
+                        "unsupported tree entry mode={other} for {obj_oid}"
                     )));
                 }
             }
         }
-
         let digest = store.put_tree_cached(&Tree::from_entries(entries)?)?;
         tree_cache.insert(tree_oid, (digest.clone(), missing_large.clone()));
         Ok((digest, missing_large))
     }
 
-    fn import_git_blob_ex(
-        &self,
+    fn import_git_blob_batch(
+        batch: &mut GitCatFileBatch,
         cas: &Store,
-        repo: &Path,
         blob_oid: GitOid,
         allow_pointer_resolution: bool,
         tolerate_missing_large: bool,
     ) -> Result<(Digest, u64, bool), D6StoreError> {
         let hex = blob_oid.to_hex();
-        let size_out = self
-            .git_bare(repo)
-            .args(["cat-file", "-s", &hex])
-            .output()?;
-        ensure_git_ok("cat-file -s", &size_out)?;
-        let git_size: u64 = String::from_utf8_lossy(&size_out.stdout)
-            .trim()
-            .parse()
-            .map_err(|_| D6StoreError::InvalidInput("invalid git blob size".to_string()))?;
-
-        let mut child = self
-            .git_bare(repo)
-            .args(["cat-file", "blob", &hex])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| D6StoreError::InvalidInput("missing cat-file stdout".to_string()))?;
-
+        let (kind, git_size) = batch.header(&hex)?;
+        if kind != "blob" {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git object {hex} is {kind}, expected blob"
+            )));
+        }
         if allow_pointer_resolution && git_size <= 256 {
-            let mut small = Vec::new();
-            stdout.read_to_end(&mut small)?;
-            let out = child.wait_with_output()?;
-            ensure_git_ok("cat-file blob", &out)?;
+            let small = batch.read_exact_body(git_size)?;
+            batch.finish_body()?;
             if let Some((ptr_digest, ptr_size)) = parse_pointer_bytes(&small)
                 && ptr_size > GIT_POINTER_THRESHOLD
             {
@@ -968,20 +973,13 @@ impl GitBorderAdapter {
             let stored = cas.put_blob(NS_BLOB, &mut small.as_slice())?;
             return Ok((stored.digest, stored.size, false));
         }
-
-        let mut reader = BufReader::new(stdout);
-        let stored_res = cas.put_blob(NS_BLOB, &mut reader);
-        drop(reader);
-        let out = child.wait_with_output()?;
-        ensure_git_ok("cat-file blob", &out)?;
-        let stored = stored_res?;
-        if stored.size != git_size {
+        let (digest, size) = batch.put_blob_body(cas, NS_BLOB, git_size)?;
+        if size != git_size {
             return Err(D6StoreError::InvalidInput(format!(
-                "blob {hex} streamed {} bytes vs git size {git_size}",
-                stored.size
+                "blob {hex} streamed {size} bytes vs git size {git_size}"
             )));
         }
-        Ok((stored.digest, stored.size, false))
+        Ok((digest, size, false))
     }
 
     fn classify_against_mirror(
@@ -1311,6 +1309,7 @@ impl ExportRun<'_> {
             Ok(list)
         })?;
 
+        let mut resolved = Vec::with_capacity(commit_list.len());
         for (snap_id, mark) in commit_list {
             let actual_oid = marks
                 .get(&mark)
@@ -1320,11 +1319,16 @@ impl ExportRun<'_> {
                     detail: format!("missing exported mark :{mark}"),
                 })?;
             check_oid("commit", self.plan.expected_commits[&snap_id], actual_oid)?;
-            let actual_tree = self.adapter.rev_parse_oid(
-                self.mirror_dir,
-                &format!("{actual_oid}^{{tree}}"),
-                "tree",
-            )?;
+            resolved.push((snap_id, actual_oid));
+        }
+        // One `cat-file --batch-check` process resolves every staged `^{tree}` instead of a fork
+        // per commit.
+        let specs: Vec<String> = resolved
+            .iter()
+            .map(|(_, oid)| format!("{oid}^{{tree}}"))
+            .collect();
+        let trees = self.adapter.batch_resolve(self.mirror_dir, &specs)?;
+        for ((snap_id, actual_oid), actual_tree) in resolved.into_iter().zip(trees) {
             check_oid("tree", self.plan.expected_trees[&snap_id], actual_tree)?;
             self.commit_oids.insert(snap_id, actual_oid);
         }
@@ -1384,6 +1388,7 @@ impl ImportCtx<'_> {
         let mut reused: HashSet<GitOid> = HashSet::new();
         let mut caches = ImportCaches::default();
         let mut commit_map: ImportedCommitMap = HashMap::new();
+        let mut batch = GitCatFileBatch::spawn(self.adapter, self.source_repo)?;
 
         for attempt in 1..=MAX_IMPORT_ATTEMPTS {
             reused.clear();
@@ -1391,17 +1396,18 @@ impl ImportCtx<'_> {
             for &commit_oid in commit_order {
                 let row = recorded.get(&commit_oid);
                 if let Some(row) = row
-                    && self.reuse_recorded(row, &mut caches)?
+                    && self.reuse_recorded(row, &mut caches, &mut batch)?
                 {
                     commit_map.insert(commit_oid, recorded_entry(row));
                     reused.insert(commit_oid);
                     continue;
                 }
-                let built = self.build_commit_snapshot(commit_oid, &commit_map, &mut caches)?;
+                let built =
+                    self.build_commit_snapshot(commit_oid, &commit_map, &mut caches, &mut batch)?;
                 if let Some(row) = row
                     && row.id != built.0
                 {
-                    if !self.reuse_recorded(row, &mut caches)? {
+                    if !self.reuse_recorded(row, &mut caches, &mut batch)? {
                         return Err(self.missing_snapshot_err(&row.git_oid, &row.id, &row.id));
                     }
                     commit_map.insert(commit_oid, recorded_entry(row));
@@ -1431,11 +1437,12 @@ impl ImportCtx<'_> {
         commit_oid: GitOid,
         commit_map: &ImportedCommitMap,
         caches: &mut ImportCaches,
+        batch: &mut GitCatFileBatch,
     ) -> Result<(Digest, Digest, Vec<Digest>, i64), D6StoreError> {
-        let parsed = self.adapter.read_git_commit(self.source_repo, commit_oid)?;
-        let (tree_digest, _) = self.adapter.import_git_tree_with_opts(
+        let parsed = batch.read_commit(commit_oid)?;
+        let (tree_digest, _) = GitBorderAdapter::import_git_tree_batch(
+            batch,
             self.store,
-            self.source_repo,
             parsed.tree_oid,
             false,
             &mut caches.blobs,
@@ -1521,6 +1528,7 @@ impl ImportCtx<'_> {
         &self,
         recorded: &LedgerSnapshot,
         caches: &mut ImportCaches,
+        batch: &mut GitCatFileBatch,
     ) -> Result<bool, D6StoreError> {
         let Some(missing) =
             self.store
@@ -1531,12 +1539,10 @@ impl ImportCtx<'_> {
         if missing == recorded.id {
             return Ok(false);
         }
-        let parsed = self
-            .adapter
-            .read_git_commit(self.source_repo, recorded.git_oid)?;
-        self.adapter.import_git_tree_with_opts(
+        let parsed = batch.read_commit(recorded.git_oid)?;
+        GitBorderAdapter::import_git_tree_batch(
+            batch,
             self.store,
-            self.source_repo,
             parsed.tree_oid,
             false,
             &mut caches.blobs,
@@ -1598,6 +1604,8 @@ impl ImportCtx<'_> {
         let mut imported_refs = Vec::with_capacity(self.raw_refs.len());
         for raw in self.raw_refs {
             let (snap_id, _, _, at_ms) = &commit_map[&raw.commit_oid];
+            // Verify the source ref once, before any ref lands; reuse the OID below.
+            let git_oid = self.adapter.verify_source_ref_oid(self.source_repo, raw)?;
             let expected = existing_refs
                 .get(&raw.ledger_name)
                 .map(|r| r.snapshot.clone());
@@ -1605,7 +1613,6 @@ impl ImportCtx<'_> {
                 0
             } else {
                 let _journal_lock = self.store.lock_refs_journal()?;
-                self.adapter.verify_source_ref_oid(self.source_repo, raw)?;
                 let seq = if raw.kind == D6RefKind::Main {
                     self.ledger.land_main_ref(
                         self.project,
@@ -1637,7 +1644,6 @@ impl ImportCtx<'_> {
                 })?;
                 seq
             };
-            let git_oid = self.adapter.verify_source_ref_oid(self.source_repo, raw)?;
             imported_refs.push(ImportedRef {
                 git_ref: raw.git_ref.clone(),
                 ledger_name: raw.ledger_name.clone(),
@@ -2059,6 +2065,183 @@ pub(crate) struct ParsedGitCommit {
     pub(crate) parent_oids: Vec<GitOid>,
     pub(crate) commit_body: Vec<u8>,
     pub(crate) committer_ms: i64,
+}
+
+fn parse_git_commit_bytes(raw: &[u8]) -> Result<ParsedGitCommit, D6StoreError> {
+    let mut pos = 0_usize;
+    let tree_line = next_line(raw, &mut pos)
+        .ok_or_else(|| D6StoreError::InvalidInput("missing tree line in git commit".to_string()))?;
+    let tree_hex = std::str::from_utf8(tree_line.strip_prefix(b"tree ").ok_or_else(|| {
+        D6StoreError::InvalidInput("expected tree header in git commit".to_string())
+    })?)
+    .map_err(|_| D6StoreError::InvalidInput("non-utf8 tree header".to_string()))?;
+    let tree_oid = GitOid::parse_hex(tree_hex)?;
+    let mut parent_oids = Vec::new();
+    loop {
+        let line_start = pos;
+        let Some(line) = next_line(raw, &mut pos) else {
+            break;
+        };
+        if let Some(p_bytes) = line.strip_prefix(b"parent ") {
+            let p_hex = std::str::from_utf8(p_bytes)
+                .map_err(|_| D6StoreError::InvalidInput("non-utf8 parent header".to_string()))?;
+            parent_oids.push(GitOid::parse_hex(p_hex)?);
+        } else {
+            pos = line_start;
+            break;
+        }
+    }
+    let commit_body = raw[pos..].to_vec();
+    let committer_ms = extract_committer_ms(&commit_body);
+    Ok(ParsedGitCommit {
+        tree_oid,
+        parent_oids,
+        commit_body,
+        committer_ms,
+    })
+}
+
+type RawTreeEntry<'a> = (&'a str, Vec<u8>, GitOid);
+
+/// Parse raw `spawn-tree-v1`-source Git tree bytes into `(mode, name, oid)` triples.
+fn raw_tree_entries(body: &[u8]) -> Result<Vec<RawTreeEntry<'_>>, D6StoreError> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|&b| b == b' ').ok_or_else(|| {
+            D6StoreError::InvalidInput("tree entry missing mode separator".to_string())
+        })?;
+        let mode = std::str::from_utf8(&rest[..space])
+            .map_err(|_| D6StoreError::InvalidInput("non-utf8 tree mode".to_string()))?;
+        let after = &rest[space + 1..];
+        let nul = after.iter().position(|&b| b == 0).ok_or_else(|| {
+            D6StoreError::InvalidInput("tree entry missing name terminator".to_string())
+        })?;
+        let oid_bytes: [u8; 20] = after
+            .get(nul + 1..nul + 21)
+            .ok_or_else(|| D6StoreError::InvalidInput("tree entry truncated oid".to_string()))?
+            .try_into()
+            .expect("slice length checked above");
+        out.push((mode, after[..nul].to_vec(), GitOid::from_bytes(oid_bytes)));
+        rest = &after[nul + 21..];
+    }
+    Ok(out)
+}
+
+/// Long-lived `git cat-file --batch` process: one fork serves an entire history import.
+struct GitCatFileBatch {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl GitCatFileBatch {
+    fn spawn(adapter: &GitBorderAdapter, repo: &Path) -> Result<Self, D6StoreError> {
+        let mut cmd = adapter.git_bare(repo);
+        cmd.args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| D6StoreError::InvalidInput("missing cat-file stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| D6StoreError::InvalidInput("missing cat-file stdout".to_string()))?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    /// Request `oid`, returning the `(type, size)` from the response header.
+    fn header(&mut self, oid: &str) -> Result<(String, u64), D6StoreError> {
+        writeln!(self.stdin, "{oid}")?;
+        self.stdin.flush()?;
+        let mut line = Vec::new();
+        self.stdout.read_until(b'\n', &mut line)?;
+        let text = std::str::from_utf8(line.strip_suffix(b"\n").unwrap_or(&line))
+            .map_err(|_| D6StoreError::InvalidInput("non-utf8 cat-file header".to_string()))?;
+        let mut parts = text.split(' ');
+        let (Some(_oid), Some(kind), Some(size)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(D6StoreError::InvalidInput(format!(
+                "malformed cat-file header: {text:?}"
+            )));
+        };
+        if kind == "missing" {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git object {oid} is missing"
+            )));
+        }
+        let size = size
+            .parse::<u64>()
+            .map_err(|_| D6StoreError::InvalidInput(format!("invalid cat-file size: {text:?}")))?;
+        Ok((kind.to_string(), size))
+    }
+
+    fn read_exact_body(&mut self, size: u64) -> Result<Vec<u8>, D6StoreError> {
+        let len = usize::try_from(size)
+            .map_err(|_| D6StoreError::InvalidInput("cat-file body too large".to_string()))?;
+        let mut body = vec![0_u8; len];
+        self.stdout.read_exact(&mut body)?;
+        Ok(body)
+    }
+
+    fn read_body(&mut self, expected: &str, oid: GitOid) -> Result<Vec<u8>, D6StoreError> {
+        let (kind, size) = self.header(&oid.to_hex())?;
+        if kind != expected {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git object {oid} is {kind}, expected {expected}"
+            )));
+        }
+        let body = self.read_exact_body(size)?;
+        self.finish_body()?;
+        Ok(body)
+    }
+
+    fn read_commit(&mut self, oid: GitOid) -> Result<ParsedGitCommit, D6StoreError> {
+        let body = self.read_body("commit", oid)?;
+        parse_git_commit_bytes(&body)
+    }
+
+    fn put_blob_body(
+        &mut self,
+        cas: &Store,
+        ns: &str,
+        size: u64,
+    ) -> Result<(Digest, u64), D6StoreError> {
+        let stored = {
+            let mut take = (&mut self.stdout).take(size);
+            let stored = cas.put_blob(ns, &mut take)?;
+            io::copy(&mut take, &mut io::sink())?;
+            stored
+        };
+        self.finish_body()?;
+        Ok((stored.digest, stored.size))
+    }
+
+    fn finish_body(&mut self) -> Result<(), D6StoreError> {
+        let mut newline = [0_u8; 1];
+        self.stdout.read_exact(&mut newline)?;
+        if newline[0] != b'\n' {
+            return Err(D6StoreError::InvalidInput(
+                "cat-file body not newline-terminated".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GitCatFileBatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(test)]

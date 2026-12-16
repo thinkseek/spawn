@@ -212,7 +212,7 @@ fn ingest_origin(
         ));
     }
     if abs.join(".git").exists()
-        || git_at("--git-dir", &abs, &["rev-parse", "--is-bare-repository"])
+        || crate::sources::git_with_flag("--git-dir", &abs, &["rev-parse", "--is-bare-repository"])
             .is_ok_and(|o| o.trim() == "true")
     {
         fetch_remote_into_main(bare, &abs.display().to_string(), branch)?;
@@ -253,8 +253,10 @@ pub(crate) fn init(name: &str, flags: &Flags) -> Result<Value, String> {
     let (verify_cmd, branch, from) = (flags.get("verify"), flags.get("branch"), flags.get("from"));
     let mut upstream_recorded = None;
     let init_result = (|| -> Result<String, String> {
-        run_git(&["init", "--bare", &bare.display().to_string()])?;
-        git_at(
+        let mut init = controller_git();
+        init.args(["init", "--bare"]).arg(&bare);
+        crate::sources::git_command_checked(init, "git init --bare")?;
+        crate::sources::git_with_flag(
             "--git-dir",
             &bare,
             &["symbolic-ref", "HEAD", "refs/heads/main"],
@@ -367,13 +369,13 @@ pub(crate) fn export(name: &str, flags: &Flags) -> Result<Value, String> {
     let refspec = format!("refs/heads/main:refs/heads/{target_branch}");
     let exported_to = if is_remote_origin(&to_raw) {
         let validated = MissionSource::parse(&to_raw)?;
-        git_at("--git-dir", &bare, &["push", validated.as_str(), &refspec])?;
+        crate::sources::git_with_flag("--git-dir", &bare, &["push", validated.as_str(), &refspec])?;
         validated.as_str().to_string()
     } else {
         let dest = std::path::absolute(&to_raw).map_err(|e| format!("--to: {e}"))?;
         let dest_str = dest.display().to_string();
         if dest.join("objects").is_dir() && dest.join("HEAD").is_file() {
-            git_at("--git-dir", &bare, &["push", &dest_str, &refspec])?;
+            crate::sources::git_with_flag("--git-dir", &bare, &["push", &dest_str, &refspec])?;
         } else {
             fs::create_dir_all(&dest).map_err(|e| format!("create export dir {dest_str}: {e}"))?;
             export_archive_to_dir(&bare, &head, &dest)?;
@@ -417,31 +419,8 @@ fn export_archive_to_dir(bare: &Path, commit: &str, dest: &Path) -> Result<(), S
     Ok(())
 }
 
-fn run_git(args: &[&str]) -> Result<String, String> {
-    let out = controller_git()
-        .args(args)
-        .output()
-        .map_err(|e| format!("run git {}: {e}", args.first().copied().unwrap_or("")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn git_at(flag: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
-    let d = dir.display().to_string();
-    let mut full = Vec::with_capacity(args.len() + 2);
-    full.extend([flag, d.as_str()]);
-    full.extend_from_slice(args);
-    run_git(&full)
-}
-
 fn read_main_head(bare: &Path) -> Result<String, String> {
-    git_at("--git-dir", bare, &["rev-parse", "refs/heads/main"])
+    crate::sources::git_with_flag("--git-dir", bare, &["rev-parse", "refs/heads/main"])
 }
 
 fn fetch_remote_into_main(bare: &Path, url: &str, branch: Option<&str>) -> Result<(), String> {
@@ -449,9 +428,9 @@ fn fetch_remote_into_main(bare: &Path, url: &str, branch: Option<&str>) -> Resul
         || "+HEAD:refs/heads/main".into(),
         |b| format!("+refs/heads/{b}:refs/heads/main"),
     );
-    git_at("--git-dir", bare, &["fetch", "--depth=1", url, &refspec])
-        .or_else(|_| git_at("--git-dir", bare, &["fetch", url, &refspec]))?;
-    git_at(
+    crate::sources::git_with_flag("--git-dir", bare, &["fetch", "--depth=1", url, &refspec])
+        .or_else(|_| crate::sources::git_with_flag("--git-dir", bare, &["fetch", url, &refspec]))?;
+    crate::sources::git_with_flag(
         "--git-dir",
         bare,
         &["symbolic-ref", "HEAD", "refs/heads/main"],
@@ -481,14 +460,14 @@ fn seed_internal_repo(
 }
 
 fn commit_dir_to_bare(work: &Path, bare: &Path, message: &str) -> Result<(), String> {
-    git_at("-C", work, &["init"])?;
-    git_at("-C", work, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
-    git_at("-C", work, &["add", "-A"])?;
-    if git_at("-C", work, &["status", "--porcelain"])?.is_empty() {
+    crate::sources::git_with_flag("-C", work, &["init"])?;
+    crate::sources::git_with_flag("-C", work, &["symbolic-ref", "HEAD", "refs/heads/main"])?;
+    crate::sources::git_with_flag("-C", work, &["add", "-A"])?;
+    if crate::sources::git_with_flag("-C", work, &["status", "--porcelain"])?.is_empty() {
         fs::write(work.join(".gitkeep"), "").map_err(|e| format!("write .gitkeep: {e}"))?;
-        git_at("-C", work, &["add", ".gitkeep"])?;
+        crate::sources::git_with_flag("-C", work, &["add", ".gitkeep"])?;
     }
-    git_at(
+    crate::sources::git_with_flag(
         "-C",
         work,
         &[
@@ -501,7 +480,7 @@ fn commit_dir_to_bare(work: &Path, bare: &Path, message: &str) -> Result<(), Str
             message,
         ],
     )?;
-    git_at(
+    crate::sources::git_with_flag(
         "-C",
         work,
         &[

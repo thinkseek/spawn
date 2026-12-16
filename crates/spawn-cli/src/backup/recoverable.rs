@@ -1240,7 +1240,7 @@ impl CasStore {
     }
 
     pub(crate) fn verify_snapshot(&self, snap_key: &str) -> Result<VerifySummary, CasError> {
-        Ok(self.verify_snapshot_internal(snap_key)?.2)
+        Ok(self.verify_snapshot_internal(snap_key, true)?.2)
     }
 
     pub(crate) fn restore_snapshot(
@@ -1249,7 +1249,9 @@ impl CasStore {
         into_dir: &Path,
         restore_fm_path: Option<&Path>,
     ) -> Result<RestoreSummary, CasError> {
-        let (manifest, fm_graph, _) = self.verify_snapshot_internal(snap_key)?;
+        // Shallow verify: structural/manifest checks only. Payload SHA-256 is streamed while each
+        // entry is restored below, so blobs and chunks are read once, not twice.
+        let (manifest, fm_graph, _) = self.verify_snapshot_internal(snap_key, false)?;
         for entry in &manifest.entries {
             let _ = canonicalize_posix_path(&entry.path)?;
         }
@@ -1289,6 +1291,35 @@ impl CasStore {
                     format!("symlink entry {:?} missing target", e.path),
                 )
             })?;
+            // The shallow verify skipped payload reads; check the symlink blob as we restore it.
+            let sym_key = e.symlink_blob_key.as_deref().ok_or_else(|| {
+                CasError::manifest(
+                    snap_key,
+                    format!("symlink entry {:?} missing symlink_blob_key", e.path),
+                )
+            })?;
+            let raw = self.read_verified(
+                ObjKind::Symlink,
+                sym_key,
+                e.size,
+                std::slice::from_ref(&e.path),
+            )?;
+            let disk_target = String::from_utf8(raw).map_err(|_| {
+                CasError::manifest(
+                    snap_key,
+                    format!("symlink blob {sym_key} is not valid UTF-8"),
+                )
+            })?;
+            ensure!(
+                disk_target == target,
+                CasError::manifest(
+                    snap_key,
+                    format!(
+                        "symlink target mismatch for {:?}: manifest has {target:?}, blob has {disk_target:?}",
+                        e.path
+                    )
+                )
+            );
             create_symlink(target, &dest)?;
             set_path_mtime_nofollow(&dest, e.mtime_ns)?;
         }
@@ -1339,9 +1370,17 @@ impl CasStore {
             let bytes = self.read_verified(ObjKind::Blob, whole_key, entry.size, affected)?;
             out_file.write_all(&bytes).io("write", &dest)?;
         } else {
-            self.stream_verified_chunks(snap_key, entry, whole_key, affected, None, |_, bytes| {
-                out_file.write_all(bytes).io("write", &dest)
-            })?;
+            self.stream_verified_chunks(
+                snap_key,
+                entry,
+                whole_key,
+                affected,
+                ChunkCheck {
+                    meta: None,
+                    payload: true,
+                },
+                |_, bytes| out_file.write_all(bytes).io("write", &dest),
+            )?;
         }
         out_file.sync_all().io("sync", &dest)?;
         set_file_mtime(&out_file, entry.mtime_ns, &dest)?;
@@ -1472,6 +1511,7 @@ impl CasStore {
     fn verify_snapshot_internal(
         &self,
         snap_key: &str,
+        deep: bool,
     ) -> Result<(SnapshotManifest, Option<FmGraphSnapshot>, VerifySummary), CasError> {
         let manifest = self.load_and_verify_manifest(snap_key)?;
         if let Some(parent_key) = &manifest.parent_snapshot_key {
@@ -1508,7 +1548,7 @@ impl CasStore {
             symlinks_verified: 0,
         };
         for entry in &manifest.entries {
-            self.verify_manifest_entry(entry, &mut ctx)?;
+            self.verify_manifest_entry(entry, &mut ctx, deep)?;
         }
         let summary = VerifySummary {
             schema_version: SCHEMA_VERSION.to_string(),
@@ -1527,6 +1567,7 @@ impl CasStore {
         &self,
         entry: &SnapshotEntry,
         ctx: &mut VerifyState<'_>,
+        deep: bool,
     ) -> Result<(), CasError> {
         match entry.kind {
             EntryKind::Directory => {
@@ -1546,8 +1587,8 @@ impl CasStore {
                 );
                 Ok(())
             }
-            EntryKind::Symlink => self.verify_symlink_entry(entry, ctx),
-            EntryKind::Regular => self.verify_regular_entry(entry, ctx),
+            EntryKind::Symlink => self.verify_symlink_entry(entry, ctx, deep),
+            EntryKind::Regular => self.verify_regular_entry(entry, ctx, deep),
         }
     }
 
@@ -1555,6 +1596,7 @@ impl CasStore {
         &self,
         entry: &SnapshotEntry,
         ctx: &mut VerifyState<'_>,
+        deep: bool,
     ) -> Result<(), CasError> {
         let sk = ctx.snap_key;
         ensure!(
@@ -1585,20 +1627,22 @@ impl CasStore {
             entry.size == target_len,
             CasError::size_mismatch(sym_key, entry.size, target_len, affected)
         );
-        let raw = self.read_verified(ObjKind::Symlink, sym_key, entry.size, affected)?;
-        let disk_target = String::from_utf8(raw).map_err(|_| {
-            CasError::manifest(sk, format!("symlink blob {sym_key} is not valid UTF-8"))
-        })?;
-        ensure!(
-            disk_target == target,
-            CasError::manifest(
-                sk,
-                format!(
-                    "symlink target mismatch for {:?}: manifest has {target:?}, blob has {disk_target:?}",
-                    entry.path
+        if deep {
+            let raw = self.read_verified(ObjKind::Symlink, sym_key, entry.size, affected)?;
+            let disk_target = String::from_utf8(raw).map_err(|_| {
+                CasError::manifest(sk, format!("symlink blob {sym_key} is not valid UTF-8"))
+            })?;
+            ensure!(
+                disk_target == target,
+                CasError::manifest(
+                    sk,
+                    format!(
+                        "symlink target mismatch for {:?}: manifest has {target:?}, blob has {disk_target:?}",
+                        entry.path
+                    )
                 )
-            )
-        );
+            );
+        }
         ctx.symlinks_verified += 1;
         Ok(())
     }
@@ -1607,6 +1651,7 @@ impl CasStore {
         &self,
         entry: &SnapshotEntry,
         ctx: &mut VerifyState<'_>,
+        deep: bool,
     ) -> Result<(), CasError> {
         let sk = ctx.snap_key;
         ensure!(
@@ -1641,14 +1686,16 @@ impl CasStore {
                     )
                 )
             );
-            if let Some(&verified_size) = ctx.verified_blobs.get(whole_key) {
-                ensure!(
-                    verified_size == entry.size,
-                    CasError::size_mismatch(whole_key, entry.size, verified_size, affected)
-                );
-            } else {
-                let _ = self.read_verified(ObjKind::Blob, whole_key, entry.size, affected)?;
-                ctx.verified_blobs.insert(whole_key.to_string(), entry.size);
+            if deep {
+                if let Some(&verified_size) = ctx.verified_blobs.get(whole_key) {
+                    ensure!(
+                        verified_size == entry.size,
+                        CasError::size_mismatch(whole_key, entry.size, verified_size, affected)
+                    );
+                } else {
+                    let _ = self.read_verified(ObjKind::Blob, whole_key, entry.size, affected)?;
+                    ctx.verified_blobs.insert(whole_key.to_string(), entry.size);
+                }
             }
         } else {
             ensure!(
@@ -1663,7 +1710,10 @@ impl CasStore {
                 entry,
                 whole_key,
                 affected,
-                Some((ctx.chunk_size, &ctx.chunk_paths)),
+                ChunkCheck {
+                    meta: Some((ctx.chunk_size, &ctx.chunk_paths)),
+                    payload: deep,
+                },
                 |chunk, _| {
                     ctx.verified_chunks.insert(chunk.chunk_key.clone());
                     Ok(())
@@ -1679,12 +1729,13 @@ impl CasStore {
         entry: &SnapshotEntry,
         whole_key: &str,
         affected: &[String],
-        verify_meta: Option<(u64, &PathIndex)>,
+        check: ChunkCheck<'_>,
         mut on_chunk: F,
     ) -> Result<(), CasError>
     where
         F: FnMut(&ChunkRef, &[u8]) -> Result<(), CasError>,
     {
+        let (verify_meta, verify_payload) = (check.meta, check.payload);
         let expected_whole_digest = parse_key_digest(whole_key, PREFIX_BLOB)?;
         let mut whole_hasher = Sha256::new();
         whole_hasher.update(DOMAIN_BLOB);
@@ -1719,25 +1770,29 @@ impl CasStore {
             } else {
                 single_path
             };
-            let bytes = self.read_verified(
-                ObjKind::Chunk,
-                &chunk.chunk_key,
-                chunk.length,
-                chunk_affected,
-            )?;
-            whole_hasher.update(&bytes);
-            on_chunk(chunk, &bytes)?;
+            if verify_payload {
+                let bytes = self.read_verified(
+                    ObjKind::Chunk,
+                    &chunk.chunk_key,
+                    chunk.length,
+                    chunk_affected,
+                )?;
+                whole_hasher.update(&bytes);
+                on_chunk(chunk, &bytes)?;
+            }
             offset = offset.saturating_add(chunk.length);
         }
         ensure!(
             offset == entry.size,
             CasError::size_mismatch(whole_key, entry.size, offset, affected)
         );
-        let actual_digest = super::hex(&whole_hasher.finalize());
-        ensure!(
-            actual_digest == expected_whole_digest,
-            CasError::corrupted(whole_key, expected_whole_digest, actual_digest, affected)
-        );
+        if verify_payload {
+            let actual_digest = super::hex(&whole_hasher.finalize());
+            ensure!(
+                actual_digest == expected_whole_digest,
+                CasError::corrupted(whole_key, expected_whole_digest, actual_digest, affected)
+            );
+        }
         Ok(())
     }
 
@@ -2027,6 +2082,14 @@ struct VerifyState<'a> {
     verified_blobs: BTreeMap<String, u64>,
     verified_chunks: BTreeSet<String>,
     symlinks_verified: usize,
+}
+
+/// Chunk-validation mode: `meta` enables contiguity/length checks, `payload` reads and hashes
+/// the chunk (restore keeps it set so it verifies while copying, never twice).
+#[derive(Clone, Copy)]
+struct ChunkCheck<'a> {
+    meta: Option<(u64, &'a PathIndex)>,
+    payload: bool,
 }
 
 struct HashedRegularFile {
@@ -3292,43 +3355,12 @@ impl PreparedBundleSource {
     }
 }
 
-fn push_unique(candidates: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
-        candidates.push(value.to_string());
-    }
-}
-
-fn push_path_candidates(candidates: &mut Vec<String>, path: &Path) {
-    push_unique(candidates, &path.to_string_lossy());
-    if let Ok(canonical) = fs::canonicalize(path) {
-        push_unique(candidates, &canonical.to_string_lossy());
-    }
-}
-
-fn d6_source_project_candidates(root: &Path, source: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
-    push_unique(&mut candidates, source);
-    push_unique(&mut candidates, source.trim_end_matches('/'));
-    if source.starts_with('/') && !source.contains("://") {
-        let src_path = Path::new(source);
-        push_path_candidates(&mut candidates, src_path);
-        let dot_git = src_path.join(".git");
-        if dot_git.is_dir() {
-            push_path_candidates(&mut candidates, &dot_git);
-        }
-    }
-    if let Ok(mirror) = crate::sources::mirror_path(root, Some(source)) {
-        push_path_candidates(&mut candidates, &mirror);
-    }
-    candidates
-}
-
 fn find_live_non_wip_d6_project(
     store: &spawn_postgres::PostgresStore,
     root: &Path,
     source: &str,
 ) -> Result<Option<(String, usize)>, String> {
-    for project in d6_source_project_candidates(root, source) {
+    for project in crate::sources::d6_project_candidates(Some(source), None, Some(root)) {
         let rows = store
             .list_refs(Some(&project))
             .map_err(|e| format!("list D6 refs for {project}: {e}"))?;

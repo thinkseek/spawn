@@ -16,6 +16,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
 
 use crate::sources::StrErr as _;
+use crate::sources::{d6_project_candidates, load_d6_project_refs};
 use crate::{Flags, open_store};
 
 pub(crate) const USAGE: &str = "usage:
@@ -2702,58 +2703,6 @@ struct ResolvedTaskRefs {
     d6_project: Option<String>,
     base_snapshot: Option<spawn_cas::Digest>,
     head_snapshot: Option<spawn_cas::Digest>,
-}
-
-fn push_unique_project(candidates: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !candidates.iter().any(|e| e == value) {
-        candidates.push(value.to_string());
-    }
-}
-
-fn push_path_candidates(candidates: &mut Vec<String>, path: &Path) {
-    push_unique_project(candidates, &path.to_string_lossy());
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        push_unique_project(candidates, &canonical.to_string_lossy());
-    }
-}
-
-fn d6_project_candidates(
-    source: Option<&str>,
-    git_dir: Option<&Path>,
-    root: Option<&Path>,
-) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = git_dir {
-        push_path_candidates(&mut candidates, dir);
-    }
-    if let Some(src) = source {
-        push_unique_project(&mut candidates, src);
-        push_unique_project(&mut candidates, src.trim_end_matches('/'));
-        if src.starts_with('/') && !src.contains("://") {
-            push_path_candidates(&mut candidates, Path::new(src));
-        }
-    }
-    if let Some(root_dir) = root
-        && let Ok(mirror) = crate::sources::mirror_path(root_dir, source)
-    {
-        push_path_candidates(&mut candidates, &mirror);
-    }
-    candidates
-}
-
-fn load_d6_project_refs(
-    store: &PostgresStore,
-    candidates: &[String],
-) -> Result<Option<(String, Vec<spawn_postgres::RefRow>)>, String> {
-    for project in candidates {
-        let rows = store
-            .list_refs(Some(project))
-            .map_err(|e| format!("list D6 refs for {project}: {e}"))?;
-        if !rows.is_empty() {
-            return Ok(Some((project.clone(), rows)));
-        }
-    }
-    Ok(None)
 }
 
 fn resolve_snapshot_target(

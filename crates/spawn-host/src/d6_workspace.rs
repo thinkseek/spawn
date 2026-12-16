@@ -316,6 +316,14 @@ pub struct D6Workspace<L: RefLedger> {
     l1_state: Mutex<L1RuntimeState>,
     stat_cache: Mutex<HashMap<StatCacheKey, HashMap<Vec<u8>, CachedStatEntry>>>,
     verified_clean: Mutex<VecDeque<(Digest, Option<Digest>)>>,
+    journal_cache: Mutex<Option<JournalCache>>,
+}
+
+/// Last parsed `refs.journal`, keyed by `(len, mtime_sec, mtime_nsec, ino)` so healed ref pins
+/// stop re-reading the whole journal for every target ref.
+struct JournalCache {
+    fingerprint: (u64, i64, i64, u64),
+    latest: HashMap<String, Digest>,
 }
 
 impl<L: RefLedger> std::fmt::Debug for D6Workspace<L> {
@@ -536,6 +544,7 @@ impl<L: RefLedger> D6Workspace<L> {
             l1_state: Mutex::new(L1RuntimeState::default()),
             stat_cache: Mutex::new(HashMap::new()),
             verified_clean: Mutex::new(VecDeque::new()),
+            journal_cache: Mutex::new(None),
         }
     }
 
@@ -1382,6 +1391,36 @@ impl<L: RefLedger> D6Workspace<L> {
         Ok(Some((published.snapshot, published.git_oid, true)))
     }
 
+    fn journal_latest_snapshot(&self, ref_name: &str) -> Result<Option<Digest>, WorkspaceError> {
+        let path = self.store.cas().refs_journal_path();
+        let fingerprint = match fs::symlink_metadata(&path) {
+            Ok(meta) => (meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ino()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_err("stat", &path, &err)),
+        };
+        let mut cache = lock_unpoison(&self.journal_cache);
+        if let Some(c) = cache.as_ref()
+            && c.fingerprint == fingerprint
+        {
+            return Ok(c.latest.get(ref_name).cloned());
+        }
+        let latest: HashMap<String, Digest> = self
+            .store
+            .cas()
+            .read_ref_journal()
+            .ws()?
+            .into_iter()
+            .filter(|e| e.project == self.project)
+            .map(|e| (e.name, e.new_snapshot))
+            .collect();
+        let out = latest.get(ref_name).cloned();
+        *cache = Some(JournalCache {
+            fingerprint,
+            latest,
+        });
+        Ok(out)
+    }
+
     fn ensure_ref_journal_healed_locked(
         &self,
         ref_name: &str,
@@ -1390,15 +1429,7 @@ impl<L: RefLedger> D6Workspace<L> {
         synced: &mut bool,
         journal_lock: &RefsJournalLock,
     ) -> Result<(), WorkspaceError> {
-        let journal_snap = self
-            .store
-            .cas()
-            .read_ref_journal()
-            .ws()?
-            .into_iter()
-            .rev()
-            .find(|e| e.project == self.project && e.name == ref_name)
-            .map(|e| e.new_snapshot);
+        let journal_snap = self.journal_latest_snapshot(ref_name)?;
         if journal_snap.as_ref() == Some(snapshot) {
             return Ok(());
         }
@@ -2903,7 +2934,8 @@ impl<L: RefLedger> D6Workspace<L> {
         }
     }
 
-    fn is_ancestor(&self, ancestor: &Digest, desc: &Digest) -> Result<bool, WorkspaceError> {
+    /// Whether `ancestor` is reachable from `desc` (equal counts), using the ledger first.
+    pub fn is_ancestor(&self, ancestor: &Digest, desc: &Digest) -> Result<bool, WorkspaceError> {
         if ancestor == desc
             || self
                 .ledger
@@ -3861,16 +3893,24 @@ impl ScanMutationCtx<'_> {
                 SmallFileOutcome::Resolved(res) => return Ok(res),
                 SmallFileOutcome::SizeChanged => {}
             }
-        } else if prev.is_some_and(|e| {
-            e.kind == want_kind
-                && e.size == size
-                && e.digest().is_some_and(|d| self.store.cas().has_blob(&d))
-        }) {
-            let digest = sha256_reader(&mut file).io("hash", target.disk_path)?;
-            if prev.is_some_and(|e| e.id == digest.as_bytes()) {
+        } else if let Some(prev_ent) = prev
+            && prev_ent.kind == want_kind
+            && prev_ent.size == size
+        {
+            // One streaming pass: store (CAS dedups) and compare, never hash the large file twice.
+            drop(file);
+            let (digest, stored_size) = self.store.put_file_blob(target.disk_path).ws()?;
+            if prev_ent.id == digest.as_bytes() {
                 self.set_cache(out_cache, &fmeta, want_kind, size, &digest);
                 return Ok(None);
             }
+            self.set_cache(out_cache, &fmeta, want_kind, stored_size, &digest);
+            return Ok(Some(Self::upsert(
+                target.rel,
+                want_kind,
+                digest.as_bytes(),
+                stored_size,
+            )));
         }
         drop(file);
         let (digest, stored_size) = self.store.put_file_blob(target.disk_path).ws()?;
