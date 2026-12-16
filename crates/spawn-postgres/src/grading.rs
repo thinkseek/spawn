@@ -304,57 +304,6 @@ impl PostgresStore {
         })
     }
 
-    /// Assign a task with explicit `difficulty` and optional graded `preset`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_assign_routed(
-        &self,
-        mission: i64,
-        kind: &str,
-        worker: &str,
-        brief: &str,
-        model: &str,
-        again: bool,
-        pin: bool,
-        difficulty: TaskDifficulty,
-        preset: Option<&str>,
-    ) -> Result<i64, StoreError> {
-        self.task_assign_classified(
-            mission, kind, worker, brief, model, again, pin, difficulty, preset, None,
-        )
-    }
-
-    /// Assign a task with explicit `difficulty`, optional `preset`, and optional `classification`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_assign_classified(
-        &self,
-        mission: i64,
-        kind: &str,
-        worker: &str,
-        brief: &str,
-        model: &str,
-        again: bool,
-        pin: bool,
-        difficulty: TaskDifficulty,
-        preset: Option<&str>,
-        classification: Option<&Value>,
-    ) -> Result<i64, StoreError> {
-        self.query_scalar(
-            "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            &[
-                &mission,
-                &kind,
-                &worker,
-                &crate::missions::masked(brief),
-                &model,
-                &again,
-                &pin,
-                &i32::from(difficulty.rank()),
-                &preset,
-                &classification,
-            ],
-        )
-    }
-
     /// Record an integrator rejection and atomically reroute the task's next revision to `preset`.
     pub fn integrator_record_rerouted(
         &self,

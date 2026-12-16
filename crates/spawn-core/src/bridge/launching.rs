@@ -124,22 +124,23 @@ impl Bridge {
             "SPAWN_WORKSPACE".to_string(),
             active.workspace.path().to_string(),
         ));
-        let view_engine_home =
-            if active.driver.id() == crate::driver::DEFAULT && self.config.claude_sandbox {
-                self.claude_config_dir(&claimed.session_id)
-                    .unwrap_or_else(|| {
-                        let sessions = std::path::Path::new(&home.sessions);
-                        if sessions.file_name().and_then(|s| s.to_str()) == Some("projects") {
-                            sessions
-                                .parent()
-                                .map_or_else(|| home.sessions.clone(), |p| p.display().to_string())
-                        } else {
-                            home.sessions.clone()
-                        }
-                    })
-            } else {
-                home.sessions.clone()
-            };
+        let view_engine_home = if active.driver.id() == crate::driver::DEFAULT
+            && self.config.claude_view == super::config::ClaudeView::Sandboxed
+        {
+            self.claude_config_dir(&claimed.session_id)
+                .unwrap_or_else(|| {
+                    let sessions = std::path::Path::new(&home.sessions);
+                    if sessions.file_name().and_then(|s| s.to_str()) == Some("projects") {
+                        sessions
+                            .parent()
+                            .map_or_else(|| home.sessions.clone(), |p| p.display().to_string())
+                    } else {
+                        home.sessions.clone()
+                    }
+                })
+        } else {
+            home.sessions.clone()
+        };
         let mut program = self.config.spawn_program.clone();
         self.wrap_launch_view(
             claimed,
@@ -195,7 +196,7 @@ impl Bridge {
             }
             let reading = active.driver.read_screen(&pane);
             progress.prompt_seen |= reading.state != ScreenState::Unknown;
-            if !self.config.auto_trust
+            if self.config.trust_dialog == super::config::TrustDialog::Owner
                 && !progress.prompt_seen
                 && active.driver.startup_answer(&pane).is_some()
             {

@@ -181,7 +181,7 @@ fn fold_snapshots_parity_corrupt_heal_and_concurrent_max_watermark() {
     let mk_bridge = |with_snap: bool| {
         let host = Arc::new(MemoryStore::new("f379", Arc::new(SystemClock)));
         let mut cfg = BridgeConfig::new("f379");
-        cfg.recover_worker_leases = false;
+        cfg.lease_recovery = spawn_core::bridge::LeaseRecovery::Skip;
         let b = Bridge::new(store.clone(), store.clone(), host.clone(), host, cfg);
         if with_snap {
             b.with_fold_snapshot_store(store.clone())

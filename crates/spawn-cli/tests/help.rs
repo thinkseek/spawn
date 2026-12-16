@@ -334,15 +334,7 @@ fn postgres_read_schemas_and_operator_status_say_submit_contracts() {
         .mission_add("Operator CLI status", &json!([]), "human")
         .unwrap();
     let t = store
-        .task_assign_with(
-            m,
-            "ephemeral",
-            "w1",
-            "Check overview\nDetail",
-            "default",
-            false,
-            false,
-        )
+        .task_assign(m, "ephemeral", "w1", "Check overview\nDetail", "default")
         .unwrap();
     store.alert_record(&json!({"type": "alert.fired", "key": "op-open-1", "kind": "memory_low", "subject": "host", "text": "Open", "evidence": {"secret_field": "never-echoed"}})).unwrap();
     store.alert_record(&json!({"type": "alert.fired", "key": "op-clr-1", "kind": "disk_low", "subject": "host", "text": "Cleared", "evidence": {}})).unwrap();
@@ -582,11 +574,7 @@ fn task_commits_diff_and_land_postgres_and_bare_git_contracts() {
     let m = store
         .mission_add("Land E2E", &json!([bare.to_str().unwrap()]), "human")
         .unwrap();
-    let assign = |w: &str| {
-        store
-            .task_assign_with(m, "ephemeral", w, w, "default", false, false)
-            .unwrap()
-    };
+    let assign = |w: &str| store.task_assign(m, "ephemeral", w, w, "default").unwrap();
     let tasks = [
         assign("w1"),
         assign("w2"),

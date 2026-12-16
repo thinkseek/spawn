@@ -732,14 +732,17 @@ fn is_hex_byte(byte: u8) -> bool {
 /// FNV-1a 64-bit hash of `text`. The basis and prime are the standard
 #[must_use]
 pub fn fnv1a64(text: &str) -> u64 {
-    const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = BASIS;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
+    fnv1a64_from(FNV1A64_BASIS, text.as_bytes())
+}
+
+/// FNV-1a 64-bit offset basis.
+pub(crate) const FNV1A64_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Fold `bytes` into the FNV-1a 64-bit state `hash`.
+pub(crate) fn fnv1a64_from(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Stable fingerprint for one error shape: the raw status plus the

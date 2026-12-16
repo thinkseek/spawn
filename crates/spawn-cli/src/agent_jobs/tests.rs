@@ -5,7 +5,9 @@
 use spawn_core::node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_core::node_proto::grant::{ArtifactRole, Grant};
 use spawn_core::node_proto::json::OrderedMap;
-use spawn_core::node_proto::result::{AGENT_DRAINED, PANE_KILLED, TMPFS_BUDGET_EXCEEDED};
+use spawn_core::node_proto::result::{
+    AGENT_DRAINED, PANE_KILLED, TMPFS_BUDGET_EXCEEDED, Termination,
+};
 use spawn_postgres::RemoteJobKind;
 
 use super::*;
@@ -42,8 +44,7 @@ fn sample_meta(job: &str, env: Option<OrderedMap<String>>) -> ResultMeta {
         lease_epoch: 1,
         exit_code: Some(0),
         signal: None,
-        timed_out: false,
-        self_fenced: false,
+        termination: Termination::Ran,
         seconds: 120,
         verdict_raw: None,
         stdout_bytes: log.len() as u64,
@@ -159,19 +160,21 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
     assert!(crate::deliver::unpack(b"not-a-tar-gz").is_err());
 
     // Result outcome flags across drained / killed / tmpfs / timeout / self_fenced.
-    for (wrapper, timed_out, self_fenced, expected_retry) in [
-        (Some(AGENT_DRAINED), false, false, true),
-        (Some(PANE_KILLED), false, false, true),
-        (Some(TMPFS_BUDGET_EXCEEDED), false, false, true),
-        (None, true, false, false),
-        (None, false, true, true),
+    for (wrapper, termination, expected_retry) in [
+        (Some(AGENT_DRAINED), Termination::Ran, true),
+        (Some(PANE_KILLED), Termination::Ran, true),
+        (Some(TMPFS_BUDGET_EXCEEDED), Termination::Ran, true),
+        (None, Termination::TimedOut, false),
+        (None, Termination::SelfFenced, true),
     ] {
         let mut m = sample_meta(JOB, None);
         m.agent_return = None;
         m.exit_code = None;
         m.wrapper_error = wrapper.map(str::to_string);
-        m.timed_out = timed_out;
-        m.self_fenced = self_fenced;
-        assert_eq!(m.self_fenced || m.wrapper_error.is_some(), expected_retry);
+        m.termination = termination;
+        assert_eq!(
+            termination == Termination::SelfFenced || m.wrapper_error.is_some(),
+            expected_retry
+        );
     }
 }

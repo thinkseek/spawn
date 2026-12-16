@@ -499,14 +499,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Terminal and workspace of a session's newest execution.
-    pub fn latest_terminal(
-        &self,
-        session: &SessionId,
-    ) -> Result<Option<(TerminalName, String)>, StoreError> {
-        Ok(self.session_latest(session)?.terminal)
-    }
-
     /// Executions of one session, newest first.
     pub fn executions(&self, session: &SessionId) -> Result<Vec<ExecutionRow>, StoreError> {
         self.query_vec(EXECUTIONS, &[&session.as_str()], |row| {

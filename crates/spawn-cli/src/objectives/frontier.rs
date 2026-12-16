@@ -631,15 +631,15 @@ mod tests {
             .mission_configure(mission, Some(gate), "gate", None, Some(&objectives), &[])
             .expect("configure");
         store
-            .feature_map_upsert(
+            .feature_map_upsert(&spawn_postgres::FeatureMapUpsert {
                 mission,
                 head,
-                REGISTRY,
-                Some(reg_text),
-                &json!({}),
-                true,
-                None,
-            )
+                path: REGISTRY,
+                registry: Some(reg_text),
+                counts: &json!({}),
+                clean: true,
+                backlog: None,
+            })
             .expect("live map");
         mission
     }

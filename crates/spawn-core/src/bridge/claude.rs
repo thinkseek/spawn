@@ -157,11 +157,7 @@ pub fn claude_arguments(session: NativeSession<'_>, settings: &str) -> Vec<Strin
 
 /// The id of the Claude session a new execution starts: a UUID derived from
 pub fn claude_session_id(execution: &ExecutionId) -> String {
-    let hash = |seed: u64| {
-        execution.as_str().bytes().fold(seed, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
-    };
+    let hash = |seed| crate::server_error::fnv1a64_from(seed, execution.as_str().as_bytes());
     let (high, low) = (hash(0xcbf2_9ce4_8422_2325), hash(0x8422_2325_cbf2_9ce4));
     let high = (high & !0xf000) | 0x4000;
     let low = (low & !(0b11 << 62)) | (0b10 << 62);

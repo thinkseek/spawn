@@ -65,10 +65,70 @@ impl<'a> Assignment<'a> {
             placement: None,
         }
     }
+
+    fn bind<T>(&self, run: impl FnOnce(&crate::Params<'_>) -> T) -> T {
+        let brief = masked(self.brief);
+        run(&[
+            &self.mission,
+            &self.kind,
+            &self.worker,
+            &brief,
+            &self.model,
+            &self.again,
+            &self.pin,
+            &self.difficulty,
+            &self.preset,
+            &self.classification,
+            &self.engine,
+            &self.model_label,
+            &self.placement,
+        ])
+    }
+}
+
+/// Arguments for `spawn_objective_assign`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectiveAssignment<'a> {
+    /// Objective mission id.
+    pub mission: i64,
+    /// Objective number.
+    pub objective: i32,
+    /// Gate scenario, if any.
+    pub scenario: Option<&'a str>,
+    /// Task brief (masked before storage).
+    pub brief: &'a str,
+    /// Overrun task this one continues.
+    pub continues: Option<i64>,
+    /// Model profile.
+    pub model: &'a str,
+    /// Difficulty rank (`l2` = 2).
+    pub difficulty: i32,
+    /// Graded preset, if routed.
+    pub preset: Option<&'a str>,
+    /// Difficulty classifier payload.
+    pub classification: Option<&'a Value>,
+}
+
+impl ObjectiveAssignment<'_> {
+    fn bind<T>(&self, run: impl FnOnce(&crate::Params<'_>) -> T) -> T {
+        let brief = masked(self.brief);
+        run(&[
+            &self.mission,
+            &self.objective,
+            &self.scenario,
+            &brief,
+            &self.continues,
+            &self.model,
+            &self.difficulty,
+            &self.preset,
+            &self.classification,
+        ])
+    }
 }
 
 const ASSIGN: &str =
     "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+const OBJECTIVE_ASSIGN: &str = "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)";
 
 /// A task assigned with its initial contract.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,25 +192,7 @@ impl PostgresStore {
 
     /// Assign the task described by `a` and return its id.
     pub fn task_assign_as(&self, a: &Assignment<'_>) -> Result<i64, StoreError> {
-        let brief = masked(a.brief);
-        self.query_scalar(
-            ASSIGN,
-            &[
-                &a.mission,
-                &a.kind,
-                &a.worker,
-                &brief,
-                &a.model,
-                &a.again,
-                &a.pin,
-                &a.difficulty,
-                &a.preset,
-                &a.classification,
-                &a.engine,
-                &a.model_label,
-                &a.placement,
-            ],
-        )
+        a.bind(|params| self.query_scalar(ASSIGN, params))
     }
 
     /// Atomically assign the task `a` and record its initial contract.
@@ -159,58 +201,20 @@ impl PostgresStore {
         a: &Assignment<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
-        let brief = masked(a.brief);
-        self.assign_and_contract(
-            ASSIGN,
-            &[
-                &a.mission,
-                &a.kind,
-                &a.worker,
-                &brief,
-                &a.model,
-                &a.again,
-                &a.pin,
-                &a.difficulty,
-                &a.preset,
-                &a.classification,
-                &a.engine,
-                &a.model_label,
-                &a.placement,
-            ],
-            contract,
-        )
+        a.bind(|params| self.assign_and_contract(ASSIGN, params, contract))
     }
 
-    /// Atomically assign an objective task and record its initial contract.
-    #[allow(clippy::too_many_arguments)]
+    /// Assign the objective task described by `a` and return its id.
+    pub fn objective_assign_as(&self, a: &ObjectiveAssignment<'_>) -> Result<i64, StoreError> {
+        a.bind(|params| self.query_scalar(OBJECTIVE_ASSIGN, params))
+    }
+
+    /// Atomically assign the objective task `a` and record its initial contract.
     pub fn objective_assign_contracted(
         &self,
-        mission: i64,
-        objective: i32,
-        scenario: Option<&str>,
-        brief: &str,
-        continues: Option<i64>,
-        model: &str,
-        difficulty: i32,
-        preset: Option<&str>,
-        classification: Option<&Value>,
+        a: &ObjectiveAssignment<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
-        let brief = masked(brief);
-        self.assign_and_contract(
-            "select spawn_objective_assign($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            &[
-                &mission,
-                &objective,
-                &scenario,
-                &brief,
-                &continues,
-                &model,
-                &difficulty,
-                &preset,
-                &classification,
-            ],
-            contract,
-        )
+        a.bind(|params| self.assign_and_contract(OBJECTIVE_ASSIGN, params, contract))
     }
 }

@@ -148,7 +148,8 @@ impl Bridge {
 
     pub(super) fn uses_engine_view(&self, driver: &dyn AgentDriver) -> bool {
         driver.traits().guard == crate::driver::Guard::Sandbox
-            || (driver.id() == crate::driver::DEFAULT && self.config.claude_sandbox)
+            || (driver.id() == crate::driver::DEFAULT
+                && self.config.claude_view == super::config::ClaudeView::Sandboxed)
     }
 
     pub(super) fn effective_transcript_workspace(

@@ -747,11 +747,11 @@ pub(crate) fn acquire_release_gc_lock(cas_root: &Path) -> Result<ReleaseGcLock, 
     Ok(ReleaseGcLock { _file: file })
 }
 
-pub(super) struct ArtifactSweepCtx<'a> {
-    pub(super) retention: Duration,
-    pub(super) apply: bool,
-    pub(super) refs: &'a ActiveRemoteJobRefs,
-    pub(super) now: SystemTime,
+pub(crate) struct ArtifactSweepCtx<'a> {
+    pub(crate) retention: Duration,
+    pub(crate) apply: bool,
+    pub(crate) refs: &'a ActiveRemoteJobRefs,
+    pub(crate) now: SystemTime,
 }
 
 fn collect_digests_from_text(text: &str, out: &mut BTreeSet<String>) {
@@ -998,33 +998,17 @@ fn prune_job_keyed_children(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // sweep inputs are independent and passed positionally by the GC orchestrator/tests
 pub(crate) fn sweep_artifacts(
     artifacts_dir: &Path,
     results_dir: &Path,
-    artifact_retention_days: u64,
-    apply: bool,
-    active_refs: Option<&ActiveRemoteJobRefs>,
+    ctx: &ArtifactSweepCtx<'_>,
     release: Option<&NodeRelease>,
-    now: SystemTime,
     warnings: &mut Vec<String>,
 ) -> Result<ArtifactGcOutcome, String> {
-    let Some(refs) = active_refs else {
-        return Ok(ArtifactGcOutcome {
-            skipped_reason: Some("db_unavailable".to_string()),
-            ..Default::default()
-        });
-    };
-    let ctx = ArtifactSweepCtx {
-        retention: Duration::from_secs(artifact_retention_days.saturating_mul(86_400)),
-        apply,
-        refs,
-        now,
-    };
     let mut out = ArtifactGcOutcome::default();
     if let Some(res_canon) = canonical_root_if_dir(results_dir, "results_dir", warnings)? {
         prune_job_keyed_children(
-            &ctx,
+            ctx,
             &res_canon,
             results_dir,
             false,
@@ -1039,7 +1023,7 @@ pub(crate) fn sweep_artifacts(
                 protected.extend(rel.asset_digests().map(str::to_string));
             }
             sweep_artifacts_cache_and_tmp(
-                &ctx,
+                ctx,
                 &art_canon,
                 artifacts_dir,
                 &mut protected,
@@ -1047,7 +1031,7 @@ pub(crate) fn sweep_artifacts(
                 warnings,
             )?;
             prune_artifact_blobs(
-                &ctx,
+                ctx,
                 &art_canon,
                 artifacts_dir,
                 &protected,
@@ -1056,7 +1040,7 @@ pub(crate) fn sweep_artifacts(
                 warnings,
             )?;
             prune_job_keyed_children(
-                &ctx,
+                ctx,
                 &art_canon,
                 artifacts_dir,
                 true,

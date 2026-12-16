@@ -493,6 +493,33 @@ fn remote_jobs_return_locks_checkpoints_and_recovery_chain_contract() {
 // Wave S2A mandatory regression contracts (preserved verbatim)
 // =========================================================================
 
+/// A structured remote BLOCKED asks for a human on both reads, never via a stale local observation.
+fn assert_remote_blocked_asks_a_human(store: &PostgresStore, client: &mut Client) {
+    assert_eq!(store.fleet_json().unwrap()[0]["state"], "WORKING");
+    let mut phase = |sql: &str| {
+        client
+            .batch_execute(&format!("update spawn_remote_jobs set {sql}"))
+            .unwrap();
+    };
+    phase("runtime_phase = 'blocked', runtime_detail = 'approve?'");
+    let fleet = &store.fleet_json().unwrap()[0];
+    assert_eq!(
+        (&fleet["state"], &fleet["attention"], &fleet["needs_human"]),
+        (&json!("BLOCKED"), &json!(true), &json!(1))
+    );
+    assert!(fleet["judge"].is_null());
+    let blocked = &store.fleet_board().unwrap()[0];
+    assert_eq!(blocked["attention"], true);
+    assert_eq!(
+        (
+            &blocked["judgement"]["needs_human"],
+            &blocked["judgement"]["attention"]
+        ),
+        (&json!(1), &json!(true))
+    );
+    phase("runtime_phase = null, runtime_detail = null");
+}
+
 #[test]
 fn leased_agent_supersedes_an_ended_session_and_loses_its_vouch_when_fenced() {
     let (store, _schema, mut client) = rj_fixture("rj_authority");
@@ -556,7 +583,6 @@ fn leased_agent_supersedes_an_ended_session_and_loses_its_vouch_when_fenced() {
         (&json!(true), &json!("claude"))
     );
     assert!(row["judgement"].is_null() && row["ended_at_ms"].is_null());
-    assert_eq!(store.fleet_json().unwrap()[0]["state"], "WORKING");
     assert_eq!(
         store.fleet_health().unwrap()["by_state"],
         json!({"WORKING":1})
@@ -565,6 +591,7 @@ fn leased_agent_supersedes_an_ended_session_and_loses_its_vouch_when_fenced() {
         store.home_remote_agents().unwrap()[0]["vouch"],
         row["vouch"]
     );
+    assert_remote_blocked_asks_a_human(&store, &mut client);
 
     client
         .batch_execute("update spawn_node_state set lost_recorded = true")

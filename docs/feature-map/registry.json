@@ -2039,7 +2039,6 @@
         "crates/spawn-core/src/coord/error.rs",
         "crates/spawn-core/src/coord/extend.rs",
         "crates/spawn-core/src/coord/facts.rs",
-        "crates/spawn-core/src/coord/feature_proof.rs",
         "crates/spawn-core/src/coord/fission.rs",
         "crates/spawn-core/src/coord/handoff.rs",
         "crates/spawn-core/src/coord/lease.rs",

@@ -5288,13 +5288,15 @@ impl Judge {
             sink.bound.replace(Some((r.given, r.env)));
             return Ok((r.judged, r.base_check));
         }
-        let (judged, base_check) = gate::judge_seeing_base_check(
-            gate_path,
-            req.mirror,
-            req.main,
-            candidate,
-            spec.scenarios,
-            spec.scenario,
+        let (judged, base_check) = gate::judge(
+            &gate::GateRequest {
+                gate: gate_path,
+                repo: req.mirror,
+                base: req.main,
+                candidate,
+                scenarios: spec.scenarios,
+                scenario: spec.scenario,
+            },
             spec.gate_env,
             gate_wall_clock(),
             &self.host_load_env,
@@ -5458,16 +5460,19 @@ impl Judge {
             head_spec.scenario,
         )));
         gate::judge(
-            gate_path,
-            req.mirror,
-            base,
-            judged,
-            head_spec.scenarios,
-            head_spec.scenario,
+            &gate::GateRequest {
+                gate: gate_path,
+                repo: req.mirror,
+                base,
+                candidate: judged,
+                scenarios: head_spec.scenarios,
+                scenario: head_spec.scenario,
+            },
             head_spec.gate_env,
             gate_wall_clock(),
             &self.host_load_env,
         )
+        .0
     }
 
     fn record_rejection(

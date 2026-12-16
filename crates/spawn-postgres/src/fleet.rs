@@ -15,7 +15,8 @@ macro_rules! supervisor_attention_expr {
                and ot.tool_name is null
                and coalesce(sc.state, '') <> 'permission'
           then false
-          else coalesce((p.observation ->> 'attention')::boolean, false)
+          else coalesce((p.observation ->> 'attention')::boolean,
+                        s.remote_job_id is not null and s.state = 'BLOCKED', false)
      end)"
     };
 }
@@ -88,7 +89,8 @@ from (
       order by k.id desc limit 1) as delivered_task,
     coalesce(s.state, 'UNKNOWN') as state,
     case when s.remote_job_id is not null and s.state='BLOCKED'
-         then jsonb_build_object('state',s.state,'human_question',s.reason,'based_on_seq',coalesce(s.last_session_seq,0))
+         then jsonb_build_object('state',s.state,'human_question',s.reason,'based_on_seq',coalesce(s.last_session_seq,0),
+                                 'attention',true,'needs_human',1.0::float8)
          else p.observation end as judgement,
     p.observation_at_ms as judged_at_ms,
     ",

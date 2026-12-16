@@ -172,7 +172,7 @@ fn holds_pause_duplicates_cancelled_reissue_restart_steal_and_stalls() {
     store.mission_resume(m).unwrap();
     assert!(store.mission_board(50).unwrap()["missions"][0]["paused"].is_null());
 
-    // Duplicate brief in flight refused for supervisor; task_assign_again allows explicit duplicate; work stealing moves t2.
+    // Duplicate brief in flight refused for supervisor; an `again` assignment allows explicit duplicate; work stealing moves t2.
     let surl = role_url_with_passfile(&schema_url(&schema), "spawn_supervisor", None).unwrap();
     let sup = PostgresStore::connect_with_options(&surl, &ConnectOptions::default()).unwrap();
     let t1 = sup
@@ -183,7 +183,10 @@ fn holds_pause_duplicates_cancelled_reissue_restart_steal_and_stalls() {
             .is_err()
     );
     let t2 = sup
-        .task_assign_again(m, "resident", "r1", "same brief", "default", true)
+        .task_assign_as(&spawn_postgres::Assignment {
+            again: true,
+            ..spawn_postgres::Assignment::new(m, "resident", "r1", "same brief", "default")
+        })
         .unwrap();
     store.task_delivered(t1, 1).unwrap();
     let stolen = store

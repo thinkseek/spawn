@@ -449,7 +449,10 @@ mod tests {
             cell_id: "c0".into(),
             status: NodeStatus::Active,
             last_beat_ms: Some(1_000_000),
-            spec_matched: true,
+            beat_check: spawn_postgres::NodeBeatCheck {
+                spec_matched: true,
+                root_disk_misuse: false,
+            },
             beat_state: Some("idle".into()),
             ..NodeV1::default()
         }

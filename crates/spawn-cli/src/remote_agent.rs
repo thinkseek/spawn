@@ -22,7 +22,7 @@ use spawn_core::node_proto::recovery::{
 };
 use spawn_core::node_proto::spec::NodeSpec;
 use spawn_postgres::{
-    NodeStatus, NodeV1, PostgresStore, RemoteCheckpointRow, RemoteJob, RemoteJobKind,
+    NodeOutage, NodeStatus, NodeV1, PostgresStore, RemoteCheckpointRow, RemoteJob, RemoteJobKind,
     RemoteJobProgress, RemoteJobSpec,
 };
 
@@ -174,7 +174,7 @@ pub(crate) fn node_v1_to_candidate(node: &NodeV1, engine: &str) -> Option<NodeCa
         node_id,
         name: node.name.clone(),
         eligibility: NodeEligibility::from_flags(
-            matches!(node.status, NodeStatus::Active) && !node.lost_recorded,
+            node.status == NodeStatus::Active && node.outage == NodeOutage::Clear,
             node.drained,
             node.degraded,
         ),
@@ -558,7 +558,9 @@ fn origin_health_for_job(
         .find(|n| n.node_id.as_deref() == Some(origin_id))
     {
         None => HostHealth::LostOrRevoked,
-        Some(n) if !matches!(n.status, NodeStatus::Active) || n.lost_recorded || n.degraded => {
+        Some(n)
+            if n.status != NodeStatus::Active || n.outage != NodeOutage::Clear || n.degraded =>
+        {
             HostHealth::LostOrRevoked
         }
         Some(n) if n.drained => HostHealth::Drained,

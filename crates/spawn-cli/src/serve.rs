@@ -4862,7 +4862,7 @@ fn v1_node_json(
         "lost": v1_node_is_lost(node, now, lost_after_ms), "always_on": always_on,
         "host_fault_strikes": node.host_fault_strikes, "last_beat_ms": node.last_beat_ms,
         "beat_state": node.beat_state, "unready_reasons": node.unready_reasons,
-        "spec_matched": node.spec_matched, "spec_sha256": node.spec_sha256,
+        "spec_matched": node.beat_check.spec_matched, "spec_sha256": node.spec_sha256,
         "warm_bases": node.warm_bases, "power": node.power, "build_sha": node.build_sha,
         "node_version": node.node_version, "upgrade": node.upgrade,
         "rollout": crate::nodes::rollout::rollout_json(rollout.as_ref()),
@@ -4882,7 +4882,7 @@ fn v1_takes_grants(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) 
         && !node.degraded
         && node.beat_state.as_deref().is_some_and(|s| s != "draining")
         && node.unready_reasons.is_empty()
-        && node.spec_matched
+        && node.beat_check.spec_matched
 }
 
 fn merge_nodes_with_v1(

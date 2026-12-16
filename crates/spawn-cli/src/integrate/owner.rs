@@ -1293,16 +1293,19 @@ impl super::Judge {
             Err(RoomFailure::Bad(reason)) => return Err(Err(Err(reason))),
         }
         Ok(crate::gate::judge(
-            &super::pinned(&self.gate),
-            gate.mirror,
-            gate.main,
-            gate.candidate,
-            gate.scenarios,
-            None,
+            &crate::gate::GateRequest {
+                gate: &super::pinned(&self.gate),
+                repo: gate.mirror,
+                base: gate.main,
+                candidate: gate.candidate,
+                scenarios: gate.scenarios,
+                scenario: None,
+            },
             gate.gate_env,
             super::gate_wall_clock(),
             &self.host_load_env,
-        ))
+        )
+        .0)
     }
 
     fn give_modules(

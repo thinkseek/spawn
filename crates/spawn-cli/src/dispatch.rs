@@ -1163,32 +1163,42 @@ pub(crate) fn step(
     bounds: &Bounds,
     waits: deliver::Waits,
 ) -> Result<(Vec<String>, Option<i64>), String> {
-    step_with_options(
-        store, supervised, spawn, root, disk, bounds, waits, None, true,
-    )
+    let env = DispatchEnv {
+        supervised,
+        spawn,
+        root,
+        disk,
+        bounds,
+        waits,
+    };
+    step_with_options(store, &env, None, true)
 }
 
-#[expect(clippy::too_many_arguments)]
+/// The loop-stable inputs of one dispatch pass.
+pub(crate) struct DispatchEnv<'a> {
+    pub(crate) supervised: bool,
+    pub(crate) spawn: &'a str,
+    pub(crate) root: Option<&'a Path>,
+    pub(crate) disk: &'a crate::disk::Monitor,
+    pub(crate) bounds: &'a Bounds,
+    pub(crate) waits: deliver::Waits,
+}
+
 pub(crate) fn step_with_options(
     store: &Arc<PostgresStore>,
-    supervised: bool,
-    spawn: &str,
-    root: Option<&Path>,
-    disk: &crate::disk::Monitor,
-    bounds: &Bounds,
-    waits: deliver::Waits,
+    env: &DispatchEnv<'_>,
     prefetched_work: Option<Work>,
     run_main_sync: bool,
 ) -> Result<(Vec<String>, Option<i64>), String> {
-    let (mut rows, mut work) = load_with_work(store, waits, prefetched_work)?;
-    let mounts = root.map(deliver::Mounts::of_host);
+    let (mut rows, mut work) = load_with_work(store, env.waits, prefetched_work)?;
+    let mounts = env.root.map(deliver::Mounts::of_host);
     let mut lines = mounts.as_ref().map_or_else(Vec::new, |m| {
         deliver::collect_reports(store, &work, &rows, m, now_ms())
     });
     if !lines.is_empty() {
-        (rows, work) = load(store, waits)?;
+        (rows, work) = load(store, env.waits)?;
     }
-    (rows, work) = steal_first(store, waits, (rows, work), &mut lines)?;
+    (rows, work) = steal_first(store, env.waits, (rows, work), &mut lines)?;
     if let Some(m) = &mounts {
         lines.extend(deliver::materialize_contexts(
             Some(store.as_ref()),
@@ -1196,18 +1206,18 @@ pub(crate) fn step_with_options(
             m,
         ));
     }
-    lines.extend(crate::ack::answers(store, &rows, root, now_ms()));
+    lines.extend(crate::ack::answers(store, &rows, env.root, now_ms()));
     if cancel_stale_continue_nudges(store, &work, &rows, now_ms(), &mut lines) {
-        (rows, work) = load(store, waits)?;
+        (rows, work) = load(store, env.waits)?;
     }
     if run_main_sync {
         digest::sync_external_main(store, "dispatch", &mut lines);
     }
-    if root.is_some() && work.tasks.iter().any(|t| t.contract.is_some()) {
+    if env.root.is_some() && work.tasks.iter().any(|t| t.contract.is_some()) {
         let judged = crate::drift::checkpoints(store);
         lines.extend(judged.lines);
         if judged.extended {
-            (rows, work) = load(store, waits)?;
+            (rows, work) = load(store, env.waits)?;
             if let Some(m) = &mounts {
                 lines.extend(deliver::materialize_contexts(
                     Some(store.as_ref()),
@@ -1235,17 +1245,17 @@ pub(crate) fn step_with_options(
     } = read_plan_with_follow_ups(
         store,
         (rows, work),
-        |now| disk.escalations(now),
+        |now| env.disk.escalations(now),
         ReadPlanOpts {
-            bounds,
-            supervised,
-            spawn,
-            deployed: Some(&Charter::deployed(spawn)),
+            bounds: env.bounds,
+            supervised: env.supervised,
+            spawn: env.spawn,
+            deployed: Some(&Charter::deployed(env.spawn)),
             prefetched_follow_ups,
         },
     )?;
     lines.extend(read);
-    if disk.below_floor() {
+    if env.disk.below_floor() {
         let held = crate::disk::hold_new_executions(&mut plan.orders);
         if held > 0 {
             lines.push(format!(
@@ -1255,7 +1265,7 @@ pub(crate) fn step_with_options(
     }
     apply_delivered_and_reissues(store, plan.delivered, plan.reissues, &mut lines)?;
     let principal = Principal::new(DISPATCHER).se()?;
-    persist_accepted_worker_commits(store, root, &work, &mut lines);
+    persist_accepted_worker_commits(store, env.root, &work, &mut lines);
     run_orders(
         store,
         &principal,
@@ -1264,9 +1274,9 @@ pub(crate) fn step_with_options(
         plan.orders,
         &mut lines,
     )?;
-    drift::react(store, root, &rows, &drifts, &principal, &mut lines);
+    drift::react(store, env.root, &rows, &drifts, &principal, &mut lines);
     let at = now_ms();
-    if let Some(left) = disk.due_in(at)
+    if let Some(left) = env.disk.due_in(at)
         && left > 0
     {
         min_due(&mut due_ms, at.saturating_add(left));

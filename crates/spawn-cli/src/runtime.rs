@@ -6,7 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spawn_core::bridge::{Bridge, BridgeConfig, BridgeShard, LaunchEnvironment, ModelRelay};
+use spawn_core::bridge::{
+    Bridge, BridgeConfig, BridgeShard, LaunchEnvironment, LeaseRecovery, ModelRelay, TrustDialog,
+};
 use spawn_core::observe::{Observer, StateJudge};
 use spawn_core::port::{CommandQueue, EventLog, StartWorkspaceHook, TerminalHost, WorkspaceStore};
 use spawn_jev::{JevConfig, JevJudge};
@@ -47,11 +49,11 @@ impl Runtime {
 }
 
 pub(crate) fn runtime(flags: &Flags) -> Result<Runtime, String> {
-    runtime_with(flags, true)
+    runtime_with(flags, LeaseRecovery::TakeOver)
 }
 
 pub(crate) fn tick_runtime(flags: &Flags) -> Result<Runtime, String> {
-    runtime_with(flags, false)
+    runtime_with(flags, LeaseRecovery::Skip)
 }
 
 fn init_archive_mask(
@@ -94,7 +96,7 @@ fn init_archive_mask(
     Ok((archive_mask, pinned))
 }
 
-fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, String> {
+fn runtime_with(flags: &Flags, lease_recovery: LeaseRecovery) -> Result<Runtime, String> {
     crate::config::require_git()?;
     let store = Arc::new(open_store()?);
     let repo = flags
@@ -126,7 +128,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
         eprintln!("{w}");
     }
     config.model_relay = preflight.model_relay;
-    config.recover_worker_leases = recover_worker_leases;
+    config.lease_recovery = lease_recovery;
     let (archive_mask, pinned) = init_archive_mask(&root, &config)?;
     if let Some(projects) = pinned.projects {
         host = host.with_files_beneath(projects);
@@ -185,8 +187,12 @@ fn context_start_hook(
     )))
 }
 
-fn auto_trust(mode: crate::resolve::Mode) -> bool {
-    mode != crate::resolve::Mode::Off
+fn trust_dialog(mode: crate::resolve::Mode) -> TrustDialog {
+    if mode == crate::resolve::Mode::Off {
+        TrustDialog::Owner
+    } else {
+        TrustDialog::Bridge
+    }
 }
 
 fn parse_bool_opt(raw: Option<&str>) -> Option<Result<bool, &str>> {
@@ -346,7 +352,9 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
     config.shard = scaling.shard;
     config.shard_coverage_policy = scaling.shard_coverage_policy;
     let shared_cache = prepare_shared_build_caches(&env_value, workspace_root)?;
-    config.claude_sandbox = claude_sandbox_enabled(&env_value);
+    if claude_sandbox_enabled(&env_value) {
+        config.claude_view = spawn_core::bridge::ClaudeView::Sandboxed;
+    }
     let (policy, said) = bridge_engine_view(
         &env_value,
         &config.engines,
@@ -358,7 +366,7 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
     }
     config.engine_view = policy;
     config.model_relay = resolve_model_relay(env_value);
-    config.auto_trust = auto_trust(crate::resolve::Mode::from_env().0);
+    config.trust_dialog = trust_dialog(crate::resolve::Mode::from_env().0);
     config.screen_quiet = std::time::Duration::from_millis(
         env_value("SPAWN_SCREEN_QUIET_MS")
             .and_then(|t| t.parse().ok())
@@ -1413,9 +1421,9 @@ fn judge(flags: &Flags) -> Option<Arc<dyn StateJudge>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FleetTestDatabase, auto_trust, claude_config_env, engine_view, engine_view_with, engines,
+        FleetTestDatabase, TrustDialog, claude_config_env, engine_view, engine_view_with, engines,
         engines_for, gateway_sessions, path_env, resolve_claude_projects, resolve_model_relay,
-        supply_pa_env,
+        supply_pa_env, trust_dialog,
     };
     use spawn_core::bridge::LaunchEnvironment;
     use std::sync::Arc;
@@ -1452,9 +1460,9 @@ mod tests {
     fn env_isolation_and_managed_claude_bootstrap_matrix() {
         use std::os::unix::fs::PermissionsExt;
 
-        assert!(
-            auto_trust(crate::resolve::Mode::parse(None).unwrap())
-                && !auto_trust(crate::resolve::Mode::parse(Some("off")).unwrap())
+        assert_eq!(
+            [None, Some("off")].map(|m| trust_dialog(crate::resolve::Mode::parse(m).unwrap())),
+            [TrustDialog::Bridge, TrustDialog::Owner]
         );
         assert_eq!(
             gateway_sessions(&env(&[(
@@ -1859,7 +1867,7 @@ mod tests {
             Arc::new(spawn_core::time::SystemClock),
         ));
         let mut cfg = spawn_core::bridge::BridgeConfig::new(WORKER);
-        cfg.recover_worker_leases = true;
+        cfg.lease_recovery = super::LeaseRecovery::TakeOver;
         let mut rt = super::Runtime::recovered(
             spawn_core::bridge::Bridge::new(shared.clone(), store.clone(), mem.clone(), mem, cfg),
             spawn_core::observe::Observer::new(shared),

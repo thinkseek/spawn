@@ -1,5 +1,7 @@
 //! Reading the tail of a Claude Code pane.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// Lines kept from the bottom of the pane.
@@ -77,31 +79,33 @@ impl ScreenReading {
     }
 }
 
-pub(crate) fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
+pub(crate) enum AnsiEvent<'a> {
+    Sgr(&'a str),
+    Char(char),
+}
+
+/// Walk `raw`, reporting its characters and SGR parameters; other escapes are dropped.
+pub(crate) fn scan_ansi<'a>(raw: &'a str, mut on_event: impl FnMut(AnsiEvent<'a>)) {
+    let mut chars = raw.char_indices().peekable();
+    while let Some((_, character)) = chars.next() {
         if character != '\u{1b}' {
-            out.push(character);
+            on_event(AnsiEvent::Char(character));
             continue;
         }
-        match chars.peek().copied() {
+        match chars.peek().map(|&(_, next)| next) {
             Some('[') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        break;
-                    }
+                let start = chars.next().map_or(raw.len(), |(at, _)| at + 1);
+                let end = chars.find(|&(_, next)| ('\u{40}'..='\u{7e}').contains(&next));
+                if let Some((end, 'm')) = end {
+                    on_event(AnsiEvent::Sgr(&raw[start..end]));
                 }
             }
             Some(']') => {
                 chars.next();
-                while let Some(next) = chars.next() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
+                while let Some((_, next)) = chars.next() {
+                    if next == '\u{7}'
+                        || (next == '\u{1b}' && chars.next_if(|&(_, n)| n == '\\').is_some())
+                    {
                         break;
                     }
                 }
@@ -109,17 +113,10 @@ pub(crate) fn strip_ansi(text: &str) -> String {
             Some(ch) if ('\u{20}'..='\u{2f}').contains(&ch) => {
                 chars.next();
                 while chars
-                    .peek()
-                    .is_some_and(|next| ('\u{20}'..='\u{2f}').contains(next))
-                {
-                    chars.next();
-                }
-                if chars
-                    .peek()
-                    .is_some_and(|next| ('\u{30}'..='\u{7e}').contains(next))
-                {
-                    chars.next();
-                }
+                    .next_if(|&(_, n)| ('\u{20}'..='\u{2f}').contains(&n))
+                    .is_some()
+                {}
+                chars.next_if(|&(_, n)| ('\u{30}'..='\u{7e}').contains(&n));
             }
             Some(ch) if ('\u{30}'..='\u{7e}').contains(&ch) => {
                 chars.next();
@@ -127,7 +124,44 @@ pub(crate) fn strip_ansi(text: &str) -> String {
             _ => {}
         }
     }
-    out
+}
+
+/// `text` without escape sequences; borrowed when it holds none.
+pub(crate) fn strip_ansi(text: &str) -> Cow<'_, str> {
+    if !text.contains('\u{1b}') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    scan_ansi(text, |event| {
+        if let AnsiEvent::Char(character) = event {
+            out.push(character);
+        }
+    });
+    Cow::Owned(out)
+}
+
+/// The last [`TAIL_LINES`] stripped rows `keep` accepts, ending at the last non-blank one.
+fn tail_window(pane: &str, keep: impl Fn(&str) -> bool) -> Vec<Cow<'_, str>> {
+    let mut tail: Vec<Cow<'_, str>> = pane
+        .lines()
+        .rev()
+        .map(strip_ansi)
+        .filter(|line| keep(line))
+        .skip_while(|line| line.trim().is_empty())
+        .take(TAIL_LINES)
+        .collect();
+    tail.reverse();
+    tail
+}
+
+/// The non-blank rows of [`tail_window`], right-trimmed.
+pub(crate) fn tail_lines(pane: &str, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    tail_window(pane, keep)
+        .iter()
+        .map(|line| line.trim_end())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn is_rule(line: &str) -> bool {
@@ -279,7 +313,7 @@ const NATIVE_TRUST_DOWN_KEYS: [&str; 2] = ["Down", "Enter"];
 const NATIVE_TRUST_UP_KEYS: [&str; 2] = ["Up", "Enter"];
 const NATIVE_TRUST_ENTER_KEYS: [&str; 1] = ["Enter"];
 
-fn is_legacy_trust_dialog(lines: &[String]) -> bool {
+fn is_legacy_trust_dialog(lines: &[&str]) -> bool {
     lines.len() >= TRUST_FOOTER.len() && lines[lines.len() - TRUST_FOOTER.len()..] == TRUST_FOOTER
 }
 
@@ -386,16 +420,18 @@ fn native_claude_startup_dialog(tail: &[&str]) -> Option<(usize, &'static [&'sta
 /// Keys that accept Claude Code's startup workspace trust dialog or one-time
 /// startup announcement modal (legacy screen-reader or native TUI), if shown.
 pub fn claude_trust_answer(pane: &str) -> Option<&'static [&'static str]> {
-    let lines: Vec<String> = pane
+    let mut lines: Vec<String> = pane
         .lines()
+        .rev()
         .map(|line| strip_ansi(line).trim().to_string())
         .filter(|line| !line.is_empty())
+        .take(TAIL_LINES)
         .collect();
-    if is_legacy_trust_dialog(&lines) {
+    lines.reverse();
+    let tail: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if is_legacy_trust_dialog(&tail) {
         return Some(&TRUST_KEYS);
     }
-    let start = lines.len().saturating_sub(TAIL_LINES);
-    let tail: Vec<&str> = lines[start..].iter().map(String::as_str).collect();
     native_claude_startup_dialog(&tail).map(|(_, keys)| keys)
 }
 
@@ -423,38 +459,32 @@ fn choice_footer_line(line: &str) -> bool {
         && (after.is_empty() || after.contains(CHOICE_CANCEL_HINT))
 }
 
-fn choice_footer<'a>(lines: &[&'a str]) -> Option<&'a str> {
-    let mut rows = lines.iter().rev().filter(|line| !line.trim().is_empty());
+fn choice_footer<S: AsRef<str>>(rows_up: impl Iterator<Item = S>) -> Option<S> {
+    let mut rows = rows_up.filter(|line| !line.as_ref().trim().is_empty());
     let last = rows.next()?;
-    if choice_footer_line(last) {
+    if choice_footer_line(last.as_ref()) {
         return Some(last);
     }
     let above = rows.next()?;
-    let hint = last.trim();
-    (hint.contains(CHOICE_CANCEL_HINT) && hint.len() <= 80 && choice_footer_line(above))
-        .then_some(*above)
+    let hint = last.as_ref().trim();
+    (hint.contains(CHOICE_CANCEL_HINT) && hint.len() <= 80 && choice_footer_line(above.as_ref()))
+        .then_some(above)
 }
 
 /// Whether the pane ends with the choice footer of a question or a
 pub fn is_choice_footer(pane: &str) -> bool {
-    let stripped: Vec<String> = pane.lines().map(strip_ansi).collect();
-    let lines: Vec<&str> = stripped.iter().map(String::as_str).collect();
-    choice_footer(&lines).is_some()
+    choice_footer(pane.lines().rev().map(strip_ansi)).is_some()
 }
 
 /// Parse the pane tail.
 pub fn read_claude_screen(pane: &str) -> ScreenReading {
-    let mut stripped: Vec<String> = pane.lines().map(strip_ansi).collect();
-    while stripped.last().is_some_and(|line| line.trim().is_empty()) {
-        stripped.pop();
-    }
-    let start = stripped.len().saturating_sub(TAIL_LINES);
-    let tail: Vec<&str> = stripped[start..].iter().map(String::as_str).collect();
+    let stripped = tail_window(pane, |_| true);
+    let tail: Vec<&str> = stripped.iter().map(AsRef::as_ref).collect();
     if tail.is_empty() {
         return ScreenReading::unknown();
     }
 
-    if let Some(footer) = choice_footer(&tail) {
+    if let Some(footer) = choice_footer(tail.iter().rev().copied()) {
         return ScreenReading::new(ScreenState::Permission, footer);
     }
 
@@ -505,20 +535,7 @@ const AGY_TRUST: [&str; 3] = [
 
 pub(crate) const AGY_TRUST_KEYS: [&str; 1] = ["Enter"];
 
-fn tail_lines(pane: &str) -> Vec<String> {
-    let lines: Vec<String> = pane
-        .lines()
-        .map(|line| strip_ansi(line).trim_end().to_string())
-        .collect();
-    let end = lines
-        .iter()
-        .rposition(|line| !line.trim().is_empty())
-        .map_or(0, |at| at + 1);
-    let start = end.saturating_sub(TAIL_LINES);
-    lines[start..end].to_vec()
-}
-
-fn holds_email(line: &str) -> bool {
+pub(crate) fn holds_email(line: &str) -> bool {
     line.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | ',' | ';'))
         .any(|word| {
             let Some((user, host)) = word.split_once('@') else {
@@ -554,22 +571,23 @@ const AGY_UNKNOWN_MODEL: &str = "is not recognized as a known model";
 
 /// agy's unknown-model warning line (`AGY_UNKNOWN_MODEL`), trimmed and
 pub fn agy_unknown_model(pane: &str) -> Option<String> {
-    drop_agy_account_lines(pane)
-        .lines()
+    pane.lines()
         .map(strip_ansi)
+        .filter(|line| !holds_email(line))
         .find(|line| line.to_lowercase().contains(AGY_UNKNOWN_MODEL))
         .map(|line| line.trim().chars().take(200).collect())
 }
 
 /// Whether the pane shows agy's workspace trust dialog: its question, its
 pub fn is_agy_trust_dialog(pane: &str) -> bool {
-    let lines: Vec<String> = tail_lines(pane)
-        .into_iter()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let bottom = &lines[lines.len().saturating_sub(8)..];
-    let text = bottom.join("\n").to_lowercase();
-    AGY_TRUST.iter().all(|part| text.contains(part)) && agy_prompt_box(&lines).is_none()
+    agy_trust_shown(&tail_lines(pane, |_| true))
+}
+
+fn agy_trust_shown(lines: &[String]) -> bool {
+    let text = lines[lines.len().saturating_sub(8)..]
+        .join("\n")
+        .to_lowercase();
+    AGY_TRUST.iter().all(|part| text.contains(part)) && agy_prompt_box(lines).is_none()
 }
 
 fn agy_prompt(line: &str) -> Option<&str> {
@@ -678,11 +696,7 @@ fn agy_spinner(line: &str) -> bool {
 
 /// Parse the tail of an Antigravity CLI (`agy`) pane. Only agy's own UI at
 pub fn read_agy_screen(pane: &str) -> ScreenReading {
-    let pane = drop_agy_account_lines(pane);
-    let lines: Vec<String> = tail_lines(&pane)
-        .into_iter()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
+    let lines = tail_lines(pane, |line| !holds_email(line));
     let Some(last) = lines.last() else {
         return ScreenReading::unknown();
     };
@@ -697,7 +711,7 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
             .unwrap_or(last);
         return ScreenReading::new(ScreenState::Permission, row);
     }
-    if is_agy_trust_dialog(&pane) {
+    if agy_trust_shown(&lines) {
         return ScreenReading::unknown();
     }
     let Some((at, lower)) = agy_prompt_span(&lines) else {

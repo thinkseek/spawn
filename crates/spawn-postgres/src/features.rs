@@ -213,21 +213,19 @@ impl PostgresStore {
         self.feature_attestation_upsert_for_signer(mission, commit, "", statement, signature)
     }
 
-    /// Store `mission`'s feature-map snapshot at `head` (`FEATURE_MAP_UPSERT`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn feature_map_upsert(
-        &self,
-        mission: i64,
-        head: &str,
-        path: &str,
-        registry: Option<&str>,
-        counts: &Value,
-        clean: bool,
-        backlog: Option<&Value>,
-    ) -> Result<u64, StoreError> {
+    /// Store one mission's feature-map snapshot (`FEATURE_MAP_UPSERT`).
+    pub fn feature_map_upsert(&self, map: &crate::FeatureMapUpsert<'_>) -> Result<u64, StoreError> {
         self.execute(
             FEATURE_MAP_UPSERT,
-            &[&mission, &head, &path, &registry, counts, &clean, &backlog],
+            &[
+                &map.mission,
+                &map.head,
+                &map.path,
+                &map.registry,
+                map.counts,
+                &map.clean,
+                &map.backlog,
+            ],
         )
     }
 }

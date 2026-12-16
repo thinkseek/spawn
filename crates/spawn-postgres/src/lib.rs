@@ -184,7 +184,7 @@ pub use checkpoints::{
 };
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
-pub use coord_assign::{Assignment, Contracted};
+pub use coord_assign::{Assignment, Contracted, ObjectiveAssignment};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{
     AgentHandoffs, BundleSource, BundleTotals, ContextRecord, HeldContract, TaskAcceptanceEvidence,
@@ -231,14 +231,14 @@ pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateTmpfsSample, HeldReturn,
     MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction,
-    NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy, NodeGateToolchain,
+    NodeBeatCheck, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy, NodeGateToolchain,
     NodeGateToolchainAsset, NodeGateToolchainBackoff, NodeGateToolchainBeat,
-    NodeGateToolchainReason, NodeGateToolchainState, NodeRelease, NodeReturn, NodeStatus,
-    NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
-    RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
-    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, RemotePlacementTask,
-    RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState, ReturnWriter,
-    SweepOutcome,
+    NodeGateToolchainReason, NodeGateToolchainState, NodeOutage, NodeRelease, NodeReturn,
+    NodeStatus, NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication,
+    RemoteAgentCompleted, RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob,
+    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState,
+    RemotePlacementTask, RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState,
+    ReturnWriter, SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
@@ -459,6 +459,26 @@ pub struct ConnectOptions {
     pub passfile: Option<std::path::PathBuf>,
     /// Optional per-session `statement_timeout` (with 5 s connect timeout).
     pub statement_timeout: Option<std::time::Duration>,
+}
+
+/// One mission's feature-map snapshot stored in `mission_feature_maps`
+/// (kept here, beside [`PostgresStore`], so its sync callers depend only on the store).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureMapUpsert<'a> {
+    /// Owning mission id.
+    pub mission: i64,
+    /// Source head the snapshot was taken at.
+    pub head: &'a str,
+    /// Registry path inside the source.
+    pub path: &'a str,
+    /// Registry text, if present at `head`.
+    pub registry: Option<&'a str>,
+    /// Coverage counts.
+    pub counts: &'a serde_json::Value,
+    /// Whether the map is clean (resets sync attempts).
+    pub clean: bool,
+    /// Backlog snapshot, if the mission has one.
+    pub backlog: Option<&'a serde_json::Value>,
 }
 
 /// PostgreSQL store.

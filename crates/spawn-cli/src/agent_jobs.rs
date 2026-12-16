@@ -15,7 +15,7 @@ use spawn_core::node_proto::grant::{
 };
 use spawn_core::node_proto::result::{
     AUTH_FAILURE, AUTH_REVOKED, AgentReturn, PANE_KILLED, QUOTA_EXHAUSTED, RATE_LIMITED,
-    ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, WrapperErrorKind,
+    ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, Termination, WrapperErrorKind,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
@@ -1087,7 +1087,7 @@ fn empty_exit_cause(
     dir: &Path,
 ) -> Option<EmptyExitCause> {
     if meta.exit_code != Some(0)
-        || meta.timed_out
+        || meta.termination == Termination::TimedOut
         || meta.signal.is_some()
         || returned.head != returned.base
     {

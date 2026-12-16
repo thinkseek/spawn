@@ -129,20 +129,12 @@ pub(super) fn declared_prefixed_units(
         .collect()
 }
 
-pub(super) fn entry_file_set(units: &[Unit]) -> BTreeSet<&str> {
-    units
-        .iter()
-        .flat_map(|u| u.entry_files.iter().map(String::as_str))
-        .collect()
-}
-
 pub(super) fn file_infos(
     sources: &BTreeMap<String, String>,
     is_source: impl Fn(&str) -> bool,
     is_test: impl Fn(&str) -> bool,
     language: impl Fn(&str) -> Language,
     unit_of: impl Fn(&str) -> Option<String>,
-    is_entry: impl Fn(&str) -> bool,
     parsed: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, FileInfo> {
     sources
@@ -159,8 +151,6 @@ pub(super) fn file_infos(
                     } else {
                         FileClass::Source
                     },
-                    is_entry: is_entry(path),
-                    in_module_tree: false,
                     parsed: parsed(path),
                 },
             )
