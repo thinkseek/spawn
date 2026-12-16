@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { AlertTriangle } from "lucide-react";
 
-import { fetchGlobalAgents, peekGlobalAgents, postGlobalAgentAction } from "../../agentRuntimeApi";
+import { postGlobalAgentAction } from "../../agentRuntimeApi";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents";
 import type { DiscoveredTerminal } from "../../agent-runtime/types";
 import { browserStorage } from "../../browserStorage";
 import { formatMemBytes, type HardwareNode } from "../../hardware";

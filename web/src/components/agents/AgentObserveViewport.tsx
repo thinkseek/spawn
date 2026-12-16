@@ -11,7 +11,8 @@ import {
   type AttachSizeMessage,
   type AttachWebSocketLike,
 } from "../../agentAttach.ts";
-import { peekGlobalAgents, postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
+import { postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
+import { peekGlobalAgents } from "../../globalAgents.ts";
 import { copyText } from "../../clipboard.ts";
 import { getServeToken } from "../../api.ts";
 import { useLatestRef } from "../../hooks/useCommon.ts";

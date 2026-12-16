@@ -25,7 +25,7 @@ mkdir -p "$out" "$tmp/base.bodies" "$tmp/cand.bodies"
 if [[ ${ROUTES_FILE:-} ]]; then
     cp "$ROUTES_FILE" "$tmp/routes"
 else
-    printf 'GET /api/%s\n' home fleet agents missions scorecard cost alerts features \
+    printf 'GET /api/%s\n' home fleet agents missions scorecard cost core-lines features \
         features/truth automations subscriptions nodes attention health > "$tmp/routes"
 fi
 
@@ -53,101 +53,53 @@ SQL
 canonicalize_json() {
     local route=${1%%\?*} body=$2
     jq -cS --arg route "$route" '
-        walk(if type == "object" then
-            del(.generated_at_ms, .server_build_head, .generated_at, .captured_at_ms,
-                .uptime_ms, .now_ms)
-        else . end)
+        def obj(f): if type == "object" then f else . end;
+        def each(f): if type == "array" then map(obj(f)) else . end;
+        def at($key; $kind; f): if (.[$key] | type) == $kind then .[$key] |= f else . end;
+        def field($key; f): at($key; "object"; f);
+        def items($key; f): at($key; "array"; each(f));
+        walk(obj(del(.generated_at_ms, .server_build_head, .generated_at, .captured_at_ms,
+            .uptime_ms, .now_ms)))
         | if $route == "/api/home" and type == "object" then
-            (if (.cluster | type) == "object" and (.cluster.nodes | type) == "array" then
-                .cluster.nodes |= map(if type == "object" and .kind == "control_plane" then del(.last_seen_ms) else . end)
-            else . end)
-            | (if (.freshness | type) == "object" and (.freshness.groups | type) == "array" then
-                .freshness.groups |= map(if type == "object" then del(.age_ms, .as_of_ms, .stale_since_ms, .refresh_ms) else . end)
-            else . end)
-            | (if (.system_status | type) == "object" then
-                (if (.system_status.host_resources | type) == "object" then
-                    (if (.system_status.host_resources.memory | type) == "object" then
-                        .system_status.host_resources.memory |= del(.available_bytes)
-                    else . end)
-                    | (if (.system_status.host_resources.disk | type) == "object" then
-                        .system_status.host_resources.disk |= del(.available_bytes)
-                    else . end)
-                else . end)
-                | (if (.system_status.reasons | type) == "array" then
-                    .system_status.reasons |= map(
-                        if type == "object" and (.kind == "low_disk" or .kind == "disk_full") then del(.free_bytes)
-                        elif type == "object" and .kind == "low_memory" then del(.available_bytes)
-                        else . end
-                    )
-                else . end)
-            else . end)
+            field("cluster"; items("nodes"; if .kind == "control_plane" then del(.last_seen_ms) else . end))
+            | field("freshness"; items("groups"; del(.age_ms, .as_of_ms, .stale_since_ms, .refresh_ms)))
+            | field("system_status";
+                field("host_resources";
+                    field("memory"; del(.available_bytes)) | field("disk"; del(.available_bytes)))
+                | items("reasons";
+                    if (.kind == "low_disk" or .kind == "disk_full") then del(.free_bytes)
+                    elif .kind == "low_memory" then del(.available_bytes) else . end))
         elif $route == "/api/fleet" and type == "object" then
-            (if (.agents | type) == "array" then
-                .agents |= map(if type == "object" and (.activity | type) == "object" and (.activity.jobs | type) == "array" then
-                    .activity.jobs |= map(if type == "object" then del(.age_ms) else . end)
-                else . end)
-            else . end)
-            | (if (.health | type) == "object" then
-                (if (.health.memory | type) == "object" then
-                    .health.memory |= del(.available_bytes)
-                else . end)
-                | (if (.health.disk | type) == "array" then
-                    .health.disk |= map(if type == "object" then del(.free_bytes) else . end)
-                else . end)
-                | (if (.health.storage | type) == "object" then
-                    .health.storage |= (
-                        del(.read_at_ms)
-                        | (if (.database | type) == "object" then
-                            .database |= del(.bytes)
-                        else . end)
-                        | (if (.disks | type) == "array" then
-                            .disks |= map(if type == "object" then
-                                del(.avail_bytes, .used_bytes, .used_pct, .inodes_free, .inodes_used, .inodes_used_pct)
-                            else . end)
-                        else . end)
-                        | (if (.ram | type) == "object" then
-                            .ram |= del(.avail_bytes, .used_bytes, .free_bytes, .ephemeral_ram_budget_bytes)
-                        else . end)
-                        | (if (.placement | type) == "array" then
-                            .placement |= map(if type == "object" then
-                                del(.ephemeral_ram_budget_bytes, .recommended_avail_bytes, .root_avail_bytes)
-                            else . end)
-                        else . end)
-                    )
-                else . end)
-            else . end)
+            items("agents"; field("activity"; items("jobs"; del(.age_ms))))
+            | field("health";
+                field("memory"; del(.available_bytes))
+                | items("disk"; del(.free_bytes))
+                | field("storage";
+                    del(.read_at_ms)
+                    | field("database"; del(.bytes))
+                    | items("disks"; del(.avail_bytes, .used_bytes, .used_pct,
+                        .inodes_free, .inodes_used, .inodes_used_pct))
+                    | field("ram"; del(.avail_bytes, .used_bytes, .free_bytes,
+                        .ephemeral_ram_budget_bytes))
+                    | items("placement"; del(.ephemeral_ram_budget_bytes,
+                        .recommended_avail_bytes, .root_avail_bytes))))
         elif $route == "/api/agents" and type == "object" then
-            (if (.agents | type) == "array" then
-                .agents |= map(if type == "object" and (.telemetry | type) == "object" then
-                    .telemetry |= del(.process_count, .child_count, .total_rss_kib,
-                        .active_command, .session_bytes, .session_mtime_ms)
-                else . end)
-            else . end)
+            items("agents"; field("telemetry"; del(.process_count, .child_count, .total_rss_kib,
+                .active_command, .session_bytes, .session_mtime_ms)))
         elif $route == "/api/attention" and type == "object" then
-            (if (.on_own_jobs | type) == "array" then
-                .on_own_jobs |= map(if type == "object" and (.jobs | type) == "array" then
-                    .jobs |= map(if type == "object" then del(.age_ms) else . end)
-                else . end)
-            else . end)
+            items("on_own_jobs"; items("jobs"; del(.age_ms)))
         elif $route == "/api/cost" and type == "object" then
             del(.since_ms, .until_ms)
-            | (if (.previous | type) == "object" then .previous |= del(.since_ms, .until_ms) else . end)
-            | (if (.trend | type) == "array" then
-                .trend |= map(if type == "object" then del(.since_ms) else . end)
-            else . end)
-            | (if (.reconciliation | type) == "object" and (.reconciliation.watermark | type) == "object" then
-                .reconciliation.watermark |= del(.as_of_ms)
-            else . end)
-        elif ($route == "/api/scorecard" or $route == "/api/scorecard/fleet" or $route == "/api/interventions") and type == "object" then
+            | field("previous"; del(.since_ms, .until_ms))
+            | items("trend"; del(.since_ms))
+            | field("reconciliation"; field("watermark"; del(.as_of_ms)))
+        elif ($route == "/api/scorecard" or $route == "/api/scorecard/fleet"
+            or $route == "/api/interventions") and type == "object" then
             del(.since_ms, .until_ms, .previous_since_ms)
         elif $route == "/api/core-lines" and type == "object" then
-            (if (.freshness | type) == "object" and (.freshness.groups | type) == "array" then
-                .freshness.groups |= map(if type == "object" then del(.age_ms, .as_of_ms, .stale_since_ms, .refresh_ms) else . end)
-            else . end)
+            field("freshness"; items("groups"; del(.age_ms, .as_of_ms, .stale_since_ms, .refresh_ms)))
         elif $route == "/api/subscriptions" and type == "object" then
-            (if (.keep | type) == "object" then
-                .keep |= del(.clock_skew_ms)
-            else . end)
+            field("keep"; del(.clock_skew_ms))
         else . end
     ' "$body"
 }

@@ -1,3 +1,4 @@
+import { apiError, apiHeaders, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
 import { FEATURE_KINDS, RELATION_KINDS, type FeatureKind, type RelationKind } from "./features.ts";
 import {
   isRecord,
@@ -211,6 +212,51 @@ export async function parseCoverageHttpResponse(
   return parseFeatureCoverageResponse(payload);
 }
 
+export const fetchCoverageProjects = (signal: AbortSignal): Promise<CoverageProject[]> =>
+  readApi("/api/features/coverage/projects", signal, normalizeCoverageProjects);
+export const fetchFeatureCoverage = (
+  signal: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> =>
+  readApi(coverageUrl("/api/features/coverage", mission), signal, parseFeatureCoverageResponse);
+export const fetchFeatureTruth = (
+  signal: AbortSignal,
+  mission: number | null = null,
+  project: string | null = null,
+): Promise<FeatureTruthResponse> =>
+  readApi(truthUrl({ mission, project }), signal, parseFeatureTruthResponse);
+export const peekFeatureTruth = (mission: number | null): FeatureTruthResponse | null =>
+  peekApi(truthUrl({ mission }), parseFeatureTruthResponse);
+
+async function postCoverage(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> {
+  const response = await sameOriginFetch(coverageUrl(path, mission), {
+    method: "POST",
+    signal,
+    cache: "no-store",
+    headers: { ...apiHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  reportUnauthorizedStatus(response.status);
+  return parseCoverageHttpResponse(response, (status, detail) => apiError(status, detail, "write"));
+}
+
+export const runWildFileScan = (
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> => postCoverage("/api/features/scan", {}, signal, mission);
+export const associateWildFile = (
+  path: string,
+  features: string[],
+  signal?: AbortSignal,
+  mission: number | null = null,
+): Promise<FeatureCoverageResponse> =>
+  postCoverage("/api/features/associate", { path, features }, signal, mission);
+
 export const initialWildFileSelection = (_finding?: WildFileFinding): string[] => [];
 export const toggleWildFileSelection = (selected: readonly string[], featureId: string): string[] =>
   selected.includes(featureId) ? selected.filter((i) => i !== featureId) : [...selected, featureId];
@@ -270,12 +316,6 @@ export const fileAssociatedFeatures = (r: ScanReport, path: string): string[] =>
   r.bidirectional_index.file_to_features[path] ?? [];
 export const featureAssociatedFiles = (r: ScanReport, featureId: string): string[] =>
   r.bidirectional_index.feature_to_files[featureId] ?? [];
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
 
 export const coverageUrl = (path: string, mission: number | null): string =>
   mission === null ? path : `${path}?mission=${encodeURIComponent(String(mission))}`;

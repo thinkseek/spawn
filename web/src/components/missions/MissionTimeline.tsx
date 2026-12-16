@@ -184,11 +184,8 @@ export function MissionTimeline(p: {
   const all = useMemo(() => deriveMissionTimeline(missions, Date.now()), [missions]);
   const live = isLive(all);
   const now = useNowWhile(live);
-  const clock = Math.max(now, useNow(60_000));
-  const timeline = useMemo(
-    () => (all.openCount > 0 ? deriveMissionTimeline(missions, now) : all),
-    [all, missions, now],
-  );
+  const clock = useNow(60_000);
+  const timeline = all;
 
   const [stateFilter, pickState] = useState<StateFilter>("all");
   const [folds, setFolds] = useState<ReadonlyMap<string, boolean>>(() => new Map());
@@ -293,10 +290,10 @@ export function MissionTimeline(p: {
     let end = -Infinity;
     for (const b of bars) {
       start = Math.min(start, b.start);
-      end = Math.max(end, b.end ?? now);
+      end = Math.max(end, b.end ?? timeline.end);
     }
     return { bars, start, end };
-  }, [lanes, timeline, now]);
+  }, [lanes, timeline]);
 
   const [folding, setFolding] = useStoredChoice("spawn.missions.fold", ["on", "off"] as const, "on");
   const fold = useMemo(
@@ -394,7 +391,7 @@ export function MissionTimeline(p: {
 
   const selected = rows.list.find((r) => r.key === selectedKey) ?? null;
   const selectedRow = selected?.kind === "task" ? selected : null;
-  const zoomToBar = (bar: TaskBar) => view.zoomTo(fold.fold(bar.start), fold.fold(bar.end ?? now));
+  const zoomToBar = (bar: TaskBar) => view.zoomTo(fold.fold(bar.start), fold.fold(bar.end ?? clock));
   const toggleFold = (key: string, wasFolded: boolean) => setFolds((cur) => new Map(cur).set(key, !wasFolded));
   const toggleEarlier = (key: string) => setEarlierShown((cur) => toggleSet(cur, key));
   const choose = (row: Row) => {
@@ -668,7 +665,7 @@ export function MissionTimeline(p: {
                   key="task"
                   bar={selectedRow.bar}
                   lane={selectedRow.lane}
-                  now={now}
+                  now={clock}
                   guards={selectedRow.lane.mission.id !== null ? (guards.get(selectedRow.lane.mission.id) ?? null) : null}
                   reduceMotion={reduceMotion}
                   readOnly={readOnly}
@@ -690,7 +687,7 @@ export function MissionTimeline(p: {
             title={hoveredRow.title ?? taskTitle(hoveredRow.bar.task, { missionName: hoveredRow.lane.name })}
             verdict={hover.verdict}
             time={hover.time}
-            now={now}
+            now={clock}
           />
         </FloatingTip>
       )}

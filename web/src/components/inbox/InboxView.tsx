@@ -22,20 +22,16 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import {
-  fetchSessionTail,
-  postApprovalAct,
-  postResume,
-  type SessionDetail,
-} from "../../api";
+import { postApprovalAct, postResume } from "../../api";
+import { useSessionContextPoll } from "../../sessionContext";
 import { actVerdict, kindText, probeWritable, textActBody, type ApprovalKind } from "../../approvals";
 import { matchAgentTerminal } from "../../agentRoster";
-import { peekGlobalAgents } from "../../agentRuntimeApi";
+import { peekGlobalAgents } from "../../globalAgents";
 import * as agentStatus from "../../agentStatus";
 import { chainFromAlertAction } from "../../causalTrace";
 import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
-import type { CommandRecord, Fleet, FleetAgent, JudgementRecord } from "../../fleet";
+import type { Fleet, FleetAgent } from "../../fleet";
 import { relativeTime } from "../../format";
 import { localizeHaltReason, requestReplyFocus, taskLabelText } from "../../home";
 import {
@@ -508,26 +504,12 @@ function SessionLiveContext(p: {
   const [screenMode, setScreenMode] = useState<"live" | "judged">("live");
 
   const pane = useStorePoll(
-    `inbox:pane:${sessionId}`,
+    `session:pane:${sessionId}`,
     (s) => fleetApi.fetchAgentPane(sessionId, s),
     5_000,
-    { checked: true },
+    { checked: true, live: ["fleet", "overview"] },
   );
-  const judgements = useStorePoll<JudgementRecord[]>(
-    `inbox:judgements:${sessionId}`,
-    (s) => fleetApi.fetchJudgements(sessionId, s),
-    8_000,
-  );
-  const tail = useStorePoll<SessionDetail>(
-    `inbox:tail:${sessionId}`,
-    (s) => fetchSessionTail(sessionId, 80, s),
-    8_000,
-  );
-  const commands = useStorePoll<CommandRecord[]>(
-    `inbox:commands:${sessionId}`,
-    (s) => fleetApi.fetchCommands(sessionId, s),
-    8_000,
-  );
+  const { judgements, tail, commands } = useSessionContextPoll(sessionId);
 
   const latestJudgement = fleetAgent?.judgement ?? judgements.data?.[0]?.observation ?? null;
   const liveText = pane.data?.live && pane.data.text.trim().length > 0 ? pane.data.text.trimEnd() : null;
@@ -820,7 +802,11 @@ export function InboxView(p: InboxViewProps) {
 
   useEffect(() => {
     const listed = new Set(items.map((i) => i.key));
-    setAnswered((m) => new Map([...m].filter(([k]) => listed.has(k))));
+    setAnswered((current) => {
+      if (current.size === 0) return current;
+      const next = new Map([...current].filter(([key]) => listed.has(key)));
+      return next.size === current.size ? current : next;
+    });
   }, [items]);
 
   useEffect(() => {

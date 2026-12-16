@@ -1,6 +1,6 @@
 // Standalone local-first reactive resource store (zero imports outside framework/).
 // Provides ref-counted URL/loader registry, bounded LRU, visibility/SSE-aware polling,
-// optimistic overlays with server reconciliation, and sign-out suspension epochs.
+// URL-scoped subscriptions, and sign-out suspension epochs.
 
 export interface ResourceReadOptions {
   readonly signal: AbortSignal;
@@ -18,12 +18,10 @@ export type FreshSignalMarker = (signal: AbortSignal) => AbortSignal;
 export type TopicResolver<TSignal, TTopic extends string = string> = (
   signal: TSignal,
 ) => readonly TTopic[];
-export type StoreFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 const abortError = (): DOMException => new DOMException("The operation was aborted.", "AbortError");
 
 export const DEFAULT_POLL_INTERVAL_MS = 2_000;
-export const DEFAULT_LIVE_INTERVAL_MS = DEFAULT_POLL_INTERVAL_MS * 4;
 export const DEFAULT_HIDDEN_INTERVAL_MS = 60_000;
 export const LIVE_STRETCH = 4;
 export const CHECKED_AT_INTERVAL_MS = 30_000;
@@ -100,12 +98,10 @@ export type ResourceStatus = "idle" | "loading" | "ready" | "error";
 export interface ResourceSnapshot<T> {
   readonly url: string;
   readonly data: T | null;
-  readonly serverData: T | null;
   readonly status: ResourceStatus;
   readonly error: Error | null;
   readonly etag: string | null;
   readonly updatedAt: number | null;
-  readonly optimistic: boolean;
   readonly revision: number;
 }
 
@@ -165,14 +161,6 @@ export interface ResourceStoreDeps<TSignal = unknown, TTopic extends string = st
   minInvalidationGapMs?: number;
 }
 
-interface MutationRecord {
-  readonly token: number;
-  readonly id: string;
-  readonly url: string;
-  readonly apply: (data: unknown) => unknown;
-  readonly createdAt: number;
-}
-
 type ReadOutcome<T> =
   | { kind: "ok"; data: T | null }
   | { kind: "disposed" }
@@ -203,7 +191,6 @@ interface Entry<TTopic extends string = string> {
   updatedAt: number | null;
   status: ResourceStatus;
   error: Error | null;
-  mutations: MutationRecord[];
   revision: number;
   snapshot: ResourceSnapshot<unknown>;
   pollTimer: unknown;
@@ -224,12 +211,10 @@ const isAbortError = (e: unknown): boolean =>
 export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private readonly entries = new Map<string, Entry<TTopic>>();
   private readonly topicIndex = new Map<TTopic, Set<string>>();
-  private readonly mutationsById = new Map<
-    string,
-    { entry: Entry<TTopic>; mutation: MutationRecord }
-  >();
   private readonly missingSnapshots = new Map<string, ResourceSnapshot<unknown>>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly legacyListeners = new Set<() => void>();
+  private readonly resetListeners = new Set<() => void>();
   private readonly reader: ResourceReader | null;
   private readonly markFreshMarker: FreshSignalMarker;
   private readonly resolveTopicsFn: TopicResolver<TSignal, TTopic>;
@@ -243,8 +228,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private readonly minInvalidationGapMs: number;
   private visible: boolean;
   private sseConnected: boolean;
-  private mutationSeq = 0;
-  private mutationTokenSeq = 0;
   private disposed = false;
   private suspended = false;
   private _resetCount = 0;
@@ -270,11 +253,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         : 0;
     this.visible = deps.visible ?? true;
     this.sseConnected = deps.sseConnected ?? false;
-  }
-
-  get validated(): ResourceReader {
-    if (!this.reader) throw new Error("ResourceStore: no reader configured");
-    return this.reader;
   }
 
   has(url: string): boolean {
@@ -336,7 +314,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       updatedAt: !isLoad && hasSeed ? this.now() : null,
       status: !isLoad && hasSeed ? "ready" : "idle",
       error: null,
-      mutations: [],
       revision: 0,
       snapshot: null as unknown as ResourceSnapshot<unknown>,
       pollTimer: undefined,
@@ -381,11 +358,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (clearPending) entry.pendingInvalidation = false;
     for (const c of entry.controllers) c.abort();
     entry.controllers.clear();
-  }
-
-  private clearMutations(entry: Entry<TTopic>): void {
-    for (const m of entry.mutations) this.mutationsById.delete(m.id);
-    entry.mutations = [];
   }
 
   private resyncPollCadence(entry: Entry<TTopic>, changed: boolean): void {
@@ -436,13 +408,26 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     };
   }
 
-  urlsForTopic(topic: TTopic): readonly string[] {
-    return [...(this.topicIndex.get(topic) ?? [])];
+  subscribe(listener: () => void, url?: string): () => void {
+    if (url === undefined) {
+      this.legacyListeners.add(listener);
+      return () => this.legacyListeners.delete(listener);
+    }
+    let listeners = this.listeners.get(url);
+    if (!listeners) {
+      listeners = new Set();
+      this.listeners.set(url, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.listeners.delete(url);
+    };
   }
 
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  subscribeReset(listener: () => void): () => void {
+    this.resetListeners.add(listener);
+    return () => this.resetListeners.delete(listener);
   }
 
   getSnapshot<T>(url: string): ResourceSnapshot<T> {
@@ -453,12 +438,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       missing = {
         url,
         data: null,
-        serverData: null,
         status: "idle",
         error: null,
         etag: null,
         updatedAt: null,
-        optimistic: false,
         revision: 0,
       };
       this.missingSnapshots.set(url, missing);
@@ -577,14 +560,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
   }
 
-  get isVisible(): boolean {
-    return this.visible;
-  }
-
-  get isSseConnected(): boolean {
-    return this.sseConnected;
-  }
-
   get isSuspended(): boolean {
     return this.suspended;
   }
@@ -601,113 +576,13 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.resyncPollCadence(entry, true);
   }
 
-  applyOptimistic<T>(url: string, apply: (data: T) => T, options: { id?: string } = {}): string {
-    const entry = this.requireEntry(url);
-    if (!entry.hasServer)
-      throw new Error(
-        `ResourceStore: cannot apply an optimistic update before the first read of ${url}`,
-      );
-    const id = options.id ?? `opt-${(this.mutationSeq += 1)}-${this.now()}`;
-    if (this.mutationsById.has(id))
-      throw new Error(`ResourceStore: duplicate optimistic mutation id ${id}`);
-    const mutation: MutationRecord = {
-      token: (this.mutationTokenSeq += 1),
-      id,
-      url,
-      apply: apply as (data: unknown) => unknown,
-      createdAt: this.now(),
-    };
-    entry.mutations.push(mutation);
-    this.mutationsById.set(id, { entry, mutation });
-    this.bump(entry);
-    return id;
-  }
-
-  async commitMutation(id: string): Promise<void> {
-    const record = this.mutationsById.get(id);
-    if (!record) {
-      if (this.disposed || this.suspended) throw abortError();
-      throw new Error(`ResourceStore: unknown optimistic mutation ${id}`);
-    }
-    const { entry, mutation: committed } = record;
-    const startClaimEpoch = entry.claimEpoch;
-    const releasedOrReplaced = () =>
-      this.disposed ||
-      this.suspended ||
-      entry.refcount === 0 ||
-      entry.claimEpoch !== startClaimEpoch ||
-      this.entries.get(entry.url) !== entry;
-
-    if (this.disposed || this.suspended || entry.refcount <= 0) throw abortError();
-
-    const runFreshQuiet = async () => {
-      try {
-        return await this.readEntryOutcome(entry, { fresh: true, quiet: true });
-      } catch (error) {
-        if (releasedOrReplaced()) throw abortError();
-        if (!this.disposed) this.bump(entry);
-        throw error;
-      }
-    };
-
-    try {
-      let outcome = await runFreshQuiet();
-      for (let steps = 1; ; steps += 1) {
-        if (steps > 16)
-          throw new Error("ResourceStore: commit reconciliation was superseded too many times");
-        if (outcome.kind === "ok") {
-          if (releasedOrReplaced()) throw abortError();
-          if (entry.mutations.some((m) => m.token === committed.token)) {
-            entry.mutations = entry.mutations.filter((m) => m.token !== committed.token);
-            if (this.mutationsById.get(id)?.mutation.token === committed.token)
-              this.mutationsById.delete(id);
-          }
-          this.bump(entry);
-          return;
-        }
-        if (outcome.kind === "disposed" || outcome.kind === "suspended" || releasedOrReplaced())
-          throw abortError();
-        if (!entry.mutations.some((m) => m.token === committed.token)) return;
-        const active = entry.activeRead;
-        if (active?.fresh) {
-          try {
-            outcome = await active.promise;
-          } catch (error) {
-            if (releasedOrReplaced()) throw abortError();
-            throw error;
-          }
-          continue;
-        }
-        outcome = await runFreshQuiet();
-      }
-    } finally {
-      this.rearmPollIfIdle(entry);
-    }
-  }
-
-  rollbackMutation(id: string): void {
-    const record = this.mutationsById.get(id);
-    if (!record) return;
-    record.entry.mutations = record.entry.mutations.filter(
-      (m) => m.token !== record.mutation.token,
-    );
-    this.mutationsById.delete(id);
-    this.bump(record.entry);
-  }
-
-  rollbackAll(url?: string): void {
-    for (const entry of this.entries.values()) {
-      if ((url !== undefined && entry.url !== url) || entry.mutations.length === 0) continue;
-      this.clearMutations(entry);
-      this.bump(entry);
-    }
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.entries.values()) this.stopEntry(entry, true);
     this.listeners.clear();
+    this.legacyListeners.clear();
+    this.resetListeners.clear();
   }
 
   resetData(options?: { revalidate?: boolean }): void {
@@ -722,14 +597,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         entry.status !== "idle" ||
         entry.etag !== null ||
         entry.updatedAt !== null ||
-        entry.mutations.length > 0 ||
         hadPaintSeed;
 
       entry.readSeq += 1;
       this.stopEntry(entry, true);
       entry.activeRead = null;
       entry.lastInvalidationAt = null;
-      this.clearMutations(entry);
       entry.server = undefined;
       entry.hasServer = false;
       entry.etag = null;
@@ -745,17 +618,13 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         }, 0);
       }
     }
-    this.notifyListeners();
+    for (const url of this.entries.keys()) this.notifyListeners(url);
+    for (const listener of [...this.resetListeners]) listener();
   }
 
-  private notifyListeners(): void {
-    for (const l of [...this.listeners]) l();
-  }
-
-  resume(): void {
-    if (this.disposed || !this.suspended) return;
-    this.suspended = false;
-    for (const entry of this.entries.values()) if (entry.refcount > 0) this.kick(entry, true);
+  private notifyListeners(url: string): void {
+    for (const listener of [...(this.listeners.get(url) ?? [])]) listener();
+    for (const listener of [...this.legacyListeners]) listener();
   }
 
   private requireEntry(url: string): Entry<TTopic> {
@@ -774,22 +643,14 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     return total;
   }
 
-  private effectiveData(entry: Entry<TTopic>): unknown {
-    let data: unknown = entry.server ?? null;
-    for (const m of entry.mutations) data = m.apply(data);
-    return data;
-  }
-
   private buildSnapshot(entry: Entry<TTopic>): ResourceSnapshot<unknown> {
     return {
       url: entry.url,
-      data: this.effectiveData(entry),
-      serverData: entry.hasServer ? entry.server : null,
+      data: entry.server ?? null,
       status: entry.status,
       error: entry.error,
       etag: entry.etag,
       updatedAt: entry.updatedAt,
-      optimistic: entry.mutations.length > 0,
       revision: entry.revision,
     };
   }
@@ -797,7 +658,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private bump(entry: Entry<TTopic>): void {
     entry.revision += 1;
     entry.snapshot = this.buildSnapshot(entry);
-    this.notifyListeners();
+    this.notifyListeners(entry.url);
   }
 
   private pollDelay(entry: Entry<TTopic>): number | null {
@@ -853,7 +714,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     this.stopEntry(entry, true);
     entry.readSeq += 1;
     entry.activeRead = null;
-    this.clearMutations(entry);
     for (const t of [...this.topicIndex.keys()]) this.removeTopicUrl(t, entry.url);
     this.entries.delete(entry.url);
   }
@@ -936,7 +796,6 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         if (!isCurrent()) return { kind: "superseded" };
         const etag = reader ? reader.etagOf(entry.url) : null;
         const dataChanged = !entry.hasServer || !Object.is(entry.server, data);
-        const confirmedUnchanged = entry.hasServer && !dataChanged;
         const errorChanged = entry.error !== null;
         entry.server = data;
         entry.hasServer = true;
@@ -945,7 +804,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
         entry.lastUsed = entry.updatedAt;
         entry.error = null;
         entry.status = "ready";
-        if (!options.quiet && (dataChanged || errorChanged || confirmedUnchanged)) this.bump(entry);
+        if (!options.quiet && (dataChanged || errorChanged)) this.bump(entry);
         return { kind: "ok", data };
       } catch (error) {
         if (this.disposed) return { kind: "disposed" };

@@ -1,9 +1,10 @@
 import { ArrowRight, KeyRound, Layers, Lock, Server, Wallet } from "lucide-react";
 
-import { fetchSubscriptions, peekSubscriptions } from "../../api";
 import {
   availabilityText,
   availabilityTone,
+  fetchSubscriptions,
+  peekSubscriptions,
   formatMicroUsd,
   poolsSummary,
   type Subscriptions,

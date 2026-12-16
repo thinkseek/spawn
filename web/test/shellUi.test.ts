@@ -1,4 +1,4 @@
-// Shell, navigation, composer, input, i18n, show, rsiProgress, and route-guard contracts.
+// Shell, navigation, composer, input, i18n, show, and route-guard contracts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as NAV from "../src/navigation.ts";
@@ -8,7 +8,6 @@ import * as IN from "../src/input.ts";
 import * as CP from "../src/commandPalette.ts";
 import * as I18N from "../src/i18n.ts";
 import * as SHOW from "../src/show.ts";
-import * as RSI from "../src/rsiProgress.ts";
 import * as CRL from "../src/chunkReloadGuard.ts";
 import * as BP from "../src/beautifulPrimitives.ts";
 import * as KA from "../src/keptAnswer.ts";
@@ -56,20 +55,9 @@ test("command palette navigation and filtering", () => {
   assert.equal(CP.filterPaletteItems(items, "fleet").length, 1);
 });
 
-test("composer ergonomics paste classification, blocks, stash and typing guard", () => {
-  assert.equal(CE.classifyPaste("x".repeat(100), false, "p1").kind, "inline");
-  assert.equal(CE.classifyPaste("x".repeat(40_000), false, "p2").kind, "fold");
-  assert.equal(
-    CE.resolveComposerKey(
-      { key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, composing: false },
-      { hasText: true, hasFolds: false, multiline: false, enterSends: true, stashCount: 0, cursorAtStart: false, cursorAtEnd: true } as never,
-    ).kind,
-    "send",
-  );
+test("composer scoped draft blocks and typing guard", () => {
   const blocks = CE.draftBlocks("hello", []);
-  assert.equal(CE.serializeBlocks(blocks), "hello");
   assert.deepEqual(CE.splitBlocks(blocks), { text: "hello", folds: [] });
-  assert.equal(CE.pushStash([], { text: "saved", folds: [], savedAtMs: 1 }).length, 1);
   assert.equal(CTG.COMPOSER_TYPING_IDLE_MS > 0, true);
   const guard = CTG.typingGuard();
   assert.equal(CTG.isTyping(guard, 1000), false);
@@ -100,13 +88,9 @@ test("kept answer and pixel grid delays", () => {
   assert.equal(BP.PIXEL_GRID_DELAYS_MS.length, 9);
 });
 
-test("show, rsiProgress, and chunk reload guard", () => {
+test("show and chunk reload guard", () => {
   assert.ok(SHOW.PLACES.length >= 1);
   assert.ok(SHOW.effectsOf({ kind: "tool_call", agent: "supervisor" } as never).length >= 1);
-  const prog = RSI.settledProgress({ objectives: [{ state: "done" }, { state: "open" }] } as never);
-  assert.equal(prog.total, 2);
-  assert.match(RSI.progressTitle(prog), /of 2/);
-  assert.equal(RSI.chartsProgress({ objectives: [{ state: "done" }] } as never), true);
   assert.equal(CRL.reloadForStaleChunk(), false);
 });
 

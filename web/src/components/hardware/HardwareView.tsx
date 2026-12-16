@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Activity, Coins, Cpu, MemoryStick, Server, SquareTerminal } from "lucide-react";
 
-import { terminalMachine as parseTerminalMachine } from "../../agentAttach";
+import { terminalMachine as parseTerminalMachine } from "../../terminalGeometry";
 import { compareTerminalListOrder } from "../../agentRoster";
 import type { DiscoveredTerminal } from "../../agentRuntime";
 import { peekApi, readApi } from "../../api";
@@ -14,9 +14,10 @@ import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
   diskSpace,
+  fetchHardware,
+  peekHardware,
   formatCompactTokens,
   formatMemBytes,
-  formatPct,
   hardwareUrl,
   normalizeHardware,
   physicalDisks,
@@ -28,7 +29,7 @@ import {
   type HardwareResponse,
   type HardwareWindow,
 } from "../../hardware";
-import { absoluteTitle, relativeTime } from "../../format";
+import { absoluteTitle, formatPct, relativeTime } from "../../format";
 import {
   nodeVersionText,
   powerText,
@@ -458,7 +459,7 @@ function NodeCard(p: { node: HardwareNode; selected: boolean; onPick: () => void
 }
 
 export async function warmHardware(): Promise<void> {
-  await readApi(hardwareUrl("24h", null), new AbortController().signal, normalizeHardware);
+  await fetchHardware(new AbortController().signal);
 }
 
 const warmedAt = new Map<string, number>();
@@ -584,11 +585,11 @@ export function HardwareView({
 
   const poll = useStorePoll<HardwareResponse>(
     `hardware:${windowSpan}:${selectedNode ?? "all"}`,
-    (signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware),
+    (signal) => fetchHardware(signal, windowSpan, selectedNode),
     POLL_MS,
     {
       live: ["nodes"],
-      initial: () => peekApi(hardwareUrl(windowSpan, selectedNode), normalizeHardware),
+      initial: () => peekHardware(windowSpan, selectedNode),
     },
   );
   const agentsPoll = useGlobalAgentsPoll("hardware:agents", true);

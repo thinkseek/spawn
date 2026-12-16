@@ -10,7 +10,7 @@ import {
   visibleAgentsForRole,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
-import { fetchGlobalAgents, peekGlobalAgents } from "../../agentRuntimeApi";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents";
 import {
   useAuthReset,
   useElementWidth,

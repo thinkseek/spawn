@@ -1,12 +1,8 @@
 import {
-  describeAgentHealth,
-  describeSessionDiscovery,
-  type AgentHealth,
   type AgentHttpError,
   type AgentStatus,
   type AnsiColorTone,
   type DiscoveredTerminal,
-  type SessionDiscoveryStatus,
   type StyledSpan,
   type TerminalLiveState,
 } from "../../agentRuntime.ts";
@@ -14,8 +10,8 @@ import {
   ATTACH_RESIZE_COLS_MIN,
   clampAttachGrid,
   terminalMachine,
-  type AttachStateKind,
-} from "../../agentAttach.ts";
+} from "../../terminalGeometry.ts";
+import type { AttachStateKind } from "../../agentAttach.ts";
 import { shortAgentId } from "../../home.ts";
 import { tr, trKey, type Locale } from "../../i18n.ts";
 import { utf8Bytes } from "../../validated.ts";
@@ -31,17 +27,6 @@ export const MONO_CHAR_ADVANCE_RATIO = 0.6;
 export const INTERACTIVE_FONT_SIZE_PX = 13;
 export const MOBILE_VIEWPORT_MAX_PX = 640;
 export const MOBILE_INTERACTIVE_FONT_PX = 11;
-/** The terminal's size for the screen header, as `cols×rows`. While the
- *  live stream is up its grid is the terminal's size as it is drawn now: the
- *  polled snapshot is read on a timer and can lag a resize by one poll. */
-export function terminalSizeLabel(
-  live: { cols: number; rows: number } | null,
-  snapshot: { cols: number; rows: number },
-): string {
-  const grid = live ?? snapshot;
-  return `${grid.cols}×${grid.rows}`;
-}
-
 export const INTERACTIVE_FONT_MIN_PX = 13;
 export const INTERACTIVE_LINE_HEIGHT = 1.25;
 export const MONO_FONT_STACK =
@@ -357,43 +342,19 @@ function exitedLabel(
   };
 }
 
-export function primaryAgentStatus(params: {
-  live: TerminalLiveState;
-  agentStatus: AgentStatus;
-  health: AgentHealth | null;
-  discovery: SessionDiscoveryStatus | null;
-  locale: Locale;
-}): AgentStatusPill {
-  const { live, agentStatus, health, discovery, locale } = params;
-  const details: string[] = [];
-  if (live.state === "live" && live.pid !== null) details.push(`PID ${live.pid}`);
-  let pill: AgentStatusPill;
-  if (live.state === "exited") pill = exitedLabel(live.cause, locale);
-  else if (health !== null && health.health !== "healthy" && health.health !== "busy") {
-    const meta = describeAgentHealth(health, locale);
-    pill = { label: meta.label, tone: meta.tone, live: meta.live, detail: meta.detail };
-  } else {
-    pill = agentStatusLabel(
-      agentStatus === "unknown" && health?.health === "busy" ? "working" : agentStatus,
-      locale,
-    );
-  }
-  if (pill.detail) details.unshift(pill.detail);
-  if (discovery !== null) details.push(describeSessionDiscovery(discovery, locale).label);
-  return { ...pill, detail: details.length ? details.join(" · ") : null };
-}
-
 export const terminalStatusPill = (
   t: Pick<DiscoveredTerminal, "state" | "agent_status">,
   locale: Locale,
-): AgentStatusPill =>
-  primaryAgentStatus({
-    live: t.state,
-    agentStatus: t.agent_status,
-    health: null,
-    discovery: null,
-    locale,
-  });
+): AgentStatusPill => {
+  const pill =
+    t.state.state === "exited"
+      ? exitedLabel(t.state.cause, locale)
+      : agentStatusLabel(t.agent_status, locale);
+  return {
+    ...pill,
+    detail: t.state.state === "live" && t.state.pid !== null ? `PID ${t.state.pid}` : null,
+  };
+};
 
 const ANSI_CLASS: Record<AnsiColorTone, [string, string]> = {
   danger: ["text-destructive", "bg-fail-tint"],
@@ -448,15 +409,6 @@ export function matchesSearch(agent: DiscoveredTerminal, query: string): boolean
 export const isObserveOnlyTerminal = (
   agent: Pick<DiscoveredTerminal, "labels"> | null | undefined,
 ): boolean => agent?.labels?.["spawn.control"] === "observe_only";
-
-export const preferredDefaultTerminal = (
-  terminals: readonly DiscoveredTerminal[],
-): DiscoveredTerminal | null =>
-  terminals.find((t) => !isObserveOnlyTerminal(t) && t.state.state === "live") ??
-  terminals.find((t) => t.state.state === "live") ??
-  terminals.find((t) => !isObserveOnlyTerminal(t)) ??
-  terminals[0] ??
-  null;
 
 export function terminalControlBadge(
   terminal: Pick<DiscoveredTerminal, "state" | "labels">,

@@ -1,23 +1,5 @@
 import type { TriageSet } from "./attentionTriage.ts";
 import { normalizeAttention, type Attention } from "./attention.ts";
-import {
-  approvePublishPayload,
-  normalizeAutomationsBoard,
-  type AutomationsBoard,
-} from "./automations.ts";
-import {
-  coverageUrl,
-  normalizeCoverageProjects,
-  parseCoverageHttpResponse,
-  parseFeatureCoverageResponse,
-  parseFeatureTruthResponse,
-  truthUrl,
-  type CoverageProject,
-  type FeatureCoverageResponse,
-  type FeatureTruthResponse,
-} from "./featureCoverage.ts";
-import { normalizeGrading, type GradingCatalog } from "./grading.ts";
-import { SUBSCRIPTIONS_URL, normalizeSubscriptions, type Subscriptions } from "./subscriptions.ts";
 import type { CheckpointActionRequest } from "./taskCheckpoints.ts";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -320,7 +302,7 @@ function advanceAuthEpoch(reason: AuthEpochReason = "updated"): void {
   }
 }
 
-const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
+export const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
   fetch(url, { credentials: "same-origin", ...init });
 
 export function subscribeAuthSync(listener: AuthSyncListener): () => void {
@@ -906,78 +888,3 @@ export const revokeBoundDevice = (deviceId: string, signal?: AbortSignal) =>
   reportIfUnauthorized(signal, () =>
     revokeDeviceWithFetch(sameOriginFetch, deviceId, apiHeaders(), signal),
   );
-
-export const fetchGrading = (signal: AbortSignal): Promise<GradingCatalog> =>
-  readApi("/api/grading", signal, normalizeGrading);
-export const peekGrading = (): GradingCatalog | null => peekApi("/api/grading", normalizeGrading);
-
-export const fetchSubscriptions = (signal: AbortSignal): Promise<Subscriptions> =>
-  readApi(SUBSCRIPTIONS_URL, signal, normalizeSubscriptions);
-export const peekSubscriptions = (): Subscriptions | null =>
-  peekApi(SUBSCRIPTIONS_URL, normalizeSubscriptions);
-
-export const fetchAutomations = (signal: AbortSignal): Promise<AutomationsBoard> =>
-  readApi("/api/automations", signal, normalizeAutomationsBoard);
-export const peekAutomations = (): AutomationsBoard | null =>
-  peekApi("/api/automations", normalizeAutomationsBoard);
-
-export async function postAutomationAct(
-  payload: Record<string, unknown>,
-  idempotencyKey: string,
-): Promise<unknown> {
-  const response = await sameOriginFetch("/api/automations/act", {
-    method: "POST",
-    headers: { ...apiHeaders(), "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) throw apiError(response.status, await response.text(), "write");
-  return response.json();
-}
-
-export const approveAutomationPublish = (
-  runId: number,
-  idempotencyKey = `ui-auto-approve-publish-${runId}-${Date.now()}`,
-): Promise<unknown> => postAutomationAct(approvePublishPayload(runId), idempotencyKey);
-
-export const fetchCoverageProjects = (signal: AbortSignal): Promise<CoverageProject[]> =>
-  readApi("/api/features/coverage/projects", signal, normalizeCoverageProjects);
-export const fetchFeatureCoverage = (
-  signal: AbortSignal,
-  mission: number | null = null,
-): Promise<FeatureCoverageResponse> =>
-  readApi(coverageUrl("/api/features/coverage", mission), signal, parseFeatureCoverageResponse);
-export const fetchFeatureTruth = (
-  signal: AbortSignal,
-  mission: number | null = null,
-  project: string | null = null,
-): Promise<FeatureTruthResponse> =>
-  readApi(truthUrl({ mission, project }), signal, parseFeatureTruthResponse);
-
-async function postCoverage(
-  path: string,
-  body: unknown,
-  signal?: AbortSignal,
-  mission: number | null = null,
-): Promise<FeatureCoverageResponse> {
-  const response = await sameOriginFetch(coverageUrl(path, mission), {
-    method: "POST",
-    signal,
-    cache: "no-store",
-    headers: { ...apiHeaders(), "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  reportUnauthorizedStatus(response.status);
-  return parseCoverageHttpResponse(response, (status, detail) => apiError(status, detail, "write"));
-}
-
-export const runWildFileScan = (
-  signal?: AbortSignal,
-  mission: number | null = null,
-): Promise<FeatureCoverageResponse> => postCoverage("/api/features/scan", {}, signal, mission);
-export const associateWildFile = (
-  path: string,
-  features: string[],
-  signal?: AbortSignal,
-  mission: number | null = null,
-): Promise<FeatureCoverageResponse> =>
-  postCoverage("/api/features/associate", { path, features }, signal, mission);

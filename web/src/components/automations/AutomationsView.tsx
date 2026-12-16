@@ -10,6 +10,10 @@ import { useState } from "react";
 
 import {
   describeTrigger,
+  approveAutomationPublish,
+  fetchAutomations,
+  peekAutomations,
+  postAutomationAct,
   formatUsdMicros,
   isDraftAwaitingPublishDecision,
   type AutomationItem,
@@ -18,12 +22,6 @@ import {
   type OutboundState,
   type TimelineRunItem,
 } from "../../automations";
-import {
-  approveAutomationPublish,
-  fetchAutomations,
-  peekAutomations,
-  postAutomationAct,
-} from "../../api";
 import { useStorePoll } from "../../storePoll";
 import { Badge, Button, type BadgeTone } from "../aui/kit";
 import { Card, CardHeader, NoticeBanner, StatTile, tr, useLocale, type Locale } from "../ui";

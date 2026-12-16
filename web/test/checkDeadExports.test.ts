@@ -34,7 +34,7 @@ function fixture(): string {
   write(root, "src/lazy.ts", "export const lazyValue = 1;\n");
   write(root, "src/lib.ts", "export function used(): number {\n  return 1;\n}\n");
   write(root, "test/lazy.test.ts", 'import { lazyValue } from "../src/lazy.ts";\nconsole.log(lazyValue);\n');
-  for (const f of ["framework/index.ts", "e2e.ts", "notices.ts", "rsiProgress.ts"]) write(root, `src/${f}`, "export {};\n");
+  write(root, "src/e2e.ts", "export {};\n");
   return root;
 }
 
@@ -66,10 +66,10 @@ test("a clean fixture passes; an injected dead export and orphan file fail", () 
 test("a stale allowlist entry fails", () => {
   const root = fixture();
   try {
-    rmSync(join(root, "web/src/notices.ts"));
+    rmSync(join(root, "web/src/e2e.ts"));
     const { status, report } = run(root);
     assert.equal(status, 1);
-    assert.deepEqual(report.findings.map((f: { rule: string; file: string }) => `${f.rule}:${f.file}`), ["web-allowlist-stale:src/notices.ts"]);
+    assert.deepEqual(report.findings.map((f: { rule: string; file: string }) => `${f.rule}:${f.file}`), ["web-allowlist-stale:src/e2e.ts"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

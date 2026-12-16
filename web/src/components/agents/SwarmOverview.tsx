@@ -11,7 +11,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { useMemo } from "react";
-import { terminalMachine } from "../../agentAttach.ts";
+import { terminalMachine } from "../../terminalGeometry.ts";
 import {
   compareTerminalListOrder,
   exited,
@@ -791,6 +791,49 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     [activeSwarm, p.statusFilter, activeNodeFilter, p.query],
   );
 
+  const guardianPresence = useMemo(
+    () =>
+      new Map(
+        filteredGuardians.map((card) => [
+          card.nodeName,
+          deriveAgentPresence(
+            {
+              guardianStatus: card.status,
+              summoning: p.summoningNode === card.nodeName,
+              nodeOnline: card.nodeOnline,
+              liveAddress: card.liveAddress,
+              role: "guardian",
+              activity: card.activity,
+              screenPreview: card.screenPreview,
+              sinceMs: card.updatedAtMs,
+            },
+            locale,
+          ),
+        ]),
+      ),
+    [filteredGuardians, p.summoningNode, locale],
+  );
+  const swarmPresence = useMemo(
+    () =>
+      new Map(
+        filteredSwarm.map((item) => [
+          item.key,
+          deriveAgentPresence(
+            {
+              bucket: item.bucket,
+              liveAddress: item.terminalAddress,
+              role: item.role,
+              activity: item.activity,
+              screenPreview: item.screenPreview,
+              sinceMs: item.sinceMs,
+            },
+            locale,
+          ),
+        ]),
+      ),
+    [filteredSwarm, locale],
+  );
+
   const externalTerminals = useMemo(
     () =>
       roster.terminals
@@ -1044,19 +1087,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               const disabled = summoning || (!card.liveAddress && isReadOnly);
               const engineLabel = formatEngineLabel(card.engineHint);
               const coresLabel = formatCoresLabel(card.coresHint, locale);
-              const presence = deriveAgentPresence(
-                {
-                  guardianStatus: card.status,
-                  summoning,
-                  nodeOnline: card.nodeOnline,
-                  liveAddress: card.liveAddress,
-                  role: "guardian",
-                  activity: card.activity,
-                  screenPreview: card.screenPreview,
-                  sinceMs: card.updatedAtMs,
-                },
-                locale,
-              );
+              const presence = guardianPresence.get(card.nodeName)!;
               const stateCue = card.liveAddress
                 ? card.status === "recovering"
                   ? t("恢复中", "Recovering")
@@ -1168,17 +1199,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           <div className="flex flex-col gap-1.5">
             {filteredSwarm.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
-              const presence = deriveAgentPresence(
-                {
-                  bucket: item.bucket,
-                  liveAddress: item.terminalAddress,
-                  role: item.role,
-                  activity: item.activity,
-                  screenPreview: item.screenPreview,
-                  sinceMs: item.sinceMs,
-                },
-                locale,
-              );
+              const presence = swarmPresence.get(item.key)!;
               const rowTitle = item.terminalAddress
                 ? `${item.name} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}`
                 : `${item.name} · ${item.node} · ${presence.verb} — ${presence.detail}`;
@@ -1241,17 +1262,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {filteredSwarm.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
-              const presence = deriveAgentPresence(
-                {
-                  bucket: item.bucket,
-                  liveAddress: item.terminalAddress,
-                  role: item.role,
-                  activity: item.activity,
-                  screenPreview: item.screenPreview,
-                  sinceMs: item.sinceMs,
-                },
-                locale,
-              );
+              const presence = swarmPresence.get(item.key)!;
               const cardTitle = item.terminalAddress
                 ? `${item.name} · ${item.node} (${item.terminalAddress})`
                 : `${item.name} · ${item.node}`;

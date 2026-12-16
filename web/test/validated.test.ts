@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  cacheControlFor, FRESH, formatBytes, markFresh, isCut, OnDemand, pageHidden,
+  cacheControlFor, FRESH, formatBytes, markFresh, isCut, pageHidden,
   SHARED_FOR, utf8Bytes, Validated, type FetchLike,
 } from "../src/validated.ts";
 
@@ -122,30 +122,6 @@ test("a hidden page is one whose visibility says hidden", () => {
   assert.equal(pageHidden({ visibilityState: "hidden" }), true);
   assert.equal(pageHidden({ visibilityState: "visible" }), false);
   assert.equal(pageHidden(undefined), false);
-});
-
-test("a value read on demand is read once per key, and a failure is read again", async () => {
-  const wanted = new OnDemand<string>(2);
-  let reads = 0;
-  const read = (v: string) => () => {
-    reads += 1;
-    return Promise.resolve(v);
-  };
-  const [first, second] = await Promise.all([
-    wanted.get("7/4/2000", read("whole")),
-    wanted.get("7/4/2000", read("other")),
-  ]);
-  assert.equal(first, "whole");
-  assert.equal(second, "whole");
-  assert.equal(reads, 1);
-
-  await assert.rejects(wanted.get("7/5/10", () => Promise.reject(new Error("down"))));
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(await wanted.get("7/5/10", read("back")), "back");
-
-  await wanted.get("7/6/10", read("third"));
-  assert.equal(wanted.size, 2);
-  assert.equal(await wanted.get("7/4/2000", read("again")), "again");
 });
 
 test("a live-triggered read asks for a fresh answer, a periodic one shares", async () => {

@@ -43,7 +43,7 @@ import { useStorePoll, type PollResult } from "./storePoll";
 import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, Sidebar } from "./components/Sidebar";
-import { AuthGateShell, TokenGate } from "./components/TokenGate";
+import { AuthGateShell } from "./components/AuthGateShell";
 import { CommandPalette } from "./components/CommandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
@@ -64,7 +64,6 @@ import {
   type AuthProbeResult,
   type SessionRole,
 } from "./token";
-import { FleetView } from "./components/fleet/FleetView";
 import {
   BTN_PRIMARY,
   BTN_SUBTLE,
@@ -92,7 +91,7 @@ import {
   type Route,
   type RouteContext,
 } from "./navigation";
-import { NewChatDialog, ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
+import { ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
 import { fleetContext } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
@@ -104,7 +103,7 @@ import {
   scheduleIdlePrefetch,
   shouldSkipIdlePrefetch,
 } from "./routePrefetch";
-import { peekGlobalAgents, warmGlobalAgents } from "./agentRuntimeApi";
+import { peekGlobalAgents, warmGlobalAgents } from "./globalAgents";
 import { dismissServerStall, recordServerStall, serverStallNotice, updateSseLinkState } from "./linkHealth";
 import { transportHealth, type LiveStatus } from "./stream";
 import { Loading, Skeleton } from "./components/ui/skeleton";
@@ -112,11 +111,16 @@ import { useLatestRef, useMountedRef } from "./hooks/useCommon";
 import { useStableCallback } from "./hooks/useStableCallback";
 import { useGlobalTheme } from "./theme";
 
-// Only FleetView stays in the entry chunk; secondary views code-split on demand.
+// Every view code-splits on demand; the initial route preloads its chunk during auth.
 const lazyOf = <M, C extends ComponentType<any>>(load: () => Promise<M>, pick: (m: M) => C) =>
   retryableLazy(() => load().then((m) => ({ default: pick(m) }))) as C;
 
+const loadNewChat = () => import("./components/NewChatDialog");
+const NewChatDialog = lazyOf(loadNewChat, (m) => m.NewChatDialog);
+const TokenGate = lazyOf(() => import("./components/TokenGate"), (m) => m.TokenGate);
+
 const LOADERS = {
+  fleet: () => import("./components/fleet/FleetView"),
   agents: () => import("./components/agents/AgentsConsoleView"),
   automation: () => import("./components/automation/AutomationView"),
   cost: () => import("./components/cost/CostView"),
@@ -135,8 +139,7 @@ const LOADERS = {
 };
 const loadSettingsPolicies = () => import("./components/settings/SettingsView");
 
-registerRouteLoaders(LOADERS);
-registerDataWarmers({
+const DOMAIN_WARMERS = {
   agents: warmGlobalAgents,
   automation: () => LOADERS.automation().then((m) => m.warmAutomations()),
   cost: () => LOADERS.cost().then((m) => m.warmCost()),
@@ -144,8 +147,31 @@ registerDataWarmers({
   grading: () => LOADERS.grading().then((m) => m.warmGrading()),
   hardware: () => LOADERS.hardware().then((m) => m.warmHardware()),
   settings: () => LOADERS.settings().then((m) => m.warmSubscriptions()),
+};
+type DomainWarmer = keyof typeof DOMAIN_WARMERS;
+const DOMAIN_FRESH_URL: Partial<Record<DomainWarmer, string>> = {
+  features: "/api/features",
+  hardware: "/api/hardware?window=24h",
+};
+function warmDomain(view: DomainWarmer, signal?: AbortSignal): Promise<void> {
+  return DOMAIN_WARMERS[view]().then(() => {
+    const url = DOMAIN_FRESH_URL[view];
+    if (url && signal && !signal.aborted) reads.markFreshFor(url, BOOT_WARM_FRESH_MS);
+  });
+}
+
+registerRouteLoaders(LOADERS);
+registerDataWarmers({
+  agents: () => warmDomain("agents"),
+  automation: () => warmDomain("automation"),
+  cost: () => warmDomain("cost"),
+  features: () => warmDomain("features"),
+  grading: () => warmDomain("grading"),
+  hardware: () => warmDomain("hardware"),
+  settings: () => warmDomain("settings"),
 });
 
+const FleetView = lazyOf(LOADERS.fleet, (m) => m.FleetView);
 const AgentsConsoleView = lazyOf(LOADERS.agents, (m) => m.AgentsConsoleView);
 const AutomationView = lazyOf(LOADERS.automation, (m) => m.AutomationView);
 const CostView = lazyOf(LOADERS.cost, (m) => m.CostView);
@@ -168,7 +194,6 @@ const hasLikelyAuthenticatedSession = (): boolean =>
   getServeToken() !== null || reads.size > 0 || peekGlobalAgents() !== null;
 
 function preloadRouteChunk(route: Route): void {
-  if (route.view === "fleet") return;
   if (route.view === "terminal" || (route.view === "agents" && route.detail !== null)) {
     void prefetchView("terminal");
     return;
@@ -215,38 +240,22 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
       warmBootRead("/api/missions", fetchMissions, signal);
       return;
     case "features":
-      void LOADERS.features()
-        .then((m) => m.warmFeatureMap())
-        .then(() => {
-          if (!signal.aborted) reads.markFreshFor("/api/features", BOOT_WARM_FRESH_MS);
-        })
-        .catch(() => undefined);
-      return;
     case "hardware":
-      void LOADERS.hardware()
-        .then((m) => m.warmHardware())
-        .then(() => {
-          if (!signal.aborted) reads.markFreshFor("/api/hardware?window=24h", BOOT_WARM_FRESH_MS);
-        })
-        .catch(() => undefined);
+      void warmDomain(route.view, signal).catch(() => undefined);
       return;
     case "missions":
       warmBootRead("/api/missions", fetchMissions, signal);
       return;
     case "automation":
       warmBootRead("/api/missions", fetchMissions, signal);
-      void LOADERS.automation().then((m) => m.warmAutomations()).catch(() => undefined);
+      void warmDomain("automation").catch(() => undefined);
       return;
     case "cost":
-      void LOADERS.cost().then((m) => m.warmCost()).catch(() => undefined);
-      return;
     case "grading":
-      void LOADERS.grading().then((m) => m.warmGrading()).catch(() => undefined);
+      void warmDomain(route.view).catch(() => undefined);
       return;
     case "settings":
-      if (route.detail !== "policies") {
-        void LOADERS.settings().then((m) => m.warmSubscriptions()).catch(() => undefined);
-      }
+      if (route.detail !== "policies") void warmDomain("settings").catch(() => undefined);
       return;
     case "show":
       warmBootRead("/api/fleet", fetchFleet, signal);
@@ -521,13 +530,21 @@ export default function App() {
 
   if (auth.kind === "needs_token") {
     return (
-      <TokenGate
-        reason={auth.reason}
-        problem={auth.problem}
-        hasStoredToken={auth.hasStoredToken}
-        onAuthenticated={handleAuthenticated}
-        onClearStoredAndRetry={handleClearStoredAndRetry}
-      />
+      <Suspense
+        fallback={
+          <AuthGateShell>
+            <Loading label={t("正在加载访问验证…", "Loading access verification…")} />
+          </AuthGateShell>
+        }
+      >
+        <TokenGate
+          reason={auth.reason}
+          problem={auth.problem}
+          hasStoredToken={auth.hasStoredToken}
+          onAuthenticated={handleAuthenticated}
+          onClearStoredAndRetry={handleClearStoredAndRetry}
+        />
+      </Suspense>
     );
   }
 
@@ -609,12 +626,141 @@ const SSE_LINK_STATE = {
   retrying: "reconnecting",
 } as const;
 
+interface ShellAuth {
+  authSession: AuthSessionInfo | null;
+  tokenRole: SessionRole;
+  isReadOnly: boolean;
+  readOnlyRef: ReturnType<typeof useLatestRef<boolean>>;
+  sessionRefreshSeq: number;
+  refresh: () => void;
+}
+
+function useShellAuth(hasStoredToken: boolean): ShellAuth {
+  const [authSessionState, setAuthSessionState] = useState<{ epoch: number; info: AuthSessionInfo } | null>(null);
+  const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
+  const autoBindAttemptedForTokenRef = useRef<string | null>(null);
+  const authSyncGenRef = useRef(0);
+  const mountedRef = useMountedRef();
+  const currentAuthEpoch = getAuthEpoch();
+  const authSession =
+    authSessionState !== null && authSessionState.epoch === currentAuthEpoch ? authSessionState.info : null;
+  const tokenRole = useMemo<SessionRole>(
+    () => sessionRoleForVerifiedSession(authSession, getServeToken()),
+    [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
+  );
+  const isReadOnly = tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
+  const readOnlyRef = useLatestRef(isReadOnly);
+
+  const refresh = useCallback(() => {
+    setAuthSessionState(null);
+    setSessionRefreshSeq((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    const u1 = subscribeAuthEpoch(refresh);
+    const u2 = subscribeAuthSync(() => {
+      authSyncGenRef.current += 1;
+      refresh();
+    });
+    return () => {
+      u1();
+      u2();
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const requestEpoch = getAuthEpoch();
+    const requestSyncGen = authSyncGenRef.current;
+    void (async () => {
+      const res = await fetchAuthSession(controller.signal).catch(() => null);
+      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen) {
+        return;
+      }
+      if (!res?.ok) return setAuthSessionState(null);
+      setAuthSessionState({ epoch: requestEpoch, info: res.data });
+      const currentBearer = getServeToken();
+      if (
+        res.data.authenticated &&
+        !res.data.cookie_bound &&
+        currentBearer &&
+        isDeviceTokenFormat(currentBearer) &&
+        autoBindAttemptedForTokenRef.current !== currentBearer
+      ) {
+        autoBindAttemptedForTokenRef.current = currentBearer;
+        const epochBefore = getAuthEpoch();
+        const syncBefore = authSyncGenRef.current;
+        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(() => null);
+        if (
+          mountedRef.current &&
+          shouldClearBearerAfterAutoBind(
+            bind,
+            currentBearer,
+            getServeToken(),
+            epochBefore,
+            getAuthEpoch(),
+            syncBefore,
+            authSyncGenRef.current,
+          )
+        ) {
+          setServeToken(null, { keepLive: true });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [hasStoredToken, sessionRefreshSeq, mountedRef]);
+
+  return { authSession, tokenRole, isReadOnly, readOnlyRef, sessionRefreshSeq, refresh };
+}
+
+const subscribeHash = (onChange: () => void): (() => void) => {
+  window.addEventListener("hashchange", onChange);
+  return () => window.removeEventListener("hashchange", onChange);
+};
+const currentHash = (): string => window.location.hash;
+
 function DashboardShell(p: {
   hasStoredToken: boolean;
   signingOut: boolean;
   onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 }) {
+  const auth = useShellAuth(p.hasStoredToken);
+  const route = routeFromHash(useSyncExternalStore(subscribeHash, currentHash, () => ""));
+  const isPureTerminal = route.view === "terminal" || (route.view === "agents" && route.detail !== null);
+  const backToSwarmOverview = useCallback(() => {
+    window.location.hash = hashFor({ view: "agents", detail: null });
+  }, []);
+  if (isPureTerminal) {
+    return (
+      <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
+        <RouteErrorBoundary resetKey={`terminal:${auth.sessionRefreshSeq}:${route.detail ?? ""}`}>
+          <Suspense fallback={<PageFrame title={navLabel("terminal", getLocale())} />}>
+            <StandaloneTerminalView
+              key={auth.sessionRefreshSeq}
+              address={route.detail}
+              role={auth.tokenRole}
+              onBackToConsole={backToSwarmOverview}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      </div>
+    );
+  }
+  return <DashboardShellBody {...p} auth={auth} />;
+}
+
+function DashboardShellBody(p: {
+  hasStoredToken: boolean;
+  signingOut: boolean;
+  onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
+  auth: ShellAuth;
+}) {
   const { hasStoredToken, signingOut, onSignOut } = p;
+  const { authSession, tokenRole, isReadOnly, readOnlyRef } = p.auth;
   const { locale, t } = useLocale();
   useEffect(() => {
     live.start();
@@ -646,8 +792,8 @@ function DashboardShell(p: {
   useEffect(() => {
     if (shouldSkipIdlePrefetch()) return;
     const timer = window.setTimeout(() => {
-      void warmGlobalAgents();
-      void LOADERS.hardware().then((m) => m.warmHardware()).catch(() => undefined);
+      void warmDomain("agents").catch(() => undefined);
+      void warmDomain("hardware").catch(() => undefined);
     }, 1_500);
     return () => window.clearTimeout(timer);
   }, []);
@@ -698,10 +844,18 @@ function DashboardShell(p: {
     [fleetData, fleetPoll.error, fleetPoll.checkedAt],
   );
 
+  const swarmFleet = useMemo(
+    () => ({
+      agents: fleet.data?.agents ?? null,
+      nodes: fleet.data?.nodes ?? null,
+      error: fleet.error,
+      checkedAt: fleet.checkedAt ?? null,
+    }),
+    [fleet],
+  );
+
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
-  const [authSessionState, setAuthSessionState] = useState<{ epoch: number; info: AuthSessionInfo } | null>(null);
-  const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterContext, setMasterContext] = useState<MasterContext | undefined>(undefined);
   const [devicesOpen, setDevicesOpen] = useState(false);
@@ -711,19 +865,6 @@ function DashboardShell(p: {
   }, []);
   const openDevices = useCallback(() => setDevicesOpen(true), []);
   const handleSidebarSignOut = useCallback(() => void onSignOut({ revokeCurrent: false }), [onSignOut]);
-
-  const autoBindAttemptedForTokenRef = useRef<string | null>(null);
-  const authSyncGenRef = useRef(0);
-  const shellMountedRef = useMountedRef();
-  const currentAuthEpoch = getAuthEpoch();
-  const authSession =
-    authSessionState !== null && authSessionState.epoch === currentAuthEpoch ? authSessionState.info : null;
-  const tokenRole = useMemo<SessionRole>(
-    () => sessionRoleForVerifiedSession(authSession, getServeToken()),
-    [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
-  );
-  const isReadOnly = tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
-  const readOnlyRef = useLatestRef(isReadOnly);
 
   useEffect(
     () =>
@@ -735,68 +876,6 @@ function DashboardShell(p: {
       }),
     [readOnlyRef],
   );
-
-  useEffect(() => {
-    const bump = () => {
-      setAuthSessionState(null);
-      setSessionRefreshSeq((n) => n + 1);
-    };
-    const u1 = subscribeAuthEpoch(bump);
-    const u2 = subscribeAuthSync(() => {
-      authSyncGenRef.current += 1;
-      bump();
-    });
-    return () => {
-      u1();
-      u2();
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    const requestEpoch = getAuthEpoch();
-    const requestSyncGen = authSyncGenRef.current;
-    void (async () => {
-      const res = await fetchAuthSession(controller.signal).catch(() => null);
-      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen) {
-        return;
-      }
-      if (!res?.ok) return setAuthSessionState(null);
-      setAuthSessionState({ epoch: requestEpoch, info: res.data });
-      const currentBearer = getServeToken();
-      if (
-        res.data.authenticated &&
-        !res.data.cookie_bound &&
-        currentBearer &&
-        isDeviceTokenFormat(currentBearer) &&
-        autoBindAttemptedForTokenRef.current !== currentBearer
-      ) {
-        autoBindAttemptedForTokenRef.current = currentBearer;
-        const epochBefore = getAuthEpoch();
-        const syncBefore = authSyncGenRef.current;
-        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(() => null);
-        if (
-          shellMountedRef.current &&
-          shouldClearBearerAfterAutoBind(
-            bind,
-            currentBearer,
-            getServeToken(),
-            epochBefore,
-            getAuthEpoch(),
-            syncBefore,
-            authSyncGenRef.current,
-          )
-        ) {
-          setServeToken(null, { keepLive: true });
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [hasStoredToken, sessionRefreshSeq, shellMountedRef]);
 
   const openNewChat = useCallback(
     (missionId: number | null = null) => {
@@ -908,7 +987,6 @@ function DashboardShell(p: {
   const showAgents = useCallback(() => go("agents"), [go]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
   const showHardware = useCallback((node?: string | null) => go("hardware", node ?? null), [go]);
-  const backToSwarmOverview = useCallback(() => go("agents", null), [go]);
   const setCoverage = useCallback((open: boolean) => go("features", open ? "coverage" : null, projectCtx), [projectCtx, go]);
   const selectFleetAgent = useCallback((agent: string | null) => go("fleet", agent), [go]);
   const openInbox = useCallback((itemKey?: string | null) => go("inbox", itemKey ?? null), [go]);
@@ -959,32 +1037,25 @@ function DashboardShell(p: {
     if (routedId !== null) setPickedId(routedId);
   }, [routedId]);
   const selectedId = routedId ?? pickedId ?? overview.data?.sessions[0]?.session_id ?? null;
-  const sessionKey = view === "sessions" ? (selectedId ? `session:${selectedId}` : "session:none") : "session:hidden";
-  const session = useStorePoll<SessionTail | null>(sessionKey, (signal) =>
-    view === "sessions" && selectedId ? fetchSessionTail(selectedId, PAGE_EVENTS, signal) : Promise.resolve(null),
+  const sessionKey = `session:${selectedId ?? "none"}`;
+  const loadSession = useCallback(
+    (signal: AbortSignal): Promise<SessionTail | null> =>
+      selectedId === null ? Promise.resolve(null) : fetchSessionTail(selectedId, PAGE_EVENTS, signal),
+    [selectedId],
   );
+  const session = useStorePoll<SessionTail | null>(sessionKey, loadSession, 2_000, {
+    enabled: view === "sessions" && selectedId !== null,
+  });
   const detail = session.data?.session_id === selectedId ? session.data : null;
   const summary = overview.data?.sessions.find((e) => e.session_id === selectedId) ?? null;
   const sessionId = detail?.session_id ?? selectedId;
 
-  const isPureTerminal = view === "terminal" || (view === "agents" && route.detail !== null);
-  if ((view === "show" && presenting()) || isPureTerminal) {
+  if (view === "show" && presenting()) {
     return (
       <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
-        <RouteErrorBoundary
-          resetKey={isPureTerminal ? `terminal:${sessionRefreshSeq}:${route.detail ?? ""}` : "show"}
-        >
-          <Suspense fallback={isPureTerminal ? <PageFrame title={navLabel("terminal", locale)} /> : null}>
-            {isPureTerminal ? (
-              <StandaloneTerminalView
-                key={sessionRefreshSeq}
-                address={route.detail}
-                role={tokenRole}
-                onBackToConsole={backToSwarmOverview}
-              />
-            ) : (
-              <ShowView fleet={fleet} present />
-            )}
+        <RouteErrorBoundary resetKey="show">
+          <Suspense fallback={null}>
+            <ShowView fleet={fleet} present />
           </Suspense>
         </RouteErrorBoundary>
       </div>
@@ -1130,23 +1201,25 @@ function DashboardShell(p: {
           />
         )}
         {view === "fleet" ? (
-          <FleetView
-            home={home}
-            fleet={fleet}
-            context={context}
-            readOnly={isReadOnly}
-            onShowMissions={showMissions}
-            onOpenMission={selectMissionInProjects}
-            onOpenTask={selectTaskInProjects}
-            onOpenNewTask={isReadOnly ? undefined : openNewChat}
-            onOpenInbox={openInbox}
-            onShowAgents={showAgents}
-            onOpenMaster={isReadOnly ? undefined : openMaster}
-            onShowHardware={showHardware}
-            selectedId={route.detail}
-            onSelect={selectFleetAgent}
-            onOpenTimeline={selectSession}
-          />
+          <Suspense fallback={<PageFrame title={navLabel("fleet", locale)} />}>
+            <FleetView
+              home={home}
+              fleet={fleet}
+              context={context}
+              readOnly={isReadOnly}
+              onShowMissions={showMissions}
+              onOpenMission={selectMissionInProjects}
+              onOpenTask={selectTaskInProjects}
+              onOpenNewTask={isReadOnly ? undefined : openNewChat}
+              onOpenInbox={openInbox}
+              onShowAgents={showAgents}
+              onOpenMaster={isReadOnly ? undefined : openMaster}
+              onShowHardware={showHardware}
+              selectedId={route.detail}
+              onSelect={selectFleetAgent}
+              onOpenTimeline={selectSession}
+            />
+          </Suspense>
         ) : (
           <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
             <Suspense fallback={<PageFrame title={navLabel(view, locale)} />}>
@@ -1172,12 +1245,7 @@ function DashboardShell(p: {
                 <AgentsConsoleView
                   role={tokenRole}
                   onSelectAddress={selectAgentAddress}
-                  fleet={{
-                    agents: fleet.data?.agents ?? null,
-                    nodes: fleet.data?.nodes ?? null,
-                    error: fleet.error,
-                    checkedAt: fleet.checkedAt ?? null,
-                  }}
+                  fleet={swarmFleet}
                   onOpenAgent={selectFleetAgent}
                   initialAgents={peekGlobalAgents()}
                 />
@@ -1287,10 +1355,7 @@ function DashboardShell(p: {
             hasStoredToken={hasStoredToken}
             appSigningOut={signingOut}
             onClose={() => setDevicesOpen(false)}
-            onSessionChanged={() => {
-              setAuthSessionState(null);
-              setSessionRefreshSeq((n) => n + 1);
-            }}
+            onSessionChanged={p.auth.refresh}
             onSignOut={onSignOut}
           />
         </LazyDrawer>

@@ -5,7 +5,11 @@ export const formatDecimal = (value: number | null, digits = 3): string =>
     ? "—"
     : value.toLocaleString("en-US", { maximumFractionDigits: digits });
 
+export const formatPct = (pct: number | null | undefined): string =>
+  pct == null || !Number.isFinite(pct) ? "—" : `${pct.toFixed(1)}%`;
+
 const pad2 = (value: number) => String(value).padStart(2, "0");
+
 const validTs = (ms: number | null | undefined): ms is number =>
   ms != null && Number.isFinite(ms) && ms > 0;
 

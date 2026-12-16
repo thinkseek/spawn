@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react";
 import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
-import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import {
-  costApiUrl, costRowHref, costView, coverageView, dashboard, reconciliationView, rowLines,
-  unpricedNoteTitle, unpricedWord, type CostAnswer, type CostView as Figures, type Fold, type Row,
+  costRowHref, costView, coverageView, dashboard, fetchCost, peekCost, reconciliationView, rowLines,
+  unpricedNoteTitle, unpricedWord, type CostView as Figures, type Fold, type Row,
 } from "../../cost.ts";
 import {
   CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
@@ -18,10 +17,6 @@ import { SegmentedControl } from "../aui/kit";
 const POLL_MS = 30_000;
 const WINDOWS = ["24h", "7d"] as const;
 type WindowId = (typeof WINDOWS)[number];
-
-const costAnswer = (raw: unknown) => raw as CostAnswer;
-const fetchCost = (window: string, missionId: number | null, signal: AbortSignal) =>
-  readApi(costApiUrl(window, missionId), signal, costAnswer);
 
 export async function warmCost(): Promise<void> {
   await fetchCost("24h", null, new AbortController().signal);
@@ -180,10 +175,9 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
   useEffect(() => {
     setMissionId(initialMissionId);
   }, [initialMissionId]);
-  const url = costApiUrl(picked, missionId);
   const pollKey = missionId !== null ? `cost-${picked}-m${missionId}` : `cost-${picked}`;
   const poll = useStorePoll(pollKey, (signal) => fetchCost(picked, missionId, signal), POLL_MS, {
-    initial: () => peekApi(url, costAnswer),
+    initial: () => peekCost(picked, missionId),
   });
   const clearMissionFilter = () => {
     setMissionId(null);

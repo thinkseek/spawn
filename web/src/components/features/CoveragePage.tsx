@@ -3,6 +3,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   INITIAL_COVERAGE_SCOPE,
+  associateWildFile,
+  fetchCoverageProjects,
+  fetchFeatureCoverage,
+  fetchFeatureTruth,
+  runWildFileScan,
   isCurrentCoverageScope,
   nextCoverageScope,
   type CoverageProject,
@@ -10,13 +15,6 @@ import {
   type FeatureCoverageResponse,
   type FeatureTruthResponse,
 } from "../../featureCoverage";
-import {
-  associateWildFile,
-  fetchCoverageProjects,
-  fetchFeatureCoverage,
-  fetchFeatureTruth,
-  runWildFileScan,
-} from "../../api";
 import { relativeTime } from "../../format";
 import { isAbortError } from "../../token";
 import { BTN_PRIMARY, FOCUS_RING, chip, cx, useLocale } from "../ui";

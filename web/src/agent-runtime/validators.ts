@@ -1,12 +1,7 @@
 // Fail-closed validators and strict schema parsers for Agent Runtime payloads.
 import { isRecord, strictSchema, type JsonObject } from "../wire.ts";
 import {
-  AFTER_KEY_CONTROL_RE,
   ASCII_CONTROL_OR_SPACE_RE,
-  DEFAULT_QUEUE_LEASE_MS,
-  MAX_AFTER_KEY_BYTES,
-  MAX_QUEUE_KEY_BYTES,
-  MAX_QUEUE_TEXT_BYTES,
   MAX_TERMINAL_ADDRESS_BYTES,
   SCREEN_GUARD_RE,
   TERMINAL_ADDRESS_FORBIDDEN_RE,
@@ -28,54 +23,7 @@ export function validateTerminalAddress(raw: string): boolean {
   return segs.length <= 2 && segs.every((s) => s.length > 0 && s !== "." && s !== "..");
 }
 
-export const isValidScreenGuard = (raw: string): boolean => SCREEN_GUARD_RE.test(raw);
-export const validateAfterKey = (raw: string): boolean =>
-  raw.length > 0 &&
-  !AFTER_KEY_CONTROL_RE.test(raw) &&
-  UTF8_ENCODER.encode(raw).length <= MAX_AFTER_KEY_BYTES;
-export const validateQueueItemId = (id: number): boolean => Number.isSafeInteger(id) && id > 0;
-
-const QUEUE_TEXT_FORBIDDEN_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
-
-export function validateQueueText(
-  text: string,
-  allowEmpty: boolean,
-): { ok: true } | { ok: false; message: string } {
-  if (!allowEmpty && text.trim().length === 0)
-    return { ok: false, message: "消息内容不能为空或纯空白" };
-  const byteLen = UTF8_ENCODER.encode(text).length;
-  if (byteLen > MAX_QUEUE_TEXT_BYTES) {
-    return {
-      ok: false,
-      message: `消息体不得超过 ${MAX_QUEUE_TEXT_BYTES} 字节（当前 ${byteLen} 字节）`,
-    };
-  }
-  if (QUEUE_TEXT_FORBIDDEN_CONTROL_RE.test(text))
-    return { ok: false, message: "消息中不能包含除 Tab/换行之外的控制字符" };
-  return { ok: true };
-}
-
-export function validateQueueKey(key: string): { ok: true } | { ok: false; message: string } {
-  if (key.length === 0) return { ok: false, message: "幂等键不能为空" };
-  const byteLen = UTF8_ENCODER.encode(key).length;
-  if (byteLen > MAX_QUEUE_KEY_BYTES) {
-    return {
-      ok: false,
-      message: `幂等键不得超过 ${MAX_QUEUE_KEY_BYTES} 字节（当前 ${byteLen} 字节）`,
-    };
-  }
-  if (AFTER_KEY_CONTROL_RE.test(key)) return { ok: false, message: "幂等键不能包含控制字符" };
-  return { ok: true };
-}
-
-export function generateQueueIdempotencyKey(prefix = "webq"): string {
-  const safe = prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "webq";
-  if (typeof globalThis.crypto?.randomUUID === "function")
-    return `${safe}-${globalThis.crypto.randomUUID()}`;
-  return `${safe}-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffffffff)
-    .toString(16)
-    .padStart(8, "0")}`;
-}
+const isValidScreenGuard = (raw: string): boolean => SCREEN_GUARD_RE.test(raw);
 
 export type JsonObj = JsonObject;
 
@@ -101,8 +49,6 @@ const FILE_FORMATS = [
 ] as const;
 const DISCOVERY_METHODS = ["process_open_fd", "process_env_and_cwd", "driver_hint"] as const;
 const DISCOVERY_CONFIDENCES = ["exact_fd", "matched_metadata", "heuristic_recent"] as const;
-const QUEUE_MODES = ["auto", "steer", "queue", "interrupt"] as const;
-const QUEUE_STATUSES = ["queued", "delivering", "delivered", "cancelled", "failed"] as const;
 
 const parseTerminalOrigin = (v: unknown, label: string) => {
   const r = R(v, label);
@@ -327,50 +273,3 @@ export function parseTuiActionOutcome(raw: unknown) {
     reason: parseWaitReason(r.o.reason, "TuiActionOutcome.reason"),
   };
 }
-
-export const parseAgentHealth = (v: unknown, label: string) => {
-  const r = R(v, label);
-  const health = r.oneOf("health", [
-    "healthy",
-    "busy",
-    "exited",
-    "blocked",
-    "stalled",
-    "erroring",
-    "degraded",
-  ] as const);
-  if (health === "healthy") return { health };
-  if (health === "busy") return { health };
-  if (health === "exited") return { health };
-  if (health === "blocked") return { health, rule: r.str("rule") };
-  if (health === "stalled") return { health, silent_ms: r.num("silent_ms") };
-  if (health === "erroring") return { health, error_count: r.num("error_count") };
-  return { health, reason: r.str("reason") };
-};
-
-const parseQueueItemSchema = S.obj({
-  id: "n",
-  terminal_address: sAddr,
-  agent_id: "s",
-  session_id: "s",
-  managed_session_id: "s?",
-  idempotency_key: "s",
-  mode: S.oneOf(QUEUE_MODES),
-  text: "s",
-  position: "n",
-  status: S.oneOf(QUEUE_STATUSES),
-  principal: "s",
-  revision: "n",
-  error: "s?",
-  created_at_ms: "n",
-  updated_at_ms: "n",
-  claimed_at_ms: "n?",
-  lease_ms: (v: unknown, p: string): number => {
-    if (v == null) return DEFAULT_QUEUE_LEASE_MS;
-    if (typeof v !== "number" || !Number.isFinite(v)) throw new Error(`expected a number at ${p}`);
-    return v;
-  },
-  delivered_at_ms: "n?",
-});
-export const parseAgentQueueItem = (raw: unknown, label = "AgentQueueItem") =>
-  parseQueueItemSchema(raw, label);

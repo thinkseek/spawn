@@ -1,4 +1,5 @@
 // Read-only subscription & runtime capacity wire model (`GET /api/subscriptions`).
+import { peekApi, readApi } from "./api.ts";
 import { tr, type Locale } from "./i18n.ts";
 import {
   isRecord,
@@ -149,6 +150,11 @@ export function normalizeSubscriptions(raw: unknown) {
   };
 }
 export type Subscriptions = ReturnType<typeof normalizeSubscriptions>;
+
+export const fetchSubscriptions = (signal: AbortSignal): Promise<Subscriptions> =>
+  readApi(SUBSCRIPTIONS_URL, signal, normalizeSubscriptions);
+export const peekSubscriptions = (): Subscriptions | null =>
+  peekApi(SUBSCRIPTIONS_URL, normalizeSubscriptions);
 
 export const availabilityText = (
   availability: PoolAvailability,

@@ -9,7 +9,7 @@ import {
   type BadgeTone,
   type SkillGrade,
   type TaskGradingInput,
-} from "./grading.ts";
+} from "./taskGrading.ts";
 import { normalizeActivity, normalizeTaskLivenessState } from "./taskActivity.ts";
 import { normalizeTaskRecovery } from "./taskRecovery.ts";
 import { normalizeTaskSync } from "./taskCheckpoints.ts";
@@ -31,7 +31,7 @@ export type {
   TaskGradingInput,
   TaskReworkStepUp,
   TierRole,
-} from "./grading.ts";
+} from "./taskGrading.ts";
 export type { TaskLivenessState } from "./taskActivity.ts";
 export type { TaskRecoveryView } from "./taskRecovery.ts";
 

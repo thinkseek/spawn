@@ -1,3 +1,4 @@
+import { peekApi, readApi } from "./api.ts";
 import { compactCount } from "./format.ts";
 import { tr, type Locale } from "./i18n.ts";
 import { readNumber as finiteOr, readTrimmedText as optNonEmpty } from "./wire.ts";
@@ -293,6 +294,12 @@ export function costApiUrl(window: string, missionId: number | null = null): str
     params.set("mission", String(missionId));
   return `/api/cost?${params.toString()}`;
 }
+
+const costAnswer = (raw: unknown) => raw as CostAnswer;
+export const fetchCost = (window: string, missionId: number | null, signal: AbortSignal): Promise<CostAnswer> =>
+  readApi(costApiUrl(window, missionId), signal, costAnswer);
+export const peekCost = (window: string, missionId: number | null): CostAnswer | null =>
+  peekApi(costApiUrl(window, missionId), costAnswer);
 
 export function costRowHref(
   kind: "Missions" | "Tasks" | "Agents",

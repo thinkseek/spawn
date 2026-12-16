@@ -1,3 +1,4 @@
+import { peekApi, readApi } from "./api.ts";
 import { pressureOf } from "./hostPressureMute.ts";
 import { gpuText, powerOf, rolloutOf } from "./nodes.ts";
 import {
@@ -232,6 +233,16 @@ export function normalizeHardware(raw: unknown) {
 }
 export type HardwareResponse = ReturnType<typeof normalizeHardware>;
 
+export const fetchHardware = (
+  signal: AbortSignal,
+  window: HardwareWindow = "24h",
+  node: string | null = null,
+): Promise<HardwareResponse> => readApi(hardwareUrl(window, node), signal, normalizeHardware);
+export const peekHardware = (
+  window: HardwareWindow = "24h",
+  node: string | null = null,
+): HardwareResponse | null => peekApi(hardwareUrl(window, node), normalizeHardware);
+
 export function formatCompactTokens(tokens: number | null | undefined): string {
   if (tokens == null || !Number.isFinite(tokens) || tokens < 0) return "—";
   if (tokens === 0) return "0";
@@ -247,9 +258,6 @@ export function formatCompactTokens(tokens: number | null | undefined): string {
   }
   return `${(tokens / 1_000_000_000).toFixed(1)}B`;
 }
-
-export const formatPct = (pct: number | null | undefined): string =>
-  pct == null || !Number.isFinite(pct) ? "—" : `${pct.toFixed(1)}%`;
 
 export function formatMemBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";

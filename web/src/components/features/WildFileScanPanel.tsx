@@ -12,7 +12,6 @@ import { useMemo, useState, type ReactNode } from "react";
 import {
   canSubmitWildFileAssociation,
   consistencyIssueCount,
-  formatBytes,
   initialWildFileSelection,
   isScanClean,
   registryReadOnlyNotice,
@@ -21,6 +20,7 @@ import {
   type FeatureCoverageResponse,
   type WildFileFinding,
 } from "../../featureCoverage";
+import { formatBytes } from "../../validated";
 import {
   BTN_PRIMARY,
   Card,
@@ -279,7 +279,7 @@ function WildFileRow(p: {
         <ToneChip tone="warn" className="font-normal">
           {finding.tracked ? "git-tracked" : "untracked"}
         </ToneChip>
-        <span className="tnum text-micro text-faint-foreground">{formatBytes(finding.size_bytes)}</span>
+        <span className="tnum text-micro text-faint-foreground">{formatBytes(finding.size_bytes, 1024)}</span>
       </div>
       <p className="text-caption text-muted-foreground">{finding.reason}</p>
       {finding.evidence.length > 0 && (

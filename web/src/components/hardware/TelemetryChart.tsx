@@ -6,7 +6,6 @@ import { useElementWidth } from "../../hooks/useCommon";
 import {
   formatBucketLabel,
   formatCompactTokens,
-  formatPct,
   isolatedIndices,
   nearestBucket,
   pctAxisScale,
@@ -15,6 +14,7 @@ import {
   type HardwareSeriesPoint,
   type HardwareWindow,
 } from "../../hardware";
+import { formatPct } from "../../format";
 import { cx, tr, type Locale } from "../ui";
 
 export interface TelemetryChartProps {

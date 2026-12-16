@@ -14,7 +14,7 @@ import {
 import {
   fetchGlobalAgents,
   postNodeGuardianEnsure,
-} from "../../agentRuntimeApi";
+} from "../../globalAgents";
 import { getAuthEpoch } from "../../api";
 import {
   useAuthReset,

@@ -105,8 +105,7 @@ export interface FeatureMindMapProps {
   onClearIntentFilter?: () => void;
 }
 
-function canvasPoint(canvas: HTMLElement, event: { clientX: number; clientY: number }): CanvasPoint {
-  const rect = canvas.getBoundingClientRect();
+function canvasPoint(rect: DOMRect, event: { clientX: number; clientY: number }): CanvasPoint {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
@@ -115,8 +114,7 @@ function canvasPointer(event: Pick<PointerEvent, "pointerId" | "pointerType" | "
   return { id: event.pointerId, device, x: event.clientX, y: event.clientY };
 }
 
-function canvasView(canvas: HTMLElement, viewport: MindMapViewport): CanvasView {
-  const rect = canvas.getBoundingClientRect();
+function canvasView(rect: DOMRect, viewport: MindMapViewport): CanvasView {
   return { viewport, corner: { x: rect.left, y: rect.top } };
 }
 
@@ -146,6 +144,9 @@ export function FeatureMindMap({
 }: FeatureMindMapProps) {
   const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const sceneRef = useRef<HTMLDivElement | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
     const init = defaultExpandedIds(tree);
     if (selectedNodeId && tree.nodes[selectedNodeId]) {
@@ -169,6 +170,8 @@ export function FeatureMindMap({
   const [animating, setAnimating] = useState(false);
   const animTimerRef = useRef<number | null>(null);
   const gesturesRef = useRef<CanvasGestures>(NO_GESTURES);
+  const gestureFrameRef = useRef<number | null>(null);
+  const gestureCommitTimerRef = useRef<number | null>(null);
   // What each pointer that is down pressed: a control, or the canvas.
   const pressTargetsRef = useRef(new Map<number, Element>());
   // The click that ends a drag is not a click on what the drag began on: each
@@ -185,9 +188,45 @@ export function FeatureMindMap({
 
   useEffect(() => () => stopAnimating(), [stopAnimating]);
 
-  const setViewport = useCallback((next: MindMapViewport) => {
+  const paintViewport = useCallback((next: MindMapViewport) => {
     transformRef.current = next;
+    if (sceneRef.current) {
+      sceneRef.current.style.transform = `translate(${next.x}px, ${next.y}px) scale(${next.scale})`;
+    }
+    if (gridRef.current) gridRef.current.style.transform = `translate(${next.x % 20}px, ${next.y % 20}px)`;
+  }, []);
+
+  const setViewport = useCallback((next: MindMapViewport) => {
+    paintViewport(next);
     setTransform(next);
+  }, [paintViewport]);
+
+  const queueGestureViewport = useCallback((next: MindMapViewport) => {
+    transformRef.current = next;
+    if (gestureFrameRef.current !== null) return;
+    gestureFrameRef.current = window.requestAnimationFrame(() => {
+      gestureFrameRef.current = null;
+      paintViewport(transformRef.current);
+    });
+  }, [paintViewport]);
+
+  const commitGestureViewport = useCallback(() => {
+    if (gestureFrameRef.current !== null) {
+      window.cancelAnimationFrame(gestureFrameRef.current);
+      gestureFrameRef.current = null;
+    }
+    if (gestureCommitTimerRef.current !== null) {
+      window.clearTimeout(gestureCommitTimerRef.current);
+      gestureCommitTimerRef.current = null;
+    }
+    const next = transformRef.current;
+    paintViewport(next);
+    setTransform(next);
+  }, [paintViewport]);
+
+  useEffect(() => () => {
+    if (gestureFrameRef.current !== null) window.cancelAnimationFrame(gestureFrameRef.current);
+    if (gestureCommitTimerRef.current !== null) window.clearTimeout(gestureCommitTimerRef.current);
   }, []);
 
   const animateViewport = useCallback(
@@ -313,6 +352,7 @@ export function FeatureMindMap({
     let raf = 0;
     let last = { width: 0, height: 0 };
     const observer = new ResizeObserver((entries) => {
+      canvasRectRef.current = el.getBoundingClientRect();
       const box = entries[0]?.contentRect;
       if (!box) return;
       if (Math.abs(box.width - last.width) < 1 && Math.abs(box.height - last.height) < 1) return;
@@ -487,18 +527,33 @@ export function FeatureMindMap({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
+    const refreshRect = () => {
+      canvasRectRef.current = el.getBoundingClientRect();
+      return canvasRectRef.current;
+    };
+    const invalidateRect = () => {
+      canvasRectRef.current = null;
+    };
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       stopAnimating();
       userTransformedRef.current = true;
-      const at = canvasPoint(el, event);
+      const at = canvasPoint(canvasRectRef.current ?? refreshRect(), event);
       const prev = transformRef.current;
       const factor = wheelZoomFactor(event.deltaY, event.deltaMode, event.ctrlKey);
-      setViewport(moveViewport(prev, at, at, prev.scale * factor));
+      queueGestureViewport(moveViewport(prev, at, at, prev.scale * factor));
+      if (gestureCommitTimerRef.current !== null) window.clearTimeout(gestureCommitTimerRef.current);
+      gestureCommitTimerRef.current = window.setTimeout(commitGestureViewport, 90);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, [setViewport, stopAnimating]);
+    el.addEventListener("pointerenter", refreshRect, { passive: true });
+    window.addEventListener("scroll", invalidateRect, true);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("pointerenter", refreshRect);
+      window.removeEventListener("scroll", invalidateRect, true);
+    };
+  }, [queueGestureViewport, commitGestureViewport, stopAnimating]);
 
   // Drag and pinch. The canvas is `touch-action: none`, so a finger reaches
   // it instead of scrolling the page. The page reports every pointer
@@ -540,6 +595,10 @@ export function FeatureMindMap({
       const gone = pressing.some((held) => !pressTargetsRef.current.get(held.id)?.isConnected);
       return gone ? gestureEnd(gestures, device) : gestures;
     };
+    const currentView = (canvas: HTMLElement) => {
+      const rect = canvasRectRef.current ?? (canvasRectRef.current = canvas.getBoundingClientRect());
+      return canvasView(rect, transformRef.current);
+    };
     const down = (event: PointerEvent) => {
       const canvas = viewportRef.current;
       if (!canvas) return;
@@ -548,11 +607,13 @@ export function FeatureMindMap({
       const rawTarget = event.target instanceof Element && canvas.contains(event.target) ? event.target : null;
       // Floating HUD pills handle their own clicks without initiating canvas drag.
       if (rawTarget?.closest("[data-mindmap-hud='true']")) return;
+      commitGestureViewport();
+      canvasRectRef.current = canvas.getBoundingClientRect();
       const target = rawTarget;
       let next: CanvasGestures;
       if (target && event.button === 0) {
         stopAnimating();
-        next = gesturePointerDown(gestures, pointer, event.isPrimary, canvasView(canvas, transformRef.current));
+        next = gesturePointerDown(gestures, pointer, event.isPrimary, currentView(canvas));
         const control = target.closest(CONTROLS);
         pressTargetsRef.current.set(pointer.id, control ?? canvas);
         const pressed = next[pointer.device];
@@ -573,7 +634,8 @@ export function FeatureMindMap({
       const pointer = canvasPointer(event);
       pressTargetsRef.current.delete(pointer.id);
       if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
-      follow(canvas, gesturePointerUp(gesturesRef.current, pointer, canvasView(canvas, transformRef.current)), pointer);
+      follow(canvas, gesturePointerUp(gesturesRef.current, pointer, currentView(canvas)), pointer);
+      commitGestureViewport();
     };
     const move = (event: PointerEvent) => {
       const canvas = viewportRef.current;
@@ -581,11 +643,11 @@ export function FeatureMindMap({
       if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
       // Released where no release reached the page.
       if (event.buttons === 0) return end(event);
-      const moved = gesturePointerMove(current(pointer.device), pointer, canvasView(canvas, transformRef.current));
+      const moved = gesturePointerMove(current(pointer.device), pointer, currentView(canvas));
       follow(canvas, moved.gestures, pointer);
       if (moved.viewport) {
         userTransformedRef.current = true;
-        setViewport(moved.viewport);
+        queueGestureViewport(moved.viewport);
       }
     };
     // While another tab or window has focus, the page sees no pointer, and a
@@ -604,6 +666,7 @@ export function FeatureMindMap({
       for (const id of held) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
       pressTargetsRef.current.clear();
       follow(canvas, NO_GESTURES);
+      commitGestureViewport();
     };
     // Capture phase: nothing on the page can stop these from arriving.
     window.addEventListener("pointerdown", down, true);
@@ -618,7 +681,7 @@ export function FeatureMindMap({
       window.removeEventListener("pointercancel", end, true);
       window.removeEventListener("blur", blur);
     };
-  }, [follow, setViewport, stopAnimating]);
+  }, [follow, queueGestureViewport, commitGestureViewport, stopAnimating]);
 
   const handleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     // A click names the pointer that made it; a keyboard click names none.
@@ -722,15 +785,17 @@ export function FeatureMindMap({
             it every frame. Dropped after, so text is drawn sharp again at the
             new zoom. The grid overhangs by one cell to shift within it. */}
         <div
+          ref={gridRef}
           aria-hidden="true"
           className={cx("pointer-events-none absolute -inset-[20px]", dragging && "will-change-transform")}
           style={{
             backgroundImage: "radial-gradient(circle, var(--line) 1px, transparent 1px)",
             backgroundSize: "20px 20px",
-            transform: `translate(${transform.x % 20}px, ${transform.y % 20}px)`,
+            transform: `translate(${transformRef.current.x % 20}px, ${transformRef.current.y % 20}px)`,
           }}
         />
         <div
+          ref={sceneRef}
           className={cx(
             "absolute top-0 left-0 origin-top-left",
             dragging && "will-change-transform",
@@ -739,7 +804,7 @@ export function FeatureMindMap({
           style={{
             width: layout.width,
             height: layout.height,
-            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
+            transform: `translate(${transformRef.current.x}px, ${transformRef.current.y}px) scale(${transformRef.current.scale})`,
           }}
         >
           <MindMapScene

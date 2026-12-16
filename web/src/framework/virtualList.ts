@@ -14,11 +14,6 @@ export interface VirtualRange {
   readonly viewportHeight: number;
 }
 
-export interface ScrollAnchor {
-  readonly index: number;
-  readonly offset: number;
-}
-
 export interface KeyAnchor<K> {
   readonly key: K;
   readonly index: number;
@@ -158,25 +153,6 @@ export const isAtBottom = (
   totalHeight: number,
   slack = 0,
 ): boolean => totalHeight - (scrollTop + viewportHeight) <= slack;
-
-export const bottomScrollTop = maxScrollTop;
-
-export function captureScrollAnchor(
-  layout: VirtualLayout,
-  scrollTop: number,
-): ScrollAnchor | null {
-  const index = layout.indexAtY(scrollTop);
-  return index < 0 ? null : { index, offset: scrollTop - layout.offsets[index] };
-}
-
-export function scrollTopForAnchor(
-  layout: VirtualLayout,
-  anchor: ScrollAnchor,
-  viewportHeight: number,
-): number {
-  const index = clamp(anchor.index, 0, layout.count - 1);
-  return clamp(layout.offsets[index] + anchor.offset, 0, maxScrollTop(layout, viewportHeight));
-}
 
 export function captureKeyAnchor<K>(
   keys: readonly K[],
