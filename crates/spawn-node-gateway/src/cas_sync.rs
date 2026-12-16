@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use spawn_cas::{
     ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry, NS_BLOB,
@@ -242,6 +242,40 @@ impl StagingBudget {
             });
         if let Some(prev) = superseded {
             state.total = state.total.saturating_sub(prev);
+        }
+    }
+
+    /// Commits a batch reservation split into individual stored `(digest, bytes)` charges in one lock.
+    pub(crate) fn commit_split_reservation(
+        &self,
+        reservation: &StagingReservation,
+        committed: &[(Digest, u64)],
+    ) {
+        let mut state = lock(&self.state);
+        let Some((added, refunded, empty)) = state
+            .jobs
+            .get_mut(&reservation.job_id)
+            .filter(|e| e.generation == reservation.generation)
+            .and_then(|e| {
+                let reserved = e.pending.remove(&reservation.seq)?;
+                let mut added = 0u64;
+                let mut refunded = reserved;
+                for (digest, bytes) in committed {
+                    added = added.saturating_add(*bytes);
+                    if let Some(prev) = e.committed_staged.insert(digest.clone(), *bytes) {
+                        refunded = refunded.saturating_add(prev);
+                    }
+                }
+                e.bytes = e.bytes.saturating_add(added).saturating_sub(refunded);
+                let empty = e.bytes == 0 && e.pending.is_empty() && e.committed_staged.is_empty();
+                Some((added, refunded, empty))
+            })
+        else {
+            return;
+        };
+        state.total = state.total.saturating_add(added).saturating_sub(refunded);
+        if empty {
+            state.jobs.remove(&reservation.job_id);
         }
     }
 
@@ -494,67 +528,54 @@ pub(crate) struct ClosureGraph {
     pub parents: Vec<Digest>,
 }
 
-pub(crate) fn verify_snapshot_closure(
-    cas: &Store,
-    snapshot_digest: &Digest,
-) -> Result<ClosureGraph, Answer> {
-    let snapshot = cas.read_merkle_snapshot(snapshot_digest).map_err(|_| BAD)?;
-    let mut walker = TreeWalker::new(cas);
-    walker.graph.insert(snapshot_digest.clone());
-    walker.graph.insert(snapshot.tree.clone());
-    walker.visit(&snapshot.tree, 0).map_err(|_| BAD)?;
-    for parent in &snapshot.parents {
-        walker.graph.insert(parent.clone());
-        let (tree, grandparents) = read_envelope_links(cas, parent).ok_or(BAD)?;
-        walker.graph.insert(tree.clone());
-        walker.visit(&tree, 0).map_err(|_| BAD)?;
-        walker.graph.extend(grandparents);
-    }
-    Ok(ClosureGraph {
-        digests: walker.graph,
-        root_tree: snapshot.tree,
-        parents: snapshot.parents,
-    })
-}
-
-fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, spawn_cas::CasError> {
-    let mut walker = TreeWalker::new(cas);
+fn expand_root_into(
+    walker: &mut TreeWalker<'_>,
+    root: &Digest,
+    seen_lineage: &mut HashSet<Digest>,
+    lineage_visited: &mut usize,
+) -> Result<(), spawn_cas::CasError> {
     walker.graph.insert(root.clone());
     let (mut seed_trees, mut lineage) = (Vec::new(), Vec::new());
-    if cas.read_tree(root).is_ok() {
+    if walker.cas.read_tree(root).is_ok() {
         seed_trees.push(root.clone());
-    } else if let Some((tree, parents)) = read_envelope_links(cas, root) {
+    } else if let Some((tree, parents)) = read_envelope_links(walker.cas, root) {
         walker.graph.insert(tree.clone());
         seed_trees.push(tree);
         lineage.extend(parents);
     } else {
-        require_authorized_blob(cas, root, "root", &mut walker.graph)?;
-        return Ok(walker.graph);
+        require_authorized_blob(walker.cas, root, "root", &mut walker.graph)?;
+        return Ok(());
     }
-    let mut seen_lineage = HashSet::new();
-    let mut lineage_visited = 0usize;
     while let Some(parent) = lineage.pop() {
         if !seen_lineage.insert(parent.clone()) {
             continue;
         }
-        lineage_visited = lineage_visited.saturating_add(1);
-        if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+        *lineage_visited = lineage_visited.saturating_add(1);
+        if *lineage_visited > MAX_LINEAGE_SNAPSHOTS {
             return Err(spawn_cas::CasError::BadFormat(
                 "snapshot ancestor lineage exceeds the 1024-object cap",
             ));
         }
         walker.graph.insert(parent.clone());
-        if let Some((tree, grandparents)) = read_envelope_links(cas, &parent) {
+        if let Some((tree, grandparents)) = read_envelope_links(walker.cas, &parent) {
             walker.graph.insert(tree.clone());
             seed_trees.push(tree);
             lineage.extend(grandparents);
         } else {
-            require_authorized_blob(cas, &parent, "ancestor", &mut walker.graph)?;
+            require_authorized_blob(walker.cas, &parent, "ancestor", &mut walker.graph)?;
         }
     }
     for tree in seed_trees {
         walker.visit(&tree, 0)?;
     }
+    Ok(())
+}
+
+fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, spawn_cas::CasError> {
+    let mut walker = TreeWalker::new(cas);
+    let mut seen_lineage = HashSet::new();
+    let mut lineage_visited = 0usize;
+    expand_root_into(&mut walker, root, &mut seen_lineage, &mut lineage_visited)?;
     Ok(walker.graph)
 }
 
@@ -562,7 +583,7 @@ fn expand_root_closure(cas: &Store, root: &Digest) -> Result<HashSet<Digest>, sp
 struct JobGrant {
     node_id: String,
     roots: Arc<HashSet<Digest>>,
-    uploaded: Arc<HashSet<Digest>>,
+    uploaded: Arc<RwLock<HashSet<Digest>>>,
     pending_uploads: HashMap<Digest, usize>,
     last_touch_ms: u64,
 }
@@ -570,14 +591,18 @@ struct JobGrant {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JobGrantView {
     roots: Arc<HashSet<Digest>>,
-    uploaded: Arc<HashSet<Digest>>,
+    uploaded: Arc<RwLock<HashSet<Digest>>>,
     closures: Vec<Arc<HashSet<Digest>>>,
 }
 
 impl JobGrantView {
     pub(crate) fn allows(&self, digest: &Digest) -> bool {
         self.roots.contains(digest)
-            || self.uploaded.contains(digest)
+            || self
+                .uploaded
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(digest)
             || self.closures.iter().any(|s| s.contains(digest))
     }
 }
@@ -643,10 +668,10 @@ impl ClosureCache {
         }
     }
 
-    fn retain_containing(&mut self, digest: &Digest) {
+    fn retain_excluding(&mut self, digests: &[Digest]) {
         let mut released = 0usize;
         self.entries.retain(|root, set| {
-            let keep = root != digest && !set.contains(digest);
+            let keep = digests.iter().all(|d| root != d && !set.contains(d));
             if !keep {
                 released += set.len();
             }
@@ -706,7 +731,7 @@ impl JobGrants {
         let fresh = JobGrant {
             node_id: node_id.to_owned(),
             roots: Arc::new(roots),
-            uploaded: Arc::new(HashSet::new()),
+            uploaded: Arc::new(RwLock::new(HashSet::new())),
             pending_uploads: HashMap::new(),
             last_touch_ms: now_ms,
         };
@@ -724,9 +749,16 @@ impl JobGrants {
     }
 
     pub(crate) fn uploaded_len(&self, job_id: &str, lease_epoch: u64) -> usize {
-        lock(&self.jobs)
+        let Some(uploaded) = lock(&self.jobs)
             .get(&(job_id.to_owned(), lease_epoch))
-            .map_or(0, |g| g.uploaded.len())
+            .map(|g| Arc::clone(&g.uploaded))
+        else {
+            return 0;
+        };
+        uploaded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub(crate) fn reserve_upload_slot(
@@ -743,23 +775,29 @@ impl JobGrants {
             .or_insert_with(|| JobGrant {
                 node_id: String::new(),
                 roots: Arc::new(HashSet::new()),
-                uploaded: Arc::new(HashSet::new()),
+                uploaded: Arc::new(RwLock::new(HashSet::new())),
                 pending_uploads: HashMap::new(),
                 last_touch_ms: now_ms,
             });
         grant.last_touch_ms = now_ms;
-        if grant.uploaded.contains(digest) || grant.pending_uploads.contains_key(digest) {
-            *grant.pending_uploads.entry(digest.clone()).or_insert(0) += 1;
-        } else {
-            let new_pending = grant
-                .pending_uploads
-                .keys()
-                .filter(|d| !grant.uploaded.contains(*d))
-                .count();
-            if grant.uploaded.len().saturating_add(new_pending) >= MAX_UPLOADED_DIGESTS_PER_JOB {
-                return None;
+        {
+            let uploaded = grant
+                .uploaded
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if uploaded.contains(digest) || grant.pending_uploads.contains_key(digest) {
+                *grant.pending_uploads.entry(digest.clone()).or_insert(0) += 1;
+            } else {
+                let new_pending = grant
+                    .pending_uploads
+                    .keys()
+                    .filter(|d| !uploaded.contains(*d))
+                    .count();
+                if uploaded.len().saturating_add(new_pending) >= MAX_UPLOADED_DIGESTS_PER_JOB {
+                    return None;
+                }
+                grant.pending_uploads.insert(digest.clone(), 1);
             }
-            grant.pending_uploads.insert(digest.clone(), 1);
         }
         drop(jobs);
         Some(UploadSlot {
@@ -771,13 +809,102 @@ impl JobGrants {
         })
     }
 
-    fn complete_upload_slot(&self, job_id: &str, lease_epoch: u64, digest: &Digest, now_ms: u64) {
-        if let Some(grant) = lock(&self.jobs).get_mut(&(job_id.to_owned(), lease_epoch)) {
-            grant.last_touch_ms = now_ms;
-            if !grant.uploaded.contains(digest) {
-                Arc::make_mut(&mut grant.uploaded).insert(digest.clone());
+    pub(crate) fn reserve_upload_slots_batch(
+        &self,
+        job_id: &str,
+        lease_epoch: u64,
+        digests: Vec<Digest>,
+        now_ms: u64,
+    ) -> Option<BatchUploadSlots<'_>> {
+        let mut jobs = lock(&self.jobs);
+        Self::evict_jobs(&mut jobs, now_ms);
+        let grant = jobs
+            .entry((job_id.to_owned(), lease_epoch))
+            .or_insert_with(|| JobGrant {
+                node_id: String::new(),
+                roots: Arc::new(HashSet::new()),
+                uploaded: Arc::new(RwLock::new(HashSet::new())),
+                pending_uploads: HashMap::new(),
+                last_touch_ms: now_ms,
+            });
+        grant.last_touch_ms = now_ms;
+        {
+            let uploaded = grant
+                .uploaded
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing_new_pending = grant
+                .pending_uploads
+                .keys()
+                .filter(|d| !uploaded.contains(*d))
+                .count();
+            let mut batch_new = HashSet::new();
+            for d in &digests {
+                if !uploaded.contains(d) && !grant.pending_uploads.contains_key(d) {
+                    batch_new.insert(d);
+                }
             }
+            if uploaded
+                .len()
+                .saturating_add(existing_new_pending)
+                .saturating_add(batch_new.len())
+                > MAX_UPLOADED_DIGESTS_PER_JOB
+            {
+                return None;
+            }
+        }
+        for d in &digests {
+            *grant.pending_uploads.entry(d.clone()).or_insert(0) += 1;
+        }
+        drop(jobs);
+        Some(BatchUploadSlots {
+            grants: self,
+            job_id: job_id.to_owned(),
+            lease_epoch,
+            digests,
+            committed: false,
+        })
+    }
+
+    fn complete_upload_slot(&self, job_id: &str, lease_epoch: u64, digest: &Digest, now_ms: u64) {
+        let uploaded = {
+            let mut jobs = lock(&self.jobs);
+            let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
+                return;
+            };
+            grant.last_touch_ms = now_ms;
             release_pending_ref(&mut grant.pending_uploads, digest);
+            Arc::clone(&grant.uploaded)
+        };
+        let mut set = uploaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.insert(digest.clone());
+    }
+
+    fn complete_upload_slots_batch(
+        &self,
+        job_id: &str,
+        lease_epoch: u64,
+        digests: &[Digest],
+        now_ms: u64,
+    ) {
+        let uploaded = {
+            let mut jobs = lock(&self.jobs);
+            let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
+                return;
+            };
+            grant.last_touch_ms = now_ms;
+            for d in digests {
+                release_pending_ref(&mut grant.pending_uploads, d);
+            }
+            Arc::clone(&grant.uploaded)
+        };
+        let mut set = uploaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for d in digests {
+            set.insert(d.clone());
         }
     }
 
@@ -787,29 +914,50 @@ impl JobGrants {
         }
     }
 
+    fn rollback_upload_slots_batch(&self, job_id: &str, lease_epoch: u64, digests: &[Digest]) {
+        if let Some(grant) = lock(&self.jobs).get_mut(&(job_id.to_owned(), lease_epoch)) {
+            for d in digests {
+                release_pending_ref(&mut grant.pending_uploads, d);
+            }
+        }
+    }
+
     pub(crate) fn retire_uploaded(
         &self,
         job_id: &str,
         lease_epoch: u64,
         digests: &HashSet<Digest>,
     ) {
-        if let Some(grant) = lock(&self.jobs).get_mut(&(job_id.to_owned(), lease_epoch))
-            && !grant.uploaded.is_empty()
-            && !digests.is_empty()
-        {
-            let uploaded = Arc::make_mut(&mut grant.uploaded);
-            for d in digests {
-                uploaded.remove(d);
-            }
+        if digests.is_empty() {
+            return;
+        }
+        let Some(uploaded) = lock(&self.jobs)
+            .get(&(job_id.to_owned(), lease_epoch))
+            .map(|g| Arc::clone(&g.uploaded))
+        else {
+            return;
+        };
+        let mut set = uploaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for d in digests {
+            set.remove(d);
         }
     }
 
     pub(crate) fn invalidate_closure(&self, digest: &Digest, structural: bool) {
+        self.invalidate_closures_batch(std::slice::from_ref(digest), structural);
+    }
+
+    pub(crate) fn invalidate_closures_batch(&self, digests: &[Digest], any_structural: bool) {
+        if !any_structural && digests.is_empty() {
+            return;
+        }
         let mut closures = lock(&self.closures);
-        if structural {
+        if any_structural {
             closures.clear();
         } else {
-            closures.retain_containing(digest);
+            closures.retain_excluding(digests);
         }
     }
 
@@ -894,6 +1042,35 @@ impl Drop for UploadSlot<'_> {
     }
 }
 
+pub(crate) struct BatchUploadSlots<'a> {
+    grants: &'a JobGrants,
+    job_id: String,
+    lease_epoch: u64,
+    digests: Vec<Digest>,
+    committed: bool,
+}
+
+impl BatchUploadSlots<'_> {
+    pub(crate) fn commit(mut self, now_ms: u64) {
+        self.committed = true;
+        self.grants.complete_upload_slots_batch(
+            &self.job_id,
+            self.lease_epoch,
+            &self.digests,
+            now_ms,
+        );
+    }
+}
+
+impl Drop for BatchUploadSlots<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.grants
+                .rollback_upload_slots_batch(&self.job_id, self.lease_epoch, &self.digests);
+        }
+    }
+}
+
 struct StagingGuard<'a> {
     budget: &'a StagingBudget,
     reservation: Option<StagingReservation>,
@@ -903,6 +1080,12 @@ impl StagingGuard<'_> {
     fn commit(mut self, digest: Digest) {
         if let Some(res) = self.reservation.take() {
             self.budget.commit_reservation(&res, digest);
+        }
+    }
+
+    fn commit_split(mut self, committed: &[(Digest, u64)]) {
+        if let Some(res) = self.reservation.take() {
+            self.budget.commit_split_reservation(&res, committed);
         }
     }
 }
@@ -946,15 +1129,22 @@ impl Gateway {
     fn cas_ledger_call<E: std::fmt::Display>(
         &self,
         checked: &Checked<'_>,
+        cached_key: Option<spawn_node_proto::PublicKey>,
         job_id: &str,
         lease_epoch: u64,
         call: impl FnOnce(
             &spawn_postgres::PostgresStore,
             &mut dyn FnMut(&serde_json::Value) -> bool,
         ) -> Result<spawn_postgres::Committed<serde_json::Value>, E>,
-    ) -> Result<spawn_postgres::Committed<serde_json::Value>, Answer> {
+    ) -> Result<
+        (
+            spawn_postgres::Committed<serde_json::Value>,
+            spawn_node_proto::PublicKey,
+        ),
+        Answer,
+    > {
         let node_id = &checked.envelope.node_id;
-        self.verified_ledger_call(checked, true, call)
+        self.verified_ledger_call(checked, cached_key, true, call)
             .map_err(|(verified, err)| {
                 if verified
                     && matches!(
@@ -1000,13 +1190,14 @@ impl Gateway {
         lease_epoch: u64,
         write: bool,
         now: u64,
-    ) -> Result<HashMap<Digest, GitOid>, Answer> {
-        self.verify_cached(checked)?;
+    ) -> Result<(HashMap<Digest, GitOid>, spawn_node_proto::PublicKey), Answer> {
+        let cached_key = self.verify_cached(checked)?;
         let epoch_i64 = i64::try_from(lease_epoch).map_err(|_| BAD)?;
         let env = &checked.envelope;
-        let called = self.cas_ledger_call(checked, job_id, lease_epoch, |l, c| {
-            l.node_gw_cas_auth(&env.node_id, &env.boot_id, job_id, epoch_i64, write, c)
-        })?;
+        let (called, verified_key) =
+            self.cas_ledger_call(checked, cached_key, job_id, lease_epoch, |l, c| {
+                l.node_gw_cas_auth(&env.node_id, &env.boot_id, job_id, epoch_i64, write, c)
+            })?;
         let roots = called.answer["authorized_roots"]
             .as_array()
             .map(|arr| {
@@ -1027,7 +1218,7 @@ impl Gateway {
             .unwrap_or_default();
         self.cas_grants
             .note_auth(&env.node_id, job_id, lease_epoch, roots, now);
-        Ok(known_oids)
+        Ok((known_oids, verified_key))
     }
 
     pub(crate) fn handle_cas_have(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
@@ -1074,51 +1265,24 @@ impl Gateway {
         Ok(Response::bytes(200, bytes).header("Content-Type", "application/octet-stream"))
     }
 
-    fn commit_chunk_index_put(
-        &self,
+    fn write_cas_entry_with_barrier(
         cas: &Store,
         entry: &PutEntry<'_>,
-        idx: &ChunkIndex,
-        len_u64: u64,
-        upload_slot: UploadSlot<'_>,
-    ) -> Result<bool, Answer> {
-        let reservation = self.reserve_staging(entry, len_u64)?;
-        if cas.verify_chunk_index(entry.digest, idx).is_err() {
-            return Err(BAD);
-        }
-        if cas.verify_stored_chunk_index(entry.digest).is_ok() {
-            upload_slot.commit(entry.now);
-            return Ok(false);
-        }
-        if cas.put_chunk_index(NS_BLOB, idx).is_err() {
-            return Err(Refusal::Unavailable.into());
-        }
-        reservation.commit(entry.digest.clone());
-        upload_slot.commit(entry.now);
-        self.cas_grants.invalidate_closure(entry.digest, false);
-        Ok(true)
-    }
-
-    fn commit_cas_put_entry(&self, cas: &Store, entry: &PutEntry<'_>) -> Result<bool, Answer> {
-        let len_u64 =
-            u64::try_from(entry.body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
-        let upload_slot = self
-            .cas_grants
-            .reserve_upload_slot(entry.job_id, entry.lease_epoch, entry.digest, entry.now)
-            .ok_or(Refusal::TooLarge)?;
+        barrier: WriteBarrier,
+    ) -> Result<(bool, bool), Answer> {
         if entry.kind == CasObjectKind::ChunkIndex {
             let idx = entry.chunk_idx.as_ref().expect("chunk index decoded");
-            return self.commit_chunk_index_put(cas, entry, idx, len_u64, upload_slot);
+            if cas.verify_chunk_index(entry.digest, idx).is_err() {
+                return Err(BAD);
+            }
+            if cas.verify_stored_chunk_index(entry.digest).is_ok() {
+                return Ok((false, false));
+            }
+            if cas.put_chunk_index(NS_BLOB, idx).is_err() {
+                return Err(Refusal::Unavailable.into());
+            }
+            return Ok((true, false));
         }
-        if cas.has(entry.digest)
-            && cas
-                .read_with_bounded(entry.digest, OnDamage::Keep, len_u64)
-                .is_ok()
-        {
-            upload_slot.commit(entry.now);
-            return Ok(false);
-        }
-        let reservation = self.reserve_staging(entry, len_u64)?;
         let structural = matches!(
             entry.kind,
             CasObjectKind::Tree | CasObjectKind::Snapshot | CasObjectKind::Commit
@@ -1128,16 +1292,48 @@ impl Gateway {
             namespace,
             entry.body,
             entry.digest,
-            WriteBarrier::Immediate,
+            barrier,
         ) else {
             return Err(Refusal::Unavailable.into());
         };
+        Ok((stored, structural))
+    }
+
+    fn commit_cas_put_entry(
+        &self,
+        cas: &Store,
+        entry: &PutEntry<'_>,
+        barrier: WriteBarrier,
+    ) -> Result<(bool, bool), Answer> {
+        let len_u64 =
+            u64::try_from(entry.body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
+        let reservation = match self.reserve_staging(entry, len_u64) {
+            Ok(res) => res,
+            Err(Answer::Refuse(Refusal::TooLarge)) => {
+                let already_present = if entry.kind == CasObjectKind::ChunkIndex {
+                    let idx = entry.chunk_idx.as_ref().expect("chunk index decoded");
+                    if cas.verify_chunk_index(entry.digest, idx).is_err() {
+                        return Err(BAD);
+                    }
+                    cas.verify_stored_chunk_index(entry.digest).is_ok()
+                } else {
+                    cas.has(entry.digest)
+                        && cas
+                            .read_with_bounded(entry.digest, OnDamage::Keep, len_u64)
+                            .is_ok()
+                };
+                if already_present {
+                    return Ok((false, false));
+                }
+                return Err(Refusal::TooLarge.into());
+            }
+            Err(err) => return Err(err),
+        };
+        let (stored, structural) = Self::write_cas_entry_with_barrier(cas, entry, barrier)?;
         if stored {
             reservation.commit(entry.digest.clone());
-            self.cas_grants.invalidate_closure(entry.digest, structural);
         }
-        upload_slot.commit(entry.now);
-        Ok(stored)
+        Ok((stored, structural))
     }
 
     pub(crate) fn handle_cas_object_put(
@@ -1154,7 +1350,11 @@ impl Gateway {
         let body = checked.signed_body;
         let chunk_idx = decode_cas_put_payload(kind, digest, body)?;
         let len_u64 = u64::try_from(body.len()).map_err(|_| Answer::Refuse(Refusal::TooLarge))?;
-        let stored = self.commit_cas_put_entry(
+        let upload_slot = self
+            .cas_grants
+            .reserve_upload_slot(&query.job_id, query.lease_epoch, digest, now)
+            .ok_or(Refusal::TooLarge)?;
+        let (stored, structural) = self.commit_cas_put_entry(
             cas,
             &PutEntry {
                 node_id: &checked.envelope.node_id,
@@ -1166,7 +1366,12 @@ impl Gateway {
                 chunk_idx,
                 now,
             },
+            WriteBarrier::Immediate,
         )?;
+        if stored {
+            self.cas_grants.invalidate_closure(digest, structural);
+        }
+        upload_slot.commit(now);
         let resp = CasObjectPutResponse {
             v: VERSION,
             digest: digest.to_string(),
@@ -1222,40 +1427,94 @@ impl Gateway {
         rid: &Rid,
     ) -> Flow {
         let batch = decode_batch_put(checked.signed_body).map_err(|_| BAD)?;
+        let mut digests = Vec::with_capacity(batch.entries.len());
         let mut decoded = Vec::with_capacity(batch.entries.len());
+        let mut total_bytes = 0u64;
         for entry in &batch.entries {
             let digest = Digest::from_raw_sha256(entry.digest);
             decoded.push(decode_cas_put_payload(entry.kind, &digest, &entry.payload)?);
+            digests.push(digest);
+            total_bytes =
+                total_bytes.saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
         }
         self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
-        let (mut stored, mut deduped, mut bytes) = (0u64, 0u64, 0u64);
-        for (entry, chunk_idx) in batch.entries.iter().zip(decoded) {
-            let digest = Digest::from_raw_sha256(entry.digest);
-            bytes = bytes.saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
-            if self.commit_cas_put_entry(
-                cas,
-                &PutEntry {
-                    node_id: &checked.envelope.node_id,
-                    job_id: &query.job_id,
-                    lease_epoch: query.lease_epoch,
-                    digest: &digest,
-                    kind: entry.kind,
-                    body: &entry.payload,
-                    chunk_idx,
-                    now,
-                },
-            )? {
+        let upload_slots = self
+            .cas_grants
+            .reserve_upload_slots_batch(&query.job_id, query.lease_epoch, digests.clone(), now)
+            .ok_or(Refusal::TooLarge)?;
+        let (mut stored, mut deduped) = (0u64, 0u64);
+        let (mut any_deferred, mut any_structural) = (false, false);
+        let mut non_structural = Vec::new();
+        let batch_reservation = self
+            .cas_staging
+            .reserve(
+                &query.job_id,
+                &checked.envelope.node_id,
+                query.lease_epoch,
+                total_bytes,
+                now,
+            )
+            .map(|res| StagingGuard {
+                budget: &self.cas_staging,
+                reservation: Some(res),
+            });
+        let mut batch_committed = Vec::new();
+        for ((entry, chunk_idx), digest) in batch.entries.iter().zip(decoded).zip(digests) {
+            let put_entry = PutEntry {
+                node_id: &checked.envelope.node_id,
+                job_id: &query.job_id,
+                lease_epoch: query.lease_epoch,
+                digest: &digest,
+                kind: entry.kind,
+                body: &entry.payload,
+                chunk_idx,
+                now,
+            };
+            let (was_stored, structural) = if batch_reservation.is_some() {
+                Self::write_cas_entry_with_barrier(
+                    cas,
+                    &put_entry,
+                    WriteBarrier::DeferredToSyncStore,
+                )?
+            } else {
+                self.commit_cas_put_entry(cas, &put_entry, WriteBarrier::DeferredToSyncStore)?
+            };
+            if was_stored {
                 stored += 1;
+                if entry.kind != CasObjectKind::ChunkIndex {
+                    any_deferred = true;
+                }
+                if batch_reservation.is_some() {
+                    batch_committed.push((
+                        digest.clone(),
+                        u64::try_from(entry.payload.len()).unwrap_or(u64::MAX),
+                    ));
+                }
+                if structural {
+                    any_structural = true;
+                } else if !any_structural {
+                    non_structural.push(digest);
+                }
             } else {
                 deduped += 1;
             }
         }
+        if any_deferred {
+            cas.sync_store()
+                .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
+        }
+        if let Some(guard) = batch_reservation {
+            guard.commit_split(&batch_committed);
+        }
+        self.cas_grants
+            .invalidate_closures_batch(&non_structural, any_structural);
+        upload_slots.commit(now);
         let resp = CasBatchPutResponse {
             v: VERSION,
             stored,
             deduped,
-            bytes,
+            bytes: total_bytes,
             server_time_ms: now,
         };
         Ok(self.signed(200, rid, now, json::to_vec(&resp)))
@@ -1268,10 +1527,46 @@ impl Gateway {
         req: &CheckpointRequest,
         snapshot_digest: &Digest,
         now: u64,
-    ) -> Result<(ClosureGraph, HashSet<Digest>), Answer> {
-        let mut graph = verify_snapshot_closure(cas, snapshot_digest)?;
-        let mut provenance = expand_root_closure(cas, snapshot_digest).map_err(|_| BAD)?;
-        let mut extra_sizes = HashMap::new();
+    ) -> Result<ClosureGraph, Answer> {
+        let snapshot = cas.read_merkle_snapshot(snapshot_digest).map_err(|_| BAD)?;
+        let mut walker = TreeWalker::new(cas);
+        walker.graph.insert(snapshot_digest.clone());
+        walker.graph.insert(snapshot.tree.clone());
+        walker.visit(&snapshot.tree, 0).map_err(|_| BAD)?;
+        let mut seen_lineage = HashSet::new();
+        let mut lineage = Vec::new();
+        let mut lineage_visited = 0usize;
+        for parent in &snapshot.parents {
+            walker.graph.insert(parent.clone());
+            let (tree, grandparents) = read_envelope_links(cas, parent).ok_or(BAD)?;
+            walker.graph.insert(tree.clone());
+            walker.visit(&tree, 0).map_err(|_| BAD)?;
+            if seen_lineage.insert(parent.clone()) {
+                lineage_visited = lineage_visited.saturating_add(1);
+                if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+                    return Err(BAD);
+                }
+                lineage.extend(grandparents);
+            }
+        }
+        while let Some(ancestor) = lineage.pop() {
+            if !seen_lineage.insert(ancestor.clone()) {
+                continue;
+            }
+            lineage_visited = lineage_visited.saturating_add(1);
+            if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+                return Err(BAD);
+            }
+            walker.graph.insert(ancestor.clone());
+            if let Some((tree, grandparents)) = read_envelope_links(cas, &ancestor) {
+                walker.graph.insert(tree.clone());
+                walker.visit(&tree, 0).map_err(|_| BAD)?;
+                lineage.extend(grandparents);
+            } else {
+                require_authorized_blob(cas, &ancestor, "ancestor", &mut walker.graph)
+                    .map_err(|_| BAD)?;
+            }
+        }
         for raw in [
             req.context_bundle_digest.as_deref(),
             req.transcript_tail_digest.as_deref(),
@@ -1283,29 +1578,36 @@ impl Gateway {
             if cas.read_tree(&digest).is_ok() || read_envelope_links(cas, &digest).is_some() {
                 return Err(BAD);
             }
-            verify_blob_present_cas(cas, &digest, None, &mut extra_sizes).map_err(|_| BAD)?;
-            collect_authorized_blob(cas, &digest, &mut graph.digests).map_err(|_| BAD)?;
-            collect_authorized_blob(cas, &digest, &mut provenance).map_err(|_| BAD)?;
+            verify_blob_present_cas(cas, &digest, None, &mut walker.sizes).map_err(|_| BAD)?;
+            collect_authorized_blob(cas, &digest, &mut walker.graph).map_err(|_| BAD)?;
         }
         if let Some(parent) = req.parent_snapshot.as_deref() {
             let parent_digest = Digest::parse(parent).map_err(|_| BAD)?;
-            graph.digests.insert(parent_digest.clone());
-            provenance.insert(parent_digest.clone());
-            if cas.has_blob(&parent_digest) {
-                provenance.extend(expand_root_closure(cas, &parent_digest).map_err(|_| BAD)?);
+            walker.graph.insert(parent_digest.clone());
+            if !seen_lineage.contains(&parent_digest)
+                && parent_digest != *snapshot_digest
+                && cas.has_blob(&parent_digest)
+            {
+                let mut parent_seen = HashSet::new();
+                let mut parent_visited = 0usize;
+                expand_root_into(
+                    &mut walker,
+                    &parent_digest,
+                    &mut parent_seen,
+                    &mut parent_visited,
+                )
+                .map_err(|_| BAD)?;
             }
         }
         let view = self.cas_grants.view(cas, job_id, req.lease_epoch, now);
-        if graph
-            .digests
-            .iter()
-            .chain(provenance.iter())
-            .any(|d| !view.allows(d))
-        {
+        if walker.graph.iter().any(|d| !view.allows(d)) {
             return Err(BAD);
         }
-        let retire_set = graph.digests.union(&provenance).cloned().collect();
-        Ok((graph, retire_set))
+        Ok(ClosureGraph {
+            digests: walker.graph,
+            root_tree: snapshot.tree,
+            parents: snapshot.parents,
+        })
     }
 
     pub(crate) fn handle_checkpoint(
@@ -1317,14 +1619,11 @@ impl Gateway {
     ) -> Flow {
         let req = CheckpointRequest::parse_for_job(checked.signed_body, job_id)
             .map_err(|e| Answer::Refuse(e.refusal()))?;
-        let known_oids = self.authorize_cas_lease(checked, job_id, req.lease_epoch, true, now)?;
+        let (known_oids, verified_key) =
+            self.authorize_cas_lease(checked, job_id, req.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
-        let _journal_lock = cas
-            .lock_refs_journal()
-            .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
         let snapshot_digest = Digest::parse(&req.snapshot).map_err(|_| BAD)?;
-        let (graph, retire_set) =
-            self.verify_checkpoint_graph(cas, job_id, &req, &snapshot_digest, now)?;
+        let graph = self.verify_checkpoint_graph(cas, job_id, &req, &snapshot_digest, now)?;
         cas.sync_store()
             .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
         let canonical_git_oid = resolve_checkpoint_git_oid(
@@ -1354,12 +1653,19 @@ impl Gateway {
             "snapshot_parents": graph.parents.iter().map(Digest::to_string).collect::<Vec<_>>(),
         });
         let env = &checked.envelope;
+        let journal_lock = cas
+            .lock_refs_journal()
+            .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
         let pre_commit_gen =
             self.cas_staging
                 .generation_for_owner(job_id, &env.node_id, req.lease_epoch);
-        let called = self.cas_ledger_call(checked, job_id, req.lease_epoch, |l, c| {
-            l.node_gw_checkpoint(&env.node_id, &env.boot_id, job_id, epoch_i64, &payload, c)
-        })?;
+        let (called, _) = self.cas_ledger_call(
+            checked,
+            Some(verified_key),
+            job_id,
+            req.lease_epoch,
+            |l, c| l.node_gw_checkpoint(&env.node_id, &env.boot_id, job_id, epoch_i64, &payload, c),
+        )?;
         let recorded_at_ms = called.answer["recorded_at_ms"].as_u64().unwrap_or(now);
         let dedup = called.answer["dedup"].as_bool().unwrap_or(false);
         if !dedup {
@@ -1378,14 +1684,15 @@ impl Gateway {
             }
             self.cas_grants.invalidate_closure(&snapshot_digest, true);
         }
+        drop(journal_lock);
         self.cas_grants
-            .retire_uploaded(job_id, req.lease_epoch, &retire_set);
+            .retire_uploaded(job_id, req.lease_epoch, &graph.digests);
         self.cas_staging.retire_digests(
             job_id,
             &env.node_id,
             req.lease_epoch,
             pre_commit_gen,
-            &retire_set,
+            &graph.digests,
         );
         let resp = CheckpointResponse {
             v: VERSION,

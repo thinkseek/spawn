@@ -32,6 +32,7 @@ IMPROVED_AT, REGRESSED_AT = 1.05, 0.95
 ENV_RE = re.compile(r"SPAWN_TEST_[A-Z0-9_]+")
 CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 TRAILER_RE = re.compile(r"(?im)^co-authored-by:")
+HUNK_RE = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 # --- process / git --------------------------------------------------------- #
@@ -140,9 +141,63 @@ def added_copied(root, base):
     return sorted(f for f in out if f)
 
 
+def added_line_numbers(root, base, rel):
+    """Line numbers of ``rel`` that are new relative to ``base`` (base vs the
+    working tree, so committed and uncommitted edits are both covered). Returns
+    None when the delta is unknown -- untracked file, or absent from ``base``
+    (added/renamed) -- which means "scan every production line"."""
+    if git(root, "ls-files", "--error-unmatch", "--", rel)["rc"] != 0:
+        return None
+    if git(root, "cat-file", "-e", f"{base}:{rel}")["rc"] != 0:
+        return None
+    r = git(root, "diff", "--unified=0", "--no-color", base, "--", rel)
+    if r["rc"] != 0:
+        return None
+    added = set()
+    for m in HUNK_RE.finditer(r["out"]):
+        start, count = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
+        added.update(range(start, start + count))
+    return added
+
+
 def is_test_rust(rel):
     name = rel.rsplit("/", 1)[-1]
     return "/tests/" in rel or name == "tests.rs" or name.endswith("_tests.rs")
+
+
+# --- closed 3-class A/B policy (mirrors spawn_core::stage_progress) -------- #
+META_SURFACE_PATHS = ("scripts/ab-pr-gate.py", "scripts/check-code-health.py",
+                      "scripts/meta-ab-eval.py", "evals/ab-gate-calibration",
+                      "crates/spawn-cli/src/coord_cli/preflight.rs",
+                      "crates/spawn-cli/src/gate", "crates/spawn-core/src/stage_progress.rs")
+POLICY_HOTPATH_PATHS = ("crates/spawn-cli/src/dispatch", "crates/spawn-cli/src/grading",
+                        "crates/spawn-core/src/grading", "crates/spawn-core/src/coord/fission.rs",
+                        "crates/spawn-core/src/feature_coverage.rs", "crates/spawn-cli/src/supervise")
+
+
+def path_touches(path, needle):
+    """True when path is needle, inside needle/, or the needle.rs file."""
+    return path == needle or path.startswith(needle + "/") or path.startswith(needle + ".rs")
+
+
+def classify_ab_policy(commit_subjects, changed_files):
+    """Mirror classify_ab_policy -> (policy, reason). Precedence meta > paired > direct.
+
+    The recurring-objective branch is an objective-kind signal the PR gate lacks;
+    it is classified on the Rust worker-prompt side.
+    """
+    paths = list(changed_files or [])
+    if any(path_touches(p, n) for p in paths for n in META_SURFACE_PATHS):
+        return "meta_ab_locked", "meta_verification_surface"
+    summary = "\n".join(s for s in (commit_subjects or []) if s).lower()
+    exempt = summary.startswith("fix(") or summary.startswith("docs(")
+    perf = summary.startswith(("perf", "tune", "bench")) or any(
+        k in summary for k in ("perf(", "benchmark", "speedup", "latency", "throughput", "ab test", "a/b"))
+    if not exempt and perf:
+        return "paired_ab_required", "performance_or_tuning_claim"
+    if not exempt and any(path_touches(p, n) for p in paths for n in POLICY_HOTPATH_PATHS):
+        return "paired_ab_required", "policy_or_hot_path_refactor"
+    return "direct_verify", None
 
 
 # --- L1 -------------------------------------------------------------------- #
@@ -185,7 +240,10 @@ def run_l1(root, base, allow_protected, spawn_bin=None):
             continue
         src = fp.read_text(encoding="utf-8", errors="replace")
         m = CFG_TEST_RE.search(src)
+        added = added_line_numbers(root, base, rel)
         for i, raw in enumerate(src[:m.start()].splitlines() if m else src.splitlines(), 1):
+            if added is not None and i not in added:
+                continue
             hit = ENV_RE.search(raw)
             if hit:
                 vs.append(viol("adr013-prod-test-env", rel, f"production code references {hit.group(0)} test env", i))
@@ -458,6 +516,23 @@ def render_md(r):
     L = [MARKER, "", f"# Spawn A/B PR Gate — {'✅ **ACCEPTED**' if r['verdict']=='accepted' else '❌ **REJECTED**'}", "",
          f"- **Base A:** `{r['base']['ref']}` @ `{r['base']['sha'][:10]}`",
          f"- **Candidate B:** `HEAD` @ `{r['candidate']['head_sha'][:10]}` + working tree"]
+    ap = r.get("ab_policy") or {}
+    if ap:
+        policy_label = f"`{ap.get('policy')}`"
+        if ap.get("reason"):
+            policy_label += f" (`{ap['reason']}`)"
+        if ap.get("override") and ap["override"] != "auto":
+            policy_label += f" · override `{ap['override']}`"
+        L.append(f"- **Verification Policy:** {policy_label}")
+        header_benches = r["stages"].get("paired_ab", {}).get("info", {}).get("benchmarks") or []
+        if ap.get("policy") == "paired_ab_required" and not header_benches:
+            L.append("> Paired A/B recommended for L3 — provide paired Base A vs Candidate B "
+                     "evidence (>=1.05x IMPROVED or 0.95–1.05x NEUTRAL_PLATEAU).")
+        elif ap.get("policy") == "direct_verify":
+            L.append("> DirectVerify — L3 A/B not required (deterministic tests/contracts).")
+        elif ap.get("policy") == "meta_ab_locked":
+            L.append("> MetaAB locked: frozen calibration 100% conservation + Meta-A/B; "
+                     "PR-only, never self-merge.")
     if r.get("progress_delta"):
         icon = {"advanced": "🟢 advanced", "stalled": "⚪ stalled", "regressed": "🔴 regressed"}[r["progress_delta"]]
         L += [f"- **Progress delta vs previous round:** {icon}"]
@@ -545,6 +620,8 @@ def main(argv=None):
     ap.add_argument("--md-out", default=None)
     ap.add_argument("--spawn-bin", default=None, help="optional spawn binary for the live L1 preflight cross-check")
     ap.add_argument("--no-strict-regression", action="store_true")
+    ap.add_argument("--ab-policy", choices=("auto", "direct", "paired", "meta"), default="auto",
+                    help="override the auto-classified 3-class verification policy")
     a = ap.parse_args(argv)
     try:
         root, benches = resolve_root(a.root), parse_benches(a.bench)
@@ -563,6 +640,18 @@ def main(argv=None):
                           "allow_protected": a.allow_protected, "bench_runs": a.bench_runs},
               "stage_progress": {"reached": "contract_hygiene", "rank": R1, "failed_checks": 0},
               "verdict": "rejected", "progress_delta": None, "stages": {}, "violations": []}
+
+    base_sha = base["out"].strip()
+    commit_subjects = glines(root, "log", "--format=%s", f"{base_sha}..HEAD")
+    changed_files = changed(root, a.base)
+    auto_policy, auto_reason = classify_ab_policy(commit_subjects, changed_files)
+    policy_override = {"direct": "direct_verify", "paired": "paired_ab_required",
+                       "meta": "meta_ab_locked"}.get(a.ab_policy)
+    report["ab_policy"] = {
+        "policy": policy_override or auto_policy,
+        "reason": auto_reason,
+        "override": a.ab_policy,
+    }
 
     def stage(key, status, ms, info=None):
         report["stages"][key] = {"status": status, "elapsed_ms": ms, "info": info or {}}
@@ -604,7 +693,7 @@ def main(argv=None):
             return stop("static_audit", R15, f15, "static_audit", "fail", ms15, info15)
         stage("static_audit", "pass", ms15, info15)
 
-        files = changed(root, a.base)
+        files = changed_files
         t0 = time.perf_counter()
         l2 = run_l2(root, files, a.skip_l2)
         ms2 = int((time.perf_counter() - t0) * 1000)

@@ -206,7 +206,7 @@ pub(super) struct HomeSystemStatus {
 }
 
 pub(super) fn home(freshness: super::Freshness) -> Result<Value, String> {
-    serde_json::to_value(build(&read(freshness)?)).map_err(super::err)
+    serde_json::to_value(build(read(freshness)?)).map_err(super::err)
 }
 
 pub(super) fn forget() {
@@ -241,8 +241,9 @@ fn read(freshness: super::Freshness) -> Result<Inputs, String> {
         )
     };
     let missions = super::missions("summary=1");
-    let approvals = super::approvals::approvals_with(Some(&agents), missions.as_ref().ok())
-        .map(|mut answer| answer["items"].take());
+    let approvals =
+        super::approvals::approvals_with(Some(&agents), missions.as_ref().ok(), Some(now_ms))
+            .map(|mut answer| answer["items"].take());
     Ok(Inputs {
         now_ms,
         supervised: crate::config::supervised(),
@@ -276,37 +277,41 @@ fn push_incomplete(incomplete: &mut Vec<Incomplete>, source: HomeSource, error: 
 fn take_source(
     incomplete: &mut Vec<Incomplete>,
     source: HomeSource,
-    result: &Result<Value, String>,
+    result: Result<Value, String>,
 ) -> Option<Value> {
     match result {
-        Ok(value) => Some(value.clone()),
+        Ok(value) => Some(value),
         Err(error) => {
-            push_incomplete(incomplete, source, error);
+            push_incomplete(incomplete, source, &error);
             None
         }
     }
 }
 
-pub(super) fn build(inputs: &Inputs) -> Home {
-    let mut incomplete = Vec::new();
-    let nodes = take_source(&mut incomplete, HomeSource::Nodes, &inputs.nodes);
-    let attention = take_source(&mut incomplete, HomeSource::Attention, &inputs.attention);
-    let board = take_source(&mut incomplete, HomeSource::Missions, &inputs.missions);
-    let alerts = take_source(&mut incomplete, HomeSource::Alerts, &inputs.alerts);
-    let approvals = take_source(&mut incomplete, HomeSource::Approvals, &inputs.approvals);
+pub(super) fn build(inputs: Inputs) -> Home {
     let now = inputs.now_ms;
+    let mut incomplete = Vec::new();
+    let nodes = take_source(&mut incomplete, HomeSource::Nodes, inputs.nodes);
+    let attention = take_source(&mut incomplete, HomeSource::Attention, inputs.attention);
+    let missions_ok = inputs.missions.is_ok();
+    let board = take_source(&mut incomplete, HomeSource::Missions, inputs.missions);
+    let alerts = take_source(&mut incomplete, HomeSource::Alerts, inputs.alerts);
+    let approvals = take_source(&mut incomplete, HomeSource::Approvals, inputs.approvals);
     let facts = match &inputs.home_facts {
         None => fleet::Facts::Unread,
         Some(Ok(facts)) => fleet::Facts::Known(facts),
         Some(Err(error)) => {
-            if inputs.missions.is_ok() {
+            if missions_ok {
                 push_incomplete(&mut incomplete, HomeSource::Missions, error);
             }
             fleet::Facts::Failed
         }
     };
     let context = fleet::Context::new_with_facts(board.as_ref(), facts);
-    let mut rows = inputs.agents.as_array().cloned().unwrap_or_default();
+    let mut rows = match inputs.agents {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    };
     fleet::merge_remote_agents(&mut rows, &inputs.remote_agents);
     let follow_ups = match &inputs.follow_ups {
         Ok(open) => open.as_slice(),
@@ -339,7 +344,9 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         Err(error) => push_incomplete(&mut incomplete, HomeSource::Attention, error),
     }
     let system_status = collect_system_status(
-        inputs,
+        inputs.supervised,
+        &inputs.disk,
+        &inputs.memory,
         alerts.as_ref(),
         &rows,
         &StatusSummary {
@@ -368,7 +375,11 @@ pub(super) fn build(inputs: &Inputs) -> Home {
         agents,
         missions,
         action_required,
-        upgrade: upgrade::from_inputs(inputs, nodes.as_ref()),
+        upgrade: upgrade::upgrade(
+            inputs.server_build_sha.as_deref(),
+            nodes.as_ref(),
+            inputs.upgrade_state.as_ref(),
+        ),
     }
 }
 
@@ -384,7 +395,9 @@ struct StatusSummary<'a> {
 }
 
 fn collect_system_status(
-    inputs: &Inputs,
+    supervised: bool,
+    disk: &Value,
+    memory: &Value,
     alerts: Option<&Value>,
     rows: &[Value],
     summary: &StatusSummary<'_>,
@@ -397,9 +410,9 @@ fn collect_system_status(
     }
     reasons.extend(fleet::supervisor_reason(
         summary.supervisor_state,
-        inputs.supervised,
+        supervised,
     ));
-    reasons.extend(disk_reasons(&inputs.disk));
+    reasons.extend(disk_reasons(disk));
     reasons.extend(summary.always_on.resident_reason());
     reasons.extend(summary.agents.unreachable_reason());
     if summary.act_count > 0 {
@@ -407,7 +420,7 @@ fn collect_system_status(
             count: summary.act_count,
         });
     }
-    reasons.extend(memory_reason(&inputs.memory));
+    reasons.extend(memory_reason(memory));
     if !summary.incomplete.is_empty() {
         reasons.push(HealthReason::FreshnessStale {
             sources: summary.incomplete.iter().map(|f| f.source).collect(),
@@ -422,7 +435,7 @@ fn collect_system_status(
     HomeSystemStatus {
         tone,
         reasons,
-        host_resources: host_resources(&inputs.memory, &inputs.disk),
+        host_resources: host_resources(memory, disk),
     }
 }
 

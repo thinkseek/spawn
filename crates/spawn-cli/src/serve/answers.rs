@@ -444,13 +444,7 @@ pub(super) fn stamp(
         "/api/nodes" => [control, mark.node_state_max_ms / 5_000, 0, 0, 0],
         "/api/overview" | "/api/approvals" => [control, sessions, 0, 0, 0],
         "/api/attention" => [control, sessions, mark.triage_max_ms, 0, 0],
-        "/api/fleet" => [
-            control,
-            sessions,
-            mark.node_state_max_ms / 5_000,
-            now_ms / 5_000,
-            0,
-        ],
+        "/api/fleet" => [control, sessions, mark.node_state_max_ms / 5_000, 0, 0],
         "/api/home" => [
             control,
             sessions,

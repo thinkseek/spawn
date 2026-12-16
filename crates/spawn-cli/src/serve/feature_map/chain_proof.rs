@@ -272,7 +272,15 @@ fn cached_verify<K: Eq + Hash, V: Clone>(
     if let Some(k) = key {
         let mut guard = lock(cache);
         if guard.len() >= PROOF_CACHE_CAP && !guard.contains_key(&k) {
-            guard.clear();
+            let mut to_drop = (PROOF_CACHE_CAP / 4).max(1);
+            guard.retain(|_, _| {
+                if to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         guard.insert(k, outcome.clone());
     }
@@ -846,25 +854,42 @@ fn partition_mission_tasks<'a>(
 pub(super) struct VerifyEnv<'a> {
     pub(super) cas_dir: Option<&'a Path>,
     pub(super) trust: Option<&'a TrustPolicy>,
+    pub(super) trust_digest: Option<&'a str>,
     pub(super) config_error: Option<&'a str>,
     pub(super) clock: VerifyClock,
+    pub(super) prefetched_probes: Option<&'a [Value]>,
+    pub(super) prefetched_source_reds: Option<&'a Value>,
 }
 
 fn load_runtime_observations(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
     missions: &[i64],
+    env: &VerifyEnv<'_>,
     ctx: &mut SingleTruthContext,
 ) {
-    if !missions.is_empty()
-        && let Ok(raw_probes) = store.feature_runtime_probes_get(missions)
-    {
-        ctx.runtime_probes = parse_runtime_probes(&raw_probes);
+    if !missions.is_empty() {
+        if let Some(all_probes) = env.prefetched_probes {
+            let filtered: Vec<Value> = all_probes
+                .iter()
+                .filter(|item| {
+                    item["mission_id"]
+                        .as_i64()
+                        .is_some_and(|mid| missions.contains(&mid))
+                })
+                .cloned()
+                .collect();
+            ctx.runtime_probes = parse_runtime_probes(&Value::Array(filtered));
+        } else if let Ok(raw_probes) = store.feature_runtime_probes_get(missions) {
+            ctx.runtime_probes = parse_runtime_probes(&raw_probes);
+        }
     }
-    if let Some(first_src) = mission["sources"][0].as_str().filter(|s| !s.is_empty())
-        && let Ok(raw_reds) = store.feature_source_reds(&[first_src])
-    {
-        ctx.source_reds = parse_source_reds(&raw_reds, Some(first_src));
+    if let Some(first_src) = mission["sources"][0].as_str().filter(|s| !s.is_empty()) {
+        if let Some(raw_reds) = env.prefetched_source_reds {
+            ctx.source_reds = parse_source_reds(raw_reds, Some(first_src));
+        } else if let Ok(raw_reds) = store.feature_source_reds(&[first_src]) {
+            ctx.source_reds = parse_source_reds(&raw_reds, Some(first_src));
+        }
     }
 }
 
@@ -906,8 +931,10 @@ pub(super) fn verify_mission_tasks_crypto(
     let VerifyEnv {
         cas_dir,
         trust,
+        trust_digest: precomputed_trust_digest,
         config_error,
         clock,
+        ..
     } = *env;
     let mut ctx = SingleTruthContext {
         mission_baseline: trimmed(&mission["baseline"]).map(str::to_string),
@@ -925,7 +952,7 @@ pub(super) fn verify_mission_tasks_crypto(
         .into_iter()
         .chain(peers.into_iter().filter(|p| Some(*p) != own))
         .collect();
-    load_runtime_observations(store, mission, &missions, &mut ctx);
+    load_runtime_observations(store, mission, &missions, env, &mut ctx);
     let mission_baseline = anchor_head.and(ctx.mission_baseline.clone());
     let loaded = load_mission_baseline(
         store,
@@ -959,7 +986,13 @@ pub(super) fn verify_mission_tasks_crypto(
     let Some(trust) = begin_verification(&mut ctx, tasks, &partition, config_error, trust) else {
         return ctx;
     };
-    let trust_digest = trust_policy_digest(trust);
+    let owned_trust_digest;
+    let trust_digest = if let Some(d) = precomputed_trust_digest {
+        d
+    } else {
+        owned_trust_digest = trust_policy_digest(trust);
+        &owned_trust_digest
+    };
     let has_local_cas = cas_dir.is_some_and(|d| d.join(spawn_cas::CAS_MARKER).is_file());
     let verify_ctx = VerifyTaskContext {
         store,
@@ -967,7 +1000,7 @@ pub(super) fn verify_mission_tasks_crypto(
         effective_cas_dir: has_local_cas.then_some(cas_dir).flatten(),
         thin_mode: !has_local_cas,
         trust,
-        trust_digest: &trust_digest,
+        trust_digest,
         cache: proof_cache(),
     };
     let unbroken = partition.post_gap_contracted.is_empty();

@@ -61,6 +61,16 @@ for part in sys.argv[2].split("."):
 print(d)' "$1" "$2"
 }
 
+# policy_class <subjects(|sep)> <files(|sep)> -> policy name
+policy_class() {
+  "$PY" -I - "$GATE" "$1" "$2" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("abpg", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+subs = [s for s in sys.argv[2].split("|") if s]; files = [f for f in sys.argv[3].split("|") if f]
+print(m.classify_ab_policy(subs, files)[0])
+PY
+}
+
 make_repo() {
   local dir="$1"
   mkdir -p "$dir"
@@ -113,6 +123,9 @@ check_eq "100" "$(jget "$OUT/c1.json" stage_progress.rank 2>/dev/null || echo NA
 check_eq "0" "$(jget "$OUT/c1.json" stage_progress.failed_checks 2>/dev/null || echo NA)" "failed_checks=0"
 if grep -q '<!-- spawn-ab-pr-gate -->' "$OUT/c1.md"; then ok "markdown marker present"; else fail "missing markdown marker"; fi
 if "$PY" -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$OUT/c1.json"; then ok "valid JSON"; else fail "invalid JSON"; fi
+check_eq "direct_verify" "$(jget "$OUT/c1.json" ab_policy.policy 2>/dev/null || echo NA)" "report carries auto ab_policy"
+if grep -q 'Verification Policy:' "$OUT/c1.md"; then ok "markdown shows Verification Policy"; else fail "markdown missing Verification Policy"; fi
+if grep -q 'DirectVerify — L3 A/B not required' "$OUT/c1.md"; then ok "direct L3 note rendered"; else fail "missing direct L3 note"; fi
 
 # --------------------------------------------------------------------------- #
 # Case 2: trailer + unregistered wild file + ADR-013 env all at once (L1=10).
@@ -216,6 +229,78 @@ check_eq "stalled" "$(jget "$OUT/delta-stall.json" progress_delta)" "stalled"
 run_gate "$D2" --base main --prev-json "$WORK/prev-ok.json" \
   --json-out "$OUT/delta-reg.json" --md-out "$OUT/delta-reg.md"
 check_eq "regressed" "$(jget "$OUT/delta-reg.json" progress_delta)" "regressed"
+
+# --------------------------------------------------------------------------- #
+# Case 5: auto 3-class A/B policy classification (mirrors the Rust ADT).
+# --------------------------------------------------------------------------- #
+echo "case 5: auto ab_policy classification"
+check_eq "direct_verify" "$(policy_class 'feat: add a widget' 'crates/spawn-cli/src/w.rs')" "auto direct_verify"
+check_eq "paired_ab_required" "$(policy_class 'perf: speed up scan' 'crates/spawn-cli/src/scan.rs')" "auto paired (perf)"
+check_eq "paired_ab_required" "$(policy_class 'rework routing' 'crates/spawn-cli/src/dispatch.rs')" "auto paired (hot path)"
+check_eq "meta_ab_locked" "$(policy_class 'feat: gate tweak' 'scripts/ab-pr-gate.py')" "auto meta"
+check_eq "meta_ab_locked" "$(policy_class 'fix(stage): tidy' 'crates/spawn-core/src/stage_progress.rs')" "meta beats fix()"
+check_eq "direct_verify" "$(policy_class 'fix(dispatch): oob' 'crates/spawn-cli/src/dispatch.rs')" "fix() overrides hot-path"
+
+# A paired policy without --bench renders the L3 recommendation note.
+run_gate "$D3" --base main --skip-l2 \
+  --json-out "$OUT/policy-paired.json" --md-out "$OUT/policy-paired.md"
+check_eq "paired_ab_required" "$(jget "$OUT/policy-paired.json" ab_policy.policy 2>/dev/null || echo NA)" "D3 perf commit is paired"
+if grep -q 'Paired A/B recommended for L3' "$OUT/policy-paired.md"; then ok "paired-without-bench note"; else fail "missing paired L3 recommendation note"; fi
+
+# --------------------------------------------------------------------------- #
+# Case 6: adr013-prod-test-env fires only on NEWLY ADDED production lines.
+# A pre-existing scrub guard on base must not reject an unrelated edit.
+# --------------------------------------------------------------------------- #
+echo "case 6: adr013 scans only added production lines"
+D6="$WORK/adr013"
+make_repo "$D6"
+write_file "$D6/README.md" "# Fixture"
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    1
+}'
+REG_ADR='{"boundary":{"exclusions":[{"pattern":".git/**"}]},"features":[{"id":"a","files":["README.md","crates/demo/src/scrub.rs"]}]}'
+write_file "$D6/docs/feature-map/registry.json" "$REG_ADR"
+commit_all "$D6" "base"
+git -C "$D6" checkout -q -b candidate
+
+# 6a: edit an unrelated line; the pre-existing SPAWN_TEST_ reference is untouched.
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    2
+}'
+commit_all "$D6" "feat: unrelated tweak"
+run_gate "$D6" --base main --skip-l2 --json-out "$OUT/c6a.json" --md-out "$OUT/c6a.md"
+if [ "$GATE_RC" -eq 0 ]; then ok "unrelated edit passes L1"; else fail "expected exit 0, got $GATE_RC: $(cat "$WORK/last.err")"; fi
+check_eq "0" "$(jget "$OUT/c6a.json" stage_progress.failed_checks 2>/dev/null || echo NA)" "no adr013 violation for pre-existing line"
+
+# 6b: introduce a new SPAWN_TEST_ reference in production code.
+write_file "$D6/crates/demo/src/scrub.rs" 'pub fn db_url() -> String {
+    let _ = "SPAWN_TEST_DATABASE_URL";
+    String::new()
+}
+pub fn other() -> u8 {
+    std::env::var("SPAWN_TEST_API_KEY").is_ok() as u8
+}'
+commit_all "$D6" "feat: leak test env"
+run_gate "$D6" --base main --skip-l2 --json-out "$OUT/c6b.json" --md-out "$OUT/c6b.md"
+if [ "$GATE_RC" -eq 1 ]; then ok "new SPAWN_TEST_ line fails L1"; else fail "expected exit 1, got $GATE_RC"; fi
+if "$PY" -I - "$OUT/c6b.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+adr = [v for v in d["violations"] if v["rule"] == "adr013-prod-test-env"]
+assert len(adr) == 1, adr
+assert adr[0]["path"] == "crates/demo/src/scrub.rs", adr
+assert adr[0]["line"] == 6, adr
+print(adr[0]["detail"])
+PY
+then ok "adr013 violation points at the added line 6"; else fail "adr013 violation missing or mispointed"; fi
 
 # --------------------------------------------------------------------------- #
 echo

@@ -1,18 +1,259 @@
 //! Structured driver traffic shares the authenticated bridge and its bounded ACK waiters.
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::{Condvar, Mutex, Weak, mpsc};
+use std::time::Instant;
+
 use super::{
     Arc, BridgeFrame, BridgeInner, BridgeRpcCommand, BridgeRpcError, BridgeRpcResult, Duration,
-    NodeLoopState, NodeSession, NodeTerminalSummary, TerminalBridge, WaiterAnswer, lock, rpc_err,
-    thread,
+    NodeLoopState, NodeSession, NodeTerminalSummary, SessionCmd, TerminalBridge, WaiterAnswer,
+    lock, rpc_err, thread,
 };
 use crate::dbpool::PgPool;
 use serde_json::{Value, json};
 use spawn_core::command::{CommandAction, NamedKey};
 use spawn_node_proto::terminal_bridge::{RuntimeFrame, TurnDisposition, encode_bridge_frame};
 
+const SHARD_WORKERS: usize = 4;
+const SHARD_QUEUE_CAP: usize = 64;
+const DISPATCH_WORKERS: usize = 4;
+const DISPATCH_QUEUE_CAP: usize = 64;
+const MAX_RETRY_TIMERS: usize = 256;
+
 enum Submission {
     Input(String),
     Followup(String),
     Interrupt,
+}
+
+enum ShardJob {
+    Bind {
+        session: Arc<NodeSession>,
+        local: String,
+        binding: Value,
+    },
+    Item {
+        session: Arc<NodeSession>,
+        data: Value,
+    },
+    Request {
+        session: Arc<NodeSession>,
+        session_id: String,
+        call_id: String,
+        data: Value,
+    },
+}
+
+struct DispatchJob {
+    sid: String,
+    rebind: bool,
+}
+
+struct RetryQueue {
+    items: BinaryHeap<Reverse<(Instant, String)>>,
+    stop: bool,
+}
+
+pub(super) struct RuntimePool {
+    shards: Vec<mpsc::SyncSender<ShardJob>>,
+    dispatch: mpsc::SyncSender<DispatchJob>,
+    retries: Arc<(Mutex<RetryQueue>, Condvar)>,
+}
+
+impl RuntimePool {
+    fn start(weak: Weak<BridgeInner>) -> Self {
+        let mut shards = Vec::with_capacity(SHARD_WORKERS);
+        for idx in 0..SHARD_WORKERS {
+            let (tx, rx) = mpsc::sync_channel::<ShardJob>(SHARD_QUEUE_CAP);
+            let inner_weak = Weak::clone(&weak);
+            let _ = thread::Builder::new()
+                .name(format!("bridge-rt-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let Some(inner) = inner_weak.upgrade() else {
+                            break;
+                        };
+                        run_shard_job(&inner, job);
+                    }
+                });
+            shards.push(tx);
+        }
+
+        let (dispatch_tx, dispatch_rx) = mpsc::sync_channel::<DispatchJob>(DISPATCH_QUEUE_CAP);
+        let dispatch_rx = Arc::new(Mutex::new(dispatch_rx));
+        for idx in 0..DISPATCH_WORKERS {
+            let rx = Arc::clone(&dispatch_rx);
+            let inner_weak = Weak::clone(&weak);
+            let _ = thread::Builder::new()
+                .name(format!("bridge-disp-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = lock(&rx);
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let Some(inner) = inner_weak.upgrade() else {
+                            break;
+                        };
+                        TerminalBridge { inner }.run_dispatch_pending(&job.sid, job.rebind);
+                    }
+                });
+        }
+
+        let retries = Arc::new((
+            Mutex::new(RetryQueue {
+                items: BinaryHeap::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let timer_state = Arc::clone(&retries);
+        let timer_weak = weak;
+        let _ = thread::Builder::new()
+            .name("bridge-rt-timer".into())
+            .spawn(move || {
+                let (mu, cv) = &*timer_state;
+                let mut q = lock(mu);
+                loop {
+                    if q.stop {
+                        break;
+                    }
+                    let Some(&Reverse((due, _))) = q.items.peek() else {
+                        q = cv
+                            .wait(q)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if due <= now {
+                        let Some(Reverse((_, sid))) = q.items.pop() else {
+                            continue;
+                        };
+                        drop(q);
+                        if let Some(inner) = timer_weak.upgrade() {
+                            inner.enqueue_dispatch(sid, false);
+                        } else {
+                            break;
+                        }
+                        q = lock(mu);
+                    } else {
+                        let (guard, _) = cv
+                            .wait_timeout(q, due.saturating_duration_since(now))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q = guard;
+                    }
+                }
+            });
+
+        Self {
+            shards,
+            dispatch: dispatch_tx,
+            retries,
+        }
+    }
+
+    fn send_shard(
+        &self,
+        session_id: u64,
+        job: ShardJob,
+    ) -> Result<(), mpsc::TrySendError<ShardJob>> {
+        let idx = usize::try_from(session_id % (self.shards.len() as u64)).unwrap_or(0);
+        self.shards[idx].try_send(job)
+    }
+
+    fn send_dispatch(&self, sid: String, rebind: bool) {
+        let _ = self.dispatch.try_send(DispatchJob { sid, rebind });
+    }
+
+    fn schedule_retry(&self, delay: Duration, sid: String) {
+        let (mu, cv) = &*self.retries;
+        let mut q = lock(mu);
+        if !q.stop && q.items.len() < MAX_RETRY_TIMERS {
+            q.items.push(Reverse((Instant::now() + delay, sid)));
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for RuntimePool {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.retries;
+        let mut q = lock(mu);
+        q.stop = true;
+        q.items.clear();
+        cv.notify_all();
+    }
+}
+
+fn run_shard_job(inner: &Arc<BridgeInner>, job: ShardJob) {
+    match job {
+        ShardJob::Bind {
+            session,
+            local,
+            binding: bind_val,
+        } => {
+            if inner.listen().is_none() {
+                return;
+            }
+            let Ok(reply) = inner.ledger(&session, &bind_val) else {
+                return;
+            };
+            let Some(sid) = reply["session_id"].as_str() else {
+                return;
+            };
+            let updated = {
+                let mut reg = lock(&inner.registry);
+                let is_current = reg
+                    .sessions_by_name
+                    .get(&session.node_name)
+                    .is_some_and(|c| c.session_id == session.session_id);
+                if is_current
+                    && let Some(inv) = reg.inventories.get_mut(&session.node_name)
+                    && inv.session_id == session.session_id
+                    && let Some(term) = inv
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.local == local && t.structured_driver && binding(t) == bind_val)
+                {
+                    term.labels.insert("spawn_session_id".into(), sid.into());
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                inner.enqueue_dispatch(sid.to_string(), true);
+            }
+        }
+        ShardJob::Item { session, data } => {
+            if inner.ledger(&session, &data).is_err() {
+                session.send_cmd(SessionCmd::Shutdown);
+            }
+        }
+        ShardJob::Request {
+            session,
+            session_id,
+            call_id,
+            data,
+        } => {
+            let (result, error) = match inner.ledger(&session, &data) {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(e.message)),
+            };
+            session.send_cmd(SessionCmd::SendFrame(BridgeFrame::Runtime(
+                RuntimeFrame::Response {
+                    session_id,
+                    call_id,
+                    ok: error.is_none(),
+                    result,
+                    error,
+                },
+            )));
+        }
+    }
 }
 
 fn ack_key(session: &str, msg: &str) -> String {
@@ -40,6 +281,36 @@ impl BridgeInner {
             })
     }
 
+    fn listener_alive(&self) -> bool {
+        lock(&self.listener)
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+    }
+
+    fn enqueue_shard(
+        &self,
+        session_id: u64,
+        job: ShardJob,
+    ) -> Result<(), mpsc::TrySendError<ShardJob>> {
+        let guard = lock(&self.runtime_pool);
+        match guard.as_ref() {
+            Some(pool) => pool.send_shard(session_id, job),
+            None => Err(mpsc::TrySendError::Disconnected(job)),
+        }
+    }
+
+    fn enqueue_dispatch(&self, sid: String, rebind: bool) {
+        if let Some(pool) = lock(&self.runtime_pool).as_ref() {
+            pool.send_dispatch(sid, rebind);
+        }
+    }
+
+    fn schedule_retry(&self, delay: Duration, sid: String) {
+        if let Some(pool) = lock(&self.runtime_pool).as_ref() {
+            pool.schedule_retry(delay, sid);
+        }
+    }
+
     fn listen(self: &Arc<Self>) -> Option<bool> {
         let mut thread = lock(&self.listener);
         if thread.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -61,8 +332,7 @@ impl BridgeInner {
                 let (Some(sid), Some(inner)) = (notice, weak.upgrade()) else {
                     continue;
                 };
-                let bridge = TerminalBridge { inner };
-                bridge.dispatch_pending(&sid, false);
+                inner.enqueue_dispatch(sid, false);
             }
         }));
         Some(true)
@@ -72,10 +342,12 @@ impl BridgeInner {
 impl TerminalBridge {
     pub(crate) fn with_runtime(mut self, pool: Arc<PgPool>) -> Self {
         Arc::get_mut(&mut self.inner).expect("new bridge").runtime = Some(pool);
+        let rt_pool = RuntimePool::start(Arc::downgrade(&self.inner));
+        *lock(&self.inner.runtime_pool) = Some(rt_pool);
         self
     }
 
-    pub(super) fn dispatch_pending(&self, sid: &str, rebind: bool) {
+    fn run_dispatch_pending(&self, sid: &str, rebind: bool) {
         let node = {
             let reg = lock(&self.inner.registry);
             reg.inventories.iter().find_map(|(name, inv)| {
@@ -99,60 +371,48 @@ impl TerminalBridge {
         // A gateway restart can leave an in-flight lease. Arm once at its
         // expiry, without scanning the queue or racing an outstanding ACK.
         if rebind && let Some(ms) = cmd["retry_ms"].as_u64() {
-            let weak = Arc::downgrade(&self.inner);
-            let sid = sid.to_owned();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(ms));
-                if let Some(inner) = weak.upgrade() {
-                    TerminalBridge { inner }.dispatch_pending(&sid, false);
-                }
-            });
+            self.inner
+                .schedule_retry(Duration::from_millis(ms), sid.to_owned());
         }
         let Some(id) = cmd["id"].as_i64() else {
             return;
         };
-        let bridge = Self {
-            inner: Arc::clone(&self.inner),
+        let action = serde_json::from_value::<CommandAction>(cmd["action"].clone());
+        let submission = match action {
+            Ok(CommandAction::Input { text, tags }) => {
+                Ok(if tags.iter().any(|s| s == "followup") {
+                    Submission::Followup(text)
+                } else {
+                    Submission::Input(text)
+                })
+            }
+            Ok(
+                CommandAction::Stop {}
+                | CommandAction::Key {
+                    key: NamedKey::Escape,
+                },
+            ) => Ok(Submission::Interrupt),
+            _ => Err(rpc_err(
+                400,
+                "invalid_params",
+                "unsupported runtime command",
+            )),
         };
-        let sid = sid.to_owned();
-        thread::spawn(move || {
-            let action = serde_json::from_value::<CommandAction>(cmd["action"].clone());
-            let submission = match action {
-                Ok(CommandAction::Input { text, tags }) => {
-                    Ok(if tags.iter().any(|s| s == "followup") {
-                        Submission::Followup(text)
-                    } else {
-                        Submission::Input(text)
-                    })
-                }
-                Ok(
-                    CommandAction::Stop {}
-                    | CommandAction::Key {
-                        key: NamedKey::Escape,
-                    },
-                ) => Ok(Submission::Interrupt),
-                _ => Err(rpc_err(
-                    400,
-                    "invalid_params",
-                    "unsupported runtime command",
-                )),
-            };
-            let response = submission.and_then(|input| {
-                bridge.turn(
-                    &node,
-                    &sid,
-                    cmd["turn_id"].as_str(),
-                    format!("cmd_{id}"),
-                    input,
-                    Duration::from_secs(10),
-                )
-            });
-            let _ = bridge.inner.ledger(
+        let response = submission.and_then(|input| {
+            self.turn(
                 &node,
-                &json!({"type":"finish","session_id":sid,"id":id,
-                "attempt":cmd["attempt"],"error":response.err().map(|e|e.message)}),
-            );
+                sid,
+                cmd["turn_id"].as_str(),
+                format!("cmd_{id}"),
+                input,
+                Duration::from_secs(10),
+            )
         });
+        let _ = self.inner.ledger(
+            &node,
+            &json!({"type":"finish","session_id":sid,"id":id,
+            "attempt":cmd["attempt"],"error":response.err().map(|e|e.message)}),
+        );
     }
 
     fn turn(
@@ -274,24 +534,48 @@ fn binding(t: &NodeTerminalSummary) -> Value {
 
 impl NodeLoopState {
     // Recover pending commands once on attach or listener restart. Ordinary
-    // inventory refreshes never query the queue or the mailbox.
-    pub(super) fn bind_runtime(&self, t: &mut NodeTerminalSummary) -> Option<String> {
-        t.labels.remove("spawn_session_id");
-        let restarted = self.inner.listen()?;
-        if !restarted
-            && let Some(old) =
-                lock(&self.inner.registry).fresh_terminal(&self.session.node_name, &t.local)
-            && old.structured_driver
-            && binding(old) == binding(t)
-            && let Some(sid) = old.labels.get("spawn_session_id")
-        {
-            t.labels.insert("spawn_session_id".into(), sid.clone());
-            return None;
+    // inventory refreshes preserve cached bindings without hitting PG.
+    pub(super) fn prepare_runtime_bindings(
+        &self,
+        terminals: &mut [NodeTerminalSummary],
+    ) -> Vec<(String, Value)> {
+        if self.inner.runtime.is_none() {
+            return Vec::new();
         }
-        let reply = self.inner.ledger(&self.session, &binding(t)).ok()?;
-        let id = reply["session_id"].as_str()?;
-        t.labels.insert("spawn_session_id".into(), id.into());
-        Some(id.to_string())
+        let listener_alive = self.inner.listener_alive();
+        let reg = lock(&self.inner.registry);
+        let mut to_bind = Vec::new();
+        for t in terminals {
+            if !t.structured_driver {
+                continue;
+            }
+            t.labels.remove("spawn_session_id");
+            let bind_val = binding(t);
+            if listener_alive
+                && let Some(old) = reg.fresh_terminal(&self.session.node_name, &t.local)
+                && old.structured_driver
+                && binding(old) == bind_val
+                && let Some(sid) = old.labels.get("spawn_session_id")
+            {
+                t.labels.insert("spawn_session_id".into(), sid.clone());
+                continue;
+            }
+            to_bind.push((t.local.clone(), bind_val));
+        }
+        to_bind
+    }
+
+    pub(super) fn enqueue_runtime_bindings(&self, to_bind: Vec<(String, Value)>) {
+        for (local, bind_val) in to_bind {
+            let _ = self.inner.enqueue_shard(
+                self.session.session_id,
+                ShardJob::Bind {
+                    session: Arc::clone(&self.session),
+                    local,
+                    binding: bind_val,
+                },
+            );
+        }
     }
 
     pub(super) fn runtime_frame(&mut self, frame: RuntimeFrame) -> bool {
@@ -317,26 +601,50 @@ impl NodeLoopState {
                 if let Some(body) = data.get_mut("arguments") {
                     spawn_core::redact::redact_strings(body);
                 }
-                let answer = self.inner.ledger(&self.session, &data);
-                let RuntimeFrame::Request {
-                    session_id,
-                    call_id,
-                    ..
-                } = frame
-                else {
-                    return answer.is_ok();
-                };
-                let (result, error) = match answer {
-                    Ok(v) => (Some(v), None),
-                    Err(e) => (None, Some(e.message)),
-                };
-                self.enqueue_bridge_json(&BridgeFrame::Runtime(RuntimeFrame::Response {
-                    session_id,
-                    call_id,
-                    ok: error.is_none(),
-                    result,
-                    error,
-                }));
+                match frame {
+                    RuntimeFrame::Item { .. } => {
+                        return self
+                            .inner
+                            .enqueue_shard(
+                                self.session.session_id,
+                                ShardJob::Item {
+                                    session: Arc::clone(&self.session),
+                                    data,
+                                },
+                            )
+                            .is_ok();
+                    }
+                    RuntimeFrame::Request {
+                        session_id,
+                        call_id,
+                        ..
+                    } => {
+                        if let Err(err) = self.inner.enqueue_shard(
+                            self.session.session_id,
+                            ShardJob::Request {
+                                session: Arc::clone(&self.session),
+                                session_id: session_id.clone(),
+                                call_id: call_id.clone(),
+                                data,
+                            },
+                        ) {
+                            let msg = match err {
+                                mpsc::TrySendError::Full(_) => "runtime worker queue busy",
+                                mpsc::TrySendError::Disconnected(_) => "runtime ledger unavailable",
+                            };
+                            self.enqueue_bridge_json(&BridgeFrame::Runtime(
+                                RuntimeFrame::Response {
+                                    session_id,
+                                    call_id,
+                                    ok: false,
+                                    result: None,
+                                    error: Some(msg.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
             _ => return false,
         }

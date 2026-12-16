@@ -214,11 +214,10 @@ fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> 
 fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
     match rustix::fs::mkdirat(at, name, mode) {
-        Ok(()) => {}
+        Ok(()) => rustix::fs::fsync(at)?,
         Err(errno) if errno == Errno::EXIST => {}
         Err(errno) => return Err(errno.into()),
     }
-    rustix::fs::fsync(at)?;
     open_dir(at, name)
 }
 

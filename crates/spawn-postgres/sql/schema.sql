@@ -42,12 +42,6 @@ create or replace function spawn_lock_migrate_shared() returns void language sql
         )::integer)
 $$;
 
-do $$
-begin
-    execute format('alter function spawn_lock_migrate_shared() set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_lock_migrate_shared() from public';
-end
-$$;
 
 create or replace function spawn_now_ms() returns bigint language sql volatile as $$
     select (extract(epoch from clock_timestamp()) * 1000)::bigint
@@ -375,13 +369,25 @@ create table if not exists spawn_commands (
     unique (principal, idempotency_key));
 alter table spawn_commands add column if not exists shard_total integer;
 alter table spawn_commands add column if not exists shard_index integer;
-drop index if exists spawn_commands_open;
-create index spawn_commands_open on spawn_commands (session_id, id)
+do $$ begin
+    if exists (select 1 from pg_index ix join pg_class i on i.oid = ix.indexrelid
+               join pg_namespace n on n.oid = i.relnamespace
+               where n.nspname = current_schema() and i.relname = 'spawn_commands_open'
+                 and coalesce(pg_get_expr(ix.indpred, ix.indrelid), '') not like '%cancelled%') then
+        drop index spawn_commands_open;
+    end if;
+    if exists (select 1 from pg_index ix join pg_class i on i.oid = ix.indexrelid
+               join pg_namespace n on n.oid = i.relnamespace
+               where n.nspname = current_schema() and i.relname = 'spawn_commands_open_shard'
+                 and coalesce(pg_get_expr(ix.indpred, ix.indrelid), '') not like '%cancelled%') then
+        drop index spawn_commands_open_shard;
+    end if;
+end $$;
+create index if not exists spawn_commands_open on spawn_commands (session_id, id)
     where state not in ('finished', 'failed', 'cancelled');
 
 -- Partial B-tree index enabling empty/idle shards to return in O(log N) without scanning open commands belonging to other shards.
-drop index if exists spawn_commands_open_shard;
-create index spawn_commands_open_shard on spawn_commands (shard_total, shard_index, id)
+create index if not exists spawn_commands_open_shard on spawn_commands (shard_total, shard_index, id)
     where state not in ('finished', 'failed', 'cancelled');
 
 -- Active horizontal sharding topology for this schema (`total = 1` unsharded, `total > 1` partitioned).
@@ -529,64 +535,69 @@ begin
     return v_n;
 end $$;
 
--- The first version returned no principal; newer adds out_created_at_ms.
-drop function if exists spawn_claim(text, bigint);
-drop function if exists spawn_claim(text, bigint, integer);
-create or replace function spawn_claim(p_worker text, p_ttl_ms bigint, p_max_attempts integer default 0) returns table (
-    out_id            bigint, out_attempt       integer, out_agent         text, out_session       text,
-    out_action        jsonb, out_principal     text, out_created_at_ms bigint) language plpgsql as $$
+-- Shared core for unsharded (`p_shard_total is null`) and sharded command claims.
+create or replace function spawn_claim_core(p_worker text, p_ttl_ms bigint, p_shard_index integer, p_shard_total integer,
+    p_max_attempts integer default 0) returns table (out_id bigint, out_attempt integer, out_agent text, out_session text,
+    out_action jsonb, out_principal text, out_created_at_ms bigint) language plpgsql as $$
 declare
+    v_target_total integer := coalesce(p_shard_total, 1);
     v_active_total integer;
     v_inserted     integer;
 begin
     perform spawn_lock_migrate_shared();
     -- #381: bound poison-command re-claims before leasing the next one.
-    perform spawn_claim_dead_letter(p_max_attempts);
-    select t.shard_total into v_active_total
-    from spawn_shard_topology t
-    where t.singleton;
-    if v_active_total is not null and v_active_total <> 1 then
-        raise exception 'Bridge claim shard total 1 conflicts with active shard topology %', v_active_total
+    perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
+    select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton;
+    if v_active_total is not null and v_active_total <> v_target_total then
+        raise exception 'Bridge claim shard total % conflicts with active shard topology %', v_target_total, v_active_total
             using errcode = '23P01';
     end if;
     if v_active_total is null then
-        insert into spawn_shard_topology (singleton, shard_total, updated_at_ms) values (true, 1, spawn_now_ms())
+        insert into spawn_shard_topology (singleton, shard_total, updated_at_ms) values (true, v_target_total, spawn_now_ms())
         on conflict (singleton) do nothing;
         get diagnostics v_inserted = row_count;
-        select t.shard_total into v_active_total
-        from spawn_shard_topology t
-        where t.singleton
-        for update;
-        if v_active_total is distinct from 1 then
-            raise exception 'Bridge claim shard total 1 conflicts with active shard topology %', v_active_total
+        select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton for update;
+        if v_active_total is distinct from v_target_total then
+            raise exception 'Bridge claim shard total % conflicts with active shard topology %', v_target_total, v_active_total
                 using errcode = '23P01';
         end if;
         if v_inserted > 0 then
-            update spawn_commands c set shard_total = 1, shard_index = 0
-            where c.state not in ('finished', 'failed', 'cancelled') and (c.shard_total is distinct from 1
-                   or c.shard_index is distinct from 0);
+            update spawn_commands c
+               set shard_total = v_target_total,
+                   shard_index = case when v_target_total = 1 then 0 else spawn_fnv1a_shard_index(c.session_id, v_target_total) end
+             where c.state not in ('finished', 'failed', 'cancelled')
+               and (c.shard_total is distinct from v_target_total
+                    or c.shard_index is distinct from case when v_target_total = 1 then 0 else spawn_fnv1a_shard_index(c.session_id, v_target_total) end);
         end if;
     end if;
     -- One command per session at a time.
     return query
     with candidate as (
-        select c.id
-        from spawn_commands c
+        select c.id from spawn_commands c
         where not spawn_runtime_routed(c.session_id) and c.state not in ('finished', 'failed', 'cancelled')
+          and (p_shard_total is null or (c.shard_total = p_shard_total and c.shard_index = p_shard_index))
           and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms()) and not exists (
               select 1 from spawn_commands o
               where o.session_id = c.session_id and o.state not in ('finished', 'failed', 'cancelled') and o.id < c.id
                 and not exists (
                     select 1 from spawn_events w
                     where w.session_id = o.session_id and w.source = 'bridge'
-                      and w.source_event_id = 'cmd_' || o.id || ':waiting')) order by c.id
-        for update skip locked limit 1)
+                      and w.source_event_id = 'cmd_' || o.id || ':waiting'))
+        order by c.id for update skip locked limit 1)
     update spawn_commands c set lease_worker = p_worker, lease_attempt = c.lease_attempt + 1,
         lease_until_ms = spawn_now_ms() + p_ttl_ms
-    from candidate
-    where c.id = candidate.id
+    from candidate where c.id = candidate.id
     returning c.id, c.lease_attempt, c.agent_id, c.session_id, c.action, c.principal, c.created_at_ms;
 end $$;
+
+-- The first version returned no principal; newer adds out_created_at_ms.
+drop function if exists spawn_claim(text, bigint);
+drop function if exists spawn_claim(text, bigint, integer);
+create or replace function spawn_claim(p_worker text, p_ttl_ms bigint, p_max_attempts integer default 0) returns table (
+    out_id            bigint, out_attempt       integer, out_agent         text, out_session       text,
+    out_action        jsonb, out_principal     text, out_created_at_ms bigint) language sql as $$
+    select * from spawn_claim_core(p_worker, p_ttl_ms, null, null, p_max_attempts);
+$$;
 
 -- Deterministic 64-bit unsigned FNV-1a shard index matching Rust's `spawn_core::port::BridgeShard::index_and_total` / `owns_session`.
 drop function if exists spawn_fnv1a_shard_index(text, integer);
@@ -767,9 +778,6 @@ create or replace function spawn_claim_shard(p_worker      text, p_ttl_ms      b
     p_shard_total integer, p_max_attempts integer default 0) returns table (out_id            bigint, out_attempt       integer,
     out_agent         text, out_session       text, out_action        jsonb, out_principal     text, out_created_at_ms bigint
 ) language plpgsql security definer as $$
-declare
-    v_active_total integer;
-    v_inserted     integer;
 begin
     perform spawn_lock_migrate_shared();
     if spawn_mission_caller() is distinct from 'owner' then
@@ -779,53 +787,7 @@ begin
        or p_shard_index >= p_shard_total then
         raise exception 'invalid shard partition %/%', p_shard_index, p_shard_total using errcode = '22023';
     end if;
-    -- #381: bound poison-command re-claims within this shard before leasing.
-    perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
-    select t.shard_total into v_active_total
-    from spawn_shard_topology t
-    where t.singleton;
-    if v_active_total is not null and v_active_total <> p_shard_total then
-        raise exception 'Bridge claim shard total % conflicts with active shard topology %', p_shard_total, v_active_total
-            using errcode = '23P01';
-    end if;
-    if v_active_total is null then
-        insert into spawn_shard_topology (singleton, shard_total, updated_at_ms) values (true, p_shard_total, spawn_now_ms())
-        on conflict (singleton) do nothing;
-        get diagnostics v_inserted = row_count;
-        select t.shard_total into v_active_total
-        from spawn_shard_topology t
-        where t.singleton
-        for update;
-        if v_active_total is distinct from p_shard_total then
-            raise exception 'Bridge claim shard total % conflicts with active shard topology %', p_shard_total, v_active_total
-                using errcode = '23P01';
-        end if;
-        if v_inserted > 0 then
-            update spawn_commands c set shard_total = p_shard_total,
-                shard_index = spawn_fnv1a_shard_index(c.session_id, p_shard_total)
-            where c.state not in ('finished', 'failed', 'cancelled') and (c.shard_total is distinct from p_shard_total
-                   or c.shard_index is distinct from spawn_fnv1a_shard_index(c.session_id, p_shard_total));
-        end if;
-    end if;
-    return query
-    with candidate as (
-        select c.id
-        from spawn_commands c
-        where not spawn_runtime_routed(c.session_id) and c.state not in ('finished', 'failed', 'cancelled') and c.shard_total = p_shard_total
-          and c.shard_index = p_shard_index and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms())
-          and not exists (
-              select 1 from spawn_commands o
-              where o.session_id = c.session_id and o.state not in ('finished', 'failed', 'cancelled') and o.id < c.id
-                and not exists (
-                    select 1 from spawn_events w
-                    where w.session_id = o.session_id and w.source = 'bridge'
-                      and w.source_event_id = 'cmd_' || o.id || ':waiting')) order by c.id
-        for update skip locked limit 1)
-    update spawn_commands c set lease_worker = p_worker, lease_attempt = c.lease_attempt + 1,
-        lease_until_ms = spawn_now_ms() + p_ttl_ms
-    from candidate
-    where c.id = candidate.id
-    returning c.id, c.lease_attempt, c.agent_id, c.session_id, c.action, c.principal, c.created_at_ms;
+    return query select * from spawn_claim_core(p_worker, p_ttl_ms, p_shard_index, p_shard_total, p_max_attempts);
 end
 $$;
 
@@ -1133,16 +1095,6 @@ revoke execute on function spawn_release(bigint, integer, bigint) from public;
 revoke execute on function spawn_finish(bigint, integer, boolean, text) from public;
 revoke execute on function spawn_cancel(bigint, integer, text) from public;
 
--- A security definer function must not resolve names through the caller's search_path, or a caller's temporary table could stand in for.
-do $$
-begin
-    execute format('alter function spawn_gateway_insert() set search_path = %I, pg_temp', current_schema());
-    execute format('alter function spawn_gateway_submit(text, text, text, jsonb) set search_path = %I, pg_temp',
-        current_schema());
-    execute format('alter function spawn_claim_shard(text, bigint, integer, integer, integer) set search_path = %I, pg_temp',
-        current_schema());
-end
-$$;
 
 -- Readers nothing calls are not kept.
 drop function if exists spawn_read_relations();
@@ -1152,20 +1104,14 @@ drop function if exists spawn_read_task_events(text);
 drop function if exists spawn_read_lineage(text);
 drop function if exists spawn_read_open_tools(text);
 
--- `spawn_terminal`, a login for engine terminals to append their own events, is unused: an existing one may not log in.
-do $$
-begin
-    if exists (select 1 from pg_roles where rolname = 'spawn_terminal' and rolcanlogin) then
-        alter role spawn_terminal nologin;
-    end if;
-end
-$$;
-
 -- The logins from before they were per database (`spawn_supervisor`, `spawn_reader`, `spawn_terminal`, one per cluster) lose everything.
 do $$
 declare
     v_role text;
 begin
+    if exists (select 1 from pg_roles where rolname = 'spawn_terminal' and rolcanlogin) then
+        alter role spawn_terminal nologin;
+    end if;
     foreach v_role in array array['spawn_supervisor', 'spawn_reader', 'spawn_terminal'] loop
         if exists (select 1 from pg_roles where rolname = v_role) then
             execute format('revoke all on all tables in schema %I from %I', current_schema(), v_role);
@@ -1188,32 +1134,6 @@ begin
 end
 $$;
 
--- A restricted login of this database.
-do $$
-declare
-    v_base text;
-    v_role text;
-begin
-    foreach v_base in array array['spawn_supervisor', 'spawn_reader', 'spawn_human'] loop
-        v_role := spawn_login_role(v_base);
-        if not exists (select 1 from pg_roles where rolname = v_role) then
-            execute format('create role %I nologin', v_role);
-        end if;
-        if coalesce(shobj_description((select oid from pg_roles where rolname = v_role),
-                                      'pg_authid'), '') !~ '^spawn login salt [0-9a-f]{64}$' then
-            execute format('comment on role %I is %L', v_role, 'spawn login salt '
-                           || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''));
-        end if;
-        -- The database's row is the cluster's too: granted once.
-        if not exists (select 1 from pg_database d cross join lateral aclexplode(d.datacl) a
-                        where d.datname = current_database() and a.privilege_type = 'CONNECT'
-                          and a.grantee = (select oid from pg_roles where rolname = v_role)) then
-            execute format('grant connect on database %I to %I', current_database(), v_role);
-        end if;
-        execute format('grant usage on schema %I to %I', current_schema(), v_role);
-    end loop;
-end
-$$;
 
 -- A migration without the owner's password turns this database's logins off (PostgresStore::migrate).
 create or replace function spawn_logins_off() returns void language plpgsql as $$
@@ -1230,13 +1150,6 @@ begin
 end $$;
 revoke execute on function spawn_logins_off() from public;
 
--- The supervisor's terminal connects with its login.
-do $$
-begin
-    execute format('revoke execute on function spawn_append(text, text, text, text, text, jsonb) '
-                   'from %I', spawn_login_role('spawn_supervisor'));
-end
-$$;
 insert into spawn_grants (principal, agent_id, scope) values ('spawn_supervisor', '*', 'read'),
     ('spawn_supervisor', 'agent_worker_*', 'all')
 on conflict (principal, agent_id) do nothing;
@@ -1300,13 +1213,6 @@ begin
               from spawn_submit('human', p_key, v_agent, p_session, v_action) s);
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_input(text, text, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_input(text, text, text) from public';
-    execute format('grant execute on function spawn_human_input(text, text, text) to %I', spawn_login_role('spawn_human'));
-end
-$$;
 
 -- A person's key from the web page (`spawn serve`, `POST /api/session/<id>/key`, backlog P1).
 create or replace function spawn_human_key(p_session text, p_key text, p_name text)
@@ -1351,13 +1257,6 @@ begin
               from spawn_submit('human', p_key, v_agent, p_session, v_action) s);
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_key(text, text, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_key(text, text, text) from public';
-    execute format('grant execute on function spawn_human_key(text, text, text) to %I', spawn_login_role('spawn_human'));
-end
-$$;
 
 -- A person's message to the supervisor from the web page's Master Control (`spawn serve`, `POST /api/master/message`, issue #91 P1a).
 create or replace function spawn_human_master_message(p_key text, p_text text, p_mode text)
@@ -1494,15 +1393,6 @@ begin
                               'woke', v_wake is not null, 'replayed', false);
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_master_message(text, text, text) set search_path = %I, pg_temp',
-                   current_schema());
-    execute 'revoke execute on function spawn_human_master_message(text, text, text) from public';
-    execute format('grant execute on function spawn_human_master_message(text, text, text) to %I',
-                   spawn_login_role('spawn_human'));
-end
-$$;
 
 -- Missions, tasks and residents (docs/fleet-architecture.md §3.2).
 create table if not exists mission_missions (
@@ -2281,13 +2171,6 @@ create or replace function spawn_commit_now_rows(p_commit text) returns table (n
      where m.old = lower(p_commit)
 $b$
 $f$, current_schema());
-    -- Not public's (the gateway's ACL holds no store reader): the restricted logins read recorded commits through them as the owner does.
-    execute 'revoke execute on function spawn_commit_now(text) from public';
-    execute 'revoke execute on function spawn_commit_now_rows(text) from public';
-    execute format('grant execute on function spawn_commit_now(text), spawn_commit_now_rows(text) to %I, %I',
-                   spawn_login_role('spawn_supervisor'), spawn_login_role('spawn_reader'));
-    execute format('grant select on spawn_commit_map to %I, %I',
-                   spawn_login_role('spawn_supervisor'), spawn_login_role('spawn_reader'));
 end
 $$;
 
@@ -2329,12 +2212,6 @@ begin
     end if;
     raise exception 'a different commit map is loaded (% pairs): a map is loaded once and never changed', v_loaded;
 end $$;
-do $$
-begin
-    execute format('alter function spawn_commit_map_load(jsonb) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_commit_map_load(jsonb) from public';
-end
-$$;
 
 -- Closure: whether a task may be in `p_state`, given its mission's state, whether the mission has a gate, and its resident's state.
 create or replace function spawn_task_may_continue(p_state text, p_mission_state text, p_gated boolean, p_resident_state text)
@@ -2845,12 +2722,6 @@ begin
          where id = v_id;
         update mission_missions set gate_aborts = gate_aborts + 1, updated_at_ms = p_at
          where id = (select mission_id from mission_tasks where id = v_id);
-        -- A task that leaves the gate ends its run of `no_room`.
-        update mission_missions set gate_room_task = null, gate_room_since_ms = null,
-                                    gate_room_last_ms = null, gate_room_waits = 0,
-                                    gate_room_escalated = false, updated_at_ms = p_at
-         where gate_room_task = v_id;
-        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.over_budget' then
         -- Over budget: the task is bigger than its budget, not a failed gate.
         update mission_tasks set state = 'cancelled', review_note = p_record ->> 'reason', gate_load_sensitive_pushed = null,
@@ -2860,12 +2731,6 @@ begin
         -- Its leases wait for its continuation; a task of no objective has none (spawn_coord_handover_predecessor), so its leases go.
         delete from coord_leases l using mission_tasks k
          where l.task = k.id and k.id = v_id and k.objective is null;
-        -- A task that leaves the gate ends its run of `no_room`.
-        update mission_missions set gate_room_task = null, gate_room_since_ms = null,
-                                    gate_room_last_ms = null, gate_room_waits = 0,
-                                    gate_room_escalated = false, updated_at_ms = p_at
-         where gate_room_task = v_id;
-        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.reported' then
         update mission_tasks set state = 'reported', report = p_record ->> 'report',
                                  report_contract = p_record -> 'handoff' ->> 'contract', updated_at_ms = p_at
@@ -2899,12 +2764,6 @@ begin
         update mission_missions m set gate_rejections = 0, gate_rejection_objective = null, updated_at_ms = p_at
           from mission_tasks k
          where k.id = v_id and m.id = k.mission_id and m.gate_rejection_objective = k.objective;
-        -- A task that leaves the gate ends its run of `no_room`.
-        update mission_missions set gate_room_task = null, gate_room_since_ms = null,
-                                    gate_room_last_ms = null, gate_room_waits = 0,
-                                    gate_room_escalated = false, updated_at_ms = p_at
-         where gate_room_task = v_id;
-        perform spawn_reap_source_reds_for_task(v_id);
     when 'task.stolen' then
         -- A queued task moved, unstarted, to an idle resident of its pool (objective 239, spawn_task_steal): its worker is the taker now.
         update mission_tasks set session_id = p_record ->> 'to_session',
@@ -2932,24 +2791,6 @@ begin
          where l.task = k.id and r.agent_id = k.agent_id and r.name = p_record ->> 'name' and not spawn_coord_task_open(k.id);
         -- Retiring a resident can end the continuing-task predicate for sources across its tasks; run the set-based reconcile.
         perform spawn_reap_ungated_source_reds();
-    when 'host.disk' then
-        -- A fact about this host's free disk (spawn loop, crate disk.rs): read from the log, folded into no table.
-        null;
-    when 'host.storage' then
-        -- A sample of what the transcript archive and Claude Code's own transcripts hold (spawn loop, crate storage.rs).
-        null;
-    when 'host.core_lines' then
-        -- An hourly sample of every Core lines figure that has a value (spawn loop, crate core_lines_sample.rs, objective 090).
-        null;
-    when 'host.storage_bytes' then
-        -- A daily reading of the real bytes on disk of each storage source, each extent counted once.
-        null;
-    when 'host.judge' then
-        -- The model judge's calls began failing (`down`) or answered again (`up`).
-        null;
-    when 'host.gc' then
-        -- One systemic auto-GC sweep audit record (`spawn_gc_sweep` / `spawn gc --apply`), read from the log for audit, folded into no.
-        null;
     when 'alert.fired' then
         -- An alert's one occurrence (spawn loop, crate alerts/record.rs).
         if exists (select 1 from spawn_alerts where key = p_record ->> 'key') then
@@ -2960,16 +2801,6 @@ begin
                 case when coalesce((p_record ->> 'notice')::boolean, false) then 'notice' else 'open' end,
                 coalesce((p_record ->> 'notice')::boolean, false),
                 p_record ->> 'text', coalesce(p_record -> 'evidence', '{}'::jsonb), p_event, p_at);
-    when 'deploy.finished' then
-        -- How a deploy of the live system ended (deploy/deploy.sh, through spawn_deploy_record).
-        null;
-    when 'objective.verified' then
-        -- A look at the running product after an objective landed (`spawn verify`, through spawn_verification_record, objective 133).
-        null;
-    when 'backup.dumped', 'backup.bundled', 'backup.verified', 'backup.stored',
-         'backup.drilled.transcripts', 'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync' then
-        -- What `spawn backup` did (crate backup.rs.
-        null;
     when 'alert.judged' then
         -- The owner's verdict on an alert (`spawn alert judge`, objective 092).
         if p_record ->> 'verdict' is null or p_record ->> 'verdict' not in ('right', 'false', 'stale', 'duplicate') then
@@ -3002,21 +2833,6 @@ begin
         update spawn_alerts set state = 'cleared', cleared_event_id = p_event, cleared_at_ms = p_at,
                cleared_evidence = coalesce(p_record -> 'evidence', '{}'::jsonb)
          where key = p_record ->> 'key';
-    when 'host.messages_marked' then
-        -- The first `spawn loop` whose Bridge types each message's marker started (spawn_host_record writes one, once).
-        null;
-    when 'host.loop_started' then
-        -- `spawn loop` started (its boot id and start time).
-        null;
-    when 'self_heal.triggered' then
-        -- Native Rust self-heal audit & cooldown record (fingerprint, kind, action, at_ms).
-        null;
-    when 'execution.interrupted' then
-        -- One interruption of one execution: how it ended (or how a turn failed) with its cause, its evidence and the path back.
-        null;
-    when 'execution.cleared' then
-        -- The wait an interruption opened is over: what showed the cause gone and how long it held.
-        null;
     when 'task.restarted' then
         -- A delivered task's worker is given a fresh execution of its own native session (spawn_task_restart).
         if coalesce((p_record ->> 'redispatch')::boolean, false) then
@@ -3025,27 +2841,6 @@ begin
                                 then 'revise' else 'assigned' end, updated_at_ms = p_at
              where id = (p_record ->> 'task')::bigint;
         end if;
-    when 'task.report_unfinished' then
-        -- A report still a draft, not taken (spawn_task_report_unfinished): the task stays delivered, so nothing is folded.
-        null;
-    when 'task.fork_failed' then
-        -- The dispatcher could not fork an objective task's workspace from its predecessor's work (spawn_task_fork_failed).
-        null;
-    when 'source.push_requested' then
-        -- The owner asked for a commit on a source's main (`spawn mission push`).
-        null;
-    when 'source.push_refused' then
-        -- The integrator could not apply an owner's request (a conflict, a commit not in the source, main moving under it twice).
-        null;
-    when 'source.push_no_verdict' then
-        -- An owner judging of a request ended with no verdict (the host's fault, an abort, a base that disagreed with itself, ...).
-        null;
-    when 'integrator.draining', 'integrator.drained', 'integrator.drain_expired' then
-        -- The integrator's drain (spawn_integrator_record): read from the log, folded into no table.
-        null;
-    when 'integrator.started' then
-        -- Who an integrator start that took the lock is (objective 234, spawn_integrator_record).
-        null;
     when 'objective.solved' then
         -- The objective's scenario passes at a base commit main already holds, so no task of it can change anything.
         if v_id is not null and p_record ->> 'objective' ~ '^[0-9]{1,6}$' then
@@ -3063,9 +2858,6 @@ begin
         delete from coord_leases l using mission_tasks k
          where l.task = k.id and k.mission_id = v_id and k.objective = (p_record ->> 'objective')::integer
            and not spawn_coord_task_open(k.id);
-    when 'task.shadow_gated' then
-        -- A gate runner's judging of a copy of what the primary judged (the shadow track, retired in ADR-008 Purge-2A.
-        null;
     when 'task.contracted' then
         -- A task's contract (spawn_task_contract): every revision is kept, and the task holds the latest one's leases while it is open.
         insert into coord_contracts (task, revision, mission, source, digest, contract, valid_digests, event, at_ms)
@@ -3083,9 +2875,6 @@ begin
           from jsonb_array_elements(p_record -> 'contract' -> 'leases') as l(lease)
          cross join lateral jsonb_each(l.lease -> 'path') as p(kind, root)
          where spawn_coord_task_open(v_id) group by p.kind, p.root #>> '{}';
-    when 'task.drifted' then
-        -- What a move under an open task means for it (the integrator's for main, the dispatcher's for a sibling's checkpoint).
-        null;
     when 'decision.recorded' then
         -- A decision of the supervisor or the owner (spawn_decision_record), in force until one supersedes it.
         insert into coord_decisions (digest, about, about_id, supersedes, text, decision, event, at_ms)
@@ -3129,9 +2918,25 @@ begin
         -- Monotone close with the command that delivered the reminder.
         update spawn_follow_ups set status = 'told', closed_at_ms = p_at, told_command_id = (p_record ->> 'command_id')::bigint
          where id = v_id and status = 'open';
+    -- Audit-only control records read directly from the log, folded into no projection table.
+    when 'host.disk', 'host.storage', 'host.core_lines', 'host.storage_bytes', 'host.judge', 'host.gc',
+         'host.messages_marked', 'host.loop_started', 'self_heal.triggered', 'deploy.finished', 'objective.verified',
+         'backup.dumped', 'backup.bundled', 'backup.verified', 'backup.stored', 'backup.drilled.transcripts',
+         'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync', 'execution.interrupted',
+         'execution.cleared', 'task.report_unfinished', 'task.fork_failed', 'task.shadow_gated', 'task.drifted',
+         'source.push_requested', 'source.push_refused', 'source.push_no_verdict',
+         'integrator.draining', 'integrator.drained', 'integrator.drain_expired', 'integrator.started' then
+        null;
     else
         raise exception 'unknown control record %', v_type;
     end case;
+    if v_type in ('task.aborted', 'task.over_budget', 'task.cancelled') then
+        -- A task that leaves the gate ends its run of `no_room`, and may leave its source ungated.
+        update mission_missions set gate_room_task = null, gate_room_since_ms = null, gate_room_last_ms = null,
+                                    gate_room_waits = 0, gate_room_escalated = false, updated_at_ms = p_at
+         where gate_room_task = v_id;
+        perform spawn_reap_source_reds_for_task(v_id);
+    end if;
 end $$;
 
 -- Maps a mission id to a strictly positive int4 key in NS_MISSION (1399957402), reserving key 0 exclusively for global / cross-mission.
@@ -5597,13 +5402,6 @@ begin
     return spawn_task_reassign_as(v_task, p_reason, 'human', p_key);
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_task(text, text, text, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_task(text, text, text, text) from public';
-    execute format('grant execute on function spawn_human_task(text, text, text, text) to %I', spawn_login_role('spawn_human'));
-end
-$$;
 
 -- A resident starts only after a human approves it.
 create or replace function spawn_cancel_notice_untold(p_session text) returns boolean language sql stable as $$
@@ -6300,13 +6098,6 @@ begin
         'type', 'mission.resumed', 'id', p_mission, 'by', spawn_principal(), 'halt', p_halt, 'key', p_key));
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_resume(bigint, bigint, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_resume(bigint, bigint, text) from public';
-    execute format('grant execute on function spawn_human_resume(bigint, bigint, text) to %I', spawn_login_role('spawn_human'));
-end
-$$;
 
 -- A person's pause of a mission from the web page (`spawn serve`, `POST /api/missions/<id>/pause`, objective 099).
 drop function if exists spawn_human_pause(bigint, text);
@@ -6355,13 +6146,6 @@ begin
                                                    'reason', nullif(p_reason, ''), 'key', p_key, 'by', spawn_principal()));
 end $$;
 
-do $$
-begin
-    execute format('alter function spawn_human_pause(bigint, text, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_pause(bigint, text, text) from public';
-    execute format('grant execute on function spawn_human_pause(bigint, text, text) to %I', spawn_login_role('spawn_human'));
-end
-$$;
 
 -- The owner moved a source's main forward outside the gate (a deploy).
 create or replace function spawn_source_moved(p_source text, p_from text, p_to text)
@@ -7257,11 +7041,6 @@ $$;
 -- The reader login (`/api/nodes`) reads through spawn_node_latest, with its own rights; nobody else is handed either helper.
 revoke execute on function spawn_node_latest(text, text, bigint) from public;
 revoke execute on function spawn_node_count(jsonb) from public;
-do $$
-begin
-    execute format('grant execute on function spawn_node_latest(text, text, bigint) to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 
 -- The writer of a node's facts (owner only).
 create or replace function spawn_node_record(p_record jsonb) returns bigint language plpgsql security definer as $$
@@ -7715,19 +7494,15 @@ alter table spawn_node_state add column if not exists last_auto_undegrade_ms big
 
 -- AR-5C: an `agent` job (a remote agent session).
 do $$ begin
-    if not exists (select 1 from pg_constraint
-                    where conrelid = 'spawn_remote_jobs'::regclass and conname = 'spawn_remote_jobs_kind_check'
-                      and pg_get_constraintdef(oid) like '%''agent''%') then
+    if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
+                      and conname = 'spawn_remote_jobs_kind_check' and pg_get_constraintdef(oid) like '%''agent''%') then
         alter table spawn_remote_jobs drop constraint if exists spawn_remote_jobs_kind_check;
         alter table spawn_remote_jobs add constraint spawn_remote_jobs_kind_check
             check (kind in ('gate', 'gate_shadow', 'build', 'de_batch', 'agent'));
     end if;
-end $$;
--- A database made before the 512 KiB bound gets it here (its 256 KiB one refused a line of 256 KiB, as jsonb writes it back longer).
-do $$ begin
-    if not exists (select 1 from pg_constraint
-                    where conrelid = 'spawn_remote_jobs'::regclass and conname = 'spawn_remote_jobs_result_check'
-                      and pg_get_constraintdef(oid) like '%524288%') then
+    -- A database made before the 512 KiB bound gets it here (its 256 KiB one refused a line of 256 KiB, as jsonb writes it back longer).
+    if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
+                      and conname = 'spawn_remote_jobs_result_check' and pg_get_constraintdef(oid) like '%524288%') then
         alter table spawn_remote_jobs drop constraint if exists spawn_remote_jobs_result_check;
         alter table spawn_remote_jobs add constraint spawn_remote_jobs_result_check
             check (result is null or octet_length(result::text) <= 524288);
@@ -7845,6 +7620,69 @@ begin
     return v_facts;
 end $$;
 
+-- Private helpers shared by `spawn_node_gw_*` entrypoints (never granted to the gateway login).
+create or replace function spawn_node_gw_err(p_error text, p_now bigint, p_pub text default null)
+returns jsonb language sql immutable as $$
+    select jsonb_build_object('ok', false, 'error', p_error, 'server_time_ms', p_now)
+        || case when p_pub is not null then jsonb_build_object('pubkey', p_pub) else '{}'::jsonb end;
+$$;
+
+create or replace function spawn_node_gw_auth_boot(
+    p_node_id text, p_boot_id text, p_now bigint, p_for_update boolean,
+    p_check_boot boolean default true, p_extra_bad boolean default false
+) returns table (out_node spawn_node_state, out_pub text, out_err jsonb) language plpgsql as $$
+declare
+    v_n spawn_node_state;
+    v_pub text;
+begin
+    if p_for_update then
+        select * into v_n from spawn_node_state where node_id = p_node_id for update;
+    else
+        select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    end if;
+    if not found or v_n.status = 'pending' then
+        return query select null::spawn_node_state, null::text, spawn_node_gw_err('unknown_node', p_now);
+        return;
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return query select v_n, v_pub, spawn_node_gw_err('revoked', p_now, v_pub);
+        return;
+    end if;
+    if p_extra_bad then
+        return query select v_n, v_pub, spawn_node_gw_err('bad_request', p_now, v_pub);
+        return;
+    end if;
+    if p_check_boot then
+        if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$' then
+            return query select v_n, v_pub, spawn_node_gw_err('bad_request', p_now, v_pub);
+            return;
+        end if;
+        if v_n.boot_id is null then
+            return query select v_n, v_pub, spawn_node_gw_err('beat_first', p_now, v_pub);
+            return;
+        end if;
+        if p_boot_id <> v_n.boot_id then
+            return query select v_n, v_pub, spawn_node_gw_err('stale_boot', p_now, v_pub);
+            return;
+        end if;
+    end if;
+    return query select v_n, v_pub, null::jsonb;
+end $$;
+
+create or replace function spawn_node_tc_healthy(p_beat jsonb, p_version text, p_sha256 text)
+returns boolean language sql immutable as $$
+    select coalesce(
+        jsonb_typeof(p_beat -> 'gate_toolchain') = 'object'
+        and (p_beat -> 'gate_toolchain' ->> 'state') = 'ready'
+        and (p_beat -> 'gate_toolchain' ->> 'version') = p_version
+        and (p_beat -> 'gate_toolchain' ->> 'sha256') = p_sha256
+        and not (case when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
+                      then p_beat -> 'unready_reasons' else '[]'::jsonb end
+                 ?| array['gate_toolchain_unhealthy', 'executor_missing']),
+        false);
+$$;
+
 -- 1 of 4. POST /node/v1/enroll: consumes a one-time token, pins the key.
 create or replace function spawn_node_gw_enroll(
     p_token_sha256 bytea, p_pubkey bytea, p_boot_id text, p_spec_sha256 text, p_spec jsonb
@@ -7858,16 +7696,16 @@ begin
     if octet_length(p_token_sha256) is distinct from 32 or octet_length(p_pubkey) is distinct from 32
        or p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' or p_spec_sha256 is null or p_spec_sha256 !~ '^[0-9a-f]{64}$'
        or jsonb_typeof(p_spec) is distinct from 'object' or octet_length(p_spec::text) > 65536 then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now);
     end if;
     perform spawn_lock_migrate_shared();
     select * into v_n from spawn_node_state where enroll_token_sha256 = p_token_sha256 for update;
     if not found or v_n.status = 'revoked' or coalesce(v_n.enroll_expires_ms, 0) < v_now then
-        return jsonb_build_object('ok', false, 'error', 'bad_token', 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_token', v_now);
     end if;
     v_node_id := encode(sha256(p_pubkey), 'hex');
     if exists (select 1 from spawn_node_state o where o.node_id = v_node_id and o.name <> v_n.name) then
-        return jsonb_build_object('ok', false, 'error', 'key_in_use', 'server_time_ms', v_now);
+        return spawn_node_gw_err('key_in_use', v_now);
     end if;
     update spawn_node_state set node_id = v_node_id, pubkey = p_pubkey, status = 'active',
            enroll_token_sha256 = null, enroll_expires_ms = null, enrolled_at_ms = v_now,
@@ -8430,6 +8268,7 @@ declare
     v_now bigint := spawn_now_ms();
     v_n spawn_node_state;
     v_pub text;
+    v_auth record;
     v_new_boot boolean := false;
     v_held jsonb;
     v_pending jsonb;
@@ -8470,7 +8309,6 @@ declare
     v_tc_platform text;
     v_tc_asset jsonb;
     v_tc_beat jsonb;
-    v_tc_prev jsonb;
     v_tc_healthy boolean := false;
     v_tc_prev_healthy boolean := false;
     v_tc_entry jsonb;
@@ -8488,18 +8326,12 @@ begin
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000) into v_ttl_ms, v_grace_ms
       from (values (1)) as d(id)
       left join spawn_node_failover_policy p on p.id = d.id;
-    select * into v_n from spawn_node_state where node_id = p_node_id for update;
-    if not found or v_n.status = 'pending' then
-        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
-    end if;
-    v_pub := encode(v_n.pubkey, 'base64');
-    if v_n.status = 'revoked' then
-        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' or p_seq is null or p_seq < 1
-       or jsonb_typeof(p_beat) is distinct from 'object' or not spawn_node_beat_valid(p_beat) then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
+    select * into v_auth
+      from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, true, false,
+               p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' or p_seq is null or p_seq < 1
+               or jsonb_typeof(p_beat) is distinct from 'object' or not spawn_node_beat_valid(p_beat));
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     v_load1 := (p_beat ->> 'load1_milli')::bigint;
     v_warm := coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(p_beat -> 'warm_bases') = 'array'
                        then p_beat -> 'warm_bases' else '[]'::jsonb end)), '{}');
@@ -8507,9 +8339,9 @@ begin
     if v_n.boot_id is null or left(p_boot_id, 16) > left(v_n.boot_id, 16) then
         v_new_boot := true;
     elsif p_boot_id <> v_n.boot_id then
-        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('stale_boot', v_now, v_pub);
     elsif p_seq <= v_n.beat_seq then
-        return jsonb_build_object('ok', false, 'error', 'replay', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('replay', v_now, v_pub);
     end if;
     v_held := case when jsonb_typeof(p_beat -> 'leases') = 'array' then p_beat -> 'leases'
                    else '[]'::jsonb end;
@@ -8762,58 +8594,17 @@ begin
             v_tc_asset := v_tc.assets -> v_tc_platform;
             v_tc_beat := case when jsonb_typeof(p_beat -> 'gate_toolchain') = 'object'
                               then p_beat -> 'gate_toolchain' end;
-            v_tc_prev := case when jsonb_typeof(v_n.beat -> 'gate_toolchain') = 'object'
-                              then v_n.beat -> 'gate_toolchain' end;
-            v_tc_healthy := v_tc_beat is not null
-                and (v_tc_beat ->> 'state') = 'ready'
-                and (v_tc_beat ->> 'version') = v_tc.version
-                and (v_tc_beat ->> 'sha256') = (v_tc_asset ->> 'sha256')
-                and not (coalesce(case when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
-                                       then p_beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
-                         ?| array['gate_toolchain_unhealthy', 'executor_missing']);
-            v_tc_prev_healthy := v_tc_prev is not null
-                and (v_tc_prev ->> 'state') = 'ready'
-                and (v_tc_prev ->> 'version') = v_tc.version
-                and (v_tc_prev ->> 'sha256') = (v_tc_asset ->> 'sha256')
-                and not (coalesce(case when jsonb_typeof(v_n.beat -> 'unready_reasons') = 'array'
-                                       then v_n.beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
-                         ?| array['gate_toolchain_unhealthy', 'executor_missing']);
-            if v_tc_healthy and not (v_tc.backoff ? p_node_id) then
-                if not v_tc_prev_healthy then
-                    v_facts := v_facts || jsonb_build_array(jsonb_build_object(
-                        'name', v_n.name, 'type', 'node.gate_toolchain_ready',
-                        'fields', jsonb_build_object(
-                            'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
-                            'sha256', v_tc_asset ->> 'sha256', 'probe_sha256', v_tc_beat -> 'probe_sha256')));
-                end if;
-            else
+            v_tc_healthy := spawn_node_tc_healthy(p_beat, v_tc.version, v_tc_asset ->> 'sha256');
+            v_tc_prev_healthy := spawn_node_tc_healthy(v_n.beat, v_tc.version, v_tc_asset ->> 'sha256');
+            if not (v_tc_healthy and not (v_tc.backoff ? p_node_id)) then
                 select * into v_tc from spawn_node_gate_toolchain where id = 1 for update;
                 if found and v_tc.assets ? v_tc_platform then
                     v_tc_asset := v_tc.assets -> v_tc_platform;
-                    v_tc_healthy := v_tc_beat is not null
-                        and (v_tc_beat ->> 'state') = 'ready'
-                        and (v_tc_beat ->> 'version') = v_tc.version
-                        and (v_tc_beat ->> 'sha256') = (v_tc_asset ->> 'sha256')
-                        and not (coalesce(case when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
-                                               then p_beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
-                                 ?| array['gate_toolchain_unhealthy', 'executor_missing']);
-                    v_tc_prev_healthy := v_tc_prev is not null
-                        and (v_tc_prev ->> 'state') = 'ready'
-                        and (v_tc_prev ->> 'version') = v_tc.version
-                        and (v_tc_prev ->> 'sha256') = (v_tc_asset ->> 'sha256')
-                        and not (coalesce(case when jsonb_typeof(v_n.beat -> 'unready_reasons') = 'array'
-                                               then v_n.beat -> 'unready_reasons' else '[]'::jsonb end, '[]'::jsonb)
-                                 ?| array['gate_toolchain_unhealthy', 'executor_missing']);
+                    v_tc_healthy := spawn_node_tc_healthy(p_beat, v_tc.version, v_tc_asset ->> 'sha256');
+                    v_tc_prev_healthy := spawn_node_tc_healthy(v_n.beat, v_tc.version, v_tc_asset ->> 'sha256');
                     if v_tc_healthy then
                         if v_tc.backoff ? p_node_id then
                             update spawn_node_gate_toolchain set backoff = backoff - p_node_id where id = 1;
-                        end if;
-                        if not v_tc_prev_healthy then
-                            v_facts := v_facts || jsonb_build_array(jsonb_build_object(
-                                'name', v_n.name, 'type', 'node.gate_toolchain_ready',
-                                'fields', jsonb_build_object(
-                                    'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
-                                    'sha256', v_tc_asset ->> 'sha256', 'probe_sha256', v_tc_beat -> 'probe_sha256')));
                         end if;
                     else
                         v_tc_entry := coalesce(v_tc.backoff -> p_node_id, '{}'::jsonb);
@@ -8882,7 +8673,16 @@ begin
                                 'size', (v_tc_asset ->> 'size')::bigint);
                         end if;
                     end if;
+                else
+                    v_tc_healthy := false;
                 end if;
+            end if;
+            if v_tc_healthy and not v_tc_prev_healthy then
+                v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+                    'name', v_n.name, 'type', 'node.gate_toolchain_ready',
+                    'fields', jsonb_build_object(
+                        'node_id', p_node_id, 'seq', v_tc.seq, 'version', v_tc.version,
+                        'sha256', v_tc_asset ->> 'sha256', 'probe_sha256', v_tc_beat -> 'probe_sha256')));
             end if;
         end if;
     end if;
@@ -8925,22 +8725,17 @@ declare
     v_now bigint := spawn_now_ms();
     v_n spawn_node_state;
     v_pub text;
+    v_auth record;
 begin
     perform spawn_lock_migrate_shared();
-    select * into v_n from spawn_node_state where node_id = p_node_id for update;
-    if not found or v_n.status = 'pending' then
-        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
-    end if;
-    v_pub := encode(v_n.pubkey, 'base64');
-    if v_n.status = 'revoked' then
-        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_spec_sha256 is null or p_spec_sha256 !~ '^[0-9a-f]{64}$'
-       or jsonb_typeof(p_spec) is distinct from 'object' or octet_length(p_spec::text) > 65536 then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
+    select * into v_auth
+      from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, true, false,
+               p_spec_sha256 is null or p_spec_sha256 !~ '^[0-9a-f]{64}$'
+               or jsonb_typeof(p_spec) is distinct from 'object' or octet_length(p_spec::text) > 65536);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     if v_n.boot_id is distinct from p_boot_id then
-        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('beat_first', v_now, v_pub);
     end if;
     if v_n.spec_sha256 is not distinct from p_spec_sha256 then
         return jsonb_build_object('ok', true, 'changed', false, 'pubkey', v_pub, 'server_time_ms', v_now);
@@ -9034,6 +8829,7 @@ declare
     v_now bigint := spawn_now_ms();
     v_n spawn_node_state;
     v_pub text;
+    v_auth record;
     v_address text;
     v_slug text;
     v_hash16 text;
@@ -9057,50 +8853,32 @@ declare
     v_usage_dropped integer := 0;
 begin
     perform spawn_lock_migrate_shared();
-    select * into v_n from spawn_node_state where node_id = p_node_id for share;
-    if not found or v_n.status = 'pending' then
-        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
-    end if;
-    v_pub := encode(v_n.pubkey, 'base64');
-    if v_n.status = 'revoked' then
-        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if v_n.boot_id is null then
-        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_boot_id <> v_n.boot_id then
-        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
+    select * into v_auth from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     if coalesce(p_terminal, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     v_address := v_n.name || '/' || p_terminal;
     if coalesce(v_n.name, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' or octet_length(v_address) > 256 then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     -- The job this terminal runs (an agent's terminal is its job), when this node holds it or ever held it.
     select 'exec_' || j.job_id into v_execution from spawn_remote_jobs j
      where j.job_id = p_terminal and j.kind = 'agent' and (j.node_id = p_node_id or p_node_id = any(j.holders)
             or p_node_id = any(j.excluded_nodes));
     if p_payload is null or jsonb_typeof(p_payload) is distinct from 'object' then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     v_events := p_payload -> 'events';
-    if v_events is null or jsonb_typeof(v_events) is distinct from 'array' then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+    if v_events is null or jsonb_typeof(v_events) is distinct from 'array' or jsonb_array_length(v_events) > 200 then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     v_received := jsonb_array_length(v_events);
-    if v_received > 200 then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
     -- The usage entries: at most 200 `model.usage` events, each with the members spawn_cost_record reads.
     v_usage := coalesce(p_payload -> 'usage', '[]'::jsonb);
-    if (case when jsonb_typeof(v_usage) = 'array' then jsonb_array_length(v_usage) > 200
-             else true end) then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+    if jsonb_typeof(v_usage) is distinct from 'array' or jsonb_array_length(v_usage) > 200 then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     for v_ev in select value from jsonb_array_elements(v_usage) loop
         v_key := v_ev ->> 'source_event_id';
@@ -9117,22 +8895,18 @@ begin
                                                  'cache_write_tokens', 'cache_read_tokens']) m
                        where jsonb_typeof(v_detail -> m) is distinct from 'number'
                           or (v_detail -> m)::text !~ '^[0-9]{1,16}$') then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+            return spawn_node_gw_err('bad_request', v_now, v_pub);
         end if;
     end loop;
     for v_ev in select value from jsonb_array_elements(v_events) loop
-        if jsonb_typeof(v_ev) is distinct from 'object' then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-        end if;
-        v_key := v_ev ->> 'source_event_id';
-        v_kind := v_ev -> 'kind';
-        if coalesce(v_key, '') = '' or octet_length(v_key) > 256 or v_key ~ '[\x01-\x1f\x7f-\x9f]' then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-        end if;
-        if v_kind is null or jsonb_typeof(v_kind) is distinct from 'object'
+        v_key := case when jsonb_typeof(v_ev) = 'object' then v_ev ->> 'source_event_id' end;
+        v_kind := case when jsonb_typeof(v_ev) = 'object' then v_ev -> 'kind' end;
+        if jsonb_typeof(v_ev) is distinct from 'object'
+           or coalesce(v_key, '') = '' or octet_length(v_key) > 256 or v_key ~ '[\x01-\x1f\x7f-\x9f]'
+           or v_kind is null or jsonb_typeof(v_kind) is distinct from 'object'
            or coalesce(v_kind ->> 'name', '') <> 'agent.observed'
            or jsonb_typeof(v_kind -> 'detail') is distinct from 'object' then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+            return spawn_node_gw_err('bad_request', v_now, v_pub);
         end if;
     end loop;
     v_slug := coalesce(nullif(lower(regexp_replace(left(v_address, 16), '[^A-Za-z0-9_-]', '_', 'g')), ''), 'term');
@@ -9182,91 +8956,44 @@ declare
     v_n spawn_node_state;
     v_j spawn_remote_jobs;
     v_pub text;
-    v_base_oid text;
+    v_auth record;
+    v_job_ids text[];
     v_roots jsonb := '[]'::jsonb;
 begin
     perform spawn_lock_migrate_shared();
-    select * into v_n from spawn_node_state where node_id = p_node_id for share;
-    if not found or v_n.status = 'pending' then
-        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
-    end if;
-    v_pub := encode(v_n.pubkey, 'base64');
-    if v_n.status = 'revoked' then
-        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$' or coalesce(p_job_id, '') = '' or p_lease_epoch is null or p_lease_epoch <= 0
-       or p_write is null then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if v_n.boot_id is null then
-        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_boot_id <> v_n.boot_id then
-        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
+    select * into v_auth
+      from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false, true,
+               coalesce(p_job_id, '') = '' or p_lease_epoch is null or p_lease_epoch <= 0 or p_write is null);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
     if not found or v_j.node_id is distinct from p_node_id or v_j.boot_id is distinct from p_boot_id
        or v_j.lease_epoch is distinct from p_lease_epoch or v_j.state not in ('leased', 'result_pending') then
-        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('lease_fenced', v_now, v_pub);
     end if;
-    -- PR#399 R2 P1 #5: the job-scoped CAS grant roots.
-    v_base_oid := coalesce(nullif(btrim(v_j.spec ->> 'base_commit'), ''), v_j.base_commit);
+    -- PR#399 R2 P1 #5: the job-scoped CAS grant roots (this job plus its recovered parent job, if any).
+    v_job_ids := array[p_job_id, v_j.spec ->> 'recovered_from_job_id'];
     select coalesce(jsonb_agg(distinct d), '[]'::jsonb) into v_roots
       from (
         select d from (
-            select unnest(array[ v_j.spec ->> 'base_snapshot', v_j.spec ->> 'snapshot', v_j.spec #>> '{workspace,snapshot}',
-                v_j.spec #>> '{checkpoint,snapshot_digest}', v_j.spec #>> '{checkpoint,context_bundle_digest}',
-                v_j.spec #>> '{checkpoint,transcript_tail_digest}', v_j.spec #>> '{inputs,base_snapshot}',
-                v_j.spec #>> '{inputs,snapshot}', v_j.spec #>> '{inputs,workspace,snapshot}',
-                v_j.spec #>> '{inputs,checkpoint,snapshot_digest}', v_j.spec #>> '{inputs,checkpoint,context_bundle_digest}',
-                v_j.spec #>> '{inputs,checkpoint,transcript_tail_digest}' ]) as d) spec_roots
+            select unnest(array[ j.spec ->> 'base_snapshot', j.spec ->> 'snapshot', j.spec #>> '{workspace,snapshot}',
+                j.spec #>> '{checkpoint,snapshot_digest}', j.spec #>> '{checkpoint,context_bundle_digest}',
+                j.spec #>> '{checkpoint,transcript_tail_digest}', j.spec #>> '{inputs,base_snapshot}',
+                j.spec #>> '{inputs,snapshot}', j.spec #>> '{inputs,workspace,snapshot}',
+                j.spec #>> '{inputs,checkpoint,snapshot_digest}', j.spec #>> '{inputs,checkpoint,context_bundle_digest}',
+                j.spec #>> '{inputs,checkpoint,transcript_tail_digest}' ]) as d
+              from spawn_remote_jobs j where j.job_id = any(v_job_ids)) spec_roots
          where d ~ '^sha256:[0-9a-f]{64}$'
         union
         select s.id
-          from spawn_snapshots s
-         where v_base_oid ~ '^[0-9a-f]{40}$' and s.git_oid = v_base_oid
+          from spawn_remote_jobs j
+          join spawn_snapshots s on s.git_oid = coalesce(nullif(btrim(j.spec ->> 'base_commit'), ''), j.base_commit)
+         where j.job_id = any(v_job_ids)
+           and coalesce(nullif(btrim(j.spec ->> 'base_commit'), ''), j.base_commit) ~ '^[0-9a-f]{40}$'
         union
-        select c.snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
-        union
-        select c.tree_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
-        union
-        select c.parent_snapshot_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
-        union
-        select c.context_bundle_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
-        union
-        select c.transcript_tail_digest from spawn_remote_checkpoints c where c.job_id = p_job_id
-        union
-        select d from (
-            select unnest(array[ pj.spec ->> 'base_snapshot', pj.spec ->> 'snapshot', pj.spec #>> '{workspace,snapshot}',
-                pj.spec #>> '{checkpoint,snapshot_digest}', pj.spec #>> '{checkpoint,context_bundle_digest}',
-                pj.spec #>> '{checkpoint,transcript_tail_digest}', pj.spec #>> '{inputs,base_snapshot}',
-                pj.spec #>> '{inputs,snapshot}', pj.spec #>> '{inputs,workspace,snapshot}',
-                pj.spec #>> '{inputs,checkpoint,snapshot_digest}', pj.spec #>> '{inputs,checkpoint,context_bundle_digest}',
-                pj.spec #>> '{inputs,checkpoint,transcript_tail_digest}' ]) as d
-            from spawn_remote_jobs pj
-           where pj.job_id = v_j.spec ->> 'recovered_from_job_id') parent_spec_roots
-         where d ~ '^sha256:[0-9a-f]{64}$'
-        union
-        select ps.id
-          from spawn_remote_jobs pj
-          join spawn_snapshots ps on ps.git_oid = coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit)
-         where pj.job_id = v_j.spec ->> 'recovered_from_job_id'
-           and coalesce(nullif(btrim(pj.spec ->> 'base_commit'), ''), pj.base_commit) ~ '^[0-9a-f]{40}$'
-        union
-        select pc.snapshot_digest from spawn_remote_checkpoints pc
-         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
-        union
-        select pc.tree_digest from spawn_remote_checkpoints pc
-         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
-        union
-        select pc.parent_snapshot_digest from spawn_remote_checkpoints pc
-         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
-        union
-        select pc.context_bundle_digest from spawn_remote_checkpoints pc
-         where pc.job_id = v_j.spec ->> 'recovered_from_job_id'
-        union
-        select pc.transcript_tail_digest from spawn_remote_checkpoints pc
-         where pc.job_id = v_j.spec ->> 'recovered_from_job_id') authorized(d);
+        select unnest(array[c.snapshot_digest, c.tree_digest, c.parent_snapshot_digest,
+                            c.context_bundle_digest, c.transcript_tail_digest])
+          from spawn_remote_checkpoints c where c.job_id = any(v_job_ids)) authorized(d);
     -- PR#399 R5 P1-3: canonical projected git OIDs for the authorized roots that already have a ledger row.
     return jsonb_build_object('ok', true, 'pubkey', v_pub, 'server_time_ms', v_now, 'authorized_roots', v_roots,
         'known_snapshot_oids', coalesce((
@@ -9285,6 +9012,7 @@ declare
     v_j spawn_remote_jobs;
     v_existing spawn_remote_checkpoints;
     v_pub text;
+    v_auth record;
     v_turn_seq bigint;
     v_max_seq bigint;
     v_snapshot text;
@@ -9316,27 +9044,14 @@ declare
     v_existing_state text;
 begin
     perform spawn_lock_migrate_shared();
-    select * into v_n from spawn_node_state where node_id = p_node_id for share;
-    if not found or v_n.status = 'pending' then
-        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
-    end if;
-    v_pub := encode(v_n.pubkey, 'base64');
-    if v_n.status = 'revoked' then
-        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$' or coalesce(p_job_id, '') = ''
-       or p_lease_epoch is null or p_lease_epoch <= 0 then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if v_n.boot_id is null then
-        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
-    if p_boot_id <> v_n.boot_id then
-        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub, 'server_time_ms', v_now);
-    end if;
+    select * into v_auth
+      from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false, true,
+               coalesce(p_job_id, '') = '' or p_lease_epoch is null or p_lease_epoch <= 0);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     if p_checkpoint is null or jsonb_typeof(p_checkpoint) is distinct from 'object'
        or coalesce(p_checkpoint ->> 'turn_seq', '') !~ '^[0-9]{1,16}$' then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     v_turn_seq := (p_checkpoint ->> 'turn_seq')::bigint;
     v_snapshot := p_checkpoint ->> 'snapshot_digest';
@@ -9359,7 +9074,7 @@ begin
        or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$') or coalesce(v_git_oid, '') !~ '^[0-9a-f]{40}$'
        or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256 or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
        or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     -- Validate the optional parents array shape element-by-element before any ledger write.
     if v_snapshot_parents is not null and v_snapshot_parents <> 'null'::jsonb then
@@ -9367,7 +9082,7 @@ begin
                select 1
                  from jsonb_array_elements(v_snapshot_parents) as e
                 where jsonb_typeof(e) <> 'string' or (e #>> '{}') !~ '^sha256:[0-9a-f]{64}$') then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+            return spawn_node_gw_err('bad_request', v_now, v_pub);
         end if;
         select coalesce(array_agg(value #>> '{}' order by ordinality), '{}'::text[]) into v_parents
           from jsonb_array_elements(v_snapshot_parents) with ordinality as e(value, ordinality);
@@ -9376,14 +9091,14 @@ begin
     end if;
     if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
         if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
-            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+            return spawn_node_gw_err('bad_request', v_now, v_pub);
         end if;
         v_delta := (p_checkpoint ->> 'delta_bytes')::bigint;
     end if;
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
     if not found or v_j.node_id is distinct from p_node_id or v_j.boot_id is distinct from p_boot_id
        or v_j.lease_epoch is distinct from p_lease_epoch or v_j.state not in ('leased', 'result_pending') then
-        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('lease_fenced', v_now, v_pub);
     end if;
     select c.* into v_existing
       from spawn_remote_checkpoints c
@@ -9401,13 +9116,13 @@ begin
             return jsonb_build_object('ok', true, 'dedup', true, 'recorded_at_ms', v_existing.recorded_at_ms,
                 'pubkey', v_pub, 'server_time_ms', v_now);
         end if;
-        return jsonb_build_object('ok', false, 'error', 'idempotency_conflict', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('idempotency_conflict', v_now, v_pub);
     end if;
     select coalesce(max(c.turn_seq), 0) into v_max_seq
       from spawn_remote_checkpoints c
      where c.job_id = p_job_id and c.lease_epoch = p_lease_epoch;
     if v_turn_seq <= v_max_seq then
-        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub, 'server_time_ms', v_now);
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
     end if;
     insert into spawn_remote_checkpoints (job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
         parent_snapshot_digest, context_bundle_digest, transcript_tail_digest,
@@ -10843,67 +10558,6 @@ begin
     raise exception 'unknown tool';
 end $$;
 
-do $$
-declare
-    v_role text := spawn_login_role('spawn_node_gateway');
-    v_function text;
-begin
-    if not exists (select 1 from pg_roles where rolname = v_role) then
-        execute format('create role %I nologin', v_role);
-    end if;
-    if coalesce(shobj_description((select oid from pg_roles where rolname = v_role),
-                                  'pg_authid'), '') !~ '^spawn login salt [0-9a-f]{64}$' then
-        execute format('comment on role %I is %L', v_role, 'spawn login salt '
-                       || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''));
-    end if;
-    if not exists (select 1 from pg_database d cross join lateral aclexplode(d.datacl) a
-                    where d.datname = current_database() and a.privilege_type = 'CONNECT'
-                      and a.grantee = (select oid from pg_roles where rolname = v_role)) then
-        execute format('grant connect on database %I to %I', current_database(), v_role);
-    end if;
-    execute format('grant usage on schema %I to %I', current_schema(), v_role);
-    foreach v_function in array array[ 'spawn_notify_child(bigint,text)', 'spawn_child_finished()', 'spawn_node_event(text, text, jsonb, text)', 'spawn_node_events(jsonb)',
-        'spawn_node_fence(text, text, text[], text[], text[], text, boolean)', 'spawn_node_strand_attended(text)',
-        'spawn_node_gw_runtime(text, text, jsonb)', 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)', 'spawn_node_gw_beat(text, text, bigint, jsonb)',
-        'spawn_node_gw_spec(text, text, text, jsonb)', 'spawn_node_gw_result(text, text, bigint, jsonb)',
-        'spawn_node_gw_result_preflight(text, text, bigint, text)', 'spawn_node_gw_agent_events(text, text, text, jsonb)',
-        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
-        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)', 'spawn_node_set_failover_policy(bigint, bigint, bigint)',
-        'spawn_node_set_release(text, text, jsonb)', 'spawn_node_clear_release()',
-        'spawn_node_set_gate_toolchain(text, jsonb)', 'spawn_node_clear_gate_toolchain()',
-        'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)',
-        'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
-        'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)', 'spawn_remote_job_take_local(text, bigint)',
-        'spawn_remote_job_fault(text, bigint, text, boolean, text)', 'spawn_remote_job_valid(text, bigint)',
-        'spawn_node_beat_valid(jsonb)', 'spawn_node_fits(jsonb, jsonb)', 'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
-        'spawn_node_effective_holds(jsonb)', 'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
-        'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
-        'spawn_queue_blocker_eligible(spawn_node_state, spawn_remote_jobs)',
-        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)', 'spawn_remote_job_latest_checkpoint(text)',
-        'spawn_remote_job_recover(text, text, text, jsonb)',
-        -- Stream A4 Scenario 6: the queue-admission blocker diagnostic is an owner/integrator read (like spawn_node_sweep), never a.
-        'spawn_remote_queue_blockers()',
-        -- N252 self-heal batch RC2.
-        'spawn_node_auto_undegrade(bigint)'] loop
-        execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
-        execute format('revoke execute on function %s from public', v_function);
-    end loop;
-    foreach v_function in array array[ 'spawn_node_gw_runtime(text, text, jsonb)', 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
-        'spawn_node_gw_beat(text, text, bigint, jsonb)', 'spawn_node_gw_spec(text, text, text, jsonb)',
-        'spawn_node_gw_result(text, text, bigint, jsonb)', 'spawn_node_gw_result_preflight(text, text, bigint, text)',
-        'spawn_node_gw_agent_events(text, text, text, jsonb)', 'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
-        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
-        execute format('grant execute on function %s to %I', v_function, v_role);
-    end loop;
-    -- Additive merge of PR#399 (spawn_remote_checkpoints D6 ledger) and PR#464 (spawn_node_release auto-upgrade ledger).
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
-        spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from %I', v_role);
-    execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
-    execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
-    execute format('grant select on spawn_node_gate_toolchain to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 -- spawn-node v1 ledger: end (PR S1).
 
 -- The alert transitions: the loop's `alert.fired` and `alert.cleared` records (`spawn_alert_record`, owner only), each once per.
@@ -11113,13 +10767,6 @@ end $$;
 revoke execute on function spawn_messages_marked_from() from public;
 revoke execute on function spawn_command_message(bigint, text, jsonb, text, boolean, bigint,
                                                  bigint, bigint, bigint, bigint) from public;
-do $$
-begin
-    execute format('grant execute on function spawn_messages_marked_from() to %I', spawn_login_role('spawn_reader'));
-    execute format('grant execute on function spawn_command_message(bigint, text, jsonb, text, '
-                   'boolean, bigint, bigint, bigint, bigint, bigint) to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 
 -- The backup records: the loop's `spawn backup dump|bundle|verify` writes them through `spawn_backup_record` (owner only).
 create or replace function spawn_backup_record(p_record jsonb) returns bigint language plpgsql security definer as $$
@@ -11568,30 +11215,6 @@ begin
 end
 $$;
 
--- The closure rule's functions: search_path pinned, closed to public.
-do $$
-declare
-    v_function text;
-begin
-    foreach v_function in array array[ 'spawn_task_may_continue(text, text, boolean, text)',
-        'spawn_task_may_move(bigint, text)', 'spawn_task_record_cancelled(bigint[])', 'spawn_task_cancel_by()'] loop
-        execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
-        execute format('revoke execute on function %s from public', v_function);
-    end loop;
-end
-$$;
-
--- The reassign's rule, offered on the fleet board, and the executions a Bridge vouches for: the reader runs them.
-do $$
-begin
-    execute format('alter function spawn_watched(text, text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_watched(text, text) from public';
-    execute format('grant execute on function spawn_watched(text, text) to %I', spawn_login_role('spawn_reader'));
-    execute format('alter function spawn_task_may_reassign(bigint) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_task_may_reassign(bigint) from public';
-    execute format('grant execute on function spawn_task_may_reassign(bigint) to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 
 -- Closes and retirements from before the closure rule left work open that the rule drops.
 do $$
@@ -11924,85 +11547,6 @@ revoke all on mission_missions, mission_residents, mission_tasks, mission_task_s
                mission_source_reds, mission_source_red_probes, spawn_alerts, mission_retired_objectives,
                grading_presets, coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions from public;
 -- Every mission function: search_path pinned, closed to public.
-do $$
-declare
-    v_function text;
-    v_table text;
-begin
-    foreach v_function in array array[ 'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
-        'spawn_task_cancel(bigint)', 'spawn_task_abort_landing(bigint, text)', 'spawn_task_reissue(bigint, jsonb)',
-        'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
-        'spawn_task_restart_as(bigint, text, text, text)', 'spawn_task_reassign_as(bigint, text, text, text)',
-        'spawn_resident_propose(text, text, text)', 'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
-        'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
-        'spawn_task_delivered(bigint, bigint)',
-        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint, boolean)',
-        'spawn_task_local_delivery_claimed(bigint)',
-        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
-        'spawn_agent_remote_return_gen(text)', 'spawn_agent_handoff_gen(text)', 'spawn_task_remote_job(bigint)',
-        'spawn_task_is_remote_delivery(bigint)', 'spawn_session_local_submit(text, text, text, text, jsonb)',
-        'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
-        'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
-        'spawn_task_remote_report_refused(bigint, text, text, integer, boolean, text)', 'spawn_task_report_lock(bigint)',
-        'spawn_task_remote_return_current(bigint, text, bigint)',
-        'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',
-        'spawn_task_remote_return_held(bigint, text, bigint, text, text)',
-        'spawn_task_remote_return_release(bigint, text, bigint, text)',
-        'spawn_task_remote_return_uncertain(bigint, text, bigint, text)',
-        'spawn_task_remote_return_settled(bigint, text, bigint, text)', 'spawn_task_remote_return_reservation(bigint)',
-        'spawn_task_report_record(bigint, text, text, jsonb, text, text)', 'spawn_task_reported(bigint, text)',
-        'spawn_task_reported(bigint, text, text, jsonb, text)', 'spawn_task_contract(text)', 'spawn_decision_record(text)',
-        'spawn_task_drifted(jsonb)', 'spawn_task_report_unfinished(bigint, text, jsonb, text, bigint)',
-        'spawn_task_report_unfinished_recorded(bigint, text)', 'spawn_task_fork_failed(bigint, bigint, text, text)',
-        'spawn_control_apply(jsonb, bigint, bigint)', 'spawn_control_record(jsonb)', 'spawn_control_record_keyed(jsonb, text)',
-        'spawn_control_refold()', 'spawn_mission_configure(bigint, text, text, jsonb, jsonb, text[])',
-        'spawn_mission_reconfigure(bigint, jsonb)', 'spawn_settings_merge(jsonb, jsonb, text)',
-        'spawn_valid_node_labels(text[])', 'spawn_mission_resume(bigint)', 'spawn_mission_pause(bigint, text)',
-        'spawn_integrator_record(jsonb)', 'spawn_source_moved(text, text, text)', 'spawn_host_record(jsonb)',
-        'spawn_node_record(jsonb)', 'spawn_alert_record(jsonb)', 'spawn_backup_record(jsonb)',
-        'spawn_deploy_record(jsonb)', 'spawn_verification_record(jsonb)', 'spawn_objective_retire(jsonb)',
-        'spawn_cost_usd(jsonb, bigint, bigint, bigint, bigint)',
-        'spawn_cost_catalog(jsonb)', 'spawn_cost_price_lookup(jsonb, text)', 'spawn_cost_backfill_unpriced(jsonb)',
-        'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)', 'spawn_task_stages(bigint)',
-        'spawn_landing_hold(bigint)', 'spawn_landing_release()', 'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)',
-        'spawn_source_hold(text, text, integer, text)', 'spawn_source_release(text)',
-        'spawn_source_push_request(text, text, text, boolean, boolean, text)', 'spawn_source_push_hold()',
-        'spawn_task_reroute(bigint, text, integer, integer)', 'spawn_task_degrade(bigint, text, text, bigint, text)',
-        'spawn_grading_apply(jsonb, bigint, bigint)', 'spawn_grading_record(jsonb)', 'spawn_grading_cool(text, bigint, text)',
-        'spawn_grading_refold()',
-        -- N252 self-heal batch RC3.
-        'spawn_mission_auto_resume_signals(bigint, bigint)'] loop
-        execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
-        execute format('revoke execute on function %s from public', v_function);
-    end loop;
-    foreach v_function in array array[ 'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
-        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
-        'spawn_task_review(bigint, boolean, text, integer, text, text, text)',
-        'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
-        'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
-        'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
-        'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
-        'spawn_task_degrade(bigint, text, text, bigint, text)', 'spawn_grading_cool(text, bigint, text)',
-        'spawn_task_contract(text)', 'spawn_decision_record(text)'] loop
-        execute format('grant execute on function %s to %I', v_function, spawn_login_role('spawn_supervisor'));
-    end loop;
-    -- The supervisor reads the control log (its `spawn verify list` facts, whose read names the events' type and time), the agent jobs.
-    execute format('grant select on mission_missions, mission_residents, mission_tasks, mission_task_stage_facts, '
-                   'mission_source_holds, mission_source_reds, mission_source_red_probes, '
-                   'spawn_alerts, mission_retired_objectives, grading_presets, '
-                   'coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions, '
-                   'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
-                   'spawn_escalations, spawn_human_intents to %I', spawn_login_role('spawn_supervisor'));
-    -- The log's own table is older than the S1 ledger.
-    foreach v_table in array array['spawn_events', 'spawn_remote_jobs', 'spawn_node_state'] loop
-        if to_regclass(format('%I.%I', current_schema(), v_table)) is not null then
-            execute format('grant select on %I to %I', v_table, spawn_login_role('spawn_supervisor'));
-        end if;
-    end loop;
-end
-$$;
 
 -- The supervisor commands residents too (stop, steer).
 insert into spawn_grants (principal, agent_id, scope) values ('spawn_supervisor', 'agent_resident_*', 'all')
@@ -12049,40 +11593,8 @@ begin
 end $$;
 
 -- `spawn serve` connects with this login.
-do $$
-declare
-    v_login text;
-begin
-    execute format('grant select on all tables in schema %I to %I', current_schema(), spawn_login_role('spawn_reader'));
-    execute format('grant execute on function spawn_task_stages(bigint) to %I', spawn_login_role('spawn_reader'));
-    -- The board and the dispatcher's stall facts name the job a delivered task waits on now, which is the end of that delivery's.
-    execute format('grant execute on function spawn_task_remote_job(bigint) to %I', spawn_login_role('spawn_reader'));
-    -- The board also tells a delivery to a node from a local one, which the chain reader cannot answer.
-    execute format('grant execute on function spawn_task_is_remote_delivery(bigint) to %I', spawn_login_role('spawn_reader'));
-    -- The coordinator view (coord_view.rs) folds every open task's contract chain through spawn_coord_held_digests.
-    execute format('grant execute on function spawn_coord_held_digests(bigint, integer) to %I',
-                   spawn_login_role('spawn_reader'));
-    execute format('grant execute on function spawn_coord_valid_digests(bigint, integer, text, jsonb) to %I',
-                   spawn_login_role('spawn_reader'));
-    execute format('grant execute on function spawn_coord_shared_extension(jsonb, jsonb) to %I',
-                   spawn_login_role('spawn_reader'));
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke all on table spawn_remote_return_locks from %I', spawn_login_role(v_login));
-    end loop;
-end
-$$;
 
 -- `spawn_append` is now SECURITY DEFINER, so it must not resolve names through the caller's `search_path`.
-do $$
-begin
-    execute format(
-        'alter function spawn_append(text, text, text, text, text, jsonb)
-             set search_path = %I, pg_temp', current_schema());
-    execute format(
-        'alter function spawn_append_trusted(text, text, text, text, text, jsonb)
-             set search_path = %I, pg_temp', current_schema());
-end
-$$;
 
 -- Universal file provenance (PV1).
 create table if not exists prov_changes (
@@ -12251,17 +11763,6 @@ begin
      order by x.at;
     return v_id;
 end $$;
-do $$
-begin
-    execute format('alter function spawn_prov_canonical(bigint) set search_path = %I, pg_temp', current_schema());
-    execute format('alter function spawn_prov_record_change(jsonb, jsonb, jsonb) set search_path = %I, pg_temp',
-                   current_schema());
-    execute 'revoke execute on function spawn_prov_canonical(bigint) from public';
-    execute 'revoke execute on function spawn_prov_record_change(jsonb, jsonb, jsonb) from public';
-    -- The reader selects every relation (its parity with the rest of the schema); only the owner records.
-    execute format('grant select on prov_changes, prov_entries, prov_edges to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 
 -- D6 Phase 4 Step 1 (Issue #113 Fine Item 7.2).
 
@@ -12305,12 +11806,6 @@ create index if not exists spawn_ref_log_project_name on spawn_ref_log (project,
 revoke all on spawn_snapshots, spawn_refs, spawn_ref_log from public;
 
 -- PR#399 R3 F2c: explicit defense-in-depth revoke of the three D6 ledger tables from this database's gateway role.
-do $$
-declare
-    v_gw_role text := spawn_login_role('spawn_node_gateway');
-begin
-    execute format('revoke all on table spawn_snapshots, spawn_refs, spawn_ref_log from %I', v_gw_role);
-end $$;
 
 -- Snapshot rows are immutable except for marking an unreferenced live snapshot as collected (`live` -> `collected`).
 create or replace function spawn_snapshots_guard() returns trigger language plpgsql as $$
@@ -12642,21 +12137,6 @@ begin
     return v_count;
 end $$;
 
-do $$
-declare
-    v_function text;
-begin
-    foreach v_function in array array[ 'spawn_snapshot_record(text, text, text, text[], text, bigint)',
-        'spawn_ref_cas(text, text, text, text, text, text)', 'spawn_task_landing_bound(text, bigint)',
-        'spawn_ref_land_main(text, text, text, text, bigint, text)', 'spawn_ref_retire_project(text, text)',
-        'spawn_snapshot_mark_collected(text[])' ] loop
-        execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
-        execute format('revoke execute on function %s from public', v_function);
-    end loop;
-    execute format('grant select on spawn_snapshots, spawn_refs, spawn_ref_log to %I, %I',
-                   spawn_login_role('spawn_reader'), spawn_login_role('spawn_supervisor'));
-end
-$$;
 
 -- Wave-AR AR-4C: Global agent persistent queue bus (`auto | steer | queue | interrupt`) and idempotent multi-source agent observation.
 create table if not exists spawn_agent_queue (
@@ -12750,6 +12230,15 @@ begin
     return v_count;
 end $$;
 
+-- Private wire serializer for `spawn_agent_queue` rows (never named `spawn_human_*`).
+create or replace function spawn_agent_queue_item_json(q spawn_agent_queue) returns jsonb language sql immutable as $$
+    select jsonb_build_object('id', q.id, 'terminal_address', q.terminal_address, 'agent_id', q.agent_id,
+        'session_id', q.session_id, 'managed_session_id', q.managed_session_id, 'idempotency_key', q.idempotency_key,
+        'mode', q.mode, 'text', q.body, 'position', q.position, 'status', q.status, 'principal', q.principal,
+        'revision', q.revision, 'error', q.error, 'created_at_ms', q.created_at_ms, 'updated_at_ms', q.updated_at_ms,
+        'claimed_at_ms', q.claimed_at_ms, 'lease_ms', q.lease_ms, 'delivered_at_ms', q.delivered_at_ms);
+$$;
+
 -- Atomically mutates a terminal's persistent queue and appends a redacted `agent.queue_updated` ledger event under.
 create or replace function spawn_human_agent_queue(p_op text, p_terminal text, p_payload jsonb) returns jsonb
 language plpgsql security definer as $$
@@ -12815,37 +12304,35 @@ begin
             if v_lease_ms < 1000 or v_lease_ms > 3600000 then
                 raise exception 'lease_ms % out of bounds (1000..3600000)', v_lease_ms using errcode = '22023';
             end if;
-            if p_op = 'claim_head' then
-                v_claim_lease_ms := v_lease_ms;
-            end if;
+            if p_op = 'claim_head' then v_claim_lease_ms := v_lease_ms; end if;
         end if;
     else
         if coalesce(p_payload ->> 'id', '') !~ '^[0-9]+$' then
             raise exception 'queue item id must be a positive integer' using errcode = '22023';
         end if;
         v_id := (p_payload ->> 'id')::bigint;
-        if v_id <= 0 then
-            raise exception 'queue item id must be positive' using errcode = '22023';
-        end if;
+        if v_id <= 0 then raise exception 'queue item id must be positive' using errcode = '22023'; end if;
     end if;
-    if p_op = 'enqueue' then
-        v_preferred_session := nullif(p_payload ->> 'preferred_session', '');
-        if v_preferred_session is not null and v_preferred_session !~ '^session_[A-Za-z0-9_-]+$' then
-            raise exception 'invalid preferred_session' using errcode = '22023';
-        end if;
-        v_key := p_payload ->> 'key';
-        v_mode := p_payload ->> 'mode';
+    if p_op in ('enqueue', 'edit') then
         v_body := coalesce(p_payload ->> 'body', '');
-        v_claim_now := coalesce((p_payload ->> 'claim_now')::boolean, false);
-        v_is_live := coalesce((p_payload ->> 'is_live')::boolean, true);
-        if coalesce(v_key, '') = '' or octet_length(v_key) > 240 or v_key ~ '[\x01-\x1f\x7f-\x9f]' then
-            raise exception 'a queue item needs an idempotency key of 1 to 240 bytes, no control character'
-                using errcode = '22023';
+        if p_op = 'enqueue' then
+            v_preferred_session := nullif(p_payload ->> 'preferred_session', '');
+            if v_preferred_session is not null and v_preferred_session !~ '^session_[A-Za-z0-9_-]+$' then
+                raise exception 'invalid preferred_session' using errcode = '22023';
+            end if;
+            v_key := p_payload ->> 'key';
+            v_mode := p_payload ->> 'mode';
+            v_claim_now := coalesce((p_payload ->> 'claim_now')::boolean, false);
+            v_is_live := coalesce((p_payload ->> 'is_live')::boolean, true);
+            if coalesce(v_key, '') = '' or octet_length(v_key) > 240 or v_key ~ '[\x01-\x1f\x7f-\x9f]' then
+                raise exception 'a queue item needs an idempotency key of 1 to 240 bytes, no control character'
+                    using errcode = '22023';
+            end if;
+            if coalesce(v_mode, '') not in ('auto', 'steer', 'queue', 'interrupt') then
+                raise exception 'invalid queue mode %', quote_literal(v_mode) using errcode = '22023';
+            end if;
         end if;
-        if coalesce(v_mode, '') not in ('auto', 'steer', 'queue', 'interrupt') then
-            raise exception 'invalid queue mode %', quote_literal(v_mode) using errcode = '22023';
-        end if;
-        if v_mode <> 'interrupt' and coalesce(btrim(v_body, E' \t\r\n'), '') = '' then
+        if (p_op = 'edit' or v_mode <> 'interrupt') and coalesce(btrim(v_body, E' \t\r\n'), '') = '' then
             raise exception 'a queue message needs non-blank text' using errcode = '22023';
         end if;
         if octet_length(v_body) > 8192 then
@@ -12854,33 +12341,18 @@ begin
         if v_body ~ '[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]' then
             raise exception 'a queue message holds no control character but tab and line ends' using errcode = '22023';
         end if;
-        v_body_sha := encode(sha256(convert_to(v_body, 'UTF8')), 'hex');
-    elsif p_op = 'edit' then
-        v_body := coalesce(p_payload ->> 'body', '');
-        if coalesce(btrim(v_body, E' \t\r\n'), '') = '' then
-            raise exception 'edited message needs non-blank text' using errcode = '22023';
-        end if;
-        if octet_length(v_body) > 8192 then
-            raise exception 'edited message exceeds 8192 bytes' using errcode = '22023';
-        end if;
-        if v_body ~ '[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]' then
-            raise exception 'edited message holds no control character but tab and line ends' using errcode = '22023';
-        end if;
+        if p_op = 'enqueue' then v_body_sha := encode(sha256(convert_to(v_body, 'UTF8')), 'hex'); end if;
     elsif p_op = 'reorder' then
         if (p_payload -> 'before_id') is not null and jsonb_typeof(p_payload -> 'before_id') <> 'null' then
             if coalesce(p_payload ->> 'before_id', '') !~ '^[0-9]+$' then
                 raise exception 'before_id must be a positive integer' using errcode = '22023';
             end if;
             v_before_id := (p_payload ->> 'before_id')::bigint;
-            if v_before_id <= 0 then
-                raise exception 'before_id must be positive' using errcode = '22023';
-            end if;
+            if v_before_id <= 0 then raise exception 'before_id must be positive' using errcode = '22023'; end if;
         end if;
     elsif p_op = 'complete' then
         v_delivered_flag := (p_payload ->> 'delivered')::boolean;
-        if v_delivered_flag is null then
-            raise exception 'complete requires delivered boolean' using errcode = '22023';
-        end if;
+        if v_delivered_flag is null then raise exception 'complete requires delivered boolean' using errcode = '22023'; end if;
         v_audit_action := nullif(btrim(coalesce(p_payload ->> 'audit_action', '')), '');
         if v_delivered_flag then
             v_target_status := 'delivered';
@@ -12902,49 +12374,35 @@ begin
     perform pg_advisory_xact_lock(1399957401, hashtext(v_session));
     v_now := spawn_now_ms();
     if p_op = 'enqueue' and v_preferred_session is not null then
-        select s.session_id into v_managed_session
-          from spawn_agent_sessions s
-         where s.session_id = v_preferred_session;
+        select s.session_id into v_managed_session from spawn_agent_sessions s where s.session_id = v_preferred_session;
     end if;
-    if p_op in ('enqueue', 'edit', 'reorder', 'promote', 'claim_head', 'requeue', 'cancel') then
-        perform spawn_agent_queue_expire_leases(p_terminal, null, v_now);
+    if p_op <> 'complete' then perform spawn_agent_queue_expire_leases(p_terminal, null, v_now); end if;
+    if p_op not in ('enqueue', 'claim_head') then
+        select * into v_row from spawn_agent_queue q where q.id = v_id and q.terminal_address = p_terminal for update;
+        if not found then
+            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
+        end if;
     end if;
     if p_op = 'enqueue' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.principal = v_principal and q.idempotency_key = v_key;
+        select * into v_row from spawn_agent_queue q where q.principal = v_principal and q.idempotency_key = v_key;
         if found then
             if v_row.terminal_address is distinct from p_terminal or v_row.initial_mode is distinct from v_mode
                or v_row.initial_body_sha256 is distinct from v_body_sha then
                 raise exception 'idempotency key % was already used for another terminal, mode, or text',
                     quote_literal(v_key) using errcode = '23505';
             end if;
-            v_item_json := jsonb_build_object('id', v_row.id, 'terminal_address', v_row.terminal_address,
-                'agent_id', v_row.agent_id, 'session_id', v_row.session_id, 'managed_session_id', v_row.managed_session_id,
-                'idempotency_key', v_row.idempotency_key, 'mode', v_row.mode, 'text', v_row.body, 'position', v_row.position,
-                'status', v_row.status, 'principal', v_row.principal, 'revision', v_row.revision, 'error', v_row.error,
-                'created_at_ms', v_row.created_at_ms, 'updated_at_ms', v_row.updated_at_ms,
-                'claimed_at_ms', v_row.claimed_at_ms, 'lease_ms', v_row.lease_ms, 'delivered_at_ms', v_row.delivered_at_ms);
-            return jsonb_build_object('item', v_item_json, 'replayed', true);
+            return jsonb_build_object('item', spawn_agent_queue_item_json(v_row), 'replayed', true);
         end if;
-        if not v_is_live then
-            raise exception 'terminal % is not live', p_terminal using errcode = '55000';
-        end if;
+        if not v_is_live then raise exception 'terminal % is not live', p_terminal using errcode = '55000'; end if;
         if v_mode = 'auto' and v_claim_now and exists (
             select 1 from spawn_agent_queue q
              where q.terminal_address = p_terminal and q.status in ('queued', 'delivering')) then
             v_claim_now := false;
         end if;
         select coalesce(max(q.position), 0) + 1024 into v_pos
-          from spawn_agent_queue q
-         where q.terminal_address = p_terminal and q.status = 'queued';
-        if v_claim_now then
-            v_target_status := 'delivering';
-            v_audit_action := 'delivering';
-        else
-            v_target_status := 'queued';
-            v_audit_action := 'queued';
-        end if;
+          from spawn_agent_queue q where q.terminal_address = p_terminal and q.status = 'queued';
+        v_target_status := case when v_claim_now then 'delivering' else 'queued' end;
+        v_audit_action := v_target_status;
         insert into spawn_agent_queue (terminal_address, agent_id, session_id, managed_session_id,
             principal, idempotency_key, mode, initial_mode, body, initial_body_sha256, position, status, revision,
             created_at_ms, updated_at_ms, claimed_at_ms, lease_ms) values (p_terminal, v_agent, v_session, v_managed_session,
@@ -12952,36 +12410,19 @@ begin
             v_now, v_now, case when v_claim_now then v_now else null end, v_lease_ms)
         returning * into v_row;
     elsif p_op = 'edit' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status <> 'queued' then
             raise exception 'queue item % is %, only queued items may be edited', v_id, v_row.status using errcode = '55000';
         end if;
         update spawn_agent_queue q set body = v_body, updated_at_ms = v_now, revision = q.revision + 1
-         where q.id = v_id
-        returning * into v_row;
+         where q.id = v_id returning * into v_row;
         v_audit_action := 'edited';
     elsif p_op = 'reorder' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status <> 'queued' then
             raise exception 'queue item % is %, only queued items may be reordered', v_id, v_row.status using errcode = '55000';
         end if;
         if v_before_id is not null and v_before_id <> v_id then
-            select * into v_before_row
-              from spawn_agent_queue q
-             where q.id = v_before_id and q.terminal_address = p_terminal
-               for update;
+            select * into v_before_row from spawn_agent_queue q
+             where q.id = v_before_id and q.terminal_address = p_terminal for update;
             if not found then
                 raise exception 'target before_id % not found on terminal %', v_before_id, p_terminal using errcode = 'P0002';
             end if;
@@ -12991,44 +12432,24 @@ begin
         end if;
         v_new_order := array[]::bigint[];
         for v_other_id in
-            select q.id
-              from spawn_agent_queue q
-             where q.terminal_address = p_terminal and q.status = 'queued' and q.id <> v_id order by q.position asc, q.id asc
-               for update
+            select q.id from spawn_agent_queue q
+             where q.terminal_address = p_terminal and q.status = 'queued' and q.id <> v_id
+             order by q.position asc, q.id asc for update
         loop
-            if v_before_id is not null and v_other_id = v_before_id then
-                v_new_order := array_append(v_new_order, v_id);
-            end if;
+            if v_before_id is not null and v_other_id = v_before_id then v_new_order := array_append(v_new_order, v_id); end if;
             v_new_order := array_append(v_new_order, v_other_id);
         end loop;
-        if v_before_id is null or v_before_id = v_id then
-            v_new_order := array_append(v_new_order, v_id);
-        end if;
+        if v_before_id is null or v_before_id = v_id then v_new_order := array_append(v_new_order, v_id); end if;
         for v_pos in 1..coalesce(cardinality(v_new_order), 0) loop
-            update spawn_agent_queue q set position = v_pos::bigint * 1024
-             where q.id = v_new_order[v_pos];
+            update spawn_agent_queue q set position = v_pos::bigint * 1024 where q.id = v_new_order[v_pos];
         end loop;
         update spawn_agent_queue q set updated_at_ms = v_now, revision = q.revision + 1
-         where q.id = v_id
-        returning * into v_row;
-        select coalesce(jsonb_agg(jsonb_build_object('id', q.id, 'terminal_address', q.terminal_address, 'agent_id', q.agent_id,
-                    'session_id', q.session_id, 'managed_session_id', q.managed_session_id,
-                    'idempotency_key', q.idempotency_key, 'mode', q.mode, 'text', q.body, 'position', q.position,
-                    'status', q.status, 'principal', q.principal, 'revision', q.revision, 'error', q.error,
-                    'created_at_ms', q.created_at_ms, 'updated_at_ms', q.updated_at_ms, 'claimed_at_ms', q.claimed_at_ms,
-                    'lease_ms', q.lease_ms, 'delivered_at_ms', q.delivered_at_ms) order by q.position asc, q.id asc),
-            '[]'::jsonb) into v_items_json
-          from spawn_agent_queue q
+         where q.id = v_id returning * into v_row;
+        select coalesce(jsonb_agg(spawn_agent_queue_item_json(q) order by q.position asc, q.id asc), '[]'::jsonb)
+          into v_items_json from spawn_agent_queue q
          where q.terminal_address = p_terminal and q.status = 'queued';
         v_audit_action := 'reordered';
     elsif p_op = 'promote' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status <> 'queued' then
             raise exception 'queue item % is %, only queued items may be promoted', v_id, v_row.status using errcode = '55000';
         end if;
@@ -13036,80 +12457,44 @@ begin
             raise exception 'queue item % has blank body and cannot be promoted', v_id using errcode = '55000';
         end if;
         update spawn_agent_queue q set status = 'delivering', mode = 'steer', position = 0, claimed_at_ms = v_now,
-               updated_at_ms = v_now, revision = q.revision + 1
-         where q.id = v_id
-        returning * into v_row;
+               updated_at_ms = v_now, revision = q.revision + 1 where q.id = v_id returning * into v_row;
         v_audit_action := 'promoted';
     elsif p_op = 'claim_head' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.terminal_address = p_terminal and q.status = 'queued' order by q.position asc, q.id asc limit 1
-           for update;
-        if not found then
-            return jsonb_build_object('item', null);
-        end if;
+        select * into v_row from spawn_agent_queue q
+         where q.terminal_address = p_terminal and q.status = 'queued' order by q.position asc, q.id asc limit 1 for update;
+        if not found then return jsonb_build_object('item', null); end if;
         update spawn_agent_queue q set status = 'delivering', claimed_at_ms = v_now,
                lease_ms = coalesce(v_claim_lease_ms, q.lease_ms), updated_at_ms = v_now, revision = q.revision + 1
-         where q.id = v_row.id
-        returning * into v_row;
+         where q.id = v_row.id returning * into v_row;
         v_audit_action := 'delivering';
     elsif p_op = 'requeue' then
         -- At-least-once delivery: returning an in-lease `delivering` (or `failed` after an interrupted `complete` write) item to.
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status not in ('delivering', 'failed') then
             raise exception 'queue item % is %, only delivering or failed items may be requeued', v_id, v_row.status
                 using errcode = '55000';
         end if;
         update spawn_agent_queue q set status = 'queued', claimed_at_ms = null, error = null, updated_at_ms = v_now,
-               revision = q.revision + 1
-         where q.id = v_id
-        returning * into v_row;
+               revision = q.revision + 1 where q.id = v_id returning * into v_row;
         v_audit_action := 'requeued';
     elsif p_op = 'complete' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status <> 'delivering' then
             raise exception 'queue item % is %, only delivering items may be completed', v_id, v_row.status
                 using errcode = '55000';
         end if;
         if v_target_status = 'delivered' then
             update spawn_agent_queue q set status = 'delivered', delivered_at_ms = v_now, claimed_at_ms = null, error = null,
-                   updated_at_ms = v_now, revision = q.revision + 1
-             where q.id = v_id
-            returning * into v_row;
+                   updated_at_ms = v_now, revision = q.revision + 1 where q.id = v_id returning * into v_row;
         else
             update spawn_agent_queue q set status = 'failed', claimed_at_ms = null,
                    error = nullif(left(coalesce(p_payload ->> 'error', ''), 1024), ''), updated_at_ms = v_now,
-                   revision = q.revision + 1
-             where q.id = v_id
-            returning * into v_row;
+                   revision = q.revision + 1 where q.id = v_id returning * into v_row;
         end if;
     elsif p_op = 'cancel' then
-        select * into v_row
-          from spawn_agent_queue q
-         where q.id = v_id and q.terminal_address = p_terminal
-           for update;
-        if not found then
-            raise exception 'queue item % not found on terminal %', v_id, p_terminal using errcode = 'P0002';
-        end if;
         if v_row.status <> 'queued' then
             raise exception 'queue item % is %, only queued items may be cancelled', v_id, v_row.status using errcode = '55000';
         end if;
         update spawn_agent_queue q set status = 'cancelled', claimed_at_ms = null, updated_at_ms = v_now,
-               revision = q.revision + 1
-         where q.id = v_id
-        returning * into v_row;
+               revision = q.revision + 1 where q.id = v_id returning * into v_row;
         v_audit_action := 'cancelled';
     end if;
     v_audit_summary := nullif(left(coalesce(p_payload ->> 'summary', ''), 512), '');
@@ -13119,12 +12504,7 @@ begin
             'status', v_row.status, 'principal', v_row.principal, 'managed_session_id', v_row.managed_session_id,
             'summary', v_audit_summary, 'error', v_row.error)));
     perform spawn_append_trusted(v_row.agent_id, v_row.session_id, null, 'gateway', v_source_key, v_event_kind);
-    v_item_json := jsonb_build_object('id', v_row.id, 'terminal_address', v_row.terminal_address, 'agent_id', v_row.agent_id,
-        'session_id', v_row.session_id, 'managed_session_id', v_row.managed_session_id,
-        'idempotency_key', v_row.idempotency_key, 'mode', v_row.mode, 'text', v_row.body, 'position', v_row.position,
-        'status', v_row.status, 'principal', v_row.principal, 'revision', v_row.revision, 'error', v_row.error,
-        'created_at_ms', v_row.created_at_ms, 'updated_at_ms', v_row.updated_at_ms, 'claimed_at_ms', v_row.claimed_at_ms,
-        'lease_ms', v_row.lease_ms, 'delivered_at_ms', v_row.delivered_at_ms);
+    v_item_json := spawn_agent_queue_item_json(v_row);
     if p_op = 'enqueue' then
         return jsonb_build_object('item', v_item_json, 'replayed', false);
     elsif p_op = 'reorder' then
@@ -13224,29 +12604,6 @@ begin
         'received', v_received, 'inserted', v_inserted_count, 'deduplicated', v_dedup_count, 'latest_event_id', v_latest_id);
 end $$;
 
-do $$
-declare
-    v_role text;
-begin
-    execute format('alter function spawn_agent_queue_expire_leases(text, bigint, bigint) set search_path = %I, pg_temp',
-        current_schema());
-    execute 'revoke execute on function spawn_agent_queue_expire_leases(text, bigint, bigint) from public';
-    foreach v_role in array array['spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke execute on function spawn_agent_queue_expire_leases(text, bigint, bigint) from %I',
-            spawn_login_role(v_role));
-    end loop;
-    execute format('alter function spawn_human_agent_queue(text, text, jsonb) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_human_agent_queue(text, text, jsonb) from public';
-    execute format('grant execute on function spawn_human_agent_queue(text, text, jsonb) to %I', spawn_login_role('spawn_human')
-    );
-    execute format('alter function spawn_human_agent_events_ingest(text, jsonb) set search_path = %I, pg_temp', current_schema()
-    );
-    execute 'revoke execute on function spawn_human_agent_events_ingest(text, jsonb) from public';
-    execute format('grant execute on function spawn_human_agent_events_ingest(text, jsonb) to %I',
-        spawn_login_role('spawn_human'));
-    execute format('grant select on spawn_agent_queue to %I', spawn_login_role('spawn_reader'));
-end
-$$;
 
 -- Systemic auto-GC (`GC-1`, issue #263).
 create or replace function spawn_gc_sweep(p_policy jsonb default '{}'::jsonb) returns jsonb
@@ -13437,17 +12794,6 @@ begin
 end
 $$;
 
-do $$
-declare
-    v_role text;
-begin
-    execute format('alter function spawn_gc_sweep(jsonb) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke execute on function spawn_gc_sweep(jsonb) from public';
-    foreach v_role in array array['spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke execute on function spawn_gc_sweep(jsonb) from %I', spawn_login_role(v_role));
-    end loop;
-end
-$$;
 
 -- Persistent per-device bearer / HttpOnly cookie credentials (`sd1.<id>.<secret>`).
 create table if not exists spawn_device_tokens (
@@ -13585,29 +12931,6 @@ begin
             'revoked_at_ms', v_row.revoked_at_ms));
 end $$;
 
-do $$
-declare
-    v_login text;
-begin
-    execute format('alter function spawn_verify_device_token(text) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke all on function spawn_verify_device_token(text) from public';
-    -- Every apply, by name: an earlier shape of this section granted EXECUTE to the human login, `create or replace` keeps a function's.
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke all on function spawn_verify_device_token(text) from %I', spawn_login_role(v_login));
-    end loop;
-    execute format('grant execute on function spawn_verify_device_token(text) to %I', spawn_login_role('spawn_reader'));
-    execute format('alter function spawn_human_device_tokens(text, jsonb) set search_path = %I, pg_temp', current_schema());
-    execute 'revoke all on function spawn_human_device_tokens(text, jsonb) from public';
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke all on function spawn_human_device_tokens(text, jsonb) from %I', spawn_login_role(v_login));
-    end loop;
-    execute format('grant execute on function spawn_human_device_tokens(text, jsonb) to %I', spawn_login_role('spawn_human'));
-    -- Every apply: `revoke ...
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
-        execute format('revoke all on table spawn_device_tokens from %I', spawn_login_role(v_login));
-    end loop;
-end
-$$;
 
 -- ============================================================================ Follow-up ledger (issue #417, epic #426).
 create sequence if not exists spawn_follow_ups_id_seq;
@@ -13779,35 +13102,6 @@ begin
 end $$;
 
 -- Every apply: pin each definer function's search path (a caller's temp schema must not shadow these tables/functions), take back the.
-do $$
-declare
-    v_sig text;
-    v_login text;
-begin
-    foreach v_sig in array array[ 'spawn_follow_up_set(text,text,bigint,text)', 'spawn_follow_up_cancel(bigint)',
-        'spawn_follow_up_told(bigint,bigint)']
-    loop
-        execute format('alter function %s set search_path = %I, pg_temp', v_sig, current_schema());
-        execute format('revoke all on function %s from public', v_sig);
-        foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
-        loop
-            execute format('revoke all on function %s from %I', v_sig, spawn_login_role(v_login));
-        end loop;
-    end loop;
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
-    loop
-        execute format('revoke all on table spawn_follow_ups from %I', spawn_login_role(v_login));
-    end loop;
-    -- Reader and supervisor read the ledger (the dispatcher's wake scan and the supervisor's board).
-    execute format('grant select on table spawn_follow_ups to %I, %I', spawn_login_role('spawn_reader'),
-                   spawn_login_role('spawn_supervisor'));
-    -- The supervisor writes only its own session's reminders through set and cancel; the told transition is the owner dispatcher's alone.
-    execute format('grant execute on function spawn_follow_up_set(text,text,bigint,text) to %I',
-        spawn_login_role('spawn_supervisor'));
-    execute format('grant execute on function spawn_follow_up_cancel(bigint) to %I', spawn_login_role('spawn_supervisor'));
-end
-$$;
-
 -- #379 Goal 3 (docs/design.md §13 "启动折叠"): per-session cold-start fold snapshots.
 create table if not exists spawn_session_fold_snapshots (
     session_id    text primary key,
@@ -13816,16 +13110,6 @@ create table if not exists spawn_session_fold_snapshots (
     payload       bytea not null,
     updated_at_ms bigint not null);
 revoke all on table spawn_session_fold_snapshots from public;
-do $$
-declare
-    v_login text;
-begin
-    foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway']
-    loop
-        execute format('revoke all on table spawn_session_fold_snapshots from %I', spawn_login_role(v_login));
-    end loop;
-end
-$$;
 
 -- #620: the owner's triage of Home's attention items (`/api/home` `action_required` keys), server-authoritative so every page and every.
 create table if not exists spawn_attention_triage (
@@ -13835,3 +13119,216 @@ create table if not exists spawn_attention_triage (
     until_ms bigint,
     check ((state = 'snoozed') = (until_ms is not null)));
 revoke all on spawn_attention_triage from public;
+
+-- Consolidated role provisioning, `search_path` pinning, and least-privilege grants across `schema.sql`.
+do $$
+declare
+    v_base text;
+    v_role text;
+    v_fn   text;
+    v_logins text[] := array['spawn_supervisor', 'spawn_reader', 'spawn_human', 'spawn_node_gateway'];
+    v_reader text := spawn_login_role('spawn_reader');
+    v_sup    text := spawn_login_role('spawn_supervisor');
+    v_human  text := spawn_login_role('spawn_human');
+    v_gw     text := spawn_login_role('spawn_node_gateway');
+begin
+    -- 1. Provision this database's four restricted logins, salt comments, CONNECT and USAGE.
+    foreach v_base in array v_logins loop
+        v_role := spawn_login_role(v_base);
+        if not exists (select 1 from pg_roles where rolname = v_role) then
+            execute format('create role %I nologin', v_role);
+        end if;
+        if coalesce(shobj_description((select oid from pg_roles where rolname = v_role), 'pg_authid'), '')
+           !~ '^spawn login salt [0-9a-f]{64}$' then
+            execute format('comment on role %I is %L', v_role,
+                'spawn login salt ' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''));
+        end if;
+        if not exists (select 1 from pg_database d cross join lateral aclexplode(d.datacl) a
+                        where d.datname = current_database() and a.privilege_type = 'CONNECT'
+                          and a.grantee = (select oid from pg_roles where rolname = v_role)) then
+            execute format('grant connect on database %I to %I', current_database(), v_role);
+        end if;
+        execute format('grant usage on schema %I to %I', current_schema(), v_role);
+    end loop;
+
+    -- 2. Pin search_path on public-callable gateway functions (public keeps EXECUTE).
+    foreach v_fn in array array['spawn_gateway_insert()', 'spawn_gateway_submit(text, text, text, jsonb)'] loop
+        execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());
+    end loop;
+
+    -- 3. Pin search_path and revoke PUBLIC execute on all restricted/definer/private functions.
+    foreach v_fn in array array[
+        'spawn_lock_migrate_shared()', 'spawn_claim_core(text, bigint, integer, integer, integer)',
+        'spawn_claim_shard(text, bigint, integer, integer, integer)',
+        'spawn_append(text, text, text, text, text, jsonb)', 'spawn_append_trusted(text, text, text, text, text, jsonb)',
+        'spawn_commit_map_load(jsonb)', 'spawn_watched(text, text)', 'spawn_task_may_reassign(bigint)',
+        'spawn_task_may_continue(text, text, boolean, text)', 'spawn_task_may_move(bigint, text)',
+        'spawn_task_record_cancelled(bigint[])', 'spawn_task_cancel_by()',
+        'spawn_human_input(text, text, text)', 'spawn_human_key(text, text, text)',
+        'spawn_human_master_message(text, text, text)', 'spawn_human_task(text, text, text, text)',
+        'spawn_human_resume(bigint, bigint, text)', 'spawn_human_pause(bigint, text, text)',
+        'spawn_agent_queue_expire_leases(text, bigint, bigint)', 'spawn_agent_queue_item_json(spawn_agent_queue)',
+        'spawn_human_agent_queue(text, text, jsonb)', 'spawn_human_agent_events_ingest(text, jsonb)',
+        'spawn_gc_sweep(jsonb)', 'spawn_verify_device_token(text)', 'spawn_human_device_tokens(text, jsonb)',
+        'spawn_follow_up_set(text, text, bigint, text)', 'spawn_follow_up_cancel(bigint)',
+        'spawn_follow_up_told(bigint, bigint)', 'spawn_prov_canonical(bigint)',
+        'spawn_prov_record_change(jsonb, jsonb, jsonb)',
+        'spawn_snapshot_record(text, text, text, text[], text, bigint)',
+        'spawn_ref_cas(text, text, text, text, text, text)', 'spawn_task_landing_bound(text, bigint)',
+        'spawn_ref_land_main(text, text, text, text, bigint, text)', 'spawn_ref_retire_project(text, text)',
+        'spawn_snapshot_mark_collected(text[])',
+        'spawn_notify_child(bigint,text)', 'spawn_child_finished()', 'spawn_node_event(text, text, jsonb, text)',
+        'spawn_node_events(jsonb)', 'spawn_node_fence(text, text, text[], text[], text[], text, boolean)',
+        'spawn_node_strand_attended(text)', 'spawn_node_gw_err(text, bigint, text)',
+        'spawn_node_gw_auth_boot(text, text, bigint, boolean, boolean, boolean)',
+        'spawn_node_tc_healthy(jsonb, text, text)', 'spawn_node_gw_runtime(text, text, jsonb)',
+        'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)', 'spawn_node_gw_beat(text, text, bigint, jsonb)',
+        'spawn_node_gw_spec(text, text, text, jsonb)', 'spawn_node_gw_result(text, text, bigint, jsonb)',
+        'spawn_node_gw_result_preflight(text, text, bigint, text)',
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
+        'spawn_node_set_failover_policy(bigint, bigint, bigint)', 'spawn_node_set_release(text, text, jsonb)',
+        'spawn_node_clear_release()', 'spawn_node_set_gate_toolchain(text, jsonb)', 'spawn_node_clear_gate_toolchain()',
+        'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)', 'spawn_node_sweep()',
+        'spawn_node_enroll_token(text, text, bytea, bigint)', 'spawn_node_admin(text, text)',
+        'spawn_remote_job_enqueue(jsonb)', 'spawn_remote_job_take_local(text, bigint)',
+        'spawn_remote_job_fault(text, bigint, text, boolean, text)', 'spawn_remote_job_valid(text, bigint)',
+        'spawn_node_beat_valid(jsonb)', 'spawn_node_fits(jsonb, jsonb)', 'spawn_node_avail(jsonb)',
+        'spawn_node_ready(jsonb)', 'spawn_node_effective_holds(jsonb)',
+        'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
+        'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
+        'spawn_queue_blocker_eligible(spawn_node_state, spawn_remote_jobs)',
+        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
+        'spawn_remote_job_latest_checkpoint(text)', 'spawn_remote_job_recover(text, text, text, jsonb)',
+        'spawn_remote_queue_blockers()', 'spawn_node_auto_undegrade(bigint)',
+        'spawn_mission_add(text, jsonb, text)', 'spawn_mission_close(bigint, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)', 'spawn_task_cancel(bigint)',
+        'spawn_task_abort_landing(bigint, text)', 'spawn_task_reissue(bigint, jsonb)',
+        'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
+        'spawn_task_restart_as(bigint, text, text, text)', 'spawn_task_reassign_as(bigint, text, text, text)',
+        'spawn_resident_propose(text, text, text)', 'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
+        'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
+        'spawn_task_delivered(bigint, bigint)',
+        'spawn_task_delivered_remote(bigint, integer, text, text, jsonb, bigint, text, bigint, boolean)',
+        'spawn_task_local_delivery_claimed(bigint)',
+        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb, bigint)',
+        'spawn_agent_remote_return_gen(text)', 'spawn_agent_handoff_gen(text)', 'spawn_task_remote_job(bigint)',
+        'spawn_task_is_remote_delivery(bigint)', 'spawn_session_local_submit(text, text, text, text, jsonb)',
+        'spawn_remote_job_dead_unalerted(text, text, text, bigint)',
+        'spawn_task_reported_remote(bigint, text, text, text, jsonb, text)',
+        'spawn_task_remote_report_refused(bigint, text, text, integer, boolean, text)', 'spawn_task_report_lock(bigint)',
+        'spawn_task_remote_return_current(bigint, text, bigint)',
+        'spawn_task_remote_return_reserve(bigint, text, bigint, text, text, text, bigint)',
+        'spawn_task_remote_return_held(bigint, text, bigint, text, text)',
+        'spawn_task_remote_return_release(bigint, text, bigint, text)',
+        'spawn_task_remote_return_uncertain(bigint, text, bigint, text)',
+        'spawn_task_remote_return_settled(bigint, text, bigint, text)', 'spawn_task_remote_return_reservation(bigint)',
+        'spawn_task_report_record(bigint, text, text, jsonb, text, text)', 'spawn_task_reported(bigint, text)',
+        'spawn_task_reported(bigint, text, text, jsonb, text)', 'spawn_task_contract(text)',
+        'spawn_decision_record(text)', 'spawn_task_drifted(jsonb)',
+        'spawn_task_report_unfinished(bigint, text, jsonb, text, bigint)',
+        'spawn_task_report_unfinished_recorded(bigint, text)', 'spawn_task_fork_failed(bigint, bigint, text, text)',
+        'spawn_control_apply(jsonb, bigint, bigint)', 'spawn_control_record(jsonb)',
+        'spawn_control_record_keyed(jsonb, text)', 'spawn_control_refold()',
+        'spawn_mission_configure(bigint, text, text, jsonb, jsonb, text[])', 'spawn_mission_reconfigure(bigint, jsonb)',
+        'spawn_settings_merge(jsonb, jsonb, text)', 'spawn_valid_node_labels(text[])',
+        'spawn_mission_resume(bigint)', 'spawn_mission_pause(bigint, text)', 'spawn_integrator_record(jsonb)',
+        'spawn_source_moved(text, text, text)', 'spawn_host_record(jsonb)', 'spawn_node_record(jsonb)',
+        'spawn_alert_record(jsonb)', 'spawn_backup_record(jsonb)', 'spawn_deploy_record(jsonb)',
+        'spawn_verification_record(jsonb)', 'spawn_objective_retire(jsonb)',
+        'spawn_cost_usd(jsonb, bigint, bigint, bigint, bigint)', 'spawn_cost_catalog(jsonb)',
+        'spawn_cost_price_lookup(jsonb, text)', 'spawn_cost_backfill_unpriced(jsonb)',
+        'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)',
+        'spawn_task_stages(bigint)', 'spawn_landing_hold(bigint)', 'spawn_landing_release()',
+        'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)', 'spawn_source_hold(text, text, integer, text)',
+        'spawn_source_release(text)', 'spawn_source_push_request(text, text, text, boolean, boolean, text)',
+        'spawn_source_push_hold()', 'spawn_task_reroute(bigint, text, integer, integer)',
+        'spawn_task_degrade(bigint, text, text, bigint, text)', 'spawn_grading_apply(jsonb, bigint, bigint)',
+        'spawn_grading_record(jsonb)', 'spawn_grading_cool(text, bigint, text)', 'spawn_grading_refold()',
+        'spawn_mission_auto_resume_signals(bigint, bigint)'] loop
+        execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());
+        execute format('revoke execute on function %s from public', v_fn);
+    end loop;
+    execute 'revoke execute on function spawn_commit_now(text), spawn_commit_now_rows(text) from public';
+
+    -- 4. Strip prior per-login function grants that earlier schema shapes may have left behind.
+    foreach v_fn in array array[
+        'spawn_append(text, text, text, text, text, jsonb)',
+        'spawn_agent_queue_expire_leases(text, bigint, bigint)', 'spawn_gc_sweep(jsonb)',
+        'spawn_verify_device_token(text)', 'spawn_human_device_tokens(text, jsonb)',
+        'spawn_follow_up_set(text, text, bigint, text)', 'spawn_follow_up_cancel(bigint)',
+        'spawn_follow_up_told(bigint, bigint)'] loop
+        foreach v_base in array v_logins loop
+            execute format('revoke all on function %s from %I', v_fn, spawn_login_role(v_base));
+        end loop;
+    end loop;
+
+    -- 5. Exact per-login EXECUTE allowlists.
+    foreach v_fn in array array[
+        'spawn_human_input(text, text, text)', 'spawn_human_key(text, text, text)',
+        'spawn_human_master_message(text, text, text)', 'spawn_human_task(text, text, text, text)',
+        'spawn_human_resume(bigint, bigint, text)', 'spawn_human_pause(bigint, text, text)',
+        'spawn_human_agent_queue(text, text, jsonb)', 'spawn_human_agent_events_ingest(text, jsonb)',
+        'spawn_human_device_tokens(text, jsonb)'] loop
+        execute format('grant execute on function %s to %I', v_fn, v_human);
+    end loop;
+    foreach v_fn in array array[
+        'spawn_commit_now(text)', 'spawn_commit_now_rows(text)', 'spawn_node_latest(text, text, bigint)',
+        'spawn_messages_marked_from()',
+        'spawn_command_message(bigint, text, jsonb, text, boolean, bigint, bigint, bigint, bigint, bigint)',
+        'spawn_watched(text, text)', 'spawn_task_may_reassign(bigint)', 'spawn_task_stages(bigint)',
+        'spawn_task_remote_job(bigint)', 'spawn_task_is_remote_delivery(bigint)',
+        'spawn_coord_held_digests(bigint, integer)', 'spawn_coord_valid_digests(bigint, integer, text, jsonb)',
+        'spawn_coord_shared_extension(jsonb, jsonb)', 'spawn_verify_device_token(text)'] loop
+        execute format('grant execute on function %s to %I', v_fn, v_reader);
+    end loop;
+    foreach v_fn in array array[
+        'spawn_commit_now(text)', 'spawn_commit_now_rows(text)', 'spawn_mission_add(text, jsonb, text)',
+        'spawn_mission_close(bigint, text, text)',
+        'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
+        'spawn_task_review(bigint, boolean, text, integer, text, text, text)', 'spawn_task_cancel(bigint)',
+        'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
+        'spawn_resident_propose(text, text, text)', 'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
+        'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
+        'spawn_task_degrade(bigint, text, text, bigint, text)', 'spawn_grading_cool(text, bigint, text)',
+        'spawn_task_contract(text)', 'spawn_decision_record(text)',
+        'spawn_follow_up_set(text, text, bigint, text)', 'spawn_follow_up_cancel(bigint)'] loop
+        execute format('grant execute on function %s to %I', v_fn, v_sup);
+    end loop;
+    foreach v_fn in array array[
+        'spawn_node_gw_runtime(text, text, jsonb)', 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
+        'spawn_node_gw_beat(text, text, bigint, jsonb)', 'spawn_node_gw_spec(text, text, text, jsonb)',
+        'spawn_node_gw_result(text, text, bigint, jsonb)', 'spawn_node_gw_result_preflight(text, text, bigint, text)',
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
+        execute format('grant execute on function %s to %I', v_fn, v_gw);
+    end loop;
+
+    -- 6. Table grants & hidden-table revokes.
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
+        spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, '
+                   'spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain, '
+                   'spawn_snapshots, spawn_refs, spawn_ref_log from %I', v_gw);
+    execute format('grant select on all tables in schema %I to %I', current_schema(), v_reader);
+    foreach v_base in array v_logins loop
+        execute format('revoke all on table spawn_remote_return_locks, spawn_device_tokens, '
+                       'spawn_follow_ups, spawn_session_fold_snapshots from %I', spawn_login_role(v_base));
+    end loop;
+    execute format('grant select on spawn_follow_ups to %I', v_reader);
+    execute format('grant select on mission_missions, mission_residents, mission_tasks, mission_task_stage_facts, '
+                   'mission_source_holds, mission_source_reds, mission_source_red_probes, '
+                   'spawn_alerts, mission_retired_objectives, grading_presets, '
+                   'coord_contracts, coord_chain_bundles, coord_splits, coord_leases, coord_decisions, '
+                   'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
+                   'spawn_escalations, spawn_human_intents, spawn_commit_map, '
+                   'spawn_snapshots, spawn_refs, spawn_ref_log, spawn_follow_ups, '
+                   'spawn_remote_jobs, spawn_node_state to %I', v_sup);
+    foreach v_base in array array['spawn_events'] loop
+        execute format('grant select on %I to %I', v_base, v_sup);
+    end loop;
+end
+$$;

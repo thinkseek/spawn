@@ -811,8 +811,11 @@ impl WarmSplitFixture {
         VerifyEnv {
             cas_dir,
             trust: Some(&self.trust),
+            trust_digest: None,
             config_error: None,
             clock: VerifyClock::from_env(crate::serve::now_ms()),
+            prefetched_probes: None,
+            prefetched_source_reds: None,
         }
     }
 }

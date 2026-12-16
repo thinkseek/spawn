@@ -70,6 +70,7 @@ impl Timeouts {
 pub struct TimedStream {
     stream: TcpStream,
     deadline: Cell<Option<Instant>>,
+    last_read_timeout: Option<Duration>,
     stop: Arc<Stop>,
 }
 
@@ -94,7 +95,11 @@ impl Read for TimedStream {
             if left.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
             }
-            self.stream.set_read_timeout(Some(left.min(READ_LOOK)))?;
+            let timeout = left.min(READ_LOOK);
+            if self.last_read_timeout != Some(timeout) {
+                self.stream.set_read_timeout(Some(timeout))?;
+                self.last_read_timeout = Some(timeout);
+            }
             match self.stream.read(buf) {
                 Err(err)
                     if matches!(
@@ -559,6 +564,7 @@ fn connection<H: Handler>(
     let mut reader = BufReader::new(TimedStream {
         stream,
         deadline: Cell::new(None),
+        last_read_timeout: None,
         stop: Arc::clone(stop),
     });
     for served in 0..MAX_REQUESTS_PER_CONNECTION {
@@ -871,16 +877,27 @@ fn write_response(
         head.push_str("Connection: close\r\n");
     }
     head.push_str("\r\n");
-    let mut out = io::BufWriter::with_capacity(64 * 1024, &mut *stream);
-    out.write_all(head.as_bytes())?;
     match response.body {
-        _ if head_only => {}
-        Body::Bytes(bytes) => out.write_all(&bytes)?,
+        _ if head_only => stream.write_all(head.as_bytes())?,
+        Body::Bytes(bytes) => {
+            if bytes.is_empty() {
+                stream.write_all(head.as_bytes())?;
+            } else if bytes.len() <= 16 * 1024 {
+                let mut combined = head.into_bytes();
+                combined.extend_from_slice(&bytes);
+                stream.write_all(&combined)?;
+            } else {
+                stream.write_all(head.as_bytes())?;
+                stream.write_all(&bytes)?;
+            }
+        }
         Body::File {
             mut file,
             offset,
             len,
         } => {
+            let mut out = io::BufWriter::with_capacity(64 * 1024, &mut *stream);
+            out.write_all(head.as_bytes())?;
             file.seek(SeekFrom::Start(offset))?;
             if io::copy(&mut file.take(len), &mut out)? != len {
                 return Err(io::Error::new(
@@ -888,10 +905,9 @@ fn write_response(
                     "artifact shorter than its length",
                 ));
             }
+            out.flush()?;
         }
     }
-    out.flush()?;
-    drop(out);
     if close {
         let _ = stream.shutdown(std::net::Shutdown::Write);
     }

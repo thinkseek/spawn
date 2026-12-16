@@ -29,6 +29,7 @@ pub mod home;
 pub mod merkle_merge;
 pub mod process;
 pub mod reflink;
+pub mod reload;
 pub mod root;
 #[cfg(any(test, feature = "testing"))]
 pub mod scratch;

@@ -182,9 +182,52 @@ enum WsClientMessage {
     Close,
 }
 
+#[derive(Debug, Default)]
+struct RxBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl RxBuf {
+    fn new(buf: Vec<u8>) -> Self {
+        Self { buf, head: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    fn extend_within_cap(&mut self, data: &[u8], cap: usize) -> bool {
+        if self.len().saturating_add(data.len()) > cap {
+            return false;
+        }
+        if self.head > 0 && self.buf.len().saturating_add(data.len()) > cap {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        self.buf.extend_from_slice(data);
+        true
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.head += n;
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 4096 && self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct WsDecoder {
-    buf: Vec<u8>,
+    rx: RxBuf,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
 }
@@ -192,26 +235,26 @@ struct WsDecoder {
 impl WsDecoder {
     fn new(leftover: Vec<u8>) -> Self {
         Self {
-            buf: leftover,
+            rx: RxBuf::new(leftover),
             frag_opcode: None,
             frag_buf: Vec::new(),
         }
     }
 
     fn push_bytes(&mut self, data: &[u8]) -> Result<(), &'static str> {
-        if self.buf.len().saturating_add(data.len()) > MAX_WS_RX_BUFFER {
+        if !self.rx.extend_within_cap(data, MAX_WS_RX_BUFFER) {
             return Err("websocket rx buffer overflow");
         }
-        self.buf.extend_from_slice(data);
         Ok(())
     }
 
     fn next_message(&mut self) -> Result<Option<WsClientMessage>, &'static str> {
         loop {
-            if self.buf.len() < 2 {
+            let slice = self.rx.as_slice();
+            if slice.len() < 2 {
                 return Ok(None);
             }
-            let (b0, b1) = (self.buf[0], self.buf[1]);
+            let (b0, b1) = (slice[0], slice[1]);
             if (b0 & 0x70) != 0 {
                 return Err("unsupported websocket RSV bits");
             }
@@ -222,19 +265,16 @@ impl WsDecoder {
             let (payload_len, mut pos): (usize, usize) = match b1 & 0x7F {
                 n @ 0..=125 => (usize::from(n), 2),
                 126 => {
-                    if self.buf.len() < 4 {
+                    if slice.len() < 4 {
                         return Ok(None);
                     }
-                    (
-                        usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]])),
-                        4,
-                    )
+                    (usize::from(u16::from_be_bytes([slice[2], slice[3]])), 4)
                 }
                 _ => {
-                    if self.buf.len() < 10 {
+                    if slice.len() < 10 {
                         return Ok(None);
                     }
-                    let n = u64::from_be_bytes(self.buf[2..10].try_into().expect("8-byte length"));
+                    let n = u64::from_be_bytes(slice[2..10].try_into().expect("8-byte length"));
                     (usize::try_from(n).map_err(|_| "frame length overflow")?, 10)
                 }
             };
@@ -249,16 +289,16 @@ impl WsDecoder {
                 .checked_add(4)
                 .and_then(|n| n.checked_add(payload_len))
                 .ok_or("websocket frame overflow")?;
-            if self.buf.len() < needed {
+            if slice.len() < needed {
                 return Ok(None);
             }
-            let mask: [u8; 4] = self.buf[pos..pos + 4].try_into().expect("4-byte mask");
+            let mask: [u8; 4] = slice[pos..pos + 4].try_into().expect("4-byte mask");
             pos += 4;
-            let mut payload = self.buf[pos..pos + payload_len].to_vec();
+            let mut payload = slice[pos..pos + payload_len].to_vec();
             for (idx, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[idx % 4];
             }
-            self.buf.drain(..needed);
+            self.rx.consume(needed);
             let data_msg = |op, bytes| {
                 if op == OPCODE_TEXT {
                     WsClientMessage::Text(bytes)
@@ -297,6 +337,7 @@ impl WsDecoder {
     }
 }
 
+#[cfg(test)]
 fn encode_herdr_wire(wire_type: u8, payload: &[u8]) -> Option<Vec<u8>> {
     let len = u32::try_from(payload.len()).ok()?;
     let mut out = Vec::with_capacity(9 + payload.len());
@@ -436,7 +477,7 @@ impl BridgeAuth {
     fn is_authorized(&self, node_id: &str, boot_id: &str) -> bool {
         match self {
             Self::None => true,
-            Self::KeyCache(keys) => keys.get(node_id).is_some_and(|c| c.boot_id == boot_id),
+            Self::KeyCache(keys) => keys.is_authorized(node_id, boot_id),
             Self::Callback(check) => check(node_id, boot_id),
         }
     }
@@ -465,6 +506,7 @@ struct BridgeInner {
     threads: Mutex<Vec<(u64, JoinHandle<()>)>>,
     auth: BridgeAuth,
     runtime: Option<Arc<crate::dbpool::PgPool>>,
+    runtime_pool: Mutex<Option<runtime::RuntimePool>>,
     listener: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -589,6 +631,7 @@ impl TerminalBridge {
                 threads: Mutex::new(Vec::new()),
                 auth,
                 runtime: None,
+                runtime_pool: Mutex::default(),
                 listener: Mutex::default(),
             }),
         }
@@ -1165,7 +1208,7 @@ impl TerminalBridge {
 
 struct RelayStream {
     sock: Box<dyn BridgeSocket>,
-    admin_rx: Vec<u8>,
+    admin_rx: RxBuf,
     admin_tx: VecDeque<u8>,
     close_after_flush: bool,
     interactive: bool,
@@ -1179,13 +1222,20 @@ enum RelayFlush {
 
 impl RelayStream {
     fn queue_herdr_frame(&mut self, wire_type: u8, payload: &[u8]) -> bool {
-        let Some(frame) = encode_herdr_wire(wire_type, payload) else {
+        let Ok(len) = u32::try_from(payload.len()) else {
             return false;
         };
-        if self.admin_tx.len().saturating_add(frame.len()) > STREAM_OUTBOUND_CAP {
+        let Some(total) = payload.len().checked_add(9) else {
+            return false;
+        };
+        if self.admin_tx.len().saturating_add(total) > STREAM_OUTBOUND_CAP {
             return false;
         }
-        self.admin_tx.extend(frame);
+        self.admin_tx.reserve(total);
+        self.admin_tx.extend(1u32.to_le_bytes());
+        self.admin_tx.push_back(wire_type);
+        self.admin_tx.extend(len.to_le_bytes());
+        self.admin_tx.extend(payload.iter().copied());
         if wire_type == WIRE_CLOSE {
             self.close_after_flush = true;
         }
@@ -1237,45 +1287,73 @@ enum WsTxState {
     Aborted,
 }
 
+struct WsOutbox {
+    frames: VecDeque<Vec<u8>>,
+    front_offset: usize,
+    bytes: usize,
+    state: WsTxState,
+}
+
+impl WsOutbox {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            front_offset: 0,
+            bytes: 0,
+            state: WsTxState::Open,
+        }
+    }
+
+    fn drop_ws_tx(&mut self) {
+        if self.front_offset > 0 && self.state == WsTxState::Open {
+            self.state = WsTxState::MidFrame;
+        }
+        self.frames.clear();
+        self.front_offset = 0;
+        self.bytes = 0;
+    }
+
+    fn enqueue_ws_frame(&mut self, session: &NodeSession, opcode: u8, payload: &[u8]) {
+        let encoded = encode_ws_frame(opcode, payload);
+        if self.bytes.saturating_add(encoded.len()) <= STREAM_OUTBOUND_CAP {
+            self.bytes += encoded.len();
+            self.frames.push_back(encoded);
+        } else {
+            session.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn enqueue_bridge_json(&mut self, session: &NodeSession, frame: &BridgeFrame) {
+        if let Ok(bytes) = encode_bridge_frame(frame) {
+            self.enqueue_ws_frame(session, OPCODE_TEXT, &bytes);
+        }
+    }
+}
+
 struct NodeLoopState {
     inner: Arc<BridgeInner>,
     session: Arc<NodeSession>,
     ws_sock: Box<dyn BridgeSocket>,
     ws_rx: WsDecoder,
-    ws_tx: VecDeque<Vec<u8>>,
-    ws_tx_front_offset: usize,
-    ws_tx_bytes: usize,
-    ws_tx_state: WsTxState,
+    ws_out: WsOutbox,
     streams: HashMap<String, RelayStream>,
     pending_streams: HashMap<String, Vec<(u8, Vec<u8>)>>,
+    dirty_tx_streams: Vec<String>,
     last_rx: Instant,
     last_ping: Instant,
 }
 
 impl NodeLoopState {
     fn drop_ws_tx(&mut self) {
-        if self.ws_tx_front_offset > 0 && self.ws_tx_state == WsTxState::Open {
-            self.ws_tx_state = WsTxState::MidFrame;
-        }
-        self.ws_tx.clear();
-        self.ws_tx_front_offset = 0;
-        self.ws_tx_bytes = 0;
+        self.ws_out.drop_ws_tx();
     }
 
     fn enqueue_ws_frame(&mut self, opcode: u8, payload: &[u8]) {
-        let encoded = encode_ws_frame(opcode, payload);
-        if self.ws_tx_bytes.saturating_add(encoded.len()) <= STREAM_OUTBOUND_CAP {
-            self.ws_tx_bytes += encoded.len();
-            self.ws_tx.push_back(encoded);
-        } else {
-            self.session.stop.store(true, Ordering::Relaxed);
-        }
+        self.ws_out.enqueue_ws_frame(&self.session, opcode, payload);
     }
 
     fn enqueue_bridge_json(&mut self, frame: &BridgeFrame) {
-        if let Ok(bytes) = encode_bridge_frame(frame) {
-            self.enqueue_ws_frame(OPCODE_TEXT, &bytes);
-        }
+        self.ws_out.enqueue_bridge_json(&self.session, frame);
     }
 
     fn send_attach_close(&mut self, stream_id: String, reason: impl Into<String>) {
@@ -1322,27 +1400,27 @@ impl NodeLoopState {
     }
 
     fn flush_ws(&mut self) -> bool {
-        while let Some(front) = self.ws_tx.front() {
+        while let Some(front) = self.ws_out.frames.front() {
             let front_len = front.len();
             match Self::write_ws_slice_authorized(
                 &self.inner,
                 &self.session,
                 &mut *self.ws_sock,
-                self.ws_tx_state == WsTxState::Aborted,
-                &front[self.ws_tx_front_offset..],
+                self.ws_out.state == WsTxState::Aborted,
+                &front[self.ws_out.front_offset..],
                 true,
             ) {
                 WsWriteOutcome::Wrote(n) => {
-                    self.ws_tx_front_offset += n;
-                    self.ws_tx_bytes = self.ws_tx_bytes.saturating_sub(n);
-                    if self.ws_tx_front_offset >= front_len {
-                        self.ws_tx.pop_front();
-                        self.ws_tx_front_offset = 0;
+                    self.ws_out.front_offset += n;
+                    self.ws_out.bytes = self.ws_out.bytes.saturating_sub(n);
+                    if self.ws_out.front_offset >= front_len {
+                        self.ws_out.frames.pop_front();
+                        self.ws_out.front_offset = 0;
                     }
                 }
                 WsWriteOutcome::WouldBlock => break,
                 WsWriteOutcome::Unauthorized => {
-                    self.ws_tx_state = WsTxState::Aborted;
+                    self.ws_out.state = WsTxState::Aborted;
                     self.drop_ws_tx();
                     return false;
                 }
@@ -1364,21 +1442,22 @@ impl NodeLoopState {
                 &self.inner,
                 &self.session,
                 &mut *self.ws_sock,
-                self.ws_tx_state == WsTxState::Aborted,
+                self.ws_out.state == WsTxState::Aborted,
                 &frame[written..],
                 false,
             ) {
                 WsWriteOutcome::Wrote(n) => written += n,
                 WsWriteOutcome::Unauthorized => {
-                    self.ws_tx_state = WsTxState::Aborted;
+                    self.ws_out.state = WsTxState::Aborted;
                     self.drop_ws_tx();
                     return;
                 }
                 WsWriteOutcome::WouldBlock
                 | WsWriteOutcome::Displaced
                 | WsWriteOutcome::IoError => {
-                    if written > 0 && written < frame.len() && self.ws_tx_state == WsTxState::Open {
-                        self.ws_tx_state = WsTxState::MidFrame;
+                    if written > 0 && written < frame.len() && self.ws_out.state == WsTxState::Open
+                    {
+                        self.ws_out.state = WsTxState::MidFrame;
                     }
                     return;
                 }
@@ -1410,8 +1489,8 @@ impl NodeLoopState {
                 Ok(Some(WsClientMessage::Pong(_))) => self.last_rx = Instant::now(),
                 Ok(Some(WsClientMessage::Close)) => {
                     self.drop_ws_tx();
-                    if self.check_authorized() && self.ws_tx_state == WsTxState::Open {
-                        self.ws_tx_state = WsTxState::CloseSent;
+                    if self.check_authorized() && self.ws_out.state == WsTxState::Open {
+                        self.ws_out.state = WsTxState::CloseSent;
                         self.write_close_frame_only(1000);
                     }
                     return false;
@@ -1461,15 +1540,10 @@ impl NodeLoopState {
         match frame {
             BridgeFrame::Runtime(frame) => return self.runtime_frame(frame),
             BridgeFrame::Inventory(mut push) => {
-                let mut bound = Vec::new();
                 for item in &mut push.terminals {
                     normalize_terminal_origin(&mut item.origin, &item.labels);
-                    if item.structured_driver
-                        && let Some(sid) = self.bind_runtime(item)
-                    {
-                        bound.push(sid);
-                    }
                 }
+                let to_bind = self.prepare_runtime_bindings(&mut push.terminals);
                 let mut reg = lock(&self.inner.registry);
                 if reg
                     .sessions_by_name
@@ -1485,12 +1559,7 @@ impl NodeLoopState {
                         },
                     );
                     drop(reg);
-                    for sid in bound {
-                        TerminalBridge {
-                            inner: Arc::clone(&self.inner),
-                        }
-                        .dispatch_pending(&sid, true);
-                    }
+                    self.enqueue_runtime_bindings(to_bind);
                 }
             }
             BridgeFrame::SnapshotResp(resp) => {
@@ -1512,7 +1581,9 @@ impl NodeLoopState {
             BridgeFrame::AttachReady(ready) => self.handle_attach_ready(ready),
             BridgeFrame::AttachClose(close) => {
                 if let Some(stream) = self.streams.get_mut(&close.stream_id) {
-                    if !stream.queue_herdr_frame(WIRE_CLOSE, close.reason.as_bytes()) {
+                    if stream.queue_herdr_frame(WIRE_CLOSE, close.reason.as_bytes()) {
+                        self.dirty_tx_streams.push(close.stream_id);
+                    } else {
                         self.streams.remove(&close.stream_id);
                     }
                 } else {
@@ -1554,7 +1625,9 @@ impl NodeLoopState {
             return;
         }
         if let Some(stream) = self.streams.get_mut(decoded.stream_id) {
-            if !stream.queue_herdr_frame(decoded.wire_type, decoded.payload) {
+            if stream.queue_herdr_frame(decoded.wire_type, decoded.payload) {
+                self.dirty_tx_streams.push(decoded.stream_id.to_string());
+            } else {
                 self.streams.remove(decoded.stream_id);
                 self.send_attach_close(
                     decoded.stream_id.to_string(),
@@ -1584,7 +1657,7 @@ impl NodeLoopState {
         }
         let mut stream = RelayStream {
             sock,
-            admin_rx: leftover,
+            admin_rx: RxBuf::new(leftover),
             admin_tx: VecDeque::new(),
             close_after_flush: false,
             interactive,
@@ -1596,10 +1669,15 @@ impl NodeLoopState {
                 return;
             }
         }
-        if let Some(err) = self.process_admin_rx(&stream_id, &mut stream) {
+        if let Some(err) =
+            Self::process_admin_rx_into(&mut self.ws_out, &self.session, &stream_id, &mut stream)
+        {
             let _ = stream.sock.shutdown_both();
             self.send_attach_close(stream_id, err);
             return;
+        }
+        if !stream.admin_tx.is_empty() || stream.close_after_flush {
+            self.dirty_tx_streams.push(stream_id.clone());
         }
         self.streams.insert(stream_id, stream);
     }
@@ -1657,29 +1735,32 @@ impl NodeLoopState {
                 }
                 SessionCmd::Shutdown => self.session.stop.store(true, Ordering::Relaxed),
                 SessionCmd::Revoke => {
-                    self.ws_tx_state = WsTxState::Aborted;
+                    self.ws_out.state = WsTxState::Aborted;
                     self.session.stop.store(true, Ordering::Relaxed);
                 }
             }
         }
     }
 
-    fn process_admin_rx(&mut self, stream_id: &str, stream: &mut RelayStream) -> Option<String> {
+    fn process_admin_rx_into(
+        ws_out: &mut WsOutbox,
+        session: &NodeSession,
+        stream_id: &str,
+        stream: &mut RelayStream,
+    ) -> Option<String> {
         while stream.admin_rx.len() >= 9 {
-            let chan = u32::from_le_bytes(stream.admin_rx[0..4].try_into().expect("4"));
-            let wire_type = stream.admin_rx[4];
-            let len = usize::try_from(u32::from_le_bytes(
-                stream.admin_rx[5..9].try_into().expect("4"),
-            ))
-            .ok()?;
+            let slice = stream.admin_rx.as_slice();
+            let chan = u32::from_le_bytes(slice[0..4].try_into().expect("4"));
+            let wire_type = slice[4];
+            let len =
+                usize::try_from(u32::from_le_bytes(slice[5..9].try_into().expect("4"))).ok()?;
             if chan != 1 || len > MAX_HERDR_FRAME_PAYLOAD {
                 return Some("invalid admin relay frame".to_string());
             }
-            if stream.admin_rx.len() < 9 + len {
+            if slice.len() < 9 + len {
                 break;
             }
-            let payload = stream.admin_rx[9..9 + len].to_vec();
-            stream.admin_rx.drain(..9 + len);
+            let payload = &slice[9..9 + len];
             match wire_type {
                 WIRE_CREDIT => {
                     if payload.len() != 4 {
@@ -1687,13 +1768,20 @@ impl NodeLoopState {
                     }
                     let credit = u32::from_le_bytes(payload.try_into().expect("4"));
                     if credit > 0 {
-                        self.enqueue_bridge_json(&BridgeFrame::AttachCredit(BridgeAttachCredit {
-                            stream_id: stream_id.to_string(),
-                            bytes: credit,
-                        }));
+                        ws_out.enqueue_bridge_json(
+                            session,
+                            &BridgeFrame::AttachCredit(BridgeAttachCredit {
+                                stream_id: stream_id.to_string(),
+                                bytes: credit,
+                            }),
+                        );
                     }
                 }
-                WIRE_CLOSE => return Some(String::from_utf8_lossy(&payload).into_owned()),
+                WIRE_CLOSE => {
+                    let msg = String::from_utf8_lossy(payload).into_owned();
+                    stream.admin_rx.consume(9 + len);
+                    return Some(msg);
+                }
                 WIRE_DATA | WIRE_RESIZE if stream.interactive => {
                     if wire_type == WIRE_DATA && payload.len() > MAX_ATTACH_INPUT_PAYLOAD {
                         return Some("interactive input frame exceeds 64 KiB".to_string());
@@ -1701,8 +1789,8 @@ impl NodeLoopState {
                     if wire_type == WIRE_RESIZE && payload.len() != 4 {
                         return Some("invalid admin resize frame".to_string());
                     }
-                    match encode_binary_frame(stream_id, wire_type, &payload) {
-                        Ok(encoded) => self.enqueue_ws_frame(OPCODE_BINARY, &encoded),
+                    match encode_binary_frame(stream_id, wire_type, payload) {
+                        Ok(encoded) => ws_out.enqueue_ws_frame(session, OPCODE_BINARY, &encoded),
                         Err(_) => return Some("invalid upstream binary bridge frame".to_string()),
                     }
                 }
@@ -1713,22 +1801,24 @@ impl NodeLoopState {
                 }
                 _ => return Some("unsupported upstream frame from admin relay".to_string()),
             }
+            stream.admin_rx.consume(9 + len);
         }
         None
     }
 
-    fn pump_streams(&mut self, ready_ids: &[String]) {
-        for stream_id in ready_ids {
-            let Some(mut stream) = self.streams.remove(stream_id) else {
-                continue;
-            };
-            let mut close_reason: Option<String> = match stream.flush_tx() {
-                RelayFlush::Ok => None,
-                RelayFlush::DoneClean => continue,
-                RelayFlush::Error(msg) => Some(msg.to_string()),
-            };
+    fn pump_stream(&mut self, stream_id: &str, can_read: bool, can_write: bool) {
+        let mut close_reason: Option<String> = None;
+        let mut done_clean = false;
+        if let Some(stream) = self.streams.get_mut(stream_id) {
+            if can_write || !stream.admin_tx.is_empty() || stream.close_after_flush {
+                match stream.flush_tx() {
+                    RelayFlush::Ok => {}
+                    RelayFlush::DoneClean => done_clean = true,
+                    RelayFlush::Error(msg) => close_reason = Some(msg.to_string()),
+                }
+            }
             let mut read_eof = false;
-            if close_reason.is_none() {
+            if !done_clean && close_reason.is_none() && can_read {
                 let mut buf = [0u8; 4096];
                 loop {
                     match stream.sock.read(&mut buf) {
@@ -1737,11 +1827,13 @@ impl NodeLoopState {
                             break;
                         }
                         Ok(n) => {
-                            if stream.admin_rx.len().saturating_add(n) > MAX_BRIDGE_WS_PAYLOAD {
+                            if !stream
+                                .admin_rx
+                                .extend_within_cap(&buf[..n], MAX_BRIDGE_WS_PAYLOAD)
+                            {
                                 close_reason = Some("admin rx cap exceeded".to_string());
                                 break;
                             }
-                            stream.admin_rx.extend_from_slice(&buf[..n]);
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => {
@@ -1751,21 +1843,26 @@ impl NodeLoopState {
                     }
                 }
             }
-            if close_reason.is_none() {
-                close_reason = self.process_admin_rx(stream_id, &mut stream);
-                if close_reason.is_none() && read_eof {
-                    close_reason = Some("admin observer closed".to_string());
-                }
+            if !done_clean && close_reason.is_none() && stream.admin_rx.len() >= 9 {
+                close_reason =
+                    Self::process_admin_rx_into(&mut self.ws_out, &self.session, stream_id, stream);
             }
-            if let Some(reason) = close_reason {
+            if !done_clean && close_reason.is_none() && read_eof {
+                close_reason = Some("admin observer closed".to_string());
+            }
+        } else {
+            return;
+        }
+        if done_clean {
+            self.streams.remove(stream_id);
+        } else if let Some(reason) = close_reason {
+            if let Some(stream) = self.streams.remove(stream_id) {
                 let _ = stream.sock.shutdown_both();
-                self.send_attach_close(
-                    stream_id.clone(),
-                    reason.chars().take(200).collect::<String>(),
-                );
-            } else {
-                self.streams.insert(stream_id.clone(), stream);
             }
+            self.send_attach_close(
+                stream_id.to_string(),
+                reason.chars().take(200).collect::<String>(),
+            );
         }
     }
 
@@ -1817,7 +1914,7 @@ impl NodeLoopState {
         {
             true
         } else {
-            self.ws_tx_state = WsTxState::Aborted;
+            self.ws_out.state = WsTxState::Aborted;
             false
         }
     }
@@ -1829,8 +1926,26 @@ impl NodeLoopState {
     }
 
     fn run_event_loop(&mut self, wake_rx: &mut UnixStream, cmd_rx: &mpsc::Receiver<SessionCmd>) {
+        let mut stream_ids: Vec<String> = Vec::new();
+        let mut ready_streams: Vec<(usize, bool, bool)> = Vec::new();
+        let mut dirty_ids: Vec<String> = Vec::new();
+        let poll_tick = Timespec::try_from(POLL_TICK).expect("200ms");
+        let poll_flags = |has_out: bool| {
+            PollFlags::IN
+                | if has_out {
+                    PollFlags::OUT
+                } else {
+                    PollFlags::empty()
+                }
+        };
         while self.is_alive() {
             self.drain_cmds(cmd_rx, wake_rx);
+            if !self.dirty_tx_streams.is_empty() {
+                std::mem::swap(&mut dirty_ids, &mut self.dirty_tx_streams);
+                for id in dirty_ids.drain(..) {
+                    self.pump_stream(&id, false, true);
+                }
+            }
             if !self.is_alive() || self.last_rx.elapsed() >= PING_STALE {
                 break;
             }
@@ -1841,23 +1956,17 @@ impl NodeLoopState {
                     .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                 self.enqueue_bridge_json(&BridgeFrame::Ping { ts_ms });
             }
-            if !self.flush_ws() {
+            if !self.ws_out.frames.is_empty() && !self.flush_ws() {
                 break;
             }
-            let stream_ids: Vec<String> = self.streams.keys().cloned().collect();
-            let poll_flags = |has_out: bool| {
-                PollFlags::IN
-                    | if has_out {
-                        PollFlags::OUT
-                    } else {
-                        PollFlags::empty()
-                    }
-            };
-            {
+            stream_ids.clear();
+            stream_ids.extend(self.streams.keys().cloned());
+            ready_streams.clear();
+            let ws_revents = {
                 let mut fds = Vec::with_capacity(2 + stream_ids.len());
                 fds.push(PollFd::new(
                     &self.ws_sock,
-                    poll_flags(!self.ws_tx.is_empty()),
+                    poll_flags(!self.ws_out.frames.is_empty()),
                 ));
                 fds.push(PollFd::new(&wake_rx, PollFlags::IN));
                 for id in &stream_ids {
@@ -1868,22 +1977,44 @@ impl NodeLoopState {
                         ));
                     }
                 }
-                let _ = poll(
-                    &mut fds,
-                    Some(&Timespec::try_from(POLL_TICK).expect("200ms")),
-                );
-            }
+                let _ = poll(&mut fds, Some(&poll_tick));
+                for (idx, fd) in fds[2..].iter().enumerate() {
+                    let rev = fd.revents();
+                    if !rev.is_empty() {
+                        let can_read =
+                            rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                        let can_write =
+                            rev.intersects(PollFlags::OUT | PollFlags::HUP | PollFlags::ERR);
+                        ready_streams.push((idx, can_read, can_write));
+                    }
+                }
+                fds[0].revents()
+            };
             if !self.check_authorized() {
                 break;
             }
-            let ws_read = self.read_ws();
-            if matches!(ws_read, WsReadStatus::Error) || !self.drain_ws_messages() {
-                break;
+            let ws_read = if ws_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            {
+                let status = self.read_ws();
+                if matches!(status, WsReadStatus::Error) || !self.drain_ws_messages() {
+                    break;
+                }
+                status
+            } else {
+                WsReadStatus::Open
+            };
+            for &(idx, can_read, can_write) in &ready_streams {
+                self.pump_stream(&stream_ids[idx], can_read, can_write);
             }
-            if !stream_ids.is_empty() {
-                self.pump_streams(&stream_ids);
+            if !self.dirty_tx_streams.is_empty() {
+                std::mem::swap(&mut dirty_ids, &mut self.dirty_tx_streams);
+                for id in dirty_ids.drain(..) {
+                    self.pump_stream(&id, false, true);
+                }
             }
-            if matches!(ws_read, WsReadStatus::Eof) || !self.flush_ws() {
+            if matches!(ws_read, WsReadStatus::Eof)
+                || (!self.ws_out.frames.is_empty() && !self.flush_ws())
+            {
                 break;
             }
         }
@@ -1891,15 +2022,15 @@ impl NodeLoopState {
 
     fn finish_session(&mut self) {
         self.drop_ws_tx();
-        if !self.check_authorized() || self.ws_tx_state == WsTxState::Aborted {
+        if !self.check_authorized() || self.ws_out.state == WsTxState::Aborted {
             let _ = self.ws_sock.shutdown_both();
             for (_, stream) in self.streams.drain() {
                 let _ = stream.sock.shutdown_both();
             }
             return;
         }
-        if self.ws_tx_state == WsTxState::Open {
-            self.ws_tx_state = WsTxState::CloseSent;
+        if self.ws_out.state == WsTxState::Open {
+            self.ws_out.state = WsTxState::CloseSent;
             self.write_close_frame_only(1001);
         }
         let _ = self.ws_sock.shutdown_both();
@@ -1923,12 +2054,10 @@ fn run_node_session(
         session: Arc::clone(session),
         ws_sock,
         ws_rx: WsDecoder::new(leftover),
-        ws_tx: VecDeque::new(),
-        ws_tx_front_offset: 0,
-        ws_tx_bytes: 0,
-        ws_tx_state: WsTxState::Open,
+        ws_out: WsOutbox::new(),
         streams: HashMap::new(),
         pending_streams: HashMap::new(),
+        dirty_tx_streams: Vec::new(),
         last_rx: Instant::now(),
         last_ping: Instant::now(),
     };

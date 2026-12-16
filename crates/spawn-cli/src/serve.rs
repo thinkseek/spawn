@@ -2322,18 +2322,91 @@ fn busy_answer(e: ipc::PoolError) -> answers::Answer {
     answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
 }
 
+struct WatermarkState {
+    kept: Option<(Instant, ServeWatermark)>,
+    flight: Option<Arc<input_cache::Flight<ServeWatermark>>>,
+    generation: u64,
+}
+
 fn serve_watermark(pool: Option<&Arc<ipc::RoleConnPool>>) -> Option<ServeWatermark> {
-    static KEPT: Mutex<Option<(Instant, ServeWatermark)>> = Mutex::new(None);
-    let mut kept = lock(&KEPT);
-    if let Some((at, mark)) = *kept
-        && at.elapsed() < WATERMARK_TTL
-    {
-        return Some(mark);
+    static STATE: Mutex<WatermarkState> = Mutex::new(WatermarkState {
+        kept: None,
+        flight: None,
+        generation: 0,
+    });
+    struct WatermarkFlightGuard {
+        flight: Arc<input_cache::Flight<ServeWatermark>>,
+        finished: bool,
     }
+    impl Drop for WatermarkFlightGuard {
+        fn drop(&mut self) {
+            if !self.finished {
+                let mut state = lock(&STATE);
+                if state
+                    .flight
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    state.flight = None;
+                }
+                drop(state);
+                self.flight.end(Err("watermark load panicked".to_string()));
+            }
+        }
+    }
+    let flight = {
+        let mut state = lock(&STATE);
+        if let Some((at, mark)) = state.kept
+            && at.elapsed() < WATERMARK_TTL
+        {
+            return Some(mark);
+        }
+        if let Some(in_flight) = &state.flight {
+            let wait = Arc::clone(in_flight);
+            drop(state);
+            return wait.wait().ok().map(|m| *m);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        let f = input_cache::Flight::new(state.generation, Instant::now());
+        state.flight = Some(Arc::clone(&f));
+        f
+    };
+    let mut guard = WatermarkFlightGuard {
+        flight: Arc::clone(&flight),
+        finished: false,
+    };
     let read = || open_store().and_then(|s| s.serve_watermark());
-    let mark = with_reader(pool, read, |_| false, |e| Err(e.to_string())).ok()?;
-    *kept = Some((Instant::now(), mark));
-    Some(mark)
+    let loaded = with_reader(pool, read, |_| false, |e| Err(e.to_string()));
+    let outcome = match loaded {
+        Ok(mark) => {
+            let mut state = lock(&STATE);
+            state.kept = Some((Instant::now(), mark));
+            if state
+                .flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+            {
+                state.flight = None;
+            }
+            drop(state);
+            Ok(Arc::new(mark))
+        }
+        Err(error) => {
+            let mut state = lock(&STATE);
+            if state
+                .flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+            {
+                state.flight = None;
+            }
+            drop(state);
+            Err(error)
+        }
+    };
+    guard.finished = true;
+    flight.end(outcome.clone());
+    outcome.ok().map(|m| *m)
 }
 
 fn trust_anchors_mtime_ns() -> i64 {
@@ -4730,8 +4803,8 @@ fn grading() -> Result<Value, String> {
     );
     let nodes = store.nodes_v1().unwrap_or_default();
     let episodes = store
-        .episode_parity_report(None, false)
-        .map(|(eps, _, _, _)| eps)
+        .replay_episodes(None, false)
+        .map(|(eps, _)| eps)
         .unwrap_or_default();
     if let Ok(prices) = crate::model_prices::Prices::from_env() {
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
@@ -5252,23 +5325,6 @@ fn ignore_missing_d6<T: Default>(
     ignore_missing_table(res, None, T::default())
 }
 
-fn list_all_ref_logs_safe(
-    store: &spawn_postgres::PostgresStore,
-) -> Result<Vec<spawn_postgres::RefLogRow>, String> {
-    let latest = ignore_missing_d6(store.latest_ref_log_seq())?;
-    if latest == 0 {
-        return Ok(Vec::new());
-    }
-    let max_scan = u64::try_from(STORAGE_REF_LOG_SCAN_MAX).unwrap_or(500);
-    let after_seq = i64::try_from(latest.saturating_sub(max_scan)).unwrap_or(0);
-    let mut rows = ignore_missing_d6(store.list_ref_log_after(after_seq))?;
-    if rows.len() > STORAGE_REF_LOG_SCAN_MAX {
-        let excess = rows.len() - STORAGE_REF_LOG_SCAN_MAX;
-        rows.drain(..excess);
-    }
-    Ok(rows)
-}
-
 fn get_snapshot_safe(
     store: &spawn_postgres::PostgresStore,
     lookup: &SnapshotLookup,
@@ -5334,7 +5390,7 @@ fn collect_project_snapshots(
     store: &spawn_postgres::PostgresStore,
     project: &str,
     project_refs: &[&spawn_postgres::RefRow],
-    project_logs: &[&spawn_postgres::RefLogRow],
+    project_logs: &[spawn_postgres::RefLogRow],
     limit: usize,
 ) -> Result<(Vec<spawn_postgres::SnapshotRow>, bool), String> {
     fn enqueue(
@@ -5366,21 +5422,37 @@ fn collect_project_snapshots(
     let mut nodes = Vec::new();
     let mut seen_nodes = std::collections::HashSet::new();
     let mut truncated = false;
-    while let Some(id) = queue.pop_front() {
+    while !queue.is_empty() {
         if nodes.len() >= limit {
             truncated = true;
             break;
         }
-        let Some(row) = get_snapshot_safe(store, &SnapshotLookup::Digest(id))? else {
-            continue;
-        };
-        if row.project != project || !seen_nodes.insert(row.id.clone()) {
-            continue;
+        let take = queue.len().min(
+            limit
+                .saturating_sub(nodes.len())
+                .saturating_mul(2)
+                .clamp(64, 512),
+        );
+        let batch: Vec<String> = queue.drain(..take).collect();
+        let fetched = ignore_missing_d6(store.snapshots_by_ids(&batch))?;
+        let mut by_id: HashMap<String, spawn_postgres::SnapshotRow> =
+            fetched.into_iter().map(|r| (r.id.clone(), r)).collect();
+        for id in batch {
+            if nodes.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let Some(row) = by_id.remove(&id) else {
+                continue;
+            };
+            if row.project != project || !seen_nodes.insert(row.id.clone()) {
+                continue;
+            }
+            for parent in &row.parents {
+                enqueue(&mut queue, &mut queued, parent);
+            }
+            nodes.push(row);
         }
-        for parent in &row.parents {
-            enqueue(&mut queue, &mut queued, parent);
-        }
-        nodes.push(row);
     }
     nodes.sort_by(|a, b| {
         b.created_at_ms
@@ -5395,16 +5467,6 @@ fn is_storage_read_route(path: &str) -> bool {
         || path
             .strip_prefix("/api/storage/snapshot/")
             .is_some_and(|raw_id| !raw_id.is_empty() && !raw_id.contains('/'))
-}
-
-fn project_logs_for<'a>(
-    all_logs: &'a [spawn_postgres::RefLogRow],
-    project: &str,
-) -> Vec<&'a spawn_postgres::RefLogRow> {
-    let mut logs: Vec<&spawn_postgres::RefLogRow> =
-        all_logs.iter().filter(|l| l.project == project).collect();
-    logs.sort_by_key(|e| std::cmp::Reverse(e.seq));
-    logs
 }
 
 fn respond_storage_read(
@@ -5463,8 +5525,8 @@ fn storage_tree_for_store(
     limit: usize,
 ) -> Result<Value, String> {
     let all_refs = ignore_missing_d6(store.list_refs(None))?;
-    let all_logs = list_all_ref_logs_safe(store)?;
-    let mode_note = if !all_refs.is_empty() || !all_logs.is_empty() {
+    let log_projects = ignore_missing_d6(store.list_ref_log_projects())?;
+    let mode_note = if !all_refs.is_empty() || !log_projects.is_empty() {
         "D6 persistent CAS Merkle tree and PostgreSQL ref ledger active."
     } else {
         "D6 storage mode active; no D6 snapshots or refs have been recorded yet."
@@ -5472,7 +5534,7 @@ fn storage_tree_for_store(
     let projects: Vec<String> = all_refs
         .iter()
         .map(|r| r.project.clone())
-        .chain(all_logs.iter().map(|l| l.project.clone()))
+        .chain(log_projects)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -5492,7 +5554,8 @@ fn storage_tree_for_store(
         let b_main = classify_ref_kind(&b.name, b.kind) == StorageRefKind::Main;
         b_main.cmp(&a_main).then_with(|| a.name.cmp(&b.name))
     });
-    let project_logs = project_logs_for(&all_logs, &project);
+    let project_logs =
+        ignore_missing_d6(store.list_ref_log_for_project(&project, STORAGE_REF_LOG_SCAN_MAX))?;
     let (nodes, truncated) =
         collect_project_snapshots(store, &project, &project_refs, &project_logs, limit)?;
     let mut refs_by_snap: HashMap<&str, Vec<Value>> = HashMap::new();
@@ -5518,7 +5581,7 @@ fn storage_tree_for_store(
     let history_values: Vec<Value> = project_logs
         .iter()
         .take(STORAGE_HISTORY_MAX)
-        .map(|l| ref_log_json(l))
+        .map(ref_log_json)
         .collect();
     Ok(storage_tree_json(
         &projects,
@@ -5574,29 +5637,47 @@ fn recovery_commands_for_snapshot(snap: &spawn_postgres::SnapshotRow) -> Vec<Val
 fn snapshot_ancestors(
     store: &spawn_postgres::PostgresStore,
     root: &spawn_postgres::SnapshotRow,
+    known: &HashMap<&str, &spawn_postgres::SnapshotRow>,
 ) -> Result<Vec<Value>, String> {
     let mut ancestors = Vec::new();
     let mut visited = std::collections::HashSet::from([root.id.clone()]);
-    let mut queue = VecDeque::new();
+    let mut level: Vec<(String, usize)> = Vec::new();
     for parent in &root.parents {
         if visited.insert(parent.clone()) {
-            queue.push_back((parent.clone(), 1usize));
+            level.push((parent.clone(), 1));
         }
     }
-    while let Some((id, depth)) = queue.pop_front() {
-        let Some(row) = get_snapshot_safe(store, &SnapshotLookup::Digest(id))? else {
-            continue;
+    while !level.is_empty() {
+        let missing: Vec<String> = level
+            .iter()
+            .filter(|(id, _)| !known.contains_key(id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let fetched: HashMap<String, spawn_postgres::SnapshotRow> = if missing.is_empty() {
+            HashMap::new()
+        } else {
+            ignore_missing_d6(store.snapshots_by_ids(&missing))?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect()
         };
-        let mut entry = snapshot_base_json(&row);
-        entry["depth"] = json!(depth);
-        ancestors.push(entry);
-        if depth < SNAPSHOT_ANCESTOR_MAX_DEPTH && ancestors.len() < SNAPSHOT_CHILDREN_SCAN_MAX {
-            for next_parent in &row.parents {
-                if visited.insert(next_parent.clone()) {
-                    queue.push_back((next_parent.clone(), depth + 1));
+        let mut next_level = Vec::new();
+        for (id, depth) in level {
+            let Some(row) = known.get(id.as_str()).copied().or_else(|| fetched.get(&id)) else {
+                continue;
+            };
+            let mut entry = snapshot_base_json(row);
+            entry["depth"] = json!(depth);
+            ancestors.push(entry);
+            if depth < SNAPSHOT_ANCESTOR_MAX_DEPTH && ancestors.len() < SNAPSHOT_CHILDREN_SCAN_MAX {
+                for next_parent in &row.parents {
+                    if visited.insert(next_parent.clone()) {
+                        next_level.push((next_parent.clone(), depth + 1));
+                    }
                 }
             }
         }
+        level = next_level;
     }
     Ok(ancestors)
 }
@@ -5609,8 +5690,8 @@ fn storage_snapshot_for_store(
         return Ok(None);
     };
     let project_refs = ignore_missing_d6(store.list_refs(Some(&snap.project)))?;
-    let all_logs = list_all_ref_logs_safe(store)?;
-    let project_logs = project_logs_for(&all_logs, &snap.project);
+    let project_logs =
+        ignore_missing_d6(store.list_ref_log_for_project(&snap.project, STORAGE_REF_LOG_SCAN_MAX))?;
     let ref_refs: Vec<&spawn_postgres::RefRow> = project_refs.iter().collect();
     let (project_nodes, _) = collect_project_snapshots(
         store,
@@ -5619,6 +5700,11 @@ fn storage_snapshot_for_store(
         &project_logs,
         SNAPSHOT_CHILDREN_SCAN_MAX,
     )?;
+    let mut known: HashMap<&str, &spawn_postgres::SnapshotRow> = project_nodes
+        .iter()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    known.entry(snap.id.as_str()).or_insert(&snap);
     let attached_refs: Vec<Value> = project_refs
         .iter()
         .filter(|r| r.snapshot == snap.id)
@@ -5630,7 +5716,7 @@ fn storage_snapshot_for_store(
         .map(snapshot_base_json)
         .collect();
     let scoped_history: Vec<Value> = project_logs
-        .into_iter()
+        .iter()
         .filter(|l| {
             l.new_snapshot == snap.id || l.old_snapshot.as_deref() == Some(snap.id.as_str())
         })
@@ -5641,7 +5727,7 @@ fn storage_snapshot_for_store(
     snap_val["project"] = json!(snap.project);
     Ok(Some(json!({
         "snapshot": snap_val, "refs": attached_refs,
-        "ancestors": snapshot_ancestors(store, &snap)?, "children": children,
+        "ancestors": snapshot_ancestors(store, &snap, &known)?, "children": children,
         "history": scoped_history, "recovery_commands": recovery_commands_for_snapshot(&snap),
     })))
 }

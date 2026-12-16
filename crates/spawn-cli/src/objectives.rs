@@ -449,6 +449,8 @@ pub(crate) struct GateRecord {
     pub(crate) verdict: String,
     pub(crate) reason: Option<String>,
     pub(crate) metric: Option<String>,
+    pub(crate) stage_progress: Option<spawn_core::stage_progress::GateStageProgress>,
+    pub(crate) progress_delta: Option<spawn_core::stage_progress::ProgressDelta>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -493,6 +495,29 @@ pub(crate) fn recurring(root: Option<&Path>, mission: &Mission, objective: u32) 
         .and_then(|b| b.load().ok())
         .and_then(|ts| ts.into_iter().find(|t| t.id == objective))
         .is_some_and(|t| t.kind.is_recurring())
+}
+
+/// Attach `progress_delta` to a rejection record when a prior round has stage progress.
+/// Reuses the objective-history query (no new SQL).
+pub(crate) fn attach_progress_delta(
+    extra: &mut Value,
+    store: &PostgresStore,
+    mission: i64,
+    objective: Option<u32>,
+    current: spawn_core::stage_progress::GateStageProgress,
+) {
+    let Some(id) = objective.and_then(|o| i32::try_from(o).ok()) else {
+        return;
+    };
+    let Ok(value) = store.objective_history(mission, id, HISTORY) else {
+        return;
+    };
+    let Ok(history) = serde_json::from_value::<Vec<GateRecord>>(value) else {
+        return;
+    };
+    if let Some(prev) = history.into_iter().find_map(|r| r.stage_progress) {
+        extra["progress_delta"] = json!(current.compare(prev));
+    }
 }
 
 pub(crate) fn backlog_of(
@@ -914,6 +939,33 @@ pub(crate) fn continuation_note(over: &Overrun) -> String {
     note
 }
 
+/// Exact worker-facing Verification Policy sentence for a classified policy.
+pub(crate) fn verification_policy_line(
+    policy: spawn_core::stage_progress::AbPolicy,
+) -> &'static str {
+    use spawn_core::stage_progress::AbPolicy::{DirectVerify, MetaAbLocked, PairedAbRequired};
+    match policy {
+        DirectVerify {} => {
+            "Verification policy: direct_verify (deterministic tests/contracts; no A/B benchmark required)."
+        }
+        PairedAbRequired { .. } => {
+            "Verification policy: paired_ab_required (must provide paired Base A vs Candidate B evidence: >=1.05x improved or >=0.95x neutral plateau)."
+        }
+        MetaAbLocked { .. } => {
+            "Verification policy: meta_ab_locked (frozen calibration 100% recall/precision + Meta-A/B and semi-auto PR only (never self-merge); never edit calibration fixtures)."
+        }
+    }
+}
+
+fn verification_policy_note(task: &Task) -> String {
+    let policy =
+        spawn_core::stage_progress::classify_ab_policy(task.kind.is_recurring(), &task.title, &[]);
+    format!(
+        "{}\nPreflight: before delivering, run `spawn context preflight --repo-root .` (<50ms L1 check).\n",
+        verification_policy_line(policy)
+    )
+}
+
 pub(crate) fn brief(
     task: &Task,
     current: Option<f64>,
@@ -934,6 +986,7 @@ pub(crate) fn brief(
         }
     }
     out.push_str(STANDING_RULES);
+    out.push_str(&verification_policy_note(task));
     if let ObjectiveKind::Recurring {
         metric,
         target,
@@ -980,26 +1033,62 @@ pub(crate) fn brief(
             }
         }
     }
-    if !history.is_empty() {
-        out.push_str("\nEarlier gate verdicts on this objective, newest first:\n");
-        for v in history {
-            let verdict = if v.verdict == "incompatible" {
-                "incompatible (passed the gate alone, failed only merged with main; not a rejection)"
-            } else {
-                &v.verdict
-            };
-            let r = v
-                .reason
-                .as_deref()
-                .map_or(String::new(), |x| format!("; {x}"));
-            let m = v
-                .metric
-                .as_deref()
-                .map_or(String::new(), |x| format!("; {x}"));
-            let _ = writeln!(out, "- task {}: {verdict}{r}{m}", v.task);
-        }
-    }
+    push_gate_history(&mut out, history);
     out
+}
+
+/// Newest-first gate verdict history with stage gradient + repeated-stall stop-loss.
+fn push_gate_history(out: &mut String, history: &[GateRecord]) {
+    if history.is_empty() {
+        return;
+    }
+    out.push_str("\nEarlier gate verdicts on this objective, newest first:\n");
+    for v in history {
+        let verdict = if v.verdict == "incompatible" {
+            "incompatible (passed the gate alone, failed only merged with main; not a rejection)"
+        } else {
+            &v.verdict
+        };
+        let r = v
+            .reason
+            .as_deref()
+            .map_or(String::new(), |x| format!("; {x}"));
+        let m = v
+            .metric
+            .as_deref()
+            .map_or(String::new(), |x| format!("; {x}"));
+        let g = match (&v.stage_progress, v.progress_delta) {
+            (Some(sp), Some(d)) => format!(
+                " [stage={}, failed={}, delta={}]",
+                sp.reached.as_wire(),
+                sp.failed_checks,
+                d.as_wire()
+            ),
+            (Some(sp), None) => format!(
+                " [stage={}, failed={}]",
+                sp.reached.as_wire(),
+                sp.failed_checks
+            ),
+            (None, Some(d)) => format!(" [delta={}]", d.as_wire()),
+            (None, None) => String::new(),
+        };
+        let _ = writeln!(out, "- task {}: {verdict}{r}{m}{g}", v.task);
+    }
+    let stalled = |d: Option<spawn_core::stage_progress::ProgressDelta>| {
+        matches!(
+            d,
+            Some(
+                spawn_core::stage_progress::ProgressDelta::Stalled {}
+                    | spawn_core::stage_progress::ProgressDelta::Regressed {}
+            )
+        )
+    };
+    if history.len() >= 2 && history.iter().take(2).all(|v| stalled(v.progress_delta)) {
+        let _ = writeln!(
+            out,
+            "Stop-loss: Previous attempts stalled/regressed — change strategy instead of repeating the same edit."
+        );
+    }
 }
 
 fn apply_yields(
