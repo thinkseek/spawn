@@ -41,13 +41,13 @@ pub fn manifest_body(
     File::open(path)
         .and_then(|f| f.take(MAX_MANIFEST + 1).read_to_end(&mut bytes))
         .map_err(|e| ManifestError::Invalid(e.to_string()))?;
+    let manifest = parse_manifest(&bytes)?;
     let presign_url = s3_offload.and_then(|s3| {
-        let parsed: serde_json::Value = spawn_node_proto::json::parse(&bytes).ok()?;
-        let digest = Digest::parse(parsed.pointer("/pack/digest")?.as_str()?).ok()?;
+        let digest = Digest::parse(manifest.get("pack")?.get("digest")?.as_str()?).ok()?;
         s3.has_mirrored(&digest)
             .then(|| s3.presign_get(&digest, now / 1000, s3.config().presign_ttl_secs))
     });
-    manifest_of(&bytes, now, presign_url.as_deref())
+    finish_manifest(manifest, now, presign_url.as_deref())
 }
 
 /// Validates manifest `bytes` and stamps `v`, `server_time_ms`, and optional `pack.url`.
@@ -56,12 +56,24 @@ pub fn manifest_of(
     now: u64,
     presign_url: Option<&str>,
 ) -> Result<Vec<u8>, ManifestError> {
-    let invalid = |why: &str| ManifestError::Invalid(why.to_string());
+    finish_manifest(parse_manifest(bytes)?, now, presign_url)
+}
+
+fn parse_manifest(
+    bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, ManifestError> {
     if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(invalid("over 1 MiB"));
+        return Err(ManifestError::Invalid("over 1 MiB".to_string()));
     }
-    let mut manifest: serde_json::Map<String, serde_json::Value> =
-        spawn_node_proto::json::parse(bytes).map_err(|e| ManifestError::Invalid(e.to_string()))?;
+    spawn_node_proto::json::parse(bytes).map_err(|e| ManifestError::Invalid(e.to_string()))
+}
+
+fn finish_manifest(
+    mut manifest: serde_json::Map<String, serde_json::Value>,
+    now: u64,
+    presign_url: Option<&str>,
+) -> Result<Vec<u8>, ManifestError> {
+    let invalid = |why: &str| ManifestError::Invalid(why.to_string());
     if !manifest
         .get("registry")
         .and_then(serde_json::Value::as_str)

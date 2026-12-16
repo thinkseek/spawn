@@ -59,8 +59,11 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
     let env = VerifyEnv {
         cas_dir: None,
         trust: Some(&trust),
+        trust_digest: None,
         config_error: None,
         clock: VerifyClock::from_env(crate::serve::now_ms()),
+        prefetched_probes: None,
+        prefetched_source_reds: None,
     };
     let ctx = verify_mission_tasks_crypto(&store, &mission_v, None, Some(&anchor), &env);
     let specs = vec![test_spec("leaf-a", "capability", None, None, &[], true)];
@@ -123,8 +126,11 @@ fn eval_two_leaves(
     let env = VerifyEnv {
         cas_dir: None,
         trust: Some(trust),
+        trust_digest: None,
         config_error: None,
         clock: VerifyClock::from_env(now),
+        prefetched_probes: None,
+        prefetched_source_reds: None,
     };
     let specs = vec![
         test_spec("leaf-a", "capability", None, None, &[], true),

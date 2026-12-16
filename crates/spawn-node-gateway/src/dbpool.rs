@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use spawn_postgres::PostgresStore;
 
@@ -9,6 +10,8 @@ use crate::gateway::Connector;
 
 /// Default maximum live PostgreSQL connections (`SPAWN_NODE_GATEWAY_DB_POOL`).
 pub const DEFAULT_DB_POOL: usize = 6;
+/// Maximum wait for a free connection before returning a busy error.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PoolInner {
     idle: VecDeque<PostgresStore>,
@@ -36,6 +39,11 @@ impl PgPool {
     }
 
     pub(crate) fn acquire(&self) -> Result<PooledStore<'_>, String> {
+        self.acquire_timeout(ACQUIRE_TIMEOUT)
+    }
+
+    pub(crate) fn acquire_timeout(&self, timeout: Duration) -> Result<PooledStore<'_>, String> {
+        let deadline = Instant::now() + timeout;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(store) = inner.idle.pop_front() {
@@ -64,10 +72,18 @@ impl PgPool {
                     }
                 }
             }
-            inner = self
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("busy: database pool acquire timed out".to_string());
+            }
+            let (guard, wait_res) = self
                 .available
-                .wait(inner)
+                .wait_timeout(inner, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            if wait_res.timed_out() && inner.idle.is_empty() && inner.live >= self.capacity {
+                return Err("busy: database pool acquire timed out".to_string());
+            }
         }
     }
 }

@@ -133,14 +133,14 @@ fn home_cluster_topology_supervisor_agents_and_missions_contract() {
 
 #[test]
 fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
-    let out = build(&rich_inputs());
+    let out = build(rich_inputs());
     assert_ne!(out.system_status.tone, SystemHealthTone::Healthy);
     assert_eq!(
         out.action_required.act_count + out.action_required.know_count,
         out.action_required.items.len()
     );
 
-    let q_out = build(&inputs(json!([row(
+    let q_out = build(inputs(json!([row(
         "session_supervisor",
         "agent_supervisor",
         "supervisor",
@@ -167,7 +167,7 @@ fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
         "agent_id": "agent_w_q", "node": null, "engine": "claude", "model": "claude-opus-5-5",
         "leased_at_ms": null, "enqueued_at_ms": NOW - 5_000, "as_of_ms": NOW, "vouch": null
     }]);
-    let rem_out: Value = serde_json::to_value(build(&rem_in)).unwrap();
+    let rem_out: Value = serde_json::to_value(build(rem_in)).unwrap();
     assert!(
         rem_out["agents"]["items"]
             .as_array()
@@ -227,7 +227,7 @@ fn home_projects_authority_across_drivers_and_marks_expired_remote_vouch_unreach
          "vouch": {"driver": "remote_sandbox", "authority": {"node_id": "node-n252", "boot_id": "b1", "lease_epoch": 4},
                    "vouched_at_ms": NOW - 60_000, "expires_at_ms": NOW - 1}}
     ]);
-    let answer = serde_json::to_value(build(&input)).expect("home answer");
+    let answer = serde_json::to_value(build(input)).expect("home answer");
     let agents = &answer["agents"];
     assert_eq!(
         (&agents["running"], &agents["unreachable"], &agents["total"]),
@@ -274,34 +274,37 @@ fn host_resources_prefers_real_disk_over_healthy_tmpdir_but_surfaces_low_tmpdir(
         place("root", 40 * GIB, 49 * GIB, 10 * GIB),
         place("workspace", 36 * GIB, 49 * GIB, 10 * GIB),
     ]);
-    let healthy_disk = build(&input).system_status.host_resources.disk.unwrap();
+    let healthy_disk = build(input).system_status.host_resources.disk.unwrap();
     assert_eq!(healthy_disk.label, "workspace");
     assert_eq!(healthy_disk.available_bytes, 36 * GIB);
     assert!(!healthy_disk.low);
 
     // Genuinely low 0.2 GiB tmpdir + healthy 36 GiB root -> still surfaces low tmpdir!
+    let mut input = inputs(json!([]));
     input.disk = json!([
         place("root", 36 * GIB, 49 * GIB, 10 * GIB),
         place("tmpdir", 200_000_000, 1_900_000_000, 475_000_000),
     ]);
-    let low_tmpdir = build(&input).system_status.host_resources.disk.unwrap();
+    let low_tmpdir = build(input).system_status.host_resources.disk.unwrap();
     assert_eq!(low_tmpdir.label, "tmpdir");
     assert_eq!(low_tmpdir.available_bytes, 200_000_000);
     assert!(low_tmpdir.low);
 
     // When both tmpdir and root are low, picks the smallest available_bytes among low mounts.
+    let mut input = inputs(json!([]));
     input.disk = json!([
         place("root", 1_000_000_000, 49 * GIB, 10 * GIB),
         place("tmpdir", 200_000_000, 1_900_000_000, 475_000_000),
     ]);
-    let both_low = build(&input).system_status.host_resources.disk.unwrap();
+    let both_low = build(input).system_status.host_resources.disk.unwrap();
     assert_eq!(both_low.label, "tmpdir");
     assert_eq!(both_low.available_bytes, 200_000_000);
     assert!(both_low.low);
 
     // Only tmpdir present -> falls back cleanly to tmpdir.
+    let mut input = inputs(json!([]));
     input.disk = json!([place("tmpdir", 1_900_000_000, 1_900_000_000, 475_000_000)]);
-    let sole_tmpdir = build(&input).system_status.host_resources.disk.unwrap();
+    let sole_tmpdir = build(input).system_status.host_resources.disk.unwrap();
     assert_eq!(sole_tmpdir.label, "tmpdir");
     assert_eq!(sole_tmpdir.available_bytes, 1_900_000_000);
     assert!(!sole_tmpdir.low);
@@ -327,7 +330,7 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
         "holds": [],
         "supervisor": null,
     }));
-    let out = build(&input);
+    let out = build(input);
     assert_eq!(out.action_required.act_count, 0);
     assert_eq!(out.action_required.know_count, 1);
     assert_eq!(out.system_status.tone, SystemHealthTone::Healthy);
@@ -354,6 +357,7 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
         Why::BackgroundJob,
         Why::ObjectiveYielded,
     ] {
+        let mut input = inputs(super::test_fixtures::healthy_supervisor());
         input.attention = Ok(json!({
             "pending": [{
                 "session_id": "session_w1",
@@ -367,7 +371,7 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
             "holds": [],
             "supervisor": null,
         }));
-        let check = build(&input);
+        let check = build(input);
         assert_eq!(check.action_required.act_count, 0, "why={why:?}");
         assert_eq!(check.action_required.know_count, 1, "why={why:?}");
         assert_eq!(
@@ -378,6 +382,7 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
     }
 
     // Owner-actionable pending escalation (`attention`) still stays Act.
+    let mut input = inputs(super::test_fixtures::healthy_supervisor());
     input.attention = Ok(json!({
         "pending": [{
             "session_id": "session_w2",
@@ -391,7 +396,7 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
         "holds": [],
         "supervisor": null,
     }));
-    let attn = build(&input);
+    let attn = build(input);
     assert_eq!(attn.action_required.act_count, 1);
     assert_eq!(attn.action_required.know_count, 0);
     assert_eq!(attn.system_status.tone, SystemHealthTone::Attention);

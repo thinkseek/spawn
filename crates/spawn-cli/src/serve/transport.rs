@@ -1829,6 +1829,9 @@ fn register_conn<'a>(
 
 impl Relay {
     fn run(mut self) -> io::Result<()> {
+        let mut wait_sources: Vec<Source> = Vec::new();
+        let mut ready: Vec<Source> = Vec::new();
+        let mut turns: Vec<(u64, bool, bool)> = Vec::new();
         loop {
             if self.stopping.is_none()
                 && let Some(&halt) = self.door.halt.get()
@@ -1840,11 +1843,11 @@ impl Relay {
             {
                 return Ok(());
             }
-            let ready = self.wait()?;
+            self.wait(&mut wait_sources, &mut ready)?;
             let now = Instant::now();
             let mut accept = false;
-            let mut turns: Vec<(u64, bool, bool)> = Vec::new();
-            for source in ready {
+            turns.clear();
+            for source in ready.drain(..) {
                 match source {
                     Source::Wake => {
                         while matches!((&self.woken).read(&mut self.scratch), Ok(r) if r > 0) {}
@@ -1861,7 +1864,7 @@ impl Relay {
             for (id, ask) in asks {
                 self.asked(id, ask, now);
             }
-            for (id, client_ready, bridge_ready) in turns {
+            for &(id, client_ready, bridge_ready) in &turns {
                 self.turn(id, client_ready, bridge_ready, now);
             }
             self.expire(now);
@@ -1897,11 +1900,14 @@ impl Relay {
         }
     }
 
-    fn wait(&self) -> io::Result<Vec<Source>> {
+    fn wait(&self, sources: &mut Vec<Source>, ready: &mut Vec<Source>) -> io::Result<()> {
         let clocks = Clocks::now();
         let now = clocks.monotonic;
-        let mut sources = vec![Source::Wake];
-        let mut fds = vec![PollFd::new(&self.woken, PollFlags::IN)];
+        sources.clear();
+        ready.clear();
+        sources.push(Source::Wake);
+        let mut fds = Vec::with_capacity(self.connections.len() * 2 + 2);
+        fds.push(PollFd::new(&self.woken, PollFlags::IN));
         let mut connecting = 0;
         let paused = self.accept_after.filter(|a| *a > now);
         let mut deadline = match (paused, self.stopping.map(Stopping::until)) {
@@ -1912,7 +1918,7 @@ impl Relay {
             deadline = Some(deadline.map_or(at, |s| s.min(at)));
         };
         for (&id, conn) in &self.connections {
-            connecting += register_conn(id, conn, clocks, &mut sources, &mut fds, &mut sooner);
+            connecting += register_conn(id, conn, clocks, sources, &mut fds, &mut sooner);
         }
         if let Some(listener) = &self.listener
             && paused.is_none()
@@ -1927,15 +1933,16 @@ impl Relay {
             .map_err(|_| io::Error::other("a deadline too far away"))?;
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {}
-            Err(Errno::INTR) => return Ok(Vec::new()),
+            Err(Errno::INTR) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
-        Ok(fds
-            .iter()
-            .zip(sources)
-            .filter(|(fd, _)| !fd.revents().is_empty())
-            .map(|(_, s)| s)
-            .collect())
+        ready.extend(
+            fds.iter()
+                .zip(sources.iter().copied())
+                .filter(|(fd, _)| !fd.revents().is_empty())
+                .map(|(_, s)| s),
+        );
+        Ok(())
     }
 
     fn accept(&mut self, now: Instant) -> io::Result<()> {

@@ -96,7 +96,7 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
         "evidence": {"task": 1, "command": "spawn task restart --id 1"},
     }]));
 
-    let home = build(&input);
+    let home = build(input);
     let t1 = home.missions.items[0]
         .in_flight
         .iter()
