@@ -181,6 +181,21 @@ impl PostgresStore {
         self.query_json(NODE_HEARTBEAT_HISTORY, &[&since_ms, &until_ms, &limit])
     }
 
+    pub(crate) fn isolated_indexes(
+        tx: &mut postgres::Transaction<'_>,
+    ) -> Result<(), postgres::Error> {
+        for (name, spec) in [
+            ("spawn_events_node", NODE_INDEX),
+            ("spawn_events_remote_execution", REMOTE_EXECUTION_INDEX),
+            ("spawn_events_dispatch_watermark", DISPATCH_WATERMARK_INDEX),
+        ] {
+            tx.batch_execute(&format!(
+                "create index if not exists {name} on spawn_events {spec}"
+            ))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn node_index(client: &mut postgres::Client) -> Result<(), StoreError> {
         Self::concurrent_index(client, "spawn_events_node", NODE_INDEX)
     }

@@ -203,11 +203,44 @@ emit_plan() {
 
 run_target() {
     pkg=$1 kind=$2 name=$3
+    if [ -n "$exe" ]; then
+        [ -z "${toolchain_bin-}" ] || PATH="$toolchain_bin:$PATH"
+        cd "$crate" || return 2
+        "$exe"
+        status=$?
+        if [ "$status" -ne 0 ] && [ "$status" -ne 101 ]; then
+            printf "error: test failed, to rerun pass \`-p %s --%s %s\`\n" "$pkg" "$kind" "$name"
+            printf "process didn't exit successfully: %s (exit status: %s)\n" "$exe" "$status"
+        fi
+        return "$status"
+    fi
     case "$kind" in
     lib) cargo test --locked -p "$pkg" --lib --no-fail-fast ;;
     bin) cargo test --locked -p "$pkg" --bin "$name" --no-fail-fast ;;
     test) cargo test --locked -p "$pkg" --test "$name" --no-fail-fast ;;
     doc) cargo test --locked -p "$pkg" --doc --no-fail-fast ;;
+    docs)
+        # One Cargo invocation preserves workspace features. Time each rustdoc
+        # from its Cargo heading so the next plan still has per-crate weights.
+        # shellcheck disable=SC2086
+        python3 -I - "$s" "$work/targets" $SCOPE_ARGS <<'PYDOC'
+import subprocess, sys, time
+docs = {name: pkg for _, pkg, kind, name in (line.split() for line in open(sys.argv[2])) if kind == "doc"}
+cmd = ["cargo", "test", "--locked", "--doc", "--no-fail-fast", *sys.argv[3:]]
+with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as cargo:
+    name = None
+    for line in cargo.stdout:
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "Doc-tests" and fields[1] in docs:
+            name, start = fields[1], time.monotonic()
+        print(line, end="")
+        if name and line.startswith("test result: ok."):
+            ms = round((time.monotonic() - start) * 1000)
+            print(f"=== shard {sys.argv[1]} target {docs.pop(name)}/doc/{name} rc=0 wall_ms={ms} ===")
+            name = None
+    sys.exit(cargo.wait())
+PYDOC
+        ;;
     *) echo "check-tests: unknown plan target kind: $kind" >&2; return 2 ;;
     esac
 }
@@ -248,11 +281,18 @@ shard_worker() {
         echo 2 >"$rcfile"
         return 0
     fi
+    if [ -z "${RUST_TEST_THREADS+x}" ]; then
+        RUST_TEST_THREADS=$(( $(nproc 2>/dev/null || echo 2) / shards ))
+        [ "$RUST_TEST_THREADS" -ge 2 ] || RUST_TEST_THREADS=2
+        [ "$RUST_TEST_THREADS" -le 8 ] || RUST_TEST_THREADS=8
+        export RUST_TEST_THREADS
+    fi
     : >"$log"
     start_ms=$(date +%s%3N)
     shard_rc=0
-    while IFS=$TAB read -r ps pkg kind name; do
-        [ "$ps" = "$s" ] && [ -n "$pkg" ] || continue
+    while IFS=$TAB read -r ps pkg kind name crate exe; do
+        [ "$ps" = "$s" ] || continue
+        [ -n "$pkg" ] || continue
         target_start_ms=$(now_ms)
         {
             echo "=== shard $s target $pkg/$kind/$name start $(date -u +%FT%TZ) ==="
@@ -303,6 +343,12 @@ check_schema_public() {
 
 run_legacy() {
     log=$work/log
+    toolchain_bin=$(rustc --print sysroot 2>/dev/null || true)
+    if [ -n "$toolchain_bin" ] && [ -d "$toolchain_bin/bin" ]; then
+        toolchain_bin=$toolchain_bin/bin
+    else
+        toolchain_bin=""
+    fi
     run_url="$server_url/$db${pg_url_query:+?$pg_url_query}"
     echo "check-tests: unsharded run (SPAWN_CHECK_TESTS_SHARDS=1): one cargo test invocation over the resolved scope" >&2
     # shellcheck disable=SC2086
@@ -322,12 +368,41 @@ run_legacy() {
 
 run_sharded() {
     plan=$work/plan.tsv
-    emit_plan "$shards" >"$plan"
-    plan_n=$(wc -l <"$plan")
+    emit_plan "$shards" >"$work/targets"
+    # Use the exact workspace test binaries Cargo built. Re-resolving each -p
+    # changes feature unification and serializes shards on Cargo's target lock.
+    # Doctests and targets without a test executable still go through Cargo.
+    python3 -I - "$work/artifacts" "$work/targets" >"$plan" <<'PY'
+import json, os, sys
+binaries = {}
+for line in open(sys.argv[1]):
+    a = json.loads(line)
+    if a.get("executable") and a["profile"]["test"]:
+        root = os.path.dirname(a["manifest_path"])
+        pkg = a["package_id"].rsplit("#", 1)[-1].rpartition("@")[0] or os.path.basename(root)
+        target = a["target"]
+        binaries[pkg, target["kind"][0], target["name"]] = (root, a["executable"])
+grouped = False
+for line in open(sys.argv[2]):
+    row = line.rstrip("\n").split("\t")
+    if binaries and row[2] == "doc":
+        if not grouped:
+            print(row[0], "scope", "docs", "all", sep="\t")
+            grouped = True
+        continue
+    print(*row, *binaries.get(tuple(row[1:]), ()), sep="\t")
+PY
+    plan_n=$(wc -l <"$work/targets")
     [ "$plan_n" -ge 1 ] || harness "the shard partition is empty: no test targets in the resolved scope"
     active=$(cut -f1 "$plan" | LC_ALL=C sort -nu | wc -l)
     ids=$(cut -f1 "$plan" | LC_ALL=C sort -n | uniq | tr '\n' ' ')
     echo "check-tests: sharding $plan_n test targets into $active shard(s) (requested $shards); assignment: $(printf '%s' "$ids" | tr ' ' ',')" >&2
+    toolchain_bin=$(rustc --print sysroot 2>/dev/null || true)
+    if [ -n "$toolchain_bin" ] && [ -d "$toolchain_bin/bin" ]; then
+        toolchain_bin=$toolchain_bin/bin
+    else
+        toolchain_bin=""
+    fi
     run_url="$server_url/$db${pg_url_query:+?$pg_url_query}"
     SHARD_PIDS=""
     for s in $ids; do
@@ -427,10 +502,21 @@ for p in sys.argv[1:]: shutil.rmtree(p, ignore_errors=True)' "$work" "$scratch"
     resolve_scope
     echo "check-tests: building all test binaries once (cargo test --no-run --locked)" >&2
     # shellcheck disable=SC2086
-    if ! cargo test --quiet $SCOPE_ARGS --no-run --locked >"$work/build.log" 2>&1; then
-        grep -E '^error' -A5 "$work/build.log" | head -n 40
+    if ! cargo test --quiet $SCOPE_ARGS --no-run --locked --message-format=json-render-diagnostics \
+        >"$work/artifacts" 2>"$work/build.log"; then
+        grep -hE '^error' -A5 "$work/build.log" "$work/artifacts" | head -n 40
         exit 1
     fi
+    case " $SCOPE_ARGS " in
+    *" --workspace "* | *" spawn-cli "*)
+        if [ -s "$work/artifacts" ] && [ -f crates/spawn-hc/Cargo.toml ]; then
+            if ! cargo build --quiet --locked -p spawn-hc --bin spawn-hc >"$work/hc.log" 2>&1; then
+                grep -E '^error' -A5 "$work/hc.log" | head -n 40
+                exit 1
+            fi
+        fi
+        ;;
+    esac
     if [ "$shards" -eq 1 ]; then run_legacy; else run_sharded; fi
 }
 

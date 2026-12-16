@@ -997,7 +997,7 @@
       "title": "PostgreSQL Schema, EventLog, CommandQueue & Role KDF",
       "kind": "capability",
       "parent": "domain-storage-postgres",
-      "summary": "PostgreSQL 16 schema, SQL functions, RBAC roles (`spawn_reader`, `spawn_human`), passfile auth, PBKDF2 role password KDF, test-DB helpers, and PG integration suite.",
+      "summary": "PostgreSQL 16 schema, SQL functions, RBAC roles (`spawn_reader`, `spawn_human`), passfile auth, PBKDF2 role password KDF, isolated schema migrations with database login reuse, and PG integration suite.",
       "files": [
         "crates/spawn-core/src/automation/mod.rs",
         "crates/spawn-core/src/automation/schedule.rs",
@@ -2210,7 +2210,7 @@
       "title": "RSI Integrator, Black-Box Gate Runner & Timing Harness",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, move-check verifier, and timing shims.",
+      "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, writable target seeds, sharded workspace tests, move-check verifier, and timing shims.",
       "files": [
         ".github/workflows/docs-check.yml",
         ".github/workflows/lint.yml",
