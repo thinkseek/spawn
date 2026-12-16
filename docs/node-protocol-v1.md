@@ -183,6 +183,24 @@ corrupt → `503 busy`).
   - `POST /internal/v1/terminals/<node>/<local>/rpc` (`AdminRpcBody`: `scope` + allowlisted `BridgeRpcCommand`)
   - `GET /internal/v1/terminals/<node>/<local>/attach?scope=...&cols=...&rows=...&mode=observe|interactive` (`Upgrade: spawn-herdr-relay.v1`; `mode` defaults to `observe`, and `scope=spawn_managed_only` + `mode=interactive` fails closed with `403 forbidden_interactive_scope`), preparing `AttachReady` before `101` and relaying channel-1 `herdr-core` wire frames (`WIRE_DATA`, `WIRE_CREDIT`, `WIRE_CLOSE`, `WIRE_RESIZE`) to `spawn-serve`.
 
+### 3.8.1 结构化回合与 MCP
+
+节点通过 `spec.versions["structured-driver"]="1"` 宣告支持。签发带任务、工作区和初始提示的 Agent grant 时，按实际持有者添加 `inputs.structured_driver=true`、`inputs.session_id` 和 `inputs.driver_kind`（Claude 用 `claude_stream`，Codex 用 `codex_appserver`，agy 用 `acp`）。旧节点的 grant 不变。在线 inventory 的终端条目可带 `structured_driver` 和 `driver_kind`，缺省为 false 与无值。网关核对标签中的 spawn_job_id、spawn_job_epoch 后接管指令。
+
+旧 PTY JSON 使用 `kind`。新增帧使用 `type`，以下各帧都含 `session_id`，同一 WebSocket 的单帧上限仍为 256 KiB。
+
+| 方向 | type | 其余字段 |
+| --- | --- | --- |
+| 控制面 → 节点 | `turn.steer` | `turn_id, msg_id, text` |
+| 控制面 → 节点 | `turn.followup` | `msg_id, text` |
+| 控制面 → 节点 | `turn.interrupt` | `turn_id, reason`，回执的 `msg_id` 等于 `turn_id` |
+| 控制面 → 节点 | `mcp.response` | `call_id, ok, result, error`，成功时 error 为 null，失败时 result 为 null |
+| 节点 → 控制面 | `turn.ack` | `msg_id, disposition, reason`，disposition 限 `steered / queued / interrupted / rejected` |
+| 节点 → 控制面 | `turn.item` | `turn_id, seq, ts_ms, item`，seq 从 1 开始，item 含 kind，可带 text、tool_name、call_id、payload |
+| 节点 → 控制面 | `mcp.request` | `call_id, tool, arguments`，工具参数见 [控制面契约](api.md) |
+
+`item.kind` 仅接受 `assistant_delta / assistant_message / tool_call / tool_result / reasoning / blocked / completed / failed`。网关按连接、会话和消息关联 ACK，拒收或超时不会重投 PTY。人工 attach 的二进制帧保持原样。
+
 ### 3.9 Remote `JobKind::Agent` contract (AR-5B / AR-5C)
 
 - **Capability gate (`spawn_core::node_proto::agent::eligible` & SQL `spawn_node_place`)**: requires `versions["spawn-hc"]` (`94e5bc16+`), `versions["agent-runtime"] = "2"`, `capacities_total["agent_<engine>"] > 0`, and either `sandbox:namespace` + `versions["agent-jail"]` (unattended Linux) or explicit `attended_on = <node>` (sandboxless host). Nodes remain strictly DB-blind (`AGENT_GRANT_ENV` forbids DB/API secrets; each node uses its own engine OAuth).

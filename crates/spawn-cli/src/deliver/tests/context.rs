@@ -22,8 +22,8 @@ use super::super::before_send::prepare;
 use super::super::binding::{opened, revival_header};
 use super::super::context_files::{PIN_GRACE, materialize, referenced, sweep_pins, write_held};
 use super::super::context_pack::{
-    CONTRACT, ContextPack, FEATURE_SLICE, MANIFEST, MEMORY, MEMORY_PACKET_BYTES, MEMORY_RECORD_CAP,
-    PACK_VERSION, Record, ResidentMemory, feature_slice, pack_cap, record_entry, unpack, ustar,
+    CONTRACT, ContextPack, FEATURE_SLICE, MANIFEST, MEMORY, MEMORY_TOKENS, PACK_VERSION, Record,
+    ResidentMemory, feature_slice, pack_cap, record_entry, unpack, ustar,
 };
 use super::super::mounts::{Mount, Mounts};
 use super::super::prompts::{
@@ -366,16 +366,21 @@ fn context_pack_ustar_and_tar_compat_contract() {
     let pack = ContextPack::contracted(701, &h, &cas, None).unwrap();
 
     // 2. Deterministic ustar archive, tar compatibility, member name validation
-    let mem = ResidentMemory::fold("agent_resident_r", &[packet(11), packet(12)])
-        .unwrap()
-        .unwrap();
+    let mem = ResidentMemory::fold(
+        "agent_resident_r",
+        "session_r",
+        &[packet(11), packet(12)],
+        MEMORY_TOKENS,
+    )
+    .unwrap()
+    .unwrap();
     let with_mem = pack.clone().with_memory(Some(mem.clone()));
     let arch = with_mem.archive().unwrap();
     assert_eq!(arch, with_mem.clone().archive().unwrap());
     assert!(
         arch.len().is_multiple_of(512)
             && unpack(&arch).unwrap() == with_mem.entries()
-            && with_mem.entries()[MEMORY] == mem.memory.bytes
+            && with_mem.entries()[MEMORY] == mem.bytes
     );
     assert!(
         !ContextPack::default()
@@ -432,37 +437,36 @@ fn context_pack_memory_feature_slice_and_bounds_contract() {
     let h = stored(&cas, 701, "pack-b");
     let pack = ContextPack::contracted(701, &h, &cas, None).unwrap();
 
-    // 3. ResidentMemory caps (count + bytes + forged digest refusal)
-    assert_eq!(ResidentMemory::fold("agent_r", &[]).unwrap(), None);
-    let twelve: Vec<_> = (1..=12).map(packet).collect();
-    let folded = ResidentMemory::fold("agent_r", &twelve).unwrap().unwrap();
-    assert_eq!(folded.packets.len(), MEMORY_RECORD_CAP);
-    assert_eq!(
-        ResidentMemory::decode(&folded.memory.bytes)
-            .unwrap()
-            .handoffs
-            .iter()
-            .map(|h| h.task)
-            .collect::<Vec<_>>(),
-        (1..=8).collect::<Vec<_>>()
-    );
-    let heavy: Vec<_> = (1..=6)
-        .map(|t| {
-            let (_, mut p) = packet(t);
-            p.touched = (0..1300)
-                .map(|n| {
-                    RepoPath::new(format!("crates/module/group/t_{t}/file_{n:05}.rs")).unwrap()
-                })
-                .collect();
-            (p.digest().unwrap(), p)
-        })
+    let fold = |sealed: &[_], budget| ResidentMemory::fold("agent_r", "session_r", sealed, budget);
+    assert_eq!(fold(&[], MEMORY_TOKENS).unwrap(), None);
+    let sealed = [packet(12), packet(11)];
+    let full = fold(&sealed, MEMORY_TOKENS).unwrap().unwrap();
+    let delta = ResidentMemory::decode(&full.bytes).unwrap();
+    assert_eq!(delta.task, 12);
+    assert_eq!(delta.thread_ref.session_id, "session_r");
+    assert_eq!(delta.thread_ref.cursor, 0);
+    assert_eq!(delta.blockers, sealed[0].1.open);
+    assert_eq!(delta.changed_files.len(), sealed[0].1.touched.len());
+    assert_eq!(fold(&sealed, full.bytes.len()).unwrap(), Some(full.clone()));
+    let cut = fold(&sealed, full.bytes.len() - 1).unwrap().unwrap();
+    let clipped = ResidentMemory::decode(&cut.bytes).unwrap();
+    assert!(clipped.truncated && cut.bytes.len() < full.bytes.len());
+    assert_eq!(clipped.changed_files.len() + 1, delta.changed_files.len());
+    assert_eq!(clipped.thread_ref, delta.thread_ref);
+    assert!(fold(&sealed, 1).is_err());
+    assert!(fold(&[(Sha256::of(b"forged"), packet(99).1)], MEMORY_TOKENS).is_err());
+    let (_, mut heavy) = packet(1);
+    heavy.summary = Text::new("测\"\n".repeat(300)).unwrap();
+    heavy.touched = (0..1300)
+        .map(|i| RepoPath::new(format!("crates/path/file_{i}.rs")).unwrap())
         .collect();
-    let cut = ResidentMemory::fold("agent_r", &heavy).unwrap().unwrap();
-    assert!(
-        cut.packets.len() < heavy.len()
-            && cut.packets.iter().map(|p| p.bytes.len()).sum::<usize>() <= MEMORY_PACKET_BYTES
-    );
-    assert!(ResidentMemory::fold("agent_r", &[(Sha256::of(b"forged"), packet(99).1)]).is_err());
+    let cut = fold(&[(heavy.digest().unwrap(), heavy)], 512)
+        .unwrap()
+        .unwrap();
+    assert!(cut.bytes.len() <= 512);
+    let clipped = ResidentMemory::decode(&cut.bytes).unwrap();
+    assert!(clipped.truncated && !clipped.summary.is_empty() && clipped.changed_files.is_empty());
+    assert_eq!(clipped.thread_ref, delta.thread_ref);
 
     // 4. Feature-map slice filtering + exact byte caps + optional slice drop when tight
     let reg = serde_json::json!({

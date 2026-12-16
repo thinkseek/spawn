@@ -487,6 +487,7 @@ begin
         return query select v_id;
         return;
     end if;
+    if spawn_runtime_routed(p_session) then perform pg_notify('spawn_runtime',p_session); end if;
     perform spawn_append_trusted(p_agent, p_session, null, 'gateway', 'cmd_' || v_id || ':accepted',
         jsonb_build_object('name', 'command.accepted', 'detail', jsonb_build_object('command_id', v_id)));
     return query select v_id;
@@ -571,7 +572,7 @@ begin
     with candidate as (
         select c.id
         from spawn_commands c
-        where c.state not in ('finished', 'failed', 'cancelled')
+        where not spawn_runtime_routed(c.session_id) and c.state not in ('finished', 'failed', 'cancelled')
           and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms()) and not exists (
               select 1 from spawn_commands o
               where o.session_id = c.session_id and o.state not in ('finished', 'failed', 'cancelled') and o.id < c.id
@@ -810,7 +811,7 @@ begin
     with candidate as (
         select c.id
         from spawn_commands c
-        where c.state not in ('finished', 'failed', 'cancelled') and c.shard_total = p_shard_total
+        where not spawn_runtime_routed(c.session_id) and c.state not in ('finished', 'failed', 'cancelled') and c.shard_total = p_shard_total
           and c.shard_index = p_shard_index and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms())
           and not exists (
               select 1 from spawn_commands o
@@ -1278,6 +1279,9 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     select s.agent_id into v_agent from spawn_agent_sessions s where s.session_id = p_session;
+    if v_agent is null and spawn_runtime_routed(p_session) then
+        select a.agent_id into v_agent from agent_status a where a.session_id=p_session and a.live;
+    end if;
     if v_agent is null then
         return null;
     end if;
@@ -1326,6 +1330,9 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     select s.agent_id into v_agent from spawn_agent_sessions s where s.session_id = p_session;
+    if v_agent is null and spawn_runtime_routed(p_session) then
+        select a.agent_id into v_agent from agent_status a where a.session_id=p_session and a.live;
+    end if;
     if v_agent is null then
         return null;
     end if;
@@ -7547,6 +7554,37 @@ create table if not exists spawn_remote_jobs (
     check (state not in ('leased', 'result_pending')
            or (node_id is not null and lease_expires_ms is not null))) with (fillfactor = 70);
 
+-- Only a currently leased agent can bind a structured session. The job keeps
+-- its workspace lease while the inference slot is parked.
+alter table spawn_remote_jobs add column if not exists runtime_phase text
+    check (runtime_phase in ('starting','active','blocked','waiting','done'));
+alter table spawn_remote_jobs add column if not exists runtime_turn text;
+alter table spawn_remote_jobs add column if not exists runtime_detail text;
+create index if not exists spawn_structured_leases on spawn_remote_jobs(task_id)
+    where state = 'leased' and runtime_phase is not null;
+
+create table if not exists spawn_session_turn_items (
+    id bigint generated always as identity primary key,
+    session_id text not null, turn_id text not null, seq bigint not null check (seq > 0),
+    ts_ms bigint not null, item jsonb not null check (jsonb_typeof(item) = 'object'),
+    unique(session_id,turn_id,seq));
+create index if not exists spawn_turn_page on spawn_session_turn_items(session_id,id);
+
+-- A delegation is also the direct parent/child read grant and a one-shot subscription.
+create table if not exists spawn_notification_mailbox (
+    -- A refold replaces the task projection within one transaction.
+    parent_task bigint not null references mission_tasks(id) deferrable initially deferred,
+    call_id text not null, child_task bigint unique not null references mission_tasks(id) deferrable initially deferred,
+    state text not null default 'subscribed' check (state in ('subscribed','waiting','notified')),
+    primary key(parent_task,call_id));
+revoke all on spawn_session_turn_items, spawn_notification_mailbox from public;
+
+create or replace function spawn_runtime_routed(p_session text) returns boolean language sql stable as $$
+    select exists (select from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
+        where j.state='leased' and j.runtime_phase <> 'starting' and t.session_id=p_session)
+$$;
+revoke execute on function spawn_runtime_routed(text) from public;
+
 -- One rule for admission, diagnostics, the board and reconciliation.
 create or replace view spawn_remote_queue as
 select j.job_id, case
@@ -7570,7 +7608,7 @@ select j.job_id, coalesce(nullif(t.session_id, ''), nullif(j.spec ->> 'session_i
            'node_id', j.node_id, 'boot_id', j.boot_id, 'lease_epoch', j.lease_epoch),
            'vouched_at_ms', n.last_beat_ms, 'expires_at_ms',
            case when n.status = 'active' and not n.lost_recorded and n.boot_id = j.boot_id
-                then j.lease_expires_ms else 0 end) as vouch
+                then j.lease_expires_ms else 0 end) as vouch, j.runtime_phase, j.runtime_detail
 from spawn_remote_jobs j
 left join mission_tasks t on t.id = j.task_id
 left join spawn_node_state n on n.node_id = j.node_id
@@ -7585,7 +7623,7 @@ with leases as (
     select coalesce(p.session_id, r.session_id) as session_id, coalesce(p.agent_id, r.agent_id) as agent_id,
            p.observation, p.observation_seq, p.last_session_seq, p.last_event_at_ms,
            x.execution_id, x.engine, x.started_at_ms, x.ended_at_ms, x.exit_reported, x.launch,
-           r.job_id, r.leased_at_ms, r.engine as remote_engine, r.vouch, r.node,
+           r.job_id, r.leased_at_ms, r.runtime_phase, r.runtime_detail, r.engine as remote_engine, r.vouch, r.node,
            r.job_id is not null and (x.execution_id is null or x.ended_at_ms is not null
                or r.leased_at_ms > x.started_at_ms) as remote
       from spawn_session_state p full join leases r using (session_id, agent_id)
@@ -7595,8 +7633,10 @@ with leases as (
      where (not starts_with(p.session_id, 'session_term_') or x.execution_id is not null or r.job_id is not null)
        and (p.session_id is not null or not exists (
            select 1 from spawn_session_state s where s.session_id = r.session_id))), execution as (
-    select c.session_id, c.agent_id, case when c.remote then 'WORKING' else c.observation ->> 'state' end as state,
-           case when not c.remote then c.observation ->> 'reason' end as reason,
+    select c.session_id, c.agent_id, case when c.remote then case c.runtime_phase
+               when 'blocked' then 'BLOCKED' when 'waiting' then 'WAITING' when 'done' then 'COMPLETED' else 'WORKING' end
+               else c.observation ->> 'state' end as state,
+           case when c.remote then c.runtime_detail else c.observation ->> 'reason' end as reason,
            case when not c.remote then c.observation_seq end as observation_seq, c.last_session_seq,
            case when c.remote then greatest(c.last_event_at_ms, (c.vouch ->> 'vouched_at_ms')::bigint, c.leased_at_ms)
                 else c.last_event_at_ms end as last_event_at_ms,
@@ -8412,6 +8452,8 @@ declare
     c_offer_ttl_ms constant bigint := 180000;
     -- Issue #467: the per-node unacknowledged-offer COOLDOWN is deliberately longer than the 180 s reservation TTL (15 min).
     c_offer_cooldown_ms constant bigint := 900000;
+    v_session text;
+    v_driver text;
     v_grants jsonb := '[]'::jsonb;
     v_granted integer := 0;
     v_need_sync jsonb := '{}'::jsonb;
@@ -8572,13 +8614,29 @@ begin
             end if;
             select coalesce(jsonb_object_agg(a.key, a.value::bigint - coalesce((v_cost ->> a.key)::bigint, 0)), '{}'::jsonb)
               into v_avail from jsonb_each_text(v_avail) a;
+            -- Negotiate on the actual holder, including after re-placement. Keep the queued spec portable.
+            v_driver := null;
+            if v_job.kind='agent' and v_n.spec #>> '{versions,structured-driver}'='1'
+                and jsonb_typeof(v_job.spec #> '{inputs,workspace}')='object'
+                and coalesce(v_job.spec #>> '{inputs,initial_prompt}','')<>'' then
+                select session_id into v_session from mission_tasks where id=v_job.task_id and state='delivered';
+                if v_session is not null then
+                    v_driver := case v_job.spec #>> '{inputs,engine}' when 'claude' then 'claude_stream'
+                        when 'codex' then 'codex_appserver' when 'agy' then 'acp' end;
+                end if;
+            end if;
             update spawn_remote_jobs j set state = 'leased', node_id = p_node_id, boot_id = p_boot_id,
+                   runtime_phase=case when v_driver is not null then 'starting' end, runtime_turn=null, runtime_detail=null,
                    holders = case when p_node_id = any(j.holders) then j.holders
                                   else array_append(j.holders, p_node_id) end,
                    lease_epoch = j.lease_epoch + 1, lease_expires_ms = v_now + v_ttl_ms,
                    leased_at_ms = v_now, grant_seq = p_seq, attempts = j.attempts + 1, grace_until_ms = null
              where j.job_id = v_job.job_id
             returning j.* into v_job;
+            if v_driver is not null then
+                v_job.spec := jsonb_set(v_job.spec,'{inputs}',(v_job.spec->'inputs') ||
+                    jsonb_build_object('structured_driver',true,'driver_kind',v_driver,'session_id',v_session));
+            end if;
             v_granted := v_granted + 1;
             -- The grant carries the chosen cost: the node routes by its key (`tmpfs_mb` L0, `scratch_mb` L1).
             v_grants := v_grants || jsonb_build_object(
@@ -10607,7 +10665,184 @@ begin
         'recovery_plan', coalesce(v_spec -> 'recovery_plan', 'null'::jsonb));
 end $$;
 
--- The gateway's login (`spawn-node-gateway`).
+-- Wake through the existing idempotent command ledger. The row lock closes
+-- completion-before-wait and concurrent report/task-transition races.
+create or replace function spawn_notify_child(p_child bigint, p_outcome text) returns void language plpgsql as $$
+declare
+    parent mission_tasks;
+begin
+    perform spawn_lock_migrate_shared();
+    update spawn_notification_mailbox set state='notified' where child_task=p_child and state <> 'notified'
+        returning parent_task into parent.id;
+    if not found then return; end if;
+    -- A different child finishing must not resume a targeted wait.
+    if exists (select from spawn_notification_mailbox where parent_task=parent.id and state='waiting') then return; end if;
+    select * into parent from mission_tasks where id=parent.id and state='delivered';
+    if not found then return; end if;
+    perform spawn_submit('runtime','child_' || p_child, parent.agent_id, parent.session_id,
+        jsonb_build_object('type','input','text',jsonb_build_object('task_id',p_child,'status',p_outcome)::text,
+            'tags',jsonb_build_array('followup')));
+end $$;
+
+create or replace function spawn_child_finished() returns trigger language plpgsql as $$
+begin
+    perform spawn_notify_child(new.id,new.state);
+    return new;
+end $$;
+drop trigger if exists spawn_child_finished on mission_tasks;
+create trigger spawn_child_finished after update of state on mission_tasks for each row
+    when (new.state in ('reported','accepted','cancelled','landed') and old.state <> new.state)
+    execute function spawn_child_finished();
+
+-- The authenticated bridge supplies node and boot, never the tool arguments.
+create or replace function spawn_node_gw_runtime(p_node text,p_boot text,p_frame jsonb)
+returns jsonb language plpgsql security definer as $$
+declare
+    op text := p_frame->>'type';
+    sid text := p_frame->>'session_id';
+    args jsonb := p_frame->'arguments';
+    tool text := p_frame->>'tool';
+    job spawn_remote_jobs;
+    task mission_tasks;
+    cmd spawn_commands;
+    child bigint;
+    target text;
+    outcome text;
+    detail text;
+    result jsonb;
+    page jsonb := '[]';
+    cur bigint;
+    entry record;
+    size integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    perform 1 from spawn_node_state where node_id=p_node and boot_id=p_boot and status='active' and not lost_recorded for share;
+    if not found then raise exception 'stale runtime node'; end if;
+    select j.* into job from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
+        where j.kind='agent' and j.node_id=p_node and j.boot_id=p_boot and j.state='leased'
+          and j.lease_expires_ms > spawn_now_ms() and t.state='delivered'
+          and case when op='bind' then j.job_id=p_frame->>'job_id'
+               and j.runtime_phase is not null and j.lease_epoch::text=p_frame->>'epoch'
+              else t.session_id=sid and j.runtime_phase <> 'starting' end
+        for update of j;
+    if not found then raise exception 'unbound runtime session'; end if;
+    select * into strict task from mission_tasks where id=job.task_id;
+    if op='bind' then
+        if job.runtime_phase='starting' then
+            update spawn_remote_jobs set runtime_phase='active' where job_id=job.job_id;
+        end if;
+        return jsonb_build_object('session_id',task.session_id,'turn_id',job.runtime_turn,'phase',job.runtime_phase);
+    elsif op='resume' then
+        update spawn_remote_jobs set runtime_phase='active', runtime_detail=null
+            where job_id=job.job_id and runtime_phase in ('waiting','blocked');
+        return '{}'::jsonb;
+    elsif op='claim' then
+        select * into cmd from spawn_commands where session_id=sid and state='pending'
+            order by id limit 1 for update;
+        if not found then return '{}'::jsonb; end if;
+        if cmd.lease_until_ms > spawn_now_ms() then
+            return jsonb_build_object('retry_ms',greatest(1,cmd.lease_until_ms-spawn_now_ms()));
+        end if;
+        update spawn_commands set lease_worker='runtime:'||job.job_id, lease_attempt=lease_attempt+1,
+            lease_until_ms=spawn_now_ms()+15000 where id=cmd.id;
+        return jsonb_build_object('id',cmd.id,'attempt',cmd.lease_attempt+1,'action',cmd.action,'turn_id',job.runtime_turn);
+    elsif op='finish' then
+        select * into strict cmd from spawn_commands where id=(p_frame->>'id')::bigint and session_id=sid
+            and lease_worker='runtime:'||job.job_id and lease_attempt=(p_frame->>'attempt')::integer;
+        outcome := spawn_finish(cmd.id,cmd.lease_attempt,p_frame->>'error' is null,p_frame->>'error');
+        if outcome='done' and p_frame->>'error' is null and cmd.action->>'type'='input' then
+            update spawn_remote_jobs set runtime_phase='active',runtime_detail=null where job_id=job.job_id
+                and runtime_phase in ('waiting','blocked');
+        end if;
+        if exists (select from spawn_commands where session_id=sid and state='pending') then
+            perform pg_notify('spawn_runtime',sid);
+        end if;
+        return to_jsonb(outcome);
+    elsif op='turn.item' then
+        insert into spawn_session_turn_items(session_id,turn_id,seq,ts_ms,item)
+            values(sid,p_frame->>'turn_id',(p_frame->>'seq')::bigint,(p_frame->>'ts_ms')::bigint,p_frame->'item')
+            on conflict(session_id,turn_id,seq) do nothing;
+        if found then
+            outcome := p_frame#>>'{item,kind}';
+            update spawn_remote_jobs set runtime_turn=case when outcome not in ('completed','failed','blocked')
+                    and runtime_phase='active' then p_frame->>'turn_id' end,
+                runtime_phase=case when outcome='blocked' and runtime_turn=p_frame->>'turn_id' then 'blocked' else runtime_phase end,
+                runtime_detail=case when outcome='blocked' and runtime_turn=p_frame->>'turn_id' then p_frame#>>'{item,text}' else runtime_detail end
+                where job_id=job.job_id and (runtime_turn is distinct from p_frame->>'turn_id'
+                    or outcome in ('completed','failed','blocked'));
+            if outcome='failed' then perform spawn_notify_child(task.id,outcome); end if;
+        end if;
+        return '{}'::jsonb;
+    elsif op is distinct from 'mcp.request' then raise exception 'invalid runtime frame';
+    end if;
+    if tool='spawn_report' then
+        outcome := args->>'status';
+        detail := case when outcome='blocked' then args->>'question' else args->>'summary' end;
+        if outcome is null or outcome not in ('progress','blocked','done')
+           or (outcome='blocked' and (jsonb_typeof(args->'question') is distinct from 'string' or btrim(detail)='')) then raise exception 'invalid report'; end if;
+        update spawn_remote_jobs set runtime_phase=case when outcome='progress' then 'active' else outcome end,
+            runtime_detail=left(detail,2048),runtime_turn=case when outcome='progress' then runtime_turn end
+            where job_id=job.job_id;
+        if outcome='done' then perform spawn_notify_child(task.id,outcome); end if;
+        return jsonb_build_object('status',outcome,'released',outcome='blocked');
+    elsif tool='spawn_delegate_task' then
+        select child_task into child from spawn_notification_mailbox where parent_task=task.id and call_id=p_frame->>'call_id';
+        if child is null then
+            detail := args->>'task';
+            if jsonb_typeof(args->'task') is distinct from 'string' or btrim(detail)='' or octet_length(detail)>4096 or job.attended_on is not null
+               or exists(select from spawn_notification_mailbox where child_task=task.id)
+               or (select count(*) from spawn_notification_mailbox where parent_task=task.id)>=8 then
+                raise exception 'delegation outside task boundary'; end if;
+            perform pg_advisory_xact_lock(1399957402,spawn_mission_lock_key(task.mission_id));
+            if not exists(select from mission_missions where id=task.mission_id and state in ('open','active')
+                and halted is null and pause_event is null and sources->>0 is not null) then
+                raise exception 'mission unavailable'; end if;
+            if exists(select from mission_tasks where mission_id=task.mission_id and btrim(brief)=btrim(detail)
+                and state in ('assigned','delivered','reported','revise','landing')) then raise exception 'duplicate brief'; end if;
+            child := nextval(pg_get_serial_sequence('mission_tasks','id'));
+            perform spawn_control_record(jsonb_build_object('type','task.assigned','id',child,
+                'mission_id',task.mission_id,'kind','ephemeral','agent_id','agent_worker_child_'||child,
+                'session_id','session_worker_child_'||child,'brief',detail,'model',task.model,
+                'engine',job.spec#>>'{inputs,engine}','placement','remote','created_by','spawn_supervisor'));
+            insert into spawn_notification_mailbox(parent_task,call_id,child_task) values(task.id,p_frame->>'call_id',child);
+        end if;
+        return jsonb_build_object('task_id',child,'session_id','session_worker_child_'||child);
+    elsif tool='spawn_wait' then
+        child := (args->>'task_id')::bigint;
+        update spawn_notification_mailbox set state='subscribed' where parent_task=task.id and state='waiting' and child_task<>child;
+        update spawn_notification_mailbox set state=case when state='notified' then state else 'waiting' end
+            where parent_task=task.id and child_task=child returning state into outcome;
+        if not found then raise exception 'not a child'; end if;
+        if outcome='waiting' then
+            update spawn_remote_jobs set runtime_phase='waiting',runtime_turn=null,runtime_detail='task '||child
+                where job_id=job.job_id;
+        end if;
+        return jsonb_build_object('status',outcome,'released',outcome='waiting','task_id',child);
+    elsif tool='spawn_read_thread' then
+        target := coalesce(args->>'session_id',sid);
+        if target<>sid and not exists (
+            select from spawn_notification_mailbox m join mission_tasks t on
+                (m.parent_task=task.id and t.id=m.child_task or m.child_task=task.id and t.id=m.parent_task)
+                 where t.session_id=target) then raise exception 'unrelated thread'; end if;
+        cur := coalesce((args->>'cursor')::bigint,0);
+        for entry in select id,turn_id,seq,ts_ms,item from spawn_session_turn_items
+            where session_id=target and id>cur and id<=coalesce((args->>'through')::bigint,9223372036854775807)
+            order by id limit greatest(1,least(coalesce((args->>'limit')::int,32),100))
+        loop
+            result := to_jsonb(entry);
+            if octet_length(result::text)>240000 then
+                result := jsonb_set(result,'{item}',jsonb_build_object('kind',entry.item->>'kind','truncated',true));
+            end if;
+            size := size + octet_length(result::text);
+            exit when size > 240000;
+            page := page || result;
+            cur := entry.id;
+        end loop;
+        return jsonb_build_object('session_id',target,'items',page,'next_cursor',cur);
+    end if;
+    raise exception 'unknown tool';
+end $$;
+
 do $$
 declare
     v_role text := spawn_login_role('spawn_node_gateway');
@@ -10627,9 +10862,9 @@ begin
         execute format('grant connect on database %I to %I', current_database(), v_role);
     end if;
     execute format('grant usage on schema %I to %I', current_schema(), v_role);
-    foreach v_function in array array[ 'spawn_node_event(text, text, jsonb, text)', 'spawn_node_events(jsonb)',
+    foreach v_function in array array[ 'spawn_notify_child(bigint,text)', 'spawn_child_finished()', 'spawn_node_event(text, text, jsonb, text)', 'spawn_node_events(jsonb)',
         'spawn_node_fence(text, text, text[], text[], text[], text, boolean)', 'spawn_node_strand_attended(text)',
-        'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)', 'spawn_node_gw_beat(text, text, bigint, jsonb)',
+        'spawn_node_gw_runtime(text, text, jsonb)', 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)', 'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)', 'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)', 'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
@@ -10653,7 +10888,7 @@ begin
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;
-    foreach v_function in array array[ 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
+    foreach v_function in array array[ 'spawn_node_gw_runtime(text, text, jsonb)', 'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
         'spawn_node_gw_beat(text, text, bigint, jsonb)', 'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)', 'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)', 'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',

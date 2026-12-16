@@ -98,7 +98,8 @@ pub(crate) fn safe_key(text: &str) -> String {
     }
 }
 
-pub(crate) fn redact_strings(value: &mut Value) {
+/// Apply credential redaction to every string value in a JSON payload.
+pub fn redact_strings(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact(text),
         Value::Array(items) => items.iter_mut().for_each(redact_strings),

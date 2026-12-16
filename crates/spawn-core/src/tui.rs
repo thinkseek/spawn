@@ -736,6 +736,12 @@ pub enum TerminalLiveState {
 /// Global terminal record discovered directly from `herdr-core` without label filtering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredTerminal {
+    /// Node supports structured turn control for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_driver: bool,
+    /// Structured backend selected on the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_kind: Option<String>,
     /// Terminal address on the core (`"t1"`) or remote core (`"n252/t1"`).
     pub address: String,
     /// Peer machine name when `address` carried a `machine/` prefix.

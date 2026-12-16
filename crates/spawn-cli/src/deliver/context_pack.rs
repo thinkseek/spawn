@@ -6,8 +6,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use spawn_core::coord::{
-    Canonical, ContextBundle, FileLockLease, HandoffPacket, Invariant, Outcome, RECORD_CAP,
-    RepoPath, Sha256, Text,
+    Blocker, Canonical, ContextBundle, FileLockLease, HandoffPacket, Invariant, Outcome,
+    RECORD_CAP, RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
 use spawn_core::node_proto::grant::CONTEXT_PACK_MAX_BYTES;
@@ -16,8 +16,7 @@ use spawn_postgres::{ContextRecord, HeldContract, PostgresStore};
 use super::reports::{context_store, referenced};
 use crate::coord_store::cas::ContextCas;
 
-pub(crate) const MEMORY_RECORD_CAP: usize = 8;
-pub(crate) const MEMORY_PACKET_BYTES: usize = 256 * 1024;
+pub(crate) const MEMORY_TOKENS: usize = 4096;
 pub(crate) const PACK_VERSION: u32 = 1;
 pub(crate) const MANIFEST: &str = "manifest.json";
 pub(crate) const CONTRACT: &str = "contract.json";
@@ -106,73 +105,106 @@ impl Record {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Remembered {
-    pub(crate) task: i64,
-    pub(crate) handoff: Sha256,
-    pub(crate) commit: CommitId,
-    pub(crate) outcome: Outcome,
-    pub(crate) summary: Text<2048>,
+pub(crate) struct ThreadRef {
+    pub(crate) session_id: String,
+    pub(crate) cursor: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResidentMemory {
-    pub(crate) agent: Text<200>,
-    pub(crate) handoffs: Vec<Remembered>,
+    agent: Text<200>,
+    pub(crate) thread_ref: ThreadRef,
+    pub(crate) task: i64,
+    handoff: Sha256,
+    commit: CommitId,
+    pub(crate) summary: String,
+    pub(crate) blockers: Vec<Blocker>,
+    pub(crate) changed_files: Vec<RepoPath>,
+    pub(crate) truncated: bool,
 }
 
 impl Canonical for ResidentMemory {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Folded {
-    pub(crate) memory: Record,
-    pub(crate) packets: Vec<Record>,
-}
-
 impl ResidentMemory {
+    // One token per encoded UTF-8 byte is a conservative upper bound for
+    // byte-level BPE, including JSON escapes, separators and the magic line.
     pub(crate) fn fold(
         agent: &str,
+        session: &str,
         sealed: &[(Sha256, HandoffPacket)],
-    ) -> Result<Option<Folded>, String> {
-        let (mut handoffs, mut packets, mut carried) = (Vec::new(), Vec::new(), 0usize);
-        for (digest, packet) in sealed.iter().take(MEMORY_RECORD_CAP) {
-            let bytes = packet.encode().map_err(|e| e.to_string())?;
-            if Sha256::of(&bytes) != *digest {
-                return Err(format!(
-                    "task {}'s handoff {digest} rebuilds as {}",
-                    packet.task,
-                    Sha256::of(&bytes)
-                ));
+        budget: usize,
+    ) -> Result<Option<Record>, String> {
+        let Some((digest, packet)) = sealed.first() else {
+            return Ok(None);
+        };
+        if packet.digest().map_err(|e| e.to_string())? != *digest {
+            return Err(format!(
+                "task {} has an invalid handoff digest",
+                packet.task
+            ));
+        }
+        let mut delta = Self {
+            agent: Text::new(agent).map_err(|e| e.to_string())?,
+            thread_ref: ThreadRef {
+                session_id: session.into(),
+                cursor: 0,
+            },
+            task: packet.task,
+            handoff: *digest,
+            commit: packet.commit.clone(),
+            summary: String::new(),
+            blockers: vec![],
+            changed_files: vec![],
+            truncated: false,
+        };
+        let base = delta.encode().map_err(|e| e.to_string())?.len();
+        let mut remaining = budget
+            .min(RECORD_CAP)
+            .checked_sub(base)
+            .ok_or("token budget cannot hold thread_ref")?;
+        let mut blockers = packet.open.clone();
+        if let Outcome::Blocked { on } = &packet.outcome {
+            for blocker in on.iter() {
+                if !blockers.contains(blocker) {
+                    blockers.push(blocker.clone());
+                }
             }
-            if carried + bytes.len() > MEMORY_PACKET_BYTES {
+        }
+        delta.truncated = !fit_prefix(&mut delta.blockers, &blockers, &mut remaining);
+        for ch in packet.summary.as_str().chars() {
+            let cost = match ch {
+                '"' | '\\' | '\n' | '\t' => 2,
+                _ => ch.len_utf8(),
+            };
+            if cost > remaining {
+                delta.truncated = true;
                 break;
             }
-            carried += bytes.len();
-            handoffs.push(Remembered {
-                task: packet.task,
-                handoff: *digest,
-                commit: packet.commit.clone(),
-                outcome: packet.outcome.clone(),
-                summary: packet.summary.clone(),
-            });
-            packets.push(Record {
-                digest: *digest,
-                bytes,
-            });
+            remaining -= cost;
+            delta.summary.push(ch);
         }
-        if handoffs.is_empty() {
-            return Ok(None);
-        }
-        let memory = Self {
-            agent: Text::new(agent).map_err(|e| format!("agent {agent}: {e}"))?,
-            handoffs,
-        };
-        let bytes = memory.encode().map_err(|e| e.to_string())?;
-        Ok(Some(Folded {
-            memory: Record::of(bytes),
-            packets,
-        }))
+        delta.truncated |= !fit_prefix(&mut delta.changed_files, &packet.touched, &mut remaining);
+        let bytes = delta.encode().map_err(|e| e.to_string())?;
+        Ok(Some(Record::of(bytes)))
     }
+}
+
+fn fit_prefix<'a, T: Serialize + Clone + 'a>(
+    out: &mut Vec<T>,
+    items: impl IntoIterator<Item = &'a T>,
+    remaining: &mut usize,
+) -> bool {
+    for item in items {
+        let bytes = serde_json::to_vec(item).expect("canonical record").len()
+            + usize::from(!out.is_empty());
+        if bytes > *remaining {
+            return false;
+        }
+        *remaining -= bytes;
+        out.push(item.clone());
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -265,13 +297,8 @@ impl ContextPack {
         })
     }
 
-    pub(crate) fn with_memory(mut self, folded: Option<Folded>) -> Self {
-        if let Some(Folded { memory, packets }) = folded {
-            for p in packets {
-                self.records.insert(p.digest, p.bytes);
-            }
-            self.memory = Some(memory);
-        }
+    pub(crate) fn with_memory(mut self, memory: Option<Record>) -> Self {
+        self.memory = memory;
         self
     }
 
@@ -624,14 +651,15 @@ pub(crate) fn remote_context(
     store: &PostgresStore,
     root: &Path,
     agent: &str,
+    session: &str,
     task: i64,
     held: Option<&HeldContract>,
 ) -> Result<RemoteContext, String> {
     let sealed = store
-        .agent_sealed_handoffs(agent, MEMORY_RECORD_CAP)
+        .agent_sealed_handoffs(agent, 1)
         .map_err(|e| format!("agent {agent}'s sealed handoffs: {e}"))?;
     let memory_seq = sealed.latest_seq;
-    let folded = ResidentMemory::fold(agent, &sealed.records)?;
+    let folded = ResidentMemory::fold(agent, session, &sealed.records, MEMORY_TOKENS)?;
     if held.is_none() && folded.is_none() {
         return Ok(RemoteContext {
             pack: None,

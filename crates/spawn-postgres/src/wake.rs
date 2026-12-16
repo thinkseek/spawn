@@ -86,7 +86,7 @@ pub(crate) const LOOP_WATERMARKS: &str = concat!(
     " dispatch on true"
 );
 
-pub(crate) const NEXT_LEASE: &str = "select min(coalesce(c.lease_until_ms, 0)) from spawn_commands c where c.state not in ('finished', 'failed', 'cancelled')";
+pub(crate) const NEXT_LEASE: &str = "select min(coalesce(c.lease_until_ms, 0)) from spawn_commands c where c.state not in ('finished', 'failed', 'cancelled') and not spawn_runtime_routed(c.session_id)";
 
 /// Cache key for the integrator.
 #[derive(Debug, PartialEq, Eq)]
@@ -219,6 +219,11 @@ impl PostgresStore {
         self.listen_channels(&[CHANNEL, COST_CHANNEL])
     }
 
+    /// Listen before binding sessions so a concurrent submission cannot be missed.
+    pub fn listen_runtime(&self) -> Result<Listener, StoreError> {
+        self.listen_channels(&["spawn_runtime"])
+    }
+
     /// Open a dedicated connection listening on a caller-chosen channel (tests).
     #[cfg(any(test, feature = "testing"))]
     pub fn listen_on(&self, channel: &str) -> Result<Listener, StoreError> {
@@ -259,6 +264,17 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Wait for a session wake. The timeout only bounds shutdown latency.
+    pub fn next_session(&mut self, timeout: Duration) -> Result<Option<String>, StoreError> {
+        use fallible_iterator::FallibleIterator;
+        self.client
+            .notifications()
+            .timeout_iter(timeout)
+            .next()
+            .map(|notice| notice.map(|n| n.payload().to_owned()))
+            .map_err(|e| backend(&e))
+    }
+
     /// Wait up to `timeout` for a notification and return the number drained.
     pub fn wait(&mut self, timeout: Duration) -> Result<usize, StoreError> {
         use fallible_iterator::FallibleIterator;
