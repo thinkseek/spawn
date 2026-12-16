@@ -2212,6 +2212,7 @@
       "parent": "domain-missions-fleet",
       "summary": "Autonomous `spawn integrate` loop, host-slot & remote gate runner, CAS main landing, gate policy/scenario harnesses, writable target seeds, sharded workspace tests, move-check verifier, and timing shims.",
       "files": [
+        ".github/workflows/ab-pr-gate.yml",
         ".github/workflows/docs-check.yml",
         ".github/workflows/lint.yml",
         "crates/spawn-cli/src/feature_landings.rs",
@@ -5436,10 +5437,12 @@
       "summary": "Deterministic CI and RSI gate ratchets (file caps, Rust allow/expect ceilings, Web dead-export/orphan graph) plus scheduled Seed semantic bloat patrol and owner alert lifecycle.",
       "files": [
         "rsi/scenarios/check-code-health.sh",
+        "scripts/ab-pr-gate.py",
         "scripts/check-changed.sh",
         "scripts/check-code-health.py",
         "scripts/slim/snapshot-diff-gate.sh",
         "scripts/code-health-watch.json",
+        "scripts/test-ab-pr-gate.sh",
         "scripts/test-check-code-health.sh",
         "web/scripts/checkDeadExports.mjs",
         "web/test/checkDeadExports.test.ts"
