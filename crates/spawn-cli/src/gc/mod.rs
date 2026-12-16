@@ -27,7 +27,7 @@ use self::host::{
     HostFacts, HostFlags, HostGcOutcome, Mounts, Ttls, print_host_report, sweep_host,
 };
 use self::releases::sweep_releases;
-pub(crate) use self::releases::{acquire_release_gc_lock, sweep_artifacts};
+pub(crate) use self::releases::{ArtifactSweepCtx, acquire_release_gc_lock, sweep_artifacts};
 use crate::config::{Flags, env_value, open_store};
 
 pub(crate) const USAGE: &str = "\
@@ -340,15 +340,15 @@ fn standard_sweeps(
         .then(|| acquire_release_gc_lock(&artifacts_dir))
         .transpose()?;
     let mut node_release: Option<NodeRelease> = None;
-    let (db_outcome, active_refs, artifact_skip_fallback) = if disk_only {
-        (None, None, Some("disk_only_mode".to_string()))
+    let (db_outcome, active_refs) = if disk_only {
+        (None, Err("disk_only_mode"))
     } else {
         let store = open_store()?;
         let sweep = store
             .gc_sweep(&options.db_policy())
             .map_err(|err| format!("spawn_gc_sweep failed: {err}"))?;
         if db_only {
-            (Some(sweep), None, Some("db_only_mode".to_string()))
+            (Some(sweep), Err("db_only_mode"))
         } else {
             match store.node_release() {
                 Ok(release) => node_release = release,
@@ -357,12 +357,12 @@ fn standard_sweeps(
                 )),
             }
             match store.active_remote_job_refs() {
-                Ok(refs) => (Some(sweep), Some(refs), None),
+                Ok(refs) => (Some(sweep), Ok(refs)),
                 Err(err) => {
                     warnings.push(format!(
                         "failed to query active remote jobs; skipping artifact GC fail-closed: {err}"
                     ));
-                    (Some(sweep), None, Some("db_unavailable".to_string()))
+                    (Some(sweep), Err("db_unavailable"))
                 }
             }
         }
@@ -381,15 +381,15 @@ fn standard_sweeps(
             warnings,
         )?
     };
-    let artifacts = if let Some(skip_reason) = artifact_skip_fallback {
-        ArtifactGcOutcome {
-            skipped_reason: Some(skip_reason),
+    let artifacts = match active_refs {
+        Err(skip_reason) => ArtifactGcOutcome {
+            skipped_reason: Some(skip_reason.to_string()),
             ..Default::default()
-        }
-    } else {
-        let results_dir = resolve_optional_dir("SPAWN_NODE_RESULTS")?
-            .unwrap_or_else(|| options.rsi_dir.join("node-results"));
-        match open_store() {
+        },
+        Ok(refs) => {
+            let results_dir = resolve_optional_dir("SPAWN_NODE_RESULTS")?
+                .unwrap_or_else(|| options.rsi_dir.join("node-results"));
+            match open_store() {
             Ok(late_store) => match late_store.node_release() {
                 Ok(latest) => node_release = latest,
                 Err(err) => warnings.push(format!(
@@ -400,16 +400,22 @@ fn standard_sweeps(
                 "late store open for node release re-check failed; using earlier snapshot: {err}"
             )),
         }
-        sweep_artifacts(
-            &artifacts_dir,
-            &results_dir,
-            options.artifact_retention_days,
-            options.apply,
-            active_refs.as_ref(),
-            node_release.as_ref(),
-            now,
-            warnings,
-        )?
+            let ctx = ArtifactSweepCtx {
+                retention: Duration::from_secs(
+                    options.artifact_retention_days.saturating_mul(86_400),
+                ),
+                apply: options.apply,
+                refs: &refs,
+                now,
+            };
+            sweep_artifacts(
+                &artifacts_dir,
+                &results_dir,
+                &ctx,
+                node_release.as_ref(),
+                warnings,
+            )?
+        }
     };
     Ok((db_outcome, releases, artifacts))
 }

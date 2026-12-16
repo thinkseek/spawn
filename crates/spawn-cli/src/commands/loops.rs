@@ -927,17 +927,15 @@ impl Fleet {
             "dispatch",
             (lines, errors, laps),
             || {
-                dispatch::step_with_options(
-                    open,
-                    sup,
-                    &self.spawn,
-                    self.workspace_root.as_deref(),
-                    &self.disk,
-                    &self.bounds,
-                    self.waits,
-                    reused_work,
-                    false,
-                )
+                let env = dispatch::DispatchEnv {
+                    supervised: sup,
+                    spawn: &self.spawn,
+                    root: self.workspace_root.as_deref(),
+                    disk: &self.disk,
+                    bounds: &self.bounds,
+                    waits: self.waits,
+                };
+                dispatch::step_with_options(open, &env, reused_work, false)
             },
         );
         run_step(

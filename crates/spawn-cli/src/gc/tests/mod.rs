@@ -314,9 +314,6 @@ fn gc_artifacts_release_protection_and_lock_contract() {
         write_file(&dir.join("m"), b"x", old);
         age(&dir, 30 * 86_400);
     }
-    let no_db = sweep_artifacts(&art, &res, 7, true, None, None, now, &mut w).unwrap();
-    assert_eq!(no_db.skipped_reason.as_deref(), Some("db_unavailable"));
-
     let mut active_refs = ActiveRemoteJobRefs::default();
     active_refs.job_ids.insert("job-active-01".into());
     active_refs.artifact_digests.insert(format!("sha256:{act}"));
@@ -399,23 +396,19 @@ fn verify_artifact_release_pruning(
         assets: BTreeMap::from([("linux/amd64".into(), format!("sha256:{rel_h}"))]),
         updated_at_ms: 1,
     };
-    let sw = sweep_artifacts(
-        art,
-        res,
-        7,
-        true,
-        Some(active_refs),
-        Some(&rel),
+    let ctx = ArtifactSweepCtx {
+        retention: Duration::from_hours(168),
+        apply: true,
+        refs: active_refs,
         now,
-        &mut w,
-    )
-    .unwrap();
+    };
+    let sw = sweep_artifacts(art, res, &ctx, Some(&rel), &mut w).unwrap();
     assert_eq!(sw.pruned_results, ["job-orphan-99.1"]);
     assert_eq!(sw.pruned_tmp_entries, 1);
     assert!(art.join("sha256/01").join(act).exists() && art.join("sha256/aa").join(man).exists());
     assert!(art.join("sha256/d1").join(rel_h).exists() && art.join(RELEASE_GC_LOCK_FILE).is_file());
     assert!(!art.join("sha256/bb").join(orp).exists());
-    let sw2 = sweep_artifacts(art, res, 7, true, Some(active_refs), None, now, &mut w).unwrap();
+    let sw2 = sweep_artifacts(art, res, &ctx, None, &mut w).unwrap();
     assert!(sw2.pruned_artifacts.contains(&format!("sha256/d1/{rel_h}")));
     assert!(!art.join("sha256/d1").join(rel_h).exists());
 }

@@ -413,13 +413,13 @@ impl LoadPolicy {
     }
 }
 
-pub(super) struct GateRequest<'a> {
-    pub(super) gate: &'a Path,
-    pub(super) repo: &'a Path,
-    pub(super) base: &'a str,
-    pub(super) candidate: &'a str,
-    pub(super) scenarios: &'a Path,
-    pub(super) scenario: Option<&'a Path>,
+pub(crate) struct GateRequest<'a> {
+    pub(crate) gate: &'a Path,
+    pub(crate) repo: &'a Path,
+    pub(crate) base: &'a str,
+    pub(crate) candidate: &'a str,
+    pub(crate) scenarios: &'a Path,
+    pub(crate) scenario: Option<&'a Path>,
 }
 
 pub(super) struct GateHost<'a> {

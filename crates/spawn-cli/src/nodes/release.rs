@@ -1232,17 +1232,7 @@ mod tests {
         let fx1 = race_fx("il_gc", 1);
         let lk = crate::gc::acquire_release_gc_lock(&fx1.art).unwrap();
         let mut w = Vec::new();
-        let out = crate::gc::sweep_artifacts(
-            &fx1.art,
-            &fx1.results,
-            7,
-            true,
-            Some(&ActiveRemoteJobRefs::default()),
-            None,
-            SystemTime::now(),
-            &mut w,
-        )
-        .unwrap();
+        let out = sweep_now(&fx1.art, &fx1.results, None, &mut w).unwrap();
         assert!(w.is_empty() && !out.pruned_artifacts.is_empty() && !fx1.blob.exists());
         drop(lk);
         let lk = crate::gc::acquire_release_gc_lock(&fx1.art).unwrap();
@@ -1260,20 +1250,26 @@ mod tests {
             .unwrap();
         let lk = crate::gc::acquire_release_gc_lock(&fx1.art).unwrap();
         let rel = st1.node_release().unwrap().unwrap();
-        let out2 = crate::gc::sweep_artifacts(
-            &fx1.art,
-            &fx1.results,
-            7,
-            true,
-            Some(&ActiveRemoteJobRefs::default()),
-            Some(&rel),
-            SystemTime::now(),
-            &mut w,
-        )
-        .unwrap();
+        let out2 = sweep_now(&fx1.art, &fx1.results, Some(&rel), &mut w).unwrap();
         drop(lk);
         assert!(w.is_empty() && out2.pruned_artifacts.is_empty());
         assert_blob_intact(&fx1.blob, &fx1.hex);
+    }
+
+    fn sweep_now(
+        art: &Path,
+        results: &Path,
+        release: Option<&NodeRelease>,
+        warnings: &mut Vec<String>,
+    ) -> Result<crate::gc::ArtifactGcOutcome, String> {
+        let refs = ActiveRemoteJobRefs::default();
+        let ctx = crate::gc::ArtifactSweepCtx {
+            retention: std::time::Duration::from_hours(168),
+            apply: true,
+            refs: &refs,
+            now: SystemTime::now(),
+        };
+        crate::gc::sweep_artifacts(art, results, &ctx, release, warnings)
     }
 
     #[test]
@@ -1299,16 +1295,7 @@ mod tests {
                 let _l = crate::gc::acquire_release_gc_lock(&ga)?;
                 let rel = gs.node_release().map_err(|e| e.to_string())?;
                 let mut ws = Vec::new();
-                crate::gc::sweep_artifacts(
-                    &ga,
-                    &gr,
-                    7,
-                    true,
-                    Some(&ActiveRemoteJobRefs::default()),
-                    rel.as_ref(),
-                    SystemTime::now(),
-                    &mut ws,
-                )?;
+                sweep_now(&ga, &gr, rel.as_ref(), &mut ws)?;
                 Ok(ws)
             });
             pub_t.join().unwrap().unwrap();

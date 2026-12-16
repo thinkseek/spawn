@@ -50,46 +50,28 @@ impl FakeGate {
         self.directory.path().join("gate.sh")
     }
     fn judge(&self, env: &[(String, String)]) -> Result<super::Verdict, GateFailure> {
-        judge(
-            &self.script(),
-            Path::new("/nonexistent/repo.git"),
-            "base",
-            "candidate",
-            &self.directory.path().join("scenarios"),
-            None,
-            env,
-            Duration::from_secs(20),
-            &crate::config::GateLoadEnv::default(),
-        )
+        self.judge_full("base", "candidate", env, Duration::from_secs(20))
+            .0
     }
     fn judge_revs(&self, base: &str, cand: &str) -> Result<super::Verdict, GateFailure> {
-        judge(
-            &self.script(),
-            Path::new("/nonexistent/repo.git"),
-            base,
-            cand,
-            &self.directory.path().join("scenarios"),
-            None,
-            &path_only(),
-            Duration::from_secs(20),
-            &crate::config::GateLoadEnv::default(),
-        )
+        self.judge_full(base, cand, &path_only(), Duration::from_secs(20))
+            .0
     }
     fn judge_seeing(
         &self,
         limit: Duration,
     ) -> (Result<super::Verdict, GateFailure>, Option<String>) {
-        super::judge_seeing_base_check(
-            &self.script(),
-            Path::new("/nonexistent/repo.git"),
-            "base",
-            "candidate",
-            &self.directory.path().join("scenarios"),
-            None,
-            &path_only(),
-            limit,
-            &crate::config::GateLoadEnv::default(),
-        )
+        self.judge_full("base", "candidate", &path_only(), limit)
+    }
+    fn judge_full(
+        &self,
+        base: &str,
+        candidate: &str,
+        env: &[(String, String)],
+        limit: Duration,
+    ) -> (Result<super::Verdict, GateFailure>, Option<String>) {
+        let load = crate::config::GateLoadEnv::default();
+        self.with_req(base, candidate, |req| judge(req, env, limit, &load))
     }
     fn judge_room(
         &self,
@@ -97,20 +79,24 @@ impl FakeGate {
         parent: &Path,
         free_kb: Option<u64>,
     ) -> Result<super::Verdict, GateFailure> {
-        judge_in(
-            parent,
-            &|_| free_kb,
-            &self.script(),
-            Path::new("/nonexistent/repo.git"),
-            "base",
-            "candidate",
-            &self.directory.path().join("scenarios"),
-            None,
-            env,
+        let (load, limit) = (
+            crate::config::GateLoadEnv::default(),
             Duration::from_secs(20),
-            &crate::config::GateLoadEnv::default(),
-            &mut None,
-        )
+        );
+        self.with_req("base", "candidate", |req| {
+            judge_in(parent, &|_| free_kb, req, env, limit, &load, &mut None)
+        })
+    }
+    fn with_req<T>(&self, base: &str, candidate: &str, f: impl FnOnce(&GateRequest<'_>) -> T) -> T {
+        let (gate, scenarios) = (self.script(), self.directory.path().join("scenarios"));
+        f(&GateRequest {
+            gate: &gate,
+            repo: Path::new("/nonexistent/repo.git"),
+            base,
+            candidate,
+            scenarios: &scenarios,
+            scenario: None,
+        })
     }
 }
 

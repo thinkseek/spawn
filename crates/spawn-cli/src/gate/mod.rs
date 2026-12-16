@@ -41,12 +41,12 @@ pub(crate) use decision::{
     seen_base_check, spoken_ms,
 };
 pub(crate) use room::{
-    Cpu, GATE_ENV, GATE_ENV_FILE, Room, RoomFailure, gate_env, on_shared_server,
+    Cpu, GATE_ENV, GATE_ENV_FILE, GateRequest, Room, RoomFailure, gate_env, on_shared_server,
     withhold_owners_cluster, write_gate_env,
 };
 pub(crate) use runner::{
-    ABANDONED, Halt, Run, STOPPED, UnitRun, halt_with, judge, judge_seeing_base_check, stop_unit,
-    stop_with, units_available, validate_revision,
+    ABANDONED, Halt, Run, STOPPED, UnitRun, halt_with, judge, stop_unit, stop_with,
+    units_available, validate_revision,
 };
 
 pub(crate) const NO_ROOM_EXIT: i32 = 5;

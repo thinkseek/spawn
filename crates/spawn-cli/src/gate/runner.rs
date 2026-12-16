@@ -798,32 +798,8 @@ pub(crate) fn validate_revision(parameter: &str, value: &str) -> Result<(), Stri
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn judge(
-    gate: &Path,
-    repo: &Path,
-    base: &str,
-    candidate: &str,
-    scenarios: &Path,
-    scenario: Option<&Path>,
-    env: &[(String, String)],
-    limit: Duration,
-    host_load: &crate::config::GateLoadEnv,
-) -> Result<Verdict, GateFailure> {
-    judge_seeing_base_check(
-        gate, repo, base, candidate, scenarios, scenario, env, limit, host_load,
-    )
-    .0
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn judge_seeing_base_check(
-    gate: &Path,
-    repo: &Path,
-    base: &str,
-    candidate: &str,
-    scenarios: &Path,
-    scenario: Option<&Path>,
+    req: &GateRequest<'_>,
     env: &[(String, String)],
     limit: Duration,
     host_load: &crate::config::GateLoadEnv,
@@ -833,12 +809,7 @@ pub(crate) fn judge_seeing_base_check(
     let judged = judge_in(
         &parent,
         &measured_free_kb,
-        gate,
-        repo,
-        base,
-        candidate,
-        scenarios,
-        scenario,
+        req,
         env,
         limit,
         host_load,
@@ -904,16 +875,10 @@ pub(super) fn judge_with_load(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn judge_in(
     parent: &Path,
     free_kb: &dyn Fn(&Path) -> Option<u64>,
-    gate: &Path,
-    repo: &Path,
-    base: &str,
-    candidate: &str,
-    scenarios: &Path,
-    scenario: Option<&Path>,
+    req: &GateRequest<'_>,
     env: &[(String, String)],
     limit: Duration,
     host_load: &crate::config::GateLoadEnv,
@@ -934,13 +899,5 @@ pub(super) fn judge_in(
         sleep: &std::thread::sleep,
         policy,
     };
-    let req = GateRequest {
-        gate,
-        repo,
-        base,
-        candidate,
-        scenarios,
-        scenario,
-    };
-    judge_with_load(&host, &req, env, limit, seen)
+    judge_with_load(&host, req, env, limit, seen)
 }
