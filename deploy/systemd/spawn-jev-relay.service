@@ -21,7 +21,7 @@ RestartPreventExitStatus=243 78
 # answers 451. Live has run 8118 since 201's install (2026-11-16 22:16).
 Environment=https_proxy=http://host.orb.internal:8118
 Environment=JEV_RELAY_ADDRESS=127.0.0.1:8790
-ExecStart=/usr/bin/python3 -I %h/.local/share/spawn-rsi/bin/jev-relay.py
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn ops relay jev
 Restart=always
 RestartSec=3
 

@@ -158,7 +158,8 @@ Which Spawn components replace hot without interrupting live engines, which requ
 - **Bridge, Observer, Dispatcher, Liveness**: `recover()` replays `spawn_events` and reattaches live `spawn-hc` executions; idempotency keys prevent duplicate commands.
 - **Integrator**: stateless over control stream; verdicts record before git push.
 - **UI server**: stateless (`spawn_human_*` idempotent; SSE reconnects via `Last-Event-ID`).
-- **Model relay**: install `scripts/model-relay.py` and `systemctl --user restart spawn-model-relay` (cuts in-flight streams, retried by Claude; `default` falls back while down, `cheap` retries). Changing `SPAWN_{MODEL_RELAY,CHEAP_MODEL,SMALL_MODEL}` needs a `spawn-loop` restart for subsequent starts.
+- **Model relay**: `spawn-model-relay` runs compiled `spawn ops relay model` (embedding `scripts/model-relay.py`); deploy updated `spawn` binary and `systemctl --user restart spawn-model-relay` (cuts in-flight streams, retried by Claude; `default` falls back while down, `cheap` retries). Changing `SPAWN_{MODEL_RELAY,CHEAP_MODEL,SMALL_MODEL}` needs a `spawn-loop` restart for subsequent starts.
+- **Routine ops timers**: `spawn-maintenance` (`spawn ops maintenance`), `spawn-ops-patrol` (`spawn ops patrol`), `spawn-credential-health` (`spawn ops credential-health`), and `spawn-jev-relay` (`spawn ops relay jev`) all execute directly from the signed `spawn` binary (`~/.local/share/spawn-rsi/bin/spawn`) with zero runtime dependency on controller `.sh`/`.py` copies.
 
 ### Cold: needs the execution to end
 

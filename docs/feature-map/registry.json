@@ -878,6 +878,12 @@
         "crates/spawn-cli/src/config.rs",
         "crates/spawn-cli/src/config_file.rs",
         "crates/spawn-cli/src/main.rs",
+        "crates/spawn-cli/src/ops.rs",
+        "crates/spawn-cli/src/ops/credential_health.rs",
+        "crates/spawn-cli/src/ops/maintenance.rs",
+        "crates/spawn-cli/src/ops/patrol.rs",
+        "crates/spawn-cli/src/ops/relay.rs",
+        "crates/spawn-cli/src/ops/runtime_tests.rs",
         "crates/spawn-cli/src/runtime.rs",
         "crates/spawn-cli/src/toml_parser.rs",
         "crates/spawn-cli/tests/agent_cli.rs",
@@ -1207,9 +1213,7 @@
         "scripts/storage-extents.py",
         "scripts/sweep-test-schemas.sh",
         "scripts/test-storage-extents.py",
-        "scripts/test-sweep-test-schemas.sh",
-        "scripts/test-vacuum-catalogs.sh",
-        "scripts/vacuum-catalogs.sh"
+        "scripts/test-sweep-test-schemas.sh"
       ],
       "relations": [
         {
@@ -3416,8 +3420,6 @@
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-rollout.sh",
         "scripts/fleet-sync-node.sh",
-        "scripts/maintenance.sh",
-        "scripts/ops-patrol.sh",
         "scripts/release-spawn.sh",
         "scripts/sandbox.sh",
         "scripts/stage.sh",
@@ -3425,8 +3427,6 @@
         "scripts/test-fleet-build-manifest.sh",
         "scripts/test-fleet-rollout.sh",
         "scripts/test-fleet-sync-node.sh",
-        "scripts/test-maintenance.sh",
-        "scripts/test-ops-patrol.sh",
         "scripts/test-release-spawn.sh",
         "scripts/verify-live-ui.mjs",
         "scripts/lib-common.sh"

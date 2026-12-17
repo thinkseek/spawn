@@ -1,5 +1,5 @@
 [Unit]
-Description=Spawn: 5-minute stability perception patrol (scripts/ops-patrol.sh)
+Description=Spawn: 5-minute stability perception patrol (spawn ops patrol)
 
 [Timer]
 OnBootSec=2min

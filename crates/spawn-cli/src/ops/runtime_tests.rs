@@ -1,0 +1,264 @@
+//! Unit tests for `spawn ops maintenance|patrol|credential-health|relay`.
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use crate::test_scratch::TestScratch;
+
+use super::credential_health::{
+    DEFAULT_MANIFEST, parse_manifest, sha256_file_hex, sha256_prefix16, unit_has_legacy_env_file,
+};
+use super::maintenance::{
+    chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
+};
+use super::patrol::{ResidentState, WakeDecision, decide_wake, read_host_load};
+use super::relay::RelayKind;
+
+#[test]
+fn maintenance_safe_delete_containment_and_dump_retention() {
+    let sc = TestScratch::new("ops", "maint");
+    let root = sc.0.join("ws");
+    fs::create_dir_all(&root).unwrap();
+
+    // Protected residents & non-allowlisted names must be refused.
+    for protected in ["agent_supervisor", "agent_resident_ops", "custom_dir"] {
+        let p = root.join(protected);
+        fs::create_dir_all(&p).unwrap();
+        assert!(
+            safe_remove_workspace_dir(&root, &p, false).is_err(),
+            "{protected}"
+        );
+        assert!(p.exists(), "{protected} must survive");
+    }
+
+    // Symlink target must be refused and its target untouched.
+    let outside = sc.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let link = root.join("agent_worker_symlink");
+    symlink(&outside, &link).unwrap();
+    assert!(safe_remove_workspace_dir(&root, &link, false).is_err());
+    assert!(outside.exists());
+
+    // Allowed stale worker & archive dirs are deleted, even with read-only nested files.
+    let worker = root.join("agent_worker_old");
+    fs::create_dir_all(&worker).unwrap();
+    let ro = worker.join("ro.txt");
+    fs::write(&ro, "x").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+    let inner_link = worker.join("sym");
+    symlink(&outside, &inner_link).unwrap();
+    chmod_u_rwx_no_symlinks(&worker);
+    assert!(safe_remove_workspace_dir(&root, &worker, false).unwrap());
+    assert!(!worker.exists());
+    assert!(outside.exists());
+
+    let archive = root.join("ws-archive-2026");
+    fs::create_dir_all(&archive).unwrap();
+    assert!(!safe_remove_workspace_dir(&root, &archive, true).unwrap());
+    assert!(archive.exists());
+    assert!(safe_remove_workspace_dir(&root, &archive, false).unwrap());
+    assert!(!archive.exists());
+
+    // Synthetic /proc in-use detection.
+    let busy_dir = root.join("agent_worker_busy");
+    fs::create_dir_all(&busy_dir).unwrap();
+    let fake_proc = sc.0.join("proc");
+    let me = std::process::id();
+    fs::create_dir_all(fake_proc.join(format!("{me}"))).unwrap();
+    symlink(&sc.0, fake_proc.join(format!("{me}/cwd"))).unwrap();
+    fs::create_dir_all(fake_proc.join("99999/fd")).unwrap();
+    symlink(
+        fs::canonicalize(&busy_dir).unwrap(),
+        fake_proc.join("99999/cwd"),
+    )
+    .unwrap();
+    assert!(dir_in_use_in_proc(&busy_dir, &fake_proc));
+    let idle_dir = root.join("agent_worker_idle");
+    fs::create_dir_all(&idle_dir).unwrap();
+    assert!(!dir_in_use_in_proc(&idle_dir, &fake_proc));
+
+    // Dump retention keeps newest 2 and ignores non-dump files.
+    let dumps = sc.0.join("backups");
+    fs::create_dir_all(&dumps).unwrap();
+    for name in [
+        "spawn-20260101-000001.dump",
+        "spawn-20260102-000001.dump",
+        "spawn-20260103-000001.dump",
+        "spawn-20260104-000001.dump",
+        "notes.txt",
+    ] {
+        fs::write(dumps.join(name), "d").unwrap();
+    }
+    assert_eq!(prune_dumps(&dumps, 2, false).unwrap(), 2);
+    assert!(!dumps.join("spawn-20260101-000001.dump").exists());
+    assert!(!dumps.join("spawn-20260102-000001.dump").exists());
+    assert!(dumps.join("spawn-20260103-000001.dump").exists());
+    assert!(dumps.join("spawn-20260104-000001.dump").exists());
+    assert!(dumps.join("notes.txt").exists());
+}
+
+#[test]
+fn patrol_proc_parser_and_debounce_logic() {
+    let sc = TestScratch::new("ops", "patrol");
+    let proc_dir = sc.0.join("proc");
+    fs::create_dir_all(proc_dir.join("4242")).unwrap();
+    fs::create_dir_all(proc_dir.join("4243")).unwrap();
+    fs::write(proc_dir.join("loadavg"), "1.50 1.25 1.00 2/100 4243\n").unwrap();
+    fs::write(proc_dir.join("uptime"), "10000.00 5000.00\n").unwrap();
+    fs::write(
+        proc_dir.join("meminfo"),
+        "MemAvailable:    2097152 kB\nSwapTotal:       1048576 kB\nSwapFree:         524288 kB\n",
+    )
+    .unwrap();
+    let tck = rustix::param::clock_ticks_per_second().max(1);
+    // PID 4242: started at 1000s (alive=9000s), cpu=8550s (95%), ppid=1 (orphan).
+    let start_4242 = 1000 * tck;
+    let utime_4242 = 8550 * tck;
+    fs::write(
+        proc_dir.join("4242/stat"),
+        format!(
+            "4242 (runaway) R 1 1 1 0 -1 0 0 0 0 0 {utime_4242} 0 0 0 20 0 1 0 {start_4242} 0 0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(proc_dir.join("4242/comm"), "runaway\n").unwrap();
+    // PID 4243: alive=100s (too short), ignored.
+    let start_4243 = 9900 * tck;
+    fs::write(
+        proc_dir.join("4243/stat"),
+        format!(
+            "4243 (brief) R 10 1 1 0 -1 0 0 0 0 0 {} 0 0 0 20 0 1 0 {start_4243} 0 0\n",
+            99 * tck
+        ),
+    )
+    .unwrap();
+    fs::write(proc_dir.join("4243/comm"), "brief\n").unwrap();
+
+    let load = read_host_load(&proc_dir).expect("parsed /proc");
+    assert!((load.load[0] - 1.5).abs() < 0.01);
+    assert!((load.mem_avail_gib - 2.0).abs() < 0.01);
+    assert_eq!(load.suspects.len(), 1);
+    assert_eq!(load.suspects[0].pid, 4242);
+    assert_eq!(load.suspects[0].comm, "runaway");
+    assert_eq!(load.suspects[0].flags, "orphan");
+}
+
+#[test]
+fn patrol_debounce_logic() {
+    let t = (1200, 1800, 0);
+    let a = ("[\"a\"]", "[\"a\"]");
+    assert_eq!(
+        decide_wake(2000, 1500, a, true, t, ResidentState::Idle, false),
+        WakeDecision::Skip("debounced")
+    );
+    assert_eq!(
+        decide_wake(
+            2000,
+            1500,
+            ("[\"a\"]", "[\"b\"]"),
+            true,
+            t,
+            ResidentState::Idle,
+            false
+        ),
+        WakeDecision::Wake("anomaly")
+    );
+    assert_eq!(
+        decide_wake(3000, 1500, a, true, t, ResidentState::Idle, false),
+        WakeDecision::Wake("anomaly")
+    );
+    assert_eq!(
+        decide_wake(3000, 1500, a, true, t, ResidentState::Idle, true),
+        WakeDecision::Skip("debounced")
+    );
+    assert_eq!(
+        decide_wake(3500, 1500, a, false, t, ResidentState::Idle, false),
+        WakeDecision::Wake("periodic")
+    );
+    assert_eq!(
+        decide_wake(2000, 1500, a, true, t, ResidentState::Working, false),
+        WakeDecision::Skip("working")
+    );
+    assert_eq!(
+        decide_wake(2000, 1500, a, true, t, ResidentState::Offline, false),
+        WakeDecision::Skip("offline")
+    );
+    assert_eq!(
+        decide_wake(
+            2000,
+            1500,
+            ("[\"a\"]", "[\"b\"]"),
+            true,
+            (1200, 1800, 2500),
+            ResidentState::Idle,
+            false
+        ),
+        WakeDecision::Skip("retry_after")
+    );
+}
+
+#[test]
+fn credential_health_manifest_legacy_env_and_sha256_prefix() {
+    let rows = parse_manifest(DEFAULT_MANIFEST).expect("embedded DEFAULT_MANIFEST must be valid");
+    assert!(rows.len() >= 2);
+    assert_eq!(rows[0].id, "typesafe.api-key");
+    assert_eq!(rows[1].id, "deepseek.api-key");
+
+    let uds = "k.one | spawn-node-out.service | unix://%t/spawn/out.sock|/out/v1/health | out | ~/.config/spawn/k.env | K_KEY | -";
+    let uds_rows = parse_manifest(uds).expect("unix:// socket|path row");
+    assert_eq!(
+        uds_rows[0].health_url,
+        "unix://%t/spawn/out.sock|/out/v1/health"
+    );
+
+    for bad in [
+        "",
+        "bad row | only two",
+        "a | u | http://127.0.0.1/h | t | f | k | - # inline comment",
+        "spawn-units | u | - | - | - | - | -",
+        "dup | - | - | - | - | - | -\ndup | - | - | - | - | - | -",
+    ] {
+        assert!(parse_manifest(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    let leg_path = std::path::Path::new("/home/u/.config/spawn/typesafe.env");
+    assert!(unit_has_legacy_env_file(
+        "[Service]\nEnvironmentFile=-%h/.config/spawn/typesafe.env\n",
+        leg_path,
+        "~/.config/spawn/typesafe.env"
+    ));
+    assert!(!unit_has_legacy_env_file(
+        "# EnvironmentFile=typesafe.env\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\n",
+        leg_path,
+        "~/.config/spawn/typesafe.env"
+    ));
+
+    let sc = TestScratch::new("ops", "cred");
+    let f1 = sc.0.join("delivered");
+    let f2 = sc.0.join("loaded");
+    fs::write(&f1, "super-secret-value-a").unwrap();
+    fs::write(&f2, "super-secret-value-b").unwrap();
+    let h1 = sha256_file_hex(&f1).unwrap();
+    let h2 = sha256_file_hex(&f2).unwrap();
+    assert_ne!(h1, h2);
+    assert_eq!(sha256_prefix16(&h1).len(), 16);
+    assert!(!h1.contains("super-secret"));
+}
+
+#[test]
+fn relay_arg_parsing_and_embedded_sources() {
+    assert_eq!(RelayKind::parse(&["jev".into()]).unwrap(), RelayKind::Jev);
+    assert_eq!(
+        RelayKind::parse(&["model".into()]).unwrap(),
+        RelayKind::Model
+    );
+    assert!(RelayKind::Jev.script().contains("JEV_RELAY_ADDRESS"));
+    assert!(RelayKind::Model.script().contains("MODEL_RELAY_ADDRESS"));
+    assert!(RelayKind::parse(&[]).is_err());
+    assert!(RelayKind::parse(&["other".into()]).is_err());
+    assert!(RelayKind::parse(&["jev".into(), "extra".into()]).is_err());
+    assert_eq!(
+        super::command(&["relay".into(), "invalid".into()]).unwrap(),
+        2
+    );
+}

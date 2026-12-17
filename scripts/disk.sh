@@ -1,5 +1,5 @@
 # shellcheck shell=sh
-# POSIX-sh disk room & scratch ownership helpers (sourced by gate.sh and maintenance.sh).
+# POSIX-sh disk room & scratch ownership helpers (sourced by gate.sh).
 GATE_SCRATCH_PREFIX=spawn-gate
 GATE_SCRATCH_OWNER=.gate-owner
 

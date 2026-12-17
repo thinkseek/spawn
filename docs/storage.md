@@ -165,8 +165,8 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
   `host.disk` (`low`/`recovered`, `reason: "unwatched"` if path changes).
 - **Under floor**: holds new `start`/`resume` commands & resident revivals (`recover` classifies `disk_full`); running executions, inputs, stops, digests, and
   supervisor liveness continue.
-- **Maintenance timer**: `spawn-maintenance.timer` (hourly `scripts/maintenance.sh`, [install](../deploy/systemd/README.md#disk-room);
-  `SPAWN_MAINTENANCE_DRY_RUN=1`) reaps dead `spawn-gate.XXXXXX` dirs and rotates `spawn-*.dump` beyond newest 5. Does not prune kache, `.sources`, or
+- **Maintenance timer**: `spawn-maintenance.timer` (hourly `spawn ops maintenance`, [install](../deploy/systemd/README.md#disk-room);
+  `--dry-run` / `SPAWN_MAINTENANCE_DRY_RUN=1`) reaps dead `spawn-gate.XXXXXX` dirs, rotates `spawn-*.dump` beyond newest 5, vacuums test catalogs, and cleans stale workspace archives/idle workers. Does not prune kache, `.sources`, or
   `.transcripts`.
 
 <a id="systemic-auto-gc"></a>
