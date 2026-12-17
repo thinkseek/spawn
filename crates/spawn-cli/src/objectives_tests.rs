@@ -783,3 +783,12 @@ fn gradient_render_and_repeated_stall_stop_loss() {
     ];
     assert!(!brief(&objective(9, false), None, &[], &mixed, None).contains("Stop-loss"));
 }
+
+#[test]
+fn brief_requires_kept_regression_tests_for_fixes_refactors_and_optimizations() {
+    let text = brief(&objective(17, false), None, &[], &[], None);
+    assert!(text.contains(
+        "For any bug fix, structural refactor, or optimization, add and keep focused unit or \
+         regression tests in the crate covering the changed behavior and edge cases"
+    ));
+}

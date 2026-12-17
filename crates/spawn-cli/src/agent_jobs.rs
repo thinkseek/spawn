@@ -47,8 +47,9 @@ pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
 
 pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this workspace (every \
      change you want kept, on the current branch) and write your report to `.spawn/report.md`: \
-     what you changed, how you checked it, and what is left open. Delete any temporary or scratch \
-     files you created before committing.";
+     what you changed, how you checked it, and what is left open. Before committing, delete only \
+     the temporary or scratch files you created outside the crate test suite, and keep the \
+     focused unit and regression tests you added inside it.";
 
 pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context/contract.json` \
      (its sha256 is in `.spawn/context/manifest.json`): its goal, non-goals, leases (the only paths \
@@ -69,8 +70,10 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      UTF-8 bytes; each \"claim\" at most 300 UTF-8 bytes; and every <blocker> is a tagged object, \
      never a string: {\"type\": \"decision\", \"question\": \"...\"} / {\"type\": \
      \"environment\", \"what\": \"...\"} / {\"type\": \"dependency\", \"task\": <id>} / \
-     {\"type\": \"lease\", \"paths\": [\"<path>\"]} (\"open\": [] when done). Delete any \
-     temporary or scratch files you created before committing. Never commit `.spawn/context/`.";
+     {\"type\": \"lease\", \"paths\": [\"<path>\"]} (\"open\": [] when done). Before committing, \
+     delete only the temporary or scratch files you created outside the crate test suite, and \
+     keep the focused unit and regression tests you added inside it. Never commit \
+     `.spawn/context/`.";
 
 const MEMORY_NOTE: &str = "Your latest handoff delta is in \
      `.spawn/context/memory.json`, page history with `spawn_read_thread(thread_ref)`; never commit \
