@@ -68,6 +68,7 @@ import {
   promptFindKey,
   stepMatch,
 } from "../../streamFind.ts";
+import { selectionPillAt, type SelectionPlacement } from "./selectionPlacement.ts";
 import { SideChatPanel } from "./SideChatPanel";
 import { CloseBtn, EmptyState, FOCUS_RING_INSET, TONE_CHIP, ToneChip, cx, tr, useLocale } from "../ui";
 import { useNowWhile } from "../timeaxis/useTimeWindow";
@@ -854,7 +855,7 @@ function SelectionToolbar(p: {
   onAsk: (excerpt: string) => void;
 }) {
   const { locale } = useLocale();
-  const [pill, setPill] = useState<{ top: number; left: number; below: boolean; text: string } | null>(null);
+  const [pill, setPill] = useState<(SelectionPlacement & { text: string }) | null>(null);
   useEffect(() => {
     const hide = () => setPill(null);
     const onSelection = () => {
@@ -865,10 +866,7 @@ function SelectionToolbar(p: {
       const node = range.commonAncestorContainer;
       const el = node instanceof Element ? node : node.parentElement;
       if (!el?.closest("[data-turn-id]") || !p.scope.current?.contains(el)) return hide();
-      const r = range.getBoundingClientRect();
-      const below = r.top < 48;
-      const left = Math.min(Math.max(r.left + r.width / 2, 120), Math.max(120, window.innerWidth - 120));
-      setPill({ text, top: below ? r.bottom + 8 : r.top - 8, left, below });
+      setPill({ text, ...selectionPillAt(range.getBoundingClientRect(), window.innerWidth) });
     };
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && hide();
     document.addEventListener("selectionchange", onSelection);

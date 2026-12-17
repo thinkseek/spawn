@@ -1,4 +1,4 @@
-// Trace, session window, causal trace, session stream, stream find, side chat, noise, and picker contracts.
+// Trace, session window, causal trace, session stream, stream find, side chat, selection placement, noise, and picker contracts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as T from "../src/trace.ts";
@@ -12,6 +12,7 @@ import * as SC from "../src/sideChat.ts";
 import * as TN from "../src/timelineNoise.ts";
 import * as SP from "../src/sessionPicker.ts";
 import * as EF from "../src/executionFacts.ts";
+import { selectionPillAt } from "../src/components/trace/selectionPlacement.ts";
 
 test("trace derivation, spans, runs and row text", () => {
   const trace = T.deriveTrace([], 10_000);
@@ -109,4 +110,72 @@ test("timeline noise rows, session picker and execution facts", () => {
   const exec = { engine: "codex", model: "gpt-5", started_at_ms: 1000, ended_at_ms: 2000 } as never;
   assert.ok(EF.executionLine(exec, 3000, "en").length >= 1);
   assert.ok(EF.executionFields(exec, 3000, "en").length >= 1);
+});
+
+test("selection pill placement above, below flip, edge clamping, and zero-size selections", () => {
+  // Centered above the selection when there is headroom above the top edge.
+  assert.deepEqual(selectionPillAt({ top: 300, bottom: 320, left: 400, width: 200 }, 1280), {
+    top: 292,
+    left: 500,
+    below: false,
+  });
+  // Exact threshold (top === 48) stays above.
+  assert.deepEqual(selectionPillAt({ top: 48, bottom: 68, left: 400, width: 100 }, 1280), {
+    top: 40,
+    left: 450,
+    below: false,
+  });
+
+  // Flips below when closer than 48px to the top edge or scrolled above viewport.
+  assert.deepEqual(selectionPillAt({ top: 20, bottom: 40, left: 400, width: 100 }, 1280), {
+    top: 48,
+    left: 450,
+    below: true,
+  });
+  assert.deepEqual(selectionPillAt({ top: 47, bottom: 67, left: 400, width: 100 }, 1280), {
+    top: 75,
+    left: 450,
+    below: true,
+  });
+  assert.deepEqual(selectionPillAt({ top: -10, bottom: 12, left: 400, width: 100 }, 1280), {
+    top: 20,
+    left: 450,
+    below: true,
+  });
+
+  // Clamps horizontally inside [120, viewportWidth - 120] at both viewport edges.
+  assert.deepEqual(selectionPillAt({ top: 300, bottom: 320, left: 0, width: 10 }, 1280), {
+    top: 292,
+    left: 120,
+    below: false,
+  });
+  assert.equal(selectionPillAt({ top: 300, bottom: 320, left: -50, width: 20 }, 1280).left, 120);
+  assert.deepEqual(selectionPillAt({ top: 300, bottom: 320, left: 1250, width: 20 }, 1280), {
+    top: 292,
+    left: 1160,
+    below: false,
+  });
+  assert.equal(selectionPillAt({ top: 300, bottom: 320, left: 1400, width: 40 }, 1280).left, 1160);
+
+  // Narrow viewports clamp safely to the 120px left floor.
+  assert.equal(selectionPillAt({ top: 300, bottom: 320, left: 300, width: 40 }, 200).left, 120);
+  assert.equal(selectionPillAt({ top: 300, bottom: 320, left: 0, width: 10 }, 200).left, 120);
+  assert.equal(selectionPillAt({ top: 300, bottom: 320, left: 200, width: 40 }, 240).left, 120);
+
+  // Zero-size selections (collapsed/empty DOMRects) do not produce NaN and clamp normally.
+  assert.deepEqual(selectionPillAt({ top: 0, bottom: 0, left: 0, width: 0 }, 1280), {
+    top: 8,
+    left: 120,
+    below: true,
+  });
+  assert.deepEqual(selectionPillAt({ top: 200, bottom: 200, left: 500, width: 0 }, 1280), {
+    top: 192,
+    left: 500,
+    below: false,
+  });
+  assert.deepEqual(selectionPillAt({ top: 200, bottom: 200, left: 1280, width: 0 }, 1280), {
+    top: 192,
+    left: 1160,
+    below: false,
+  });
 });

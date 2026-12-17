@@ -58,11 +58,93 @@ fn export_tree(repo: &Path, commit: &str, dest: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("export of {commit} failed"))
 }
 
-fn verifier_digest(tree: &Path, scenarios: &Path) -> Result<Sha256, String> {
-    let ctl_gate = scenarios
+fn gate_controller_root(scenarios: &Path) -> Option<&Path> {
+    scenarios
         .parent()
         .filter(|r| r.ends_with("rsi"))
         .and_then(Path::parent)
+}
+
+fn web_deps_lock_sha(tree: &Path) -> Option<String> {
+    let pkg = crate::feature_landings::sha256_file_hex(&tree.join("web/package.json")).ok()?;
+    let lock = crate::feature_landings::sha256_file_hex(&tree.join("web/pnpm-lock.yaml")).ok()?;
+    let mut preimage = format!("{pkg}\n{lock}\n");
+    let ws = tree.join("web/pnpm-workspace.yaml");
+    if ws.is_file() {
+        preimage.push_str(&crate::feature_landings::sha256_file_hex(&ws).ok()?);
+        preimage.push('\n');
+    }
+    Some(
+        Sha256::of(preimage.as_bytes())
+            .to_string()
+            .strip_prefix("sha256:")?
+            .to_string(),
+    )
+}
+
+fn web_modules_lock_matches(nm: &Path, tree: &Path) -> bool {
+    let Ok(want) = std::fs::read(tree.join("web/pnpm-lock.yaml")) else {
+        return true;
+    };
+    std::fs::read(nm.join(".pnpm/lock.yaml")).is_ok_and(|got| got == want)
+}
+
+fn cached_web_node_modules(cache_root: &Path, lock_sha: &str, tree: &Path) -> Option<PathBuf> {
+    let slot = cache_root.join("web-deps").join(lock_sha);
+    let nm = slot.join("node_modules");
+    (slot.join(".complete").is_file() && nm.is_dir() && web_modules_lock_matches(&nm, tree))
+        .then(|| std::fs::canonicalize(&nm).unwrap_or(nm))
+}
+
+fn default_web_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = crate::config::env_value("SPAWN_RELEASE_CACHE_DIR") {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(home) = crate::config::env_value("HOME") {
+        roots.push(PathBuf::from(home).join(".cache/spawn/release-cache"));
+    }
+    roots.push(PathBuf::from("/data01/spawn-release-cache"));
+    roots
+}
+
+fn resolve_web_node_modules(
+    abs: &Path,
+    gate: Option<&Path>,
+    tree: &Path,
+    env_nm: Option<&str>,
+    cache_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if !tree.join("web").is_dir() {
+        return None;
+    }
+    let repo_nm = abs.join("web/node_modules");
+    if repo_nm.is_dir() {
+        return Some(repo_nm);
+    }
+    if let Some(ctl_nm) = gate
+        .and_then(gate_controller_root)
+        .map(|c| c.join("web/node_modules"))
+        .filter(|p| p.is_dir())
+    {
+        return Some(ctl_nm);
+    }
+    if let Some(p) = env_nm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir() && web_modules_lock_matches(p, tree))
+    {
+        return Some(std::fs::canonicalize(&p).unwrap_or(p));
+    }
+    let lock_sha = web_deps_lock_sha(tree)?;
+    cache_roots
+        .iter()
+        .find_map(|root| cached_web_node_modules(root, &lock_sha, tree))
+}
+
+fn verifier_digest(tree: &Path, scenarios: &Path) -> Result<Sha256, String> {
+    let ctl_gate = gate_controller_root(scenarios)
         .map(|c| c.join("scripts/rsi/gate.sh"))
         .filter(|g| g.is_file());
     let default_gate = ctl_gate.unwrap_or_else(|| tree.join("scripts/rsi/gate.sh"));
@@ -212,9 +294,11 @@ fn run_checks(
     if gate.is_none() {
         export_tree(repo, commit, &ctl)?;
     }
-    let nm = abs.join("web/node_modules");
-    if nm.is_dir() {
-        let _ = symlink(&nm, tree.join("web/node_modules"));
+    let env_nm = crate::config::env_value("SPAWN_WEB_NODE_MODULES");
+    let cache_roots = default_web_cache_roots();
+    let web_nm = resolve_web_node_modules(&abs, gate, &tree, env_nm.as_deref(), &cache_roots);
+    if let Some(nm) = &web_nm {
+        let _ = symlink(nm, tree.join("web/node_modules"));
     }
     let scenarios = gate.map_or_else(|| ctl.join("rsi/scenarios"), Path::to_path_buf);
     let script_name =
@@ -243,7 +327,12 @@ fn run_checks(
                 .filter_map(|l| l.strip_prefix(NEEDS))
             {
                 let need = need.trim_end_matches('/');
-                let _ = symlink(abs.join(need), ctl.join(need));
+                let src = if need == "web/node_modules" {
+                    web_nm.clone().unwrap_or_else(|| abs.join(need))
+                } else {
+                    abs.join(need)
+                };
+                let _ = symlink(src, ctl.join(need));
             }
         }
         let script = scenarios.join(script_name(kind, check));
