@@ -1469,3 +1469,51 @@ fn a_crashed_start_keeps_its_mount_events_and_executes_only_once() {
     assert!(!store.is_mounted(&workspace));
     assert_eq!(ws_call_count(&store, |c| c == "unmount"), 1);
 }
+
+#[test]
+fn friction_analyst_threshold_and_patrol_wake_cooldown_contract() {
+    use spawn_core::grading::friction_analyst::{
+        FrictionAnalystConfig, bucket_crosses_threshold, plan_patrol_friction_wakes,
+    };
+    use spawn_core::grading::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
+    use std::collections::BTreeMap;
+
+    let mk = |bucket, incidents, affected_tasks, wasted_secs| FrictionBucketTotal {
+        bucket,
+        incidents,
+        affected_tasks,
+        wasted_secs,
+    };
+    let cfg = FrictionAnalystConfig::default();
+    let hf = FrictionBucket::ControllerHostFault {};
+    let lc = FrictionBucket::LeaseOrPatchCap {};
+    assert!(bucket_crosses_threshold(&mk(hf, 3, 1, 600), &cfg));
+    assert!(!bucket_crosses_threshold(&mk(hf, 3, 2, 599), &cfg));
+    assert!(!bucket_crosses_threshold(&mk(hf, 5, 3, 0), &cfg));
+    assert!(!bucket_crosses_threshold(&mk(hf, 6, 1, 0), &cfg));
+    assert!(bucket_crosses_threshold(&mk(hf, 6, 2, 0), &cfg));
+
+    let summary = FrictionSummary {
+        incidents: 10,
+        affected_tasks: 4,
+        judged_affected_tasks: 4,
+        wasted_secs: 900,
+        judged_tasks: 8,
+        top: vec![mk(hf, 4, 2, 900), mk(lc, 6, 2, 0)],
+    };
+    let now = 200_000;
+    let mut last = BTreeMap::new();
+    assert_eq!(
+        plan_patrol_friction_wakes(&summary, &last, now, &cfg).len(),
+        2
+    );
+    last.insert(hf.as_str().to_string(), now - 3600);
+    let after_cool = plan_patrol_friction_wakes(&summary, &last, now, &cfg);
+    assert_eq!(after_cool.len(), 1);
+    assert_eq!(after_cool[0].bucket, lc);
+    last.insert(hf.as_str().to_string(), now - 24 * 3600);
+    assert_eq!(
+        plan_patrol_friction_wakes(&summary, &last, now, &cfg).len(),
+        2
+    );
+}

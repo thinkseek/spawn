@@ -53,19 +53,10 @@ const FRICTIONS: &str = r"
 select (x.r ->> 'id')::bigint as task, k.mission_id as mission,
        x.r ->> 'type' as source, x.r ->> 'verdict' as verdict,
        (x.r ->> 'quality')::boolean as quality, x.r ->> 'refusal_kind' as refusal_kind,
-       coalesce(
-         case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then (x.r ->> 'gate_ms')::bigint end,
-         (select (s.m[1])::bigint from regexp_matches(x.r ->> 'log',
-            '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
-            with ordinality as s(m, i) order by s.i desc limit 1),
-         0
-       ) as wasted_ms,
-       nullif(left(trim(coalesce(
-         nullif(x.r ->> 'reason', ''),
-         nullif(x.r ->> 'note', ''),
-         nullif(x.r ->> 'evidence', ''),
-         ''
-       )), 160), '') as sample,
+       coalesce(case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then (x.r ->> 'gate_ms')::bigint end,
+         (select (s.m[1])::bigint from regexp_matches(x.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
+            with ordinality as s(m, i) order by s.i desc limit 1), 0) as wasted_ms,
+       nullif(left(trim(coalesce(nullif(x.r ->> 'reason', ''), nullif(x.r ->> 'note', ''), nullif(x.r ->> 'evidence', ''), '')), 160), '') as sample,
        coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted')
                 or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
   from spawn_events e
