@@ -900,3 +900,42 @@ fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn copy_tree_keeps_modes_and_symlinks_and_chmod_never_follows_them() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let set =
+        |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let root = scratch("copy-tree");
+    let (src, dst, outside) = (root.join("src"), root.join("dst"), root.join("outside"));
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/run.sh"), "").unwrap();
+    std::fs::write(&outside, "x").unwrap();
+    std::os::unix::fs::symlink(&outside, src.join("link")).unwrap();
+    for (path, m) in [
+        (src.join("sub/run.sh"), 0o500),
+        (outside.clone(), 0o400),
+        (src.join("sub"), 0o555),
+    ] {
+        set(&path, m);
+    }
+    super::copy_tree(&src, &dst).unwrap();
+    assert_eq!(std::fs::read_link(dst.join("link")).unwrap(), outside);
+    assert_eq!(
+        (mode(&dst.join("sub")), mode(&dst.join("sub/run.sh"))),
+        (0o555, 0o500)
+    );
+    super::chmod_u_rwx(&dst);
+    assert_eq!(
+        (mode(&dst.join("sub")), mode(&dst.join("sub/run.sh"))),
+        (0o755, 0o700)
+    );
+    assert_eq!(
+        mode(&outside),
+        0o400,
+        "a symlink's target is never chmodded"
+    );
+    super::chmod_u_rwx(&src);
+    let _ = std::fs::remove_dir_all(&root);
+}

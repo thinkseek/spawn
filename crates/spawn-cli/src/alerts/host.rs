@@ -106,29 +106,7 @@ fn load_permille() -> Result<u64, String> {
 }
 
 fn used_mb(path: &Path) -> Result<u64, String> {
-    let output = std::process::Command::new("df")
-        .args(["-Pk", "--"])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("df {}: {e}", path.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "df {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text
-        .lines()
-        .nth(1)
-        .ok_or_else(|| format!("df {}: no filesystem in its output", path.display()))?;
-    let kb: u64 = line
-        .split_whitespace()
-        .nth(2)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| format!("df {}: cannot read {line:?}", path.display()))?;
-    Ok(kb / 1024)
+    crate::disk::statvfs(path).map(|s| s.figures.used_bytes / (1024 * 1024))
 }
 
 fn top_processes() -> Value {

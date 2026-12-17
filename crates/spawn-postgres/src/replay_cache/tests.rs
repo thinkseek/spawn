@@ -55,3 +55,67 @@ fn counts_of_two_parts_are_the_whole_streams() {
                        "unknown_variants": 0, "parse_errors": 0, "by_kind": {}});
     assert_eq!(merge_counts(&before, &empty)["through_seq"], json!(10));
 }
+
+#[test]
+fn in_memory_replay_matches_full_replay_cold_warm_advanced_and_reset() {
+    struct Disk(std::cell::RefCell<Vec<Vec<u8>>>);
+    impl super::ReplayCache for Disk {
+        fn load(&self, _: &str) -> Option<Vec<u8>> {
+            self.0.borrow().last().cloned()
+        }
+        fn save(&self, _: &str, bytes: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        }
+    }
+    let (store, _schema) = crate::testing::common::store("replay_memory");
+    let (cache, stream) = (
+        super::MemoryReplayCache::new(),
+        store.replay_stream(false).unwrap(),
+    );
+    let cursor = || cache.0.lock().unwrap()[&stream].0.clone();
+    let check = |mission| {
+        let full = store.replay_episodes(mission, false).unwrap();
+        assert_eq!(
+            store
+                .replay_episodes_in_memory(mission, false, &cache)
+                .unwrap(),
+            full
+        );
+    };
+    let m = store
+        .mission_add("RC", &json!(["/tmp/rc.git"]), "human")
+        .unwrap();
+    let t = store
+        .task_assign(m, "ephemeral", "w1", "task", "default")
+        .unwrap();
+    check(None);
+    let cold = cursor();
+    check(None);
+    assert!(
+        cold.seq > 0 && cursor() == cold,
+        "a warm hit keeps its cursor"
+    );
+    store.task_delivered(t, 1).unwrap();
+    store.task_cancel(t).unwrap();
+    check(Some(m));
+    assert!(cursor().seq > cold.seq, "the tail advanced the cursor");
+    if let Some(entry) = cache.0.lock().unwrap().get_mut(&stream) {
+        (entry.0.payload, entry.1) = ("0".repeat(64), spawn_core::control::ReplayState::default());
+    }
+    check(None);
+    assert_ne!(
+        cursor().payload,
+        "0".repeat(64),
+        "a reset log refolds in full"
+    );
+    let disk = Disk(std::cell::RefCell::default());
+    store.replay_state_cached(false, &disk).unwrap();
+    let path = store.replay_state_cached(false, &disk).unwrap().2;
+    assert!(matches!(path, super::ReplayPath::Resumed { tail: 0, .. }));
+    assert_eq!(
+        disk.0.borrow().len(),
+        1,
+        "an empty tail saves no checkpoint"
+    );
+}

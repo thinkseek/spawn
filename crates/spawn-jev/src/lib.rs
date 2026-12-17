@@ -230,7 +230,7 @@ pub fn validate_out_sock(path: &Path) -> Result<(), String> {
             "refusing out.sock {disp}: not a UNIX domain socket"
         ));
     }
-    let expected_uid = current_euid()?;
+    let expected_uid = rustix::process::geteuid().as_raw();
     if meta.uid() != expected_uid {
         return Err(format!(
             "refusing out.sock {disp}: uid {} does not match current user {expected_uid}",
@@ -250,38 +250,6 @@ pub fn validate_out_sock(path: &Path) -> Result<(), String> {
 #[cfg(not(unix))]
 pub fn validate_out_sock(_path: &Path) -> Result<(), String> {
     Err("out.sock UDS transport requires Unix".into())
-}
-
-#[cfg(unix)]
-fn current_euid() -> Result<u32, String> {
-    static CACHED_EUID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    if let Some(&uid) = CACHED_EUID.get() {
-        return Ok(uid);
-    }
-    #[cfg(target_os = "linux")]
-    let raw = std::fs::read_to_string("/proc/self/status")
-        .map_err(|e| format!("read /proc/self/status: {e}"))?
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|rest| rest.split_whitespace().nth(1))
-        .ok_or_else(|| "missing or malformed Uid line in /proc/self/status".to_string())?
-        .to_string();
-    #[cfg(not(target_os = "linux"))]
-    let raw = {
-        let out = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .map_err(|e| format!("run id -u: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("id -u exited with {}", out.status));
-        }
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    let uid = raw
-        .parse::<u32>()
-        .map_err(|e| format!("parse effective uid {raw:?}: {e}"))?;
-    let _ = CACHED_EUID.set(uid);
-    Ok(uid)
 }
 
 fn split_url(url: &str) -> Result<(String, u16, String), String> {

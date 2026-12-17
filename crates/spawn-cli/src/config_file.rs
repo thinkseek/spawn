@@ -1415,81 +1415,76 @@ struct FilesystemInfo {
     on_root_filesystem: bool,
 }
 
-fn df_filesystem_info(path: &Path) -> Result<FilesystemInfo, String> {
-    let probed = nearest_existing_ancestor(path);
-    let out = Command::new("df")
-        .args(["-Pk", "-T", "--"])
-        .arg(&probed)
-        .output()
-        .map_err(|e| format!("run df -Pk -T {}: {e}", probed.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "df {}: {}",
-            probed.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text
-        .lines()
-        .nth(1)
-        .ok_or_else(|| format!("df {}: missing output row", probed.display()))?;
-    parse_df_t_line(line, path, &probed)
-        .ok_or_else(|| format!("df {}: unexpected output row {line:?}", probed.display()))
+/// `(device, mount point, fs type)` of each `/proc/self/mountinfo` line.
+fn mount_table() -> Vec<(String, PathBuf, String)> {
+    let unescape = |f: &str| {
+        f.replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    };
+    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let (head, tail) = line.split_once(" - ")?;
+            let mut t = tail.split(' ');
+            let (fs_type, device) = (t.next()?.to_string(), unescape(t.next()?));
+            Some((
+                device,
+                PathBuf::from(unescape(head.split(' ').nth(4)?)),
+                fs_type,
+            ))
+        })
+        .collect()
 }
 
-fn parse_df_t_line(line: &str, requested: &Path, probed: &Path) -> Option<FilesystemInfo> {
-    let mut p = line.split_whitespace();
-    let (fs_dev, fs_type) = (p.next()?.to_string(), p.next()?.to_string());
-    let (tot, used, avail) = (
-        p.next()?.parse::<u64>().ok()?,
-        p.next()?.parse::<u64>().ok()?,
-        p.next()?.parse::<u64>().ok()?,
-    );
-    let _cap = p.next()?;
-    let mp = p.collect::<Vec<_>>().join(" ");
-    (!mp.is_empty()).then(|| FilesystemInfo {
-        path: requested.to_path_buf(),
-        probed_path: probed.to_path_buf(),
-        filesystem: fs_dev,
+/// `(total, used, available)` bytes as `df` counts them.
+fn space_of(path: &Path) -> Result<(u64, u64, u64), String> {
+    let st = rustix::fs::statvfs(path).map_err(|e| format!("statvfs {}: {e}", path.display()))?;
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    let total = st.f_blocks.saturating_mul(unit);
+    let used = total.saturating_sub(st.f_bfree.saturating_mul(unit));
+    Ok((total, used, st.f_bavail.saturating_mul(unit)))
+}
+
+fn filesystem_info(path: &Path) -> Result<FilesystemInfo, String> {
+    let probed = nearest_existing_ancestor(path);
+    let real = fs::canonicalize(&probed).unwrap_or_else(|_| probed.clone());
+    let (device, point, fs_type) = mount_table()
+        .into_iter()
+        .filter(|(_, point, _)| real.starts_with(point))
+        .max_by_key(|(_, point, _)| point.components().count())
+        .ok_or_else(|| format!("no mount holds {}", probed.display()))?;
+    let (total_bytes, used_bytes, available_bytes) = space_of(&probed)?;
+    Ok(FilesystemInfo {
+        path: path.to_path_buf(),
+        probed_path: probed,
+        filesystem: device,
         fs_type,
-        on_root_filesystem: mp == "/",
-        mount_point: mp,
-        total_bytes: tot.saturating_mul(1024),
-        used_bytes: used.saturating_mul(1024),
-        available_bytes: avail.saturating_mul(1024),
+        on_root_filesystem: point == Path::new("/"),
+        mount_point: point.display().to_string(),
+        total_bytes,
+        used_bytes,
+        available_bytes,
     })
 }
 
 fn other_persistent_mounts() -> Vec<String> {
-    let Ok(out) = Command::new("df").args(["-Pk", "-T"]).output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
     let mut mounts = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-        let Some(i) = parse_df_t_line(line, Path::new("/"), Path::new("/")) else {
-            continue;
-        };
-        let skip = i.mount_point == "/"
+    for (_, point, fs_type) in mount_table() {
+        let skip = point == Path::new("/")
             || ["/boot", "/dev", "/proc", "/sys", "/run"]
                 .iter()
-                .any(|p| i.mount_point.starts_with(p))
-            || matches!(
-                i.fs_type.as_str(),
-                "tmpfs"
-                    | "devtmpfs"
-                    | "squashfs"
-                    | "overlay"
-                    | "proc"
-                    | "sysfs"
-                    | "cgroup"
-                    | "cgroup2"
-            );
-        if !skip && !mounts.contains(&i.mount_point) {
-            mounts.push(format!("{} ({})", i.mount_point, i.fs_type));
+                .any(|p| point.starts_with(p))
+            || ["tmpfs", "devtmpfs", "squashfs", "overlay"].contains(&fs_type.as_str())
+            || space_of(&point).is_ok_and(|(total, _, _)| total == 0);
+        let line = format!("{} ({fs_type})", point.display());
+        if !skip && !mounts.contains(&line) {
+            mounts.push(line);
         }
     }
     mounts
@@ -1520,7 +1515,7 @@ fn collect_config_warnings(cfg: &SpawnConfig, warnings: &mut Vec<String>) {
                 anchor.display()
             ));
         }
-        if df_filesystem_info(d).is_ok_and(|i| i.on_root_filesystem) {
+        if filesystem_info(d).is_ok_and(|i| i.on_root_filesystem) {
             let others = other_persistent_mounts();
             if !others.is_empty() {
                 warnings.push(format!(
@@ -2211,10 +2206,7 @@ fn build_doctor_report(
     let data_target = explicit_root
         .or_else(|| loaded.map(|c| c.instance.data_dir.as_path()))
         .unwrap_or_else(|| Path::new("/"));
-    let (data_fs, other_mounts) = (
-        df_filesystem_info(data_target).ok(),
-        other_persistent_mounts(),
-    );
+    let (data_fs, other_mounts) = (filesystem_info(data_target).ok(), other_persistent_mounts());
     let mut warnings = Vec::new();
     if let Some(c) = loaded {
         collect_config_warnings(c, &mut warnings);
@@ -2262,7 +2254,7 @@ fn build_doctor_report(
         "bwrap_capability": bwrap_cap,
         "host_inherit": { "home": scan.home, "safe_dirs": pairs(&scan.safe_dirs), "safe_files": pairs(&scan.safe_files), "gitconfig": scan.gitconfig, "skipped": scan.skipped },
         "archive_mask_tool": { "available": mask_found.is_some(), "path": mask_found },
-        "filesystems": { "root": df_filesystem_info(Path::new("/")).ok(), "target": data_fs, "other_mounts": other_mounts },
+        "filesystems": { "root": filesystem_info(Path::new("/")).ok(), "target": data_fs, "other_mounts": other_mounts },
         "storage_probes": storage, "shared_build_caches": caches, "model_endpoints": endpoints, "claude_config": claude_cfg, "warnings": warnings,
     })
 }

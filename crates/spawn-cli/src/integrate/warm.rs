@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process_group};
+
 pub(super) const ABANDON_GRACE: Duration = Duration::from_secs(10);
 pub(super) const PID_FILE: &str = "warm.pid";
 const LOG_DAYS: u64 = 7;
@@ -201,12 +203,12 @@ impl Warms {
             return;
         };
         let group = warm.child.id();
-        signal_group(group, "TERM");
+        signal_group(group, Signal::TERM);
         let deadline = Instant::now() + ABANDON_GRACE;
         while !exited_unreaped(group) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
-        signal_group(group, "KILL");
+        signal_group(group, Signal::KILL);
         let _ = warm.child.wait();
         let _ = std::fs::remove_file(self.dir.join(PID_FILE));
         println!(
@@ -295,7 +297,7 @@ impl Warms {
         };
         let stopped = match left.still_running(&self.gate) {
             Ok(()) => {
-                signal_group(left.pid, "TERM");
+                signal_group(left.pid, Signal::TERM);
                 let deadline = Instant::now() + ABANDON_GRACE;
                 let mut alive = true;
                 while Instant::now() < deadline {
@@ -306,7 +308,7 @@ impl Warms {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 if alive && left.still_running(&self.gate).is_ok() {
-                    signal_group(left.pid, "KILL");
+                    signal_group(left.pid, Signal::KILL);
                 }
                 let killed = if alive {
                     " (killed: it outlived TERM)"
@@ -460,12 +462,10 @@ pub(super) fn exited_unreaped(pid: u32) -> bool {
         .is_none_or(|s| s == "Z" || s == "X")
 }
 
-pub(super) fn signal_group(group: u32, signal: &str) {
-    let _ = Command::new("kill")
-        .args([&format!("-{signal}"), "--", &format!("-{group}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+pub(super) fn signal_group(group: u32, signal: Signal) {
+    if let Some(group) = i32::try_from(group).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(group, signal);
+    }
 }
 
 pub(super) fn setpriv_available() -> bool {

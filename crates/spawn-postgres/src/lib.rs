@@ -240,7 +240,7 @@ pub use remote_jobs::{
     RemotePlacementTask, RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState,
     ReturnWriter, SweepOutcome,
 };
-pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
+pub use replay_cache::{MemoryReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
 pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, NativeSessionBinding, OpenTool,

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process_group};
+
 use super::NO_ROOM_EXIT;
 use super::decision::{
     GateFailure, Shortfall, Verdict, decide, extract_failing_tests, failed, failing_scenario_name,
@@ -152,10 +154,9 @@ fn check_stop_or_halt() -> Result<(), GateFailure> {
 }
 
 fn kill_group(group: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .stderr(Stdio::null())
-        .status();
+    if let Some(group) = i32::try_from(group).ok().and_then(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
 }
 
 fn terminate_child(child: &mut Child, group: u32) {

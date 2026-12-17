@@ -11,10 +11,10 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ring::hmac;
 use rustix::fs::OFlags;
 use spawn_cas::Digest;
-use spawn_core::node_proto::codec::sha256_hex;
+use spawn_node_proto::codec::EMPTY_SHA256;
+use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use zeroize::Zeroizing;
 
 use crate::artifacts;
@@ -53,10 +53,6 @@ pub const DEFAULT_S3_MIN_BYTES: u64 = 262_144;
 pub const MAX_S3_CREDENTIALS_FILE: u64 = 8192;
 /// Maximum digests cached in memory as already mirrored.
 pub const MAX_MIRRORED_CACHE: usize = 16_384;
-
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const AWS4_ALGO: &str = "AWS4-HMAC-SHA256";
-const S3_SERVICE: &str = "s3";
 
 static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -430,7 +426,7 @@ impl S3Offload {
         SigV4 {
             host: &self.config.host,
             region: &self.config.region,
-            service: S3_SERVICE,
+            service: "s3",
             access_key_id: &self.credentials.access_key_id,
             secret_access_key: &self.credentials.secret_access_key,
         }
@@ -458,7 +454,7 @@ impl S3Offload {
         self.signer().sign_headers(
             method,
             &self.raw_path(digest),
-            "",
+            &[],
             &[],
             payload_sha256,
             now_unix_secs,
@@ -653,214 +649,6 @@ fn write_marker_atomic(marker_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct SigV4<'a> {
-    host: &'a str,
-    region: &'a str,
-    service: &'a str,
-    access_key_id: &'a str,
-    secret_access_key: &'a str,
-}
-
-impl SigV4<'_> {
-    fn sign_canonical(
-        &self,
-        canonical_request: &str,
-        date_stamp: &str,
-        amz_date: &str,
-        scope: &str,
-    ) -> String {
-        let request_hash = sha256_hex(canonical_request.as_bytes());
-        let string_to_sign = format!("{AWS4_ALGO}\n{amz_date}\n{scope}\n{request_hash}");
-        let signing_key = derive_signing_key(
-            self.secret_access_key,
-            date_stamp,
-            self.region,
-            self.service,
-        );
-        spawn_node_proto::codec::hex(&hmac_sha256(&*signing_key, string_to_sign.as_bytes()))
-    }
-
-    fn scope_and_uri(
-        &self,
-        raw_path: &str,
-        now_unix_secs: u64,
-    ) -> (String, String, String, String) {
-        let (date_stamp, amz_date) = format_utc(now_unix_secs);
-        let scope = format!("{date_stamp}/{}/{}/aws4_request", self.region, self.service);
-        (date_stamp, amz_date, scope, uri_encode(raw_path, false))
-    }
-
-    fn presign_url(
-        &self,
-        endpoint: &str,
-        raw_path: &str,
-        now_unix_secs: u64,
-        ttl_secs: u64,
-    ) -> String {
-        let (date_stamp, amz_date, scope, canonical_uri) =
-            self.scope_and_uri(raw_path, now_unix_secs);
-        let mut params = vec![
-            ("X-Amz-Algorithm".to_string(), AWS4_ALGO.to_string()),
-            (
-                "X-Amz-Credential".to_string(),
-                format!("{}/{scope}", self.access_key_id),
-            ),
-            ("X-Amz-Date".to_string(), amz_date.clone()),
-            ("X-Amz-Expires".to_string(), ttl_secs.to_string()),
-            ("X-Amz-SignedHeaders".to_string(), "host".to_string()),
-        ];
-        let canonical_query = canonical_query_string(&mut params);
-        let canonical_request = format!(
-            "GET\n{canonical_uri}\n{canonical_query}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
-            self.host
-        );
-        let signature = self.sign_canonical(&canonical_request, &date_stamp, &amz_date, &scope);
-        format!("{endpoint}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}")
-    }
-
-    fn sign_headers(
-        &self,
-        method: &str,
-        raw_path: &str,
-        raw_query: &str,
-        extra_headers: &[(&str, &str)],
-        payload_sha256: &str,
-        now_unix_secs: u64,
-    ) -> Vec<(String, String)> {
-        let (date_stamp, amz_date, scope, canonical_uri) =
-            self.scope_and_uri(raw_path, now_unix_secs);
-        let mut query_pairs: Vec<(String, String)> = raw_query
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| match p.split_once('=') {
-                Some((k, v)) => (k.to_string(), v.to_string()),
-                None => (p.to_string(), String::new()),
-            })
-            .collect();
-        let canonical_query = canonical_query_string(&mut query_pairs);
-        let mut headers = vec![
-            ("host".to_string(), self.host.to_string()),
-            (
-                "x-amz-content-sha256".to_string(),
-                payload_sha256.to_string(),
-            ),
-            ("x-amz-date".to_string(), amz_date.clone()),
-        ];
-        headers.extend(
-            extra_headers
-                .iter()
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), normalize_header_value(v))),
-        );
-        headers.sort_by(|a, b| a.0.cmp(&b.0));
-        let (mut canonical_headers, mut signed_headers) = (String::new(), String::new());
-        for (idx, (k, v)) in headers.iter().enumerate() {
-            let _ = writeln!(canonical_headers, "{k}:{v}");
-            if idx > 0 {
-                signed_headers.push(';');
-            }
-            signed_headers.push_str(k);
-        }
-        let canonical_request = format!(
-            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
-        );
-        let signature = self.sign_canonical(&canonical_request, &date_stamp, &amz_date, &scope);
-        let authorization = format!(
-            "{AWS4_ALGO} Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            self.access_key_id
-        );
-        vec![
-            ("x-amz-date".to_string(), amz_date),
-            (
-                "x-amz-content-sha256".to_string(),
-                payload_sha256.to_string(),
-            ),
-            ("Authorization".to_string(), authorization),
-        ]
-    }
-}
-
-fn canonical_query_string(params: &mut Vec<(String, String)>) -> String {
-    let mut encoded: Vec<(String, String)> = params
-        .drain(..)
-        .map(|(k, v)| (uri_encode(&k, true), uri_encode(&v, true)))
-        .collect();
-    encoded.sort();
-    encoded
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn normalize_header_value(raw: &str) -> String {
-    raw.split([' ', '\t'])
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Strict RFC-3986 percent encoding (encodes `/` when `encode_slash` is true).
-pub fn uri_encode(input: &str, encode_slash: bool) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'~')
-            || (b == b'/' && !encode_slash)
-        {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
-    }
-    out
-}
-
-fn derive_signing_key(
-    secret: &str,
-    date_stamp: &str,
-    region: &str,
-    service: &str,
-) -> Zeroizing<[u8; 32]> {
-    let k_secret = Zeroizing::new(format!("AWS4{secret}"));
-    let k_date = Zeroizing::new(hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes()));
-    let k_region = Zeroizing::new(hmac_sha256(&*k_date, region.as_bytes()));
-    let k_service = Zeroizing::new(hmac_sha256(&*k_region, service.as_bytes()));
-    Zeroizing::new(hmac_sha256(&*k_service, b"aws4_request"))
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data);
-    let mut out = [0_u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
-}
-
-fn format_utc(unix_secs: u64) -> (String, String) {
-    let days = i64::try_from(unix_secs / 86_400).unwrap_or(i64::MAX / 2);
-    let sod = unix_secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + i64::from(m <= 2)).clamp(1970, 9999);
-    let date_stamp = format!("{year:04}{m:02}{d:02}");
-    let amz_date = format!(
-        "{date_stamp}T{:02}{:02}{:02}Z",
-        sod / 3600,
-        (sod % 3600) / 60,
-        sod % 60
-    );
-    (date_stamp, amz_date)
-}
-
 fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1008,47 +796,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sigv4_reference_vectors_and_cache_contract() {
+    fn mirrored_cache_and_loopback_contract() {
         const AK: &str = "AKIAIOSFODNN7EXAMPLE";
         const SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        const TS: u64 = 1_369_353_600;
-        assert_eq!(uri_encode("AZaz09-_.~", true), "AZaz09-_.~");
-        assert_eq!(uri_encode("/a/b$c d+e", false), "/a/b%24c%20d%2Be");
-        assert_eq!(
-            format_utc(TS),
-            ("20130524".into(), "20130524T000000Z".into())
-        );
-
-        let signer = SigV4 {
-            host: "examplebucket.s3.amazonaws.com",
-            region: "us-east-1",
-            service: "s3",
-            access_key_id: AK,
-            secret_access_key: SK,
-        };
-        let presigned = signer.presign_url(
-            "https://examplebucket.s3.amazonaws.com",
-            "/test.txt",
-            TS,
-            86_400,
-        );
-        assert!(presigned.ends_with(
-            "X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
-        ));
-
-        let get_h = signer.sign_headers(
-            "GET",
-            "/test.txt",
-            "",
-            &[("Range", "bytes=0-9")],
-            EMPTY_SHA256,
-            TS,
-        );
-        assert!(get_h.iter().any(|(k, v)| k == "Authorization"
-            && v.contains(
-                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
-            )));
-
         let mut cache = MirroredCache::with_capacity(2);
         let (d1, d2, d3) = (
             spawn_cas::sha256_of(b"1"),
