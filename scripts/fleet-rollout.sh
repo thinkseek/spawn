@@ -127,7 +127,7 @@ phase_gcp_control_plane() {
   say "phase 1/4: gcp-edge ($gcp_host) control-plane upgrade to $tag with Feature Map contract gate"
   local backup_flag=""
   [ "$skip_backup" -eq 0 ] || backup_flag="--skip-backup"
-  local cmd="bash \"$repo_dir/deploy/self-upgrade.sh\" --rsi-dir \"$rsi_dir\" --role control-plane --version \"$tag\" \
+  local cmd="\"$rsi_dir/releases/$tag/spawn\" ops upgrade --rsi-dir \"$rsi_dir\" --role control-plane --version \"$tag\" \
 --verify-feature-contract --serve-token-file \"$gcp_token_file\" \
 --probe-retries \"$probe_retries\" --probe-interval \"$probe_interval\" $backup_flag"
   ssh_run "$gcp_host" "$cmd" ||
@@ -156,7 +156,7 @@ tar --no-same-owner --no-same-permissions -xzf "$stage/spawn-linux-aarch64.tar.g
 for b in spawn spawn-hc spawn-node-gateway spawn-node; do [ -e "$rel/$b" ] && chmod 0755 "$rel/$b" 2>/dev/null || true; done
 rm -f -- "$stage/spawn-linux-aarch64.tar.gz" "$stage/SHA256SUMS.aarch64"
 rmdir -- "$stage" 2>/dev/null || true
-bash "$repo/deploy/self-upgrade.sh" --rsi-dir "$rsi" --role worker-node --version "$tag" \
+"$rel/spawn" ops upgrade --rsi-dir "$rsi" --role worker-node --version "$tag" \
   --worker-settle-secs "$worker_settle" --probe-retries "$probe_retries" --probe-interval "$probe_interval"
 REMOTE_ORB
 )

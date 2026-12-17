@@ -122,11 +122,44 @@ export HOME="$hroot/home" MOCK_SYSCTL_STATE="$hroot/sysctl-state" MOCK_EVENTS_LO
 [ -n "$cmd" ] && exec bash -c "$cmd"
 EOF
 
+REAL_SPAWN_BIN="${SPAWN_BIN:-}"
+if [ -z "$REAL_SPAWN_BIN" ]; then
+  for _cand in "${CARGO_TARGET_DIR:-}/debug/spawn" "$repo/target/debug/spawn"; do
+    if [ -n "$_cand" ] && [ -x "$_cand" ]; then REAL_SPAWN_BIN=$_cand; break; fi
+  done
+fi
+
 # Fixture builders
 write_spawn_stub() {
   mk_exec "$1" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "\${1-}" = ops ] && [ "\${2-}" = upgrade ]; then
+  if [ -n "${REAL_SPAWN_BIN}" ] && [ -x "${REAL_SPAWN_BIN}" ]; then
+    exec "${REAL_SPAWN_BIN}" "\$@"
+  fi
+  rsi="\${MOCK_RSI_DIR:-\$HOME/.local/share/spawn-rsi}" role="" ver=""
+  shift 2
+  while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+      --rsi-dir) rsi=\$2; shift 2 ;;
+      --role) role=\$2; shift 2 ;;
+      --version) ver=\$2; shift 2 ;;
+      --serve-token-file|--probe-retries|--probe-interval|--worker-settle-secs) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  ln -sfn "releases/\$ver" "\$rsi/current"
+  : >>"\${MOCK_EVENTS_LOG:?}"
+  if [ "\$role" = control-plane ]; then
+    systemctl --user restart spawn-serve.service
+    curl -sS -o /dev/null http://127.0.0.1:8787/api/features >/dev/null
+    curl -sS -o /dev/null http://127.0.0.1:8787/api/features/truth >/dev/null
+    head=\$(jq -r '.head // empty' "\$rsi/releases/\$ver/feature-landings.json")
+    echo "spawn:\$ver:mission deployed --head \$head --ok true --by owner --reason self-upgrade \$ver" >>"\${MOCK_EVENTS_LOG:?}"
+  fi
+  exit 0
+fi
 echo "spawn:$2:\$*" >>"\${MOCK_EVENTS_LOG:?}"
 [ "\${1-}" = node ] && [ "\${2-}" = list ] && [ "\${3-}" = --json ] && printf '[{"name":"gcp-edge","status":"active","state":"active"},{"name":"orb-1","status":"active","state":"active"},{"name":"orb-2","status":"active","state":"active"},{"name":"n199","status":"active","state":"active"},{"name":"mac24","status":"active","state":"active"}]\n'
 exit 0
@@ -170,7 +203,6 @@ build_gcp() {
   printf '{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn"},"features":[]}\n' >"$rsi/releases/$TAG/registry.json"
   write_sums "$rsi/releases/$TAG"
   printf 'SPAWN_SERVE_TOKEN=%s\n' "$FLEET_TOKEN_CANARY" >"$rsi/spawn.env"; chmod 0600 "$rsi/spawn.env"
-  ln -sfn "$repo/deploy/self-upgrade.sh" "$home/spawn/deploy/self-upgrade.sh"
   mk_exec "$home/spawn/deploy/controller.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -189,7 +221,6 @@ build_orb_and_arm() {
   local root=$1 home="$1/orb/home" art="$1/artifacts" stage="$scratch/arm-stage"
   mkdir -p "$home/spawn/deploy" "$art" "$stage"
   seed_v1 "$home/.local/share/spawn-rsi" worker
-  ln -sfn "$repo/deploy/self-upgrade.sh" "$home/spawn/deploy/self-upgrade.sh"
   write_spawn_stub "$stage/spawn" "$TAG"; write_sums "$stage"
   tar -czf "$art/spawn-linux-aarch64.tar.gz" -C "$stage" .
   (cd "$art" && sha256sum spawn-linux-aarch64.tar.gz >SHA256SUMS.aarch64)
@@ -242,9 +273,9 @@ check "(C) ssh ordering: gcp -> orb -> commit-tree -> controller update -> verif
   v=$(grep -n "controller.sh\" verify" "$1" | head -1 | cut -d: -f1)
   mv=$(grep -n "mission moved" "$1" | head -1 | cut -d: -f1)
   [ "$g" -lt "$o" ] && [ "$o" -lt "$m" ] && [ "$m" -lt "$u" ] && [ "$u" -lt "$v" ] && [ "$v" -lt "$mv" ] \
-  && grep "^ssh:gcp-edge:.*deploy/self-upgrade.sh" "$1" | grep -q -- "--verify-feature-contract" \
-  && grep "^ssh:gcp-edge:.*deploy/self-upgrade.sh" "$1" | grep -q -- "--serve-token-file" \
-  && grep "^ssh:gcp-edge:.*deploy/self-upgrade.sh" "$1" | grep -q -- "--skip-backup" \
+  && grep "^ssh:gcp-edge:.*ops upgrade" "$1" | grep -q -- "--verify-feature-contract" \
+  && grep "^ssh:gcp-edge:.*ops upgrade" "$1" | grep -q -- "--serve-token-file" \
+  && grep "^ssh:gcp-edge:.*ops upgrade" "$1" | grep -q -- "--skip-backup" \
   && grep "^ssh:orb:" "$1" | grep -q "sha256sum -c --strict SHA256SUMS.aarch64"
 ' _ "$ssh_log"
 check "(C) gcp & orb current -> releases/$TAG with verified orb SHA256SUMS" bash -c '
@@ -270,13 +301,13 @@ check "(C) events, curls, alignment, truth purity & zero secret leaks" bash -c '
 ' _ "$ev" "$TAG" "$TARGET_FULL" "$scratch/c.out" "$scratch/c.err" "$ssh_log" "$happy/gcp-edge/curl-argv.log" "$happy/orb/events.log"
 
 # D. gcp failure aborts fail-closed; orb never contacted
-abort="$scratch/root-abort"; mkdir -p "$abort/gcp-edge/home/spawn/deploy"
-mk_exec "$abort/gcp-edge/home/spawn/deploy/self-upgrade.sh" <<<$'#!/usr/bin/env bash\necho forced-fail >&2; exit 1'
+abort="$scratch/root-abort"; mkdir -p "$abort/gcp-edge/home/.local/share/spawn-rsi/releases/$TAG"
+mk_exec "$abort/gcp-edge/home/.local/share/spawn-rsi/releases/$TAG/spawn" <<<$'#!/usr/bin/env bash\necho forced-fail >&2; exit 1'
 build_orb_and_arm "$abort"; : >"$abort/ssh.log"
 rc=0; run_fleet "$abort" "$scratch/d.out" "$scratch/d.err" || rc=$?
 check "(D) gcp failure aborts and never touches orb" bash -c '
   [ "$1" -ne 0 ] && grep -q "gcp-edge control-plane rollout to .* failed" "$2" && grep -q "orb .* untouched" "$2" \
-  && grep -q "^ssh:gcp-edge:.*deploy/self-upgrade.sh" "$3" && ! grep -q "^ssh:orb:" "$3" && [ ! -s "$4" ]
+  && grep -q "^ssh:gcp-edge:.*ops upgrade" "$3" && ! grep -q "^ssh:orb:" "$3" && [ ! -s "$4" ]
 ' _ "$rc" "$scratch/d.err" "$abort/ssh.log" "$abort/orb/events.log"
 
 # E. Missing anchor ancestry fails closed before controller steps

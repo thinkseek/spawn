@@ -136,7 +136,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 | `spawn-jev` | 语义判定 HTTP/UDS 客户端 (`SPAWN_OUT_SOCK` + `validate_out_sock`) | `spawn-core`, `serde_json`, `rustix` (`geteuid`) |
 | `spawn-host` | `HerdrCoreHost`/`HerdrPool`、`herdr_witness`、`BwrapView`/`ContainerView`、纯 Rust `D6Workspace`、`GitBorderAdapter`、transcript 归档 | `spawn-core`, `spawn-cas`, `libc`, `rustix` |
 | `spawn-cas` | 统一 SHA-256 CAS (`objects/sha256`, `chunk-index`, `pins`, FastCDC v1, `spawn-tree-v1`/`spawn-snapshot-v1`) | `sha2`, `sha1` (仅 Git OID 边界投影), `thiserror`, `libc` |
-| `spawn-cli` | `spawn` 主二进制: CLI、控制面 `spawn serve` (HTTP/UDS IPC)、`loop`、`integrate`、`node`、`remote-agent`、`features`、`prov`、`backup`、`gc`、`ops` (`maintenance`/`patrol`/`credential-health`/`relay`) | 装配实现层; 不链接 `herdr-core` / `ghostty-vt` |
+| `spawn-cli` | `spawn` 主二进制: CLI、控制面 `spawn serve` (HTTP/UDS IPC)、`loop`、`integrate`、`node`、`remote-agent`、`features`、`prov`、`backup`、`gc`、`ops` (`maintenance`/`patrol`/`credential-health`/`relay`/`upgrade`/`watchdog`/`controller`) | 装配实现层; 不链接 `herdr-core` / `ghostty-vt` |
 | `spawn-kdf` | 受限 PG 登录口令 PBKDF2-HMAC-SHA256 派生 (dev 构建独立 `opt-level=3`) | `sha2`, `hmac` |
 | `spawn-codegraph` | Rust / JS-TS / Python 生产依赖代码图静态抽取 | `spawn-core`, `syn`, `proc-macro2` |
 | `spawn-node-proto` | `spawn-node` v1 签名线协议、心跳/`GuardianBeat`、`terminal_bridge` (`BridgeRpcCommand`)、`spawn-e2e-v2`、唯一纯 Rust S3 `SigV4` (`sigv4`, 网关 offload 与 `spawn backup` 共用, curl 只收普通 header) 与跨语言 golden fixtures | `ring`, `sha2`, `base64`, `serde` |

@@ -879,11 +879,17 @@
         "crates/spawn-cli/src/config_file.rs",
         "crates/spawn-cli/src/main.rs",
         "crates/spawn-cli/src/ops.rs",
+        "crates/spawn-cli/src/ops/controller.rs",
         "crates/spawn-cli/src/ops/credential_health.rs",
         "crates/spawn-cli/src/ops/maintenance.rs",
         "crates/spawn-cli/src/ops/patrol.rs",
         "crates/spawn-cli/src/ops/relay.rs",
         "crates/spawn-cli/src/ops/runtime_tests.rs",
+        "crates/spawn-cli/src/ops/systemd.rs",
+        "crates/spawn-cli/src/ops/upgrade.rs",
+        "crates/spawn-cli/src/ops/upgrade_state.rs",
+        "crates/spawn-cli/src/ops/upgrade_tests.rs",
+        "crates/spawn-cli/src/ops/watchdog.rs",
         "crates/spawn-cli/src/runtime.rs",
         "crates/spawn-cli/src/toml_parser.rs",
         "crates/spawn-cli/tests/agent_cli.rs",
@@ -3340,7 +3346,6 @@
         "deploy/docker/run-inherit.sh",
         "deploy/fleet-test-db.sh",
         "deploy/hold.sh",
-        "deploy/self-upgrade.sh",
         "deploy/sync-units.sh",
         "deploy/systemd/README.md",
         "deploy/systemd/host-local",
@@ -3404,9 +3409,7 @@
         "deploy/test-controller.sh",
         "deploy/test-deploy.sh",
         "deploy/test-docker-boundary.sh",
-        "deploy/test-self-upgrade.sh",
         "deploy/test-sync-units.sh",
-        "deploy/upgrade-watchdog.sh",
         "docs/ops.md",
         "rsi/backlog/149.json",
         "rsi/backlog/186.json",
@@ -3446,12 +3449,12 @@
         ],
         "tests": [
           "deploy/test-deploy.sh",
-          "deploy/test-self-upgrade.sh",
           "scripts/test-web-install.sh",
           "deploy/test-sync-units.sh",
           "rsi/scenarios/check-sync-units.sh",
           "scripts/test-fleet-sync-node.sh",
-          "scripts/test-fleet-build-manifest.sh"
+          "scripts/test-fleet-build-manifest.sh",
+          "crates/spawn-cli/src/ops/upgrade_tests.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -5386,8 +5389,7 @@
         "scripts/release-spawn.sh",
         "scripts/fleet-build-manifest.sh",
         "scripts/test-release-spawn.sh",
-        "scripts/test-fleet-build-manifest.sh",
-        "deploy/self-upgrade.sh"
+        "scripts/test-fleet-build-manifest.sh"
       ],
       "relations": [
         {
@@ -5408,8 +5410,7 @@
         ],
         "tests": [
           "scripts/test-release-spawn.sh",
-          "scripts/test-fleet-build-manifest.sh",
-          "deploy/test-self-upgrade.sh"
+          "scripts/test-fleet-build-manifest.sh"
         ],
         "deploys": [],
         "artifacts": [],

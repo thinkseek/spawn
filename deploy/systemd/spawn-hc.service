@@ -12,7 +12,7 @@ StartLimitBurst=10
 # Not the owner's checkout: nothing live reads it (deploy/deploy.sh). The
 # binary is the deployed release layout: bin/spawn-hc is a symlink to
 # current/spawn-hc (scripts/release-spawn.sh builds --bin spawn-hc and
-# deploy/self-upgrade.sh stages it beside spawn).
+# spawn ops upgrade stages it beside spawn).
 WorkingDirectory=%h/.local/share/spawn-rsi
 Environment=PATH=%h/.cargo/bin:%h/.local/bin:%h/.local/opt/node-v22.23.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The user manager already exports XDG_RUNTIME_DIR=/run/user/%U; state it

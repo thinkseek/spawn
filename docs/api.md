@@ -595,7 +595,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
 }
 ```
 
-`upgrade.last` is `deploy/self-upgrade.sh`'s `upgrade-state.json` (in
+`upgrade.last` is `spawn ops upgrade`'s `upgrade-state.json` (in
 `SPAWN_RSI_DIR`, else `SPAWN_LIVE`, else `~/.local/share/spawn-rsi`) read
 by its `update_id`; the watchdog's rollback keeps the update_id it undoes.
 The page compares `server_build_sha` against its own browser bundle
