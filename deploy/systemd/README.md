@@ -10,8 +10,8 @@ the deployed controller tree.
 | `spawn-hc` | `spawn-hc serve`: independent Herdr terminal host owning `%t/herdr-core/default.sock` and live PTYs (`KillMode=process`) | `Restart=always`; isolated cgroup survives `spawn-loop`/`spawn-node` restarts |
 | `spawn-integrate` | `spawn integrate`: lands gated missions via controller `scripts/rsi/gate.sh` and assigns objective tasks | `Restart=always`; per-mission halts clear via `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI/API (`spawn_reader` reads; `spawn_human` canonical POSTs; [docs/api.md](../../docs/api.md)); off-loopback requires `SPAWN_SERVE_TOKEN` | `Restart=always` |
-| `spawn-jev-relay` (`.path`, `-reload.service`) | `scripts/jev-relay.py` on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
-| `spawn-model-relay` (`.path`) | `scripts/model-relay.py` on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([ops.md](../../docs/ops.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
+| `spawn-jev-relay` (`.path`, `-reload.service`) | `spawn ops relay jev` (embeds `scripts/jev-relay.py`) on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
+| `spawn-model-relay` (`.path`) | `spawn ops relay model` (embeds `scripts/model-relay.py`) on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([ops.md](../../docs/ops.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
 | `spawn-node-gateway` | Signed node ledger front on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`; [node-protocol-v1.md](../../docs/node-protocol-v1.md)) using restricted `spawn_node_gateway` login in `~/.config/spawn/node-gateway.env` (`0600`) | `Restart=always` |
 | `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([api.md#local-ipc-v1](../../docs/api.md#local-ipc-v1)), zero TCP exposure | `Restart=always` |
 | `spawn-node-edge` (`.path`) | Phase 2 (`go-uds`): `spawn-node front --serve edge` HTTP/SSE/PWA front (zero `spawn.env`/`*DATABASE_URL*`; Keep `spawn-serve.token` ready) | `RestartPreventExitStatus=243 78` once cut over |
@@ -24,10 +24,10 @@ the deployed controller tree.
 | `spawn-backup-restore-drill*` (`.timer`) | Daily combined & scoped (`missions`, `controllers`, `transcripts`, `sync`) R2 bundle chain restore drills ([deploy/backup](../backup/README.md)) | Oneshot (`05:30`–`06:30`) |
 | `spawn-nightly@<source>` (`.timer`) | Daily `scripts/rsi/nightly.sh <source>` across `rsi/scenarios/nightly/*.sh`; writes `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` and `nightly_red` alert | Oneshot, daily `02:30` + 10m jitter |
 | `spawn-nightly-stale@<source>` (`.timer`) | Hourly `scripts/rsi/nightly.sh --stale <source>` firing `nightly_stale` after 2 skips or >26h stale | Oneshot, hourly |
-| `spawn-credential-health` (`.timer`) | Every 5m `scripts/keep/credential-health.sh` verifying `/run/keep/*`, loaded SHA-256, unit health, 401/403/5xx logs, and zero legacy env leaks | Oneshot, every 5m |
+| `spawn-credential-health` (`.timer`) | Every 5m `spawn ops credential-health` (embeds `scripts/keep/credentials.manifest`) verifying `/run/keep/*`, loaded SHA-256, unit health, 401/403/5xx logs, and zero legacy env leaks | Oneshot, every 5m |
 | `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh`: external rollback watchdog flipping `current -> previous` after `--failure-threshold` (default `3`) failed probes | Oneshot, every 30s |
-| `spawn-maintenance` (`.timer`) | Hourly `scripts/maintenance.sh`: dead gate scratch, dump pruning (>5), test catalog `VACUUM (ANALYZE)` ([docs/storage.md](../../docs/storage.md#disk-room)) | Oneshot, hourly |
-| `spawn-ops-patrol` (`.timer`) | Every 5m `scripts/ops-patrol.sh`: host snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`) and debounced wake of `agent_resident_ops` (takeover to `agent_supervisor` past 900s) | Oneshot, every 5m |
+| `spawn-maintenance` (`.timer`) | Hourly `spawn ops maintenance`: dead gate scratch, dump pruning (>5), test catalog `VACUUM (ANALYZE)`, stale workspace/worker cleanup ([docs/storage.md](../../docs/storage.md#disk-room)) | Oneshot, hourly |
+| `spawn-ops-patrol` (`.timer`) | Every 5m `spawn ops patrol`: host snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`) and debounced wake of `agent_resident_ops` (takeover to `agent_supervisor` past 900s) | Oneshot, every 5m |
 | `spawn-gc` (`.timer`) | Every 15m `spawn gc --apply --json`: 3-layer DB/artifact/release GC (`Nice=19`, `IOSchedulingClass=idle`, `MemoryMax=128M`; [docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | Oneshot, `*:0/15` + 60s jitter |
 | `spawn-session-backup*` (`.timer`) | Root **system** units (`deploy/systemd/system/`) running `deploy/session-backup.sh` (`thin --dry-run`) and daily drill | Oneshot, every 15m / drill `05:30` |
 
@@ -204,14 +204,14 @@ Three layered guards ([docs/storage.md](../../docs/storage.md#disk-room)):
 - **Gate low-room exit `5`** (`SPAWN_GATE_MIN_FREE_GB=10`, distinct from preflight exit `3`): integrator records
   `no_room` and retries without counting toward halt.
 - **Loop disk thresholds**: warns under `SPAWN_DISK_WARN_GB=20`, pauses new executions under `SPAWN_DISK_FLOOR_GB=2`.
-- **Timers**: `spawn-maintenance.timer` (hourly; `SPAWN_MAINTENANCE_KEEP_DUMPS=5`,
-  `SPAWN_MAINTENANCE_SCRATCH_AGE_MIN=1440`, catalog `VACUUM (ANALYZE)` via `scripts/vacuum-catalogs.sh`),
+- **Timers**: `spawn-maintenance.timer` (hourly `spawn ops maintenance`; `SPAWN_MAINTENANCE_KEEP_DUMPS=5`,
+  `SPAWN_MAINTENANCE_SCRATCH_AGE_MIN=1440`, native test catalog `VACUUM (ANALYZE)`),
   `spawn-gc.timer` (`OnCalendar=*:0/15`, `Persistent=true`, `MemoryMax=128M`), and `spawn-nightly@spawn.timer` +
   `spawn-nightly-stale@spawn.timer` (holds non-owner landings while red; retire by disabling timers and removing
   `ws/nightly/spawn.json`).
 
 ```sh
-SPAWN_MAINTENANCE_DRY_RUN=1 sh ~/.local/share/spawn-rsi/controllers/spawn/scripts/maintenance.sh
+~/.local/share/spawn-rsi/bin/spawn ops maintenance --dry-run
 cp deploy/systemd/spawn-maintenance.{service,timer} deploy/systemd/spawn-gc.{service,timer} ~/.config/systemd/user/
 cp deploy/systemd/spawn-nightly@.{service,timer} deploy/systemd/spawn-nightly-stale@.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now spawn-maintenance.timer spawn-gc.timer

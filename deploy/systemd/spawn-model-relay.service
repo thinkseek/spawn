@@ -16,7 +16,7 @@ Environment=MODEL_RELAY_ADDRESS=127.0.0.1:8791
 # The gateway every non-DeepSeek model goes to: by default the
 # env.ANTHROPIC_BASE_URL of ~/.claude/settings.json, read at start.
 # Environment=MODEL_RELAY_UPSTREAM=https://gateway.example
-ExecStart=/usr/bin/python3 -I %h/.local/share/spawn-rsi/bin/model-relay.py
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn ops relay model
 Restart=always
 RestartSec=3
 # 243 = systemd could not load the LoadCredential source (Keep has not

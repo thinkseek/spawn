@@ -47,6 +47,7 @@ mod missions;
 mod model_prices;
 mod nodes;
 mod objectives;
+mod ops;
 mod provenance;
 mod push;
 mod recover;
@@ -155,7 +156,8 @@ const MORE_USAGE: &str = concat!(
      spawn follow-up set --session <session_id> --key <key> (--in <ms> | --at <epoch_ms>) --note <note> [--json]\n       \
      spawn follow-up list [--session <session_id>] [--all] [--json]\n       \
      spawn follow-up cancel --id <id> [--json]\n       \
-     spawn automation list|create|pause|resume|cancel|revoke-auth|event|tick|deliver|timeline ...\n",
+     spawn automation list|create|pause|resume|cancel|revoke-auth|event|tick|deliver|timeline ...\n       \
+     spawn ops maintenance|patrol|credential-health|relay ...\n",
     agent_cmd::agent_usage_body!("       "),
 );
 
@@ -297,6 +299,7 @@ const COMMANDS: &[Command] = &[
     }),
     cmd("auth", &[auth::USAGE], auth::command),
     cmd("gc", &[gc::USAGE], gc::command),
+    cmd("ops", &[ops::USAGE], ops::command),
     Command {
         name: "version",
         aliases: &["--version", "-V"],
@@ -776,7 +779,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 48));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 49));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);

@@ -1,5 +1,5 @@
 [Unit]
-Description=Spawn: hourly routine cleanup (scripts/maintenance.sh)
+Description=Spawn: hourly routine cleanup (spawn ops maintenance)
 
 [Timer]
 # Hourly: a gate killed outright (SIGKILL: a timeout, an interrupted run)
