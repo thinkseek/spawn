@@ -1,5 +1,7 @@
 //! The deterministic friction analyst (objective 680, slice C): the
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
@@ -272,6 +274,34 @@ fn friction_close_comment(bucket: FrictionBucket, window_hours: u64) -> String {
     )
 }
 
+/// Whether `total` crosses the time-weighted or multi-task fast-fail friction threshold.
+pub fn bucket_crosses_threshold(total: &FrictionBucketTotal, cfg: &FrictionAnalystConfig) -> bool {
+    (total.incidents >= cfg.min_incidents && total.wasted_secs >= cfg.min_wasted_secs)
+        || (total.incidents >= cfg.min_incidents.saturating_mul(2).max(2)
+            && total.affected_tasks >= 2)
+}
+
+/// Buckets crossing threshold and past cooldown for the PG-native patrol RSI wake loop.
+pub fn plan_patrol_friction_wakes(
+    summary: &FrictionSummary,
+    last_woken_secs: &BTreeMap<String, i64>,
+    now_epoch_secs: i64,
+    cfg: &FrictionAnalystConfig,
+) -> Vec<FrictionBucketTotal> {
+    let cooldown = i64::try_from(cfg.cooldown_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    summary
+        .top
+        .iter()
+        .copied()
+        .filter(|t| {
+            bucket_crosses_threshold(t, cfg)
+                && last_woken_secs
+                    .get(t.bucket.as_str())
+                    .is_none_or(|&at| now_epoch_secs.saturating_sub(at) >= cooldown)
+        })
+        .collect()
+}
+
 /// The actions one pass of the friction analyst takes, deterministic from
 pub fn plan_friction_actions(
     summary: &FrictionSummary,
@@ -353,7 +383,7 @@ fn bucket_action(
         fingerprint: fingerprint.clone(),
         reason,
     };
-    if total.incidents < cfg.min_incidents || total.wasted_secs < cfg.min_wasted_secs {
+    if !bucket_crosses_threshold(total, cfg) {
         return skip(FrictionSkipReason::BelowThreshold {});
     }
     let in_cooldown = |updated: i64| now_epoch_secs.saturating_sub(updated) < cooldown_secs;

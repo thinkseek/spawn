@@ -50,9 +50,13 @@ const OUTCOMES: &str = concat!(
 );
 
 const FRICTIONS: &str = r"
-select (x.r ->> 'id')::bigint as task, x.r ->> 'type' as source, x.r ->> 'verdict' as verdict,
+select (x.r ->> 'id')::bigint as task, k.mission_id as mission,
+       x.r ->> 'type' as source, x.r ->> 'verdict' as verdict,
        (x.r ->> 'quality')::boolean as quality, x.r ->> 'refusal_kind' as refusal_kind,
-       case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then (x.r ->> 'gate_ms')::bigint else 0 end as wasted_ms,
+       coalesce(case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then (x.r ->> 'gate_ms')::bigint end,
+         (select (s.m[1])::bigint from regexp_matches(x.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
+            with ordinality as s(m, i) order by s.i desc limit 1), 0) as wasted_ms,
+       nullif(left(trim(coalesce(nullif(x.r ->> 'reason', ''), nullif(x.r ->> 'note', ''), nullif(x.r ->> 'evidence', ''), '')), 160), '') as sample,
        coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted')
                 or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
   from spawn_events e
@@ -69,12 +73,16 @@ const JUDGED_TASKS: &str = "select count(*)::bigint from mission_tasks where cre
     and (state in ('landed', 'accepted') or (state = 'cancelled' and quality_rejections > 0))";
 
 /// One task's system friction incident from [`PostgresStore::grading_frictions`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFriction {
     /// Task affected.
     pub task_id: i64,
+    /// Mission owning `task_id`, when known.
+    pub mission_id: Option<i64>,
     /// Friction bucket and wasted seconds.
     pub incident: FrictionIncident,
+    /// Short diagnostic excerpt (`reason`/`note`/`evidence`), when present.
+    pub sample: Option<String>,
     /// Whether the task falls in the judged denominator.
     pub judged: bool,
 }
@@ -233,10 +241,12 @@ impl PostgresStore {
                         let wasted_ms: i64 = row.get("wasted_ms");
                         Some(TaskFriction {
                             task_id: row.get("task"),
+                            mission_id: row.get("mission"),
                             incident: FrictionIncident {
                                 bucket,
                                 wasted_secs: u64::try_from(wasted_ms.div_euclid(1000)).unwrap_or(0),
                             },
+                            sample: row.get("sample"),
                             judged: row.get("judged"),
                         })
                     }

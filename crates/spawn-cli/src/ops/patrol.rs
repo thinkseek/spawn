@@ -1,15 +1,18 @@
 //! `spawn ops patrol [--snapshot-only]`: host snapshot & debounced ops wake.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use spawn_core::command::{CommandAction, Submission};
+use spawn_core::grading::friction_analyst::{FrictionAnalystConfig, plan_patrol_friction_wakes};
+use spawn_core::grading::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::port::CommandQueue;
-use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState};
+use spawn_core::redact::redact;
+use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState, TaskFriction};
 
 use crate::alerts::time_text;
 use crate::config::{env_value, open_store};
@@ -280,35 +283,155 @@ fn step_wake(
     };
     let (n, sp_disp) = (uniq.len(), snap.display());
     let text = format!("[ops-patrol] trigger={why} open_alerts={n}. Snapshot: {sp_disp}");
-    let Ok(agent_id) = AgentId::new(&ops_a) else {
-        return ("bad id".into(), true);
-    };
-    let Ok(session_id) = SessionId::new(&ops_s) else {
-        return ("bad id".into(), true);
-    };
-    let Ok(idempotency_key) = IdempotencyKey::new(format!("ops-patrol-{now}")) else {
-        return ("bad id".into(), true);
-    };
-    let action = CommandAction::Input { text, tags: vec![] };
-    let sub = Submission {
-        agent_id,
-        session_id,
-        idempotency_key,
-        action,
-    };
-    let out = match env_value("SPAWN_GATEWAY") {
-        Some(_) => st.submit_via_gateway(&sub),
-        None => st.submit(&Principal::new("spawn-ops-patrol").expect("p"), &sub),
-    };
-    match out {
+    match submit_patrol_input(st, (&ops_a, &ops_s), &format!("ops-patrol-{now}"), text) {
         Ok(id) => {
-            let val = json!({"command": id.0, "fp": fp, "submitted_at": now});
-            state.insert("wake".into(), val);
-            (format!("woke #{}", id.0), false)
+            state.insert(
+                "wake".into(),
+                json!({"command": id, "fp": fp, "submitted_at": now}),
+            );
+            (format!("woke #{id}"), false)
         }
         Err(err) => {
             eprintln!("ops-patrol: {err}");
             ("submit failed".into(), true)
+        }
+    }
+}
+
+fn submit_patrol_input(
+    st: &PostgresStore,
+    (agent, session): (&str, &str),
+    key: &str,
+    text: String,
+) -> Result<u64, String> {
+    let sub = Submission {
+        agent_id: AgentId::new(agent).map_err(|e| e.to_string())?,
+        session_id: SessionId::new(session).map_err(|e| e.to_string())?,
+        idempotency_key: IdempotencyKey::new(key).map_err(|e| e.to_string())?,
+        action: CommandAction::Input { text, tags: vec![] },
+    };
+    let res = match env_value("SPAWN_GATEWAY") {
+        Some(_) => st.submit_via_gateway(&sub),
+        None => st.submit(&Principal::new("spawn-ops-patrol").expect("p"), &sub),
+    };
+    res.map(|id| id.0).map_err(|e| e.to_string())
+}
+
+pub(super) fn format_friction_rsi_wake(
+    wakes: &[FrictionBucketTotal],
+    rows: &[TaskFriction],
+    summary: &FrictionSummary,
+    window_hours: u64,
+) -> String {
+    let tax = summary
+        .tax_milli()
+        .map_or_else(|| "n/a".into(), |m| format!("{}.{}%", m / 10, m % 10));
+    let mut out = format!(
+        "[friction-rsi] {} recurring system friction bucket(s) in last {window_hours}h \
+         (tax={tax}, incidents={}, wasted={}s). Triage reproducible Spawn platform defects \
+         and dispatch scoped Mission #1 repair task(s) (`--difficulty l2` for single-crate fixes):",
+        wakes.len(),
+        summary.incidents,
+        summary.wasted_secs,
+    );
+    for w in wakes {
+        let (mut ms, mut ts, mut ss) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        for r in rows.iter().filter(|r| r.incident.bucket == w.bucket) {
+            ms.extend(r.mission_id);
+            ts.insert(r.task_id);
+            if ss.len() < 2
+                && let Some(s) = r.sample.as_deref()
+            {
+                let c = redact(s).replace(['\n', '\r'], " ");
+                if !c.is_empty() && !ss.contains(&c) {
+                    ss.push(c);
+                }
+            }
+        }
+        let m = ms
+            .into_iter()
+            .take(6)
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let t = ts
+            .into_iter()
+            .take(8)
+            .map(|v| format!("#{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = write!(
+            out,
+            "\n- {}: {} incidents across {} task(s), {}s wasted | missions=[{m}] tasks=[{t}]",
+            w.bucket.as_str(),
+            w.incidents,
+            w.affected_tasks,
+            w.wasted_secs,
+        );
+        if !ss.is_empty() {
+            let _ = write!(out, " | samples=[{}]", ss.join(" ; "));
+        }
+        let _ = write!(out, " | hint: {}", w.bucket.remediation());
+    }
+    out
+}
+
+fn step_friction_rsi(st: &PostgresStore, state: &mut Map<String, Value>, now: i64) -> String {
+    let iv = env_i64(
+        "FRICTION_RSI_INTERVAL_SECS",
+        "SPAWN_FRICTION_RSI_INTERVAL_SECS",
+        900,
+    );
+    if iv <= 0 {
+        return "disabled".into();
+    }
+    let last = state
+        .get("friction_last_scan")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if now.saturating_sub(last) < iv {
+        return "debounced".into();
+    }
+    state.insert("friction_last_scan".into(), json!(now));
+    let cfg = FrictionAnalystConfig::default();
+    let since_ms = now
+        .saturating_mul(1_000)
+        .saturating_sub(i64::try_from(cfg.window_hours * 3_600_000).unwrap_or(i64::MAX));
+    let (Ok(rows), Ok(judged)) = (
+        st.grading_frictions(since_ms),
+        st.grading_judged_tasks(since_ms),
+    ) else {
+        return "query failed".into();
+    };
+    let summary = FrictionSummary::from_incidents(
+        rows.iter().map(|r| (r.task_id, r.incident, r.judged)),
+        judged,
+        FrictionBucket::ALL.len(),
+    );
+    let mut woken: BTreeMap<String, i64> = state
+        .get("friction_last_woken")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let wakes = plan_patrol_friction_wakes(&summary, &woken, now, &cfg);
+    if wakes.is_empty() {
+        return format!(
+            "clear (incidents={} wasted={}s)",
+            summary.incidents, summary.wasted_secs
+        );
+    }
+    let text = format_friction_rsi_wake(&wakes, &rows, &summary, cfg.window_hours);
+    let target = ("agent_supervisor", "session_supervisor");
+    match submit_patrol_input(st, target, &format!("friction-rsi-{now}"), text) {
+        Ok(id) => {
+            let names: Vec<_> = wakes.iter().map(|w| w.bucket.as_str()).collect();
+            woken.extend(names.iter().map(|&n| (n.to_string(), now)));
+            state.insert("friction_last_woken".into(), json!(woken));
+            format!("woke supervisor #{id} ({})", names.join(","))
+        }
+        Err(err) => {
+            eprintln!("ops-patrol friction-rsi: {err}");
+            "submit failed".into()
         }
     }
 }
@@ -356,9 +479,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         (true, Some(st)) => step_wake(st, &mut state, &open_k, res, &sn, now),
         _ => ("skipped".into(), false),
     };
+    let friction_txt = match (!snap_only, store.as_ref()) {
+        (true, Some(st)) => step_friction_rsi(st, &mut state, now),
+        _ => "skipped".into(),
+    };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

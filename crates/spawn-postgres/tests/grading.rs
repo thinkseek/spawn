@@ -422,6 +422,35 @@ fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
             .is_err()
     );
     assert_cost_task_conflict_partial_index(client, m);
+    assert_grading_frictions_stage_ms_and_evidence(store, client, m, task);
+}
+
+fn assert_grading_frictions_stage_ms_and_evidence(
+    store: &PostgresStore,
+    client: &mut Client,
+    m: i64,
+    task: i64,
+) {
+    let rec = json!({
+        "type": "task.gated",
+        "id": task,
+        "verdict": "aborted",
+        "reason": "no node's verdict on remote gate",
+        "log": "boot\n  | stage gate build 12000ms total\n  | stage gate full 45000ms total\n",
+    });
+    client
+        .query_one("select spawn_control_record($1)", &[&rec])
+        .unwrap();
+    let rows = store.grading_frictions(0).unwrap();
+    let hit = rows
+        .iter()
+        .find(|r| r.task_id == task && r.incident.wasted_secs == 45)
+        .expect("stage_ms fallback from gate log");
+    assert_eq!(hit.mission_id, Some(m));
+    assert_eq!(
+        hit.sample.as_deref(),
+        Some("no node's verdict on remote gate")
+    );
 }
 
 fn assert_cost_task_conflict_partial_index(client: &mut Client, m: i64) {
