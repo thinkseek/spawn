@@ -438,12 +438,8 @@ fn assert_grading_frictions_stage_ms_and_evidence(
         "reason": "no node's verdict on remote gate",
         "log": "boot\n  | stage gate build 12000ms total\n  | stage gate full 45000ms total\n",
     });
-    let payload = json!({"type": "control.recorded", "detail": {"record": rec}});
     client
-        .execute(
-            "select spawn_append('agent_control', 'session_control', 'control.recorded', 'integrator', 'friction-stage-ms-test', $1, 50000)",
-            &[&payload],
-        )
+        .query_one("select spawn_control_record($1)", &[&rec])
         .unwrap();
     let rows = store.grading_frictions(0).unwrap();
     let hit = rows
