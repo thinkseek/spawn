@@ -1333,6 +1333,7 @@
         "crates/spawn-host/src/root.rs",
         "crates/spawn-host/src/tree_path.rs",
         "crates/spawn-host/src/workspace_rules.rs",
+        "crates/spawn-host/tests/workspace_identity.rs",
         "docs/storage.md",
         "rsi/backlog/003.json",
         "rsi/backlog/004.json",
@@ -1379,7 +1380,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/d6_workspace.rs"
+          "crates/spawn-host/tests/d6_workspace.rs",
+          "crates/spawn-host/tests/workspace_identity.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1390,7 +1392,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-core --test branches && cargo test -p spawn-host --test d6_border"
+          "command": "cargo test -p spawn-core --test branches && cargo test -p spawn-host --test d6_border --test workspace_identity"
         },
         "invariants": [
           "leases_respected",
@@ -1498,6 +1500,7 @@
         "crates/spawn-core/src/transcripts.rs",
         "crates/spawn-host/src/archive_mask.rs",
         "crates/spawn-host/src/transcripts.rs",
+        "crates/spawn-host/tests/transcript_archive.rs",
         "docs/storage.md",
         "rsi/backlog/048.json",
         "rsi/backlog/175.json",
@@ -1532,7 +1535,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-host/tests/d6_workspace.rs"
+          "crates/spawn-host/tests/d6_workspace.rs",
+          "crates/spawn-host/tests/transcript_archive.rs"
         ],
         "deploys": [],
         "artifacts": [
@@ -1543,7 +1547,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-core --lib transcripts && cargo test -p spawn-cli --bin spawn scorecard::tests::transcript_archive"
+          "command": "cargo test -p spawn-core --lib transcripts && cargo test -p spawn-host --test transcript_archive && cargo test -p spawn-cli --bin spawn scorecard::tests::transcript_archive"
         },
         "invariants": [
           "leases_respected",
@@ -4874,6 +4878,7 @@
         "web/src/components/timeaxis/TimeAxis.tsx",
         "web/src/components/timeaxis/useTimeWindow.ts",
         "web/src/components/trace/SessionStreamView.tsx",
+        "web/src/components/trace/selectionPlacement.ts",
         "web/src/components/trace/SpanDetail.tsx",
         "web/src/components/trace/TraceView.tsx",
         "web/src/eventFormat.ts",

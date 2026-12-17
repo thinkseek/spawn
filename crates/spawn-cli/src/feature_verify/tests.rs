@@ -10,7 +10,10 @@ use spawn_node_proto::SigningKey;
 
 use crate::missions::TempDirGuard;
 
-use super::{cmd_verify, judge, merge, resolve_gate, run, scenario_env, select, verifier_digest};
+use super::{
+    cmd_verify, judge, merge, resolve_gate, resolve_web_node_modules, run, scenario_env, select,
+    verifier_digest, web_deps_lock_sha,
+};
 
 fn scratch(tag: &str) -> TempDirGuard {
     TempDirGuard::create(&format!("spawn-fv-{tag}")).unwrap()
@@ -456,4 +459,113 @@ fn only_runs_merge_into_a_verified_stored_attestation_and_refuse_tampering() {
     ] {
         assert!(merge(&bad, fresh.clone(), &pubkey).is_err());
     }
+}
+
+#[test]
+fn web_node_modules_resolution_precedence_and_lock_match() {
+    let dir = scratch("web-nm");
+    let root = &dir.path;
+    let abs = root.join("repo");
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&abs).unwrap();
+    std::fs::create_dir_all(&tree).unwrap();
+    assert_eq!(resolve_web_node_modules(&abs, None, &tree, None, &[]), None);
+
+    write(&tree, "web/package.json", "{\"name\":\"w\"}\n");
+    write(&tree, "web/pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let sha_no_ws = web_deps_lock_sha(&tree).unwrap();
+    write(&tree, "web/pnpm-workspace.yaml", "packages: []\n");
+    let sha_with_ws = web_deps_lock_sha(&tree).unwrap();
+    assert_ne!(sha_no_ws, sha_with_ws);
+
+    // 1. Lockfile-keyed cache requires .complete + matching .pnpm/lock.yaml.
+    let cache = root.join("cache");
+    let slot = cache.join("web-deps").join(&sha_with_ws);
+    write(&slot, "node_modules/.pnpm/lock.yaml", "wrong\n");
+    let caches = std::slice::from_ref(&cache);
+    assert_eq!(
+        resolve_web_node_modules(&abs, None, &tree, None, caches),
+        None
+    );
+    write(
+        &slot,
+        "node_modules/.pnpm/lock.yaml",
+        "lockfileVersion: '9.0'\n",
+    );
+    assert_eq!(
+        resolve_web_node_modules(&abs, None, &tree, None, caches),
+        None
+    );
+    write(&slot, ".complete", "");
+    let cached_nm = std::fs::canonicalize(slot.join("node_modules")).unwrap();
+    assert_eq!(
+        resolve_web_node_modules(&abs, None, &tree, None, caches),
+        Some(cached_nm.clone())
+    );
+
+    // 2. SPAWN_WEB_NODE_MODULES overrides cache only when .pnpm/lock.yaml matches.
+    let env_bad = root.join("env-bad-nm");
+    write(&env_bad, ".pnpm/lock.yaml", "mismatch\n");
+    assert_eq!(
+        resolve_web_node_modules(&abs, None, &tree, env_bad.to_str(), caches),
+        Some(cached_nm)
+    );
+    let env_good = root.join("env-good-nm");
+    write(&env_good, ".pnpm/lock.yaml", "lockfileVersion: '9.0'\n");
+    assert_eq!(
+        resolve_web_node_modules(&abs, None, &tree, env_good.to_str(), caches),
+        Some(std::fs::canonicalize(&env_good).unwrap())
+    );
+
+    // 3. External --gate controller web/node_modules overrides env and cache.
+    let ctl_sc = root.join("ctl/rsi/scenarios");
+    let ctl_nm = root.join("ctl/web/node_modules");
+    std::fs::create_dir_all(&ctl_sc).unwrap();
+    std::fs::create_dir_all(&ctl_nm).unwrap();
+    assert_eq!(
+        resolve_web_node_modules(&abs, Some(&ctl_sc), &tree, env_good.to_str(), caches),
+        Some(ctl_nm)
+    );
+
+    // 4. Repo web/node_modules takes highest precedence.
+    let repo_nm = abs.join("web/node_modules");
+    std::fs::create_dir_all(&repo_nm).unwrap();
+    assert_eq!(
+        resolve_web_node_modules(&abs, Some(&ctl_sc), &tree, env_good.to_str(), caches),
+        Some(repo_nm)
+    );
+}
+
+#[test]
+fn external_gate_supplies_web_node_modules_for_cmd_verify() {
+    let dir = scratch("web-nm-ext");
+    let root = &dir.path;
+    let reg = json!({
+        "features": [{
+            "id": "cap-web-test",
+            "verification": {"check": {"kind": "test", "command": "test -f web/node_modules/m && echo '# pass 1'"}}
+        }]
+    })
+    .to_string();
+    let repo = init_repo(
+        &root.join("e2e"),
+        &[
+            ("docs/feature-map/registry.json", &reg),
+            ("web/package.json", "{}\n"),
+        ],
+    );
+    let ext_ctl = root.join("ext-ctl");
+    write(&ext_ctl, "rsi/scenarios/check-noop.sh", "echo ok\n");
+    write(&ext_ctl, "scripts/rsi/gate.sh", "#!/bin/sh\n");
+    write(&ext_ctl, "web/node_modules/m", "ok\n");
+    let ext_sc = ext_ctl.join("rsi/scenarios");
+    assert_eq!(
+        cmd_verify(&verify_args(
+            &repo,
+            "HEAD",
+            &["--gate", ext_sc.to_str().unwrap(), "--only", "cap-web-test"]
+        ))
+        .unwrap(),
+        0
+    );
 }
