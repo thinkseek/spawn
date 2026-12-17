@@ -44,7 +44,8 @@ macro_rules! facts_sql {
                          'table', x.r -> 'table', 'state', x.r -> 'row' -> 'state', \
                          'created_at_ms', x.r -> 'row' -> 'created_at_ms', \
                          'updated_at_ms', x.r -> 'row' -> 'updated_at_ms', \
-                         'delivered_at_ms', x.r -> 'row' -> 'delivered_at_ms')) as o \
+                         'delivered_at_ms', x.r -> 'row' -> 'delivered_at_ms', \
+                         'ab_benchmarks', x.r -> 'ab_benchmarks')) as o \
                   from spawn_events e ",
             $ctrl_join,
             "cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x \

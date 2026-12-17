@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
-use spawn_core::stage_progress::{GateStage, GateStageProgress};
+use spawn_core::stage_progress::{AbGainRecord, GateStage, GateStageProgress};
 
 use super::runner::Run;
 use super::{BASE_DISAGREES_EXIT, HOST_FAULT_EXIT, NO_ROOM_EXIT};
@@ -129,6 +129,9 @@ pub(crate) struct Verdict {
     pub(crate) verified_tests: Vec<String>,
     pub(crate) output: String,
     pub(crate) stage_progress: GateStageProgress,
+    /// Cumulative native A/B gain records projected from an optional
+    /// `ab_benchmarks` array in the gate verdict JSON (empty when absent).
+    pub(crate) ab_benchmarks: Vec<AbGainRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,6 +634,20 @@ pub(crate) fn rejected_stage_progress(reason: &str, failing: &[String]) -> GateS
     }
 }
 
+/// Parse the optional `ab_benchmarks` array from a gate verdict JSON line.
+///
+/// Missing or malformed entries are skipped (and an unparseable array yields an
+/// empty vec) so older gate facts without the field stay 100% compatible.
+pub(crate) fn parse_ab_benchmarks(value: &Value) -> Vec<AbGainRecord> {
+    value
+        .get("ab_benchmarks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| serde_json::from_value::<AbGainRecord>(item.clone()).ok())
+        .collect()
+}
+
 pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFailure> {
     let record = |stdout: &str| {
         let mut out = stdout.to_string();
@@ -729,6 +746,7 @@ pub(crate) fn decide(run: &Run, verdict: Option<&str>) -> Result<Verdict, GateFa
         verified_tests: verified_tests_of(&val, &output),
         output,
         stage_progress,
+        ab_benchmarks: parse_ab_benchmarks(&val),
     })
 }
 

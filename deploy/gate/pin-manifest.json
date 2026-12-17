@@ -1,28 +1,28 @@
 {
   "repo": "thinkseek/spawn-gate",
-  "version": "v0.2.0",
-  "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
-  "commit_sha": "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21",
-  "tag_object_sha": "5f0c59ea7bf8491b30a434b6b94709ffee1864b0",
+  "version": "v0.3.0",
+  "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
+  "commit_sha": "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6",
+  "tag_object_sha": "c15794339b58ec0ffa97a5c67b2f13f10743f9ff",
   "linking": "static-musl",
   "assets": {
     "linux-x86_64": {
       "spawn-gate": {
-        "sha256": "aafb3ee2573759f39c0e0364b3b6d3869f7b2cdbdad2e164c73e9a03bc0c7053",
-        "size": 4604368
+        "sha256": "36c9776342ebae9cc0eaaedeef547f65dd0a5acf68b0763a57683f12a75c90bd",
+        "size": 4879752
       },
       "spawn-check": {
-        "sha256": "3fb703e2b8a367d76c70def2d3e792a362c168981981f7d9eaf46f9fd5e736fa",
-        "size": 3730648
+        "sha256": "31e25117777525f263dfd6b1c9e927f46d80b26910668222a3a2314fe2e50479",
+        "size": 3730664
       }
     },
     "linux-aarch64": {
       "spawn-gate": {
-        "sha256": "e4c3de9d8bb6748dcf5c555712ec8e5c0925408e338687c9584ca28223da0425",
-        "size": 4105192
+        "sha256": "f1648b250dc000ec87b3a137cd2a07fb77b5538deafc6352be6059ce2ea8e6b5",
+        "size": 4332768
       },
       "spawn-check": {
-        "sha256": "4e1c308983c118926585de3409f8ab468b886710d7a1d2a8548fc629c9189b4c",
+        "sha256": "d194f58f96968603f9f722d66e94ef2f43c85c1f852ba8ca095fbe09ab5bf321",
         "size": 3289072
       }
     }

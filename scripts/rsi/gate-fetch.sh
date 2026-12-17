@@ -131,10 +131,10 @@ except (OSError, UnicodeError, json.JSONDecodeError) as exc:
 
 expected_scalars = {
     "repo": "thinkseek/spawn-gate",
-    "version": "v0.2.0",
-    "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
-    "commit_sha": "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21",
-    "tag_object_sha": "5f0c59ea7bf8491b30a434b6b94709ffee1864b0",
+    "version": "v0.3.0",
+    "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
+    "commit_sha": "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6",
+    "tag_object_sha": "c15794339b58ec0ffa97a5c67b2f13f10743f9ff",
     "linking": "static-musl",
 }
 if not isinstance(doc, dict) or set(doc) != set(expected_scalars) | {"assets"}:
