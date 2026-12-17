@@ -66,6 +66,18 @@ fn sample_meta(job: &str, env: Option<OrderedMap<String>>) -> ResultMeta {
 }
 
 #[test]
+fn agent_jobs_footers_keep_crate_tests_and_delete_only_external_scratch_files() {
+    for footer in [PROMPT_FOOTER, HANDOFF_FOOTER] {
+        assert!(
+            footer.contains("outside the crate test suite")
+                && footer
+                    .contains("keep the focused unit and regression tests you added inside it"),
+            "{footer}"
+        );
+    }
+}
+
+#[test]
 fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
     // Flag parsing & profile resolution.
     let parsed = Remote::parse(&flags(&["--id", "7", "--model", "cheap"]), &|k| {

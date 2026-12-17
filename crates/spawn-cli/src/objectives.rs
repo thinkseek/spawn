@@ -47,6 +47,9 @@ const STANDING_RULES: &str = "\nWork only inside this workspace. Do not run git 
      file) keeps the name. A test that must go is the objective's to retire \
      (`rsi/scenarios/retired-tests`, which you may not edit): if you believe one \
      must go, leave it in and say which and why in your delivery. \
+     For any bug fix, structural refactor, or optimization, add and keep focused unit or \
+     regression tests in the crate covering the changed behavior and edge cases (remove only \
+     temporary scratch scripts outside the crate test suite). \
      The gate builds your tree, runs this objective's scenario (it must fail on the \
      current main and pass on yours) and every other check (clippy, the tests, the \
      e2e, the black-box scenarios, the web build). If it rejects your work, you get \
