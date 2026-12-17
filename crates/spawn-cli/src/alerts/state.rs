@@ -349,6 +349,7 @@ pub(crate) struct Monitor {
     pub(super) drilled_pass_run: BTreeMap<super::operations::DrillScope, i64>,
     pub(super) gate_jobs: BTreeMap<i64, Vec<GateJob>>,
     pub(super) gate_episodes: BTreeMap<i64, (String, i64)>,
+    pub(super) open_prs: BTreeMap<i64, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -103,6 +103,7 @@ impl Monitor {
         let Some(id) = task_record_id(kind, record) else {
             return;
         };
+        self.clear_open_pr_for(id, kind);
         self.parked_record(event_id, id, record, out);
         if kind == "task.assigned" {
             self.tasks.entry(id).or_insert_with(|| Task {
@@ -378,7 +379,13 @@ impl Monitor {
         let mission_held =
             mission.is_some_and(|m| m.is_paused() || m.halted.is_some() || m.closed());
         let gate_missing = watch.requires_gate && mission.is_some_and(|m| !m.has_gate());
-        if threshold <= 0 || task.state.as_deref() != Some(state) || mission_held || gate_missing {
+        let pr_deferred = watch.requires_gate && self.has_open_pr(id);
+        if threshold <= 0
+            || task.state.as_deref() != Some(state)
+            || mission_held
+            || gate_missing
+            || pr_deferred
+        {
             self.clear_open(
                 kind,
                 &subject,

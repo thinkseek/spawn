@@ -557,4 +557,43 @@ times in a row)",
             ));
         }
     }
+
+    pub(super) fn pr_opened_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
+        let Some(id) = record["id"].as_i64() else {
+            return;
+        };
+        let url = record["url"].as_str().unwrap_or_default();
+        if self
+            .tasks
+            .get(&id)
+            .is_none_or(|t| matches!(t.state.as_deref(), None | Some("reported" | "landing")))
+        {
+            self.open_prs.insert(id, url.to_string());
+        }
+        self.clear_open(
+            "task_gate_wait_stalled",
+            &format!("task #{id}"),
+            &json!({"event_id": event_id, "record": "task.pr_opened", "url": url}),
+            out,
+        );
+    }
+
+    pub(super) fn clear_open_pr_for(&mut self, id: i64, kind: &str) {
+        if matches!(
+            kind,
+            "task.landed"
+                | "task.gated"
+                | "task.cancelled"
+                | "task.aborted"
+                | "task.over_budget"
+                | "task.reported"
+                | "task.restarted"
+        ) {
+            self.open_prs.remove(&id);
+        }
+    }
+
+    pub(super) fn has_open_pr(&self, id: i64) -> bool {
+        self.open_prs.contains_key(&id)
+    }
 }

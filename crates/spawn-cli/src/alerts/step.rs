@@ -175,6 +175,7 @@ impl Monitor {
                     self.parked_record(event_id, task, record, out);
                 }
             }
+            "task.pr_opened" => self.pr_opened_record(event_id, record, out),
             "mission.added" | "mission.closed" | "mission.halted" | "mission.resumed"
             | "mission.configured" => self.mission_record(event_id, at_ms, record, out),
             "mission.paused" | "mission.unpaused" => {
@@ -424,6 +425,7 @@ impl Monitor {
             *next = (*next).min(since.saturating_add(self.settings.revise_stall_ms));
         }
         if mission.is_none_or(super::state::Mission::has_gate)
+            && !self.has_open_pr(id)
             && self.running_gate(id, now).is_none()
             && let Some(since) = task.reported_since_ms
             && self.settings.reported_stall_ms > 0

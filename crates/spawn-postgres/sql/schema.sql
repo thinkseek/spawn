@@ -6255,7 +6255,8 @@ begin
             end if;
         end if;
     elsif v_rec_type in ('task.gated', 'task.aborted', 'task.over_budget',
-                         'task.held', 'task.cancelled', 'task.shadow_gated', 'task.released') then
+                         'task.held', 'task.cancelled', 'task.shadow_gated', 'task.released',
+                         'task.pr_opened') then
         if v_rec_id is not null then
             select mission_id into v_lock_mission from mission_tasks
              where id = v_rec_id;
@@ -6275,8 +6276,17 @@ begin
                                       'source.moved', 'source.push_refused', 'source.push_no_verdict',
                                       'task.over_budget', 'objective.solved', 'source.main_red', 'source.main_probe',
                                       'source.main_green', 'task.shadow_gated', 'integrator.draining', 'integrator.drained',
-                                      'integrator.drain_expired', 'task.released', 'integrator.started', 'mission.resumed') then
+                                      'integrator.drain_expired', 'task.released', 'integrator.started', 'mission.resumed',
+                                      'task.pr_opened') then
         raise exception 'the integrator does not record %', p_record ->> 'type';
+    end if;
+    if p_record ->> 'type' = 'task.pr_opened' then
+        if jsonb_typeof(p_record -> 'id') is distinct from 'number'
+           or coalesce(p_record ->> 'url', '') = ''
+           or not exists (select 1 from mission_tasks where id = (p_record ->> 'id')::bigint) then
+            raise exception 'task.pr_opened names its task and url: %', p_record using errcode = '22023';
+        end if;
+        return spawn_control_record(p_record);
     end if;
     -- The integrator may record `mission.resumed` ONLY as the bounded automatic recovery of an abort-streak halt.
     if p_record ->> 'type' = 'mission.resumed' then
@@ -6486,6 +6496,23 @@ begin
             or jsonb_typeof(p_record -> 'tool_calls') is distinct from 'number'
             or jsonb_typeof(p_record -> 'budget') is distinct from 'object') then
         raise exception 'a task.over_budget names its reason, tool_calls and budget: %', p_record;
+    end if;
+    -- Upstream origin/main sync (PR-1 SSOT read side) advances unhalted mission baselines without an owner request.
+    if p_record ->> 'type' = 'source.moved' and p_record ->> 'by' = 'upstream' then
+        if coalesce(p_record ->> 'source', '') = '' or coalesce(p_record ->> 'from', '') = ''
+           or coalesce(p_record ->> 'to', '') = '' then
+            raise exception 'an upstream source.moved names source, from and to: %', p_record using errcode = '22023';
+        end if;
+        p_record := p_record || jsonb_build_object('missions', (
+            select coalesce(jsonb_agg(m.id order by m.id), '[]'::jsonb)
+              from mission_missions m
+             where m.sources ->> 0 = p_record ->> 'source'
+               and spawn_commit_now(m.baseline) = spawn_commit_now(p_record ->> 'from') and m.halted is null),
+            'without_baseline', (
+            select coalesce(jsonb_agg(m.id order by m.id), '[]'::jsonb)
+              from mission_missions m
+             where m.sources ->> 0 = p_record ->> 'source' and m.baseline is null and m.halted is null));
+        return spawn_control_record(p_record);
     end if;
     -- The outcome of an owner's landing names its request.
     if p_record ->> 'type' in ('source.moved', 'source.push_refused') then
@@ -12041,7 +12068,8 @@ begin
         select * into v_task from mission_tasks where id = p_task_id;
         v_has_task := found;
         -- The authorization is the task's accepted verdict, bound to this project by the trusted integrator that recorded it, for.
-        if not v_has_task or v_task.candidate is distinct from v_new_snap.git_oid
+        if not v_has_task
+           or (v_task.candidate is distinct from v_new_snap.git_oid and p_reason is distinct from 'd6:upstream')
            or not spawn_task_landing_bound(p_project, p_task_id) then
             raise exception 'task % has no accepted gate verdict matching base % and candidate % in project %',
                             p_task_id, coalesce(v_task.base, v_base_snap.git_oid), v_new_snap.git_oid, p_project

@@ -678,6 +678,53 @@ fn task_revise_and_gate_wait_stalls_fire_and_clear_contract() {
 }
 
 #[test]
+fn task_pr_opened_defers_gate_wait_stall_while_open() {
+    let mut m = Monitor::with(Settings {
+        reported_stall_ms: 10_000,
+        ..settings()
+    });
+    let check = |mon: &mut Monitor, now: i64| -> Vec<Event> {
+        let mut out = Vec::new();
+        mon.task_stall_bounds(now, &mut out);
+        let evs = decided(mon, out);
+        commit(mon, &evs);
+        evs
+    };
+    feed(
+        &mut m,
+        1,
+        T0,
+        json!({"type": "task.assigned", "id": 7, "mission_id": 4, "agent_id": "a", "objective": null}),
+    );
+    feed(
+        &mut m,
+        2,
+        T0 + 1_000,
+        json!({"type": "task.reported", "id": 7}),
+    );
+    feed(
+        &mut m,
+        3,
+        T0 + 2_000,
+        json!({"type": "task.pr_opened", "id": 7, "url": "https://github.com/thinkseek/spawn/pull/1"}),
+    );
+    assert!(check(&mut m, T0 + 30_000).is_empty());
+
+    feed(
+        &mut m,
+        4,
+        T0 + 31_000,
+        json!({"type": "task.reported", "id": 7}),
+    );
+    let fired = check(&mut m, T0 + 50_000);
+    assert!(
+        fires(&fired)
+            .iter()
+            .any(|k| k.starts_with("task_gate_wait_stalled:7:"))
+    );
+}
+
+#[test]
 fn alerts_judge_each_and_batched_sql_start_step_through_postgres_contract() {
     let schema = spawn_postgres::testing::TestSchema::new("alerts_store_s36b");
     let store = schema.store();
