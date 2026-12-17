@@ -25,7 +25,7 @@ the deployed controller tree.
 | `spawn-nightly@<source>` (`.timer`) | Daily `scripts/rsi/nightly.sh <source>` across `rsi/scenarios/nightly/*.sh`; writes `$SPAWN_WORKSPACE_ROOT/nightly/<source>.json` and `nightly_red` alert | Oneshot, daily `02:30` + 10m jitter |
 | `spawn-nightly-stale@<source>` (`.timer`) | Hourly `scripts/rsi/nightly.sh --stale <source>` firing `nightly_stale` after 2 skips or >26h stale | Oneshot, hourly |
 | `spawn-credential-health` (`.timer`) | Every 5m `spawn ops credential-health` (embeds `scripts/keep/credentials.manifest`) verifying `/run/keep/*`, loaded SHA-256, unit health, 401/403/5xx logs, and zero legacy env leaks | Oneshot, every 5m |
-| `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh`: external rollback watchdog flipping `current -> previous` after `--failure-threshold` (default `3`) failed probes | Oneshot, every 30s |
+| `spawn-upgrade-watchdog` (`.timer`) | `spawn ops watchdog`: post-upgrade rollback watchdog flipping `current -> previous` after `--failure-threshold` (default `3`) failed probes | Oneshot, every 30s |
 | `spawn-maintenance` (`.timer`) | Hourly `spawn ops maintenance`: dead gate scratch, dump pruning (>5), test catalog `VACUUM (ANALYZE)`, stale workspace/worker cleanup ([docs/storage.md](../../docs/storage.md#disk-room)) | Oneshot, hourly |
 | `spawn-ops-patrol` (`.timer`) | Every 5m `spawn ops patrol`: host snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`) and debounced wake of `agent_resident_ops` (takeover to `agent_supervisor` past 900s) | Oneshot, every 5m |
 | `spawn-gc` (`.timer`) | Every 15m `spawn gc --apply --json`: 3-layer DB/artifact/release GC (`Nice=19`, `IOSchedulingClass=idle`, `MemoryMax=128M`; [docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | Oneshot, `*:0/15` + 60s jitter |
@@ -130,7 +130,7 @@ systemctl --user enable --now spawn-serve.socket
 systemctl --user start spawn-serve.service
 ```
 
-Automated rollback (`deploy/self-upgrade.sh --rollback`, `deploy/upgrade-watchdog.sh`) stops `.path` + `.socket` +
+Automated rollback (`spawn ops upgrade --rollback`, `spawn ops watchdog`) stops `.path` + `.socket` +
 `.service` together before restarting with `--job-mode=ignore-requirements`, tracking state in `rollback-stopped-units`
 (`stopping`/`stopped`/`restarted`) so cleanly owner-stopped units stay down. To retire a socket permanently for a
 pre-handover binary, move `~/.config/systemd/user/<name>.socket` to `~/.config/spawn/sockets-off/`, `daemon-reload`, and
@@ -141,13 +141,11 @@ listens on its expected socket/port (inode/`SO_PEERCRED` check via `/proc` + `py
 `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (15s), track unfinished rollbacks via `phase2-rollback.pending`, and require
 disabling the outgoing mode's units so reboots do not collide on `:8787`/`:18096`.
 
-### Smooth self-upgrade and external watchdog
+### Smooth self-upgrade and post-upgrade watchdog
 
-Install standalone `ops/` scripts outside `current/` ([docs/ops.md](../../docs/ops.md)):
+Enable the native `spawn ops watchdog` timer ([docs/ops.md](../../docs/ops.md)):
 
 ```sh
-install -d -m 755 ~/.local/share/spawn-rsi/ops
-install -m 755 deploy/self-upgrade.sh deploy/upgrade-watchdog.sh ~/.local/share/spawn-rsi/ops/
 install -m 644 deploy/systemd/spawn-upgrade-watchdog.service deploy/systemd/spawn-upgrade-watchdog.timer ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now spawn-upgrade-watchdog.timer
 ```

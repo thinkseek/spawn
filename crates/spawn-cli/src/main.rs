@@ -157,7 +157,7 @@ const MORE_USAGE: &str = concat!(
      spawn follow-up list [--session <session_id>] [--all] [--json]\n       \
      spawn follow-up cancel --id <id> [--json]\n       \
      spawn automation list|create|pause|resume|cancel|revoke-auth|event|tick|deliver|timeline ...\n       \
-     spawn ops maintenance|patrol|credential-health|relay ...\n",
+     spawn ops maintenance|patrol|credential-health|relay|upgrade|watchdog|controller ...\n",
     agent_cmd::agent_usage_body!("       "),
 );
 

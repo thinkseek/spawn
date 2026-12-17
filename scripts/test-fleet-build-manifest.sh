@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Table-driven contract suite for scripts/fleet-build-manifest.sh + fleet-sync-node.sh.
+# shellcheck disable=SC2012,SC2015,SC2016
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -268,20 +269,25 @@ assert "committed docs/feature-map/registry.json passes strict path/id gate" jq 
   (.features | type == "array") and (([.features[].id] | length) == ([.features[].id] | unique | length)) and (.features | all(.[]; (has("files") | not) or (.files | type == "array" and all(.[]; ok_p))))
 ' "$real_reg" >/dev/null
 
-# 6. Native deploy/self-upgrade.sh --role control-plane integration + tamper check
-upgrade_sh="$here/../deploy/self-upgrade.sh"
-if [ -x "$upgrade_sh" ]; then
+# 6. Native spawn ops upgrade --role control-plane integration + tamper check
+spawn_bin="${SPAWN_BIN:-}"
+if [ -z "$spawn_bin" ]; then
+  for _cand in "${CARGO_TARGET_DIR:-}/debug/spawn" "$here/../target/debug/spawn" "$(command -v spawn 2>/dev/null || true)"; do
+    if [ -n "$_cand" ] && [ -x "$_cand" ]; then spawn_bin=$_cand; break; fi
+  done
+fi
+if [ -n "$spawn_bin" ] && [ -x "$spawn_bin" ]; then
   rsi_cp="$root/rsi-cp"; cp_units="$root/cp-units"
   mkdir -p "$rsi_cp/releases/v1-cp" "$rsi_cp/bin" "$cp_units"
   cp -a "$out_cp/." "$rsi_cp/releases/v1-cp/"
-  set +e; out=$(SPAWN_RSI_DIR="$rsi_cp" SPAWN_UNIT_DIR="$cp_units" bash "$upgrade_sh" --role control-plane --version v1-cp --rsi-dir "$rsi_cp" --allow-no-active-units 2>&1); rc=$?; set -e
+  set +e; out=$(SPAWN_RSI_DIR="$rsi_cp" SPAWN_UNIT_DIR="$cp_units" "$spawn_bin" ops upgrade --role control-plane --version v1-cp --rsi-dir "$rsi_cp" --allow-no-active-units 2>&1); rc=$?; set -e
   assert "self-upgrade accepts control-plane release & installs drop-ins" bash -c '
     [ "$1" = 0 ] && cmp -s "$2/current/feature-landings.json" "$3/feature-landings.json" \
     && [ -f "$2/current/feature-coverage.json" ] && [ -L "$2/bin/spawn" ] && [ ! -e "$2/bin/feature-coverage.json" ] \
     && grep -qxF "Environment=SPAWN_FEATURE_COVERAGE_SNAPSHOT=$2/current/feature-coverage.json" "$4/spawn-serve.service.d/50-feature-coverage-snapshot.conf"
   ' _ "$rc" "$rsi_cp" "$out_cp" "$cp_units"
   echo tamper >>"$rsi_cp/releases/v1-cp/feature-coverage.json"
-  set +e; out=$(SPAWN_RSI_DIR="$rsi_cp" SPAWN_UNIT_DIR="$cp_units" bash "$upgrade_sh" --role control-plane --version v1-cp --rsi-dir "$rsi_cp" --allow-no-active-units 2>&1); rc=$?; set -e
+  set +e; out=$(SPAWN_RSI_DIR="$rsi_cp" SPAWN_UNIT_DIR="$cp_units" "$spawn_bin" ops upgrade --role control-plane --version v1-cp --rsi-dir "$rsi_cp" --allow-no-active-units 2>&1); rc=$?; set -e
   assert "self-upgrade refuses tampered feature-coverage.json" test "$rc" = 1
 fi
 

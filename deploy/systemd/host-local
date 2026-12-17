@@ -23,7 +23,7 @@ spawn-serve.socket.d/50-listen.conf
 spawn-node-gateway.socket.d/50-listen.conf
 
 # Control-plane precomputed feature-coverage snapshot overrides (ADR-006
-# Option B): managed exclusively by deploy/self-upgrade.sh --role control-plane
+# Option B): managed exclusively by spawn ops upgrade --role control-plane
 # when a verified release stages both feature-coverage.json and registry.json.
 spawn-serve.service.d/50-feature-coverage-snapshot.conf
 spawn-core.service.d/50-feature-coverage-snapshot.conf

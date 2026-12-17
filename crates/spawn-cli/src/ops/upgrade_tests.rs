@@ -1,0 +1,640 @@
+//! Unit tests for `spawn ops upgrade`, `watchdog`, and `controller`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::ops::controller::{
+    gc_controller, list_controllers, sync_spawn, update_controller, verify_controller,
+};
+use crate::ops::upgrade::{download_release, run as run_upgrade};
+use crate::ops::upgrade_state::{
+    OpsEnv, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links, link_release_tag,
+    now_epoch, prune_old_releases, read_upgrade_state, remove_tree, sha256_file, verify_release,
+    write_upgrade_state,
+};
+use crate::ops::watchdog::{WatchdogConfig, deployment_is_superseded, run_tick};
+use crate::test_scratch::TestScratch;
+
+fn write_exec(path: &Path, body: &str) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_sums_for_dir(dir: &Path) {
+    let mut files = Vec::new();
+    collect_rel(dir, dir, &mut files);
+    files.sort();
+    let mut out = String::new();
+    for rel in files {
+        let sha = sha256_file(&dir.join(&rel)).unwrap();
+        let _ = writeln!(out, "{sha}  {rel}");
+    }
+    fs::write(dir.join("SHA256SUMS"), out).unwrap();
+}
+
+fn collect_rel(root: &Path, cur: &Path, out: &mut Vec<String>) {
+    for e in fs::read_dir(cur).unwrap() {
+        let e = e.unwrap();
+        let p = e.path();
+        let m = fs::symlink_metadata(&p).unwrap();
+        if m.is_dir() {
+            collect_rel(root, &p, out);
+        } else if m.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel != "SHA256SUMS" {
+                out.push(rel);
+            }
+        }
+    }
+}
+
+fn make_release(rsi: &Path, tag: &str, control_plane: bool) -> PathBuf {
+    let rel = rsi.join("releases").join(tag);
+    fs::create_dir_all(&rel).unwrap();
+    write_exec(
+        &rel.join("spawn"),
+        &format!("#!/usr/bin/env bash\necho {tag}\n"),
+    );
+    if control_plane {
+        write_exec(
+            &rel.join("spawn-node-gateway"),
+            &format!("#!/usr/bin/env bash\necho gw-{tag}\n"),
+        );
+        fs::create_dir_all(rel.join("web/dist")).unwrap();
+        fs::write(
+            rel.join("web/dist/index.html"),
+            format!("<html>{tag}</html>"),
+        )
+        .unwrap();
+    }
+    write_sums_for_dir(&rel);
+    rel
+}
+
+#[test]
+fn upgrade_state_serde_matches_home_lifecycle_contract() {
+    let raw = r#"{
+      "schema_version": 1,
+      "update_id": "upd-20261217T070000Z-1a2b3c4d",
+      "status": "active",
+      "role": "control-plane",
+      "current_version": "v2",
+      "previous_version": "v1",
+      "started_at": "2026-12-17T07:00:00Z",
+      "started_at_epoch": 1797490800,
+      "updated_at": "2026-12-17T07:01:00Z",
+      "updated_at_epoch": 1797490860,
+      "watch_window_until": 1797492660,
+      "consecutive_failures": 0,
+      "rolled_back_from": "",
+      "units": ["spawn-node-gateway.service", "spawn-serve.service"],
+      "reason": ""
+    }"#;
+    let parsed: UpgradeState = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed.schema_version, 1);
+    assert_eq!(parsed.update_id, "upd-20261217T070000Z-1a2b3c4d");
+    assert_eq!(parsed.current_version, "v2");
+    assert_eq!(parsed.units.len(), 2);
+
+    let reserialized = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(reserialized["status"], "active");
+    assert_eq!(reserialized["watch_window_until"], 1_797_492_660);
+    assert_eq!(reserialized["update_id"], "upd-20261217T070000Z-1a2b3c4d");
+    assert_eq!(reserialized["updated_at_epoch"], 1_797_490_860);
+    assert_eq!(reserialized["previous_version"], "v1");
+    assert_eq!(reserialized["rolled_back_from"], "");
+}
+
+#[test]
+fn sha256_verify_good_tampered_and_traversal() {
+    let tmp = TestScratch::new("ops", "verify");
+    let rsi = tmp.0.join("rsi");
+    let rel = make_release(&rsi, "v1.0.0", true);
+    verify_release(&rsi, "v1.0.0", UpgradeRole::ControlPlane).unwrap();
+
+    // Tampered file fails
+    fs::write(rel.join("web/dist/index.html"), "<html>tampered</html>").unwrap();
+    let err = verify_release(&rsi, "v1.0.0", UpgradeRole::ControlPlane).unwrap_err();
+    assert!(err.contains("mismatch"), "got: {err}");
+
+    // Restore and add unlisted file -> refused
+    fs::write(rel.join("web/dist/index.html"), "<html>v1.0.0</html>").unwrap();
+    fs::write(rel.join("extra.txt"), "rogue").unwrap();
+    let err = verify_release(&rsi, "v1.0.0", UpgradeRole::ControlPlane).unwrap_err();
+    assert!(err.contains("unverified entry"), "got: {err}");
+    fs::remove_file(rel.join("extra.txt")).unwrap();
+
+    // Path traversal in SHA256SUMS -> refused
+    let orig_sums = fs::read_to_string(rel.join("SHA256SUMS")).unwrap();
+    fs::write(
+        rel.join("SHA256SUMS"),
+        format!("{orig_sums}{}  ../escape\n", "a".repeat(64)),
+    )
+    .unwrap();
+    let err = verify_release(&rsi, "v1.0.0", UpgradeRole::ControlPlane).unwrap_err();
+    assert!(err.contains("traversal"), "got: {err}");
+}
+
+#[test]
+fn atomic_swap_and_superseded_detection() {
+    let tmp = TestScratch::new("ops", "swap");
+    let rsi = tmp.0.join("rsi");
+    make_release(&rsi, "v1", true);
+    make_release(&rsi, "v2", true);
+
+    activate_release_links(&rsi, "v1", true).unwrap();
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v1")
+    );
+    assert!(!deployment_is_superseded(
+        &rsi,
+        "v1",
+        UpgradeRole::ControlPlane
+    ));
+
+    activate_release_links(&rsi, "v2", true).unwrap();
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v2")
+    );
+    assert_eq!(
+        link_release_tag(&rsi.join("previous")).as_deref(),
+        Some("v1")
+    );
+    assert!(!deployment_is_superseded(
+        &rsi,
+        "v2",
+        UpgradeRole::ControlPlane
+    ));
+
+    // Replacing bin/spawn with a regular file marks deployment superseded
+    fs::remove_file(rsi.join("bin/spawn")).unwrap();
+    write_exec(&rsi.join("bin/spawn"), "#!/bin/sh\necho external\n");
+    assert!(deployment_is_superseded(
+        &rsi,
+        "v2",
+        UpgradeRole::ControlPlane
+    ));
+}
+
+fn make_mock_systemctl(path: &Path, rsi: &Path) {
+    write_exec(
+        path,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+rsi="{}"
+cur=$(readlink "$rsi/current" || true)
+cmd=""
+for a in "$@"; do
+  case "$a" in --user|--job-mode=*) ;; *) cmd=$a; break ;; esac
+done
+case "$cmd" in
+  is-active) [ "$cur" = "releases/v1" ] ;;
+  show)
+    prop=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-p" ]; then prop=$2; shift 2; else shift; fi
+    done
+    case "$prop" in
+      ActiveState) [ "$cur" = "releases/v1" ] && echo active || echo failed ;;
+      SubState) [ "$cur" = "releases/v1" ] && echo running || echo failed ;;
+      Result) [ "$cur" = "releases/v1" ] && echo success || echo exit-code ;;
+      NRestarts) echo 0 ;;
+      LoadState) echo loaded ;;
+      *) echo "" ;;
+    esac
+    ;;
+  restart|stop|daemon-reload) exit 0 ;;
+esac
+"#,
+            rsi.display()
+        ),
+    );
+}
+
+#[test]
+fn watchdog_threshold_triggers_native_rollback() {
+    let tmp = TestScratch::new("ops", "watchdog");
+    let rsi = tmp.0.join("rsi");
+    make_release(&rsi, "v1", false);
+    make_release(&rsi, "v2", false);
+    activate_release_links(&rsi, "v1", true).unwrap();
+    activate_release_links(&rsi, "v2", true).unwrap();
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    make_mock_systemctl(&mock_ctl, &rsi);
+
+    let now = now_epoch();
+    let init = UpgradeState {
+        schema_version: 1,
+        update_id: "upd-test-1".into(),
+        status: "active".into(),
+        role: "worker-node".into(),
+        current_version: "v2".into(),
+        previous_version: "v1".into(),
+        started_at: "2026-12-17T07:00:00Z".into(),
+        started_at_epoch: now,
+        updated_at: "2026-12-17T07:00:00Z".into(),
+        updated_at_epoch: now,
+        watch_window_until: now + 600,
+        consecutive_failures: 0,
+        rolled_back_from: String::new(),
+        units: vec!["spawn-loop.service".into()],
+        reason: String::new(),
+    };
+    write_upgrade_state(&rsi, &init).unwrap();
+
+    let cfg = WatchdogConfig {
+        env: OpsEnv {
+            rsi_dir: rsi.clone(),
+            unit_dir: tmp.0.join("units"),
+            systemctl: vec![mock_ctl.to_string_lossy().into_owned()],
+            probe: ProbeCfg {
+                serve_url: "off".into(),
+                serve_expect_codes: "200".into(),
+                gateway_url: "off".into(),
+                gateway_expect_codes: "200".into(),
+                truth_url: String::new(),
+                serve_token_file: None,
+                verify_feature_contract: false,
+                timeout_secs: 2,
+                retries: 1,
+                interval_secs: 0,
+                curl_cmd: vec!["true".into()],
+                health_cmd: None,
+            },
+        },
+        failure_threshold: 3,
+        always_watch: false,
+        role_override: None,
+        units_override: None,
+    };
+
+    // Tick 1 & 2 increment consecutive_failures without rolling back
+    assert_eq!(run_tick(&cfg).unwrap(), 0);
+    let s1 = read_upgrade_state(&rsi).unwrap().unwrap();
+    assert_eq!(s1.status, "active");
+    assert_eq!(s1.consecutive_failures, 1);
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v2")
+    );
+
+    assert_eq!(run_tick(&cfg).unwrap(), 0);
+    let s2 = read_upgrade_state(&rsi).unwrap().unwrap();
+    assert_eq!(s2.status, "active");
+    assert_eq!(s2.consecutive_failures, 2);
+
+    // Tick 3 hits threshold -> rolls back current -> v1 and sets status=rolled_back
+    assert_eq!(run_tick(&cfg).unwrap(), 0);
+    let s3 = read_upgrade_state(&rsi).unwrap().unwrap();
+    assert_eq!(s3.status, "rolled_back");
+    assert_eq!(s3.current_version, "v1");
+    assert_eq!(s3.rolled_back_from, "v2");
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v1")
+    );
+
+    let audit = fs::read_to_string(rsi.join("upgrade-audit.jsonl")).unwrap();
+    let events: Vec<String> = audit
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    assert_eq!(events, vec!["probe_failed", "probe_failed", "rolled_back"]);
+}
+
+#[test]
+fn prune_releases_keeps_current_previous_and_newest_three() {
+    let tmp = TestScratch::new("ops", "prune");
+    let rsi = tmp.0.join("rsi");
+    for tag in ["v1", "v2", "v3", "v4", "v5", "v6"] {
+        make_release(&rsi, tag, false);
+        fs::create_dir_all(rsi.join("web-extracted").join(tag)).unwrap();
+    }
+    // Pin v1 as current and v2 as previous; newest 3 by reverse name tie-break are v6, v5, v4
+    // so v3 should be pruned from both releases/ and web-extracted/.
+    activate_release_links(&rsi, "v2", true).unwrap();
+    activate_release_links(&rsi, "v1", true).unwrap();
+    let pruned = prune_old_releases(&rsi, &[]).unwrap();
+    assert_eq!(pruned, vec!["v3"]);
+    assert!(!rsi.join("releases/v3").exists());
+    assert!(!rsi.join("web-extracted/v3").exists());
+    for keep in ["v1", "v2", "v4", "v5", "v6"] {
+        assert!(rsi.join("releases").join(keep).is_dir(), "must keep {keep}");
+    }
+}
+
+#[test]
+fn download_release_verifies_sha256_for_x86_and_aarch64() {
+    let tmp = TestScratch::new("ops", "download");
+    let rsi = tmp.0.join("rsi");
+    let server = tmp.0.join("server/v9.0.0");
+    fs::create_dir_all(&server).unwrap();
+
+    // Build x86_64 assets
+    write_exec(&server.join("spawn"), "#!/bin/sh\necho x86\n");
+    write_sums_for_dir(&server);
+
+    // Build aarch64 tarball + SHA256SUMS.aarch64
+    let arm_stage = tmp.0.join("arm-stage");
+    fs::create_dir_all(&arm_stage).unwrap();
+    write_exec(&arm_stage.join("spawn"), "#!/bin/sh\necho arm64\n");
+    write_sums_for_dir(&arm_stage);
+    assert!(
+        Command::new("tar")
+            .args(["-czf"])
+            .arg(server.join("spawn-linux-aarch64.tar.gz"))
+            .args(["-C"])
+            .arg(&arm_stage)
+            .arg(".")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let tar_sha = sha256_file(&server.join("spawn-linux-aarch64.tar.gz")).unwrap();
+    fs::write(
+        server.join("SHA256SUMS.aarch64"),
+        format!("{tar_sha}  spawn-linux-aarch64.tar.gz\n"),
+    )
+    .unwrap();
+
+    // Mock curl copying from local server dir
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(
+        &mock_curl,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+out="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    --retry|--max-time|--speed-limit|--speed-time) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+rel=${{url#https://mock.local/releases/}}
+cp "{}/$rel" "$out"
+"#,
+            tmp.0.join("server").display()
+        ),
+    );
+    let curl = vec![mock_curl.to_string_lossy().into_owned()];
+
+    // x86_64 download + verify
+    download_release(
+        &rsi,
+        "v9.0.0",
+        "https://mock.local/releases",
+        &curl,
+        "x86_64",
+    )
+    .unwrap();
+    verify_release(&rsi, "v9.0.0", UpgradeRole::WorkerNode).unwrap();
+
+    // aarch64 download + verify
+    let rsi_arm = tmp.0.join("rsi-arm");
+    download_release(
+        &rsi_arm,
+        "v9.0.0",
+        "https://mock.local/releases",
+        &curl,
+        "aarch64",
+    )
+    .unwrap();
+    verify_release(&rsi_arm, "v9.0.0", UpgradeRole::WorkerNode).unwrap();
+
+    // Tamper tarball -> download fails closed
+    fs::write(server.join("spawn-linux-aarch64.tar.gz"), b"tampered").unwrap();
+    let err = download_release(
+        &rsi_arm,
+        "v9.0.0",
+        "https://mock.local/releases",
+        &curl,
+        "aarch64",
+    )
+    .unwrap_err();
+    assert!(err.contains("mismatch"), "got: {err}");
+}
+
+#[test]
+fn controller_update_verify_list_gc_and_sync_spawn() {
+    let tmp = TestScratch::new("ops", "ctrl");
+    let work = tmp.0.join("work");
+    let bare = tmp.0.join("live/missions/spawn.git");
+    let live = tmp.0.join("live");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(bare.parent().unwrap()).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&work, &["init", "-q", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(work.join("web")).unwrap();
+    fs::write(work.join("README.md"), "v1\n").unwrap();
+    fs::write(work.join("web/index.html"), "v1\n").unwrap();
+    symlink("README.md", work.join("README.link")).unwrap();
+    run_git(&work, &["add", "-A"]);
+    run_git(&work, &["commit", "-q", "-m", "c1"]);
+    let c1 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    fs::write(work.join("README.md"), "v2\n").unwrap();
+    run_git(&work, &["add", "-A"]);
+    run_git(&work, &["commit", "-q", "-m", "c2"]);
+    let c2 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    fs::write(work.join("README.md"), "v3\n").unwrap();
+    run_git(&work, &["add", "-A"]);
+    run_git(&work, &["commit", "-q", "-m", "c3"]);
+    let c3 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(
+        &tmp.0,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Update to c1
+    let g1 = update_controller(&live, "spawn", &bare, &c1).unwrap();
+    assert_eq!(
+        fs::read_to_string(g1.join(".controller")).unwrap().trim(),
+        c1
+    );
+    // Root and regular files read-only; symlink preserved without chmod failure
+    assert_eq!(
+        fs::symlink_metadata(&g1).unwrap().permissions().mode() & 0o222,
+        0
+    );
+    assert!(
+        fs::symlink_metadata(g1.join("README.link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let v1 = verify_controller(&live, "spawn").unwrap();
+    assert!(v1.contains(&c1), "verify output: {v1}");
+
+    // Seed web/node_modules and bin/spawn-gate on c1 (making c1 writable briefly) to test carry-over
+    fs::set_permissions(&g1, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(g1.join("web"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(g1.join("web/node_modules/pkg")).unwrap();
+    fs::write(g1.join("web/node_modules/pkg/index.js"), "ok").unwrap();
+    write_exec(&g1.join("bin/spawn-gate"), "#!/bin/sh\necho gate\n");
+    fs::set_permissions(&g1, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // 2. Update to c2 -> carries over web/node_modules and bin/spawn-gate, swaps prev=c1
+    let g2 = update_controller(&live, "spawn", &bare, &c2).unwrap();
+    assert!(g2.join("web/node_modules/pkg/index.js").is_file());
+    assert!(g2.join("bin/spawn-gate").is_file());
+    assert_eq!(
+        fs::read_link(live.join("controllers/spawn.prev")).unwrap(),
+        PathBuf::from(g1.file_name().unwrap())
+    );
+    let v2 = verify_controller(&live, "spawn").unwrap();
+    assert!(v2.contains("gate-sha256="), "verify output: {v2}");
+
+    // 3. sync_spawn advances from c2 -> c3 (main), and gc prunes c1
+    sync_spawn(&live).unwrap();
+    let v3 = verify_controller(&live, "spawn").unwrap();
+    assert!(
+        v3.contains(&c3),
+        "sync_spawn must move to main {c3}, got: {v3}"
+    );
+    let rows = list_controllers(&live, "spawn").unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "c1 should be pruned, leaving c2 (prev) + c3 (current): {rows:?}"
+    );
+    let _ = gc_controller(&live, "spawn").unwrap();
+    // Clean up read-only dirs so ScratchDir drops cleanly
+    let _ = remove_tree(&live);
+}
+
+#[test]
+fn upgrade_control_plane_auto_rollback_and_db_blind_guard() {
+    let tmp = TestScratch::new("ops", "upgrade_flow");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    fs::create_dir_all(&units).unwrap();
+    make_release(&rsi, "v1", true);
+    make_release(&rsi, "v2", true);
+    activate_release_links(&rsi, "v1", true).unwrap();
+
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    let mock_curl = tmp.0.join("mock-curl");
+    make_mock_systemctl(&mock_ctl, &rsi);
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let base = vec![
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
+        s("--skip-backup"),
+    ];
+
+    // 1. --db-blind without --skip-init-db refuses control-plane (exit 1)
+    let mut args = base.clone();
+    args.extend([
+        s("--role"),
+        s("control-plane"),
+        s("--version"),
+        s("v2"),
+        s("--db-blind"),
+    ]);
+    assert_eq!(run_upgrade(&args), 1);
+
+    // 2. --dry-run verifies v2 without flipping current
+    let mut args = base.clone();
+    args.extend([
+        s("--role"),
+        s("control-plane"),
+        s("--version"),
+        s("v2"),
+        s("--skip-init-db"),
+        s("--dry-run"),
+    ]);
+    assert_eq!(run_upgrade(&args), 0);
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v1")
+    );
+
+    // 3. Forward upgrade to v2 fails mock health probe (only v1 is active) -> auto-rollback to v1 (exit 3)
+    let mut args = base.clone();
+    args.extend([
+        s("--role"),
+        s("control-plane"),
+        s("--version"),
+        s("v2"),
+        s("--skip-init-db"),
+    ]);
+    assert_eq!(run_upgrade(&args), 3);
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v1")
+    );
+    let st = read_upgrade_state(&rsi).unwrap().unwrap();
+    assert_eq!(st.status, "rolled_back");
+    assert_eq!(st.current_version, "v1");
+    assert_eq!(st.rolled_back_from, "v2");
+
+    // 4. --download + --rollback rejected as usage error (exit 2)
+    let mut args = base;
+    args.extend([
+        s("--role"),
+        s("control-plane"),
+        s("--download"),
+        s("--rollback"),
+    ]);
+    assert_eq!(run_upgrade(&args), 2);
+}

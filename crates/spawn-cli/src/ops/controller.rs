@@ -1,0 +1,450 @@
+//! Native `spawn ops controller`: immutable read-only controller tree manager.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::config;
+
+use super::upgrade_state::{
+    FileLock, atomic_symlink, chmod, default_rsi_dir, dir_entries, err, exists, is_dir, is_exec,
+    is_hex40, is_sym, lstat, mkdir, next_val, remove_tree, sha256_bytes, sha256_file, tmp_id,
+};
+
+const SLOTS: [(&str, &str, &str); 3] = [
+    ("legacy", "bin/spawn-gate", "gate-sha256"),
+    (
+        "x86_64",
+        "bin/spawn-gate-linux-x86_64",
+        "gate-linux-x86_64-sha256",
+    ),
+    (
+        "aarch64",
+        "bin/spawn-gate-linux-aarch64",
+        "gate-linux-aarch64-sha256",
+    ),
+];
+const USAGE: &str = "usage: spawn ops controller [--live-dir <dir>] update|verify|gc|list|path ...";
+
+fn valid_name(name: &str) -> Result<(), String> {
+    let mut cs = name.chars();
+    let ok = cs.next().is_some_and(|x| x.is_ascii_lowercase())
+        && cs.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-');
+    ensure!(ok, "invalid controller name '{name}'");
+    Ok(())
+}
+
+fn rlink(path: &Path) -> Option<String> {
+    fs::read_link(path)
+        .ok()
+        .map(|t| t.to_string_lossy().into_owned())
+}
+
+fn git_commit(gd: &Path, rev: &str) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg(format!("--git-dir={}", gd.display()));
+    let spec = format!("{rev}^{{commit}}");
+    let out = cmd
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .map_err(err("git"))?;
+    ensure!(out.status.success(), "no commit {rev}");
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    ensure!(is_hex40(&sha), "bad commit '{sha}'");
+    Ok(sha)
+}
+
+fn lock_ro(root: &Path, cur: &Path) -> Result<(), String> {
+    let meta = lstat(cur)?;
+    if meta.file_type().is_symlink() || cur == root.join("web/node_modules") {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for (_, child) in dir_entries(cur)? {
+            lock_ro(root, &child)?;
+        }
+    }
+    if meta.is_dir() || meta.is_file() {
+        chmod(cur, meta.permissions().mode() & !0o222)?;
+    }
+    Ok(())
+}
+
+fn stage_gen(
+    gd: &Path,
+    commit: &str,
+    stage: &Path,
+    nm: Option<&Path>,
+    slots: &BTreeMap<&'static str, PathBuf>,
+) -> Result<(), String> {
+    let mut gcmd = Command::new("git");
+    gcmd.arg(format!("--git-dir={}", gd.display()))
+        .args(["archive", commit]);
+    gcmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut ch = gcmd.spawn().map_err(err("git"))?;
+    let g_out = ch.stdout.take().ok_or("git stdout")?;
+    let mut tcmd = Command::new("tar");
+    tcmd.args(["-x", "-C"]).arg(stage).stdin(Stdio::from(g_out));
+    let t_ok = tcmd.status().map_err(err("tar"))?.success();
+    let g_ok = ch.wait_with_output().map_err(err("git"))?.status.success();
+    ensure!(g_ok && t_ok, "git archive | tar failed for {commit}");
+    let bad_bin = lstat(&stage.join("bin")).is_ok_and(|m| !m.is_dir());
+    ensure!(!bad_bin, "archive has non-dir bin");
+    for rel in [".controller", ".deps", SLOTS[0].1, SLOTS[1].1, SLOTS[2].1] {
+        ensure!(!exists(&stage.join(rel)), "commit already supplies {rel}");
+    }
+    if let Some(nm) = nm
+        && is_dir(&stage.join("web"))
+        && !exists(&stage.join("web/node_modules"))
+    {
+        let mut cp = Command::new("cp");
+        let ok = cp
+            .arg("-a")
+            .arg(nm)
+            .arg(stage.join("web/node_modules"))
+            .status()
+            .map_err(err("cp"))?;
+        ensure!(ok.success(), "web/node_modules copy failed");
+    }
+    if !slots.is_empty() {
+        mkdir(&stage.join("bin"))?;
+    }
+    for &(lb, rel, _) in &SLOTS {
+        if let Some(src) = slots.get(lb) {
+            ensure!(is_exec(src), "gate slot {lb} not regular exec");
+            let dst = stage.join(rel);
+            fs::copy(src, &dst).map_err(err("copy slot"))?;
+            chmod(&dst, 0o555)?;
+            let same = sha256_file(src)? == sha256_file(&dst)?;
+            ensure!(same, "slot {rel} SHA-256 mismatch");
+        }
+    }
+    fs::write(stage.join(".controller"), format!("{commit}\n")).map_err(err(".controller"))?;
+    lock_ro(stage, stage)
+}
+
+fn update_with(
+    live: &Path,
+    name: &str,
+    gd: &Path,
+    cref: &str,
+    mut nm: Option<PathBuf>,
+    mut slots: BTreeMap<&'static str, PathBuf>,
+) -> Result<PathBuf, String> {
+    valid_name(name)?;
+    let commit = git_commit(gd, cref)?;
+    let dir = live.join("controllers");
+    let _lock = FileLock::acquire(&dir.join(format!(".{name}.lock")), true)?;
+    let cur_d = dir.join(name);
+    if cur_d.is_dir() {
+        if nm.is_none() && cur_d.join("web/node_modules").is_dir() {
+            nm = Some(cur_d.join("web/node_modules"));
+        }
+        for &(lb, rel, _) in &SLOTS {
+            if !slots.contains_key(lb) && is_exec(&cur_d.join(rel)) {
+                slots.insert(lb, cur_d.join(rel));
+            }
+        }
+    }
+    let mut target = dir.join(format!("{name}-{commit}"));
+    if exists(&target) {
+        let ro = lstat(&target).is_ok_and(|m| m.is_dir() && (m.permissions().mode() & 0o222) == 0);
+        let same_slots = SLOTS.iter().all(|&(lb, rel, _)| {
+            let p = target.join(rel);
+            slots.get(lb).map_or_else(
+                || !exists(&p),
+                |s| is_exec(&p) && sha256_file(&p).ok() == sha256_file(s).ok(),
+            )
+        });
+        if !ro || !same_slots {
+            let keys: Vec<_> = slots.keys().collect();
+            let fp = sha256_bytes(format!("{commit}:{keys:?}").as_bytes());
+            target = dir.join(format!("{name}-{commit}-{}", &fp[..8]));
+        }
+    }
+    if !exists(&target) {
+        let stage = dir.join(format!(".{name}-{commit}.tmp.{}", tmp_id()));
+        let _ = remove_tree(&stage);
+        mkdir(&stage)?;
+        let res = stage_gen(gd, &commit, &stage, nm.as_deref(), &slots)
+            .and_then(|()| fs::rename(&stage, &target).map_err(err("publish")));
+        if let Err(e) = res {
+            let _ = remove_tree(&stage);
+            return Err(e);
+        }
+    }
+    let tbase = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("bad target")?;
+    let link = dir.join(name);
+    ensure!(
+        !exists(&link) || is_sym(&link),
+        "not symlink: {}",
+        link.display()
+    );
+    let cur = rlink(&link);
+    if cur.as_deref() != Some(tbase) {
+        if let Some(old) = cur {
+            atomic_symlink(&old, &dir.join(format!("{name}.prev")))?;
+        }
+        atomic_symlink(tbase, &link)?;
+    }
+    let _ = gc_unlocked(&dir, name);
+    Ok(target)
+}
+
+pub(crate) fn update_controller(
+    live: &Path,
+    name: &str,
+    gd: &Path,
+    commit: &str,
+) -> Result<PathBuf, String> {
+    update_with(live, name, gd, commit, None, BTreeMap::new())
+}
+
+pub(crate) fn sync_spawn(live: &Path) -> Result<(), String> {
+    let ctrl = live.join("controllers/spawn");
+    let mis = live.join("missions/spawn.git");
+    if !ctrl.is_dir() || !mis.is_dir() {
+        return Ok(());
+    }
+    let Ok(raw) = fs::read_to_string(ctrl.join(".controller")) else {
+        return Ok(());
+    };
+    let cur = raw.trim();
+    let Ok(main) = git_commit(&mis, "main") else {
+        return Ok(());
+    };
+    if is_hex40(cur) && cur != main && git_commit(&mis, cur).is_ok() {
+        update_controller(live, "spawn", &mis, &main)?;
+    }
+    Ok(())
+}
+
+fn gen_busy(dir: &Path, path: &Path, base: &str) -> bool {
+    let pfx = format!("{base}.");
+    for (name, _) in dir_entries(&dir.join(".pins")).unwrap_or_default() {
+        if let Some(pid) = name.strip_prefix(&pfx).and_then(|s| s.parse::<u32>().ok())
+            && Path::new(&format!("/proc/{pid}")).exists()
+        {
+            return true;
+        }
+    }
+    let Ok(phys) = fs::canonicalize(path) else {
+        return true;
+    };
+    let inside = |t: &Path| t == phys || t.starts_with(&phys) || t == path || t.starts_with(path);
+    let Some(jd) = config::workspace_root_dir()
+        .map(|w| w.join("judgings"))
+        .filter(|d| d.is_dir())
+    else {
+        return false;
+    };
+    for (_, ep) in dir_entries(&jd).unwrap_or_default() {
+        let jf = ep.join("judging.json");
+        if !exists(&jf) {
+            continue;
+        }
+        let val = fs::read_to_string(&jf)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let Some(val) = val else {
+            return true;
+        };
+        let hit = |k: &str| {
+            val[k]
+                .as_str()
+                .is_some_and(|x| !x.is_empty() && inside(Path::new(x)))
+        };
+        if hit("gate") || hit("scenarios") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gen(name: &str, base: &str) -> bool {
+    let Some(rest) = base.strip_prefix(&format!("{name}-")) else {
+        return false;
+    };
+    if rest.len() == 40 {
+        return is_hex40(rest);
+    }
+    rest.len() >= 49 && is_hex40(&rest[..40]) && rest.as_bytes()[40] == b'-'
+}
+
+fn gc_unlocked(dir: &Path, name: &str) -> Result<Vec<String>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let cur = rlink(&dir.join(name));
+    let prev = rlink(&dir.join(format!("{name}.prev")));
+    let tmp = format!(".{name}-");
+    let mut out = Vec::new();
+    for (base, path) in dir_entries(dir)? {
+        let cand = (base.starts_with(&tmp) && base.contains(".tmp.")) || is_gen(name, &base);
+        if !cand || cur.as_deref() == Some(&base) || prev.as_deref() == Some(&base) {
+            continue;
+        }
+        if !gen_busy(dir, &path, &base) {
+            remove_tree(&path)?;
+            out.push(base);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub(crate) fn verify_controller(live: &Path, name: &str) -> Result<String, String> {
+    valid_name(name)?;
+    let dir = live.join("controllers");
+    let link = dir.join(name);
+    ensure!(is_sym(&link), "no active controller symlink");
+    let target = rlink(&link).ok_or("readlink failed")?;
+    let gdir = dir.join(&target);
+    let raw = fs::read_to_string(gdir.join(".controller"))
+        .map_err(|_| format!("{target}: no .controller"))?;
+    let commit = raw.trim();
+    ensure!(is_hex40(commit), "{target}: bad .controller");
+    let mut sum = format!("verify {name} -> {target} commit={commit}");
+    for &(_, rel, key) in &SLOTS {
+        let path = gdir.join(rel);
+        if exists(&path) {
+            ensure!(is_exec(&path), "{target}: {rel} not regular exec");
+            let _ = write!(&mut sum, " {key}={}", sha256_file(&path)?);
+        }
+    }
+    Ok(sum)
+}
+
+pub(crate) fn list_controllers(live: &Path, name: &str) -> Result<Vec<String>, String> {
+    valid_name(name)?;
+    let dir = live.join("controllers");
+    let cur = rlink(&dir.join(name));
+    let prev = rlink(&dir.join(format!("{name}.prev")));
+    let mut bases: Vec<String> = dir_entries(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(b, _)| is_gen(name, &b).then_some(b))
+        .collect();
+    bases.sort();
+    let mut rows = Vec::with_capacity(bases.len());
+    for base in bases {
+        let path = dir.join(&base);
+        let raw = fs::read_to_string(path.join(".controller")).ok();
+        let commit = raw
+            .as_deref()
+            .map_or(&base[name.len() + 1..name.len() + 41], str::trim);
+        let role = if cur.as_deref() == Some(&base) {
+            "current"
+        } else {
+            "generation"
+        };
+        let pv = if prev.as_deref() == Some(&base) {
+            ",prev"
+        } else {
+            ""
+        };
+        let slot = |rel: &str| -> String {
+            let sp = path.join(rel);
+            if !exists(&sp) {
+                "-".into()
+            } else if !is_exec(&sp) {
+                "symlink".into()
+            } else {
+                sha256_file(&sp).map_or_else(|_| "unreadable".into(), |h| h[..16].into())
+            }
+        };
+        let (s0, s1, s2) = (slot(SLOTS[0].1), slot(SLOTS[1].1), slot(SLOTS[2].1));
+        rows.push(format!(
+            "{role}{pv}\t{base}\tcommit={commit}\tgate={s0};x86_64={s1};aarch64={s2}"
+        ));
+    }
+    Ok(rows)
+}
+
+pub(crate) fn gc_controller(live: &Path, name: &str) -> Result<Vec<String>, String> {
+    valid_name(name)?;
+    let dir = live.join("controllers");
+    let _lock = FileLock::acquire(&dir.join(format!(".{name}.lock")), true)?;
+    gc_unlocked(&dir, name)
+}
+
+pub(crate) fn run(args: &[String]) -> Result<i32, String> {
+    let (mut live, mut rest) = (default_rsi_dir(), args);
+    if rest.len() >= 2 && rest[0] == "--live-dir" {
+        live = PathBuf::from(&rest[1]);
+        rest = &rest[2..];
+    }
+    let Some((cmd, tail)) = rest.split_first() else {
+        return Err(USAGE.into());
+    };
+    match cmd.as_str() {
+        "update" => run_update_cli(&live, tail),
+        "verify" | "gc" | "list" | "path" => {
+            let [name] = tail else {
+                return Err(format!("usage: spawn ops controller {cmd} <name>"));
+            };
+            match cmd.as_str() {
+                "verify" => println!("{}", verify_controller(&live, name)?),
+                "gc" => gc_controller(&live, name)?
+                    .iter()
+                    .for_each(|r| eprintln!("controller: removed {r}")),
+                "list" => list_controllers(&live, name)?
+                    .iter()
+                    .for_each(|r| println!("{r}")),
+                _ => {
+                    valid_name(name)?;
+                    println!("{}", live.join("controllers").join(name).display());
+                }
+            }
+            Ok(0)
+        }
+        "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn run_update_cli(live: &Path, args: &[String]) -> Result<i32, String> {
+    let (mut pos, mut slots, mut idx) = (Vec::new(), BTreeMap::new(), 0);
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--gate-linux-x86_64" => {
+                slots.insert(
+                    "x86_64",
+                    next_val(args, &mut idx, "--gate-linux-x86_64")?.into(),
+                );
+            }
+            "--gate-linux-aarch64" => {
+                slots.insert(
+                    "aarch64",
+                    next_val(args, &mut idx, "--gate-linux-aarch64")?.into(),
+                );
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
+            other => pos.push(other),
+        }
+        idx += 1;
+    }
+    let ok = (3..=5).contains(&pos.len());
+    ensure!(
+        ok,
+        "usage: spawn ops controller update <name> <git> <commit> [<nm>] [<gate>]"
+    );
+    let nm = pos.get(3).filter(|s| !s.is_empty()).map(PathBuf::from);
+    if let Some(gate) = pos.get(4).filter(|s| !s.is_empty()) {
+        slots.insert("legacy", PathBuf::from(gate));
+    }
+    let out = update_with(live, pos[0], Path::new(pos[1]), pos[2], nm, slots)?;
+    println!("{}", out.display());
+    Ok(0)
+}

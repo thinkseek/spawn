@@ -141,7 +141,6 @@ fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
             "scripts/test-fleet-build-manifest.sh",
             "#!/usr/bin/env bash\nexit 0\n",
         ),
-        ("deploy/self-upgrade.sh", "#!/usr/bin/env bash\nexit 0\n"),
         ("crates/other/outside.rs", "pub fn outside() -> i32 { 1 }\n"),
     ] {
         let p = seed.join(rel);

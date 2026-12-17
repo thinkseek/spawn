@@ -33,7 +33,7 @@ TimeoutStopSec=20
 # Type=simple (the default) with NotifyAccess=main: the process says
 # READY=1 once it serves, and RELOADING=1, STOPPING=1 and STATUS=, but
 # systemd does not wait for READY=1, so a rollback to a binary older than
-# this (self-upgrade.sh, upgrade-watchdog.sh, by hand), which never says
+# this (spawn ops upgrade, spawn ops watchdog, by hand), which never says
 # it, does not hang its restart. deploy/deploy.sh checks that the front
 # itself serves. Type=notify can follow once every rollback target says
 # READY=1.
