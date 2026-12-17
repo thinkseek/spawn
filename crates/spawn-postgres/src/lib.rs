@@ -210,7 +210,7 @@ pub use gateway::{
     MAX_MASTER_KEY_BYTES, MasterMessageMode, MoveRefusal,
 };
 pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome};
-pub use grading::RoutedTask;
+pub use grading::{RoutedTask, TaskFriction};
 pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,

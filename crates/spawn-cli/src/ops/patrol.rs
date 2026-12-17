@@ -1,15 +1,18 @@
 //! `spawn ops patrol [--snapshot-only]`: host snapshot & debounced ops wake.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use spawn_core::command::{CommandAction, Submission};
+use spawn_core::grading::friction_analyst::{FrictionAnalystConfig, plan_patrol_friction_wakes};
+use spawn_core::grading::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::port::CommandQueue;
-use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState};
+use spawn_core::redact::redact;
+use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState, TaskFriction};
 
 use crate::alerts::time_text;
 use crate::config::{env_value, open_store};
@@ -313,6 +316,157 @@ fn step_wake(
     }
 }
 
+pub(super) fn format_friction_rsi_wake(
+    wakes: &[FrictionBucketTotal],
+    rows: &[TaskFriction],
+    summary: &FrictionSummary,
+    window_hours: u64,
+) -> String {
+    let tax = summary
+        .tax_milli()
+        .map_or_else(|| "n/a".into(), |m| format!("{}.{}%", m / 10, m % 10));
+    let mut out = format!(
+        "[friction-rsi] {} recurring system friction bucket(s) in last {window_hours}h \
+         (tax={tax}, incidents={}, wasted={}s). Triage reproducible Spawn platform defects \
+         and dispatch scoped Mission #1 repair task(s) (`--difficulty l2` for single-crate fixes):",
+        wakes.len(),
+        summary.incidents,
+        summary.wasted_secs,
+    );
+    for total in wakes {
+        let mut missions = BTreeSet::new();
+        let mut tasks = BTreeSet::new();
+        let mut samples = Vec::new();
+        for row in rows.iter().filter(|r| r.incident.bucket == total.bucket) {
+            if let Some(m) = row.mission_id {
+                missions.insert(m);
+            }
+            tasks.insert(row.task_id);
+            if samples.len() < 2
+                && let Some(raw) = row.sample.as_deref()
+            {
+                let clean = redact(raw).replace(['\n', '\r'], " ");
+                if !clean.is_empty() && !samples.contains(&clean) {
+                    samples.push(clean);
+                }
+            }
+        }
+        let m_list: Vec<String> = missions
+            .into_iter()
+            .take(6)
+            .map(|m| m.to_string())
+            .collect();
+        let t_list: Vec<String> = tasks.into_iter().take(8).map(|t| format!("#{t}")).collect();
+        let _ = write!(
+            out,
+            "\n- {}: {} incidents across {} task(s), {}s wasted | missions=[{}] tasks=[{}]",
+            total.bucket.as_str(),
+            total.incidents,
+            total.affected_tasks,
+            total.wasted_secs,
+            m_list.join(","),
+            t_list.join(","),
+        );
+        if !samples.is_empty() {
+            let _ = write!(out, " | samples=[{}]", samples.join(" ; "));
+        }
+        let _ = write!(out, " | hint: {}", total.bucket.remediation());
+    }
+    out
+}
+
+fn step_friction_rsi(st: &PostgresStore, state: &mut Map<String, Value>, now: i64) -> String {
+    let interval = env_i64(
+        "FRICTION_RSI_INTERVAL_SECS",
+        "SPAWN_FRICTION_RSI_INTERVAL_SECS",
+        900,
+    );
+    if interval <= 0 {
+        return "disabled".into();
+    }
+    let last_scan = state
+        .get("friction_last_scan")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if now.saturating_sub(last_scan) < interval {
+        return "debounced".into();
+    }
+    state.insert("friction_last_scan".into(), json!(now));
+    let win_h = u64::try_from(env_i64(
+        "FRICTION_RSI_WINDOW_HOURS",
+        "SPAWN_FRICTION_RSI_WINDOW_HOURS",
+        24,
+    ))
+    .unwrap_or(24)
+    .clamp(1, 168);
+    let cfg = FrictionAnalystConfig {
+        window_hours: win_h,
+        ..FrictionAnalystConfig::default()
+    };
+    let since_ms = now
+        .saturating_mul(1_000)
+        .saturating_sub(i64::try_from(win_h.saturating_mul(3_600_000)).unwrap_or(i64::MAX));
+    let (Ok(rows), Ok(judged)) = (
+        st.grading_frictions(since_ms),
+        st.grading_judged_tasks(since_ms),
+    ) else {
+        return "query failed".into();
+    };
+    let summary = FrictionSummary::from_incidents(
+        rows.iter().map(|r| (r.task_id, r.incident, r.judged)),
+        judged,
+        FrictionBucket::ALL.len(),
+    );
+    let mut last_woken: BTreeMap<String, i64> = state
+        .get("friction_last_woken")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let wakes = plan_patrol_friction_wakes(&summary, &last_woken, now, &cfg);
+    if wakes.is_empty() {
+        return format!(
+            "clear (incidents={} wasted={}s)",
+            summary.incidents, summary.wasted_secs
+        );
+    }
+    let text = format_friction_rsi_wake(&wakes, &rows, &summary, win_h);
+    let (Ok(agent_id), Ok(session_id), Ok(idempotency_key)) = (
+        AgentId::new("agent_supervisor"),
+        SessionId::new("session_supervisor"),
+        IdempotencyKey::new(format!("friction-rsi-{now}")),
+    ) else {
+        return "bad id".into();
+    };
+    let sub = Submission {
+        agent_id,
+        session_id,
+        idempotency_key,
+        action: CommandAction::Input { text, tags: vec![] },
+    };
+    let out = match env_value("SPAWN_GATEWAY") {
+        Some(_) => st.submit_via_gateway(&sub),
+        None => st.submit(&Principal::new("spawn-ops-patrol").expect("p"), &sub),
+    };
+    match out {
+        Ok(id) => {
+            let names: Vec<&str> = wakes.iter().map(|w| w.bucket.as_str()).collect();
+            for name in &names {
+                last_woken.insert((*name).to_string(), now);
+            }
+            state.insert("friction_last_woken".into(), json!(last_woken));
+            format!("woke supervisor #{} ({})", id.0, names.join(","))
+        }
+        Err(err) => {
+            eprintln!("ops-patrol friction-rsi: {err}");
+            "submit failed".into()
+        }
+    }
+}
+
 pub(super) fn run(args: &[String]) -> Result<i32, String> {
     let snap_only = match args {
         [] => false,
@@ -356,9 +510,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         (true, Some(st)) => step_wake(st, &mut state, &open_k, res, &sn, now),
         _ => ("skipped".into(), false),
     };
+    let friction_txt = match (!snap_only, store.as_ref()) {
+        (true, Some(st)) => step_friction_rsi(st, &mut state, now),
+        _ => "skipped".into(),
+    };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

@@ -11,7 +11,9 @@ use super::credential_health::{
 use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
-use super::patrol::{ResidentState, WakeDecision, decide_wake, read_host_load};
+use super::patrol::{
+    ResidentState, WakeDecision, decide_wake, format_friction_rsi_wake, read_host_load,
+};
 use super::relay::RelayKind;
 
 #[test]
@@ -195,6 +197,60 @@ fn patrol_debounce_logic() {
         ),
         WakeDecision::Skip("retry_after")
     );
+}
+
+#[test]
+fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
+    use spawn_core::grading::{
+        FrictionBucket, FrictionBucketTotal, FrictionIncident, FrictionSummary,
+    };
+    use spawn_postgres::TaskFriction;
+
+    let hf = FrictionBucket::ControllerHostFault {};
+    let total = FrictionBucketTotal {
+        bucket: hf,
+        incidents: 6,
+        affected_tasks: 2,
+        wasted_secs: 720,
+    };
+    let summary = FrictionSummary {
+        incidents: 6,
+        affected_tasks: 2,
+        judged_affected_tasks: 2,
+        wasted_secs: 720,
+        judged_tasks: 4,
+        top: vec![total],
+    };
+    let rows = vec![
+        TaskFriction {
+            task_id: 201,
+            mission_id: Some(2),
+            incident: FrictionIncident {
+                bucket: hf,
+                wasted_secs: 360,
+            },
+            sample: Some("gate failed with token sk-ant-secret1234567890abcdef\nretry".into()),
+            judged: true,
+        },
+        TaskFriction {
+            task_id: 202,
+            mission_id: Some(7),
+            incident: FrictionIncident {
+                bucket: hf,
+                wasted_secs: 360,
+            },
+            sample: Some("no node verdict".into()),
+            judged: true,
+        },
+    ];
+    let text = format_friction_rsi_wake(&[total], &rows, &summary, 24);
+    assert!(text.starts_with("[friction-rsi] 1 recurring system friction bucket(s)"));
+    assert!(text.contains("tax=50.0%"));
+    assert!(text.contains("missions=[2,7]"));
+    assert!(text.contains("tasks=[#201,#202]"));
+    assert!(text.contains("--difficulty l2"));
+    assert!(text.contains("no node verdict"));
+    assert!(!text.contains("sk-ant-secret1234567890abcdef"), "{text}");
 }
 
 #[test]

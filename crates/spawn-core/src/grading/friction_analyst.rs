@@ -1,5 +1,7 @@
 //! The deterministic friction analyst (objective 680, slice C): the
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
@@ -272,6 +274,41 @@ fn friction_close_comment(bucket: FrictionBucket, window_hours: u64) -> String {
     )
 }
 
+/// Whether `total` crosses the friction analyst's action threshold.
+///
+/// Fires either when a bucket meets both `min_incidents` and `min_wasted_secs`,
+/// or when a fast-failing/zero-duration fault repeats across at least two tasks
+/// (`>= 2 * min_incidents`, minimum 2).
+pub fn bucket_crosses_threshold(total: &FrictionBucketTotal, cfg: &FrictionAnalystConfig) -> bool {
+    if total.incidents >= cfg.min_incidents && total.wasted_secs >= cfg.min_wasted_secs {
+        return true;
+    }
+    let fast_fail_floor = cfg.min_incidents.saturating_mul(2).max(2);
+    total.incidents >= fast_fail_floor && total.affected_tasks >= 2
+}
+
+/// Buckets that crossed the friction threshold and are past their cooldown for
+/// the PG-native patrol-to-supervisor RSI wake loop.
+pub fn plan_patrol_friction_wakes(
+    summary: &FrictionSummary,
+    last_woken_secs: &BTreeMap<String, i64>,
+    now_epoch_secs: i64,
+    cfg: &FrictionAnalystConfig,
+) -> Vec<FrictionBucketTotal> {
+    let cooldown_secs = i64::try_from(cfg.cooldown_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    summary
+        .top
+        .iter()
+        .copied()
+        .filter(|total| {
+            bucket_crosses_threshold(total, cfg)
+                && last_woken_secs
+                    .get(total.bucket.as_str())
+                    .is_none_or(|&at| now_epoch_secs.saturating_sub(at) >= cooldown_secs)
+        })
+        .collect()
+}
+
 /// The actions one pass of the friction analyst takes, deterministic from
 pub fn plan_friction_actions(
     summary: &FrictionSummary,
@@ -353,7 +390,7 @@ fn bucket_action(
         fingerprint: fingerprint.clone(),
         reason,
     };
-    if total.incidents < cfg.min_incidents || total.wasted_secs < cfg.min_wasted_secs {
+    if !bucket_crosses_threshold(total, cfg) {
         return skip(FrictionSkipReason::BelowThreshold {});
     }
     let in_cooldown = |updated: i64| now_epoch_secs.saturating_sub(updated) < cooldown_secs;
@@ -404,5 +441,69 @@ fn bucket_action(
         incidents: total.incidents,
         wasted_secs: total.wasted_secs,
         tax_milli,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn total(
+        bucket: FrictionBucket,
+        incidents: u64,
+        affected_tasks: u64,
+        wasted_secs: u64,
+    ) -> FrictionBucketTotal {
+        FrictionBucketTotal {
+            bucket,
+            incidents,
+            affected_tasks,
+            wasted_secs,
+        }
+    }
+
+    #[test]
+    fn threshold_catches_time_weighted_and_multi_task_fast_fail_only() {
+        let cfg = FrictionAnalystConfig::default();
+        let hf = FrictionBucket::ControllerHostFault {};
+        assert!(bucket_crosses_threshold(&total(hf, 3, 1, 600), &cfg));
+        assert!(!bucket_crosses_threshold(&total(hf, 3, 2, 599), &cfg));
+        assert!(!bucket_crosses_threshold(&total(hf, 5, 3, 0), &cfg));
+        // Single-task burst stays silent to prevent noisy single-task spam.
+        assert!(!bucket_crosses_threshold(&total(hf, 6, 1, 0), &cfg));
+        // Repeated zero-duration infra faults across >=2 tasks fire.
+        assert!(bucket_crosses_threshold(&total(hf, 6, 2, 0), &cfg));
+    }
+
+    #[test]
+    fn patrol_wakes_enforce_threshold_and_per_bucket_cooldown() {
+        let cfg = FrictionAnalystConfig::default();
+        let hf = FrictionBucket::ControllerHostFault {};
+        let lc = FrictionBucket::LeaseOrPatchCap {};
+        let summary = FrictionSummary {
+            incidents: 10,
+            affected_tasks: 4,
+            judged_affected_tasks: 4,
+            wasted_secs: 900,
+            judged_tasks: 8,
+            top: vec![total(hf, 4, 2, 900), total(lc, 6, 2, 0)],
+        };
+        let now = 200_000;
+        let mut last = BTreeMap::new();
+        assert_eq!(
+            plan_patrol_friction_wakes(&summary, &last, now, &cfg).len(),
+            2
+        );
+
+        last.insert(hf.as_str().to_string(), now - 3600);
+        let after_cool = plan_patrol_friction_wakes(&summary, &last, now, &cfg);
+        assert_eq!(after_cool.len(), 1);
+        assert_eq!(after_cool[0].bucket, lc);
+
+        last.insert(hf.as_str().to_string(), now - 24 * 3600);
+        assert_eq!(
+            plan_patrol_friction_wakes(&summary, &last, now, &cfg).len(),
+            2
+        );
     }
 }
