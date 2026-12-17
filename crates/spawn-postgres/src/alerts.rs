@@ -140,7 +140,7 @@ macro_rules! alert_rows {
 
 macro_rules! history_record_types {
     () => {
-        "('mission.halted', 'mission.resumed', 'source.moved', 'admission.waiting', 'admission.admitted', \
+        "('mission.halted', 'mission.resumed', 'source.moved', 'task.pr_opened', 'admission.waiting', 'admission.admitted', \
           'backup.dumped', 'backup.bundled', 'backup.verified', \
           'backup.drilled.controllers', 'backup.drilled.missions', \
           'backup.drilled.transcripts', 'backup.drilled.sync', \

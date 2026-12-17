@@ -35,6 +35,7 @@ pub(crate) mod owner;
 mod reads;
 mod remote;
 mod retained;
+mod upstream;
 mod verdicts;
 mod warm;
 
@@ -2014,6 +2015,7 @@ struct Integrator {
     silent_repeats: Arc<SilentRepeatTracker>,
     feature_sync: Option<MapReader>,
     reads: RefCell<reads::PassReads>,
+    upstream: RefCell<upstream::UpstreamState>,
 }
 
 fn red_for(ms: i64) -> String {
@@ -2304,6 +2306,7 @@ impl Integrator {
             silent_repeats: SilentRepeatTracker::new(),
             feature_sync: None,
             reads: RefCell::new(reads::PassReads::default()),
+            upstream: RefCell::new(upstream::UpstreamState::default()),
         }
     }
 
@@ -2911,6 +2914,12 @@ impl Integrator {
             .iter()
             .map(|g| g.source.clone())
             .collect();
+        upstream::sync_upstream_sources(
+            store,
+            &self.judge.root,
+            &busy,
+            &mut self.upstream.borrow_mut(),
+        );
         let (mut owner_moved, mut owner_judge, mut urgent) = (Vec::new(), Vec::new(), Vec::new());
         let pending = owner::apply_pending(
             store,
@@ -3607,13 +3616,26 @@ impl Integrator {
         if let Some(task) = mission.landing() {
             match land(store, &self.judge.root, &mirror, source, task)? {
                 Landing::Held(_) => held = true,
+                Landing::PendingUpstreamPr { url } => {
+                    self.wait_once(task.id, Wait::UpstreamPr, || {
+                        format!(
+                            "integrate: mission {}: task {} waits for upstream PR {url}",
+                            mission.id, task.id
+                        )
+                    });
+                    return Ok(SourceStep::Done(false));
+                }
                 Landing::Landed => {
+                    self.wait_over(task.id);
                     if let Some(candidate) = task.candidate.as_deref() {
                         self.want_warm(source, candidate, scenarios);
                     }
                     return Ok(SourceStep::Done(true));
                 }
-                Landing::Stale | Landing::Gone => return Ok(SourceStep::Done(true)),
+                Landing::Stale | Landing::Gone => {
+                    self.wait_over(task.id);
+                    return Ok(SourceStep::Done(true));
+                }
             }
         }
         let judgeable = if let Some((other, task)) = landing_elsewhere(missions, mission) {
@@ -6341,6 +6363,7 @@ enum Wait {
     ControllerUnknown,
     NightlyRed,
     Parked,
+    UpstreamPr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

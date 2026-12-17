@@ -391,6 +391,11 @@ fn land_d6_main(
         &format!("the landed task {} base {task_base}", task.id),
     )?;
     let _journal_lock = d6.store().lock_refs_journal().se()?;
+    let reason = if task.candidate.as_deref() == Some(candidate) {
+        "d6:land"
+    } else {
+        "d6:upstream"
+    };
     let seq = d6
         .ledger()
         .land_main_ref(
@@ -399,7 +404,7 @@ fn land_d6_main(
             Some(&expected),
             &candidate_snap.id,
             Some(task.id),
-            "d6:land",
+            reason,
         )
         .se()?;
     d6.store()
@@ -481,15 +486,16 @@ fn d6_blocks(
     Ok((!bound).then(|| UNBOUND_ACCEPTANCE.to_string()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Landing {
     Landed,
     Stale,
     Gone,
     Held(i64),
+    PendingUpstreamPr { url: String },
 }
 
-fn finish_landing(
+pub(super) fn finish_landing(
     store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
@@ -555,6 +561,23 @@ pub(super) fn land(
         println!("integrate: task {}: {reason}; judging again", task.id);
         return judged_again(store, task, (base, candidate), Some(&reason));
     }
+    let policy = super::upstream::UpstreamPolicy::detect(source);
+    if matches!(
+        policy,
+        super::upstream::UpstreamPolicy::GitHubSingleTruth { .. }
+    ) {
+        if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
+            println!("integrate: task {}: {reason}; judging again", task.id);
+            return judged_again(store, task, (base, candidate), Some(&reason));
+        }
+        verify_contracted_landing(store, root, mirror, task.id, candidate)?;
+        return super::upstream::land_upstream(
+            (store, root, mirror, source),
+            task,
+            (base, candidate),
+            &policy,
+        );
+    }
     let mirror_path = mirror.to_string_lossy();
     let (branch, before) = source_head(source)?;
     let (pushed, chain_verified) = if before == base {
@@ -601,7 +624,7 @@ pub(super) fn land(
     )
 }
 
-fn judged_again(
+pub(super) fn judged_again(
     store: &PostgresStore,
     task: &Task,
     (base, candidate): (&str, &str),

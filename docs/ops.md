@@ -113,6 +113,9 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_STUCK_DOCTOR_CMD` | unset | `spawn loop` `self_heal` | Optional host executable invoked detached (single-flight, `0600` redacted JSON bundle path in `$SPAWN_STATE_DIR/stuck-doctor/` as `$1`) when native Rust `self_heal` escalates an unrecovered `mission_halted` or persistent `agent_stuck` incident. Unset logs `[self-heal] doctor_needed` and records `self_heal.triggered` in PG. Layer 1 (`WORKING` quiet-stuck `agent_resident_ops` `Escape` interrupt + evidence-rich `session_supervisor` wake carrying the latest `task.gated` reason & log tail) runs natively inside `Housekeeping` with zero subprocesses. |
 | `SPAWN_STUCK_DOCTOR_DWELL_MS` | `180000` | `spawn loop` `self_heal` | Milliseconds (default 3 min) an unpaused `mission_halted` alert dwells before triggering the on-demand stuck-doctor (exhausted `SPAWN_MISSION_AUTO_RESUME_MAX` triggers immediately) |
 | `SPAWN_STUCK_DOCTOR_COOLDOWN_MS` | `3600000` | `spawn loop` `self_heal` | Minimum cooldown (ms, default 1 h) per incident fingerprint persisted via `self_heal.triggered` control records in PostgreSQL so restarts never spam |
+| `SPAWN_UPSTREAM_SYNC` | `1` | `spawn integrate` | Enables GitHub `origin/main` SSOT read/write loop for sources whose `remote.origin.url` points to `github.com/<owner>/<repo>` (`0` forces `LocalOnly`) |
+| `SPAWN_UPSTREAM_AUTO_MERGE` | `1` | `spawn integrate` | Enables best-effort `gh pr merge --auto --squash --delete-branch` when opening an upstream landing PR (`0` switches to `PullRequestManual`) |
+| `SPAWN_UPSTREAM_SYNC_INTERVAL_SECS` | `30` | `spawn integrate` | Minimum per-source read-sync and per-PR poll interval (seconds) for GitHub `origin/main` SSOT synchronization |
 
 ### 7. Gemini CLI driver (issue #383)
 
