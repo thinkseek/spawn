@@ -173,6 +173,8 @@ pub enum AbReason {
     PerformanceOrTuningClaim {},
     /// Policy, routing, scheduling or hot-path refactor.
     PolicyOrHotPathRefactor {},
+    /// An explicit CLI override (`--ab-policy`) emitted by spawn-gate v0.3.0.
+    ManualOverride {},
 }
 
 /// Closed 3-class verification boundary; see [`classify_ab_policy`].
@@ -193,34 +195,6 @@ pub enum AbPolicy {
     },
 }
 
-/// Verification/gate/health/preflight paths that lock Meta-A/B.
-const META_SURFACE_PATHS: &[&str] = &[
-    "scripts/ab-pr-gate.py",
-    "scripts/check-code-health.py",
-    "scripts/meta-ab-eval.py",
-    "evals/ab-gate-calibration",
-    "crates/spawn-cli/src/coord_cli/preflight.rs",
-    "crates/spawn-cli/src/gate",
-    "crates/spawn-core/src/stage_progress.rs",
-];
-
-/// Policy/routing/scheduling/hot-path modules requiring paired evidence.
-const POLICY_HOTPATH_PATHS: &[&str] = &[
-    "crates/spawn-cli/src/dispatch",
-    "crates/spawn-cli/src/grading",
-    "crates/spawn-core/src/grading",
-    "crates/spawn-core/src/coord/fission.rs",
-    "crates/spawn-core/src/feature_coverage.rs",
-    "crates/spawn-cli/src/supervise",
-];
-
-/// True when `path` is `needle`, inside `needle/`, or the `needle.rs` file.
-fn path_touches(path: &str, needle: &str) -> bool {
-    path == needle
-        || path.starts_with(&format!("{needle}/"))
-        || path.starts_with(&format!("{needle}.rs"))
-}
-
 /// Lowercased summary carries a performance/tuning/benchmark claim.
 fn is_performance_summary(lower: &str) -> bool {
     ["perf", "tune", "bench"]
@@ -239,17 +213,14 @@ fn is_performance_summary(lower: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
-/// Classify with strict precedence: meta surface > recurring > perf > policy > direct.
-/// Explicit `fix(`/`docs(` scopes opt out of the claim/policy branches.
-pub fn classify_ab_policy(is_recurring: bool, summary: &str, changed_paths: &[&str]) -> AbPolicy {
-    if changed_paths
-        .iter()
-        .any(|p| META_SURFACE_PATHS.iter().any(|n| path_touches(p, n)))
-    {
-        return AbPolicy::MetaAbLocked {
-            reason: AbReason::MetaVerificationSurface {},
-        };
-    }
+/// Classify a worker objective using only its own shape and summary.
+///
+/// File-path policy lives solely in `gate.toml` `[ab_policy]` and is evaluated
+/// by native `spawn-gate`; this objective-side classifier deliberately takes no
+/// paths so the two sides can never drift. Precedence: recurring metric
+/// objective > performance claim (unless an explicit `fix(`/`docs(` scope
+/// opts out) > [`AbPolicy::DirectVerify`].
+pub fn classify_objective_policy(is_recurring: bool, summary: &str) -> AbPolicy {
     if is_recurring {
         return AbPolicy::PairedAbRequired {
             reason: AbReason::RecurringMetricObjective {},
@@ -262,16 +233,126 @@ pub fn classify_ab_policy(is_recurring: bool, summary: &str, changed_paths: &[&s
             reason: AbReason::PerformanceOrTuningClaim {},
         };
     }
-    if !exempt
-        && changed_paths
-            .iter()
-            .any(|p| POLICY_HOTPATH_PATHS.iter().any(|n| path_touches(p, n)))
-    {
-        return AbPolicy::PairedAbRequired {
-            reason: AbReason::PolicyOrHotPathRefactor {},
-        };
-    }
     AbPolicy::DirectVerify {}
+}
+
+/// Amdahl theoretical end-to-end speedup `1 / ((1 - w) + w / s)`.
+///
+/// Returns `None` for non-finite/non-positive inputs or a weight outside
+/// `0.0..=1.0`. This is the single spawn-side formula; `spawn-gate` carries the
+/// same canonical math in its own crate.
+#[must_use]
+pub fn amdahl_e2e_speedup(weight: f64, speedup: f64) -> Option<f64> {
+    if !weight.is_finite()
+        || !(0.0..=1.0).contains(&weight)
+        || !speedup.is_finite()
+        || speedup <= 0.0
+    {
+        return None;
+    }
+    Some(1.0 / ((1.0 - weight) + weight / speedup))
+}
+
+/// Round an aggregate ratio to four decimals for stable wire/JSON output.
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+/// One closed cumulative A/B gain observation folded from an accepted gate
+/// event's `ab_benchmarks` array. The shape is the compact wire projection of
+/// a native `spawn-gate` paired-benchmark result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbGainRecord {
+    /// Benchmark stage id (e.g. `code_health_ab`).
+    pub stage_id: String,
+    /// Base A median wall time in milliseconds.
+    pub base_median_ms: f64,
+    /// Candidate B median wall time in milliseconds.
+    pub cand_median_ms: f64,
+    /// Measured base/candidate median speedup (`1.0 == neutral`).
+    pub speedup: f64,
+    /// Amdahl fraction of end-to-end runtime this stage represents.
+    pub e2e_weight: f64,
+    /// Amdahl theoretical E2E speedup at [`Self::e2e_weight`].
+    pub amdahl_e2e_speedup: f64,
+    /// Classified verdict with the integer basis-point speedup.
+    pub verdict: AbBenchVerdict,
+    /// Bare anchor ref used for Base A under E2E reconciliation, if any.
+    pub anchor_ref: Option<String>,
+}
+
+/// Cumulative fold of [`AbGainRecord`]s inside a scorecard scope + window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbGainsSummary {
+    /// Number of folded records.
+    pub samples: usize,
+    /// Records classified `improved`.
+    pub improved: usize,
+    /// Records classified `neutral_plateau`.
+    pub neutral_plateau: usize,
+    /// Records classified `regressed`.
+    pub regressed: usize,
+    /// Product of per-record Amdahl E2E speedups (canonical chain metric).
+    pub chained_amdahl_e2e_speedup: Option<f64>,
+    /// Amdahl E2E speedup of the most recent anchor-reconciled record.
+    pub latest_anchor_e2e_speedup: Option<f64>,
+    /// Realized-to-projected conversion (`measured speedup / Amdahl E2E`) for
+    /// the latest anchor record; the cumulative descendant of the Python
+    /// ledger `eta = actual / theory` reconciliation ratio.
+    pub eta_conversion: Option<f64>,
+}
+
+/// Fold a slice of gain records into counts, the chained Amdahl projection and
+/// the latest-anchor ETA conversion. An empty slice yields an all-zero compact
+/// summary with `None` aggregates.
+#[must_use]
+pub fn summarize_ab_gains(records: &[AbGainRecord]) -> AbGainsSummary {
+    let mut improved = 0usize;
+    let mut neutral_plateau = 0usize;
+    let mut regressed = 0usize;
+    let mut chain = 1.0f64;
+    let mut chain_present = false;
+    let mut latest_anchor: Option<&AbGainRecord> = None;
+
+    for record in records {
+        match record.verdict {
+            AbBenchVerdict::Improved { .. } => improved += 1,
+            AbBenchVerdict::NeutralPlateau { .. } => neutral_plateau += 1,
+            AbBenchVerdict::Regressed { .. } => regressed += 1,
+        }
+        if record.amdahl_e2e_speedup.is_finite() && record.amdahl_e2e_speedup > 0.0 {
+            chain *= record.amdahl_e2e_speedup;
+            chain_present = true;
+        }
+        if record.anchor_ref.is_some() {
+            latest_anchor = Some(record);
+        }
+    }
+
+    let chained = chain_present.then(|| round4(chain));
+    let latest_anchor_e2e_speedup = latest_anchor
+        .filter(|r| r.amdahl_e2e_speedup.is_finite() && r.amdahl_e2e_speedup > 0.0)
+        .map(|r| round4(r.amdahl_e2e_speedup));
+    let eta_conversion = latest_anchor
+        .filter(|r| {
+            r.speedup.is_finite()
+                && r.speedup > 0.0
+                && r.amdahl_e2e_speedup.is_finite()
+                && r.amdahl_e2e_speedup > 0.0
+        })
+        .map(|r| round4(r.speedup / r.amdahl_e2e_speedup));
+
+    AbGainsSummary {
+        samples: records.len(),
+        improved,
+        neutral_plateau,
+        regressed,
+        chained_amdahl_e2e_speedup: chained,
+        latest_anchor_e2e_speedup,
+        eta_conversion,
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +491,7 @@ mod tests {
             (RecurringMetricObjective {}, "recurring_metric_objective"),
             (PerformanceOrTuningClaim {}, "performance_or_tuning_claim"),
             (PolicyOrHotPathRefactor {}, "policy_or_hot_path_refactor"),
+            (ManualOverride {}, "manual_override"),
         ] {
             let v = json!({"reason": w});
             assert_eq!(serde_json::to_value(r).unwrap(), v);
@@ -439,60 +521,153 @@ mod tests {
     }
 
     #[test]
-    fn classify_ab_policy_all_branches() {
+    fn classify_objective_policy_is_objective_only() {
         use AbPolicy::*;
         use AbReason::*;
-        let meta = MetaAbLocked {
-            reason: MetaVerificationSurface {},
-        };
         let perf = PairedAbRequired {
             reason: PerformanceOrTuningClaim {},
         };
-        let hot = PairedAbRequired {
-            reason: PolicyOrHotPathRefactor {},
-        };
-        // 1. meta surface wins even over fix(; exact file + dir prefix + eval dir.
-        for p in [
-            "scripts/ab-pr-gate.py",
-            "crates/spawn-cli/src/gate/x.rs",
-            "evals/ab-gate-calibration/c.json",
-        ] {
-            assert_eq!(classify_ab_policy(false, "fix(x)", &[p]), meta);
-        }
-        // 2. recurring objective.
+        // Recurring objective always pairs.
         assert_eq!(
-            classify_ab_policy(true, "x", &[]),
+            classify_objective_policy(true, "anything"),
             PairedAbRequired {
                 reason: RecurringMetricObjective {}
             }
         );
-        // 3. perf claims; fix(/docs( scopes exempt.
+        // Perf claims; fix(/docs( scopes exempt.
         for s in ["perf:x", "tune", "bench", "latency", "speedup", "a/b"] {
-            assert_eq!(classify_ab_policy(false, s, &[]), perf);
+            assert_eq!(classify_objective_policy(false, s), perf);
         }
         assert_eq!(
-            classify_ab_policy(false, "fix(perf):x", &[]),
+            classify_objective_policy(false, "fix(perf):x"),
             DirectVerify {}
         );
         assert_eq!(
-            classify_ab_policy(false, "docs(perf):x", &[]),
+            classify_objective_policy(false, "docs(perf):x"),
             DirectVerify {}
         );
-        // 4. hot-path modules; fix( overrides to direct.
-        for p in [
-            "crates/spawn-cli/src/dispatch.rs",
-            "crates/spawn-core/src/coord/fission.rs",
-        ] {
-            assert_eq!(classify_ab_policy(false, "rework", &[p]), hot);
-            assert_eq!(
-                classify_ab_policy(false, "fix(dispatch):x", &[p]),
-                DirectVerify {}
-            );
+        // Plain feature/cleanup objectives are direct, independent of paths.
+        assert_eq!(classify_objective_policy(false, "feat:w"), DirectVerify {});
+        assert_eq!(
+            classify_objective_policy(false, "rework hot path"),
+            DirectVerify {}
+        );
+    }
+
+    fn record(
+        stage: &str,
+        speedup: f64,
+        weight: f64,
+        verdict: AbBenchVerdict,
+        anchor: Option<&str>,
+    ) -> AbGainRecord {
+        let amdahl = amdahl_e2e_speedup(weight, speedup).expect("valid");
+        AbGainRecord {
+            stage_id: stage.to_string(),
+            base_median_ms: 100.0,
+            cand_median_ms: 100.0 / speedup,
+            speedup,
+            e2e_weight: weight,
+            amdahl_e2e_speedup: amdahl,
+            verdict,
+            anchor_ref: anchor.map(str::to_string),
         }
-        // 5. otherwise direct.
+    }
+
+    #[test]
+    fn summarize_empty_gains_is_zeroed_and_null_aggregates() {
+        let s = summarize_ab_gains(&[]);
         assert_eq!(
-            classify_ab_policy(false, "feat:w", &["crates/x.rs"]),
-            DirectVerify {}
+            s,
+            AbGainsSummary {
+                samples: 0,
+                improved: 0,
+                neutral_plateau: 0,
+                regressed: 0,
+                chained_amdahl_e2e_speedup: None,
+                latest_anchor_e2e_speedup: None,
+                eta_conversion: None,
+            }
         );
+        let json = serde_json::to_value(s).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "samples": 0,
+                "improved": 0,
+                "neutral_plateau": 0,
+                "regressed": 0,
+                "chained_amdahl_e2e_speedup": null,
+                "latest_anchor_e2e_speedup": null,
+                "eta_conversion": null,
+            })
+        );
+    }
+
+    #[test]
+    fn summarize_gains_counts_chains_amdahl_and_eta() {
+        // Two anchored stages mirroring the cumulative static-audit chain:
+        // health w=0.88 s=2.916 and feature-coverage w=0.12 s=38.02.
+        let health = record(
+            "code_health_ab",
+            2.916,
+            0.88,
+            AbBenchVerdict::Improved { speedup_bps: 29160 },
+            Some("c521df74"),
+        );
+        let coverage = record(
+            "feature_coverage",
+            38.02,
+            0.12,
+            AbBenchVerdict::Improved {
+                speedup_bps: 380_200,
+            },
+            Some("c521df74"),
+        );
+        let neutral = record(
+            "other",
+            1.0,
+            0.5,
+            AbBenchVerdict::NeutralPlateau { speedup_bps: 10000 },
+            None,
+        );
+        let summary = summarize_ab_gains(&[health.clone(), coverage.clone(), neutral]);
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.improved, 2);
+        assert_eq!(summary.neutral_plateau, 1);
+        assert_eq!(summary.regressed, 0);
+
+        let h = amdahl_e2e_speedup(0.88, 2.916).unwrap();
+        let c = amdahl_e2e_speedup(0.12, 38.02).unwrap();
+        let expected_chain = round4(h * c);
+        assert_eq!(summary.chained_amdahl_e2e_speedup, Some(expected_chain));
+        // Latest anchored record is coverage.
+        assert_eq!(summary.latest_anchor_e2e_speedup, Some(round4(c)));
+        assert_eq!(
+            summary.eta_conversion,
+            Some(round4(coverage.speedup / coverage.amdahl_e2e_speedup))
+        );
+        // Wire shape uses the closed tagged verdict and the exact JSON keys.
+        let v = serde_json::to_value(&health).unwrap();
+        assert_eq!(
+            v["verdict"],
+            json!({"verdict":"improved","speedup_bps":29160})
+        );
+        assert_eq!(v["anchor_ref"], json!("c521df74"));
+        assert!(serde_json::from_value::<AbGainRecord>(v).is_ok());
+    }
+
+    #[test]
+    fn gain_record_rejects_unknown_wire_fields() {
+        let mut v = serde_json::to_value(record(
+            "s",
+            1.5,
+            0.5,
+            AbBenchVerdict::Improved { speedup_bps: 15000 },
+            None,
+        ))
+        .unwrap();
+        v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
+        assert!(serde_json::from_value::<AbGainRecord>(v).is_err());
     }
 }

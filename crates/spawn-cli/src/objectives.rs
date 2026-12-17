@@ -958,10 +958,12 @@ pub(crate) fn verification_policy_line(
 }
 
 fn verification_policy_note(task: &Task) -> String {
-    let policy =
-        spawn_core::stage_progress::classify_ab_policy(task.kind.is_recurring(), &task.title, &[]);
+    let policy = spawn_core::stage_progress::classify_objective_policy(
+        task.kind.is_recurring(),
+        &task.title,
+    );
     format!(
-        "{}\nPreflight: before delivering, run `spawn context preflight --repo-root .` (<50ms L1 check).\n",
+        "{}\nPreflight: before delivering, run `spawn-gate verify --manifest gate.toml --profile pr --git-base origin/main` and `spawn context preflight --repo-root .` (<50ms L1 check).\n",
         verification_policy_line(policy)
     )
 }

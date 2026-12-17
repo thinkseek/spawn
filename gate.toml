@@ -1,5 +1,7 @@
-# Declarative verification DAG for thinkseek/spawn (spawn-gate v0.2.0+).
+# Declarative verification DAG for thinkseek/spawn (spawn-gate v0.3.0+).
 # Run incremental PR checks:     spawn-gate verify --manifest gate.toml --profile pr --git-base origin/main
+# Run fast A/B PR gate (L1+L1.5+paired): spawn-gate verify --manifest gate.toml --profile ab-pr --git-base origin/main
+# Run E2E anchor reconciliation: spawn-gate verify --manifest gate.toml --profile ab-e2e --git-base origin/main --reconcile-e2e
 # Run all static audits:         spawn-gate verify --manifest gate.toml --profile gate-static --all
 # Run post-deploy live probes:   spawn-gate verify --manifest gate.toml --profile live --all
 schema = "spawn.gate.v1"
@@ -7,13 +9,52 @@ pipeline = "spawn"
 default_profile = "pr"
 
 # ---------------------------------------------------------------------------
-# Static audits (pr + gate-static)
+# Native declarative A/B policy (single source of truth; consumed by
+# spawn-gate v0.3.0). Path classification lives ONLY here — never duplicated in
+# Rust. The paired benchmark stage below carries the per-stage Amdahl weight
+# and the bare anchor used by `--reconcile-e2e`.
+# ---------------------------------------------------------------------------
+
+[ab_policy]
+meta_paths = [
+  "gate.toml",
+  "deploy/gate/**",
+  "crates/spawn-cli/src/gate/**",
+  "crates/spawn-cli/src/coord_cli/preflight.rs",
+  "crates/spawn-core/src/stage_progress.rs",
+  "scripts/check-code-health.py",
+]
+paired_paths = [
+  "crates/spawn-core/src/feature_coverage.rs",
+  "crates/spawn-cli/src/dispatch/**",
+  "crates/spawn-cli/src/grading/**",
+  "crates/spawn-core/src/grading/**",
+  "crates/spawn-core/src/coord/fission.rs",
+  "crates/spawn-cli/src/supervise/**",
+]
+non_prod_globs = [
+  "docs/**",
+  "evals/**",
+  "**/tests/**",
+  "**/*_tests.rs",
+  "**/tests.rs",
+  "scripts/test-*.sh",
+  "scripts/*-test.py",
+  "**/*.md",
+  "docs/feature-map/registry.json",
+  ".github/**",
+]
+max_prod_net_loc = 450
+check_commit_hygiene = true
+
+# ---------------------------------------------------------------------------
+# Static audits (pr + gate-static + ab-pr)
 # ---------------------------------------------------------------------------
 
 [[stage]]
 id = "docs"
 kind = "static_audit"
-profiles = ["pr", "gate-static"]
+profiles = ["pr", "gate-static", "ab-pr"]
 when_changed = [
   "docs/**",
   "AGENTS.md",
@@ -31,7 +72,7 @@ timeout_s = 120
 [[stage]]
 id = "code_health"
 kind = "static_audit"
-profiles = ["pr", "gate-static"]
+profiles = ["pr", "gate-static", "ab-pr"]
 when_changed = [
   "crates/**",
   "scripts/**",
@@ -43,10 +84,27 @@ when_changed = [
 cmd = ["python3", "-I", "scripts/check-code-health.py", "--enforce"]
 timeout_s = 120
 
+# Native paired A/B benchmark for the code-health gate itself. spawn-gate
+# v0.3.0 runs the cmd interleaved against Base A (origin/main, or the bare
+# `anchor` under --reconcile-e2e) and Candidate B (the working tree), then
+# classifies the median speedup and projects Amdahl E2E gain at e2e_weight.
+[[stage]]
+id = "code_health_ab"
+kind = "benchmark"
+profiles = ["ab-pr", "ab-e2e"]
+when_changed = [
+  "scripts/check-code-health.py",
+  "scripts/code-health-watch.json",
+  "crates/**",
+]
+cmd = ["python3", "-I", "scripts/check-code-health.py", "--enforce"]
+timeout_s = 120
+paired_ab = { runs = 5, warmup = 1, improved_ratio = 1.05, regress_ratio = 0.95, e2e_weight = 0.88, anchor = "c521df74", max_unproven_prod_loc = 200 }
+
 [[stage]]
 id = "pin_manifest"
 kind = "static_audit"
-profiles = ["pr", "gate-static"]
+profiles = ["pr", "gate-static", "ab-pr"]
 when_changed = [
   "deploy/gate/pin-manifest.json",
   "scripts/rsi/gate-fetch.sh",
@@ -57,7 +115,7 @@ timeout_s = 30
 [[stage]]
 id = "toolchain_manifest"
 kind = "static_audit"
-profiles = ["pr", "gate-static"]
+profiles = ["pr", "gate-static", "ab-pr"]
 when_changed = [
   "deploy/gate/toolchain-manifest.json",
   "gate.toml",
@@ -85,7 +143,7 @@ timeout_s = 30
 [[stage]]
 id = "credential_prints"
 kind = "static_audit"
-profiles = ["pr", "gate-static"]
+profiles = ["pr", "gate-static", "ab-pr"]
 when_changed = [
   "crates/**",
   "scripts/**",

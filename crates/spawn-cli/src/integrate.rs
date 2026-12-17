@@ -5481,11 +5481,12 @@ impl Judge {
         let (req, test_database) = (sink.req, head_spec.test_database);
         match judged {
             Ok(verdict) if verdict.accepted => {
-                sink.gated(
-                    "accepted",
-                    json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
-                           "stage_progress": verdict.stage_progress}),
-                )?;
+                let mut accepted_extra = json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
+                           "stage_progress": verdict.stage_progress});
+                if !verdict.ab_benchmarks.is_empty() {
+                    accepted_extra["ab_benchmarks"] = json!(verdict.ab_benchmarks);
+                }
+                sink.gated("accepted", accepted_extra)?;
                 let landing = Task {
                     state: TaskState::Landing,
                     base: Some(req.main.to_string()),
@@ -7635,6 +7636,7 @@ mod adt_tests {
                 reached: spawn_core::stage_progress::GateStage::TaskScenario {},
                 failed_checks: 1,
             },
+            ab_benchmarks: Vec::new(),
         };
         let measured = Some("METRIC modern_share x=0.41");
         assert!(metric_only(&verdict(

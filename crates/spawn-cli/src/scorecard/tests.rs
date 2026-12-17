@@ -683,6 +683,148 @@ fn gate_time_and_report_to_live_matrix() {
 }
 
 #[test]
+fn accepted_events_fold_ab_benchmarks_into_chained_amdahl_and_eta() {
+    use spawn_core::stage_progress::{amdahl_e2e_speedup, summarize_ab_gains};
+
+    let amdahl_a = amdahl_e2e_speedup(0.5, 2.0).expect("a amdahl");
+    let amdahl_b = amdahl_e2e_speedup(0.5, 2.0).expect("b amdahl");
+    let benchmarks = json!([
+        {
+            "stage_id": "code_health_ab",
+            "base_median_ms": 200.0,
+            "cand_median_ms": 100.0,
+            "speedup": 2.0,
+            "e2e_weight": 0.5,
+            "amdahl_e2e_speedup": amdahl_a,
+            "verdict": {"verdict": "improved", "speedup_bps": 20000},
+            "anchor_ref": "c521df74"
+        },
+        {
+            "stage_id": "feature_coverage",
+            "base_median_ms": 100.0,
+            "cand_median_ms": 50.0,
+            "speedup": 2.0,
+            "e2e_weight": 0.5,
+            "amdahl_e2e_speedup": amdahl_b,
+            "verdict": {"verdict": "improved", "speedup_bps": 20000},
+            "anchor_ref": "c521df74"
+        }
+    ]);
+
+    let mut story = Story::default();
+    story.mission(1, true);
+    story.assign(at(1), 10, 1, None, "spawn-integrate");
+    story.rec(
+        at(2),
+        json!({
+            "type": "task.gated",
+            "id": 10,
+            "verdict": "accepted",
+            "ab_benchmarks": benchmarks,
+        }),
+    );
+    // A rejected event must not fold gains.
+    story.rec(
+        at(3),
+        json!({
+            "type": "task.gated",
+            "id": 10,
+            "verdict": "rejected",
+            "ab_benchmarks": [{"stage_id": "ghost"}],
+        }),
+    );
+
+    let history = story.history();
+    assert_eq!(history.ab_gains.len(), 2);
+    assert_eq!(history.ab_gains[0].0, at(2));
+    assert_eq!(history.ab_gains[0].1, Some(1));
+
+    let fleet_counts = counts(&history, Scope::Fleet, win(0, 24));
+    assert_eq!(fleet_counts.ab_gains.len(), 2);
+    let summary = summarize_ab_gains(&fleet_counts.ab_gains);
+    assert_eq!(summary.samples, 2);
+    assert_eq!(summary.improved, 2);
+    assert_eq!(summary.neutral_plateau, 0);
+    assert_eq!(summary.regressed, 0);
+    // Two independent 0.5-weight 2x stages chain to (4/3)^2 = 16/9 -> 1.7778.
+    assert_eq!(summary.chained_amdahl_e2e_speedup, Some(1.7778));
+    assert_eq!(summary.latest_anchor_e2e_speedup, Some(1.3333));
+    // Latest anchor eta = measured 2.0 / Amdahl 4/3 = 1.5.
+    assert_eq!(summary.eta_conversion, Some(1.5));
+
+    let card = card(&history, win(0, 24), None).expect("card");
+    let fleet = &card["scopes"][0]["ab_gains"];
+    assert_eq!(fleet["samples"], json!(2));
+    assert_eq!(fleet["improved"], json!(2));
+    assert_eq!(fleet["chained_amdahl_e2e_speedup"], json!(1.7778));
+    assert_eq!(fleet["latest_anchor_e2e_speedup"], json!(1.3333));
+    assert_eq!(fleet["eta_conversion"], json!(1.5));
+
+    // Mission scope filters by the tuple's mission id; an unknown mission is empty.
+    let mission_counts = counts(&history, Scope::Mission(1), win(0, 24));
+    assert_eq!(mission_counts.ab_gains.len(), 2);
+    let other_counts = counts(&history, Scope::Mission(99), win(0, 24));
+    assert!(other_counts.ab_gains.is_empty());
+    // Window exclusion drops the gains.
+    let early = counts(&history, Scope::Fleet, win(-10, 0));
+    assert!(early.ab_gains.is_empty());
+}
+
+#[test]
+fn pg_accepted_event_ab_benchmarks_project_through_facts_and_fold() {
+    let schema = spawn_postgres::testing::TestSchema::new("ab_gains_pg");
+    let store = schema.store();
+    let mut client = spawn_postgres::testing::common::admin(&schema);
+    let src = "/srv/ab-cutover-src.git";
+    let two = json!([
+        {
+            "stage_id": "code_health_ab", "base_median_ms": 200.0, "cand_median_ms": 100.0,
+            "speedup": 2.0, "e2e_weight": 0.5, "amdahl_e2e_speedup": 1.333_333_333_333_333_3,
+            "verdict": {"verdict": "improved", "speedup_bps": 20000}, "anchor_ref": "c521df74"
+        },
+        {
+            "stage_id": "feature_coverage", "base_median_ms": 100.0, "cand_median_ms": 50.0,
+            "speedup": 2.0, "e2e_weight": 0.5, "amdahl_e2e_speedup": 1.333_333_333_333_333_3,
+            "verdict": {"verdict": "improved", "speedup_bps": 20000}, "anchor_ref": "c521df74"
+        }
+    ]);
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "mission.added", "id": 1, "text": "m", "origin": "human", "sources": [src]}),
+    );
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "mission.configured", "id": 1, "accept": "gate", "gate": "/g"}),
+    );
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "task.assigned", "id": 7, "mission_id": 1, "objective": 7, "kind": "ephemeral",
+                "created_by": "spawn-integrate", "agent_id": "a7", "session_id": "s7", "brief": "b"}),
+    );
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "task.gated", "id": 7, "verdict": "accepted", "ab_benchmarks": two}),
+    );
+    let now = store.database_now_ms().expect("now");
+    let q = super::Query {
+        mission: None,
+        since: Some(format_rfc3339(now - HOUR_MS)),
+        until: Some(format_rfc3339(now + HOUR_MS)),
+    };
+    let card = super::measure_api(&store, None, &q).expect("pg card");
+    let fleet = &card["scopes"][0]["ab_gains"];
+    assert_eq!(fleet["samples"], json!(2));
+    assert_eq!(fleet["improved"], json!(2));
+    assert_eq!(fleet["chained_amdahl_e2e_speedup"], json!(1.7778));
+    assert_eq!(fleet["latest_anchor_e2e_speedup"], json!(1.3333));
+    assert_eq!(fleet["eta_conversion"], json!(1.5));
+}
+
+#[test]
 fn card_text_clip_settling_and_sibling_progress_matrix() {
     use spawn_core::id::{AgentId, ExecutionId, SessionId, WorkspaceId};
     use spawn_core::port::TranscriptArchive as _;

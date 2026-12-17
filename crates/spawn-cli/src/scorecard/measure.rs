@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use spawn_core::grading::{FRICTION_TOP_N, FrictionSummary, TaskDualLedger};
+use spawn_core::stage_progress::AbGainRecord;
 
 use super::history::{History, Kind};
 use super::time::HOUR_MS;
@@ -51,7 +52,7 @@ impl Window {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Counts {
     pub(crate) landed: usize,
     pub(crate) open_ms: i64,
@@ -71,6 +72,7 @@ pub(crate) struct Counts {
     pub(crate) undecided_gate_ms: i64,
     pub(crate) queue: bool,
     pub(crate) ledger: Vec<TaskDualLedger>,
+    pub(crate) ab_gains: Vec<AbGainRecord>,
 }
 
 impl Counts {
@@ -152,6 +154,11 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
                 c.undecided_gate_runs += 1;
                 c.undecided_gate_ms = c.undecided_gate_ms.saturating_add(r.ms);
             }
+        }
+    }
+    for (at, mission, gain) in &history.ab_gains {
+        if scope.holds(*mission) && window.holds(*at) {
+            c.ab_gains.push(gain.clone());
         }
     }
     c.gate_runs.sort_unstable();

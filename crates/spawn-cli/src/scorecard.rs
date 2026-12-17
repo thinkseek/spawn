@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spawn_core::port::TranscriptArchive as _;
+use spawn_core::stage_progress::summarize_ab_gains;
 use spawn_postgres::PostgresStore;
 
 use history::{Facts, History};
@@ -281,6 +282,7 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
                 "mission": id,
                 "dimensions": dimensions(&now, Some(&counts(history, scope, prev))),
                 "system_friction": system_friction(&now),
+                "ab_gains": summarize_ab_gains(&now.ab_gains),
                 "days": days,
             })
         })

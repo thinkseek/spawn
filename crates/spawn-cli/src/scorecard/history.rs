@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Deserialize;
 use serde_json::Value;
 use spawn_core::grading::{AttemptFailureKind, FrictionIncident};
+use spawn_core::stage_progress::AbGainRecord;
 
 use super::transcripts::Message;
 use crate::deliver::{delivery_of, delivery_spent};
@@ -118,6 +119,9 @@ pub(crate) struct History {
     pub(crate) deploys: Vec<i64>,
     pub(crate) live_from: Option<i64>,
     pub(crate) queue: bool,
+    /// Cumulative A/B gain records from accepted gate events as
+    /// `(event_at_ms, mission_id, record)`.
+    pub(crate) ab_gains: Vec<(i64, Option<i64>, AbGainRecord)>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -150,6 +154,7 @@ pub(crate) struct Record {
     pub(crate) created_at_ms: Value,
     pub(crate) updated_at_ms: Value,
     pub(crate) delivered_at_ms: Value,
+    pub(crate) ab_benchmarks: Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -440,6 +445,15 @@ impl Fold {
     fn gated(&mut self, record: &Record, id: Option<i64>) {
         let mission = self.task_mission(id);
         let verdict = record.verdict.as_str().unwrap_or_default();
+        if verdict == "accepted"
+            && let Some(items) = record.ab_benchmarks.as_array()
+        {
+            for item in items {
+                if let Ok(gain) = serde_json::from_value::<AbGainRecord>(item.clone()) {
+                    self.history.ab_gains.push((record.at, mission, gain));
+                }
+            }
+        }
         let kind = match verdict {
             "rejected" => Some(Kind::Rejected),
             "conflict" => Some(Kind::Conflict),
@@ -705,6 +719,7 @@ impl History {
         self.marks.retain(|m| inside(m.at));
         self.gate_runs.retain(|r| inside(r.at));
         self.tokens.retain(|t| inside(t.at));
+        self.ab_gains.retain(|(at, _, _)| inside(*at));
         self.tasks
             .retain(|_, t| t.assigned_at < until && t.closed_at.is_none_or(|c| c > since));
     }
