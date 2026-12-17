@@ -1126,14 +1126,17 @@ fn base_host_fault_and_exit_3_retry_peer_and_poison_refunds_strikes() {
         let (_, results) = shared_paths(&world.primary.settings);
         let mut sick = world.node("n199");
         let mut healthy = world.node("n252");
+        let (sick_done_tx, sick_done_rx) = std::sync::mpsc::channel();
         let res1 = results.clone();
         let t1 = std::thread::spawn(move || {
             let grant = sick.lease(Duration::from_secs(5)).expect("sick lease");
             sick.finish(&res1, &grant, first_exit, first_fact, "bad host\n", |_| {});
+            let _ = sick_done_tx.send(());
             grant["job_id"].as_str().unwrap().to_string()
         });
         let res2 = results.clone();
         let t2 = std::thread::spawn(move || {
+            sick_done_rx.recv().expect("sick peer finished first");
             let grant = healthy
                 .lease(Duration::from_secs(10))
                 .expect("healthy peer lease after requeue");
