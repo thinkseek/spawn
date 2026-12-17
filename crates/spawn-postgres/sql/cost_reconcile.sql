@@ -27,7 +27,7 @@ end $$;
 
 -- True when requested, reported, or attested models conflict (#733).
 create or replace function spawn_cost_model_mismatch(p_req text, p_rep text, p_att text)
-returns boolean language sql immutable as $$
+returns boolean language sql immutable parallel safe as $$
     select case
         when (p_req is null and p_att is null) or (p_rep is null and p_att is null) or (p_req is null and p_rep is null)
           or (p_req = p_rep and (p_att is null or p_att = p_rep)) or (p_req is null and p_rep = p_att) then false
@@ -61,9 +61,13 @@ returns boolean language sql immutable as $$
     end
 $$;
 
+create index if not exists spawn_cost_messages_task_conflict
+    on spawn_cost_messages (task_id)
+    where task_id is not null and spawn_cost_model_mismatch(requested_model, model, attested_model);
+
 create or replace function spawn_cost_task_conflict(p_task bigint) returns boolean language sql stable security definer as $$
     select exists (select 1 from spawn_cost_messages c
-        where c.task_id = p_task and spawn_cost_model_mismatch(c.requested_model, c.model, c.attested_model))
+        where c.task_id = p_task and c.task_id is not null and spawn_cost_model_mismatch(c.requested_model, c.model, c.attested_model))
 $$;
 
 -- One selection for the idle check and the locked re-read after competing writers.

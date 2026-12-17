@@ -421,4 +421,42 @@ fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
             .task_degrade(task, "opus-l3", "agy-l3", 1_800_000, "quota_exhausted")
             .is_err()
     );
+    assert_cost_task_conflict_partial_index(client, m);
+}
+
+fn assert_cost_task_conflict_partial_index(client: &mut Client, m: i64) {
+    assert_eq!(
+        count(
+            client,
+            "select count(*) from pg_indexes where schemaname = current_schema() and indexname = 'spawn_cost_messages_task_conflict'"
+        ),
+        1
+    );
+    client.batch_execute(&format!(
+        "insert into spawn_cost_messages (usage_source,message_id,execution_id,agent_id,session_id,task_id,mission_id,model,requested_model,at_ms,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,event_id,event_at_ms,recorded_at_ms) values \
+         ('claude','idx-ok','e1','a1','s1',101,{m},'claude-opus-5-5','claude-opus-5-5',1,1,1,0,0,1,1,1), \
+         ('claude','idx-bad','e2','a1','s1',102,{m},'claude-sonnet-4-5','claude-opus-5-5',2,1,1,0,0,2,2,2)"
+    )).unwrap();
+    let mut tx = client.transaction().unwrap();
+    tx.batch_execute(
+        "set local enable_seqscan = off; set local plan_cache_mode = force_generic_plan",
+    )
+    .unwrap();
+    let sql = "explain (format json, costs off) select exists (select 1 from spawn_cost_messages c where c.task_id = $1 and c.task_id is not null and spawn_cost_model_mismatch(c.requested_model, c.model, c.attested_model))";
+    let plan: Value = tx.query_one(sql, &[&102_i64]).unwrap().get(0);
+    assert!(
+        plan.to_string()
+            .contains("spawn_cost_messages_task_conflict"),
+        "{plan}"
+    );
+    assert!(
+        !tx.query_one("select spawn_cost_task_conflict(101)", &[])
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    assert!(
+        tx.query_one("select spawn_cost_task_conflict(102)", &[])
+            .unwrap()
+            .get::<_, bool>(0)
+    );
 }
