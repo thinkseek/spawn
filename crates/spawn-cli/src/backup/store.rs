@@ -107,7 +107,7 @@ impl Reader for Settings {
         super::list_prefix(self, prefix)
     }
     fn sealed_with(&self, key: &str) -> Result<String, String> {
-        let response = super::bucket_request(self, &self.r2.url(key), "head\n")?;
+        let response = super::bucket_request(self, &super::Req::new("HEAD", key))?;
         if response.status != 200 {
             return Err(format!("HEAD {key} answered {}", response.status));
         }

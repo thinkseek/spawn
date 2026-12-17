@@ -1879,11 +1879,7 @@ impl Artifacts {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).ctx(parent.display())?;
             }
-            ran(
-                Command::new("cp").arg("-R").arg("--").arg(from).arg(to),
-                "cp",
-            )
-            .map(|_| ())
+            super::copy_tree(from, to).ctx(format_args!("copy {}", from.display()))
         };
         std::fs::create_dir_all(stage).ctx(stage.display())?;
         let mut members: Vec<PathBuf> = Vec::new();
@@ -1913,12 +1909,7 @@ impl Artifacts {
             write_staged_file(&stage.join(&member), &manifest.bytes, manifest.mode & 0o777)?;
             members.push(member);
         }
-        let _ = Command::new("chmod")
-            .args(["-R", "u+rwX", "--"])
-            .arg(stage)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        super::chmod_u_rwx(stage);
         members.sort();
         self.pack(stage, &members, stopped)
     }
@@ -3324,12 +3315,7 @@ pub(super) fn remove_tree(path: &Path) {
     if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
         return;
     }
-    let _ = Command::new("chmod")
-        .args(["-R", "u+rwX", "--"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    super::chmod_u_rwx(path);
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -4464,15 +4450,8 @@ impl Primary {
                 .map_or_else(|| request.prefix.to_string(), |t| format!("task-{t}")),
         ));
         let snap_guard = Discard::dir(&snapshot);
-        ran(
-            Command::new("cp")
-                .arg("-R")
-                .arg("--")
-                .arg(scenarios)
-                .arg(&snapshot),
-            "cp",
-        )
-        .ctx(format_args!("cannot copy {}", scenarios.display()))?;
+        super::copy_tree(scenarios, &snapshot)
+            .ctx(format_args!("cannot copy {}", scenarios.display()))?;
         let sha = super::inputs::scenarios_sha256(&snapshot)
             .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
         let pack = self.artifacts.controller_pack_publish(

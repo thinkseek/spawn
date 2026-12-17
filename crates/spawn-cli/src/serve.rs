@@ -4803,7 +4803,7 @@ fn grading() -> Result<Value, String> {
     );
     let nodes = store.nodes_v1().unwrap_or_default();
     let episodes = store
-        .replay_episodes(None, false)
+        .replay_episodes_in_memory(None, false, &crate::grading::GRADING_REPLAY_CACHE)
         .map(|(eps, _)| eps)
         .unwrap_or_default();
     if let Ok(prices) = crate::model_prices::Prices::from_env() {
@@ -5150,9 +5150,12 @@ pub(in crate::serve) fn episodes_answer(query: &str) -> answers::Answer {
     let read = (|| -> Result<Value, String> {
         let mission_id = parse_episodes_mission_query(query)?;
         let limit = parse_episodes_limit_query(query)?;
-        let (episodes, summary, parity_ok, drifts) = open_store()?
-            .episode_parity_report(mission_id, false)
+        let store = open_store()?;
+        let cache = &crate::grading::GRADING_REPLAY_CACHE;
+        let (episodes, summary) = store
+            .replay_episodes_in_memory(mission_id, false, cache)
             .map_err(err)?;
+        let (parity_ok, drifts) = store.episode_parity(&episodes, mission_id).map_err(err)?;
         Ok(bounded_episodes_payload(
             mission_id, episodes, limit, &summary, parity_ok, &drifts,
         ))

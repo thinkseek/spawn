@@ -221,12 +221,9 @@ pub(super) fn show(
         }
         let _ = send.send(text);
     });
-    let group = child.id();
+    let group = rustix::process::Pid::from_child(&child);
     let kill_group = || {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{group}")])
-            .stderr(Stdio::null())
-            .status();
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     };
     let deadline = Instant::now() + limit;
     let status = loop {

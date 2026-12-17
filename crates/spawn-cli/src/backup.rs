@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use spawn_node_proto::codec::hex;
+use spawn_node_proto::sigv4::{SigV4, canonical_query_string, uri_encode};
 use spawn_postgres::PostgresStore;
 
 use crate::Flags;
@@ -29,7 +31,6 @@ const MB: u64 = 1_000_000;
 const CRED_R2: &str = "r2.credentials";
 const CRED_BACKUP_KEY: &str = "backup.encryption-key";
 const CRED_DRILL_DB_URL: &str = "spawn.backup-drill-database-url";
-const PAYLOAD_HASH_HEADER: &str = "x-amz-content-sha256: UNSIGNED-PAYLOAD";
 const BUNDLE_SCRATCH: &str = ".spawn-backup-bundle";
 const GET_ATTEMPTS: u32 = 6;
 const GET_STALL_BYTES: u64 = 4096;
@@ -166,17 +167,6 @@ pub(crate) struct R2 {
     pub(crate) bucket: String,
     pub(crate) access_key: String,
     pub(crate) secret_key: String,
-}
-
-impl R2 {
-    fn url(&self, path: &str) -> String {
-        format!(
-            "{}/{}/{}",
-            self.endpoint.trim_end_matches('/'),
-            self.bucket,
-            path
-        )
-    }
 }
 
 fn mode_of(path: &Path) -> Option<u32> {
@@ -647,11 +637,6 @@ impl Drop for Scratch {
     }
 }
 
-#[allow(clippy::format_collect)]
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; bytes];
     File::open("/dev/urandom")
@@ -785,24 +770,12 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
 impl Stamp {
     pub(crate) fn at(ms: i64) -> Self {
         let secs = ms.div_euclid(1000);
         let day = secs.div_euclid(86_400);
         let rest = secs.rem_euclid(86_400);
-        let (y, m, d) = civil_from_days(day);
+        let (y, m, d) = spawn_core::automation::tz::civil_from_days(day);
         let s = format!(
             "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
             rest / 3600,
@@ -1449,29 +1422,89 @@ struct Response {
     headers: String,
 }
 
-fn curl_config(
-    settings: &Settings,
-    url: &str,
-    options: &str,
-    body_file: &Path,
-    headers_file: &Path,
-) -> String {
-    format!(
-        "silent\nshow-error\nuser = \"{}:{}\"\naws-sigv4 = \"aws:amz:auto:s3\"\n\
-header = \"{PAYLOAD_HASH_HEADER}\"\nmax-time = \"600\"\nconnect-timeout = \"20\"\n\
-url = \"{}\"\noutput = \"{}\"\ndump-header = \"{}\"\nwrite-out = \"%{{http_code}}\"\n{options}",
-        escape_config(&settings.r2.access_key),
-        escape_config(&settings.r2.secret_key),
-        escape_config(url),
-        body_file.display(),
-        headers_file.display(),
-    )
+/// One bucket request: `key` under the bucket (`""` lists it), raw query
+/// pairs, headers sent and signed, and other curl options (`upload-file`, ...).
+struct Req<'a> {
+    method: &'a str,
+    key: &'a str,
+    query: &'a [(&'a str, &'a str)],
+    headers: &'a [(&'a str, &'a str)],
+    options: &'a str,
 }
 
-fn bucket_request(settings: &Settings, url: &str, options: &str) -> Result<Response, String> {
+impl<'a> Req<'a> {
+    const fn new(method: &'a str, key: &'a str) -> Self {
+        Self {
+            method,
+            key,
+            query: &[],
+            headers: &[],
+            options: "",
+        }
+    }
+}
+
+/// Plain curl options for `req`, signed here with SigV4 so any curl (even
+/// Debian 10's 7.64, which ignores `aws-sigv4`) sends the same request and
+/// the secret key never reaches curl.
+fn curl_config(
+    settings: &Settings,
+    req: &Req<'_>,
+    body_file: &Path,
+    headers_file: &Path,
+    now: u64,
+) -> String {
+    let r2 = &settings.r2;
+    let endpoint = r2.endpoint.trim_end_matches('/');
+    let (scheme, rest) = endpoint.split_once("://").unwrap_or(("https", endpoint));
+    let (host, base) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let path = format!("{base}/{}/{}", r2.bucket, req.key);
+    let signed = SigV4 {
+        host,
+        region: "auto",
+        service: "s3",
+        access_key_id: &r2.access_key,
+        secret_access_key: &r2.secret_key,
+    }
+    .sign_headers(
+        req.method,
+        &path,
+        req.query,
+        req.headers,
+        "UNSIGNED-PAYLOAD",
+        now,
+    );
+    let query = canonical_query_string(req.query);
+    let url = format!(
+        "{scheme}://{host}{}{}{query}",
+        uri_encode(&path, false),
+        if query.is_empty() { "" } else { "?" }
+    );
+    let mut cfg = format!(
+        "silent\nshow-error\nnoproxy = \"127.0.0.1,localhost,::1\"\nmax-time = \"600\"\n\
+connect-timeout = \"20\"\nurl = \"{}\"\noutput = \"{}\"\ndump-header = \"{}\"\n\
+write-out = \"%{{http_code}}\"\n{}",
+        escape_config(&url),
+        body_file.display(),
+        headers_file.display(),
+        if req.method == "HEAD" { "head\n" } else { "" },
+    );
+    let signed = signed.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    for (name, value) in [("Host", host)]
+        .into_iter()
+        .chain(req.headers.iter().copied())
+        .chain(signed)
+    {
+        let _ = writeln!(cfg, "header = \"{name}: {}\"", escape_config(value));
+    }
+    cfg.push_str(req.options);
+    cfg
+}
+
+fn bucket_request(settings: &Settings, req: &Req<'_>) -> Result<Response, String> {
     let scratch = Scratch::new("curl")?;
     let (body_file, headers_file) = (scratch.join("body"), scratch.join("headers"));
-    let status = run_curl(settings, url, options, &body_file, &headers_file)?;
+    let status = run_curl(settings, req, &body_file, &headers_file)?;
     Ok(Response {
         status,
         body: fs::read(&body_file).unwrap_or_default(),
@@ -1481,12 +1514,12 @@ fn bucket_request(settings: &Settings, url: &str, options: &str) -> Result<Respo
 
 fn run_curl(
     settings: &Settings,
-    url: &str,
-    options: &str,
+    req: &Req<'_>,
     body_file: &Path,
     headers_file: &Path,
 ) -> Result<u16, String> {
-    let secret = curl_config(settings, url, options, body_file, headers_file);
+    let now = u64::try_from(spawn_unix_seconds()).unwrap_or(0);
+    let config = curl_config(settings, req, body_file, headers_file, now);
     let mut child = Command::new("curl")
         .args(["--config", "-"])
         .stdin(Stdio::piped())
@@ -1496,7 +1529,7 @@ fn run_curl(
         .map_err(|e| format!("curl: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(secret.as_bytes())
+            .write_all(config.as_bytes())
             .map_err(|e| format!("curl: {e}"))?;
     }
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
@@ -1537,8 +1570,14 @@ fn list_objects(
     let mut keys = Vec::new();
     let mut token: Option<String> = None;
     for _ in 0..max_pages {
-        let url = settings.r2.url(&listing_query(prefix, token.as_deref()));
-        let response = bucket_request(settings, &url, "")?;
+        let query = listing_query(prefix, token.as_deref());
+        let response = bucket_request(
+            settings,
+            &Req {
+                query: &query,
+                ..Req::new("GET", "")
+            },
+        )?;
         if response.status != 200 {
             let label = prefix.map_or_else(
                 || "ListObjectsV2".to_string(),
@@ -1578,15 +1617,10 @@ fn list_prefix(settings: &Settings, prefix: &str) -> Result<Vec<store::Listed>, 
     list_objects(settings, Some(prefix), 100_000)
 }
 
-fn listing_query(prefix: Option<&str>, token: Option<&str>) -> String {
-    let mut query = String::from("?");
-    if let Some(token) = token {
-        let _ = write!(query, "continuation-token={}&", percent_encode(token));
-    }
-    query.push_str("list-type=2&max-keys=1000");
-    if let Some(prefix) = prefix {
-        let _ = write!(query, "&prefix={}", percent_encode(prefix));
-    }
+fn listing_query<'a>(prefix: Option<&'a str>, token: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut query = vec![("list-type", "2"), ("max-keys", "1000")];
+    query.extend(token.map(|t| ("continuation-token", t)));
+    query.extend(prefix.map(|p| ("prefix", p)));
     query
 }
 
@@ -1597,19 +1631,6 @@ fn first_line(text: &str) -> String {
         .chars()
         .take(160)
         .collect()
-}
-
-fn percent_encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        let c = b as char;
-        if c.is_ascii_alphanumeric() || "-_.~".contains(c) {
-            out.push(c);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 fn compress_bundle(scratch: &Path, tar: &Path) -> Result<(PathBuf, &'static str), String> {
@@ -1711,13 +1732,21 @@ fn put_object_with(
 ) -> Result<(), String> {
     not_locked_forever(&settings.r2.bucket)?;
     let md5 = md5_file(file)?;
-    let options = format!(
-        "upload-file = \"{}\"\nheader = \"Content-Type: application/octet-stream\"\n\
-header = \"x-amz-meta-sha256: {sha256}\"\nheader = \"x-amz-meta-spawn-events: {events}\"\n\
-header = \"x-amz-meta-spawn-seal: {sealed_with}\"\n{extra}",
-        escape_config(&file.display().to_string()),
-    );
-    let response = bucket_request(settings, &settings.r2.url(key), &options)?;
+    let events = events.to_string();
+    let headers = [
+        ("Content-Type", "application/octet-stream"),
+        ("x-amz-meta-sha256", sha256),
+        ("x-amz-meta-spawn-events", &events),
+        ("x-amz-meta-spawn-seal", sealed_with),
+    ];
+    let response = bucket_request(
+        settings,
+        &Req {
+            headers: &headers,
+            options: &format!("{}{extra}", upload_option(file)),
+            ..Req::new("PUT", key)
+        },
+    )?;
     if response.status != 200 {
         return Err(format!(
             "PUT {key} answered {}: {}",
@@ -1745,8 +1774,11 @@ fn put_new_object(
 ) -> Result<store::Put, String> {
     let response = bucket_request(
         settings,
-        &settings.r2.url(key),
-        &put_new_options(settings, file, sha256),
+        &Req {
+            headers: &put_new_headers(settings, sha256),
+            options: &upload_option(file),
+            ..Req::new("PUT", key)
+        },
     )?;
     match response.status {
         200 => Ok(store::Put::Written),
@@ -1758,20 +1790,27 @@ fn put_new_object(
     }
 }
 
-fn put_new_options(settings: &Settings, file: &Path, sha256: &str) -> String {
+fn put_new_headers<'a>(settings: &'a Settings, sha256: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut headers = vec![
+        ("Content-Type", "application/octet-stream"),
+        ("If-None-Match", "*"),
+        ("x-amz-meta-sha256", sha256),
+    ];
+    if let Ok(seal) = &settings.seal {
+        headers.push(("x-amz-meta-spawn-seal", &seal.name));
+    }
+    headers
+}
+
+fn upload_option(file: &Path) -> String {
     format!(
-        "upload-file = \"{}\"\nheader = \"Content-Type: application/octet-stream\"\n\
-header = \"If-None-Match: *\"\nheader = \"x-amz-meta-sha256: {sha256}\"\n{}",
-        escape_config(&file.display().to_string()),
-        settings.seal.as_ref().map_or_else(
-            |_| String::new(),
-            |k| format!("header = \"x-amz-meta-spawn-seal: {}\"\n", k.name)
-        )
+        "upload-file = \"{}\"\n",
+        escape_config(&file.display().to_string())
     )
 }
 
 fn head_object(settings: &Settings, key: &str) -> Result<Option<store::Head>, String> {
-    let response = bucket_request(settings, &settings.r2.url(key), "head\n")?;
+    let response = bucket_request(settings, &Req::new("HEAD", key))?;
     match response.status {
         200 => Ok(Some(store::Head {
             length: header_value(&response.headers, "content-length")
@@ -2811,7 +2850,6 @@ fn get_object_with(
     key: &str,
     pause: fn(u32) -> u64,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
-    let url = settings.r2.url(key);
     let scratch = Scratch::new("get")?;
     let (body, headers_file) = (scratch.join("body"), scratch.join("headers"));
     let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
@@ -2826,14 +2864,16 @@ fn get_object_with(
             break;
         }
         joined |= have > 0;
-        let mut options = get_options(have, total.map(|t| t.saturating_sub(have)));
-        if have > 0
-            && let Some(etag) = header_value(&headers, "etag")
-        {
-            let _ = writeln!(options, "header = \"If-Match: {}\"", escape_config(&etag));
-        }
+        let options = get_options(have, total.map(|t| t.saturating_sub(have)));
+        let etag = header_value(&headers, "etag").filter(|_| have > 0);
+        let if_match: Vec<(&str, &str)> = etag.iter().map(|e| ("If-Match", e.as_str())).collect();
         let _ = fs::remove_file(&headers_file);
-        let result = run_curl(settings, &url, &options, &body, &headers_file);
+        let get = Req {
+            headers: &if_match,
+            options: &options,
+            ..Req::new("GET", key)
+        };
+        let result = run_curl(settings, &get, &body, &headers_file);
         let these = fs::read_to_string(&headers_file).unwrap_or_default();
         let status = result
             .as_ref()
@@ -4183,103 +4223,62 @@ mod tests {
     }
 
     #[test]
-    fn r2_sigv4_canonical_query_and_payload_hash_contract() {
-        use super::{PAYLOAD_HASH_HEADER, curl_config, listing_query};
-        let settings = made_up_r2_settings(Some("k2"));
-        let tok = "1/made up+token=";
-        for (prefix, token, exp) in [
-            (None, None, "?list-type=2&max-keys=1000"),
-            (
-                None,
-                Some(tok),
-                "?continuation-token=1%2Fmade%20up%2Btoken%3D&list-type=2&max-keys=1000",
-            ),
-            (
-                Some("store/manifests/"),
-                None,
-                "?list-type=2&max-keys=1000&prefix=store%2Fmanifests%2F",
-            ),
-            (
-                Some("store/manifests/"),
-                Some(tok),
-                "?continuation-token=1%2Fmade%20up%2Btoken%3D&list-type=2&max-keys=1000&prefix=store%2Fmanifests%2F",
-            ),
-        ] {
-            let q = listing_query(prefix, token);
-            assert_eq!(q, exp);
-            let sent = q.trim_start_matches('?');
-            let mut params: Vec<(&str, &str)> = sent
-                .split('&')
-                .map(|p| p.split_once('=').unwrap())
-                .collect();
-            params.sort_unstable();
-            assert_eq!(
-                params
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("&"),
-                sent
-            );
-            let cfg = curl_config(
+    fn r2_requests_are_signed_in_rust_with_plain_curl_options() {
+        use super::{Req, curl_config, listing_query, put_new_headers, upload_option};
+        let mut settings = made_up_r2_settings(Some("k2"));
+        settings.r2.endpoint = "http://127.0.0.1:9000/".into();
+        let cfg = |r: &Req<'_>| {
+            curl_config(
                 &settings,
-                &settings.r2.url(&q),
-                "",
-                Path::new("/m/b"),
-                Path::new("/m/h"),
-            );
-            assert!(
-                config_headers(&cfg)
-                    .iter()
-                    .any(|(n, v)| n == "x-amz-content-sha256" && v == "UNSIGNED-PAYLOAD")
-            );
-        }
-        assert_eq!(
-            PAYLOAD_HASH_HEADER,
-            "x-amz-content-sha256: UNSIGNED-PAYLOAD"
+                r,
+                Path::new("/b"),
+                Path::new("/h"),
+                1_369_353_600,
+            )
+        };
+        let query = listing_query(Some("store/m/"), Some("1/x y+t="));
+        let list = cfg(&Req {
+            query: &query,
+            ..Req::new("GET", "")
+        });
+        let put_headers = put_new_headers(&settings, "ab12");
+        let opts = upload_option(Path::new("/m/s.gpg"));
+        let put = cfg(&Req {
+            headers: &put_headers,
+            options: &opts,
+            ..Req::new("PUT", "store/x")
+        });
+        let head = cfg(&Req::new("HEAD", "a b"));
+        assert!(list.contains("url = \"http://127.0.0.1:9000/made-up-store/?continuation-token=1%2Fx%20y%2Bt%3D&list-type=2&max-keys=1000&prefix=store%2Fm%2F\"\n"));
+        assert!(
+            put.ends_with("upload-file = \"/m/s.gpg\"\n")
+                && head.contains("/made-up-store/a%20b\"\n")
+                && head.contains("\nhead\n")
         );
-    }
-
-    #[test]
-    fn r2_sigv4_put_new_payload_hash_contract() {
-        use super::{curl_config, put_new_options};
-        let settings = made_up_r2_settings(Some("k2"));
-        let put = put_new_options(&settings, Path::new("/m/sealed.gpg"), "ab12");
-        assert!(put.contains("header = \"If-None-Match: *\"\n"));
-        for options in ["", "head\n", put.as_str()] {
-            let cfg = curl_config(
-                &settings,
-                &settings.r2.url("store/manifests/x.json.gpg"),
-                options,
-                Path::new("/m/b"),
-                Path::new("/m/h"),
-            );
-            let hdrs = config_headers(&cfg);
-            let hashes: Vec<&str> = hdrs
-                .iter()
-                .filter(|(n, _)| n == "x-amz-content-sha256")
-                .map(|(_, v)| v.as_str())
-                .collect();
-            assert_eq!(hashes, ["UNSIGNED-PAYLOAD"]);
-            let lines: Vec<&str> = cfg.lines().collect();
-            let sigv4 = lines
-                .iter()
-                .position(|l| l.starts_with("aws-sigv4 = "))
-                .unwrap();
+        for (c, signed) in [
+            (&list, "host;x-amz-content-sha256;x-amz-date"),
+            (
+                &put,
+                "content-type;host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-meta-sha256;x-amz-meta-spawn-seal",
+            ),
+            (&head, "host;x-amz-content-sha256;x-amz-date"),
+        ] {
+            let h: std::collections::BTreeMap<_, _> = config_headers(c).into_iter().collect();
             assert_eq!(
-                lines.get(sigv4 + 1).copied(),
-                Some("header = \"x-amz-content-sha256: UNSIGNED-PAYLOAD\"")
+                (h["host"].as_str(), h["x-amz-date"].as_str()),
+                ("127.0.0.1:9000", "20130524T000000Z")
             );
-            assert_eq!(
-                lines.iter().position(|l| l.starts_with("header = ")),
-                Some(sigv4 + 1)
-            );
+            assert_eq!(h["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
+            assert!(h["authorization"].starts_with(&format!("AWS4-HMAC-SHA256 Credential=made-up-access-id-136/20130524/auto/s3/aws4_request, SignedHeaders={signed}, Signature=")));
             assert!(
-                hdrs.iter()
-                    .all(|(n, v)| !v.contains(&settings.r2.access_key)
-                        && !v.contains(&settings.r2.secret_key)
-                        && !n.contains(&settings.r2.secret_key))
+                !c.contains("aws-sigv4")
+                    && !c.contains("user = ")
+                    && !c.contains(&settings.r2.secret_key)
             );
         }
+        assert!(
+            put.contains("header = \"If-None-Match: *\"\n")
+                && put.contains("x-amz-meta-spawn-seal: k2")
+        );
     }
 }

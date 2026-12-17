@@ -30,6 +30,7 @@ use self::monitor as report;
 
 pub(crate) use inventory::{
     MountRole, Place, Reading, Thresholds, discover_disks, free_bytes, meminfo_bytes, space,
+    statvfs,
 };
 pub(crate) use monitor::{
     Monitor, Tiers, USAGE, command, escalations, gate_room_escalations, report,

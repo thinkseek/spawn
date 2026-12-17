@@ -133,13 +133,13 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 | --- | --- | --- |
 | `spawn-core` | 领域类型、端口、`ControlRecord`/`GradingRecord` ADT、`authority`、`coord::{chain, dag}`、Bridge/Observer、能力图覆盖与依赖纯度引擎 | 零 IO、`#![forbid(unsafe_code)]` (`serde`, `sha2`, `thiserror`) |
 | `spawn-postgres` | `EventLog`/`CommandQueue`/`RefLedger` PG 实现、`sql/schema.sql`、L0–L4 读视图与 `LISTEN spawn_events` | `spawn-core`, `spawn-kdf`, `postgres` (同步阻塞) |
-| `spawn-jev` | 语义判定 HTTP/UDS 客户端 (`SPAWN_OUT_SOCK` + `validate_out_sock`) | `spawn-core`, `serde_json` |
+| `spawn-jev` | 语义判定 HTTP/UDS 客户端 (`SPAWN_OUT_SOCK` + `validate_out_sock`) | `spawn-core`, `serde_json`, `rustix` (`geteuid`) |
 | `spawn-host` | `HerdrCoreHost`/`HerdrPool`、`herdr_witness`、`BwrapView`/`ContainerView`、纯 Rust `D6Workspace`、`GitBorderAdapter`、transcript 归档 | `spawn-core`, `spawn-cas`, `libc`, `rustix` |
 | `spawn-cas` | 统一 SHA-256 CAS (`objects/sha256`, `chunk-index`, `pins`, FastCDC v1, `spawn-tree-v1`/`spawn-snapshot-v1`) | `sha2`, `sha1` (仅 Git OID 边界投影), `thiserror`, `libc` |
 | `spawn-cli` | `spawn` 主二进制: CLI、控制面 `spawn serve` (HTTP/UDS IPC)、`loop`、`integrate`、`node`、`remote-agent`、`features`、`prov`、`backup`、`gc` | 装配实现层; 不链接 `herdr-core` / `ghostty-vt` |
 | `spawn-kdf` | 受限 PG 登录口令 PBKDF2-HMAC-SHA256 派生 (dev 构建独立 `opt-level=3`) | `sha2`, `hmac` |
 | `spawn-codegraph` | Rust / JS-TS / Python 生产依赖代码图静态抽取 | `spawn-core`, `syn`, `proc-macro2` |
-| `spawn-node-proto` | `spawn-node` v1 签名线协议、心跳/`GuardianBeat`、`terminal_bridge` (`BridgeRpcCommand`)、`spawn-e2e-v2` 与跨语言 golden fixtures | `ring`, `sha2`, `base64`, `serde` |
+| `spawn-node-proto` | `spawn-node` v1 签名线协议、心跳/`GuardianBeat`、`terminal_bridge` (`BridgeRpcCommand`)、`spawn-e2e-v2`、唯一纯 Rust S3 `SigV4` (`sigv4`, 网关 offload 与 `spawn backup` 共用, curl 只收普通 header) 与跨语言 golden fixtures | `ring`, `sha2`, `base64`, `serde` |
 | `spawn-node-gateway` | `spawn-node-gateway` 二进制: 同步节点网关 (6 worker + 16 回环管理桥线程), 唯一节点账本入口与持久化终端桥 | `spawn-node-proto`, `spawn-postgres`, `ring`, `zeroize` |
 | `ghostty-vt` | 供 `herdr-core` `[patch]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真层 | 零 Zig / 零 C FFI / 零 `build.rs` |
 | `spawn-hc` | 独立配套 `spawn-hc` 二进制 (`spawn-hc.service`), 进程外隔离 `herdr-core` 与其 async 运行时 | `herdr-core` + patched `ghostty-vt` |

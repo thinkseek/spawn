@@ -1,5 +1,8 @@
 //! Cached incremental episode replay from control-stream checkpoints.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
 use serde_json::{Map, Value};
 use spawn_core::control::{ReplayState, TaskEpisode};
 use spawn_core::coord::Sha256;
@@ -16,15 +19,15 @@ pub trait ReplayCache {
     fn save(&self, stream: &str, bytes: &[u8]) -> Result<(), String>;
 }
 
-/// No-op replay cache: always folds the full stream.
-pub struct NoReplayCache;
+/// In-process replay cache: the folded [`ReplayState`] per stream, advanced in
+/// place by only the records past its cursor (no checkpoint bytes at all).
+#[derive(Default)]
+pub struct MemoryReplayCache(Mutex<BTreeMap<String, (Cursor, ReplayState, Value)>>);
 
-impl ReplayCache for NoReplayCache {
-    fn load(&self, _stream: &str) -> Option<Vec<u8>> {
-        None
-    }
-    fn save(&self, _stream: &str, _bytes: &[u8]) -> Result<(), String> {
-        Ok(())
+impl MemoryReplayCache {
+    /// An empty cache, usable as a `static`.
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
     }
 }
 
@@ -183,12 +186,18 @@ impl PostgresStore {
                 (state, counts, ReplayPath::Full(why))
             }
         };
-        let after = counts["through_seq"].as_i64().unwrap_or(0);
-        let (_, checkpoint) = state.checkpoint(&stream);
-        if let Some(cursor) = self.cursor_at(after)? {
+        if matches!(path, ReplayPath::Resumed { tail: 0, .. }) {
+            return Ok((state, counts, path));
+        }
+        if let Some(cursor) = self.cursor_after(&counts)? {
+            let (_, checkpoint) = state.checkpoint(&stream);
             let _ = cache.save(&stream, &wrap(&cursor, &counts, &checkpoint));
         }
         Ok((state, counts, path))
+    }
+
+    fn cursor_after(&self, counts: &Value) -> Result<Option<Cursor>, StoreError> {
+        self.cursor_at(counts["through_seq"].as_i64().unwrap_or(0))
     }
 
     fn resumed(
@@ -235,6 +244,42 @@ impl PostgresStore {
         let (state, counts, path) = self.replay_state_cached(strict, cache)?;
         let (episodes, summary) = episodes_summary(state.into_episodes(), mission_id, &counts);
         Ok((episodes, summary, path))
+    }
+
+    /// [`Self::replay_episodes`] through `cache`: a cursor still in the log
+    /// folds only the records past it (none: no stream read at all); a cursor
+    /// the log no longer holds (reset or restored) refolds the whole stream.
+    pub fn replay_episodes_in_memory(
+        &self,
+        mission_id: Option<i64>,
+        strict: bool,
+        cache: &MemoryReplayCache,
+    ) -> Result<(Vec<TaskEpisode>, Value), StoreError> {
+        let stream = self.replay_stream(strict)?;
+        let mut held = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (after, mut state, before) = match held.remove(&stream) {
+            Some((cursor, state, counts))
+                if self.cursor_at(cursor.seq)?.as_ref() == Some(&cursor) =>
+            {
+                (Some(cursor), state, counts)
+            }
+            _ => (None, ReplayState::default(), Value::Null),
+        };
+        let (tail, tail_counts) =
+            self.control_record_stream_after(strict, after.as_ref().map(|c| c.seq))?;
+        let (cursor, counts) = match after {
+            Some(cursor) if tail_counts["through_seq"].is_null() => (Some(cursor), before),
+            _ => {
+                state.apply_all(&tail);
+                let counts = merge_counts(&before, &tail_counts);
+                (self.cursor_after(&counts)?, counts)
+            }
+        };
+        let replayed = episodes_summary(state.clone().into_episodes(), mission_id, &counts);
+        if let Some(cursor) = cursor {
+            held.insert(stream, (cursor, state, counts));
+        }
+        Ok(replayed)
     }
 }
 

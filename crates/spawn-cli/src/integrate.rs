@@ -1913,16 +1913,18 @@ fn request_drain(root: &Path) -> Result<i32, String> {
             path.display()
         ));
     }
-    let sent = std::process::Command::new("kill")
-        .args(["-USR1", &pid.to_string()])
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("kill -USR1 {pid}: {e}"))?;
-    if !sent.status.success() && still_runs(pid, ticks) {
-        return Err(format!(
-            "kill -USR1 {pid}: {}",
-            String::from_utf8_lossy(&sent.stderr).trim()
-        ));
+    let sent = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| "not a process id".to_string())
+        .and_then(|p| {
+            rustix::process::kill_process(p, rustix::process::Signal::USR1)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = sent
+        && still_runs(pid, ticks)
+    {
+        return Err(format!("kill -USR1 {pid}: {e}"));
     }
     println!("integrate: asked the integrator (pid {pid}) to drain; waiting until it is gone");
     while still_runs(pid, ticks) {
@@ -1930,6 +1932,51 @@ fn request_drain(root: &Path) -> Result<i32, String> {
     }
     println!("integrate: the integrator (pid {pid}) is gone");
     Ok(0)
+}
+
+/// `cp -R from to` for a fresh `to`: directories (mode kept), files with their
+/// mode bits, symlinks as symlinks (never followed); other kinds are skipped.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    } else if meta.is_dir() {
+        std::fs::create_dir(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(to, meta.permissions())
+    } else if meta.is_file() {
+        std::fs::copy(from, to).map(drop)
+    } else {
+        Ok(())
+    }
+}
+
+/// `chmod -R u+rwX` that never follows (or changes) a symlink.
+fn chmod_u_rwx(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    let bits = if meta.is_dir() || mode & 0o111 != 0 {
+        0o700
+    } else {
+        0o600
+    };
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | bits));
+    if meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            chmod_u_rwx(&entry.path());
+        }
+    }
 }
 
 fn warm_dir(setting: Option<&str>) -> Result<Option<PathBuf>, String> {

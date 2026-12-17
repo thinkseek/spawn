@@ -87,6 +87,10 @@ pub(crate) const USAGE: &str = "usage:
        first-pass rate, delivery time quantiles, incremental spend, sample coverage, and isolated
        counterfactual estimates)";
 
+/// The one in-process episode replay behind `/api/grading`, `/api/episodes` and routing.
+pub(crate) static GRADING_REPLAY_CACHE: spawn_postgres::MemoryReplayCache =
+    spawn_postgres::MemoryReplayCache::new();
+
 const SUITE: &str = "evals/onboarding";
 const CASE_TIMEOUT: Duration = Duration::from_secs(30);
 

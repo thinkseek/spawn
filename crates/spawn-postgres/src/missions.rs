@@ -2441,10 +2441,19 @@ impl PostgresStore {
         strict: bool,
     ) -> Result<(Vec<TaskEpisode>, Value, bool, Vec<Value>), StoreError> {
         let (episodes, summary) = self.replay_episodes(mission_id, strict)?;
+        let (parity_ok, drifts) = self.episode_parity(&episodes, mission_id)?;
+        Ok((episodes, summary, parity_ok, drifts))
+    }
+
+    /// `(parity_ok, drifts)` of `episodes` against `mission_tasks`.
+    pub fn episode_parity(
+        &self,
+        episodes: &[TaskEpisode],
+        mission_id: Option<i64>,
+    ) -> Result<(bool, Vec<Value>), StoreError> {
         let rows = self.query(EPISODE_PARITY_TASKS, &[&mission_id])?;
         let sql_rows: Vec<Value> = rows.iter().map(parity_sql_row).collect();
-        let (parity_ok, drifts) = Self::compare_episode_parity(&episodes, &sql_rows);
-        Ok((episodes, summary, parity_ok, drifts))
+        Ok(Self::compare_episode_parity(episodes, &sql_rows))
     }
 }
 

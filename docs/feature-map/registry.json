@@ -2612,6 +2612,7 @@
         "crates/spawn-node-proto/src/keys.rs",
         "crates/spawn-node-proto/src/lib.rs",
         "crates/spawn-node-proto/src/response.rs",
+        "crates/spawn-node-proto/src/sigv4.rs",
         "crates/spawn-node-proto/src/terminal_bridge.rs",
         "crates/spawn-node-proto/testdata/node-protocol-v1/MANIFEST.sha256",
         "crates/spawn-node-proto/testdata/node-protocol-v1/artifact.get.txt",
@@ -3252,6 +3253,10 @@
         {
           "kind": "depends_on",
           "target": "cap-bridge-events"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
         }
       ],
       "provenance": {

@@ -651,24 +651,10 @@ pub(super) fn controller_modules(
     }
     let temporary = web.join(".node_modules.copy");
     let _ = std::fs::remove_dir_all(&temporary);
-    let copied = [&["-a", "--reflink=always"][..], &["-a"][..]]
-        .iter()
-        .any(|flags| {
-            let done = std::process::Command::new("cp")
-                .args(*flags)
-                .arg(&source)
-                .arg(&temporary)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !done {
-                let _ = std::fs::remove_dir_all(&temporary);
-            }
-            done
-        });
-    if !copied {
+    if let Err(e) = super::copy_tree(&source, &temporary) {
+        let _ = std::fs::remove_dir_all(&temporary);
         return Err(format!(
-            "copy {} into the candidate's tree failed",
+            "copy {} into the candidate's tree failed: {e}",
             source.display()
         ));
     }

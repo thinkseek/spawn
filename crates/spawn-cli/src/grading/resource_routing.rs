@@ -125,8 +125,9 @@ fn load_live_routing_inputs(
 ) -> Result<LiveRoutingInputs, String> {
     let catalog = store.grading_catalog().map_err(|e| e.to_string())?;
     let nodes = store.nodes_v1().unwrap_or_default();
-    let episodes = match store.episode_parity_report(None, false) {
-        Ok((eps, _, _, _)) => eps,
+    let episodes = match store.replay_episodes_in_memory(None, false, &super::GRADING_REPLAY_CACHE)
+    {
+        Ok((eps, _)) => eps,
         Err(e) if strict_episodes => return Err(e.to_string()),
         Err(_) => Vec::new(),
     };
