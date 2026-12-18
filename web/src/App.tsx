@@ -1287,7 +1287,13 @@ function DashboardShellBody(p: {
                   initialMissionId={routeContext.missionId ?? activeProjectId}
                 />
               ) : view === "scorecard" ? (
-                <ScorecardView missions={missions.data} health={fleetPoll.data?.health ?? null} />
+                <ScorecardView
+                  missions={missions.data}
+                  health={fleetPoll.data?.health ?? null}
+                  initialMissionId={routeContext.missionId}
+                  initialFeatureId={route.detail}
+                  onNavigateHash={navigateHash}
+                />
               ) : view === "cost" ? (
                 <CostView initialMissionId={routeContext.missionId} onNavigateHash={navigateHash} />
               ) : view === "hardware" ? (
