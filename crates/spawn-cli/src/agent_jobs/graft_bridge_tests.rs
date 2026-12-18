@@ -16,7 +16,10 @@ use spawn_core::node_proto::result::AgentReturn;
 use spawn_postgres::RemoteAgentCompleted;
 
 use super::{MirrorInput, deliver_to_graft, encode_hex, sign_change_cob, utc_rfc3339};
-use crate::integrate::remote::{GRAFT_CONFIG_ENV, parse_graft_repo_slug, parse_loopback_http_url};
+use crate::integrate::remote::{
+    GRAFT_CONFIG_ENV, GraftEndpoint, parse_graft_repo_slug, parse_graft_url,
+    parse_loopback_http_url,
+};
 
 fn sample_job() -> RemoteAgentCompleted {
     RemoteAgentCompleted {
@@ -54,6 +57,35 @@ fn parse_graft_url_enforces_loopback_only() {
     assert!(parse_loopback_http_url("https://127.0.0.1:8420", GRAFT_CONFIG_ENV).is_err());
     assert!(parse_loopback_http_url("http://10.0.0.2:8420", GRAFT_CONFIG_ENV).is_err());
     assert!(parse_loopback_http_url("http://127.0.0.1:0", GRAFT_CONFIG_ENV).is_err());
+
+    assert_eq!(
+        parse_graft_url("https://graft.nwverse.internal/", GRAFT_CONFIG_ENV).unwrap(),
+        GraftEndpoint::Https("https://graft.nwverse.internal".to_string())
+    );
+    assert_eq!(
+        parse_graft_url("https://graft.nwverse.internal:8443/v1", GRAFT_CONFIG_ENV).unwrap(),
+        GraftEndpoint::Https("https://graft.nwverse.internal:8443/v1".to_string())
+    );
+    assert!(matches!(
+        parse_graft_url("http://127.0.0.1:8420/", GRAFT_CONFIG_ENV).unwrap(),
+        GraftEndpoint::LoopbackHttp(addr) if addr.port() == 8420
+    ));
+    for bad in [
+        "http://graft.nwverse.internal",
+        "http://10.0.0.2:8420",
+        "https://user:pass@graft.nwverse.internal",
+        "https://graft.nwverse.internal?a=b",
+        "https://graft.nwverse.internal#frag",
+        "https://graft.nwverse.internal/a/../b",
+        "https://graft.nwverse.internal:0",
+        "https://:8443",
+        "ftp://graft.nwverse.internal",
+    ] {
+        assert!(
+            parse_graft_url(bad, GRAFT_CONFIG_ENV).is_err(),
+            "expected parse_graft_url rejection for {bad}"
+        );
+    }
 }
 
 #[test]

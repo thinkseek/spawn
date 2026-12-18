@@ -603,11 +603,16 @@ fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<S
     cmd.arg("--git-dir")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY");
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let is_loopback = args
+        .iter()
+        .any(|a| a.starts_with("http://127.0.0.1") || a.starts_with("http://[::1]"));
+    if is_loopback {
+        cmd.env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY");
+    }
     if let Some(tok) = token {
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
