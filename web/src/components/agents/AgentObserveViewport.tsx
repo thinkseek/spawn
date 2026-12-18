@@ -16,7 +16,7 @@ import { peekGlobalAgents } from "../../globalAgents.ts";
 import { copyText } from "../../clipboard.ts";
 import { getServeToken } from "../../api.ts";
 import { useLatestRef } from "../../hooks/useCommon.ts";
-import { TerminalInputWriter } from "../../terminalInput.ts";
+import { isHoverOnlyMouseReport, TerminalInputWriter } from "../../terminalInput.ts";
 import { createTerminalLinkProvider, type TerminalLinkRow } from "../../terminalLinks.ts";
 import { classifyTokenRole } from "../../token.ts";
 import { FOCUS_RING, cx, useLocale } from "../ui";
@@ -532,7 +532,7 @@ export function AgentObserveViewport({
           });
           if (opts.interactive) {
             term.onData((data) => {
-              if (!disposed) inputWriter.sendInput(data);
+              if (!disposed && !isHoverOnlyMouseReport(data)) inputWriter.sendInput(data);
             });
           }
           term.registerLinkProvider(createTerminalLinkProvider((y) => readLinkRow(term, y)));

@@ -4,6 +4,22 @@ export const TERMINAL_INPUT_CHUNK_BYTES = 16 * 1024;
 const CTRL_C = "\x03";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
+const SGR_HOVER_MOTION_RE = /^(?:\x1b\[<(?:35|39|43|47|51|55|59|63);\d+;\d+[Mm])+$/;
+
+/** True when `data` consists solely of unpressed `?1003h` mouse-hover reports
+ *  (SGR button 35+mods or legacy X10 motion-without-button). Clicks, drags,
+ *  wheel scrolls, keyboard input, and pastes always return false. */
+export function isHoverOnlyMouseReport(data: string): boolean {
+  if (!data.startsWith("\x1b[")) return false;
+  if (SGR_HOVER_MOTION_RE.test(data)) return true;
+  if (data.length % 6 !== 0 || !data.startsWith("\x1b[M")) return false;
+  for (let i = 0; i < data.length; i += 6) {
+    if (data.slice(i, i + 3) !== "\x1b[M") return false;
+    const cb = data.charCodeAt(i + 3) - 32;
+    if ((cb & 0x43) !== 3 || (cb & 0x20) === 0) return false;
+  }
+  return true;
+}
 
 export function chunkUtf8Input(data: string, maxBytes = TERMINAL_INPUT_CHUNK_BYTES): string[] {
   const limit = Math.min(Math.max(4, Math.floor(maxBytes) || 0), ATTACH_INPUT_MAX_UTF8_BYTES);
