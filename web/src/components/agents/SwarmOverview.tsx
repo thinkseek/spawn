@@ -318,6 +318,7 @@ export function deriveNodeGuardians(
       (g?.terminal
         ? terminals.find((t) => t.state.state === "live" && t.address === g.terminal) ?? null
         : null);
+    if (node.state === "standby" && pane === null) continue;
     const nodeOnline = node.state !== "lost" || pane !== null;
     const status = guardianStatusOf(nodeOnline, pane, g?.state ?? null);
     const liveAddress = pane?.address ?? (g?.live && g.terminal ? g.terminal : null);

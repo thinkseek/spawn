@@ -226,3 +226,122 @@ fn the_subscription_routes_answer_and_hold_no_credential() {
         assert_eq!(resp.status, 404, "{removed}: {:?}", resp.body);
     }
 }
+
+fn sample_fleet_digest(now: i64) -> KeepFleetDigest {
+    KeepFleetDigest {
+        updated_at_ms: Some(now - 5_000),
+        entries: vec![
+            KeepFleetEntry {
+                id: "agy-neon-1".into(),
+                kind: "agy_cli".into(),
+                route: Some("agy".into()),
+                disabled: false,
+                tags: vec!["node:n252".into(), "node:orb".into()],
+                cooldown_until: None,
+                active: 1,
+                nodes: vec!["n252".into()],
+            },
+            KeepFleetEntry {
+                id: "claude-astergate".into(),
+                kind: "claude_proxy".into(),
+                route: Some("claude".into()),
+                disabled: true,
+                tags: vec!["provider:anthropic".into(), "node:n252".into()],
+                cooldown_until: None,
+                active: 0,
+                nodes: Vec::new(),
+            },
+            KeepFleetEntry {
+                id: "orb.spawn.env".into(),
+                kind: "static_secret".into(),
+                route: None,
+                disabled: false,
+                tags: vec!["node:orb".into()],
+                cooldown_until: None,
+                active: 0,
+                nodes: Vec::new(),
+            },
+        ],
+        leases: vec![KeepLease {
+            lease_id: "kl_fleet_1".into(),
+            entry_id: "agy-neon-1".into(),
+            kind: "agy_cli".into(),
+            route: "agy".into(),
+            node: "n252".into(),
+            session: Some("agent-1".into()),
+            issued_at: Some("1970-01-01T00:33:00Z".into()),
+            expires_at: Some("1970-01-01T00:40:00Z".into()),
+        }],
+    }
+}
+
+#[test]
+fn fleet_keep_digest_and_node_local_pools_project_without_secrets_or_standby() {
+    let now = 2_000_000;
+    let keep = keep_state(Some(now), Vec::new());
+    let digest = sample_fleet_digest(now);
+    let make_node = |name: &str, drained: bool, last_beat_ms: i64, spec: Value| {
+        serde_json::from_value::<NodeV1>(json!({
+            "name": name, "node_id": format!("id-{name}"), "cell_id": "c0",
+            "status": "active", "drained": drained, "degraded": false,
+            "lost_recorded": false, "host_fault_strikes": 0, "beat_seq": 1,
+            "warm_bases": [], "last_beat_ms": last_beat_ms, "spec": spec,
+        }))
+        .expect("node")
+    };
+    let nodes = vec![
+        make_node(
+            "n199",
+            false,
+            now - 1_000,
+            json!({"engine_models": {"agy": ["ark/kimi-k3.1-pro"]}}),
+        ),
+        make_node(
+            "orb",
+            true,
+            now - 600_000,
+            json!({"engine_models": {"agy": ["stale/model"]}}),
+        ),
+    ];
+    let fleet = FleetSources {
+        digest: Some(&digest),
+        nodes: &nodes,
+        lost_after_ms: 120_000,
+    };
+    let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
+    let pools = answer["pools"].as_array().expect("pools");
+    assert_eq!(pools.len(), 3, "{pools:?}");
+    let agy = pools
+        .iter()
+        .find(|p| p["id"] == "google:keep:agy-neon-1")
+        .expect("agy pool");
+    assert_eq!(
+        (&agy["available"], &agy["leases_in_use"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(agy["nodes"], json!(["n252"]));
+    let claude = pools
+        .iter()
+        .find(|p| p["id"] == "anthropic:keep:claude-astergate")
+        .expect("claude pool");
+    assert_eq!(claude["available"], false);
+    assert_eq!(claude["unavailable_reason"], "disabled in Keep");
+    let ark = pools
+        .iter()
+        .find(|p| p["id"] == "ark:node:n199:ark/kimi-k3.1-pro")
+        .expect("n199 pool");
+    assert_eq!(
+        (&ark["source"], &ark["available"]),
+        (&json!("node"), &json!(true))
+    );
+    assert_eq!(
+        (
+            &answer["counts"]["pools"],
+            &answer["counts"]["available_pools"],
+            &answer["counts"]["leases_in_use"]
+        ),
+        (&json!(3), &json!(2), &json!(1))
+    );
+    assert!(!answer.to_string().contains("orb.spawn.env"));
+    assert!(!answer.to_string().contains("stale/model"));
+}

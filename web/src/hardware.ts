@@ -187,6 +187,7 @@ const readHardwareSummary = wObj({
   total_usd: "n+",
   live_nodes: roundNonNeg,
   total_nodes: roundNonNeg,
+  standby_nodes: roundNonNeg,
   total_cores: roundNonNeg,
   total_mem_bytes: "n+",
   used_mem_bytes: "n+",

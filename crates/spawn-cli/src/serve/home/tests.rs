@@ -90,13 +90,16 @@ fn home_cluster_topology_supervisor_agents_and_missions_contract() {
     ]);
     let mut lost = v1_node("v1-lost");
     lost.last_beat_ms = Some(1_000_000 - 200_000);
+    let mut standby = v1_node("v1-standby");
+    standby.drained = true;
+    standby.last_beat_ms = Some(1_000_000 - 200_000);
     let mut revoked = v1_node("v1-revoked");
     revoked.status = spawn_postgres::NodeStatus::Revoked;
     let mut pending = v1_node("v1-pending");
     pending.status = spawn_postgres::NodeStatus::Pending;
     let merged = super::super::merge_nodes_with_v1(
         p1,
-        &[v1_node("v1-live"), lost, revoked, pending],
+        &[v1_node("v1-live"), lost, standby, revoked, pending],
         1_000_000,
         0,
         spawn_postgres::DEFAULT_NODE_LOST_MS,
@@ -111,7 +114,11 @@ fn home_cluster_topology_supervisor_agents_and_missions_contract() {
             ..
         }
     ));
-    assert!(c.nodes.iter().all(|n| n.name != "v1-revoked"));
+    assert!(
+        c.nodes
+            .iter()
+            .all(|n| n.name != "v1-revoked" && n.name != "v1-standby")
+    );
     assert_eq!(
         c.nodes
             .iter()

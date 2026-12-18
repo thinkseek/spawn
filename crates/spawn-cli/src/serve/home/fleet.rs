@@ -612,11 +612,16 @@ fn v1_takes_grants(node: &Value, soft_drained: bool) -> bool {
         && node["spec_matched"] == true
 }
 
+fn is_cold_standby(node: &Value) -> bool {
+    node["standby"] == true || (node["drained"] == true && node["lost"] == true)
+}
+
 fn worker(node: &Value) -> Option<HomeNodeSummary> {
     let soft_drained = node["effective_drained"] == true;
     let (state, last_seen_ms) = if text(node, "proto") == Some("node-v1") {
         let state = match text(node, "status") {
             Some("revoked") => return None,
+            Some("active") if is_cold_standby(node) => return None,
             _ if node["lost"] == true => NodeState::Lost,
             Some("active") if v1_takes_grants(node, soft_drained) => NodeState::Live,
             _ => NodeState::Degraded,
@@ -1752,6 +1757,10 @@ pub(in crate::serve) fn project_node_guardians(
                 .filter(|s| !s.is_empty())?;
             terminal_index.find_by_node_local(&name, local)
         });
+        if pane.is_none() && (text(node, "status") == Some("revoked") || is_cold_standby(node)) {
+            node["guardian"] = Value::Null;
+            continue;
+        }
         let is_orb = name == "orb" || name == CONTROL_PLANE;
         let beat_missing_or_off = beat_g
             .as_ref()

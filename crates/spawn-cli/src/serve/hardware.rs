@@ -826,8 +826,11 @@ fn card_from_v1(
     let hw = project_v1_hardware(node);
     let lost = super::v1_node_is_lost(node, now, lost_after_ms);
     let active = node.status == spawn_postgres::NodeStatus::Active;
+    let standby = active && node.drained && lost;
     let state = if node.status == spawn_postgres::NodeStatus::Revoked {
         "revoked"
+    } else if standby {
+        "standby"
     } else if lost {
         "lost"
     } else if node.drained {
@@ -1228,6 +1231,11 @@ fn compute_summary(
     );
     let current_mem_pct = pct_1dp(used_mem_bytes, total_mem_bytes).or_else(|| avg_1dp(&mem_vals));
     let live_nodes = cards.iter().filter(|c| c.state == "live").count();
+    let standby_nodes = cards.iter().filter(|c| c.state == "standby").count();
+    let active_nodes = cards
+        .iter()
+        .filter(|c| !matches!(c.state.as_str(), "standby" | "revoked"))
+        .count();
 
     json!({
         "current_cpu_pct": current_cpu,
@@ -1242,7 +1250,8 @@ fn compute_summary(
         "cache_tokens": cache_tokens,
         "total_usd": (total_usd * 10_000.0).round() / 10_000.0,
         "live_nodes": live_nodes,
-        "total_nodes": cards.len(),
+        "total_nodes": active_nodes,
+        "standby_nodes": standby_nodes,
         "total_cores": total_cores,
         "total_mem_bytes": total_mem_bytes,
         "used_mem_bytes": used_mem_bytes,
@@ -1340,7 +1349,10 @@ pub(super) fn build_hardware_payload(
     );
     let visible_cards: Vec<&NodeHardwareCard> = cards
         .iter()
-        .filter(|c| selected_node.as_deref().is_none_or(|n| c.name == n))
+        .filter(|c| match selected_node.as_deref() {
+            Some(n) => c.name == n,
+            None => !matches!(c.state.as_str(), "standby" | "revoked"),
+        })
         .collect();
     let summary = compute_summary(&cards, &series, &visible_cards);
     let nodes_json: Vec<Value> = cards

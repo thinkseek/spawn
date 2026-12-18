@@ -132,6 +132,8 @@ function nodeStateLabel(state: string, locale: Locale): string {
       return tr(locale, "降级", "degraded");
     case "drained":
       return tr(locale, "已排空", "drained");
+    case "standby":
+      return tr(locale, "冷备", "standby");
     case "lost":
       return tr(locale, "失联", "lost");
     case "revoked":
@@ -705,7 +707,12 @@ export function HardwareView({
             error={sanitizeLinkError(poll.error)}
             label={
               data
-                ? t(`${data.summary.live_nodes}/${data.summary.total_nodes} 在线`, `${data.summary.live_nodes}/${data.summary.total_nodes} live`)
+                ? data.summary.standby_nodes > 0
+                  ? t(
+                      `${data.summary.live_nodes}/${data.summary.total_nodes} 在线 · ${data.summary.standby_nodes} 冷备`,
+                      `${data.summary.live_nodes}/${data.summary.total_nodes} live · ${data.summary.standby_nodes} standby`,
+                    )
+                  : t(`${data.summary.live_nodes}/${data.summary.total_nodes} 在线`, `${data.summary.live_nodes}/${data.summary.total_nodes} live`)
                 : homeBootstrapNodes.length > 0
                   ? t(`预载 ${homeBootstrapNodes.length} 节点`, `${homeBootstrapNodes.length} known`)
                   : t("连接中", "Connecting")
@@ -795,7 +802,9 @@ export function HardwareView({
                   <span className="truncate text-micro text-faint-foreground">
                     {data.selected_node !== null
                       ? t(`核与内存：仅 ${data.selected_node}`, `Cores & memory: ${data.selected_node} only`)
-                      : t("核与内存：全部节点合计", "Cores & memory: all nodes")}
+                      : data.summary.standby_nodes > 0
+                        ? t(`核与内存：活跃节点合计（含 ${data.summary.standby_nodes} 台冷备）`, `Active nodes total (${data.summary.standby_nodes} cold standby)`)
+                        : t("核与内存：全部节点合计", "Cores & memory: all nodes")}
                   </span>
                 </>
               }
