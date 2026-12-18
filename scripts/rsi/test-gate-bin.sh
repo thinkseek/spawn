@@ -239,8 +239,9 @@ else bad "gate_pin_binary accepted non-exec source (status=$rc)"; fi
 release_root=$real_root
 release_fetcher=$release_root/scripts/rsi/gate-fetch.sh
 release_manifest=$release_root/deploy/gate/pin-manifest.json
-release_bin=; release_ready=1
+release_bin=; release_version=; release_ready=1
 if [ -x "$release_fetcher" ] && [ -f "$release_manifest" ]; then
+    release_version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$release_manifest")
     if [ -n "$saved_gate_bin" ] && "$release_fetcher" --verify-file spawn-gate "$saved_gate_bin" >/dev/null 2>&1; then
         release_bin=$saved_gate_bin
     else
@@ -296,18 +297,18 @@ if [ -n "$release_ready" ]; then
     # Cache safety failure matrix
     mkdir -p "$cache_work/unsafe-parent"; set_mode "$cache_work/unsafe-parent" 0777
     mkdir -p "$cache_work/real-cache"; ln -s -- "$cache_work/real-cache" "$cache_work/linked-cache"
-    mkdir -p "$cache_work/dir-dest/v0.2.0/$release_asset"; chmod 0700 "$cache_work/dir-dest/v0.2.0"
-    mkdir -p "$cache_work/link-dest/v0.2.0"; chmod 0700 "$cache_work/link-dest/v0.2.0"
-    ln -s -- "$work/existing-dir" "$cache_work/link-dest/v0.2.0/$release_asset"
-    mkdir -p "$cache_work/final-1777/v0.2.0"; set_mode "$cache_work/final-1777/v0.2.0" 1777
-    mkdir -p "$cache_work/final-0777/v0.2.0"; set_mode "$cache_work/final-0777/v0.2.0" 0777
-    mkdir -p "$cache_work/writable-asset/v0.2.0"; chmod 0700 "$cache_work/writable-asset/v0.2.0"
-    cp -- "$release_bin" "$cache_work/writable-asset/v0.2.0/$release_asset"
-    set_mode "$cache_work/writable-asset/v0.2.0/$release_asset" 0666
-    mkdir -p "$cache_work/hardlink-asset/v0.2.0"; chmod 0700 "$cache_work/hardlink-asset/v0.2.0"
-    cp -- "$release_bin" "$cache_work/hardlink-asset/v0.2.0/$release_asset"
-    chmod 0755 "$cache_work/hardlink-asset/v0.2.0/$release_asset"
-    ln -- "$cache_work/hardlink-asset/v0.2.0/$release_asset" "$cache_work/hardlink-asset/v0.2.0/second-link"
+    mkdir -p "$cache_work/dir-dest/$release_version/$release_asset"; chmod 0700 "$cache_work/dir-dest/$release_version"
+    mkdir -p "$cache_work/link-dest/$release_version"; chmod 0700 "$cache_work/link-dest/$release_version"
+    ln -s -- "$work/existing-dir" "$cache_work/link-dest/$release_version/$release_asset"
+    mkdir -p "$cache_work/final-1777/$release_version"; set_mode "$cache_work/final-1777/$release_version" 1777
+    mkdir -p "$cache_work/final-0777/$release_version"; set_mode "$cache_work/final-0777/$release_version" 0777
+    mkdir -p "$cache_work/writable-asset/$release_version"; chmod 0700 "$cache_work/writable-asset/$release_version"
+    cp -- "$release_bin" "$cache_work/writable-asset/$release_version/$release_asset"
+    set_mode "$cache_work/writable-asset/$release_version/$release_asset" 0666
+    mkdir -p "$cache_work/hardlink-asset/$release_version"; chmod 0700 "$cache_work/hardlink-asset/$release_version"
+    cp -- "$release_bin" "$cache_work/hardlink-asset/$release_version/$release_asset"
+    chmod 0755 "$cache_work/hardlink-asset/$release_version/$release_asset"
+    ln -- "$cache_work/hardlink-asset/$release_version/$release_asset" "$cache_work/hardlink-asset/$release_version/second-link"
 
     for ccase in \
         "writable non-sticky ancestor|$cache_work/unsafe-parent/cache|group/other-writable and non-sticky" \
@@ -559,10 +560,10 @@ if [ -n "$release_ready" ]; then
         check_result "cross-arch --platform fails pin" 1 "" "does not match the pinned size and SHA-256" "$po" "$pe" "$rc"
 
         mk_exec "$work/b11-fake-ov/spawn-gate" 'not pinned release'
-        mkdir -p "$work/b11-pinstall" "$cache_work/b11-seed/v0.2.0"
-        chmod 0700 "$cache_work/b11-seed/v0.2.0"
-        cp -- "$release_bin" "$cache_work/b11-seed/v0.2.0/spawn-gate-$native_platform"
-        chmod 0755 "$cache_work/b11-seed/v0.2.0/spawn-gate-$native_platform"
+        mkdir -p "$work/b11-pinstall" "$cache_work/b11-seed/$release_version"
+        chmod 0700 "$cache_work/b11-seed/$release_version"
+        cp -- "$release_bin" "$cache_work/b11-seed/$release_version/spawn-gate-$native_platform"
+        chmod 0755 "$cache_work/b11-seed/$release_version/spawn-gate-$native_platform"
         rc=0; SPAWN_GATE_BIN=$work/b11-fake-ov/spawn-gate SPAWN_GATE_CACHE=$cache_work/b11-seed \
             "$release_fetcher" --platform "$native_platform" --install-to spawn-gate "$work/b11-pinstall/spawn-gate" >"$po" 2>"$pe" || rc=$?
         check_result "--platform install ignores SPAWN_GATE_BIN" 0 "$work/b11-pinstall/spawn-gate" "" "$po" "$pe" "$rc"
