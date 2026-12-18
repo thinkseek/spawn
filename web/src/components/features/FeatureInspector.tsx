@@ -5,6 +5,7 @@ import {
   Crosshair,
   ExternalLink,
   FileCode,
+  FlaskConical,
   GitBranch,
   Link2,
   MessageSquareText,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { categoryLabel, formatMetricPair, formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
 import { clockTime, relativeTime } from "../../format";
 import {
   FEATURE_TRUTH_KINDS,
@@ -88,6 +90,7 @@ export interface FeatureInspectorProps {
   fileIndex: FileIndex;
   relationIndex: RelationIndex;
   truth?: FeatureTruthResponse | null;
+  abRollup?: FeatureAbRollup | null;
   wideAt?: "lg" | "xl";
   overlay?: boolean;
   onSelectNode: (nodeId: string) => void;
@@ -106,7 +109,7 @@ const Section = (p: { title: string; icon?: ReactNode; children: ReactNode }) =>
 );
 
 export function FeatureInspector(p: FeatureInspectorProps) {
-  const { mission, node, tree, fileIndex, relationIndex, truth = null, wideAt = "lg", overlay = false } = p;
+  const { mission, node, tree, fileIndex, relationIndex, truth = null, abRollup = null, wideAt = "lg", overlay = false } = p;
   const { locale, t } = useLocale();
   const feature = node.feature;
   const truthSummary = feature ? featureTruthSummaryFor(truth, feature.id) : null;
@@ -208,6 +211,7 @@ export function FeatureInspector(p: FeatureInspectorProps) {
             fileIndex={fileIndex}
             relationIndex={relationIndex}
             truthSummary={truthSummary}
+            abRollup={abRollup}
             onSelectNode={p.onSelectNode}
             onOpenSession={p.onOpenSession}
           />
@@ -226,10 +230,11 @@ function FeatureDetailBody(p: {
   fileIndex: FileIndex;
   relationIndex: RelationIndex;
   truthSummary: ReturnType<typeof featureTruthSummaryFor>;
+  abRollup: FeatureAbRollup | null;
   onSelectNode: (nodeId: string) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const { feature, mission, tree, fileIndex, relationIndex, truthSummary, onSelectNode, onOpenSession } = p;
+  const { feature, mission, tree, fileIndex, relationIndex, truthSummary, abRollup, onSelectNode, onOpenSession } = p;
   const { locale, t } = useLocale();
   const outgoing = (relationIndex.outgoing[feature.id] ?? []).filter(
     (r) => !isHierarchyRedundantRelation(tree, feature.id, r),
@@ -521,6 +526,50 @@ function FeatureDetailBody(p: {
                 ))}
               </div>
             )}
+          </div>
+        </Section>
+      )}
+
+      {abRollup && abRollup.total > 0 && (
+        <Section
+          title={t(`隐式关联 A/B 实验（${abRollup.total}）`, `Linked A/B Trail (${abRollup.total})`)}
+          icon={<FlaskConical size={12} className="text-success" />}
+        >
+          <div className={cx(INSET_BOX, "flex flex-col gap-2 p-2.5 text-caption")}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-micro">
+              <span className="tnum font-mono font-semibold text-success">
+                {t("累积 E2E ", "Chained E2E ")}
+                {formatSpeedup(abRollup.chainedE2e)}
+              </span>
+              <span className="tnum text-muted-foreground">
+                {t(
+                  `通过 ${abRollup.accepted} · 拒绝 ${abRollup.rejected} · 功/性/策 ${abRollup.byCategory.feature}/${abRollup.byCategory.performance}/${abRollup.byCategory.policy}`,
+                  `${abRollup.accepted} ok · ${abRollup.rejected} rej · F/P/S ${abRollup.byCategory.feature}/${abRollup.byCategory.performance}/${abRollup.byCategory.policy}`,
+                )}
+              </span>
+            </div>
+            <ul className="divide-y divide-surface-border">
+              {[...abRollup.experiments].reverse().slice(0, 4).map((e, i) => (
+                <li key={`${e.seq}-${i}`} className="flex items-center justify-between gap-2 py-1 text-micro">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium text-foreground">{e.stage_id ?? (e.title || `#${e.task_id ?? "?"}`)}</div>
+                    <div className="truncate font-mono text-faint-foreground">
+                      {categoryLabel(e.category, locale)} · {formatMetricPair(e)} · {relativeTime(e.at_ms, locale)}
+                    </div>
+                  </div>
+                  <ToneChip tone={e.gate_verdict !== "accepted" || e.bench_verdict === "regressed" ? "fail" : e.bench_verdict === "improved" ? "ok" : "idle"}>
+                    {e.speedup !== null ? formatSpeedup(e.speedup) : (e.bench_verdict ?? e.gate_verdict)}
+                  </ToneChip>
+                </li>
+              ))}
+            </ul>
+            <a
+              href={`#/scorecard?feature=${encodeURIComponent(feature.id)}&mission=${mission.id}`}
+              className={cx("inline-flex items-center gap-1 self-start text-micro font-medium text-info hover:underline", FOCUS_RING)}
+            >
+              {t("在 A/B 实验台查看完整来时轨迹", "Open full A/B trail in Scorecard")}
+              <ArrowUpRight size={11} />
+            </a>
           </div>
         </Section>
       )}

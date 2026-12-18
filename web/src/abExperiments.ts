@@ -8,7 +8,7 @@ export type AbBenchVerdictKind = "improved" | "neutral_plateau" | "regressed";
 
 export interface AbFeatureRef {
   id: string; title: string; objectives: readonly number[];
-  evidence: { tasks: readonly { id: number }[]; landings: readonly { task: number | null }[] };
+  evidence: { tasks: readonly { id: number | null }[]; landings: readonly { task: number | null }[] };
 }
 export interface AbFeatureMissionRef { id: number | null; features: readonly AbFeatureRef[]; }
 export interface AbGainsSummary {
@@ -22,6 +22,11 @@ export interface AbExperiment {
   base_value: number | null; cand_value: number | null; speedup: number | null; e2e_weight: number | null;
   amdahl_e2e_speedup: number | null; chained_e2e_speedup: number | null;
   bench_verdict: AbBenchVerdictKind | null; anchor_ref: string | null;
+}
+export interface FeatureAbRollup {
+  featureId: string; total: number; accepted: number; improved: number; rejected: number;
+  chainedE2e: number | null; latestAtMs: number;
+  byCategory: Record<AbCategory, number>; experiments: AbExperiment[];
 }
 export interface FeatureLookup {
   byId: Map<string, AbFeatureRef>; byTask: Map<number, string>; byMissionObjective: Map<string, string>;
@@ -65,6 +70,20 @@ export function normalizeAbExperiments(value: unknown): AbExperiment[] {
   });
 }
 
+export interface ScorecardAbScope {
+  scope: "fleet" | "mission"; mission: number | null; abExperiments: AbExperiment[];
+}
+export function normalizeScorecardAbScopes(value: unknown): ScorecardAbScope[] {
+  return readList(readObject(value).scopes).map((raw) => {
+    const s = readObject(raw);
+    return {
+      scope: s.scope === "mission" ? "mission" : "fleet",
+      mission: readOptionalNumber(s.mission),
+      abExperiments: normalizeAbExperiments(s.ab_experiments),
+    };
+  });
+}
+
 export function normalizeFeatureRefs(value: unknown): AbFeatureMissionRef[] {
   return readList(readObject(value).missions).map((rawM) => {
     const m = readObject(rawM);
@@ -91,7 +110,7 @@ export function buildFeatureLookup(missions: readonly AbFeatureMissionRef[]): Fe
     for (const f of m.features) {
       if (!f.id) continue;
       byId.set(f.id, f);
-      for (const tk of f.evidence.tasks) if (tk.id > 0) byTask.set(tk.id, f.id);
+      for (const tk of f.evidence.tasks) if (tk.id !== null && tk.id > 0) byTask.set(tk.id, f.id);
       for (const l of f.evidence.landings) if (l.task !== null) byTask.set(l.task, f.id);
       if (m.id !== null) for (const obj of f.objectives) byMissionObjective.set(`${m.id}:${obj}`, f.id);
     }
@@ -105,6 +124,33 @@ export function resolveExperimentFeature(exp: AbExperiment, lookup: FeatureLooku
   return exp.mission_id !== null && exp.objective !== null
     ? lookup.byMissionObjective.get(`${exp.mission_id}:${exp.objective}`) ?? null
     : null;
+}
+
+export function rollupAbByFeature(exps: readonly AbExperiment[], lookup: FeatureLookup): Map<string, FeatureAbRollup> {
+  const out = new Map<string, FeatureAbRollup>(), chains = new Map<string, number>();
+  for (const exp of exps) {
+    const fid = resolveExperimentFeature(exp, lookup);
+    if (!fid) continue;
+    let slot = out.get(fid);
+    if (!slot) {
+      slot = { featureId: fid, total: 0, accepted: 0, improved: 0, rejected: 0, chainedE2e: null, latestAtMs: exp.at_ms, byCategory: { feature: 0, performance: 0, policy: 0 }, experiments: [] };
+      out.set(fid, slot);
+    }
+    slot.total += 1;
+    slot.latestAtMs = Math.max(slot.latestAtMs, exp.at_ms);
+    slot.byCategory[exp.category] += 1;
+    slot.experiments.push(exp);
+    if (exp.gate_verdict === "accepted") {
+      slot.accepted += 1;
+      if (exp.bench_verdict === "improved" || (exp.speedup !== null && exp.speedup > 1.0001)) slot.improved += 1;
+      if (exp.amdahl_e2e_speedup && exp.amdahl_e2e_speedup > 0) {
+        const next = (chains.get(fid) ?? 1) * exp.amdahl_e2e_speedup;
+        chains.set(fid, next);
+        slot.chainedE2e = Math.round(next * 10_000) / 10_000;
+      }
+    } else if (exp.gate_verdict === "rejected") slot.rejected += 1;
+  }
+  return out;
 }
 
 export function filterAbExperiments(exps: readonly AbExperiment[], f: AbFilter, lookup: FeatureLookup): AbExperiment[] {

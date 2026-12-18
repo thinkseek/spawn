@@ -6,6 +6,7 @@ import {
   CircleDashed,
   Crosshair,
   FileCode,
+  FlaskConical,
   Link2,
   Network,
   Maximize2,
@@ -20,6 +21,7 @@ import {
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
 import type {
   FeatureLocale,
   FeatureMission,
@@ -103,6 +105,7 @@ export interface FeatureMindMapProps {
   intentClause?: IntentClause | null;
   intentMatchedIds?: ReadonlySet<string> | null;
   onClearIntentFilter?: () => void;
+  abByFeature?: ReadonlyMap<string, FeatureAbRollup>;
 }
 
 function canvasPoint(rect: DOMRect, event: { clientX: number; clientY: number }): CanvasPoint {
@@ -141,6 +144,7 @@ export function FeatureMindMap({
   intentClause = null,
   intentMatchedIds = null,
   onClearIntentFilter,
+  abByFeature,
 }: FeatureMindMapProps) {
   const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -818,6 +822,7 @@ export function FeatureMindMap({
             locale={locale}
             missionHeading={missionText(mission, locale)}
             truthHighlight={truthHighlight}
+            abByFeature={abByFeature}
             onSelectNode={onSelectNode}
             onToggleExpand={toggleExpand}
             onHoverNode={setHoveredNodeId}
@@ -1229,6 +1234,7 @@ const MindMapScene = memo(function MindMapScene({
   locale,
   missionHeading,
   truthHighlight,
+  abByFeature,
   onSelectNode,
   onToggleExpand,
   onHoverNode,
@@ -1243,6 +1249,7 @@ const MindMapScene = memo(function MindMapScene({
   locale: FeatureLocale;
   missionHeading: string;
   truthHighlight: FeatureTruthKind | null;
+  abByFeature?: ReadonlyMap<string, FeatureAbRollup>;
   onSelectNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onHoverNode: (nodeId: string | null) => void;
@@ -1322,6 +1329,7 @@ const MindMapScene = memo(function MindMapScene({
           relationIndex={relationIndex}
           locale={locale}
           missionHeading={missionHeading}
+          abRollup={positioned.node.feature ? abByFeature?.get(positioned.node.feature.id) : undefined}
           onSelect={() => onSelectNode(positioned.id)}
           onToggleExpand={() => onToggleExpand(positioned.id)}
           onHoverChange={(hovering) => onHoverNode(hovering ? positioned.id : null)}
@@ -1449,6 +1457,7 @@ function MindMapNodeCard({
   relationIndex,
   locale,
   missionHeading,
+  abRollup,
   onSelect,
   onToggleExpand,
   onHoverChange,
@@ -1462,6 +1471,7 @@ function MindMapNodeCard({
   relationIndex: RelationIndex;
   locale: FeatureLocale;
   missionHeading: string;
+  abRollup?: FeatureAbRollup;
   onSelect: () => void;
   onToggleExpand: () => void;
   onHoverChange: (hovering: boolean) => void;
@@ -1588,6 +1598,26 @@ function MindMapNodeCard({
                 </span>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1">
+                {abRollup && abRollup.total > 0 && (
+                  <span
+                    title={tr(
+                      locale,
+                      `隐式关联 ${abRollup.total} 次 A/B 实验（通过 ${abRollup.accepted} · 累积 ${formatSpeedup(abRollup.chainedE2e)}）`,
+                      `${abRollup.total} linked A/B runs (${abRollup.accepted} accepted · chained ${formatSpeedup(abRollup.chainedE2e)})`,
+                    )}
+                    className={cx(
+                      "tnum inline-flex items-center gap-0.5 rounded-chip px-1 font-mono text-micro",
+                      abRollup.chainedE2e !== null && abRollup.chainedE2e > 1.01
+                        ? "bg-ok-tint text-success"
+                        : "bg-info-tint text-info",
+                    )}
+                  >
+                    <FlaskConical size={9} aria-hidden="true" />
+                    {abRollup.chainedE2e !== null && abRollup.chainedE2e > 1.01
+                      ? `${abRollup.total}·${formatSpeedup(abRollup.chainedE2e)}`
+                      : abRollup.total}
+                  </span>
+                )}
                 {feature.blocked && (
                   <span
                     title={tr(locale, "已阻塞", "Blocked")}
