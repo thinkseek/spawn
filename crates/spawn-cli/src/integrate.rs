@@ -33,7 +33,7 @@ pub(crate) mod judging;
 mod landing;
 pub(crate) mod owner;
 mod reads;
-mod remote;
+pub(crate) mod remote;
 mod retained;
 mod upstream;
 mod verdicts;
