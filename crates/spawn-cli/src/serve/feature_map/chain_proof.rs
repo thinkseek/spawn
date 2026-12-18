@@ -969,11 +969,11 @@ pub(super) fn verify_mission_tasks_crypto(
     let Some(tasks) = mission["tasks"].as_array() else {
         return ctx;
     };
-    let attested = match (&ctx.baseline, trust) {
-        (None, Some(_)) => store
+    let attested = match trust {
+        Some(_) => store
             .feature_attestation_commits(&missions)
             .unwrap_or_default(),
-        _ => BTreeSet::new(),
+        None => BTreeSet::new(),
     };
     let mut reanchor = None;
     let partition = partition_mission_tasks(tasks, stream, |task| {
@@ -1008,7 +1008,14 @@ pub(super) fn verify_mission_tasks_crypto(
     if let Some(b) = reanchor.filter(|b| unbroken && carries_forward(&ctx, b, target.as_deref())) {
         ctx.verified_chain_commits
             .insert(b.statement.commit.as_str().to_string());
-        ctx.baseline = Some(b);
+        if ctx
+            .baseline
+            .as_ref()
+            .map(|cur| cur.statement.commit.as_str())
+            != target.as_deref()
+        {
+            ctx.baseline = Some(b);
+        }
     }
     ctx
 }
@@ -1139,6 +1146,19 @@ fn build_single_truth_graph(specs: &[Spec]) -> SingleTruthGraph {
                 .entry(parent.to_string())
                 .or_default()
                 .push(spec.id.clone());
+        }
+        if spec.kind == "domain" {
+            for rel in &spec.relations {
+                if rel.kind == "contains"
+                    && known_ids.contains(rel.target.as_str())
+                    && rel.target != spec.id
+                {
+                    children_by_parent
+                        .entry(spec.id.clone())
+                        .or_default()
+                        .push(rel.target.clone());
+                }
+            }
         }
         let mut deps: Vec<String> = spec
             .relations
@@ -1422,7 +1442,11 @@ fn unverified_live_drift_reason(
     anchor_head: &str,
 ) -> Option<String> {
     let prod_files = spec_prod_files(spec);
-    let baseline_matches = ctx.mission_baseline.as_deref() == Some(anchor_head);
+    let anchor_attested = ctx
+        .baseline
+        .as_ref()
+        .is_some_and(|b| b.statement.commit.as_str() == anchor_head);
+    let baseline_matches = !anchor_attested && ctx.mission_baseline.as_deref() == Some(anchor_head);
     let on_anchor = |obj, files: &BTreeSet<String>, commit: Option<&str>| {
         spec_matches_task(spec, &prod_files, obj, files)
             && (commit == Some(anchor_head) || baseline_matches)
