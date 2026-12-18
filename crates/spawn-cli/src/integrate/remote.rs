@@ -3117,6 +3117,13 @@ impl GateJob {
         for field in super::inputs::FIELDS {
             inputs[field] = self.inputs.get(field).cloned().unwrap_or(Value::Null);
         }
+        let mut env = self.env.clone();
+        let default_floor_gb = NODE_MIN_FREE_GB.parse::<i64>().unwrap_or(8);
+        let fitted_floor_gb = default_floor_gb.min((tmpfs_mb / 1024 / 2).max(1));
+        env.insert(
+            "SPAWN_GATE_MIN_FREE_GB".to_string(),
+            fitted_floor_gb.to_string(),
+        );
         RemoteJobSpec {
             job_id: self.job_id.clone(),
             kind: self.kind,
@@ -3128,7 +3135,7 @@ impl GateJob {
             spec: json!({
                 "timeout_s": GATE_TIMEOUT_S,
                 "inputs": inputs,
-                "env": self.env,
+                "env": env,
                 "artifact_urls": self.artifacts,
                 "requires": self.requires,
             }),
@@ -6125,5 +6132,35 @@ pub(super) mod tests {
             adaptive_gate_tmpfs_mb(&[s(Some(300_000), 262_144, false)]),
             ADAPTIVE_TMPFS_CEILING_MB
         );
+
+        // GateJob::spec_with_tmpfs_mb must keep SPAWN_GATE_MIN_FREE_GB below tmpfs_mb
+        // so small-repo 4 GiB / 8 GiB grants never trigger spawn-node `floor_over_cap`.
+        let job = GateJob {
+            job_id: "gate-test-0001".to_string(),
+            kind: RemoteJobKind::Gate,
+            judging_id: None,
+            task_id: None,
+            priority: None,
+            repo: "pa".to_string(),
+            inputs: json!({"base": "0".repeat(40)}),
+            env: grant_env(&[]),
+            artifacts: Vec::new(),
+            requires: BTreeMap::new(),
+            required_labels: Vec::new(),
+        };
+        for (tmpfs_mb, want_floor) in [
+            (4_096, "2"),
+            (8_192, "4"),
+            (12_288, "6"),
+            (16_384, "8"),
+            (81_920, "8"),
+        ] {
+            let spec = job.spec_with_tmpfs_mb(tmpfs_mb);
+            assert_eq!(
+                spec.spec["env"]["SPAWN_GATE_MIN_FREE_GB"].as_str(),
+                Some(want_floor),
+                "tmpfs_mb={tmpfs_mb}"
+            );
+        }
     }
 }
