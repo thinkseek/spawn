@@ -282,6 +282,8 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
             {"id":"feat-undef","title":"U","kind":"capability","summary":"U","files":["crates/demo/src/u.rs"]},
             {"id":"feat-test-only","title":"T","kind":"capability","summary":"T","files":["crates/demo/tests/e2e.rs"],"verification":{"check":{"kind":"check","name":"tests"},"invariants":[]}},
             {"id":"feat-mixed","title":"M","kind":"capability","summary":"M","files":["crates/demo/src/lib.rs","crates/demo/tests/u.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
+            {"id":"feat-owned-dir","title":"O","kind":"capability","summary":"O","files":["crates/owned/src/lib.rs","crates/owned/src/sub/mod.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
+            {"id":"feat-reg","title":"R","kind":"capability","summary":"R","files":["docs/feature-map/registry.json","docs/feature-map/meta.json"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
             {"id":"feat-bad-inv","title":"B","kind":"capability","summary":"B","files":["crates/demo/src/b.rs"],"verification":{"check":{"kind":"check","name":"clippy"},"invariants":["bogus"]}},
             {"id":"feat-prot","title":"P","kind":"capability","summary":"P","files":["crates/demo/src/p.rs"],"verification":{"check":{"kind":"check","name":"clippy"},"invariants":["protected_paths_untouched"]}}
         ]
@@ -303,14 +305,57 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
     let mixed = ContractFile::from_feature("feat-mixed", Some(cs)).expect("m");
     assert_eq!(
         (mixed.input.leases.len(), mixed.input.acceptance),
-        (1, vec![Acceptance::Review {}])
+        (3, vec![Acceptance::Review {}])
     );
+    assert!(mixed.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("crates/demo/tests/u.rs").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(mixed.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").expect("p")),
+        mode: LeaseMode::Shared,
+    }));
     assert!(
         mixed
             .input
             .invariants
             .contains(&Invariant::RegistryCoversFiles {})
     );
+
+    let owned = ContractFile::from_feature("feat-owned-dir", Some(cs)).expect("o");
+    assert!(owned.input.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("crates/owned/src").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(!owned.input.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("crates/owned/src/sub").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
+    let new_file = RepoPath::new("crates/owned/src/memory.rs").expect("p");
+    assert!(owned.input.leases.iter().any(|l| l.path.covers(&new_file)));
+
+    let reg_feat = ContractFile::from_feature("feat-reg", Some(cs)).expect("r");
+    assert!(reg_feat.input.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").expect("p")),
+        mode: LeaseMode::Shared,
+    }));
+    assert!(!reg_feat.input.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("docs/feature-map").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
+    for a in &owned.input.leases {
+        for b in mixed
+            .input
+            .leases
+            .iter()
+            .chain(reg_feat.input.leases.iter())
+        {
+            assert!(
+                !spawn_core::coord::leases_conflict(a, b),
+                "unexpected lease conflict between {a:?} and {b:?}"
+            );
+        }
+    }
 }
 
 fn seed_bare_ff(root: &Path) -> (String, String, String, PathBuf) {

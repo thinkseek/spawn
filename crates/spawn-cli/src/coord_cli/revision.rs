@@ -214,6 +214,51 @@ pub(crate) struct DerivedFeatureSpec {
     pub(crate) acceptance: NonEmpty<Vec<Acceptance>>,
 }
 
+fn path_under_dir(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn derive_exclusive_feature_dirs(
+    feature_id: &str,
+    registry: &FeatureRegistry,
+    node_files: &[String],
+    registry_rel: &str,
+) -> Result<Vec<RepoPath>, String> {
+    let other_files: Vec<&str> = registry
+        .features
+        .iter()
+        .filter(|feat| feat.id != feature_id)
+        .flat_map(|feat| feat.files.iter())
+        .map(|raw| raw.trim().trim_start_matches("./"))
+        .collect();
+    let candidate_dirs: BTreeSet<&str> = node_files
+        .iter()
+        .filter_map(|raw| raw.trim().trim_start_matches("./").rsplit_once('/'))
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty())
+        .collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for dir in candidate_dirs {
+        if path_under_dir(registry_rel, dir)
+            || other_files.iter().any(|other| path_under_dir(other, dir))
+            || kept.iter().any(|parent| path_under_dir(dir, parent))
+        {
+            continue;
+        }
+        kept.push(dir);
+    }
+    kept.into_iter()
+        .map(|dir| {
+            RepoPath::new(dir).map_err(|error| {
+                format!("feature `{feature_id}` invalid dir path {dir:?}: {error}")
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn derive_feature_contract_spec(
     feature_id: &str,
     registry: &FeatureRegistry,
@@ -232,6 +277,7 @@ pub(crate) fn derive_feature_contract_spec(
     let verification = node.verification().ok_or_else(|| {
         format!("undefined feature `{feature_id}`: no verification spec in {source_label}")
     })?;
+    let registry_rel = crate::feature_inventory::DEFAULT_REGISTRY_REL;
     let mut owner_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for feat in &registry.features {
         for path in feat
@@ -243,12 +289,10 @@ pub(crate) fn derive_feature_contract_spec(
             *owner_counts.entry(path).or_default() += 1;
         }
     }
+    let mut has_prod = false;
     let mut leases = BTreeSet::new();
     for raw_path in &node.files {
         let norm = raw_path.trim().trim_start_matches("./");
-        if classify_path(norm).is_excluded_from_prod_dep_graph() {
-            continue;
-        }
         if norm.contains(['*', '?']) {
             return Err(format!(
                 "feature `{feature_id}` lists glob path {raw_path:?}, which cannot be leased as a concrete production file"
@@ -262,20 +306,37 @@ pub(crate) fn derive_feature_contract_spec(
         let repo_path = RepoPath::new(norm).map_err(|error| {
             format!("feature `{feature_id}` invalid file path {raw_path:?}: {error}")
         })?;
-        let mode = if owner_counts.get(norm).copied().unwrap_or(1) <= 1 {
-            LeaseMode::Exclusive
-        } else {
+        if !classify_path(norm).is_excluded_from_prod_dep_graph() {
+            has_prod = true;
+        }
+        let mode = if norm == registry_rel || owner_counts.get(norm).copied().unwrap_or(1) > 1 {
             LeaseMode::Shared
+        } else {
+            LeaseMode::Exclusive
         };
         leases.insert(FileLockLease {
             path: LeasePath::File(repo_path),
             mode,
         });
     }
-    if leases.is_empty() {
+    if !has_prod {
         return Err(format!(
             "feature `{feature_id}` has no production files to lease"
         ));
+    }
+    leases.insert(FileLockLease {
+        path: LeasePath::File(
+            RepoPath::new(registry_rel).map_err(|error| {
+                format!("invalid feature registry path {registry_rel:?}: {error}")
+            })?,
+        ),
+        mode: LeaseMode::Shared,
+    });
+    for dir in derive_exclusive_feature_dirs(feature_id, registry, &node.files, registry_rel)? {
+        leases.insert(FileLockLease {
+            path: LeasePath::Dir(dir),
+            mode: LeaseMode::Exclusive,
+        });
     }
     let mut invariants = invariants_from_verification(verification)?;
     invariants.insert(Invariant::LeasesRespected {});
