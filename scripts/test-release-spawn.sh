@@ -110,6 +110,7 @@ cat >node_modules/.bin/vite <<'V'
 #!/bin/sh
 out=dist
 while [ "\$#" -gt 0 ]; do [ "\$1" = --outDir ] && { out=\$2; shift 2; } || shift; done
+printf 'vite build_head=%s args=%s\n' "\${SPAWN_BUILD_HEAD:-}" "$*" >>"$log_file"
 mkdir -p "\$out/assets"; printf '<!doctype html><title>spawn</title>\n' >"\$out/index.html"; printf 'console.log("ok");\n' >"\$out/assets/app.js"
 V
 chmod 0755 node_modules/.bin/tsc node_modules/.bin/vite
@@ -238,20 +239,24 @@ assert "strict rebuild byte-identical" bash -c '
   && { [ "$4" != linux-x86_64 ] || { cmp -s "$2/spawn-linux-aarch64.tar.gz" "$3/spawn-linux-aarch64.tar.gz" && cmp -s "$2/SHA256SUMS.aarch64" "$3/SHA256SUMS.aarch64"; }; }
 ' _ "$rc" "$out_s1" "$out_s2" "${host_target//\//-}"
 
-# 7. Advancing HEAD warm web cache, self-healing broken cache, stale dual-arch cleanup
+# 7. Advancing HEAD bakes a new SPAWN_BUILD_HEAD into web/dist, same-commit rebuild stays cached,
+#    self-healing broken cache, stale dual-arch cleanup
 printf '\n# second commit\n' >>"$src_repo/Cargo.toml"
 (cd "$src_repo" && git add Cargo.toml && git commit -q -m "advance HEAD")
 sha2=$(git -C "$src_repo" rev-parse HEAD); : >"$log_file"
 set +e; out=$(RUSTFLAGS="-C debuginfo=0" PATH="$fake_bin:$PATH" "$release_sh" --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-warm" --mode fast --targets "$host_target" --jobs 8 --offline 2>&1); rc=$?; set -e
-assert "warm run web_hit=1, RUSTFLAGS preserved, new HEAD, liveTopics run" bash -c '
-  [ "$1" -eq 0 ] && grep -q "web_hit=1" <<<"$2" && grep -q "rustflags=-C debuginfo=0 -C link-arg=-fuse-ld=lld" "$3" \
-  && grep -q "sha=${4:0:12} ver=0.1.2 " "$3" && ! grep -q "^pnpm " "$3" && grep -q "^node gh_token= args=--test test/liveTopics.test.ts" "$3"
+assert "new HEAD rebuilds web with its own build head, RUSTFLAGS preserved, liveTopics run, deps stay warm" bash -c '
+  [ "$1" -eq 0 ] && grep -q "web_hit=0" <<<"$2" && grep -q "rustflags=-C debuginfo=0 -C link-arg=-fuse-ld=lld" "$3" \
+  && grep -q "sha=${4:0:12} ver=0.1.2 " "$3" && grep -q "^vite build_head=$4 " "$3" \
+  && ! grep -q "^pnpm " "$3" && grep -q "^node gh_token= args=--test test/liveTopics.test.ts" "$3"
 ' _ "$rc" "$out" "$log_file" "$sha2"
+: >"$log_file"; out=$(RUSTFLAGS="-C debuginfo=0" PATH="$fake_bin:$PATH" "$release_sh" --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-warm" --mode fast --targets "$host_target" --jobs 8 --offline 2>&1); rc=$?
+assert "same-commit rebuild reuses the web cache" bash -c '[ "$1" -eq 0 ] && grep -q "web_hit=1" <<<"$2" && ! grep -q "^vite " "$3"' _ "$rc" "$out" "$log_file"
 
 wt_sha=$(git -C "$src_repo" rev-parse "${sha2}:web")
-rm -f "$cache_dir/web-cache/$wt_sha/dist/index.html" "$cache_dir"/web-deps/*/node_modules/.bin/tsc; : >"$log_file"
+rm -f "$cache_dir/web-cache/$wt_sha-${sha2:0:12}/dist/index.html" "$cache_dir"/web-deps/*/node_modules/.bin/tsc; : >"$log_file"
 run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$tmp/out-heal" --mode fast --targets "$host_target" --jobs 8 --offline
-assert "broken web cache & deps self-heal" bash -c '[ "$1" -eq 0 ] && [ -f "$2/web-cache/$3/dist/index.html" ] && grep -q "^pnpm " "$4"' _ "$rc" "$cache_dir" "$wt_sha" "$log_file"
+assert "broken web cache & deps self-heal" bash -c '[ "$1" -eq 0 ] && [ -f "$2/web-cache/${3}-${4:0:12}/dist/index.html" ] && grep -q "^pnpm " "$5"' _ "$rc" "$cache_dir" "$wt_sha" "$sha2" "$log_file"
 
 if [ "$host_target" = linux/x86_64 ]; then
   run_rel --source-repo "$src_repo" --cache-dir "$cache_dir" --out-dir "$out_fast" --mode fast --targets linux/x86_64 --jobs 8 --offline
