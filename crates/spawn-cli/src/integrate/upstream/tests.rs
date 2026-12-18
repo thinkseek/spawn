@@ -402,7 +402,29 @@ fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
         }
     );
 
-    // 3. Invalid config (e.g. raw URL instead of file path) fails closed to LocalOnly.
+    // 3. Verified remote https:// URL is accepted for cross-host orb/gcp-edge cutover.
+    let https_cfg = write_graft_cfg(
+        &root.0.join("https.json"),
+        &json!({
+            "url": "https://graft.nwverse.internal/",
+            "repos": {"nwverse/graft": "primary"}
+        }),
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("https://github.com/nwverse/graft.git"),
+            None,
+            None,
+            Some(&https_cfg)
+        ),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "https://graft.nwverse.internal".to_string(),
+            repo_slug: "nwverse/graft".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+
+    // 4. Invalid config (e.g. raw URL instead of file path) fails closed to LocalOnly.
     assert_eq!(
         UpstreamPolicy::detect_with_graft(persona_gh, None, None, Some("http://127.0.0.1:8420")),
         UpstreamPolicy::LocalOnly {}

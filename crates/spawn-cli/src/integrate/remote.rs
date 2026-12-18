@@ -5075,7 +5075,7 @@ pub(crate) fn load_graft_config(path_raw: &str) -> Result<GraftConfig, String> {
     }
     let raw: RawGraftConfig =
         serde_json::from_str(&text).map_err(|e| format!("{GRAFT_CONFIG_ENV} invalid JSON: {e}"))?;
-    let _ = parse_loopback_http_url(&raw.url, GRAFT_CONFIG_ENV)?;
+    let _ = parse_graft_url(&raw.url, GRAFT_CONFIG_ENV)?;
     let default_mode = match raw.default_mode.as_deref() {
         None => GraftRepoMode::Off {},
         Some(m) => GraftRepoMode::parse(m)?,
@@ -5159,6 +5159,14 @@ pub(crate) fn resolve_graft_source_slug(source: &str) -> Option<(String, String)
     })
 }
 
+/// Closed endpoint transport for Graft Control/Data Plane requests.
+/// Cleartext `http://` is strictly restricted to loopback; remote hosts require `https://`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GraftEndpoint {
+    LoopbackHttp(SocketAddr),
+    Https(String),
+}
+
 pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<SocketAddr, String> {
     let bad =
         || format!("{url_env} must be loopback http://127.0.0.1:<port> or http://[::1]:<port>");
@@ -5174,13 +5182,71 @@ pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<Socket
         .ok_or_else(bad)
 }
 
+pub(crate) fn parse_graft_url(url: &str, url_env: &str) -> Result<GraftEndpoint, String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains(['?', '#', '@'])
+    {
+        return Err(format!(
+            "{url_env}: URL must be loopback http:// or verified https:// without userinfo/query"
+        ));
+    }
+    if trimmed.starts_with("http://") {
+        return parse_loopback_http_url(trimmed, url_env).map(GraftEndpoint::LoopbackHttp);
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!(
+            "{url_env}: URL must start with https:// or loopback http://"
+        ));
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        let (h, tail) = inner
+            .split_once(']')
+            .ok_or_else(|| format!("{url_env}: invalid IPv6 host in {trimmed:?}"))?;
+        if let Some(p) = tail.strip_prefix(':') {
+            if p.parse::<u16>().map_or(true, |n| n == 0) {
+                return Err(format!("{url_env}: invalid port in {trimmed:?}"));
+            }
+        } else if !tail.is_empty() {
+            return Err(format!("{url_env}: invalid authority in {trimmed:?}"));
+        }
+        h
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().map_or(true, |n| n == 0) {
+            return Err(format!("{url_env}: invalid port in {trimmed:?}"));
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(format!("{url_env}: invalid https host in {trimmed:?}"));
+    }
+    if !path.is_empty()
+        && path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "{url_env}: invalid https path prefix in {trimmed:?}"
+        ));
+    }
+    Ok(GraftEndpoint::Https(trimmed.to_string()))
+}
+
 pub(crate) fn loopback_get_json(
     raw_url: &str,
     url_env: &str,
     path: &str,
     token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    loopback_http_json("GET", raw_url, url_env, path, token, &[])
+    graft_http_json("GET", raw_url, url_env, path, token, &[])
 }
 
 pub(crate) fn loopback_post_json(
@@ -5190,10 +5256,10 @@ pub(crate) fn loopback_post_json(
     token: Option<&str>,
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
-    loopback_http_json("POST", raw_url, url_env, path, token, body)
+    graft_http_json("POST", raw_url, url_env, path, token, body)
 }
 
-fn loopback_http_json(
+fn graft_http_json(
     method: &str,
     raw_url: &str,
     url_env: &str,
@@ -5201,8 +5267,20 @@ fn loopback_http_json(
     token: Option<&str>,
     body: &[u8],
 ) -> Result<Vec<u8>, String> {
+    match parse_graft_url(raw_url, url_env)? {
+        GraftEndpoint::LoopbackHttp(addr) => loopback_tcp_json(method, addr, path, token, body),
+        GraftEndpoint::Https(base) => https_curl_json(method, &base, path, token, body),
+    }
+}
+
+fn loopback_tcp_json(
+    method: &str,
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
-    let addr = parse_loopback_http_url(raw_url, url_env)?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
@@ -5237,6 +5315,112 @@ fn loopback_http_json(
     } else {
         buf[split + 4..].to_vec()
     };
+    if (200..300).contains(&status) {
+        Ok(data)
+    } else {
+        Err(format!(
+            "HTTP {status}: {}",
+            String::from_utf8_lossy(&data).trim()
+        ))
+    }
+}
+
+fn https_curl_json(
+    method: &str,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let cfg_path = std::env::temp_dir().join(format!(
+        "spawn-graft-curl-{}-{nanos}.cfg",
+        std::process::id()
+    ));
+    let mut cfg = zeroize::Zeroizing::new(String::from(
+        "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"Expect:\"\n",
+    ));
+    if let Some(tok) = token {
+        let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(cfg, "header = \"Authorization: Bearer {escaped}\"");
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    let mut f = opts
+        .open(&cfg_path)
+        .map_err(|e| format!("create graft curl config: {e}"))?;
+    let _guard = TempFileGuard(cfg_path.clone());
+    f.write_all(cfg.as_bytes())
+        .map_err(|e| format!("write graft curl config: {e}"))?;
+    drop(f);
+    let full_url = format!("{base}{path}");
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "25",
+        "-X",
+        method,
+        "--config",
+    ])
+    .arg(&cfg_path)
+    .args(["--write-out", "\n%{http_code}"]);
+    if method != "GET" {
+        cmd.args(["--data-binary", "@-"]);
+    }
+    cmd.arg(&full_url)
+        .stdin(if method == "GET" {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn curl: {e}"))?;
+    if method != "GET"
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(body)
+            .map_err(|e| format!("write graft curl body: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl {path} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let split = out
+        .stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or("curl response missing status code")?;
+    let status = std::str::from_utf8(&out.stdout[split + 1..])
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let data = out.stdout[..split].to_vec();
     if (200..300).contains(&status) {
         Ok(data)
     } else {
