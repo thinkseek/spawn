@@ -57,9 +57,6 @@ fn settings() -> Settings {
         guardrail_clear_ms: 3_600_000,
         stuck_idle_dwell_ms: 60_000,
         stuck_quiet_dwell_ms: 180_000,
-        task_stalled_ms: 1_200_000,
-        revise_stall_ms: 3_600_000,
-        reported_stall_ms: 7_800_000,
         server_error_quiet_ms: 1_800_000,
         server_error_log: None,
         host_fault_streak: super::settings::DEFAULT_HOST_FAULT_STREAK,
@@ -618,110 +615,59 @@ fn source_main_red_fire_update_and_clear_contract() {
 const T0: i64 = 1_760_000_000_000;
 
 #[test]
-fn task_revise_and_gate_wait_stalls_fire_and_clear_contract() {
-    let mut m = Monitor::with(Settings {
-        revise_stall_ms: 10_000,
-        reported_stall_ms: 10_000,
-        ..settings()
-    });
-    let check = |mon: &mut Monitor, now: i64| -> Vec<Event> {
-        let mut out = Vec::new();
-        mon.task_stall_bounds(now, &mut out);
-        let evs = decided(mon, out);
-        commit(mon, &evs);
-        evs
-    };
+fn retired_task_stalled_alerts_auto_clear_and_never_fire() {
+    let mut m = monitor();
+    m.seed_rows(&json!([
+        {"key": "task_stalled:1:100", "kind": "task_stalled", "subject": "task #1", "state": "open", "evidence": {"task": 1}, "fired_event_id": 1, "fired_at_ms": T0},
+        {"key": "task_revise_stalled:2:200", "kind": "task_revise_stalled", "subject": "task #2", "state": "open", "evidence": {"task": 2}, "fired_event_id": 2, "fired_at_ms": T0},
+        {"key": "task_gate_wait_stalled:3:300", "kind": "task_gate_wait_stalled", "subject": "task #3", "state": "open", "evidence": {"task": 3}, "fired_event_id": 3, "fired_at_ms": T0},
+        {"key": "memory_low:1", "kind": "memory_low", "subject": "host", "state": "open", "evidence": {}, "fired_event_id": 4, "fired_at_ms": T0},
+    ]));
     feed(
         &mut m,
-        1,
+        10,
         T0,
         json!({"type": "task.assigned", "id": 1, "mission_id": 4, "agent_id": "a", "objective": null}),
     );
     feed(
         &mut m,
-        2,
+        11,
         T0 + 1_000,
         json!({"type": "task.delivered", "id": 1}),
     );
     feed(
         &mut m,
-        3,
+        12,
         T0 + 2_000,
         json!({"type": "task.reported", "id": 1}),
     );
-    assert!(check(&mut m, T0 + 5_000).is_empty());
-    let gate_fire = check(&mut m, T0 + 15_000);
-    assert!(
-        fires(&gate_fire)
-            .iter()
-            .any(|k| k.starts_with("task_gate_wait_stalled:1:"))
-    );
 
-    let raw_rej = feed(
-        &mut m,
-        4,
-        T0 + 16_000,
-        json!({"type": "task.gated", "id": 1, "revision": 0, "verdict": "rejected"}),
-    );
-    let rej = decided(&m, raw_rej);
-    commit(&mut m, &rej);
-    let after_rej = check(&mut m, T0 + 17_000);
-    assert!(rej.iter().chain(&after_rej).any(
-        |e| matches!(e, Event::Clear { key, .. } if key.starts_with("task_gate_wait_stalled:1:"))
-    ));
-    let rev_fire = check(&mut m, T0 + 30_000);
-    assert!(
-        fires(&rev_fire)
-            .iter()
-            .any(|k| k.starts_with("task_revise_stalled:1:"))
-    );
-}
+    let mut out = Vec::new();
+    m.bounds(T0 + 86_400_000, &mut out);
+    let evs = decided(&m, out);
+    commit(&mut m, &evs);
 
-#[test]
-fn task_pr_opened_defers_gate_wait_stall_while_open() {
-    let mut m = Monitor::with(Settings {
-        reported_stall_ms: 10_000,
-        ..settings()
-    });
-    let check = |mon: &mut Monitor, now: i64| -> Vec<Event> {
-        let mut out = Vec::new();
-        mon.task_stall_bounds(now, &mut out);
-        let evs = decided(mon, out);
-        commit(mon, &evs);
-        evs
-    };
-    feed(
-        &mut m,
-        1,
-        T0,
-        json!({"type": "task.assigned", "id": 7, "mission_id": 4, "agent_id": "a", "objective": null}),
+    let cleared: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::Clear { key, evidence }
+                if evidence["reason"].as_str() == Some("stalled alert kind retired") =>
+            {
+                Some(key.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cleared,
+        vec![
+            "task_gate_wait_stalled:3:300",
+            "task_revise_stalled:2:200",
+            "task_stalled:1:100",
+        ]
     );
-    feed(
-        &mut m,
-        2,
-        T0 + 1_000,
-        json!({"type": "task.reported", "id": 7}),
-    );
-    feed(
-        &mut m,
-        3,
-        T0 + 2_000,
-        json!({"type": "task.pr_opened", "id": 7, "url": "https://github.com/thinkseek/spawn/pull/1"}),
-    );
-    assert!(check(&mut m, T0 + 30_000).is_empty());
-
-    feed(
-        &mut m,
-        4,
-        T0 + 31_000,
-        json!({"type": "task.reported", "id": 7}),
-    );
-    let fired = check(&mut m, T0 + 50_000);
-    assert!(
-        fires(&fired)
-            .iter()
-            .any(|k| k.starts_with("task_gate_wait_stalled:7:"))
-    );
+    assert!(fires(&evs).is_empty());
+    assert!(m.is_open("memory_low:1"));
 }
 
 #[test]

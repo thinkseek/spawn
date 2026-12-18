@@ -89,12 +89,10 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_BRIDGE_SHARD` | unset (`All`) | `<index>/<total>` (`0 <= index < total <= 65535`) | Horizontal partition (`64`-bit FNV-1a of `session_id`); auto-sets default `SPAWN_WORKER` to `spawn-worker-shard-<index>-of-<total>` when unset |
 | `SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS` | `false` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off` | When `false` (`RequireComplete`), sharded `Bridge::work` refuses to run with `total > 1` until all `[0..total)` partition workers hold live registrations |
 
-### 5. Watchdog stall alerts, server-error spool & gateway admin bridge
+### 5. Watchdog alerts, server-error spool & gateway admin bridge
 
 | Variable | Default | Component | Purpose & notes |
 | --- | --- | --- | --- |
-| `SPAWN_ALERT_TASK_REVISE_STALL_SECS` | `3600` | `spawn loop` alerts | Seconds a task may stay in `revise` without a new `task.delivered` before `task_revise_stalled` fires (`0` disables; see [SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)) |
-| `SPAWN_ALERT_TASK_GATE_WAIT_STALL_SECS` | `7800` | `spawn loop` alerts | Seconds a gated-mission task may stay in `reported` with no `task.gated` before `task_gate_wait_stalled` fires (`0` disables; above default 120-min gate wall clock) |
 | `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` | `1800` | `spawn loop` alerts | Quiet seconds without new HTTP `>=500` / caught-panic spool entries before an open `server_error:*` alert auto-clears |
 | `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset | `spawn serve` / `integrate` | Loopback admin base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) for the gateway's persistent terminal bridge ([node-protocol-v1.md](./node-protocol-v1.md) §3.8) |
 | `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | `spawn serve` / `spawn-node-gateway` | Mode `0400`/`0600` bearer-token file (>= 16 bytes) shared between `spawn serve` and `spawn-node-gateway`'s loopback admin bridge |

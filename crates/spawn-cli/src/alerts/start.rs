@@ -6,9 +6,7 @@ use serde_json::Value;
 use spawn_postgres::{CommittedWatermark, PostgresStore};
 
 use super::operations::deploy_cursor;
-use super::state::{
-    Mission, MissionGate, MissionPause, MissionWorkSource, Monitor, MonitorBoot, Row, Task,
-};
+use super::state::{Mission, MissionPause, MissionWorkSource, Monitor, MonitorBoot, Row, Task};
 use super::stuck::LIKELY;
 
 const HISTORY_MS: i64 = 7 * 86_400_000;
@@ -151,7 +149,7 @@ impl Monitor {
         lines: &mut Vec<String>,
         page_limit: i64,
     ) -> Result<(), String> {
-        let (mirror, stalls, rows) = store.alert_startup().map_err(|e| e.to_string())?;
+        let (mirror, _stalls, rows) = store.alert_startup().map_err(|e| e.to_string())?;
         let watermark = mirror["watermark"]
             .as_i64()
             .ok_or_else(|| "the alert mirror holds no watermark".to_string())?;
@@ -166,9 +164,7 @@ impl Monitor {
             .as_i64()
             .unwrap_or_else(|| store.now_ms().unwrap_or_default());
         self.seed_mirror(&mirror);
-        self.seed_task_stall_since(&stalls);
         self.seed_rows(&rows["rows"]);
-        self.seed_gate_episodes(&rows["rows"]);
         let pre_existing_halted = self.pre_existing_halted_missions();
         self.seed_stuck_ended(store)?;
         let replay = HistoryReplay {
@@ -220,7 +216,7 @@ impl Monitor {
         self.flush(store, now, &events, lines);
         self.boot = MonitorBoot::Started;
         self.next_reading_ms = now;
-        self.plan(now);
+        self.plan();
         Ok(())
     }
 
@@ -307,11 +303,6 @@ impl Monitor {
                     aborts: m["gate_aborts"].as_i64().unwrap_or_default(),
                     escalated: m["gate_room_escalated"].as_bool().unwrap_or(false),
                     accept: m["accept"].as_str().map(str::to_string),
-                    gate: if m["gated"].as_bool().unwrap_or(false) {
-                        MissionGate::Gated
-                    } else {
-                        MissionGate::ReviewOnly
-                    },
                     closed_event: m["closed_event"].as_i64(),
                     work_source: if m["backlog"].as_bool().unwrap_or(false) {
                         MissionWorkSource::Backlog
@@ -342,33 +333,8 @@ impl Monitor {
                     assigned_event: t["assigned_event"].as_i64(),
                     assigned_at: t["assigned_at_ms"].as_i64().unwrap_or_default(),
                     agent_free: t["agent_free"].as_bool().unwrap_or(true),
-                    revise_since_ms: None,
-                    reported_since_ms: None,
                 },
             );
-        }
-    }
-
-    fn seed_task_stall_since(&mut self, rows: &Value) {
-        for row in rows.as_array().into_iter().flatten() {
-            let (Some(id), Some(state), Some(since)) = (
-                row["task_id"].as_i64(),
-                row["state"].as_str(),
-                row["since_ms"].as_i64(),
-            ) else {
-                continue;
-            };
-            let Some(task) = self.tasks.get_mut(&id) else {
-                continue;
-            };
-            if task.state.as_deref() != Some(state) {
-                continue;
-            }
-            match state {
-                "revise" => task.revise_since_ms = Some(since),
-                "reported" => task.reported_since_ms = Some(since),
-                _ => {}
-            }
         }
     }
 }

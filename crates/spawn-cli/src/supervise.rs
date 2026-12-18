@@ -200,7 +200,7 @@ outside your grants exactly as the Boundaries rule says; a repair that needs any
 same \"For the owner:\" escalation, not a task you dispatch.
 
 Operational alerts: factory operational alerts (`source_main_red`, `host_fault_streak`, \
-`task_stalled`, `task_revise_stalled`, `task_gate_wait_stalled`, `task_undelivered`, \
+`task_undelivered`, \
 `task_parked`, `controller_behind`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
 `remote_queue_admission_blocked`) are routed to you first rather than the owner. Inspect live \
 task, gate, and remote-job state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail \

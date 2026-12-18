@@ -98,34 +98,19 @@ impl Monitor {
             self.read_messages(store, now, &mut events, &mut lines);
         }
         self.read_archives(store, now, moved, &mut lines);
-        let task_stalled_due = self.delivered_silence_due_ms.is_some_and(|due| now >= due);
         let periodic = reading_due
-            .then(|| {
-                store
-                    .alert_periodic(
-                        now.saturating_sub(super::delivery_rules::GATE_JOB_WINDOW_MS),
-                        self.settings.task_stalled_ms > 0,
-                    )
-                    .ok()
-            })
+            .then(|| store.alert_periodic(now, false).ok())
             .flatten();
-        if let Some([_, _, _, _, activity]) = &periodic {
-            self.task_activity(activity, now, &mut events);
-        } else if reading_due || task_stalled_due {
-            self.read_task_activity(store, now, &mut events, &mut lines);
-        }
         if reading_due {
             self.next_reading_ms = now.saturating_add(self.settings.check_ms);
             self.read_host(now, &mut events, &mut lines);
             self.read_integrator(store, now, &mut events, &mut lines);
             self.read_controllers(store, now, &mut events, &mut lines);
-            if let Some([sources, jobs, ..]) = &periodic {
+            if let Some([sources, ..]) = &periodic {
                 let watched = super::sources::host_sources(sources);
                 events.extend(self.source_events(&watched, crate::sources::source_readable, now));
-                self.gates(jobs, now, &mut events);
             } else {
                 self.read_sources(store, now, &mut events, &mut lines);
-                self.read_gates(store, now, &mut events, &mut lines);
             }
             self.read_defect_gates(store, now, &mut events, &mut lines);
             self.read_budgets(store, now, &mut events, &mut lines);
@@ -151,7 +136,7 @@ impl Monitor {
         self.poll_guardrails(now, &mut events, &mut lines);
         self.bounds(now, &mut events);
         self.flush(store, now, &events, &mut lines);
-        self.plan(now);
+        self.plan();
         Ok(lines)
     }
 
@@ -175,9 +160,8 @@ impl Monitor {
                     self.parked_record(event_id, task, record, out);
                 }
             }
-            "task.pr_opened" => self.pr_opened_record(event_id, record, out),
             "mission.added" | "mission.closed" | "mission.halted" | "mission.resumed"
-            | "mission.configured" => self.mission_record(event_id, at_ms, record, out),
+            | "mission.configured" => self.mission_record(event_id, record, out),
             "mission.paused" | "mission.unpaused" => {
                 self.pause_record(event_id, at_ms, record, out);
             }
@@ -265,7 +249,7 @@ impl Monitor {
                 ),
             ));
         }
-        self.task_stall_bounds(now, out);
+        self.clear_retired_task_stalls(now, out);
         for (matched, pending) in &self.admitted {
             let key = format!("admission_wait:{}", pending.event_id);
             if now < pending.at_ms.saturating_add(self.settings.admission_ms)
@@ -333,7 +317,7 @@ impl Monitor {
         self.read_server_errors(now, out, lines);
     }
 
-    pub(super) fn plan(&mut self, now: i64) {
+    pub(super) fn plan(&mut self) {
         let mut next = i64::MAX;
         for (id, task) in &self.tasks {
             if task.state.as_deref() == Some("assigned")
@@ -348,7 +332,6 @@ impl Monitor {
                         .saturating_add(self.settings.undelivered_ms),
                 );
             }
-            self.plan_stall_bounds(*id, task, self.missions.get(&task.mission), now, &mut next);
         }
         for (prefix, map, ms) in [
             ("admission_wait", &self.admitted, self.settings.admission_ms),
@@ -395,46 +378,9 @@ impl Monitor {
                 );
             }
         }
-        for due in [self.messages_due, self.delivered_silence_due_ms]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(due) = self.messages_due {
             next = next.min(due);
         }
         self.next_bound_ms = (next != i64::MAX).then_some(next);
-    }
-
-    fn plan_stall_bounds(
-        &self,
-        id: i64,
-        task: &super::state::Task,
-        mission: Option<&super::state::Mission>,
-        now: i64,
-        next: &mut i64,
-    ) {
-        if mission.is_some_and(|m| m.is_paused() || m.halted.is_some() || m.closed()) {
-            return;
-        }
-        if let Some(since) = task.revise_since_ms
-            && self.settings.revise_stall_ms > 0
-            && task.state.as_deref() == Some("revise")
-            && !self
-                .known
-                .contains_key(&format!("task_revise_stalled:{id}:{since}"))
-        {
-            *next = (*next).min(since.saturating_add(self.settings.revise_stall_ms));
-        }
-        if mission.is_none_or(super::state::Mission::has_gate)
-            && !self.has_open_pr(id)
-            && self.running_gate(id, now).is_none()
-            && let Some(since) = task.reported_since_ms
-            && self.settings.reported_stall_ms > 0
-            && task.state.as_deref() == Some("reported")
-            && !self
-                .known
-                .contains_key(&self.stall_key(id, since, "task_gate_wait_stalled"))
-        {
-            *next = (*next).min(since.saturating_add(self.settings.reported_stall_ms));
-        }
     }
 }

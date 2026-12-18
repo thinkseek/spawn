@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::state::{Event, Mission, MissionGate, MissionPause, MissionWorkSource, Monitor};
+use super::state::{Event, Mission, MissionPause, MissionWorkSource, Monitor};
 use super::util::idle_words;
 
 const MISSION_FIELDS: [&str; 5] = [
@@ -81,11 +81,6 @@ fn apply_mission(mission: &mut Mission, record: &Value) {
         }
         "mission.configured" => {
             mission.accept = record["accept"].as_str().map(str::to_string);
-            mission.gate = if record["gate"].as_str().is_some_and(|g| !g.is_empty()) {
-                MissionGate::Gated
-            } else {
-                MissionGate::ReviewOnly
-            };
             mission.work_source = if record["objectives"].is_object() {
                 MissionWorkSource::Backlog
             } else {
@@ -143,13 +138,7 @@ fn base_disagrees(record: &Value) -> bool {
 }
 
 impl Monitor {
-    pub(super) fn mission_record(
-        &mut self,
-        event_id: i64,
-        at_ms: i64,
-        record: &Value,
-        out: &mut Vec<Event>,
-    ) {
+    pub(super) fn mission_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
         let kind = record["type"].as_str().unwrap_or_default();
         let Some(id) = record["id"].as_i64() else {
             return;
@@ -200,7 +189,6 @@ impl Monitor {
                     &json!({"event_id": event_id, "record": "mission.resumed"}),
                     out,
                 );
-                self.reset_task_stall_clocks(id, at_ms);
             }
             _ => {}
         }
@@ -321,27 +309,9 @@ impl Monitor {
             self.clear_idle(id, event_id, "mission.paused", out);
             return;
         }
-        let was_paused = mission.is_paused();
         mission.pause = MissionPause::Running;
         if mission.idle.is_some() {
             mission.idle = Some((at_ms, event_id));
-        }
-        if was_paused {
-            self.reset_task_stall_clocks(id, at_ms);
-        }
-    }
-
-    fn reset_task_stall_clocks(&mut self, mission: i64, at_ms: i64) {
-        for task in self.tasks.values_mut().filter(|t| t.mission == mission) {
-            match task.state.as_deref() {
-                Some("reported") => {
-                    task.reported_since_ms = task.reported_since_ms.map(|prev| prev.max(at_ms));
-                }
-                Some("revise") => {
-                    task.revise_since_ms = task.revise_since_ms.map(|prev| prev.max(at_ms));
-                }
-                _ => {}
-            }
         }
     }
 
@@ -556,44 +526,5 @@ times in a row)",
                 ),
             ));
         }
-    }
-
-    pub(super) fn pr_opened_record(&mut self, event_id: i64, record: &Value, out: &mut Vec<Event>) {
-        let Some(id) = record["id"].as_i64() else {
-            return;
-        };
-        let url = record["url"].as_str().unwrap_or_default();
-        if self
-            .tasks
-            .get(&id)
-            .is_none_or(|t| matches!(t.state.as_deref(), None | Some("reported" | "landing")))
-        {
-            self.open_prs.insert(id, url.to_string());
-        }
-        self.clear_open(
-            "task_gate_wait_stalled",
-            &format!("task #{id}"),
-            &json!({"event_id": event_id, "record": "task.pr_opened", "url": url}),
-            out,
-        );
-    }
-
-    pub(super) fn clear_open_pr_for(&mut self, id: i64, kind: &str) {
-        if matches!(
-            kind,
-            "task.landed"
-                | "task.gated"
-                | "task.cancelled"
-                | "task.aborted"
-                | "task.over_budget"
-                | "task.reported"
-                | "task.restarted"
-        ) {
-            self.open_prs.remove(&id);
-        }
-    }
-
-    pub(super) fn has_open_pr(&self, id: i64) -> bool {
-        self.open_prs.contains_key(&id)
     }
 }

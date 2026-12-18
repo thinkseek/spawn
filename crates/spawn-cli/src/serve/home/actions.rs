@@ -12,7 +12,7 @@ use super::missions::{is_active_mission, mission_name};
 use super::{int, items, str_opt, str_or, text};
 
 pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
-pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 11] =
+pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 8] =
     crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS;
 pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
@@ -54,9 +54,6 @@ const NON_CRITICAL_KNOWN_ALERTS: &[&str] = &[
     "unverified_landings",
 ];
 const SUPERVISOR_NEVER_MASKED: &[&str] = &[
-    "task_stalled",
-    "task_revise_stalled",
-    "task_gate_wait_stalled",
     "task_undelivered",
     "remote_agent_dead_letter",
     "remote_agent_unreported",
@@ -341,32 +338,6 @@ fn alert_remote_job(alert: &Value) -> Option<&str> {
         })
 }
 
-fn remote_running(job: &Value, now: i64) -> bool {
-    if text(job, "state") != Some("leased")
-        || int(job, "lease_expires_ms").is_none_or(|expires| expires <= now)
-    {
-        return false;
-    }
-    match (int(job, "leased_at_ms"), int(job, "timeout_ms")) {
-        (Some(leased), Some(timeout)) => now < leased.saturating_add(timeout),
-        _ => true,
-    }
-}
-
-fn running_gate_tasks(sources: &Sources) -> BTreeSet<i64> {
-    let Some(board) = sources.board else {
-        return BTreeSet::new();
-    };
-    items(board, "missions")
-        .flat_map(|mission| items(mission, "tasks"))
-        .filter_map(|task| {
-            let id = int(task, "id")?;
-            let gate = task.get("remote")?.get("gate")?;
-            (gate.is_object() && remote_running(gate, sources.now)).then_some(id)
-        })
-        .collect()
-}
-
 fn job_stall(job: &Value, now: i64, gate: bool) -> Option<String> {
     let (dead, leased, pending, queued) = if gate {
         (
@@ -405,35 +376,6 @@ fn stall_since(job: &Value) -> Option<i64> {
 
 fn board_mission(board: Option<&Value>, mission_id: i64) -> Option<&Value> {
     items(board?, "missions").find(|mission| int(mission, "id") == Some(mission_id))
-}
-
-fn board_task_mission(board: Option<&Value>, task_id: i64) -> Option<i64> {
-    items(board?, "missions").find_map(|mission| {
-        items(mission, "tasks")
-            .any(|task| int(task, "id") == Some(task_id))
-            .then(|| int(mission, "id"))
-            .flatten()
-    })
-}
-
-fn waiting_missions(board: Option<&Value>) -> BTreeSet<i64> {
-    let Some(board) = board else {
-        return BTreeSet::new();
-    };
-    items(board, "missions")
-        .filter(|m| {
-            is_active_mission(m)
-                && (text(m, "halted").is_some() || int(&m["paused"], "event_id").is_some())
-        })
-        .filter_map(|m| int(m, "id"))
-        .collect()
-}
-
-fn controller_behind_missions(sources: &Sources) -> BTreeSet<i64> {
-    live_alerts_on(sources.alerts, sources.rows, sources.board)
-        .filter(|alert| text(alert, "kind") == Some("controller_behind"))
-        .filter_map(|alert| alert_mission_id(alert, text(alert, "subject").unwrap_or_default()))
-        .collect()
 }
 
 fn alert_mission_id(alert: &Value, subject: &str) -> Option<i64> {
@@ -907,9 +849,6 @@ fn alerts(
     halted_missions: &BTreeSet<String>,
     recovery_covered_tasks: &BTreeSet<i64>,
 ) -> Vec<HomeActionItem> {
-    let waiting = waiting_missions(sources.board);
-    let behind = controller_behind_missions(sources);
-    let gated_now = running_gate_tasks(sources);
     live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter_map(|alert| {
             let kind = text(alert, "kind")?;
@@ -926,17 +865,6 @@ fn alerts(
                     .is_some_and(|t| recovery_covered_tasks.contains(&t))
             {
                 return None;
-            }
-            if matches!(kind, "task_revise_stalled" | "task_gate_wait_stalled") {
-                let task = alert_task_id(alert, subject);
-                let mission = task.and_then(|t| board_task_mission(sources.board, t));
-                if mission.is_some_and(|m| waiting.contains(&m))
-                    || (kind == "task_gate_wait_stalled"
-                        && (mission.is_some_and(|m| behind.contains(&m))
-                            || task.is_some_and(|t| gated_now.contains(&t))))
-                {
-                    return None;
-                }
             }
             let evidence = &alert["evidence"];
             let command = str_opt(
