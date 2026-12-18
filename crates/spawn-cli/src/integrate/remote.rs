@@ -5228,8 +5228,14 @@ pub(crate) fn parse_graft_url(url: &str, url_env: &str) -> Result<GraftEndpoint,
     {
         return Err(format!("{url_env}: invalid https host in {trimmed:?}"));
     }
-    if !path.is_empty() && path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-        return Err(format!("{url_env}: invalid https path prefix in {trimmed:?}"));
+    if !path.is_empty()
+        && path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "{url_env}: invalid https path prefix in {trimmed:?}"
+        ));
     }
     Ok(GraftEndpoint::Https(trimmed.to_string()))
 }
