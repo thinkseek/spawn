@@ -69,6 +69,7 @@ const readDisk = S.obj({ available_bytes: "n", total_bytes: "n", low: "b", label
 
 const REASON_KINDS = [
   "outage_alert",
+  "ops_alert",
   "node_offline",
   "mission_halted",
   "supervisor_down",
@@ -86,6 +87,7 @@ function readReason(v: unknown, p: string) {
   const r = R(v, p);
   const kind = r.oneOf("kind", REASON_KINDS);
   switch (kind) {
+    case "ops_alert":
     case "outage_alert":
       return { kind, alerts: r.arr("alerts", readAlertRef) };
     case "node_offline":
@@ -617,18 +619,26 @@ const names = (list: readonly string[], locale: Locale, shown = 3): string => {
 const nodeHref = (nodes: readonly string[]) =>
   nodes[0] ? `#/hardware?node=${encodeURIComponent(nodes[0])}` : "#/hardware";
 
+function diagnosticHref(kind: string): string {
+  if (["credential_health", "model_auth"].includes(kind)) return "#/settings/subscriptions";
+  if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
+    return "#/missions";
+  if (["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale",
+       "backup_budget", "drill_failed", "database_size"].includes(kind)) return "#/hardware";
+  return "#/fleet";
+}
+
 export function reasonWords(
   reason: HealthReason,
   locale: Locale,
 ): { text: string; href: string | null } {
   const t = (zh: string, en: string) => tr(locale, zh, en);
   switch (reason.kind) {
+    case "ops_alert":
     case "outage_alert": {
-      const list = reason.alerts.map((a) => alertTitle({ kind: a.kind, subject: a.subject }, null, locale));
-      return {
-        text: t(`基础设施告警：${names(list, "zh", 2)}`, `Outage: ${names(list, "en", 2)}`),
-        href: "#/inbox",
-      };
+      const title = reason.kind === "outage_alert" ? t("基础设施告警", "Outage") : t("运维告警", "Operations");
+      const list = reason.alerts.map((a) => alertTitle(a, null, locale));
+      return { text: `${title} · ${names(list, locale, 2)}`, href: diagnosticHref(reason.alerts[0]?.kind ?? "") };
     }
     case "node_offline":
       return {
@@ -1000,16 +1010,8 @@ export function actionDestination(item: HomeActionItem): ActionDestination | nul
       return hashDest("#/missions", "查看任务线", "Open missions");
     case "task_stall":
       return taskDest(s.task);
-    case "alert": {
-      const ref = taskOrMissionDest(`${s.subject} ${s.alert_key}`);
-      if (ref) return ref;
-      if (s.subject.startsWith("session_")) return agentDest(s.subject);
-      if (/^(node|disk|memory|load|tmpfs)_/.test(s.alert_kind))
-        return hashDest("#/hardware", "查看硬件", "Open hardware");
-      if (s.alert_kind === "drill_failed" || s.alert_kind.startsWith("backup_"))
-        return hashDest("#/scorecard", "查看健康详情", "Open scorecard");
+    case "alert":
       return item.session_id ? agentDest(item.session_id) : null;
-    }
     case "escalation":
       return taskOrMissionDest(s.line) ?? (item.session_id ? agentDest(item.session_id) : null);
     case "task_recovery":

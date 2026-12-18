@@ -2,7 +2,8 @@ import { MessageSquareText, PauseCircle, Play, RefreshCw } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { appStore } from "../../appStore";
-import { postPause, postResume } from "../../api";
+import { postMaster, postPause, postResume } from "../../api";
+import { masterBody, masterVerdict } from "../../master";
 import { newKey } from "../../input";
 import { openMasterWithContext } from "../../masterContext";
 import type { Mission } from "../../missions";
@@ -25,9 +26,11 @@ type OpState = { state: "idle" | "sending" | "done" } | { state: "refused"; why:
 function MissionOpButton(p: {
   run: (key: string) => Promise<{ status: number | null; body: unknown }>;
   title: string;
+  variant?: "primary" | "ghost";
   icon: ReactNode;
   labels: { idle: string; sending: string; done: string };
   onDone?: () => void;
+  onBusy?: (busy: boolean) => void;
 }) {
   const { t } = useLocale();
   const [key] = useState(() => newKey());
@@ -35,6 +38,7 @@ function MissionOpButton(p: {
   const unreachable = t("无法连接服务端", "Server not reachable");
   const send = () => {
     setOp({ state: "sending" });
+    p.onBusy?.(true);
     void p.run(key).then(
       ({ status, body }) => {
         if (status === 202) {
@@ -49,7 +53,7 @@ function MissionOpButton(p: {
         });
       },
       () => setOp({ state: "refused", why: unreachable }),
-    );
+    ).finally(() => p.onBusy?.(false));
   };
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -59,7 +63,7 @@ function MissionOpButton(p: {
         </span>
       )}
       <Button
-        variant="secondary"
+        variant={p.variant ?? "secondary"}
         size="sm"
         onClick={send}
         disabled={op.state === "sending" || op.state === "done"}
@@ -73,10 +77,17 @@ function MissionOpButton(p: {
   );
 }
 
-export function ResumeButton({ resume }: { resume: { mission: number; halt: number } }) {
+export function ResumeButton({ resume, onDone, onBusy }: {
+  resume: { mission: number; halt: number };
+  onDone?: () => void;
+  onBusy?: (busy: boolean) => void;
+}) {
   const { t } = useLocale();
   return (
     <MissionOpButton
+      variant="primary"
+      onDone={onDone}
+      onBusy={onBusy}
       run={(key) => postResume(resume.mission, { halt: resume.halt, key })}
       title={t(`恢复任务 #${resume.mission}`, `Resume mission #${resume.mission}`)}
       icon={<Play size={12} aria-hidden="true" />}
@@ -86,6 +97,48 @@ export function ResumeButton({ resume }: { resume: { mission: number; halt: numb
         done: t("已恢复", "Resumed"),
       }}
     />
+  );
+}
+
+export function MissionDecisions({ resume, refresh }: {
+  resume: { mission: number; halt: number };
+  refresh: () => void;
+}) {
+  const { t } = useLocale();
+  const [busy, setBusy] = useState(false);
+  const [resolved, setResolved] = useState(false);
+  const { mission, halt } = resume;
+  const done = () => {
+    setResolved(true);
+    refresh();
+    refreshMissions();
+  };
+  const pause = t("暂停并搁置", "Pause and defer");
+  const ask = t("交主控排查", "Ask supervisor");
+  return (
+    <fieldset disabled={busy || resolved} className="flex min-w-0 flex-wrap items-center gap-2">
+      <ResumeButton resume={resume} onBusy={setBusy} onDone={done} />
+      <MissionOpButton
+        title={pause} icon={<PauseCircle size={13} />}
+        labels={{ idle: pause, sending: t("暂停中…", "Pausing…"), done: t("已暂停", "Paused") }}
+        run={(key) => postPause(mission, key, "Paused from Inbox")}
+        onBusy={setBusy} onDone={done}
+      />
+      <MissionOpButton
+        variant="ghost" title={ask} icon={<MessageSquareText size={13} />}
+        labels={{ idle: ask, sending: t("发送中…", "Sending…"), done: t("已交主控排查", "Sent to supervisor") }}
+        onBusy={setBusy}
+        run={async (key) => {
+          const message = t(
+            `请排查项目 #${mission} 的阻断事件 #${halt}，说明原因并建议下一步，先不要恢复运行。`,
+            `Diagnose halt #${halt} on mission #${mission} and propose next steps. Leave it halted for review.`,
+          );
+          const reply = await postMaster(masterBody(message, "auto", key, { kind: "mission", id: mission }));
+          const result = masterVerdict(reply.status, reply.body);
+          return result.state === "sent" ? reply : { status: null, body: { error: result.error } };
+        }}
+      />
+    </fieldset>
   );
 }
 

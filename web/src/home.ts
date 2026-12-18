@@ -175,6 +175,8 @@ export function haltWords(
 }
 
 const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
+  credential_health: ["Credential health check failed", "凭据健康异常"],
+  archive_failed: ["Transcript archive failed", "会话归档失败"],
   agent_stuck: ["An agent looks stuck", "Agent 疑似卡住"],
   judge_down: ["The model judge answers no call", "模型评审无响应"],
   load_high: ["This host is overloaded", "本机负载过高"],

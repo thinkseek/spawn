@@ -29,39 +29,11 @@ const NOISY_ALERTS: &[&str] = &[
     "source_away",
     "guardrail_out_of_range",
 ];
-const NON_CRITICAL_KNOWN_ALERTS: &[&str] = &[
-    "archive_failed",
-    "backup_budget",
-    "command_failed",
-    "core_lines_stale",
-    "cost_budget",
-    "database_size",
-    "disk_low",
-    "feature_map_sync_stuck",
-    "frontier_planner_stuck",
-    "gate_base_disagrees",
-    "memory_low",
-    "mission_state",
-    "model_auth",
-    "postgres_crash",
-    "remote_agent_dead_letter",
-    "remote_agent_unreported",
-    "remote_queue_admission_blocked",
-    "rewrite_refused",
-    "scenario_red",
-    "task_state",
-    "tmpfs_high",
-    "unverified_landings",
-];
 const SUPERVISOR_NEVER_MASKED: &[&str] = &[
     "task_undelivered",
     "remote_agent_dead_letter",
     "remote_agent_unreported",
 ];
-
-fn is_task_stall_alert(kind: &str) -> bool {
-    SUPERVISOR_NEVER_MASKED.contains(&kind) || kind == "remote_queue_admission_blocked"
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,10 +147,17 @@ pub(in crate::serve) struct HomeActionItem {
     pub(in crate::serve) attention: AttentionBucket,
 }
 
+fn is_executable_decision(capability: &ActionCapability) -> bool {
+    match capability {
+        ActionCapability::Choices { options, .. } => options.len() >= 2,
+        ActionCapability::InlineText { .. } | ActionCapability::ResumeMission { .. } => true,
+        ActionCapability::ReadOnly { .. } | ActionCapability::InfoOnly {} => false,
+    }
+}
+
 impl HomeActionItem {
     fn active(
         key: String,
-        tone: ActionTone,
         since_ms: Option<i64>,
         session_id: Option<String>,
         agent_id: Option<String>,
@@ -187,7 +166,11 @@ impl HomeActionItem {
     ) -> Self {
         Self {
             key,
-            tone,
+            tone: if is_executable_decision(&capability) {
+                ActionTone::Act
+            } else {
+                ActionTone::Know
+            },
             since_ms,
             session_id,
             agent_id,
@@ -298,14 +281,12 @@ fn task_stall_is_settled(sources: &Sources, tag: &str, escalation_session: Optio
         })
 }
 
-fn escalation_is_duplicate(
-    escalation: &Value,
-    sources: &Sources,
-    halted_mission_ids: &BTreeSet<i64>,
-) -> bool {
+fn escalation_is_duplicate(escalation: &Value, sources: &Sources) -> bool {
     let tag = text(escalation, "tag").unwrap_or_default();
     tag.split_whitespace().any(|p| p.starts_with("op-alert-"))
-        || stall_prefix_id(tag, "stall-mission-").is_some_and(|id| halted_mission_ids.contains(&id))
+        || stall_prefix_id(tag, "stall-mission-")
+            .and_then(|id| board_mission(sources.board, id))
+            .is_some()
         || task_stall_is_settled(sources, tag, text(escalation, "session_id"))
 }
 
@@ -419,10 +400,11 @@ fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
         return true;
     }
     if kind == Some("mission_halted")
-        && let Some(mission) =
-            alert_mission_id(alert, subject).and_then(|id| board_mission(board, id))
-        && (!is_active_mission(mission) || text(mission, "halted").is_none())
+        && alert_mission_id(alert, subject)
+            .and_then(|id| board_mission(board, id))
+            .is_some()
     {
+        // The board owns the halt (including a subsequent pause or close).
         return true;
     }
     if kind == Some("source_main_red")
@@ -479,14 +461,7 @@ fn stale(alert: &Value, rows: &[Value]) -> bool {
         && row["judgement"]["stuck"].is_null()
 }
 
-pub(in crate::serve) fn live_alerts<'a>(
-    alerts: Option<&'a Value>,
-    rows: &'a [Value],
-) -> impl Iterator<Item = &'a Value> {
-    live_alerts_on(alerts, rows, None)
-}
-
-fn live_alerts_on<'a>(
+pub(super) fn live_alerts_on<'a>(
     alerts: Option<&'a Value>,
     rows: &'a [Value],
     board: Option<&'a Value>,
@@ -498,15 +473,15 @@ fn live_alerts_on<'a>(
         .filter(move |alert| text(alert, "state") == Some("open") && !moot(alert, rows, board))
 }
 
-fn session_capability(session: Option<&str>, command: Option<String>) -> ActionCapability {
-    match (session, command) {
-        (Some(session), command) => ActionCapability::InlineText {
-            session_id: session.to_string(),
-            command,
-        },
-        (None, Some(command)) => ActionCapability::ReadOnly { command },
-        (None, None) => ActionCapability::InfoOnly {},
+fn inline_text(session: &str) -> ActionCapability {
+    ActionCapability::InlineText {
+        session_id: session.to_string(),
+        command: None,
     }
+}
+
+fn live_row<'a>(rows: &'a [Value], session: &str) -> Option<&'a Value> {
+    row_of(rows, session).filter(|r| r["live"] == true)
 }
 
 fn question(sources: &Sources) -> Option<HomeActionItem> {
@@ -517,25 +492,24 @@ fn question(sources: &Sources) -> Option<HomeActionItem> {
     }
     let session = text(supervisor, "session_id")?;
     let execution = text(supervisor, "execution_id")?;
-    let watched = row_of(sources.rows, session)
+    let watched = live_row(sources.rows, session)
         .is_some_and(|row| row["watched"] == true && text(row, "execution_id") == Some(execution));
     if !watched {
         return None;
     }
     Some(HomeActionItem::active(
         "question".to_string(),
-        ActionTone::Act,
         int(question, "asked_at_ms"),
         Some(session.to_string()),
         str_opt(supervisor, "agent_id"),
         ActionSubject::SupervisorQuestion {
             text: question_words(question),
         },
-        session_capability(Some(session), None),
+        inline_text(session),
     ))
 }
 
-fn pending_escalation_tone(why: &str) -> ActionTone {
+fn supervisor_internal(why: &str) -> bool {
     use crate::dispatch::{Why, heading};
     const SUPERVISOR_INTERNAL_WHYS: &[Why] = &[
         Why::Human,
@@ -560,17 +534,12 @@ fn pending_escalation_tone(why: &str) -> ActionTone {
         Why::OperationalAlert,
     ];
     let normalized = why.trim();
-    if SUPERVISOR_INTERNAL_WHYS
+    SUPERVISOR_INTERNAL_WHYS
         .iter()
         .any(|w| heading(*w).eq_ignore_ascii_case(normalized))
-    {
-        ActionTone::Know
-    } else {
-        ActionTone::Act
-    }
 }
 
-fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<HomeActionItem> {
+fn escalations(sources: &Sources) -> Vec<HomeActionItem> {
     let Some(attention) = sources.attention else {
         return Vec::new();
     };
@@ -578,27 +547,24 @@ fn escalations(sources: &Sources, halted_mission_ids: &BTreeSet<i64>) -> Vec<Hom
         .into_iter()
         .flat_map(|(field, is_pending)| {
             items(attention, field)
-                .filter(|esc| !escalation_is_duplicate(esc, sources, halted_mission_ids))
+                .filter(|esc| !escalation_is_duplicate(esc, sources))
                 .map(move |esc| {
                     let why = str_or(esc, "why");
-                    let tone = if is_pending {
-                        pending_escalation_tone(&why)
-                    } else {
-                        ActionTone::Know
-                    };
                     let session_id = text(esc, "session_id").unwrap_or_default();
                     let agent = text(esc, "agent_id");
-                    let session = agent.map(|_| session_id);
-                    let cap = match tone {
-                        ActionTone::Act => session_capability(session, None),
-                        ActionTone::Know => ActionCapability::InfoOnly {},
-                    };
+                    let session = agent.and(text(esc, "session_id"));
+                    let cap = session
+                        .filter(|id| {
+                            is_pending
+                                && !supervisor_internal(&why)
+                                && live_row(sources.rows, id).is_some()
+                        })
+                        .map_or(ActionCapability::InfoOnly {}, inline_text);
                     HomeActionItem::active(
                         format!(
                             "attention:{}:{session_id}",
                             text(esc, "tag").unwrap_or_default()
                         ),
-                        tone,
                         int(esc, "since_ms").or_else(|| int(esc, "told_at_ms")),
                         session.map(str::to_string),
                         agent.map(str::to_string),
@@ -619,14 +585,13 @@ fn halted(sources: &Sources) -> Vec<HomeActionItem> {
         return Vec::new();
     };
     items(board, "missions")
-        .filter(|mission| is_active_mission(mission))
+        .filter(|mission| super::can_decide_halt(mission))
         .filter_map(|mission| {
             let reason = text(mission, "halted")?;
             let id = int(mission, "id")?;
             let halt = &mission["halt"];
             Some(HomeActionItem::active(
                 format!("halted:{id}"),
-                ActionTone::Act,
                 int(halt, "at_ms").or_else(|| int(mission, "updated_at_ms")),
                 None,
                 None,
@@ -668,7 +633,6 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
             let src = text(hold, "source")?;
             Some(HomeActionItem::active(
                 format!("hold:{}", hold["hold"]),
-                ActionTone::Act,
                 int(hold, "held_at_ms"),
                 None,
                 None,
@@ -770,20 +734,18 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
                 .billing_reconciliation
                 .as_ref()
                 .map(|b| b.total_usd.clone());
-            let (tone, phase_kind, reason, next_retry_at_ms, command) = match &view.phase {
+            let (phase_kind, reason, next_retry_at_ms, command) = match &view.phase {
                 RecoveryPhase::ScheduledRetry {
                     next_retry_at_ms,
                     reason,
                     ..
                 } => (
-                    ActionTone::Know,
                     "scheduled_retry",
                     reason.clone(),
                     Some(*next_retry_at_ms),
                     None,
                 ),
                 RecoveryPhase::Escalated { reason, .. } => (
-                    ActionTone::Act,
                     "escalated",
                     reason.clone(),
                     None,
@@ -791,15 +753,10 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
                         "spawn task restart --id {task_id} --reason 'escalated recovery'"
                     )),
                 ),
-                RecoveryPhase::ReauthRequired { reason, .. } => (
-                    ActionTone::Act,
-                    "reauth_required",
-                    reason.clone(),
-                    None,
-                    None,
-                ),
+                RecoveryPhase::ReauthRequired { reason, .. } => {
+                    ("reauth_required", reason.clone(), None, None)
+                }
                 RecoveryPhase::NeedsVerification { reason, .. } => (
-                    ActionTone::Act,
                     "needs_verification",
                     reason.clone(),
                     None,
@@ -808,7 +765,6 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
                     )),
                 ),
                 RecoveryPhase::Clear {} if view.billing_reconciliation.is_some() => (
-                    ActionTone::Know,
                     "reconcile_billing",
                     view.billing_reconciliation
                         .as_ref()
@@ -821,7 +777,6 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
             covered_tasks.insert(task_id);
             out.push(HomeActionItem::active(
                 format!("task_recovery:{task_id}:{phase_kind}"),
-                tone,
                 view.updated_at_ms.or_else(|| int(task, "updated_at_ms")),
                 None,
                 str_opt(task, "agent_id"),
@@ -844,88 +799,51 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
     (out, covered_tasks)
 }
 
-fn alerts(
-    sources: &Sources,
-    halted_missions: &BTreeSet<String>,
-    recovery_covered_tasks: &BTreeSet<i64>,
-) -> Vec<HomeActionItem> {
-    live_alerts_on(sources.alerts, sources.rows, sources.board)
-        .filter_map(|alert| {
-            let kind = text(alert, "kind")?;
-            let subject = text(alert, "subject").unwrap_or_default();
-            if NOISY_ALERTS.contains(&kind)
-                || stale(alert, sources.rows)
-                || (kind == "mission_halted" && halted_missions.contains(subject))
-                || supervisor_handling_alert(alert, sources)
-            {
-                return None;
-            }
-            if matches!(kind, "remote_agent_dead_letter" | "model_auth")
-                && alert_task_id(alert, subject)
-                    .is_some_and(|t| recovery_covered_tasks.contains(&t))
-            {
-                return None;
-            }
-            let evidence = &alert["evidence"];
-            let command = str_opt(
-                evidence,
-                if kind == "owner_request_waiting" {
-                    "withdraw"
-                } else {
-                    "command"
-                },
-            );
-            if command.is_none() && NON_CRITICAL_KNOWN_ALERTS.contains(&kind) {
-                return None;
-            }
-            let subject_row = row_of(sources.rows, subject).filter(|row| row["live"] == true);
-            let task = alert_task_id(alert, subject).and_then(|id| board_task(sources.board, id));
-            let task_row = task
-                .and_then(|t| text(t, "session_id"))
-                .and_then(|s| row_of(sources.rows, s))
-                .filter(|row| row["live"] == true);
-            let nav_row = subject_row.or(task_row);
-            let nav_agent = nav_row
-                .and_then(|r| text(r, "agent_id"))
-                .or_else(|| task_row.and(task).and_then(|t| text(t, "agent_id")))
-                .map(str::to_string);
-            Some(HomeActionItem::active(
-                format!("alert:{}", text(alert, "key").unwrap_or_default()),
-                ActionTone::Act,
-                int(alert, "fired_at_ms"),
-                nav_row.and_then(|r| str_opt(r, "session_id")),
-                nav_agent,
-                ActionSubject::Alert {
-                    alert_key: str_or(alert, "key"),
-                    alert_kind: kind.to_string(),
-                    subject: subject.to_string(),
-                    text: str_or(alert, "text"),
-                    verdict: crate::serve::trimmed(&alert["verdict"]).map(str::to_string),
-                },
-                session_capability(subject_row.map(|_| subject), command),
-            ))
-        })
-        .collect()
+pub(super) fn owner_alerts<'a>(
+    sources: &'a Sources,
+) -> impl Iterator<Item = (&'a Value, Option<&'a Value>)> {
+    live_alerts_on(sources.alerts, sources.rows, sources.board).filter_map(|alert| {
+        let kind = text(alert, "kind")?;
+        if NOISY_ALERTS.contains(&kind)
+            || stale(alert, sources.rows)
+            || supervisor_handling_alert(alert, sources)
+        {
+            return None;
+        }
+        let row = text(alert, "subject").and_then(|id| live_row(sources.rows, id));
+        Some((alert, row))
+    })
 }
 
-fn stall_item_task(item: &HomeActionItem) -> Option<i64> {
-    match &item.subject {
-        ActionSubject::Alert {
-            alert_kind,
-            subject,
-            ..
-        } if is_task_stall_alert(alert_kind) => parse_hash_id(subject, "task #"),
-        ActionSubject::TaskStall { task, .. } => Some(*task),
-        _ => None,
-    }
-}
-
-fn dedupe_task_stalls(items: Vec<HomeActionItem>) -> Vec<HomeActionItem> {
-    let mut seen = BTreeSet::new();
-    items
-        .into_iter()
-        .filter(|item| stall_item_task(item).is_none_or(|task| seen.insert(task)))
-        .collect()
+fn alerts<'a>(
+    sources: &'a Sources,
+    covered: &'a mut BTreeSet<i64>,
+) -> impl Iterator<Item = HomeActionItem> + 'a {
+    owner_alerts(sources).filter_map(|(alert, row)| {
+        let row = row?;
+        let subject = text(row, "session_id")?;
+        let kind = text(alert, "kind")?;
+        if (SUPERVISOR_NEVER_MASKED.contains(&kind) || kind == "remote_queue_admission_blocked")
+            && let Some(task) = alert_task_id(alert, subject)
+            && !covered.insert(task)
+        {
+            return None;
+        }
+        Some(HomeActionItem::active(
+            format!("alert:{}", str_or(alert, "key")),
+            int(alert, "fired_at_ms"),
+            Some(subject.to_string()),
+            str_opt(row, "agent_id"),
+            ActionSubject::Alert {
+                alert_key: str_or(alert, "key"),
+                alert_kind: kind.to_string(),
+                subject: subject.to_string(),
+                text: str_or(alert, "text"),
+                verdict: crate::serve::trimmed(&alert["verdict"]).map(str::to_string),
+            },
+            inline_text(subject),
+        ))
+    })
 }
 
 fn stalled_tasks(sources: &Sources, covered: &BTreeSet<i64>) -> Vec<HomeActionItem> {
@@ -960,7 +878,6 @@ fn stalled_tasks(sources: &Sources, covered: &BTreeSet<i64>) -> Vec<HomeActionIt
             };
             stalls.push(HomeActionItem::active(
                 format!("task_stall:{id}"),
-                ActionTone::Act,
                 stall_since(job),
                 None,
                 str_opt(task, "agent_id"),
@@ -1027,7 +944,7 @@ fn approval(item: &Value) -> Option<HomeActionItem> {
                 text: str_opt(&item["ask"], "text"),
                 label,
             },
-            session_capability(Some(session), None),
+            inline_text(session),
         ),
         (_, Some(session)) => (
             ActionSubject::Prompt {
@@ -1036,17 +953,23 @@ fn approval(item: &Value) -> Option<HomeActionItem> {
                 summary,
                 excerpt: str_or(item, "excerpt"),
             },
-            ActionCapability::Choices {
-                approval_id: id.to_string(),
-                session_id: session.to_string(),
-                options: options(item),
+            {
+                let options = options(item);
+                if options.len() < 2 {
+                    inline_text(session)
+                } else {
+                    ActionCapability::Choices {
+                        approval_id: id.to_string(),
+                        session_id: session.to_string(),
+                        options,
+                    }
+                }
             },
         ),
         _ => return None,
     };
     Some(HomeActionItem::active(
         format!("approval:{id}"),
-        ActionTone::Act,
         int(item, "detected_at_ms"),
         session.map(str::to_string),
         str_opt(item, "agent_id"),
@@ -1055,18 +978,10 @@ fn approval(item: &Value) -> Option<HomeActionItem> {
     ))
 }
 
-fn resumes(item: &HomeActionItem) -> Option<i64> {
-    match (&item.subject, &item.capability) {
-        (ActionSubject::MissionHalted { mission_id, .. }, _) => Some(*mission_id),
-        (_, ActionCapability::ResumeMission { mission, .. }) => Some(*mission),
-        _ => None,
-    }
-}
-
 fn merge(needs: Vec<HomeActionItem>, approvals: Vec<HomeActionItem>) -> Vec<HomeActionItem> {
-    let halted: BTreeSet<i64> = needs.iter().filter_map(resumes).collect();
     let need_sessions: BTreeSet<String> = needs
         .iter()
+        .filter(|need| need.tone == ActionTone::Act)
         .filter_map(|need| need.session_id.clone())
         .collect();
     let prompts: BTreeSet<String> = approvals
@@ -1075,44 +990,34 @@ fn merge(needs: Vec<HomeActionItem>, approvals: Vec<HomeActionItem>) -> Vec<Home
         .filter_map(|item| item.session_id.clone())
         .collect();
     let approvals = approvals.into_iter().filter(|item| match &item.capability {
-        ActionCapability::ResumeMission { mission, .. } => !halted.contains(mission),
         ActionCapability::InlineText { session_id, .. } => !need_sessions.contains(session_id),
         _ => true,
     });
     let needs = needs.into_iter().filter(|need| {
-        resumes(need).is_some()
-            || need
-                .session_id
-                .as_ref()
-                .is_none_or(|session| !prompts.contains(session))
+        need.session_id
+            .as_ref()
+            .is_none_or(|session| !prompts.contains(session))
     });
     approvals.chain(needs).collect()
 }
 
 pub(in crate::serve) fn action_required(sources: &Sources) -> ActionRequiredSummary {
     let mut needs: Vec<HomeActionItem> = question(sources).into_iter().collect();
-    let halted_items = halted(sources);
-    let halted_ids: BTreeSet<i64> = halted_items.iter().filter_map(resumes).collect();
-    needs.extend(escalations(sources, &halted_ids));
-    let halted_subjects: BTreeSet<String> = halted_ids
-        .iter()
-        .map(|id| format!("mission #{id}"))
-        .collect();
-    needs.extend(halted_items);
+    needs.extend(escalations(sources));
+    needs.extend(halted(sources));
     needs.extend(holds(sources));
-    let (recovery_items, recovery_covered_tasks) = task_recoveries(sources);
+    let (recovery_items, mut covered) = task_recoveries(sources);
     needs.extend(recovery_items);
-    let stall_alerts =
-        dedupe_task_stalls(alerts(sources, &halted_subjects, &recovery_covered_tasks));
-    let mut covered: BTreeSet<i64> = stall_alerts.iter().filter_map(stall_item_task).collect();
-    covered.extend(&recovery_covered_tasks);
-    needs.extend(stall_alerts);
+    needs.extend(alerts(sources, &mut covered));
     needs.extend(stalled_tasks(sources, &covered));
     let approvals: Vec<HomeActionItem> = sources
         .approvals
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        // Home and approvals share the same board. Only use the approvals
+        // fallback if Home failed to load the board and approvals retried it.
+        .filter(|item| sources.board.is_none() || item["kind"] != "mission_halted")
         .filter_map(approval)
         .collect();
     let mut items = merge(needs, approvals);

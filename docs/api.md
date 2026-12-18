@@ -72,7 +72,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/features/coverage` | The feature registry's file coverage (`docs/feature-map/registry.json`): wild files, stale references, features; `?mission=<id>` for that mission's project | `spawn features scan --json` | web (Coverage) |
 | GET | `/api/features/coverage/projects` | Every project the Coverage page can read, over all open objective missions | – | web (Coverage) |
 | GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry, and a device's (`sd1.`) 5 minutes after it opens, measured on the monotonic clock, so setting the system's time does not lengthen it (the page reconnects from its cursor and is verified again, against the store itself and never the verification cache, so a revoked device receives nothing past that); the deadline is the connection's, held by the listener itself: a stream with nothing still on its way to its page at the deadline ends in order (the chunked end, then the close), and one whose page had not been handed everything by then (it had stopped reading: a frame still waits for it at the listener, or a write still waits to send one) is reset there and then, with no end in order, so no such frame reaches the page afterwards, whenever it reads again ([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)); on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
-| GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and halted missions; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | `/api/home` folds it into `action_required` |
+| GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and unpaused open/active halted missions with a halt event; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | `/api/home` folds it into `action_required` |
 | GET | `/api/context/digest` | The fleet in one small answer: states, nodes with power and the low-battery soft drain, open missions with their last gate failure, pending approvals, the supervisor's notes for the owner, and a Markdown `digest_text` under 4000 bytes ([`serve/digest.rs`](../crates/spawn-cli/src/serve/digest.rs)) | – | web (Home, `digest.ts`: the digest line and drawer) |
 | GET | `/api/prov/who` | Who made a file as the last recorded first-parent commit of `main` that touched it left it: that `land` or `import` Change, its entry, the `edit` revision the content came from (`origin`) and the path's history, oldest first; `?path=` (required), `?source=` (the domain `git:<source>`; every domain when empty); a `line` is 400 (a line's blame needs the repository) ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./feature-map.md#universal-file-provenance)) | `spawn prov who <path>[:<line>] --source <source>` (file-level from git's `main`, and a line's blame) | no web page yet |
 | GET | `/api/prov/change/<id>` | Every revision of a Change (`<id>` its `change_id`), every Change of a task (digits) or the Change recorded for a commit (40 hex characters, read through the commit map both ways), each with its entries and edges; `{changes: []}` when none is recorded | `spawn prov show <id>`: the same JSON | no web page yet |
@@ -135,7 +135,7 @@ writes nothing, so the page knows before it offers the box.
 | POST | `/api/missions/<id>/pause` | Holds the mission open, `{"reason"}` (empty body: no reason), through `spawn_human_pause`; same mission and `Idempotency-Key` replay the original event (changed reason returns 409); 202 with the `mission.paused` record, 409 when closed or already paused | `spawn mission pause --id N --reason ...` | web (Missions) |
 | POST | `/api/master/message` | A person's message to the supervisor, `{"text", "mode", "key", "context"}` (`mode` auto, steer, queue or restart; auto by default; `context` an optional page anchor — a feature, mission, friction bucket or alert — prepended as one `[context: ...]` line), through `spawn_human_master_message`: a stopped or stopping supervisor is woken first, the message typed when its turn ends; 202 with the command ids; the same request again answers the first call's ids, another under the key is 409 | `spawn submit --principal human --session session_supervisor --action '{"type":"input",...}'` (no wake, no mode) | web (Home, `master.ts`: Master Control, with the offline outbox `outbox.ts`) |
 | POST | `/api/approvals/<session_id>/act` | Answers one prompt of `/api/approvals`, `{"action", "approval_id", "choice_id", "keys", "text", "key"}`: `allow`, `allow_always` and `deny` need the item's `approval_id` (400 without) and press its keys only while the pane still shows that prompt (409 otherwise); `choice_id`, the option's `id`, presses that option, which must be of the action (409 otherwise), and without it an action several options share is 409 (ambiguous); `keys` presses named keys, with an `approval_id` only while that prompt shows (409 otherwise) and with a `choice_id` that option's keys; `text` types a text; 202 with the command ids | `spawn submit --principal human --action '{"type":"key",...}'`, one per key | web (Home, `approvals.ts`: the approvals queue's buttons) |
-| POST | `/api/attention/triage` | The owner's triage of Home's attention items (#620), `{"set": [{"target", "to"}]}`: `target` an `action_required` item's `key`, `to` one of `{"kind": "active"}` (wake), `{"kind": "settled"}` or `{"kind": "snoozed", "for_ms"}` (1 ms to 30 days on the server's clock); 1 to 200 distinct targets applied in one transaction (`spawn_human_attention_triage`), unknown kinds or fields 400. 200 `{"now_ms", "undo"}`, `undo` the batch that puts every target back, posted as is to undo. `/api/home` then says each item's bucket (`attention`); a newer event of an item wakes it | — | web (Home, Action Required: settle / snooze / wake, drag-to-settle, 5 s Undo) |
+| POST | `/api/attention/triage` | The owner's triage of Home's attention items (#620), `{"set": [{"target", "to"}]}`: `target` an `action_required` item's `key`, `to` one of `{"kind": "active"}` (wake), `{"kind": "settled"}` or `{"kind": "snoozed", "for_ms"}` (1 ms to 30 days on the server's clock); 1 to 200 distinct targets applied in one transaction (`spawn_human_attention_triage`), unknown kinds or fields 400. 200 `{"now_ms", "undo"}`, `undo` the batch that puts every target back, posted as is to undo. `/api/home` then says each item's bucket (`attention`); a newer event of an item wakes it | — | web (Inbox, snooze / wake, acknowledge notices, 5 s Undo) |
 | POST | `/api/tasks/<n>/checkpoints/action` | Idempotent non-destructive `fork`, `rollback`, or authorized `handoff` from a confirmed checkpoint of task `<n>` (#736), `{"action", "job_id", "turn_seq", "lease_epoch", "branch", "handoff"}` with `Idempotency-Key`, through `spawn_human_task_checkpoint_action`; never overwrites existing branches or newer commits | `spawn remote-agent recover --job-id <id>` | web (Missions) |
 | POST | `/api/features/scan` | A fresh read-only scan of the feature registry's coverage; changes no file | `spawn features scan` | web (Coverage) |
 | POST | `/api/features/associate` | Associates one file with features and saves the registry | `spawn features associate --path <file> --feature <id>` | web (Coverage) |
@@ -516,6 +516,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
       | {"kind": "mission_halted", "missions": [{"id", "name"}]}                // degraded
       | {"kind": "supervisor_down", "cause": "unreachable"|"no_session"|"ended"} // degraded
       | {"kind": "disk_full", "label", "free_bytes", "floor_bytes"}             // degraded
+      | {"kind": "ops_alert", "alerts": [{"key", "kind", "subject"}]}           // attention
       | {"kind": "resident_missing", "residents": ["Supply PA"]}                // attention
       | {"kind": "node_degraded", "nodes": [...]}                               // attention
       | {"kind": "agents_unreachable", "count"}                                 // attention
@@ -570,7 +571,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
   "action_required": {"act_count", "know_count",
     "items": [{"key", "tone": "act" | "know", "since_ms", "session_id", "agent_id",
                "subject": {"kind": "supervisor_question" | "escalation" | "mission_halted" | "source_held"
-                                 | "alert" | "task_stall" | "prompt" | "agent_waiting", ...},
+                                 | "alert" | "task_stall" | "task_recovery" | "prompt" | "agent_waiting", ...},
                "capability": {"kind": "choices", "approval_id", "session_id", "options": [{"id", "label", "action", "keys", "danger"}]}
                            | {"kind": "inline_text", "session_id", "command"}
                            | {"kind": "resume_mission", "mission", "halt"}
@@ -637,32 +638,20 @@ one always-on worker is live, work open or not: `system_status` stays
 cluster whose always-on workers are all lost is `degraded` as before. The
 class changes no scheduling.
 
-`action_required` folds each thing once: a halted mission is its mission's
-item (resumed from the page when its halt event is known, else by its
-command), and both the approvals' item and the `mission_halted` alert for it
-go; a session showing a prompt is the prompt's item (`choices`), and another
-item about the session goes; an approval that only says a session waits
-goes when another item already names that session. Alerts are the open ones
-that still apply, of a kind worth acting on or naming their command, never a
-low-signal kind (`mission_idle`, `admission_wait`, `backup_stale`,
-`validator_defect`, `message_not_taken`, `source_away`,
-`guardrail_out_of_range`); the dispatcher's owner-actionable pending escalations
-are `act`, while supervisor-internal coordination/bookkeeping notices (such as
-`human message`, delivery/nudge/resume retries, recovery/completion/idle/report/
-charter/follow-up digests) and told escalations are `know` (`info_only`).
+**Inbox 决策门槛**。服务端由 `capability` 决定 `tone`。只有以下三类进入 `act`。
 
-One task's stalled work is one item (#729): its stall-family alerts
-(`task_undelivered`, `remote_agent_dead_letter`, `remote_agent_unreported`,
-`remote_queue_admission_blocked`) fold to one per task, and a task with none
-but whose `/api/missions` `remote` says it cannot move — its canonical agent
-job is a dead letter with no successor, its lease or retry deadline passed
-undecided, or its gate job died — is a `task_stall` item with
-`spawn task restart --id N`. A paused, halted or closed mission's task and a
-landed or cancelled task are none. A live supervisor keeps its
-routing-first alert kinds off Home, except these task stalls: being online is
-not evidence the work moves. A gate job whose lease still beats (renewed by
-its node's beat, inside its spec's `timeout_s`) is work in progress and not a
-stall; an expired lease is.
+- `choices` 至少有两个选项，终端提示不足两项时降为 `inline_text`。审批带上原提示和选项 ID，危险选项需要确认。
+- `inline_text` 指向可回复的实时会话。主控提问、等待输入的 Agent 和有实时会话的告警可直接回复。若关联任务为 `delivered`，还可重启任务。
+- `resume_mission` 只针对 `open` 或 `active` 且有阻断事件、没有 `paused.event_id` 的项目。可以恢复、以 `Paused from Inbox` 暂停，或通过 `/api/master/message` 的 `auto` 模式携项目上下文交主控排查。暂停和恢复会移除该待办，交主控排查保留阻断状态。项目、审批和告警按项目去重。
+
+`read_only` 和 `info_only` 均进入 `know`，包括源码锁、缺少事件的阻断、主控内部通知和只读恢复建议。
+远端作业进入死信、租约或宽限期到期、排队超时且尚无恢复记录时，`task_stall` 提供可复制的重启命令。
+待处理和仅知悉均可延后 1 小时，仅知悉可用 `settle` 确认，5 秒内可撤回。
+
+**系统健康**。`deploy_failed`、`integrator_down` 和 `judge_down` 属于 `outage_alert`。
+其余没有实时会话的有效开放告警归入 `ops_alert`，排除过期、主控正在处理、项目阻断重复和低信号告警
+(`mission_idle`、`admission_wait`、`backup_stale`、`validator_defect`、`message_not_taken`、`source_away`、`guardrail_out_of_range`)。
+`#/fleet` 按每条告警的类型链接至订阅、项目、硬件或舰队诊断页，运维告警不增加待处理计数。
 
 ## An agent's status (`GET /api/fleet` `agents[].status`)
 

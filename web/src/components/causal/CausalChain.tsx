@@ -222,7 +222,7 @@ export function CausalChain(p: {
       <header className="mb-2 flex flex-wrap items-center gap-2">
         <CausalStatusBadge status={p.chain.status} />
         <span className="text-micro text-faint-foreground">
-          {p.chain.source === "task" ? t("任务因果链", "Task causal chain") : t("告警因果链", "Alert causal chain")}
+          {t("任务因果链", "Task causal chain")}
         </span>
       </header>
       <CausalChainStrip chain={p.chain} selected={selected} onSelect={setSelected} />

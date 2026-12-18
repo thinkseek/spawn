@@ -11,6 +11,7 @@ import {
   homeAgentName,
   normalizeHome,
   reasonTone,
+  reasonWords,
   supervisorBadge,
 } from "../src/homeModel.ts";
 import {
@@ -25,15 +26,6 @@ import {
   shortAgentId,
 } from "../src/home.ts";
 import { coreLinesView, spanWords, trendView, unitWords } from "../src/coreLines.ts";
-import {
-  ALERT_JUDGE_VERDICTS,
-  TRIAGE_CLI_VERDICT,
-  initialTriageState,
-  isTriageJudgeable,
-  judgeCommand,
-  shellQuoteArg,
-  triageReducer,
-} from "../src/triage.ts";
 import { lastParagraph, needsHuman, normalizeAttention } from "../src/attention.ts";
 
 const answer = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
@@ -100,15 +92,19 @@ test("coreLines word helpers and views", () => {
   assert.deepEqual(trendView(null), { points: [], change: null });
 });
 
-test("triage CLI grammar and reducer", () => {
-  assert.equal(TRIAGE_CLI_VERDICT.right, "right");
-  assert.deepEqual([...ALERT_JUDGE_VERDICTS], ["right", "false", "stale", "duplicate"]);
-  assert.equal(shellQuoteArg("a b"), "'a b'");
-  assert.equal(judgeCommand("alert:1", "right"), "spawn alert judge alert:1 right");
-  const next = triageReducer(initialTriageState, { type: "select", key: "a" } as never);
-  assert.ok(next !== null);
-  assert.equal(isTriageJudgeable({ subject: { kind: "mission", id: 1 } } as never), false);
-  assert.equal(isTriageJudgeable({ subject: { kind: "alert", id: "alert:1" }, state: "open" } as never), true);
+test("health reasons decode and route each alert to its diagnostic page", () => {
+  const groups = {
+    "#/settings/subscriptions": ["credential_health", "model_auth"],
+    "#/missions": ["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"],
+    "#/hardware": ["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale", "backup_budget", "drill_failed", "database_size"],
+    "#/fleet": ["server_error", "deploy_failed", "unknown"],
+  };
+  for (const [href, kinds] of Object.entries(groups)) for (const kind of kinds) {
+    const reasons = ["ops_alert", "outage_alert"].map((tag) => ({ kind: tag, alerts: [{ key: kind, kind, subject: "test" }] }));
+    const home = normalizeHome({ ...answer, system_status: { ...answer.system_status, reasons } });
+    assert.deepEqual(home.system_status.reasons.map(reasonTone), ["attention", "degraded"]);
+    for (const reason of home.system_status.reasons) assert.equal(reasonWords(reason, "zh").href, href);
+  }
 });
 
 test("attention normalization and needsHuman aggregation", () => {

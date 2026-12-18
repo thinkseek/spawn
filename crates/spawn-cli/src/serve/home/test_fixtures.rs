@@ -206,17 +206,6 @@ pub(in crate::serve) fn rich_inputs() -> Inputs {
     input
 }
 
-pub(super) fn queue_with_alerts(alerts: &Value) -> super::actions::ActionRequiredSummary {
-    super::actions::action_required(&super::actions::Sources {
-        rows: &[],
-        attention: None,
-        board: None,
-        alerts: Some(alerts),
-        approvals: None,
-        now: NOW,
-    })
-}
-
 pub(super) fn remote_board() -> Value {
     let mk_m = |id: i64, name: &str, state: &str, slug: &str, remote: bool, tasks: Value| {
         let mut obj =

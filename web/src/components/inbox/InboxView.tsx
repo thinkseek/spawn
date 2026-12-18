@@ -1,20 +1,15 @@
 import {
-  AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  Check,
   CheckCircle2,
   CircleAlert,
   CircleCheck,
   Clock,
   ExternalLink,
-  Flag,
   History,
   Inbox,
-  Info,
   MessageSquareText,
   SendHorizontal,
-  ShieldQuestion,
   Sparkles,
   SquareTerminal,
   Target,
@@ -22,18 +17,19 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { postApprovalAct, postResume } from "../../api";
+import { postApprovalAct, postTaskMove } from "../../api";
 import { useSessionContextPoll } from "../../sessionContext";
 import { actVerdict, kindText, probeWritable, textActBody, type ApprovalKind } from "../../approvals";
 import { matchAgentTerminal } from "../../agentRoster";
-import { peekGlobalAgents } from "../../globalAgents";
+import { useGlobalAgentsPoll } from "../agents/terminalPrimitives";
 import * as agentStatus from "../../agentStatus";
-import { chainFromAlertAction } from "../../causalTrace";
+import { appStore } from "../../appStore";
+import { HOME_URL } from "../../homeApi";
 import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
 import type { Fleet, FleetAgent } from "../../fleet";
 import { relativeTime } from "../../format";
-import { localizeHaltReason, requestReplyFocus, taskLabelText } from "../../home";
+import { requestReplyFocus, taskLabelText } from "../../home";
 import {
   actionDestination,
   homeAgentName,
@@ -43,8 +39,8 @@ import {
   type HomeActionItem,
   type HomeAgentSummary,
 } from "../../homeModel";
-import { useDelayedStatus, useLatestRef } from "../../hooks/useCommon";
-import { newKey } from "../../input";
+import { useDelayedStatus } from "../../hooks/useCommon";
+import { moveAnswer, newKey } from "../../input";
 import { messageLine } from "../../messages";
 import type { Mission, Missions, MissionTask } from "../../missions";
 import { hashFor } from "../../navigation";
@@ -53,11 +49,10 @@ import { useStorePoll, type PollResult } from "../../storePoll";
 import { recentToolRows, rowText } from "../../trace";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { Badge } from "../aui/kit";
-import { CausalChain, CausalStatusBadge } from "../causal/CausalChain";
-import { CopyCommand, ResumeButton } from "../missions/MissionActions";
+import { CopyCommand, MissionDecisions } from "../missions/MissionActions";
 import { useTaskTexts } from "../missions/TaskTexts";
-import { TriageFolds, TriageRowActions, UndoToast, useAttentionTriage } from "../home/AttentionTriage";
-import { TriageArmBar, TriageKeyHint, TriagePreview, isAlertJudgeable, useTriage } from "../home/TriagePanel";
+import { TriageFolds, TriageChip, UndoToast, useAttentionTriage } from "../home/AttentionTriage";
+import { ContextDetails, InboxKeyHint, useInboxNav } from "../home/TriagePanel";
 import {
   BTN_PRIMARY,
   BTN_SUBTLE,
@@ -77,113 +72,54 @@ type Outcome = { state: "sending" } | { state: "done"; text: string } | { state:
 type QueueTab = "act" | "know";
 
 const HIDE_MS = 12_000;
-const APPROVAL_KINDS = new Set<string>([
-  "choice",
-  "permission",
-  "yes_no",
-  "confirm",
-  "attention",
-  "mission_halted",
-]);
+const NO_AGENTS: readonly HomeAgentSummary[] = [];
+const refreshHome = () => void appStore.refresh(HOME_URL, { fresh: true }).catch(() => undefined);
 
-const targetOf = (item: HomeActionItem): string | null =>
-  item.capability.kind === "choices" || item.capability.kind === "inline_text"
-    ? item.capability.session_id
-    : item.capability.kind === "resume_mission"
-      ? `mission:${item.capability.mission}`
-      : null;
-
-function useProbes(targets: readonly string[]): Map<string, Probe> {
-  const [probes, setProbes] = useState<Map<string, Probe>>(() => new Map());
-  const probesRef = useLatestRef(probes);
-  const targetKey = useMemo(() => [...new Set(targets)].sort().join("\n"), [targets]);
-  const asked = useRef(new Set<string>());
-  const answered = useRef(new Set<string>());
+function useProbe(session: string | null): Probe {
+  const [result, setResult] = useState<{ session: string; probe: Probe } | null>(null);
   useEffect(() => {
-    const list = targetKey === "" ? [] : targetKey.split("\n");
+    if (!session) return;
     const controller = new AbortController();
-    const timers: number[] = [];
-    const ask = async (tgt: string) => {
-      setProbes((m) => new Map(m).set(tgt, { state: "checking" }));
-      try {
-        const mission = /^mission:(\d+)$/.exec(tgt);
-        const ans = mission
-          ? await postResume(Number(mission[1]), { probe: true }, controller.signal)
-          : await postApprovalAct(tgt, { probe: true }, controller.signal);
-        const verdict = probeWritable(ans.status, ans.body);
-        answered.current.add(tgt);
-        setProbes((m) =>
-          new Map(m).set(tgt, verdict.writable ? { state: "yes" } : { state: "no", reason: verdict.reason ?? "" }),
-        );
-        if (!verdict.writable) timers.push(window.setTimeout(() => void ask(tgt), 30_000));
-      } catch {
-        // aborted
-      }
+    let timer: number | undefined;
+    const check = async () => {
+      const res = await postApprovalAct(session, { probe: true }, controller.signal)
+        .catch(() => ({ status: null, body: null }));
+      if (controller.signal.aborted) return;
+      const verdict = probeWritable(res.status, res.body);
+      const probe: Probe = verdict.writable ? { state: "yes" } : { state: "no", reason: verdict.reason ?? "" };
+      setResult({ session, probe });
+      if (!verdict.writable) timer = window.setTimeout(check, 30_000);
     };
-    for (const tgt of list) {
-      if (asked.current.has(tgt)) continue;
-      asked.current.add(tgt);
-      void ask(tgt);
-    }
+    void check();
     return () => {
       controller.abort();
-      for (const id of timers) window.clearTimeout(id);
-      for (const tgt of list) {
-        if (!answered.current.has(tgt) || probesRef.current.get(tgt)?.state !== "yes") {
-          asked.current.delete(tgt);
-          answered.current.delete(tgt);
-        }
-      }
+      window.clearTimeout(timer);
     };
-  }, [targetKey, probesRef]);
-  return probes;
+  }, [session]);
+  return result?.session === session ? result.probe : { state: "checking" };
 }
 
-function categoryMeta(item: HomeActionItem, locale: Locale): { label: string; tone: keyof typeof TONE_CHIP } {
-  const zh = locale === "zh";
-  switch (item.subject.kind) {
-    case "prompt":
-      return {
-        label: APPROVAL_KINDS.has(item.subject.approval_kind)
-          ? kindText(item.subject.approval_kind as ApprovalKind, locale)
-          : zh ? "权限确认" : "Approval",
-        tone: "warn",
-      };
-    case "supervisor_question":
-      return { label: zh ? "主控提问" : "Supervisor", tone: "warn" };
-    case "agent_waiting":
-      return { label: zh ? "Agent 等待" : "Agent waiting", tone: "warn" };
-    case "mission_halted":
-      return { label: zh ? "项目阻断" : "Mission halted", tone: "fail" };
-    case "task_stall":
-      return { label: zh ? "任务停滞" : "Task stalled", tone: "fail" };
-    case "task_recovery":
-      return { label: zh ? "恢复核对" : "Recovery", tone: "warn" };
-    case "source_held":
-      return { label: zh ? "源码锁定" : "Source held", tone: "info" };
-    case "escalation":
-      return item.tone === "know"
-        ? { label: zh ? "系统通知" : "Notice", tone: "info" }
-        : { label: zh ? "升级事项" : "Escalation", tone: "warn" };
-    case "alert":
-      return { label: zh ? "系统告警" : "Alert", tone: "fail" };
-  }
+function Category({ item }: { item: HomeActionItem }) {
+  const { t, locale } = useLocale();
+  const s = item.subject;
+  const label = s.kind === "mission_halted" ? t("项目阻断", "Mission halted")
+    : s.kind === "supervisor_question" ? t("主控提问", "Supervisor question")
+    : s.kind === "prompt" && s.approval_kind === "permission" ? t("权限审批", "Permission")
+    : s.kind === "prompt" && ["choice", "yes_no", "confirm"].includes(s.approval_kind)
+      ? kindText(s.approval_kind as ApprovalKind, locale)
+    : item.tone === "act" ? t("Agent 等待", "Agent waiting") : t("系统动态", "System update");
+  const tone = s.kind === "mission_halted" ? "fail" : item.tone === "know" ? "info" : "warn";
+  return <span className={cx("rounded-chip px-2 py-0.5 text-micro font-medium", TONE_CHIP[tone])}>{label}</span>;
 }
 
 function capabilityBadge(item: HomeActionItem, locale: Locale): string {
   const zh = locale === "zh";
-  if (item.subject.kind === "alert" && isAlertJudgeable(item)) return zh ? "待判定" : "Judge";
-  switch (item.capability.kind) {
-    case "choices":
-      return zh ? "待审批" : "Approve";
-    case "inline_text":
-      return zh ? "可回复" : "Reply";
-    case "resume_mission":
-      return zh ? "可恢复" : "Resume";
-    case "read_only":
-      return zh ? "需终端" : "CLI";
-    case "info_only":
-      return zh ? "知悉" : "Info";
+  const cap = item.capability;
+  switch (cap.kind) {
+    case "choices": return zh ? `${cap.options.length} 个选项` : `${cap.options.length} options`;
+    case "inline_text": return zh ? "直接回复" : "Reply";
+    case "resume_mission": return zh ? "3 项决策" : "3 decisions";
+    default: return zh ? "仅知悉" : "For information";
   }
 }
 
@@ -191,9 +127,6 @@ function extractSessionId(item: HomeActionItem): string | null {
   if (item.session_id) return item.session_id;
   if (item.capability.kind === "choices" || item.capability.kind === "inline_text") {
     return item.capability.session_id;
-  }
-  if (item.subject.kind === "alert" && item.subject.subject.startsWith("session_")) {
-    return item.subject.subject;
   }
   return null;
 }
@@ -209,17 +142,14 @@ function extractMissionAndTask(
   if (s.kind === "mission_halted") missionId = s.mission_id;
   else if (s.kind === "task_stall") taskId = s.task;
   else if (s.kind === "task_recovery") taskId = s.task_id;
-  else {
-    const hay =
-      s.kind === "alert" ? `${s.subject} ${s.alert_key} ${s.text}` : s.kind === "escalation" ? s.line : "";
+  else if (s.kind === "escalation") {
+    const hay = s.line;
     const tMatch = /\btask\s*#(\d+)/i.exec(hay);
     const mMatch = /\bmission\s*#(\d+)/i.exec(hay);
     if (tMatch) taskId = Number(tMatch[1]);
     if (mMatch) missionId = Number(mMatch[1]);
   }
-  if (taskId === null && fleetAgent?.delivered_task?.id != null) {
-    taskId = fleetAgent.delivered_task.id;
-  }
+  taskId = fleetAgent?.delivered_task?.id ?? taskId;
   let mission: Mission | null = missionId !== null ? (missions.find((m) => m.id === missionId) ?? null) : null;
   let task: MissionTask | null = null;
   if (taskId !== null) {
@@ -265,8 +195,8 @@ function enrichPreview(
   const subtitle =
     promptSummary ??
     supQuestion ??
-    jevReason ??
     words.detail ??
+    jevReason ??
     (locale === "zh" ? "需要你查看上下文并决定下一步" : "Review context and decide next step");
 
   return { title: friendlyTitle, subtitle, full: words.full };
@@ -312,7 +242,7 @@ function ReplyComposer(p: {
   const { t } = useLocale();
   const [text, setText] = useState("");
   const checking = useDelayedStatus("probe", p.probe.state === "checking" ? p.probe : null);
-  if (p.probe.state === "checking" && checking === null) return null;
+  const disabled = p.busy || p.probe.state !== "yes";
   if (checking !== null) {
     return (
       <p className="text-caption text-faint-foreground">
@@ -330,18 +260,25 @@ function ReplyComposer(p: {
     );
   }
   const send = async () => {
-    if (text.trim() === "" || p.busy) return;
+    if (text.trim() === "" || disabled) return;
     if (await p.onSend(text)) setText("");
   };
   return (
     <form
       data-quick-reply="true"
-      className="flex w-full min-w-0 flex-col gap-2 sm:flex-row sm:items-end"
+      className="flex w-full min-w-0 flex-wrap items-end gap-2"
       onSubmit={(e) => {
         e.preventDefault();
         void send();
       }}
     >
+      <div className="flex w-full flex-wrap gap-2">
+        {[t("继续推进", "Continue"), t("先汇报当前进展", "Report progress first")].map((message) => (
+          <button key={message} type="button" disabled={disabled}
+            className={cx(BTN_SUBTLE, "rounded-chip border border-surface-border", FOCUS_RING)}
+            onClick={() => void p.onSend(message)}>{message}</button>
+        ))}
+      </div>
       <textarea
         rows={2}
         value={text}
@@ -352,7 +289,7 @@ function ReplyComposer(p: {
             void send();
           }
         }}
-        disabled={p.busy}
+        disabled={disabled}
         aria-label={t(`回复 ${p.to}`, `Reply to ${p.to}`)}
         placeholder={t(
           "结合上方现场上下文，直接输入你的决定或指令…（Enter 发送，Shift+Enter 换行）",
@@ -366,7 +303,7 @@ function ReplyComposer(p: {
       />
       <button
         type="submit"
-        disabled={p.busy || text.trim() === ""}
+        disabled={disabled || text.trim() === ""}
         className={cx(BTN_PRIMARY, "h-9 shrink-0 gap-1.5 px-4 pointer-coarse:h-11", FOCUS_RING)}
       >
         <SendHorizontal size={13} aria-hidden="true" />
@@ -408,17 +345,30 @@ function TaskTextSnippet({ task }: { task: MissionTask }) {
   return null;
 }
 
+function TerminalLink({ agent }: { agent: FleetAgent }) {
+  const { t } = useLocale();
+  const terminals = useGlobalAgentsPoll("inbox-terminals");
+  const terminal = terminals.data && matchAgentTerminal(terminals.data, agent);
+  if (terminal?.state.state !== "live") return null;
+  return (
+    <a href={hashFor({ view: "terminal", detail: terminal.address })}
+      className={cx(BTN_SUBTLE, "h-7 bg-inset text-foreground", FOCUS_RING)}>
+      <ExternalLink size={11} aria-hidden="true" />
+      {t("独立终端", "Terminal")}
+    </a>
+  );
+}
+
 function LinkedTaskContext(p: {
   mission: Mission | null;
   task: MissionTask | null;
   missionId: number | null;
   taskId: number | null;
-  onOpenMission?: (missionId: number) => void;
   onOpenTask?: (missionId: number, taskId: number) => void;
 }) {
-  const { mission, task, missionId, taskId, onOpenMission, onOpenTask } = p;
+  const { mission, task, missionId, taskId, onOpenTask } = p;
   const { locale, t } = useLocale();
-  if (!mission && !task && missionId === null && taskId === null) return null;
+  if (!mission && taskId === null) return null;
 
   const gateReason = task?.last_gate?.reason ?? null;
   const gateVerdict = task?.last_gate?.verdict ?? null;
@@ -455,15 +405,6 @@ function LinkedTaskContext(p: {
               {t(`查看任务 T${taskId}`, `Open T${taskId}`)}
               <ArrowRight size={11} aria-hidden="true" />
             </button>
-          ) : missionId !== null && onOpenMission ? (
-            <button
-              type="button"
-              onClick={() => onOpenMission(missionId)}
-              className={cx(BTN_SUBTLE, "h-7 bg-inset text-foreground", FOCUS_RING)}
-            >
-              {t("打开项目", "Open project")}
-              <ArrowRight size={11} aria-hidden="true" />
-            </button>
           ) : null}
         </div>
       </div>
@@ -483,12 +424,6 @@ function LinkedTaskContext(p: {
         </p>
       )}
       {task && <TaskTextSnippet task={task} />}
-      {mission?.halted && (
-        <p className="mt-2 rounded-control bg-fail-tint/60 px-2.5 py-1.5 text-caption text-destructive">
-          {t("项目阻断原因：", "Mission halt: ")}
-          {localizeHaltReason(mission.halted, locale)}
-        </p>
-      )}
     </section>
   );
 }
@@ -750,7 +685,7 @@ export interface InboxViewProps {
 export function InboxView(p: InboxViewProps) {
   const {
     items,
-    agents = [],
+    agents = NO_AGENTS,
     actCount,
     error,
     home = null,
@@ -767,14 +702,8 @@ export function InboxView(p: InboxViewProps) {
   } = p;
   const { locale, t } = useLocale();
   const now = useNow(60_000);
-  const [tab, setTab] = useState<QueueTab>(() => {
-    const activeItems = items.filter((i) => i.attention.kind === "active");
-    if (selectedKey && activeItems.some((i) => i.key === selectedKey && i.tone === "know")) return "know";
-    if (!activeItems.some((i) => i.tone === "act") && activeItems.some((i) => i.tone === "know")) return "know";
-    return "act";
-  });
-  const [localSelectedKey, setLocalSelectedKey] = useState<string | null>(selectedKey);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(selectedKey !== null);
+  const [preferredTab, setTab] = useState<QueueTab | null>(null);
+  const [localSelectedKey, setLocalSelectedKey] = useState<string | null>(null);
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
   const [clock, setClock] = useState(() => Date.now());
   const [outcomes, setOutcomes] = useState<Map<string, Outcome>>(() => new Map());
@@ -794,8 +723,8 @@ export function InboxView(p: InboxViewProps) {
 
   useEffect(() => {
     if (answered.size === 0) return;
-    const next = Math.min(...[...answered.values()].map((at) => at + HIDE_MS));
-    if (next <= clock) return;
+    const next = Math.min(...[...answered.values()].map((at) => at + HIDE_MS).filter((at) => at > clock));
+    if (!Number.isFinite(next)) return;
     const timer = window.setTimeout(() => setClock(Date.now()), next - Date.now() + 50);
     return () => window.clearTimeout(timer);
   }, [answered, clock]);
@@ -809,46 +738,23 @@ export function InboxView(p: InboxViewProps) {
     });
   }, [items]);
 
-  useEffect(() => {
-    if (selectedKey !== null) {
-      setLocalSelectedKey(selectedKey);
-      setMobileDetailOpen(true);
-    }
-  }, [selectedKey]);
-
-  const acts = useMemo(() => shown.filter((i) => i.tone === "act"), [shown]);
-  const knows = useMemo(() => shown.filter((i) => i.tone === "know"), [shown]);
+  const acts = shown.filter((i) => i.tone === "act");
+  const knows = shown.filter((i) => i.tone === "know");
+  const activeKey = onSelectKey ? selectedKey : localSelectedKey ?? selectedKey;
+  const mobileDetailOpen = activeKey !== null;
+  const focused = shown.find((i) => i.key === activeKey);
+  const tab = focused?.tone ?? preferredTab ?? (acts.length || !knows.length ? "act" : "know");
   const visibleList = tab === "act" ? acts : knows;
-
-  const triage = useTriage(acts);
-  useShiftGuard(triage.listRef, [...acts, ...sent].map((i) => i.key).join("\n"));
-  const dragOrder = visibleList.map((i) => i.key);
-  attention.setDragKeys(dragOrder);
-
-  const activeKey = selectedKey ?? localSelectedKey;
-  const selectedItem = useMemo(() => {
-    const fromAll = activeKey ? shown.find((i) => i.key === activeKey) ?? null : null;
-    if (fromAll) return fromAll;
-    return visibleList[0] ?? acts[0] ?? knows[0] ?? null;
-  }, [activeKey, shown, visibleList, acts, knows]);
-
-  const pickItem = (item: HomeActionItem, index?: number) => {
+  const selectedItem = focused ?? visibleList[0] ?? null;
+  const pickItem = (item: HomeActionItem) => {
     setLocalSelectedKey(item.key);
-    setMobileDetailOpen(true);
-    if (index !== undefined && item.tone === "act") triage.setActive(index);
     onSelectKey?.(item.key);
   };
-
-  const targets = useMemo(() => {
-    const list: string[] = [];
-    for (const i of shown) {
-      if (i.tone !== "act") continue;
-      const tgt = targetOf(i);
-      if (tgt) list.push(tgt);
-    }
-    return list;
-  }, [shown]);
-  const probes = useProbes(targets);
+  const snooze = () => {
+    if (!readOnly && selectedItem && !attention.busy) void attention.apply("snooze", [selectedItem.key]);
+  };
+  const { listRef, dockRef } = useInboxNav(visibleList, selectedItem, pickItem, snooze);
+  useShiftGuard(listRef, visibleList.map((i) => i.key).join("\n"));
 
   const fleetAgentsBySession = useMemo(() => {
     const map = new Map<string, FleetAgent>();
@@ -922,6 +828,19 @@ export function InboxView(p: InboxViewProps) {
       : false;
   };
 
+  const restart = async (itemKey: string, session: string) => {
+    if (!window.confirm(t("确认重启当前任务？", "Restart the current task?"))) return;
+    const slot = `${itemKey}\nrestart`;
+    setOutcome(itemKey, { state: "sending" });
+    const res = await postTaskMove(session, "restart", { key: keyFor(slot), reason: "Restarted from Inbox" });
+    const result = moveAnswer(res.status, res.body);
+    if (result.ok || res.status === 409) keys.current.delete(slot);
+    setOutcome(itemKey, result.ok
+      ? { state: "done", text: t("任务已重启", "Task restarted") }
+      : { state: "failed", error: result.error });
+    if (result.ok) refreshHome();
+  };
+
   const selectedSessionId = selectedItem ? extractSessionId(selectedItem) : null;
   const selectedFleetAgent = selectedSessionId ? (fleetAgentsBySession.get(selectedSessionId) ?? null) : null;
   const selectedPreview = selectedItem
@@ -930,29 +849,14 @@ export function InboxView(p: InboxViewProps) {
   const selectedLinked = selectedItem
     ? extractMissionAndTask(selectedItem, selectedFleetAgent, missions?.data?.missions ?? [])
     : null;
-  const selectedTarget = selectedItem ? targetOf(selectedItem) : null;
-  const selectedProbe: Probe = selectedTarget
-    ? (probes.get(selectedTarget) ?? { state: "checking" })
-    : { state: "no", reason: "" };
-  const selectedAnsweredAt = selectedItem ? answered.get(selectedItem.key) : undefined;
-  const selectedOutcome: Outcome | undefined =
-    selectedItem && selectedAnsweredAt !== undefined && clock - selectedAnsweredAt >= HIDE_MS
-      ? { state: "done", text: t("已发送，等待 Agent 响应", "Sent, waiting for the agent") }
-      : selectedItem
-        ? outcomes.get(selectedItem.key)
-        : undefined;
+  const cap = selectedItem?.capability;
+  const selectedProbe = useProbe(
+    !readOnly && (cap?.kind === "inline_text" || cap?.kind === "choices") ? cap.session_id : null,
+  );
+  const selectedOutcome = selectedItem ? outcomes.get(selectedItem.key) : undefined;
   const selectedBusy = selectedOutcome?.state === "sending";
-  const selectedAlertChain =
-    selectedItem?.subject.kind === "alert" ? chainFromAlertAction(selectedItem) : null;
-  const selectedArmedVerdict =
-    selectedItem && triage.state.armed?.itemKey === selectedItem.key ? triage.state.armed.verdict : null;
+  const selectedMissionId = selectedLinked?.missionId;
   const selectedDestination = selectedItem ? actionDestination(selectedItem) : null;
-  const cachedGlobalAgents = peekGlobalAgents()?.agents ?? null;
-  const selectedTerminalAddr =
-    selectedFleetAgent && cachedGlobalAgents
-      ? (matchAgentTerminal(cachedGlobalAgents, selectedFleetAgent)?.address ?? null)
-      : null;
-
   const { working, snoozed, settled } = attention.sections;
   const nothingOpen = acts.length === 0 && knows.length === 0 && sent.length === 0;
 
@@ -996,7 +900,11 @@ export function InboxView(p: InboxViewProps) {
                 key={id}
                 type="button"
                 aria-pressed={tab === id}
-                onClick={() => setTab(id)}
+                onClick={() => {
+                  setTab(id);
+                  setLocalSelectedKey(null);
+                  onSelectKey?.(null);
+                }}
                 className={cx(
                   "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-9",
                   tab === id
@@ -1046,92 +954,26 @@ export function InboxView(p: InboxViewProps) {
             )}
 
             {visibleList.length > 0 ? (
-              <ul ref={triage.listRef} data-triage-list="acts" className="space-y-1.5">
-                {visibleList.map((item, idx) => {
+              <ul ref={listRef} data-triage-list={tab} className="space-y-2">
+                {visibleList.map((item) => {
                   const sid = extractSessionId(item);
-                  const fa = sid ? (fleetAgentsBySession.get(sid) ?? null) : null;
-                  const preview = enrichPreview(item, fa, home, locale, now);
-                  const cat = categoryMeta(item, locale);
+                  const preview = enrichPreview(item, sid ? fleetAgentsBySession.get(sid) ?? null : null, home, locale, now);
                   const selected = selectedItem?.key === item.key;
-                  const alertChain = item.subject.kind === "alert" ? chainFromAlertAction(item) : null;
-                  const icon =
-                    item.capability.kind === "choices" ? (
-                      <ShieldQuestion size={14} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
-                    ) : item.tone === "act" ? (
-                      <Flag size={14} className="mt-0.5 shrink-0 text-destructive" aria-hidden="true" />
-                    ) : (
-                      <Info size={14} className="mt-0.5 shrink-0 text-faint-foreground" aria-hidden="true" />
-                    );
                   return (
-                    <li
-                      key={item.key}
-                      data-action-key={item.key}
-                      data-drag-selected={attention.range.has(item.key) ? "true" : undefined}
-                      data-triage-active={item.tone === "act" ? (selected ? "true" : "false") : undefined}
-                      onPointerEnter={() => attention.enter(dragOrder.indexOf(item.key))}
-                      className={cx(
-                        "rounded-control border transition-colors",
-                        selected
-                          ? "border-accent/40 bg-surface-selected shadow-hairline"
-                          : "border-surface-border/70 bg-page-canvas/50 hover:bg-surface-hover",
-                        attention.range.has(item.key) && "bg-info-tint",
-                        attention.dragging && "select-none",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => pickItem(item, idx)}
-                        className={cx("flex w-full min-w-0 items-start gap-2.5 p-3 pb-2 text-left", FOCUS_RING_INSET)}
-                      >
-                        {icon}
-                        <div className="min-w-0 flex-1">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className={cx("shrink-0 rounded-chip px-1.5 py-px text-micro font-medium", TONE_CHIP[cat.tone])}>
-                              {cat.label}
-                            </span>
-                            {alertChain && <CausalStatusBadge status={alertChain.status} />}
-                            {item.since_ms !== null && (
-                              <span className="tnum ml-auto shrink-0 text-micro text-faint-foreground">
-                                {sinceText(item.since_ms, locale)}
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 truncate text-label font-semibold text-foreground">
-                            {preview.title}
-                          </div>
-                          <p className="mt-0.5 line-clamp-2 break-words text-caption text-muted-foreground">
-                            {preview.subtitle}
-                          </p>
-                        </div>
+                    <li key={item.key} data-action-key={item.key}>
+                      <button type="button" aria-current={selected} onClick={() => pickItem(item)}
+                        className={cx("block w-full rounded-card border p-3 text-left transition-colors", FOCUS_RING_INSET,
+                          selected ? "border-accent/50 bg-surface-selected shadow-hairline" : "border-surface-border/70 hover:bg-surface-hover")}>
+                        <span className="flex items-center justify-between gap-2">
+                          <Category item={item} />
+                          {item.since_ms !== null && <span className="tnum text-micro text-faint-foreground">{sinceText(item.since_ms, locale)}</span>}
+                        </span>
+                        <span className="mt-2 block truncate text-label font-semibold">{preview.title}</span>
+                        <span className="mt-1 line-clamp-2 break-words text-caption text-muted-foreground">{preview.subtitle}</span>
+                        <span className="mt-2 inline-flex rounded-chip bg-inset px-2 py-0.5 text-micro font-medium text-muted-foreground">
+                          {capabilityBadge(item, locale)}
+                        </span>
                       </button>
-                      <div className="flex items-center justify-between gap-2 border-t border-surface-border/50 px-3 py-1.5 text-micro text-faint-foreground">
-                        <span>{capabilityBadge(item, locale)}</span>
-                        <div className="flex items-center gap-2">
-                          {!readOnly && (
-                            <button
-                              type="button"
-                              data-card-settle={item.key}
-                              disabled={attention.busy}
-                              onClick={() => void attention.apply("settle", [item.key])}
-                              className={cx(
-                                "inline-flex h-6 items-center gap-1 rounded-chip border border-surface-border bg-surface px-2 text-micro font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-8",
-                                FOCUS_RING,
-                              )}
-                            >
-                              <Check size={11} aria-hidden="true" />
-                              {t("结案", "Settle")}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => pickItem(item, idx)}
-                            className={cx("inline-flex items-center gap-0.5 text-accent-ink hover:underline", FOCUS_RING)}
-                          >
-                            {t("查看上下文", "Inspect")}
-                            <ArrowRight size={10} aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
                     </li>
                   );
                 })}
@@ -1151,13 +993,13 @@ export function InboxView(p: InboxViewProps) {
             )}
 
             <div className="mt-3">
-              <TriageFolds triage={attention} title={(item) => subjectWords(item, locale, now).title} />
+              <TriageFolds readOnly={readOnly} triage={attention} title={(item) => subjectWords(item, locale, now).title} />
             </div>
           </div>
 
-          {acts.length > 0 && (
+          {visibleList.length > 0 && (
             <div className="hidden shrink-0 border-t border-surface-border px-3 py-2 md:flex pointer-coarse:hidden">
-              <TriageKeyHint />
+              <InboxKeyHint />
             </div>
           )}
         </aside>
@@ -1176,16 +1018,16 @@ export function InboxView(p: InboxViewProps) {
               <div className="flex shrink-0 items-center gap-2 border-b border-surface-border bg-surface px-4 py-2 lg:hidden">
                 <button
                   type="button"
-                  onClick={() => setMobileDetailOpen(false)}
+                  onClick={() => { setLocalSelectedKey(null); onSelectKey?.(null); }}
                   className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground", FOCUS_RING)}
                 >
                   <ArrowLeft size={12} aria-hidden="true" />
-                  {t(`返回队列 (${acts.length})`, `Back to queue (${acts.length})`)}
+                  {t(`返回队列 (${visibleList.length})`, `Back to queue (${visibleList.length})`)}
                 </button>
               </div>
 
               {/* Scrollable Rich Context */}
-              <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+              <div key={selectedItem.key} className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
                 <div className="mx-auto flex max-w-4xl flex-col gap-4">
                   {sent.length > 0 && (
                     <div
@@ -1208,15 +1050,7 @@ export function InboxView(p: InboxViewProps) {
                   {/* Focused Item Header Card */}
                   <header className="rounded-card border border-surface-border bg-surface p-4 shadow-card">
                     <div className="flex flex-wrap items-center gap-2">
-                      {(() => {
-                        const cat = categoryMeta(selectedItem, locale);
-                        return (
-                          <span className={cx("inline-flex items-center rounded-chip px-2 py-0.5 text-micro font-semibold", TONE_CHIP[cat.tone])}>
-                            {cat.label}
-                          </span>
-                        );
-                      })()}
-                      {selectedAlertChain && <CausalStatusBadge status={selectedAlertChain.status} />}
+                      <Category item={selectedItem} />
                       {selectedItem.since_ms !== null && (
                         <span className="tnum inline-flex items-center gap-1 text-caption text-faint-foreground">
                           <Clock size={12} aria-hidden="true" />
@@ -1225,11 +1059,7 @@ export function InboxView(p: InboxViewProps) {
                       )}
                       <div className="ml-auto flex flex-wrap items-center gap-1.5">
                         {!readOnly && (
-                          <TriageRowActions
-                            triage={attention}
-                            index={dragOrder.indexOf(selectedItem.key)}
-                            itemKey={selectedItem.key}
-                          />
+                          <TriageChip triage={attention} kind="snooze" itemKey={selectedItem.key} onClick={snooze} />
                         )}
                         {selectedSessionId && (
                           <button
@@ -1246,15 +1076,7 @@ export function InboxView(p: InboxViewProps) {
                             <ArrowRight size={11} aria-hidden="true" />
                           </button>
                         )}
-                        {selectedTerminalAddr && (
-                          <a
-                            href={hashFor({ view: "terminal", detail: selectedTerminalAddr })}
-                            className={cx(BTN_SUBTLE, "h-7 bg-inset text-foreground", FOCUS_RING)}
-                          >
-                            <ExternalLink size={11} aria-hidden="true" />
-                            {t("独立终端", "Terminal")}
-                          </a>
-                        )}
+                        {selectedFleetAgent && <TerminalLink agent={selectedFleetAgent} />}
                         {selectedSessionId && onOpenTimeline && (
                           <button
                             type="button"
@@ -1264,7 +1086,12 @@ export function InboxView(p: InboxViewProps) {
                             {t("时间线", "Timeline")}
                           </button>
                         )}
-                        {selectedDestination?.kind === "hash" && (
+                        {selectedMissionId != null && onOpenMission ? (
+                          <button type="button" className={cx(BTN_SUBTLE, "h-7 bg-inset", FOCUS_RING)}
+                            onClick={() => onOpenMission(selectedMissionId)}>
+                            {t("打开项目", "Open project")}
+                          </button>
+                        ) : selectedDestination?.kind === "hash" && (
                           <a
                             href={selectedDestination.href}
                             data-action-destination={selectedItem.key}
@@ -1280,33 +1107,8 @@ export function InboxView(p: InboxViewProps) {
                     <h2 className="mt-2.5 text-title-sm font-semibold text-foreground">
                       {selectedPreview.title}
                     </h2>
-                    {(!selectedSessionId ||
-                      !selectedFleetAgent?.judgement?.attention_reason ||
-                      selectedPreview.full !== null ||
-                      selectedPreview.subtitle !== selectedFleetAgent.judgement.attention_reason.trim()) && (
-                      <p className="mt-1 whitespace-pre-wrap break-words text-body text-muted-foreground">
-                        {selectedPreview.full ?? selectedPreview.subtitle}
-                      </p>
-                    )}
+                    <ContextDetails item={selectedItem} text={selectedPreview.full ?? selectedPreview.subtitle} />
                   </header>
-
-                  {/* Alert Causal Chain & Evidence (Expanded by default!) */}
-                  {selectedAlertChain && (
-                    <section className="rounded-card border border-surface-border bg-surface p-4 shadow-card">
-                      <div className="mb-2 flex items-center gap-2 text-caption font-semibold text-foreground">
-                        <AlertTriangle size={14} className="shrink-0 text-warning" aria-hidden="true" />
-                        <span>{t("因果链与判定证据", "Causal chain & evidence")}</span>
-                      </div>
-                      <CausalChain chain={selectedAlertChain} />
-                      {selectedArmedVerdict && (
-                        <TriageArmBar
-                          item={selectedItem}
-                          verdict={selectedArmedVerdict}
-                          onCancel={triage.disarm}
-                        />
-                      )}
-                    </section>
-                  )}
 
                   {/* Linked Mission / Task Context */}
                   {selectedLinked && (
@@ -1315,7 +1117,6 @@ export function InboxView(p: InboxViewProps) {
                       task={selectedLinked.task}
                       missionId={selectedLinked.missionId}
                       taskId={selectedLinked.taskId}
-                      onOpenMission={onOpenMission}
                       onOpenTask={onOpenTask}
                     />
                   )}
@@ -1331,133 +1132,52 @@ export function InboxView(p: InboxViewProps) {
                     />
                   )}
 
-                  {/* Non-session structured details fallback (source_held, task_stall, task_recovery, mission_halted) */}
-                  {!selectedSessionId && !selectedAlertChain && (
-                    <section className="rounded-card border border-surface-border bg-surface p-4 shadow-card">
-                      <h3 className="text-caption font-semibold text-foreground">
-                        {t("现场详情", "Context details")}
-                      </h3>
-                      <TriagePreview item={selectedItem} />
-                    </section>
-                  )}
                 </div>
               </div>
 
               {/* Sticky Bottom Decision Dock */}
-              <div
-                data-testid="inbox-action-dock"
-                className="shrink-0 border-t border-surface-border bg-surface px-4 py-3 sm:px-6"
-              >
+              <div ref={dockRef} data-testid="inbox-action-dock"
+                className="max-h-[50%] shrink-0 overflow-auto border-t border-surface-border bg-surface px-4 py-3 sm:px-6">
                 <div className="mx-auto max-w-4xl">
                   <div className="flex flex-wrap items-center gap-2">
-                    {!readOnly &&
-                      selectedItem.capability.kind === "choices" &&
-                      selectedItem.capability.options.map((choice) => (
-                        <button
-                          key={choice.id}
-                          type="button"
-                          disabled={selectedProbe.state !== "yes" || selectedBusy}
-                          onClick={() =>
-                            void answer(
-                              selectedItem,
-                              selectedItem.capability.kind === "choices" ? selectedItem.capability.session_id : "",
-                              selectedItem.capability.kind === "choices" ? selectedItem.capability.approval_id : "",
-                              choice,
-                            )
-                          }
-                          className={cx(
-                            "inline-flex h-9 items-center rounded-control px-3.5 text-label font-medium",
-                            "transition-[color,background-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-11",
-                            FOCUS_RING,
-                            choice.danger || choice.action === "deny"
-                              ? "bg-fail-tint text-destructive shadow-hairline ring-1 ring-destructive/30 ring-inset hover:bg-surface-hover"
-                              : "bg-primary text-primary-foreground shadow-btn hover:opacity-95",
-                          )}
-                        >
-                          {choice.label}
-                        </button>
-                      ))}
-
-                    {selectedItem.capability.kind === "inline_text" && selectedItem.tone === "act" && (
-                      <ReplyComposer
-                        key={selectedItem.key}
-                        to={selectedPreview.title}
-                        probe={
-                          readOnly && selectedProbe.state === "yes"
-                            ? { state: "no", reason: t("只读访问无法提交回复", "read-only access cannot send replies") }
-                            : selectedProbe
-                        }
-                        busy={selectedBusy}
-                        onSend={(text) =>
-                          reply(
-                            selectedItem.key,
-                            selectedItem.capability.kind === "inline_text" ? selectedItem.capability.session_id : "",
-                            text,
-                          )
-                        }
-                      />
-                    )}
-
-                    {!readOnly && selectedItem.capability.kind === "resume_mission" && (
-                      <ResumeButton
-                        key={`${selectedItem.capability.mission}:${selectedItem.capability.halt}`}
-                        resume={{
-                          mission: selectedItem.capability.mission,
-                          halt: selectedItem.capability.halt,
-                        }}
-                      />
-                    )}
-
-                    {(selectedItem.capability.kind === "read_only" ||
-                      (selectedItem.capability.kind === "inline_text" && selectedItem.capability.command)) && (
-                      <CopyCommand command={selectedItem.capability.command!} />
-                    )}
-
-                    {selectedItem.subject.kind === "alert" && isAlertJudgeable(selectedItem) && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => triage.arm(selectedItem.key, "right")}
-                          className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground", FOCUS_RING)}
-                        >
-                          {t("判定：属实 (r)", "Judge: right (r)")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => triage.arm(selectedItem.key, "wrong")}
-                          className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground", FOCUS_RING)}
-                        >
-                          {t("判定：误报 (w)", "Judge: wrong (w)")}
-                        </button>
-                      </div>
-                    )}
-
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        data-dock-settle={selectedItem.key}
-                        disabled={attention.busy}
-                        onClick={() => void attention.apply("settle", [selectedItem.key])}
-                        className={cx(
-                          BTN_SUBTLE,
-                          "ml-auto h-9 border border-surface-border bg-inset px-3.5 text-foreground pointer-coarse:h-11",
-                          FOCUS_RING,
+                    {selectedItem.tone === "know" ? (
+                      <>
+                        {cap?.kind === "read_only" && <CopyCommand command={cap.command} />}
+                        {!readOnly && <TriageChip triage={attention} kind="settle" itemKey={selectedItem.key}
+                          onClick={() => void attention.apply("settle", [selectedItem.key])} />}
+                      </>
+                    ) : readOnly ? (
+                      <span className="text-caption text-muted-foreground">{t("只读访问", "Read-only access")}</span>
+                    ) : cap?.kind === "choices" && cap.options.length >= 2 ? (
+                      <>
+                        {cap.options.map((choice, index) => (
+                          <button key={choice.id} type="button" data-choice-index={index}
+                            aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
+                            disabled={selectedProbe.state !== "yes" || selectedBusy}
+                            onClick={() => void answer(selectedItem, cap.session_id, cap.approval_id, choice)}
+                            className={cx("inline-flex min-h-9 items-center gap-2 rounded-control px-3 text-label font-medium disabled:opacity-50", FOCUS_RING,
+                              choice.danger || choice.action === "deny" ? "bg-fail-tint text-destructive" : "bg-primary text-primary-foreground hover:opacity-90")}>
+                            <kbd className="rounded border border-current/30 px-1.5 text-micro">{index + 1}</kbd>
+                            {choice.label}
+                          </button>
+                        ))}
+                        {selectedProbe.state === "no" && <p role="status" className="text-caption text-muted-foreground">{selectedProbe.reason}</p>}
+                      </>
+                    ) : cap?.kind === "inline_text" ? (
+                      <>
+                        <ReplyComposer key={selectedItem.key} to={selectedPreview.title} probe={selectedProbe}
+                          busy={selectedBusy} onSend={(text) => reply(selectedItem.key, cap.session_id, text)} />
+                        {selectedLinked?.task?.state === "delivered" && selectedSessionId && (
+                          <button type="button" disabled={selectedBusy} className={cx(BTN_SUBTLE, FOCUS_RING)}
+                            onClick={() => void restart(selectedItem.key, selectedSessionId)}>
+                            {t("重启任务", "Restart task")}
+                          </button>
                         )}
-                      >
-                        <Check size={13} aria-hidden="true" />
-                        {t("结案（忽略/已处理）", "Settle (dismiss / handled)")}
-                      </button>
+                      </>
+                    ) : cap?.kind === "resume_mission" && (
+                      <MissionDecisions key={`${cap.mission}:${cap.halt}`} resume={cap} refresh={refreshHome} />
                     )}
                   </div>
-
-                  {selectedItem.capability.kind === "choices" &&
-                    selectedProbe.state === "no" &&
-                    selectedProbe.reason && (
-                      <p className="mt-2 text-caption text-muted-foreground">
-                        {t(`此处只读：${selectedProbe.reason}`, `Read-only here: ${selectedProbe.reason}`)}
-                      </p>
-                    )}
-
                   <OutcomeLine outcome={selectedOutcome} />
                 </div>
               </div>
@@ -1480,8 +1200,8 @@ export function InboxView(p: InboxViewProps) {
                     )
                   : snoozed.length + settled.length > 0
                     ? t(
-                        `已延后 ${snoozed.length} 项 · 已结案 ${settled.length} 项，可在左侧随时唤醒。`,
-                        `${snoozed.length} snoozed · ${settled.length} settled — wake anytime from the left.`,
+                        `已延后 ${snoozed.length} 项 · 已知悉 ${settled.length} 项，可在左侧随时唤醒。`,
+                        `${snoozed.length} snoozed · ${settled.length} acknowledged — wake anytime from the left.`,
                       )
                     : t("有需要你决策、审批或回复的事项时，会带着完整上下文出现在这里。", "Decisions, approvals, and agent questions will appear here with full context.")}
               </p>

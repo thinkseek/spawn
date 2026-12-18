@@ -71,11 +71,26 @@ fn sample_views(retry_at: i64) -> (TaskRecoveryView, TaskRecoveryView, TaskRecov
 }
 
 #[test]
-fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_dead_letter() {
+fn read_only_recoveries_stay_in_know_and_dead_letter_stays_in_health() {
     let mut input = inputs(healthy_supervisor());
     let retry_at = NOW + 45_000;
     let (scheduled_view, verify_view, billing_view) = sample_views(retry_at);
 
+    let mut escalated = verify_view.clone();
+    escalated.phase = RecoveryPhase::Escalated {
+        attempts: 3,
+        max_attempts: 3,
+        fault: RemoteFaultKind::RateLimited {
+            retry_after_ms: None,
+        },
+        reason: "retry limit".into(),
+    };
+    let mut auth = verify_view.clone();
+    auth.phase = RecoveryPhase::ReauthRequired {
+        pool_id: "pool".into(),
+        cause: spawn_core::task_recovery::AuthFailureCause::Revoked {},
+        reason: "expired".into(),
+    };
     input.missions = Ok(json!({
         "missions": [{"id": 1, "mission_name": "Alpha", "state": "active", "tasks": [
             {"id": 1, "task_title": "Auto retrying task", "state": "delivered",
@@ -84,6 +99,8 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
              "updated_at_ms": NOW - 500, "recovery": verify_view},
             {"id": 3, "task_title": "Double billed task", "state": "reported",
              "updated_at_ms": NOW - 200, "recovery": billing_view},
+            {"id": 5, "state":"delivered", "recovery":escalated},
+            {"id": 6, "state":"delivered", "recovery":auth},
             {"id": 4, "task_title": "Landed double billed task", "state": "landed",
              "updated_at_ms": NOW - 100, "recovery": billing_view},
         ]}],
@@ -105,6 +122,7 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
     assert_eq!(t1.next_retry_at_ms, Some(retry_at));
     assert!(matches!(t1.handler, Some(HandlerKind::AutoRetry { .. })));
 
+    assert!(home.system_status.reasons.iter().any(|r| matches!(r, super::HealthReason::OpsAlert { alerts } if alerts[0].kind == "remote_agent_dead_letter")));
     let items = &home.action_required.items;
     assert!(
         !items.iter().any(|i| matches!(&i.subject, ActionSubject::Alert { alert_kind, .. } if alert_kind == "remote_agent_dead_letter")),
@@ -120,12 +138,12 @@ fn home_distinguishes_auto_retry_from_human_decisions_and_suppresses_duplicate_d
             home.action_required.act_count,
             home.action_required.know_count
         ),
-        (1, 2)
+        (0, 5)
     );
     assert!(
         items
             .iter()
-            .any(|i| i.key == "task_recovery:2:needs_verification" && i.tone == ActionTone::Act)
+            .any(|i| i.key == "task_recovery:2:needs_verification" && i.tone == ActionTone::Know)
     );
     assert!(items.iter().any(|i| matches!(
         &i.subject,

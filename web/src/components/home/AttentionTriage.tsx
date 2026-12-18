@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ButtonHTMLAttributes } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from "react";
 import { AlarmClock, Bell, Check, ChevronDown, ChevronRight, Loader2, type LucideIcon } from "lucide-react";
 
 import { postAttentionTriage } from "../../api";
@@ -6,7 +6,7 @@ import { appStore } from "../../appStore";
 import { HOME_URL } from "../../homeApi";
 import type { HomeActionItem, HomeAgentSummary } from "../../homeModel";
 import {
-  DRAG_IDLE, dragRange, dragReducer, isUndoShortcut, readUndo, returnedFromWorking,
+  isUndoShortcut, readUndo, returnedFromWorking,
   triageBatch, triageSections, undoLive, undoToken,
   type AttentionBucket, type TriageKind, type TriageSet, type TriageTo, type TriageUndoToken,
 } from "../../attentionTriage";
@@ -100,44 +100,7 @@ export function useAttentionTriage(
     };
   }, [token, undo]);
 
-  const [drag, dispatch] = useReducer(dragReducer, DRAG_IDLE);
-  const dragKeys = useRef<readonly string[]>([]);
-  const range = useMemo(() => new Set(dragRange(drag, dragKeys.current)), [drag]);
-  useEffect(() => {
-    if (drag.phase !== "dragging") return;
-    const release = () => {
-      const targets = dragRange(drag, dragKeys.current);
-      dispatch({ type: "release" });
-      void apply(drag.kind, targets);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      dispatch({ type: "cancel" });
-    };
-    window.addEventListener("pointerup", release);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("pointerup", release);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [drag, apply]);
-
-  return {
-    sections,
-    busy,
-    error,
-    token,
-    undo,
-    apply,
-    range,
-    dragging: drag.phase === "dragging",
-    setDragKeys: (keys: readonly string[]) => {
-      dragKeys.current = keys;
-    },
-    press: (kind: TriageKind, index: number) => dispatch({ type: "press", kind, index }),
-    enter: (index: number) => dispatch({ type: "enter", index }),
-  };
+  return { sections, busy, error, token, undo, apply };
 }
 
 export type AttentionTriage = ReturnType<typeof useAttentionTriage>;
@@ -148,22 +111,22 @@ const CHIP = cx(
 );
 
 const CHIP_COPY: Record<TriageKind, { icon: LucideIcon; label: readonly [string, string] }> = {
-  settle: { icon: Check, label: ["结案", "Settle"] },
+  settle: { icon: Check, label: ["知道了", "Acknowledge"] },
   snooze: { icon: AlarmClock, label: ["延后 1 小时", "Snooze 1h"] },
   wake: { icon: Bell, label: ["唤醒", "Wake"] },
 };
 const DONE_COPY: Record<TriageKind, (n: number) => readonly [string, string]> = {
-  settle: (n) => [`已结案 ${n} 项`, `Settled ${n}`],
+  settle: (n) => [`已知悉 ${n} 项`, `Acknowledged ${n}`],
   snooze: (n) => [`已延后 ${n} 项`, `Snoozed ${n}`],
   wake: (n) => [`已唤醒 ${n} 项`, `Woke ${n}`],
 };
 const FOLD_COPY = {
   working: (n: number) => [`工作中 ${n}（无需处理）`, `Working ${n} (nothing to do)`],
   snoozed: (n: number) => [`已延后 ${n}`, `Snoozed ${n}`],
-  settled: (n: number) => [`已结案 ${n}`, `Settled ${n}`],
+  settled: (n: number) => [`已知悉 ${n}`, `Acknowledged ${n}`],
 } as const satisfies Record<string, (n: number) => readonly [string, string]>;
 
-function TriageChip(
+export function TriageChip(
   p: { triage: AttentionTriage; kind: TriageKind; itemKey: string } & ButtonHTMLAttributes<HTMLButtonElement>,
 ) {
   const { triage, kind, itemKey, ...events } = p;
@@ -180,40 +143,6 @@ function TriageChip(
       <Icon size={12} aria-hidden="true" />
       {tr(locale, ...label)}
     </button>
-  );
-}
-
-export function TriageRowActions(p: { triage: AttentionTriage; index: number; itemKey: string }) {
-  const { t } = useLocale();
-  return (
-    <>
-      <TriageChip
-        triage={p.triage}
-        kind="settle"
-        itemKey={p.itemKey}
-        title={t(
-          "按住并拖过多行可批量结案（Esc 取消）",
-          "Press and drag over rows to settle several (Esc cancels)",
-        )}
-        onPointerDown={(e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          p.triage.press("settle", p.index);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            void p.triage.apply("settle", [p.itemKey]);
-          }
-        }}
-      />
-      <TriageChip
-        triage={p.triage}
-        kind="snooze"
-        itemKey={p.itemKey}
-        onClick={() => void p.triage.apply("snooze", [p.itemKey])}
-      />
-    </>
   );
 }
 
@@ -240,7 +169,7 @@ function Fold(p: { name: keyof typeof FOLD_COPY; count: number; children: React.
   );
 }
 
-export function TriageFolds(p: { triage: AttentionTriage; title: (item: HomeActionItem) => string }) {
+export function TriageFolds(p: { readOnly: boolean; triage: AttentionTriage; title: (item: HomeActionItem) => string }) {
   const { working } = p.triage.sections;
   return (
     <>
@@ -263,12 +192,12 @@ export function TriageFolds(p: { triage: AttentionTriage; title: (item: HomeActi
               <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
                 {p.title(item)}
               </span>
-              <TriageChip
+              {!p.readOnly && <TriageChip
                 triage={p.triage}
                 kind="wake"
                 itemKey={item.key}
                 onClick={() => void p.triage.apply("wake", [item.key])}
-              />
+              />}
             </li>
           ))}
         </Fold>
