@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildFeatureLookup, etaConversionOf, filterAbExperiments,
-  normalizeAbExperiments, normalizeAbGains, normalizeFeatureRefs, resolveExperimentFeature,
+  normalizeAbExperiments, normalizeAbGains, normalizeFeatureRefs,
+  resolveExperimentFeature, rollupAbByFeature,
 } from "../src/abExperiments.ts";
 
 test("normalizes ab_gains + ab_experiments and computes eta conversion", () => {
@@ -37,4 +38,18 @@ test("resolves Feature Map linkage across contracted, task, and objective tiers"
   assert.equal(resolveExperimentFeature(exps[2], lookup), "cap-pa-android");
   const onlyAndroid = filterAbExperiments(exps, { category: "all", source: "all", verdict: "all", featureId: "cap-pa-android", query: "" }, lookup);
   assert.equal(onlyAndroid.length, 2);
+  const rolled = rollupAbByFeature(
+    normalizeAbExperiments([
+      { seq: 1, at_ms: 10, mission_id: 7, task_id: 133, category: "performance", source_kind: "paired_ab", gate_verdict: "accepted", amdahl_e2e_speedup: 1.25, bench_verdict: { verdict: "improved" } },
+      { seq: 2, at_ms: 20, mission_id: 7, objective: 5, category: "policy", source_kind: "paired_ab", gate_verdict: "rejected", amdahl_e2e_speedup: 0.9, bench_verdict: { verdict: "regressed" } },
+      { seq: 3, at_ms: 30, mission_id: 7, task_id: 133, category: "performance", source_kind: "paired_ab", gate_verdict: "accepted", amdahl_e2e_speedup: 1.2, bench_verdict: { verdict: "improved" } },
+    ]),
+    lookup,
+  );
+  const android = rolled.get("cap-pa-android")!;
+  assert.equal(android.total, 3);
+  assert.equal(android.accepted, 2);
+  assert.equal(android.rejected, 1);
+  assert.equal(android.chainedE2e, 1.5);
+  assert.equal(android.byCategory.policy, 1);
 });

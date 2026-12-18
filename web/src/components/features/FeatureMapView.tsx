@@ -17,6 +17,9 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
+import { buildFeatureLookup, rollupAbByFeature, type FeatureAbRollup } from "../../abExperiments";
+import { peekApi } from "../../api";
+import { fetchScorecard, normalizeScorecard, scorecardQuery } from "../../scorecard";
 import { useStorePoll } from "../../storePoll";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
@@ -192,6 +195,22 @@ export function FeatureMapView({
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
+  const abQuery = useMemo(() => ({ mission: missionId, since: "90d" }), [missionId]);
+  const abPoll = useStorePoll(
+    `features-ab${scorecardQuery(abQuery)}`,
+    (signal) => fetchScorecard(abQuery, signal),
+    60_000,
+    {
+      initial: () => peekApi(`/api/scorecard${scorecardQuery(abQuery)}`, normalizeScorecard),
+    },
+  );
+  const abByFeature = useMemo(() => {
+    if (!mission || !abPoll.data) return new Map<string, FeatureAbRollup>();
+    const scope =
+      abPoll.data.scopes.find((s) => s.mission === mission.id) ??
+      abPoll.data.scopes.find((s) => s.scope === "fleet");
+    return scope ? rollupAbByFeature(scope.abExperiments, buildFeatureLookup([mission])) : new Map<string, FeatureAbRollup>();
+  }, [mission, abPoll.data]);
   // A clause selected on one mission never filters another mission's map.
   useEffect(() => {
     setIntentFilter((prev) => (prev.kind === "all" ? prev : { kind: "all" }));
@@ -631,6 +650,7 @@ export function FeatureMapView({
                 fileIndex={fileIndex}
                 relationIndex={relationIndex}
                 truth={truthData}
+                abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
                 desktopBreakpoint="xl"
                 onSelectNode={handleJumpToNode}
                 onOpenSession={onOpenSession}
@@ -663,6 +683,7 @@ export function FeatureMapView({
             intentClause={activeIntentClause}
             intentMatchedIds={intentMatchedIds}
             onClearIntentFilter={() => setIntentFilter({ kind: "all" })}
+            abByFeature={abByFeature}
             canvasOverlay={
               // The inspector floats over the canvas, in and out of
               // fullscreen: opening it never resizes the map, and the map
@@ -680,6 +701,7 @@ export function FeatureMapView({
                     fileIndex={fileIndex}
                     relationIndex={relationIndex}
                     truth={truthData}
+                    abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
                     wideAt="lg"
                     overlay
                     onSelectNode={handleJumpToNode}
@@ -763,6 +785,7 @@ export function FeatureMapView({
                     fileIndex={fileIndex}
                     relationIndex={relationIndex}
                     truth={truthData}
+                    abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
                     onSelectNode={handleJumpToNode}
                     onOpenSession={onOpenSession}
                     onClose={() => setSelectedNodeId(null)}
@@ -867,6 +890,7 @@ function InspectorDrawer({
   fileIndex,
   relationIndex,
   truth,
+  abRollup = null,
   desktopBreakpoint = "lg",
   onSelectNode,
   onOpenSession,
@@ -878,6 +902,7 @@ function InspectorDrawer({
   fileIndex: FileIndex;
   relationIndex: RelationIndex;
   truth: FeatureTruthResponse | null;
+  abRollup?: FeatureAbRollup | null;
   desktopBreakpoint?: "lg" | "xl";
   onSelectNode: (nodeId: string) => void;
   onOpenSession: (sessionId: string) => void;
@@ -910,6 +935,7 @@ function InspectorDrawer({
         fileIndex={fileIndex}
         relationIndex={relationIndex}
         truth={truth}
+        abRollup={abRollup}
         wideAt={desktopBreakpoint}
         onSelectNode={onSelectNode}
         onOpenSession={onOpenSession}

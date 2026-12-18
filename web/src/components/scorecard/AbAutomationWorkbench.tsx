@@ -1,4 +1,4 @@
-import { ArrowUpRight, FlaskConical, Network, Search, X } from "lucide-react";
+import { ArrowUpRight, FlaskConical, GitCommitHorizontal, Network, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import {
@@ -9,6 +9,7 @@ import {
 import { relativeTime } from "../../format";
 import { handleHashLinkClick } from "../../navigation";
 import { Card, CardHeader, EmptyState, FOCUS_RING, INSET_BOX, TD_CLS, TH_CLS, ToneChip, cx, useLocale } from "../ui";
+import { AbJourneyChart } from "./AbJourneyChart";
 
 const CATS: ReadonlyArray<{ id: AbCategory | "all"; zh: string; en: string }> = [
   { id: "all", zh: "全部", en: "All" }, { id: "feature", zh: "功能", en: "Feature" },
@@ -43,6 +44,7 @@ export function AbAutomationWorkbench(p: {
   const [verdict, setVerdict] = useState<AbFilter["verdict"]>("all");
   const [featureFilter, setFeatureFilter] = useState<string | null>(p.initialFeatureId ?? null);
   const [query, setQuery] = useState("");
+  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   const activeFeature = featureFilter ?? p.initialFeatureId ?? null;
   const filtered = useMemo(
     () => filterAbExperiments(p.experiments, { category, source, verdict, featureId: activeFeature, query }, p.featureLookup),
@@ -58,6 +60,8 @@ export function AbAutomationWorkbench(p: {
     }
     return { byCat, accepted, rejected };
   }, [p.experiments]);
+  const selected = useMemo(() => filtered.find((e) => e.seq === selectedSeq) ?? filtered[filtered.length - 1] ?? null, [filtered, selectedSeq]);
+  const selectedFid = selected ? resolveExperimentFeature(selected, p.featureLookup) : null;
   const latestChained = p.gains.chained_amdahl_e2e_speedup ?? [...p.experiments].reverse().find((e) => e.chained_e2e_speedup !== null)?.chained_e2e_speedup ?? null;
 
   return (
@@ -83,6 +87,7 @@ export function AbAutomationWorkbench(p: {
           <KpiTile label={t("通过 / 拒绝", "Accepted / Rejected")} value={`${stats.accepted} / ${stats.rejected}`} sub={t(`共 ${p.experiments.length} 次门禁记录`, `${p.experiments.length} gated runs`)} />
           <KpiTile label={t("优化维度分布", "Optimization Mix")} value={`${stats.byCat.feature} / ${stats.byCat.performance} / ${stats.byCat.policy}`} sub={t("功能 · 性能 · 策略", "feature · perf · policy")} />
         </div>
+        <AbJourneyChart experiments={filtered} selectedSeq={selected?.seq ?? null} onSelect={(e) => setSelectedSeq(e.seq)} />
         <div className="flex flex-wrap items-center gap-2 border-y border-surface-border py-2">
           <div className="flex flex-wrap items-center gap-1">{CATS.map((o) => <button key={o.id} type="button" onClick={() => setCategory(o.id)} className={pill(category === o.id)}>{t(o.zh, o.en)}</button>)}</div>
           <span className="h-3.5 w-px bg-surface-border" aria-hidden="true" />
@@ -102,6 +107,7 @@ export function AbAutomationWorkbench(p: {
         {filtered.length === 0 ? (
           <EmptyState icon={<FlaskConical size={18} />} title={t("当前筛选下暂无 A/B 实验", "No A/B experiments match")} hint={t("当 Spawn 或 PA 等项目的门禁产出配对基准、指标或交付记录时，来时的每一步都会自动呈现在此。", "Paired A/B benchmarks, metric gates, and landed runs appear here automatically.")} />
         ) : (
+          <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="max-h-[380px] overflow-auto rounded-control border border-surface-border">
             <table className="w-full border-collapse text-left text-caption">
               <thead className="sticky top-0 bg-surface">
@@ -123,9 +129,9 @@ export function AbAutomationWorkbench(p: {
                   const mid = exp.mission_id ?? p.missionId;
                   const fHref = `#/features${mid !== null ? `?mission=${mid}` : ""}`;
                   return (
-                    <tr key={`${exp.seq}-${idx}`} className="transition-colors hover:bg-surface-hover">
+                    <tr key={`${exp.seq}-${idx}`} onClick={() => setSelectedSeq(exp.seq)} className={cx("cursor-pointer transition-colors hover:bg-surface-hover", selected?.seq === exp.seq && "bg-surface-selected/70")}>
                       <td className={cx(TD_CLS, "tnum font-mono text-faint-foreground")}><div>#{filtered.length - idx}</div><div className="text-micro">{relativeTime(exp.at_ms, locale)}</div></td>
-                      <td className={cx(TD_CLS, "max-w-[260px]")}>
+                      <td className={cx(TD_CLS, "max-w-[240px]")}>
                         <div className="truncate font-medium text-foreground" title={exp.title || exp.stage_id || ""}>{exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`)}</div>
                         <div className="truncate text-micro text-muted-foreground">{sourceLabel(exp.source_kind, locale)}{exp.candidate ? ` · ${exp.candidate}` : ""}{exp.stage_id && exp.title ? ` · ${exp.title}` : ""}</div>
                       </td>
@@ -136,7 +142,7 @@ export function AbAutomationWorkbench(p: {
                         <div>{formatSpeedup(exp.chained_e2e_speedup)}</div>
                         {eta !== null && <div className="text-micro text-warning">{`η ${(eta * 100).toFixed(0)}%`}</div>}
                       </td>
-                      <td className={TD_CLS}>
+                      <td className={TD_CLS} onClick={(e) => e.stopPropagation()}>
                         {fid ? (
                           <div className="inline-flex items-center gap-1">
                             <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[140px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover", FOCUS_RING)} title={p.featureLookup.byId.get(fid)?.title ?? fid}>
@@ -153,6 +159,8 @@ export function AbAutomationWorkbench(p: {
               </tbody>
             </table>
           </div>
+          {selected && <ExperimentDetail exp={selected} featureId={selectedFid} featureTitle={selectedFid ? p.featureLookup.byId.get(selectedFid)?.title ?? null : null} missionId={selected.mission_id ?? p.missionId} onNavigateHash={p.onNavigateHash} />}
+          </div>
         )}
       </div>
     </Card>
@@ -166,3 +174,54 @@ const KpiTile = (p: { label: string; value: string; sub: string; accent?: string
     <span className="truncate text-micro text-faint-foreground">{p.sub}</span>
   </div>
 );
+
+function ExperimentDetail(p: { exp: AbExperiment; featureId: string | null; featureTitle: string | null; missionId: number | null; onNavigateHash?: (hash: string) => void }) {
+  const { locale, t } = useLocale();
+  const { exp } = p;
+  const eta = etaConversionOf(exp);
+  const maxVal = exp.base_value !== null && exp.cand_value !== null ? Math.max(exp.base_value, exp.cand_value, 0.0001) : null;
+  const featureHref = `#/features${p.missionId !== null ? `?mission=${p.missionId}` : ""}`;
+  const taskHref = p.missionId !== null && exp.task_id !== null ? `#/missions?mission=${p.missionId}&task=${exp.task_id}` : null;
+  return (
+    <aside className="flex flex-col gap-2.5 rounded-control border border-surface-border bg-page-canvas/70 p-3 text-caption">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate font-semibold text-foreground">{exp.stage_id ?? exp.title}</div>
+          <div className="text-micro text-muted-foreground">{sourceLabel(exp.source_kind, locale)} · {categoryLabel(exp.category, locale)} · {relativeTime(exp.at_ms, locale)}</div>
+        </div>
+        <ToneChip tone={vTone(exp)}>{exp.bench_verdict ?? exp.gate_verdict}</ToneChip>
+      </div>
+      {exp.title && exp.stage_id && <p className="text-micro text-muted-foreground">{exp.title}</p>}
+      {maxVal !== null && exp.base_value !== null && exp.cand_value !== null && (
+        <div className="flex flex-col gap-1.5 rounded-control bg-inset p-2 font-mono text-micro">
+          {([["Base A", exp.base_value, "bg-muted-foreground"], ["Cand B", exp.cand_value, exp.gate_verdict === "accepted" ? "bg-success" : "bg-destructive"]] as const).map(([lbl, val, cls]) => (
+            <div key={lbl}>
+              <div className="flex justify-between"><span className="text-muted-foreground">{lbl}</span><span className="tnum text-foreground">{val.toFixed(2)}</span></div>
+              <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-border"><div className={cx("h-full", cls)} style={{ width: `${(val / maxVal) * 100}%` }} /></div>
+            </div>
+          ))}
+        </div>
+      )}
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono text-micro">
+        <dt className="text-faint-foreground">{t("单步加速", "Step speedup")}</dt><dd className="tnum text-right text-foreground">{formatSpeedup(exp.speedup)}</dd>
+        <dt className="text-faint-foreground">{t("Amdahl 权重", "Amdahl weight")}</dt><dd className="tnum text-right text-foreground">{exp.e2e_weight !== null ? exp.e2e_weight.toFixed(2) : "—"}</dd>
+        <dt className="text-faint-foreground">{t("单步 E2E", "Step E2E")}</dt><dd className="tnum text-right text-foreground">{formatSpeedup(exp.amdahl_e2e_speedup)}</dd>
+        <dt className="text-faint-foreground">{t("累积 E2E", "Chained E2E")}</dt><dd className="tnum text-right font-semibold text-success">{formatSpeedup(exp.chained_e2e_speedup)}</dd>
+        {exp.anchor_ref && <><dt className="text-faint-foreground">{t("裸锚对账", "Bare anchor")}</dt><dd className="tnum text-right text-warning">{exp.anchor_ref}{eta !== null ? ` (η ${(eta * 100).toFixed(0)}%)` : ""}</dd></>}
+        {exp.candidate && <><dt className="text-faint-foreground">{t("候选提交", "Commit")}</dt><dd className="inline-flex items-center justify-end gap-1 text-foreground"><GitCommitHorizontal size={11} />{exp.candidate}</dd></>}
+      </dl>
+      <div className="mt-auto flex flex-wrap gap-1.5 border-t border-surface-border pt-2">
+        {p.featureId && (
+          <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-control bg-info-tint px-2 py-1 text-micro font-medium text-info hover:underline", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
+            <Network size={11} />{p.featureId}<ArrowUpRight size={11} />
+          </a>
+        )}
+        {taskHref && (
+          <a href={taskHref} onClick={(e) => handleHashLinkClick(e, taskHref, p.onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-control bg-inset px-2 py-1 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}>
+            {t(`任务 #${exp.task_id}`, `Task #${exp.task_id}`)}<ArrowUpRight size={11} />
+          </a>
+        )}
+      </div>
+    </aside>
+  );
+}
