@@ -2772,6 +2772,7 @@
         "crates/spawn-cli/src/cost/sessions.rs",
         "crates/spawn-cli/src/model_prices.rs",
         "crates/spawn-cli/src/scorecard.rs",
+        "crates/spawn-cli/src/scorecard/ab.rs",
         "crates/spawn-cli/src/scorecard/fleet.rs",
         "crates/spawn-cli/src/scorecard/history.rs",
         "crates/spawn-cli/src/scorecard/interventions.rs",

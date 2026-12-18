@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use spawn_core::grading::{FRICTION_TOP_N, FrictionSummary, TaskDualLedger};
 use spawn_core::stage_progress::AbGainRecord;
 
+use super::ab::AbExperimentEntry;
 use super::history::{History, Kind};
 use super::time::HOUR_MS;
 
@@ -73,6 +74,7 @@ pub(crate) struct Counts {
     pub(crate) queue: bool,
     pub(crate) ledger: Vec<TaskDualLedger>,
     pub(crate) ab_gains: Vec<AbGainRecord>,
+    pub(crate) ab_experiments: Vec<AbExperimentEntry>,
 }
 
 impl Counts {
@@ -159,6 +161,11 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
     for (at, mission, gain) in &history.ab_gains {
         if scope.holds(*mission) && window.holds(*at) {
             c.ab_gains.push(gain.clone());
+        }
+    }
+    for exp in &history.ab_experiments {
+        if scope.holds(exp.mission_id) && window.holds(exp.at_ms) {
+            c.ab_experiments.push(exp.clone());
         }
     }
     c.gate_runs.sort_unstable();
