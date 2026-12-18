@@ -2346,13 +2346,13 @@ struct GatePin {
 
 const GATE_PIN_MANIFEST_SCALARS: [(&str, &str); 6] = [
     ("repo", "thinkseek/spawn-gate"),
-    ("version", "v0.2.0"),
+    ("version", "v0.3.0"),
     (
         "release_url",
-        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
+        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
     ),
-    ("commit_sha", "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21"),
-    ("tag_object_sha", "5f0c59ea7bf8491b30a434b6b94709ffee1864b0"),
+    ("commit_sha", "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6"),
+    ("tag_object_sha", "c15794339b58ec0ffa97a5c67b2f13f10743f9ff"),
     ("linking", "static-musl"),
 ];
 const GATE_PIN_MANIFEST_TOP_KEYS: [&str; 7] = [
@@ -5954,10 +5954,10 @@ pub(super) mod tests {
     fn cr2_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "repo": "thinkseek/spawn-gate",
-            "version": "v0.2.0",
-            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
-            "commit_sha": "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21",
-            "tag_object_sha": "5f0c59ea7bf8491b30a434b6b94709ffee1864b0",
+            "version": "v0.3.0",
+            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
+            "commit_sha": "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6",
+            "tag_object_sha": "c15794339b58ec0ffa97a5c67b2f13f10743f9ff",
             "linking": "static-musl",
             "assets": {
                 "linux-x86_64": {
@@ -6002,6 +6002,10 @@ pub(super) mod tests {
             4_105_192,
         );
         let pins = parse_gate_pin_manifest(&good).unwrap();
+        let live =
+            parse_gate_pin_manifest(include_bytes!("../../../../deploy/gate/pin-manifest.json"))
+                .expect("repo deploy/gate/pin-manifest.json must match remote.rs pin");
+        assert_eq!(live.len(), 2);
         let x86 = &pins[&GateTargetArch::X86_64];
         assert_eq!(
             x86.sha256,
