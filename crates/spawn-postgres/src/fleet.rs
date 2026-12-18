@@ -7,10 +7,12 @@ use crate::PostgresStore;
 
 macro_rules! supervisor_attention_expr {
     () => {
-        r"(case when s.agent_id = 'agent_supervisor'
+        r"(case when (s.agent_id = 'agent_supervisor' or starts_with(s.agent_id, 'agent_resident_'))
                and not coalesce(s.live, false)
+               and not (s.remote_job_id is not null and s.state = 'BLOCKED')
           then false
-          when s.agent_id = 'agent_supervisor'
+          when (s.agent_id = 'agent_supervisor' or starts_with(s.agent_id, 'agent_resident_'))
+               and s.remote_job_id is null
                and not coalesce(t.event_name = 'message.received', false)
                and ot.tool_name is null
                and coalesce(sc.state, '') <> 'permission'
@@ -87,7 +89,12 @@ from (
        from mission_tasks k
       where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
       order by k.id desc limit 1) as delivered_task,
-    coalesce(s.state, 'UNKNOWN') as state,
+    case when starts_with(s.agent_id, 'agent_resident_')
+              and not coalesce(s.live, false)
+              and s.remote_job_id is null
+              and coalesce(s.state, 'UNKNOWN') = 'UNKNOWN'
+         then 'WAITING'
+         else coalesce(s.state, 'UNKNOWN') end as state,
     case when s.remote_job_id is not null and s.state='BLOCKED'
          then jsonb_build_object('state',s.state,'human_question',s.reason,'based_on_seq',coalesce(s.last_session_seq,0),
                                  'attention',true,'needs_human',1.0::float8)

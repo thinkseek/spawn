@@ -19,8 +19,9 @@ pub const BRIDGE_WS_SUBPROTOCOL: &str = "spawn-node-bridge.v1";
 pub const HEADER_SERVER_TIME_MS: &str = "Spawn-Server-Time-Ms";
 /// Loopback upgrade subprotocol negotiated on `/internal/v1/terminals/<node>/<local>/attach`.
 pub const ADMIN_RELAY_SUBPROTOCOL: &str = "spawn-herdr-relay.v1";
-/// Validity window in seconds for a cached terminal inventory pushed by a node.
-pub const INVENTORY_TTL_SECS: u64 = 15;
+/// Validity window in seconds for a cached terminal inventory pushed by a node
+/// (>3x `spawn-node`'s ~9 s idle refresh cadence; disconnect/revocation evicts immediately).
+pub const INVENTORY_TTL_SECS: u64 = 30;
 /// Maximum terminals permitted in one inventory push frame.
 pub const MAX_TERMINALS_PER_PUSH: usize = 256;
 /// Maximum WebSocket frame payload accepted on the bridge (256 KiB).
