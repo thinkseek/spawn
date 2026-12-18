@@ -282,8 +282,6 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
             {"id":"feat-undef","title":"U","kind":"capability","summary":"U","files":["crates/demo/src/u.rs"]},
             {"id":"feat-test-only","title":"T","kind":"capability","summary":"T","files":["crates/demo/tests/e2e.rs"],"verification":{"check":{"kind":"check","name":"tests"},"invariants":[]}},
             {"id":"feat-mixed","title":"M","kind":"capability","summary":"M","files":["crates/demo/src/lib.rs","crates/demo/tests/u.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
-            {"id":"feat-owned-dir","title":"O","kind":"capability","summary":"O","files":["crates/owned/src/lib.rs","crates/owned/src/sub/mod.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
-            {"id":"feat-reg","title":"R","kind":"capability","summary":"R","files":["docs/feature-map/registry.json","docs/feature-map/meta.json"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
             {"id":"feat-bad-inv","title":"B","kind":"capability","summary":"B","files":["crates/demo/src/b.rs"],"verification":{"check":{"kind":"check","name":"clippy"},"invariants":["bogus"]}},
             {"id":"feat-prot","title":"P","kind":"capability","summary":"P","files":["crates/demo/src/p.rs"],"verification":{"check":{"kind":"check","name":"clippy"},"invariants":["protected_paths_untouched"]}}
         ]
@@ -307,6 +305,30 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
         (mixed.input.leases.len(), mixed.input.acceptance),
         (3, vec![Acceptance::Review {}])
     );
+    assert!(
+        mixed
+            .input
+            .invariants
+            .contains(&Invariant::RegistryCoversFiles {})
+    );
+}
+
+#[test]
+fn feature_contract_leases_cover_tests_registry_and_owned_dirs() {
+    let sc = Scratch::new("feature_leases");
+    let custom = sc.0.join("registry.json");
+    std::fs::write(&custom, serde_json::to_vec(&json!({
+        "schema_version":1,"initiative_id":"demo","boundary":{"project_name":"D","description":"T","included_categories":[],"exclusions":[]},
+        "features":[
+            {"id":"feat-peer","title":"P","kind":"capability","summary":"P","files":["crates/demo/src/p.rs","crates/demo/tests/e.rs"],"verification":{"check":{"kind":"review"},"invariants":[]}},
+            {"id":"feat-mixed","title":"M","kind":"capability","summary":"M","files":["crates/demo/src/lib.rs","crates/demo/tests/u.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
+            {"id":"feat-owned-dir","title":"O","kind":"capability","summary":"O","files":["crates/owned/src/lib.rs","crates/owned/src/sub/mod.rs"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}},
+            {"id":"feat-reg","title":"R","kind":"capability","summary":"R","files":["docs/feature-map/registry.json","docs/feature-map/meta.json"],"verification":{"check":{"kind":"review"},"invariants":["registry_covers_files"]}}
+        ]
+    })).expect("j")).expect("w");
+    let cs = custom.to_str().expect("s");
+
+    let mixed = ContractFile::from_feature("feat-mixed", Some(cs)).expect("m");
     assert!(mixed.input.leases.contains(&FileLockLease {
         path: LeasePath::File(RepoPath::new("crates/demo/tests/u.rs").expect("p")),
         mode: LeaseMode::Exclusive,
@@ -315,12 +337,10 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
         path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").expect("p")),
         mode: LeaseMode::Shared,
     }));
-    assert!(
-        mixed
-            .input
-            .invariants
-            .contains(&Invariant::RegistryCoversFiles {})
-    );
+    assert!(!mixed.input.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("crates/demo/src").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
 
     let owned = ContractFile::from_feature("feat-owned-dir", Some(cs)).expect("o");
     assert!(owned.input.leases.contains(&FileLockLease {
