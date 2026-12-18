@@ -8,8 +8,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
+use zeroize::Zeroizing;
 
 use super::landing::{Landing, finish_landing, judged_again, landing_message, short_commit};
+use super::remote::{
+    GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_get_json, loopback_post_json,
+    parse_graft_repo_slug, validate_repo_slug,
+};
 use super::{
     Judge, MissionState, Task, bound, git_in, git_is_ancestor, inputs, parse_gated_missions,
     source_head,
@@ -29,6 +34,11 @@ pub(super) enum UpstreamPolicy {
         repo_slug: String,
         branch: String,
         write_mode: UpstreamWriteMode,
+    },
+    GraftPrimary {
+        graft_url: String,
+        repo_slug: String,
+        branch: String,
     },
 }
 
@@ -67,21 +77,55 @@ impl UpstreamPolicy {
     pub(super) fn detect(source: &str) -> Self {
         let sync = crate::config::env_value("SPAWN_UPSTREAM_SYNC");
         let auto = crate::config::env_value("SPAWN_UPSTREAM_AUTO_MERGE");
+        let graft = crate::config::env_value(GRAFT_CONFIG_ENV);
         let url = git_in(source, &["config", "--get", "remote.origin.url"]).ok();
-        Self::detect_from(url.as_deref(), sync.as_deref(), auto.as_deref())
+        Self::detect_with_graft(
+            url.as_deref(),
+            sync.as_deref(),
+            auto.as_deref(),
+            graft.as_deref(),
+        )
     }
 
+    #[cfg(test)]
     pub(super) fn detect_from(
         origin: Option<&str>,
         sync: Option<&str>,
         auto: Option<&str>,
     ) -> Self {
-        let Some(url) = origin.map(str::trim).filter(|u| !u.is_empty()) else {
-            return Self::LocalOnly {};
-        };
+        Self::detect_with_graft(origin, sync, auto, None)
+    }
+
+    pub(super) fn detect_with_graft(
+        origin: Option<&str>,
+        sync: Option<&str>,
+        auto: Option<&str>,
+        graft: Option<&str>,
+    ) -> Self {
         if sync.map(str::trim) == Some("0") {
             return Self::LocalOnly {};
         }
+        if let Some(cfg_path) = graft.map(str::trim).filter(|g| !g.is_empty()) {
+            let cfg = match load_graft_config(cfg_path) {
+                Ok(c) => c,
+                Err(why) => {
+                    eprintln!("integrate: {why}");
+                    return Self::LocalOnly {};
+                }
+            };
+            if let Some((owner, repo)) = origin.and_then(|u| parse_graft_repo_slug(u).ok())
+                && matches!(cfg.mode_for(&owner, &repo), GraftRepoMode::Primary {})
+            {
+                return Self::GraftPrimary {
+                    graft_url: cfg.url,
+                    repo_slug: format!("{owner}/{repo}"),
+                    branch: "main".into(),
+                };
+            }
+        }
+        let Some(url) = origin.map(str::trim).filter(|u| !u.is_empty()) else {
+            return Self::LocalOnly {};
+        };
         let Some(repo_slug) = parse_github_slug(url) else {
             return Self::LocalOnly {};
         };
@@ -103,19 +147,9 @@ pub(super) fn parse_github_slug(url: &str) -> Option<String> {
     let rest = u
         .strip_prefix("https://github.com/")
         .or_else(|| u.strip_prefix("git@github.com:"))?;
-    let (owner, raw) = rest.split_once('/')?;
-    if raw.contains('/') {
-        return None;
-    }
-    let repo = raw.strip_suffix(".git").unwrap_or(raw);
-    let ok = |p: &str| {
-        !p.is_empty()
-            && !matches!(p, "." | "..")
-            && !p.contains("..")
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    };
-    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
+    validate_repo_slug(rest)
+        .ok()
+        .map(|(o, r)| format!("{o}/{r}"))
 }
 
 fn sync_interval() -> Duration {
@@ -157,8 +191,11 @@ pub(super) fn sync_upstream_sources(
     }
     let interval = sync_interval();
     for (src, gates) in by_src {
-        let UpstreamPolicy::GitHubSingleTruth { branch, .. } = UpstreamPolicy::detect(&src) else {
-            continue;
+        let policy = UpstreamPolicy::detect(&src);
+        let branch = match &policy {
+            UpstreamPolicy::GitHubSingleTruth { branch, .. }
+            | UpstreamPolicy::GraftPrimary { branch, .. } => branch.clone(),
+            UpstreamPolicy::LocalOnly {} => continue,
         };
         let last = state.last_sync.get(&src);
         if last.is_some_and(|t| t.elapsed() < interval) {
@@ -168,7 +205,7 @@ pub(super) fn sync_upstream_sources(
             UpstreamSyncOutcome::SkippedBusy {}
         } else {
             state.last_sync.insert(src.clone(), Instant::now());
-            sync_one(store, root, &src, &branch, &gates)
+            sync_one(store, root, &src, &branch, &policy, &gates)
         };
         if let UpstreamSyncOutcome::Failed(e) = out {
             eprintln!("integrate: upstream sync {src}: {e}");
@@ -181,9 +218,25 @@ fn sync_one(
     root: &Path,
     src: &str,
     br: &str,
+    policy: &UpstreamPolicy,
     gates: &[String],
 ) -> UpstreamSyncOutcome {
-    let out = sync_bare_repo(src, br);
+    let out = match policy {
+        UpstreamPolicy::GraftPrimary {
+            graft_url,
+            repo_slug,
+            ..
+        } => {
+            let tok = match load_graft_token() {
+                Ok(t) => t,
+                Err(e) => return UpstreamSyncOutcome::Failed(e),
+            };
+            let git_url = format!("{graft_url}/{repo_slug}.git");
+            sync_bare_from_graft(src, &git_url, br, tok.as_deref().map(String::as_str))
+        }
+        UpstreamPolicy::GitHubSingleTruth { .. } => sync_bare_repo(src, br),
+        UpstreamPolicy::LocalOnly {} => return UpstreamSyncOutcome::Unchanged {},
+    };
     let UpstreamSyncOutcome::Advanced {
         ref from,
         ref to,
@@ -216,17 +269,40 @@ fn sync_one(
 }
 
 pub(super) fn sync_bare_repo(source: &str, branch: &str) -> UpstreamSyncOutcome {
+    sync_bare_from_target(source, "origin", "refs/remotes/origin", branch, None)
+}
+
+pub(super) fn sync_bare_from_graft(
+    source: &str,
+    graft_git_url: &str,
+    branch: &str,
+    token: Option<&str>,
+) -> UpstreamSyncOutcome {
+    sync_bare_from_target(source, graft_git_url, "refs/remotes/graft", branch, token)
+}
+
+fn sync_bare_from_target(
+    source: &str,
+    remote: &str,
+    ref_prefix: &str,
+    branch: &str,
+    token: Option<&str>,
+) -> UpstreamSyncOutcome {
     let run = || -> Result<UpstreamSyncOutcome, String> {
         let head = format!("refs/heads/{branch}");
-        let rref = format!("refs/remotes/origin/{branch}");
+        let rref = format!("{ref_prefix}/{branch}");
         let local = git_in(source, &["rev-parse", "--verify", "--quiet", &head])?;
         let spec = format!("+{head}:{rref}");
-        git_in(source, &["fetch", "--prune", "origin", &spec])?;
-        let remote = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
-        if remote == local {
+        if ref_prefix == "refs/remotes/graft" {
+            git_in_with_bearer(source, &["fetch", "--quiet", remote, &spec], token)?;
+        } else {
+            git_in(source, &["fetch", "--prune", remote, &spec])?;
+        }
+        let remote_oid = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
+        if remote_oid == local {
             return Ok(UpstreamSyncOutcome::Unchanged {});
         }
-        let archived_diverged = if git_is_ancestor(source, &local, &remote) {
+        let archived_diverged = if git_is_ancestor(source, &local, &remote_oid) {
             None
         } else {
             let secs = SystemTime::now()
@@ -237,10 +313,10 @@ pub(super) fn sync_bare_repo(source: &str, branch: &str) -> UpstreamSyncOutcome 
             git_in(source, &["update-ref", &arch, &local])?;
             Some(arch)
         };
-        git_in(source, &["update-ref", &head, &remote, &local])?;
+        git_in(source, &["update-ref", &head, &remote_oid, &local])?;
         Ok(UpstreamSyncOutcome::Advanced {
             from: local,
-            to: remote,
+            to: remote_oid,
             archived_diverged,
         })
     };
@@ -309,6 +385,14 @@ pub(super) fn land_upstream(
     policy: &UpstreamPolicy,
 ) -> Result<Landing, String> {
     let (store, root, mirror, source) = ctx;
+    if let UpstreamPolicy::GraftPrimary {
+        graft_url,
+        repo_slug,
+        branch,
+    } = policy
+    {
+        return land_graft_primary(ctx, task, (base, cand), (graft_url, repo_slug, branch));
+    }
     let UpstreamPolicy::GitHubSingleTruth {
         remote_url,
         repo_slug,
@@ -316,7 +400,7 @@ pub(super) fn land_upstream(
         write_mode,
     } = policy
     else {
-        return Err("land_upstream requires GitHubSingleTruth".into());
+        return Err("land_upstream requires GitHubSingleTruth or GraftPrimary".into());
     };
     let head = format!("spawn/task-{}-{}", task.id, &cand[..cand.len().min(8)]);
     let key = (task.id, cand.to_string());
@@ -503,3 +587,182 @@ pub(super) fn parse_pr_status(json_text: &str) -> Result<Option<UpstreamPrStatus
 
 #[cfg(test)]
 mod tests;
+
+fn load_graft_token() -> Result<Option<Zeroizing<String>>, String> {
+    let Some(raw) = crate::config::env_value(GRAFT_CONFIG_ENV)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(load_graft_config(&raw)?.token)
+}
+
+fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY");
+    if let Some(tok) = token {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {tok}"));
+    }
+    let out = cmd.output().map_err(|e| format!("run git: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git {:?} failed: {}",
+            args.first().unwrap_or(&""),
+            err.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub(super) fn push_attest_and_land_graft(
+    mirror: &Path,
+    (graft_url, slug, branch): (&str, &str, &str),
+    (task_id, title, cand): (i64, &str, &str),
+    token: Option<&str>,
+) -> Result<String, String> {
+    let git_url = format!("{graft_url}/{slug}.git");
+    let spec = format!("{cand}:refs/for/{branch}");
+    let opt_title = format!("title={title}");
+    let opt_cid = format!("change-id=spawn-task-{task_id}");
+    let mpath = mirror.to_string_lossy();
+    git_in_with_bearer(
+        &mpath,
+        &[
+            "push", "-o", &opt_title, "-o", &opt_cid, "--", &git_url, &spec,
+        ],
+        token,
+    )?;
+
+    let policy_raw = loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/policy"),
+        token,
+    )?;
+    let policy_v: Value =
+        serde_json::from_slice(&policy_raw).map_err(|e| format!("graft policy JSON: {e}"))?;
+    let base_oid = policy_v["base_oid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("graft policy missing base_oid")?;
+    let policy_hash = policy_v["policy"]["policy_hash"].as_str().unwrap_or("");
+
+    let pulls_raw = loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/pulls"),
+        token,
+    )?;
+    let pulls: Vec<Value> =
+        serde_json::from_slice(&pulls_raw).map_err(|e| format!("graft pulls JSON: {e}"))?;
+    let change_num = pulls
+        .iter()
+        .filter(|c| c["head_oid"].as_str() == Some(cand))
+        .filter_map(|c| c["number"].as_i64())
+        .max()
+        .ok_or_else(|| format!("graft change not found for head {cand}"))?;
+
+    let att_body = serde_json::to_vec(&json!({
+        "check_id": "spawn-gate",
+        "head_oid": cand,
+        "base_oid": base_oid,
+        "policy_hash": policy_hash,
+        "verdict": "pass",
+        "summary": format!("verified by spawn integrate (task #{task_id})"),
+    }))
+    .map_err(|e| format!("encode attestation: {e}"))?;
+    loopback_post_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/attestations"),
+        token,
+        &att_body,
+    )?;
+
+    let land_raw = loopback_post_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/changes/{change_num}/land"),
+        token,
+        b"{}",
+    )?;
+    let landed: Value =
+        serde_json::from_slice(&land_raw).map_err(|e| format!("graft land JSON: {e}"))?;
+    landed["merged_commit_oid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("graft land response missing merged_commit_oid: {landed}"))
+}
+
+fn land_graft_primary(
+    (store, root, mirror, source): LandCtx<'_>,
+    task: &Task,
+    (base, cand): (&str, &str),
+    (graft_url, repo_slug, branch): (&str, &str, &str),
+) -> Result<Landing, String> {
+    let (src_br, before) = source_head(source)?;
+    if before != base {
+        let tid = task.id;
+        println!("integrate: task {tid}: {src_br} moved to {before}; judging again");
+        return judged_again(store, task, (base, cand), None);
+    }
+    let token = load_graft_token()?;
+    let msg = landing_message(task, cand);
+    let title = msg.lines().next().unwrap_or("spawn change").trim();
+    let hold = sources::hold_safe_mirror(mirror).se()?;
+    let landed = push_attest_and_land_graft(
+        mirror,
+        (graft_url, repo_slug, branch),
+        (task.id, title, cand),
+        token.as_deref().map(String::as_str),
+    );
+    drop(hold);
+    let sha = match landed {
+        Ok(oid) => oid,
+        Err(why) if why.contains("HTTP 409") => {
+            println!(
+                "integrate: task {}: graft base moved ({why}); judging again",
+                task.id
+            );
+            return judged_again(store, task, (base, cand), Some(&why));
+        }
+        Err(why) => return Err(why),
+    };
+    let git_url = format!("{graft_url}/{repo_slug}.git");
+    if let UpstreamSyncOutcome::Failed(e) = sync_bare_from_graft(
+        source,
+        &git_url,
+        branch,
+        token.as_deref().map(String::as_str),
+    ) {
+        return Err(format!("sync graft landed {sha} into {source}: {e}"));
+    }
+    sources::refresh(mirror, source).se()?;
+    import_d6(store, root, mirror, "graft primary landed")?;
+    let short = short_commit(&sha);
+    println!(
+        "integrate: task {} landed on graft {repo_slug}@{branch} as {short}",
+        task.id
+    );
+    finish_landing(
+        store,
+        root,
+        mirror,
+        source,
+        task,
+        (base, &sha),
+        (true, true),
+    )
+}

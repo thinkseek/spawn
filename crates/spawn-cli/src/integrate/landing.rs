@@ -565,6 +565,7 @@ pub(super) fn land(
     if matches!(
         policy,
         super::upstream::UpstreamPolicy::GitHubSingleTruth { .. }
+            | super::upstream::UpstreamPolicy::GraftPrimary { .. }
     ) {
         if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);

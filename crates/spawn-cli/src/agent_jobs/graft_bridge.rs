@@ -2,8 +2,6 @@
 //! Ed25519-signed change COBs into local Graft (`/api/v1/spawn/repos/.../ingest-bundle`).
 
 use std::fmt::Write as _;
-use std::io::Read as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,14 +15,14 @@ use spawn_core::node_proto::result::AgentReturn;
 use spawn_postgres::RemoteAgentCompleted;
 use zeroize::Zeroizing;
 
+use crate::integrate::remote::{
+    GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_post_json,
+    resolve_graft_source_slug,
+};
+
 #[cfg(test)]
 #[path = "graft_bridge_tests.rs"]
 mod tests;
-
-pub(super) const URL_ENV: &str = "SPAWN_GRAFT_URL";
-pub(super) const REPO_ENV: &str = "SPAWN_GRAFT_REPO";
-pub(super) const TOKEN_FILE_ENV: &str = "SPAWN_GRAFT_TOKEN_FILE";
-pub(super) const SIGNING_KEY_FILE_ENV: &str = "SPAWN_GRAFT_SIGNING_KEY_FILE";
 
 pub(super) struct MirrorInput<'a> {
     pub(super) source: &'a str,
@@ -71,14 +69,17 @@ pub(super) fn deliver_to_graft(
     lookup: &dyn Fn(&str) -> Option<String>,
     input: &MirrorInput<'_>,
 ) -> Result<Option<BundleIngestResponse>, String> {
-    let env = |k| lookup(k).filter(|v| !v.trim().is_empty());
-    let (Some(raw_url), Some(bundle_path)) = (env(URL_ENV), input.bundle_path) else {
+    let raw = lookup(GRAFT_CONFIG_ENV).filter(|v| !v.trim().is_empty());
+    let (Some(cfg_path), Some(bundle_path)) = (raw, input.bundle_path) else {
         return Ok(None);
     };
-    let (owner, name) = resolve_repo_slug(env(REPO_ENV).as_deref(), input.source)?;
-    let tok = env(TOKEN_FILE_ENV)
-        .map(|p| read_secret(Path::new(p.trim()), TOKEN_FILE_ENV))
-        .transpose()?;
+    let cfg = load_graft_config(&cfg_path)?;
+    let Some((owner, name)) = resolve_graft_source_slug(input.source) else {
+        return Ok(None);
+    };
+    if matches!(cfg.mode_for(&owner, &name), GraftRepoMode::Off {}) {
+        return Ok(None);
+    }
     let bytes = std::fs::read(bundle_path).map_err(|e| format!("read bundle: {e}"))?;
     let epoch = u64::try_from(input.job.lease_epoch).unwrap_or(1).max(1);
     let authority = FencingToken {
@@ -95,88 +96,21 @@ pub(super) fn deliver_to_graft(
         "bundle_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "authority": authority, "actor": input.actor,
     });
-    if let Some(p) = env(SIGNING_KEY_FILE_ENV) {
-        let key = read_secret(Path::new(p.trim()), SIGNING_KEY_FILE_ENV)?;
-        req["signed_change"] = sign_change_cob(&key, &owner, &name, input, epoch)?;
+    if let Some(key) = cfg.signing_key.as_deref() {
+        req["signed_change"] = sign_change_cob(key, &owner, &name, input, epoch)?;
     }
     let body = serde_json::to_vec(&req).map_err(|e| format!("encode request: {e}"))?;
     let path = format!("/api/v1/spawn/repos/{owner}/{name}/ingest-bundle");
-    let raw = crate::integrate::remote::loopback_post_json(
-        &raw_url,
-        URL_ENV,
+    let raw = loopback_post_json(
+        &cfg.url,
+        GRAFT_CONFIG_ENV,
         &path,
-        tok.as_deref().map(String::as_str),
+        cfg.token.as_deref().map(String::as_str),
         &body,
     )?;
     serde_json::from_slice(&raw)
         .map(Some)
         .map_err(|e| format!("decode graft response: {e}"))
-}
-
-pub(super) fn resolve_repo_slug(
-    explicit: Option<&str>,
-    source: &str,
-) -> Result<(String, String), String> {
-    let s = source.trim().trim_end_matches('/').trim_end_matches(".git");
-    let raw = explicit
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            ["https://", "http://", "ssh://"]
-                .into_iter()
-                .find_map(|p| s.strip_prefix(p))
-                .and_then(|r| r.split_once('/').map(|(_, p)| p))
-                .or_else(|| {
-                    s.split_once(':')
-                        .filter(|(l, _)| l.contains('@'))
-                        .map(|(_, p)| p)
-                })
-                .unwrap_or("")
-        });
-    let mut parts = raw.trim_matches('/').trim_end_matches(".git").split('/');
-    let (Some(o), Some(n), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(format!(
-            "cannot derive <owner>/<repo> from {source}; set {REPO_ENV}"
-        ));
-    };
-    let ok = |v: &str| {
-        !v.is_empty()
-            && !matches!(v, "." | "..")
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if ok(o) && ok(n) {
-        Ok((o.to_string(), n.to_string()))
-    } else {
-        Err(format!("invalid graft repo slug {o}/{n}"))
-    }
-}
-
-fn read_secret(path: &Path, env_name: &str) -> Result<Zeroizing<String>, String> {
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-        .bits()
-        .cast_signed();
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| format!("{env_name} {}: {e}", path.display()))?;
-    let m = f.metadata().map_err(|e| format!("{env_name}: {e}"))?;
-    if !m.file_type().is_file()
-        || m.len() == 0
-        || m.len() > 4096
-        || !matches!(m.mode() & 0o7777, 0o400 | 0o600)
-    {
-        return Err(format!("{env_name}: must be non-empty 0400/0600 file"));
-    }
-    let mut raw = Zeroizing::new(String::new());
-    f.read_to_string(&mut raw)
-        .map_err(|e| format!("{env_name}: {e}"))?;
-    let s = raw.trim().to_string();
-    if s.is_empty() || s.contains(['\r', '\n', '\0']) {
-        return Err(format!("{env_name}: invalid control bytes"));
-    }
-    Ok(Zeroizing::new(s))
 }
 
 pub(super) fn sign_change_cob(

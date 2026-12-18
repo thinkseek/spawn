@@ -1,10 +1,19 @@
 #![cfg(test)]
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
+use serde_json::{Value, json};
+
+use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config};
 use super::{
     UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, parse_github_slug,
-    parse_pr_status, sync_bare_repo,
+    parse_pr_status, push_attest_and_land_graft, sync_bare_from_graft, sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -276,4 +285,337 @@ fn bare_repo_roundtrip_fast_forward_idempotent_and_diverged_archive() {
         }
         other => panic!("expected diverged Advanced outcome, got {other:?}"),
     }
+}
+
+struct GraftChildGuard(std::process::Child);
+
+impl Drop for GraftChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write_graft_cfg(path: &Path, body: &Value) -> String {
+    std::fs::write(path, body.to_string()).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+#[test]
+fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
+    let root =
+        TempDir(std::env::temp_dir().join(format!("spawn-graft-cfg-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+
+    // 1. Default fail-safe: default_mode omitted ("off") + explicit per-repo opt-in.
+    let safe_cfg = write_graft_cfg(
+        &root.0.join("safe.json"),
+        &json!({
+            "url": "http://127.0.0.1:8420/",
+            "token": "ga_tok_001",
+            "repos": {
+                "nwverse/persona": "primary",
+                "thinkseek/spawn": "mirror"
+            }
+        }),
+    );
+    let persona_gh = Some("https://github.com/nwverse/persona.git");
+    let spawn_gh = Some("https://github.com/thinkseek/spawn.git");
+    let other_gh = Some("https://github.com/other/repo.git");
+
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(persona_gh, None, None, Some(&safe_cfg)),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "http://127.0.0.1:8420".to_string(),
+            repo_slug: "nwverse/persona".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+    // Non-primary ("mirror" or default "off") repos MUST fall through untouched to GitHubSingleTruth!
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(spawn_gh, None, None, Some(&safe_cfg)),
+        UpstreamPolicy::GitHubSingleTruth {
+            remote_url: "https://github.com/thinkseek/spawn.git".to_string(),
+            repo_slug: "thinkseek/spawn".to_string(),
+            branch: "main".to_string(),
+            write_mode: UpstreamWriteMode::PullRequestAutoMerge {},
+        }
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(other_gh, None, Some("0"), Some(&safe_cfg)),
+        UpstreamPolicy::GitHubSingleTruth {
+            remote_url: "https://github.com/other/repo.git".to_string(),
+            repo_slug: "other/repo".to_string(),
+            branch: "main".to_string(),
+            write_mode: UpstreamWriteMode::PullRequestManual {},
+        }
+    );
+    // Local bare repos stay LocalOnly; SPAWN_UPSTREAM_SYNC=0 kill-switch overrides primary.
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(Some("/data/local.git"), None, None, Some(&safe_cfg)),
+        UpstreamPolicy::LocalOnly {}
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(persona_gh, Some("0"), None, Some(&safe_cfg)),
+        UpstreamPolicy::LocalOnly {}
+    );
+
+    // 2. Scope precedence: exact <owner>/<repo> > <owner>/* > default_mode.
+    let prec_cfg = write_graft_cfg(
+        &root.0.join("precedence.json"),
+        &json!({
+            "url": "http://[::1]:8420",
+            "default_mode": "mirror",
+            "repos": {
+                "nwverse/*": "primary",
+                "nwverse/persona": "off"
+            }
+        }),
+    );
+    let loaded = load_graft_config(&prec_cfg).unwrap();
+    assert_eq!(loaded.mode_for("nwverse", "persona"), GraftRepoMode::Off {});
+    assert_eq!(
+        loaded.mode_for("nwverse", "graft"),
+        GraftRepoMode::Primary {}
+    );
+    assert_eq!(
+        loaded.mode_for("thinkseek", "spawn"),
+        GraftRepoMode::Mirror {}
+    );
+    assert!(matches!(
+        UpstreamPolicy::detect_with_graft(persona_gh, None, None, Some(&prec_cfg)),
+        UpstreamPolicy::GitHubSingleTruth { .. }
+    ));
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("https://github.com/nwverse/graft.git"),
+            None,
+            None,
+            Some(&prec_cfg)
+        ),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "http://[::1]:8420".to_string(),
+            repo_slug: "nwverse/graft".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+
+    // 3. Invalid config (e.g. raw URL instead of file path) fails closed to LocalOnly.
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(persona_gh, None, None, Some("http://127.0.0.1:8420")),
+        UpstreamPolicy::LocalOnly {}
+    );
+}
+
+#[test]
+fn graft_config_file_enforces_strict_permissions_closed_adt_and_redacted_debug() {
+    let root =
+        TempDir(std::env::temp_dir().join(format!("spawn-graft-tok-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let cfg_path = root.0.join("spawn-graft.json");
+    let cfg_str = write_graft_cfg(
+        &cfg_path,
+        &json!({
+            "url": "http://127.0.0.1:8420",
+            "token": "ga_valid_secret_token_012345",
+            "signing_key": "11".repeat(32)
+        }),
+    );
+    let loaded = load_graft_config(&cfg_str).unwrap();
+    assert_eq!(loaded.url, "http://127.0.0.1:8420");
+    assert_eq!(loaded.default_mode, GraftRepoMode::Off {});
+    assert_eq!(
+        loaded.token.as_deref().map(String::as_str),
+        Some("ga_valid_secret_token_012345")
+    );
+    let dbg = format!("{loaded:?}");
+    assert!(!dbg.contains("ga_valid_secret_token_012345"));
+    assert!(!dbg.contains(&"11".repeat(32)));
+
+    // Bad file mode 0644 rejected.
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load_graft_config(&cfg_str).is_err());
+
+    // Invalid payloads rejected fail-closed (control bytes, unknown mode, unknown field, bad scope, non-loopback).
+    for bad in [
+        json!({"url": "http://127.0.0.1:8420", "token": "bad\r\nHeader: spoof"}),
+        json!({"url": "http://127.0.0.1:8420", "default_mode": "shadow"}),
+        json!({"url": "http://127.0.0.1:8420", "repos": {"nwverse/persona": "auto"}}),
+        json!({"url": "http://127.0.0.1:8420", "repo": "nwverse/persona"}),
+        json!({"url": "http://127.0.0.1:8420", "repos": {"*": "primary"}}),
+        json!({"url": "http://127.0.0.1:8420", "repos": {"nwverse/persona.git": "primary"}}),
+        json!({"url": "http://10.0.0.5:8420"}),
+    ] {
+        write_graft_cfg(&cfg_path, &bad);
+        assert!(
+            load_graft_config(&cfg_str).is_err(),
+            "expected config rejection for {bad}"
+        );
+    }
+}
+
+fn wait_for_loopback_graftd(addr: &str) {
+    for _ in 0..40 {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("graftd failed to listen on {addr}");
+}
+
+fn post_graft_repo(addr: &str, token: &str, body: &[u8]) -> String {
+    let req = format!(
+        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    resp
+}
+
+fn push_branch_with_bearer(work: &Path, git_url: &str, branch: &str, token: &str) {
+    let out = Command::new("git")
+        .args(["-C", &work.to_string_lossy(), "push", "-q", git_url, branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Bearer {token}"),
+        )
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "push {branch} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn spawn_initialized_graftd(graftd_bin: &Path, root: &Path) -> (String, String, GraftChildGuard) {
+    let home = root.join("graft-home");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let addr = format!("127.0.0.1:{port}");
+    let init = Command::new(graftd_bin)
+        .args(["init", "--home"])
+        .arg(&home)
+        .args(["--listen", &addr])
+        .output()
+        .expect("run graftd init");
+    assert!(
+        init.status.success(),
+        "graftd init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let spawn_cfg = load_graft_config(&home.join("config/spawn-graft.json").to_string_lossy())
+        .expect("load generated spawn-graft.json");
+    assert_eq!(spawn_cfg.default_mode, GraftRepoMode::Off {});
+    let raw_tok = spawn_cfg.token.expect("generated spawn token").to_string();
+
+    let child = Command::new(graftd_bin)
+        .env("GRAFT_HOME", &home)
+        .args(["--maintenance-interval", "0"])
+        .env_remove("GRAFT_AUTH_MODE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn graftd");
+    let guard = GraftChildGuard(child);
+    wait_for_loopback_graftd(&addr);
+    (addr, raw_tok, guard)
+}
+
+#[test]
+fn live_graft_primary_push_attest_land_and_sync_if_installed() {
+    let graftd_bin = Path::new("/data01/graft/bin/graftd");
+    if !graftd_bin.is_file() {
+        return;
+    }
+    let help = Command::new(graftd_bin).arg("--help").output().unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--home") {
+        return;
+    }
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-graft-primary-e2e-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+
+    let (addr, raw_tok, _guard) = spawn_initialized_graftd(graftd_bin, &root.0);
+
+    let create_body = json!({
+        "owner": "nwverse",
+        "name": "graft-primary-e2e",
+        "default_branch": "main",
+        "mode": "primary",
+        "required_checks": ["spawn-gate"]
+    })
+    .to_string();
+    let resp = post_graft_repo(&addr, &raw_tok, create_body.as_bytes());
+    assert!(resp.contains("201"), "create repo failed: {resp}");
+
+    let graft_url = format!("http://{addr}");
+    let git_url = format!("{graft_url}/nwverse/graft-primary-e2e.git");
+    let work = root.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let ws = work.to_string_lossy().to_string();
+    git(&["init", "-q", "-b", "main", &ws]).unwrap();
+    let c0 = commit_file(&work, "README.md", "base\n", "base commit");
+    push_branch_with_bearer(&work, &git_url, "main", &raw_tok);
+
+    let (source, mirror) = (root.0.join("source.git"), root.0.join("mirror.git"));
+    git(&["clone", "-q", "--bare", &ws, &source.to_string_lossy()]).unwrap();
+    let cand = commit_file(&work, "feature.txt", "landed\n", "feat: graft primary");
+    git(&["clone", "-q", "--bare", &ws, &mirror.to_string_lossy()]).unwrap();
+
+    if super::super::remote::loopback_get_json(
+        &graft_url,
+        GRAFT_CONFIG_ENV,
+        "/api/v1/repos/nwverse/graft-primary-e2e/policy",
+        Some(&raw_tok),
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let landed_oid = push_attest_and_land_graft(
+        &mirror,
+        (&graft_url, "nwverse/graft-primary-e2e", "main"),
+        (77, "feat: graft primary", &cand),
+        Some(&raw_tok),
+    )
+    .expect("push_attest_and_land_graft must succeed");
+    assert_ne!(landed_oid, c0);
+
+    let synced = sync_bare_from_graft(&source.to_string_lossy(), &git_url, "main", Some(&raw_tok));
+    assert_eq!(
+        synced,
+        UpstreamSyncOutcome::Advanced {
+            from: c0,
+            to: landed_oid.clone(),
+            archived_diverged: None,
+        }
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &source.to_string_lossy(),
+            "rev-parse",
+            "refs/heads/main"
+        ])
+        .unwrap(),
+        landed_oid
+    );
 }

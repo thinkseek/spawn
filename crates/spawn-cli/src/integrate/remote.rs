@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -4946,6 +4946,219 @@ impl Primary {
     }
 }
 
+pub(crate) const GRAFT_CONFIG_ENV: &str = "SPAWN_GRAFT_CONFIG";
+const GRAFT_CONFIG_MAX_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraftRepoMode {
+    Off {},
+    Mirror {},
+    Primary {},
+}
+
+impl GraftRepoMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "off" => Ok(Self::Off {}),
+            "mirror" => Ok(Self::Mirror {}),
+            "primary" => Ok(Self::Primary {}),
+            other => Err(format!(
+                "{GRAFT_CONFIG_ENV}: invalid mode {other:?} (expected \"off\" | \"mirror\" | \"primary\")"
+            )),
+        }
+    }
+}
+
+pub(crate) struct GraftConfig {
+    pub(crate) url: String,
+    pub(crate) token: Option<zeroize::Zeroizing<String>>,
+    pub(crate) signing_key: Option<zeroize::Zeroizing<String>>,
+    pub(crate) default_mode: GraftRepoMode,
+    pub(crate) repos: BTreeMap<String, GraftRepoMode>,
+}
+
+impl std::fmt::Debug for GraftConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraftConfig")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "<hidden>"))
+            .field(
+                "signing_key",
+                &self.signing_key.as_ref().map(|_| "<hidden>"),
+            )
+            .field("default_mode", &self.default_mode)
+            .field("repos", &self.repos)
+            .finish()
+    }
+}
+
+impl GraftConfig {
+    pub(crate) fn mode_for(&self, owner: &str, repo: &str) -> GraftRepoMode {
+        let exact = format!("{owner}/{repo}");
+        if let Some(&m) = self.repos.get(&exact) {
+            return m;
+        }
+        let wild = format!("{owner}/*");
+        self.repos.get(&wild).copied().unwrap_or(self.default_mode)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGraftConfig {
+    url: String,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    signing_key: Option<String>,
+    #[serde(default)]
+    default_mode: Option<String>,
+    #[serde(default)]
+    repos: BTreeMap<String, String>,
+}
+
+fn clean_graft_secret(
+    key: &str,
+    raw: Option<String>,
+) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    let Some(val) = raw.map(zeroize::Zeroizing::new) else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return Err(format!(
+            "{GRAFT_CONFIG_ENV}: {key} contains invalid control bytes"
+        ));
+    }
+    Ok(Some(if trimmed.len() == val.len() {
+        val
+    } else {
+        zeroize::Zeroizing::new(trimmed.to_string())
+    }))
+}
+
+pub(crate) fn load_graft_config(path_raw: &str) -> Result<GraftConfig, String> {
+    let s = path_raw.trim();
+    if s.is_empty() {
+        return Err(format!("{GRAFT_CONFIG_ENV} is empty"));
+    }
+    let path = Path::new(s);
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+        .bits()
+        .cast_signed();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| format!("{GRAFT_CONFIG_ENV} {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{GRAFT_CONFIG_ENV}: {e}"))?;
+    if !meta.file_type().is_file()
+        || meta.len() == 0
+        || meta.len() > GRAFT_CONFIG_MAX_BYTES
+        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+    {
+        return Err(format!(
+            "{GRAFT_CONFIG_ENV}: must be non-empty <=16 KiB 0400/0600 regular JSON file"
+        ));
+    }
+    let mut text = zeroize::Zeroizing::new(String::new());
+    f.take(GRAFT_CONFIG_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{GRAFT_CONFIG_ENV}: {e}"))?;
+    if text.len() as u64 > GRAFT_CONFIG_MAX_BYTES {
+        return Err(format!("{GRAFT_CONFIG_ENV}: exceeds 16 KiB limit"));
+    }
+    let raw: RawGraftConfig =
+        serde_json::from_str(&text).map_err(|e| format!("{GRAFT_CONFIG_ENV} invalid JSON: {e}"))?;
+    let _ = parse_loopback_http_url(&raw.url, GRAFT_CONFIG_ENV)?;
+    let default_mode = match raw.default_mode.as_deref() {
+        None => GraftRepoMode::Off {},
+        Some(m) => GraftRepoMode::parse(m)?,
+    };
+    let mut repos = BTreeMap::new();
+    for (scope, mode_raw) in raw.repos {
+        validate_graft_repo_scope(&scope)?;
+        repos.insert(scope, GraftRepoMode::parse(&mode_raw)?);
+    }
+    Ok(GraftConfig {
+        url: raw.url.trim().trim_end_matches('/').to_string(),
+        token: clean_graft_secret("token", raw.token)?,
+        signing_key: clean_graft_secret("signing_key", raw.signing_key)?,
+        default_mode,
+        repos,
+    })
+}
+
+fn is_valid_slug_part(v: &str) -> bool {
+    !v.is_empty()
+        && !matches!(v, "." | "..")
+        && !v.contains("..")
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn validate_repo_slug(raw: &str) -> Result<(String, String), String> {
+    let mut parts = raw.trim_matches('/').trim_end_matches(".git").split('/');
+    let (Some(o), Some(n), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("invalid repo slug {raw:?}"));
+    };
+    if is_valid_slug_part(o) && is_valid_slug_part(n) {
+        Ok((o.to_string(), n.to_string()))
+    } else {
+        Err(format!("invalid graft repo slug {o}/{n}"))
+    }
+}
+
+fn validate_graft_repo_scope(scope: &str) -> Result<(), String> {
+    if scope.trim() != scope || scope.starts_with('/') || scope.ends_with('/') {
+        return Err(format!("{GRAFT_CONFIG_ENV}: invalid repo scope {scope:?}"));
+    }
+    if let Some(owner) = scope.strip_suffix("/*") {
+        return is_valid_slug_part(owner)
+            .then_some(())
+            .ok_or_else(|| format!("{GRAFT_CONFIG_ENV}: invalid wildcard scope {scope:?}"));
+    }
+    if Path::new(scope)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("git"))
+    {
+        return Err(format!(
+            "{GRAFT_CONFIG_ENV}: repo scope {scope:?} must be <owner>/<repo> without .git"
+        ));
+    }
+    validate_repo_slug(scope).map(|_| ())
+}
+
+pub(crate) fn parse_graft_repo_slug(source: &str) -> Result<(String, String), String> {
+    let s = source.trim().trim_end_matches('/').trim_end_matches(".git");
+    let raw = ["https://", "http://", "ssh://"]
+        .into_iter()
+        .find_map(|p| s.strip_prefix(p))
+        .and_then(|r| r.split_once('/').map(|(_, p)| p))
+        .or_else(|| {
+            s.split_once(':')
+                .filter(|(l, _)| l.contains('@'))
+                .map(|(_, p)| p)
+        })
+        .ok_or_else(|| format!("cannot derive <owner>/<repo> from {source}"))?;
+    validate_repo_slug(raw)
+}
+
+pub(crate) fn resolve_graft_source_slug(source: &str) -> Option<(String, String)> {
+    parse_graft_repo_slug(source).ok().or_else(|| {
+        Path::new(source)
+            .exists()
+            .then(|| super::git_in(source, &["config", "--get", "remote.origin.url"]).ok())
+            .flatten()
+            .and_then(|u| parse_graft_repo_slug(&u).ok())
+    })
+}
+
 pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<SocketAddr, String> {
     let bad =
         || format!("{url_env} must be loopback http://127.0.0.1:<port> or http://[::1]:<port>");
@@ -4961,7 +5174,27 @@ pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<Socket
         .ok_or_else(bad)
 }
 
+pub(crate) fn loopback_get_json(
+    raw_url: &str,
+    url_env: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    loopback_http_json("GET", raw_url, url_env, path, token, &[])
+}
+
 pub(crate) fn loopback_post_json(
+    raw_url: &str,
+    url_env: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    loopback_http_json("POST", raw_url, url_env, path, token, body)
+}
+
+fn loopback_http_json(
+    method: &str,
     raw_url: &str,
     url_env: &str,
     path: &str,
@@ -4976,7 +5209,7 @@ pub(crate) fn loopback_post_json(
     let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
         body.len()
     );
     s.write_all(req.as_bytes())
