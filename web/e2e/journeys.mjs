@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { VIEWPORTS, findChrome, launchBrowser } from "./cdp.mjs";
 import {
   DEEP_CHILD_TITLE, OBSERVE_ADDRESS, OBSERVE_EXT_ADDRESS, OBSERVE_EXT_UNDERLAY_MARKER,
-  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, READONLY_ERROR, SUPERVISOR, WORKER,
+  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, SUPERVISOR, WORKER,
 } from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import { aboveFold, alignedRow, inside, noHorizontalOverflow, noneOverlap, unobstructed } from "./geometry.mjs";
@@ -574,11 +574,13 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         assert.equal(home.system_status.tone, "degraded");
         assert.ok(home.system_status.reasons.some((r) => r.kind === "node_offline" && r.nodes.includes("n199")));
         await page.click('[data-testid="home-open-inbox"]');
-        await page.waitForText(`这里不能回复它：${READONLY_ERROR}`);
+        await waitHash(page, "#/inbox", "inbox route (read-only)", true);
+        await page.waitForElement('[data-testid="inbox-action-dock"]');
+        await page.waitForText("只读访问");
         assert.equal(await page.exists('form[data-quick-reply="true"]'), false);
         const text = await bodyText(page);
         assert.ok(!text.includes("请打开 Agent 回复") && !text.includes("WAITING_FOR_USER_INPUT"));
-        assert.deepEqual(writePosts(/^\/api\/(approvals|sessions)\//), []);
+        assert.deepEqual(postsOf(/^\/api\/(approvals|sessions)\//), []);
         await assertNoOverflow(page, "Inbox (read-only)");
       }, { prepare: (s) => { s.n199Lost = true; } });
 
@@ -586,10 +588,10 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitForElement('[data-action-key="approval:session_worker_local:51aa09c3e7d2b6f8"]');
         await page.click('[data-action-key="approval:session_worker_local:51aa09c3e7d2b6f8"] button');
         await page.waitForText("Allow once");
-        await page.waitFor(() => [...document.querySelectorAll("button")].some((b) => b.innerText.trim() === "Allow once" && !b.disabled), { what: "Allow once enabled" });
-        assert.ok(await page.exists({ text: "Deny", selector: "button" }));
+        await page.waitFor(() => [...document.querySelectorAll("button")].some((b) => b.innerText.includes("Allow once") && !b.disabled), { what: "Allow once enabled" });
+        assert.ok(await page.exists({ text: "Deny", selector: "button[data-choice-index]", exact: false }));
         server.clear();
-        await clickBtn(page, "Allow once");
+        await page.click({ text: "Allow once", selector: "button[data-choice-index]", exact: false });
         await page.waitForText("已发送：Allow once");
         const writes = writePosts(/\/act$/);
         assert.equal(writes.length, 1);
