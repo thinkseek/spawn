@@ -2346,13 +2346,13 @@ struct GatePin {
 
 const GATE_PIN_MANIFEST_SCALARS: [(&str, &str); 6] = [
     ("repo", "thinkseek/spawn-gate"),
-    ("version", "v0.2.0"),
+    ("version", "v0.3.0"),
     (
         "release_url",
-        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
+        "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
     ),
-    ("commit_sha", "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21"),
-    ("tag_object_sha", "5f0c59ea7bf8491b30a434b6b94709ffee1864b0"),
+    ("commit_sha", "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6"),
+    ("tag_object_sha", "c15794339b58ec0ffa97a5c67b2f13f10743f9ff"),
     ("linking", "static-musl"),
 ];
 const GATE_PIN_MANIFEST_TOP_KEYS: [&str; 7] = [
@@ -5946,6 +5946,17 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn the_repositorys_own_pin_manifest_is_the_pinned_spawn_gate() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/gate/pin-manifest.json"
+        ))
+        .unwrap();
+        let pins = parse_gate_pin_manifest(&bytes).unwrap();
+        assert_eq!(pins.len(), 2);
+    }
+
     const CR2_SYNTH_X86_SHA: &str =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const CR2_SYNTH_ARM_SHA: &str =
@@ -5954,19 +5965,19 @@ pub(super) mod tests {
     fn cr2_pin_manifest(x86_sha: &str, x86_size: u64, arm_sha: &str, arm_size: u64) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "repo": "thinkseek/spawn-gate",
-            "version": "v0.2.0",
-            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.2.0",
-            "commit_sha": "3e88b35b5d1a8c0a728f55952c49462c6ae3ce21",
-            "tag_object_sha": "5f0c59ea7bf8491b30a434b6b94709ffee1864b0",
+            "version": "v0.3.0",
+            "release_url": "https://github.com/thinkseek/spawn-gate/releases/tag/v0.3.0",
+            "commit_sha": "ca45fbf026bb5eb2c70bd2e63b9a6fa81bb69ae6",
+            "tag_object_sha": "c15794339b58ec0ffa97a5c67b2f13f10743f9ff",
             "linking": "static-musl",
             "assets": {
                 "linux-x86_64": {
                     "spawn-gate": { "sha256": x86_sha, "size": x86_size },
-                    "spawn-check": { "sha256": "3fb703e2b8a367d76c70def2d3e792a362c168981981f7d9eaf46f9fd5e736fa", "size": 3_730_648u64 }
+                    "spawn-check": { "sha256": "31e25117777525f263dfd6b1c9e927f46d80b26910668222a3a2314fe2e50479", "size": 3_730_664u64 }
                 },
                 "linux-aarch64": {
                     "spawn-gate": { "sha256": arm_sha, "size": arm_size },
-                    "spawn-check": { "sha256": "4e1c308983c118926585de3409f8ab468b886710d7a1d2a8548fc629c9189b4c", "size": 3_289_072u64 }
+                    "spawn-check": { "sha256": "d194f58f96968603f9f722d66e94ef2f43c85c1f852ba8ca095fbe09ab5bf321", "size": 3_289_072u64 }
                 }
             }
         }))
