@@ -5,8 +5,8 @@ use super::fleet::{
     NoteStanding, SupervisorState,
 };
 use super::test_fixtures::{
-    NOW, board, fleet_rows, idle, inputs, queue_with_alerts, remote_board, rich_inputs, row,
-    supervisor_with, v1_node, working,
+    NOW, board, fleet_rows, idle, inputs, remote_board, rich_inputs, row, supervisor_with, v1_node,
+    working,
 };
 use super::{HealthReason, SupervisorDownCause, SystemHealthTone, build};
 
@@ -149,16 +149,18 @@ fn home_action_queue_health_tone_triage_and_remote_overlay_contract() {
     assert_eq!(q_out.system_status.tone, SystemHealthTone::Healthy);
     assert!(q_out.system_status.reasons.is_empty());
 
-    let alerts = json!([
-        {"key": "drill_failed:ctl:1", "kind": "drill_failed", "subject": "ctl", "state": "open",
-         "text": "drill failed", "fired_at_ms": NOW - 1_000, "verdict": "right", "evidence": {}},
-        {"key": "unknown_kind:1", "kind": "unknown_kind", "subject": "host", "state": "open",
-         "text": "mystery", "fired_at_ms": NOW - 500, "verdict": " ", "evidence": {}},
-    ]);
-    let v = serde_json::to_value(queue_with_alerts(&alerts)).unwrap();
-    let items = v["items"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["key"] == "alert:drill_failed:ctl:1"));
-    assert!(items.iter().any(|i| i["key"] == "alert:unknown_kind:1"));
+    assert!(
+        out.system_status
+            .reasons
+            .iter()
+            .any(|r| matches!(r, HealthReason::OutageAlert { .. }))
+    );
+    assert!(
+        !out.action_required
+            .items
+            .iter()
+            .any(|i| i.key.starts_with("alert:"))
+    );
     assert!(remote_board()["missions"].is_array());
 
     let mut rem_in = inputs(json!([]));
@@ -383,6 +385,11 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
 
     // Owner-actionable pending escalation (`attention`) still stays Act.
     let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    input
+        .agents
+        .as_array_mut()
+        .unwrap()
+        .push(row("session_w2", "agent_w2", "worker", &idle()));
     input.attention = Ok(json!({
         "pending": [{
             "session_id": "session_w2",
@@ -405,4 +412,84 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
         attn.action_required.items[0].capability,
         ActionCapability::InlineText { .. }
     ));
+}
+
+#[test]
+fn inbox_partitions_live_decisions_and_diagnostic_alerts() {
+    let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    input.alerts = Ok(json!([
+        {"kind":"credential_health","state":"open","subject":"pool","evidence":{"command":"check"}},
+        {"kind":"archive_failed","state":"open","subject":"disk"},
+        {"kind":"drill_failed","state":"open","subject":"host"},
+        {"kind":"server_error","state":"open","subject":"control"},
+        {"kind":"unknown","state":"open","subject":"ctl"},
+        {"kind":"mission_idle","state":"open"},
+        {"kind":"disk_low","state":"cleared"},
+        {"kind":"source_main_red","state":"open","fired_at_ms":NOW},
+        {"kind":"command_failed","state":"open","key":"live","subject":"session_supervisor"}
+    ]));
+    let home = build(input);
+    assert_eq!(home.system_status.tone, SystemHealthTone::Attention);
+    assert!(home.system_status.reasons.iter().any(|r| matches!(r, HealthReason::OpsAlert {alerts}
+        if alerts.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>() == ["credential_health","archive_failed","drill_failed","server_error","unknown"])));
+    assert_eq!(home.action_required.items.len(), 1);
+    assert_eq!(home.action_required.act_count, 1);
+    assert!(
+        matches!(&home.action_required.items[0].capability, super::actions::ActionCapability::InlineText { session_id, .. } if session_id=="session_supervisor")
+    );
+}
+
+#[test]
+fn only_live_prompts_and_unpaused_halts_require_decisions() {
+    let mut input = inputs(Value::Array(fleet_rows()));
+    input.missions = Ok(json!({"missions":[
+        {"id":1,"state":"active","halted":"failed","halt":{"event":10}},
+        {"id":2,"state":"open","halted":"failed","halt":{"event":20},"paused":{"event_id":22}},
+        {"id":3,"state":"done","halted":"failed","halt":{"event":30}},
+        {"id":4,"state":"open","halted":"no event"},
+        {"id":5,"state":"open","tasks":[{"id":50,"state":"delivered","remote":{"agent":{"state":"dead_letter"}}}]}
+    ],"holds":[{"source":"project","hold":1,"waiting":[1]}]}));
+    input.alerts = Ok(json!([
+        {"kind":"mission_halted","subject":"mission #1","state":"open"},
+        {"kind":"mission_halted","subject":"mission #2","state":"open"},
+        {"kind":"agent_stuck","subject":"session_done","state":"open"}
+    ]));
+    input.approvals = Ok(json!([
+        {"id":"mission:2:20","kind":"mission_halted","resume":{"endpoint":"/api/missions/2/resume","halt":20}},
+        {"id":"a","kind":"permission","session_id":"session_w1","options":[]},
+        {"id":"b","kind":"confirm","session_id":"session_w2","options":[{"id":"1"}]},
+        {"id":"c","kind":"choice","session_id":"session_w3","options":[{"id":"1"},{"id":"2"}]}
+    ]));
+    input.attention =
+        Ok(json!({"pending":[{"session_id":"missions","tag":"stall-mission-2-halted-20"}]}));
+    let home = serde_json::to_value(build(input)).unwrap();
+    assert_eq!(home["missions"]["paused"], 1);
+    assert!(
+        !home["system_status"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "ops_alert")
+    );
+    let q = &home["action_required"];
+    assert_eq!(q["act_count"], 4);
+    assert_eq!(q["know_count"], 3);
+    let items = q["items"].as_array().unwrap();
+    for (key, kind) in [
+        ("approval:a", "inline_text"),
+        ("approval:b", "inline_text"),
+        ("approval:c", "choices"),
+        ("halted:1", "resume_mission"),
+    ] {
+        assert!(
+            items
+                .iter()
+                .any(|i| i["key"] == key && i["tone"] == "act" && i["capability"]["kind"] == kind)
+        );
+    }
+    for key in ["halted:4", "hold:1", "task_stall:50"] {
+        assert!(items.iter().any(|i| i["key"] == key
+            && i["tone"] == "know"
+            && i["capability"]["kind"] == "read_only"));
+    }
 }

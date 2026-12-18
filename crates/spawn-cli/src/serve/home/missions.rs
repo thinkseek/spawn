@@ -234,11 +234,15 @@ fn percent(part: usize, whole: usize) -> Option<u8> {
 }
 
 pub(in crate::serve) fn is_active_mission(mission: &Value) -> bool {
-    text(mission, "halted").is_some()
-        || matches!(text(mission, "state"), None | Some("active" | "open"))
+    matches!(text(mission, "state"), None | Some("active" | "open"))
 }
 
 fn status(mission: &Value, in_flight: usize) -> MissionStatus {
+    if int(&mission["paused"], "event_id").is_some() {
+        return MissionStatus::Paused {
+            reason: str_opt(&mission["paused"], "reason"),
+        };
+    }
     if let Some(reason) = text(mission, "halted") {
         let halt = &mission["halt"];
         return MissionStatus::Halted {
@@ -249,11 +253,6 @@ fn status(mission: &Value, in_flight: usize) -> MissionStatus {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
-        };
-    }
-    if int(&mission["paused"], "event_id").is_some() {
-        return MissionStatus::Paused {
-            reason: str_opt(&mission["paused"], "reason"),
         };
     }
     if in_flight > 0 {

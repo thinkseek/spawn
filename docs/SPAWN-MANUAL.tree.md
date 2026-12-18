@@ -83,7 +83,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │
 ├── 4_Web_UI_Mental_Model_Constitution (前端路由单责图 × `#/agents` 严格双屏宪法 × 只读诚实设置)
 │   ├── Top_Level_Routes (锚定 `web/src/navigation.ts::NavView` & `web/src/App.tsx` · 14 视图 / 5 主入口 + 演示屏)
-│   │   ├── Home (`home`)          ──> `#/fleet` (当前裸 `#` 兜底入口: `/api/home` 快速下需求、系统健康、进展与交付、活跃舰队总览与单行待处理提醒) + `#/inbox` (`#/inbox/<key>` 独立聚焦待处理中心: 队列与现场全上下文分栏，集成 Agent 实时/判断截屏、Jev 推理、最近工具/指令、关联任务与因果证据及底部决策栏)
+│   │   ├── Home (`home`)          ──> `#/fleet` (当前裸 `#` 兜底入口: `/api/home` 快速下需求、系统健康与逐条运维诊断链接、进展与交付、活跃舰队总览与单行待处理提醒) + `#/inbox` (`#/inbox/<key>` 队列与现场上下文分栏。待处理只收可执行的人类决策，底栏提供多选一、直接回复或阻断项目的恢复/暂停/交主控排查。仅知悉可确认并在 5 秒内撤回。任务门禁因果链只展示在任务详情，告警不推断判定)
 │   │   ├── Projects (`projects`)  ──> `#/missions` (项目任务板、检查点与落地状态) + `#/features` (能力导图默认首屏 `viewMode="mindmap"` 全画布 `FeatureMindMap`, 含 `spine`/`architecture`/`columns` 与 `#/features/coverage`; 能力优先着陆面, UI 永不自算状态)
 │   │   ├── Chat (`chat`)          ──> `#/agents` (下方严格双屏 Swarm 控台) + `#/sessions` (事件时间线与调用链) + `#/terminal` (`#/terminal/<addr>` 纯全屏终端直达)
 │   │   ├── Automation (`automation`) ──> `#/automation` (运行中任务线、常驻循环、授权定时与事件触发记录)

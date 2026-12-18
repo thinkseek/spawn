@@ -620,7 +620,12 @@ pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
         let (Some(id), Some(halt)) = (mission["id"].as_i64(), mission["halt"].as_object()) else {
             continue;
         };
-        let event = halt.get("event").cloned().unwrap_or(Value::Null);
+        if !super::home::can_decide_halt(mission) {
+            continue;
+        }
+        let Some(event) = mission["halt"]["event"].as_i64() else {
+            continue;
+        };
         let reason = halt
             .get("reason")
             .and_then(Value::as_str)

@@ -118,6 +118,9 @@ pub(super) enum HealthReason {
     OutageAlert {
         alerts: Vec<AlertRef>,
     },
+    OpsAlert {
+        alerts: Vec<AlertRef>,
+    },
     NodeOffline {
         nodes: Vec<String>,
     },
@@ -166,7 +169,8 @@ impl HealthReason {
             | Self::MissionHalted { .. }
             | Self::SupervisorDown { .. }
             | Self::DiskFull { .. } => SystemHealthTone::Degraded,
-            Self::ResidentMissing { .. }
+            Self::OpsAlert { .. }
+            | Self::ResidentMissing { .. }
             | Self::NodeDegraded { .. }
             | Self::AgentsUnreachable { .. }
             | Self::HumanActionNeeded { .. }
@@ -331,14 +335,15 @@ pub(super) fn build(inputs: Inputs) -> Home {
     let always_on = fleet::always_on(&rows, &context, inputs.supervised, inputs.restarts_24h);
     let agents = fleet::agents(&rows, &context);
     let missions = missions::missions(board.as_ref(), now);
-    let mut action_required = actions::action_required(&actions::Sources {
+    let sources = actions::Sources {
         rows: &rows,
         attention: attention.as_ref(),
         board: board.as_ref(),
         alerts: alerts.as_ref(),
         approvals: approvals.as_ref(),
         now,
-    });
+    };
+    let mut action_required = actions::action_required(&sources);
     match &inputs.triage {
         Ok(marks) => actions::apply_triage(&mut action_required, marks),
         Err(error) => push_incomplete(&mut incomplete, HomeSource::Attention, error),
@@ -347,8 +352,7 @@ pub(super) fn build(inputs: Inputs) -> Home {
         inputs.supervised,
         &inputs.disk,
         &inputs.memory,
-        alerts.as_ref(),
-        &rows,
+        &sources,
         &StatusSummary {
             cluster: &cluster,
             idle: context.idle(),
@@ -398,12 +402,12 @@ fn collect_system_status(
     supervised: bool,
     disk: &Value,
     memory: &Value,
-    alerts: Option<&Value>,
-    rows: &[Value],
+    sources: &actions::Sources,
     summary: &StatusSummary<'_>,
 ) -> HomeSystemStatus {
     let mut reasons = Vec::new();
-    reasons.extend(outage_reason(alerts, rows));
+    reasons.extend(outage_reason(sources));
+    reasons.extend(ops_alert_reason(sources));
     reasons.extend(fleet::node_reasons(summary.cluster, summary.idle));
     if let Some(halted) = summary.missions.halted_refs() {
         reasons.push(HealthReason::MissionHalted { missions: halted });
@@ -441,16 +445,35 @@ fn collect_system_status(
 
 const OUTAGE_ALERT_KINDS: [&str; 3] = ["deploy_failed", "integrator_down", "judge_down"];
 
-fn outage_reason(alerts: Option<&Value>, rows: &[Value]) -> Option<HealthReason> {
-    let alerts: Vec<AlertRef> = actions::live_alerts(alerts, rows)
+pub(super) fn can_decide_halt(mission: &Value) -> bool {
+    matches!(text(mission, "state"), Some("open" | "active"))
+        && mission["paused"]["event_id"].is_null()
+}
+
+fn alert_ref(alert: &Value) -> AlertRef {
+    AlertRef {
+        key: str_or(alert, "key"),
+        kind: str_or(alert, "kind"),
+        subject: str_or(alert, "subject"),
+    }
+}
+
+fn outage_reason(sources: &actions::Sources) -> Option<HealthReason> {
+    let alerts: Vec<_> = actions::live_alerts_on(sources.alerts, sources.rows, sources.board)
         .filter(|alert| OUTAGE_ALERT_KINDS.contains(&text(alert, "kind").unwrap_or_default()))
-        .map(|alert| AlertRef {
-            key: str_or(alert, "key"),
-            kind: str_or(alert, "kind"),
-            subject: str_or(alert, "subject"),
-        })
+        .map(alert_ref)
         .collect();
     (!alerts.is_empty()).then_some(HealthReason::OutageAlert { alerts })
+}
+
+fn ops_alert_reason(sources: &actions::Sources) -> Option<HealthReason> {
+    let alerts: Vec<_> = actions::owner_alerts(sources)
+        .filter(|(alert, row)| {
+            row.is_none() && !OUTAGE_ALERT_KINDS.contains(&text(alert, "kind").unwrap_or_default())
+        })
+        .map(|(alert, _)| alert_ref(alert))
+        .collect();
+    (!alerts.is_empty()).then_some(HealthReason::OpsAlert { alerts })
 }
 
 const TMPDIR_LABEL: &str = "tmpdir";

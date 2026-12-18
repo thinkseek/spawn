@@ -53,9 +53,9 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const i18n = await import("../src/i18n.ts");
 const { CausalStatusBadge, CausalChain } = await import("../src/components/causal/CausalChain.tsx");
 const { InboxView } = await import("../src/components/inbox/InboxView.tsx");
-const { AttentionEntryBanner } = await import("../src/components/home/Home.tsx");
+const { AttentionEntryBanner, SystemStatusHero } = await import("../src/components/home/Home.tsx");
 const { UpgradeNotices } = await import("../src/components/home/UpgradeNotices.tsx");
-const { TriageArmBar, TriagePreview } = await import("../src/components/home/TriagePanel.tsx");
+const { ContextDetails } = await import("../src/components/home/TriagePanel.tsx");
 const { TraceView } = await import("../src/components/trace/TraceView.tsx");
 const { MissionTimeline } = await import("../src/components/missions/MissionTimeline.tsx");
 const { SessionStreamView } = await import("../src/components/trace/SessionStreamView.tsx");
@@ -68,7 +68,7 @@ const { SettingsView } = await import("../src/components/settings/SettingsView.t
 const { ProjectContextBar } = await import("../src/components/WorkspaceChrome.tsx");
 const { NewChatDialog } = await import("../src/components/NewChatDialog.tsx");
 const { SwarmOverview } = await import("../src/components/agents/SwarmOverview.tsx");
-const { CAUSAL_STATUS_WORDS, chainFromAlertAction, chainFromTaskDetail } = await import("../src/causalTrace.ts");
+const { CAUSAL_STATUS_WORDS, chainFromTaskDetail } = await import("../src/causalTrace.ts");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyProps = Record<string, any>;
@@ -111,9 +111,9 @@ const alertItemFixture = (o: AnyProps = {}): AnyProps => ({
   session_id: "session_worker_w1_7", agent_id: "agent_w1",
   subject: {
     kind: "alert", alert_key: "command_failed:123", alert_kind: "command_failed",
-    subject: "worker command failed", text: "command `cargo test` exited 1",
+    subject: "session_worker_w1_7", text: "command `cargo test` exited 1",
   },
-  capability: { kind: "read_only", command: "spawn alert judge command_failed:123 right" },
+  capability: { kind: "inline_text", session_id: "session_worker_w1_7", command: null },
   attention: { kind: "active" },
   ...o,
 });
@@ -121,7 +121,7 @@ const alertItemFixture = (o: AnyProps = {}): AnyProps => ({
 const nonAlertItemFixture = (): AnyProps => ({
   key: "q:1", tone: "act", since_ms: T0, session_id: "session_worker_w1_7", agent_id: "agent_w1",
   subject: { kind: "supervisor_question", text: "Which provider should we wire next?" },
-  capability: { kind: "info_only" }, attention: { kind: "active" },
+  capability: { kind: "inline_text", session_id: "session_worker_w1_7", command: null }, attention: { kind: "active" },
 });
 
 const eventFixture = (
@@ -196,24 +196,16 @@ test("CausalStatusBadge renders every disposition token with bilingual words", (
   }
 });
 
-test("CausalChain from an alert renders the four-stage strip and session jump in zh/en", () => {
-  const chain = chainFromAlertAction(alertItemFixture());
-  assert.ok(chain);
-  assert.equal(chain.status, "main_red");
-
-  const zh = renderAt("zh", CausalChain, { chain });
-  hasAll(zh, [
-    'data-causal-chain="alert:command_failed:123"', 'data-causal-status="main_red"', "告警因果链",
-    "提交", "检查点", "报告修订", "失败场景", "cargo test",
-    'data-causal-jump="session-trace"', 'href="#/sessions/session_worker_w1_7"', "打开会话 Trace",
-    ...["commit", "checkpoint", "report_revision", "failing_scenario"].map((s) => `data-causal-stage="${s}"`),
-  ]);
-
-  const en = renderAt("en", CausalChain, { chain });
-  hasAll(en, [
-    "Alert causal chain", "Main red", "Commit", "Checkpoint", "Report revision",
-    "Failing scenario", "Open session trace", 'href="#/sessions/session_worker_w1_7"',
-  ]);
+test("Fleet shows every diagnostic link in a mixed ops group", () => {
+  const home = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
+  const alerts = ["credential_health", "archive_failed", "source_main_red", "server_error"]
+    .map((kind) => ({ key: kind, kind, subject: "host" }));
+  const status = { ...home.system_status, tone: "attention", reasons: [{ kind: "ops_alert", alerts }] };
+  const props = { ...home, status, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop };
+  const zh = renderAt("zh", SystemStatusHero, props);
+  hasAll(zh, ["凭据健康异常", "会话归档失败", "已记录服务器错误", 'href="#/missions"', 'href="#/settings/subscriptions"', 'href="#/hardware"', 'href="#/fleet"']);
+  lacksAll(zh, ['href="#/inbox"']);
+  hasAll(renderAt("en", SystemStatusHero, props), ["Credential health check failed", "Transcript archive failed"]);
 });
 
 test("CausalChain task inspector bounds a long excerpt and offers expand + gate jump", () => {
@@ -305,17 +297,28 @@ test("SessionStreamView bounds a 45-step turn to the first 40 and offers the res
   lacksAll(en, ["step-44.ts"]);
 });
 
-test("InboxView renders the focused alert triage workspace with expanded causal chain and key hint in zh/en", () => {
+test("Inbox offers direct decisions without inferred verdicts or dismissal", () => {
   const props = { items: [alertItemFixture()], actCount: 1, error: null, onOpenAgent: noop };
-  hasAll(renderAt("zh", InboxView, props), [
-    "待处理中心", 'data-triage-list="acts"', 'data-action-key="alert:command_failed:123"',
-    'data-causal-status="main_red"', "主线红灯", "data-triage-hint", "属实", "误报",
-    "因果链与判定证据", "spawn alert judge command_failed:123 right", "cargo test",
-  ]);
-  hasAll(renderAt("en", InboxView, props), [
-    "Action Inbox", "1 to act on", 'data-causal-status="main_red"', "Main red",
-    "Causal chain &amp; evidence", "spawn alert judge command_failed:123 right",
-  ]);
+  const zh = renderAt("zh", InboxView, props);
+  hasAll(zh, ["待处理中心", 'data-triage-list="act"', "Agent 等待", "直接回复", "cargo test",
+    "j/k 移动 · 1-9 选择 · e 延后", "继续推进", "先汇报当前进展", "延后 1 小时", "发送回复"]);
+  lacksAll(zh, ["data-causal-status", "主线红灯", "属实", "误报", "spawn alert judge", "data-triage-settle", "重启任务"]);
+  const task = missionTaskFixture(7, "delivered", []);
+  const fleet = { data: { agents: [{ session_id: props.items[0].session_id, delivered_task: { id: 7 } }] } };
+  const missions = { data: { missions: [missionFixture(1, [task])] } };
+  hasAll(renderAt("en", InboxView, { ...props, fleet, missions }), ["Restart task", "Report progress first"]);
+  lacksAll(renderAt("en", InboxView, { ...props, fleet, missions, readOnly: true }), ["Restart task", "Send reply", "Snooze 1h"]);
+});
+
+test("all choices render, with shortcuts only for the first nine", () => {
+  const options = Array.from({ length: 10 }, (_, i) => ({ id: String(i), label: `Answer ${i + 1}`, danger: i === 0, action: "keys", keys: ["1"] }));
+  const item = alertItemFixture({
+    subject: { kind: "prompt", approval_kind: "permission", label: "Permission", summary: "Write?", excerpt: "" },
+    capability: { kind: "choices", approval_id: "p", session_id: "session_worker_w1_7", options },
+  });
+  const zh = renderAt("zh", InboxView, { items: [item], actCount: 1, error: null, onOpenAgent: noop });
+  hasAll(zh, ["权限审批", "10 个选项", "Answer 10", 'aria-keyshortcuts="9"', "text-destructive"]);
+  lacksAll(zh, ['aria-keyshortcuts="10"', "data-triage-settle", "data-card-settle"]);
 });
 
 test("InboxView renders calm empty state on inbox zero and error banner on failure; AttentionEntryBanner hides when empty", () => {
@@ -334,35 +337,16 @@ test("InboxView renders calm empty state on inbox zero and error banner on failu
   lacksAll(errorZh, ["data-triage-hint"]);
 });
 
-test("TriagePreview renders the alert causal chain or plain evidence for other subjects", () => {
-  hasAll(renderAt("zh", TriagePreview, { item: alertItemFixture() }), [
-    'data-causal-chain="alert:command_failed:123"', 'data-causal-jump="session-trace"',
-  ]);
-  const q = renderAt("zh", TriagePreview, { item: nonAlertItemFixture() });
-  hasAll(q, ["Which provider should we wire next?"]);
-  lacksAll(q, ["data-causal-chain"]);
-});
-
-test("TriageArmBar shows the exact right/false CLI commands bilingually and nulls for non-alerts", () => {
+test("structured context presents evidence without a causal badge", () => {
   const item = alertItemFixture();
-  hasAll(renderAt("zh", TriageArmBar, { item, verdict: "wrong", onCancel: noop }), [
-    'data-triage-arm="wrong"', "判定：误报 · 按 Enter 确认（CLI: false）",
-    "spawn alert judge command_failed:123 false", "浏览器无法直接执行判定", "取消 (Esc)",
-  ]);
-  hasAll(renderAt("zh", TriageArmBar, { item, verdict: "right", onCancel: noop }), [
-    'data-triage-arm="right"', "判定：属实 · 按 Enter 确认", "spawn alert judge command_failed:123 right",
-  ]);
-  hasAll(renderAt("en", TriageArmBar, { item, verdict: "wrong", onCancel: noop }), [
-    'data-triage-arm="wrong"', "Judge: wrong · Enter to confirm (CLI: false)",
-    "spawn alert judge command_failed:123 false", "The browser cannot run the judgment itself", "Cancel (Esc)",
-  ]);
-  hasAll(renderAt("en", TriageArmBar, { item, verdict: "right", onCancel: noop }), [
-    "Judge: right · Enter to confirm", "spawn alert judge command_failed:123 right",
-  ]);
-  assert.equal(renderAt("en", TriageArmBar, { item: nonAlertItemFixture(), verdict: "right", onCancel: noop }), "");
+  const alert = renderAt("zh", ContextDetails, { item, text: item.subject.text });
+  hasAll(alert, ["cargo test"]);
+  lacksAll(alert, ["data-causal-chain", "data-causal-status"]);
+  const question = nonAlertItemFixture();
+  hasAll(renderAt("en", ContextDetails, { item: question, text: question.subject.text }), ["Which provider should we wire next?"]);
 });
 
-test("#620 InboxView queues only active items, with Settle/Snooze, and folds Working, Snoozed and Settled", () => {
+test("#620 InboxView queues only active items, with snooze, and folds Working, Snoozed and Settled", () => {
   const settled = { ...nonAlertItemFixture(), key: "q:settled", attention: { kind: "settled", settled_at_ms: T0 } };
   const snoozed = { ...nonAlertItemFixture(), key: "q:snoozed", attention: { kind: "snoozed", wake_at_ms: T0 + 1 } };
   const agents = [
@@ -373,9 +357,9 @@ test("#620 InboxView queues only active items, with Settle/Snooze, and folds Wor
     items: [alertItemFixture(), settled, snoozed], agents, actCount: 1, error: null, onOpenAgent: noop,
   });
   hasAll(html, [
-    'data-triage-settle="alert:command_failed:123"', 'data-triage-snooze="alert:command_failed:123"',
+    'data-triage-snooze="alert:command_failed:123"',
     'data-triage-fold="working"', "Working 1", 'data-triage-fold="snoozed"', "Snoozed 1",
-    'data-triage-fold="settled"', "Settled 1",
+    'data-triage-fold="settled"', "Acknowledged 1",
   ]);
   lacksAll(html, ['data-action-key="q:settled"', 'data-action-key="q:snoozed"']);
   hasAll(renderAt("en", InboxView, { items: [settled], actCount: 0, error: null, onOpenAgent: noop }), [
@@ -383,18 +367,12 @@ test("#620 InboxView queues only active items, with Settle/Snooze, and folds Wor
   ]);
 });
 
-test("P1-5 a judged alert renders owner_judged badge with no judge command or arm bar in zh/en", () => {
-  const judged = alertItemFixture({
-    subject: { ...alertItemFixture().subject, verdict: "right" },
-    capability: { kind: "info_only" },
-  });
-  for (const [loc, word] of [["zh", "Owner 已判定"], ["en", "Owner judged"]] as const) {
-    const html = renderAt(loc, InboxView, { items: [judged], actCount: 1, error: null, onOpenAgent: noop });
-    hasAll(html, ['data-causal-status="owner_judged"', word]);
-    lacksAll(html, ["spawn alert judge", "data-triage-arm"]);
-  }
-  assert.equal(renderAt("en", TriageArmBar, { item: judged, verdict: "right", onCancel: noop }), "");
-  assert.equal(chainFromAlertAction(judged as never)?.status, "owner_judged");
+test("only an informational item offers acknowledgment and an optional command", () => {
+  const item = alertItemFixture({ tone: "know", capability: { kind: "read_only", command: "spawn task restart --id 1" } });
+  const html = renderAt("zh", InboxView, { items: [item], actCount: 0, error: null, onOpenAgent: noop });
+  hasAll(html, ["知道了", "spawn task restart --id 1", 'data-triage-list="know"']);
+  assert.equal(html.match(/data-triage-settle=/g)?.length, 1);
+  lacksAll(html, ["data-card-settle", "发送回复", "data-causal-status"]);
 });
 
 test("GateChecks renders the bilingual reading state before the store snapshot lands", () => {
@@ -929,7 +907,7 @@ test("UpgradeNotices NoticeBanner aligns icon and text vertically with zero conf
   i18n.setLocale("en");
 });
 
-test("InboxView localizes human message delivery notice in zh without raw engine logs and renders card + dock settle controls", () => {
+test("InboxView localizes human message delivery notice in zh without raw engine logs and offers acknowledgment in the dock only", () => {
   const humanMsgKnow = {
     key: "attention:human-42:session_resident_ops",
     tone: "know",
@@ -955,12 +933,11 @@ test("InboxView localizes human message delivery notice in zh without raw engine
     "消息投递通知",
     "常驻 ops · 空闲",
     "上次发送给该代理的消息因终端未就绪未能送达：检查部署状态",
-    'data-card-settle="attention:human-42:session_resident_ops"',
-    'data-dock-settle="attention:human-42:session_resident_ops"',
-    "结案",
-    "结案（忽略/已处理）",
+    'data-triage-settle="attention:human-42:session_resident_ops"',
+    "知道了",
   ]);
   lacksAll(zh, [
+    "data-card-settle",
     "waiting input expired before pane became ready",
     "attempt 16",
     "state Drafted",
@@ -976,11 +953,11 @@ test("InboxView localizes human message delivery notice in zh without raw engine
     readOnly: true,
     onOpenAgent: noop,
   });
-  lacksAll(zhRo, ["data-card-settle", "data-dock-settle"]);
+  lacksAll(zhRo, ["data-card-settle", "data-triage-settle", "data-triage-snooze"]);
   i18n.setLocale("en");
 });
 
-test("InboxView hides TriageKeyHint on mobile/touch viewports and localizes mission halt reasons in zh", () => {
+test("InboxView hides InboxKeyHint on mobile/touch viewports and localizes mission halt reasons in zh", () => {
   const haltedItem = {
     key: "mission:halted:1",
     tone: "act",
@@ -1029,11 +1006,12 @@ test("InboxView hides TriageKeyHint on mobile/touch viewports and localizes miss
   hasAll(zh, [
     "hidden shrink-0 border-t border-surface-border px-3 py-2 md:flex pointer-coarse:hidden",
     "data-triage-hint",
+    "恢复运行", "暂停并搁置", "交主控排查", "3 项决策",
     "门禁连续 3 次异常中止",
     "门禁连续 4 次未通过",
     "owner requested pause",
   ]);
-  lacksAll(zh, ["3 gate aborts in a row", "4 rejections in a row"]);
+  lacksAll(zh, ["data-triage-settle", "3 gate aborts in a row", "4 rejections in a row"]);
 
   const en = renderAt("en", InboxView, {
     items: [haltedItem, rejectedItem],

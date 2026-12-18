@@ -1,4 +1,4 @@
-// Named terminal keys, sidebar search slash shortcut, and keyboard triage intent mapping.
+// Named terminal keys and sidebar search slash shortcut.
 import { KEY_LABEL } from "./commands.ts";
 
 export type KeyName = "escape" | "up" | "down" | "left" | "right" | "enter" | "y" | "n";
@@ -100,56 +100,4 @@ export function focusOf(
     armed: element.closest('[data-keys="armed"]') !== null,
     modal,
   };
-}
-
-export type TriageIntent =
-  | { kind: "next" }
-  | { kind: "prev" }
-  | { kind: "togglePreview" }
-  | { kind: "armRight" }
-  | { kind: "armWrong" }
-  | { kind: "confirm" }
-  | { kind: "cancel" }
-  | null;
-
-export interface TriagePress {
-  key: string;
-  ctrlKey: boolean;
-  altKey: boolean;
-  metaKey: boolean;
-  repeat: boolean;
-  inText: boolean;
-  modal: boolean;
-  isComposing?: boolean;
-  armed: boolean;
-}
-
-const SHARED_TRIAGE_KEYS: Record<string, TriageIntent> = {
-  j: { kind: "next" },
-  ArrowDown: { kind: "next" },
-  k: { kind: "prev" },
-  ArrowUp: { kind: "prev" },
-  r: { kind: "armRight" },
-  w: { kind: "armWrong" },
-};
-
-export function triageKeyIntent(press: TriagePress): TriageIntent {
-  if (
-    press.repeat ||
-    press.isComposing ||
-    press.ctrlKey ||
-    press.altKey ||
-    press.metaKey ||
-    press.inText ||
-    press.modal
-  )
-    return null;
-  const key = press.key.length === 1 ? press.key.toLowerCase() : press.key;
-  if (press.armed) {
-    if (key === "Enter" || key === " ") return { kind: "confirm" };
-    if (key === "Escape") return { kind: "cancel" };
-    return SHARED_TRIAGE_KEYS[key] ?? null;
-  }
-  if (key === "Enter" || key === " " || key === "d") return { kind: "togglePreview" };
-  return SHARED_TRIAGE_KEYS[key] ?? null;
 }

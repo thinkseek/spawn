@@ -274,7 +274,11 @@ export function SystemStatusHero(p: {
 
       {status.reasons.length > 0 && (
         <ul aria-label={t("原因", "Reasons")} data-testid="system-reasons" className="mt-2.5 flex flex-wrap gap-1.5">
-          {status.reasons.map((reason, index) => {
+          {status.reasons.flatMap((reason) =>
+            reason.kind === "ops_alert" || reason.kind === "outage_alert"
+              ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
+              : [reason],
+          ).map((reason, index) => {
             const words = reasonWords(reason, locale);
             const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn);
             return (

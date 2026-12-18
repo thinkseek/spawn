@@ -189,6 +189,7 @@ test("the AST extractor sees plain-string, plain-template and interpolated dynam
 test("the seven app-shell poll modules form the pinned acyclic induced graph", () => {
   const SEVEN = ["appStore.ts", "storePoll.ts", "homeResource.ts", "taskGateResource.ts", "causalTrace.ts", "triage.ts", "api.ts"]
     .map((n) => join(SRC_DIR, n));
+  assert.deepEqual(extractModuleRefs(join(SRC_DIR, "triage.ts")), [], "Inbox reducer stays dependency-free");
   const edges = buildInducedEdges(SEVEN);
   const byName = (f: string) => f.slice(SRC_DIR.length + 1);
   const actual = Object.fromEntries(SEVEN.map((f) => [byName(f), (edges.get(f) ?? []).map(byName)]));

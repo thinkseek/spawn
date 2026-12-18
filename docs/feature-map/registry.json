@@ -4268,7 +4268,7 @@
       "title": "Web Home View, Needs-You Triage & Core Lines Cards",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Home's focused read models ('Needs you' triage, mission progress, system status, agents now, supervisor notes) and the Core lines north-star & guardrail card, now a folded section at the bottom of Scorecard; kept-answer & settling models, and Home data unit tests.",
+      "summary": "Home 展示系统健康与逐条运维诊断、项目进度、Agent 和主控动态。Inbox 将可执行的人工决策与仅知悉分栏，支持审批、回复、阻断项目决策和延后撤回。Scorecard 收纳 Core lines 指标。",
       "files": [
         "rsi/backlog/049.json",
         "rsi/backlog/051.json",

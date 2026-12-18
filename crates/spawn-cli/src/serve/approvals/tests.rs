@@ -112,11 +112,20 @@ fn approval_excerpt_redaction_items_and_what_to_send() {
     };
     let list = items(
         &[pane],
-        &json!({"missions": [{"id": 7, "title": "RSI", "state": "halted", "halt": {"event": 1, "reason": "gate failed"}}]}),
+        &json!({"missions": [{"id": 7, "title": "RSI", "state": "active", "halt": {"event": 1, "reason": "gate failed"}},
+            {"id": 8, "state":"open", "paused":{"event_id":3}, "halt":{"event":2}},
+            {"id": 9, "state":"done", "halt":{"event":4}},
+            {"id": 10, "state":"dropped", "halt":{"event":5}},
+            {"id": 11, "state":"active", "halt":{"reason":"unknown event"}}]}),
         2_000,
     );
     assert!(list.iter().any(|i| i["kind"] == "permission"));
-    assert!(list.iter().any(|i| i["kind"] == "mission_halted"));
+    let halted: Vec<_> = list
+        .iter()
+        .filter(|i| i["kind"] == "mission_halted")
+        .collect();
+    assert_eq!(halted.len(), 1);
+    assert_eq!(halted[0]["id"], "mission:7:1");
 
     let prompt = detect(CLAUDE).unwrap();
     let sid = SessionId::new("session_worker_1").unwrap();

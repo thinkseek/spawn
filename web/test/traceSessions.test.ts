@@ -49,6 +49,11 @@ test("causal vocabulary and task detail chain", () => {
   }
   const chain = C.chainFromTaskDetail({ id: 1, title: "Fix", state: "running", gates: [] } as never);
   assert.ok(Array.isArray(chain.nodes));
+  assert.equal(C.classifyCausalStatus({ gateVerdicts: ["rejected"] }), "main_red");
+  assert.equal(C.classifyCausalStatus({ gateVerdicts: ["rejected", "accepted"] }), "flaky");
+  assert.equal(C.classifyCausalStatus({ gateVerdicts: ["blocked"] }), "holding");
+  assert.equal(C.classifyCausalStatus({ taskState: "landed" }), "owner_judged");
+  assert.equal("chainFromAlertAction" in C, false);
 });
 
 test("session window merge, joinTail and hasEarlier", () => {

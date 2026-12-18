@@ -4125,10 +4125,13 @@ pub(super) fn apply_resume_body(
         )
     })?;
     match with_human_writer(human, |s| s.human_resume(mission, halt, &key))? {
-        spawn_postgres::HumanResume::Resumed(event) => Ok((
-            202,
-            json!({ "event": event, "mission": mission, "halt": halt, "principal": "human" }),
-        )),
+        spawn_postgres::HumanResume::Resumed(event) => {
+            home::forget();
+            Ok((
+                202,
+                json!({ "event": event, "mission": mission, "halt": halt, "principal": "human" }),
+            ))
+        }
         spawn_postgres::HumanResume::NoMission(why) => Err((404, why)),
         spawn_postgres::HumanResume::Refused(why) => Err((409, why)),
     }
@@ -4160,10 +4163,13 @@ pub(super) fn apply_pause_body(
         ));
     }
     match with_human_writer(human, |s| s.human_pause(mission, reason.as_deref(), key))? {
-        spawn_postgres::HumanPause::Paused(event) => Ok((
-            202,
-            json!({ "ok": true, "mission": mission, "event": event, "reason": reason, "principal": "human" }),
-        )),
+        spawn_postgres::HumanPause::Paused(event) => {
+            home::forget();
+            Ok((
+                202,
+                json!({ "ok": true, "mission": mission, "event": event, "reason": reason, "principal": "human" }),
+            ))
+        }
         spawn_postgres::HumanPause::NoMission(why) => Err((404, why)),
         spawn_postgres::HumanPause::Refused(why) => Err((409, why)),
     }

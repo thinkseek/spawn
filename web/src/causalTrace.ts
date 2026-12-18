@@ -1,4 +1,3 @@
-import type { HomeActionItem } from "./homeModel.ts";
 import type { RsiTaskDetail } from "./rsi.ts";
 
 export type CausalStage = "commit" | "checkpoint" | "report_revision" | "failing_scenario";
@@ -28,8 +27,6 @@ export interface CausalNode {
 
 export interface CausalChain {
   id: string;
-  source: "task" | "alert";
-  sourceKey: string;
   status: CausalStatus;
   sessionId: string | null;
   nodes: readonly CausalNode[];
@@ -136,7 +133,6 @@ export interface CausalStatusFacts {
   ownerJudged?: boolean;
   taskState?: string | null;
   gateVerdicts?: readonly string[];
-  alertKind?: string | null;
 }
 
 const HOLDING_VERDICTS = new Set([
@@ -148,54 +144,6 @@ const HOLDING_VERDICTS = new Set([
   "holding",
 ]);
 const TRANSIENT_VERDICTS = new Set(["host_fault", "aborted", "cancelled", "canceled", "timeout"]);
-const HOLDING_ALERT_KINDS = new Set([
-  "mission_halted",
-  "mission_state",
-  "task_state",
-  "source_away",
-  "owner_request_waiting",
-  "gate_base_disagrees",
-  "task_parked",
-  "host_fault_streak",
-  "remote_agent_dead_letter",
-  "remote_agent_unreported",
-  "remote_queue_admission_blocked",
-  "rewrite_refused",
-]);
-const GATE_VERDICT_ALERT_KINDS = new Set([
-  "scenario_red",
-  "source_main_red",
-  "gate_base_disagrees",
-  "validator_defect",
-]);
-const TRANSIENT_ALERT_KINDS = new Set([
-  "disk_low",
-  "load_high",
-  "memory_low",
-  "tmpfs_high",
-  "database_size",
-  "postgres_crash",
-  "backup_budget",
-  "backup_stale",
-  "drill_failed",
-  "controller_behind",
-  "integrator_down",
-  "judge_down",
-  "model_auth",
-  "admission_wait",
-  "agent_stuck",
-  "message_not_taken",
-  "mission_idle",
-  "cost_budget",
-]);
-const RED_ALERT_KINDS = new Set([
-  "scenario_red",
-  "source_main_red",
-  "command_failed",
-  "deploy_failed",
-  "validator_defect",
-  "task_undelivered",
-]);
 
 export function classifyCausalStatus(facts: CausalStatusFacts): CausalStatus {
   if (facts.ownerJudged === true) return "owner_judged";
@@ -226,16 +174,6 @@ export function classifyCausalStatus(facts: CausalStatusFacts): CausalStatus {
   if (lastVerdict && HOLDING_VERDICTS.has(lastVerdict)) return "holding";
   if (transient) return "flaky";
 
-  const kind = (facts.alertKind ?? "").trim().toLowerCase();
-  if (kind) {
-    if (RED_ALERT_KINDS.has(kind)) return "main_red";
-    if (HOLDING_ALERT_KINDS.has(kind)) return "holding";
-    if (TRANSIENT_ALERT_KINDS.has(kind)) return "flaky";
-    if (/fail|red|reject|defect|crash|error|fatal/.test(kind)) return "main_red";
-    if (/halt|hold|wait|park|away|stall|stuck|idle/.test(kind)) return "holding";
-    if (/disk|memory|tmpfs|backup|host|node|down|behind|timeout|budget|auth/.test(kind))
-      return "flaky";
-  }
   return "holding";
 }
 
@@ -279,8 +217,6 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
 
   return {
     id: `task:${task.id}`,
-    source: "task",
-    sourceKey: `task-${task.id}`,
     status: classifyCausalStatus({
       taskState: task.state,
       gateVerdicts: gates.map((g) => g.verdict),
@@ -334,90 +270,6 @@ export function chainFromTaskDetail(task: RsiTaskDetail): CausalChain {
             : task.session_id
               ? { target: "session_trace", sessionId: task.session_id }
               : null,
-        },
-      ),
-    ],
-  };
-}
-
-const EMBEDDED_SHA_RE = /\b(?<![0-9a-f])(?<sha>[0-9a-f]{40}|[0-9a-f]{7,12})(?![0-9a-f])/gi;
-const VERDICT_WORD_RE =
-  /\b(accepted|rejected|incompatible|conflict|no_room|host_fault|stale|aborted|timeout)\b/gi;
-const SCENARIO_RE = /scenario(?:\s+id)?\s*[=:]\s*["']?([A-Za-z0-9_./-]{2,80})/i;
-
-export function extractEmbeddedSha(text: string | null | undefined): string | null {
-  if (!text) return null;
-  let best: string | null = null;
-  for (const m of text.matchAll(EMBEDDED_SHA_RE)) {
-    const candidate = m.groups?.sha ?? m[0];
-    if (!/[a-f]/i.test(candidate)) continue;
-    if (candidate.length === 40) return candidate.toLowerCase();
-    if (!best) best = candidate.toLowerCase();
-  }
-  return best;
-}
-
-export function extractVerdictWords(text: string | null | undefined): string[] {
-  if (!text) return [];
-  const seen = new Set<string>();
-  for (const m of text.matchAll(VERDICT_WORD_RE)) seen.add(m[1].toLowerCase());
-  return [...seen];
-}
-
-export function extractScenarioName(text: string | null | undefined): string | null {
-  return text ? (SCENARIO_RE.exec(text)?.[1] ?? null) : null;
-}
-
-export function chainFromAlertAction(item: HomeActionItem): CausalChain | null {
-  if (item.subject.kind !== "alert") return null;
-  const alert = item.subject;
-  const evidence = `${alert.subject}\n${alert.text}`;
-  const sha = extractEmbeddedSha(evidence);
-  const alertKind = alert.alert_kind.trim().toLowerCase();
-  const verdicts =
-    GATE_VERDICT_ALERT_KINDS.has(alertKind) ||
-    (!HOLDING_ALERT_KINDS.has(alertKind) && /\bgate\s+verdict\b/i.test(evidence))
-      ? extractVerdictWords(evidence)
-      : [];
-  const scenario = extractScenarioName(evidence);
-  const status = classifyCausalStatus({
-    ownerJudged: typeof alert.verdict === "string" && alert.verdict.trim() !== "",
-    alertKind: alert.alert_kind,
-    gateVerdicts: verdicts,
-  });
-  const lastVerdict = verdicts[verdicts.length - 1] ?? null;
-
-  return {
-    id: `alert:${alert.alert_key}`,
-    source: "alert",
-    sourceKey: alert.alert_key,
-    status,
-    sessionId: item.session_id,
-    nodes: [
-      makeNode("commit", `commit:${sha ?? `alert-${alert.alert_key}`}`, shortSha(sha) ?? "—", {
-        meta: sha ? null : alert.alert_kind,
-        detail: sha,
-        atMs: item.since_ms,
-        tone: sha ? "ok" : "muted",
-      }),
-      makeNode("checkpoint", `checkpoint:${lastVerdict ?? alert.alert_kind}`, lastVerdict ?? "—", {
-        meta: lastVerdict ? alert.alert_kind : null,
-        detail: lastVerdict ? `${lastVerdict} (${alert.alert_kind})` : null,
-        atMs: item.since_ms,
-        tone: lastVerdict ? verdictTone(lastVerdict) : "muted",
-      }),
-      makeNode("report_revision", "report_revision:alert-only", "—"),
-      makeNode(
-        "failing_scenario",
-        `failing_scenario:${scenario ?? alert.alert_key}`,
-        scenario ?? (alert.subject || "—"),
-        {
-          meta: alert.alert_kind,
-          detail: scenario ?? alert.text,
-          atMs: item.since_ms,
-          tone: CAUSAL_STATUS_TONE[status] === "ok" ? "bad" : CAUSAL_STATUS_TONE[status],
-          excerptFrom: alert.text,
-          jump: item.session_id ? { target: "session_trace", sessionId: item.session_id } : null,
         },
       ),
     ],

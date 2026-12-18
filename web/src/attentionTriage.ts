@@ -1,4 +1,4 @@
-// Home attention-item triage sections, drag-to-settle range, and 5s undo (#620).
+// Home attention-item triage sections and 5s undo (#620).
 import type { AgentLiveBucket } from "./homeModel.ts";
 import { readObjectOrNull as obj } from "./wire.ts";
 
@@ -74,38 +74,6 @@ export const returnedFromWorking = (
   wasWorking: ReadonlySet<string>,
   activeSessions: ReadonlySet<string>,
 ): Set<string> => new Set([...returned, ...wasWorking].filter((s) => activeSessions.has(s)));
-
-export type DragState =
-  | { readonly phase: "idle" }
-  | {
-      readonly phase: "dragging";
-      readonly kind: TriageKind;
-      readonly anchor: number;
-      readonly current: number;
-    };
-
-export type DragEvent =
-  | { readonly type: "press"; readonly kind: TriageKind; readonly index: number }
-  | { readonly type: "enter"; readonly index: number }
-  | { readonly type: "cancel" }
-  | { readonly type: "release" };
-
-export const DRAG_IDLE: DragState = { phase: "idle" };
-
-export function dragReducer(state: DragState, event: DragEvent): DragState {
-  if (event.type === "press")
-    return { phase: "dragging", kind: event.kind, anchor: event.index, current: event.index };
-  if (event.type === "enter")
-    return state.phase === "dragging" ? { ...state, current: event.index } : state;
-  return DRAG_IDLE;
-}
-
-export function dragRange(state: DragState, keys: readonly string[]): string[] {
-  if (state.phase !== "dragging") return [];
-  const from = Math.max(0, Math.min(state.anchor, state.current));
-  const to = Math.min(keys.length - 1, Math.max(state.anchor, state.current));
-  return keys.slice(from, to + 1);
-}
 
 export interface TriageUndoToken {
   readonly actionId: string;

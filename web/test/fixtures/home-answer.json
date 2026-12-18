@@ -1,6 +1,6 @@
 {
   "action_required": {
-    "act_count": 4,
+    "act_count": 3,
     "items": [
       {
         "agent_id": "agent_w4",
@@ -20,27 +20,6 @@
           "label": null,
           "line": "task #22 (mission #4) has not moved from step judgement for 1h31m (bound 1h00m): next",
           "why": "stalled"
-        },
-        "tone": "act"
-      },
-      {
-        "agent_id": null,
-        "attention": {
-          "kind": "active"
-        },
-        "capability": {
-          "command": "spawn deploy --retry",
-          "kind": "read_only"
-        },
-        "key": "alert:deploy_failed:7",
-        "session_id": null,
-        "since_ms": 1799999700000,
-        "subject": {
-          "alert_key": "deploy_failed:7",
-          "alert_kind": "deploy_failed",
-          "kind": "alert",
-          "subject": "deploy",
-          "text": "the deploy of 3b407dff failed"
         },
         "tone": "act"
       },
@@ -510,7 +489,7 @@
         "kind": "agents_unreachable"
       },
       {
-        "count": 4,
+        "count": 3,
         "kind": "human_action_needed"
       }
     ],
