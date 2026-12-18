@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 
 import { browserStorage } from "../../browserStorage";
@@ -131,6 +131,11 @@ function Notice(p: {
   );
 }
 
+// The key the auto-update effect reacts to: set only while this page's build is behind the
+// control plane. Node-only skew has no client shell to refresh.
+export const skewAutoUpdateKey = (skew: VersionSkewStatus): string | null =>
+  skew.kind === "skewed" && skew.clientSha ? skewNoticeKey(skew) : null;
+
 export function UpgradeNotices({ home }: { home: Home }) {
   const { locale } = useLocale();
   const now = useNow(60_000);
@@ -139,6 +144,12 @@ export function UpgradeNotices({ home }: { home: Home }) {
   const last = upgradeNotice(home.upgrade?.last ?? null, now, dismissed);
   const skew = versionSkew(CLIENT_BUILD_HEAD, home.upgrade);
   const skewKey = skew.kind === "skewed" ? skewNoticeKey(skew) : null;
+  // An open tab used to pick up a release only after a manual tab switch. Ask sw.js for the new
+  // shell as soon as the skew is seen; main.tsx reloads on the resulting controllerchange.
+  const autoUpdateKey = skewAutoUpdateKey(skew);
+  useEffect(() => {
+    if (autoUpdateKey !== null) requestServiceWorkerUpdate();
+  }, [autoUpdateKey]);
   if (last === null && (skewKey === null || dismissed.has(skewKey))) return null;
   return (
     <div className="flex flex-col gap-2" data-testid="upgrade-notices">

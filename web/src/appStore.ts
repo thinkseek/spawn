@@ -11,7 +11,9 @@ import { markFresh } from "./validated.ts";
 import { topicsOf, transportHealth, transportUp, type LiveSignal, type LiveTopic } from "./stream.ts";
 import { ResourceStore } from "./framework/store.ts";
 import { HOME_URL, peekHome } from "./homeApi.ts";
-import { normalizeHome, type Home } from "./homeModel.ts";
+import { HomeSchemaError, normalizeHome, type Home } from "./homeModel.ts";
+import { requestServiceWorkerUpdate } from "./buildHead.ts";
+import { reloadForStaleChunk } from "./chunkReloadGuard.ts";
 
 export const APP_STORE_MAX_ENTRIES = 64;
 export const LIVE_MIN_GAP_MS = 750;
@@ -29,9 +31,23 @@ export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
   },
 });
 
+// A strict-schema failure means the shell is older than /api/home: ask for the new shell,
+// then reload once for this build head (reloadForStaleChunk guards against a reload loop).
+export function normalizeHomeForShell(raw: unknown): Home {
+  try {
+    return normalizeHome(raw);
+  } catch (err) {
+    if (err instanceof HomeSchemaError) {
+      requestServiceWorkerUpdate();
+      reloadForStaleChunk();
+    }
+    throw err;
+  }
+}
+
 appStore.register<Home>({
   url: HOME_URL,
-  normalize: normalizeHome,
+  normalize: normalizeHomeForShell,
   topics: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
   pinned: true,
   initial: peekHome() ?? undefined,

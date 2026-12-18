@@ -4213,6 +4213,7 @@
         "web/src/wire.ts",
         "web/test/abExperiments.test.ts",
         "web/test/auth.test.ts",
+        "web/test/buildHeadAutoReload.test.ts",
         "web/test/framework.test.ts",
         "web/test/frameworkBoundary.test.ts",
         "web/test/frameworkStore.test.ts",

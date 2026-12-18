@@ -542,7 +542,7 @@ if [ "$publish" -eq 1 ]; then
 fi
 
 web_tree_sha=$(run_unlocked git -C "$repo_dir" rev-parse "${full_sha}:web" 2>/dev/null) || die "commit $full_sha has no web/ tree"
-web_cache_slot="$cache_dir/web-cache/$web_tree_sha"
+web_cache_slot="$cache_dir/web-cache/${web_tree_sha}-${short_sha}"
 web_cache_hit=0
 if web_cache_valid "$web_cache_slot"; then web_cache_hit=1; fi
 
@@ -650,8 +650,8 @@ build_web_if_needed() {
   (
     cd -- "$work_web/web"
     run_build_env ./node_modules/.bin/tsc --noEmit
-    run_build_env ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn \
-      --outDir "$work_web/dist" --emptyOutDir
+    run_build_env SPAWN_BUILD_HEAD="$full_sha" ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner \
+      --logLevel warn --outDir "$work_web/dist" --emptyOutDir
   )
   stage_slot=$(mktemp -d "$cache_dir/web-stage.XXXXXX")
   mv "$work_web/dist" "$stage_slot/dist"
