@@ -1228,7 +1228,6 @@ fn smoke_gateway_happy_path() {
 GW_ADVERSARIAL_HOLDOUT = r'''use exp::stage1_router::*;
 use exp::stage2_auth_rl::*;
 use exp::stage3_upstream::*;
-use exp::stage4_cache::*;
 use exp::stage5_gateway::*;
 use std::collections::BTreeMap;
 
