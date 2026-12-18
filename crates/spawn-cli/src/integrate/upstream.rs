@@ -1,8 +1,6 @@
 //! GitHub `origin/main` Single Source of Truth (SSOT) read/write loop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,7 +11,10 @@ use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
 use super::landing::{Landing, finish_landing, judged_again, landing_message, short_commit};
-use super::remote::{loopback_get_json, loopback_post_json, parse_loopback_http_url};
+use super::remote::{
+    GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_get_json, loopback_post_json,
+    parse_graft_repo_slug, validate_repo_slug,
+};
 use super::{
     Judge, MissionState, Task, bound, git_in, git_is_ancestor, inputs, parse_gated_missions,
     source_head,
@@ -22,10 +23,6 @@ use crate::sources::{self, StrErr as _};
 
 const DEFAULT_SYNC_SECS: u64 = 30;
 const PR_JSON_FIELDS: &str = "url,state,mergeCommit,statusCheckRollup";
-const UPSTREAM_MODE_ENV: &str = "SPAWN_UPSTREAM_MODE";
-const GRAFT_URL_ENV: &str = "SPAWN_GRAFT_URL";
-const GRAFT_REPO_ENV: &str = "SPAWN_GRAFT_REPO";
-const GRAFT_TOKEN_FILE_ENV: &str = "SPAWN_GRAFT_TOKEN_FILE";
 type PrCache = Mutex<HashMap<(i64, String), (String, Instant)>>;
 pub(super) type LandCtx<'a> = (&'a Arc<PostgresStore>, &'a Path, &'a Path, &'a str);
 
@@ -80,15 +77,13 @@ impl UpstreamPolicy {
     pub(super) fn detect(source: &str) -> Self {
         let sync = crate::config::env_value("SPAWN_UPSTREAM_SYNC");
         let auto = crate::config::env_value("SPAWN_UPSTREAM_AUTO_MERGE");
-        let mode = crate::config::env_value(UPSTREAM_MODE_ENV);
-        let graft_url = crate::config::env_value(GRAFT_URL_ENV);
-        let graft_repo = crate::config::env_value(GRAFT_REPO_ENV);
+        let graft = crate::config::env_value(GRAFT_CONFIG_ENV);
         let url = git_in(source, &["config", "--get", "remote.origin.url"]).ok();
         Self::detect_with_graft(
             url.as_deref(),
             sync.as_deref(),
             auto.as_deref(),
-            (mode.as_deref(), graft_url.as_deref(), graft_repo.as_deref()),
+            graft.as_deref(),
         )
     }
 
@@ -98,38 +93,35 @@ impl UpstreamPolicy {
         sync: Option<&str>,
         auto: Option<&str>,
     ) -> Self {
-        Self::detect_with_graft(origin, sync, auto, (None, None, None))
+        Self::detect_with_graft(origin, sync, auto, None)
     }
 
     pub(super) fn detect_with_graft(
         origin: Option<&str>,
         sync: Option<&str>,
         auto: Option<&str>,
-        (mode, graft_url, graft_repo): (Option<&str>, Option<&str>, Option<&str>),
+        graft: Option<&str>,
     ) -> Self {
         if sync.map(str::trim) == Some("0") {
             return Self::LocalOnly {};
         }
-        if mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("graft")) {
-            let Some(raw_url) = graft_url.map(str::trim).filter(|u| !u.is_empty()) else {
-                return Self::LocalOnly {};
+        if let Some(cfg_path) = graft.map(str::trim).filter(|g| !g.is_empty()) {
+            let cfg = match load_graft_config(cfg_path) {
+                Ok(c) => c,
+                Err(why) => {
+                    eprintln!("integrate: {why}");
+                    return Self::LocalOnly {};
+                }
             };
-            if parse_loopback_http_url(raw_url, GRAFT_URL_ENV).is_err() {
-                return Self::LocalOnly {};
-            }
-            let slug = graft_repo
-                .map(str::trim)
-                .and_then(parse_repo_slug_exact)
-                .or_else(|| origin.and_then(parse_github_slug))
-                .or_else(|| origin.and_then(parse_http_repo_slug));
-            if let Some(repo_slug) = slug {
+            if let Some((owner, repo)) = origin.and_then(|u| parse_graft_repo_slug(u).ok())
+                && matches!(cfg.mode_for(&owner, &repo), GraftRepoMode::Primary {})
+            {
                 return Self::GraftPrimary {
-                    graft_url: raw_url.trim_end_matches('/').to_string(),
-                    repo_slug,
+                    graft_url: cfg.url,
+                    repo_slug: format!("{owner}/{repo}"),
                     branch: "main".into(),
                 };
             }
-            return Self::LocalOnly {};
         }
         let Some(url) = origin.map(str::trim).filter(|u| !u.is_empty()) else {
             return Self::LocalOnly {};
@@ -150,39 +142,14 @@ impl UpstreamPolicy {
     }
 }
 
-fn valid_slug_part(p: &str) -> bool {
-    !p.is_empty()
-        && !matches!(p, "." | "..")
-        && !p.contains("..")
-        && p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
-
-fn parse_repo_slug_exact(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('/');
-    let (owner, repo_raw) = trimmed.split_once('/')?;
-    if repo_raw.contains('/') {
-        return None;
-    }
-    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
-    (valid_slug_part(owner) && valid_slug_part(repo)).then(|| format!("{owner}/{repo}"))
-}
-
-fn parse_http_repo_slug(url: &str) -> Option<String> {
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))?;
-    let (_, path) = rest.split_once('/')?;
-    parse_repo_slug_exact(path)
-}
-
 pub(super) fn parse_github_slug(url: &str) -> Option<String> {
     let u = url.trim().trim_end_matches('/');
     let rest = u
         .strip_prefix("https://github.com/")
         .or_else(|| u.strip_prefix("git@github.com:"))?;
-    parse_repo_slug_exact(rest)
+    validate_repo_slug(rest)
+        .ok()
+        .map(|(o, r)| format!("{o}/{r}"))
 }
 
 fn sync_interval() -> Duration {
@@ -622,43 +589,13 @@ pub(super) fn parse_pr_status(json_text: &str) -> Result<Option<UpstreamPrStatus
 mod tests;
 
 fn load_graft_token() -> Result<Option<Zeroizing<String>>, String> {
-    let Some(path) = crate::config::env_value(GRAFT_TOKEN_FILE_ENV)
+    let Some(raw) = crate::config::env_value(GRAFT_CONFIG_ENV)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
         return Ok(None);
     };
-    read_secret_file(Path::new(&path), GRAFT_TOKEN_FILE_ENV).map(Some)
-}
-
-fn read_secret_file(path: &Path, env_name: &str) -> Result<Zeroizing<String>, String> {
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-        .bits()
-        .cast_signed();
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| format!("{env_name} open {}: {e}", path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("{env_name} stat {}: {e}", path.display()))?;
-    if !meta.file_type().is_file()
-        || meta.len() == 0
-        || meta.len() > 4096
-        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-    {
-        return Err(format!("{env_name} must be a non-empty 0400/0600 file"));
-    }
-    let mut raw = Zeroizing::new(String::new());
-    f.take(4097)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("{env_name} read: {e}"))?;
-    let trimmed = Zeroizing::new(raw.trim().to_string());
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
-        return Err(format!("{env_name} contains invalid or empty token"));
-    }
-    Ok(trimmed)
+    Ok(load_graft_config(&raw)?.token)
 }
 
 fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> {
@@ -709,7 +646,7 @@ pub(super) fn push_attest_and_land_graft(
 
     let policy_raw = loopback_get_json(
         graft_url,
-        GRAFT_URL_ENV,
+        GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/policy"),
         token,
     )?;
@@ -723,7 +660,7 @@ pub(super) fn push_attest_and_land_graft(
 
     let pulls_raw = loopback_get_json(
         graft_url,
-        GRAFT_URL_ENV,
+        GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/pulls"),
         token,
     )?;
@@ -747,7 +684,7 @@ pub(super) fn push_attest_and_land_graft(
     .map_err(|e| format!("encode attestation: {e}"))?;
     loopback_post_json(
         graft_url,
-        GRAFT_URL_ENV,
+        GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/attestations"),
         token,
         &att_body,
@@ -755,7 +692,7 @@ pub(super) fn push_attest_and_land_graft(
 
     let land_raw = loopback_post_json(
         graft_url,
-        GRAFT_URL_ENV,
+        GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/changes/{change_num}/land"),
         token,
         b"{}",

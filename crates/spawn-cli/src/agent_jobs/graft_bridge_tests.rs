@@ -15,11 +15,8 @@ use spawn_core::authority::FencingVerdict;
 use spawn_core::node_proto::result::AgentReturn;
 use spawn_postgres::RemoteAgentCompleted;
 
-use super::{
-    MirrorInput, REPO_ENV, SIGNING_KEY_FILE_ENV, TOKEN_FILE_ENV, URL_ENV, deliver_to_graft,
-    encode_hex, resolve_repo_slug, sign_change_cob, utc_rfc3339,
-};
-use crate::integrate::remote::parse_loopback_http_url;
+use super::{MirrorInput, deliver_to_graft, encode_hex, sign_change_cob, utc_rfc3339};
+use crate::integrate::remote::{GRAFT_CONFIG_ENV, parse_graft_repo_slug, parse_loopback_http_url};
 
 fn sample_job() -> RemoteAgentCompleted {
     RemoteAgentCompleted {
@@ -43,38 +40,38 @@ fn sample_return(bundle: &[u8]) -> AgentReturn {
 #[test]
 fn parse_graft_url_enforces_loopback_only() {
     assert_eq!(
-        parse_loopback_http_url("http://127.0.0.1:8420/", URL_ENV)
+        parse_loopback_http_url("http://127.0.0.1:8420/", GRAFT_CONFIG_ENV)
             .unwrap()
             .port(),
         8420
     );
     assert_eq!(
-        parse_loopback_http_url("http://[::1]:9000", URL_ENV)
+        parse_loopback_http_url("http://[::1]:9000", GRAFT_CONFIG_ENV)
             .unwrap()
             .port(),
         9000
     );
-    assert!(parse_loopback_http_url("https://127.0.0.1:8420", URL_ENV).is_err());
-    assert!(parse_loopback_http_url("http://10.0.0.2:8420", URL_ENV).is_err());
-    assert!(parse_loopback_http_url("http://127.0.0.1:0", URL_ENV).is_err());
+    assert!(parse_loopback_http_url("https://127.0.0.1:8420", GRAFT_CONFIG_ENV).is_err());
+    assert!(parse_loopback_http_url("http://10.0.0.2:8420", GRAFT_CONFIG_ENV).is_err());
+    assert!(parse_loopback_http_url("http://127.0.0.1:0", GRAFT_CONFIG_ENV).is_err());
 }
 
 #[test]
-fn resolve_repo_slug_handles_https_ssh_and_explicit_override() {
+fn resolve_repo_slug_handles_https_http_ssh_and_rejects_local_or_traversal() {
     assert_eq!(
-        resolve_repo_slug(None, "https://github.com/nwverse/persona.git").unwrap(),
+        parse_graft_repo_slug("https://github.com/nwverse/persona.git").unwrap(),
         ("nwverse".to_string(), "persona".to_string())
     );
     assert_eq!(
-        resolve_repo_slug(None, "git@github.com:nwverse/graft.git").unwrap(),
-        ("nwverse".to_string(), "graft".to_string())
+        parse_graft_repo_slug("http://127.0.0.1:8420/nwverse/persona.git").unwrap(),
+        ("nwverse".to_string(), "persona".to_string())
     );
     assert_eq!(
-        resolve_repo_slug(Some("nwverse/custom"), "/tmp/local-bare").unwrap(),
-        ("nwverse".to_string(), "custom".to_string())
+        parse_graft_repo_slug("git@github.com:nwverse/graft.git").unwrap(),
+        ("nwverse".to_string(), "graft".to_string())
     );
-    assert!(resolve_repo_slug(None, "/tmp/local-bare").is_err());
-    assert!(resolve_repo_slug(Some("../evil"), "https://github.com/a/b").is_err());
+    assert!(parse_graft_repo_slug("/tmp/local-bare").is_err());
+    assert!(parse_graft_repo_slug("https://github.com/../evil").is_err());
 }
 
 #[test]
@@ -189,15 +186,22 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
     let bundle_path = scratch.path().join("agent.bundle");
     std::fs::write(&bundle_path, bundle_bytes).unwrap();
 
-    let token_path = scratch.path().join("graft.token");
-    std::fs::write(&token_path, "secret-graft-bearer-token-012345\n").unwrap();
-    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let key_path = scratch.path().join("graft.ed25519");
-    std::fs::write(&key_path, format!("{}\n", "22".repeat(32))).unwrap();
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
     let (addr, server) = spawn_mock_ingest_server();
+    let cfg_path = scratch.path().join("spawn-graft.json");
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "url": format!("http://{addr}"),
+            "token": "secret-graft-bearer-token-012345",
+            "signing_key": "22".repeat(32),
+            "repos": {
+                "nwverse/persona": "mirror"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let job = sample_job();
     let returned = sample_return(bundle_bytes);
@@ -210,13 +214,20 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
         returned: &returned,
         bundle_path: Some(&bundle_path),
     };
-    let env_map = HashMap::from([
-        (URL_ENV, format!("http://{addr}")),
-        (REPO_ENV, "nwverse/persona".to_string()),
-        (TOKEN_FILE_ENV, token_path.display().to_string()),
-        (SIGNING_KEY_FILE_ENV, key_path.display().to_string()),
-    ]);
+    let env_map = HashMap::from([(GRAFT_CONFIG_ENV, cfg_path.display().to_string())]);
     let lookup = |k: &str| env_map.get(k).cloned();
+
+    // Global blast-radius safety: unlisted repos default to "off" and never hit Graft.
+    let unrelated = MirrorInput {
+        source: "https://github.com/thinkseek/spawn.git",
+        ..input
+    };
+    assert_eq!(deliver_to_graft(&lookup, &unrelated).unwrap(), None);
+    let local_bare = MirrorInput {
+        source: "/tmp/local-bare-repo",
+        ..input
+    };
+    assert_eq!(deliver_to_graft(&lookup, &local_bare).unwrap(), None);
 
     let res = deliver_to_graft(&lookup, &input).unwrap().unwrap();
     let (headers, body) = server.join().unwrap();
@@ -246,7 +257,7 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
     );
     assert_eq!(res.cob_ref, "refs/graft/cob/change/spawn-108");
 
-    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(deliver_to_graft(&lookup, &input).is_err());
 
     let empty = |_k: &str| None;
@@ -271,10 +282,11 @@ fn seed_live_graft_repo(
     scratch_root: &Path,
     addr: &str,
     git_url: &str,
+    bearer_token: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf, AgentReturn) {
     let create_body = br#"{"owner":"nwverse","name":"spawn-e2e","default_branch":"main"}"#;
     let create_req = format!(
-        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         create_body.len()
     );
     let mut s = std::net::TcpStream::connect(addr).unwrap();
@@ -288,9 +300,20 @@ fn seed_live_graft_repo(
     let seed_hex = encode_hex(&seed);
     let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
     let pub_hex = encode_hex(kp.public_key().as_ref());
-    let key_path = scratch_root.join("rust.ed25519");
-    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap();
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cfg_path = scratch_root.join("spawn-graft.json");
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "url": format!("http://{addr}"),
+            "token": bearer_token,
+            "signing_key": seed_hex,
+            "default_mode": "off",
+            "repos": {"nwverse/spawn-e2e": "mirror"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let work = scratch_root.join("work");
     std::fs::create_dir_all(work.join(".graft")).unwrap();
@@ -312,7 +335,22 @@ fn seed_live_graft_repo(
     run_test_git(&work, &["commit", "-m", "base delegates"]);
     let base_oid = run_test_git(&work, &["rev-parse", "HEAD"]);
     run_test_git(&work, &["remote", "add", "origin", git_url]);
-    run_test_git(&work, &["push", "-u", "origin", "main"]);
+    let push_out = spawn_host::test_git_command()
+        .current_dir(&work)
+        .args(["push", "-u", "origin", "main"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Bearer {bearer_token}"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        push_out.status.success(),
+        "push main failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
 
     run_test_git(&work, &["checkout", "-b", "task-108"]);
     std::fs::write(work.join("hello.txt"), "rust spawn -> graft\n").unwrap();
@@ -337,7 +375,7 @@ fn seed_live_graft_repo(
         bundle_sha256: encode_hex(&Sha256::digest(&bundle_bytes)),
         report: "cross-language proof".to_string(),
     };
-    (key_path, bundle_path, returned)
+    (cfg_path, bundle_path, returned)
 }
 
 #[test]
@@ -347,16 +385,32 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
         return;
     }
     let scratch = spawn_host::Scratch::new("graft-live-e2e");
-    let data_dir = scratch.path().join("graft-data");
+    let home_dir = scratch.path().join("graft-home");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let addr = format!("127.0.0.1:{port}");
 
+    let init_out = Command::new(graftd_bin)
+        .args(["init", "--home"])
+        .arg(&home_dir)
+        .args(["--listen", &addr])
+        .output()
+        .expect("run graftd init");
+    assert!(
+        init_out.status.success(),
+        "graftd init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(home_dir.join("config/spawn-graft.json")).unwrap(),
+    )
+    .unwrap();
+    let spawn_token = init_cfg["token"].as_str().unwrap().to_string();
+
     let child = Command::new(graftd_bin)
-        .args(["--role", "all-in-one", "--listen", &addr, "--data-dir"])
-        .arg(&data_dir)
-        .env("GRAFT_AUTH_MODE", "dev-open")
+        .env("GRAFT_HOME", &home_dir)
+        .env_remove("GRAFT_AUTH_MODE")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -374,7 +428,8 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     assert!(ready, "graftd failed to listen on {addr}");
 
     let git_url = format!("http://{addr}/nwverse/spawn-e2e.git");
-    let (key_path, bundle_path, returned) = seed_live_graft_repo(scratch.path(), &addr, &git_url);
+    let (cfg_path, bundle_path, returned) =
+        seed_live_graft_repo(scratch.path(), &addr, &git_url, &spawn_token);
 
     let job = sample_job();
     let input = MirrorInput {
@@ -386,10 +441,7 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
         returned: &returned,
         bundle_path: Some(&bundle_path),
     };
-    let env_map = HashMap::from([
-        (URL_ENV, format!("http://{addr}")),
-        (SIGNING_KEY_FILE_ENV, key_path.display().to_string()),
-    ]);
+    let env_map = HashMap::from([(GRAFT_CONFIG_ENV, cfg_path.display().to_string())]);
     let lookup = |k: &str| env_map.get(k).cloned();
 
     let res = deliver_to_graft(&lookup, &input).unwrap().unwrap();
