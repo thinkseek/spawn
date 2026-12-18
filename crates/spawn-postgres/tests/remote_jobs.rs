@@ -939,3 +939,110 @@ fn structured_grant_negotiates_only_with_the_actual_holder() {
         }
     }
 }
+
+#[test]
+fn fleet_board_suppresses_stale_resident_attention_and_unknown_but_keeps_remote_blocked() {
+    let (store, _schema, mut client) = rj_fixture("rj_resident_attn");
+    let obs = |st: &str| json!({"name":"observation.recorded","detail":{"observation":{"state":st,"attention":true,"judge":"rules"}}});
+    // 1. Live idle resident with stale observation.attention = true -> attention = false.
+    let (ops_ag, ops_ss) = ("agent_resident_ops", "session_resident_ops");
+    append_trusted(
+        &mut client,
+        ops_ag,
+        ops_ss,
+        Some("exec_ops_1"),
+        "bridge",
+        "ops-1",
+        &json!({"name":"execution.started","detail":{"engine":"claude"}}),
+    );
+    append_trusted(
+        &mut client,
+        ops_ag,
+        ops_ss,
+        Some("exec_ops_1"),
+        "claude",
+        "ops-2",
+        &json!({"name":"turn.stopped","detail":{}}),
+    );
+    append_trusted(
+        &mut client,
+        ops_ag,
+        ops_ss,
+        None,
+        "observer",
+        "ops-3",
+        &obs("WAITING"),
+    );
+
+    // 2. Non-live resident with stale UNKNOWN + observation.attention = true -> WAITING & attention = false.
+    let (rsi_ag, rsi_ss) = ("agent_resident_rsi", "session_resident_rsi");
+    append_trusted(
+        &mut client,
+        rsi_ag,
+        rsi_ss,
+        Some("exec_rsi_1"),
+        "bridge",
+        "rsi-1",
+        &json!({"name":"execution.started","detail":{"engine":"claude"}}),
+    );
+    append_trusted(
+        &mut client,
+        rsi_ag,
+        rsi_ss,
+        Some("exec_rsi_1"),
+        "bridge",
+        "rsi-2",
+        &json!({"name":"execution.ended","detail":{"cause":"lost"}}),
+    );
+    append_trusted(
+        &mut client,
+        rsi_ag,
+        rsi_ss,
+        None,
+        "observer",
+        "rsi-3",
+        &obs("UNKNOWN"),
+    );
+
+    // 3. Remote BLOCKED resident -> STILL projects attention = true.
+    let node = enroll_with(&store, "n252", 71, &agent_spec("n252"));
+    let mission = store.mission_add("res_attn", &json!([]), "human").unwrap();
+    seed_task(
+        &mut client,
+        88,
+        mission,
+        "resident",
+        "agent_resident_remote",
+        "session_resident_remote",
+        "delivered",
+    );
+    let mut job = agent_job("agent-res-blocked", None);
+    job.task_id = Some(88);
+    store.remote_job_enqueue(&job).unwrap();
+    assert_eq!(
+        idle_grants(&store, &node, 1),
+        [("agent-res-blocked".into(), 1)]
+    );
+    client
+        .batch_execute("update spawn_remote_jobs set runtime_phase = 'blocked', runtime_detail = 'approve?' where job_id = 'agent-res-blocked'")
+        .unwrap();
+
+    let board = store.fleet_board().unwrap();
+    let rows = board.as_array().unwrap();
+    let find = |aid: &str| rows.iter().find(|r| r["agent_id"] == aid).unwrap();
+    let (ops, rsi, remote) = (find(ops_ag), find(rsi_ag), find("agent_resident_remote"));
+    assert_eq!(
+        (&ops["live"], &ops["state"], &ops["attention"]),
+        (&json!(true), &json!("WAITING"), &json!(false))
+    );
+    assert!(ops["attention_since_ms"].is_null());
+    assert_eq!(
+        (&rsi["live"], &rsi["state"], &rsi["attention"]),
+        (&json!(false), &json!("WAITING"), &json!(false))
+    );
+    assert!(rsi["attention_since_ms"].is_null());
+    assert_eq!(
+        (&remote["state"], &remote["attention"]),
+        (&json!("BLOCKED"), &json!(true))
+    );
+}

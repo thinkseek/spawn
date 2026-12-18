@@ -1480,8 +1480,8 @@ fn merged_guardian_json(
             .and_then(|g| text(g, "activity"))
             .and_then(super::super::agent_status::sanitize_activity_line)
     });
-    let live =
-        pane.is_some() || (!node_lost && matches!(state, "running" | "working" | "idle" | "ready"));
+    let live = pane.is_some()
+        || (!node_lost && matches!(state, "live" | "running" | "working" | "idle" | "ready"));
     let enabled = pane.is_some() || beat_g.is_some_and(|g| g["enabled"] == true);
     json!({
         "enabled": enabled,
@@ -1889,5 +1889,27 @@ mod guardian_tests {
             n252_row["screen_preview"],
             json!(["❯ watching node health", "● all 32 cores nominal"])
         );
+    }
+
+    #[test]
+    fn projects_guardian_beat_live_state_without_pane_unless_node_lost() {
+        let mut nodes = json!([
+            {
+                "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+                "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n252" }
+            },
+            {
+                "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100,
+                "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n199" }
+            }
+        ]);
+        let mut agents = json!([]);
+        project_node_guardians(&mut nodes, &mut agents, &[]);
+
+        assert_eq!(nodes[0]["guardian"]["state"], "live");
+        assert_eq!(nodes[0]["guardian"]["live"], true);
+        assert_eq!(nodes[0]["guardian"]["terminal"], "n252/guardian-n252");
+        assert_eq!(nodes[1]["guardian"]["state"], "offline");
+        assert_eq!(nodes[1]["guardian"]["live"], false);
     }
 }
