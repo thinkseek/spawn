@@ -110,7 +110,7 @@ pub(crate) fn push_gated(
         (e.speedup, e.e2e_weight, e.amdahl_e2e_speedup) = (
             Some(r4(g.speedup)),
             Some(r4(g.e2e_weight)),
-            Some(r4(g.amdahl_e2e_speedup)),
+            Some(g.amdahl_e2e_speedup),
         );
         (e.bench_verdict, e.anchor_ref) = (Some(g.verdict), g.anchor_ref);
         out.push(e);
@@ -144,11 +144,12 @@ pub(crate) fn fold_ab_trail(raw: &[AbExperimentEntry]) -> Vec<AbExperimentEntry>
         .iter()
         .map(|item| {
             let mut e = item.clone();
-            if e.gate_verdict == "accepted"
-                && let Some(s) = e.amdahl_e2e_speedup.filter(|v| v.is_finite() && *v > 0.0)
-            {
-                chain *= s;
-                seen = true;
+            if let Some(s) = e.amdahl_e2e_speedup {
+                if e.gate_verdict == "accepted" && s.is_finite() && s > 0.0 {
+                    chain *= s;
+                    seen = true;
+                }
+                e.amdahl_e2e_speedup = Some(r4(s));
             }
             e.chained_e2e_speedup = seen.then(|| r4(chain));
             e
