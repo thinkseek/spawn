@@ -4827,8 +4827,14 @@ fn v1_node_is_lost(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) 
             .is_none_or(|beat| now.saturating_sub(beat) > lost_after_ms)
 }
 
+fn v1_node_is_standby(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> bool {
+    node.drained && v1_node_is_lost(node, now, lost_after_ms)
+}
+
 fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> String {
-    let mut state = if v1_node_is_lost(node, now, lost_after_ms) {
+    let mut state = if v1_node_is_standby(node, now, lost_after_ms) {
+        "standby".to_string()
+    } else if v1_node_is_lost(node, now, lost_after_ms) {
         "lost".to_string()
     } else {
         node.status.as_str().to_string()
@@ -4861,11 +4867,13 @@ fn v1_node_json(
         hw.labels.iter().map(String::as_str),
     )
     .always_on();
+    let lost = v1_node_is_lost(node, now, lost_after_ms);
+    let standby = node.drained && lost;
     json!({
         "name": node.name, "proto": "node-v1", "node_id": node.node_id, "cell_id": node.cell_id,
         "status": node.status, "state": v1_node_state(node, now, lost_after_ms),
         "drained": node.drained, "degraded": node.degraded,
-        "lost": v1_node_is_lost(node, now, lost_after_ms), "always_on": always_on,
+        "lost": lost, "standby": standby, "always_on": always_on,
         "host_fault_strikes": node.host_fault_strikes, "last_beat_ms": node.last_beat_ms,
         "beat_state": node.beat_state, "unready_reasons": node.unready_reasons,
         "spec_matched": node.beat_check.spec_matched, "spec_sha256": node.spec_sha256,

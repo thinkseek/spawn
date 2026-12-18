@@ -7,7 +7,7 @@ import {
   type JsonObject,
 } from "./wire.ts";
 
-export type NodeState = "live" | "lost" | "drained";
+export type NodeState = "live" | "lost" | "drained" | "standby";
 export type NodeTransport = "ssh" | "tcp" | "udp";
 export type NodeMode = "direct" | "relay" | "hole_punch";
 export type RolloutReason = "fetch_failed" | "verify_failed" | "crash_loop" | "no_beat";
@@ -82,7 +82,7 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
   };
 }
 
-const STATES: readonly NodeState[] = ["live", "lost", "drained"];
+const STATES: readonly NodeState[] = ["live", "lost", "drained", "standby"];
 const TRANSPORTS: readonly NodeTransport[] = ["ssh", "tcp", "udp"];
 const MODES: readonly NodeMode[] = ["direct", "relay", "hole_punch"];
 
@@ -91,6 +91,9 @@ function normalizeNodeState(node: JsonObject): NodeState | null {
   if ((STATES as readonly string[]).includes(node.state)) return node.state as NodeState;
   const [base, ...flags] = node.state.split(",");
   if (!flags.every((f) => f === "drained" || f === "degraded")) return null;
+  if (base === "standby" || (base === "lost" && (flags.includes("drained") || node.drained === true))) {
+    return "standby";
+  }
   if (base === "lost") return "lost";
   return base === "active"
     ? flags.includes("drained") || node.drained === true

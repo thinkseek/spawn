@@ -9,13 +9,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::grading::GradedPreset;
-use spawn_postgres::BudgetAccountSummary;
+use spawn_postgres::{BudgetAccountSummary, NodeStatus, NodeV1};
 
 use crate::scorecard::time::parse_rfc3339 as parse_rfc3339_ms;
 
 const KEEP_STALE_MS: i64 = 2 * 60 * 1_000;
 const KEEP_LIMIT: Duration = Duration::from_secs(2);
 const KEEP_BODY_LIMIT: u64 = 1024 * 1024;
+const KEEP_FLEET_DIGEST_ENV: &str = "SPAWN_KEEP_FLEET_DIGEST";
 
 fn mask_account(raw: &str) -> String {
     if let Some((local, domain)) = raw.split_once('@') {
@@ -76,6 +77,96 @@ struct KeepState {
     mode: String,
     last_contact: Option<String>,
     held: Vec<KeepHeld>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct KeepFleetEntry {
+    id: String,
+    kind: String,
+    route: Option<String>,
+    disabled: bool,
+    tags: Vec<String>,
+    cooldown_until: Option<String>,
+    active: u32,
+    nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct KeepFleetDigest {
+    updated_at_ms: Option<i64>,
+    entries: Vec<KeepFleetEntry>,
+    leases: Vec<KeepLease>,
+}
+
+#[derive(Default)]
+struct FleetSources<'a> {
+    digest: Option<&'a KeepFleetDigest>,
+    nodes: &'a [NodeV1],
+    lost_after_ms: i64,
+}
+
+fn read_keep_fleet_digest() -> Option<KeepFleetDigest> {
+    let path = crate::env_value(KEEP_FLEET_DIGEST_ENV)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn digest_fresh(digest: &KeepFleetDigest, now: i64) -> bool {
+    digest
+        .updated_at_ms
+        .is_some_and(|at| (now - at).abs() <= KEEP_STALE_MS)
+}
+
+fn provider_of_hint(hint: &str, fallback: &str) -> String {
+    let lower = hint.to_ascii_lowercase();
+    [
+        (&["agy", "antigravity", "gemini", "google"][..], "google"),
+        (&["codex", "openai"], "openai"),
+        (&["claude", "anthropic"], "anthropic"),
+        (&["deepseek"], "deepseek"),
+        (&["github"], "github"),
+        (&["ark/", "kimi"], "ark"),
+        (&["model_api/", "seed-serving", "seed"][..], "seed"),
+    ]
+    .iter()
+    .find_map(|(needles, name)| needles.iter().any(|n| lower.contains(n)).then_some(*name))
+    .map_or_else(
+        || {
+            if fallback.trim().is_empty() {
+                "unknown".to_string()
+            } else {
+                fallback.to_string()
+            }
+        },
+        str::to_string,
+    )
+}
+
+fn entry_provider(entry: &KeepFleetEntry) -> String {
+    let route = entry.route.as_deref().unwrap_or_default();
+    let tags = entry.tags.join(" ");
+    let hint = format!("{} {} {} {}", entry.kind, route, entry.id, tags);
+    provider_of_hint(&hint, route)
+}
+
+fn entry_billing_kind(kind: &str) -> &'static str {
+    match kind {
+        "agy_cli" | "claude_cli" => "oauth_subscription",
+        "claude_proxy" | "http_proxy" => "api_proxy",
+        _ => "keep_entry",
+    }
+}
+
+fn standby_node_names(nodes: &[NodeV1], now: i64, lost_after_ms: i64) -> BTreeSet<String> {
+    nodes
+        .iter()
+        .filter(|n| {
+            n.status == NodeStatus::Revoked || super::v1_node_is_standby(n, now, lost_after_ms)
+        })
+        .map(|n| n.name.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -153,25 +244,8 @@ fn read_keep(path: &Path, limit: Duration) -> Result<KeepState, String> {
 }
 
 fn lease_provider(lease: &KeepLease) -> String {
-    let hint = format!("{} {}", lease.kind, lease.route).to_ascii_lowercase();
-    [
-        (&["agy", "antigravity", "gemini"][..], "google"),
-        (&["codex", "openai"], "openai"),
-        (&["claude", "anthropic"], "anthropic"),
-        (&["deepseek"], "deepseek"),
-    ]
-    .iter()
-    .find_map(|(needles, name)| needles.iter().any(|n| hint.contains(n)).then_some(*name))
-    .map_or_else(
-        || {
-            if lease.route.trim().is_empty() {
-                "unknown".to_string()
-            } else {
-                lease.route.clone()
-            }
-        },
-        str::to_string,
-    )
+    let hint = format!("{} {} {}", lease.kind, lease.route, lease.entry_id);
+    provider_of_hint(&hint, &lease.route)
 }
 
 fn keep_pool(provider: &str, entry_id: &str) -> String {
@@ -353,13 +427,130 @@ impl PoolAcc {
     }
 }
 
+fn add_fleet_digest_pools(
+    by_pool: &mut BTreeMap<String, PoolAcc>,
+    digest: &KeepFleetDigest,
+    standby_nodes: &BTreeSet<String>,
+    now: i64,
+) {
+    let fresh = digest_fresh(digest, now);
+    for item in &digest.entries {
+        if item.id.trim().is_empty() || item.kind == "static_secret" {
+            continue;
+        }
+        let provider = entry_provider(item);
+        let pool_id = keep_pool(&provider, &item.id);
+        let acc = by_pool
+            .entry(pool_id)
+            .or_insert_with(|| PoolAcc::new(provider));
+        acc.sources.insert("keep");
+        acc.accounts.insert(safe_account_id(&item.id));
+        acc.billing_kinds
+            .insert(entry_billing_kind(&item.kind).to_string());
+        for node in &item.nodes {
+            if !node.is_empty() {
+                acc.nodes.insert(node.clone());
+            }
+        }
+        for tag in &item.tags {
+            if let Some(target) = tag.strip_prefix("node:")
+                && !target.is_empty()
+                && target != "*"
+                && !standby_nodes.contains(target)
+            {
+                acc.nodes.insert(target.to_string());
+            }
+        }
+        acc.leases_in_use = acc.leases_in_use.max(item.active);
+        let cooling = item
+            .cooldown_until
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .is_some_and(|until| until > now);
+        let (ok, reason) = if !fresh {
+            (false, Some("Keep fleet digest is stale".to_string()))
+        } else if item.disabled {
+            (false, Some("disabled in Keep".to_string()))
+        } else if cooling {
+            (false, Some("cooling down in Keep".to_string()))
+        } else {
+            (true, None)
+        };
+        acc.note_availability(ok, || reason);
+    }
+}
+
+fn add_node_local_pools(
+    by_pool: &mut BTreeMap<String, PoolAcc>,
+    fleet: &FleetSources<'_>,
+    presets: &[GradedPreset],
+    now: i64,
+) {
+    let lost_ms = fleet.lost_after_ms.max(1);
+    for node in fleet.nodes {
+        if node.status != NodeStatus::Active || super::v1_node_is_standby(node, now, lost_ms) {
+            continue;
+        }
+        let live = !super::v1_node_is_lost(node, now, lost_ms) && !node.drained && !node.degraded;
+        let reason = if node.drained {
+            Some("node drained".to_string())
+        } else if node.degraded {
+            Some("node degraded".to_string())
+        } else {
+            Some("node offline".to_string())
+        };
+        if let Some(engines) = node.spec["engine_models"].as_object() {
+            for (engine, models) in engines {
+                for model in models
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let provider = provider_of_hint(model, engine);
+                    let id = format!("{provider}:node:{}:{model}", node.name);
+                    let acc = by_pool.entry(id).or_insert_with(|| PoolAcc::new(provider));
+                    acc.sources.insert("node");
+                    acc.nodes.insert(node.name.clone());
+                    acc.accounts.insert(safe_account_id(model));
+                    acc.billing_kinds.insert("node_local".to_string());
+                    acc.note_availability(live, || reason.clone());
+                }
+            }
+        }
+        for preset in presets {
+            if !preset.is_routable() || !preset.model_label.starts_with("model_api/") {
+                continue;
+            }
+            let cap_key = format!("agent_{}", preset.engine_label);
+            let slots = node.spec["capacities_total"][&cap_key]
+                .as_u64()
+                .unwrap_or(0);
+            if slots == 0 {
+                continue;
+            }
+            let provider = provider_of_hint(&preset.model_label, &preset.engine_label);
+            let id = format!("{provider}:node:{}:{}", node.name, preset.preset_id);
+            let acc = by_pool.entry(id).or_insert_with(|| PoolAcc::new(provider));
+            acc.sources.insert("node");
+            acc.nodes.insert(node.name.clone());
+            acc.accounts.insert(safe_account_id(&preset.model_label));
+            acc.billing_kinds.insert("node_local".to_string());
+            acc.note_availability(live, || reason.clone());
+        }
+    }
+}
+
 fn build_pools(
     keep: &KeepRead,
     observed: &[LeaseView],
     accounts: &[AccountView],
+    presets: &[GradedPreset],
+    fleet: &FleetSources<'_>,
     now: i64,
 ) -> Vec<Value> {
     let (keep_ok, _, _, keep_reason) = keep_health(keep, now, "Keep agent mode is ");
+    let standby = standby_node_names(fleet.nodes, now, fleet.lost_after_ms.max(1));
 
     let mut by_pool: BTreeMap<String, PoolAcc> = BTreeMap::new();
     for lease in observed {
@@ -373,6 +564,12 @@ fn build_pools(
         entry.leases_in_use = entry.leases_in_use.saturating_add(1);
         entry.note_availability(keep_ok, || keep_reason.clone());
     }
+
+    if let Some(digest) = fleet.digest {
+        add_fleet_digest_pools(&mut by_pool, digest, &standby, now);
+    }
+
+    add_node_local_pools(&mut by_pool, fleet, presets, now);
 
     for account in accounts {
         let id = account
@@ -397,11 +594,16 @@ fn build_pools(
     by_pool
         .into_iter()
         .map(|(id, acc)| {
-            let source = match (acc.sources.contains("keep"), acc.sources.contains("budget")) {
-                (true, true) => "keep+budget",
-                (true, false) => "keep",
-                (false, true) => "budget",
-                (false, false) => "unknown",
+            let source = match (
+                acc.sources.contains("keep"),
+                acc.sources.contains("budget"),
+                acc.sources.contains("node"),
+            ) {
+                (true, true, _) => "keep+budget",
+                (true, false, _) => "keep",
+                (false, true, _) => "budget",
+                (false, false, true) => "node",
+                (false, false, false) => "unknown",
             };
             json!({
                 "id": id, "provider": acc.provider, "source": source,
@@ -416,33 +618,68 @@ fn build_pools(
         .collect()
 }
 
+fn merge_observed_leases(
+    keep: &KeepRead,
+    digest: Option<&KeepFleetDigest>,
+    now: i64,
+) -> Vec<LeaseView> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let KeepRead::State { state, .. } = keep {
+        for held in &state.held {
+            if seen.insert(held.lease.lease_id.clone()) {
+                out.push(LeaseView::of(&held.lease));
+            }
+        }
+    }
+    if let Some(d) = digest.filter(|d| digest_fresh(d, now)) {
+        for lease in &d.leases {
+            if !lease.lease_id.is_empty() && seen.insert(lease.lease_id.clone()) {
+                out.push(LeaseView::of(lease));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn view(
     keep: &KeepRead,
     accounts: &[BudgetAccountSummary],
     presets: &[GradedPreset],
     now: i64,
 ) -> Value {
-    let observed: Vec<LeaseView> = match keep {
-        KeepRead::State { state, .. } => {
-            state.held.iter().map(|h| LeaseView::of(&h.lease)).collect()
-        }
-        KeepRead::Unavailable(_) => Vec::new(),
-    };
+    view_with_fleet(keep, accounts, presets, &FleetSources::default(), now)
+}
+
+fn view_with_fleet(
+    keep: &KeepRead,
+    accounts: &[BudgetAccountSummary],
+    presets: &[GradedPreset],
+    fleet: &FleetSources<'_>,
+    now: i64,
+) -> Value {
+    let observed = merge_observed_leases(keep, fleet.digest, now);
     let account_views: Vec<AccountView> = accounts.iter().map(AccountView::of).collect();
     let preset_views: Vec<PresetView> = presets.iter().map(|p| PresetView::of(p, now)).collect();
-    let pools = build_pools(keep, &observed, &account_views, now);
+    let pools = build_pools(keep, &observed, &account_views, presets, fleet, now);
     let available_pools = pools
         .iter()
         .filter(|p| p["available"].as_bool() == Some(true))
         .count();
     let routable_presets = preset_views.iter().filter(|p| p.routable).count();
+    let leases_in_use = pools
+        .iter()
+        .filter_map(|p| p["leases_in_use"].as_u64())
+        .sum::<u64>()
+        .max(u64::try_from(observed.len()).unwrap_or(u64::MAX));
     json!({
         "generated_at_ms": now, "read_only": true,
         "keep": keep_source(keep, now, &observed),
         "accounts": account_views, "pools": pools, "presets": preset_views,
         "counts": {
             "accounts": account_views.len(), "pools": pools.len(),
-            "available_pools": available_pools, "leases_in_use": observed.len(),
+            "available_pools": available_pools, "leases_in_use": leases_in_use,
             "presets": preset_views.len(), "routable_presets": routable_presets,
         },
     })
@@ -451,16 +688,33 @@ fn view(
 pub(super) fn read() -> Value {
     let now = super::now_ms();
     let keep = keep_state();
-    let (accounts, presets) = super::open_store().map_or_else(
-        |_| (Vec::new(), Vec::new()),
+    let digest = read_keep_fleet_digest();
+    let (accounts, presets, nodes, lost_after_ms) = super::open_store().map_or_else(
+        |_| {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                spawn_postgres::DEFAULT_NODE_LOST_MS,
+            )
+        },
         |store| {
+            let lost_ms = super::node_v1_lost_after_ms(&store)
+                .unwrap_or(spawn_postgres::DEFAULT_NODE_LOST_MS);
             (
                 store.budget_accounts_list().unwrap_or_default(),
                 store.grading_catalog().unwrap_or_default(),
+                store.nodes_v1().unwrap_or_default(),
+                lost_ms,
             )
         },
     );
-    view(&keep, &accounts, &presets, now)
+    let fleet = FleetSources {
+        digest: digest.as_ref(),
+        nodes: &nodes,
+        lost_after_ms,
+    };
+    view_with_fleet(&keep, &accounts, &presets, &fleet, now)
 }
 
 #[cfg(test)]

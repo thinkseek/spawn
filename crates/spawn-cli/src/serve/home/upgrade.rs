@@ -91,7 +91,11 @@ pub(in crate::serve) fn upgrade(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|node| text(node, "status") != Some("revoked"))
+        .filter(|node| {
+            text(node, "status") != Some("revoked")
+                && node["standby"] != true
+                && !(node["drained"] == true && node["lost"] == true)
+        })
         .filter_map(|node| {
             let sha = non_empty_text(node, "build_sha")
                 .or_else(|| non_empty_text(&node["heartbeat"], "build_sha"))?;

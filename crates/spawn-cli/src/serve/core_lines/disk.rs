@@ -142,8 +142,35 @@ pub(super) fn grew_most(parts: &Value, fall: Option<i64>) -> Option<(&'static st
     most
 }
 
+fn latest_sample_free(samples: &Value) -> Option<u64> {
+    samples
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let at = s["at_ms"].as_i64()?;
+            let raw = &s["values"][FREE];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let free = raw.as_u64().or_else(|| {
+                raw.as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.round() as u64)
+            })?;
+            Some((at, free))
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, free)| free)
+}
+
 pub(super) fn with_disk(storage: &mut Value, samples: &Value, now_ms: i64) {
-    let free = storage["free_bytes"].as_u64();
+    let free = storage["free_bytes"]
+        .as_u64()
+        .or_else(|| latest_sample_free(samples));
+    if storage["free_bytes"].is_null()
+        && let Some(v) = free
+    {
+        storage["free_bytes"] = json!(v);
+    }
     let readings = readings(samples, free, now_ms);
     let fit = fall(&readings);
     let said = worse(fit, day_fall(samples, free, now_ms));
@@ -181,5 +208,10 @@ mod tests {
         let r = readings(&samples, Some(80 << 30), NOW);
         assert!(r.len() >= 2);
         assert!(fall(&r).is_some());
+
+        let mut thin = json!({"free_bytes": null, "growth_parts": {}});
+        with_disk(&mut thin, &samples, NOW);
+        assert_eq!(thin["free_bytes"], json!(90_u64 << 30));
+        assert!(thin["disk_fall_bytes_per_day"].as_i64().is_some());
     }
 }
