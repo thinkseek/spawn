@@ -116,29 +116,24 @@ fn sign_change_cob_produces_verifiable_ed25519_canonical_wire() {
         .expect("Ed25519 canonical COB signature must verify");
     assert_eq!(utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
     assert_eq!(
-        utc_rfc3339(UNIX_EPOCH + Duration::from_secs(1_734_512_400)),
-        "2024-12-18T09:00:00Z"
+        utc_rfc3339(UNIX_EPOCH + Duration::from_secs(1_734_512_401)),
+        "2024-12-18T09:00:01Z"
     );
 }
 
-#[test]
-fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
-    let scratch = spawn_host::Scratch::new("graft-bridge");
-    let bundle_bytes = b"# v2 git bundle\nfake-pack-payload\n";
-    let bundle_path = scratch.path().join("agent.bundle");
-    std::fs::write(&bundle_path, bundle_bytes).unwrap();
+struct ChildGuard(std::process::Child);
 
-    let token_path = scratch.path().join("graft.token");
-    std::fs::write(&token_path, "secret-graft-bearer-token-012345\n").unwrap();
-    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
-    let key_path = scratch.path().join("graft.ed25519");
-    std::fs::write(&key_path, format!("{}\n", "22".repeat(32))).unwrap();
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
+fn spawn_mock_ingest_server() -> (std::net::SocketAddr, thread::JoinHandle<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 4096];
@@ -184,6 +179,25 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
         stream.write_all(resp.as_bytes()).unwrap();
         (headers, body)
     });
+    (addr, handle)
+}
+
+#[test]
+fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
+    let scratch = spawn_host::Scratch::new("graft-bridge");
+    let bundle_bytes = b"# v2 git bundle\nfake-pack-payload\n";
+    let bundle_path = scratch.path().join("agent.bundle");
+    std::fs::write(&bundle_path, bundle_bytes).unwrap();
+
+    let token_path = scratch.path().join("graft.token");
+    std::fs::write(&token_path, "secret-graft-bearer-token-012345\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let key_path = scratch.path().join("graft.ed25519");
+    std::fs::write(&key_path, format!("{}\n", "22".repeat(32))).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (addr, server) = spawn_mock_ingest_server();
 
     let job = sample_job();
     let returned = sample_return(bundle_bytes);
@@ -239,6 +253,93 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
     assert_eq!(deliver_to_graft(&empty, &input).unwrap(), None);
 }
 
+fn run_test_git(cwd: &Path, args: &[&str]) -> String {
+    let out = spawn_host::test_git_command()
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn seed_live_graft_repo(
+    scratch_root: &Path,
+    addr: &str,
+    git_url: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, AgentReturn) {
+    let create_body = br#"{"owner":"nwverse","name":"spawn-e2e","default_branch":"main"}"#;
+    let create_req = format!(
+        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        create_body.len()
+    );
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(create_req.as_bytes()).unwrap();
+    s.write_all(create_body).unwrap();
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    assert!(resp.contains("201"), "create repo failed: {resp}");
+
+    let seed = [0x33_u8; 32];
+    let seed_hex = encode_hex(&seed);
+    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let pub_hex = encode_hex(kp.public_key().as_ref());
+    let key_path = scratch_root.join("rust.ed25519");
+    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let work = scratch_root.join("work");
+    std::fs::create_dir_all(work.join(".graft")).unwrap();
+    run_test_git(&work, &["init", "-b", "main"]);
+    run_test_git(&work, &["config", "user.name", "spawn-e2e"]);
+    run_test_git(&work, &["config", "user.email", "e2e@localhost"]);
+    std::fs::write(
+        work.join(".graft/delegates.json"),
+        json!({
+            "version": 1,
+            "quorum": 1,
+            "sequencer_pub_key": pub_hex,
+            "delegates": [{"id": "spawn-rust", "pub_key": pub_hex, "roles": ["delegate", "sequencer", "attester"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    run_test_git(&work, &["add", "."]);
+    run_test_git(&work, &["commit", "-m", "base delegates"]);
+    let base_oid = run_test_git(&work, &["rev-parse", "HEAD"]);
+    run_test_git(&work, &["remote", "add", "origin", git_url]);
+    run_test_git(&work, &["push", "-u", "origin", "main"]);
+
+    run_test_git(&work, &["checkout", "-b", "task-108"]);
+    std::fs::write(work.join("hello.txt"), "rust spawn -> graft\n").unwrap();
+    run_test_git(&work, &["add", "hello.txt"]);
+    run_test_git(&work, &["commit", "-m", "worker deliverable"]);
+    let head_oid = run_test_git(&work, &["rev-parse", "HEAD"]);
+    let bundle_path = scratch_root.join("task-108.bundle");
+    run_test_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            &format!("{base_oid}..HEAD"),
+        ],
+    );
+    let bundle_bytes = std::fs::read(&bundle_path).unwrap();
+    let returned = AgentReturn {
+        base: base_oid,
+        head: head_oid,
+        bundle_bytes: bundle_bytes.len() as u64,
+        bundle_sha256: encode_hex(&Sha256::digest(&bundle_bytes)),
+        report: "cross-language proof".to_string(),
+    };
+    (key_path, bundle_path, returned)
+}
+
 #[test]
 fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     let graftd_bin = Path::new("/data01/graft/bin/graftd");
@@ -255,19 +356,12 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     let child = Command::new(graftd_bin)
         .args(["--role", "all-in-one", "--listen", &addr, "--data-dir"])
         .arg(&data_dir)
+        .env("GRAFT_AUTH_MODE", "dev-open")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn graftd");
-
-    struct Guard(std::process::Child);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _guard = Guard(child);
+    let _guard = ChildGuard(child);
 
     let mut ready = false;
     for _ in 0..40 {
@@ -279,89 +373,9 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     }
     assert!(ready, "graftd failed to listen on {addr}");
 
-    // Create repo via Graft API.
-    let create_body = br#"{"owner":"nwverse","name":"spawn-e2e","default_branch":"main"}"#;
-    let create_req = format!(
-        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        create_body.len()
-    );
-    let mut s = std::net::TcpStream::connect(&addr).unwrap();
-    s.write_all(create_req.as_bytes()).unwrap();
-    s.write_all(create_body).unwrap();
-    let mut resp = String::new();
-    let _ = s.read_to_string(&mut resp);
-    assert!(resp.contains("201"), "create repo failed: {resp}");
-
-    // Seed trusted base commit with .graft/delegates.json trusting our Rust ring Ed25519 key.
-    let seed = [0x33_u8; 32];
-    let seed_hex = encode_hex(&seed);
-    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-    let pub_hex = encode_hex(kp.public_key().as_ref());
-    let key_path = scratch.path().join("rust.ed25519");
-    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap();
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let work = scratch.path().join("work");
     let git_url = format!("http://{addr}/nwverse/spawn-e2e.git");
-    let run_git = |cwd: &Path, args: &[&str]| -> String {
-        let out = spawn_host::test_git_command()
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    std::fs::create_dir_all(work.join(".graft")).unwrap();
-    run_git(&work, &["init", "-b", "main"]);
-    run_git(&work, &["config", "user.name", "spawn-e2e"]);
-    run_git(&work, &["config", "user.email", "e2e@localhost"]);
-    std::fs::write(
-        work.join(".graft/delegates.json"),
-        json!({
-            "version": 1,
-            "quorum": 1,
-            "sequencer_pub_key": pub_hex,
-            "delegates": [{"id": "spawn-rust", "pub_key": pub_hex, "roles": ["delegate", "sequencer", "attester"]}]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    run_git(&work, &["add", "."]);
-    run_git(&work, &["commit", "-m", "base delegates"]);
-    let base_oid = run_git(&work, &["rev-parse", "HEAD"]);
-    run_git(&work, &["remote", "add", "origin", &git_url]);
-    run_git(&work, &["push", "-u", "origin", "main"]);
+    let (key_path, bundle_path, returned) = seed_live_graft_repo(scratch.path(), &addr, &git_url);
 
-    // Produce a real worker commit + Git bundle (base..head).
-    run_git(&work, &["checkout", "-b", "task-108"]);
-    std::fs::write(work.join("hello.txt"), "rust spawn -> go graft\n").unwrap();
-    run_git(&work, &["add", "hello.txt"]);
-    run_git(&work, &["commit", "-m", "worker deliverable"]);
-    let head_oid = run_git(&work, &["rev-parse", "HEAD"]);
-    let bundle_path = scratch.path().join("task-108.bundle");
-    run_git(
-        &work,
-        &[
-            "bundle",
-            "create",
-            bundle_path.to_str().unwrap(),
-            &format!("{base_oid}..HEAD"),
-        ],
-    );
-    let bundle_bytes = std::fs::read(&bundle_path).unwrap();
-
-    let returned = AgentReturn {
-        base: base_oid,
-        head: head_oid,
-        bundle_bytes: bundle_bytes.len() as u64,
-        bundle_sha256: encode_hex(&Sha256::digest(&bundle_bytes)),
-        report: "cross-language proof".to_string(),
-    };
     let job = sample_job();
     let input = MirrorInput {
         source: &git_url,
@@ -384,7 +398,6 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     assert_eq!(res.change["touched_paths"], json!(["hello.txt"]));
     assert_eq!(res.cob_ref, "refs/graft/cob/change/spawn-108");
 
-    // Stale FencingToken epoch must be hard-rejected by Go graftd (HTTP 409).
     let stale_job = RemoteAgentCompleted {
         lease_epoch: 6,
         ..sample_job()
