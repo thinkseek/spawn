@@ -70,6 +70,20 @@ export function normalizeAbExperiments(value: unknown): AbExperiment[] {
   });
 }
 
+export interface ScorecardAbScope {
+  scope: "fleet" | "mission"; mission: number | null; abExperiments: AbExperiment[];
+}
+export function normalizeScorecardAbScopes(value: unknown): ScorecardAbScope[] {
+  return readList(readObject(value).scopes).map((raw) => {
+    const s = readObject(raw);
+    return {
+      scope: s.scope === "mission" ? "mission" : "fleet",
+      mission: readOptionalNumber(s.mission),
+      abExperiments: normalizeAbExperiments(s.ab_experiments),
+    };
+  });
+}
+
 export function normalizeFeatureRefs(value: unknown): AbFeatureMissionRef[] {
   return readList(readObject(value).missions).map((rawM) => {
     const m = readObject(rawM);

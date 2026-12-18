@@ -17,9 +17,8 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
-import { buildFeatureLookup, rollupAbByFeature, type FeatureAbRollup } from "../../abExperiments";
-import { peekApi } from "../../api";
-import { fetchScorecard, normalizeScorecard, scorecardQuery } from "../../scorecard";
+import { buildFeatureLookup, normalizeScorecardAbScopes, rollupAbByFeature, type FeatureAbRollup } from "../../abExperiments";
+import { peekApi, readApi } from "../../api";
 import { useStorePoll } from "../../storePoll";
 import { relativeTime } from "../../format";
 import { freshAt } from "../../validated";
@@ -195,20 +194,18 @@ export function FeatureMapView({
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
-  const abQuery = useMemo(() => ({ mission: missionId, since: "90d" }), [missionId]);
+  const abUrl = missionId !== null ? `/api/scorecard?mission=${missionId}&since=90d` : "/api/scorecard?since=90d";
   const abPoll = useStorePoll(
-    `features-ab${scorecardQuery(abQuery)}`,
-    (signal) => fetchScorecard(abQuery, signal),
+    `features-ab:${missionId ?? "all"}`,
+    (signal) => readApi(abUrl, signal, normalizeScorecardAbScopes),
     60_000,
-    {
-      initial: () => peekApi(`/api/scorecard${scorecardQuery(abQuery)}`, normalizeScorecard),
-    },
+    { initial: () => peekApi(abUrl, normalizeScorecardAbScopes) },
   );
   const abByFeature = useMemo(() => {
     if (!mission || !abPoll.data) return new Map<string, FeatureAbRollup>();
     const scope =
-      abPoll.data.scopes.find((s) => s.mission === mission.id) ??
-      abPoll.data.scopes.find((s) => s.scope === "fleet");
+      abPoll.data.find((s) => s.mission === mission.id) ??
+      abPoll.data.find((s) => s.scope === "fleet");
     return scope ? rollupAbByFeature(scope.abExperiments, buildFeatureLookup([mission])) : new Map<string, FeatureAbRollup>();
   }, [mission, abPoll.data]);
   // A clause selected on one mission never filters another mission's map.
