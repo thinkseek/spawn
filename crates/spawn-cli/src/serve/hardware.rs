@@ -323,7 +323,11 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         disk_free_bytes,
         disks: node.disks.clone(),
         load1,
-        cpu_pct: compute_cpu_pct(load1, cores),
+        cpu_pct: node
+            .cpu_pct_tenths
+            .filter(|t| *t <= 1000)
+            .map(|tenths| f64::from(tenths) / 10.0)
+            .or_else(|| compute_cpu_pct(load1, cores)),
         mem_available_bytes,
         mem_used_bytes,
         mem_used_pct,
@@ -647,8 +651,12 @@ pub(super) fn record_v1_beat(node_name: &str, beat: &Value, at_ms: i64) {
     let load1 = beat["load1_milli"]
         .as_u64()
         .map(|milli| (milli as f64) / 1000.0);
+    let cpu_pct = beat["cpu_pct_tenths"]
+        .as_u64()
+        .filter(|t| *t <= 1000)
+        .map(|tenths| (tenths as f64) / 10.0);
     let (mem_total, mem_avail) = BeatMemory::of_beat(beat).pair(None);
-    if load1.is_none() && mem_avail.is_none() {
+    if cpu_pct.is_none() && load1.is_none() && mem_avail.is_none() {
         return;
     }
     let (mem_used_bytes, mem_used_pct) = compute_mem_usage(mem_total, mem_avail);
@@ -657,12 +665,12 @@ pub(super) fn record_v1_beat(node_name: &str, beat: &Value, at_ms: i64) {
             node_name,
             TelemetrySample {
                 at_ms,
+                cpu_pct,
                 load1,
                 mem_available_bytes: mem_avail,
                 mem_used_bytes,
                 mem_total_bytes: mem_total,
                 mem_used_pct,
-                ..TelemetrySample::default()
             },
         )],
         at_ms,
@@ -1493,9 +1501,11 @@ mod tests {
         assert_eq!(hw.cpu_pct, Some(10.0));
         assert_eq!(hw.mem_used_pct, Some(50.0));
 
+        node.cpu_pct_tenths = Some(235);
         node.mem_total_bytes = Some(1000 * MIB);
         node.mem_avail_bytes = Some(250 * MIB);
         let hw_measured = project_v1_hardware(&node);
+        assert_eq!(hw_measured.cpu_pct, Some(23.5));
         assert_eq!(hw_measured.mem_total_bytes, Some(1000 * MIB));
         assert_eq!(hw_measured.mem_used_pct, Some(75.0));
 

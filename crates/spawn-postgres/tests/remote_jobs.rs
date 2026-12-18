@@ -129,6 +129,7 @@ fn agent_beat(state: &str, engine: i64, tmpfs: i64, leases: &[(String, i64)]) ->
     body["mem_avail_bytes"] = json!(2_138_391_445_504_u64);
     body["ephemeral_ram_budget_bytes"] = json!(1_597_850_345_472_u64);
     body["load1_milli"] = json!(19_200);
+    body["cpu_pct_tenths"] = json!(235);
     body
 }
 

@@ -27,6 +27,8 @@ pub const FEATURE_USAGE_REPORT_VERSION: u64 = 1;
 pub const EDGE_COALESCE_MS: u64 = 500;
 /// Maximum battery charge percentage (`0..=100`).
 pub const MAX_BATTERY_PCT: u8 = 100;
+/// Maximum true CPU busy utilization in tenths of a percent (`0..=1000`, where `1000 == 100.0%`).
+pub const MAX_CPU_PCT_TENTHS: u16 = 1000;
 /// Maximum remaining battery estimate in minutes.
 pub const MAX_REMAINING_MINS: u32 = 999_999_999;
 /// Maximum scratch budget in MiB (`2^43 - 1`).
@@ -635,6 +637,9 @@ pub struct Beat {
     /// 1-minute host milli-load average.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load1_milli: Option<u64>,
+    /// Optional true host CPU busy utilization in tenths of a percent (`0..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct_tenths: Option<u16>,
     /// Optional power/battery telemetry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<PowerTelemetry>,
@@ -729,8 +734,12 @@ impl Beat {
         self.validate_hardware()
     }
 
-    /// Validate memory, scratch budget, unready reasons, disks, and misuse advisory.
+    /// Validate CPU utilization, memory, scratch budget, unready reasons, disks, and misuse advisory.
     pub fn validate_hardware(&self) -> Result<(), Error> {
+        crate::ensure_body(
+            self.cpu_pct_tenths.is_none_or(|t| t <= MAX_CPU_PCT_TENTHS),
+            "cpu_pct_tenths",
+        )?;
         let mem_ok = matches!(
             (
                 self.mem_total_bytes,
