@@ -8032,6 +8032,9 @@ begin
     if p_beat ? 'load1_milli' then
         v_sizes := v_sizes || jsonb_build_array(p_beat -> 'load1_milli');
     end if;
+    if p_beat ? 'cpu_pct_tenths' then
+        v_sizes := v_sizes || jsonb_build_array(p_beat -> 'cpu_pct_tenths');
+    end if;
     if p_beat ?| c_memory then
         if not (p_beat ?& c_memory) then
             return false;
@@ -8061,6 +8064,9 @@ begin
             return false;
         end if;
     end loop;
+    if p_beat ? 'cpu_pct_tenths' and (p_beat ->> 'cpu_pct_tenths')::numeric > 1000 then
+        return false;
+    end if;
     if p_beat ? 'mem_total_bytes' and not ((p_beat ->> 'ephemeral_ram_budget_bytes')::numeric
                     <= (p_beat ->> 'mem_avail_bytes')::numeric and (p_beat ->> 'mem_avail_bytes')::numeric
                     <= (p_beat ->> 'mem_total_bytes')::numeric) then

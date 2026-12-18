@@ -959,6 +959,8 @@ pub struct NodeV1 {
     pub node_version: Option<String>,
     /// 1-minute load average * 1000.
     pub load1_milli: Option<u64>,
+    /// True host CPU busy utilization in tenths of a percent (`0..=1000`).
+    pub cpu_pct_tenths: Option<u16>,
     /// Available memory in MiB.
     pub mem_available_mb: Option<u64>,
     /// Total memory in bytes.
@@ -1058,7 +1060,7 @@ impl<'de> Deserialize<'de> for NodeV1 {
         fields!(
             req: name, cell_id, drained, degraded, beat_seq, warm_bases;
             def: boot_id, last_beat_ms, spec_sha256, spec, power, build_sha, node_version,
-                 load1_milli, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
+                 load1_milli, cpu_pct_tenths, mem_available_mb, mem_total_bytes, mem_avail_bytes, tmpfs_free_mb,
                  tmpfs_total_mb, capacities, beat_state, unready_reasons, scratch_free_mb,
                  scratch_total_mb, ephemeral_ram_budget_bytes, disks, upgrade, guardian,
                  gate_toolchain
@@ -1100,7 +1102,9 @@ const NODE_V1_BEAT_FIELDS: &str = concat!(
       'power', case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
       'build_sha', case when jsonb_typeof(n.beat -> 'build_sha') = 'string' and n.beat ->> 'build_sha' ~ '^[0-9a-f]{7,64}$' then n.beat -> 'build_sha' end,
       'node_version', case when jsonb_typeof(n.beat -> 'node_version') = 'string' and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$' then n.beat -> 'node_version' end, ",
-    beat_u18!("load1_milli"), ", ", beat_u18!("mem_available_mb"), ", ", beat_u18!("mem_total_bytes"), ", ",
+    beat_u18!("load1_milli"), ", ",
+    "'cpu_pct_tenths', case when jsonb_typeof(n.beat -> 'cpu_pct_tenths') = 'number' and (n.beat ->> 'cpu_pct_tenths') ~ '^[0-9]{1,4}$' and (n.beat ->> 'cpu_pct_tenths')::int <= 1000 then n.beat -> 'cpu_pct_tenths' end, ",
+    beat_u18!("mem_available_mb"), ", ", beat_u18!("mem_total_bytes"), ", ",
     beat_u18!("mem_avail_bytes"), ", ", beat_u18!("ephemeral_ram_budget_bytes"), ", ",
     beat_u18!("tmpfs_free_mb", "{tmpfs_budget_mb,free}"), ", ", beat_u18!("tmpfs_total_mb", "{tmpfs_budget_mb,total}"), ", ",
     "'capacities', case when jsonb_typeof(n.beat -> 'capacities') = 'object' then n.beat -> 'capacities' end) || jsonb_build_object(",
@@ -2621,6 +2625,7 @@ mod tests {
             base_node_json(),
             &[
                 ("load1_milli", json!(2450)),
+                ("cpu_pct_tenths", json!(235)),
                 ("mem_available_mb", json!(18_432)),
                 ("mem_total_bytes", json!(34_359_738_368_u64)),
                 ("mem_avail_bytes", json!(19_327_352_832_u64)),
@@ -2636,6 +2641,7 @@ mod tests {
         assert_eq!(
             (
                 parsed.load1_milli,
+                parsed.cpu_pct_tenths,
                 parsed.mem_available_mb,
                 parsed.mem_total_bytes,
                 parsed.mem_avail_bytes,
@@ -2644,6 +2650,7 @@ mod tests {
             ),
             (
                 Some(2450),
+                Some(235),
                 Some(18_432),
                 Some(34_359_738_368),
                 Some(19_327_352_832),

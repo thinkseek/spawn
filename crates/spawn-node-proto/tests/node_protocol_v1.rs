@@ -32,7 +32,8 @@ use spawn_node_proto::grant::{
     JobKind, NODE_OWNED_ENV, SignedGrant, grant_signing_input,
 };
 use spawn_node_proto::heartbeat::{
-    Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, MAX_BATTERY_PCT, MAX_RELEASE_ASSETS,
+    Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, MAX_BATTERY_PCT, MAX_CPU_PCT_TENTHS,
+    MAX_RELEASE_ASSETS,
     MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade, UpgradeState,
 };
 use spawn_node_proto::json::OrderedMap;
@@ -651,6 +652,7 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
     verify_cas_go_parity_and_heartbeat(&da);
 
     let mut beat = Beat::parse(&read_td("node-protocol-v1", "heartbeat.req.json")).unwrap();
+    beat.cpu_pct_tenths = Some(MAX_CPU_PCT_TENTHS);
     beat.power = Some(PowerTelemetry {
         on_ac: false,
         battery_pct: Some(MAX_BATTERY_PCT),
@@ -669,6 +671,12 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
     assert_eq!(
         Beat::parse(bad_p.to_string().as_bytes()).unwrap_err(),
         Error::Body("power.battery_pct")
+    );
+    let mut bad_cpu = serde_json::from_slice::<Value>(&beat.to_bytes().unwrap()).unwrap();
+    bad_cpu["cpu_pct_tenths"] = serde_json::json!(1001);
+    assert_eq!(
+        Beat::parse(bad_cpu.to_string().as_bytes()).unwrap_err(),
+        Error::Body("cpu_pct_tenths")
     );
 
     let rel = Release {
