@@ -1426,3 +1426,106 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         ["\"unproven\" null", &verified(&m1), "\"unproven\" null"]
     );
 }
+
+#[test]
+fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_up() {
+    let fix = setup_warm_split_fixture("reanchor_fb", 36);
+    let mission = fix.mission();
+    let landed = |id: i64, seq: i64| {
+        let mut t = mission_task(&mission, id);
+        t["landed_seq"] = json!(seq);
+        t
+    };
+    let (m0, m2) = ("1".repeat(40), "4".repeat(40));
+    let store_bl = |commit: &str, ids: &[&str]| {
+        let results = ids
+            .iter()
+            .map(|id| BaselineCheckResult {
+                id: (*id).to_string(),
+                check_digest: baseline_check_digest("check", "tests"),
+                exit: 0,
+                passed: true,
+                tests: 1,
+                output_digest: Sha256::of(id.as_bytes()),
+            })
+            .collect();
+        let stmt = BaselineAttestationStatement {
+            commit: CommitId::new(commit).expect("commit"),
+            registry_digest: Sha256::of(b"registry"),
+            verifier_digest: Sha256::of(b"gate-bin-warm-cache"),
+            signer: Text::new("gate-runner-wc").expect("signer"),
+            issued_at_ms: Some(crate::serve::now_ms()),
+            results,
+        };
+        let text = String::from_utf8(stmt.encode().expect("encode")).expect("utf8");
+        let sig = crate::coord_cli::test_ed25519_sign_b64u(&[36; 32], text.as_bytes());
+        fix.store
+            .feature_attestation_upsert(fix.mission_id, commit, &text, &sig)
+            .expect("store baseline");
+    };
+    store_bl(&m0, &["leaf-a", "leaf-b", "leaf-c"]);
+
+    let t0 = json!({"id": 9_101, "state": "landed", "landed_seq": 1,
+                    "candidate": "7".repeat(40), "chain": {"base_commit": "6".repeat(40)}});
+    let gap = json!({"id": 9_102, "state": "landed", "landed_seq": 2});
+    let mut dom = test_spec("domain-contains", "domain", None, None, &[], false);
+    dom.relations = ["leaf-a", "leaf-c"]
+        .map(|target| Relation {
+            kind: "contains".into(),
+            target: target.into(),
+            label: None,
+        })
+        .to_vec();
+    let specs = vec![
+        dom,
+        fix.specs[0].clone(),
+        fix.specs[1].clone(),
+        cap("leaf-c", None, "src/c.rs", &[], true),
+    ];
+    let anchor = json!({"event": 88, "ok": true, "head": m2, "at_ms": crate::serve::now_ms()});
+
+    // 1. mission_baseline=m0 loads as fallback baseline while live_anchor=m2.
+    let m_fb = json!({"id": fix.mission_id, "baseline": m0,
+                      "tasks": [t0.clone(), gap.clone(), landed(fix.c2, 3), landed(fix.c1, 5)]});
+    let ctx = verify_mission_tasks_crypto(
+        &fix.store,
+        &m_fb,
+        None,
+        Some(&anchor),
+        &fix.verify_env(Some(&fix.cas_dir)),
+    );
+    assert!(ctx.rejected_tasks.is_empty(), "{ctx:?}");
+    assert!(ctx.unverified_landed_tasks.is_empty(), "{ctx:?}");
+    let mut rows = rows_for(&["domain-contains", "leaf-a", "leaf-b", "leaf-c"]);
+    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+    assert_eq!((summary.live, summary.unverified_live_drift), (4, 0));
+    assert!(summary.root_proof_hash.is_some());
+
+    // 2. Direct signed baseline on deploy anchor m2 ignores pre-baseline rejected tasks
+    //    at older commits and rolls up `domain` `contains` children to Live.
+    store_bl(&m2, &["leaf-a", "leaf-c"]);
+    let pre_rej = json!({"id": 9_104, "state": "landed", "landed_seq": 6,
+                         "candidate": "8".repeat(40),
+                         "chain": {"base_commit": "7".repeat(40), "touched": ["src/b.rs"]}});
+    let m_direct = json!({"id": fix.mission_id, "baseline": m2, "tasks": [t0, gap, pre_rej]});
+    let ctx2 = verify_mission_tasks_crypto(
+        &fix.store,
+        &m_direct,
+        None,
+        Some(&anchor),
+        &fix.verify_env(Some(&fix.cas_dir)),
+    );
+    assert!(ctx2.rejected_tasks.iter().any(|r| r.task_id == 9_104));
+    assert_eq!(
+        ctx2.baseline.as_ref().map(|b| b.statement.commit.as_str()),
+        Some(m2.as_str())
+    );
+    let mut rows2 = rows_for(&["domain-contains", "leaf-a", "leaf-b", "leaf-c"]);
+    let summary2 = attach_single_truth(&specs, Some(&anchor), &ctx2, &mut rows2);
+    let kinds: Vec<&str> = rows2
+        .iter()
+        .map(|r| r["single_truth"]["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(kinds, ["live", "live", "unproven", "live"], "{rows2:?}");
+    assert_eq!(summary2.unverified_live_drift, 0);
+}
