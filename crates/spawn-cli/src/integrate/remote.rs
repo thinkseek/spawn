@@ -62,9 +62,10 @@ pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FI
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 pub(super) const DEFAULT_GATE_MAX_ATTEMPTS: i32 = 3;
 pub(super) const GATE_TMPFS_MB: i64 = 81_920;
-pub(super) const ADAPTIVE_TMPFS_FLOOR_MB: i64 = 24_576;
+pub(super) const ADAPTIVE_TMPFS_FLOOR_MB: i64 = 4_096;
 pub(super) const ADAPTIVE_TMPFS_DEFAULT_MB: i64 = GATE_TMPFS_MB;
 pub(super) const ADAPTIVE_TMPFS_CEILING_MB: i64 = 262_144;
+pub(super) const ADAPTIVE_TMPFS_MIN_HEADROOM_MB: i64 = 2_048;
 pub(super) const ADAPTIVE_TMPFS_HEADROOM_MB: i64 = 12_288;
 pub(super) const ADAPTIVE_TMPFS_STEP_MB: i64 = 4_096;
 const ADAPTIVE_TMPFS_SAMPLE_LIMIT: i64 = 10;
@@ -3151,9 +3152,11 @@ pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
         .filter_map(|s| s.peak_mb.filter(|&mb| mb > 0))
         .max()
         .map(|p| {
+            let headroom =
+                (p / 2).clamp(ADAPTIVE_TMPFS_MIN_HEADROOM_MB, ADAPTIVE_TMPFS_HEADROOM_MB);
             p.saturating_mul(135)
                 .saturating_div(100)
-                .saturating_add(ADAPTIVE_TMPFS_HEADROOM_MB)
+                .saturating_add(headroom)
         });
     let from_overflow = samples
         .iter()
@@ -6090,5 +6093,37 @@ pub(super) mod tests {
         ] {
             assert!(msg.contains(needle), "{needle}: {msg}");
         }
+    }
+
+    #[test]
+    fn adaptive_gate_tmpfs_mb_scales_small_repos_and_preserves_large_headroom() {
+        let s = |peak_mb, requested_mb, overflowed| GateTmpfsSample {
+            peak_mb,
+            requested_mb,
+            overflowed,
+        };
+        assert_eq!(adaptive_gate_tmpfs_mb(&[]), ADAPTIVE_TMPFS_DEFAULT_MB);
+        // Small repo (e.g. PA peaking at ~283 MiB) floors at 4 GiB instead of 24 GiB.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb(&[s(Some(283), 24_576, false)]),
+            4_096
+        );
+        // Medium repo (5 GiB peak) gets proportional headroom (2.5 GiB) -> 9.25 GiB -> 12 GiB.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb(&[s(Some(5_000), 16_384, false)]),
+            12_288
+        );
+        // Large repo (Spawn peaking at 55 GiB) keeps full 12 GiB headroom -> 88 GiB.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb(&[s(Some(55_000), 81_920, false)]),
+            90_112
+        );
+        // Overflow escalates 1.5x rounded up to the 4 GiB step.
+        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 4_096, true)]), 8_192);
+        // Ceiling clamp holds.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb(&[s(Some(300_000), 262_144, false)]),
+            ADAPTIVE_TMPFS_CEILING_MB
+        );
     }
 }
