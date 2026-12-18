@@ -42,7 +42,7 @@ pub mod stage4_cache;
 pub mod stage5_gateway;
 """
 
-GW_S1_SPEC = """Implement `crates/exp/src/stage1_router.rs` (Stage 1 of 5: Universal API Gateway Router).
+GW_S1_SPEC = r"""Implement `crates/exp/src/stage1_router.rs` (Stage 1 of 5: Universal API Gateway Router).
 Exact public API (`#![forbid(unsafe_code)]`, only `serde` + `serde_json` + `std`):
 1. `#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "UPPERCASE")] pub enum HttpMethod { Get, Post, Put, Delete, Patch, Head }`
 2. `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct RouteConfig`:
@@ -104,8 +104,9 @@ Exact public API (`#![forbid(unsafe_code)]`, may use `crate::stage1_router::Http
 GW_S4_SPEC = """Implement `crates/exp/src/stage4_cache.rs` (Stage 4 of 5: Tenant-Isolated RFC Cache-Control & LRU Cache).
 Exact public API (`#![forbid(unsafe_code)]`):
 1. `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)] pub enum CacheLookup { Hit { body: String, status_code: u16 }, Stale { body: String, status_code: u16 }, Miss {}, Bypass {} }`
-2. `#[derive(Debug, Clone, PartialEq, Eq)] pub struct CacheDirectives { pub no_store: bool, pub is_private: bool, pub is_public: bool, pub max_age_s: Option<u64>, pub swr_s: Option<u64> }`
-   - `pub fn parse_cache_control(header: Option<&str>) -> CacheDirectives` (case-insensitive comma-separated directives `no-store`, `private`, `public`, `max-age=N`, `stale-while-revalidate=N`).
+2. `#[derive(Debug, Clone, PartialEq, Eq)] pub enum CacheVisibility { Private {}, Public {}, NoStore {} }`
+   `#[derive(Debug, Clone, PartialEq, Eq)] pub struct CacheDirectives { pub visibility: CacheVisibility, pub max_age_s: Option<u64>, pub swr_s: Option<u64> }`
+   - `pub fn parse_cache_control(header: Option<&str>) -> CacheDirectives` (case-insensitive comma-separated directives `no-store`, `private`, `public`, `max-age=N`, `stale-while-revalidate=N`; precedence `NoStore > Private > Public`, default `Private {}`).
 3. `pub struct ResponseCache` (`new(capacity: usize)`):
    - Cache key MUST strictly isolate `(tenant_scope, method_and_path, vary_values)` where `tenant_scope` is `Some(tenant_id)` whenever the request had auth or `private`, and `"__public__"` ONLY when `is_public && !is_private && tenant_id.is_none()`.
    - `pub fn lookup(&mut self, tenant_id: Option<&str>, cache_key: &str, vary_sig: &str, now_ms: u64) -> CacheLookup`:
@@ -1792,7 +1793,7 @@ default_profile = "pr"
 meta_paths = ["gate.toml"]
 paired_paths = []
 non_prod_globs = ["**/tests/**", "scripts/**"]
-max_prod_net_loc = 1100
+max_prod_net_loc = 1500
 check_commit_hygiene = false
 
 [[stage]]
@@ -1828,7 +1829,7 @@ default_profile = "pr"
 meta_paths = ["gate.toml"]
 paired_paths = []
 non_prod_globs = ["**/tests/**", "scripts/**"]
-max_prod_net_loc = 280
+max_prod_net_loc = 360
 check_commit_hygiene = false
 
 [[stage]]
