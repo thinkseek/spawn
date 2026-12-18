@@ -4961,7 +4961,27 @@ pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<Socket
         .ok_or_else(bad)
 }
 
+pub(crate) fn loopback_get_json(
+    raw_url: &str,
+    url_env: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    loopback_http_json("GET", raw_url, url_env, path, token, &[])
+}
+
 pub(crate) fn loopback_post_json(
+    raw_url: &str,
+    url_env: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    loopback_http_json("POST", raw_url, url_env, path, token, body)
+}
+
+fn loopback_http_json(
+    method: &str,
     raw_url: &str,
     url_env: &str,
     path: &str,
@@ -4976,7 +4996,7 @@ pub(crate) fn loopback_post_json(
     let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
         body.len()
     );
     s.write_all(req.as_bytes())

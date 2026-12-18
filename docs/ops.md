@@ -116,6 +116,7 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_STUCK_DOCTOR_DWELL_MS` | `180000` | `spawn loop` `self_heal` | Milliseconds (default 3 min) an unpaused `mission_halted` alert dwells before triggering the on-demand stuck-doctor (exhausted `SPAWN_MISSION_AUTO_RESUME_MAX` triggers immediately) |
 | `SPAWN_STUCK_DOCTOR_COOLDOWN_MS` | `3600000` | `spawn loop` `self_heal` | Minimum cooldown (ms, default 1 h) per incident fingerprint persisted via `self_heal.triggered` control records in PostgreSQL so restarts never spam |
 | `SPAWN_UPSTREAM_SYNC` | `1` | `spawn integrate` | Enables GitHub `origin/main` SSOT read/write loop for sources whose `remote.origin.url` points to `github.com/<owner>/<repo>` (`0` forces `LocalOnly`) |
+| `SPAWN_UPSTREAM_MODE` | unset (`github`) | `spawn integrate` | Set to `graft` alongside loopback `SPAWN_GRAFT_URL` to switch `UpstreamPolicy` to `GraftPrimary`: daily sync and landing push to `refs/for/<branch>`, record exact `(base_oid, head_oid, policy_hash)` `spawn-gate` attestations, and land via Graft `/changes/{n}/land` without touching GitHub per task |
 | `SPAWN_UPSTREAM_AUTO_MERGE` | `1` | `spawn integrate` | Enables best-effort `gh pr merge --auto --squash --delete-branch` when opening an upstream landing PR (`0` switches to `PullRequestManual`) |
 | `SPAWN_UPSTREAM_SYNC_INTERVAL_SECS` | `30` | `spawn integrate` | Minimum per-source read-sync and per-PR poll interval (seconds) for GitHub `origin/main` SSOT synchronization |
 

@@ -1,10 +1,20 @@
 #![cfg(test)]
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use super::{
     UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, parse_github_slug,
-    parse_pr_status, sync_bare_repo,
+    parse_pr_status, push_attest_and_land_graft, read_secret_file, sync_bare_from_graft,
+    sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -276,4 +286,280 @@ fn bare_repo_roundtrip_fast_forward_idempotent_and_diverged_archive() {
         }
         other => panic!("expected diverged Advanced outcome, got {other:?}"),
     }
+}
+
+struct GraftChildGuard(std::process::Child);
+
+impl Drop for GraftChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn graft_primary_policy_detection_validates_loopback_and_slug() {
+    let gh = Some("https://github.com/nwverse/persona.git");
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            gh,
+            None,
+            None,
+            (Some("graft"), Some("http://127.0.0.1:8420/"), None),
+        ),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "http://127.0.0.1:8420".to_string(),
+            repo_slug: "nwverse/persona".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("/data/local.git"),
+            None,
+            None,
+            (
+                Some("graft"),
+                Some("http://[::1]:8420"),
+                Some("nwverse/custom")
+            ),
+        ),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "http://[::1]:8420".to_string(),
+            repo_slug: "nwverse/custom".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+    // Non-loopback URL, sync=0 opt-out, or missing slug fall back to LocalOnly.
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            gh,
+            None,
+            None,
+            (Some("graft"), Some("http://10.0.0.5:8420"), None),
+        ),
+        UpstreamPolicy::LocalOnly {}
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            gh,
+            Some("0"),
+            None,
+            (Some("graft"), Some("http://127.0.0.1:8420"), None),
+        ),
+        UpstreamPolicy::LocalOnly {}
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("/data/local.git"),
+            None,
+            None,
+            (Some("graft"), Some("http://127.0.0.1:8420"), Some("../bad")),
+        ),
+        UpstreamPolicy::LocalOnly {}
+    );
+}
+
+#[test]
+fn graft_token_file_enforces_strict_permissions_and_rejects_control_bytes() {
+    let root =
+        TempDir(std::env::temp_dir().join(format!("spawn-graft-tok-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let tok_path = root.0.join("graft.token");
+    std::fs::write(&tok_path, "ga_valid_secret_token_012345\n").unwrap();
+    std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        read_secret_file(&tok_path, "SPAWN_GRAFT_TOKEN_FILE")
+            .unwrap()
+            .as_str(),
+        "ga_valid_secret_token_012345"
+    );
+    std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read_secret_file(&tok_path, "SPAWN_GRAFT_TOKEN_FILE").is_err());
+
+    std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&tok_path, "bad\r\nHeader: spoof").unwrap();
+    assert!(read_secret_file(&tok_path, "SPAWN_GRAFT_TOKEN_FILE").is_err());
+}
+
+fn wait_for_loopback_graftd(addr: &str) {
+    for _ in 0..40 {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("graftd failed to listen on {addr}");
+}
+
+fn post_graft_repo(addr: &str, token: &str, body: &[u8]) -> String {
+    let req = format!(
+        "POST /api/v1/repos HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    resp
+}
+
+fn write_strict_graft_token_file(dir: &Path, raw_tok: &str) -> std::path::PathBuf {
+    let tok_sha: String =
+        Sha256::digest(raw_tok.as_bytes())
+            .iter()
+            .fold(String::new(), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+    let tokens_path = dir.join("tokens.json");
+    std::fs::write(
+        &tokens_path,
+        json!([{
+            "id": "tok-maint",
+            "token_sha256": tok_sha,
+            "principal": {"kind": "agent", "login": "spawn-integrator", "role": "admin"},
+            "role": "admin",
+            "repos": [],
+            "status": "active",
+            "created_at": "2026-01-01T00:00:00Z"
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    tokens_path
+}
+
+fn push_branch_with_bearer(work: &Path, git_url: &str, branch: &str, token: &str) {
+    let out = Command::new("git")
+        .args(["-C", &work.to_string_lossy(), "push", "-q", git_url, branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Bearer {token}"),
+        )
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "push {branch} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn spawn_strict_graftd(
+    graftd_bin: &Path,
+    root: &Path,
+    tokens_path: &Path,
+) -> (String, GraftChildGuard) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let addr = format!("127.0.0.1:{port}");
+    let child = Command::new(graftd_bin)
+        .args(["--role", "all-in-one", "--listen", &addr, "--data-dir"])
+        .arg(root.join("graft-data"))
+        .args(["--auth-mode", "strict", "--tokens-file"])
+        .arg(tokens_path)
+        .args(["--maintenance-interval", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn graftd");
+    let guard = GraftChildGuard(child);
+    wait_for_loopback_graftd(&addr);
+    (addr, guard)
+}
+
+#[test]
+fn live_graft_primary_push_attest_land_and_sync_if_installed() {
+    let graftd_bin = Path::new("/data01/graft/bin/graftd");
+    if !graftd_bin.is_file() {
+        return;
+    }
+    let help = Command::new(graftd_bin).arg("--help").output().unwrap();
+    if !String::from_utf8_lossy(&help.stdout).contains("--auth-mode") {
+        return;
+    }
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-graft-primary-e2e-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+
+    let raw_tok = "spawn-graft-primary-e2e-token-0001";
+    let tokens_path = write_strict_graft_token_file(&root.0, raw_tok);
+    let (addr, _guard) = spawn_strict_graftd(graftd_bin, &root.0, &tokens_path);
+
+    let create_body = json!({
+        "owner": "nwverse",
+        "name": "graft-primary-e2e",
+        "default_branch": "main",
+        "mode": "primary",
+        "required_checks": ["spawn-gate"]
+    })
+    .to_string();
+    let resp = post_graft_repo(&addr, raw_tok, create_body.as_bytes());
+    assert!(resp.contains("201"), "create repo failed: {resp}");
+
+    let graft_url = format!("http://{addr}");
+    let git_url = format!("{graft_url}/nwverse/graft-primary-e2e.git");
+    let work = root.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let ws = work.to_string_lossy().to_string();
+    git(&["init", "-q", "-b", "main", &ws]).unwrap();
+    let c0 = commit_file(&work, "README.md", "base\n", "base commit");
+    push_branch_with_bearer(&work, &git_url, "main", raw_tok);
+
+    let (source, mirror) = (root.0.join("source.git"), root.0.join("mirror.git"));
+    git(&["clone", "-q", "--bare", &ws, &source.to_string_lossy()]).unwrap();
+    let cand = commit_file(&work, "feature.txt", "landed\n", "feat: graft primary");
+    git(&["clone", "-q", "--bare", &ws, &mirror.to_string_lossy()]).unwrap();
+
+    if super::super::remote::loopback_get_json(
+        &graft_url,
+        "SPAWN_GRAFT_URL",
+        "/api/v1/repos/nwverse/graft-primary-e2e/policy",
+        Some(raw_tok),
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let landed_oid = push_attest_and_land_graft(
+        &mirror,
+        (&graft_url, "nwverse/graft-primary-e2e", "main"),
+        (77, "feat: graft primary", &cand),
+        Some(raw_tok),
+    )
+    .expect("push_attest_and_land_graft must succeed");
+    assert_ne!(landed_oid, c0);
+
+    let synced = sync_bare_from_graft(&source.to_string_lossy(), &git_url, "main", Some(raw_tok));
+    assert_eq!(
+        synced,
+        UpstreamSyncOutcome::Advanced {
+            from: c0,
+            to: landed_oid.clone(),
+            archived_diverged: None,
+        }
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &source.to_string_lossy(),
+            "rev-parse",
+            "refs/heads/main"
+        ])
+        .unwrap(),
+        landed_oid
+    );
 }
