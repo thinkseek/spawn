@@ -1159,9 +1159,12 @@ impl TerminalHost for HerdrCoreHost {
         self.follow(&record.address, terminal);
         let pid = json_pid(&info).or((record.leader.pid > 1).then_some(record.leader.pid));
         let osc_status = herdr_witness::OscStatus::from_json(&info["status"]);
+        // Read the visible screen only (`lines: 0`): requesting history lines on an
+        // alt-screen TUI triggers herdr-core's scroll stitcher, which locks interactive
+        // input and resets attached viewers on every background poll.
         let screen = match self.call(
             "terminal.read",
-            &json!({ "terminal": record.address, "lines": spawn_core::screen::TAIL_LINES }),
+            &json!({ "terminal": record.address, "lines": 0 }),
             CAPTURE_LIMIT,
         ) {
             Ok(read) => read["text"].as_str().unwrap_or_default().to_string(),

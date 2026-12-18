@@ -15,6 +15,8 @@ import {
   type AttachWebSocketLike,
 } from "../src/agentAttach.ts";
 
+import { isHoverOnlyMouseReport } from "../src/terminalInput.ts";
+
 const flush = (n = 12) => Array.from({ length: n }, () => Promise.resolve()).reduce((p) => p.then(() => undefined), Promise.resolve());
 
 // ---- fakes ----------------------------------------------------------------
@@ -296,4 +298,16 @@ test("stop cancels and hides visibility reconnect", async () => {
   h.vis?.();
   await flush();
   assert.equal(FakeWS.instances.length, 1);
+});
+
+test("isHoverOnlyMouseReport drops bare ?1003h hover motion and preserves clicks, drags, wheel, and text", () => {
+  for (const hover of ["\x1b[<35;12;34M", "\x1b[<39;1;1M", "\x1b[<43;80;24m", "\x1b[<35;1;1M\x1b[<35;2;1M", "\x1b[M\x43\x21\x21"]) {
+    assert.equal(isHoverOnlyMouseReport(hover), true, `expected hover filtered: ${JSON.stringify(hover)}`);
+  }
+  for (const keep of [
+    "\x1b[<0;10;20M", "\x1b[<0;10;20m", "\x1b[<32;10;20M", "\x1b[<64;10;20M", "\x1b[<65;10;20M",
+    "\x1b[M\x20\x21\x21", "\x1b[M\x60\x21\x21", "hello", "\x1b[200~\x1b[<35;1;1M\x1b[201~", "\x1b[<35;1;1Ma",
+  ]) {
+    assert.equal(isHoverOnlyMouseReport(keep), false, `expected input preserved: ${JSON.stringify(keep)}`);
+  }
 });
