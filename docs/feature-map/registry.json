@@ -2274,6 +2274,7 @@
         "evals/runtime-stress/README.md",
         "evals/runtime-stress/run_stress.py",
         "evals/verify-bench/README.md",
+        "evals/verify-bench/gateway_bench.py",
         "evals/verify-bench/runner.py",
         "evals/verify-bench/tasks.py",
         "gate.toml",
