@@ -114,41 +114,6 @@ impl Row {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct GateJob {
-    pub(super) job: String,
-    pub(super) state: String,
-    pub(super) node_id: Option<String>,
-    pub(super) enqueued_at_ms: i64,
-    pub(super) leased_at_ms: Option<i64>,
-    pub(super) lease_expires_ms: Option<i64>,
-    pub(super) timeout_ms: Option<i64>,
-}
-
-impl GateJob {
-    pub(super) fn from_value(value: &Value) -> Option<Self> {
-        Some(Self {
-            job: value["job"].as_str()?.to_string(),
-            state: value["state"].as_str().unwrap_or_default().to_string(),
-            node_id: value["node_id"].as_str().map(str::to_string),
-            enqueued_at_ms: value["enqueued_at_ms"].as_i64()?,
-            leased_at_ms: value["leased_at_ms"].as_i64(),
-            lease_expires_ms: value["lease_expires_ms"].as_i64(),
-            timeout_ms: value["timeout_ms"].as_i64(),
-        })
-    }
-
-    pub(super) fn running(&self, now: i64) -> bool {
-        self.leased_at_ms.is_some_and(|leased| {
-            self.state == "leased"
-                && self.lease_expires_ms.is_some_and(|expires| expires > now)
-                && self
-                    .timeout_ms
-                    .is_none_or(|timeout| now < leased.saturating_add(timeout))
-        })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Task {
     pub(super) mission: i64,
@@ -159,15 +124,6 @@ pub(super) struct Task {
     pub(super) assigned_event: Option<i64>,
     pub(super) assigned_at: i64,
     pub(super) agent_free: bool,
-    pub(super) revise_since_ms: Option<i64>,
-    pub(super) reported_since_ms: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum MissionGate {
-    #[default]
-    ReviewOnly,
-    Gated,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -207,7 +163,6 @@ pub(super) struct Mission {
     pub(super) aborts: i64,
     pub(super) escalated: bool,
     pub(super) accept: Option<String>,
-    pub(super) gate: MissionGate,
     pub(super) closed_event: Option<i64>,
     pub(super) work_source: MissionWorkSource,
     pub(super) idle: Option<(i64, i64)>,
@@ -224,7 +179,6 @@ impl Mission {
             aborts: 0,
             escalated: false,
             accept: None,
-            gate: MissionGate::ReviewOnly,
             closed_event: None,
             work_source: MissionWorkSource::Owner,
             idle: None,
@@ -238,10 +192,6 @@ impl Mission {
 
     pub(super) fn is_paused(&self) -> bool {
         self.pause == MissionPause::Paused
-    }
-
-    pub(super) fn has_gate(&self) -> bool {
-        self.gate == MissionGate::Gated
     }
 
     pub(super) fn is_backlog(&self) -> bool {
@@ -341,15 +291,11 @@ pub(crate) struct Monitor {
     pub(super) archives_after: i64,
     pub(super) archives_due: bool,
     pub(super) archive_occurrences: BTreeMap<(String, String), storage_rules::Occurrence>,
-    pub(super) delivered_silence_due_ms: Option<i64>,
     pub(super) server_episodes: BTreeMap<String, server_errors::ServerEpisode>,
     pub(super) server_error_watch: server_errors::SpoolWatch,
     pub(super) server_shape_current: BTreeMap<(String, String), String>,
     pub(super) server_seed_watermarks: BTreeMap<(String, String), i64>,
     pub(super) drilled_pass_run: BTreeMap<super::operations::DrillScope, i64>,
-    pub(super) gate_jobs: BTreeMap<i64, Vec<GateJob>>,
-    pub(super) gate_episodes: BTreeMap<i64, (String, i64)>,
-    pub(super) open_prs: BTreeMap<i64, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -399,43 +345,6 @@ impl Monitor {
             logs,
             archives_due: true,
             ..Self::default()
-        }
-    }
-
-    /// Live gate ledger is authoritative while it lists the task; fall back to alert rows only after sweep.
-    pub(super) fn gate_episode(&self, task: i64, since: i64) -> Option<(String, i64)> {
-        if let Some(jobs) = self.gate_jobs.get(&task) {
-            return jobs
-                .iter()
-                .filter(|job| job.enqueued_at_ms >= since)
-                .filter_map(|job| job.leased_at_ms.map(|leased| (job.job.clone(), leased)))
-                .max_by_key(|(_, leased)| *leased);
-        }
-        self.gate_episodes.get(&task).cloned()
-    }
-
-    pub(super) fn running_gate(&self, task: i64, now: i64) -> Option<&GateJob> {
-        self.gate_jobs
-            .get(&task)?
-            .iter()
-            .filter(|job| job.running(now))
-            .max_by_key(|job| job.leased_at_ms)
-    }
-
-    pub(super) fn stall_key(&self, task: i64, since: i64, kind: &str) -> String {
-        match self.gate_episode(task, since) {
-            Some((job, _)) => format!("{kind}:{task}:{since}:{job}"),
-            None => format!("{kind}:{task}:{since}"),
-        }
-    }
-
-    pub(super) fn remember_gate_episode(&mut self, task: i64, job: String, at: i64) {
-        let entry = self
-            .gate_episodes
-            .entry(task)
-            .or_insert_with(|| (job.clone(), at));
-        if at >= entry.1 {
-            *entry = (job, at);
         }
     }
 }

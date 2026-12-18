@@ -652,8 +652,7 @@ are `act`, while supervisor-internal coordination/bookkeeping notices (such as
 charter/follow-up digests) and told escalations are `know` (`info_only`).
 
 One task's stalled work is one item (#729): its stall-family alerts
-(`task_stalled`, `task_revise_stalled`, `task_gate_wait_stalled`,
-`task_undelivered`, `remote_agent_dead_letter`, `remote_agent_unreported`,
+(`task_undelivered`, `remote_agent_dead_letter`, `remote_agent_unreported`,
 `remote_queue_admission_blocked`) fold to one per task, and a task with none
 but whose `/api/missions` `remote` says it cannot move — its canonical agent
 job is a dead letter with no successor, its lease or retry deadline passed
