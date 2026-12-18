@@ -1,5 +1,6 @@
 //! `spawn scorecard` and `/api/scorecard` across fleet, missions, and UTC days.
 
+mod ab;
 pub(crate) mod fleet;
 mod history;
 pub(crate) mod interventions;
@@ -19,6 +20,7 @@ use spawn_core::port::TranscriptArchive as _;
 use spawn_core::stage_progress::summarize_ab_gains;
 use spawn_postgres::PostgresStore;
 
+use ab::fold_ab_trail;
 use history::{Facts, History};
 use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction};
 use time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
@@ -283,6 +285,7 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
                 "dimensions": dimensions(&now, Some(&counts(history, scope, prev))),
                 "system_friction": system_friction(&now),
                 "ab_gains": summarize_ab_gains(&now.ab_gains),
+                "ab_experiments": fold_ab_trail(&now.ab_experiments),
                 "days": days,
             })
         })

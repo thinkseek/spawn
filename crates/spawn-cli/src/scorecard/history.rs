@@ -7,6 +7,7 @@ use serde_json::Value;
 use spawn_core::grading::{AttemptFailureKind, FrictionIncident};
 use spawn_core::stage_progress::AbGainRecord;
 
+use super::ab::{AbExperimentEntry, extract_feature_from_goal, push_gated, short_title};
 use super::transcripts::Message;
 use crate::deliver::{delivery_of, delivery_spent};
 use crate::dispatch::Sent;
@@ -76,6 +77,8 @@ pub(crate) struct Task {
     pub(crate) session: String,
     pub(crate) objective: Option<i64>,
     pub(crate) brief: Option<String>,
+    pub(crate) title: String,
+    pub(crate) feature_id: Option<String>,
     pub(crate) assigned_at: i64,
     pub(crate) delivered_at: Option<i64>,
     pub(crate) closed_at: Option<i64>,
@@ -122,6 +125,8 @@ pub(crate) struct History {
     /// Cumulative A/B gain records from accepted gate events as
     /// `(event_at_ms, mission_id, record)`.
     pub(crate) ab_gains: Vec<(i64, Option<i64>, AbGainRecord)>,
+    /// Full chronological A/B experiment trail (accepted + rejected) per scope.
+    pub(crate) ab_experiments: Vec<AbExperimentEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,6 +143,10 @@ pub(crate) struct Record {
     pub(crate) created_by: Value,
     pub(crate) objective: Value,
     pub(crate) brief: Value,
+    pub(crate) brief_head: Value,
+    pub(crate) candidate: Value,
+    pub(crate) metric: Value,
+    pub(crate) contract_goal: Value,
     pub(crate) verdict: Value,
     pub(crate) accepted: Value,
     pub(crate) quality: Value,
@@ -296,6 +305,14 @@ impl Fold {
                 }
             }
             "task.assigned" => self.assigned(record, record.at),
+            "task.contracted" => {
+                if let Some(goal) = record.contract_goal.as_str()
+                    && let Some(fid) = extract_feature_from_goal(goal)
+                    && let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id))
+                {
+                    t.feature_id = Some(fid);
+                }
+            }
             "legacy.imported" => self.legacy(record),
             "task.reported" => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
@@ -353,6 +370,8 @@ impl Fold {
             session: record.session_id.as_str().unwrap_or_default().to_string(),
             objective: int(&record.objective),
             brief: record.brief.as_str().map(str::to_string),
+            title: short_title(record.brief_head.as_str().unwrap_or_default()),
+            feature_id: None,
             assigned_at: at,
             delivered_at: None,
             closed_at: None,
@@ -445,15 +464,14 @@ impl Fold {
     fn gated(&mut self, record: &Record, id: Option<i64>) {
         let mission = self.task_mission(id);
         let verdict = record.verdict.as_str().unwrap_or_default();
-        if verdict == "accepted"
-            && let Some(items) = record.ab_benchmarks.as_array()
-        {
-            for item in items {
-                if let Ok(gain) = serde_json::from_value::<AbGainRecord>(item.clone()) {
-                    self.history.ab_gains.push((record.at, mission, gain));
-                }
-            }
-        }
+        let task = id.and_then(|tid| self.history.tasks.get(&tid));
+        push_gated(
+            record,
+            mission,
+            task,
+            &mut self.history.ab_gains,
+            &mut self.history.ab_experiments,
+        );
         let kind = match verdict {
             "rejected" => Some(Kind::Rejected),
             "conflict" => Some(Kind::Conflict),
@@ -720,6 +738,7 @@ impl History {
         self.gate_runs.retain(|r| inside(r.at));
         self.tokens.retain(|t| inside(t.at));
         self.ab_gains.retain(|(at, _, _)| inside(*at));
+        self.ab_experiments.retain(|e| inside(e.at_ms));
         self.tasks
             .retain(|_, t| t.assigned_at < until && t.closed_at.is_none_or(|c| c > since));
     }

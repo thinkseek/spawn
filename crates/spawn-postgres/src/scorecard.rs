@@ -32,6 +32,9 @@ macro_rules! facts_sql {
                          'created_by', coalesce(x.r -> 'created_by', x.r -> 'row' -> 'created_by'), \
                          'objective', coalesce(x.r -> 'objective', x.r -> 'row' -> 'objective'), \
                          'brief', to_jsonb(md5(coalesce(x.r ->> 'brief', x.r -> 'row' ->> 'brief'))), \
+                         'brief_head', to_jsonb(left(coalesce(x.r ->> 'brief', x.r -> 'row' ->> 'brief'), 160)), \
+                         'candidate', x.r -> 'candidate', 'metric', x.r -> 'metric', \
+                         'contract_goal', x.r -> 'contract' -> 'goal', \
                          'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted', \
                          'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', 'ok', x.r -> 'ok', 'by', x.r -> 'by', \
                          'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'), \
@@ -53,7 +56,7 @@ macro_rules! facts_sql {
             $ctrl_extra,
             "e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms < $1 \
                    and x.r ->> 'type' in ('mission.added', 'mission.configured', 'mission.resumed', 'task.assigned', \
-                     'task.delivered', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
+                     'task.contracted', 'task.delivered', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
                      'task.over_budget', 'legacy.imported', 'source.moved', 'source.push_refused', 'task.reported', 'deploy.finished') \
                 offset 0) q), \
               'commands', (select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object( \

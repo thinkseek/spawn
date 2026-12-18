@@ -5486,6 +5486,9 @@ impl Judge {
                 extra["metric_only"] = json!(true);
             }
         }
+        if !verdict.ab_benchmarks.is_empty() {
+            extra["ab_benchmarks"] = json!(verdict.ab_benchmarks);
+        }
         sink.gated(said, extra)
     }
 

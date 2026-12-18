@@ -802,12 +802,30 @@ fn pg_accepted_event_ab_benchmarks_project_through_facts_and_fold() {
         &mut client,
         "spawn_control_record",
         &json!({"type": "task.assigned", "id": 7, "mission_id": 1, "objective": 7, "kind": "ephemeral",
-                "created_by": "spawn-integrate", "agent_id": "a7", "session_id": "s7", "brief": "b"}),
+                "created_by": "spawn-integrate", "agent_id": "a7", "session_id": "s7", "brief": "perf(coverage): cut scan latency"}),
     );
     pg_rec(
         &mut client,
         "spawn_control_record",
-        &json!({"type": "task.gated", "id": 7, "verdict": "accepted", "ab_benchmarks": two}),
+        &json!({"type": "task.contracted", "id": 7, "revision": 1, "mission": 1, "source": src,
+                "digest": format!("sha256:{}", "a".repeat(64)),
+                "contract": {"mission": 1, "source": src, "leases": [],
+                             "goal": "Deliver verified feature `cap-pa-harness-core`: Memory store"}}),
+    );
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "task.gated", "id": 7, "verdict": "accepted", "candidate": "deadbeef12345678", "ab_benchmarks": two}),
+    );
+    pg_rec(
+        &mut client,
+        "spawn_control_record",
+        &json!({"type": "task.gated", "id": 7, "verdict": "rejected", "candidate": "badc0ffee999",
+        "ab_benchmarks": [{
+            "stage_id": "policy_routing_ab", "base_median_ms": 100.0, "cand_median_ms": 120.0,
+            "speedup": 0.8333, "e2e_weight": 0.5, "amdahl_e2e_speedup": 0.9091,
+            "verdict": {"verdict": "regressed", "speedup_bps": 8333}, "anchor_ref": null
+        }]}),
     );
     let now = store.database_now_ms().expect("now");
     let q = super::Query {
@@ -822,6 +840,18 @@ fn pg_accepted_event_ab_benchmarks_project_through_facts_and_fold() {
     assert_eq!(fleet["chained_amdahl_e2e_speedup"], json!(1.7778));
     assert_eq!(fleet["latest_anchor_e2e_speedup"], json!(1.3333));
     assert_eq!(fleet["eta_conversion"], json!(1.5));
+    let exps = card["scopes"][0]["ab_experiments"]
+        .as_array()
+        .expect("ab_experiments");
+    assert_eq!(exps.len(), 3);
+    assert_eq!(exps[0]["feature_id"], json!("cap-pa-harness-core"));
+    assert_eq!(exps[0]["category"], json!("performance"));
+    assert_eq!(exps[0]["source_kind"], json!("paired_ab"));
+    assert_eq!(exps[0]["candidate"], json!("deadbeef1234"));
+    assert_eq!(exps[1]["chained_e2e_speedup"], json!(1.7778));
+    assert_eq!(exps[2]["gate_verdict"], json!("rejected"));
+    assert_eq!(exps[2]["category"], json!("policy"));
+    assert_eq!(exps[2]["chained_e2e_speedup"], json!(1.7778));
 }
 
 #[test]
