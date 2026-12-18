@@ -96,6 +96,10 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` | `1800` | `spawn loop` alerts | Quiet seconds without new HTTP `>=500` / caught-panic spool entries before an open `server_error:*` alert auto-clears |
 | `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset | `spawn serve` / `integrate` | Loopback admin base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) for the gateway's persistent terminal bridge ([node-protocol-v1.md](./node-protocol-v1.md) §3.8) |
 | `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | `spawn serve` / `spawn-node-gateway` | Mode `0400`/`0600` bearer-token file (>= 16 bytes) shared between `spawn serve` and `spawn-node-gateway`'s loopback admin bridge |
+| `SPAWN_GRAFT_URL` | unset | `spawn integrate` (`agent_jobs`) | Opt-in loopback Graft base URL (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) receiving verified `AgentReturn` Git bundles + `FencingToken` at `/api/v1/spawn/repos/{owner}/{repo}/ingest-bundle` |
+| `SPAWN_GRAFT_REPO` | unset (parsed from `source`) | `spawn integrate` (`agent_jobs`) | Explicit `<owner>/<repo>` slug override when mirroring `AgentReturn` bundles to Graft (otherwise parsed from mission `source` HTTPS/SSH URL) |
+| `SPAWN_GRAFT_TOKEN_FILE` | unset | `spawn integrate` (`agent_jobs`) | Mode `0400`/`0600` regular file (`O_NOFOLLOW`) holding the bearer token sent to `SPAWN_GRAFT_URL` |
+| `SPAWN_GRAFT_SIGNING_KEY_FILE` | unset | `spawn integrate` (`agent_jobs`) | Mode `0400`/`0600` regular file (`O_NOFOLLOW`) holding a 64-hex (32-byte) Ed25519 seed to attach a canonical `SignedCOB` (`kind = "change"`) alongside `AgentReturn` bundle ingest |
 
 ### 6. Self-healing dispatch, gate recovery & node compatibility
 

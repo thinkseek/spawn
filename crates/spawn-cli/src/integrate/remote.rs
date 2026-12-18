@@ -4946,6 +4946,100 @@ impl Primary {
     }
 }
 
+pub(crate) fn parse_loopback_http_url(url: &str, url_env: &str) -> Result<SocketAddr, String> {
+    let bad =
+        || format!("{url_env} must be loopback http://127.0.0.1:<port> or http://[::1]:<port>");
+    let addr: SocketAddr = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(bad)?
+        .trim_end_matches('/')
+        .parse()
+        .map_err(|_| bad())?;
+    (addr.ip().is_loopback() && addr.port() != 0)
+        .then_some(addr)
+        .ok_or_else(bad)
+}
+
+pub(crate) fn loopback_post_json(
+    raw_url: &str,
+    url_env: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+    let addr = parse_loopback_http_url(raw_url, url_env)?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+    let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}Connection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(req.as_bytes())
+        .and_then(|()| s.write_all(body))
+        .map_err(|e| format!("write {path}: {e}"))?;
+    let mut buf = Vec::new();
+    s.take(1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let head = std::str::from_utf8(&buf[..split]).map_err(|_| "non-utf8 headers")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u16>().ok())
+        .unwrap_or(0);
+    let data = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked_body(&buf[split + 4..])?
+    } else {
+        buf[split + 4..].to_vec()
+    };
+    if (200..300).contains(&status) {
+        Ok(data)
+    } else {
+        Err(format!(
+            "HTTP {status}: {}",
+            String::from_utf8_lossy(&data).trim()
+        ))
+    }
+}
+
+fn decode_chunked_body(mut raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let len = usize::from_str_radix(
+            std::str::from_utf8(&raw[..pos])
+                .map_err(|_| "bad chunk")?
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim(),
+            16,
+        )
+        .map_err(|_| "bad chunk len")?;
+        raw = &raw[pos + 2..];
+        if len == 0 {
+            return Ok(out);
+        }
+        if raw.len() < len + 2 {
+            return Err("truncated chunk".to_string());
+        }
+        out.extend_from_slice(&raw[..len]);
+        raw = &raw[len + 2..];
+    }
+    Err("unterminated chunked body".to_string())
+}
+
 #[cfg(test)]
 #[path = "remote_d6_fallback_tests.rs"]
 mod d6_fallback_tests;

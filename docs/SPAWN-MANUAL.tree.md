@@ -76,7 +76,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── `spawn_supervisor`     ──> 受 `spawn_grants` 约束 (`*` read, `agent_worker_*` all)
 │   │   └── `spawn_node_gateway`   ──> 仅可调用 `spawn_node_gw_*` 先验签再提交函数, 零直查表权限 (`spawn_terminal` 已退役禁登录)
 │   └── Pure_D6_And_Durability     ──> 唯一工作区存储与容灾体系 (详见 `docs/storage.md`):
-│       ├── D6_CAS_Sole_Backend    ──> `SPAWN_WORKSPACE_BACKEND=d6` (未设默认 `d6`), 根标记 `<root>/.spawn-workspace-backend = d6` + `.d6/cas` + `.gc-fence` + `refs.journal` + PG `RefLedger`; `GitBorderAdapter` 仅在 `.sources/` 与门禁边界投影 (`>100 MiB` 切 `spawn-pointer-v1`)
+│       ├── D6_CAS_Sole_Backend    ──> `SPAWN_WORKSPACE_BACKEND=d6` (未设默认 `d6`), 根标记 `<root>/.spawn-workspace-backend = d6` + `.d6/cas` + `.gc-fence` + `refs.journal` + PG `RefLedger`; `GitBorderAdapter` 仅在 `.sources/` 与门禁边界投影 (`>100 MiB` 切 `spawn-pointer-v1`); 配置回环 `SPAWN_GRAFT_URL` 后 `agent_jobs/graft_bridge.rs` 将已验真 `AgentReturn` Git Bundle、`FencingToken` 与可选 Ed25519 `SignedCOB` 镜像入本地 Graft `/api/v1/spawn/repos/{owner}/{repo}/ingest-bundle` (未配零开销)
 │       ├── Adaptive_Tmpfs_L1      ──> `SPAWN_D6_TMPFS_ROOT` 有界 L1 内存层 (`SPAWN_D6_TMPFS_BUDGET_MB=2048`), 宿主机预留底线 + `>=80%`/`>=60s` 自动落盘, 压力超限无缝回退 L1 磁盘
 │       ├── Three_Layer_Auto_GC    ──> `spawn gc` + `spawn-gc.timer` (15m): (1) PG `spawn_gc_sweep` 清理过期分片/队列/终态远端任务; (2) 宿主机发布目录与孤儿产物 GC (`self-upgrade.lock`); (3) 手工 `spawn gc --host` L0 RAM 优先 -> L1 磁盘安全清扫
 │       └── Encrypted_R2_And_FMCAS ──> 每小时 `spawn backup dump` + 每日 `bundle`/`verify`/`restore-drill` 加密入桶锁 R2 (`spawn-store`, 本机无权删改锁定期对象) + `fm-cas/v1` 域分离确定性可恢复键 (`spawn backup cas`)

@@ -29,6 +29,7 @@ use crate::deliver::{ContextPack, RemoteRefusal, RemoteReport};
 use crate::integrate::{AgentResultUnread, AgentResults};
 use crate::push::{Pushed, TimedOut};
 
+mod graft_bridge;
 mod native_resume;
 pub(crate) mod recovery;
 
@@ -1384,7 +1385,10 @@ fn collect_one(
         (&returned, empty_exit),
         staged.as_ref().map(|s| s.0.as_path()),
     ) {
-        Ok(Some((head, reported))) => report(store, results, job, task, head, reported),
+        Ok(Some((head, reported))) => {
+            mirror_to_graft(lookup, source, job, &facts, &returned, staged.as_ref());
+            report(store, results, job, task, head, reported)
+        }
         Ok(None) => valid(
             store,
             results,
@@ -1398,6 +1402,28 @@ fn collect_one(
         Err(Stop::Fault(f)) => fault(store, results, job, f),
         Err(Stop::Later(why)) => Collected::Later(why),
     }
+}
+
+fn mirror_to_graft(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    source: &str,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    returned: &AgentReturn,
+    staged: Option<&StagedBundle>,
+) {
+    graft_bridge::mirror_agent_return(
+        lookup,
+        &graft_bridge::MirrorInput {
+            source,
+            task_id: facts.id,
+            job,
+            actor: &facts.agent_id,
+            title: &facts.brief,
+            returned,
+            bundle_path: staged.map(|s| s.0.as_path()),
+        },
+    );
 }
 
 #[derive(Debug)]
