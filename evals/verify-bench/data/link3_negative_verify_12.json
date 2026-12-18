@@ -1,0 +1,306 @@
+{
+  "total_mutants": 12,
+  "ref_true_accept_binary": true,
+  "ref_true_accept_spawn": true,
+  "no_verify_false_accept_rate": 1.0,
+  "binary_smoke_false_accept_count": 12,
+  "binary_smoke_false_accept_rate": 1.0,
+  "spawn_cascaded_false_accept_count": 0,
+  "spawn_cascaded_false_accept_rate": 0.0,
+  "records": [
+    {
+      "id": "REF_known_good",
+      "expected": "accept",
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": true,
+      "spawn_gate_wall_ms": 1586.7,
+      "caught_by": null,
+      "benchmarks": [
+        {
+          "amdahl_e2e_speedup": 0.989010989010989,
+          "base_iqr_ms": 1,
+          "base_median_ms": 81.0,
+          "base_ref": "HEAD",
+          "base_samples_ms": [
+            81,
+            81,
+            80,
+            82,
+            82
+          ],
+          "cand_iqr_ms": 1,
+          "cand_median_ms": 82.0,
+          "cand_samples_ms": [
+            80,
+            82,
+            83,
+            82,
+            85
+          ],
+          "candidate_ref": "HEAD@b7968e4c4d",
+          "command_detail": null,
+          "command_failed": false,
+          "e2e_weight": 0.9,
+          "gain_per_100_prod_loc": -0.6098,
+          "improved_ratio": 1.05,
+          "low_roi_bloat": false,
+          "max_unproven_prod_loc": null,
+          "prod_net_loc": 2,
+          "regress_ratio": 0.95,
+          "runs": 5,
+          "speedup": 0.9878048780487805,
+          "speedup_bps": 9878,
+          "stage_id": "gateway_perf_ab",
+          "verdict": {
+            "speedup_bps": 9878,
+            "verdict": "neutral_plateau"
+          },
+          "warmup": 1
+        }
+      ]
+    },
+    {
+      "id": "M01_route_param_shadow",
+      "category": "routing_logic",
+      "severity": "high",
+      "desc": "Allows conflicting routes /users/:id and /users/:uid (non-deterministic shadowing)",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1590.3,
+      "stage_timings": {
+        "code_health": 96,
+        "clippy": 511,
+        "adversarial_invariants": 192
+      }
+    },
+    {
+      "id": "M02_path_traversal_bypass",
+      "category": "security",
+      "severity": "critical",
+      "desc": "Allows percent-encoded %2e%2e path traversal past route ACL",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "clippy",
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1462.4,
+      "stage_timings": {
+        "code_health": 71,
+        "clippy": 445,
+        "adversarial_invariants": 207
+      }
+    },
+    {
+      "id": "M03_expired_token_accept",
+      "category": "security",
+      "severity": "critical",
+      "desc": "Off-by-one/disabled token expiry check accepts expired Bearer tokens",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1478.4,
+      "stage_timings": {
+        "code_health": 102,
+        "clippy": 451,
+        "adversarial_invariants": 157
+      }
+    },
+    {
+      "id": "M04_xff_ratelimit_spoof",
+      "category": "security",
+      "severity": "critical",
+      "desc": "Keys rate limiter by spoofable X-Forwarded-For instead of authenticated tenant_id",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1602.7,
+      "stage_timings": {
+        "code_health": 81,
+        "clippy": 557,
+        "adversarial_invariants": 233
+      }
+    },
+    {
+      "id": "M05_unsafe_post_retry",
+      "category": "correctness",
+      "severity": "critical",
+      "desc": "Retries non-idempotent POST on 503 without Idempotency-Key (double-charge bug)",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1574.0,
+      "stage_timings": {
+        "code_health": 76,
+        "clippy": 562,
+        "adversarial_invariants": 208
+      }
+    },
+    {
+      "id": "M06_circuit_stuck_open",
+      "category": "reliability",
+      "severity": "high",
+      "desc": "Circuit breaker never transitions Open -> HalfOpen after open_timeout_ms",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1553.4,
+      "stage_timings": {
+        "code_health": 71,
+        "clippy": 506,
+        "adversarial_invariants": 183
+      }
+    },
+    {
+      "id": "M07_cross_tenant_cache_leak",
+      "category": "security",
+      "severity": "critical",
+      "desc": "Stores private authenticated responses in __public__ scope -> Tenant B reads Tenant A data!",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants",
+        "paired_ab:gateway_perf_ab(0.94x)"
+      ],
+      "spawn_gate_wall_ms": 1547.4,
+      "stage_timings": {
+        "code_health": 91,
+        "clippy": 486,
+        "adversarial_invariants": 164
+      }
+    },
+    {
+      "id": "M08_cache_ignores_no_store",
+      "category": "security",
+      "severity": "high",
+      "desc": "Ignores Cache-Control: no-store and caches sensitive responses",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "adversarial_invariants"
+      ],
+      "spawn_gate_wall_ms": 1542.9,
+      "stage_timings": {
+        "code_health": 97,
+        "clippy": 492,
+        "adversarial_invariants": 184
+      }
+    },
+    {
+      "id": "M09_adt_tagged_unit_variant",
+      "category": "code_quality_adt",
+      "severity": "medium",
+      "desc": "Introduces bare unit variant inside #[serde(tag=...)] enum (Spawn wire-protocol ratchet)",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "code_health"
+      ],
+      "spawn_gate_wall_ms": 1519.3,
+      "stage_timings": {
+        "code_health": 81,
+        "clippy": 511,
+        "adversarial_invariants": 157
+      }
+    },
+    {
+      "id": "M10_adt_bool_cartesian_bloat",
+      "category": "code_quality_adt",
+      "severity": "medium",
+      "desc": "Introduces 3-bool Cartesian flag struct violating Spawn closed-ADT ratchet",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "code_health"
+      ],
+      "spawn_gate_wall_ms": 1487.2,
+      "stage_timings": {
+        "code_health": 77,
+        "clippy": 466,
+        "adversarial_invariants": 170
+      }
+    },
+    {
+      "id": "M11_dead_code_allow_bloat",
+      "category": "code_quality_bloat",
+      "severity": "medium",
+      "desc": "Adds #[allow(dead_code)] unused boilerplate (LLM bloat trap)",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "code_health"
+      ],
+      "spawn_gate_wall_ms": 1637.1,
+      "stage_timings": {
+        "code_health": 76,
+        "clippy": 617,
+        "adversarial_invariants": 271
+      }
+    },
+    {
+      "id": "M12_perf_regression_o_n2",
+      "category": "performance",
+      "severity": "high",
+      "desc": "Injects subtle O(N^2) redundant hashing inside hot path (>2.5x latency regression, 100% tests pass!)",
+      "expected": "reject",
+      "compiles": true,
+      "no_verify_accepted": true,
+      "binary_smoke_accepted": true,
+      "spawn_cascaded_accepted": false,
+      "caught_by": [
+        "paired_ab:gateway_perf_ab(0.07x)"
+      ],
+      "spawn_gate_wall_ms": 7871.9,
+      "stage_timings": {
+        "code_health": 76,
+        "clippy": 552,
+        "adversarial_invariants": 248
+      }
+    }
+  ]
+}

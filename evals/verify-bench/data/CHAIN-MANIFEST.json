@@ -1,0 +1,45 @@
+{
+  "schema": "spawn.verify_bench.chain.v1",
+  "domain": "spawn-verify-bench-chain-v1",
+  "genesis": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "head_hash": "sha256:6a5828852c043f42eb093c42c2152ad8ca2146dabacc5aa47018f3f322a2b611",
+  "link_count": 4,
+  "links": [
+    {
+      "link_id": 1,
+      "file": "link1_prod_gate_audit.json",
+      "description": "Production gcp-edge PG audit (302 task.gated events)",
+      "bytes": 1938,
+      "file_sha256": "sha256:60b76d93113f757d574dcf32c50479337532e0c3a12646ef8399ddec2e9a6eb5",
+      "prev_link_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "link_hash": "sha256:a172fd82ab793559af2f897c233bfc1f14064689cdc2ec45afcf5c2f6e1c3b3f"
+    },
+    {
+      "link_id": 2,
+      "file": "link2_desktop_4model_68.jsonl",
+      "description": "68-trial 4-model controlled multi-arm Verify benchmark (desktop)",
+      "bytes": 74552,
+      "file_sha256": "sha256:a596402c283c257a0c8decd179da63172470deef874202c4f778d4c12f579e86",
+      "prev_link_hash": "sha256:a172fd82ab793559af2f897c233bfc1f14064689cdc2ec45afcf5c2f6e1c3b3f",
+      "link_hash": "sha256:1b9960ab880494ba027091e56ee0917c7d9daef48755a00d7289eb52a66cd118"
+    },
+    {
+      "link_id": 3,
+      "file": "link3_negative_verify_12.json",
+      "description": "1+12 mutant Negative Verify calibration on 5-stage API Gateway",
+      "bytes": 8832,
+      "file_sha256": "sha256:de74e39615f5293d10ae5ce7203972d89ac55a5a0582d418c3fac0cdf200b878",
+      "prev_link_hash": "sha256:1b9960ab880494ba027091e56ee0917c7d9daef48755a00d7289eb52a66cd118",
+      "link_hash": "sha256:34a3ea0938a4bbd3e42bfeba925d7ac1a15092d5e6921e96f0266d8a0add0ecd"
+    },
+    {
+      "link_id": 4,
+      "file": "link4_n252_gateway_seed_24.json",
+      "description": "24-trial N252 CCR Seed Dev & Seed Lite 5-stage API Gateway run",
+      "bytes": 31490,
+      "file_sha256": "sha256:aab63e65d479fcb4af3035062a234ddba25b0895c2da69573edd5a996fc6f56b",
+      "prev_link_hash": "sha256:34a3ea0938a4bbd3e42bfeba925d7ac1a15092d5e6921e96f0266d8a0add0ecd",
+      "link_hash": "sha256:6a5828852c043f42eb093c42c2152ad8ca2146dabacc5aa47018f3f322a2b611"
+    }
+  ]
+}
