@@ -33,8 +33,8 @@ use spawn_node_proto::grant::{
 };
 use spawn_node_proto::heartbeat::{
     Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, MAX_BATTERY_PCT, MAX_CPU_PCT_TENTHS,
-    MAX_RELEASE_ASSETS,
-    MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade, UpgradeState,
+    MAX_RELEASE_ASSETS, MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade,
+    UpgradeState,
 };
 use spawn_node_proto::json::OrderedMap;
 use spawn_node_proto::response::{RefusalBody, RequestId, sign_response, verify_response};
