@@ -1,4 +1,5 @@
 // Read model and formatting helpers for `/api/scorecard`.
+import { normalizeAbExperiments, normalizeAbGains } from "./abExperiments.ts";
 import { readApi } from "./api";
 import { compactCount } from "./format.ts";
 import { tr, type Locale } from "./i18n.ts";
@@ -186,6 +187,8 @@ export function normalizeScorecard(value: unknown) {
         mission: optionalNumber(s.mission),
         dimensions: normalizeDimensions(s.dimensions),
         systemFriction: normalizeSystemFriction(s.system_friction),
+        abGains: normalizeAbGains(s.ab_gains),
+        abExperiments: normalizeAbExperiments(s.ab_experiments),
         days: list(s.days).map((d) => {
           const rd = object(d);
           return { day: text(rd.day), dimensions: normalizeDimensions(rd.dimensions) };

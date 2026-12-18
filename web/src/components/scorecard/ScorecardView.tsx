@@ -1,6 +1,7 @@
 import { Gauge, Info, OctagonAlert, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
+import { buildFeatureLookup, normalizeFeatureRefs } from "../../abExperiments";
 import { peekApi, readApi } from "../../api";
 import { useStorePoll, useStoreResetCount } from "../../storePoll";
 import type { FleetHealth } from "../../fleet";
@@ -55,6 +56,7 @@ import {
 import { ViewToggle, useStoredChoice, type ViewOption } from "../ViewToggle";
 import { keptAnswer } from "../../keptAnswer.ts";
 import { tokenReachNote } from "../../tokenReach.ts";
+import { AbAutomationWorkbench } from "./AbAutomationWorkbench";
 import { CoreLinesSection } from "./CoreLines";
 import { FleetDecisions } from "./FleetDecisions";
 import { SystemFrictionPanel } from "./SystemFriction";
@@ -104,9 +106,15 @@ function useEpochState<T>(epoch: number, initial: T): [T, (next: T | ((prev: T) 
 export function ScorecardView({
   missions,
   health,
+  initialMissionId = null,
+  initialFeatureId = null,
+  onNavigateHash,
 }: {
   missions: Missions | null;
   health: FleetHealth | null;
+  initialMissionId?: number | null;
+  initialFeatureId?: string | null;
+  onNavigateHash?: (hash: string) => void;
 }) {
   useNow(10_000);
   const { locale, t } = useLocale();
@@ -116,9 +124,19 @@ export function ScorecardView({
     "7d",
   );
   const resetCount = useStoreResetCount();
-  const [mission, setMission] = useEpochState<number | null>(resetCount, null);
+  const [mission, setMission] = useEpochState<number | null>(resetCount, initialMissionId);
+  useEffect(() => {
+    setMission(initialMissionId);
+  }, [initialMissionId]);
   const [lastLoaded, setLastLoaded] = useEpochState<Loaded | null>(resetCount, null);
   const [seen, setSeen] = useEpochState<number[]>(resetCount, []);
+  const featureMap = useStorePoll(
+    "scorecard-features",
+    (signal) => readApi("/api/features", signal, normalizeFeatureRefs),
+    POLL_MS,
+    { initial: () => peekApi("/api/features", normalizeFeatureRefs) },
+  );
+  const featureLookup = useMemo(() => buildFeatureLookup(featureMap.data ?? []), [featureMap.data]);
 
   const query = { mission, since };
   const scorecard = useStorePoll<Loaded>(
@@ -178,6 +196,21 @@ export function ScorecardView({
     if (mission !== null) ids.add(mission);
     return [...ids].sort((a, b) => a - b);
   }, [seen, titles, mission]);
+  const primaryScope = useMemo(
+    () =>
+      scopes.find((s) => (mission === null ? s.scope === "fleet" : s.mission === mission)) ??
+      scopes[0] ??
+      null,
+    [scopes, mission],
+  );
+  const missionChoices = useMemo(
+    () =>
+      choices.map((id) => ({
+        id,
+        label: titles.get(id) ? `#${id} ${titles.get(id)!.slice(0, 18)}` : `#${id}`,
+      })),
+    [choices, titles],
+  );
 
   return (
     <PageShell
@@ -236,6 +269,22 @@ export function ScorecardView({
               </NoticeBanner>
             )}
             <WindowNotes card={data} />
+            {primaryScope && (
+              <AbAutomationWorkbench
+                scopeTitle={scopeLabel(primaryScope, locale)}
+                missionId={mission}
+                missionChoices={missionChoices}
+                onSelectMission={setMission}
+                gains={primaryScope.abGains}
+                experiments={primaryScope.abExperiments}
+                featureLookup={featureLookup}
+                initialFeatureId={initialFeatureId}
+                onClearFeatureParam={() =>
+                  onNavigateHash?.(mission === null ? "#/scorecard" : `#/scorecard?mission=${mission}`)
+                }
+                onNavigateHash={onNavigateHash}
+              />
+            )}
             {scopes.length === 0 ? (
               <Card>
                 <EmptyState

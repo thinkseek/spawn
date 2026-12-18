@@ -1,6 +1,7 @@
 import {
   CheckCircle2,
   FileCheck2,
+  FlaskConical,
   Hourglass,
   Info,
   Lock,
@@ -310,6 +311,10 @@ function MissionBar(p: {
     missionId: mission.id,
     from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
   });
+  const abHash = withRouteContext("#/scorecard", {
+    missionId: mission.id,
+    from: mission.id !== null ? `#/missions?mission=${mission.id}` : "#/missions",
+  });
   const reviewableTasks = mission.tasks.filter((tk) => isReviewable(tk));
   const landedTasks = mission.tasks.filter((tk) => tk.state === "landed" || tk.state === "accepted");
   const inFlightCount = mission.tasks.filter(
@@ -382,6 +387,14 @@ function MissionBar(p: {
           >
             <ShieldCheck size={12} aria-hidden="true" />
             {t("验证证据", "Evidence")}
+          </a>
+          <a
+            href={abHash}
+            onClick={(e) => handleHashLinkClick(e, abHash, p.onNavigateHash)}
+            className={cx(GHOST_BAR_BTN, "gap-1")}
+          >
+            <FlaskConical size={12} aria-hidden="true" />
+            {t("A/B 实验", "A/B Trail")}
           </a>
           {hold && toggleBtn("hold", <Lock size={12} />, t("源已锁定", "Source held"))}
           {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}

@@ -104,7 +104,7 @@ export interface Route {
   detail: string | null;
 }
 
-const PLAIN_VIEWS = ["missions", "automation", "cost", "scorecard", "grading", "show"] as const;
+const PLAIN_VIEWS = ["missions", "automation", "cost", "grading", "show"] as const;
 export const FEATURE_TABS = ["coverage"] as const;
 
 function decoded(part: string): string | null {
@@ -244,6 +244,8 @@ export function routeFromHash(hash: string): Route {
       return { view: "hardware", detail: queryParam(hash, "node") ?? detail };
     case "features":
       return { view: "features", detail: FEATURE_TABS.find((t) => t === detail) ?? null };
+    case "scorecard":
+      return { view: "scorecard", detail: queryParam(hash, "feature") ?? detail };
     default: {
       const view = PLAIN_VIEWS.find((v) => v === head);
       return { view: view ?? "fleet", detail: null };
@@ -279,10 +281,15 @@ export function hashFor(route: Route, current = ""): string {
           ? `#/${route.view}`
           : `#/${route.view}/${encodeURIComponent(route.detail)}`;
       break;
+    case "scorecard":
+      base =
+        route.detail === null
+          ? "#/scorecard"
+          : `#/scorecard?feature=${encodeURIComponent(route.detail)}`;
+      break;
     case "missions":
     case "automation":
     case "cost":
-    case "scorecard":
     case "grading":
       base = `#/${route.view}`;
       break;
