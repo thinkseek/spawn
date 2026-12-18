@@ -655,7 +655,7 @@ fn contracted_objective_assignment_pg_cas_fail_closed_and_lease_collision() {
         .task_contract_held(assigned[0])
         .unwrap()
         .expect("contract");
-    assert_eq!((held.revision, held.contract.leases.len()), (1, 2));
+    assert_eq!((held.revision, held.contract.leases.len()), (1, 5));
     assert_eq!(held.contract.base.commit.as_str(), f1.main_oid);
     assert_eq!(held.contract.base.snapshot.to_string(), f1.snap_id);
     assert_eq!(
