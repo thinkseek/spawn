@@ -1069,13 +1069,16 @@ impl TerminalHost for HerdrCoreHost {
         &self,
         terminal: &TerminalName,
         _workspace: &WorkspaceId,
-        lines: usize,
+        _lines: usize,
     ) -> Result<String, TerminalError> {
         let record = self.require_live_record(terminal)?;
+        // Read the visible screen only (`lines: 0`): requesting history lines on an
+        // alt-screen TUI triggers herdr-core's scroll stitcher, which locks input
+        // and blasts full repaints to attached viewers during Observer/pane reads.
         let read = self
             .call(
                 "terminal.read",
-                &json!({ "terminal": record.address, "lines": lines }),
+                &json!({ "terminal": record.address, "lines": 0 }),
                 CAPTURE_LIMIT,
             )
             .map_err(|c| c.into_error("terminal.read"))?;
