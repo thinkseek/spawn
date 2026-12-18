@@ -1,0 +1,63 @@
+{
+  "schema": "spawn.verify_chain.link.v1",
+  "link_id": 1,
+  "name": "prod_gate_audit",
+  "source": "gcp-edge PostgreSQL (spawn_events + mission_task_stage_facts + coord_chain_bundles + mission_feature_attestations)",
+  "repo_head": "08722dee7c3dbfce48ec4d6ca6b0e86fc47241c4",
+  "captured_at_utc": "2026-12-18T13:21:00Z",
+  "task_gated_total": 302,
+  "verdict_counts": {
+    "accepted": 40,
+    "rejected": 74,
+    "aborted": 154,
+    "conflict": 14,
+    "host_fault": 12,
+    "stale": 8
+  },
+  "substantive_gate_judgements": 114,
+  "substantive_interception_rate": 0.6491,
+  "unique_tasks_with_substantive_gate": 64,
+  "first_try_accepted_tasks": 29,
+  "rejected_then_recovered_tasks": 9,
+  "rejected_never_accepted_tasks": 26,
+  "avg_rejections_before_recovery": 1.33,
+  "max_rejections_before_recovery": 3,
+  "top_rejection_reasons": [
+    {
+      "reason": "scenario fails on the candidate",
+      "count": 52
+    },
+    {
+      "reason": "candidate touches protected paths",
+      "count": 4
+    },
+    {
+      "reason": "candidate tests do not build",
+      "count": 3
+    },
+    {
+      "reason": "regression: check-features.sh fails on the candidate",
+      "count": 2
+    },
+    {
+      "reason": "the patch is larger than 1 MiB",
+      "count": 2
+    },
+    {
+      "reason": "the work changes nothing on main",
+      "count": 2
+    }
+  ],
+  "cryptographic_chain_artifacts": {
+    "coord_contracts": 94,
+    "coord_decisions": 55,
+    "coord_chain_bundles": 28,
+    "coord_splits": 3,
+    "mission_feature_attestations": 34
+  },
+  "identified_production_gaps": [
+    "paired_ab live task.gated count = 0/302 (only 5 legacy METRIC records; gate.toml currently wires 1 paired_ab stage)",
+    "coord_splits = 3 (verification runs mostly at task/PR landing, not per-step modular checkpoints)",
+    "Mission 7 (PA) check-pa.py performs string substring checks on .kt/.swift without compiling or running Android/iOS emulators"
+  ]
+}

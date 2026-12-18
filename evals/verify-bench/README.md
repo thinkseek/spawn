@@ -1,37 +1,38 @@
 # Spawn Verify Benchmark Suite (`evals/verify-bench`)
 
-Controlled multi-arm benchmark measuring the causal impact of Spawn's Verification Harness
-(`spawn-gate v0.3.0`, `scripts/check-code-health.py --enforce`, `clippy -D warnings`,
-interleaved `paired_ab` performance gates, `GateStageProgress`/`ProgressDelta` gradients,
-and modular chained link locks) across functional correctness, code quality/bloat, runtime
-performance, and cost.
+Controlled multi-arm benchmark & Negative-Verify calibration suite measuring the causal impact of
+Spawn's Verification Harness (`spawn-gate v0.3.0`, `scripts/check-code-health.py --enforce`,
+`clippy -D warnings`, interleaved `paired_ab` performance gates, `GateStageProgress`/`ProgressDelta`
+gradients, and modular SHA-256-locked chained verification).
+
+- **Full Traceable Empirical Report**: [`REPORT.md`](./REPORT.md)
+- **Cryptographic Evidence Chain**: [`data/CHAIN-MANIFEST.json`](./data/CHAIN-MANIFEST.json)
+- **Offline Chain Verifier**: `python3 -I evals/verify-bench/verify_chain.py`
 
 ## Arms
 - `no_verify`: Single-pass generation with zero gate feedback.
 - `binary_end`: Sparse 0/1 pass/fail end-only smoke check (up to 3 rounds).
-- `spawn_cascaded`: Full `spawn-gate v0.3.0` cascaded DAG (`L1` LOC ceiling -> `L1.5`
-  `check-code-health.py` + `clippy` -> `L2` unit/invariant tests -> `L2.5` interleaved
+- `spawn_cascaded`: Full `spawn-gate v0.3.0` cascaded DAG (`L1` LOC ceiling → `L1.5`
+  `check-code-health.py` + `clippy` → `L2` unit/invariant tests → `L2.5` interleaved
   `paired_ab`) with structured `stage_progress` + `progress_delta` gradient feedback.
-- `chained_modular` (multi-step tasks): Sequential link-by-link `spawn-gate` verification
-  with per-link local retry and immutable SHA-256 upstream module locks.
+- `chained_modular`: Sequential link-by-link `spawn-gate` verification with per-link local
+  retry and immutable SHA-256 upstream module locks.
 
-## Tasks (5)
-1. `rust_adt_ledger`: Rust state machine, internally tagged serde ADTs, lease/idempotency invariants.
-2. `rust_perf_fold`: Rust hot-path event folding optimization (`paired_ab` benchmarked).
-3. `py_perf_scanner`: Python Rust-source lexer & ADT auditor optimization (`paired_ab` benchmarked).
-4. `chain_rust_merkle`: 3-link chained Rust cryptographic verification pipeline (`codec -> merkle -> chain`).
-5. `chain_py_ab_engine`: 3-link chained Python A/B statistics & Amdahl rollup engine (`parser -> stats -> rollup`).
-
-Every arm is evaluated post-hoc by the exact same **unseen holdout test suite**, real
-`check-code-health.py --enforce`, `cargo clippy`, LOC counter, and serialized `spawn-gate`
-interleaved `paired_ab` runner.
+## Suites
+1. **Tier-1 (`tasks.py` + `runner.py`)**: 5 tasks (`rust_adt_ledger`, `rust_perf_fold`,
+   `py_perf_scanner`, `chain_rust_merkle`, `chain_py_ab_engine`) with unseen holdouts.
+2. **Tier-2 (`gateway_bench.py`)**: High-complexity 5-stage Universal API Gateway (~750–1,000 LOC)
+   plus **12 pre-fabricated adversarial mutants** for Negative-Verify calibration (`0%` FAR, `100%` Precision).
 
 ## Usage
 ```bash
-python3 evals/verify-bench/runner.py \
-  --work-root /data01/tmp/spawn-verify-bench \
-  --spawn-gate /data01/tmp/spawn-gate-v0.3.0 \
-  --workers 8 \
-  --repeats 2 \
-  --models model_api/seed-serving-dev-test-20261128
+# Verify chained evidence artifacts offline (<50 ms)
+python3 -I evals/verify-bench/verify_chain.py
+
+# Run 12-mutant Negative Verify calibration (~50 s, zero LLM cost)
+python3 -u evals/verify-bench/gateway_bench.py --mode negative_verify --work-root /tmp/verify-calib
+
+# Run Tier-1 or Tier-2 live multi-arm LLM experiments
+python3 -u evals/verify-bench/runner.py --work-root /data01/tmp/spawn-verify-bench --workers 8 --repeats 2 --models <model>
+python3 -u evals/verify-bench/gateway_bench.py --mode live_gen --work-root /data01/tmp/spawn-gw-bench --workers 6 --repeats 3 --models <model>
 ```
