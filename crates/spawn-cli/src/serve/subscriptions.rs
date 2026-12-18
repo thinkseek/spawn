@@ -499,7 +499,10 @@ fn add_node_local_pools(
         } else {
             Some("node offline".to_string())
         };
-        if let Some(engines) = node.spec["engine_models"].as_object() {
+        let Some(spec) = node.spec.as_ref() else {
+            continue;
+        };
+        if let Some(engines) = spec["engine_models"].as_object() {
             for (engine, models) in engines {
                 for model in models
                     .as_array()
@@ -523,9 +526,7 @@ fn add_node_local_pools(
                 continue;
             }
             let cap_key = format!("agent_{}", preset.engine_label);
-            let slots = node.spec["capacities_total"][&cap_key]
-                .as_u64()
-                .unwrap_or(0);
+            let slots = spec["capacities_total"][&cap_key].as_u64().unwrap_or(0);
             if slots == 0 {
                 continue;
             }

@@ -282,8 +282,10 @@ fn fleet_keep_digest_and_node_local_pools_project_without_secrets_or_standby() {
     let digest = sample_fleet_digest(now);
     let make_node = |name: &str, drained: bool, last_beat_ms: i64, spec: Value| {
         serde_json::from_value::<NodeV1>(json!({
-            "name": name, "status": "active", "drained": drained, "degraded": false,
-            "last_beat_ms": last_beat_ms, "spec": spec,
+            "name": name, "node_id": format!("id-{name}"), "cell_id": "c0",
+            "status": "active", "drained": drained, "degraded": false,
+            "lost_recorded": false, "host_fault_strikes": 0, "beat_seq": 1,
+            "warm_bases": [], "last_beat_ms": last_beat_ms, "spec": spec,
         }))
         .expect("node")
     };
