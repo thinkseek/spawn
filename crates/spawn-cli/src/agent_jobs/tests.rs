@@ -176,8 +176,10 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
         let env = OrderedMap(vec![("quota_retry_after_s".into(), raw.into())]);
         assert_eq!(quota_retry_after_s(&sample_meta(JOB, Some(env))), expected);
     }
+}
 
-    // Cross-node and cross-engine Project Resident continuity never drops history.
+#[test]
+fn resident_continuity_cross_node_and_cross_engine() {
     use super::resident_continuity::{
         PortableReason, ResidentContinuity, format_continuity_note, resolve_continuity,
     };

@@ -15,17 +15,21 @@ pub(crate) struct ResidentResumePlan {
     pub(crate) continuity: Option<ResidentContinuity>,
 }
 
+pub(crate) struct ResidentLookup<'a> {
+    pub(crate) task: i64,
+    pub(crate) mission: i64,
+    pub(crate) agent: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) repo: &'a str,
+    pub(crate) labels: &'a [String],
+}
+
 pub(crate) fn resident_resume_plan(
     store: &PostgresStore,
-    task: i64,
-    mission: i64,
-    agent: &str,
-    resident_session_id: &str,
-    repo: &str,
+    lookup: &ResidentLookup<'_>,
     remote: &Remote,
-    labels: &[String],
 ) -> Result<ResidentResumePlan, StoreError> {
-    if !agent.starts_with("agent_resident_") {
+    if !lookup.agent.starts_with("agent_resident_") {
         return Ok(ResidentResumePlan {
             native_resume: None,
             continuity: None,
@@ -34,17 +38,23 @@ pub(crate) fn resident_resume_plan(
     let nodes = store.native_resume_nodes(
         DEFAULT_CELL,
         &spawn_core::node_proto::agent::engine_pool(&remote.engine),
-        labels,
+        lookup.labels,
         NATIVE_RESUME_CLAUDE,
         NATIVE_RESUME_VERSION,
     )?;
-    let previous = store.resident_native_job(task, agent)?;
-    let native_resume =
-        native_resume_input(mission, agent, repo, remote, &nodes, previous.as_ref());
+    let previous = store.resident_native_job(lookup.task, lookup.agent)?;
+    let native_resume = native_resume_input(
+        lookup.mission,
+        lookup.agent,
+        lookup.repo,
+        remote,
+        &nodes,
+        previous.as_ref(),
+    );
     let continuity = resolve_continuity(
-        mission,
-        agent,
-        resident_session_id,
+        lookup.mission,
+        lookup.agent,
+        lookup.session_id,
         remote,
         &nodes,
         native_resume.as_ref(),
