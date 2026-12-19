@@ -113,14 +113,20 @@ impl UpstreamPolicy {
                     return Self::LocalOnly {};
                 }
             };
-            if let Some((owner, repo)) = origin.and_then(|u| parse_graft_repo_slug(u).ok())
-                && matches!(cfg.mode_for(&owner, &repo), GraftRepoMode::Primary {})
+            if let Some(raw_origin) = origin
+                && let Ok((owner, repo)) = parse_graft_repo_slug(raw_origin)
             {
-                return Self::GraftPrimary {
-                    graft_url: cfg.url,
-                    repo_slug: format!("{owner}/{repo}"),
-                    branch: "main".into(),
-                };
+                let mode = cfg.mode_for(&owner, &repo);
+                let direct_graft_origin = origin_points_to_graft(raw_origin, &cfg.url);
+                if matches!(mode, GraftRepoMode::Primary {})
+                    || (direct_graft_origin && !matches!(mode, GraftRepoMode::Off {}))
+                {
+                    return Self::GraftPrimary {
+                        graft_url: cfg.url,
+                        repo_slug: format!("{owner}/{repo}"),
+                        branch: "main".into(),
+                    };
+                }
             }
         }
         let Some(url) = origin.map(str::trim).filter(|u| !u.is_empty()) else {
@@ -140,6 +146,15 @@ impl UpstreamPolicy {
             write_mode,
         }
     }
+}
+
+fn origin_points_to_graft(origin: &str, graft_url: &str) -> bool {
+    let base = graft_url.trim().trim_end_matches('/');
+    !base.is_empty()
+        && origin
+            .trim()
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(super) fn parse_github_slug(url: &str) -> Option<String> {
@@ -644,7 +659,16 @@ pub(super) fn push_attest_and_land_graft(
     git_in_with_bearer(
         &mpath,
         &[
-            "push", "-o", &opt_title, "-o", &opt_cid, "--", &git_url, &spec,
+            "push",
+            "-o",
+            &opt_title,
+            "-o",
+            &opt_cid,
+            "-o",
+            "agent=spawn-integrate",
+            "--",
+            &git_url,
+            &spec,
         ],
         token,
     )?;
