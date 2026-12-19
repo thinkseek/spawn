@@ -498,6 +498,7 @@ fn local_node_snapshot() -> NodeResourceSnapshot {
         supported_engines: ["claude", "agy", "codex", "gemini"]
             .map(str::to_string)
             .to_vec(),
+        engine_models: BTreeMap::new(),
         labels: vec!["local".into()],
         capacity_slots: 1,
         free_slots: 1,
@@ -551,6 +552,7 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
                 .collect()
         })
         .unwrap_or_default();
+    let engine_models = parse_engine_models(spec);
     NodeResourceSnapshot {
         node_id: node.node_id.clone().unwrap_or_else(|| node.name.clone()),
         node_name: node.name.clone(),
@@ -561,6 +563,7 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
             NodeIsolation::Unisolated {}
         },
         supported_engines,
+        engine_models,
         labels,
         capacity_slots: 0,
         free_slots: 0,
@@ -577,6 +580,64 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
             WarmBaseState::Warm {}
         },
     }
+}
+
+fn parse_engine_models(spec: Option<&Value>) -> BTreeMap<String, Vec<String>> {
+    spec.and_then(|s| s.get("engine_models"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(engine, val)| {
+                    let arr = val.as_array()?;
+                    if arr.is_empty() {
+                        return None;
+                    }
+                    let mut list: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if list.is_empty() {
+                        list.push(String::new());
+                    }
+                    Some((engine.clone(), list))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Filter a grading catalog to presets runnable on at least one ready compute node.
+/// When no remote `nodes` are registered (local/single-host mode), returns `catalog` unchanged.
+pub(crate) fn filter_catalog_by_live_nodes(
+    catalog: Vec<GradedPreset>,
+    nodes: &[NodeV1],
+    now_ms: i64,
+) -> Vec<GradedPreset> {
+    if nodes.is_empty() {
+        return catalog;
+    }
+    let ready: Vec<NodeResourceSnapshot> = nodes
+        .iter()
+        .map(|n| snapshot_from_v1(n, now_ms))
+        .filter(|snap| matches!(snap.health, NodeHealthState::Ready {}))
+        .collect();
+    catalog
+        .into_iter()
+        .filter(|preset| {
+            let engine = preset.driver_id().driver;
+            ready.iter().any(|snap| {
+                let (cap, _) = node_engine_slots(nodes, &snap.node_name, engine);
+                cap > 0
+                    && snap.supported_engines.iter().any(|e| e == engine)
+                    && snap.engine_models.get(engine).is_none_or(|allowed| {
+                        allowed.is_empty()
+                            || preset.model_label.is_empty()
+                            || allowed.iter().any(|m| m == &preset.model_label)
+                    })
+            })
+        })
+        .collect()
 }
 
 fn node_engine_slots(nodes: &[NodeV1], node_name: &str, engine: &str) -> (u64, u64) {
@@ -856,3 +917,7 @@ fn format_replay_text(report: &ReplayEvaluationReport) -> String {
         format_usd(cf.estimated_switched_opportunity_micro_usd),
     )
 }
+
+#[cfg(test)]
+#[path = "resource_routing_tests.rs"]
+mod engine_model_routing_tests;

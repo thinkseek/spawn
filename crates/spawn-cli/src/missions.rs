@@ -896,10 +896,14 @@ fn route_unflagged_with_reprobe(
     unrouted_as: &str,
     reprobe_interval_ms: i64,
 ) -> Result<CatalogRoute, String> {
-    let catalog = store.grading_catalog().se()?;
-    if catalog.is_empty() {
+    let now_ms = crate::grading::now_ms();
+    let raw_catalog = store.grading_catalog().se()?;
+    if raw_catalog.is_empty() {
         return Ok(CatalogRoute::Unrouted { fallback: None });
     }
+    let nodes = store.nodes_v1().unwrap_or_default();
+    let catalog =
+        crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms);
     let classified = classify_difficulty(text);
     let Some(target) =
         spawn_core::grading::resolve_routing_difficulty(&catalog, classified.difficulty)
@@ -924,15 +928,9 @@ fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
-    route_with_reprobe(
-        target,
-        &catalog,
-        &activity,
-        crate::grading::now_ms(),
-        reprobe_interval_ms,
-    )
-    .map(|decision| CatalogRoute::Routed(decision, classified))
-    .map_err(|e| format!("agent grading: {e}"))
+    route_with_reprobe(target, &catalog, &activity, now_ms, reprobe_interval_ms)
+        .map(|decision| CatalogRoute::Routed(decision, classified))
+        .map_err(|e| format!("agent grading: {e}"))
 }
 
 pub(crate) fn route_notes(
