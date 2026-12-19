@@ -99,8 +99,8 @@ fn resolve_repo_slug_handles_https_http_ssh_and_rejects_local_or_traversal() {
         ("nwverse".to_string(), "persona".to_string())
     );
     assert_eq!(
-        parse_graft_repo_slug("git@github.com:nwverse/graft.git").unwrap(),
-        ("nwverse".to_string(), "graft".to_string())
+        parse_graft_repo_slug("git@github.com:thinkseek/graft.git").unwrap(),
+        ("thinkseek".to_string(), "graft".to_string())
     );
     assert!(parse_graft_repo_slug("/tmp/local-bare").is_err());
     assert!(parse_graft_repo_slug("https://github.com/../evil").is_err());

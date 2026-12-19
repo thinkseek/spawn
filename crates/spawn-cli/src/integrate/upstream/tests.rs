@@ -370,7 +370,8 @@ fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
             "default_mode": "mirror",
             "repos": {
                 "nwverse/*": "primary",
-                "nwverse/persona": "off"
+                "nwverse/persona": "off",
+                "thinkseek/graft": "primary"
             }
         }),
     );
@@ -390,14 +391,14 @@ fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
     ));
     assert_eq!(
         UpstreamPolicy::detect_with_graft(
-            Some("https://github.com/nwverse/graft.git"),
+            Some("https://github.com/thinkseek/graft.git"),
             None,
             None,
             Some(&prec_cfg)
         ),
         UpstreamPolicy::GraftPrimary {
             graft_url: "http://[::1]:8420".to_string(),
-            repo_slug: "nwverse/graft".to_string(),
+            repo_slug: "thinkseek/graft".to_string(),
             branch: "main".to_string(),
         }
     );
@@ -407,19 +408,19 @@ fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
         &root.0.join("https.json"),
         &json!({
             "url": "https://graft.nwverse.internal/",
-            "repos": {"nwverse/graft": "primary"}
+            "repos": {"thinkseek/graft": "primary"}
         }),
     );
     assert_eq!(
         UpstreamPolicy::detect_with_graft(
-            Some("https://github.com/nwverse/graft.git"),
+            Some("https://github.com/thinkseek/graft.git"),
             None,
             None,
             Some(&https_cfg)
         ),
         UpstreamPolicy::GraftPrimary {
             graft_url: "https://graft.nwverse.internal".to_string(),
-            repo_slug: "nwverse/graft".to_string(),
+            repo_slug: "thinkseek/graft".to_string(),
             branch: "main".to_string(),
         }
     );
@@ -611,7 +612,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let (addr, raw_tok, _guard) = spawn_initialized_graftd(graftd_bin, &root.0);
 
     let create_body = json!({
-        "owner": "nwverse",
+        "owner": "thinkseek",
         "name": "graft-primary-e2e",
         "default_branch": "main",
         "mode": "primary",
@@ -622,7 +623,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     assert!(resp.contains("201"), "create repo failed: {resp}");
 
     let graft_url = format!("http://{addr}");
-    let git_url = format!("{graft_url}/nwverse/graft-primary-e2e.git");
+    let git_url = format!("{graft_url}/thinkseek/graft-primary-e2e.git");
     let work = root.0.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let ws = work.to_string_lossy().to_string();
@@ -638,7 +639,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     if super::super::remote::loopback_get_json(
         &graft_url,
         GRAFT_CONFIG_ENV,
-        "/api/v1/repos/nwverse/graft-primary-e2e/policy",
+        "/api/v1/repos/thinkseek/graft-primary-e2e/policy",
         Some(&raw_tok),
     )
     .is_err()
@@ -648,7 +649,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
 
     let landed_oid = push_attest_and_land_graft(
         &mirror,
-        (&graft_url, "nwverse/graft-primary-e2e", "main"),
+        (&graft_url, "thinkseek/graft-primary-e2e", "main"),
         (77, "feat: graft primary", &cand),
         Some(&raw_tok),
     )

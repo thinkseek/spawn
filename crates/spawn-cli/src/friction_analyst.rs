@@ -13,22 +13,43 @@ use spawn_postgres::PostgresStore;
 
 use crate::{Flags, env_value, open_store};
 
-pub(crate) const USAGE: &str = "usage: spawn friction analyze [--window-hours N] [--repo owner/name] [--apply] [--wake-supervisor] [--json]
-      (one deterministic pass of the friction analyst over the system friction
-       book: the buckets that crossed the threshold open one issue each, a
-       recurring bucket comments on its open issue, a resolved bucket closes
-       it, and the threshold, fingerprint dedupe and cooldown guardrails keep
-       it from spamming. Without --apply it prints the plan and changes
-       nothing. --repo, or SPAWN_GITHUB_REPO, names the repository;
-       --wake-supervisor (with --apply) sends one submit to session_supervisor
-       only when an issue was opened or updated)";
+pub(crate) const USAGE: &str =
+    "usage: spawn friction analyze [--window-hours N] [--sink spawn|github] [--scope <label>] \
+     [--repo owner/name] [--apply] [--wake-supervisor] [--json]
+      (deterministic friction pass: threshold-crossing buckets open one item, recurring ones
+      comment, resolved ones close; fingerprint dedupe and cooldown guardrails prevent spam.
+      Without --apply it prints the plan only. The default sink is native Spawn missions for the
+      scope (--scope, else --repo, else \"spawn\"; origin friction-analyst; no gh calls).
+      --sink github, or --repo owner/name / SPAWN_GITHUB_REPO, uses GitHub Issues.
+      --wake-supervisor (with --apply) submits one input to session_supervisor on open/update)";
 
 const LABEL: &str = "friction-analyst";
 const SUPERVISOR_AGENT: &str = "agent_supervisor";
 const SUPERVISOR_SESSION: &str = "session_supervisor";
 const PRINCIPAL: &str = "spawn-friction-analyst";
 const MAX_WINDOW_HOURS: u64 = 24 * 400;
-const ISSUE_LIMIT: usize = 200;
+const ISSUE_LIMIT: i64 = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrictionSink {
+    SpawnMission { scope: String },
+    GitHubIssue { repo: String },
+}
+
+impl FrictionSink {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::SpawnMission { .. } => "spawn",
+            Self::GitHubIssue { .. } => "github",
+        }
+    }
+    fn label(&self) -> &str {
+        match self {
+            Self::SpawnMission { scope } => scope,
+            Self::GitHubIssue { repo } => repo,
+        }
+    }
+}
 
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     match rest.split_first() {
@@ -63,7 +84,7 @@ fn analyze(rest: &[String]) -> Result<i32, String> {
     let flags = Flags::parse_with_switches(rest, &["apply", "wake-supervisor", "json"])?;
     if let Some(other) = flags
         .names()
-        .find(|n| !["window-hours", "repo"].contains(n))
+        .find(|n| !["window-hours", "repo", "sink", "scope"].contains(n))
     {
         return Err(format!("unknown flag --{other}\n{USAGE}"));
     }
@@ -78,25 +99,33 @@ fn analyze(rest: &[String]) -> Result<i32, String> {
         },
         None => FrictionAnalystConfig::default(),
     };
-    let repo = resolve_repo(flags.get("repo"))?;
+    let sink = resolve_sink(
+        flags.get("sink").as_deref(),
+        flags.get("scope").as_deref(),
+        flags.get("repo").as_deref(),
+        env_value("SPAWN_GITHUB_REPO").as_deref(),
+    )?;
     let store = open_store()?;
     let now_ms = crate::grading::now_ms();
     let summary = friction_summary(&store, now_ms, config.window_hours)?;
-    let existing = gh_issue_list(&repo)?;
     let now_epoch_secs = now_ms.div_euclid(1000);
-    let actions = plan_friction_actions(&summary, &repo, &existing, now_epoch_secs, &config);
-    let applied = apply
-        .then(|| apply_actions(&repo, &actions, run_gh))
-        .transpose()?;
+    let existing = tracked_issues(&store, &sink)?;
+    let actions = plan_friction_actions(&summary, sink.label(), &existing, now_epoch_secs, &config);
+    let applied = if apply {
+        Some(apply_sink_actions(&store, &sink, &actions, now_epoch_secs)?)
+    } else {
+        None
+    };
     let notified = match (&applied, wake) {
         (Some(a), true) if a.opened + a.updated > 0 => {
-            wake_supervisor(&repo, a, now_epoch_secs)?;
+            wake_supervisor(&sink, a, now_epoch_secs)?;
             true
         }
         _ => false,
     };
     let ctx = ReportCtx {
-        repo: &repo,
+        sink: sink.kind(),
+        repo: sink.label(),
         config: &config,
         summary: &summary,
         actions: &actions,
@@ -115,18 +144,70 @@ fn analyze(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn resolve_repo(flag: Option<String>) -> Result<String, String> {
-    let repo = flag
-        .or_else(|| env_value("SPAWN_GITHUB_REPO"))
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| format!("--repo owner/name (or SPAWN_GITHUB_REPO) is required\n{USAGE}"))?;
-    if !is_repo_slug(&repo) {
-        return Err(format!(
-            "--repo {repo:?} is not an owner/name repository\n{USAGE}"
-        ));
+fn is_valid_scope(scope: &str) -> bool {
+    let s = scope.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+        && s.split('/').all(|seg| !seg.is_empty())
+}
+
+fn resolve_sink(
+    sink_flag: Option<&str>,
+    scope_flag: Option<&str>,
+    repo_flag: Option<&str>,
+    env_repo: Option<&str>,
+) -> Result<FrictionSink, String> {
+    fn trim(o: Option<&str>) -> Option<&str> {
+        o.map(str::trim).filter(|s| !s.is_empty())
     }
-    Ok(repo)
+    let (sink, scope, flag_repo, env_repo) = (
+        trim(sink_flag),
+        trim(scope_flag),
+        trim(repo_flag),
+        trim(env_repo),
+    );
+    let repo = flag_repo.or(env_repo);
+    match sink {
+        Some("spawn") | None if sink.is_some() || repo.is_none() => {
+            let s = scope.or(flag_repo).unwrap_or("spawn");
+            if !is_valid_scope(s) {
+                return Err(format!(
+                    "--scope {s:?} must be a non-empty ASCII slug/word\n{USAGE}"
+                ));
+            }
+            Ok(FrictionSink::SpawnMission { scope: s.into() })
+        }
+        Some("github") | None => {
+            let r = repo.ok_or_else(|| {
+                format!("--sink github requires --repo owner/name (or SPAWN_GITHUB_REPO)\n{USAGE}")
+            })?;
+            if !is_repo_slug(r) {
+                return Err(format!(
+                    "--repo {r:?} is not an owner/name repository\n{USAGE}"
+                ));
+            }
+            Ok(FrictionSink::GitHubIssue { repo: r.into() })
+        }
+        Some(other) => Err(format!(
+            "--sink must be spawn or github, not {other:?}\n{USAGE}"
+        )),
+    }
+}
+
+fn tracked_issues(
+    store: &PostgresStore,
+    sink: &FrictionSink,
+) -> Result<Vec<TrackedFrictionIssue>, String> {
+    match sink {
+        FrictionSink::GitHubIssue { repo } => gh_issue_list(repo),
+        FrictionSink::SpawnMission { .. } => parse_spawn_mission_board(
+            &store
+                .mission_board(ISSUE_LIMIT)
+                .map_err(|e| e.to_string())?,
+        ),
+    }
 }
 
 fn friction_summary(
@@ -212,6 +293,54 @@ fn parse_gh_issue_fields(row: &Value, fingerprint: String) -> Result<TrackedFric
     Ok(TrackedFrictionIssue {
         number,
         title,
+        fingerprint,
+        state,
+        updated_at_epoch_secs,
+    })
+}
+
+fn parse_spawn_mission_board(board: &Value) -> Result<Vec<TrackedFrictionIssue>, String> {
+    let rows = board
+        .get("missions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "mission board: missing missions array".to_string())?;
+    rows.iter()
+        .filter(|r| r.get("origin").and_then(Value::as_str) == Some(LABEL))
+        .filter_map(|r| {
+            let text = r.get("text").and_then(Value::as_str).unwrap_or_default();
+            let fp = extract_friction_fingerprint(text)?;
+            Some(parse_spawn_mission_row(r, text, fp))
+        })
+        .collect()
+}
+
+fn parse_spawn_mission_row(
+    row: &Value,
+    text: &str,
+    fingerprint: String,
+) -> Result<TrackedFrictionIssue, String> {
+    let number = row
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "mission board: a friction mission has no numeric id".to_string())?;
+    let state = match row.get("state").and_then(Value::as_str) {
+        Some("open" | "active") => IssueLifecycle::Open {},
+        Some("done" | "dropped") => IssueLifecycle::Closed {},
+        other => {
+            return Err(format!(
+                "mission board: mission {number} has state {other:?}"
+            ));
+        }
+    };
+    let updated_at_epoch_secs = row
+        .get("updated_at_ms")
+        .and_then(Value::as_i64)
+        .or_else(|| row.get("created_at_ms").and_then(Value::as_i64))
+        .map(|ms| ms.div_euclid(1000))
+        .ok_or_else(|| format!("mission board: mission {number} has no timestamp"))?;
+    Ok(TrackedFrictionIssue {
+        number,
+        title: text.lines().next().unwrap_or_default().to_string(),
         fingerprint,
         state,
         updated_at_epoch_secs,
@@ -344,6 +473,88 @@ where
     Ok(applied)
 }
 
+fn apply_spawn_actions<F>(actions: &[FrictionAnalystAction], mut run: F) -> Result<Applied, String>
+where
+    F: FnMut(&FrictionAnalystAction) -> Result<(), String>,
+{
+    let mut applied = Applied::default();
+    for a in actions {
+        if a.mutates() {
+            run(a)?;
+        }
+        match a {
+            FrictionAnalystAction::CreateIssue { .. } => applied.opened += 1,
+            FrictionAnalystAction::CommentIssue { .. } => applied.updated += 1,
+            FrictionAnalystAction::CloseResolved { .. } => applied.closed += 1,
+            FrictionAnalystAction::Skip { .. } => {}
+        }
+    }
+    Ok(applied)
+}
+
+fn spawn_recurrence_text(number: u64, bucket: &str, body: &str) -> String {
+    format!("[friction-analyst] recurrence on mission #{number} ({bucket}): {body}")
+}
+
+fn spawn_comment_key(number: u64, now_epoch_secs: i64) -> String {
+    format!("friction-comment-{number}-{now_epoch_secs}")
+}
+
+fn apply_sink_actions(
+    store: &PostgresStore,
+    sink: &FrictionSink,
+    actions: &[FrictionAnalystAction],
+    now_epoch_secs: i64,
+) -> Result<Applied, String> {
+    let FrictionSink::SpawnMission { .. } = sink else {
+        return apply_actions(sink.label(), actions, run_gh);
+    };
+    let spawn = current_spawn_exe();
+    apply_spawn_actions(actions, |action| match action {
+        FrictionAnalystAction::CreateIssue { title, body, .. } => store
+            .mission_add(&format!("{title}\n\n{body}"), &json!([]), LABEL)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        FrictionAnalystAction::CommentIssue {
+            number,
+            bucket,
+            body,
+            ..
+        } => run_submit_argv(&supervisor_argv(
+            &spawn,
+            &spawn_recurrence_text(*number, bucket.as_str(), body),
+            &spawn_comment_key(*number, now_epoch_secs),
+        )),
+        FrictionAnalystAction::CloseResolved {
+            number, comment, ..
+        } => {
+            let id = i64::try_from(*number)
+                .map_err(|_| format!("mission id {number} does not fit i64"))?;
+            store
+                .mission_close(id, "done", comment)
+                .map_err(|e| e.to_string())
+        }
+        FrictionAnalystAction::Skip { .. } => Ok(()),
+    })
+}
+
+fn current_spawn_exe() -> String {
+    std::env::current_exe().map_or_else(|_| "spawn".into(), |e| e.display().to_string())
+}
+
+fn run_submit_argv(argv: &[String]) -> Result<(), String> {
+    let out = ProcessCommand::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| format!("could not run spawn submit: {e}"))?;
+    out.status.success().then_some(()).ok_or_else(|| {
+        format!(
+            "spawn submit failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+    })
+}
+
 fn run_gh(argv: &[String]) -> Result<(), String> {
     let out = gh_command()
         .args(argv)
@@ -387,6 +598,27 @@ fn keep_github_token(env: impl Fn(&str) -> Option<String>, paths: &[PathBuf]) ->
     })
 }
 
+fn supervisor_argv(spawn: &str, text: &str, key: &str) -> Vec<String> {
+    let action = json!({"type": "input", "text": text}).to_string();
+    [
+        spawn,
+        "submit",
+        "--agent",
+        SUPERVISOR_AGENT,
+        "--session",
+        SUPERVISOR_SESSION,
+        "--principal",
+        PRINCIPAL,
+        "--key",
+        key,
+        "--action",
+        &action,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 fn wake_argv(
     spawn: &str,
     repo: &str,
@@ -400,48 +632,51 @@ fn wake_argv(
         "[friction-analyst] {} issue(s) opened and {} updated for {repo}; see `gh issue list --repo {repo} --label {LABEL} --state open`.",
         applied.opened, applied.updated
     );
-    let action = json!({"type": "input", "text": text}).to_string();
-    Some(
-        [
-            spawn,
-            "submit",
-            "--agent",
-            SUPERVISOR_AGENT,
-            "--session",
-            SUPERVISOR_SESSION,
-            "--principal",
-            PRINCIPAL,
-            "--key",
-            &format!("friction-analyst-{now_epoch_secs}"),
-            "--action",
-            &action,
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-    )
-}
-
-fn wake_supervisor(repo: &str, applied: &Applied, now_epoch_secs: i64) -> Result<(), String> {
-    let spawn =
-        std::env::current_exe().map_or_else(|_| "spawn".to_string(), |e| e.display().to_string());
-    let Some(argv) = wake_argv(&spawn, repo, applied, now_epoch_secs) else {
-        return Ok(());
-    };
-    let out = ProcessCommand::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .map_err(|e| format!("could not run spawn submit: {e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "spawn submit failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+    Some(supervisor_argv(
+        spawn,
+        &text,
+        &format!("friction-analyst-{now_epoch_secs}"),
     ))
 }
 
+fn wake_argv_for_sink(
+    spawn: &str,
+    sink: &FrictionSink,
+    applied: &Applied,
+    now_epoch_secs: i64,
+) -> Option<Vec<String>> {
+    if applied.opened + applied.updated == 0 {
+        return None;
+    }
+    match sink {
+        FrictionSink::SpawnMission { scope } => {
+            let text = format!(
+                "[friction-analyst] {} mission(s) opened and {} updated for {scope}; see `spawn mission list`.",
+                applied.opened, applied.updated
+            );
+            Some(supervisor_argv(
+                spawn,
+                &text,
+                &format!("friction-analyst-{now_epoch_secs}"),
+            ))
+        }
+        FrictionSink::GitHubIssue { repo } => wake_argv(spawn, repo, applied, now_epoch_secs),
+    }
+}
+
+fn wake_supervisor(
+    sink: &FrictionSink,
+    applied: &Applied,
+    now_epoch_secs: i64,
+) -> Result<(), String> {
+    match wake_argv_for_sink(&current_spawn_exe(), sink, applied, now_epoch_secs) {
+        Some(argv) => run_submit_argv(&argv),
+        None => Ok(()),
+    }
+}
+
 struct ReportCtx<'a> {
+    sink: &'a str,
     repo: &'a str,
     config: &'a FrictionAnalystConfig,
     summary: &'a FrictionSummary,
@@ -453,6 +688,7 @@ struct ReportCtx<'a> {
 
 fn report_json(ctx: &ReportCtx<'_>) -> Value {
     json!({
+        "sink": ctx.sink,
         "repo": ctx.repo,
         "window_hours": ctx.config.window_hours,
         "cooldown_hours": ctx.config.cooldown_hours,
@@ -826,6 +1062,7 @@ mod tests {
             tax_milli: 250,
         }];
         let dry = ReportCtx {
+            sink: "github",
             repo: "me/repo",
             config: &config,
             summary: &sum,
@@ -870,5 +1107,204 @@ mod tests {
             ..dry
         };
         assert!(report_text(&empty).contains("(no bucket crossed the threshold)"));
+    }
+
+    #[test]
+    fn resolve_sink_and_board_contract() {
+        let sp = |s: &str| Ok(FrictionSink::SpawnMission { scope: s.into() });
+        let gh = |r: &str| Ok(FrictionSink::GitHubIssue { repo: r.into() });
+        for (a, want) in [
+            ((None, None, None, None), sp("spawn")),
+            ((None, Some("thinkseek/pa"), None, None), sp("thinkseek/pa")),
+            (
+                (Some("spawn"), None, Some("thinkseek/spawn"), None),
+                sp("thinkseek/spawn"),
+            ),
+            (
+                (Some("spawn"), Some("pa"), Some("thinkseek/spawn"), None),
+                sp("pa"),
+            ),
+            ((Some("spawn"), None, None, Some("owner/env")), sp("spawn")),
+            ((None, None, Some("owner/name"), None), gh("owner/name")),
+            ((None, None, None, Some("owner/env")), gh("owner/env")),
+            (
+                (Some("github"), None, Some("owner/name"), None),
+                gh("owner/name"),
+            ),
+        ] {
+            assert_eq!(resolve_sink(a.0, a.1, a.2, a.3), want);
+        }
+        for b in [
+            (Some("github"), None, None, None),
+            (Some("wat"), None, None, None),
+            (None, None, Some("not-a-slug"), None),
+            (Some("spawn"), Some("bad scope!"), None, None),
+        ] {
+            assert!(resolve_sink(b.0, b.1, b.2, b.3).is_err());
+        }
+        let board = json!({"missions": [
+            {"id": 101, "origin": LABEL, "state": "open", "text": "fault\n\n<!-- spawn-friction:spawn-friction:spawn:controller_host_fault -->\nbody", "updated_at_ms": 1_796_947_200_000i64},
+            {"id": 102, "origin": LABEL, "state": "done", "text": "cap\n\n<!-- spawn-friction:spawn-friction:spawn:lease_or_patch_cap -->", "updated_at_ms": 1_796_947_200_000i64},
+            {"id": 103, "origin": LABEL, "state": "active", "text": "jitter\n\n<!-- spawn-friction:spawn-friction:spawn:infra_retry_jitter -->", "created_at_ms": 1_796_947_200_000i64},
+            {"id": 104, "origin": LABEL, "state": "dropped", "text": "trip\n\n<!-- spawn-friction:spawn-friction:spawn:prompt_safety_trip -->", "updated_at_ms": 1_796_947_200_000i64},
+            {"id": 105, "origin": LABEL, "state": "open", "text": "no marker", "updated_at_ms": 1_796_947_200_000i64},
+            {"id": 106, "origin": "human", "state": "open", "text": "<!-- spawn-friction:spawn-friction:spawn:controller_host_fault -->", "updated_at_ms": 1_796_947_200_000i64}
+        ]});
+        let issues = parse_spawn_mission_board(&board).unwrap();
+        let got: Vec<_> = issues
+            .iter()
+            .map(|i| (i.number, i.state, i.updated_at_epoch_secs))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (101, IssueLifecycle::Open {}, 1_796_947_200),
+                (102, IssueLifecycle::Closed {}, 1_796_947_200),
+                (103, IssueLifecycle::Open {}, 1_796_947_200),
+                (104, IssueLifecycle::Closed {}, 1_796_947_200),
+            ]
+        );
+        assert_eq!(issues[0].title, "fault");
+        assert!(parse_spawn_mission_board(&json!({})).is_err());
+        assert!(parse_spawn_mission_board(&json!({"missions": [{"id": 1, "origin": LABEL, "state": "merging", "text": "<!-- spawn-friction:x -->", "updated_at_ms": 1}]})).is_err());
+    }
+
+    #[test]
+    fn spawn_sink_apply_wake_and_report_contract() {
+        let b = FrictionBucket::PromptSafetyTrip {};
+        let actions = vec![
+            FrictionAnalystAction::CreateIssue {
+                bucket: b,
+                fingerprint: "f1".into(),
+                title: "t".into(),
+                body: "b".into(),
+                incidents: 3,
+                wasted_secs: 700,
+                tax_milli: 200,
+            },
+            FrictionAnalystAction::CommentIssue {
+                number: 7,
+                bucket: b,
+                fingerprint: "f2".into(),
+                body: "recur".into(),
+                incidents: 3,
+                wasted_secs: 700,
+                tax_milli: 200,
+            },
+            FrictionAnalystAction::CloseResolved {
+                number: 8,
+                bucket: b,
+                fingerprint: "f3".into(),
+                comment: "done".into(),
+            },
+            FrictionAnalystAction::Skip {
+                bucket: b,
+                fingerprint: "f4".into(),
+                reason: FrictionSkipReason::BelowThreshold {},
+            },
+        ];
+        let mut log = Vec::new();
+        let ap = apply_spawn_actions(&actions, |a| {
+            log.push(match a {
+                FrictionAnalystAction::CreateIssue { title, body, .. } => {
+                    format!("cr:{title}:{body}")
+                }
+                FrictionAnalystAction::CommentIssue {
+                    number,
+                    bucket,
+                    body,
+                    ..
+                } => format!("cm:{number}:{}:{body}", bucket.as_str()),
+                FrictionAnalystAction::CloseResolved {
+                    number, comment, ..
+                } => format!("cl:{number}:{comment}"),
+                FrictionAnalystAction::Skip { .. } => unreachable!(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ap,
+            Applied {
+                opened: 1,
+                updated: 1,
+                closed: 1
+            }
+        );
+        assert_eq!(
+            log,
+            ["cr:t:b", "cm:7:prompt_safety_trip:recur", "cl:8:done"]
+        );
+        assert_eq!(
+            apply_spawn_actions(&actions, |_| Err("boom".into())),
+            Err("boom".into())
+        );
+        assert_eq!(
+            spawn_recurrence_text(7, "prompt_safety_trip", "recur"),
+            "[friction-analyst] recurrence on mission #7 (prompt_safety_trip): recur"
+        );
+        assert_eq!(
+            spawn_comment_key(7, 1_800_000_000),
+            "friction-comment-7-1800000000"
+        );
+    }
+
+    #[test]
+    fn spawn_sink_wake_and_report_contract() {
+        let sp = FrictionSink::SpawnMission {
+            scope: "thinkseek/pa".into(),
+        };
+        assert!(wake_argv_for_sink("spawn", &sp, &Applied::default(), 10).is_none());
+        let argv = wake_argv_for_sink(
+            "spawn",
+            &sp,
+            &Applied {
+                opened: 1,
+                updated: 2,
+                closed: 0,
+            },
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&argv[11]).unwrap()["text"],
+            "[friction-analyst] 1 mission(s) opened and 2 updated for thinkseek/pa; see `spawn mission list`."
+        );
+        let gh = FrictionSink::GitHubIssue {
+            repo: "me/repo".into(),
+        };
+        let gha = wake_argv_for_sink(
+            "spawn",
+            &gh,
+            &Applied {
+                opened: 1,
+                updated: 0,
+                closed: 0,
+            },
+            10,
+        )
+        .unwrap();
+        assert!(
+            serde_json::from_str::<Value>(&gha[11]).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("gh issue list --repo me/repo")
+        );
+
+        let (cfg, sum) = (FrictionAnalystConfig::default(), mk_summary(Vec::new(), 0));
+        let j = report_json(&ReportCtx {
+            sink: sp.kind(),
+            repo: sp.label(),
+            config: &cfg,
+            summary: &sum,
+            actions: &[],
+            applied: None,
+            notified: false,
+            apply: false,
+        });
+        assert_eq!(
+            (&j["sink"], &j["repo"]),
+            (&json!("spawn"), &json!("thinkseek/pa"))
+        );
     }
 }
