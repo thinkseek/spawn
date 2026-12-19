@@ -24,7 +24,9 @@ import { statusSince, statusWords } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
 import { currentToolText, shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
+import type { Mission, Resident } from "../../missions.ts";
 import type { NodeRow } from "../../nodes.ts";
+import { ProjectResidentsBand, type LiveResidentSummary } from "./ProjectResidentsBand.tsx";
 import {
   EmptyState,
   FOCUS_RING,
@@ -735,6 +737,10 @@ export interface SwarmOverviewProps {
   onSummonGuardian: (nodeName: string) => void;
   onSelectTerminal: (address: string) => void;
   onOpenAgent: (sessionId: string) => void;
+  residents?: readonly Resident[];
+  missions?: readonly Mission[];
+  liveResidents?: readonly LiveResidentSummary[];
+  onOpenMission?: (missionId: number) => void;
 }
 
 export function SwarmOverview(p: SwarmOverviewProps) {
@@ -1170,6 +1176,18 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
         )}
       </section>
+
+      {/* Tier 1.5 — Per-Mission Project Residents (Continuous Cross-Node Sessions) */}
+      <ProjectResidentsBand
+        locale={locale}
+        residents={p.residents}
+        missions={p.missions}
+        liveResidents={p.liveResidents}
+        nodes={p.nodes}
+        query={p.query}
+        onOpenAgent={p.onOpenAgent}
+        onOpenMission={p.onOpenMission}
+      />
 
       {/* Tier 2 — Active Agents (Deduplicated Task Workers, Residents & Supervisor) */}
       <section data-testid="swarm-active-list" data-swarm-density={density} aria-label={t("协作代理", "Active Agents")} className="space-y-2">

@@ -18,8 +18,9 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 ├── 1_Canonical_Domain_ADT (核心域词汇与封闭和类型 · 一词一义零同义词 · 100% 锚定 HEAD 源码)
 │   ├── Core_Vocabulary (严格一词一义 · 禁止混用近义词)
 │   │   ├── `Node`                 ──> 除控制面外注册接入的算力机 (`spawn-node` v1, DB-blind); 区分本机 OS 适配层 `host` (`spawn-host` / `TerminalHost` / `host_fault`)
-│   │   ├── `Guardian`             ──> 每节点唯一常驻守护代理 (`agent_guardian_<node>` / `session_guardian_<node>`, 标签 `spawn_role=node_guardian`), 待命零 token 消耗, 按需唤醒或直连
-│   │   ├── `Agent`                ──> 具持久身份、独立分支与工作区的执行主体 (`AgentId`); `Worker` 为领任务的执行者 (`Resident` 常驻或临时 worker), `Supervisor` 为全局唯一调度总管
+│   │   ├── `Guardian`             ──> 每节点唯一常驻守护代理 (`agent_guardian_<node>` / `session_guardian_<node>`, 标签 `spawn_role=node_guardian`), 负责节点级通用中台基础设施 (算力/磁盘/网络/本地订阅池), 待命零 token 消耗, 按需唤醒或直连
+│   │   ├── `ProjectResident`      ──> 每活跃 Mission 专属常驻代理 (`mission_residents`: `agent_resident_<name>` / `session_resident_<name>`), 拥有独立一脉相承的逻辑会话, 既支持同节点原生恢复 (`NativeSameNode`), 也支持跨任意算力节点/跨引擎完整恢复记忆与历史 (`PortableCrossNode`, `cap-mission-resident-runtime`)
+│   │   ├── `Agent`                ──> 具持久身份、独立分支与工作区的执行主体 (`AgentId`); `Worker` 为领任务的执行者 (`ProjectResident` 常驻或临时 worker), `Supervisor` 为全局唯一调度总管 (专注调度与异常升级, 不替代项目常驻执行)
 │   │   ├── `Session`              ──> 某 `Agent` 与引擎的一次持久对话 (`SessionId`), 对应 `spawn_events` 稠密序号 `session_seq`
 │   │   ├── `Mission`              ──> Owner 交付的目标单元 (`mission_missions`), 可绑定 Git `Source`、黑盒门禁 `--gate`、backlog 与 `--features` 映射
 │   │   ├── `Objective`            ──> Mission backlog 中的编号条目 (`<mission>/<objective>`), 带 `ObjectiveKind` 封闭类型
@@ -90,7 +91,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── Settings (`settings`)  ──> `#/settings` (默认 `#/settings/subscriptions` 只读 Keep 实时凭据与配额池 + `#/settings/policies` 访问角色/设备/项目策略) + `#/cost` (费用与预算账本) + `#/hardware` (节点 CPU/内存/磁盘/压力遥测) + `#/grading` (三级预设、系统摩擦账本与 episode 回放) + `#/scorecard` (自治评分卡)
 │   │   └── Presentation           ──> `#/show` (`?present` 全屏无壳大屏看板)
 │   ├── Agents_Two_Screen_Constitution (不可妥协 · 由 `App.tsx::isPureTerminal` 强约束)
-│   │   ├── Screen_1_Swarm_Overview──> `#/agents` **纯粹实时语义状态墙 (`AgentsConsoleView` + `SwarmOverview` + `AgentPresenceScene` + `agentPresence.ts`)**: **严禁**出现任何原始终端文本墙或黑色终端小窗 (`screen_preview` 仅作前端静默语义推断输入, 清洗 CLI/URL/ops 协议噪音, 隐藏原始内部 pane ID, 原始 PTY 终端严格独占 Screen 2); 顶部 Pulse Bar + 顶排 `节点守护` 浅色语义微场景卡片 (9 态封闭 ADT `AgentPresenceKind` 视觉场景 + 动作动词/目标芯片/产品化摘要、在线一键打开终端 / 未上岗一键唤醒 `guardian/ensure`) + 次排去重 `协作代理` (排除已展示的守护终端，零重复行，按 `attention > working > queued > idle > error` 排序); 自适应密度 (`<= 12` 语义卡片 / `> 12` 单行紧凑语义条, `SWARM_COMPACT_THRESHOLD = 12`, 支持 `自动/卡片/紧凑` 三档切换 `auto|cards|compact`); 其他会话与历史记录默认折叠隐藏
+│   │   ├── Screen_1_Swarm_Overview──> `#/agents` **纯粹实时语义状态墙 (`AgentsConsoleView` + `SwarmOverview` + `ProjectResidentsBand` + `AgentPresenceScene` + `agentPresence.ts`)**: **严禁**出现任何原始终端文本墙或黑色终端小窗 (`screen_preview` 仅作前端静默语义推断输入, 清洗 CLI/URL/ops 协议噪音, 隐藏原始内部 pane ID, 原始 PTY 终端严格独占 Screen 2); 顶部 Pulse Bar + 顶排 `节点守护` 浅色语义微场景卡片 (9 态封闭 ADT `AgentPresenceKind` 视觉场景 + 动作动词/目标芯片/产品化摘要、在线一键打开终端 / 未上岗一键唤醒 `guardian/ensure`) + 中排 `项目常驻代理` (`ProjectResidentsBand`, 展示每个活跃 Mission 绑定的专属常驻代理、连续 `session_id`、跨节点可恢复节点数与一键进入会话/项目) + 次排去重 `协作代理` (排除已展示的守护终端，零重复行，按 `attention > working > queued > idle > error` 排序); 自适应密度 (`<= 12` 语义卡片 / `> 12` 单行紧凑语义条, `SWARM_COMPACT_THRESHOLD = 12`, 支持 `自动/卡片/紧凑` 三档切换 `auto|cards|compact`); 其他会话与历史记录默认折叠隐藏
 │   │   └── Screen_2_Pure_Terminal ──> `#/agents?terminal=<node>/<local>` (及 `#/terminal/<addr>`) **100% 独立满屏 `xterm.js` PTY 终端 (`StandaloneTerminalView`)**: 仅保留极简单行顶栏 (`← 返回`、身份标识、在线状态徽章、重连); **严禁**与终端混排任何侧边栏、Swarm 轨、Activity 事件流、Composer 输入面板或 Inspector 抽屉
 │   └── Settings_Honest_Boundary   ──> `#/settings` 及其子入口 (`#/cost`, `#/hardware`, `#/grading`, `#/scorecard`, `#/settings/policies`, `#/settings/subscriptions`) 为费用/预算/访问鉴权/只读 Keep 订阅唯一归属; 订阅页严格只读实时真相, **严禁**假写入表单与裸 Keep ID 输入框
 │

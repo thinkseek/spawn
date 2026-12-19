@@ -1248,6 +1248,10 @@ function DashboardShellBody(p: {
                   fleet={swarmFleet}
                   onOpenAgent={selectFleetAgent}
                   initialAgents={peekGlobalAgents()}
+                  residents={missions.data?.residents}
+                  missions={missions.data?.missions}
+                  liveResidents={home.data?.always_on.residents}
+                  onOpenMission={selectMissionInProjects}
                 />
               ) : view === "missions" ? (
                 <MissionsView

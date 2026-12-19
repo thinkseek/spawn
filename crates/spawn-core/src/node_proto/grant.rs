@@ -148,6 +148,9 @@ pub struct AgentInputs {
     /// Model the engine is started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Named per-node subscription / execution profile (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<String>,
     /// Per-turn timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_timeout_s: Option<u64>,
@@ -249,6 +252,17 @@ pub fn is_engine(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
+/// `^[a-z0-9][a-z0-9_-]{0,63}$` for optional per-node `execution_profile`.
+pub fn is_execution_profile(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 impl AgentInputs {
     /// The checks the Go node makes (`ParseAgentGrantInputs`), and one it
     pub fn validate(&self) -> Result<(), Error> {
@@ -266,6 +280,11 @@ impl AgentInputs {
         }
         if !is_engine(&self.engine) {
             return Err(Error::Grant("agent engine"));
+        }
+        if let Some(profile) = self.execution_profile.as_deref()
+            && !is_execution_profile(profile)
+        {
+            return Err(Error::Grant("agent execution_profile"));
         }
         if let Some(terminal) = self.terminal.as_deref() {
             super::agent_events::validate_node_local_terminal(terminal)

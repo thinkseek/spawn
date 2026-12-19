@@ -3791,9 +3791,9 @@
         "crates/spawn-cli/src/serve/stream/tests.rs",
         "crates/spawn-cli/src/serve/transport.rs",
         "crates/spawn-cli/src/serve/transport/tests.rs",
+        "crates/spawn-postgres/tests/dashboard.rs",
         "web/index.html",
-        "web/src/agentRoster.ts",
-        "web/src/agentRuntime.ts",
+        "web/src/App.tsx",
         "web/src/agent-runtime/actions.ts",
         "web/src/agent-runtime/constants.ts",
         "web/src/agent-runtime/http.ts",
@@ -3801,70 +3801,71 @@
         "web/src/agent-runtime/types.ts",
         "web/src/agent-runtime/urls.ts",
         "web/src/agent-runtime/validators.ts",
-        "web/src/agentRuntimeApi.ts",
-        "web/src/globalAgents.ts",
-        "web/src/terminalGeometry.ts",
         "web/src/agentAttach.ts",
+        "web/src/agentRoster.ts",
+        "web/src/agentRuntime.ts",
+        "web/src/agentRuntimeApi.ts",
         "web/src/api.ts",
         "web/src/approvals.ts",
-        "web/src/sessionContext.ts",
+        "web/src/attentionTriage.ts",
+        "web/src/causalTrace.ts",
         "web/src/components/MasterDrawer.tsx",
-        "web/src/components/agents/agentPresence.ts",
-        "web/src/components/agents/AgentPresenceScene.tsx",
-        "web/src/components/agents/SwarmOverview.tsx",
+        "web/src/components/NewChatDialog.tsx",
+        "web/src/components/Sidebar.tsx",
+        "web/src/components/WorkspaceChrome.tsx",
         "web/src/components/agents/AgentObserveViewport.tsx",
-        "web/src/components/agents/terminalFit.ts",
+        "web/src/components/agents/AgentPresenceScene.tsx",
         "web/src/components/agents/AgentsConsoleView.tsx",
+        "web/src/components/agents/ProjectResidentsBand.tsx",
         "web/src/components/agents/QuickKeyBar.tsx",
         "web/src/components/agents/StandaloneTerminalView.tsx",
+        "web/src/components/agents/SwarmOverview.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
+        "web/src/components/agents/agentPresence.ts",
+        "web/src/components/agents/terminalFit.ts",
+        "web/src/components/agents/terminalPrimitives.tsx",
         "web/src/components/agents/xtermTheme.ts",
-        "web/src/composerErgonomics.ts",
+        "web/src/components/automation/AutomationView.tsx",
+        "web/src/components/causal/CausalChain.tsx",
         "web/src/components/fleet/AgentDetail.tsx",
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/MasterComposer.tsx",
         "web/src/components/hardware/HardwareView.tsx",
+        "web/src/components/hardware/HostPressureBanner.tsx",
         "web/src/components/hardware/TelemetryChart.tsx",
+        "web/src/components/home/AttentionTriage.tsx",
+        "web/src/components/home/TriagePanel.tsx",
+        "web/src/components/inbox/InboxView.tsx",
         "web/src/components/missions/MissionActions.tsx",
+        "web/src/components/settings/SettingsView.tsx",
+        "web/src/composerErgonomics.ts",
+        "web/src/globalAgents.ts",
         "web/src/hardware.ts",
         "web/src/homeApi.ts",
         "web/src/homeModel.ts",
+        "web/src/homeResource.ts",
+        "web/src/hostPressureMute.ts",
         "web/src/main.tsx",
         "web/src/nodes.ts",
         "web/src/outbox.ts",
+        "web/src/projectPolicy.ts",
         "web/src/pwa/icon.svg",
         "web/src/pwa/manifest.webmanifest",
         "web/src/pwa/sw.js",
-        "web/src/validated.ts",
-        "web/test/agentRuntime.test.ts",
-        "web/test/liveTopics.test.ts",
-        "web/test/validated.test.ts",
-        "web/src/components/inbox/InboxView.tsx",
-        "web/src/homeResource.ts",
-        "web/src/causalTrace.ts",
-        "web/src/triage.ts",
-        "web/src/components/causal/CausalChain.tsx",
-        "web/src/components/home/TriagePanel.tsx",
-        "web/test/triage.test.ts",
-        "web/src/attentionTriage.ts",
-        "web/src/components/home/AttentionTriage.tsx",
-        "web/src/hostPressureMute.ts",
-        "web/src/components/hardware/HostPressureBanner.tsx",
+        "web/src/sessionContext.ts",
+        "web/src/terminalGeometry.ts",
         "web/src/terminalInput.ts",
         "web/src/terminalLinks.ts",
-        "web/src/projectPolicy.ts",
-        "web/src/components/NewChatDialog.tsx",
-        "web/src/components/WorkspaceChrome.tsx",
-        "web/src/components/automation/AutomationView.tsx",
-        "web/src/components/settings/SettingsView.tsx",
-        "web/src/App.tsx",
-        "web/src/components/Sidebar.tsx",
+        "web/src/triage.ts",
+        "web/src/validated.ts",
+        "web/test/agentRuntime.test.ts",
         "web/test/attach.test.ts",
         "web/test/console.test.ts",
-        "web/test/terminalFit.test.ts",
+        "web/test/liveTopics.test.ts",
         "web/test/runtime.test.ts",
-        "crates/spawn-postgres/tests/dashboard.rs",
-        "web/src/components/agents/terminalPrimitives.tsx"
+        "web/test/terminalFit.test.ts",
+        "web/test/triage.test.ts",
+        "web/test/validated.test.ts"
       ],
       "relations": [
         {
@@ -5512,6 +5513,72 @@
       },
       "derives_from": [
         "intent-closed-contracts"
+      ]
+    },
+    {
+      "id": "cap-mission-resident-runtime",
+      "title": "Per-Mission Project Resident Runtime & Cross-Node Session Continuity",
+      "kind": "capability",
+      "parent": "domain-missions-fleet",
+      "summary": "Dedicated per-mission Project Resident agents (mission_residents) with continuous logical session_id binding on every remote grant, cross-node and cross-engine portable session continuity (ResidentContinuity: NativeSameNode vs PortableCrossNode vs Fresh), per-node subscription execution_profile dispatch, and first-class Project Residents visibility on #/agents.",
+      "files": [
+        "crates/spawn-core/src/node_proto/grant.rs",
+        "crates/spawn-cli/src/agent_jobs.rs",
+        "crates/spawn-cli/src/agent_jobs/native_resume.rs",
+        "crates/spawn-cli/src/agent_jobs/resident_continuity.rs",
+        "crates/spawn-cli/src/agent_jobs/recovery.rs",
+        "crates/spawn-cli/src/agent_jobs/tests.rs",
+        "web/src/components/agents/ProjectResidentsBand.tsx"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-transcript-archive"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
+        },
+        {
+          "kind": "relates_to",
+          "target": "cap-web-dashboard"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "crates/spawn-cli/src/agent_jobs/resident_continuity.rs",
+          "crates/spawn-cli/src/agent_jobs/tests.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p spawn-cli --bin spawn -- resident_continuity agent_jobs_flags"
+        },
+        "invariants": [
+          "leases_respected",
+          "no_build_time_code"
+        ]
+      },
+      "derives_from": [
+        "intent-durable-execution",
+        "intent-closed-contracts",
+        "intent-human-clarity"
       ]
     }
   ],

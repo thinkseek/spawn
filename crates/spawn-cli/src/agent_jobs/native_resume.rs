@@ -5,21 +5,31 @@ use spawn_core::node_proto::grant::{NATIVE_RESUME_CLAUDE, NATIVE_RESUME_VERSION}
 use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 
+use super::resident_continuity::{ResidentContinuity, resolve_continuity};
 use super::{DEFAULT_ENGINE, Remote};
 
 const DEFAULT_CELL: &str = "c0";
 
-pub(crate) fn resident_native_resume(
+pub(crate) struct ResidentResumePlan {
+    pub(crate) native_resume: Option<Value>,
+    pub(crate) continuity: Option<ResidentContinuity>,
+}
+
+pub(crate) fn resident_resume_plan(
     store: &PostgresStore,
     task: i64,
     mission: i64,
     agent: &str,
+    resident_session_id: &str,
     repo: &str,
     remote: &Remote,
     labels: &[String],
-) -> Result<Option<Value>, StoreError> {
-    if !eligible(agent, remote) {
-        return Ok(None);
+) -> Result<ResidentResumePlan, StoreError> {
+    if !agent.starts_with("agent_resident_") {
+        return Ok(ResidentResumePlan {
+            native_resume: None,
+            continuity: None,
+        });
     }
     let nodes = store.native_resume_nodes(
         DEFAULT_CELL,
@@ -28,18 +38,21 @@ pub(crate) fn resident_native_resume(
         NATIVE_RESUME_CLAUDE,
         NATIVE_RESUME_VERSION,
     )?;
-    let previous = match nodes.as_array().map(Vec::len) {
-        Some(1) => store.resident_native_job(task, agent)?,
-        _ => None,
-    };
-    Ok(native_resume_input(
+    let previous = store.resident_native_job(task, agent)?;
+    let native_resume = native_resume_input(mission, agent, repo, remote, &nodes, previous.as_ref());
+    let continuity = resolve_continuity(
         mission,
         agent,
-        repo,
+        resident_session_id,
         remote,
         &nodes,
+        native_resume.as_ref(),
         previous.as_ref(),
-    ))
+    );
+    Ok(ResidentResumePlan {
+        native_resume,
+        continuity,
+    })
 }
 
 fn eligible(agent: &str, remote: &Remote) -> bool {

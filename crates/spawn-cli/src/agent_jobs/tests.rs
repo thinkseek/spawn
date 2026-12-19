@@ -31,6 +31,7 @@ fn remote(attended_on: Option<&str>, model: Option<&str>) -> Remote {
         task: 7,
         engine: DEFAULT_ENGINE.to_string(),
         model: model.map(str::to_string),
+        execution_profile: None,
         attended_on: attended_on.map(str::to_string),
         timeout_s: DEFAULT_TIMEOUT.as_secs(),
     }
@@ -126,6 +127,7 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
             id: JOB,
             task: 7,
             mission: 3,
+            session_id: Some("session_resident_a"),
             repo: "spawn",
             base: BASE,
             prompt: "Fix parser.",
@@ -135,8 +137,12 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
             native_resume: None,
         })
     };
-    let unatt = mk(&remote(None, Some(CHEAP)));
+    let mut unatt_r = remote(None, Some(CHEAP));
+    unatt_r.execution_profile = Some("t3-sub1".to_string());
+    let unatt = mk(&unatt_r);
     assert_eq!(unatt.kind, RemoteJobKind::Agent);
+    assert_eq!(unatt.spec["inputs"]["session_id"], json!("session_resident_a"));
+    assert_eq!(unatt.spec["inputs"]["execution_profile"], json!("t3-sub1"));
     assert_eq!(unatt.max_attempts, Some(DEFAULT_AGENT_MAX_ATTEMPTS));
     assert_eq!(unatt.cost.get(TMPFS_MB), Some(&UNATTENDED_TMPFS_MB));
     assert_eq!(unatt.required_labels, labels);

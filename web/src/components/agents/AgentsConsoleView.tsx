@@ -21,9 +21,11 @@ import {
   useMountedRef,
   useVisiblePoll,
 } from "../../hooks/useCommon";
+import type { Mission, Resident } from "../../missions.ts";
 import type { SessionRole } from "../../token.ts";
 import { useLocale } from "../ui";
 import { DISCOVERY_POLL_MS, classifyAgentErrorText } from "./agentConsoleHelpers";
+import type { LiveResidentSummary } from "./ProjectResidentsBand";
 import {
   SwarmOverview,
   type SwarmDensityMode,
@@ -36,6 +38,10 @@ interface AgentsConsoleViewProps {
   fleet: FleetRead;
   onOpenAgent: (sessionId: string) => void;
   initialAgents?: AgentsListResponse | null;
+  residents?: readonly Resident[];
+  missions?: readonly Mission[];
+  liveResidents?: readonly LiveResidentSummary[];
+  onOpenMission?: (missionId: number) => void;
 }
 
 export function AgentsConsoleView(p: AgentsConsoleViewProps) {
@@ -185,6 +191,10 @@ export function AgentsConsoleView(p: AgentsConsoleViewProps) {
         onSummonGuardian={(nodeName) => void handleSummonGuardian(nodeName)}
         onSelectTerminal={(address) => onSelectAddress(address)}
         onOpenAgent={onOpenAgent}
+        residents={p.residents}
+        missions={p.missions}
+        liveResidents={p.liveResidents}
+        onOpenMission={p.onOpenMission}
       />
     </main>
   );

@@ -397,6 +397,7 @@ fn verify_agent_context_pack(key: &SigningKey, node_id: &str) {
             initial_prompt: Some("Do it.".into()),
             resume_native_session_id: None,
             model: None,
+            execution_profile: None,
             turn_timeout_s: None,
             herdr_session: None,
             context_digest: named.map(str::to_string),
