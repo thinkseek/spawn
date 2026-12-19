@@ -705,3 +705,53 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         ]
     );
 }
+
+#[test]
+fn agent_inputs_accept_session_id_and_valid_execution_profile() {
+    let (store, _schema) = store("agent_inputs_profile");
+    let base = "c".repeat(40);
+    let mk = |id: &str, extra: Value| {
+        let mut inputs = json!({
+            "engine": "claude",
+            "terminal": id,
+            "workspace": {"repo": "spawn", "base": base},
+            "prompt_mode": "oneshot",
+            "initial_prompt": "hi",
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            inputs[k] = v.clone();
+        }
+        RemoteJobSpec {
+            job_id: id.into(),
+            kind: RemoteJobKind::Agent,
+            cell_id: None,
+            priority: None,
+            judging_id: None,
+            mission_id: None,
+            task_id: None,
+            spec: json!({"timeout_s": 60, "inputs": inputs}),
+            requires: BTreeMap::new(),
+            cost: BTreeMap::from([("agent_claude".into(), 1), ("tmpfs_mb".into(), 32_768)]),
+            base_commit: Some(base.clone()),
+            max_attempts: None,
+            queue_wait_ms: None,
+            attended_on: None,
+            required_labels: Vec::new(),
+        }
+    };
+    store
+        .remote_job_enqueue(&mk(
+            "agent-222222222222-aaaaaaaa",
+            json!({"session_id": "session_resident_cairn", "execution_profile": "pro-claude_1"}),
+        ))
+        .expect("session_id + valid execution_profile must enqueue");
+    assert!(
+        store
+            .remote_job_enqueue(&mk(
+                "agent-222222222222-bbbbbbbb",
+                json!({"execution_profile": "INVALID!"}),
+            ))
+            .is_err(),
+        "invalid execution_profile must be rejected"
+    );
+}
