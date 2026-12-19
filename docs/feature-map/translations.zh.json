@@ -324,6 +324,12 @@
       "title_zh": "代码健康、防膨胀棘轮与 Seed 语义巡检",
       "summary_zh": "确定性的 CI 与 RSI 门禁棘轮（文件行数上限、Rust allow/expect 上限、Web 死导出/孤儿文件图），以及定时 Seed 语义防膨胀巡检与 Owner 告警生命周期。",
       "source": "seed"
+    },
+    "fc1c192ac6806752": {
+      "id": "cap-mission-resident-runtime",
+      "title_zh": "每任务专属项目常驻代理与跨节点会话连续性",
+      "summary_zh": "为每个活跃 Mission 提供专属常驻代理（mission_residents），在所有远程派发 grant 上绑定连续逻辑 session_id，支持同节点原生恢复（NativeSameNode）与跨任意算力节点/跨引擎可移植恢复（PortableCrossNode），接入单节点多订阅 execution_profile 路由，并在 #/agents 独立呈现 Project Residents 状态。",
+      "source": "seed"
     }
   }
 }
