@@ -424,6 +424,40 @@ fn graft_primary_policy_enforces_scope_precedence_and_zero_blast_radius() {
         }
     );
 
+    // 3b. Direct Graft origin URL resolves to GraftPrimary under mirror/primary, stays LocalOnly when off.
+    let direct_cfg = write_graft_cfg(
+        &root.0.join("direct.json"),
+        &json!({
+            "url": "https://graft.flora.chat/",
+            "default_mode": "off",
+            "repos": {
+                "thinkseek/spawn": "mirror"
+            }
+        }),
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("https://graft.flora.chat/thinkseek/spawn.git"),
+            None,
+            None,
+            Some(&direct_cfg)
+        ),
+        UpstreamPolicy::GraftPrimary {
+            graft_url: "https://graft.flora.chat".to_string(),
+            repo_slug: "thinkseek/spawn".to_string(),
+            branch: "main".to_string(),
+        }
+    );
+    assert_eq!(
+        UpstreamPolicy::detect_with_graft(
+            Some("https://graft.flora.chat/other/off-repo.git"),
+            None,
+            None,
+            Some(&direct_cfg)
+        ),
+        UpstreamPolicy::LocalOnly {}
+    );
+
     // 4. Invalid config (e.g. raw URL instead of file path) fails closed to LocalOnly.
     assert_eq!(
         UpstreamPolicy::detect_with_graft(persona_gh, None, None, Some("http://127.0.0.1:8420")),
