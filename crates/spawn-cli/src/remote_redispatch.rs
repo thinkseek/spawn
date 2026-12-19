@@ -48,6 +48,7 @@ fn dispatch_remote_row(
             .clone()
             .unwrap_or_else(|| agent_jobs::DEFAULT_ENGINE.to_string()),
         model: row.model.clone(),
+        execution_profile: None,
         attended_on: None,
         timeout_s: row
             .timeout_s
@@ -78,6 +79,7 @@ fn dispatch_remote_placement(
             .clone()
             .unwrap_or_else(|| agent_jobs::DEFAULT_ENGINE.to_string()),
         model,
+        execution_profile: None,
         attended_on: None,
         timeout_s: agent_jobs::DEFAULT_TIMEOUT.as_secs(),
     };

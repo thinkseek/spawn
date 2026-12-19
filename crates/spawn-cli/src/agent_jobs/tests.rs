@@ -31,6 +31,7 @@ fn remote(attended_on: Option<&str>, model: Option<&str>) -> Remote {
         task: 7,
         engine: DEFAULT_ENGINE.to_string(),
         model: model.map(str::to_string),
+        execution_profile: None,
         attended_on: attended_on.map(str::to_string),
         timeout_s: DEFAULT_TIMEOUT.as_secs(),
     }
@@ -126,6 +127,7 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
             id: JOB,
             task: 7,
             mission: 3,
+            session_id: Some("session_resident_a"),
             repo: "spawn",
             base: BASE,
             prompt: "Fix parser.",
@@ -135,8 +137,15 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
             native_resume: None,
         })
     };
-    let unatt = mk(&remote(None, Some(CHEAP)));
+    let mut unatt_r = remote(None, Some(CHEAP));
+    unatt_r.execution_profile = Some("t3-sub1".to_string());
+    let unatt = mk(&unatt_r);
     assert_eq!(unatt.kind, RemoteJobKind::Agent);
+    assert_eq!(
+        unatt.spec["inputs"]["session_id"],
+        json!("session_resident_a")
+    );
+    assert_eq!(unatt.spec["inputs"]["execution_profile"], json!("t3-sub1"));
     assert_eq!(unatt.max_attempts, Some(DEFAULT_AGENT_MAX_ATTEMPTS));
     assert_eq!(unatt.cost.get(TMPFS_MB), Some(&UNATTENDED_TMPFS_MB));
     assert_eq!(unatt.required_labels, labels);
@@ -167,6 +176,87 @@ fn agent_jobs_flags_prompts_spec_native_resume_and_retry_after_contract() {
         let env = OrderedMap(vec![("quota_retry_after_s".into(), raw.into())]);
         assert_eq!(quota_retry_after_s(&sample_meta(JOB, Some(env))), expected);
     }
+}
+
+#[test]
+fn resident_continuity_cross_node_and_cross_engine() {
+    use super::resident_continuity::{
+        PortableReason, ResidentContinuity, format_continuity_note, resolve_continuity,
+    };
+    let prev = json!({
+        "node_id": "node-n252",
+        "inputs": { "engine": "claude", "model": "seed-dev" }
+    });
+    let r_seed = remote(None, Some("seed-dev"));
+    assert!(
+        resolve_continuity(
+            7,
+            "agent_worker_1",
+            "s",
+            &r_seed,
+            &json!([]),
+            None,
+            Some(&prev)
+        )
+        .is_none()
+    );
+    assert_eq!(
+        resolve_continuity(
+            7,
+            "agent_resident_pa",
+            "session_resident_pa",
+            &r_seed,
+            &json!([]),
+            None,
+            None
+        ),
+        Some(ResidentContinuity::Fresh {
+            scope: "mission:7/res:agent_resident_pa".into(),
+            resident_session_id: "session_resident_pa".into(),
+        })
+    );
+    let multi_nodes = json!([{"node_id": "node-n252"}, {"node_id": "node-n199"}]);
+    let multi = resolve_continuity(
+        7,
+        "agent_resident_pa",
+        "session_resident_pa",
+        &r_seed,
+        &multi_nodes,
+        None,
+        Some(&prev),
+    )
+    .expect("portable multi-node continuity");
+    assert!(matches!(
+        multi,
+        ResidentContinuity::PortableCrossNode {
+            reason: PortableReason::MultiNodePool {},
+            ..
+        }
+    ));
+    assert!(
+        format_continuity_note(&multi)
+            .unwrap()
+            .contains("session_resident_pa")
+    );
+    let mut r_agy = remote(None, Some("gemini-pro-orchestrator-neon"));
+    r_agy.engine = "agy".into();
+    let cross = resolve_continuity(
+        7,
+        "agent_resident_pa",
+        "session_resident_pa",
+        &r_agy,
+        &json!([{"node_id": "node-n199"}]),
+        None,
+        Some(&prev),
+    )
+    .expect("cross-engine continuity");
+    assert!(matches!(
+        cross,
+        ResidentContinuity::PortableCrossNode {
+            reason: PortableReason::EngineOrModelChanged {},
+            ..
+        }
+    ));
 
     // Context-pack unpack rejects corrupted archive bytes cleanly.
     assert!(crate::deliver::unpack(b"not-a-tar-gz").is_err());

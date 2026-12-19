@@ -5,41 +5,65 @@ use spawn_core::node_proto::grant::{NATIVE_RESUME_CLAUDE, NATIVE_RESUME_VERSION}
 use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 
+use super::resident_continuity::{ResidentContinuity, resolve_continuity};
 use super::{DEFAULT_ENGINE, Remote};
 
 const DEFAULT_CELL: &str = "c0";
 
-pub(crate) fn resident_native_resume(
+pub(crate) struct ResidentResumePlan {
+    pub(crate) native_resume: Option<Value>,
+    pub(crate) continuity: Option<ResidentContinuity>,
+}
+
+pub(crate) struct ResidentLookup<'a> {
+    pub(crate) task: i64,
+    pub(crate) mission: i64,
+    pub(crate) agent: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) repo: &'a str,
+    pub(crate) labels: &'a [String],
+}
+
+pub(crate) fn resident_resume_plan(
     store: &PostgresStore,
-    task: i64,
-    mission: i64,
-    agent: &str,
-    repo: &str,
+    lookup: &ResidentLookup<'_>,
     remote: &Remote,
-    labels: &[String],
-) -> Result<Option<Value>, StoreError> {
-    if !eligible(agent, remote) {
-        return Ok(None);
+) -> Result<ResidentResumePlan, StoreError> {
+    if !lookup.agent.starts_with("agent_resident_") {
+        return Ok(ResidentResumePlan {
+            native_resume: None,
+            continuity: None,
+        });
     }
     let nodes = store.native_resume_nodes(
         DEFAULT_CELL,
         &spawn_core::node_proto::agent::engine_pool(&remote.engine),
-        labels,
+        lookup.labels,
         NATIVE_RESUME_CLAUDE,
         NATIVE_RESUME_VERSION,
     )?;
-    let previous = match nodes.as_array().map(Vec::len) {
-        Some(1) => store.resident_native_job(task, agent)?,
-        _ => None,
-    };
-    Ok(native_resume_input(
-        mission,
-        agent,
-        repo,
+    let previous = store.resident_native_job(lookup.task, lookup.agent)?;
+    let native_resume = native_resume_input(
+        lookup.mission,
+        lookup.agent,
+        lookup.repo,
         remote,
         &nodes,
         previous.as_ref(),
-    ))
+    );
+    let continuity = resolve_continuity(
+        lookup.mission,
+        lookup.agent,
+        lookup.session_id,
+        remote,
+        &nodes,
+        native_resume.as_ref(),
+        previous.as_ref(),
+    );
+    Ok(ResidentResumePlan {
+        native_resume,
+        continuity,
+    })
 }
 
 fn eligible(agent: &str, remote: &Remote) -> bool {

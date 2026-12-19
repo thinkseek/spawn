@@ -612,11 +612,17 @@ fn commit_peer_failover(
         return None;
     }
     let old = ctx.store.remote_job(&ctx.job.job_id).ok().flatten();
-    let remote = Remote::from_old_job(
+    let mut remote = Remote::from_old_job(
         ctx.task,
         old.as_ref(),
         Some((candidate.engine.clone(), Some(candidate.model.clone()))),
     );
+    remote.execution_profile = fctx
+        .catalog
+        .iter()
+        .find(|p| p.preset_id == candidate.preset_id)
+        .and_then(|p| p.execution_profile.as_ref())
+        .map(|e| e.as_str().to_string());
     let fallback_job_id = match dispatch(
         ctx.store,
         ctx.dest.root,
