@@ -622,7 +622,21 @@ fn commit_peer_failover(
         .iter()
         .find(|p| p.preset_id == candidate.preset_id)
         .and_then(|p| p.execution_profile.as_ref())
-        .map(|e| e.as_str().to_string());
+        .map(|e| e.as_str().to_string())
+        .filter(|prof| {
+            let want_label = format!("{}-profile:{prof}", candidate.engine);
+            ctx.store.nodes_v1().ok().is_some_and(|nodes| {
+                nodes.iter().any(|n| {
+                    n.status == spawn_postgres::NodeStatus::Active
+                        && !n.drained
+                        && n.spec
+                            .as_ref()
+                            .and_then(|s| s.get("labels"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|ls| ls.iter().any(|l| l.as_str() == Some(&want_label)))
+                })
+            })
+        });
     let fallback_job_id = match dispatch(
         ctx.store,
         ctx.dest.root,

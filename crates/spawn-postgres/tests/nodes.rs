@@ -362,6 +362,17 @@ fn native_resume_capability_lookup_previous_job_and_admission() {
         sql.query_one("select spawn_node_admits(n.name,n.spec,(select j from spawn_remote_jobs j where j.job_id=$2)) from spawn_node_state n where n.name=$1", &[&name, &prev]).unwrap().get(0)
     };
     assert!(admits(&mut sql, "n252") && !admits(&mut sql, "n253"));
+
+    // Runtime-2 inputs allow `session_id` and valid `execution_profile`, and fail closed on bad profiles.
+    let mut with_prof = mk_job("agent-111111111111-dddddddd", 2, json!({"scope": scope}));
+    with_prof.spec["inputs"]["session_id"] = json!("session_resident_ll");
+    with_prof.spec["inputs"]["execution_profile"] = json!("t3-ac0a3dfd");
+    store.remote_job_enqueue(&with_prof).unwrap();
+    for bad in [json!("../escape"), json!("BadCase"), json!(42)] {
+        let mut bad_job = mk_job("agent-111111111111-eeeeeeee", 2, json!({"scope": scope}));
+        bad_job.spec["inputs"]["execution_profile"] = bad;
+        assert!(store.remote_job_enqueue(&bad_job).is_err());
+    }
 }
 
 const TC_SHA: &str = "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec";

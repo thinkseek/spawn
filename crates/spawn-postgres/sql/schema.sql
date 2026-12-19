@@ -9771,9 +9771,12 @@ begin
     if exists (select 1 from jsonb_object_keys(v_inputs) as k
                 where k not in ('engine', 'terminal', 'workspace', 'working_dir',
                                 'prompt_mode', 'resume_native_session_id', 'initial_prompt',
-                                'model', 'herdr_session', 'turn_timeout_s', 'context_digest', 'native_resume'))
-       or exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session', 'working_dir']) as f
+                                'model', 'execution_profile', 'session_id', 'herdr_session',
+                                'turn_timeout_s', 'context_digest', 'native_resume'))
+       or exists (select 1 from unnest(array['initial_prompt', 'model', 'execution_profile', 'session_id', 'herdr_session', 'working_dir']) as f
                 where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))
+       or (coalesce(jsonb_typeof(v_inputs -> 'execution_profile'), 'null') = 'string'
+           and (v_inputs ->> 'execution_profile') !~ '^[a-z0-9][a-z0-9_-]{0,63}$')
        or exists (select 1 from (values (v_inputs -> 'turn_timeout_s'), (p_job #> '{spec,timeout_s}')) t(v)
                    where case when coalesce(jsonb_typeof(t.v), 'null') = 'null' then false
                               when jsonb_typeof(t.v) <> 'number' or t.v::text !~ '^[0-9]{1,16}$' then true
