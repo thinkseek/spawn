@@ -17,6 +17,7 @@ import {
 import {
   ageText,
   agentMatches,
+  alertTitle,
   conflictText,
   currentToolText,
   escalationTitle,
@@ -96,7 +97,7 @@ test("health reasons decode and route each alert to its diagnostic page", () => 
   const groups = {
     "#/settings/subscriptions": ["credential_health", "model_auth"],
     "#/missions": ["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"],
-    "#/hardware": ["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale", "backup_budget", "drill_failed", "database_size"],
+    "#/hardware": ["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale", "backup_budget", "drill_failed", "graft_unhealthy", "database_size"],
     "#/fleet": ["server_error", "deploy_failed", "unknown"],
   };
   for (const [href, kinds] of Object.entries(groups)) for (const kind of kinds) {
@@ -105,6 +106,12 @@ test("health reasons decode and route each alert to its diagnostic page", () => 
     assert.deepEqual(home.system_status.reasons.map(reasonTone), ["attention", "degraded"]);
     for (const reason of home.system_status.reasons) assert.equal(reasonWords(reason, "zh").href, href);
   }
+});
+
+test("graft_unhealthy alert has localized titles", () => {
+  const alert = { key: "graft_unhealthy:graftd:1", kind: "graft_unhealthy", subject: "graftd" };
+  assert.match(alertTitle(alert, null, "en"), /Graft sync is unhealthy/);
+  assert.match(alertTitle(alert, null, "zh"), /Graft 同步异常/);
 });
 
 test("attention normalization and needsHuman aggregation", () => {

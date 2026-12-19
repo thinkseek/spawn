@@ -17,6 +17,7 @@ use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState, TaskFriction}
 use crate::alerts::time_text;
 use crate::config::{env_value, open_store};
 use crate::disk::{gib, statvfs};
+use crate::integrate::remote::{GRAFT_CONFIG_ENV, load_graft_config, loopback_get_json};
 
 use super::{atomic_write, cmd_out, env_path, home, ls, nm};
 
@@ -156,6 +157,171 @@ pub(super) fn read_host_load(root: &Path) -> Option<HostLoad> {
         mem_avail_gib,
         suspects,
     })
+}
+
+const GRAFT_ALERT_KIND: &str = "graft_unhealthy";
+const GRAFT_ALERT_SUBJECT: &str = "graftd";
+const GRAFT_ALERT_PREFIX: &str = "graft_unhealthy:graftd:";
+
+/// Health of the local graft daemon and its peer-sync counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GraftHealth {
+    /// No `SPAWN_GRAFT_CONFIG` is configured: no probe is made.
+    Unconfigured {},
+    /// Probed healthy (or an older graftd without the metrics endpoint).
+    Healthy { summary: String },
+    /// Health check failed, metrics failed, or peers are unhealthy.
+    Unhealthy { reason: String, summary: String },
+}
+
+fn metric_u64(totals: &Value, key: &str) -> u64 {
+    totals.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Pure classification of the `/healthz` and `/api/v1/metrics` responses.
+pub(super) fn evaluate_graft_responses(
+    health_res: Result<&Value, &str>,
+    metrics_res: Result<&Value, &str>,
+) -> GraftHealth {
+    let commit = health_res
+        .ok()
+        .and_then(|h| h["commit"].as_str())
+        .unwrap_or("-");
+    let health_ok = health_res.is_ok_and(|h| h["ok"].as_bool() == Some(true));
+    if !health_ok {
+        let reason = match health_res {
+            Err(err) => format!("graft health check failed: {}", redact(err)),
+            Ok(_) => "graft health reported ok=false".to_string(),
+        };
+        return GraftHealth::Unhealthy {
+            reason,
+            summary: format!("degraded commit={commit} health=bad"),
+        };
+    }
+    let Ok(metrics) = metrics_res else {
+        let err = metrics_res.err().unwrap_or("unknown error");
+        if err.contains("404") {
+            return GraftHealth::Healthy {
+                summary: format!("ok commit={commit} metrics=unsupported"),
+            };
+        }
+        return GraftHealth::Unhealthy {
+            reason: format!("graft metrics failed: {}", redact(err)),
+            summary: format!("degraded commit={commit} metrics_err"),
+        };
+    };
+    let repos = metrics["repos"].as_array().map_or(0, Vec::len);
+    let totals = &metrics["totals"];
+    let (fetches, pushes) = (
+        metric_u64(totals, "git_fetches"),
+        metric_u64(totals, "git_pushes"),
+    );
+    let (lands_ok, lands_failed) = (
+        metric_u64(totals, "lands_ok"),
+        metric_u64(totals, "lands_failed"),
+    );
+    let (peer_pushes, diverged) = (
+        metric_u64(totals, "peer_pushes"),
+        metric_u64(totals, "peer_diverged"),
+    );
+    let unhealthy_peers: Vec<&str> = metrics["unhealthy_peers"]
+        .as_array()
+        .map_or(Vec::new(), |peers| {
+            peers.iter().filter_map(Value::as_str).collect()
+        });
+    let mut summary = format!(
+        "commit={commit} repos={repos} fetches={fetches} pushes={pushes} \
+         lands={lands_ok}/{lands_failed} peer_pushes={peer_pushes} \
+         diverged={diverged} unhealthy={}",
+        unhealthy_peers.len()
+    );
+    if !unhealthy_peers.is_empty() {
+        let _ = write!(summary, " [{}]", unhealthy_peers.join(", "));
+        return GraftHealth::Unhealthy {
+            reason: format!("unhealthy graft peers: {}", unhealthy_peers.join(", ")),
+            summary: format!("degraded {summary}"),
+        };
+    }
+    GraftHealth::Healthy {
+        summary: format!("ok {summary}"),
+    }
+}
+
+fn probe_graft(cfg_path: &str) -> GraftHealth {
+    let cfg = match load_graft_config(cfg_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let reason = redact(&err);
+            return GraftHealth::Unhealthy {
+                summary: format!("degraded graft config: {reason}"),
+                reason,
+            };
+        }
+    };
+    let health =
+        loopback_get_json(&cfg.url, GRAFT_CONFIG_ENV, "/healthz", None).and_then(|bytes| {
+            serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("parse /healthz: {e}"))
+        });
+    let metrics = loopback_get_json(
+        &cfg.url,
+        GRAFT_CONFIG_ENV,
+        "/api/v1/metrics",
+        cfg.token.as_ref().map(|token| token.as_str()),
+    )
+    .and_then(|bytes| {
+        serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("parse /api/v1/metrics: {e}"))
+    });
+    evaluate_graft_responses(
+        health.as_ref().map_err(String::as_str),
+        metrics.as_ref().map_err(String::as_str),
+    )
+}
+
+/// Fire/clear the idempotent `graft_unhealthy:graftd:` alert set.
+fn sync_graft_alerts(store: &PostgresStore, health: &GraftHealth, now: i64) {
+    let open = store
+        .open_alert_rows_of(&[GRAFT_ALERT_KIND])
+        .unwrap_or_default();
+    let keys: Vec<&str> = open
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .filter(|key| key.starts_with(GRAFT_ALERT_PREFIX))
+        .collect();
+    match health {
+        GraftHealth::Unhealthy { reason, .. } => {
+            if keys.is_empty() {
+                let rec = json!({"type": "alert.fired",
+                    "key": format!("{GRAFT_ALERT_PREFIX}{now}"),
+                    "kind": GRAFT_ALERT_KIND, "subject": GRAFT_ALERT_SUBJECT,
+                    "evidence": {"source": "ops_patrol"}, "text": reason, "notice": false});
+                let _ = store.alert_record(&rec);
+            }
+        }
+        GraftHealth::Healthy { .. } => {
+            for key in keys {
+                let rec = json!({"type": "alert.cleared", "key": key,
+                    "kind": GRAFT_ALERT_KIND, "subject": GRAFT_ALERT_SUBJECT,
+                    "evidence": {"source": "ops_patrol"}});
+                let _ = store.alert_record(&rec);
+            }
+        }
+        GraftHealth::Unconfigured {} => {}
+    }
+}
+
+/// Probe graftd and sync its alert; returns the single snapshot line.
+fn step_graft(st: Option<&PostgresStore>, snap_only: bool, now: i64) -> String {
+    let health = match env_value(GRAFT_CONFIG_ENV) {
+        None => GraftHealth::Unconfigured {},
+        Some(cfg_path) => probe_graft(&cfg_path),
+    };
+    if !snap_only && let Some(store) = st {
+        sync_graft_alerts(store, &health, now);
+    }
+    match health {
+        GraftHealth::Unconfigured {} => "unconfigured".into(),
+        GraftHealth::Healthy { summary } | GraftHealth::Unhealthy { summary, .. } => summary,
+    }
 }
 
 fn db_summary(
@@ -467,6 +633,9 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         }
     }
     let store = open_store().ok();
+    // Probe/sync graft first so a freshly fired/cleared graft alert is visible
+    // to the alert listing and wake fingerprint on this same tick.
+    let graft_txt = step_graft(store.as_ref(), snap_only, now);
     let (db_txt, open_k, res) = match store.as_ref() {
         Some(st) => db_summary(st, &ops_s, now.saturating_mul(1_000)),
         None => (String::new(), vec![], ResidentState::Offline),
@@ -485,7 +654,7 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

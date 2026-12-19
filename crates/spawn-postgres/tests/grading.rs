@@ -453,6 +453,83 @@ fn assert_grading_frictions_stage_ms_and_evidence(
     );
 }
 
+#[test]
+fn grading_frictions_remote_agent_job_seconds_for_refused_review() {
+    let (store, schema) = store("grading_remote_waste");
+    let mut client = admin(&schema);
+    let m = store
+        .mission_add("RemoteWaste", &json!([]), "human")
+        .unwrap();
+    let task = store
+        .task_assign_as(&Assignment {
+            difficulty: i32::from(TaskDifficulty::L2.rank()),
+            ..Assignment::new(m, "ephemeral", "w", "lease refused", "default")
+        })
+        .unwrap();
+
+    let facts = store.task_remote_facts(task).unwrap().unwrap();
+    let job = format!("agent-waste-{task:04}");
+    let base = "c".repeat(40);
+    let spec = RemoteJobSpec {
+        job_id: job.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(m),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 60, "inputs": {"engine": "claude", "terminal": job, "workspace": {"repo": "spawn", "base": base}, "prompt_mode": "oneshot"}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([("agent_claude".into(), 1), ("tmpfs_mb".into(), 32_768)]),
+        base_commit: Some(base),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    let fence = DeliveryFence {
+        revisions: i32::try_from(facts["revisions"].as_i64().unwrap()).unwrap(),
+        agent_id: facts["agent_id"].as_str().unwrap(),
+        session_id: facts["session_id"].as_str().unwrap(),
+    };
+    assert!(store.task_delivered_remote(task, &fence, &spec).unwrap());
+    // A 1,765s agent run finished just before the review was recorded.
+    client
+        .execute(
+            "update spawn_remote_jobs \
+                set state='completed', lease_epoch=1, \
+                    leased_at_ms = (extract(epoch from now()) * 1000 - 1_770_000)::bigint, \
+                    finished_at_ms = (extract(epoch from now()) * 1000 - 5_000)::bigint, \
+                    result='{\"lease_epoch\":1}'::jsonb \
+              where job_id=$1",
+            &[&job],
+        )
+        .unwrap();
+
+    let reviewed = json!({
+        "type": "task.reviewed",
+        "id": task,
+        "verdict": "revise",
+        "quality": false,
+        "refusal_kind": "lease_violation",
+        "reason": "agent crossed its leased paths",
+    });
+    client
+        .query_one("select spawn_control_record($1)", &[&reviewed])
+        .unwrap();
+
+    let rows = store.grading_frictions(0).unwrap();
+    let hit = rows
+        .iter()
+        .find(|r| r.task_id == task)
+        .expect("a friction row for the lease-refused review");
+    assert_eq!(hit.mission_id, Some(m));
+    assert_eq!(
+        hit.incident.wasted_secs, 1765,
+        "wasted seconds must come from finished_at_ms - leased_at_ms"
+    );
+}
+
 fn assert_cost_task_conflict_partial_index(client: &mut Client, m: i64) {
     assert_eq!(
         count(

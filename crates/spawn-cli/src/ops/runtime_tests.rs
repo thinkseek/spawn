@@ -12,7 +12,8 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    ResidentState, WakeDecision, decide_wake, format_friction_rsi_wake, read_host_load,
+    GraftHealth, ResidentState, WakeDecision, decide_wake, evaluate_graft_responses,
+    format_friction_rsi_wake, read_host_load,
 };
 use super::relay::RelayKind;
 
@@ -317,4 +318,73 @@ fn relay_arg_parsing_and_embedded_sources() {
         super::command(&["relay".into(), "invalid".into()]).unwrap(),
         2
     );
+}
+
+#[test]
+fn patrol_graft_responses_cover_healthy_peers_health_and_404_branches() {
+    use serde_json::json;
+
+    let health_ok = json!({"ok": true, "commit": "abc1234"});
+    let metrics_ok = json!({
+        "repos": [{"repo": "thinkseek/spawn"}],
+        "totals": {"git_fetches": 12, "git_pushes": 3, "lands_ok": 5,
+                   "lands_failed": 1, "peer_reconcile_ok": 9, "peer_pushes": 4,
+                   "peer_diverged": 2},
+        "unhealthy_peers": [],
+    });
+    assert_eq!(
+        evaluate_graft_responses(Ok(&health_ok), Ok(&metrics_ok)),
+        GraftHealth::Healthy {
+            summary: "ok commit=abc1234 repos=1 fetches=12 pushes=3 lands=5/1 \
+                      peer_pushes=4 diverged=2 unhealthy=0"
+                .into(),
+        }
+    );
+
+    let peers_bad = json!({
+        "repos": [],
+        "totals": {"git_fetches": 0, "git_pushes": 0, "lands_ok": 0,
+                   "lands_failed": 0, "peer_pushes": 0, "peer_diverged": 0},
+        "unhealthy_peers": ["thinkseek/graft", "thinkseek/pa"],
+    });
+    let GraftHealth::Unhealthy { reason, summary } =
+        evaluate_graft_responses(Ok(&health_ok), Ok(&peers_bad))
+    else {
+        panic!("unhealthy peers must degrade");
+    };
+    assert!(reason.contains("thinkseek/graft") && reason.contains("thinkseek/pa"));
+    assert!(
+        summary.starts_with("degraded ") && summary.contains("[thinkseek/graft, thinkseek/pa]")
+    );
+
+    let health_false = json!({"ok": false, "commit": "deadbeef"});
+    let GraftHealth::Unhealthy { reason, summary } =
+        evaluate_graft_responses(Ok(&health_false), Ok(&metrics_ok))
+    else {
+        panic!("ok=false must be unhealthy");
+    };
+    assert!(reason.contains("ok=false"));
+    assert!(summary.contains("commit=deadbeef"));
+
+    let GraftHealth::Unhealthy { reason, .. } =
+        evaluate_graft_responses(Err("HTTP 503: down"), Ok(&metrics_ok))
+    else {
+        panic!("health error must be unhealthy");
+    };
+    assert!(reason.contains("graft health check failed"));
+
+    let GraftHealth::Healthy { summary } =
+        evaluate_graft_responses(Ok(&health_ok), Err("HTTP 404: not found"))
+    else {
+        panic!("a 404 metrics endpoint on an older graftd is a healthy fallback");
+    };
+    assert_eq!(summary, "ok commit=abc1234 metrics=unsupported");
+
+    let GraftHealth::Unhealthy { reason, summary } =
+        evaluate_graft_responses(Ok(&health_ok), Err("HTTP 500: boom"))
+    else {
+        panic!("a non-404 metrics error must be unhealthy");
+    };
+    assert!(reason.contains("graft metrics failed"));
+    assert!(summary.contains("metrics_err"));
 }

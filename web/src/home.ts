@@ -209,6 +209,7 @@ const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
   feature_map_sync_stuck: ["A mission's feature map sync is stuck", "任务线能力地图自动同步受阻"],
   frontier_planner_stuck: ["A mission's frontier planner is stuck", "任务线前沿规划器受阻"],
   code_bloat: ["Code bloat semantic audit flagged", "代码肥语义巡检发现问题"],
+  graft_unhealthy: ["Graft sync is unhealthy", "Graft 同步异常"],
 };
 
 const UNREAD_TITLE = [
