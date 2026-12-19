@@ -624,7 +624,7 @@ function diagnosticHref(kind: string): string {
   if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
     return "#/missions";
   if (["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale",
-       "backup_budget", "drill_failed", "database_size"].includes(kind)) return "#/hardware";
+       "backup_budget", "drill_failed", "graft_unhealthy", "database_size"].includes(kind)) return "#/hardware";
   return "#/fleet";
 }
 

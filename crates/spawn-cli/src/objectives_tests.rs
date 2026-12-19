@@ -682,20 +682,127 @@ fn contracted_objective_assignment_pg_cas_fail_closed_and_lease_collision() {
     );
     assert!(f1.store.task_contract_held(assigned[1]).unwrap().is_none());
 
-    // 3. Another objective requesting exclusive lease on a.rs collides (23P01) and rolls back atomically.
+    // 3. Another objective requesting exclusive lease on a.rs is deferred by the
+    // fold-aware pre-check: it never reaches Postgres, so no 23P01 storm and no
+    // sequence burn; the candidate is simply skipped for this tick.
     let _ = std::fs::remove_file(f1.repo.join("rsi/backlog/001.json"));
     f1.write_objective(
         "004.json",
         &json!({"id": 4, "title": "Collide", "prompt": "p", "feature": "cap-defined"}),
     );
     let before = f1.task_count();
-    let err = super::assign_next(&f1.store, Some(&f1.ws_root), &f1.mission_snapshot(), &none)
-        .unwrap_err();
+    let deferred =
+        super::assign_next(&f1.store, Some(&f1.ws_root), &f1.mission_snapshot(), &none).unwrap();
     assert!(
-        err.contains("23P01") && err.contains(&format!("task {}", assigned[0])),
-        "{err}"
+        deferred.is_empty(),
+        "colliding objective must defer, got {deferred:?}"
     );
     assert_eq!(f1.task_count(), before);
+
+    // The Postgres 23P01 fence remains the atomic race fence.
+    assert_lease_23p01_fence_intact(&f1, &held.contract, assigned[0], before);
+}
+
+fn assert_lease_23p01_fence_intact(
+    f1: &ObjectiveFixture,
+    contract: &spawn_core::coord::TaskContract,
+    holder: i64,
+    before: i64,
+) {
+    let fence_assignment = spawn_postgres::ObjectiveAssignment {
+        mission: f1.mission_id,
+        objective: 4,
+        scenario: None,
+        brief: "p",
+        continues: None,
+        model: "default",
+        difficulty: 2,
+        preset: None,
+        classification: None,
+    };
+    let fence_err = f1
+        .store
+        .objective_assign_contracted(&fence_assignment, |task| {
+            let mut next = contract.clone();
+            next.task = task;
+            Ok(next)
+        })
+        .unwrap_err();
+    let fence_msg = fence_err.to_string();
+    assert!(
+        fence_msg.contains("collide with those task")
+            && fence_msg.contains(&format!("task {holder}")),
+        "{fence_msg}"
+    );
+    assert_eq!(f1.task_count(), before);
+}
+
+#[test]
+fn conflicting_sibling_lease_overlap_matrix() {
+    use spawn_core::coord::Sibling;
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath};
+
+    let lease = |path: &str, mode: LeaseMode| FileLockLease {
+        path: LeasePath::File(RepoPath::new(path).unwrap()),
+        mode,
+    };
+    let dir = |path: &str, mode: LeaseMode| FileLockLease {
+        path: LeasePath::Dir(RepoPath::new(path).unwrap()),
+        mode,
+    };
+    let sibling = |task: i64, l: FileLockLease| Sibling { task, lease: l };
+    let siblings = |items: Vec<Sibling>| items.into_iter().collect::<BTreeSet<_>>();
+
+    // Exclusive/exclusive file overlap reports the holder task.
+    let want = vec![lease("crates/demo/src/a.rs", LeaseMode::Exclusive)];
+    let held = siblings(vec![sibling(
+        7,
+        lease("crates/demo/src/a.rs", LeaseMode::Exclusive),
+    )]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), Some(7));
+
+    // A directory lease covers files beneath it (exclusive/exclusive).
+    let want = vec![lease("crates/demo/src/a.rs", LeaseMode::Exclusive)];
+    let held = siblings(vec![sibling(
+        9,
+        dir("crates/demo/src", LeaseMode::Exclusive),
+    )]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), Some(9));
+
+    // Exclusive wanted lease conflicts with a shared overlapping holder.
+    let want = vec![lease("crates/demo/src/shared.rs", LeaseMode::Exclusive)];
+    let held = siblings(vec![sibling(
+        11,
+        lease("crates/demo/src/shared.rs", LeaseMode::Shared),
+    )]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), Some(11));
+
+    // Shared/shared overlap is allowed.
+    let want = vec![lease("crates/demo/src/shared.rs", LeaseMode::Shared)];
+    let held = siblings(vec![sibling(
+        12,
+        lease("crates/demo/src/shared.rs", LeaseMode::Shared),
+    )]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), None);
+
+    // Disjoint paths never conflict, even when both are exclusive.
+    let want = vec![lease("crates/demo/src/a.rs", LeaseMode::Exclusive)];
+    let held = siblings(vec![sibling(
+        13,
+        lease("crates/demo/src/b.rs", LeaseMode::Exclusive),
+    )]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), None);
+
+    // Multiple wanted leases: the first conflicting holder wins.
+    let want = vec![
+        lease("crates/demo/src/other.rs", LeaseMode::Exclusive),
+        lease("crates/demo/src/a.rs", LeaseMode::Exclusive),
+    ];
+    let held = siblings(vec![
+        sibling(20, lease("crates/demo/src/b.rs", LeaseMode::Exclusive)),
+        sibling(21, lease("crates/demo/src/a.rs", LeaseMode::Exclusive)),
+    ]);
+    assert_eq!(super::conflicting_sibling_lease(&want, &held), Some(21));
 }
 
 fn rec(task: i64, reached: GateStage, failed: usize, d: Option<ProgressDelta>) -> GateRecord {

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_core::coord::{BaseRef, Canonical, ContextRef, TaskContract, Text};
+use spawn_core::coord::{
+    BaseRef, Canonical, ContextRef, FileLockLease, Sibling, TaskContract, Text, leases_conflict,
+};
 use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::FeatureRegistry;
 use spawn_core::grading::{DifficultyClassification, RoutingDecision, TaskDifficulty};
@@ -1205,7 +1207,8 @@ pub(crate) fn assign_next(
             overs.get(&task.id),
             exp_model,
         ) {
-            Ok(id) => assigned.push(id),
+            Ok(AssignOutcome::Assigned { task }) => assigned.push(task),
+            Ok(AssignOutcome::DeferredLeaseConflict { .. }) => {}
             Err(e) => {
                 eprintln!(
                     "integrate: mission {} objective {}: {e}",
@@ -1319,10 +1322,37 @@ fn resolve_objective_cas(root: Option<&Path>) -> Result<Option<ContextCas>, Stri
     Ok(None)
 }
 
+/// Result of one objective assignment attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignOutcome {
+    /// The objective became task `task`.
+    Assigned { task: i64 },
+    /// A lease already held by a sibling task overlaps the wanted leases; skip
+    /// this candidate without touching Postgres.
+    DeferredLeaseConflict { sibling_task: i64 },
+}
+
+/// Return the task holding the first folded sibling lease conflicting with any
+/// of `leases`, or `None` when every wanted lease is compatible.
+pub(crate) fn conflicting_sibling_lease(
+    leases: &[FileLockLease],
+    siblings: &BTreeSet<Sibling>,
+) -> Option<i64> {
+    for lease in leases {
+        if let Some(sibling) = siblings
+            .iter()
+            .find(|sibling| leases_conflict(lease, &sibling.lease))
+        {
+            return Some(sibling.task);
+        }
+    }
+    None
+}
+
 fn assign_contracted_objective(
     p: &ObjectiveContractParams<'_>,
     feature_id: &str,
-) -> Result<i64, String> {
+) -> Result<AssignOutcome, String> {
     let src_str = p
         .store
         .mission_source(p.assignment.mission)
@@ -1351,6 +1381,10 @@ fn assign_contracted_objective(
         0,
         spec.invariants.clone(),
     )?;
+    let wanted_leases: Vec<FileLockLease> = spec.leases.iter().cloned().collect();
+    if let Some(sibling_task) = conflicting_sibling_lease(&wanted_leases, &folded.bundle.siblings) {
+        return Ok(AssignOutcome::DeferredLeaseConflict { sibling_task });
+    }
     if folded.omitted.any() {
         eprintln!(
             "context: mission {}'s bundle names {} fact(s), {} sibling lease(s) and {} decision(s); {} (at most {} facts, and the record cap)",
@@ -1408,7 +1442,9 @@ fn assign_contracted_objective(
             p.assignment.mission, p.assignment.objective, contracted.task
         );
     }
-    Ok(contracted.task)
+    Ok(AssignOutcome::Assigned {
+        task: contracted.task,
+    })
 }
 
 fn log_assignment(
@@ -1463,7 +1499,7 @@ fn assign(
     landings: &[Landing],
     continues: Option<&Overrun>,
     explicit_model: Option<ModelProfile>,
-) -> Result<i64, String> {
+) -> Result<AssignOutcome, String> {
     crate::admission::admit_automation_assignment(
         store,
         mission.id,
@@ -1525,22 +1561,25 @@ fn assign(
             classification: classification.as_ref(),
         },
     };
-    let assigned = if let Some(fid) = params.feature_id {
+    let outcome = if let Some(fid) = params.feature_id {
         assign_contracted_objective(&params, fid)?
     } else {
-        store
+        let task_id = store
             .objective_assign_as(&params.assignment)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        AssignOutcome::Assigned { task: task_id }
     };
-    log_assignment(
-        mission.id,
-        task.id,
-        assigned,
-        route.as_ref(),
-        explicit_model,
-        continues,
-    );
-    Ok(assigned)
+    if let AssignOutcome::Assigned { task: assigned } = outcome {
+        log_assignment(
+            mission.id,
+            task.id,
+            assigned,
+            route.as_ref(),
+            explicit_model,
+            continues,
+        );
+    }
+    Ok(outcome)
 }
 
 fn resolve_assignment_route(
