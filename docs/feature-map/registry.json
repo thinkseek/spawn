@@ -5541,10 +5541,6 @@
         },
         {
           "kind": "depends_on",
-          "target": "cap-transcript-archive"
-        },
-        {
-          "kind": "depends_on",
           "target": "cap-postgres-event-log"
         },
         {
