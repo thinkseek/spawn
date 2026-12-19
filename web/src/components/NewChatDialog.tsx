@@ -1,8 +1,8 @@
 import { CheckCircle2, Lock, MessageSquarePlus, SendHorizontal, ShieldCheck } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import { postMaster } from "../api";
-import { fetchGrading, peekGrading, type GradingCatalog } from "../grading";
+import type { GradingCatalog } from "../grading";
 import { newKey, textProblem } from "../input";
 import { MASTER_MODES, masterBody, masterVerdict, modeText, type MasterMode } from "../master";
 import type { Mission } from "../missions";
@@ -31,22 +31,6 @@ export function NewChatDialog(p: {
 }) {
   const { missions, initialMissionId, catalog, role, onClose, onDispatched } = p;
   const { locale, t } = useLocale();
-  const [loadedCatalog, setLoadedCatalog] = useState<GradingCatalog | null>(catalog ?? null);
-  useEffect(() => {
-    if (catalog !== undefined) {
-      setLoadedCatalog(catalog);
-      return;
-    }
-    const controller = new AbortController();
-    setLoadedCatalog(peekGrading());
-    void fetchGrading(controller.signal).then(
-      (next) => {
-        if (next) setLoadedCatalog(next);
-      },
-      () => undefined,
-    );
-    return () => controller.abort();
-  }, [catalog]);
 
   const selectable = useMemo(
     () => missions.filter((e): e is Mission & { id: number } => e.id !== null),
@@ -60,8 +44,8 @@ export function NewChatDialog(p: {
     [selectable, selectedMissionId],
   );
   const inherited = useMemo(
-    () => deriveProjectPolicy(activeMission, loadedCatalog),
-    [activeMission, loadedCatalog],
+    () => deriveProjectPolicy(activeMission, catalog ?? null),
+    [activeMission, catalog],
   );
   const canSubmit = canDispatchNewChat(role);
   const [deliveryMode, setDeliveryMode] = useState<MasterMode>("auto");
@@ -259,13 +243,6 @@ export function NewChatDialog(p: {
                 ],
                 ...(inherited.gate ? [[t("验证门禁", "Gate"), inherited.gate, "truncate font-mono text-micro text-foreground"]] : []),
                 ...(inherited.resident ? [[t("常驻负责人", "Resident"), inherited.resident, "text-foreground"]] : []),
-                [
-                  t("可用路由预设", "Routable presets"),
-                  inherited.routablePresets.length > 0
-                    ? inherited.routablePresets.join(", ")
-                    : t("自动路由（评级目录加载中或暂无预设）", "Automatic routing (catalog loading or empty)"),
-                  "min-w-0 break-words font-mono text-micro text-foreground",
-                ],
               ] as Array<[string, ReactNode, string]>
             ).map(([label, val, cls]) => (
               <div key={label} className="contents">

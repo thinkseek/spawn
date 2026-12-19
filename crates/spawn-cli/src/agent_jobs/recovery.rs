@@ -543,8 +543,13 @@ fn maybe_peer_failover(
         exclude_presets: vec![fctx.current_preset.to_string()],
     };
     let prices = ctx.store.model_price_micros().unwrap_or_default();
-    let candidates: Vec<FailoverCandidate> = fctx
-        .catalog
+    let live_nodes = ctx.store.nodes_v1().unwrap_or_default();
+    let eligible_catalog = crate::grading::resource_routing::filter_catalog_by_live_nodes(
+        fctx.catalog.to_vec(),
+        &live_nodes,
+        ctx.now_ms,
+    );
+    let candidates: Vec<FailoverCandidate> = eligible_catalog
         .iter()
         .filter_map(|preset| {
             let grade = preset.routing_grade()?;

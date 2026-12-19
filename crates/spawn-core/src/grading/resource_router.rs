@@ -542,6 +542,10 @@ pub struct NodeResourceSnapshot {
     /// Engines supported by this node (`claude`, `agy`, `codex`, ...).
     #[serde(default)]
     pub supported_engines: Vec<String>,
+    /// Per-engine model allowlists advertised by `spec.engine_models`.
+    /// When an engine key is present and non-empty, only listed models may run on this node.
+    #[serde(default)]
+    pub engine_models: BTreeMap<String, Vec<String>>,
     /// Placement labels advertised by this node.
     #[serde(default)]
     pub labels: Vec<String>,
@@ -750,6 +754,13 @@ pub enum NodeBlockReason {
         /// Required engine driver name.
         engine: String,
     },
+    /// Node advertises a non-empty `engine_models` allowlist for the engine that omits this model.
+    ModelUnsupported {
+        /// Required engine driver name.
+        engine: String,
+        /// Required model label.
+        model: String,
+    },
     /// Node has 0 free slots and request requires an immediate free slot.
     NoFreeSlots {},
     /// Node queue wait exceeds request's `max_queue_wait_secs`.
@@ -912,6 +923,9 @@ fn describe_node_block(reason: &NodeBlockReason) -> String {
         NodeBlockReason::Drained {} => "node drained".to_string(),
         NodeBlockReason::Degraded {} => "node degraded".to_string(),
         NodeBlockReason::EngineUnsupported { engine } => format!("node lacks engine pool {engine}"),
+        NodeBlockReason::ModelUnsupported { engine, model } => {
+            format!("node does not serve {engine} model {model}")
+        }
         NodeBlockReason::NoFreeSlots {} => "node has no free engine slots".to_string(),
         NodeBlockReason::QueueWaitExceeded {
             estimated_secs,
@@ -1282,7 +1296,13 @@ fn evaluate_candidate<'a>(
         now_ms,
         &mut errors,
     );
-    check_node_admission(request, &candidate.node, &engine, &mut errors);
+    check_node_admission(
+        request,
+        &candidate.node,
+        &engine,
+        &candidate.preset.model_label,
+        &mut errors,
+    );
     let (billing, quota, per_pass_cash, base_opp) =
         resolve_billing_and_quota(request, &candidate.billing, pool_map, &mut errors);
     let effective_grade = grade.unwrap_or(required_grade);
@@ -1414,6 +1434,7 @@ fn check_node_admission(
     request: &ResourceRoutingRequest,
     node: &NodeResourceSnapshot,
     engine: &str,
+    model: &str,
     errors: &mut Vec<FilterReason>,
 ) {
     let push_node = |errors: &mut Vec<FilterReason>, reason: NodeBlockReason| {
@@ -1430,6 +1451,19 @@ fn check_node_admission(
             errors,
             NodeBlockReason::EngineUnsupported {
                 engine: engine.to_string(),
+            },
+        );
+    }
+    if !model.is_empty()
+        && let Some(allowed) = node.engine_models.get(engine)
+        && !allowed.is_empty()
+        && !allowed.iter().any(|m| m == model)
+    {
+        push_node(
+            errors,
+            NodeBlockReason::ModelUnsupported {
+                engine: engine.to_string(),
+                model: model.to_string(),
             },
         );
     }
@@ -1805,3 +1839,7 @@ pub fn format_usd(micro_usd: u64) -> String {
 pub fn format_bps(bps: u32) -> String {
     format!("{}.{}%", bps / 100, (bps % 100) / 10)
 }
+
+#[cfg(test)]
+#[path = "resource_router_tests.rs"]
+mod model_admission_tests;

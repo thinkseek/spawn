@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 21] = [
+const BUILT_IN: [(&str, [f64; 4]); 22] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
@@ -24,6 +24,7 @@ const BUILT_IN: [(&str, [f64; 4]); 21] = [
     ("gemini-4-neon", [1.25, 10.0, 1.25, 0.3125]),
     ("gemini-pro-orchestrator-neon", [1.25, 10.0, 1.25, 0.3125]),
     ("gemini-4-hydrogen", [0.30, 2.50, 0.30, 0.075]),
+    ("gemini-helium", [0.15, 1.00, 0.15, 0.0375]),
     ("gemini-flash-worker-agy", [0.30, 2.50, 0.30, 0.075]),
     ("grok-4.7-build", [3.0, 15.0, 3.0, 0.75]),
     ("gpt-6.3-astra", [2.5, 15.0, 2.5, 0.625]),
@@ -210,6 +211,15 @@ mod tests {
         assert_eq!(Prices::parse(&bi.as_value().to_string()).unwrap(), bi);
         assert!(bi.usd("claude-opus-5-5", [1_000_000, 0, 0, 0]).is_some());
         assert!((bi.usd("gemini-4-neon-high", [1_000_000, 0, 0, 0]).unwrap() - 1.25).abs() < 1e-12);
+        assert!((bi.usd("gemini-helium", [1_000_000, 0, 0, 0]).unwrap() - 0.15).abs() < 1e-12);
+        assert!((bi.usd("gemini-helium-high", [1_000_000, 0, 0, 0]).unwrap() - 0.15).abs() < 1e-12);
+        assert!(
+            (bi.usd("gemini-helium-medium", [0, 1_000_000, 0, 0])
+                .unwrap()
+                - 1.00)
+                .abs()
+                < 1e-12
+        );
         assert!(
             (bi.usd("gemini-flash-worker-agy", [1_000_000, 0, 0, 0])
                 .unwrap()

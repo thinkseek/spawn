@@ -604,7 +604,7 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
   const chatBase = { missions: [mission], initialMissionId: 6, catalog: null, onClose: noop };
   const chatOp = renderAt("zh", NewChatDialog, { ...chatBase, role: { kind: "operator" } });
   hasAll(chatOp, ["已默认继承", 'data-testid="new-chat-delivery"', 'data-testid="new-chat-submit"']);
-  lacksAll(chatOp, ['data-testid="toggle-policy-override"']);
+  lacksAll(chatOp, ['data-testid="toggle-policy-override"', "可用路由预设"]);
 
   const chatRo = renderAt("zh", NewChatDialog, { ...chatBase, role: { kind: "viewer", expiresAtMs: T0 + 60_000 } });
   hasAll(chatRo, ["已默认继承"]);
