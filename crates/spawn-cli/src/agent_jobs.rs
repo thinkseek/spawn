@@ -790,7 +790,7 @@ fn prior_report(
 fn build_remote_prompt(
     task: i64,
     facts: &TaskFacts,
-    main_sync: &str,
+    main_sync: &crate::remote_main_sync::MainSync,
     footer: Footer,
     continuity_note: Option<String>,
     reports: Option<Value>,
