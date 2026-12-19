@@ -39,7 +39,8 @@ pub(crate) fn resident_resume_plan(
         NATIVE_RESUME_VERSION,
     )?;
     let previous = store.resident_native_job(task, agent)?;
-    let native_resume = native_resume_input(mission, agent, repo, remote, &nodes, previous.as_ref());
+    let native_resume =
+        native_resume_input(mission, agent, repo, remote, &nodes, previous.as_ref());
     let continuity = resolve_continuity(
         mission,
         agent,
