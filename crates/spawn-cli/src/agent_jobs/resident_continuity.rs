@@ -58,15 +58,15 @@ pub(crate) fn resolve_continuity(
             .to_string();
         return Some(ResidentContinuity::NativeSameNode {
             scope,
-            resident_session_id: resident_session_id.to_string(),
-            native_session_id: sid.to_string(),
+            resident_session_id: resident_session_id.into(),
+            native_session_id: sid.into(),
             source_node_id,
         });
     }
     let Some(prev) = previous else {
         return Some(ResidentContinuity::Fresh {
             scope,
-            resident_session_id: resident_session_id.to_string(),
+            resident_session_id: resident_session_id.into(),
         });
     };
     let prev_node = prev
@@ -88,18 +88,16 @@ pub(crate) fn resolve_continuity(
         PortableReason::EngineOrModelChanged {}
     } else if list.is_some_and(|n| n.len() > 1) {
         PortableReason::MultiNodePool {}
-    } else if list.is_some_and(|n| {
-        n.first()
-            .and_then(|x| x.get("node_id").and_then(Value::as_str))
-            != prev_node.as_deref()
-    }) {
+    } else if list
+        .is_some_and(|n| n.first().and_then(|x| x["node_id"].as_str()) != prev_node.as_deref())
+    {
         PortableReason::NodeChanged {}
     } else {
         PortableReason::MissingNativeSnapshot {}
     };
     Some(ResidentContinuity::PortableCrossNode {
         scope,
-        resident_session_id: resident_session_id.to_string(),
+        resident_session_id: resident_session_id.into(),
         previous_node_id: prev_node,
         previous_engine: prev_engine,
         previous_model: prev_model,
@@ -116,9 +114,7 @@ pub(crate) fn format_continuity_note(continuity: &ResidentContinuity) -> Option<
             native_session_id,
             source_node_id,
         } => Some(format!(
-            "Resident Session Continuity (same-node native resume)\n\
-             - logical_session: {resident_session_id}\n- scope: {scope}\n\
-             - native_session_id: {native_session_id} (node {source_node_id})"
+            "Resident Session Continuity (same-node native resume)\n- logical_session: {resident_session_id}\n- scope: {scope}\n- native_session_id: {native_session_id} (node {source_node_id})"
         )),
         ResidentContinuity::PortableCrossNode {
             scope,
@@ -128,17 +124,14 @@ pub(crate) fn format_continuity_note(continuity: &ResidentContinuity) -> Option<
             previous_model,
             reason,
         } => {
-            let reason_tag = match reason {
+            let tag = match reason {
                 PortableReason::MultiNodePool {} => "multi_node_pool",
                 PortableReason::NodeChanged {} => "node_changed",
                 PortableReason::EngineOrModelChanged {} => "engine_or_model_changed",
                 PortableReason::MissingNativeSnapshot {} => "missing_native_snapshot",
             };
             Some(format!(
-                "Resident Session Continuity (portable cross-node resume)\n\
-                 - logical_session: {resident_session_id}\n- scope: {scope}\n\
-                 - previous_run: node={} engine={} model={} reason={reason_tag}\n\
-                 - memory_source: continue from `.spawn/context/` memory, prior accepted reports, and HEAD.",
+                "Resident Session Continuity (portable cross-node resume)\n- logical_session: {resident_session_id}\n- scope: {scope}\n- previous_run: node={} engine={} model={} reason={tag}\n- memory_source: continue from `.spawn/context/` memory, prior accepted reports, and HEAD.",
                 previous_node_id.as_deref().unwrap_or("unknown"),
                 previous_engine.as_deref().unwrap_or("unknown"),
                 previous_model.as_deref().unwrap_or("default"),
