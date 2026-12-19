@@ -1,14 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Spawn">
-  <rect width="512" height="512" rx="112" fill="#18181b"/>
-  <circle cx="256" cy="256" r="58" fill="#fafafa"/>
-  <g fill="none" stroke="#fafafa" stroke-width="28" stroke-linecap="round">
-    <path d="M256 198V112"/>
-    <path d="M306 285l74 43"/>
-    <path d="M206 285l-74 43"/>
-  </g>
-  <g fill="#4ade80">
-    <circle cx="256" cy="104" r="34"/>
-    <circle cx="387" cy="332" r="34"/>
-    <circle cx="125" cy="332" r="34"/>
+  <rect width="512" height="512" rx="112" fill="#09090b"/>
+  <g transform="scale(8)">
+    <polygon points="12,51 21,51 23.2,34.5 14.2,34.5" fill="#52525b"/>
+    <polygon points="25,51 34,51 36.2,34.5 27.2,34.5" fill="#71717a"/>
+    <polygon points="38,51 47,51 49.2,34.5 40.2,34.5" fill="#52525b"/>
+    <polygon points="14.8,29.5 23.8,29.5 26,13 17,13" fill="#a1a1aa"/>
+    <polygon points="27.8,29.5 36.8,29.5 39,13 30,13" fill="#fafafa"/>
+    <polygon points="40.8,29.5 49.8,29.5 52,13 43,13" fill="#fafafa"/>
   </g>
 </svg>
