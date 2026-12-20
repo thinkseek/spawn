@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::super::landing::commit_landing;
 use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config};
 use super::{
     UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, parse_github_slug,
-    parse_pr_status, push_attest_and_land_graft, sync_bare_from_graft, sync_bare_repo,
+    parse_pr_status, push_attest_and_land_graft, sanitize_graft_message, squash_graft_candidate,
+    sync_bare_from_graft, sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -593,6 +595,38 @@ fn spawn_initialized_graftd(graftd_bin: &Path, root: &Path) -> (String, String, 
     (addr, raw_tok, guard)
 }
 
+fn build_merge_candidate_with_ai_trailer(
+    work: &Path,
+    mirror: &Path,
+    base: &str,
+) -> (String, String) {
+    let branch = commit_file(
+        work,
+        "feature.txt",
+        "landed\n",
+        "feat: graft primary\n\nCo-Authored-By: Agent Bot <bot@example.com>\nGenerated with AI",
+    );
+    git(&[
+        "clone",
+        "-q",
+        "--bare",
+        &work.to_string_lossy(),
+        &mirror.to_string_lossy(),
+    ])
+    .unwrap();
+    let mpath = mirror.to_string_lossy().to_string();
+    let tree = git(&[
+        "--git-dir",
+        &mpath,
+        "rev-parse",
+        &format!("{branch}^{{tree}}"),
+    ])
+    .unwrap();
+    let msg = "feat: graft primary\n\nSpawn-Task: 77";
+    let cand = commit_landing(&mpath, &[&tree, "-p", base, "-p", &branch, "-m", msg]).unwrap();
+    (cand, tree)
+}
+
 #[test]
 fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let graftd_bin = Path::new("/data01/graft/bin/graftd");
@@ -633,8 +667,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
 
     let (source, mirror) = (root.0.join("source.git"), root.0.join("mirror.git"));
     git(&["clone", "-q", "--bare", &ws, &source.to_string_lossy()]).unwrap();
-    let cand = commit_file(&work, "feature.txt", "landed\n", "feat: graft primary");
-    git(&["clone", "-q", "--bare", &ws, &mirror.to_string_lossy()]).unwrap();
+    let (cand, _) = build_merge_candidate_with_ai_trailer(&work, &mirror, &c0);
 
     if super::super::remote::loopback_get_json(
         &graft_url,
@@ -647,13 +680,15 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         return;
     }
 
+    let msg = "feat: graft primary\n\nCo-Authored-By: Agent Bot <bot@example.com>\nSpawn-Task: 77";
+    let (push_oid, title) = squash_graft_candidate(&mirror, &c0, &cand, msg).unwrap();
     let landed_oid = push_attest_and_land_graft(
         &mirror,
         (&graft_url, "thinkseek/graft-primary-e2e", "main"),
-        (77, "feat: graft primary", &cand),
+        (77, &title, &push_oid),
         Some(&raw_tok),
     )
-    .expect("push_attest_and_land_graft must succeed");
+    .expect("push_attest_and_land_graft must succeed with squashed candidate");
     assert_ne!(landed_oid, c0);
 
     let synced = sync_bare_from_graft(&source.to_string_lossy(), &git_url, "main", Some(&raw_tok));
@@ -675,4 +710,82 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         .unwrap(),
         landed_oid
     );
+}
+
+#[test]
+fn sanitize_graft_message_strips_ai_attribution_and_keeps_spawn_trailers() {
+    let raw = "feat: align wave 2 (objective 2, task 1699)\n\n\
+               - added module\n\
+               Co-Authored-By: Claude Opus <noreply@anthropic.com>\n\
+                 co-authored-by: Other Bot <bot@example.com>\n\
+               Generated with Claude Code\n\
+               \n\
+               Spawn-Task: 1699\n\
+               Spawn-Head: deadbeef\n";
+    let clean = sanitize_graft_message(raw);
+    assert!(clean.contains("feat: align wave 2 (objective 2, task 1699)"));
+    assert!(clean.contains("- added module"));
+    assert!(clean.contains("Spawn-Task: 1699"));
+    assert!(clean.contains("Spawn-Head: deadbeef"));
+    assert!(!clean.to_ascii_lowercase().contains("co-authored-by:"));
+    assert!(!clean.to_ascii_lowercase().contains("generated with"));
+}
+
+#[test]
+fn squash_graft_candidate_drops_raw_branch_parent_and_preserves_verified_tree() {
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-graft-squash-unit-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+
+    let work = root.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let ws = work.to_string_lossy().to_string();
+    git(&["init", "-q", "-b", "main", &ws]).unwrap();
+    let base = commit_file(&work, "README.md", "base\n", "base commit");
+    let mirror = root.0.join("mirror.git");
+    let (merge_cand, expected_tree) = build_merge_candidate_with_ai_trailer(&work, &mirror, &base);
+    let mpath = mirror.to_string_lossy().to_string();
+
+    let (push_oid, title) = squash_graft_candidate(
+        &mirror,
+        &base,
+        &merge_cand,
+        "Land wave 2\n\nCo-Authored-By: Bot <bot@example.com>\nSpawn-Task: 1699",
+    )
+    .expect("squash_graft_candidate");
+    assert_eq!(title, "Land wave 2");
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &mpath,
+            "rev-parse",
+            &format!("{push_oid}^{{tree}}")
+        ])
+        .unwrap(),
+        expected_tree
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &mpath,
+            "rev-list",
+            "--count",
+            &format!("{base}..{push_oid}")
+        ])
+        .unwrap(),
+        "1"
+    );
+    let log = git(&[
+        "--git-dir",
+        &mpath,
+        "log",
+        "--format=%B",
+        &format!("{base}..{push_oid}"),
+    ])
+    .unwrap();
+    assert!(!log.to_ascii_lowercase().contains("co-authored-by:"));
+    assert!(!log.to_ascii_lowercase().contains("generated with"));
+    assert!(log.contains("Spawn-Task: 1699"));
 }

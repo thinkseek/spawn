@@ -11,7 +11,9 @@ use spawn_host::RefLedger as _;
 use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
-use super::landing::{Landing, finish_landing, judged_again, landing_message, short_commit};
+use super::landing::{
+    Landing, commit_landing, finish_landing, judged_again, landing_message, short_commit,
+};
 use super::remote::{
     GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_get_json, loopback_post_json,
     parse_graft_repo_slug, validate_repo_slug,
@@ -465,12 +467,12 @@ pub(super) fn land_upstream(
         Some(UpstreamPrStatus::ChecksFailed { url, summary }) => {
             set_pr_cache(key, None);
             let why = format!("upstream PR {url} checks failed: {summary}");
-            reject_pr(store, task, (base, cand), &url, &why)
+            reject_landing(store, task, (base, cand), Some(&url), &why)
         }
         Some(UpstreamPrStatus::Closed { url }) => {
             set_pr_cache(key, None);
             let why = format!("upstream PR {url} was closed without merging");
-            reject_pr(store, task, (base, cand), &url, &why)
+            reject_landing(store, task, (base, cand), Some(&url), &why)
         }
     }
 }
@@ -518,18 +520,21 @@ fn open_pr(
     Ok(Landing::PendingUpstreamPr { url })
 }
 
-fn reject_pr(
+fn reject_landing(
     store: &PostgresStore,
     task: &Task,
     (base, cand): (&str, &str),
-    url: &str,
+    pr_url: Option<&str>,
     reason: &str,
 ) -> Result<Landing, String> {
     println!("integrate: task {}: {reason}", task.id);
-    let rec = json!({
+    let mut rec = json!({
         "type": "task.gated", "id": task.id, "verdict": "rejected", "revision": task.revisions,
-        "inputs": inputs::known(Some(base), Some(cand)), "reason": reason, "pr_url": url,
+        "inputs": inputs::known(Some(base), Some(cand)), "reason": reason,
     });
+    if let Some(url) = pr_url {
+        rec["pr_url"] = json!(url);
+    }
     store.integrator_record(&bound(&rec)).se()?;
     Ok(Landing::Gone)
 }
@@ -747,6 +752,53 @@ pub(super) fn push_attest_and_land_graft(
         .ok_or_else(|| format!("graft land response missing merged_commit_oid: {landed}"))
 }
 
+pub(super) fn sanitize_graft_message(message: &str) -> String {
+    let mut kept = Vec::new();
+    for line in message.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        let is_coauthor = lower
+            .strip_prefix("co-authored-by:")
+            .is_some_and(|rest| !rest.trim().is_empty());
+        let is_generated = lower.strip_prefix("generated with").is_some_and(|after| {
+            after
+                .bytes()
+                .next()
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        });
+        if !is_coauthor && !is_generated {
+            kept.push(line);
+        }
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
+}
+
+pub(super) fn squash_graft_candidate(
+    mirror: &Path,
+    base: &str,
+    cand: &str,
+    message: &str,
+) -> Result<(String, String), String> {
+    let mpath = mirror.to_string_lossy();
+    let tree = git_in(&mpath, &["rev-parse", &format!("{cand}^{{tree}}")])?;
+    let clean = sanitize_graft_message(message);
+    let body = if clean.is_empty() {
+        "Land spawn change"
+    } else {
+        clean.as_str()
+    };
+    let title = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("spawn change")
+        .to_string();
+    let oid = commit_landing(&mpath, &[&tree, "-p", base, "-m", body])?;
+    Ok((oid, title))
+}
+
 fn land_graft_primary(
     (store, root, mirror, source): LandCtx<'_>,
     task: &Task,
@@ -761,12 +813,12 @@ fn land_graft_primary(
     }
     let token = load_graft_token()?;
     let msg = landing_message(task, cand);
-    let title = msg.lines().next().unwrap_or("spawn change").trim();
     let hold = sources::hold_safe_mirror(mirror).se()?;
+    let (push_oid, title) = squash_graft_candidate(mirror, base, cand, &msg)?;
     let landed = push_attest_and_land_graft(
         mirror,
         (graft_url, repo_slug, branch),
-        (task.id, title, cand),
+        (task.id, &title, &push_oid),
         token.as_deref().map(String::as_str),
     );
     drop(hold);
@@ -778,6 +830,10 @@ fn land_graft_primary(
                 task.id
             );
             return judged_again(store, task, (base, cand), Some(&why));
+        }
+        Err(why) if why.contains("[graft] REJECT (") => {
+            let reason = format!("graft quarantine rejected landing: {why}");
+            return reject_landing(store, task, (base, cand), None, &reason);
         }
         Err(why) => return Err(why),
     };
