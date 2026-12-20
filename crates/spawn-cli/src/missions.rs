@@ -2294,20 +2294,20 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
                 })
                 .transpose()?;
             let file = PathBuf::from(text(&flags, "file")?);
-            let kind = flags.get("kind").map_or("screenshot", String::as_str);
-            let title = flags.get("title").map(String::as_str);
-            let caption = flags.get("caption").map_or("", String::as_str);
-            let rel_path = flags.get("rel-path").map(String::as_str);
+            let kind_opt = flags.get("kind");
+            let title_opt = flags.get("title");
+            let caption_opt = flags.get("caption");
+            let rel_path_opt = flags.get("rel-path");
             let saved = crate::serve::deliverables::attach_media_file(
                 &store,
                 &crate::serve::deliverables::AttachMedia {
                     mission_id: mission,
                     task_id: task,
                     file: &file,
-                    kind,
-                    title,
-                    caption,
-                    rel_path,
+                    kind: kind_opt.as_deref().unwrap_or("screenshot"),
+                    title: title_opt.as_deref(),
+                    caption: caption_opt.as_deref().unwrap_or(""),
+                    rel_path: rel_path_opt.as_deref(),
                 },
             )?;
             print(&saved);
