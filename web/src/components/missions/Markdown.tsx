@@ -1,15 +1,17 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { cx } from "../ui";
 
-// A small markdown-ish renderer for task briefs and reports. It understands
-// headings, bullet and numbered lists, fenced code, blockquotes, horizontal
-// rules and paragraphs, plus inline `code`, **bold** and *italic*. Everything
-// becomes React elements; no raw HTML is ever injected.
+// A markdown renderer for task briefs and reports: headings, GFM tables,
+// safe images (with click-to-zoom lightbox), lists, fenced code, blockquotes,
+// horizontal rules, paragraphs, inline `code`, **bold**, *italic* and safe links.
+// Everything becomes React elements; no raw HTML is ever injected.
 
 type Block =
   | { kind: "heading"; level: number; text: string }
   | { kind: "code"; lang: string; text: string }
+  | { kind: "table"; headers: string[]; rows: string[][] }
+  | { kind: "image"; alt: string; src: string }
   | { kind: "list"; ordered: boolean; items: string[] }
   | { kind: "quote"; text: string }
   | { kind: "rule" }
@@ -17,10 +19,32 @@ type Block =
 
 const HEADING = /^(#{1,6})\s+(.*)$/;
 const FENCE = /^\s*(```|~~~)\s*([\w+-]*)\s*$/;
+const IMAGE_LINE = /^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/;
+const TABLE_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const BULLET = /^\s*[-*+]\s+(.*)$/;
 const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const QUOTE = /^\s*>\s?(.*)$/;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+
+function isSafeMediaUrl(url: string): boolean {
+  const u = url.trim();
+  return (
+    u.startsWith("/api/deliverables/media/") ||
+    u.startsWith("https://") ||
+    u.startsWith("http://localhost") ||
+    u.startsWith("http://127.0.0.1")
+  );
+}
+
+function isSafeLinkUrl(url: string): boolean {
+  const u = url.trim();
+  return u.startsWith("https://") || u.startsWith("http://") || u.startsWith("#/");
+}
+
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
 
 function parse(source: string): Block[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -44,8 +68,27 @@ function parse(source: string): Block[] {
         body.push(lines[index]);
         index += 1;
       }
-      index += 1; // closing fence (or end of input)
+      index += 1;
       blocks.push({ kind: "code", lang: fence[2], text: body.join("\n") });
+      continue;
+    }
+
+    const img = IMAGE_LINE.exec(line);
+    if (img && isSafeMediaUrl(img[2])) {
+      blocks.push({ kind: "image", alt: img[1].trim(), src: img[2].trim() });
+      index += 1;
+      continue;
+    }
+
+    if (line.includes("|") && index + 1 < lines.length && TABLE_SEP.test(lines[index + 1])) {
+      const headers = splitTableRow(line);
+      const rows: string[][] = [];
+      index += 2;
+      while (index < lines.length && lines[index].includes("|") && lines[index].trim() !== "") {
+        rows.push(splitTableRow(lines[index]));
+        index += 1;
+      }
+      blocks.push({ kind: "table", headers, rows });
       continue;
     }
 
@@ -75,12 +118,7 @@ function parse(source: string): Block[] {
         const item = pattern.exec(current);
         if (item) {
           items.push(item[1]);
-        } else if (
-          current.trim() !== "" &&
-          /^\s{2,}/.test(current) &&
-          items.length > 0
-        ) {
-          // Indented continuation of the previous item.
+        } else if (current.trim() !== "" && /^\s{2,}/.test(current) && items.length > 0) {
           items[items.length - 1] += ` ${current.trim()}`;
         } else {
           break;
@@ -109,10 +147,12 @@ function parse(source: string): Block[] {
       if (
         current.trim() === "" ||
         FENCE.test(current) ||
+        IMAGE_LINE.test(current) ||
         HEADING.test(current) ||
         BULLET.test(current) ||
         NUMBERED.test(current) ||
-        QUOTE.test(current)
+        QUOTE.test(current) ||
+        (current.includes("|") && index + 1 < lines.length && TABLE_SEP.test(lines[index + 1]))
       ) {
         break;
       }
@@ -125,7 +165,7 @@ function parse(source: string): Block[] {
   return blocks;
 }
 
-const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)/g;
+const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -150,8 +190,23 @@ function inline(text: string): ReactNode[] {
           {token.slice(2, -2)}
         </strong>,
       );
-    } else {
+    } else if (match[4]) {
       out.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    } else if (match[5] && match[6] && match[7] && isSafeLinkUrl(match[7])) {
+      const external = match[7].startsWith("http");
+      out.push(
+        <a
+          key={key++}
+          href={match[7]}
+          target={external ? "_blank" : undefined}
+          rel={external ? "noopener noreferrer" : undefined}
+          className="text-info underline decoration-info/40 underline-offset-2 hover:decoration-info"
+        >
+          {match[6]}
+        </a>,
+      );
+    } else {
+      out.push(token);
     }
     last = start + token.length;
   }
@@ -172,15 +227,11 @@ export function Markdown({
   source: string | null | undefined;
   className?: string;
 }) {
+  const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
   if (!source) return null;
   const blocks = parse(source);
   return (
-    <div
-      className={cx(
-        "min-w-0 space-y-2 break-words text-caption text-foreground",
-        className,
-      )}
-    >
+    <div className={cx("min-w-0 space-y-2 break-words text-caption text-foreground", className)}>
       {blocks.map((block, index) => {
         switch (block.kind) {
           case "heading":
@@ -189,10 +240,7 @@ export function Markdown({
                 key={index}
                 role="heading"
                 aria-level={block.level}
-                className={cx(
-                  "pt-1 text-foreground",
-                  HEADING_CLASS[block.level] ?? "text-caption font-medium",
-                )}
+                className={cx("pt-1 text-foreground", HEADING_CLASS[block.level] ?? "text-caption font-medium")}
               >
                 {inline(block.text)}
               </div>
@@ -205,6 +253,58 @@ export function Markdown({
               >
                 <code>{block.text}</code>
               </pre>
+            );
+          case "table":
+            return (
+              <div key={index} className="overflow-x-auto rounded-md border border-surface-border">
+                <table className="w-full border-collapse text-left text-micro">
+                  <thead>
+                    <tr className="border-b border-surface-border bg-inset text-muted-foreground">
+                      {block.headers.map((h, i) => (
+                        <th key={i} className="px-2.5 py-1.5 font-semibold">
+                          {inline(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-surface-border">
+                    {block.rows.map((row, ri) => (
+                      <tr key={ri} className="hover:bg-surface-hover/50">
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="tnum px-2.5 py-1.5 text-foreground">
+                            {inline(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          case "image":
+            return (
+              <figure
+                key={index}
+                className="overflow-hidden rounded-card border border-surface-border bg-inset"
+              >
+                <button
+                  type="button"
+                  onClick={() => setZoom({ src: block.src, alt: block.alt })}
+                  className="block w-full cursor-zoom-in text-left"
+                >
+                  <img
+                    src={block.src}
+                    alt={block.alt || "deliverable"}
+                    loading="lazy"
+                    className="max-h-72 w-full bg-surface object-contain"
+                  />
+                </button>
+                {block.alt && (
+                  <figcaption className="border-t border-surface-border px-2.5 py-1 text-micro text-muted-foreground">
+                    {block.alt}
+                  </figcaption>
+                )}
+              </figure>
             );
           case "list": {
             const ListTag = block.ordered ? "ol" : "ul";
@@ -242,6 +342,20 @@ export function Markdown({
             );
         }
       })}
+      {zoom && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setZoom(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-canvas/90 p-6 backdrop-blur-sm"
+        >
+          <img
+            src={zoom.src}
+            alt={zoom.alt || "deliverable"}
+            className="max-h-[88vh] max-w-[92vw] rounded-card border border-surface-border bg-surface object-contain shadow-card"
+          />
+        </div>
+      )}
     </div>
   );
 }

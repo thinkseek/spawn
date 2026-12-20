@@ -4755,6 +4755,8 @@
         "web/src/components/missions/Markdown.tsx",
         "web/src/components/missions/MissionActions.tsx",
         "web/src/components/missions/MissionTimeline.tsx",
+        "web/src/components/missions/DeliverableShowcase.tsx",
+        "web/test/deliverableShowcase.test.ts",
         "web/src/components/missions/MissionsView.tsx",
         "web/src/components/missions/Objectives.tsx",
         "web/src/components/missions/TaskCheckpoints.tsx",
