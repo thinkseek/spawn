@@ -22,6 +22,7 @@ redact_url() {
     -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]?#]+)[?#][^[:space:]]*#\1#g'
 }
+# shellcheck disable=SC2329
 init_sha256_tools() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
@@ -36,4 +37,9 @@ init_sha256_tools() {
   else
     die "neither sha256sum nor shasum is installed"
   fi
+}
+tar_repro_gz() { # <src-dir> <out-tar-gz>
+  local -a opts=()
+  ! tar --version 2>/dev/null | grep -q 'GNU tar' || opts=(--sort=name --owner=0 --group=0 --numeric-owner --mtime=@0)
+  tar -c "${opts[@]}" -C "$1" -f - . | gzip -n -9 > "$2"
 }
