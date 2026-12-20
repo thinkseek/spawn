@@ -260,6 +260,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
             return Ok(crate::config::CREDENTIAL_EXIT_CODE);
         }
     };
+    let cookie_domain = device_auth::cookie_domain_from_env()?;
     let listen = match sockets
         .take_tcp_listener(0)
         .map_err(|error| transport::Refused::Unreadable(error.to_string()))
@@ -321,6 +322,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         herdr_discovery,
         device_cache: Arc::new(device_auth::DeviceAuthCache::new()),
         gateway_bridge,
+        cookie_domain,
         #[cfg(test)]
         test_devices: None,
         peers: server.peers(),
@@ -536,6 +538,7 @@ struct Shared {
     herdr_discovery: spawn_host::HerdrDiscoveryEnv,
     device_cache: Arc<device_auth::DeviceAuthCache>,
     gateway_bridge: Option<attach::GatewayBridgeClient>,
+    cookie_domain: Option<String>,
     #[cfg(test)]
     test_devices: Option<Arc<device_auth::TestDeviceStore>>,
     peers: Arc<transport::PeerTable>,
@@ -2481,7 +2484,7 @@ fn admit_stream(request: Request, query: &str, shared: &Shared) -> Result<(), St
         device_auth::DeviceLookup::Authoritative,
     ) {
         Ok(principal) => stream::stream(request, query, &principal, shared),
-        Err(reason) => refuse(request, reason),
+        Err(reason) => refuse(request, reason, shared.cookie_domain.as_deref()),
     }
 }
 
@@ -2603,6 +2606,7 @@ fn handle_api_request(
     if attach::is_attach_path(path) {
         return attach::handle_route(guarded, path, query, shared).map(|()| None);
     }
+    let dom = shared.cookie_domain.as_deref();
     let access = match access(
         guarded.request(),
         query,
@@ -2610,7 +2614,7 @@ fn handle_api_request(
         device_auth::DeviceLookup::Cached,
     ) {
         Ok(principal) => principal,
-        Err(reason) => return finish(guarded, |r| refuse(r, reason)),
+        Err(reason) => return finish(guarded, |r| refuse(r, reason, dom)),
     };
     if let Some(auth_route) = device_auth::parse_auth_route(path) {
         return finish(guarded, |r| {
@@ -3541,14 +3545,15 @@ fn reader_with_bridge<'a>(
     })
 }
 
-pub(super) fn refuse(request: Request, reason: AccessDenied) -> Result<(), String> {
-    refuse_routed(request, reason, None)
+fn refuse(request: Request, reason: AccessDenied, dom: Option<&str>) -> Result<(), String> {
+    refuse_routed(request, reason, None, dom)
 }
 
 fn refuse_routed(
     request: Request,
     reason: AccessDenied,
     client: Option<&transport::Client>,
+    dom: Option<&str>,
 ) -> Result<(), String> {
     let (status, phrase, message, extra): (u16, &str, &str, Vec<(String, String)>) = match reason {
         AccessDenied::Unauthorized => (
@@ -3558,18 +3563,13 @@ fn refuse_routed(
             vec![("WWW-Authenticate".into(), "Bearer".into())],
         ),
         AccessDenied::UnauthorizedInvalidCookie => {
-            let clear = device_auth::build_clear_device_cookie_header(
-                device_auth::is_https_request(&request),
+            let mut extra = vec![("WWW-Authenticate".to_string(), "Bearer".to_string())];
+            extra.extend(
+                device_auth::clear_device_cookie_headers(&request, dom)
+                    .into_iter()
+                    .map(|h| (h.field.to_string(), h.value.as_str().to_string())),
             );
-            (
-                401,
-                "Unauthorized",
-                "unauthorized",
-                vec![
-                    ("WWW-Authenticate".into(), "Bearer".into()),
-                    (clear.field.to_string(), clear.value.as_str().to_string()),
-                ],
-            )
+            (401, "Unauthorized", "unauthorized", extra)
         }
         AccessDenied::ForbiddenHostOrOrigin => (
             403,

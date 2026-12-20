@@ -37,6 +37,7 @@ pub(super) fn exchange(
         device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
         test_devices: None,
         gateway_bridge: None,
+        cookie_domain: None,
         peers: server.peers(),
     };
     let worker = std::thread::spawn(move || {

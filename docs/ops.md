@@ -135,6 +135,14 @@ Session binding is `Reported`: Gemini chooses the session UUID (the `init` strea
 
 The declarative `GEMINI_DIALOG_RULES` (`folder_trust`, `tool_confirmation`, `permission_prompt`, `loop_detection`) and `GEMINI_HARD_BLOCK_RULES` (login/expiry/rate/quota/update needles including `gemini_api_key`, `api_key_invalid`, `invalid_grant`, `resource has been exhausted`) are fail-closed: every unverified dialog escalates to a person, and the screen classifier recognizes real TUI states while returning `Unknown` for anything it cannot read. Offline contract tests live in `crates/spawn-core/tests/gemini_driver.rs`.
 
+### 8. Cross-subdomain device cookie (`SPAWN_COOKIE_DOMAIN`)
+
+`spawn serve` signs in with the persistent `HttpOnly; Secure; SameSite=Lax` device cookie (`spawn_device_token`). Unset or empty, the cookie stays strictly host-only (default; zero behavior change). Set `SPAWN_COOKIE_DOMAIN` to a lower-case dotted domain (e.g. `chenllm.com` or `.chenllm.com`; the optional leading dot is normalized away) to emit `Domain=chenllm.com` (canonical RFC 6265, matches the apex and every subdomain) **only on HTTPS requests whose `Host` is that domain or a strict dot-boundary subdomain** — so `https://spawn.chenllm.com/` shares the cookie with `https://graft.chenllm.com/` while `app.flora.chat`, loopback hosts and plain-HTTP requests keep host-only cookies.
+
+| Variable | Default | Component | Purpose & notes |
+| --- | --- | --- | --- |
+| `SPAWN_COOKIE_DOMAIN` | unset (host-only) | `spawn serve` | Optional cookie scope. Must contain at least one dot and only ASCII lower-case letters/digits/`-`/`.`; single labels (`com`, `localhost`), IP literals (`127.0.0.1`, `::1`), `..`, trailing dots, whitespace, semicolons and control characters refuse startup with a clear error (same fail-closed posture as an invalid `SPAWN_SERVE_TOKEN`). Matching enforces a dot boundary (`evilchenllm.com` does not match `chenllm.com`). Logout / invalid-cookie responses clear both the domain-scoped and any legacy host-only cookie on matching hosts. CSRF/Origin enforcement stays exact-host: only `https://spawn.chenllm.com` can mutate `spawn-serve`; sibling subdomains such as `graft.chenllm.com` only read `GET /api/auth/session` (Caddy `forward_auth`). |
+
 ---
 
 ## Part II · Upgrading a Running Spawn
