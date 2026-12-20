@@ -2464,7 +2464,7 @@ impl PostgresStore {
     pub fn nodes_v1(&self) -> Result<Vec<NodeV1>, StoreError> {
         self.query_decode_backend(
             &format!(
-                "select coalesce(jsonb_agg((to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} order by n.name), '[]'::jsonb) from spawn_node_state n"
+                "select coalesce(jsonb_agg(((to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} || jsonb_build_object('host_fault_strikes', greatest(n.host_fault_strikes, n.gate_fault_strikes))) order by n.name), '[]'::jsonb) from spawn_node_state n"
             ),
             &[],
         )
@@ -2482,7 +2482,7 @@ impl PostgresStore {
     pub fn node_v1(&self, name: &str) -> Result<Option<NodeV1>, StoreError> {
         self.query_opt_decode_backend(
             &format!(
-                "select (to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} from spawn_node_state n where n.name = $1"
+                "select (to_jsonb(n) - 'pubkey' - 'enroll_token_sha256') || {NODE_V1_BEAT_FIELDS} || jsonb_build_object('host_fault_strikes', greatest(n.host_fault_strikes, n.gate_fault_strikes)) from spawn_node_state n where n.name = $1"
             ),
             &[&name],
         )

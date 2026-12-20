@@ -7301,6 +7301,9 @@ create table if not exists spawn_node_state (
     degraded            boolean not null default false,
     lost_recorded       boolean not null default false,
     host_fault_strikes  integer not null default 0 check (host_fault_strikes >= 0),
+    -- Gate/gate_shadow faults are counted separately: successful agent jobs must not reset a
+    -- gate streak (n252 failed 7/7 gates while agent successes wiped the shared counter).
+    gate_fault_strikes  integer not null default 0 check (gate_fault_strikes >= 0),
     enroll_token_sha256 bytea unique
                         check (enroll_token_sha256 is null or octet_length(enroll_token_sha256) = 32),
     enroll_expires_ms   bigint,
@@ -7518,6 +7521,9 @@ alter table spawn_node_state add column if not exists degraded_spec_sha256 text;
 alter table spawn_node_state add column if not exists auto_undegrade_count integer not null default 0
     check (auto_undegrade_count >= 0);
 alter table spawn_node_state add column if not exists last_auto_undegrade_ms bigint;
+-- Split gate strikes from host (agent/other) strikes so an unrelated successful job cannot reset them.
+alter table spawn_node_state add column if not exists gate_fault_strikes integer not null default 0
+    check (gate_fault_strikes >= 0);
 
 -- AR-5C: an `agent` job (a remote agent session).
 do $$ begin
@@ -7738,7 +7744,7 @@ begin
            enroll_token_sha256 = null, enroll_expires_ms = null, enrolled_at_ms = v_now,
            boot_id = p_boot_id, boot_seen_ms = v_now, beat_seq = 0, seq_hi = 0, seq_window = 0,
            last_beat_ms = v_now, beat = null, warm_bases = '{}', lost_recorded = false,
-           degraded = false, host_fault_strikes = 0,
+           degraded = false, host_fault_strikes = 0, gate_fault_strikes = 0,
            degraded_at_ms = null, degraded_build_sha = null, degraded_spec_sha256 = null,
            spec_sha256 = p_spec_sha256, spec = p_spec, spec_at_ms = v_now
      where name = v_n.name;
@@ -9603,6 +9609,7 @@ begin
     elsif p_action = 'undrain' then
         if not v_n.drained and not v_n.degraded then return false; end if;
         update spawn_node_state set drained = false, degraded = false, host_fault_strikes = 0,
+                                    gate_fault_strikes = 0,
                                     degraded_at_ms = null, degraded_build_sha = null, degraded_spec_sha256 = null
          where name = p_name;
     else
@@ -9674,7 +9681,7 @@ begin
             end if;
         end if;
         continue when v_reason is null;
-        update spawn_node_state set degraded = false, host_fault_strikes = 0, degraded_at_ms = null, degraded_build_sha = null,
+        update spawn_node_state set degraded = false, host_fault_strikes = 0, gate_fault_strikes = 0, degraded_at_ms = null, degraded_build_sha = null,
                degraded_spec_sha256 = null, auto_undegrade_count = auto_undegrade_count + 1, last_auto_undegrade_ms = v_now
          where name = v_rec.name;
         v_facts := v_facts || jsonb_build_object('name', v_rec.name, 'type', 'node.auto_undegraded',
@@ -9772,7 +9779,8 @@ begin
                 where k not in ('engine', 'terminal', 'workspace', 'working_dir',
                                 'prompt_mode', 'resume_native_session_id', 'initial_prompt',
                                 'model', 'execution_profile', 'session_id', 'herdr_session',
-                                'turn_timeout_s', 'context_digest', 'native_resume'))
+                                'turn_timeout_s', 'context_digest', 'native_resume',
+                                'structured_driver', 'driver_kind'))
        or exists (select 1 from unnest(array['initial_prompt', 'model', 'execution_profile', 'session_id', 'herdr_session', 'working_dir']) as f
                 where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))
        or (coalesce(jsonb_typeof(v_inputs -> 'execution_profile'), 'null') = 'string'
@@ -9984,21 +9992,32 @@ begin
     v_eff_attempts := v_j.attempts - case when v_refund then 1 else 0 end;
     v_poison := coalesce(p_strike, false) and cardinality(v_j.fault_nodes) >= 1 and not (v_j.node_id = any(v_j.fault_nodes));
     if v_poison then
-        update spawn_node_state n set host_fault_strikes = greatest(n.host_fault_strikes - 1, 0)
+        -- A prior fault on a gate job counted a gate strike; an agent/other job a host strike.
+        update spawn_node_state n set
+               gate_fault_strikes = case when v_j.kind in ('gate', 'gate_shadow')
+                                         then greatest(n.gate_fault_strikes - 1, 0) else n.gate_fault_strikes end,
+               host_fault_strikes = case when v_j.kind not in ('gate', 'gate_shadow')
+                                         then greatest(n.host_fault_strikes - 1, 0) else n.host_fault_strikes end
          where n.node_id = any(v_j.fault_nodes) and n.node_id <> v_j.node_id;
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
     elsif coalesce(p_strike, false) and v_n.name is not null then
-        update spawn_node_state set host_fault_strikes = host_fault_strikes + 1,
-               degraded = degraded or host_fault_strikes + 1 >= 3,
+        -- Gate and agent strikes live in separate counters so a healthy unrelated job cannot erase a streak.
+        v_strikes := case when v_j.kind in ('gate', 'gate_shadow')
+                          then v_n.gate_fault_strikes + 1 else v_n.host_fault_strikes + 1 end;
+        update spawn_node_state set
+               gate_fault_strikes = case when v_j.kind in ('gate', 'gate_shadow') then v_strikes else gate_fault_strikes end,
+               host_fault_strikes = case when v_j.kind not in ('gate', 'gate_shadow') then v_strikes else host_fault_strikes end,
+               degraded = degraded or v_strikes >= 3,
                -- Snapshot the degradation episode only on the false -> true flip, so auto-undegrade can tell a changed build/spec from a.
-               degraded_at_ms = case when not degraded and host_fault_strikes + 1 >= 3 then v_now else degraded_at_ms end,
-               degraded_build_sha = case when not degraded and host_fault_strikes + 1 >= 3
+               degraded_at_ms = case when not degraded and v_strikes >= 3 then v_now else degraded_at_ms end,
+               degraded_build_sha = case when not degraded and v_strikes >= 3
                                           then beat ->> 'build_sha' else degraded_build_sha end,
-               degraded_spec_sha256 = case when not degraded and host_fault_strikes + 1 >= 3
+               degraded_spec_sha256 = case when not degraded and v_strikes >= 3
                                             then spec_sha256 else degraded_spec_sha256 end
          where name = v_n.name
-        returning host_fault_strikes into v_strikes;
+        returning case when v_j.kind in ('gate', 'gate_shadow') then gate_fault_strikes
+                       else host_fault_strikes end into v_strikes;
     end if;
     if v_next = 'queued' and v_eff_attempts >= v_max_attempts then
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
@@ -10018,6 +10037,18 @@ begin
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep'
                        else 'dead_letter' end;
+    end if;
+    -- An agent job with no other node that admits it (engine capacity, models, labels, OS/arch,
+    -- jail, native-resume) must not requeue onto a queue that can never drain: the sole
+    -- agent_claude node's faults otherwise wait out queue_deadline and vanish as cancelled,
+    -- bypassing dead_letter -> recovery.rs. Fail fast to dead_letter for immediate failover/alert.
+    if v_next = 'queued' and not v_spill and not v_drain and v_j.kind = 'agent' and not exists (
+           select 1 from spawn_node_state n
+            where n.node_id is not null and n.status = 'active' and not n.drained and not n.degraded
+              and coalesce(n.cell_id, 'c0') = v_j.cell_id
+              and not (n.node_id = any(array_append(v_j.excluded_nodes, v_j.node_id)))
+              and spawn_node_admits(n.name, n.spec, v_j)) then
+        v_next := 'dead_letter';
     end if;
     -- A spill is a requeue on L1, the node not excluded.
     v_spill := v_spill and v_next = 'queued';
@@ -10094,9 +10125,16 @@ begin
     update spawn_remote_jobs set lease_epoch = lease_epoch + 1, finished_at_ms = coalesce(finished_at_ms, spawn_now_ms())
      where job_id = p_job_id;
     if v_n.name is not null then
-        update spawn_node_state set host_fault_strikes = 0 where name = v_n.name;
+        -- A successful job clears only its own kind's streak: agent successes must not wipe gate strikes.
+        if v_j.kind in ('gate', 'gate_shadow') then
+            update spawn_node_state set gate_fault_strikes = 0 where name = v_n.name;
+        else
+            update spawn_node_state set host_fault_strikes = 0 where name = v_n.name;
+        end if;
     end if;
-    return jsonb_build_object('ok', true, 'prior_strikes', coalesce(v_n.host_fault_strikes, 0), 'strikes', 0);
+    return jsonb_build_object('ok', true,
+                              'prior_strikes', coalesce(greatest(v_n.host_fault_strikes, v_n.gate_fault_strikes), 0),
+                              'strikes', 0);
 end $$;
 
 -- Owner-only latest durable checkpoint lookup for a remote agent job.

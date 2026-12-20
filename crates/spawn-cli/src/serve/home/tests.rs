@@ -447,6 +447,60 @@ fn inbox_partitions_live_decisions_and_diagnostic_alerts() {
 }
 
 #[test]
+fn terminal_mission_only_residents_are_not_flagged_missing() {
+    // `media` belongs only to a closed (done) mission; `live` to an active one; `ops` is standalone.
+    let board = json!({
+        "residents": [
+            {"name": "media", "agent_id": "agent_media", "session_id": "session_media", "state": "approved"},
+            {"name": "live", "agent_id": "agent_live", "session_id": "session_live", "state": "approved"},
+            {"name": "ops", "agent_id": "agent_ops", "session_id": "session_ops", "state": "approved"},
+        ],
+        "missions": [
+            {"id": 1, "state": "done", "objectives": {"resident": "media"}, "tasks": []},
+            {"id": 2, "state": "active", "objectives": {"resident": "live"}, "tasks": []},
+        ],
+    });
+    let context = Context::new(Some(&board));
+    let summary = super::fleet::always_on(&[], &context, false, 0);
+    let missing_names: Vec<String> = summary
+        .missing
+        .iter()
+        .filter(|m| m.role == super::fleet::AlwaysOnRole::Resident)
+        .map(|m| m.name.clone())
+        .collect();
+    assert_eq!(missing_names, vec!["live".to_string(), "ops".to_string()]);
+    assert!(
+        !summary.residents.iter().any(|r| r.name == "media"),
+        "a terminal-mission-only resident is not expected: {summary:?}"
+    );
+    assert_eq!(
+        summary.resident_reason(),
+        Some(HealthReason::ResidentMissing {
+            residents: vec!["live".to_string(), "ops".to_string()]
+        })
+    );
+
+    // A resident referenced by BOTH a done and an active mission stays expected.
+    let mixed = json!({
+        "residents": [
+            {"name": "shared", "agent_id": "agent_shared", "session_id": "session_shared", "state": "approved"},
+        ],
+        "missions": [
+            {"id": 1, "state": "done", "objectives": {"resident": "shared"}, "tasks": []},
+            {"id": 2, "state": "open", "objectives": {"resident": "shared"}, "tasks": []},
+        ],
+    });
+    let mixed_ctx = Context::new(Some(&mixed));
+    let mixed_summary = super::fleet::always_on(&[], &mixed_ctx, false, 0);
+    assert_eq!(
+        mixed_summary.resident_reason(),
+        Some(HealthReason::ResidentMissing {
+            residents: vec!["shared".to_string()]
+        })
+    );
+}
+
+#[test]
 fn only_live_prompts_and_unpaused_halts_require_decisions() {
     let mut input = inputs(Value::Array(fleet_rows()));
     input.missions = Ok(json!({"missions":[

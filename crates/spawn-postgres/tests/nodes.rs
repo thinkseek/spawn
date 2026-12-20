@@ -716,3 +716,116 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
         ]
     );
 }
+
+#[test]
+fn agent_inputs_full_field_set_is_accepted_by_schema_contract() {
+    use spawn_core::node_proto::grant::{
+        AgentInputs, AgentWorkspace, NativeResumeSpec, PromptMode,
+    };
+
+    let (store, _schema) = store("nodes_agent_inputs_full");
+    let base = "c".repeat(40);
+    let digest = format!("sha256:{}", "1".repeat(64));
+    let job_id = "agent-full-contract-01";
+
+    // Every field that can coexist in one valid unattended oneshot input is populated.
+    // `resume_native_session_id` is mutually exclusive with `native_resume` + oneshot in
+    // AgentInputs::validate, so it is covered by the resume variant below.
+    let inputs = AgentInputs {
+        structured_driver: true,
+        driver_kind: Some("claude_stream".into()),
+        session_id: Some("session-full-contract".into()),
+        engine: "claude".into(),
+        terminal: Some(job_id.into()),
+        workspace: Some(AgentWorkspace {
+            repo: "spawn".into(),
+            base: base.clone(),
+        }),
+        // A non-empty working_dir conflicts with a workspace in both Rust and SQL; empty is the
+        // populated value the contract permits alongside a workspace.
+        working_dir: Some(String::new()),
+        prompt_mode: Some(PromptMode::Oneshot),
+        initial_prompt: Some("Run the full contract".into()),
+        resume_native_session_id: None,
+        model: Some("claude-opus-5-5".into()),
+        execution_profile: Some("t3-ac0a3dfd".into()),
+        turn_timeout_s: Some(900),
+        herdr_session: Some("herdr-full-1".into()),
+        context_digest: Some(digest.clone()),
+        native_resume: Some(Box::new(NativeResumeSpec {
+            scope: "scope/full-contract".into(),
+            session_id: Some("session-native-full-1".into()),
+            content_sha256: Some(digest.clone()),
+            source_job_id: Some("agent-full-src-01".into()),
+            source_lease_epoch: Some(3),
+        })),
+    };
+    inputs
+        .validate()
+        .expect("the full oneshot AgentInputs is valid");
+    let inputs_value = serde_json::to_value(&inputs).expect("serialize AgentInputs");
+    assert!(inputs_value["structured_driver"].as_bool() == Some(true));
+
+    let spec = json!({
+        "timeout_s": 3600,
+        "inputs": inputs_value,
+        "artifact_urls": [{
+            "role": "context_pack",
+            "digest": digest,
+            "size": 1024,
+            "url": "https://example.invalid/context.pack",
+        }],
+    });
+    let job = RemoteJobSpec {
+        job_id: job_id.into(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec,
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".into(), 1_i64),
+            ("tmpfs_mb".into(), 32_768_i64),
+        ]),
+        base_commit: Some(base),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    store.remote_job_enqueue(&job).expect(
+        "every populated AgentInputs field must be accepted by spawn_remote_agent_job_problem",
+    );
+    assert!(store.remote_job(job_id).unwrap().is_some());
+
+    // The resume branch populates the mutually exclusive resume_native_session_id; it is an
+    // attended continuation (no tmpfs tier, a pinned node) and must likewise pass the schema.
+    let resume_id = "agent-full-resume-01";
+    let resume_inputs = AgentInputs {
+        prompt_mode: Some(PromptMode::Resume),
+        resume_native_session_id: Some("session-resume-full-1".into()),
+        native_resume: None,
+        context_digest: None,
+        terminal: Some(resume_id.into()),
+        ..inputs.clone()
+    };
+    resume_inputs
+        .validate()
+        .expect("the resume AgentInputs is valid");
+    let resume_spec =
+        json!({"timeout_s": 3600, "inputs": serde_json::to_value(&resume_inputs).unwrap()});
+    let resume_job = RemoteJobSpec {
+        job_id: resume_id.into(),
+        spec: resume_spec,
+        cost: BTreeMap::from([("agent_claude".into(), 1_i64)]),
+        attended_on: Some("resume-node".into()),
+        ..job
+    };
+    store
+        .remote_job_enqueue(&resume_job)
+        .expect("resume AgentInputs with resume_native_session_id must be accepted");
+    assert!(store.remote_job(resume_id).unwrap().is_some());
+}

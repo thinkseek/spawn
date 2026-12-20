@@ -1047,3 +1047,170 @@ fn fleet_board_suppresses_stale_resident_attention_and_unknown_but_keeps_remote_
         (&json!("BLOCKED"), &json!(true))
     );
 }
+
+fn node_counters(client: &mut Client, name: &str) -> (i32, i32, bool) {
+    client
+        .query_one(
+            "select host_fault_strikes, gate_fault_strikes, degraded from spawn_node_state where name = $1",
+            &[&name],
+        )
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .unwrap()
+}
+
+fn mark_completed_on(client: &mut Client, job: &str, node_id: &str) {
+    client
+        .execute(
+            "update spawn_remote_jobs set state = 'completed', node_id = $1, lease_epoch = 1 \
+             where job_id = $2",
+            &[&node_id, &job],
+        )
+        .unwrap();
+}
+
+#[test]
+fn gate_strikes_survive_interleaved_successful_agent_jobs() {
+    let (store, _schema, mut client) = rj_fixture("rj_gate_strike_split");
+    let name = "split-n1";
+    let node = enroll_with(&store, name, 21, &agent_spec(name));
+
+    // Three gate faults interleaved with successful agent jobs (which call spawn_remote_job_valid).
+    for i in 1..=3u8 {
+        let gate_id = format!("gate-split-{i:02}");
+        let agent_id = format!("agent-split-{i:02}");
+        store.remote_job_enqueue(&gate_job(&gate_id)).unwrap();
+        let mut aj = agent_job(&agent_id, None);
+        aj.task_id = None;
+        store.remote_job_enqueue(&aj).unwrap();
+
+        mark_completed_on(&mut client, &gate_id, &node);
+        let out = store
+            .remote_job_fault(
+                &gate_id,
+                1,
+                "forbidden_path_readable",
+                true,
+                FaultNext::Queued,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                FaultOutcome::Applied {
+                    next: FaultNext::Queued,
+                    poison: false,
+                    strike: Some(s)
+                } if s.strikes() == i32::from(i)
+            ),
+            "gate fault {i}: {out:?}"
+        );
+
+        mark_completed_on(&mut client, &agent_id, &node);
+        assert!(store.remote_job_valid(&agent_id, 1).unwrap());
+
+        // A successful agent job resets only host strikes; the gate streak survives every interleave.
+        assert_eq!(node_counters(&mut client, name), (0, i32::from(i), i >= 3));
+    }
+
+    // The combined projection keeps the legacy host_fault_strikes key meaningful for API consumers.
+    assert_eq!(store.node_v1(name).unwrap().unwrap().host_fault_strikes, 3);
+
+    // A host (agent) fault increments only host strikes; a gate valid clears only gate strikes.
+    let mut host_job = agent_job("agent-host-strike-01", None);
+    host_job.task_id = None;
+    store.remote_job_enqueue(&host_job).unwrap();
+    mark_completed_on(&mut client, "agent-host-strike-01", &node);
+    let out = store
+        .remote_job_fault(
+            "agent-host-strike-01",
+            1,
+            "exit_125",
+            true,
+            FaultNext::Queued,
+        )
+        .unwrap();
+    // The sole node is excluded and no peer admits the agent job -> immediate dead_letter (Fix 2),
+    // but the host strike is still recorded before the requeue decision.
+    assert!(matches!(
+        out,
+        FaultOutcome::Applied {
+            next: FaultNext::DeadLetter,
+            poison: false,
+            strike: Some(s)
+        } if s.strikes() == 1
+    ));
+    assert_eq!(node_counters(&mut client, name), (1, 3, true));
+
+    store
+        .remote_job_enqueue(&gate_job("gate-valid-clear-01"))
+        .unwrap();
+    mark_completed_on(&mut client, "gate-valid-clear-01", &node);
+    assert!(store.remote_job_valid("gate-valid-clear-01", 1).unwrap());
+    assert_eq!(node_counters(&mut client, name), (1, 0, true));
+
+    let mut agent_clear = agent_job("agent-valid-clear-01", None);
+    agent_clear.task_id = None;
+    store.remote_job_enqueue(&agent_clear).unwrap();
+    mark_completed_on(&mut client, "agent-valid-clear-01", &node);
+    assert!(store.remote_job_valid("agent-valid-clear-01", 1).unwrap());
+    assert_eq!(node_counters(&mut client, name), (0, 0, true));
+}
+
+#[test]
+fn single_node_agent_fault_without_another_admitter_dead_letters() {
+    let (store, _schema, mut client) = rj_fixture("rj_single_agent_exhaust");
+    let node = enroll_with(&store, "only-agent", 31, &agent_spec("only-agent"));
+
+    let mut job = agent_job("agent-solo-dead-01", None);
+    job.task_id = None;
+    store.remote_job_enqueue(&job).unwrap();
+    mark_completed_on(&mut client, "agent-solo-dead-01", &node);
+    let out = store
+        .remote_job_fault(
+            "agent-solo-dead-01",
+            1,
+            "exit_125",
+            false,
+            FaultNext::Queued,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        FaultOutcome::Applied {
+            next: FaultNext::DeadLetter,
+            poison: false,
+            strike: None,
+        }
+    );
+    assert_state(&store, "agent-solo-dead-01", RemoteJobState::DeadLetter);
+}
+
+#[test]
+fn agent_fault_requeues_when_another_node_admits() {
+    let (store, _schema, mut client) = rj_fixture("rj_agent_peer_admits");
+    let first = enroll_with(&store, "pair-a", 41, &agent_spec("pair-a"));
+    enroll_with(&store, "pair-b", 42, &agent_spec("pair-b"));
+
+    let mut job = agent_job("agent-pair-requeue-01", None);
+    job.task_id = None;
+    store.remote_job_enqueue(&job).unwrap();
+    mark_completed_on(&mut client, "agent-pair-requeue-01", &first);
+    let out = store
+        .remote_job_fault(
+            "agent-pair-requeue-01",
+            1,
+            "exit_125",
+            false,
+            FaultNext::Queued,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        FaultOutcome::Applied {
+            next: FaultNext::Queued,
+            poison: false,
+            strike: None,
+        }
+    );
+    assert_state(&store, "agent-pair-requeue-01", RemoteJobState::Queued);
+}
