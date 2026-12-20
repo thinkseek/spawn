@@ -1278,6 +1278,19 @@ pub(crate) fn agent_job_id(base: &str) -> String {
     remote::job_id("agent", base)
 }
 
+pub(crate) fn should_align_with_main(
+    agent: &str,
+    revise: bool,
+    relation: &crate::agent_jobs::BranchRelation,
+) -> bool {
+    revise
+        || (agent.starts_with("agent_resident_")
+            && matches!(
+                relation,
+                crate::agent_jobs::BranchRelation::SameHistoryDiverged { .. }
+            ))
+}
+
 pub(crate) fn publish_agent_base(
     root: &Path,
     source: &str,
@@ -1307,14 +1320,23 @@ pub(crate) fn publish_agent_base(
         let tip = tip.ok_or_else(|| format!("{source} has no spawn/{agent} to revise"))?;
         crate::remote_main_sync::prepare_revision_base(root, &mirror, source, agent, &tip, &main)?
     } else {
-        let base = match crate::agent_jobs::classify_branch_tip(&path, tip.as_deref(), &main)? {
-            crate::agent_jobs::BranchRelation::ContainsTarget { tip }
-            | crate::agent_jobs::BranchRelation::SameHistoryDiverged { tip } => tip,
-            crate::agent_jobs::BranchRelation::Missing {}
-            | crate::agent_jobs::BranchRelation::FastForwardable { .. }
-            | crate::agent_jobs::BranchRelation::UnrelatedOrphan { .. } => main.clone(),
-        };
-        (base, crate::remote_main_sync::MainSync::UpToDate)
+        let relation = crate::agent_jobs::classify_branch_tip(&path, tip.as_deref(), &main)?;
+        if should_align_with_main(agent, false, &relation)
+            && let crate::agent_jobs::BranchRelation::SameHistoryDiverged { tip } = relation
+        {
+            crate::remote_main_sync::prepare_revision_base(
+                root, &mirror, source, agent, &tip, &main,
+            )?
+        } else {
+            let base = match relation {
+                crate::agent_jobs::BranchRelation::ContainsTarget { tip }
+                | crate::agent_jobs::BranchRelation::SameHistoryDiverged { tip } => tip,
+                crate::agent_jobs::BranchRelation::Missing {}
+                | crate::agent_jobs::BranchRelation::FastForwardable { .. }
+                | crate::agent_jobs::BranchRelation::UnrelatedOrphan { .. } => main.clone(),
+            };
+            (base, crate::remote_main_sync::MainSync::UpToDate)
+        }
     };
     gate::validate_revision("base", &base)?;
     if let Some(commit) = returned

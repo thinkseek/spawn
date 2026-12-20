@@ -33,8 +33,10 @@ pub(crate) const FEATURE_BACKLOGS: &str = "docs/feature-map/backlog";
 pub(crate) const RETIRE_USAGE: &str = "usage: spawn objective retire --mission <m> --objective <n> \
     --kind on-main|renumbered|obsolete --by <name> --reason <text>";
 
-const STANDING_RULES: &str = "\nWork only inside this workspace. Do not run git commands and do not create \
-     commits: the host commits your workspace. Do not edit `rsi/`, `scripts/rsi/`, \
+const STANDING_RULES: &str = "\nWork only inside this workspace. Follow the delivery footer for \
+     committing your work: remote agents commit their branch and `.spawn/handoff.json` \
+     (`git add -f .spawn/handoff.json`) before returning; never push, never rewrite shared \
+     history, and never commit `.spawn/context/`. Do not edit `rsi/`, `scripts/rsi/`, \
      `scripts/blackbox/` or `scripts/e2e.sh`: the gate refuses any change there. \
      A crate new in your tree must carry `[lints]` with `workspace = true` (and \
      nothing else under it) in its Cargo.toml: the gate refuses one without it, and \

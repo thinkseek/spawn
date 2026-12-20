@@ -605,7 +605,8 @@ fn idle_drain_wake_ms(
 }
 
 fn dangling_ephemeral(facts: &Facts, work: &Work) -> bool {
-    if !facts.agent_id.starts_with("agent_worker_")
+    if !facts.live
+        || !facts.agent_id.starts_with("agent_worker_")
         || facts.command_state == DispatchCommandState::Open
         || facts.stopping()
     {
@@ -626,12 +627,11 @@ fn dangling_ephemeral(facts: &Facts, work: &Work) -> bool {
         }
     }
     has_task
-        && (!facts.live
-            || facts.current_observation().is_some_and(|obs| {
-                obs.state == SemanticState::Completed
-                    || (obs.ambiguity == Some(Ambiguity::TurnStoppedIdle)
-                        && obs.state == SemanticState::Waiting)
-            }))
+        && facts.current_observation().is_some_and(|obs| {
+            obs.state == SemanticState::Completed
+                || (obs.ambiguity == Some(Ambiguity::TurnStoppedIdle)
+                    && obs.state == SemanticState::Waiting)
+        })
 }
 
 fn parse_facts(raw: Value) -> Result<Vec<Facts>, String> {
@@ -1866,5 +1866,46 @@ mod tests {
         let (waits, _) = crate::deliver::Waits::from_env();
         let (lines, _due) = step(&store, false, "spawn", None, &disk, &bounds, waits).unwrap();
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn dangling_ephemeral_ignores_dead_terminal_workers_and_supervisor_idle_skips_stopping() {
+        let terminal_work = Work {
+            tasks: serde_json::from_value(serde_json::json!([
+                {
+                    "id": 91, "mission_id": 1, "kind": "ephemeral",
+                    "agent_id": "agent_worker_a", "session_id": "session_worker_a",
+                    "brief": "done", "state": "landed", "revisions": 0,
+                    "mission_text": "m", "resident": null, "charter": null,
+                }
+            ]))
+            .unwrap(),
+            pauses: Vec::<PausedMission>::new(),
+            ..Work::default()
+        };
+        let mut dead = worker(judged(SemanticState::Completed, 0.95));
+        dead.live = false;
+        dead.execution_id = None;
+        dead.jobs.clear();
+        assert!(!super::dangling_ephemeral(&dead, &terminal_work));
+
+        let live_idle = worker(judged(SemanticState::Completed, 0.95));
+        assert!(super::dangling_ephemeral(&live_idle, &terminal_work));
+
+        let mut sup = worker(judged(SemanticState::Waiting, 0.95));
+        sup.session_id = "session_supervisor".into();
+        sup.agent_id = "agent_supervisor".into();
+        assert!(super::digest::supervisor_idle(&sup));
+        sup.stops = vec![super::StopSent {
+            id: 9,
+            key: "recover-exec_5-1-stop".into(),
+            principal: "spawn-liveness".into(),
+            action: "stop".into(),
+            created_at_ms: NOW - 100,
+            finished_at_ms: None,
+            succeeded: None,
+            error: None,
+        }];
+        assert!(!super::digest::supervisor_idle(&sup));
     }
 }

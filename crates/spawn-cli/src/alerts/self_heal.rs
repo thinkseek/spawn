@@ -851,8 +851,18 @@ fn write_doctor_bundle(
             })
         })
         .collect();
+    let mut incident_json =
+        serde_json::to_value(incident).map_err(|e| format!("encode incident: {e}"))?;
+    let (kind, fingerprint) = (incident.kind(), incident.fingerprint());
+    if let Some(obj) = incident_json.as_object_mut() {
+        obj.entry("kind").or_insert_with(|| json!(kind));
+        obj.entry("fingerprint")
+            .or_insert_with(|| json!(fingerprint));
+    }
     let payload = json!({
-        "incident": incident,
+        "kind": kind,
+        "fingerprint": fingerprint,
+        "incident": incident_json,
         "open_alerts": alerts,
         "latest_gate_reason": latest_gate_reason,
         "latest_gate_log_tail": latest_gate_log_tail,
@@ -1353,6 +1363,14 @@ mod tests {
         let body = std::fs::read_to_string(&bundle).unwrap();
         assert!(body.contains("mission_halted"));
         assert!(!body.contains("sk-live-secret-token"));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["kind"], "mission_halted");
+        assert_eq!(parsed["fingerprint"], "doctor:mission_halted:7:501");
+        assert_eq!(parsed["incident"]["kind"], "mission_halted");
+        assert_eq!(
+            parsed["incident"]["fingerprint"],
+            "doctor:mission_halted:7:501"
+        );
 
         let second = healer.dispatch_doctor(&incident, &snap, now + 1).unwrap();
         assert_eq!(second, DoctorDispatch::Busy {});
