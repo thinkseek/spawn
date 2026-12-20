@@ -2283,6 +2283,35 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             print(&moved);
         }
         "stages" => print(&store.task_stages(id(&flags, "id")?).se()?),
+        "media" => {
+            let mission = id(&flags, "mission")?;
+            let task = flags
+                .get("id")
+                .or_else(|| flags.get("task"))
+                .map(|raw| {
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("invalid task id: {raw}"))
+                })
+                .transpose()?;
+            let file = PathBuf::from(text(&flags, "file")?);
+            let kind = flags.get("kind").map_or("screenshot", String::as_str);
+            let title = flags.get("title").map(String::as_str);
+            let caption = flags.get("caption").map_or("", String::as_str);
+            let rel_path = flags.get("rel-path").map(String::as_str);
+            let saved = crate::serve::deliverables::attach_media_file(
+                &store,
+                &crate::serve::deliverables::AttachMedia {
+                    mission_id: mission,
+                    task_id: task,
+                    file: &file,
+                    kind,
+                    title,
+                    caption,
+                    rel_path,
+                },
+            )?;
+            print(&saved);
+        }
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)
