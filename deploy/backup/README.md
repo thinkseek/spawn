@@ -4,8 +4,7 @@ Encrypted off-host copy of everything Spawn cannot rebuild ([docs/storage.md](..
 of the event log and daily git/transcript/sync bundles. All payloads are encrypted locally before upload; **no
 credential on this host can delete or overwrite locked R2 objects** before bucket lock expiry.
 
-CLI entrypoint: `spawn backup dump|bundle|verify|restore-drill` (`crates/spawn-cli/src/backup.rs`). Legacy manual shell
-tools (`pg-backup.sh`, `pg-restore-drill.sh`, `lib.sh`) remain for ad-hoc use only (never scheduled).
+CLI entrypoint: `spawn backup dump|bundle|verify|restore-drill` (`crates/spawn-cli/src/backup.rs`).
 
 | What | Where |
 | --- | --- |
@@ -60,7 +59,7 @@ retry). Override intentional drops once via `SPAWN_BACKUP_ACCEPT_DROP=1`.
 | `~/.config/spawn/r2.env` (or Keep `r2.credentials`) | `SPAWN_R2_ENDPOINT`, `SPAWN_R2_BUCKET`, `SPAWN_R2_ACCESS_KEY_ID`, `SPAWN_R2_SECRET_ACCESS_KEY` | Rotate scoped `spawn-store-backup` R2 item R/W token |
 | `~/.local/share/spawn-rsi/spawn.env` (or Keep `spawn.database-url` & `spawn.backup-drill-database-url`) | Live & disposable drill DB URLs | — |
 
-Both `spawn backup`/`store` and `deploy/backup/lib.sh` support Keep Wave K3 (`$CREDENTIALS_DIRECTORY`, fail-closed exit
+`spawn backup`/`store` supports Keep Wave K3 (`$CREDENTIALS_DIRECTORY`, fail-closed exit
 `78` on bad files, fallback to `.env` when absent). Passphrases pass by file path, R2 keys pass to `curl` on stdin
 (`--config -`), and DB credentials pass via env — never CLI args or logs.
 
@@ -118,8 +117,7 @@ Environment=SPAWN_BACKUP_PG_BIN=/path/to/pg17/bin
   replays the full+incremental bundle chain into mode `0700` scratch under `--into` (`/data/tmp`), verifies transcript
   offsets/SHA-256 (`transcripts.sha256`), `git clone --mirror` + `git fsck --connectivity-only`, and read-only
   comparison against live mirrors/transcripts/controllers/sync. Exit `0` pass, `1` fail, `2` cannot run. Tested by
-  `deploy/backup/test-restore-drill.sh` and `deploy/backup/test-pg-restore-drill.sh` (manual Docker drill:
-  `pg-restore-drill.sh [KEY]`).
+  `deploy/backup/test-restore-drill.sh`.
 
 ## Restoring for real
 

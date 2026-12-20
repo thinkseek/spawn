@@ -1175,8 +1175,6 @@
         "crates/spawn-postgres/src/provenance.rs",
         "crates/spawn-postgres/tests/provenance.rs",
         "crates/spawn-postgres/tests/storage.rs",
-        "deploy/clean-remigrate-db.sh",
-        "deploy/test-clean-remigrate-db.sh",
         "docs/storage.md",
         "rsi/backlog/054.json",
         "rsi/backlog/055.json",
@@ -1217,9 +1215,7 @@
         "rsi/scenarios/nightly/matrix-git-history.sh",
         "scripts/disk.sh",
         "scripts/storage-extents.py",
-        "scripts/sweep-test-schemas.sh",
-        "scripts/test-storage-extents.py",
-        "scripts/test-sweep-test-schemas.sh"
+        "scripts/test-storage-extents.py"
       ],
       "relations": [
         {
@@ -3198,15 +3194,10 @@
         "crates/spawn-cli/tests/recoverable_storage.rs",
         "deploy/backup/README.md",
         "deploy/backup/lib.sh",
-        "deploy/backup/pg-backup.sh",
         "deploy/backup/pg-client-check.sh",
-        "deploy/backup/pg-restore-drill.sh",
         "deploy/backup/r2-lifecycle-rules.json",
         "deploy/backup/r2-lock-rules.json",
-        "deploy/backup/test-pg-backup-key.sh",
         "deploy/backup/test-pg-client-check.sh",
-        "deploy/backup/test-pg-restore-drill.sh",
-        "deploy/test-coldstart-restore.sh",
         "deploy/backup/test-restore-drill.sh",
         "deploy/session-backup.sh",
         "deploy/session-blocks.py",
@@ -5468,7 +5459,6 @@
         "rsi/scenarios/check-code-health.sh",
         "scripts/check-changed.sh",
         "scripts/check-code-health.py",
-        "scripts/slim/snapshot-diff-gate.sh",
         "scripts/code-health-watch.json",
         "scripts/test-check-code-health.sh",
         "web/scripts/checkDeadExports.mjs",

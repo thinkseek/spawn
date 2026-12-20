@@ -84,7 +84,7 @@
     "crates/spawn-postgres/tests/grading.rs": 434,
     "crates/spawn-postgres/tests/lock_order_guard.rs": 3386,
     "crates/spawn-postgres/tests/remote_jobs.rs": 837,
-    "deploy/deploy.sh": 1354,
+    "deploy/deploy.sh": 964,
     "deploy/test-controller.sh": 313,
     "deploy/test-deploy.sh": 369,
     "scripts/rsi/gate.sh": 2672,
@@ -116,13 +116,5 @@
     "scripts/timing/lib.sh",
     "scripts/timing/timing.sh"
   ],
-  "allowlist": {
-    "deploy/session-backup.sh": [
-      "shell-rm-rf-unsafe"
-    ],
-    "deploy/test-session-backup.sh": [
-      "shell-rm-rf-unsafe",
-      "shell-world-writable"
-    ]
-  }
+  "allowlist": {}
 }

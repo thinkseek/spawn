@@ -161,9 +161,9 @@ System units in `deploy/systemd/system/` run root-owned `/usr/local/lib/spawn/se
 deploy/test-session-backup.sh`). Never auto-deployed; verify all seven SHA-256 digests before manual root install:
 
 ```text
-02fc1258370b90dac07aaf70183deb70a224ac057fbc5edbefc5ffd8597bf10e  deploy/session-backup.sh
+f88c93623ed8997c90dbcbd6165fe081392dcc78b5cfde5b501d04dd7fb1c324  deploy/session-backup.sh
 c534ff6dbecfdb32afce70a337b39266f6b92b534db070a19c6bcae37364f57b  deploy/session-blocks.py
-57287b69ae1f14342cb74fcca9d9f56d158cb07da1df4c6765d1800521aac7c2  deploy/test-session-backup.sh
+89fec696a6437d2980cba6e5e68d349ca46431e8dc886678eb5b577f9ee39e3e  deploy/test-session-backup.sh
 e653439c64c7bc9cdea7c5e1fe4e2c3f15fa9fd73e97b3ee572c4224c2ef4881  deploy/systemd/system/spawn-session-backup-drill.service
 51be45c296935f0356322d298d65084138f644826fcea78ddaf6d4eadebb310c  deploy/systemd/system/spawn-session-backup-drill.timer
 c7bccae226da53c5a7ec8c3597bdb71a35b7d8eb3f70fb3ebc1bf10ef1b02148  deploy/systemd/system/spawn-session-backup.service
@@ -291,7 +291,7 @@ Retire `~/.config/spawn/model-relay.env` once healthy (record rotated keys in `r
 
 ### Wave K3 Cutover Procedure (Backup Suite & Node Gateway -> Keep)
 
-Binaries and `deploy/backup/lib.sh` prefer `$CREDENTIALS_DIRECTORY/` files (`spawn.database-url`,
+Binaries prefer `$CREDENTIALS_DIRECTORY/` files (`spawn.database-url`,
 `spawn.backup-drill-database-url`, `r2.credentials`, `r2-store.credentials`, `backup.key.k1`, `backup.encryption-key`,
 `spawn-serve.token`, `spawn-node-gateway.database-url`) with fail-closed exit `78` on bad files and fallback when absent.
 Once Keep delivers `/run/keep/*` (`0600`): separate
