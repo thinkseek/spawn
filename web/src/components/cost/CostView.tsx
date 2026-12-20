@@ -3,8 +3,8 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  costRowHref, costView, coverageView, dashboard, fetchCost, peekCost, reconciliationView, rowLines,
-  unpricedNoteTitle, unpricedWord, type CostView as Figures, type Fold, type Row,
+  costRowHref, costView, coverageView, dashboard, fetchCost, formatUsd, peekCost, reconciliationView, rowLines,
+  unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type Row,
 } from "../../cost.ts";
 import {
   CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
@@ -265,6 +265,38 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
               <Rows title="Agents" rows={figures.agents} more={figures.agents_more} />
             </div>
           </Card>
+          {data.sessions && data.sessions.rows.length > 0 && (
+            <Card className="min-w-0" data-testid="cost-local-sessions">
+              <CardHeader
+                icon={<CircleDollarSign size={14} />}
+                title={`${t("本机外部会话", "Local sessions")} · ${formatUsd(data.sessions.total.usd)}`}
+                meta={
+                  data.sessions.total.unpriced_tokens > 0 ? (
+                    <UnpricedMark
+                      text={unpricedShort(data.sessions.total.unpriced_tokens, locale) ?? ""}
+                    />
+                  ) : (
+                    <span className="text-caption text-faint-foreground">
+                      {t("Claude / T3 / Codex / AGY 本机会话", "Local Claude / T3 / Codex / AGY")}
+                    </span>
+                  )
+                }
+              />
+              <ul className="divide-y divide-border/50 pb-1">
+                {data.sessions.rows.slice(0, 10).map((row) => (
+                  <li key={row.project} className="px-4 py-1.5 text-caption">
+                    <CostRowHeader
+                      keyText={row.project}
+                      label={null}
+                      usd={formatUsd(row.usd)}
+                      share={null}
+                      locale={locale}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
         </div>
       ) : (
         <EmptyState title={t("正在加载…", "Loading…")} />

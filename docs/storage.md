@@ -153,7 +153,9 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
 - **Progress & settling**: `<root>/.transcripts-progress/<agent>/<native>.json` (`ArchiveProgress`: `known_ms`, `behind_ms`) drives scorecard `settling: true`
   and `tokens_short` (`"window"` / `"previous"` / `null`, `tokens_from_ms`).
 - **Restore & cost**: missing transcripts restore atomically on `resume` (missing with no archive fails resume instead of starting blank); startup archive
-  thread backfills `spawn_cost_messages` tracked in `spawn_cost_archive_files` ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)). Host-local, never
+  thread backfills `spawn_cost_messages` (Claude, `agy`, and `codex` with `turn_context` model resolution) tracked in `spawn_cost_archive_files`
+  ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)), and local session accounting scans `$CLAUDE_CONFIG_DIR/projects`, `$HOME/.claude/projects`,
+  `$HOME/.t3/*/projects`, `$HOME/.codex/sessions`, and `$HOME/.gemini/antigravity-cli/brain` into `spawn_cost_session_messages`. Host-local, never
   auto-pruned.
 
 ## Disk room

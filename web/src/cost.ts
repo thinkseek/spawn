@@ -88,6 +88,12 @@ interface CostReconciliation {
   }>;
 }
 
+export interface CostSessions {
+  total: CostEntry;
+  rows: Array<{ project: string } & CostEntry>;
+  counted_since_ms: number | null;
+}
+
 export interface CostAnswer extends CostLandings {
   window: string;
   mission?: number | null;
@@ -104,6 +110,7 @@ export interface CostAnswer extends CostLandings {
   trend?: CostStep[];
   trend_step_ms?: number;
   budgets?: CostBudget[];
+  sessions?: CostSessions;
   coverage?: CostCoverage;
   reconciliation?: CostReconciliation;
 }

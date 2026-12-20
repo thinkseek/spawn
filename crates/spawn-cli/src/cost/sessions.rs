@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use spawn_postgres::{PostgresStore, SessionFile, SessionMessage};
 
-use super::archive::{Folded, line_message};
+use super::archive::{Folded, line_message_with};
 use super::{Prices, plural, spawn_worker};
 
 pub(super) const EVERY: Duration = Duration::from_hours(1);
@@ -20,7 +20,6 @@ pub(crate) fn start(home: Option<PathBuf>, root: Option<&Path>, prices: &Prices)
     let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return;
     };
-    let projects = home.join(".claude").join("projects");
     let skip = root.map(engine_prefix);
     let prices = prices.clone();
     spawn_worker(
@@ -28,8 +27,150 @@ pub(crate) fn start(home: Option<PathBuf>, root: Option<&Path>, prices: &Prices)
         "cost sessions",
         true,
         Some(EVERY),
-        move |store| count(store, &projects, skip.as_deref(), &prices, Budget::pass()),
+        move |store| {
+            let mut lines = Vec::new();
+            let mut budget = Budget::pass();
+            for projects in claude_project_roots(&home) {
+                lines.extend(count(store, &projects, skip.as_deref(), &prices, budget));
+                if Instant::now() >= budget.until {
+                    break;
+                }
+            }
+            let extra = extra_engine_transcripts(&home);
+            if !extra.is_empty()
+                && let Ok(marks) = store.cost_session_files().map(|m| {
+                    m.into_iter()
+                        .map(|f| (f.file.clone(), f))
+                        .collect::<BTreeMap<_, _>>()
+                })
+            {
+                for (project, path, name) in extra {
+                    if budget.bytes == 0 || Instant::now() >= budget.until {
+                        break;
+                    }
+                    let one =
+                        count_one(store, &marks, &project, &path, &name, &prices, &mut budget);
+                    lines.extend(one);
+                }
+            }
+            lines
+        },
     );
+}
+
+fn claude_project_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(cfg) = crate::config::env_value("CLAUDE_CONFIG_DIR") {
+        push_unique(PathBuf::from(cfg).join("projects"));
+    }
+    push_unique(home.join(".claude").join("projects"));
+    if let Ok(entries) = std::fs::read_dir(home.join(".t3")) {
+        let mut t3_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+            .map(|e| e.path().join("projects"))
+            .collect();
+        t3_dirs.sort();
+        for dir in t3_dirs {
+            push_unique(dir);
+        }
+    }
+    roots
+}
+
+fn extra_engine_transcripts(home: &Path) -> Vec<(String, PathBuf, String)> {
+    let mut found = Vec::new();
+    let codex_root = home.join(".codex").join("sessions");
+    walk_jsonl(&codex_root, &mut found, "codex");
+    let agy_brain = home.join(".gemini").join("antigravity-cli").join("brain");
+    if let Ok(entries) = std::fs::read_dir(&agy_brain) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|k| k.is_dir()) {
+                continue;
+            }
+            let Ok(conv) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if path.is_file() {
+                found.push(("agy".to_string(), path, format!("{conv}.jsonl")));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn walk_jsonl(dir: &Path, out: &mut Vec<(String, PathBuf, String)>, project: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|k| k.is_dir()) {
+            walk_jsonl(&path, out, project);
+        } else if entry.file_type().is_ok_and(|k| k.is_file())
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            out.push((project.to_string(), path, name));
+        }
+    }
+}
+
+fn count_one(
+    store: &PostgresStore,
+    marks: &BTreeMap<String, SessionFile>,
+    project: &str,
+    path: &Path,
+    name: &str,
+    prices: &Prices,
+    budget: &mut Budget,
+) -> Vec<String> {
+    let mut done = Pass::default();
+    let key = format!("{project}/{name}");
+    if let Ok(Some(read)) = read_file(path, marks.get(&key), budget.bytes) {
+        budget.bytes = budget.bytes.saturating_sub(read.bytes);
+        done.bytes += read.bytes;
+        let session = name.strip_suffix(".jsonl").unwrap_or(name);
+        let mark = SessionFile {
+            file: key.clone(),
+            inode: read.inode,
+            offset_bytes: read.offset,
+            length: read.length,
+            modified_ms: read.modified_ms,
+        };
+        if let Err(error) = record(
+            store,
+            prices,
+            project,
+            session,
+            read.messages,
+            &mark,
+            &mut done,
+        ) {
+            return vec![format!("cost: sessions: {key}: {error}")];
+        }
+    }
+    if done.counted > 0 || done.changed > 0 {
+        vec![format!(
+            "cost: sessions: counted {} model call{} ({} grew) from {key}",
+            done.counted,
+            plural(done.counted),
+            done.changed
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 pub(super) fn engine_prefix(root: &Path) -> String {
@@ -312,6 +453,16 @@ pub(super) fn read_file(
     let mut reader = std::io::BufReader::new(file.take(take));
     let (mut line, mut whole, mut bytes, mut messages) =
         (Vec::new(), 0_u64, 0_u64, BTreeMap::new());
+    let native = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .to_string();
+    let mut cursor = spawn_core::driver::LineCursor {
+        native,
+        ..Default::default()
+    };
+    let mut codex_model = None;
     loop {
         line.clear();
         let got = reader
@@ -325,7 +476,7 @@ pub(super) fn read_file(
             break;
         }
         whole += u64::try_from(got).unwrap_or(0);
-        if let Some((id, folded)) = line_message(&line) {
+        if let Some((id, folded)) = line_message_with(&line, &mut cursor, &mut codex_model) {
             messages
                 .entry(id)
                 .and_modify(|h| Folded::fold(h, folded.clone()))
