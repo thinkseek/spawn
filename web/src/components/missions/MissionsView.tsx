@@ -1,6 +1,4 @@
 import {
-  CheckCircle2,
-  FileCheck2,
   FlaskConical,
   Hourglass,
   Info,
@@ -23,7 +21,7 @@ import {
   withRouteContext,
   type MissionTarget,
 } from "../../navigation";
-import { effectiveSnapshotFreshness, localizeHaltReason, missionClass, missionName, taskTitle } from "../../ordering";
+import { effectiveSnapshotFreshness, localizeHaltReason, missionClass, missionName } from "../../ordering";
 import { fetchDashboard, peekDashboard } from "../../rsi";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
@@ -42,6 +40,7 @@ import {
   useLocale,
   useNow,
 } from "../ui";
+import { DeliverableShowcase, useDeliverableMedia } from "./DeliverableShowcase";
 import { Markdown } from "./Markdown";
 import { CopyCommand, MissionQuickActions, MissionRetryButtons } from "./MissionActions";
 import { ObjectivesPanel } from "./Objectives";
@@ -328,6 +327,7 @@ function MissionBar(p: {
       .reverse()
       .map((tk) => ({ task: tk, verify: false })),
   ].slice(0, 4);
+  const media = useDeliverableMedia(mission.id, null);
   const toggleBtn = (key: Panel, icon: ReactNode, label: string) => (
     <button
       type="button"
@@ -400,41 +400,12 @@ function MissionBar(p: {
           {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}
         </div>
       </div>
-      {deliverables.length > 0 && (
-        <div
-          data-testid="mission-delivery-strip"
-          className="flex flex-wrap items-center gap-1.5 border-t border-surface-border px-3 py-2 text-caption"
-        >
-          <span className="inline-flex shrink-0 items-center gap-1 text-micro font-medium text-muted-foreground">
-            <FileCheck2 size={12} aria-hidden="true" />
-            {reviewableTasks.length > 0
-              ? t("待验收与最近交付", "Ready to verify & recent")
-              : t("最近交付", "Recent deliverables")}
-          </span>
-          {deliverables.map(({ task, verify }) => {
-            const label = task.label ?? taskTitle(task, { missionName: missionName(mission) }) ?? `T${task.id ?? "?"}`;
-            const taskHash = withRouteContext("#/missions", { missionId: mission.id, taskId: task.id });
-            return (
-              <a
-                key={task.id ?? label}
-                href={taskHash}
-                onClick={(e) => handleHashLinkClick(e, taskHash, p.onNavigateHash)}
-                className={cx(
-                  "inline-flex max-w-xs items-center gap-1.5 rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
-                  verify
-                    ? "bg-ok-tint text-success ring-1 ring-inset ring-success/25 hover:bg-surface-hover"
-                    : "bg-inset text-foreground hover:bg-surface-hover",
-                  FOCUS_RING,
-                )}
-              >
-                {verify && <CheckCircle2 size={11} className="shrink-0" aria-hidden="true" />}
-                {task.id !== null && <span className="tnum shrink-0 font-mono opacity-75">T{task.id}</span>}
-                <span className="min-w-0 truncate">{label}</span>
-              </a>
-            );
-          })}
-        </div>
-      )}
+      <DeliverableShowcase
+        mission={mission}
+        deliverables={deliverables}
+        media={media}
+        onNavigateHash={p.onNavigateHash}
+      />
       {mission.halted && (
         <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-warning">
           <OctagonAlert size={13} className="mt-px shrink-0" aria-hidden="true" />

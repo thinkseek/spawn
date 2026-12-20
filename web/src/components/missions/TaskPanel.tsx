@@ -43,6 +43,7 @@ import { VerdictBadge } from "../rsi/Phase";
 import { DetailFact, SideDetailAside } from "../timeaxis/TimeAxis";
 import { BTN_PRIMARY, BTN_SUBTLE, CAPS_LABEL, FOCUS_RING, FoldSection, cx, useLocale } from "../ui";
 import { CopyCommand } from "./MissionActions";
+import { DeliverableShowcase, useDeliverableMedia } from "./DeliverableShowcase";
 import { TaskCheckpoints } from "./TaskCheckpoints";
 import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
 import { TaskText, useTaskTexts } from "./TaskTexts";
@@ -127,6 +128,7 @@ export function TaskPanel(p: {
     | { kind: "error"; message: string }
   >({ kind: "idle" });
   const task = bar.task;
+  const taskMedia = useDeliverableMedia(lane.mission.id, task.id);
   const grading = formatTaskGrading(task);
   const terminal = task.state === "landed" || task.state === "cancelled";
   const reviewable = isReviewable(task);
@@ -422,6 +424,12 @@ export function TaskPanel(p: {
             </div>
             {reason && <p className="mt-1.5 text-label text-foreground/85">{reason}</p>}
           </section>
+        )}
+
+        {taskMedia.length > 0 && (
+          <div className="overflow-hidden rounded-card border border-surface-border bg-surface">
+            <DeliverableShowcase mission={lane.mission} deliverables={[]} media={taskMedia} />
+          </div>
         )}
 
         {hasReport && (
