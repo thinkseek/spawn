@@ -51,6 +51,8 @@
     { "method": "GET", "pattern": "/api/prov/change/<id>", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/prov/blast", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/automations", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
+    { "method": "GET", "pattern": "/api/deliverables", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
+    { "method": "GET", "pattern": "/api/deliverables/media/<sha256>", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "POST", "pattern": "/api/sessions/<id>/input", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/sessions/<id>/key", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "POST", "pattern": "/api/sessions/<id>/restart", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },

@@ -13157,6 +13157,24 @@ create table if not exists spawn_attention_triage (
     check ((state = 'snoozed') = (until_ms is not null)));
 revoke all on spawn_attention_triage from public;
 
+-- Visual deliverables (screenshots, images, diagrams, report cards) served via `/api/deliverables`.
+create table if not exists spawn_deliverable_media (
+    sha256        text    primary key check (sha256 ~ '^[0-9a-f]{64}$'),
+    mission_id    bigint  not null references mission_missions(id) on delete cascade,
+    task_id       bigint  references mission_tasks(id) on delete set null,
+    kind          text    not null check (kind in ('screenshot', 'image', 'diagram', 'video_poster', 'report_card')),
+    title         text    not null check (length(btrim(title)) between 1 and 200),
+    caption       text    not null default '' check (length(caption) <= 1000),
+    rel_path      text    not null default '' check (length(rel_path) <= 500),
+    mime          text    not null check (mime in ('image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/svg+xml')),
+    bytes         bytea   not null check (octet_length(bytes) between 1 and 4194304),
+    created_at_ms bigint  not null);
+create index if not exists spawn_deliverable_media_mission
+    on spawn_deliverable_media (mission_id, created_at_ms desc);
+create index if not exists spawn_deliverable_media_task
+    on spawn_deliverable_media (task_id, created_at_ms desc) where task_id is not null;
+revoke all on spawn_deliverable_media from public;
+
 -- Consolidated role provisioning, `search_path` pinning, and least-privilege grants across `schema.sql`.
 do $$
 declare

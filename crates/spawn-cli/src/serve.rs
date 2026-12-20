@@ -14,6 +14,7 @@ pub(crate) mod checkpoints;
 pub(crate) mod core_lines;
 #[cfg(test)]
 mod cost_reconcile_tests;
+pub(crate) mod deliverables;
 mod device_auth;
 mod digest;
 mod drain;
@@ -2159,6 +2160,8 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/prov/change/<id>"),
     ("GET", "/api/prov/blast"),
     ("GET", "/api/automations"),
+    ("GET", "/api/deliverables"),
+    ("GET", "/api/deliverables/media/<sha256>"),
     ("POST", "/api/sessions/<id>/input"),
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
@@ -2564,6 +2567,9 @@ fn dispatch_pattern_route(
             finish(guarded, |r| side_chat::respond(r, id, access, shared))
         }
         "/api/stream" => finish(guarded, |r| admit_stream(r, query, shared)),
+        "/api/deliverables/media/<sha256>" => {
+            finish(guarded, |r| deliverables::respond_media(r, id, shared))
+        }
         "/api/approvals/<session_id>/act" => {
             finish(guarded, |r| approvals::act(r, id, access, shared))
         }
@@ -3500,6 +3506,7 @@ fn reader_with_bridge<'a>(
         "/api/fleet" => Box::new(move || fleet_with_bridge(freshness, gateway_bridge)),
         "/api/attention" => Box::new(move || attention::attention(freshness)),
         "/api/automations" => Box::new(move || automations::list(query)),
+        "/api/deliverables" => Box::new(move || deliverables::list(query)),
         "/api/missions" => Box::new(move || missions(query)),
         "/api/events" => Box::new(move || events(query)),
         "/api/scorecard" => Box::new(move || scorecard(query)),
