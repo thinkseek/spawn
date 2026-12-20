@@ -2283,38 +2283,39 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             print(&moved);
         }
         "stages" => print(&store.task_stages(id(&flags, "id")?).se()?),
-        "media" => {
-            let mission = id(&flags, "mission")?;
-            let task = flags
-                .get("id")
-                .or_else(|| flags.get("task"))
-                .map(|raw| {
-                    raw.parse::<i64>()
-                        .map_err(|_| format!("invalid task id: {raw}"))
-                })
-                .transpose()?;
-            let file = PathBuf::from(text(&flags, "file")?);
-            let kind_opt = flags.get("kind");
-            let title_opt = flags.get("title");
-            let caption_opt = flags.get("caption");
-            let rel_path_opt = flags.get("rel-path");
-            let saved = crate::serve::deliverables::attach_media_file(
-                &store,
-                &crate::serve::deliverables::AttachMedia {
-                    mission_id: mission,
-                    task_id: task,
-                    file: &file,
-                    kind: kind_opt.as_deref().unwrap_or("screenshot"),
-                    title: title_opt.as_deref(),
-                    caption: caption_opt.as_deref().unwrap_or(""),
-                    rel_path: rel_path_opt.as_deref(),
-                },
-            )?;
-            print(&saved);
-        }
+        "media" => print(&task_media(&store, &flags)?),
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)
+}
+
+fn task_media(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let mission = id(flags, "mission")?;
+    let task = flags
+        .get("id")
+        .or_else(|| flags.get("task"))
+        .map(|raw| {
+            raw.parse::<i64>()
+                .map_err(|_| format!("invalid task id: {raw}"))
+        })
+        .transpose()?;
+    let file = PathBuf::from(text(flags, "file")?);
+    let kind_opt = flags.get("kind");
+    let title_opt = flags.get("title");
+    let caption_opt = flags.get("caption");
+    let rel_path_opt = flags.get("rel-path");
+    crate::serve::deliverables::attach_media_file(
+        store,
+        &crate::serve::deliverables::AttachMedia {
+            mission_id: mission,
+            task_id: task,
+            file: &file,
+            kind: kind_opt.as_deref().unwrap_or("screenshot"),
+            title: title_opt.as_deref(),
+            caption: caption_opt.as_deref().unwrap_or(""),
+            rel_path: rel_path_opt.as_deref(),
+        },
+    )
 }
 
 fn refusal(error: &StoreError) -> String {
