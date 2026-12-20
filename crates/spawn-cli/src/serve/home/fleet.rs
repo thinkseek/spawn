@@ -44,6 +44,10 @@ pub(in crate::serve) struct Context {
     resident_by_agent: HashMap<String, usize>,
     open_tasks: BTreeMap<String, HomeTaskRef>,
     mission_tasks_by_resident: HashMap<String, Vec<MissionTask>>,
+    /// Resident names bound to at least one open/active mission.
+    active_mission_residents: BTreeSet<String>,
+    /// Resident names bound to any mission (including terminal done/dropped).
+    any_mission_residents: BTreeSet<String>,
     open: Option<usize>,
 }
 
@@ -88,9 +92,12 @@ impl Context {
                 resident_by_agent,
                 open_tasks,
                 mission_tasks_by_resident,
+                active_mission_residents: BTreeSet::new(),
+                any_mission_residents: BTreeSet::new(),
                 open: None,
             };
         };
+        let (active_mission_residents, any_mission_residents) = mission_resident_sets(board);
         let remote = remote_residents(board);
         for resident in items(board, "residents") {
             let state = text(resident, "state").unwrap_or_default();
@@ -168,6 +175,8 @@ impl Context {
             resident_by_agent,
             open_tasks,
             mission_tasks_by_resident,
+            active_mission_residents,
+            any_mission_residents,
             open: Some(open),
         }
     }
@@ -263,6 +272,25 @@ fn remote_residents(board: &Value) -> BTreeSet<String> {
         .filter_map(|m| m.pointer("/objectives/resident").and_then(Value::as_str))
         .map(str::to_string)
         .collect()
+}
+
+/// Resident names bound to active missions vs. any mission (including terminal done/dropped).
+fn mission_resident_sets(board: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut active = BTreeSet::new();
+    let mut any = BTreeSet::new();
+    for mission in items(board, "missions") {
+        let Some(name) = mission
+            .pointer("/objectives/resident")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        any.insert(name.to_string());
+        if super::missions::is_active_mission(mission) {
+            active.insert(name.to_string());
+        }
+    }
+    (active, any)
 }
 
 pub(in crate::serve) fn merge_remote_agents(rows: &mut Vec<Value>, jobs: &Value) {
@@ -1114,6 +1142,15 @@ pub(in crate::serve) fn always_on(
     }
     for (idx, resident) in context.residents.iter().enumerate() {
         let row = best_row[idx].map(|(_, r)| r);
+        // A resident bound only to terminal (done/dropped) missions is no longer always-on:
+        // it must not stay flagged ResidentMissing after its mission closed. Standalone
+        // residents (ops/rsi) are in neither mission set and remain expected.
+        if row.is_none()
+            && context.any_mission_residents.contains(&resident.name)
+            && !context.active_mission_residents.contains(&resident.name)
+        {
+            continue;
+        }
         if !resident.approved && row.is_none() {
             continue;
         }

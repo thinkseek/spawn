@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use spawn_host::RefLedger as _;
 use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::sources::{self, StrErr as _};
 
-const DEFAULT_SYNC_SECS: u64 = 30;
+const DEFAULT_SYNC_SECS: u64 = 60;
 const PR_JSON_FIELDS: &str = "url,state,mergeCommit,statusCheckRollup";
 type PrCache = Mutex<HashMap<(i64, String), (String, Instant)>>;
 pub(super) type LandCtx<'a> = (&'a Arc<PostgresStore>, &'a Path, &'a Path, &'a str);
@@ -263,6 +264,17 @@ fn sync_one(
     let step = || -> Result<(), String> {
         let mirror = sources::ensure_mirror(root, Some(src)).se()?;
         sources::refresh(&mirror, src).se()?;
+        if archived_diverged.is_some() {
+            // The diverged main was archived and the bare mirror moved to the new upstream head.
+            // publish_imported_refs skips an already-existing spawn_refs.main (expected.is_some()),
+            // so retire the stranded project refs first; spawn_ref_log keeps the full audit trail
+            // and refs/spawn-archive/diverged-* keeps the old commit, letting import bootstrap fresh.
+            let ws = sources::open_workspace_store_readonly(&mirror, root, store)?;
+            let d6 = ws.d6_workspace();
+            d6.ledger()
+                .retire_project_refs(d6.project_name(), "upstream sync diverged")
+                .se()?;
+        }
         import_d6(store, root, &mirror, "upstream sync")?;
         let rec = json!({"type": "source.moved", "source": src, "from": from, "to": to, "by": "upstream"});
         let ev = store.integrator_record(&rec).se()?;

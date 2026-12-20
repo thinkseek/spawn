@@ -1994,6 +1994,9 @@ fn warm_dir(setting: Option<&str>) -> Result<Option<PathBuf>, String> {
     Ok(Some(cache.join("spawn").join("gate-warm")))
 }
 
+/// Minimum interval between repeated logs of the same stuck landing task's error.
+const LANDING_ERROR_LOG_COOLDOWN: Duration = Duration::from_mins(1);
+
 struct Integrator {
     judge: Judge,
     gates: usize,
@@ -2016,6 +2019,8 @@ struct Integrator {
     feature_sync: Option<MapReader>,
     reads: RefCell<reads::PassReads>,
     upstream: RefCell<upstream::UpstreamState>,
+    /// Per-task throttle for unrecoverable `landing::land` errors so a hot retry logs once/minute.
+    landing_backoff: RefCell<HashMap<i64, Instant>>,
 }
 
 fn red_for(ms: i64) -> String {
@@ -2307,6 +2312,7 @@ impl Integrator {
             feature_sync: None,
             reads: RefCell::new(reads::PassReads::default()),
             upstream: RefCell::new(upstream::UpstreamState::default()),
+            landing_backoff: RefCell::new(HashMap::new()),
         }
     }
 
@@ -2904,6 +2910,26 @@ impl Integrator {
         })
     }
 
+    /// Whether a landing error for `task_id` may be logged now. An unrecoverable `landing::land`
+    /// error is retried every pass (~11 s); this bounds its log to once per 60 s per task.
+    fn landing_log_allowed(&self, task_id: i64) -> bool {
+        let mut backoff = self.landing_backoff.borrow_mut();
+        let now = Instant::now();
+        if backoff
+            .get(&task_id)
+            .is_some_and(|at| now.duration_since(*at) < LANDING_ERROR_LOG_COOLDOWN)
+        {
+            return false;
+        }
+        backoff.insert(task_id, now);
+        true
+    }
+
+    /// A successful land clears the task's error backoff so the next failure logs immediately.
+    fn landing_error_cleared(&self, task_id: i64) {
+        self.landing_backoff.borrow_mut().remove(&task_id);
+    }
+
     fn pass_on(&self, store: &Arc<PostgresStore>) -> Result<(), String> {
         self.unlanded.set(false);
         expire_holds(store)?;
@@ -3055,7 +3081,13 @@ impl Integrator {
                     if landing {
                         self.unlanded.set(true);
                     }
-                    eprintln!("integrate: mission {}: {e}", mission.id);
+                    // A stuck landing task is retried every pass; throttle its identical error log.
+                    let log_due = mission
+                        .landing()
+                        .is_none_or(|task| self.landing_log_allowed(task.id));
+                    if log_due {
+                        eprintln!("integrate: mission {}: {e}", mission.id);
+                    }
                 }
             }
         }
@@ -3614,28 +3646,34 @@ impl Integrator {
         let mirror = sources::ensure_mirror(&self.judge.root, Some(source)).se()?;
         let mut held = false;
         if let Some(task) = mission.landing() {
-            match land(store, &self.judge.root, &mirror, source, task)? {
-                Landing::Held(_) => held = true,
-                Landing::PendingUpstreamPr { url } => {
-                    self.wait_once(task.id, Wait::UpstreamPr, || {
-                        format!(
-                            "integrate: mission {}: task {} waits for upstream PR {url}",
-                            mission.id, task.id
-                        )
-                    });
-                    return Ok(SourceStep::Done(false));
-                }
-                Landing::Landed => {
-                    self.wait_over(task.id);
-                    if let Some(candidate) = task.candidate.as_deref() {
-                        self.want_warm(source, candidate, scenarios);
+            match land(store, &self.judge.root, &mirror, source, task) {
+                Ok(landed) => {
+                    self.landing_error_cleared(task.id);
+                    match landed {
+                        Landing::Held(_) => held = true,
+                        Landing::PendingUpstreamPr { url } => {
+                            self.wait_once(task.id, Wait::UpstreamPr, || {
+                                format!(
+                                    "integrate: mission {}: task {} waits for upstream PR {url}",
+                                    mission.id, task.id
+                                )
+                            });
+                            return Ok(SourceStep::Done(false));
+                        }
+                        Landing::Landed => {
+                            self.wait_over(task.id);
+                            if let Some(candidate) = task.candidate.as_deref() {
+                                self.want_warm(source, candidate, scenarios);
+                            }
+                            return Ok(SourceStep::Done(true));
+                        }
+                        Landing::Stale | Landing::Gone => {
+                            self.wait_over(task.id);
+                            return Ok(SourceStep::Done(true));
+                        }
                     }
-                    return Ok(SourceStep::Done(true));
                 }
-                Landing::Stale | Landing::Gone => {
-                    self.wait_over(task.id);
-                    return Ok(SourceStep::Done(true));
-                }
+                Err(e) => return Err(e),
             }
         }
         let judgeable = if let Some((other, task)) = landing_elsewhere(missions, mission) {
