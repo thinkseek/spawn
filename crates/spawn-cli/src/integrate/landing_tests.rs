@@ -96,10 +96,14 @@ const VERIFIER: &str = "gate-landing-test";
 
 impl ContractedHarness {
     fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let schema = spawn_postgres::testing::TestSchema::new("landing_verify_chain");
         let store = Arc::new(schema.store());
-        let base_dir =
-            std::env::temp_dir().join(format!("spawn-landing-verify-chain-{}", std::process::id()));
+        let base_dir = std::env::temp_dir().join(format!(
+            "spawn-landing-verify-chain-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&base_dir);
         let seed = base_dir.join("seed");
         std::fs::create_dir_all(&seed).expect("seed");
@@ -437,4 +441,98 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
     );
     assert_eq!(h.source_main(), good_cand);
     assert!(h.store.get_chain_bundle(good_task.id).unwrap().is_some());
+}
+
+#[test]
+fn read_main_autosyncs_fast_forward_and_halts_on_diverged_main() {
+    let h = ContractedHarness::new();
+    let (_, seed_task) = h.prepare_task(
+        "w-seed",
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# seed\n",
+        false,
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing sets baseline"),
+        super::Landing::Landed
+    );
+    let landed_base = h.source_main();
+
+    let seed = h.dir.0.join("ff-seed");
+    let seed_s = seed.to_string_lossy().to_string();
+    git(&["clone", "-q", &h.source, &seed_s]).expect("clone seed");
+    std::fs::write(seed.join("wave2.txt"), "ff\n").expect("write ff");
+    super::super::tests::commit_in(&seed_s, "wave 2 ff");
+    let ff_sha = git(&["-C", &seed_s, "rev-parse", "HEAD"]).expect("ff sha");
+    git(&["-C", &seed_s, "push", "-q", "origin", "main"]).expect("push ff");
+
+    let missions =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let mission = missions.iter().find(|m| m.id == h.mission).unwrap();
+    assert_eq!(mission.baseline.as_deref(), Some(landed_base.as_str()));
+    let pending = std::collections::HashMap::new();
+    let reading =
+        super::read_main(&h.store, mission, &h.source, &h.mirror, &pending).expect("read_main ff");
+    assert!(matches!(reading, super::Reading::Judge(ref s) if s == &ff_sha));
+    let after_ff =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let m_after_ff = after_ff.iter().find(|m| m.id == h.mission).unwrap();
+    assert_eq!(m_after_ff.baseline.as_deref(), Some(ff_sha.as_str()));
+    assert!(m_after_ff.halted.is_none());
+
+    // Diverged / rewritten main must still halt.
+    git(&["-C", &seed_s, "reset", "-q", "--hard", &landed_base]).expect("reset");
+    std::fs::write(seed.join("rewrite.txt"), "non-ff\n").expect("write non-ff");
+    super::super::tests::commit_in(&seed_s, "non-ff rewrite");
+    let diverged_sha = git(&["-C", &seed_s, "rev-parse", "HEAD"]).expect("div sha");
+    git(&["-C", &seed_s, "push", "-q", "--force", "origin", "main"]).expect("force push");
+
+    let reading2 =
+        super::read_main(&h.store, m_after_ff, &h.source, &h.mirror, &pending).expect("read_main");
+    assert!(matches!(reading2, super::Reading::Halted));
+    let after_div =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let m_after_div = after_div.iter().find(|m| m.id == h.mission).unwrap();
+    assert!(m_after_div.halted.is_some());
+    assert_ne!(m_after_div.baseline.as_deref(), Some(diverged_sha.as_str()));
+}
+
+#[test]
+fn should_align_resident_diverged_branch_with_main() {
+    use crate::agent_jobs::BranchRelation;
+    let diverged = BranchRelation::SameHistoryDiverged {
+        tip: "a".repeat(40),
+    };
+    let contains = BranchRelation::ContainsTarget {
+        tip: "b".repeat(40),
+    };
+    let ff = BranchRelation::FastForwardable {
+        tip: "c".repeat(40),
+    };
+    assert!(super::super::should_align_with_main(
+        "agent_resident_cairn",
+        false,
+        &diverged
+    ));
+    assert!(!super::super::should_align_with_main(
+        "agent_worker_123",
+        false,
+        &diverged
+    ));
+    assert!(super::super::should_align_with_main(
+        "agent_worker_123",
+        true,
+        &contains
+    ));
+    assert!(!super::super::should_align_with_main(
+        "agent_resident_cairn",
+        false,
+        &contains
+    ));
+    assert!(!super::super::should_align_with_main(
+        "agent_resident_cairn",
+        false,
+        &ff
+    ));
 }

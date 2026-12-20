@@ -2087,6 +2087,18 @@ fn record(
         root,
         mirror,
     } = at;
+    if let Some(source) = facts.source.as_deref()
+        && let Err(e) = crate::sources::refresh_bounded(
+            mirror,
+            source,
+            crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+        )
+    {
+        eprintln!(
+            "integrate: task {}: refresh mirror main before seal: {e}",
+            facts.id
+        );
+    }
     let reported_as =
         crate::deliver::remote_report(store, root, mirror, facts.id, base, head, probe_deadline())
             .map_err(|e| Stop::Later(format!("seal task {}'s handoff: {e}", facts.id)))?;

@@ -186,6 +186,19 @@ pub(crate) struct Turn {
     pub(crate) text: String,
 }
 
+fn is_context_overflow(status: Option<i64>, kind: &str, text: &str) -> bool {
+    kind == "context_length_exceeded"
+        || text.contains("prompt is too long")
+        || text.contains("maximum context length")
+        || text.contains("context_length_exceeded")
+        || text.contains("context length exceeded")
+        || text.contains("exceeds the context")
+        || (status == Some(400)
+            && (text.contains("context length")
+                || text.contains("context window")
+                || text.contains("too many tokens")))
+}
+
 impl Turn {
     pub(crate) fn cause(&self) -> Option<Cause> {
         let text = self.text.to_lowercase();
@@ -195,7 +208,7 @@ impl Turn {
             || text.contains("/login")
         {
             Some(Cause::ModelAuth)
-        } else if text.contains("prompt is too long") {
+        } else if is_context_overflow(self.status, kind, &text) {
             Some(Cause::ContextExhausted)
         } else if matches!(self.status, Some(529 | 503 | 500 | 429))
             || matches!(kind, "overloaded" | "rate_limit" | "server_error")

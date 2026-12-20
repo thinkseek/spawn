@@ -106,6 +106,9 @@ pub(super) fn told(supervisor: Option<&Facts>) -> BTreeSet<String> {
 }
 
 pub(super) fn supervisor_idle(supervisor: &Facts) -> bool {
+    if supervisor.stopping() {
+        return false;
+    }
     supervisor.turn_stopped_idle()
         || (supervisor.live_and_free()
             && supervisor.current_observation().is_some_and(|o| {
@@ -980,8 +983,9 @@ fn idle_reminder_text(signals: &[DrainSignal], bucket: u32, spawn: &str) -> Stri
     if dangling > 0 {
         let _ = writeln!(
             text,
-            "\n- {dangling} finished ephemeral worker(s) may still hold worktrees, local branches, \
-             temporary PostgreSQL clusters, subagents or PR/CI watchers: reclaim them through \
+            "\n- {dangling} finished ephemeral worker(s) still hold a live session and may hold \
+             worktrees, local branches, temporary PostgreSQL clusters, subagents or PR/CI \
+             watchers: reclaim them through \
              the sanctioned paths (`{spawn} task cancel --id N` for a task left open; \
              `{spawn} scratch sweep --apply` reclaims finished workers' build output; remove a \
              worktree or branch only after its commit is merged or recorded; stop temp database \

@@ -752,6 +752,26 @@ pub(super) fn read_main(
         );
         return Ok(Reading::Nothing);
     }
+    let mirror_str = mirror.to_string_lossy();
+    if git_is_ancestor(&mirror_str, baseline, &main) {
+        let ev = record_id(
+            store,
+            &json!({
+                "type": "source.moved", "source": source, "from": baseline, "to": main,
+                "by": "upstream",
+            }),
+        )?;
+        println!(
+            "integrate: mission {}: synced fast-forward main {} -> {} without halt",
+            mission.id,
+            short_commit(baseline),
+            short_commit(&main)
+        );
+        for line in crate::drift::main_moved(store, source, (baseline, &main), ev, None) {
+            println!("integrate: {line}");
+        }
+        return Ok(Reading::Judge(main));
+    }
     let reason = format!("the source's main is {main}, but the last landing left {baseline}");
     record(
         store,

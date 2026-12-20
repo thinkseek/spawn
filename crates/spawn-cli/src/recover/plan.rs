@@ -343,6 +343,14 @@ pub(super) fn pending(
             .any(|l| matches!(l, Recorded::Cleared { event_id, .. } if *event_id > rec.event_id))
     };
     let open_wait = last.is_some_and(|r| r.explicit_path() == Some(Path::Wait) && !cleared(r));
+    if last.is_some_and(|r| {
+        r.explicit_path() == Some(Path::Handoff)
+            && commands
+                .iter()
+                .any(|s| s.key == format!("{}-stop", key(&execution.id, r.attempt)))
+    }) {
+        return None;
+    }
     let turn = turns
         .iter()
         .find_map(|t| t.cause().filter(|_| t.event_id > after).map(|c| (t, c)));
@@ -369,14 +377,6 @@ pub(super) fn pending(
             });
         }
         (None, None) => {}
-    }
-    if last.is_some_and(|r| {
-        r.explicit_path() == Some(Path::Handoff)
-            && commands
-                .iter()
-                .any(|s| s.key == format!("{}-stop", key(&execution.id, r.attempt)))
-    }) {
-        return None;
     }
     let end = execution.end()?;
     if end.event_id <= after {

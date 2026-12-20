@@ -1091,3 +1091,67 @@ fn recovery_schedule_and_pass_rows_contract() {
         Err("conn refused".into())
     );
 }
+
+#[test]
+fn pending_deduplicates_repeated_context_overflow_turns_while_handoff_stop_in_flight() {
+    for (kind, text) in [
+        (
+            "invalid_request",
+            "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1065591 tokens (937591 in the messages, 128000 in the completion)",
+        ),
+        ("context_length_exceeded", "request rejected"),
+        (
+            "invalid_request",
+            "request exceeds the context window limit",
+        ),
+    ] {
+        let t = Turn {
+            event_id: 1,
+            at_ms: 1_000,
+            status: Some(400),
+            error_kind: Some(kind.into()),
+            text: text.into(),
+        };
+        assert_eq!(t.cause(), Some(Cause::ContextExhausted));
+    }
+    let records = vec![Recorded::Interrupted(Interrupted {
+        event_id: 10,
+        at_ms: 1_000,
+        cause: Cause::ContextExhausted,
+        schedule: RecordedSchedule::Explicit(RecoverySchedule::Handoff { due_ms: 1_000 }),
+        attempt: 1,
+        fact_event_id: 50,
+        evidence: Value::Null,
+    })];
+    let turns = vec![
+        Turn {
+            event_id: 50,
+            at_ms: 1_000,
+            status: Some(400),
+            error_kind: Some("invalid_request".into()),
+            text: "maximum context length is 1048576 tokens".into(),
+        },
+        Turn {
+            event_id: 51,
+            at_ms: 1_500,
+            status: Some(400),
+            error_kind: Some("invalid_request".into()),
+            text: "maximum context length is 1048576 tokens".into(),
+        },
+    ];
+    let exec = Execution {
+        id: "exec_9".into(),
+        engine: None,
+        model_label: None,
+        started_at_ms: 100,
+        workspace: None,
+        terminal_server: None,
+        state: ExecutionState::Running,
+    };
+    let cmds = vec![Sent {
+        key: "recover-exec_9-1-stop".into(),
+        created_at_ms: 1_100,
+        outcome: SentOutcome::Pending,
+    }];
+    assert!(pending(&records, &turns, &[], &exec, &[], &cmds).is_none());
+}

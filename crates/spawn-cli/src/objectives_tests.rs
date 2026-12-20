@@ -1,7 +1,8 @@
 use super::{
-    ACTIVE_MEASURE, Attempts, GateRecord, Landing, Outcome, PriorWork, Task, attempt_limit,
-    attempts, brief, choose, grading_text, holds, is_open, load_backlog, metric_lines, next_open,
-    order_problems, overruns, recurring, verification_policy_line, workers, yields,
+    ACTIVE_MEASURE, Attempts, GateRecord, Landing, Outcome, PriorWork, STANDING_RULES, Task,
+    attempt_limit, attempts, brief, choose, grading_text, holds, is_open, load_backlog,
+    metric_lines, next_open, order_problems, overruns, recurring, verification_policy_line,
+    workers, yields,
 };
 use serde_json::json;
 use spawn_core::stage_progress::{AbPolicy, AbReason, GateStage, GateStageProgress, ProgressDelta};
@@ -898,4 +899,13 @@ fn brief_requires_kept_regression_tests_for_fixes_refactors_and_optimizations() 
         "For any bug fix, structural refactor, or optimization, add and keep focused unit or \
          regression tests in the crate covering the changed behavior and edge cases"
     ));
+}
+
+#[test]
+fn standing_rules_align_with_delivery_footer_commit_directive() {
+    assert!(!STANDING_RULES.contains("Do not run git commands"));
+    assert!(!STANDING_RULES.contains("the host commits your workspace"));
+    assert!(STANDING_RULES.contains("git add -f .spawn/handoff.json"));
+    assert!(STANDING_RULES.contains("never commit `.spawn/context/`"));
+    assert!(crate::agent_jobs::HANDOFF_FOOTER.contains("git add -f .spawn/handoff.json"));
 }
