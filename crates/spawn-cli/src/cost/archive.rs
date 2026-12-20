@@ -380,10 +380,85 @@ pub(super) fn line_message(line: &[u8]) -> Option<(String, Folded)> {
     }
 }
 
+pub(super) fn line_message_with(
+    line: &[u8],
+    cursor: &mut spawn_core::driver::LineCursor,
+    codex_model: &mut Option<String>,
+) -> Option<(String, Folded)> {
+    if let Some(hit) = line_message(line) {
+        return Some(hit);
+    }
+    let text = std::str::from_utf8(line).ok()?.trim_end();
+    if text.contains("\"turn_context\"")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(m) = val
+            .pointer("/payload/model")
+            .and_then(serde_json::Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+    {
+        *codex_model = Some(m.trim().to_string());
+        return None;
+    }
+    let events = if text.contains("\"PLANNER_RESPONSE\"") {
+        spawn_core::ingest::agy_line(text, cursor)
+    } else if text.contains("\"token_count\"") || text.contains("\"turn.completed\"") {
+        spawn_core::driver::codex_line(text, cursor).events
+    } else {
+        return None;
+    };
+    events.into_iter().find_map(|n| match n.kind {
+        EventKind::ModelUsage {
+            message_id,
+            model,
+            at_ms,
+            input_tokens,
+            output_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+        } => {
+            let resolved_model = if model == "codex" {
+                codex_model.clone().unwrap_or(model)
+            } else {
+                model
+            };
+            let normalized_input =
+                if text.contains("\"token_count\"") || text.contains("\"turn.completed\"") {
+                    input_tokens.saturating_sub(cache_read_tokens)
+                } else {
+                    input_tokens
+                };
+            Some((
+                message_id,
+                Folded {
+                    at_ms,
+                    model: resolved_model,
+                    usage: [
+                        normalized_input,
+                        output_tokens,
+                        cache_write_tokens,
+                        cache_read_tokens,
+                    ],
+                },
+            ))
+        }
+        _ => None,
+    })
+}
+
 fn fold_file(path: &Path, messages: &mut BTreeMap<String, Folded>) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut bytes = Vec::new();
+    let native = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    let mut cursor = spawn_core::driver::LineCursor {
+        native,
+        ..Default::default()
+    };
+    let mut codex_model = None;
     loop {
         bytes.clear();
         if reader
@@ -393,7 +468,7 @@ fn fold_file(path: &Path, messages: &mut BTreeMap<String, Folded>) -> Result<(),
         {
             return Ok(());
         }
-        if let Some((id, folded)) = line_message(&bytes) {
+        if let Some((id, folded)) = line_message_with(&bytes, &mut cursor, &mut codex_model) {
             messages
                 .entry(id)
                 .and_modify(|h| h.fold(folded.clone()))
@@ -753,5 +828,27 @@ mod tests {
             .collect();
         assert_eq!(marked, vec![("e.jsonl".into(), 9)]);
         assert_eq!(timed(count(&store, &root.0, &prices)), (Vec::new(), false));
+    }
+
+    #[test]
+    fn parses_agy_and_codex_lines_with_model_and_cached_input_dedup() {
+        let mut cursor = spawn_core::driver::LineCursor {
+            native: "conv-1".into(),
+            ..Default::default()
+        };
+        let mut codex_model = None;
+        let agy = br#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T10:00:00Z","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":40,"cache_read_tokens":100}"#;
+        let (id, f) = line_message_with(agy, &mut cursor, &mut codex_model).expect("agy usage");
+        assert_eq!(id, "conv-1:2");
+        assert_eq!(f.model, "gemini-4-neon-high");
+        assert_eq!(f.usage, [500, 40, 0, 100]);
+
+        let ctx = br#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#;
+        assert!(line_message_with(ctx, &mut cursor, &mut codex_model).is_none());
+        let codex = br#"{"timestamp":"2026-12-18T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":14331,"cached_input_tokens":12701,"output_tokens":105}}}}"#;
+        let (_cid, cf) =
+            line_message_with(codex, &mut cursor, &mut codex_model).expect("codex usage");
+        assert_eq!(cf.model, "gpt-6.3-astra");
+        assert_eq!(cf.usage, [1630, 105, 0, 12701]);
     }
 }

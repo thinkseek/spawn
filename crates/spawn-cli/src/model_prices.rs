@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 22] = [
+const BUILT_IN: [(&str, [f64; 4]); 28] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
@@ -21,15 +21,21 @@ const BUILT_IN: [(&str, [f64; 4]); 22] = [
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
     ("claude-opus-5", [4.0, 20.0, 5.0, 0.2]),
     ("deepseek-v4-1-flash", [0.27, 1.10, 0.27, 0.07]),
+    ("deepseek-flash", [0.30, 1.20, 0.30, 0.006]),
     ("gemini-4-neon", [1.25, 10.0, 1.25, 0.3125]),
+    ("gemini-4-carbon", [2.00, 10.00, 2.00, 0.10]),
     ("gemini-pro-orchestrator-neon", [1.25, 10.0, 1.25, 0.3125]),
     ("gemini-4-hydrogen", [0.30, 2.50, 0.30, 0.075]),
+    ("gemini-3.8-flash", [0.75, 3.75, 0.75, 0.075]),
     ("gemini-helium", [0.15, 1.00, 0.15, 0.0375]),
     ("gemini-flash-worker-agy", [0.30, 2.50, 0.30, 0.075]),
     ("grok-4.7-build", [3.0, 15.0, 3.0, 0.75]),
     ("gpt-6.3-astra", [2.5, 15.0, 2.5, 0.625]),
     ("gpt-6.2-astra", [2.5, 15.0, 2.5, 0.625]),
     ("gpt-6.2-sol", [1.25, 10.0, 1.25, 0.3125]),
+    ("gpt-6-astra", [10.0, 50.0, 10.0, 1.0]),
+    ("glm-5-4", [1.40, 4.40, 1.40, 0.14]),
+    ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.184]),
     ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
 ];
@@ -122,13 +128,31 @@ impl Prices {
                 .find_map(|s| name.strip_suffix(s))
                 .unwrap_or(name)
         }
-        let no_effort = strip_effort(model);
-        let no_date = date_base(model).unwrap_or(model);
-        let base = date_base(no_effort).unwrap_or(no_effort);
-        let reverse = strip_effort(no_date);
-        let rates = [model, no_effort, no_date, base, reverse]
+        fn strip_vendor_prefix(name: &str) -> Option<&str> {
+            [
+                "passthrough/",
+                "anthropic/",
+                "openai/",
+                "google/",
+                "deepseek/",
+                "openrouter/",
+                "vertex_ai/",
+                "gemini/",
+            ]
             .into_iter()
-            .find_map(|k| self.0.get(k))?;
+            .find_map(|p| name.strip_prefix(p))
+            .filter(|rest| !rest.is_empty())
+        }
+        let lookup = |m: &str| {
+            let no_effort = strip_effort(m);
+            let no_date = date_base(m).unwrap_or(m);
+            let base = date_base(no_effort).unwrap_or(no_effort);
+            let reverse = strip_effort(no_date);
+            [m, no_effort, no_date, base, reverse]
+                .into_iter()
+                .find_map(|k| self.0.get(k))
+        };
+        let rates = lookup(model).or_else(|| strip_vendor_prefix(model).and_then(lookup))?;
         Some(
             RATES
                 .iter()
@@ -231,6 +255,38 @@ mod tests {
             (bi.usd("deepseek-v4-1-flash-261017", [1_000_000, 0, 0, 0])
                 .unwrap()
                 - 0.27)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (bi.usd(
+                "passthrough/deepseek-v4-1-flash-261214",
+                [1_000_000, 0, 0, 0]
+            )
+            .unwrap()
+                - 0.27)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (bi.usd("deepseek/deepseek-flash", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 0.30)
+                .abs()
+                < 1e-12
+        );
+        assert!((bi.usd("ark/kimi-k3.1-pro", [1_000_000, 0, 0, 0]).unwrap() - 0.60).abs() < 1e-12);
+        assert!(
+            (bi.usd("passthrough/glm-5-4-261123", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 1.40)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (bi.usd("google/gemini-4-carbon-high", [1_000_000, 0, 0, 0])
+                .unwrap()
+                - 2.00)
                 .abs()
                 < 1e-12
         );
