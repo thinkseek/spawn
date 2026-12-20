@@ -148,6 +148,6 @@ impl PostgresStore {
         )?;
         rows.first()
             .map(meta_from_row)
-            .ok_or_else(|| StoreError::Unavailable("missing returning row".into()))
+            .ok_or_else(|| StoreError::Corrupt("missing returning row".into()))
     }
 }
