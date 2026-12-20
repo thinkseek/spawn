@@ -2217,6 +2217,7 @@ fn handle_ticket(
 ) -> Result<(), String> {
     spawn_core::server_error::set_current_route(Some(ATTACH_TICKET_ROUTE));
     let transport_client = shared.peers.client(&request);
+    let dom = shared.cookie_domain.as_deref();
     if *request.method() != Method::Post {
         return route_method_not_allowed(request, transport_client.as_ref(), "POST");
     }
@@ -2230,7 +2231,9 @@ fn handle_ticket(
     };
     let principal = match super::access(&request, query, shared, DeviceLookup::Authoritative) {
         Ok(p) => p,
-        Err(reason) => return super::refuse_routed(request, reason, transport_client.as_ref()),
+        Err(reason) => {
+            return super::refuse_routed(request, reason, transport_client.as_ref(), dom);
+        }
     };
     let Some(transport_client) = transport_client else {
         return respond_json_error(request, 403, "attach connection is no longer registered");
@@ -2448,6 +2451,7 @@ fn handle_stream(
     spawn_core::server_error::set_current_route(Some(ATTACH_STREAM_ROUTE));
     let request = guarded.request();
     let transport_client = shared.peers.client(request);
+    let dom = shared.cookie_domain.as_deref();
     if *request.method() != Method::Get {
         return guarded
             .handle(|req| route_method_not_allowed(req, transport_client.as_ref(), "GET"));
@@ -2460,7 +2464,7 @@ fn handle_stream(
         }
         Err(StreamReject::Access(reason)) => {
             return guarded
-                .handle(|req| super::refuse_routed(req, reason, transport_client.as_ref()));
+                .handle(|req| super::refuse_routed(req, reason, transport_client.as_ref(), dom));
         }
     };
     let (cols, rows) = parse_attach_stream_dims(query);
@@ -4770,6 +4774,7 @@ mod tests {
             gateway_bridge: None,
             device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            cookie_domain: None,
             peers: server.peers(),
         };
         let mut raw = TcpStream::connect(("127.0.0.1", port)).unwrap();

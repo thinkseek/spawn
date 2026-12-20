@@ -33,6 +33,7 @@ fn test_shared(server: &BoundServer) -> Shared {
         device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
         test_devices: None,
         gateway_bridge: None,
+        cookie_domain: None,
         peers: server.peers(),
     }
 }

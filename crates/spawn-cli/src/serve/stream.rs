@@ -727,7 +727,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
         Err(error) => return respond_error(request, 400, &error),
     };
     if deadline_expired(deadline) {
-        return refuse(request, AccessDenied::Unauthorized);
+        return refuse(request, AccessDenied::Unauthorized, None);
     }
     let live = hub.subscribe();
     let store = match open() {
@@ -750,7 +750,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
     };
     drop(store);
     if deadline_expired(deadline) {
-        return refuse(request, AccessDenied::Unauthorized);
+        return refuse(request, AccessDenied::Unauthorized, None);
     }
     live.floor(sent);
     if let Some(abort) = &abort {

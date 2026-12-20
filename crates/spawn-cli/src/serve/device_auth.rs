@@ -433,25 +433,70 @@ fn quoted_string_contents(opened: &str) -> Option<String> {
     }
 }
 
-fn cookie_header(value: &str, max_age: u64, secure: bool) -> Option<Header> {
+fn cookie_header(value: &str, max_age: u64, secure: bool, domain: Option<&str>) -> Option<Header> {
     let sec = if secure { "; Secure" } else { "" };
+    let dom = domain.map(|d| format!("; Domain={d}")).unwrap_or_default();
     Header::from_bytes(
         "Set-Cookie",
         format!(
-            "{DEVICE_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{sec}"
+            "{DEVICE_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{dom}{sec}"
         ),
     )
     .ok()
 }
 
-pub(super) fn build_device_cookie_header(token: &str, secure: bool) -> Option<Header> {
+pub(super) fn validate_cookie_domain(raw: &str) -> Result<String, String> {
+    let d = raw.trim().strip_prefix('.').unwrap_or(raw.trim());
+    let valid = d.contains('.')
+        && d.split('.').all(|label| !label.is_empty())
+        && d.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'))
+        && d.parse::<Ipv4Addr>().is_err();
+    if !valid {
+        return Err("invalid SPAWN_COOKIE_DOMAIN: need a dotted lowercase domain".into());
+    }
+    Ok(d.to_string())
+}
+
+pub(super) fn cookie_domain_for_request<'a>(
+    request: &Request,
+    domain: Option<&'a str>,
+) -> Option<&'a str> {
+    let d = domain?;
+    if !is_https_request(request) {
+        return None;
+    }
+    let (h, _) = split_host_and_port(header(request, "Host")?)?;
+    let h = h.to_ascii_lowercase();
+    (h == d || h.ends_with(&format!(".{d}"))).then_some(d)
+}
+
+fn build_device_cookie_header(token: &str, secure: bool, domain: Option<&str>) -> Option<Header> {
     (!token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic() && b != b';'))
-        .then(|| cookie_header(token, DEVICE_COOKIE_MAX_AGE_SECS, secure))
+        .then(|| cookie_header(token, DEVICE_COOKIE_MAX_AGE_SECS, secure, domain))
         .flatten()
 }
 
-pub(super) fn build_clear_device_cookie_header(secure: bool) -> Header {
-    cookie_header("", 0, secure).expect("static clear-cookie header is valid")
+pub(super) fn build_clear_device_cookie_header(secure: bool, domain: Option<&str>) -> Header {
+    cookie_header("", 0, secure, domain).expect("static clear-cookie header is valid")
+}
+
+pub(super) fn clear_device_cookie_headers(request: &Request, domain: Option<&str>) -> Vec<Header> {
+    let secure = is_https_request(request);
+    let mut headers = vec![build_clear_device_cookie_header(secure, None)];
+    if let Some(d) = cookie_domain_for_request(request, domain) {
+        headers.push(build_clear_device_cookie_header(secure, Some(d)));
+    }
+    headers
+}
+
+pub(super) fn cookie_domain_from_env() -> Result<Option<String>, String> {
+    crate::config::env_value("SPAWN_COOKIE_DOMAIN")
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(validate_cookie_domain)
+        .transpose()
 }
 
 pub(super) fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
@@ -764,7 +809,6 @@ fn parse_optional_json<T: for<'de> Deserialize<'de> + Default>(
 pub(super) fn handle_logout(request: Request, query: &str, shared: &Shared) -> Result<(), String> {
     handle_method_no_store(request, &Method::Post, "POST", |request| {
         let body: LogoutBody = parse_optional_json(request, "logout request")?;
-        let clear_cookie = build_clear_device_cookie_header(is_https_request(request));
         let mut revoked = false;
         if body.revoke_current.unwrap_or(false)
             && let Ok(principal) = super::access(request, query, shared, DeviceLookup::Cached)
@@ -778,10 +822,11 @@ pub(super) fn handle_logout(request: Request, query: &str, shared: &Shared) -> R
             }
             revoked = store_revoke_device(shared, device_id).is_ok();
         }
-        Ok(
-            no_store_json(200, &json!({ "signed_out": true, "revoked": revoked }))
-                .with_header(clear_cookie),
-        )
+        let mut response = no_store_json(200, &json!({ "signed_out": true, "revoked": revoked }));
+        for clear in clear_device_cookie_headers(request, shared.cookie_domain.as_deref()) {
+            response = response.with_header(clear);
+        }
+        Ok(response)
     })
 }
 
@@ -901,10 +946,12 @@ fn requested_device_cookie(
     request: &Request,
     body: &BindDeviceBody,
     raw_token: &str,
+    domain: Option<&str>,
 ) -> Option<Header> {
+    let matched = cookie_domain_for_request(request, domain);
     body.set_cookie
         .unwrap_or(true)
-        .then(|| build_device_cookie_header(raw_token, is_https_request(request)))
+        .then(|| build_device_cookie_header(raw_token, is_https_request(request), matched))
         .flatten()
 }
 
@@ -927,9 +974,10 @@ fn bind_existing_device_cookie(
             "cannot change role when binding an existing device token".to_string(),
         ));
     }
+    let dom = shared.cookie_domain.as_deref();
     let cookie = presented_token(request, query)
         .or_else(|| extract_device_cookie(request))
-        .and_then(|raw| requested_device_cookie(request, body, raw));
+        .and_then(|raw| requested_device_cookie(request, body, raw, dom));
     let ua = header(request, "User-Agent");
     let device = mutate_device!(shared, |t| t.touch_ua(device_id, ua), |s| s
         .human_touch_device_token_ua(device_id, ua))?;
@@ -974,7 +1022,8 @@ fn mint_new_device_cookie(
     };
     let record = mutate_device!(shared, |t| t.create(&params), |s| s
         .human_create_device_token(&params))?;
-    let cookie = requested_device_cookie(request, body, &raw_token);
+    let cookie =
+        requested_device_cookie(request, body, &raw_token, shared.cookie_domain.as_deref());
     let mut answer = json!({
         "device": record, "reused": false, "cookie_bound": cookie.is_some(),
     });
@@ -1028,7 +1077,9 @@ fn handle_revoke_device(
         let device = store_revoke_device(shared, id)?;
         let mut resp = no_store_json(200, &json!({ "device": device }));
         if access.device_id() == Some(id) && access.is_cookie_auth() {
-            resp = resp.with_header(build_clear_device_cookie_header(is_https_request(request)));
+            for clear in clear_device_cookie_headers(request, shared.cookie_domain.as_deref()) {
+                resp = resp.with_header(clear);
+            }
         }
         Ok(resp)
     })
@@ -1083,11 +1134,204 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
 mod tests {
     use super::super::auth_token::mint_device_token;
     use super::{
-        DEVICE_COOKIE_NAME, DeviceAuthCache, TestDeviceStore, build_clear_device_cookie_header,
-        build_device_cookie_header, forwarded_is_plain_http, infer_device_label, origin_names_host,
+        BindDeviceBody, DEVICE_COOKIE_NAME, DeviceAuthCache, TestDeviceStore,
+        build_clear_device_cookie_header, build_device_cookie_header, clear_device_cookie_headers,
+        cookie_domain_for_request, forwarded_is_plain_http, infer_device_label, origin_names_host,
+        requested_device_cookie, validate_cookie_domain,
     };
     use spawn_postgres::{CreateDeviceTokenParams, DeviceTokenRole};
     use std::sync::Arc;
+    use tiny_http::{Header, TestRequest};
+
+    fn test_request(host: &str, https: bool) -> tiny_http::Request {
+        let mut req = TestRequest::new().with_header(Header::from_bytes("Host", host).unwrap());
+        if https {
+            req = req.with_header(Header::from_bytes("X-Forwarded-Proto", "https").unwrap());
+        }
+        req.into()
+    }
+
+    #[test]
+    fn validate_cookie_domain_rules() {
+        assert_eq!(
+            validate_cookie_domain(".chenllm.com").as_deref(),
+            Ok("chenllm.com")
+        );
+        assert_eq!(
+            validate_cookie_domain("chenllm.com").as_deref(),
+            Ok("chenllm.com")
+        );
+        assert_eq!(
+            validate_cookie_domain("  chenllm.com  ").as_deref(),
+            Ok("chenllm.com")
+        );
+        for bad in [
+            "",
+            "   ",
+            "localhost",
+            "com",
+            "127.0.0.1",
+            "::1",
+            "bad;domain",
+            "bad domain",
+            "..",
+            "chenllm.com.",
+            ".",
+            "CHENLLM.COM",
+            "chenllm..com",
+        ] {
+            assert!(
+                validate_cookie_domain(bad).is_err(),
+                "expected rejection: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cookie_domain_for_request_matches_only_https_dot_boundary_hosts() {
+        let configured = Some("chenllm.com");
+        assert_eq!(
+            cookie_domain_for_request(&test_request("spawn.chenllm.com", true), configured),
+            Some("chenllm.com")
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("chenllm.com:443", true), configured),
+            Some("chenllm.com")
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("SPAWN.CHENLLM.COM", true), configured),
+            Some("chenllm.com")
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("graft.chenllm.com", true), configured),
+            Some("chenllm.com")
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("app.flora.chat", true), configured),
+            None
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("127.0.0.1", true), configured),
+            None
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("spawn.chenllm.com", false), configured),
+            None
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("evilchenllm.com", true), configured),
+            None
+        );
+        assert_eq!(
+            cookie_domain_for_request(
+                &test_request("spawn.chenllm.com.evil.com", true),
+                configured
+            ),
+            None
+        );
+        assert_eq!(
+            cookie_domain_for_request(&test_request("spawn.chenllm.com", true), None),
+            None
+        );
+    }
+
+    #[test]
+    fn domain_cookie_header_format_and_dual_clear() {
+        let matched = build_device_cookie_header("tok", true, Some("chenllm.com"))
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(matched.contains("; Domain=chenllm.com"), "{matched}");
+        assert!(matched.contains("; Secure"));
+        assert!(matched.contains("HttpOnly"));
+
+        let host_only = build_device_cookie_header("tok", true, None)
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(!host_only.contains("Domain="), "{host_only}");
+
+        let plain = build_device_cookie_header("tok", false, Some("chenllm.com"))
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(plain.contains("; Domain=chenllm.com"));
+        assert!(!plain.contains("; Secure"));
+
+        let clear_domain = build_clear_device_cookie_header(true, Some("chenllm.com"))
+            .value
+            .as_str()
+            .to_string();
+        assert!(
+            clear_domain.contains("Max-Age=0") && clear_domain.contains("; Domain=chenllm.com")
+        );
+
+        let matched_req = test_request("spawn.chenllm.com", true);
+        let clears = clear_device_cookie_headers(&matched_req, Some("chenllm.com"));
+        assert_eq!(clears.len(), 2);
+        let raw: Vec<String> = clears
+            .iter()
+            .map(|h| h.value.as_str().to_string())
+            .collect();
+        assert!(raw[0].contains("Max-Age=0") && !raw[0].contains("Domain="));
+        assert!(raw[1].contains("Max-Age=0") && raw[1].contains("Domain=chenllm.com"));
+
+        let other_req = test_request("app.flora.chat", true);
+        let clears = clear_device_cookie_headers(&other_req, Some("chenllm.com"));
+        assert_eq!(clears.len(), 1);
+        assert!(!clears[0].value.as_str().contains("Domain="));
+
+        let http_req = test_request("spawn.chenllm.com", false);
+        let clears = clear_device_cookie_headers(&http_req, Some("chenllm.com"));
+        assert_eq!(clears.len(), 1);
+        assert!(!clears[0].value.as_str().contains("Domain="));
+        assert!(!clears[0].value.as_str().contains("Secure"));
+
+        // requested_device_cookie must filter configured domain through cookie_domain_for_request.
+        let body = BindDeviceBody::default();
+        let bind_matched = requested_device_cookie(&matched_req, &body, "tok", Some("chenllm.com"))
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(bind_matched.contains("; Domain=chenllm.com") && bind_matched.contains("; Secure"));
+
+        let bind_other = requested_device_cookie(&other_req, &body, "tok", Some("chenllm.com"))
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(!bind_other.contains("Domain=") && bind_other.contains("; Secure"));
+
+        let bind_http = requested_device_cookie(&http_req, &body, "tok", Some("chenllm.com"))
+            .unwrap()
+            .value
+            .as_str()
+            .to_string();
+        assert!(!bind_http.contains("Domain=") && !bind_http.contains("Secure"));
+    }
+
+    #[test]
+    fn cross_subdomain_origin_still_fails_strict_same_origin() {
+        assert!(origin_names_host(
+            Some("spawn.chenllm.com"),
+            Some("https://spawn.chenllm.com"),
+            true
+        ));
+        assert!(!origin_names_host(
+            Some("spawn.chenllm.com"),
+            Some("https://graft.chenllm.com"),
+            true
+        ));
+        assert!(!origin_names_host(
+            Some("spawn.chenllm.com"),
+            Some("http://spawn.chenllm.com"),
+            true
+        ));
+    }
 
     #[test]
     fn device_auth_origin_forwarded_https_cookie_and_cache_race_matrix() {
@@ -1118,19 +1362,19 @@ mod tests {
         assert!(!forwarded_is_plain_http("proto=https;proto=http"));
         assert!(!forwarded_is_plain_http("bad=val=extra"));
 
-        let set_sec = build_device_cookie_header("tok", true)
+        let set_sec = build_device_cookie_header("tok", true, None)
             .unwrap()
             .value
             .as_str()
             .to_string();
         assert!(set_sec.contains(DEVICE_COOKIE_NAME) && set_sec.contains("; Secure"));
-        let set_plain = build_device_cookie_header("tok", false)
+        let set_plain = build_device_cookie_header("tok", false, None)
             .unwrap()
             .value
             .as_str()
             .to_string();
         assert!(!set_plain.contains("; Secure"));
-        let clr = build_clear_device_cookie_header(true)
+        let clr = build_clear_device_cookie_header(true, None)
             .value
             .as_str()
             .to_string();
