@@ -1,6 +1,6 @@
 # Spawn 唯一设计手册 (SSOT · Zero-Overlap Closed-ADT Manual)
 
-> 结论：Spawn 用 12 个 Rust crate 与出站签名 Go `spawn-node` 连接现成原语，以单一 PostgreSQL 事件账本为唯一状态真相；`spawn serve` 对外提供 39 个 GET 路由模式和 15 个 POST 路由。本文档是 `thinkseek/spawn` 唯一设计权威，也是与 `thinkseek/spawn-node` 的跨仓契约锚点。
+> 结论：Spawn 用 12 个 Rust crate 与出站签名 Go `spawn-node` 连接现成原语，以单一 PostgreSQL 事件账本为唯一状态真相；`spawn serve` 对外提供 40 个 GET 路由模式和 15 个 POST 路由。本文档是 `thinkseek/spawn` 唯一设计权威，也是与 `thinkseek/spawn-node` 的跨仓契约锚点。
 
 ```text
 spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT · GOVERNED BY 01-taste/constitution]

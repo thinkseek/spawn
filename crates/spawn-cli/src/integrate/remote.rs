@@ -3113,13 +3113,23 @@ pub(super) struct GateJob {
 
 impl GateJob {
     pub(super) fn spec_with_tmpfs_mb(&self, tmpfs_mb: i64) -> RemoteJobSpec {
+        // Mirror spawn-node `resolveL0Budget`: `cost.tmpfs_mb` includes a 4 GiB
+        // host headroom slice, so the mounted TMPDIR capacity is `tmpfs_mb - 4096`
+        // whenever `tmpfs_mb > 4096`. Fitting against mounted usable MiB prevents
+        // 8 GiB grants (4 GiB mounted) from aborting with `4.0 GiB < 4 GiB`.
+        const L0_TMPFS_HEADROOM_MB: i64 = 4_096;
         let mut inputs = json!({"repo": self.repo});
         for field in super::inputs::FIELDS {
             inputs[field] = self.inputs.get(field).cloned().unwrap_or(Value::Null);
         }
         let mut env = self.env.clone();
         let default_floor_gb = NODE_MIN_FREE_GB.parse::<i64>().unwrap_or(8);
-        let fitted_floor_gb = default_floor_gb.min((tmpfs_mb / 1024 / 2).max(1));
+        let usable_mb = if tmpfs_mb > L0_TMPFS_HEADROOM_MB {
+            tmpfs_mb - L0_TMPFS_HEADROOM_MB
+        } else {
+            tmpfs_mb
+        };
+        let fitted_floor_gb = default_floor_gb.min((usable_mb / 1024 / 2).max(1));
         env.insert(
             "SPAWN_GATE_MIN_FREE_GB".to_string(),
             fitted_floor_gb.to_string(),
@@ -6661,9 +6671,10 @@ pub(super) mod tests {
         };
         for (tmpfs_mb, want_floor) in [
             (4_096, "2"),
-            (8_192, "4"),
-            (12_288, "6"),
-            (16_384, "8"),
+            (8_192, "2"),
+            (12_288, "4"),
+            (16_384, "6"),
+            (20_480, "8"),
             (81_920, "8"),
         ] {
             let spec = job.spec_with_tmpfs_mb(tmpfs_mb);

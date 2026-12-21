@@ -2165,6 +2165,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/automations"),
     ("GET", "/api/deliverables"),
     ("GET", "/api/deliverables/media/<sha256>"),
+    ("GET", "/api/auth/sso-bounce"),
     ("POST", "/api/sessions/<id>/input"),
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
@@ -2602,6 +2603,11 @@ fn handle_api_request(
 ) -> Result<Option<GuardedRequest>, String> {
     if path == "/api/auth/logout" {
         return finish(guarded, |r| device_auth::handle_logout(r, query, shared));
+    }
+    if path == "/api/auth/sso-bounce" {
+        return finish(guarded, |r| {
+            device_auth::handle_sso_bounce(r, query, shared)
+        });
     }
     if attach::is_attach_path(path) {
         return attach::handle_route(guarded, path, query, shared).map(|()| None);
