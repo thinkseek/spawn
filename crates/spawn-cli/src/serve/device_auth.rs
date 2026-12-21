@@ -19,9 +19,9 @@ use super::auth_token::{
     AuthPrincipal, hash_device_token, is_device_token_format, mint_device_token,
 };
 use super::{
-    BAD_REQUEST, Shared, authorize_mutation_request, checkout_human, err, header, is_json,
-    json_response, lock, not_allowed, presented_token, read_body, refuse_readonly_mutation,
-    set_field,
+    AccessDenied, BAD_REQUEST, Shared, authorize_mutation_request, checkout_human, err, header,
+    is_json, json_response, lock, not_allowed, presented_token, query_param, read_body,
+    refuse_readonly_mutation, set_field,
 };
 
 pub(super) const DEVICE_COOKIE_NAME: &str = "spawn_device_token";
@@ -490,6 +490,97 @@ pub(super) fn clear_device_cookie_headers(request: &Request, domain: Option<&str
     headers
 }
 
+/// Validate an SSO bounce target: absolute `https://` URL whose authority is
+/// the configured domain or a strict dot-boundary subdomain; else `None`.
+pub(super) fn validated_sso_next(raw_next: &str, domain: Option<&str>) -> Option<String> {
+    let d = domain?;
+    if raw_next.is_empty()
+        || raw_next.contains(['@', '\\'])
+        || raw_next
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || !raw_next.starts_with("https://")
+    {
+        return None;
+    }
+    let authority = raw_next[8..].split(['/', '?', '#']).next().unwrap_or("");
+    let (host, _) = split_host_and_port(authority)?;
+    let host = host.to_ascii_lowercase();
+    (host == d || host.ends_with(&format!(".{d}"))).then(|| raw_next.to_string())
+}
+
+/// Host-only clear + domain-scoped set cookie for a direct cookie-authenticated
+/// HTTPS hit on a matching host; empty for `forward_auth` subrequests, other
+/// hosts, plain HTTP, or bearer auth.
+pub(super) fn upgrade_cookie_headers(
+    request: &Request,
+    access: &AuthPrincipal,
+    domain: Option<&str>,
+) -> Vec<Header> {
+    if !access.is_cookie_auth() || header(request, "X-Forwarded-Uri").is_some() {
+        return Vec::new();
+    }
+    let Some(d) = cookie_domain_for_request(request, domain) else {
+        return Vec::new();
+    };
+    extract_device_cookie(request)
+        .and_then(|raw| build_device_cookie_header(raw, true, Some(d)))
+        .map(|set| vec![build_clear_device_cookie_header(true, None), set])
+        .unwrap_or_default()
+}
+
+fn bounce_redirect(location: &str, extra: Vec<Header>) -> Response<std::io::Cursor<Vec<u8>>> {
+    // Validation bans control chars; non-ASCII path bytes can still fail the
+    // ASCII header conversion, so fall back to `/` instead of panicking.
+    let location = Header::from_bytes("Location", location.as_bytes())
+        .unwrap_or_else(|()| Header::from_bytes("Location", "/").expect("ascii root location"));
+    let mut response = Response::from_data(Vec::<u8>::new())
+        .with_status_code(302)
+        .with_header(location)
+        .with_header(super::static_header("Cache-Control", "no-store"))
+        .with_header(super::static_header("Content-Length", "0"));
+    for header in extra {
+        response = response.with_header(header);
+    }
+    response
+}
+
+/// `GET|HEAD /api/auth/sso-bounce`: validated sibling redirect plus silent
+/// cookie upgrade when authenticated; every failure is a clean `302 /`.
+fn sso_bounce_response(
+    request: &Request,
+    query: &str,
+    shared: &Shared,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    if !matches!(request.method(), Method::Get | Method::Head) {
+        return not_allowed("GET");
+    }
+    let dom = shared.cookie_domain.as_deref();
+    let next = query_param(query, "next").and_then(super::percent_decode_strict);
+    match super::access(request, query, shared, DeviceLookup::Cached) {
+        Ok(principal) => {
+            let location = next
+                .as_deref()
+                .and_then(|n| validated_sso_next(n, dom))
+                .unwrap_or_else(|| "/".to_string());
+            bounce_redirect(&location, upgrade_cookie_headers(request, &principal, dom))
+        }
+        Err(AccessDenied::UnauthorizedInvalidCookie) => {
+            bounce_redirect("/", clear_device_cookie_headers(request, dom))
+        }
+        Err(_) => bounce_redirect("/", Vec::new()),
+    }
+}
+
+pub(super) fn handle_sso_bounce(
+    request: Request,
+    query: &str,
+    shared: &Shared,
+) -> Result<(), String> {
+    let response = sso_bounce_response(&request, query, shared);
+    request.respond(response).map_err(err)
+}
+
 pub(super) fn cookie_domain_from_env() -> Result<Option<String>, String> {
     crate::config::env_value("SPAWN_COOKIE_DOMAIN")
         .as_deref()
@@ -859,7 +950,12 @@ pub(super) fn respond_auth_route(
                 "expires_at_ms": access.credential_expires_at_ms(),
                 "cookie_bound": access.is_cookie_auth(), "device": device,
             });
-            respond_no_store(request, Ok(no_store_json(200, &body)))
+            let mut response = no_store_json(200, &body);
+            for cookie in upgrade_cookie_headers(&request, access, shared.cookie_domain.as_deref())
+            {
+                response = response.with_header(cookie);
+            }
+            respond_no_store(request, Ok(response))
         }
         AuthRoute::Bind => handle_bind_device(request, query, access, shared),
         AuthRoute::Devices => {
@@ -1132,12 +1228,14 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::auth_token::mint_device_token;
+    use super::super::auth_token::{AuthPrincipal, mint_device_token};
+    use super::super::{Shared, transport};
     use super::{
         BindDeviceBody, DEVICE_COOKIE_NAME, DeviceAuthCache, TestDeviceStore,
         build_clear_device_cookie_header, build_device_cookie_header, clear_device_cookie_headers,
         cookie_domain_for_request, forwarded_is_plain_http, infer_device_label, origin_names_host,
-        requested_device_cookie, validate_cookie_domain,
+        requested_device_cookie, sso_bounce_response, upgrade_cookie_headers,
+        validate_cookie_domain, validated_sso_next,
     };
     use spawn_postgres::{CreateDeviceTokenParams, DeviceTokenRole};
     use std::sync::Arc;
@@ -1149,6 +1247,66 @@ mod tests {
             req = req.with_header(Header::from_bytes("X-Forwarded-Proto", "https").unwrap());
         }
         req.into()
+    }
+
+    fn cookie_request(
+        host: &str,
+        https: bool,
+        cookie: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> tiny_http::Request {
+        let mut req = TestRequest::new().with_header(Header::from_bytes("Host", host).unwrap());
+        if https {
+            req = req.with_header(Header::from_bytes("X-Forwarded-Proto", "https").unwrap());
+        }
+        if let Some(raw) = cookie {
+            req = req.with_header(
+                Header::from_bytes("Cookie", format!("{DEVICE_COOKIE_NAME}={raw}")).unwrap(),
+            );
+        }
+        for (name, value) in extra {
+            req = req.with_header(Header::from_bytes(*name, *value).unwrap());
+        }
+        req.into()
+    }
+
+    fn bounce_shared(domain: Option<&str>, devices: Option<Arc<TestDeviceStore>>) -> Shared {
+        Shared {
+            web: std::env::temp_dir(),
+            token: Some("master-secret".to_string()),
+            port: Some(8787),
+            hosts: Vec::new(),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(DeviceAuthCache::new()),
+            gateway_bridge: None,
+            cookie_domain: domain.map(str::to_string),
+            test_devices: devices,
+            peers: Arc::new(transport::PeerTable::new()),
+        }
+    }
+
+    fn header_values<'a>(
+        response: &'a tiny_http::Response<std::io::Cursor<Vec<u8>>>,
+        name: &'static str,
+    ) -> Vec<&'a str> {
+        response
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+            .collect()
+    }
+
+    fn cookie_principal(via_cookie: bool) -> AuthPrincipal {
+        AuthPrincipal::DeviceOperator {
+            device_id: "dev1".to_string(),
+            label: "Test".to_string(),
+            via_cookie,
+        }
     }
 
     #[test]
@@ -1412,5 +1570,186 @@ mod tests {
         let_go.send(()).unwrap();
         assert!(lookup_t.join().unwrap().is_some());
         assert!(cache.get(&hash).is_none());
+    }
+
+    #[test]
+    fn validated_sso_next_accepts_dot_boundary_siblings_and_apex() {
+        let dom = Some("chenllm.com");
+        assert_eq!(
+            validated_sso_next("https://pa.chenllm.com/", dom).as_deref(),
+            Some("https://pa.chenllm.com/")
+        );
+        assert_eq!(
+            validated_sso_next("https://graft.chenllm.com/repo/thinkseek/pa", dom).as_deref(),
+            Some("https://graft.chenllm.com/repo/thinkseek/pa")
+        );
+        assert_eq!(
+            validated_sso_next("https://chenllm.com/", dom).as_deref(),
+            Some("https://chenllm.com/")
+        );
+        assert_eq!(
+            validated_sso_next("https://chenllm.com:8443/sso?x=1#f", dom).as_deref(),
+            Some("https://chenllm.com:8443/sso?x=1#f")
+        );
+    }
+
+    #[test]
+    fn validated_sso_next_rejects_evil_schemes_hosts_and_injection() {
+        let dom = Some("chenllm.com");
+        for bad in [
+            "http://pa.chenllm.com/",
+            "https://evil.example/",
+            "https://evilchenllm.com/",
+            "//evil.example",
+            "https://pa.chenllm.com@evil.example/",
+            "https://pa.chenllm.com/\\@evil.example/",
+            "https://pa.chenllm.com/\r\nSet-Cookie: x",
+            "https://pa.chenllm.com/ javascript:alert(1)",
+            "javascript:alert(1)",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                validated_sso_next(bad, dom),
+                None,
+                "expected rejection: {bad:?}"
+            );
+        }
+        assert_eq!(validated_sso_next("https://pa.chenllm.com/", None), None);
+    }
+
+    #[test]
+    fn upgrade_cookie_headers_emits_clear_then_domain_set_only_when_eligible() {
+        let req = cookie_request("spawn.chenllm.com", true, Some("sd1.dev.secret"), &[]);
+        let headers = upgrade_cookie_headers(&req, &cookie_principal(true), Some("chenllm.com"));
+        assert_eq!(headers.len(), 2);
+        let clear = headers[0].value.as_str();
+        let set = headers[1].value.as_str();
+        assert!(clear.contains("Max-Age=0"), "{clear}");
+        assert!(!clear.contains("Domain="), "{clear}");
+        assert!(clear.contains("; Secure"));
+        assert!(set.contains("sd1.dev.secret"), "{set}");
+        assert!(set.contains("Domain=chenllm.com"), "{set}");
+        assert!(set.contains("; Secure") && set.contains("HttpOnly"));
+        assert!(
+            set.contains("SameSite=Lax") && set.contains("Max-Age=315360000"),
+            "{set}"
+        );
+
+        // Caddy forward_auth subrequest must not emit upgrade cookies.
+        let fwd = cookie_request(
+            "spawn.chenllm.com",
+            true,
+            Some("sd1.dev.secret"),
+            &[("X-Forwarded-Uri", "/api/auth/session")],
+        );
+        assert!(
+            upgrade_cookie_headers(&fwd, &cookie_principal(true), Some("chenllm.com")).is_empty()
+        );
+
+        // Foreign host, plain HTTP, and bearer auth all skip the upgrade.
+        let flora = cookie_request("app.flora.chat", true, Some("sd1.dev.secret"), &[]);
+        assert!(
+            upgrade_cookie_headers(&flora, &cookie_principal(true), Some("chenllm.com")).is_empty()
+        );
+        let http = cookie_request("spawn.chenllm.com", false, Some("sd1.dev.secret"), &[]);
+        assert!(
+            upgrade_cookie_headers(&http, &cookie_principal(true), Some("chenllm.com")).is_empty()
+        );
+        let bearer = cookie_request("spawn.chenllm.com", true, Some("sd1.dev.secret"), &[]);
+        assert!(
+            upgrade_cookie_headers(&bearer, &cookie_principal(false), Some("chenllm.com"))
+                .is_empty()
+        );
+
+        // No cookie present -> nothing to upgrade.
+        let none = cookie_request("spawn.chenllm.com", true, None, &[]);
+        assert!(
+            upgrade_cookie_headers(&none, &cookie_principal(true), Some("chenllm.com")).is_empty()
+        );
+    }
+
+    #[test]
+    fn sso_bounce_authenticated_valid_next_redirects_and_upgrades() {
+        let store = Arc::new(TestDeviceStore::new());
+        let (id, raw, hash) = mint_device_token().unwrap();
+        store
+            .create(&CreateDeviceTokenParams {
+                id: &id,
+                label: "Browser",
+                role: DeviceTokenRole::Operator,
+                token_hash: &hash,
+                user_agent: None,
+            })
+            .unwrap();
+        let shared = bounce_shared(Some("chenllm.com"), Some(store));
+        let req = cookie_request("spawn.chenllm.com", true, Some(&raw), &[]);
+        let resp = sso_bounce_response(&req, "next=https%3A%2F%2Fpa.chenllm.com%2F", &shared);
+        assert_eq!(resp.status_code().0, 302);
+        assert_eq!(
+            header_values(&resp, "Location"),
+            vec!["https://pa.chenllm.com/"]
+        );
+        assert_eq!(header_values(&resp, "Cache-Control"), vec!["no-store"]);
+        let cookies = header_values(&resp, "Set-Cookie");
+        assert_eq!(cookies.len(), 2, "{cookies:?}");
+        assert!(cookies[0].contains("Max-Age=0") && !cookies[0].contains("Domain="));
+        assert!(cookies[1].contains("Domain=chenllm.com") && cookies[1].contains(raw.as_str()));
+    }
+
+    #[test]
+    fn sso_bounce_evil_next_falls_back_to_root_but_keeps_upgrade() {
+        let store = Arc::new(TestDeviceStore::new());
+        let (id, raw, hash) = mint_device_token().unwrap();
+        store
+            .create(&CreateDeviceTokenParams {
+                id: &id,
+                label: "Browser",
+                role: DeviceTokenRole::Operator,
+                token_hash: &hash,
+                user_agent: None,
+            })
+            .unwrap();
+        let shared = bounce_shared(Some("chenllm.com"), Some(store));
+        let req = cookie_request("spawn.chenllm.com", true, Some(&raw), &[]);
+        let resp = sso_bounce_response(&req, "next=https%3A%2F%2Fevil.example%2F", &shared);
+        assert_eq!(resp.status_code().0, 302);
+        assert_eq!(header_values(&resp, "Location"), vec!["/"]);
+        assert_eq!(header_values(&resp, "Set-Cookie").len(), 2);
+    }
+
+    #[test]
+    fn sso_bounce_unauthenticated_is_clean_redirect_not_json_401() {
+        let shared = bounce_shared(Some("chenllm.com"), None);
+        let req = cookie_request("spawn.chenllm.com", true, None, &[]);
+        let resp = sso_bounce_response(&req, "next=https%3A%2F%2Fpa.chenllm.com%2F", &shared);
+        assert_eq!(resp.status_code().0, 302);
+        assert_eq!(header_values(&resp, "Location"), vec!["/"]);
+        assert!(header_values(&resp, "Set-Cookie").is_empty());
+    }
+
+    #[test]
+    fn sso_bounce_invalid_cookie_redirects_and_clears_cookies() {
+        let shared = bounce_shared(Some("chenllm.com"), Some(Arc::new(TestDeviceStore::new())));
+        let req = cookie_request("spawn.chenllm.com", true, Some("sd1.unknown.deadbeef"), &[]);
+        let resp = sso_bounce_response(&req, "", &shared);
+        assert_eq!(resp.status_code().0, 302);
+        assert_eq!(header_values(&resp, "Location"), vec!["/"]);
+        let cookies = header_values(&resp, "Set-Cookie");
+        assert_eq!(cookies.len(), 2, "{cookies:?}");
+        assert!(cookies[0].contains("Max-Age=0") && !cookies[0].contains("Domain="));
+        assert!(cookies[1].contains("Max-Age=0") && cookies[1].contains("Domain=chenllm.com"));
+    }
+
+    #[test]
+    fn sso_bounce_rejects_non_get_methods() {
+        let shared = bounce_shared(Some("chenllm.com"), None);
+        let req: tiny_http::Request = TestRequest::new()
+            .with_method(tiny_http::Method::Post)
+            .with_header(Header::from_bytes("Host", "spawn.chenllm.com").unwrap())
+            .into();
+        let resp = sso_bounce_response(&req, "", &shared);
+        assert_eq!(resp.status_code().0, 405);
+        assert_eq!(header_values(&resp, "Allow"), vec!["GET"]);
     }
 }
