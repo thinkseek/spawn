@@ -629,7 +629,7 @@ fn blocked_handoff_is_rejected_pre_gate_and_refused_by_signer() {
         .unwrap()
         .expect("a non-done outcome yields a refusal");
     assert!(refusal.contains("blocked"), "{refusal}");
-    assert!(refusal.contains("only a handoff whose"), "{refusal}");
+    assert!(refusal.contains("only outcome=done"), "{refusal}");
     assert!(refusal.contains("rustfmt.toml"), "{refusal}");
 
     // Layer 1: the attestation signer refuses the same outcome before signing.
