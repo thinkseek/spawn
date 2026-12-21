@@ -72,9 +72,12 @@ select (x.r ->> 'id')::bigint as task, k.mission_id as mission,
   left join mission_tasks k
          on k.id = (case when (x.r ->> 'id') ~ '^[0-9]+$' then (x.r ->> 'id')::bigint end)
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.recorded_at_ms >= $1 and x.r ->> 'type' in ('task.gated', 'task.reviewed')
+   and e.recorded_at_ms >= $1
    and (x.r ->> 'id') ~ '^[0-9]+$'
-   and (x.r ->> 'type' = 'task.gated' or x.r -> 'quality' = 'false'::jsonb)
+   and ((e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+         and e.kind -> 'detail' -> 'record' ->> 'verdict' is distinct from 'accepted')
+        or (e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed'
+            and x.r -> 'quality' = 'false'::jsonb))
  order by e.session_seq";
 
 const JUDGED_TASKS: &str = "select count(*)::bigint from mission_tasks where created_at_ms >= $1 \

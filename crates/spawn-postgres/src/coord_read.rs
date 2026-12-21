@@ -808,6 +808,41 @@ impl PostgresStore {
             .map(|row| (row.get::<_, i64>(0), (row.get(1), row.get(2))))
             .collect())
     }
+
+    /// Persisted `(chain_digest, bundle_sha256)` fingerprint for `task_id`, or `None`.
+    pub fn get_chain_bundle_fingerprint(
+        &self,
+        task_id: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .query_opt(
+                "select chain_digest, \
+                        coalesce(bundle_sha256, encode(sha256(convert_to(bundle::text, 'UTF8')), 'hex')) \
+                   from coord_chain_bundles where task = $1",
+                &[&task_id],
+            )?
+            .map(|row| (row.get(0), row.get(1))))
+    }
+
+    /// Batch-read persisted `(chain_digest, bundle_sha256)` fingerprints for `task_ids`.
+    pub fn get_chain_bundle_fingerprints(
+        &self,
+        task_ids: &[i64],
+    ) -> Result<BTreeMap<i64, (String, String)>, StoreError> {
+        if task_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows = self.query(
+            "select task, chain_digest, \
+                    coalesce(bundle_sha256, encode(sha256(convert_to(bundle::text, 'UTF8')), 'hex')) \
+               from coord_chain_bundles where task = any($1)",
+            &[&task_ids],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.get::<_, i64>(0), (row.get(1), row.get(2))))
+            .collect())
+    }
 }
 
 struct SnapshotMeta {

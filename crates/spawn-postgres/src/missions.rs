@@ -494,7 +494,7 @@ select jsonb_build_object(
 macro_rules! supervisor_told_cte {
     () => {
         r"
-with told as (
+with told as materialized (
   select distinct tag
     from spawn_commands d
    cross join lateral jsonb_array_elements_text(
@@ -568,10 +568,13 @@ macro_rules! active_holds {
 
 macro_rules! mission_tasks_ctes {
     ($missions_cte:expr) => {
+        mission_tasks_ctes!($missions_cte, "'review_note', k.review_note, 'report', k.report,")
+    };
+    ($missions_cte:expr, $texts:literal) => {
         concat!(
             "with board_missions as materialized (",
             $missions_cte,
-            r"), board_tasks as materialized (
+            r#"), board_tasks as materialized (
   select k.* from mission_tasks k
    where k.mission_id in (select id from board_missions)
 ), task_stages as materialized (
@@ -594,7 +597,9 @@ macro_rules! mission_tasks_ctes {
            'id', k.id, 'kind', k.kind, 'agent_id', k.agent_id,
            'session_id', k.session_id, 'brief', left(k.brief, 600),
            'state', k.state, 'revisions', k.revisions,
-           'review_note', k.review_note, 'report', k.report,
+           "#,
+            $texts,
+            r#"
            'candidate', k.candidate, 'objective', k.objective, 'metric', k.metric,
            'model', k.model, 'stages', coalesce(ts.stages, '[]'::jsonb),
            'held_by', k.held_by,
@@ -638,7 +643,7 @@ macro_rules! mission_tasks_ctes {
                           else k.difficulty end as routed_rank) r
     ) g
    group by k.mission_id
-)"
+)"#
         )
     };
 }
@@ -666,23 +671,45 @@ macro_rules! mission_board_select {
     };
 }
 
-pub(crate) const MISSION_BOARD: &str = concat!(
-    mission_tasks_ctes!("select * from mission_missions order by id desc limit $1"),
-    r"
+macro_rules! mission_board_sql {
+    ($($ctes:expr),+ $(,)?) => {
+        concat!(
+            mission_tasks_ctes!($($ctes),+),
+            r"
 select jsonb_build_object(
   'holds', ",
-    active_holds!(),
-    r",
+            active_holds!(),
+            r",
   'missions', coalesce((select jsonb_agg(row_to_json(x) order by x.id desc) from (
       ",
-    mission_board_select!(),
-    r"
+            mission_board_select!(),
+            r"
        order by m.id desc) x), '[]'::jsonb),
   'residents', coalesce((select jsonb_agg(row_to_json(r) order by r.name) from (
       select name, agent_id, session_id, charter, state, proposed_by, approved_by,
              created_at_ms, updated_at_ms from mission_residents) r), '[]'::jsonb)
 )"
+        )
+    };
+}
+
+pub(crate) const MISSION_BOARD: &str =
+    mission_board_sql!("select * from mission_missions order by id desc limit $1");
+
+pub(crate) const MISSION_BOARD_SUMMARY: &str = mission_board_sql!(
+    "select * from mission_missions order by id desc limit $1",
+    "'review_note', left(k.review_note, 600), 'report', left(k.report, 600),"
 );
+
+pub(crate) const HALTED_MISSIONS: &str = r"
+select jsonb_build_object(
+  'missions', coalesce((select jsonb_agg(jsonb_build_object(
+      'id', m.id, 'state', m.state,
+      'halt', jsonb_build_object('event', m.halt_event, 'reason', m.halted, 'at_ms', m.halt_at_ms),
+      'paused', null) order by m.id desc)
+    from (select id, state, halted, halt_event, halt_at_ms, pause_event
+            from mission_missions order by id desc limit $1) m
+   where m.state in ('open', 'active') and m.halted is not null and m.pause_event is null), '[]'::jsonb))";
 
 pub(crate) const MISSION_BY_ID: &str = concat!(
     mission_tasks_ctes!("select * from mission_missions where id = $1"),
@@ -1279,7 +1306,7 @@ macro_rules! mission_task_chain {
                         where e.session_id = 'session_control'
                           and e.event_name = 'control.recorded'
                           and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-                          and (e.kind -> 'detail' -> 'record' ->> 'type') || '' = 'task.landed'
+                          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
                      ) end,
                      'chain', case when exists (select 1 from coord_contracts c where c.task = k.id) then (
                        select jsonb_build_object(
@@ -1309,7 +1336,7 @@ macro_rules! mission_task_chain {
                             where e.session_id = 'session_control'
                               and e.event_name = 'control.recorded'
                               and rec ->> 'id' = k.id::text
-                              and (rec ->> 'type') || '' = 'task.reported'
+                              and rec ->> 'type' = 'task.reported'
                               and rec -> 'handoff' ->> 'contract' = ch.contract_digest
                             order by e.session_seq desc limit 1) rp on true
                          left join lateral (
@@ -1409,9 +1436,16 @@ from (
 pub(crate) const OBJECTIVE_MISSIONS: &str =
     mission_rows!("m.objectives is not null and m.state in ('open', 'active')");
 
-pub(crate) const FEATURE_MISSIONS: &str = mission_rows!(
+pub(crate) const OBJECTIVE_MISSION_HEADERS: &str = r"
+select coalesce(jsonb_agg(jsonb_build_object(
+         'id', m.id, 'text', m.text, 'objectives', m.objectives) order by m.id), '[]'::jsonb)
+  from mission_missions m
+ where m.objectives is not null and m.state in ('open', 'active')";
+
+pub(crate) const FEATURE_MISSIONS_FOR: &str = mission_rows!(
     "(m.objectives is not null or jsonb_array_length(m.sources) > 0) \
-     and m.state in ('open', 'active')"
+     and m.state in ('open', 'active') \
+     and ($1::bigint is null or m.id = $1::bigint)"
 );
 
 pub(crate) const SOURCE_MISSIONS: &str = concat!(
@@ -2001,6 +2035,10 @@ impl PostgresStore {
         pub fn resident_retire(&self, name: &str) -> Result<(), StoreError> { exec_void("select spawn_resident_retire($1)", &name) }
         /// Missions with their tasks and the resident roster.
         pub fn mission_board(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_BOARD, &limit) }
+        /// Missions board with truncated task review notes and reports for `?summary=1`.
+        pub fn mission_board_summary(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_BOARD_SUMMARY, &limit) }
+        /// Open/active unpaused halted missions within the latest `limit` rows (for approvals).
+        pub fn halted_missions(&self, limit: i64) -> Result<Value, StoreError> { query_json(HALTED_MISSIONS, &limit) }
         /// One mission with its tasks by id.
         pub fn mission_by_id(&self, id: i64) -> Result<Option<Value>, StoreError> { query_opt_json(MISSION_BY_ID, &id) }
         /// Dashboard label facts.
@@ -2017,8 +2055,12 @@ impl PostgresStore {
         pub fn objective_backlogs(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_BACKLOGS) }
         /// Open objective missions for the RSI page.
         pub fn objective_missions(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_MISSIONS) }
+        /// Lightweight `(id, text, objectives)` headers for open objective missions.
+        pub fn objective_mission_headers(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_MISSION_HEADERS) }
+        /// Open missions with objectives or a source, optionally filtered to one mission id.
+        pub fn feature_missions_for(&self, mission: Option<i64>) -> Result<Value, StoreError> { query_json(FEATURE_MISSIONS_FOR, &mission) }
         /// Open missions with objectives or a source.
-        pub fn feature_missions(&self) -> Result<Value, StoreError> { query_json(FEATURE_MISSIONS) }
+        pub fn feature_missions(&self) -> Result<Value, StoreError> { query_json(FEATURE_MISSIONS_FOR, &None::<i64>) }
         /// Extra source-sharing sibling missions excluding `exclude_ids`.
         pub fn source_missions(&self, sources: &[&str], exclude_ids: &[i64]) -> Result<Value, StoreError> {
             query_json(SOURCE_MISSIONS, &sources, &exclude_ids)

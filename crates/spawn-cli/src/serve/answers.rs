@@ -386,6 +386,7 @@ pub(super) fn shared(path: &str) -> bool {
             | "/api/objectives"
             | "/api/objectives/pane"
             | "/api/features"
+            | "/api/features/coverage/projects"
             | "/api/scorecard"
             | "/api/approvals"
             | "/api/context/digest"
@@ -409,6 +410,7 @@ pub(super) fn valid_for(path: &str) -> Duration {
         "/api/fleet" | "/api/nodes" => Duration::from_secs(10),
         "/api/cost" | "/api/scorecard" | "/api/core-lines" => Duration::from_secs(30),
         "/api/features"
+        | "/api/features/coverage/projects"
         | "/api/objectives"
         | "/api/missions"
         | "/api/overview"
