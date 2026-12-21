@@ -49,3 +49,81 @@ fn dispatch_stall_bounds_and_next_due_contract() {
         Some(NOW - 1_000 + bounds.delivery)
     );
 }
+
+#[test]
+fn remote_cancelled_ephemeral_task_reports_lease_fence_instead_of_missing_retire() {
+    use crate::dispatch::Facts;
+
+    let bounds = Bounds::default();
+    let work = Work::default();
+    let job = "agent-e3ebb71d7e40-u2acqg96";
+    let stalls = Stalls {
+        now_ms: NOW,
+        tasks: serde_json::from_value(json!([
+            {
+                "id": 1744, "mission_id": 7, "kind": "ephemeral",
+                "session_id": "session-1744", "state": "cancelled",
+                "record": {
+                    "id": 900, "type": "task.cancelled",
+                    "at_ms": NOW - bounds.stop - 1_000,
+                    "remote_job": job, "remote_state": "leased"
+                }
+            }
+        ]))
+        .unwrap(),
+        ..Stalls::default()
+    };
+    let facts: Facts = serde_json::from_value(json!({
+        "session_id": "session-1744", "agent_id": "agent-1744",
+        "live": true, "execution_id": "exec-1744",
+        "dispatched": []
+    }))
+    .unwrap();
+
+    let escs = items(&[facts], &work, &stalls, &bounds);
+    assert_eq!(escs.len(), 1, "one stop escalation: {escs:?}");
+    let line = &escs[0].line;
+    assert!(line.contains("remote agent job"), "{line}");
+    assert!(line.contains(job), "{line}");
+    assert!(line.contains("fenced"), "{line}");
+    assert!(line.contains("not_held"), "{line}");
+    assert!(
+        !line.contains("`retire-task-1744` not sent"),
+        "remote jobs never get a local retire command: {line}"
+    );
+    assert!(line.contains("no local `retire-task-1744`"), "{line}");
+}
+
+#[test]
+fn local_cancelled_ephemeral_task_keeps_the_retire_command_wording() {
+    let bounds = Bounds::default();
+    let work = Work::default();
+    let stalls = Stalls {
+        now_ms: NOW,
+        tasks: serde_json::from_value(json!([
+            {
+                "id": 1745, "mission_id": 7, "kind": "ephemeral",
+                "session_id": "session-1745", "state": "cancelled",
+                "record": {
+                    "id": 901, "type": "task.cancelled",
+                    "at_ms": NOW - bounds.stop - 1_000
+                }
+            }
+        ]))
+        .unwrap(),
+        ..Stalls::default()
+    };
+    let facts: crate::dispatch::Facts = serde_json::from_value(json!({
+        "session_id": "session-1745", "agent_id": "agent-1745",
+        "live": true, "execution_id": "exec-1745", "dispatched": []
+    }))
+    .unwrap();
+
+    let escs = items(&[facts], &work, &stalls, &bounds);
+    assert_eq!(escs.len(), 1);
+    assert!(
+        escs[0].line.contains("`retire-task-1745` not sent"),
+        "local task keeps the retire wording: {}",
+        escs[0].line
+    );
+}

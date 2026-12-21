@@ -586,6 +586,27 @@ fn measure(
         TaskState::Accepted | TaskState::Landed | TaskState::Cancelled
             if task.kind == "ephemeral" && facts.is_some_and(|f| f.live) =>
         {
+            // A remote agent job is never stopped by a local `retire-task-N` command
+            // (deliver sends none for remote deliveries): the control plane fences its
+            // lease epoch and the node's next heartbeat returns `fenced: not_held`, which
+            // kills the remote worker. Report that wait instead of a missing local retire.
+            if let Some(job) = record.remote_job.as_deref() {
+                let state = record.remote_state.as_deref().unwrap_or("active");
+                return Some(since_record(
+                    Step::Stop,
+                    bounds.stop,
+                    format!(
+                        "closed by {}; {}; its remote agent job {job} is {state} and its \
+                         lease is waiting to be fenced: the control plane revokes the lease \
+                         epoch and the node's next heartbeat gets `fenced: not_held`, stopping \
+                         the worker (no local `retire-task-{}` is sent for a remote job); {}",
+                        named(record, now),
+                        liveness(facts),
+                        task.id,
+                        tried_on_worker(facts, context.told, task)
+                    ),
+                ));
+            }
             let retire = format!("retire-task-{}", task.id);
             let sent = facts.and_then(|f| f.sent(&retire)).map_or_else(
                 || format!("`{retire}` not sent"),

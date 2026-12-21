@@ -463,6 +463,7 @@ pub(super) fn land_upstream(
             println!("integrate: task {} PR {url} merged as {short}", task.id);
             let done = (true, true);
             finish_landing(store, root, mirror, source, task, (base, &sha), done)
+                .map_err(|error| error.to_string())
         }
         Some(UpstreamPrStatus::ChecksFailed { url, summary }) => {
             set_pr_cache(key, None);
@@ -862,4 +863,5 @@ fn land_graft_primary(
         (base, &sha),
         (true, true),
     )
+    .map_err(|error| error.to_string())
 }
