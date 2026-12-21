@@ -22,17 +22,17 @@ pub(crate) const GATE_JOBS: &str = "select coalesce(jsonb_agg(jsonb_build_object
 
 pub(crate) const SELF_HEAL_CONTEXT: &str = "select jsonb_build_object( \
     'latest_gated', coalesce((select jsonb_agg(row_to_json(g) order by g.event_id desc) from ( \
-        select distinct on (k.mission_id) k.mission_id as mission, k.id as task, e.id as event_id, \
+        select pick.mission, pick.task, e.id as event_id, \
                e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' ->> 'verdict' as verdict, \
                e.kind -> 'detail' -> 'record' ->> 'reason' as reason, \
                right(coalesce(e.kind -> 'detail' -> 'record' ->> 'log', ''), 8192) as log_tail \
-          from spawn_events e \
-          join mission_tasks k on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id' \
-          join mission_missions m on m.id = k.mission_id \
-         where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
-           and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' \
-           and m.state in ('open', 'active') \
-         order by k.mission_id, e.id desc) g), '[]'::jsonb), \
+          from (select distinct on (k.mission_id) k.mission_id as mission, k.id as task, f.session_seq \
+                  from mission_task_stage_facts f \
+                  join mission_tasks k on k.id = f.task_id \
+                  join mission_missions m on m.id = k.mission_id \
+                 where f.event_type = 'task.gated' and m.state in ('open', 'active') \
+                 order by k.mission_id, f.session_seq desc) pick \
+          join spawn_events e on e.session_id = 'session_control' and e.session_seq = pick.session_seq) g), '[]'::jsonb), \
     'halted_missions', coalesce((select jsonb_agg(jsonb_build_object( \
         'id', m.id, 'paused', m.pause_event is not null, \
         'auto_resume_count', m.auto_resume_count, 'halt_at_ms', m.halt_at_ms) order by m.id) \

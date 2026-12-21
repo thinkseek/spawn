@@ -6,7 +6,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 use spawn_postgres::SourceMovedEdge;
 
-use crate::serve::{BAD_REQUEST, err, feature_missions, now_ms, open_store, parameter, trimmed};
+use crate::serve::{
+    BAD_REQUEST, err, feature_missions_for, now_ms, open_store, parameter, trimmed,
+};
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
@@ -87,10 +89,7 @@ pub(crate) fn read_map(
     mission: Option<i64>,
     limit: usize,
 ) -> Result<Value, String> {
-    let mut missions = feature_missions(store)?;
-    if let Some(wanted) = mission {
-        missions.retain(|m| m["id"].as_i64() == Some(wanted));
-    }
+    let mut missions = feature_missions_for(store, mission)?;
     missions.truncate(limit);
     let deployments = store.deploy_facts(50).map_err(err)?;
     let live_anchor = store.live_deploy_fact().map_err(err)?;

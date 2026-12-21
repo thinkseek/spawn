@@ -805,31 +805,45 @@ pub(super) fn approvals_with(
     prefetched_now_ms: Option<i64>,
 ) -> Result<Value, String> {
     let mut warnings = Vec::new();
-    let (targets, engines, loaded_board, ledger, clock, now) = {
-        let store = super::open_store()?;
+    let now = now_ms();
+    let (targets, engines, loaded_board, ledger, clock) = {
+        let mut store_slot = None;
         let board_owned;
         let fleet = if let Some(board) = prefetched_board {
             board
         } else {
+            let store = store_slot.insert(super::open_store()?);
             let mut loaded = store.fleet_board().map_err(err)?;
             super::agent_status::with_status(&mut loaded);
             board_owned = loaded;
             &board_owned
         };
         let (targets, session_ids) = collect_live_targets(fleet, &mut warnings);
-        let engines = if session_ids.is_empty() {
-            std::collections::HashMap::new()
+        let loaded_board = if prefetched_missions.is_some() {
+            None
         } else {
-            store.latest_engines(&session_ids).unwrap_or_default()
-        };
-        let loaded_board = match prefetched_missions {
-            Some(_) => None,
-            None => Some(store.mission_board(50).unwrap_or_else(|error| {
+            let store = match store_slot.as_ref() {
+                Some(store) => store,
+                None => store_slot.insert(super::open_store()?),
+            };
+            Some(store.halted_missions(50).unwrap_or_else(|error| {
                 warnings.push(format!("approvals: the missions: {error}"));
                 Value::Null
-            })),
+            }))
         };
-        let now = now_ms();
+        if targets.is_empty() {
+            let board = prefetched_missions
+                .or(loaded_board.as_ref())
+                .unwrap_or(&Value::Null);
+            return Ok(
+                json!({ "items": items(&[], board, now), "generated_at_ms": now, "warnings": warnings }),
+            );
+        }
+        let store = match store_slot.as_ref() {
+            Some(store) => store,
+            None => store_slot.insert(super::open_store()?),
+        };
+        let engines = store.latest_engines(&session_ids).unwrap_or_default();
         let ledger = store
             .commands_by(crate::resolve::PRINCIPAL, 500)
             .map_or_else(
@@ -840,7 +854,7 @@ pub(super) fn approvals_with(
                 |commands| crate::resolve::Ledger::from_json(&commands),
             );
         let clock = prefetched_now_ms.unwrap_or_else(|| store.now_ms().unwrap_or(now));
-        (targets, engines, loaded_board, ledger, clock, now)
+        (targets, engines, loaded_board, ledger, clock)
     };
     let board = prefetched_missions
         .or(loaded_board.as_ref())

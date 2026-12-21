@@ -321,13 +321,12 @@ pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
     Sha256::of(&preimage).to_string()
 }
 
-fn persisted_bundle_cache_digest(chain_digest: &str, raw_bundle: &Value) -> Option<String> {
-    let bytes = serde_json::to_vec(raw_bundle).ok()?;
+fn persisted_bundle_fingerprint_digest(chain_digest: &str, bundle_sha256: &str) -> String {
     let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, b"spawn-persisted-chain-bundle-v1");
+    push_len_prefixed(&mut preimage, b"spawn-persisted-chain-bundle-v2");
     push_len_prefixed(&mut preimage, chain_digest.as_bytes());
-    push_len_prefixed(&mut preimage, &bytes);
-    Some(Sha256::of(&preimage).to_string())
+    push_len_prefixed(&mut preimage, bundle_sha256.as_bytes());
+    Sha256::of(&preimage).to_string()
 }
 
 pub(super) fn build_proof_cache_key(
@@ -482,9 +481,9 @@ fn resolve_task_cache_key(
     task_id: i64,
 ) -> Option<ProofCacheKey> {
     let fp = if ctx_in.thin_mode {
-        match ctx_in.store.get_chain_bundle(task_id) {
-            Ok(Some((digest, raw_bundle))) => {
-                Some(persisted_bundle_cache_digest(&digest, &raw_bundle)?)
+        match ctx_in.store.get_chain_bundle_fingerprint(task_id) {
+            Ok(Some((digest, bundle_sha256))) => {
+                Some(persisted_bundle_fingerprint_digest(&digest, &bundle_sha256))
             }
             Ok(None) => None,
             Err(_) => return None,
@@ -530,7 +529,12 @@ fn build_mission_chain_cache_key(
     ordered_ids: &[i64],
 ) -> Option<MissionChainCacheKey> {
     let bundles = if ctx_in.thin_mode {
-        Some(ctx_in.store.get_chain_bundles(ordered_ids).ok()?)
+        Some(
+            ctx_in
+                .store
+                .get_chain_bundle_fingerprints(ordered_ids)
+                .ok()?,
+        )
     } else {
         None
     };
@@ -538,12 +542,9 @@ fn build_mission_chain_cache_key(
     let mut contract_digests = Vec::with_capacity(tasks.len());
     for (task, &task_id) in tasks.iter().zip(ordered_ids) {
         let fp = match &bundles {
-            Some(map) => match map.get(&task_id) {
-                Some((digest, raw_bundle)) => {
-                    Some(persisted_bundle_cache_digest(digest, raw_bundle)?)
-                }
-                None => None,
-            },
+            Some(map) => map.get(&task_id).map(|(digest, bundle_sha256)| {
+                persisted_bundle_fingerprint_digest(digest, bundle_sha256)
+            }),
             None => None,
         };
         let key = build_proof_cache_key(task, ctx_in.trust_digest, ctx_in.effective_cas_dir, fp)?;
@@ -1635,8 +1636,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key, persisted_bundle_cache_digest,
-        verify_task_with_cache,
+        CachedTaskOutcome, ProofCacheKey, build_proof_cache_key,
+        persisted_bundle_fingerprint_digest, verify_task_with_cache,
     };
 
     #[test]
@@ -1673,10 +1674,14 @@ mod tests {
         );
         assert_eq!(calls.get(), 2);
 
-        let fp =
-            |d, sig| persisted_bundle_cache_digest(d, &json!({"links": [{"sig": sig}]})).unwrap();
-        let orig = fp("sha256:d1", "ok");
-        assert_ne!(orig, fp("sha256:d2", "ok"));
-        assert_ne!(orig, fp("sha256:d1", "bad"));
+        let orig = persisted_bundle_fingerprint_digest("sha256:d1", "aaaa");
+        assert_ne!(
+            orig,
+            persisted_bundle_fingerprint_digest("sha256:d2", "aaaa")
+        );
+        assert_ne!(
+            orig,
+            persisted_bundle_fingerprint_digest("sha256:d1", "bbbb")
+        );
     }
 }

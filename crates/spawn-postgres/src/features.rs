@@ -59,6 +59,7 @@ select coalesce(jsonb_agg(jsonb_build_object(
  where m.state in ('open', 'active')";
 
 pub(crate) const FEATURE_MAP_ROWS: &str = "select coalesce(jsonb_object_agg(f.mission_id::text, to_jsonb(f) - 'mission_id'), '{}'::jsonb) from mission_feature_maps f";
+pub(crate) const FEATURE_MAP_ROWS_FOR: &str = "select coalesce(jsonb_object_agg(f.mission_id::text, to_jsonb(f) - 'mission_id'), '{}'::jsonb) from mission_feature_maps f where f.mission_id = any($1)";
 
 pub(crate) const FEATURE_MAP_UPSERT: &str = "insert into mission_feature_maps \
     (mission_id, head_commit, registry_path, registry, counts, updated_at_ms, backlog) \
@@ -103,6 +104,10 @@ impl PostgresStore {
         pub fn mission_blockers(&self) -> Result<Value, StoreError> { query_json(MISSION_BLOCKERS) }
         /// Every mission's live feature-map snapshot (`FEATURE_MAP_ROWS`).
         pub fn feature_map_rows(&self) -> Result<Value, StoreError> { query_json(FEATURE_MAP_ROWS) }
+        /// Live feature-map snapshots for `mission_ids` (`FEATURE_MAP_ROWS_FOR`).
+        pub fn feature_map_rows_for(&self, mission_ids: &[i64]) -> Result<Value, StoreError> {
+            query_json(FEATURE_MAP_ROWS_FOR, &mission_ids)
+        }
         /// Minimal sync-decision fields from `mission_feature_maps`.
         pub fn feature_sync_rows(&self) -> Result<Value, StoreError> {
             query_json(

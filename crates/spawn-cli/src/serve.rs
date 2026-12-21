@@ -4463,7 +4463,9 @@ fn mission_paths(mission: &Value, id: i64) -> Result<(PathBuf, PathBuf), (u16, V
 
 fn feature_coverage_projects() -> Result<Value, String> {
     let store = open_store()?;
-    Ok(coverage_projects(&store.objective_missions().map_err(err)?))
+    Ok(coverage_projects(
+        &store.objective_mission_headers().map_err(err)?,
+    ))
 }
 
 pub(super) fn coverage_mission_paths(mission: &Value, id: i64) -> Option<(PathBuf, PathBuf)> {
@@ -4756,8 +4758,14 @@ fn for_each_board_task(board: &mut Value, mut f: impl FnMut(&mut Value)) {
 }
 
 fn missions(query: &str) -> Result<Value, String> {
+    let summary = flag_param(query, "summary");
     let store = open_store()?;
-    let mut board = store.mission_board(50).map_err(err)?;
+    let mut board = if summary {
+        store.mission_board_summary(50)
+    } else {
+        store.mission_board(50)
+    }
+    .map_err(err)?;
     let gates = store.last_gates().map_err(err)?;
     with_last_gates(&mut board, &gates);
     let activity = store.task_activity().map_err(err)?;
@@ -4772,7 +4780,7 @@ fn missions(query: &str) -> Result<Value, String> {
     with_task_liveness(&mut board, now_ms());
     checkpoints::with_task_sync_state(&store, &mut board, now_ms());
     labels::label_board(&mut board);
-    if flag_param(query, "summary") {
+    if summary {
         answers::summary_board(&mut board);
     } else {
         answers::slim_board(&mut board);
@@ -5954,10 +5962,11 @@ pub(crate) fn objective_missions(
     Ok(missions)
 }
 
-pub(crate) fn feature_missions(
+pub(crate) fn feature_missions_for(
     store: &spawn_postgres::PostgresStore,
+    mission: Option<i64>,
 ) -> Result<Vec<Value>, String> {
-    with_backlogs(store, store.feature_missions().map_err(err)?)
+    with_backlogs(store, store.feature_missions_for(mission).map_err(err)?)
 }
 
 fn with_backlogs(
@@ -5967,7 +5976,12 @@ fn with_backlogs(
     let Value::Array(missions) = missions else {
         return Ok(Vec::new());
     };
-    let live = store.feature_map_rows().map_err(err)?;
+    let ids: Vec<i64> = missions.iter().filter_map(|m| m["id"].as_i64()).collect();
+    let live = if ids.is_empty() {
+        json!({})
+    } else {
+        store.feature_map_rows_for(&ids).map_err(err)?
+    };
     missions
         .into_iter()
         .map(|mut mission| {

@@ -1651,6 +1651,19 @@ create table if not exists coord_chain_bundles (
     chain_digest text   not null check (chain_digest ~ '^sha256:[0-9a-f]{64}$'),
     bundle       jsonb  not null,
     sealed_at_ms bigint not null);
+alter table coord_chain_bundles add column if not exists bundle_sha256 text;
+create or replace function spawn_coord_chain_bundle_sha256() returns trigger language plpgsql as $$
+begin
+    new.bundle_sha256 := encode(sha256(convert_to(new.bundle::text, 'UTF8')), 'hex');
+    return new;
+end $$;
+revoke execute on function spawn_coord_chain_bundle_sha256() from public;
+drop trigger if exists coord_chain_bundles_sha256 on coord_chain_bundles;
+create trigger coord_chain_bundles_sha256 before insert or update on coord_chain_bundles
+    for each row execute function spawn_coord_chain_bundle_sha256();
+update coord_chain_bundles
+   set bundle_sha256 = encode(sha256(convert_to(bundle::text, 'UTF8')), 'hex')
+ where bundle_sha256 is null;
 
 -- `coord_splits`: immutable fission split provenance (`SplitEdge`) recorded atomically when a parent task splits into 1..=4 child tasks.
 create table if not exists coord_splits (
@@ -6895,6 +6908,25 @@ create index if not exists spawn_events_hold_end on spawn_events ((kind -> 'deta
 -- A task's (or a mission's) records in the control stream, found without reading the rest.
 create index if not exists spawn_events_control_record on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
+create index if not exists spawn_events_control_record_id_type
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), (kind -> 'detail' -> 'record' ->> 'type'), session_seq desc)
+    where session_id = 'session_control' and event_name = 'control.recorded';
+create index if not exists spawn_events_control_task_gated_non_accepted
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'verdict'), recorded_at_ms, session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and (kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+      and (kind -> 'detail' -> 'record' ->> 'verdict') is distinct from 'accepted';
+create index if not exists spawn_events_control_source_away
+    on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and (kind -> 'detail' -> 'record' ->> 'type') in ('alert.fired', 'alert.cleared')
+      and (kind -> 'detail' -> 'record' ->> 'kind') = 'source_away';
+create index if not exists spawn_events_control_model_finals
+    on spawn_events (id)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and (kind -> 'detail' -> 'record' ->> 'type') = 'execution.interrupted'
+      and (kind -> 'detail' -> 'record' ->> 'path') = 'final'
+      and (kind -> 'detail' -> 'record' ->> 'cause') in ('model_error', 'model_unavailable');
 
 -- The owner's landing requests and the records that can be their outcome, found without reading the rest of the stream.
 create index if not exists spawn_events_source_push on spawn_events (session_seq)
@@ -11389,6 +11421,12 @@ create or replace function spawn_experience_int(p_value jsonb) returns bigint la
 create index if not exists spawn_events_control_record_int_id
     on spawn_events (spawn_experience_int(kind -> 'detail' -> 'record' -> 'id'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
+create index if not exists spawn_events_control_task_terminal
+    on spawn_events (spawn_experience_int(kind -> 'detail' -> 'record' -> 'id'), session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and ((kind -> 'detail' -> 'record' ->> 'type') in ('task.landed', 'task.cancelled', 'task.aborted', 'task.over_budget')
+           or ((kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
+               and lower(kind -> 'detail' -> 'record' ->> 'accepted') in ('true', 't')));
 create index if not exists spawn_events_control_record_row_id
     on spawn_events (spawn_experience_int(coalesce(kind -> 'detail' -> 'record' -> 'id',
                                                    kind -> 'detail' -> 'record' -> 'row' -> 'id')), session_seq)
