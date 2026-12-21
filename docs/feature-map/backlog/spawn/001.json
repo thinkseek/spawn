@@ -1,0 +1,19 @@
+{
+  "id": 1,
+  "title": "Add Cairn-verified Spawn task lifecycle & landing state machine (spec/intent/task_lifecycle.ca) as zero-unsafe kernel in spawn-core",
+  "feature": "cap-verifiable-chain-kernel",
+  "after": [],
+  "adt_contract": {
+    "summary": "Specify Spawn's task & landing state machine (`Assigned -> Reported -> Gated -> Landing -> Landed | Revise | Cancelled`) in `spec/intent/task_lifecycle.ca`, compile & verify with `cairnc build --emit-rust` into zero-unsafe `crates/spawn-core/src/verified/task_lifecycle.rs`, seal `spec/intent/cairn.proof.json`, and wire live validation into `spawn-core` with exhaustive parity tests.",
+    "types": [
+      "unit spawn.task_lifecycle in spec/intent/task_lifecycle.ca",
+      "crates/spawn-core/src/verified/mod.rs + crates/spawn-core/src/verified/task_lifecycle.rs (#![forbid(unsafe_code)])"
+    ],
+    "invariants": [
+      "Exhaustive Cairn rules prove: `Landed` and `Cancelled` are terminal absorbing states; `Landing` can only be entered after `gate_accepted == true`; `ReportRejected` transitions `Reported -> Revise` (never `Landed`)",
+      "Zero `unsafe` code (`#![forbid(unsafe_code)]` preserved workspace-wide)",
+      "Offline test in `spawn-core` checks `sha256(crates/spawn-core/src/verified/task_lifecycle.rs)` matches `spec/intent/cairn.proof.json[rust_sha256]` (fail-closed on drift)"
+    ]
+  },
+  "prompt": "Introduce Spawn's first Cairn Verified Core module: the task lifecycle & landing state machine in `spec/intent/task_lifecycle.ca`, lowered to zero-unsafe Rust (`crates/spawn-core/src/verified/task_lifecycle.rs`) and wired into `spawn-core`.\n\nRequirements:\n1. Author `spec/intent/task_lifecycle.ca` (`unit spawn.task_lifecycle`, pure `trace forbid io`) defining:\n   - `type TaskStep = Assigned | Reported | Gated | Landing | Landed | Revise | Cancelled`\n   - `type TaskEvent = SubmitReport | GateAccept | GateReject | BeginLand | LandCommit | LandAbort | Cancel`\n   - `op step(cur: TaskStep, ev: TaskEvent, gate_accepted: bool) -> TaskStep` with rules proving: `Landed`/`Cancelled` are terminal; `BeginLand` only enters `Landing` when `cur == Gated && gate_accepted`; `LandCommit` only enters `Landed` when `cur == Landing && gate_accepted`; `GateReject` moves `Reported`/`Gated` to `Revise`; `LandAbort` moves `Landing` back to `Revise`.\n2. Build & verify with `cairnc build --emit-rust` (from `cairnc` in PATH or `thinkseek/cairn`), placing generated zero-unsafe Rust at `crates/spawn-core/src/verified/task_lifecycle.rs` and sealed proof manifest at `spec/intent/cairn.proof.json` (plus `spec/intent/cairn.h` and `spec/intent/cairn.release.ll`).\n3. Expose `pub mod verified;` in `crates/spawn-core/src/lib.rs`, wire a thin transition helper used by task lifecycle checks, and add unit tests verifying: (a) exhaustive transition invariants across all `7 x 7 x 2 = 98` inputs; (b) `sha256(crates/spawn-core/src/verified/task_lifecycle.rs)` equals `spec/intent/cairn.proof.json`.\n4. Register all new files in `docs/feature-map/registry.json` under `cap-verifiable-chain-kernel` and keep `scripts/check-docs.py`, `scripts/check-code-health.py --enforce`, and `cargo run --bin spawn --locked -- features check --purity enforce --deps enforce` 100% green.\n\nGuardrails: `#![forbid(unsafe_code)]`; do not edit `rsi/` or `scripts/rsi/`; keep net prod LOC compact."
+}

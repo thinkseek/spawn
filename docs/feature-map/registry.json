@@ -5274,7 +5274,11 @@
         "crates/spawn-cli/src/coord_store/cas.rs",
         "crates/spawn-cli/src/coord_store/dag.rs",
         "crates/spawn-cli/src/coord_store/keys.rs",
-        "crates/spawn-cli/tests/single_truth_chain_e2e.rs"
+        "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
+        "docs/feature-map/backlog/spawn/001.json",
+        "docs/feature-map/backlog/spawn/002.json",
+        "docs/feature-map/backlog/spawn/003.json",
+        "docs/feature-map/backlog/spawn/004.json"
       ],
       "relations": [
         {

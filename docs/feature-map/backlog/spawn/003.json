@@ -1,0 +1,21 @@
+{
+  "id": 3,
+  "title": "Add Cairn-verified node upgrade monotonicity & anti-rollback kernel (spec/intent/node_upgrade.ca) in spawn-core",
+  "feature": "cap-node-registry",
+  "after": [
+    1
+  ],
+  "adt_contract": {
+    "summary": "Specify Spawn fleet node upgrade offer acceptance, monotonic sequence enforcement, and trial strike-limit rollback in `spec/intent/node_upgrade.ca`, compile via `cairnc build --emit-rust` into `crates/spawn-core/src/verified/node_upgrade.rs`, seal `spec/intent/cairn.proof.json`, and wire unit-verified checks into node upgrade handling.",
+    "types": [
+      "unit spawn.node_upgrade in spec/intent/node_upgrade.ca",
+      "type UpgradeDecision = ApplyOffer | IgnoreAlreadyAtSeq | RejectRollback | RollbackTrialExceeded",
+      "op decide_upgrade(current_seq: i32, offered_seq: i32, trial_attempts: i32, max_attempts: i32, hash_ok: bool) -> UpgradeDecision"
+    ],
+    "invariants": [
+      "Cairn proves: `hash_ok == false` NEVER returns `ApplyOffer`; `offered_seq < current_seq` ALWAYS returns `RejectRollback`; `trial_attempts >= max_attempts` returns `RollbackTrialExceeded`",
+      "Zero `unsafe` code (`#![forbid(unsafe_code)]`); SHA-256 locked in `spec/intent/cairn.proof.json`"
+    ]
+  },
+  "prompt": "Formalize Spawn's fleet node upgrade monotonicity & strike-limit rollback logic in `spec/intent/node_upgrade.ca`, emit zero-unsafe verified Rust into `crates/spawn-core/src/verified/node_upgrade.rs`, and wire it with tests.\n\nRequirements:\n1. Author `spec/intent/node_upgrade.ca` (`unit spawn.node_upgrade`, pure `trace forbid io`) with `decide_upgrade(current_seq: i32, offered_seq: i32, trial_attempts: i32, max_attempts: i32, hash_ok: bool) -> UpgradeDecision` proving anti-rollback, hash-fail-closed, and strike-limit invariants.\n2. Recompile `spec/intent/*.ca` with `cairnc build --emit-rust`, updating `crates/spawn-core/src/verified/` and `spec/intent/cairn.proof.json`.\n3. Add exhaustive/boundary tests in `spawn-core` and wire `decide_upgrade` into upgrade evaluation.\n4. Register new files in `docs/feature-map/registry.json` and pass `scripts/check-docs.py`, `scripts/check-code-health.py --enforce`, and `features check --purity enforce --deps enforce`.\n\nGuardrails: `#![forbid(unsafe_code)]`; do not edit `rsi/` or `scripts/rsi/`; keep prod net LOC under 200."
+}

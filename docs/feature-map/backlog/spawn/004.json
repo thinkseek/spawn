@@ -1,0 +1,23 @@
+{
+  "id": 4,
+  "title": "Add Cairn-verified A/B gate policy kernel (spec/intent/gate_policy.ca) and surface live Cairn proof status in /api/features & Web UI",
+  "feature": "cap-verifiable-chain-kernel",
+  "after": [
+    2,
+    3
+  ],
+  "adt_contract": {
+    "summary": "Specify Spawn's A/B PR Gate verdict policy (`direct_verify` / `paired_ab_required` / `low-roi-bloat` LOC cap) in `spec/intent/gate_policy.ca`, compile via `cairnc build --emit-rust`, and expose verified Cairn proof-manifest status (units, ops, SHA-256 verified boolean) on `GET /api/features` and the `#/features` header badge.",
+    "types": [
+      "unit spawn.gate_policy in spec/intent/gate_policy.ca",
+      "op evaluate_gate_policy(paired_required: bool, prod_net_loc: i32, loc_cap: i32, improved: bool, regressed: bool) -> GateVerdict",
+      "cairn_proof summary object on GET /api/features"
+    ],
+    "invariants": [
+      "Cairn proves: `regressed == true` ALWAYS returns `RejectRegressed`; `paired_required && prod_net_loc > loc_cap && !improved` ALWAYS returns `RejectLowRoiBloat`",
+      "`GET /api/features` reports live `cairn_proof` verification status (`verified_ok`, `units`, `ops_count`, `ir_sha256`) and `#/features` renders a compact verified badge",
+      "Zero `unsafe` code (`#![forbid(unsafe_code)]`)"
+    ]
+  },
+  "prompt": "Complete Spawn's Verified Core wave by formalizing the A/B PR Gate policy in `spec/intent/gate_policy.ca` and surfacing live Cairn proof verification status on `GET /api/features` and `#/features`.\n\nRequirements:\n1. Author `spec/intent/gate_policy.ca` (`unit spawn.gate_policy`, pure `trace forbid io`) defining `type GateVerdict = Accept | RejectRegressed | RejectLowRoiBloat` and `op evaluate_gate_policy(...)`.\n2. Recompile `spec/intent/*.ca` with `cairnc build --emit-rust`, updating `crates/spawn-core/src/verified/` and `spec/intent/cairn.proof.json`.\n3. Add a compact `cairn_proof` field to `GET /api/features` reading & hash-verifying `spec/intent/cairn.proof.json` offline, and display a concise verified-proof chip in `#/features` (`FeatureMapView.tsx`).\n4. Register new files in `docs/feature-map/registry.json`, keep `docs/api.md` in lockstep, and pass `scripts/check-docs.py`, `scripts/check-code-health.py --enforce`, `pnpm --dir web test`, `pnpm --dir web run build`, and `features check --purity enforce --deps enforce`.\n\nGuardrails: `#![forbid(unsafe_code)]`; do not edit `rsi/` or `scripts/rsi/`; keep prod net LOC under 200."
+}

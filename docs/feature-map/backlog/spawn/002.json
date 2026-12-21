@@ -1,0 +1,21 @@
+{
+  "id": 2,
+  "title": "Add Cairn-verified quota-aware routing kernel (spec/intent/quota_routing.ca) and wire live into resource_routing",
+  "feature": "cap-agent-grading",
+  "after": [
+    1
+  ],
+  "adt_contract": {
+    "summary": "Specify Spawn's node local-quota admission & cooldown verdict in `spec/intent/quota_routing.ca`, compile & verify via `cairnc build --emit-rust` into `crates/spawn-core/src/verified/quota_routing.rs`, seal `spec/intent/cairn.proof.json`, and delegate `crates/spawn-cli/src/grading/resource_routing.rs` quota admission decisions to it.",
+    "types": [
+      "unit spawn.quota_routing in spec/intent/quota_routing.ca",
+      "op admit_node_quota(remaining_pct: i32, disabled: bool, reset_in_future: bool, has_free_slot: bool) -> QuotaAdmitVerdict"
+    ],
+    "invariants": [
+      "Cairn proves: `disabled == true` or `remaining_pct <= 0` NEVER returns `Admit` (returns `CoolUntilReset` if `reset_in_future` else `RejectExhausted`)",
+      "Cairn proves: `has_free_slot == false` returns `QueueOrDefer` (never `Admit` when `require_free_slot`)",
+      "Zero `unsafe` code (`#![forbid(unsafe_code)]`); SHA-256 locked in `spec/intent/cairn.proof.json`"
+    ]
+  },
+  "prompt": "Formalize Spawn's per-node local-quota routing admission rules in `spec/intent/quota_routing.ca`, emit zero-unsafe verified Rust into `crates/spawn-core/src/verified/quota_routing.rs`, and wire it live into `crates/spawn-cli/src/grading/resource_routing.rs`.\n\nRequirements:\n1. Author `spec/intent/quota_routing.ca` (`unit spawn.quota_routing`, pure `trace forbid io`) defining `type QuotaAdmitVerdict = Admit | CoolUntilReset | RejectExhausted | DeferBusy` and `op admit_node_quota(remaining_pct: i32, disabled: bool, reset_in_future: bool, has_free_slot: bool) -> QuotaAdmitVerdict` with rules proving exhausted/disabled nodes are NEVER admitted and reset-bearing exhausted nodes yield `CoolUntilReset`.\n2. Recompile `spec/intent/*.ca` with `cairnc build --emit-rust`, updating `crates/spawn-core/src/verified/` and `spec/intent/cairn.proof.json`.\n3. Wire `admit_node_quota` live into `crates/spawn-cli/src/grading/resource_routing.rs` (`append_node_local_quota_pools`) and add unit tests covering exhausted, cooling, busy, and healthy nodes.\n4. Register new files in `docs/feature-map/registry.json` and pass `scripts/check-docs.py`, `scripts/check-code-health.py --enforce`, and `features check --purity enforce --deps enforce`.\n\nGuardrails: `#![forbid(unsafe_code)]`; do not edit `rsi/` or `scripts/rsi/`; keep prod net LOC under 200."
+}
