@@ -3697,22 +3697,18 @@ impl Integrator {
                 }
                 Err(LandError::Transient(e)) => return Err(e),
                 Err(LandError::Cryptographic(reason)) => {
-                    // A permanent chain/trust refusal can never succeed on retry
-                    // (e.g. LinkNotDone because the sealed handoff was not done).
-                    // Never advance main; reject the task out of `landing` so the
-                    // mission's landing queue unblocks on the next pass.
                     eprintln!(
-                        "integrate: mission {}: task {} refused permanently by verify_chain: \
-                         {reason}; rejecting out of landing and unblocking the queue",
+                        "integrate: mission {}: task {} permanent verify_chain refusal: {reason}; rejecting out of landing",
                         mission.id, task.id
                     );
-                    let rejection = json!({
-                        "type": "task.gated", "id": task.id, "verdict": "rejected",
-                        "revision": task.revisions,
-                        "base": task.base, "candidate": task.candidate,
-                        "note": reason, "reason": reason, "log": "",
-                    });
-                    record_gated(store, &rejection)?;
+                    record_gated(
+                        store,
+                        &json!({
+                            "type": "task.gated", "id": task.id, "verdict": "rejected",
+                            "revision": task.revisions, "base": task.base, "candidate": task.candidate,
+                            "note": reason, "reason": reason, "log": "",
+                        }),
+                    )?;
                     self.landing_error_cleared(task.id);
                     self.wait_over(task.id);
                     return Ok(SourceStep::Done(true));
@@ -6789,36 +6785,29 @@ fn resolve_d6_ref(
     ))
 }
 
-/// Concise, exhaustive rendering of a sealed handoff outcome for gate/landing
-/// refusals. Every variant is named so a future outcome cannot fall through.
 fn describe_handoff_outcome(outcome: &spawn_core::coord::Outcome) -> String {
+    use crate::text_util::one_line;
     use spawn_core::coord::{Blocker, Failure, Outcome, RepoPath};
     match outcome {
         Outcome::Done {} => "done".to_string(),
         Outcome::Blocked { on } => {
             let detail = on
                 .iter()
-                .map(|blocker| match blocker {
+                .map(|b| match b {
                     Blocker::Decision { question } => {
-                        format!(
-                            "decision: {}",
-                            crate::text_util::one_line(question.as_str(), 200)
-                        )
+                        format!("decision: {}", one_line(question.as_str(), 200))
                     }
-                    Blocker::Lease { paths } => {
-                        let paths = paths
+                    Blocker::Lease { paths } => format!(
+                        "lease held: [{}]",
+                        paths
                             .iter()
                             .map(RepoPath::as_str)
                             .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("lease held: [{paths}]")
-                    }
+                            .join(", ")
+                    ),
                     Blocker::Dependency { task } => format!("dependency on task #{task}"),
                     Blocker::Environment { what } => {
-                        format!(
-                            "environment missing: {}",
-                            crate::text_util::one_line(what.as_str(), 200)
-                        )
+                        format!("environment missing: {}", one_line(what.as_str(), 200))
                     }
                 })
                 .collect::<Vec<_>>()
@@ -6826,22 +6815,17 @@ fn describe_handoff_outcome(outcome: &spawn_core::coord::Outcome) -> String {
             format!("blocked ({detail})")
         }
         Outcome::Failed { failure } => match failure {
-            Failure::Infeasible { why } => format!(
-                "failed infeasible: {}",
-                crate::text_util::one_line(why.as_str(), 200)
-            ),
+            Failure::Infeasible { why } => {
+                format!("failed infeasible: {}", one_line(why.as_str(), 200))
+            }
             Failure::Budget {} => "failed: budget exhausted".to_string(),
-            Failure::Engine { error } => format!(
-                "failed engine: {}",
-                crate::text_util::one_line(error.as_str(), 200)
-            ),
+            Failure::Engine { error } => {
+                format!("failed engine: {}", one_line(error.as_str(), 200))
+            }
         },
     }
 }
 
-/// A contracted task whose sealed handoff did not honestly reach `Done {}` can
-/// never be gated or landed. Returns the rejection reason to record *before* any
-/// gate sandbox is spawned; `None` when there is no sealed non-done outcome.
 fn non_done_handoff_refusal(store: &PostgresStore, task_id: i64) -> Result<Option<String>, String> {
     let Some(ctx) = store.task_signing_context(task_id).se()? else {
         return Ok(None);
@@ -6851,16 +6835,13 @@ fn non_done_handoff_refusal(store: &PostgresStore, task_id: i64) -> Result<Optio
     }
     let outcome = describe_handoff_outcome(&ctx.handoff.outcome);
     Ok(Some(format!(
-        "the sealed handoff for task #{task_id} ends as {outcome}; only a handoff whose \
-         outcome is done can be gated and landed, so no gate ran and the task is rejected for \
-         rework"
+        "the sealed handoff for task #{task_id} ends as {outcome}; only outcome=done can be gated and landed"
     )))
 }
 
 fn contract_gap_conflict(gate: &str, script: &str) -> Value {
     let note = format!(
-        "gate {gate} lacks {script}, which this task's contract accepts on: no gate run \
-         can accept it until the objective's check is repaired"
+        "gate {gate} lacks {script}, which this task's contract accepts on: no gate run can accept it until the objective's check is repaired"
     );
     json!({"note": note, "reason": note, "gate_missing": script})
 }

@@ -3008,22 +3008,12 @@ begin
          where id = v_id;
     end if;
     perform spawn_control_apply(p_record, v_at, v_id);
-    -- Live write path only: fence an agent job still leased/result-pending for a
-    -- task that just became terminal. `spawn_control_refold` replays
-    -- `spawn_control_apply` directly and never reaches here, so rebuilding the
-    -- projection cannot mutate node lease state. The row's epoch bump makes the
-    -- node's next heartbeat report the job `fenced: not_held` and kill the worker.
-    if p_record ->> 'type' in ('task.aborted', 'task.over_budget', 'task.cancelled')
-       and p_record ->> 'id' ~ '^[0-9]+$' then
-        update spawn_remote_jobs j
-           set state = 'cancelled', finished_at_ms = v_at, lease_epoch = j.lease_epoch + 1,
-               node_id = null, boot_id = null, lease_expires_ms = null,
-               grace_until_ms = null, grant_seq = null,
-               result = coalesce(j.result, '{}'::jsonb)
-                        || jsonb_build_object('cancelled_reason', 'task_terminal')
-         where j.task_id = (p_record ->> 'id')::bigint
-           and j.kind = 'agent'
-           and j.state in ('queued', 'leased', 'result_pending')
+    -- Live write path only (never refold): fence leased/queued remote jobs of a terminal task.
+    if p_record ->> 'type' in ('task.aborted', 'task.over_budget', 'task.cancelled') and p_record ->> 'id' ~ '^[0-9]+$' then
+        update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_at, lease_epoch = j.lease_epoch + 1,
+               node_id = null, boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
+               result = coalesce(j.result, '{}'::jsonb) || jsonb_build_object('cancelled_reason', 'task_terminal')
+         where j.task_id = (p_record ->> 'id')::bigint and j.kind = 'agent' and j.state in ('queued', 'leased', 'result_pending')
            and not exists (select 1 from spawn_remote_return_locks l where l.task_id = j.task_id);
     end if;
     return v_id;
@@ -9346,41 +9336,25 @@ begin
                order by c.job_id), '[]'::jsonb) into v_some from cancelled c;
     v_cancelled := jsonb_array_length(v_some);
     v_facts := v_facts || v_some;
-    -- A terminal task/mission must not keep an agent job leased or result-pending
-    -- even while its node renews the lease every beat (an unexpiring lease is never
-    -- caught by the TTL fence above). Cancel it, bump the epoch so the next heartbeat
-    -- reports it `fenced: not_held`, and emit a lease_fenced fact. A return whose
-    -- publication is in flight (spawn_remote_return_locks) is never fenced here.
+    -- Fence leased/result_pending agent jobs whose task or mission is terminal (respecting return locks).
     with terminal as (
-        update spawn_remote_jobs j
-           set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
-               node_id = null, boot_id = null, lease_expires_ms = null,
-               grace_until_ms = null, grant_seq = null,
-               result = coalesce(j.result, '{}'::jsonb)
-                        || jsonb_build_object('cancelled_reason', term.cancel_reason)
-          from (
-                select j2.job_id,
-                       case when t.state in ('landed','accepted','reported','landing','cancelled',
-                                             'failed','rejected')
-                            then 'task_terminal' else 'mission_terminal' end as cancel_reason
-                  from spawn_remote_jobs j2
-                  left join mission_tasks t on t.id = j2.task_id
+        update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
+               node_id = null, boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
+               result = coalesce(j.result, '{}'::jsonb) || jsonb_build_object('cancelled_reason', term.cancel_reason)
+          from (select j2.job_id, case when t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
+                                       then 'task_terminal' else 'mission_terminal' end as cancel_reason
+                  from spawn_remote_jobs j2 left join mission_tasks t on t.id = j2.task_id
                   left join mission_missions m on m.id = coalesce(j2.mission_id, t.mission_id)
                  where j2.kind = 'agent' and j2.state in ('leased', 'result_pending')
-                   and ( t.state in ('landed','accepted','reported','landing','cancelled',
-                                     'failed','rejected')
-                      or m.state in ('done','dropped','cancelled','aborted') )
-                   and not exists (select 1 from spawn_remote_return_locks l
-                                    where l.task_id = j2.task_id)
-               ) term
-         where j.job_id = term.job_id
-        returning j.job_id, j.lease_epoch, j.result)
+                   and (t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
+                        or m.state in ('done','dropped','cancelled','aborted'))
+                   and not exists (select 1 from spawn_remote_return_locks l where l.task_id = j2.task_id)) term
+         where j.job_id = term.job_id returning j.job_id, j.lease_epoch, j.result)
     select coalesce(jsonb_agg(jsonb_build_object('name', 'control-plane', 'type', 'remote_job.lease_fenced',
-               'fields', jsonb_build_object('job_id', t.job_id, 'lease_epoch', t.lease_epoch,
-                                            'next', 'cancelled',
+               'fields', jsonb_build_object('job_id', t.job_id, 'lease_epoch', t.lease_epoch, 'next', 'cancelled',
                                             'reason', t.result ->> 'cancelled_reason', 'kind', 'agent'),
-               'key', 'remote_job:' || t.job_id || ':' || t.lease_epoch || ':fenced')
-               order by t.job_id), '[]'::jsonb) into v_term_facts from terminal t;
+               'key', 'remote_job:' || t.job_id || ':' || t.lease_epoch || ':fenced') order by t.job_id), '[]'::jsonb)
+      into v_term_facts from terminal t;
     v_cancelled := v_cancelled + jsonb_array_length(v_term_facts);
     v_facts := v_facts || v_term_facts;
     with lost as (

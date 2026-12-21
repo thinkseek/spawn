@@ -452,11 +452,9 @@ fn verify_contracted_landing(
         Some(candidate),
         &trust,
     )
-    .map_err(|error| match error {
-        crate::coord_cli::TaskChainVerifyError::Cryptographic(message) => {
-            LandError::Cryptographic(message)
-        }
-        crate::coord_cli::TaskChainVerifyError::Transient(message) => LandError::Transient(message),
+    .map_err(|e| match e {
+        crate::coord_cli::TaskChainVerifyError::Cryptographic(m) => LandError::Cryptographic(m),
+        crate::coord_cli::TaskChainVerifyError::Transient(m) => LandError::Transient(m),
     })?;
     crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)?;
     Ok(())
@@ -502,36 +500,26 @@ pub(super) enum Landing {
     PendingUpstreamPr { url: String },
 }
 
-/// The closed error taxonomy for a landing attempt.
-///
-/// `Cryptographic` is a permanent chain/trust refusal (e.g. `LinkNotDone`): retrying
-/// it every pass can never succeed, so the caller rejects the task out of `landing`
-/// instead of starving the queue. `Transient` is every other failure (database, git,
-/// configuration, I/O) and keeps the existing bounded retry.
+/// Permanent chain refusal (reject out of `landing`) vs transient retryable failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LandError {
     Cryptographic(String),
     Transient(String),
 }
-
 impl std::fmt::Display for LandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            LandError::Cryptographic(message) | LandError::Transient(message) => message,
-        };
-        f.write_str(message)
+        let (LandError::Cryptographic(m) | LandError::Transient(m)) = self;
+        f.write_str(m)
     }
 }
-
 impl From<String> for LandError {
-    fn from(message: String) -> Self {
-        LandError::Transient(message)
+    fn from(m: String) -> Self {
+        Self::Transient(m)
     }
 }
-
 impl From<crate::sources::MainUnread> for LandError {
-    fn from(error: crate::sources::MainUnread) -> Self {
-        LandError::Transient(String::from(error))
+    fn from(e: crate::sources::MainUnread) -> Self {
+        Self::Transient(String::from(e))
     }
 }
 
