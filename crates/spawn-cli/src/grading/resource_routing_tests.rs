@@ -44,6 +44,7 @@ fn test_node(name: &str, engine: &str, models: &Value) -> NodeV1 {
         upgrade: None,
         guardian: None,
         gate_toolchain: None,
+        local_quotas: Vec::new(),
     }
 }
 
