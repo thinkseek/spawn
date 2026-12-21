@@ -63,6 +63,65 @@ pub const MAX_GATE_TOOLCHAIN_ATTEMPTS: u64 = 10_000;
 pub const MAX_GATE_TOOLCHAIN_URL_LEN: usize = 512;
 /// Maximum byte size for a gate toolchain bundle (4 GiB).
 pub const MAX_GATE_TOOLCHAIN_SIZE: u64 = 4 << 30;
+/// Maximum per-profile local quota entries carried in one beat.
+pub const MAX_LOCAL_QUOTAS: usize = 8;
+
+/// Zero-secret remaining quota telemetry for one locally signed-in CLI profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalQuotaBeat {
+    /// CLI engine name (`"agy"` or `"codex"`).
+    pub engine: String,
+    /// Local profile token (`"default"` or execution profile slug).
+    pub profile: String,
+    /// Model family (`"gemini"`, `"claude_gpt"`, or `"codex"`).
+    pub family: String,
+    /// Effective minimum remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<u8>,
+    /// Five-hour window remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_pct: Option<u8>,
+    /// Weekly window remaining percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_pct: Option<u8>,
+    /// True when the CLI explicitly reports this bucket as disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Earliest known quota reset timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    /// Unix epoch milliseconds when the local probe ran.
+    pub probed_at_ms: i64,
+}
+
+impl LocalQuotaBeat {
+    /// Validate closed vocabularies and numeric bounds on a local quota entry.
+    pub fn validate(&self) -> Result<(), Error> {
+        crate::ensure_body(
+            matches!(self.engine.as_str(), "agy" | "codex"),
+            "local_quotas.engine",
+        )?;
+        let prof_ok = !self.profile.is_empty()
+            && self.profile.len() <= 64
+            && self
+                .profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        crate::ensure_body(prof_ok, "local_quotas.profile")?;
+        crate::ensure_body(
+            matches!(self.family.as_str(), "gemini" | "claude_gpt" | "codex"),
+            "local_quotas.family",
+        )?;
+        for pct in [self.remaining_pct, self.five_hour_pct, self.weekly_pct] {
+            crate::ensure_body(pct.is_none_or(|p| p <= 100), "local_quotas.pct")?;
+        }
+        crate::ensure_body(
+            self.reset_at_ms.is_none_or(|ms| ms >= 0),
+            "local_quotas.reset_at_ms",
+        )?;
+        crate::ensure_body(self.probed_at_ms > 0, "local_quotas.probed_at_ms")
+    }
+}
 
 /// Gate toolchain lifecycle state reported by a node in a beat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,6 +737,9 @@ pub struct Beat {
     /// Optional gate toolchain status block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_toolchain: Option<GateToolchainBeat>,
+    /// Optional zero-secret local subscription quota readings (`<= MAX_LOCAL_QUOTAS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_quotas: Vec<LocalQuotaBeat>,
 }
 
 impl Beat {
@@ -730,6 +792,10 @@ impl Beat {
         }
         if let Some(gate_toolchain) = &self.gate_toolchain {
             gate_toolchain.validate()?;
+        }
+        crate::ensure_body(self.local_quotas.len() <= MAX_LOCAL_QUOTAS, "local_quotas")?;
+        for q in &self.local_quotas {
+            q.validate()?;
         }
         self.validate_hardware()
     }

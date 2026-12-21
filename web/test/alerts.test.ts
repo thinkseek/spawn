@@ -65,10 +65,27 @@ test("subscriptions masking, normalization and formatting", () => {
         max_nodes: 16,
       },
     ],
+    local_quotas: [
+      {
+        node: "n252",
+        engine: "agy",
+        profile: "t3-ac0a3dfd",
+        family: "gemini",
+        remaining_pct: 84,
+        five_hour_pct: 91,
+        weekly_pct: 84,
+        disabled: false,
+        available: true,
+        reset_at_ms: 1798327001000,
+        probed_at_ms: 1797868800000,
+      },
+    ],
   });
   assert.deepEqual(norm.pools[0]?.active_nodes, ["n252"]);
   assert.deepEqual(norm.pools[0]?.authorized_nodes, ["n199", "n252"]);
   assert.equal(norm.pools[0]?.max_concurrency, 32);
+  assert.equal(norm.local_quotas.length, 1);
+  assert.equal(norm.local_quotas[0]?.remaining_pct, 84);
   const traffic = SUB.normalizeSubscriptionTraffic({
     window: "24h",
     total: { usd: 1.25, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 },

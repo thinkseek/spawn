@@ -112,6 +112,25 @@ const poolOf = (raw: unknown) => {
 };
 export type QuotaPool = NonNullable<ReturnType<typeof poolOf>>;
 
+const readLocalQuota = wObj({
+  node: "s",
+  engine: "s",
+  profile: "s",
+  family: "s",
+  remaining_pct: "n?",
+  five_hour_pct: "n?",
+  weekly_pct: "n?",
+  disabled: "b",
+  available: "b",
+  reset_at_ms: "n?",
+  probed_at_ms: "n",
+});
+const localQuotaOf = (raw: unknown) =>
+  isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null
+    ? readLocalQuota(raw)
+    : null;
+export type LocalQuota = NonNullable<ReturnType<typeof localQuotaOf>>;
+
 const readPreset = wObj({
   preset_id: "s",
   engine_label: "s",
@@ -142,6 +161,7 @@ export function normalizeSubscriptions(raw: unknown) {
   }
   const accounts = readMapped(raw.accounts, accountOf);
   const pools = readMapped(raw.pools, poolOf);
+  const local_quotas = readMapped(raw.local_quotas, localQuotaOf);
   const presets = readMapped(raw.presets, presetOf);
   const keep = keepOf(raw.keep);
   const c = readObject(raw.counts);
@@ -151,6 +171,7 @@ export function normalizeSubscriptions(raw: unknown) {
     keep,
     accounts,
     pools,
+    local_quotas,
     presets,
     counts: {
       accounts: nonNegInt(c.accounts, accounts.length),
