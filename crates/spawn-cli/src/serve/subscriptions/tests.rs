@@ -236,7 +236,9 @@ fn sample_fleet_digest(now: i64) -> KeepFleetDigest {
                 kind: "agy_cli".into(),
                 route: Some("agy".into()),
                 disabled: false,
-                tags: vec!["node:n252".into(), "node:orb".into()],
+                max_concurrency: 32,
+                max_nodes: 16,
+                tags: vec!["node:n252".into(), "node:n199".into(), "node:orb".into()],
                 cooldown_until: None,
                 active: 1,
                 nodes: vec!["n252".into()],
@@ -246,6 +248,8 @@ fn sample_fleet_digest(now: i64) -> KeepFleetDigest {
                 kind: "claude_proxy".into(),
                 route: Some("claude".into()),
                 disabled: true,
+                max_concurrency: 16,
+                max_nodes: 0,
                 tags: vec!["provider:anthropic".into(), "node:n252".into()],
                 cooldown_until: None,
                 active: 0,
@@ -256,6 +260,8 @@ fn sample_fleet_digest(now: i64) -> KeepFleetDigest {
                 kind: "static_secret".into(),
                 route: None,
                 disabled: false,
+                max_concurrency: 0,
+                max_nodes: 0,
                 tags: vec!["node:orb".into()],
                 cooldown_until: None,
                 active: 0,
@@ -319,13 +325,22 @@ fn fleet_keep_digest_and_node_local_pools_project_without_secrets_or_standby() {
         (&agy["available"], &agy["leases_in_use"]),
         (&json!(true), &json!(1))
     );
-    assert_eq!(agy["nodes"], json!(["n252"]));
+    assert_eq!(agy["active_nodes"], json!(["n252"]));
+    assert_eq!(agy["authorized_nodes"], json!(["n199", "n252"]));
+    assert_eq!(agy["nodes"], json!(["n199", "n252"]));
+    assert_eq!(agy["max_concurrency"], json!(32));
+    assert_eq!(agy["max_nodes"], json!(16));
+    assert_eq!(agy["kind"], json!("agy_cli"));
     let claude = pools
         .iter()
         .find(|p| p["id"] == "anthropic:keep:claude-astergate")
         .expect("claude pool");
     assert_eq!(claude["available"], false);
     assert_eq!(claude["unavailable_reason"], "disabled in Keep");
+    assert_eq!(claude["active_nodes"], json!([]));
+    assert_eq!(claude["authorized_nodes"], json!(["n252"]));
+    assert_eq!(claude["max_concurrency"], json!(16));
+    assert_eq!(claude["max_nodes"], json!(null));
     let ark = pools
         .iter()
         .find(|p| p["id"] == "ark:node:n199:ark/kimi-k3.1-pro")

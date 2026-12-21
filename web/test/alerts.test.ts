@@ -38,10 +38,48 @@ test("outbox constants and queue key helpers", () => {
 
 test("subscriptions masking, normalization and formatting", () => {
   assert.equal(SUB.SUBSCRIPTIONS_URL, "/api/subscriptions");
+  assert.equal(SUB.SUBSCRIPTION_TRAFFIC_URL, "/api/cost?window=24h");
   assert.equal(SUB.maskAccount("abcdef123456"), "ab***6");
   assert.equal(SUB.maskAccount(null), null);
   assert.throws(() => SUB.normalizeSubscriptions(null));
-  assert.ok(SUB.availabilityText({ kind: "available" } as never, "en").length > 0);
+  const norm = SUB.normalizeSubscriptions({
+    generated_at_ms: 1000,
+    keep: { available: true, stale: false, leases: [] },
+    accounts: [],
+    presets: [],
+    pools: [
+      {
+        id: "google:keep:agy-neon-1",
+        provider: "google",
+        kind: "agy_cli",
+        source: "keep",
+        available: true,
+        availability: "available",
+        active_nodes: ["n252"],
+        authorized_nodes: ["n199", "n252"],
+        nodes: ["n199", "n252"],
+        accounts: ["agy-neon-1"],
+        billing_kinds: ["oauth_subscription"],
+        leases_in_use: 1,
+        max_concurrency: 32,
+        max_nodes: 16,
+      },
+    ],
+  });
+  assert.deepEqual(norm.pools[0]?.active_nodes, ["n252"]);
+  assert.deepEqual(norm.pools[0]?.authorized_nodes, ["n199", "n252"]);
+  assert.equal(norm.pools[0]?.max_concurrency, 32);
+  const traffic = SUB.normalizeSubscriptionTraffic({
+    window: "24h",
+    total: { usd: 1.25, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 },
+    models: [{ model: "gemini-pro", usd: 0.5, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 }],
+    sessions: { total: { usd: 0, tokens: { input: 300, output: 200, cache_read: 0, cache_write: 0 }, unpriced_tokens: 0 } },
+  });
+  assert.equal(traffic.total_tokens, 3500);
+  assert.equal(traffic.sessions_tokens, 500);
+  assert.equal(traffic.models[0]?.model, "gemini-pro");
+  assert.equal(SUB.formatTokenVolume(1_500_000), "1.50M");
+  assert.ok(SUB.availabilityText("available", null, "en").length > 0);
   assert.ok(SUB.poolsSummary([], "en").length >= 0);
   assert.equal(SUB.formatMicroUsd(1_000_000), "$1.00");
   assert.equal(SUB.formatMicroUsd(null), "—");

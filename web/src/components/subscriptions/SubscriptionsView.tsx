@@ -1,13 +1,18 @@
-import { ArrowRight, KeyRound, Layers, Lock, Server, Wallet } from "lucide-react";
+import { Activity, ArrowRight, KeyRound, Layers, Lock, Network, Server, Wallet } from "lucide-react";
 
 import {
   availabilityText,
   availabilityTone,
   fetchSubscriptions,
-  peekSubscriptions,
+  fetchSubscriptionTraffic,
   formatMicroUsd,
+  formatTokenVolume,
+  peekSubscriptions,
+  peekSubscriptionTraffic,
   poolsSummary,
+  type QuotaPool,
   type Subscriptions,
+  type SubscriptionTraffic,
 } from "../../subscriptions";
 import { useStorePoll } from "../../storePoll";
 import {
@@ -20,12 +25,171 @@ export const warmSubscriptions = async (): Promise<void> => {
   await fetchSubscriptions(new AbortController().signal);
 };
 
+function poolShortLabel(pool: QuotaPool): string {
+  if (pool.accounts.length === 1 && pool.accounts[0]) return pool.accounts[0];
+  const parts = pool.id.split(":");
+  return parts[parts.length - 1] || pool.id;
+}
+
+function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
+  const { t } = useLocale();
+  const pools = p.pools;
+  if (pools.length === 0) return null;
+
+  const sources: Array<{ id: string; label: string }> = [];
+  if (pools.some((x) => x.source.includes("keep"))) sources.push({ id: "keep", label: "Keep Vault" });
+  if (pools.some((x) => x.source === "node")) sources.push({ id: "node", label: t("节点本机", "Node local") });
+  if (pools.some((x) => x.source.includes("budget"))) sources.push({ id: "budget", label: t("预算账本", "Budget") });
+
+  const machineSet = new Set<string>();
+  const activeMachineCounts = new Map<string, number>();
+  for (const pool of pools) {
+    for (const n of pool.authorized_nodes) machineSet.add(n);
+    for (const n of pool.active_nodes) {
+      machineSet.add(n);
+      activeMachineCounts.set(n, (activeMachineCounts.get(n) ?? 0) + Math.max(1, pool.leases_in_use));
+    }
+  }
+  const machines = Array.from(machineSet).sort();
+
+  const rowH = 42;
+  const rows = Math.max(sources.length, pools.length, machines.length, 1);
+  const height = Math.max(120, rows * rowH + 28);
+  const width = 860;
+  const colX = { src: 16, pool: 270, node: 660 };
+  const colW = { src: 148, pool: 260, node: 184 };
+  const boxH = 30;
+  const centerY = (idx: number, total: number) => {
+    const span = total * rowH;
+    const top = (height - span) / 2;
+    return top + idx * rowH + rowH / 2;
+  };
+  const srcY = new Map(sources.map((s, i) => [s.id, centerY(i, sources.length)]));
+  const poolY = new Map(pools.map((pool, i) => [pool.id, centerY(i, pools.length)]));
+  const nodeY = new Map(machines.map((m, i) => [m, centerY(i, machines.length)]));
+
+  const curve = (x1: number, y1: number, x2: number, y2: number) => {
+    const mx = (x1 + x2) / 2;
+    return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+  };
+
+  return (
+    <div className="overflow-x-auto px-4 py-3">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="h-auto w-full min-w-[640px]"
+        role="img"
+        aria-label={t("Keep 凭据与集群节点拓扑图", "Keep credential and fleet topology")}
+      >
+        {pools.map((pool) => {
+          const py = poolY.get(pool.id) ?? 0;
+          const srcId = pool.source.includes("keep") ? "keep" : pool.source === "node" ? "node" : "budget";
+          const sy = srcY.get(srcId);
+          return sy !== undefined ? (
+            <path
+              key={`s-${pool.id}`}
+              d={curve(colX.src + colW.src, sy, colX.pool, py)}
+              fill="none"
+              className="stroke-surface-border"
+              strokeWidth={1.5}
+            />
+          ) : null;
+        })}
+        {pools.flatMap((pool) => {
+          const py = poolY.get(pool.id) ?? 0;
+          const activeSet = new Set(pool.active_nodes);
+          const allTargets = Array.from(new Set([...pool.authorized_nodes, ...pool.active_nodes]));
+          return allTargets.map((m) => {
+            const my = nodeY.get(m);
+            if (my === undefined) return null;
+            const isActive = activeSet.has(m);
+            return (
+              <path
+                key={`e-${pool.id}-${m}`}
+                d={curve(colX.pool + colW.pool, py, colX.node, my)}
+                fill="none"
+                className={isActive ? "stroke-success" : "stroke-surface-border"}
+                strokeWidth={isActive ? 2.2 : 1.2}
+                strokeDasharray={isActive ? undefined : "4 4"}
+                opacity={isActive ? 0.95 : 0.7}
+              />
+            );
+          });
+        })}
+        {sources.map((s) => {
+          const y = (srcY.get(s.id) ?? 0) - boxH / 2;
+          return (
+            <g key={s.id} transform={`translate(${colX.src}, ${y})`}>
+              <rect width={colW.src} height={boxH} rx={6} className="fill-inset stroke-surface-border" />
+              <text x={12} y={19} className="fill-foreground text-[12px] font-medium">
+                {s.label}
+              </text>
+            </g>
+          );
+        })}
+        {pools.map((pool) => {
+          const y = (poolY.get(pool.id) ?? 0) - boxH / 2;
+          const label = poolShortLabel(pool);
+          const cap =
+            pool.max_concurrency !== null
+              ? `${pool.leases_in_use}/${pool.max_concurrency}`
+              : String(pool.leases_in_use);
+          return (
+            <g key={pool.id} transform={`translate(${colX.pool}, ${y})`}>
+              <rect width={colW.pool} height={boxH} rx={6} className="fill-surface stroke-surface-border" />
+              <circle cx={14} cy={15} r={4} className={pool.available ? "fill-success" : "fill-warning"} />
+              <text x={26} y={19} className="fill-foreground font-mono text-[11.5px]">
+                {label.length > 22 ? `${label.slice(0, 21)}…` : label}
+              </text>
+              <text x={colW.pool - 10} y={19} textAnchor="end" className="fill-muted-foreground font-mono text-[10.5px]">
+                {cap}
+              </text>
+            </g>
+          );
+        })}
+        {machines.map((m) => {
+          const y = (nodeY.get(m) ?? 0) - boxH / 2;
+          const active = activeMachineCounts.get(m) ?? 0;
+          return (
+            <g key={m} transform={`translate(${colX.node}, ${y})`}>
+              <rect
+                width={colW.node}
+                height={boxH}
+                rx={6}
+                className={active > 0 ? "fill-surface stroke-success" : "fill-inset stroke-surface-border"}
+              />
+              <text x={12} y={19} className="fill-foreground font-mono text-[11.5px] font-medium">
+                {m}
+              </text>
+              <text
+                x={colW.node - 10}
+                y={19}
+                textAnchor="end"
+                className={active > 0 ? "fill-success text-[10.5px] font-medium" : "fill-faint-foreground text-[10.5px]"}
+              >
+                {active > 0 ? t(`在用 ${active}`, `active ${active}`) : t("待命", "standby")}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
 export function SubscriptionsView() {
   const { locale, t } = useLocale();
   const poll = useStorePoll<Subscriptions>("subscriptions", fetchSubscriptions, 15_000, {
     initial: peekSubscriptions,
   });
+  const trafficPoll = useStorePoll<SubscriptionTraffic>(
+    "subscription-traffic-24h",
+    fetchSubscriptionTraffic,
+    30_000,
+    { initial: peekSubscriptionTraffic },
+  );
   const data = poll.data;
+  const traffic = trafficPoll.data;
   const keep = data?.keep ?? null;
 
   return (
@@ -161,6 +325,95 @@ export function SubscriptionsView() {
 
             <Card>
               <CardHeader
+                icon={<Network size={14} />}
+                title={t("Keep 账号与机器拓扑", "Keep accounts & node topology")}
+                meta={
+                  <span className="text-micro text-muted-foreground">
+                    {t("绿实线 = 正在使用租约 · 虚线 = 已授权待命", "Solid green = active lease · Dashed = authorized standby")}
+                  </span>
+                }
+              />
+              {data.pools.length === 0 ? (
+                <p className="px-4 py-3 text-caption text-faint-foreground">
+                  {t("暂无可绘制的凭据池拓扑。", "No credential pools to visualize yet.")}
+                </p>
+              ) : (
+                <KeepTopologyGraph pools={data.pools} />
+              )}
+            </Card>
+
+            <Card>
+              <CardHeader
+                icon={<Activity size={14} />}
+                title={t("24h Token 流量概览", "24h token traffic")}
+                meta={
+                  <a
+                    href="#/cost"
+                    className={cx(
+                      "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {t("完整费用与流量账本", "Full cost & traffic ledger")}
+                    <ArrowRight size={11} aria-hidden="true" />
+                  </a>
+                }
+              />
+              {traffic === null ? (
+                <p className="px-4 py-3 text-caption text-faint-foreground">
+                  {t("正在汇总最近 24 小时 Token 流量…", "Aggregating 24h token traffic…")}
+                </p>
+              ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 ? (
+                <p className="px-4 py-3 text-caption text-faint-foreground">
+                  {t("最近 24 小时暂无已记录的模型 Token 流量。", "No model token traffic recorded in the last 24h.")}
+                </p>
+              ) : (
+                <div className="space-y-3 px-4 py-3">
+                  <dl className="grid grid-cols-2 gap-3 text-caption sm:grid-cols-4">
+                    <Field label={t("24h 总 Token", "24h total tokens")} value={formatTokenVolume(traffic.total_tokens)} />
+                    <Field
+                      label={t("输入 / 输出", "Input / Output")}
+                      value={`${formatTokenVolume(traffic.input_tokens)} / ${formatTokenVolume(traffic.output_tokens)}`}
+                    />
+                    <Field label={t("缓存读写", "Cache tokens")} value={formatTokenVolume(traffic.cache_tokens)} />
+                    <Field
+                      label={t("本地会话流量", "Local sessions")}
+                      value={formatTokenVolume(traffic.sessions_tokens)}
+                    />
+                  </dl>
+                  {traffic.models.length > 0 && (
+                    <ul className="space-y-2">
+                      {traffic.models.map((row) => {
+                        const maxTok = traffic.models[0]?.total_tokens || 1;
+                        const pct = Math.max(4, Math.round((row.total_tokens / maxTok) * 100));
+                        return (
+                          <li key={row.model} className="space-y-1">
+                            <div className="flex items-baseline justify-between gap-2 text-micro">
+                              <span className="truncate font-mono text-foreground">{row.model}</span>
+                              <span className="tnum shrink-0 text-muted-foreground">
+                                {formatTokenVolume(row.total_tokens)}
+                                {" · "}
+                                {t("入 ", "in ")}
+                                {formatTokenVolume(row.input)}
+                                {" / "}
+                                {t("出 ", "out ")}
+                                {formatTokenVolume(row.output)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
+                              <div className="h-full rounded-full bg-info" style={{ width: `${pct}%` }} />
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </Card>
+
+            <Card>
+              <CardHeader
                 icon={<KeyRound size={14} />}
                 title={t("共享额度池", "Shared quota pools")}
                 meta={
@@ -206,14 +459,41 @@ export function SubscriptionsView() {
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
                         <span>{pool.provider}</span>
                         <span>·</span>
-                        <span>{pool.source}</span>
-                        {pool.leases_in_use > 0 && (
-                          <span className="tnum">
-                            · {t(`${pool.leases_in_use} 个在途租约`, `${pool.leases_in_use} active leases`)}
+                        <span>{pool.kind ?? pool.source}</span>
+                        <span className="tnum">
+                          · {t("在途 ", "leases ")}
+                          {pool.leases_in_use}
+                          {pool.max_concurrency !== null ? `/${pool.max_concurrency}` : ""}
+                        </span>
+                        {pool.cooldown_until_ms !== null && (
+                          <span className="text-warning">
+                            · {t("恢复 ", "resets ")}
+                            <Ago ms={pool.cooldown_until_ms} />
                           </span>
                         )}
-                        {pool.nodes.length > 0 && <span>· {pool.nodes.join(", ")}</span>}
                       </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-micro">
+                        <span className="text-faint-foreground">{t("在用:", "Active:")}</span>
+                        {pool.active_nodes.length > 0 ? (
+                          pool.active_nodes.map((n) => (
+                            <span key={`a-${n}`} className="rounded bg-success/15 px-1.5 py-0.5 font-mono text-success">
+                              {n}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-faint-foreground">{t("无", "none")}</span>
+                        )}
+                      </div>
+                      {pool.authorized_nodes.length > 0 && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-micro">
+                          <span className="text-faint-foreground">{t("授权:", "Allowed:")}</span>
+                          {pool.authorized_nodes.map((n) => (
+                            <span key={`z-${n}`} className={TAG_CLS}>
+                              {n}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {pool.accounts.length > 0 && (
                         <div className="mt-1 truncate font-mono text-micro text-muted-foreground">
                           {t("账号 ", "accounts ")}
