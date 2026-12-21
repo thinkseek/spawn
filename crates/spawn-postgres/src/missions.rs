@@ -406,8 +406,10 @@ select jsonb_build_object(
                                                   where j.job_id = rj.job)) as record
         from spawn_events e
        cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-       cross join lateral (select case when x.r ->> 'remote_job' is not null
-                                       then spawn_task_remote_job(o.id) end as job) rj
+       -- Resolve the task's current agent job even when the chosen terminal record
+       -- (task.cancelled / task.aborted / task.landed) does not itself name it, so the
+       -- stall detector can tell a remote lease being fenced from a local retire command.
+       cross join lateral (select spawn_task_remote_job(o.id) as job) rj
        where e.session_id = 'session_control' and e.event_name = 'control.recorded'
          and e.kind -> 'detail' -> 'record' ->> 'id' = o.id::text
          and case o.state

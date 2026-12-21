@@ -44,7 +44,7 @@ pub(crate) use remote::{is_result_name, publish_context_pack};
 pub(crate) const REMOTE_SPOOL_LOCK: &str = remote::SPOOL_LOCK;
 
 use landing::{
-    LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, cut, land, landing_candidate,
+    LANDING_IDENTITY, LandError, Landing, Reading, TITLE_CHARS, cut, land, landing_candidate,
     landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
     solved_on_base, stale_on_main_move, unlandable,
 };
@@ -3695,7 +3695,24 @@ impl Integrator {
                         }
                     }
                 }
-                Err(e) => return Err(e),
+                Err(LandError::Transient(e)) => return Err(e),
+                Err(LandError::Cryptographic(reason)) => {
+                    eprintln!(
+                        "integrate: mission {}: task {} permanent verify_chain refusal: {reason}; rejecting out of landing",
+                        mission.id, task.id
+                    );
+                    record_gated(
+                        store,
+                        &json!({
+                            "type": "task.gated", "id": task.id, "verdict": "rejected",
+                            "revision": task.revisions, "base": task.base, "candidate": task.candidate,
+                            "note": reason, "reason": reason, "log": "",
+                        }),
+                    )?;
+                    self.landing_error_cleared(task.id);
+                    self.wait_over(task.id);
+                    return Ok(SourceStep::Done(true));
+                }
             }
         }
         let judgeable = if let Some((other, task)) = landing_elsewhere(missions, mission) {
@@ -5363,20 +5380,18 @@ impl Judge {
         let scenarios = Path::new(&req.mission.gate);
         let repo = sources::open_workspace_store_readonly(req.mirror, &self.root, req.store)?;
         let sink = VerdictSink::new(self, req, &repo);
+        if let Some(reason) = non_done_handoff_refusal(req.store.as_ref(), req.task.id)? {
+            return sink.rejected(&reason, "");
+        }
         if let Err(e) = gate::validate_revision("base", req.main) {
             return sink.gated("aborted", aborted(&GateFailure::Parameter(e)));
         }
         if let Some(script) =
             crate::objectives::gaps::contract_gap(req.store, req.task.id, scenarios)?
         {
-            let note = format!(
-                "gate {} lacks {script}, which this task's contract accepts on: no gate run \
-                 can accept it until the objective's check is repaired",
-                req.mission.gate
-            );
             return sink.gated(
                 "conflict",
-                json!({"note": note, "reason": note, "gate_missing": script}),
+                contract_gap_conflict(&req.mission.gate, &script),
             );
         }
         let mirror_path = req.mirror.to_string_lossy().to_string();
@@ -5579,7 +5594,8 @@ impl Judge {
                     ..req.task.clone()
                 };
                 if let Landing::Landed =
-                    land(req.store, &self.root, req.mirror, req.source, &landing)?
+                    land(req.store, &self.root, req.mirror, req.source, &landing)
+                        .map_err(|error| error.to_string())?
                     && let Ok(mut landed) = self.landed.lock()
                 {
                     landed.push(warm::Want {
@@ -6769,6 +6785,67 @@ fn resolve_d6_ref(
     ))
 }
 
+fn describe_handoff_outcome(outcome: &spawn_core::coord::Outcome) -> String {
+    use crate::text_util::one_line;
+    use spawn_core::coord::{Blocker, Failure, Outcome, RepoPath};
+    match outcome {
+        Outcome::Done {} => "done".to_string(),
+        Outcome::Blocked { on } => {
+            let detail = on
+                .iter()
+                .map(|b| match b {
+                    Blocker::Decision { question } => {
+                        format!("decision: {}", one_line(question.as_str(), 200))
+                    }
+                    Blocker::Lease { paths } => format!(
+                        "lease held: [{}]",
+                        paths
+                            .iter()
+                            .map(RepoPath::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Blocker::Dependency { task } => format!("dependency on task #{task}"),
+                    Blocker::Environment { what } => {
+                        format!("environment missing: {}", one_line(what.as_str(), 200))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("blocked ({detail})")
+        }
+        Outcome::Failed { failure } => match failure {
+            Failure::Infeasible { why } => {
+                format!("failed infeasible: {}", one_line(why.as_str(), 200))
+            }
+            Failure::Budget {} => "failed: budget exhausted".to_string(),
+            Failure::Engine { error } => {
+                format!("failed engine: {}", one_line(error.as_str(), 200))
+            }
+        },
+    }
+}
+
+fn non_done_handoff_refusal(store: &PostgresStore, task_id: i64) -> Result<Option<String>, String> {
+    let Some(ctx) = store.task_signing_context(task_id).se()? else {
+        return Ok(None);
+    };
+    if matches!(ctx.handoff.outcome, spawn_core::coord::Outcome::Done {}) {
+        return Ok(None);
+    }
+    let outcome = describe_handoff_outcome(&ctx.handoff.outcome);
+    Ok(Some(format!(
+        "the sealed handoff for task #{task_id} ends as {outcome}; only outcome=done can be gated and landed"
+    )))
+}
+
+fn contract_gap_conflict(gate: &str, script: &str) -> Value {
+    let note = format!(
+        "gate {gate} lacks {script}, which this task's contract accepts on: no gate run can accept it until the objective's check is repaired"
+    );
+    json!({"note": note, "reason": note, "gate_missing": script})
+}
+
 fn sign_gate_attestation(
     store: &PostgresStore,
     d6_store: &spawn_host::CasMerkleStore,
@@ -6783,6 +6860,13 @@ fn sign_gate_attestation(
     };
 
     let task_id = ctx.held.contract.task;
+    if !matches!(ctx.handoff.outcome, spawn_core::coord::Outcome::Done {}) {
+        return Err(format!(
+            "cannot sign gate attestation for task #{task_id}: sealed handoff outcome is {} \
+             (only done can land)",
+            describe_handoff_outcome(&ctx.handoff.outcome)
+        ));
+    }
     if verifier.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
         return Err(format!(
             "self-verification refused: verifier {verifier:?} matches task {task_id} producer {:?}",

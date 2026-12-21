@@ -428,7 +428,7 @@ fn verify_contracted_landing(
     mirror: &Path,
     task_id: i64,
     candidate: &str,
-) -> Result<(), String> {
+) -> Result<(), LandError> {
     if store.task_contract_held(task_id).se()?.is_none() {
         return Ok(());
     }
@@ -445,14 +445,19 @@ fn verify_contracted_landing(
             crate::coord_store::cas::ContextCas::locate(None)?
         }
     };
-    let (bundle, receipt) = crate::coord_cli::verify_task_chain(
+    let (bundle, receipt) = crate::coord_cli::verify_task_chain_classified(
         store,
         Some(&cas_dir),
         task_id,
         Some(candidate),
         &trust,
-    )?;
-    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)
+    )
+    .map_err(|e| match e {
+        crate::coord_cli::TaskChainVerifyError::Cryptographic(m) => LandError::Cryptographic(m),
+        crate::coord_cli::TaskChainVerifyError::Transient(m) => LandError::Transient(m),
+    })?;
+    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)?;
+    Ok(())
 }
 
 fn d6_blocks(
@@ -495,6 +500,29 @@ pub(super) enum Landing {
     PendingUpstreamPr { url: String },
 }
 
+/// Permanent chain refusal (reject out of `landing`) vs transient retryable failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LandError {
+    Cryptographic(String),
+    Transient(String),
+}
+impl std::fmt::Display for LandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (LandError::Cryptographic(m) | LandError::Transient(m)) = self;
+        f.write_str(m)
+    }
+}
+impl From<String> for LandError {
+    fn from(m: String) -> Self {
+        Self::Transient(m)
+    }
+}
+impl From<crate::sources::MainUnread> for LandError {
+    fn from(e: crate::sources::MainUnread) -> Self {
+        Self::Transient(String::from(e))
+    }
+}
+
 pub(super) fn finish_landing(
     store: &Arc<PostgresStore>,
     root: &Path,
@@ -503,7 +531,7 @@ pub(super) fn finish_landing(
     task: &Task,
     (base, candidate): (&str, &str),
     (chain_verified, record_provenance): (bool, bool),
-) -> Result<Landing, String> {
+) -> Result<Landing, LandError> {
     if !chain_verified {
         verify_contracted_landing(store, root, mirror, task.id, candidate)?;
     }
@@ -535,7 +563,7 @@ pub(super) fn land(
     mirror: &Path,
     source: &str,
     task: &Task,
-) -> Result<Landing, String> {
+) -> Result<Landing, LandError> {
     let (Some(base), Some(candidate)) = (task.base.as_deref(), task.candidate.as_deref()) else {
         let mut stale = json!({
             "type": "task.gated", "id": task.id, "verdict": "stale", "revision": task.revisions,
@@ -544,7 +572,9 @@ pub(super) fn land(
         if task.base.is_some() && store.commit_map_size().se()? > 0 {
             stale["reason"] = json!(DROPPED_CANDIDATE);
         }
-        return record(store, &stale).map(|()| Landing::Stale);
+        return record(store, &stale)
+            .map(|()| Landing::Stale)
+            .map_err(LandError::from);
     };
     let Some(_lock) = store.landing_hold(task.id).se()? else {
         println!(
@@ -559,7 +589,8 @@ pub(super) fn land(
     materialize_before_ancestry(store, root, mirror, source, candidate)?;
     if let Some(reason) = foreign(mirror, source, base, candidate)? {
         println!("integrate: task {}: {reason}; judging again", task.id);
-        return judged_again(store, task, (base, candidate), Some(&reason));
+        return judged_again(store, task, (base, candidate), Some(&reason))
+            .map_err(LandError::from);
     }
     let policy = super::upstream::UpstreamPolicy::detect(source);
     if matches!(
@@ -569,7 +600,8 @@ pub(super) fn land(
     ) {
         if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);
-            return judged_again(store, task, (base, candidate), Some(&reason));
+            return judged_again(store, task, (base, candidate), Some(&reason))
+                .map_err(LandError::from);
         }
         verify_contracted_landing(store, root, mirror, task.id, candidate)?;
         return super::upstream::land_upstream(
@@ -577,14 +609,16 @@ pub(super) fn land(
             task,
             (base, candidate),
             &policy,
-        );
+        )
+        .map_err(LandError::from);
     }
     let mirror_path = mirror.to_string_lossy();
     let (branch, before) = source_head(source)?;
     let (pushed, chain_verified) = if before == base {
         if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);
-            return judged_again(store, task, (base, candidate), Some(&reason));
+            return judged_again(store, task, (base, candidate), Some(&reason))
+                .map_err(LandError::from);
         }
         verify_contracted_landing(store, root, mirror, task.id, candidate)?;
         let _hold = sources::hold_safe_mirror(mirror).se()?;
@@ -605,7 +639,7 @@ pub(super) fn land(
                 "integrate: task {}: {branch} moved to {now}; judging again",
                 task.id
             );
-            return judged_again(store, task, (base, candidate), None);
+            return judged_again(store, task, (base, candidate), None).map_err(LandError::from);
         }
         println!(
             "integrate: task {}: {candidate} is already under {branch} ({now})",
@@ -677,7 +711,7 @@ fn land_held(
     task: &Task,
     (base, candidate): (&str, &str),
     hold: i64,
-) -> Result<Landing, String> {
+) -> Result<Landing, LandError> {
     let (branch, now) = source_head(source)?;
     let _ = sources::refresh(mirror, source);
     if now != candidate {

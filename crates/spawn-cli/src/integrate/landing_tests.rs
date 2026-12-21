@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use spawn_core::coord::{
-    Acceptance, AttestationKind, AttestationStatement, BaseRef, Canonical, ContextRef,
+    Acceptance, AttestationKind, AttestationStatement, BaseRef, Blocker, Canonical, ContextRef,
     FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, NonEmpty, Outcome, RepoPath,
     ResultMerge, Sha256, TaskContract, Text, TrustPolicy, attestation_statement_bytes,
     merkle_changes_digest,
@@ -296,6 +296,7 @@ impl ContractedHarness {
         edited_file: &str,
         content: &str,
         tamper_sig: bool,
+        outcome: Outcome,
     ) -> (String, super::Task) {
         let cand_sha = self.push_candidate(agent, edited_file, content);
         let ws =
@@ -350,7 +351,7 @@ impl ContractedHarness {
             task: task_id,
             contract: contract_digest,
             commit: CommitId::new(&cand_sha).unwrap(),
-            outcome: Outcome::Done {},
+            outcome,
             summary: Text::new("sealed edit").unwrap(),
             facts: Vec::new(),
             artifacts: Vec::new(),
@@ -388,6 +389,7 @@ impl ContractedHarness {
         crate::coord_cli::with_test_trust_policy(&self.trust, || {
             super::land(&self.store, &self.root, &self.mirror, &self.source, task)
         })
+        .map_err(|e| e.to_string())
     }
 
     fn source_main(&self) -> String {
@@ -405,6 +407,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
         "rustfmt.toml",
         "edition = \"2024\"\n# sig\n",
         true,
+        Outcome::Done {},
     );
     let bad_err = h.land(&bad_sig).expect_err("tampered sig must refuse");
     assert!(
@@ -419,6 +422,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
         "outside.rs",
         "pub fn tampered() {}\n",
         false,
+        Outcome::Done {},
     );
     let oob_err = h.land(&oob).expect_err("out-of-lease must refuse");
     assert!(oob_err.contains("touched_outside_scope"), "{oob_err}");
@@ -434,6 +438,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
         "clippy.toml",
         "msrv = \"1.95\"\n# valid\n",
         false,
+        Outcome::Done {},
     );
     assert_eq!(
         h.land(&good_task).expect("verified landing"),
@@ -452,6 +457,7 @@ fn read_main_autosyncs_fast_forward_and_halts_on_diverged_main() {
         "clippy.toml",
         "msrv = \"1.95\"\n# seed\n",
         false,
+        Outcome::Done {},
     );
     assert_eq!(
         h.land(&seed_task).expect("seed landing sets baseline"),
@@ -535,4 +541,242 @@ fn should_align_resident_diverged_branch_with_main() {
         false,
         &ff
     ));
+}
+
+#[test]
+fn describe_handoff_outcome_names_every_closed_variant() {
+    use super::super::describe_handoff_outcome;
+    use spawn_core::coord::{Failure, Text};
+
+    assert_eq!(describe_handoff_outcome(&Outcome::Done {}), "done");
+
+    let blocked_lease = Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Lease {
+            paths: NonEmpty::new(BTreeSet::from([RepoPath::new("src/a.rs").unwrap()])).unwrap(),
+        }])
+        .unwrap(),
+    };
+    let described = describe_handoff_outcome(&blocked_lease);
+    assert!(described.contains("blocked"), "{described}");
+    assert!(described.contains("src/a.rs"), "{described}");
+
+    let blocked_decision = Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Decision {
+            question: Text::new("which key?").unwrap(),
+        }])
+        .unwrap(),
+    };
+    assert!(describe_handoff_outcome(&blocked_decision).contains("which key?"));
+
+    let failed = Outcome::Failed {
+        failure: Failure::Infeasible {
+            why: Text::new("contradictory spec").unwrap(),
+        },
+    };
+    assert!(describe_handoff_outcome(&failed).contains("contradictory spec"));
+    assert!(
+        describe_handoff_outcome(&Outcome::Failed {
+            failure: Failure::Budget {},
+        })
+        .contains("budget")
+    );
+    assert!(
+        describe_handoff_outcome(&Outcome::Failed {
+            failure: Failure::Engine {
+                error: Text::new("boom").unwrap(),
+            },
+        })
+        .contains("boom")
+    );
+}
+
+#[test]
+fn land_error_taxonomy_marks_string_errors_transient_and_displays() {
+    let transient = super::LandError::from("db reset".to_string());
+    assert_eq!(
+        transient,
+        super::LandError::Transient("db reset".to_string())
+    );
+    assert_eq!(transient.to_string(), "db reset");
+    let crypto = super::LandError::Cryptographic("LinkNotDone".to_string());
+    assert_eq!(crypto.to_string(), "LinkNotDone");
+    assert_ne!(transient, crypto);
+}
+
+fn blocked_lease_outcome() -> Outcome {
+    Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Lease {
+            paths: NonEmpty::new(BTreeSet::from([RepoPath::new("rustfmt.toml").unwrap()])).unwrap(),
+        }])
+        .unwrap(),
+    }
+}
+
+#[test]
+fn blocked_handoff_is_rejected_pre_gate_and_refused_by_signer() {
+    let h = ContractedHarness::new();
+    let (_, task) = h.prepare_task(
+        "w-blocked",
+        "rustfmt.toml",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# blocked\n",
+        false,
+        blocked_lease_outcome(),
+    );
+
+    // Layer 2: the pre-gate short-circuit inspects the sealed outcome and names it.
+    let refusal = super::super::non_done_handoff_refusal(&h.store, task.id)
+        .unwrap()
+        .expect("a non-done outcome yields a refusal");
+    assert!(refusal.contains("blocked"), "{refusal}");
+    assert!(refusal.contains("only outcome=done"), "{refusal}");
+    assert!(refusal.contains("rustfmt.toml"), "{refusal}");
+
+    // Layer 1: the attestation signer refuses the same outcome before signing.
+    let ctx = h
+        .store
+        .task_signing_context(task.id)
+        .unwrap()
+        .expect("signing context");
+    let ws = crate::sources::open_workspace_store_readonly(&h.mirror, &h.root, &h.store).unwrap();
+    let d6 = ws.d6_workspace();
+    let sign_err = super::super::sign_gate_attestation(
+        &h.store,
+        d6.store().as_ref(),
+        &ctx,
+        &serde_json::json!({}),
+        ("candidate", "verifier", Sha256::of(b"digest")),
+        std::path::Path::new("/nonexistent/spawn-m7-signing-key"),
+    )
+    .expect_err("a blocked handoff must not be signed");
+    assert!(
+        sign_err.contains("cannot sign gate attestation for task"),
+        "{sign_err}"
+    );
+    assert!(sign_err.contains("blocked"), "{sign_err}");
+    assert!(sign_err.contains("only done can land"), "{sign_err}");
+}
+
+#[test]
+fn cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue() {
+    let h = ContractedHarness::new();
+    // A tampered gate signature is a permanent chain/trust refusal: retrying cannot fix it.
+    let (cand_sha, task) = h.prepare_task(
+        "w-crypto-unblock",
+        "rustfmt.toml",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# bad sig\n",
+        true,
+        Outcome::Done {},
+    );
+
+    // Direct landing classifies the refusal as Cryptographic.
+    let land_err = crate::coord_cli::with_test_trust_policy(&h.trust, || {
+        super::land(&h.store, &h.root, &h.mirror, &h.source, &task)
+    })
+    .expect_err("tampered signature refuses the chain");
+    assert!(
+        matches!(land_err, super::LandError::Cryptographic(_)),
+        "expected Cryptographic, got {land_err:?}"
+    );
+    assert_eq!(h.source_main(), h.base_sha);
+
+    // Drive the real queue handler: it must record a rejection and return Done so the
+    // head-of-line landing task leaves `landing` on this pass.
+    let room = crate::gate::Room::from_env(|_| None).measured_by(
+        |_| Some(u64::MAX),
+        || Some(u64::MAX),
+        |_| Ok(()),
+    );
+    let integrator = super::super::Integrator::new(
+        h.root.clone(),
+        h.dir.0.join("gate.sh"),
+        Vec::new(),
+        room,
+        super::super::DEFAULT_GATES,
+    );
+    let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let mission = missions.iter().find(|m| m.id == h.mission).unwrap().clone();
+    let pending = std::collections::HashMap::new();
+    let scenarios = h.dir.0.join("scenarios");
+    let step = crate::coord_cli::with_test_trust_policy(&h.trust, || {
+        integrator.advance_mission_source(
+            &h.store, &missions, &mission, &h.source, &scenarios, &pending,
+        )
+    })
+    .expect("crypto branch resolves to a rejection, not a propagated error");
+    assert!(
+        matches!(step, super::super::SourceStep::Done(true)),
+        "queue must advance (Done) after the permanent refusal"
+    );
+
+    // The task moved landing -> revise, its candidate was cleared, revision bumped.
+    let after = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let m = after.iter().find(|m| m.id == h.mission).unwrap();
+    let moved = m
+        .tasks
+        .iter()
+        .find(|t| t.id == task.id)
+        .expect("task present");
+    assert_eq!(moved.state, TaskState::Revise);
+    assert_eq!(moved.revisions, 1);
+    assert!(moved.candidate.is_none(), "candidate cleared on rejection");
+    assert!(
+        m.landing().is_none(),
+        "no landing task remains head-of-queue"
+    );
+
+    // The structured rejection record names the permanent reason (folded into review_note).
+    let board = h.store.mission_board(50).unwrap();
+    let note = board["missions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == h.mission)
+        .and_then(|m| m["tasks"].as_array())
+        .and_then(|tasks| tasks.iter().find(|t| t["id"] == task.id))
+        .and_then(|t| t["review_note"].as_str())
+        .unwrap_or("");
+    assert!(
+        note.contains("verify_chain") || note.contains("attestation"),
+        "{note}"
+    );
+    // Main was never advanced.
+    assert_eq!(h.source_main(), h.base_sha);
+    assert_ne!(cand_sha, h.source_main());
+}
+
+#[test]
+fn transient_landing_error_is_classified_and_does_not_move_the_task() {
+    let h = ContractedHarness::new();
+    let (_, task) = h.prepare_task(
+        "w-transient",
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# transient\n",
+        false,
+        Outcome::Done {},
+    );
+    // No test trust policy and no SPAWN_TRUST_ANCHORS_FILE in the ambient environment:
+    // the missing trust configuration is a retryable/transient landing error.
+    let err = super::land(&h.store, &h.root, &h.mirror, &h.source, &task)
+        .expect_err("unconfigured trust refuses landing");
+    assert!(
+        matches!(err, super::LandError::Transient(_)),
+        "expected Transient, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("SPAWN_TRUST_ANCHORS_FILE"),
+        "{err}"
+    );
+
+    // A transient failure records nothing and leaves the task in landing for retry.
+    let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let m = missions.iter().find(|m| m.id == h.mission).unwrap();
+    let still = m.tasks.iter().find(|t| t.id == task.id).unwrap();
+    assert_eq!(still.state, TaskState::Landing);
+    assert!(
+        m.landing().is_some(),
+        "transient error keeps the task landing"
+    );
 }

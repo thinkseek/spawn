@@ -1214,3 +1214,301 @@ fn agent_fault_requeues_when_another_node_admits() {
     );
     assert_state(&store, "agent-pair-requeue-01", RemoteJobState::Queued);
 }
+
+fn lease_job_on_node(client: &mut Client, job_id: &str, node_id: &str, epoch: i64) {
+    client
+        .execute(
+            "update spawn_remote_jobs set state = 'leased', node_id = $2, boot_id = $3, \
+             lease_epoch = $4, lease_expires_ms = spawn_now_ms() + 60000, \
+             leased_at_ms = spawn_now_ms(), grant_seq = 1 \
+             where job_id = $1",
+            &[&job_id, &node_id, &boot(1), &epoch],
+        )
+        .unwrap();
+}
+
+fn job_cols(
+    client: &mut Client,
+    job_id: &str,
+) -> (String, i64, Option<String>, Option<i64>, Option<String>) {
+    client
+        .query_one(
+            "select state, lease_epoch, node_id, lease_expires_ms, result ->> 'cancelled_reason' \
+             from spawn_remote_jobs where job_id = $1",
+            &[&job_id],
+        )
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .unwrap()
+}
+
+#[test]
+fn cancelling_task_fences_leased_agent_job_and_heartbeat_reports_not_held() {
+    let (store, _schema, mut client) = rj_fixture("rj_task_cancel_fence");
+    let node = enroll_with(&store, "n-fence", 71, &agent_spec("n-fence"));
+    let mission = store
+        .mission_add("cancel-fence", &json!([]), "human")
+        .unwrap();
+    let task = store
+        .task_assign(mission, "ephemeral", "agent-fence", "work", "default")
+        .unwrap();
+    store.task_delivered(task, 1).unwrap();
+
+    let job_id = "cancel-fence-job";
+    let mut job = agent_job(job_id, None);
+    job.task_id = Some(task);
+    job.mission_id = Some(mission);
+    store.remote_job_enqueue(&job).unwrap();
+
+    let granted = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        1,
+        &agent_beat("idle", 8, 1_000_000, &[]),
+    );
+    assert_eq!(grants(&granted), vec![(job_id.to_string(), 1)]);
+    assert_state(&store, job_id, RemoteJobState::Leased);
+
+    // The task is cancelled through the real owner API: the live write hook fences the job.
+    store.task_cancel(task).unwrap();
+    let (state, epoch, node_id, expires, reason) = job_cols(&mut client, job_id);
+    assert_eq!(state, "cancelled");
+    assert_eq!(epoch, 2, "lease_epoch bumped once to fence the holder");
+    assert!(node_id.is_none(), "node binding released");
+    assert!(expires.is_none(), "lease expiry cleared");
+    assert_eq!(reason.as_deref(), Some("task_terminal"));
+
+    // The node's very next heartbeat still reports the old epoch; the ledger says not held.
+    let hb = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        2,
+        &agent_beat("idle", 8, 1_000_000, &[(job_id.to_string(), 1)]),
+    );
+    let fenced = hb["fenced"].as_array().expect("fenced array");
+    assert_eq!(fenced.len(), 1, "exactly one fence entry: {hb}");
+    assert_eq!(fenced[0]["job_id"], job_id);
+    assert_eq!(fenced[0]["reason"], "not_held");
+
+    // The cancelled lease was not renewed by the heartbeat.
+    let (_, _, _, expires_after, _) = job_cols(&mut client, job_id);
+    assert!(expires_after.is_none(), "cancelled job must not be renewed");
+}
+
+#[test]
+fn terminal_cancel_respects_remote_return_lock() {
+    let (store, _schema, mut client) = rj_fixture("rj_cancel_lock");
+    let mission = store
+        .mission_add("cancel-lock", &json!([]), "human")
+        .unwrap();
+    let task = store
+        .task_assign(mission, "ephemeral", "agent-lock", "work", "default")
+        .unwrap();
+    store.task_delivered(task, 1).unwrap();
+    let job_id = "cancel-lock-job";
+    let mut job = agent_job(job_id, None);
+    job.task_id = Some(task);
+    job.mission_id = Some(mission);
+    store.remote_job_enqueue(&job).unwrap();
+    lease_job_on_node(&mut client, job_id, "n-lock", 1);
+
+    // A completed remote return is publishing: cancellation is refused and the job survives.
+    client
+        .execute(
+            "insert into spawn_remote_return_locks \
+             (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id, fence_token, deadline_ms) \
+             values ($1, $2, 1, 'head', spawn_now_ms(), 'writer', 'tok', spawn_now_ms() + 60000)",
+            &[&task, &job_id],
+        )
+        .unwrap();
+    assert!(
+        store.task_cancel(task).is_err(),
+        "cancel must wait for the return lock"
+    );
+    let (state, epoch, _, _, reason) = job_cols(&mut client, job_id);
+    assert_eq!(state, "leased");
+    assert_eq!(epoch, 1);
+    assert!(reason.is_none());
+
+    // The low-level live record hook also honours the lock (a terminal record written
+    // directly must not fence the job while its return is publishing).
+    client
+        .query_one(
+            "select spawn_control_record($1)",
+            &[&json!({"type": "task.cancelled", "id": task, "by": "test"})],
+        )
+        .unwrap();
+    let (state, epoch, _, _, _) = job_cols(&mut client, job_id);
+    assert_eq!(state, "leased", "hook skips a locked task's job");
+    assert_eq!(epoch, 1);
+}
+
+fn seed_terminal_sweep_jobs(
+    store: &PostgresStore,
+    client: &mut Client,
+) -> (i64, String, String, String) {
+    let node = "n-sweep-active";
+    let mission = store
+        .mission_add("sweep-active", &json!([]), "human")
+        .unwrap();
+
+    // Task terminal (state set directly to bypass the live hook so the sweep owns it).
+    let t_task = store
+        .task_assign(mission, "ephemeral", "a-task", "work", "default")
+        .unwrap();
+    store.task_delivered(t_task, 1).unwrap();
+    let j_task = "sweep-task-terminal";
+    let mut jt = agent_job(j_task, None);
+    jt.task_id = Some(t_task);
+    jt.mission_id = Some(mission);
+    store.remote_job_enqueue(&jt).unwrap();
+    lease_job_on_node(client, j_task, node, 1);
+    client
+        .execute(
+            "update mission_tasks set state = 'cancelled' where id = $1",
+            &[&t_task],
+        )
+        .unwrap();
+
+    // Mission terminal while its task is still delivered.
+    let t_mission = store
+        .task_assign(mission, "ephemeral", "a-mission", "work", "default")
+        .unwrap();
+    store.task_delivered(t_mission, 1).unwrap();
+    let j_mission = "sweep-mission-terminal";
+    let mut jm = agent_job(j_mission, None);
+    jm.task_id = Some(t_mission);
+    jm.mission_id = Some(mission);
+    store.remote_job_enqueue(&jm).unwrap();
+    lease_job_on_node(client, j_mission, node, 1);
+
+    // A locked job is never swept.
+    let t_lock = store
+        .task_assign(mission, "ephemeral", "a-lock", "work", "default")
+        .unwrap();
+    store.task_delivered(t_lock, 1).unwrap();
+    let j_lock = "sweep-return-lock";
+    let mut jl = agent_job(j_lock, None);
+    jl.task_id = Some(t_lock);
+    jl.mission_id = Some(mission);
+    store.remote_job_enqueue(&jl).unwrap();
+    lease_job_on_node(client, j_lock, node, 1);
+    client
+        .execute(
+            "update mission_tasks set state = 'cancelled' where id = $1",
+            &[&t_lock],
+        )
+        .unwrap();
+    client
+        .execute(
+            "insert into spawn_remote_return_locks \
+             (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id, fence_token, deadline_ms) \
+             values ($1, $2, 1, 'h', spawn_now_ms(), 'w', 't', spawn_now_ms() + 60000)",
+            &[&t_lock, &j_lock],
+        )
+        .unwrap();
+
+    // Close the mission only after every task is assigned, so the mission-terminal job
+    // is evaluated against a done mission while the locked job keeps its protection.
+    client
+        .execute(
+            "update mission_missions set state = 'done' where id = $1",
+            &[&mission],
+        )
+        .unwrap();
+    (
+        mission,
+        j_task.to_string(),
+        j_mission.to_string(),
+        j_lock.to_string(),
+    )
+}
+
+fn assert_lease_fenced_events_emitted(client: &mut Client) {
+    let facts: i64 = client
+        .query_one(
+            "select count(*) from spawn_events \
+             where event_name = 'node.recorded' \
+               and kind #>> '{detail,record,type}' = 'remote_job.lease_fenced' \
+               and kind #>> '{detail,record,next}' = 'cancelled'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(facts >= 2, "lease_fenced facts emitted: {facts}");
+    let reasons: Vec<String> = client
+        .query(
+            "select distinct kind #>> '{detail,record,reason}' from spawn_events \
+             where event_name = 'node.recorded' \
+               and kind #>> '{detail,record,type}' = 'remote_job.lease_fenced' \
+               and kind #>> '{detail,record,next}' = 'cancelled'",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(reasons.contains(&"task_terminal".to_string()));
+    assert!(reasons.contains(&"mission_terminal".to_string()));
+}
+
+#[test]
+fn sweep_fences_active_agent_jobs_of_terminal_task_or_mission() {
+    let (store, _schema, mut client) = rj_fixture("rj_sweep_active_terminal");
+    let (_mission, j_task, j_mission, j_lock) = seed_terminal_sweep_jobs(&store, &mut client);
+
+    let out = store.node_sweep().unwrap();
+    assert!(
+        out.cancelled >= 2,
+        "two active terminal jobs cancelled: {out:?}"
+    );
+
+    let (s1, e1, n1, ex1, r1) = job_cols(&mut client, &j_task);
+    assert_eq!(s1, "cancelled");
+    assert_eq!(e1, 2);
+    assert!(n1.is_none() && ex1.is_none());
+    assert_eq!(r1.as_deref(), Some("task_terminal"));
+
+    let (s2, e2, _, _, r2) = job_cols(&mut client, &j_mission);
+    assert_eq!(s2, "cancelled");
+    assert_eq!(e2, 2);
+    assert_eq!(r2.as_deref(), Some("mission_terminal"));
+
+    let (s3, e3, _, _, _) = job_cols(&mut client, &j_lock);
+    assert_eq!(s3, "leased", "return-locked job survives the sweep");
+    assert_eq!(e3, 1);
+
+    assert_lease_fenced_events_emitted(&mut client);
+
+    // Idempotent: a second sweep cancels none of these again.
+    let again = store.node_sweep().unwrap();
+    assert_eq!(again.cancelled, 0, "no double cancellation: {again:?}");
+}
+
+#[test]
+fn control_refold_does_not_fence_active_remote_jobs() {
+    let (store, _schema, mut client) = rj_fixture("rj_refold_safe");
+    let mission = store.mission_add("refold", &json!([]), "human").unwrap();
+    let task = store
+        .task_assign(mission, "ephemeral", "agent-refold", "work", "default")
+        .unwrap();
+    store.task_delivered(task, 1).unwrap();
+    let job_id = "refold-lease-job";
+    let mut job = agent_job(job_id, None);
+    job.task_id = Some(task);
+    job.mission_id = Some(mission);
+    store.remote_job_enqueue(&job).unwrap();
+    lease_job_on_node(&mut client, job_id, "n-refold", 1);
+
+    // Rebuild the control projection from the log. The runtime job table is not a control
+    // projection and the live-record fence hook must not run during replay.
+    client
+        .batch_execute("select spawn_control_refold()")
+        .unwrap();
+    let (state, epoch, node_id, _, reason) = job_cols(&mut client, job_id);
+    assert_eq!(state, "leased", "refold must not cancel runtime jobs");
+    assert_eq!(epoch, 1);
+    assert_eq!(node_id.as_deref(), Some("n-refold"));
+    assert!(reason.is_none());
+}
