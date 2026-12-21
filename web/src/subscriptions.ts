@@ -18,6 +18,7 @@ import {
 
 export type PoolAvailability = "available" | "unavailable";
 export const SUBSCRIPTIONS_URL = "/api/subscriptions";
+export const SUBSCRIPTION_TRAFFIC_URL = "/api/cost?window=24h";
 
 export function maskAccount(raw: string | null): string | null {
   if (!raw) return null;
@@ -78,10 +79,16 @@ const accountOf = (raw: unknown) => {
 const readPoolFields = wObj({
   id: "s",
   provider: "s",
+  kind: "s?",
   source: wStr("unknown"),
   available: "b",
   unavailable_reason: "s?",
+  cooldown_until_ms: "n?",
+  max_concurrency: "n?",
+  max_nodes: "n?",
   counted_once: wBool(true),
+  active_nodes: "s[]",
+  authorized_nodes: "s[]",
   nodes: "s[]",
   accounts: (v) => readStrings(v).map(safeAccountId),
   billing_kinds: "s[]",
@@ -90,8 +97,14 @@ const readPoolFields = wObj({
 const poolOf = (raw: unknown) => {
   if (!isRecord(raw) || readOptionalText(raw.id) === null) return null;
   const available = readBool(raw.available);
+  const fields = readPoolFields(raw);
+  const authorized_nodes =
+    fields.authorized_nodes.length > 0 || fields.active_nodes.length > 0
+      ? fields.authorized_nodes
+      : fields.nodes;
   return {
-    ...readPoolFields(raw),
+    ...fields,
+    authorized_nodes,
     availability: (available && raw.availability === "available"
       ? "available"
       : "unavailable") as PoolAvailability,
@@ -181,3 +194,85 @@ export function poolsSummary(pools: readonly QuotaPool[], locale: Locale): strin
 
 export const formatMicroUsd = (micros: number | null): string =>
   micros === null || !Number.isFinite(micros) ? "—" : `$${(micros / 1_000_000).toFixed(2)}`;
+
+export interface TrafficRow {
+  model: string;
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  total_tokens: number;
+  usd: number | null;
+}
+
+export interface SubscriptionTraffic {
+  window: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_tokens: number;
+  sessions_tokens: number;
+  usd: number;
+  models: TrafficRow[];
+}
+
+function readTokenSum(raw: unknown) {
+  const o = readObject(raw);
+  const input = nonNegInt(o.input, 0);
+  const output = nonNegInt(o.output, 0);
+  const cache_read = nonNegInt(o.cache_read, 0);
+  const cache_write = nonNegInt(o.cache_write, 0);
+  return {
+    input,
+    output,
+    cache_read,
+    cache_write,
+    total_tokens: input + output + cache_read + cache_write,
+  };
+}
+
+export function normalizeSubscriptionTraffic(raw: unknown): SubscriptionTraffic {
+  const root = readObject(raw);
+  const total = readObject(root.total);
+  const tot = readTokenSum(total.tokens);
+  const sess = readTokenSum(readObject(readObject(root.sessions).total).tokens);
+  const models: TrafficRow[] = [];
+  if (Array.isArray(root.models)) {
+    for (const item of root.models) {
+      if (!isRecord(item)) continue;
+      const model = readOptionalText(item.model);
+      if (!model) continue;
+      const t = readTokenSum(item.tokens);
+      const unpriced = nonNegInt(item.unpriced_tokens, 0);
+      const total_tokens = Math.max(t.total_tokens, unpriced);
+      if (total_tokens <= 0) continue;
+      const usdVal = typeof item.usd === "number" && Number.isFinite(item.usd) ? item.usd : null;
+      models.push({ model, ...t, total_tokens, usd: usdVal });
+    }
+  }
+  models.sort((a, b) => b.total_tokens - a.total_tokens || a.model.localeCompare(b.model));
+  const total_tokens = Math.max(tot.total_tokens, nonNegInt(total.unpriced_tokens, 0));
+  return {
+    window: readOptionalText(root.window) ?? "24h",
+    total_tokens,
+    input_tokens: tot.input,
+    output_tokens: tot.output,
+    cache_tokens: tot.cache_read + tot.cache_write,
+    sessions_tokens: sess.total_tokens,
+    usd: typeof total.usd === "number" && Number.isFinite(total.usd) ? total.usd : 0,
+    models: models.slice(0, 8),
+  };
+}
+
+export const fetchSubscriptionTraffic = (signal: AbortSignal): Promise<SubscriptionTraffic> =>
+  readApi(SUBSCRIPTION_TRAFFIC_URL, signal, normalizeSubscriptionTraffic);
+export const peekSubscriptionTraffic = (): SubscriptionTraffic | null =>
+  peekApi(SUBSCRIPTION_TRAFFIC_URL, normalizeSubscriptionTraffic);
+
+export function formatTokenVolume(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(2)}B`;
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(Math.round(tokens));
+}

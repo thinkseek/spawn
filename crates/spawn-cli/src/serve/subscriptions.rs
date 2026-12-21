@@ -86,6 +86,8 @@ struct KeepFleetEntry {
     kind: String,
     route: Option<String>,
     disabled: bool,
+    max_concurrency: u32,
+    max_nodes: u32,
     tags: Vec<String>,
     cooldown_until: Option<String>,
     active: u32,
@@ -400,11 +402,17 @@ fn keep_source(keep: &KeepRead, now: i64, observed: &[LeaseView]) -> Value {
 #[derive(Default)]
 struct PoolAcc {
     provider: String,
+    kind: Option<String>,
     sources: BTreeSet<&'static str>,
     nodes: BTreeSet<String>,
+    active_nodes: BTreeSet<String>,
+    authorized_nodes: BTreeSet<String>,
     accounts: BTreeSet<String>,
     billing_kinds: BTreeSet<String>,
     leases_in_use: u32,
+    max_concurrency: Option<u32>,
+    max_nodes: Option<u32>,
+    cooldown_until_ms: Option<i64>,
     available: bool,
     unavailable_reason: Option<String>,
 }
@@ -444,11 +452,21 @@ fn add_fleet_digest_pools(
             .entry(pool_id)
             .or_insert_with(|| PoolAcc::new(provider));
         acc.sources.insert("keep");
+        if !item.kind.is_empty() {
+            acc.kind = Some(item.kind.clone());
+        }
+        if item.max_concurrency > 0 {
+            acc.max_concurrency = Some(item.max_concurrency);
+        }
+        if item.max_nodes > 0 {
+            acc.max_nodes = Some(item.max_nodes);
+        }
         acc.accounts.insert(safe_account_id(&item.id));
         acc.billing_kinds
             .insert(entry_billing_kind(&item.kind).to_string());
         for node in &item.nodes {
             if !node.is_empty() {
+                acc.active_nodes.insert(node.clone());
                 acc.nodes.insert(node.clone());
             }
         }
@@ -458,20 +476,24 @@ fn add_fleet_digest_pools(
                 && target != "*"
                 && !standby_nodes.contains(target)
             {
+                acc.authorized_nodes.insert(target.to_string());
                 acc.nodes.insert(target.to_string());
             }
         }
         acc.leases_in_use = acc.leases_in_use.max(item.active);
-        let cooling = item
+        let cooldown_ms = item
             .cooldown_until
             .as_deref()
             .and_then(parse_rfc3339_ms)
-            .is_some_and(|until| until > now);
+            .filter(|&until| until > now);
+        if cooldown_ms.is_some() {
+            acc.cooldown_until_ms = cooldown_ms;
+        }
         let (ok, reason) = if !fresh {
             (false, Some("Keep fleet digest is stale".to_string()))
         } else if item.disabled {
             (false, Some("disabled in Keep".to_string()))
-        } else if cooling {
+        } else if cooldown_ms.is_some() {
             (false, Some("cooling down in Keep".to_string()))
         } else {
             (true, None)
@@ -514,6 +536,7 @@ fn add_node_local_pools(
                     let id = format!("{provider}:node:{}:{model}", node.name);
                     let acc = by_pool.entry(id).or_insert_with(|| PoolAcc::new(provider));
                     acc.sources.insert("node");
+                    acc.authorized_nodes.insert(node.name.clone());
                     acc.nodes.insert(node.name.clone());
                     acc.accounts.insert(safe_account_id(model));
                     acc.billing_kinds.insert("node_local".to_string());
@@ -534,6 +557,7 @@ fn add_node_local_pools(
             let id = format!("{provider}:node:{}:{}", node.name, preset.preset_id);
             let acc = by_pool.entry(id).or_insert_with(|| PoolAcc::new(provider));
             acc.sources.insert("node");
+            acc.authorized_nodes.insert(node.name.clone());
             acc.nodes.insert(node.name.clone());
             acc.accounts.insert(safe_account_id(&preset.model_label));
             acc.billing_kinds.insert("node_local".to_string());
@@ -560,6 +584,7 @@ fn build_pools(
             .or_insert_with(|| PoolAcc::new(lease.provider.clone()));
         entry.sources.insert("keep");
         if !lease.node.is_empty() {
+            entry.active_nodes.insert(lease.node.clone());
             entry.nodes.insert(lease.node.clone());
         }
         entry.leases_in_use = entry.leases_in_use.saturating_add(1);
@@ -607,11 +632,16 @@ fn build_pools(
                 (false, false, false) => "unknown",
             };
             json!({
-                "id": id, "provider": acc.provider, "source": source,
+                "id": id, "provider": acc.provider, "kind": acc.kind, "source": source,
                 "available": acc.available,
                 "availability": if acc.available { "available" } else { "unavailable" },
                 "unavailable_reason": (!acc.available).then_some(acc.unavailable_reason).flatten(),
+                "cooldown_until_ms": acc.cooldown_until_ms,
+                "max_concurrency": acc.max_concurrency,
+                "max_nodes": acc.max_nodes,
                 "counted_once": true,
+                "active_nodes": acc.active_nodes,
+                "authorized_nodes": acc.authorized_nodes,
                 "nodes": acc.nodes, "accounts": acc.accounts, "billing_kinds": acc.billing_kinds,
                 "leases_in_use": acc.leases_in_use,
             })
