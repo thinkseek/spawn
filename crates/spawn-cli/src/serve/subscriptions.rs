@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::grading::GradedPreset;
-use spawn_postgres::{BudgetAccountSummary, NodeStatus, NodeV1};
+use spawn_postgres::{BudgetAccountSummary, NodeLocalQuota, NodeStatus, NodeV1};
 
 use crate::scorecard::time::parse_rfc3339 as parse_rfc3339_ms;
 
@@ -502,6 +502,39 @@ fn add_fleet_digest_pools(
     }
 }
 
+fn node_local_quota_availability(
+    quotas: &[NodeLocalQuota],
+    engine: &str,
+    model: &str,
+    now: i64,
+) -> Option<(bool, Option<String>, Option<i64>)> {
+    let lower = model.to_ascii_lowercase();
+    let family = match engine {
+        "agy" if lower.contains("gemini") => "gemini",
+        "agy" if lower.contains("claude") || lower.contains("gpt") => "claude_gpt",
+        "codex" => "codex",
+        _ => return None,
+    };
+    let rows: Vec<_> = quotas
+        .iter()
+        .filter(|q| q.engine == engine && q.family == family)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let ok = rows
+        .iter()
+        .any(|q| !q.disabled && q.remaining_pct.is_none_or(|p| p > 0));
+    let rst = (!ok)
+        .then(|| {
+            rows.iter()
+                .filter_map(|q| q.reset_at_ms.filter(|&m| m > now))
+                .min()
+        })
+        .flatten();
+    Some((ok, (!ok).then(|| "local quota exhausted".into()), rst))
+}
+
 fn add_node_local_pools(
     by_pool: &mut BTreeMap<String, PoolAcc>,
     fleet: &FleetSources<'_>,
@@ -540,7 +573,15 @@ fn add_node_local_pools(
                     acc.nodes.insert(node.name.clone());
                     acc.accounts.insert(safe_account_id(model));
                     acc.billing_kinds.insert("node_local".to_string());
-                    acc.note_availability(live, || reason.clone());
+                    if live
+                        && let Some((ok, why, rst)) =
+                            node_local_quota_availability(&node.local_quotas, engine, model, now)
+                    {
+                        acc.cooldown_until_ms = rst.or(acc.cooldown_until_ms);
+                        acc.note_availability(ok, || why);
+                    } else {
+                        acc.note_availability(live, || reason.clone());
+                    }
                 }
             }
         }
@@ -683,6 +724,19 @@ fn view(
     view_with_fleet(keep, accounts, presets, &FleetSources::default(), now)
 }
 
+fn build_local_quotas(fleet: &FleetSources<'_>, now: i64) -> Vec<Value> {
+    let lost_ms = fleet.lost_after_ms.max(1);
+    fleet.nodes.iter()
+        .filter(|n| n.status == NodeStatus::Active && !super::v1_node_is_standby(n, now, lost_ms))
+        .flat_map(|node| node.local_quotas.iter().map(move |q| json!({
+            "node": node.name, "engine": q.engine, "profile": q.profile, "family": q.family,
+            "remaining_pct": q.remaining_pct, "five_hour_pct": q.five_hour_pct, "weekly_pct": q.weekly_pct,
+            "disabled": q.disabled, "available": !q.disabled && q.remaining_pct.is_none_or(|p| p > 0),
+            "reset_at_ms": q.reset_at_ms, "probed_at_ms": q.probed_at_ms,
+        })))
+        .collect()
+}
+
 fn view_with_fleet(
     keep: &KeepRead,
     accounts: &[BudgetAccountSummary],
@@ -694,6 +748,7 @@ fn view_with_fleet(
     let account_views: Vec<AccountView> = accounts.iter().map(AccountView::of).collect();
     let preset_views: Vec<PresetView> = presets.iter().map(|p| PresetView::of(p, now)).collect();
     let pools = build_pools(keep, &observed, &account_views, presets, fleet, now);
+    let local_quotas = build_local_quotas(fleet, now);
     let available_pools = pools
         .iter()
         .filter(|p| p["available"].as_bool() == Some(true))
@@ -707,7 +762,7 @@ fn view_with_fleet(
     json!({
         "generated_at_ms": now, "read_only": true,
         "keep": keep_source(keep, now, &observed),
-        "accounts": account_views, "pools": pools, "presets": preset_views,
+        "accounts": account_views, "pools": pools, "local_quotas": local_quotas, "presets": preset_views,
         "counts": {
             "accounts": account_views.len(), "pools": pools.len(),
             "available_pools": available_pools, "leases_in_use": leases_in_use,

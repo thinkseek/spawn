@@ -360,3 +360,42 @@ fn fleet_keep_digest_and_node_local_pools_project_without_secrets_or_standby() {
     assert!(!answer.to_string().contains("orb.spawn.env"));
     assert!(!answer.to_string().contains("stale/model"));
 }
+
+#[test]
+fn local_node_quotas_project_and_gate_exhausted_node_pools() {
+    let now = 2_000_000;
+    let keep = keep_state(Some(now), Vec::new());
+    let n252 = serde_json::from_value::<NodeV1>(json!({
+        "name": "n252", "node_id": "id-n252", "cell_id": "c0",
+        "status": "active", "drained": false, "degraded": false,
+        "lost_recorded": false, "host_fault_strikes": 0, "beat_seq": 2,
+        "warm_bases": [], "last_beat_ms": now - 1_000,
+        "spec": {"engine_models": {"agy": ["gemini-pro-orchestrator-neon"]}},
+        "local_quotas": [{
+            "engine": "agy", "profile": "t3-ac0a3dfd", "family": "gemini",
+            "remaining_pct": 0, "five_hour_pct": 0, "weekly_pct": 84,
+            "disabled": false, "reset_at_ms": now + 600_000, "probed_at_ms": now - 5_000
+        }]
+    }))
+    .expect("n252");
+    let fleet = FleetSources {
+        digest: None,
+        nodes: &[n252],
+        lost_after_ms: 120_000,
+    };
+    let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
+    let quotas = answer["local_quotas"].as_array().expect("local_quotas");
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0]["node"], "n252");
+    assert_eq!(quotas[0]["available"], false);
+    assert_eq!(quotas[0]["weekly_pct"], 84);
+    let pool = answer["pools"]
+        .as_array()
+        .expect("pools")
+        .iter()
+        .find(|p| p["id"] == "google:node:n252:gemini-pro-orchestrator-neon")
+        .expect("gemini pool");
+    assert_eq!(pool["available"], false);
+    assert_eq!(pool["unavailable_reason"], "local quota exhausted");
+    assert_eq!(pool["cooldown_until_ms"], now + 600_000);
+}
