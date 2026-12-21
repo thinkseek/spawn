@@ -733,9 +733,9 @@ function MissionPlot(p: {
         if (!row || row.kind === "section" || row.kind === "earlier") return null;
         if (row.kind === "lane") {
           if (row.lane.bars.length === 0) return null;
-          const y = row.y + row.h - 4;
+          const y = row.y + row.h - 1;
           return (
-            <g key={row.key} opacity={0.5}>
+            <g key={row.key} opacity={0.35}>
               {row.lane.bars.map((b) => (
                 <line
                   key={b.key}

@@ -112,14 +112,14 @@ export function AbAutomationWorkbench(p: {
             <table className="w-full border-collapse text-left text-caption">
               <thead className="sticky top-0 bg-surface">
                 <tr className="border-b border-surface-border">
-                  <th className={TH_CLS}>{t("步骤", "Step")}</th>
-                  <th className={TH_CLS}>{t("实验 / 阶段", "Experiment")}</th>
-                  <th className={TH_CLS}>{t("维度", "Kind")}</th>
-                  <th className={TH_CLS}>{t("基线 → 候选", "Base → Cand")}</th>
-                  <th className={TH_CLS}>{t("单步", "Step")}</th>
-                  <th className={TH_CLS}>{t("累积 E2E", "Chained")}</th>
-                  <th className={TH_CLS}>Feature Map</th>
-                  <th className={TH_CLS}>{t("结论", "Verdict")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("步骤", "Step")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("实验 / 阶段", "Experiment")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("维度", "Kind")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("基线 → 候选", "Base → Cand")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("单步", "Step")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("累积 E2E", "Chained")}</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>Feature Map</th>
+                  <th className={cx(TH_CLS, "whitespace-nowrap")}>{t("结论", "Verdict")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-surface-border">
