@@ -129,7 +129,6 @@ const localQuotaOf = (raw: unknown) =>
   isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null
     ? readLocalQuota(raw)
     : null;
-export type LocalQuota = NonNullable<ReturnType<typeof localQuotaOf>>;
 
 const readPreset = wObj({
   preset_id: "s",

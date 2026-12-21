@@ -15,10 +15,9 @@ use spawn_core::grading::resource_replay::{
 use spawn_core::grading::resource_router::{
     BillingSpec, BudgetConstraint, BusyNodePolicy, DataScope, ModelCapabilities, NodeHealthState,
     NodeIsolation, NodeResourceSnapshot, PaidMode, PeerOutcome, PeerTaskObservation, PeerTaskStats,
-    PermissionState, QuotaGuard, QuotaSnapshotInput, ResourceCandidate, ResourceLock,
-    ResourceRoutingRequest, ResourceSelectionDecision, RoutingPolicy, SandboxRequirement,
-    SharedQuotaPool, WarmBaseState, aggregate_peer_evidence, format_bps, format_usd,
-    select_resource,
+    PermissionState, QuotaGuard, ResourceCandidate, ResourceLock, ResourceRoutingRequest,
+    ResourceSelectionDecision, RoutingPolicy, SandboxRequirement, SharedQuotaPool, WarmBaseState,
+    aggregate_peer_evidence, format_bps, format_usd, select_resource,
 };
 use spawn_core::grading::{
     AttemptFailureKind, FrictionBucket, GradedPreset, RoutingDecision, TaskDifficulty,
@@ -264,17 +263,13 @@ pub(crate) fn build_live_candidates(
         .filter_map(observation_from_episode)
         .collect();
     let peer_map = aggregate_peer_evidence(&observations);
-    let mut pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
-    let local_pools = local_node_quota_pools(nodes, now_ms);
-    let local_pool_ids: std::collections::BTreeSet<String> =
-        local_pools.iter().map(|p| p.pool_id.clone()).collect();
-    pools.extend(local_pools);
+    let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
     let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
     let candidates = assemble_candidates(
         catalog,
         nodes,
         &peer_map,
-        (&preset_pools, &local_pool_ids),
+        &preset_pools,
         prices,
         difficulty,
         (now_ms, true),
@@ -300,12 +295,11 @@ pub(crate) fn build_sanitized_replay(
         let difficulty =
             TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
         let peer_map = aggregate_peer_evidence(&prior_obs);
-        let empty_local_pools = std::collections::BTreeSet::new();
         let candidates = assemble_candidates(
             catalog,
             nodes,
             &peer_map,
-            (&preset_pools, &empty_local_pools),
+            &preset_pools,
             prices,
             difficulty,
             (ep.assigned_at_ms, false),
@@ -334,10 +328,7 @@ fn assemble_candidates(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     peer_map: &BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
-    (preset_pools, local_pool_ids): (
-        &BTreeMap<String, String>,
-        &std::collections::BTreeSet<String>,
-    ),
+    preset_pools: &BTreeMap<String, String>,
     prices: &Prices,
     difficulty: TaskDifficulty,
     (now_ms, estimate_busy_wait): (i64, bool),
@@ -354,8 +345,7 @@ fn assemble_candidates(
             .get(&(preset.preset_id.clone(), difficulty))
             .cloned()
             .unwrap_or_default();
-        let base_billing = billing_for_preset(preset, prices, preset_pools);
-        let family = quota_family_for_model(engine, &preset.model_label);
+        let billing = billing_for_preset(preset, prices, preset_pools);
         for snap in &node_snaps {
             let mut node = snap.clone();
             if node.node_id != "local" {
@@ -368,20 +358,6 @@ fn assemble_candidates(
                         180 + (node.load1_milli / 1000).saturating_mul(15);
                 }
             }
-            let billing = if !preset_pools.contains_key(&preset.preset_id)
-                && let Some(fam) = family
-                && let local_id = format!("local:{}:{engine}:{fam}", node.node_name)
-                && local_pool_ids.contains(&local_id)
-            {
-                BillingSpec::Subscription {
-                    pool_id: local_id,
-                    unit_cost_units: 1,
-                    base_opportunity_micro_usd: per_pass_micro_usd(prices, &preset.model_label)
-                        .unwrap_or(25_000),
-                }
-            } else {
-                base_billing.clone()
-            };
             candidates.push(ResourceCandidate {
                 candidate_id: format!("{}@{}", preset.preset_id, node.node_name),
                 preset: preset.clone(),
@@ -391,81 +367,13 @@ fn assemble_candidates(
                     max_context_tokens: 200_000,
                 },
                 allowed_data_scopes: vec![DataScope::Public, DataScope::Internal],
-                billing,
+                billing: billing.clone(),
                 node,
                 peer_evidence: peer_evidence.clone(),
             });
         }
     }
     candidates
-}
-
-fn quota_family_for_model(engine: &str, model_label: &str) -> Option<&'static str> {
-    let lower = model_label.to_ascii_lowercase();
-    if engine == "agy" {
-        if lower.contains("gemini") {
-            return Some("gemini");
-        }
-        if lower.contains("claude") || lower.contains("gpt") {
-            return Some("claude_gpt");
-        }
-    } else if engine == "codex" {
-        return Some("codex");
-    }
-    None
-}
-
-fn local_node_quota_pools(nodes: &[NodeV1], now_ms: i64) -> Vec<SharedQuotaPool> {
-    let mut best: BTreeMap<String, &spawn_postgres::NodeLocalQuota> = BTreeMap::new();
-    for node in nodes {
-        for q in &node.local_quotas {
-            let pool_id = format!("local:{}:{}:{}", node.name, q.engine, q.family);
-            let score = |x: &spawn_postgres::NodeLocalQuota| -> (u8, u8, i64) {
-                let pct = if x.disabled {
-                    0
-                } else {
-                    x.remaining_pct.unwrap_or(0)
-                };
-                (u8::from(!x.disabled && pct > 0), pct, x.probed_at_ms)
-            };
-            match best.get(&pool_id) {
-                Some(cur) if score(cur) >= score(q) => {}
-                _ => {
-                    best.insert(pool_id, q);
-                }
-            }
-        }
-    }
-    best.into_iter()
-        .map(|(pool_id, q)| {
-            let exhausted = q.disabled || q.remaining_pct == Some(0);
-            let cooling_until_ms = if exhausted {
-                q.reset_at_ms.filter(|&ms| ms > now_ms)
-            } else {
-                None
-            };
-            let snapshot = if exhausted {
-                QuotaSnapshotInput::Exhausted {
-                    resets_at_ms: q.reset_at_ms,
-                }
-            } else if let Some(pct) = q.remaining_pct {
-                QuotaSnapshotInput::Observed {
-                    remaining_units: u64::from(pct),
-                    total_units: 100,
-                    reserved_units: 0,
-                    observed_at_ms: q.probed_at_ms,
-                    resets_at_ms: q.reset_at_ms,
-                }
-            } else {
-                QuotaSnapshotInput::Unavailable {}
-            };
-            SharedQuotaPool {
-                pool_id,
-                snapshot,
-                cooling_until_ms,
-            }
-        })
-        .collect()
 }
 
 fn observation_from_episode(ep: &TaskEpisode) -> Option<PeerTaskObservation> {
