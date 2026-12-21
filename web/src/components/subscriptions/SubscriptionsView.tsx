@@ -16,7 +16,7 @@ import {
 } from "../../subscriptions";
 import { useStorePoll } from "../../storePoll";
 import {
-  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, PageShell, StatTile, cx, useLocale,
+  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, PageShell, StatTile, cx, tr, useLocale, type Locale,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
 
@@ -31,9 +31,38 @@ function poolShortLabel(pool: QuotaPool): string {
   return parts[parts.length - 1] || pool.id;
 }
 
+function topologyLanes(pools: readonly QuotaPool[], locale: Locale): QuotaPool[] {
+  const keepAndBudget: QuotaPool[] = [];
+  const nodeByProvider = new Map<string, QuotaPool>();
+  for (const pool of pools) {
+    if (pool.source !== "node") {
+      keepAndBudget.push(pool);
+      continue;
+    }
+    const key = `node:${pool.provider}`;
+    const existing = nodeByProvider.get(key);
+    if (!existing) {
+      nodeByProvider.set(key, {
+        ...pool,
+        id: key,
+        accounts: [tr(locale, `${pool.provider} · 本机`, `${pool.provider} · local`)],
+        authorized_nodes: [...pool.authorized_nodes],
+        active_nodes: [...pool.active_nodes],
+      });
+    } else {
+      existing.available = existing.available || pool.available;
+      existing.availability = existing.available ? "available" : "unavailable";
+      existing.leases_in_use += pool.leases_in_use;
+      existing.authorized_nodes = Array.from(new Set([...existing.authorized_nodes, ...pool.authorized_nodes]));
+      existing.active_nodes = Array.from(new Set([...existing.active_nodes, ...pool.active_nodes]));
+    }
+  }
+  return [...keepAndBudget, ...Array.from(nodeByProvider.values())];
+}
+
 function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
-  const { t } = useLocale();
-  const pools = p.pools;
+  const { locale, t } = useLocale();
+  const pools = topologyLanes(p.pools, locale);
   if (pools.length === 0) return null;
 
   const sources: Array<{ id: string; label: string }> = [];
@@ -280,7 +309,7 @@ export function SubscriptionsView() {
                     value={<Ago ms={keep?.last_contact_ms ?? null} />}
                   />
                   <Field
-                    label={t("时钟偏移", "Clock skew")}
+                    label={t("心跳延迟", "Contact age")}
                     value={
                       keep?.clock_skew_ms == null
                         ? t("未知", "unknown")

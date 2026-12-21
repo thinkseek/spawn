@@ -35,10 +35,14 @@ function CoverageRow({ row }: { row: CoverageRowView }) {
   return (
     <li data-coverage-row data-coverage-status={row.status} className="min-w-0 border-t border-surface-border py-1.5">
       <div className="flex min-w-0 items-baseline gap-2 text-caption">
-        <span className="shrink-0 font-mono text-muted-foreground" title={row.execution}>{row.key}</span>
+        <span className="max-w-[16rem] truncate font-mono text-muted-foreground" title={row.execution}>{row.key}</span>
         <span className="min-w-0 flex-1 truncate text-micro text-faint-foreground">
-          {row.node ? `${row.node}${row.nodeVersion ? ` · ${row.nodeVersion}` : ""}` : row.job}
-          {row.engine ? ` · ${row.engine}` : ""}
+          {[
+            row.node ? `${row.node}${row.nodeVersion ? ` · ${row.nodeVersion}` : ""}` : row.job !== row.key ? row.job : null,
+            row.engine,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
         <span className="shrink-0 text-micro text-faint-foreground">{row.outcomeText}</span>
       </div>

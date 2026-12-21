@@ -115,6 +115,20 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
   };
 
   const data = board.data;
+  const hasSchedules = Boolean(data && (data.automations.length > 0 || data.timeline.length > 0 || data.summary.decisions_needed.length > 0));
+  if (data && !hasSchedules && !actError) {
+    return (
+      <section aria-label={t("自动化与定时运行", "Automations & Schedules")}>
+        <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-caption text-muted-foreground">
+          <span className="flex items-center gap-2">
+            <CalendarClock size={14} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+            {t("计划、事件与长期任务：暂无已配置的定时/事件触发器（实时任务线见下方）。", "Schedules & event triggers: none configured yet (live task lines below).")}
+          </span>
+          <span className="tnum text-micro text-faint-foreground">{t("共 0 项", "0 total")}</span>
+        </Card>
+      </section>
+    );
+  }
   const stats = data
     ? ([
         [t("总执行", "Total runs"), data.summary.total_runs, <Activity size={12} aria-hidden="true" />],

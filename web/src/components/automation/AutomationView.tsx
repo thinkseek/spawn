@@ -224,7 +224,8 @@ export function AutomationView(p: {
                     m.id !== null
                       ? withRouteContext("#/missions", { missionId: m.id, from: "#/automation" })
                       : "#/missions";
-                  const done = m.tasks.filter(
+                  const activeTasks = m.tasks.filter((tk) => tk.state !== "cancelled");
+                  const done = activeTasks.filter(
                     (tk) => tk.state === "landed" || tk.state === "accepted",
                   ).length;
                   return (
@@ -248,7 +249,7 @@ export function AutomationView(p: {
                             {badge.label}
                           </ToneChip>
                           <span className="tnum text-micro text-faint-foreground">
-                            {t(`${done}/${m.tasks.length} 项已完成`, `${done}/${m.tasks.length} settled`)}
+                            {t(`${done}/${activeTasks.length} 项已完成`, `${done}/${activeTasks.length} settled`)}
                           </span>
                         </div>
                         {m.halted && (

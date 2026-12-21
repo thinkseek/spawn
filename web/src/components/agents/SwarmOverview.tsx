@@ -1119,7 +1119,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     else p.onSummonGuardian(card.nodeName);
                   }}
                   className={cx(
-                    "presence-card group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "presence-card group flex h-full min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
                     "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
                     FOCUS_RING,
                   )}
@@ -1143,7 +1143,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   <PresenceStage presence={presence} locale={locale} />
 
                   {/* Footer: localized hardware spec + online cue + subtle terminal affordance */}
-                  <div className="flex min-w-0 items-center justify-between gap-1.5 px-0.5 text-micro">
+                  <div className="mt-auto flex min-w-0 items-center justify-between gap-1.5 px-0.5 text-micro">
                     <span className="flex min-w-0 items-center gap-1 text-faint-foreground">
                       <Cpu size={11} aria-hidden="true" className="shrink-0" />
                       <span className="tnum truncate">{footerMeta}</span>
