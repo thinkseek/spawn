@@ -350,16 +350,13 @@ export function SubscriptionsView() {
                 <div className="grid gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
                   {data.local_quotas.map((q) => {
                     const pct = q.disabled ? 0 : (q.remaining_pct ?? 0);
-                    const fam = q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family;
                     return (
                       <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
                         <div className="flex items-baseline justify-between gap-2 text-caption">
-                          <span className="truncate font-mono font-medium text-foreground">{q.node} · {fam}</span>
+                          <span className="truncate font-mono font-medium text-foreground">{q.node} · {q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family}</span>
                           <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : `${pct}%`}</span>
                         </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
-                          <div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} />
-                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
                           <span className="font-mono">{q.engine}:{q.profile}</span>
                           {q.five_hour_pct !== null && <span className="tnum">· 5h {q.five_hour_pct}%</span>}

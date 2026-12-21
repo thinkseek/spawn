@@ -515,24 +515,24 @@ fn node_local_quota_availability(
         "codex" => "codex",
         _ => return None,
     };
-    let rows: Vec<&NodeLocalQuota> = quotas
+    let rows: Vec<_> = quotas
         .iter()
         .filter(|q| q.engine == engine && q.family == family)
         .collect();
     if rows.is_empty() {
         return None;
     }
-    if rows
+    let ok = rows
         .iter()
-        .any(|q| !q.disabled && q.remaining_pct.is_none_or(|p| p > 0))
-    {
-        return Some((true, None, None));
-    }
-    let reset = rows
-        .iter()
-        .filter_map(|q| q.reset_at_ms.filter(|&ms| ms > now))
-        .min();
-    Some((false, Some("local quota exhausted".into()), reset))
+        .any(|q| !q.disabled && q.remaining_pct.is_none_or(|p| p > 0));
+    let rst = (!ok)
+        .then(|| {
+            rows.iter()
+                .filter_map(|q| q.reset_at_ms.filter(|&m| m > now))
+                .min()
+        })
+        .flatten();
+    Some((ok, (!ok).then(|| "local quota exhausted".into()), rst))
 }
 
 fn add_node_local_pools(
