@@ -66,14 +66,14 @@ pub const MAX_GATE_TOOLCHAIN_SIZE: u64 = 4 << 30;
 /// Maximum per-profile local quota entries carried in one beat.
 pub const MAX_LOCAL_QUOTAS: usize = 8;
 
-/// Zero-secret remaining quota telemetry for one locally signed-in CLI profile.
+/// Zero-secret local CLI quota telemetry carried on `Beat::local_quotas`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalQuotaBeat {
-    /// CLI engine name (`"agy"` or `"codex"`).
+    /// Engine (`"agy"` or `"codex"`), profile token, and model family (`"gemini"|"claude_gpt"|"codex"`).
     pub engine: String,
-    /// Local profile token (`"default"` or execution profile slug).
+    /// Local profile slug (`"default"` or execution profile).
     pub profile: String,
-    /// Model family (`"gemini"`, `"claude_gpt"`, or `"codex"`).
+    /// Model family bucket.
     pub family: String,
     /// Effective minimum remaining percentage (`0..=100`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,42 +84,32 @@ pub struct LocalQuotaBeat {
     /// Weekly window remaining percentage (`0..=100`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_pct: Option<u8>,
-    /// True when the CLI explicitly reports this bucket as disabled.
+    /// Whether the bucket is disabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
-    /// Earliest known quota reset timestamp in Unix epoch milliseconds.
+    /// Earliest known reset timestamp in Unix epoch ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at_ms: Option<i64>,
-    /// Unix epoch milliseconds when the local probe ran.
+    /// Probe timestamp in Unix epoch ms.
     pub probed_at_ms: i64,
 }
 
 impl LocalQuotaBeat {
-    /// Validate closed vocabularies and numeric bounds on a local quota entry.
+    /// Validate closed vocabularies and numeric bounds.
     pub fn validate(&self) -> Result<(), Error> {
-        crate::ensure_body(
-            matches!(self.engine.as_str(), "agy" | "codex"),
-            "local_quotas.engine",
-        )?;
-        let prof_ok = !self.profile.is_empty()
-            && self.profile.len() <= 64
+        let ok = matches!(self.engine.as_str(), "agy" | "codex")
+            && (1..=64).contains(&self.profile.len())
             && self
                 .profile
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        crate::ensure_body(prof_ok, "local_quotas.profile")?;
-        crate::ensure_body(
-            matches!(self.family.as_str(), "gemini" | "claude_gpt" | "codex"),
-            "local_quotas.family",
-        )?;
-        for pct in [self.remaining_pct, self.five_hour_pct, self.weekly_pct] {
-            crate::ensure_body(pct.is_none_or(|p| p <= 100), "local_quotas.pct")?;
-        }
-        crate::ensure_body(
-            self.reset_at_ms.is_none_or(|ms| ms >= 0),
-            "local_quotas.reset_at_ms",
-        )?;
-        crate::ensure_body(self.probed_at_ms > 0, "local_quotas.probed_at_ms")
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && matches!(self.family.as_str(), "gemini" | "claude_gpt" | "codex")
+            && [self.remaining_pct, self.five_hour_pct, self.weekly_pct]
+                .iter()
+                .all(|p| p.is_none_or(|v| v <= 100))
+            && self.reset_at_ms.is_none_or(|ms| ms >= 0)
+            && self.probed_at_ms > 0;
+        crate::ensure_body(ok, "local_quotas")
     }
 }
 
@@ -794,9 +784,9 @@ impl Beat {
             gate_toolchain.validate()?;
         }
         crate::ensure_body(self.local_quotas.len() <= MAX_LOCAL_QUOTAS, "local_quotas")?;
-        for q in &self.local_quotas {
-            q.validate()?;
-        }
+        self.local_quotas
+            .iter()
+            .try_for_each(LocalQuotaBeat::validate)?;
         self.validate_hardware()
     }
 

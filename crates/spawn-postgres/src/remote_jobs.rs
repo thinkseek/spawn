@@ -993,33 +993,29 @@ pub struct NodeV1 {
     pub guardian: Option<Value>,
     /// Optional gate toolchain status from `beat.gate_toolchain`.
     pub gate_toolchain: Option<NodeGateToolchainBeat>,
-    /// Zero-secret per-profile local CLI subscription quota readings from `beat.local_quotas`.
+    /// Zero-secret per-profile local CLI quota readings from `beat.local_quotas`.
     pub local_quotas: Vec<NodeLocalQuota>,
 }
 
 /// Projection of one `beat.local_quotas` entry (zero-secret numeric quota).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NodeLocalQuota {
     /// CLI engine (`"agy"` or `"codex"`).
     pub engine: String,
-    /// Local profile slug (`"default"` or `"t3-..."`).
+    /// Local profile slug.
     pub profile: String,
-    /// Model family (`"gemini"`, `"claude_gpt"`, or `"codex"`).
+    /// Model family (`"gemini"|"claude_gpt"|"codex"`).
     pub family: String,
     /// Effective minimum remaining percentage (`0..=100`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_pct: Option<u8>,
-    /// Five-hour window remaining percentage (`0..=100`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Five-hour remaining percentage.
     pub five_hour_pct: Option<u8>,
-    /// Weekly window remaining percentage (`0..=100`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Weekly remaining percentage.
     pub weekly_pct: Option<u8>,
-    /// Whether the bucket is reported disabled.
-    #[serde(default)]
+    /// Bucket disabled flag.
     pub disabled: bool,
-    /// Earliest known quota reset timestamp in Unix epoch ms.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Earliest reset timestamp in Unix epoch ms.
     pub reset_at_ms: Option<i64>,
     /// Probe timestamp in Unix epoch ms.
     pub probed_at_ms: i64,
@@ -1177,25 +1173,13 @@ const NODE_V1_BEAT_FIELDS: &str = concat!(
         'probe_sha256', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'probe_sha256') = 'string' then n.beat -> 'gate_toolchain' -> 'probe_sha256' end,
         'reason', case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'reason') = 'string' and (n.beat -> 'gate_toolchain' ->> 'reason') in ('download_failed', 'hash_mismatch', 'extract_failed', 'probe_failed', 'drift_detected') then n.beat -> 'gate_toolchain' -> 'reason' end,
         'attempts', coalesce(case when jsonb_typeof(n.beat -> 'gate_toolchain' -> 'attempts') = 'number' and (n.beat -> 'gate_toolchain' ->> 'attempts') ~ '^[0-9]{1,5}$' then (n.beat -> 'gate_toolchain' ->> 'attempts')::bigint end, 0)) end,
-      'local_quotas', case when jsonb_typeof(n.beat -> 'local_quotas') = 'array' then coalesce((
-        select jsonb_agg(jsonb_build_object(
-          'engine', e.elem -> 'engine',
-          'profile', e.elem -> 'profile',
-          'family', e.elem -> 'family',
-          'remaining_pct', case when jsonb_typeof(e.elem -> 'remaining_pct') = 'number' and (e.elem ->> 'remaining_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'remaining_pct')::int <= 100 then e.elem -> 'remaining_pct' end,
-          'five_hour_pct', case when jsonb_typeof(e.elem -> 'five_hour_pct') = 'number' and (e.elem ->> 'five_hour_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'five_hour_pct')::int <= 100 then e.elem -> 'five_hour_pct' end,
-          'weekly_pct', case when jsonb_typeof(e.elem -> 'weekly_pct') = 'number' and (e.elem ->> 'weekly_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'weekly_pct')::int <= 100 then e.elem -> 'weekly_pct' end,
-          'disabled', coalesce(jsonb_typeof(e.elem -> 'disabled') = 'boolean' and (e.elem ->> 'disabled') = 'true', false),
-          'reset_at_ms', case when jsonb_typeof(e.elem -> 'reset_at_ms') = 'number' and (e.elem ->> 'reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'reset_at_ms' end,
-          'probed_at_ms', e.elem -> 'probed_at_ms') order by e.ord)
-        from jsonb_array_elements(n.beat -> 'local_quotas') with ordinality as e(elem, ord)
-        where e.ord <= 8
-          and jsonb_typeof(e.elem) = 'object'
-          and (e.elem ->> 'engine') in ('agy', 'codex')
-          and (e.elem ->> 'profile') ~ '^[A-Za-z0-9_-]{1,64}$'
-          and (e.elem ->> 'family') in ('gemini', 'claude_gpt', 'codex')
-          and jsonb_typeof(e.elem -> 'probed_at_ms') = 'number'
-          and (e.elem ->> 'probed_at_ms') ~ '^[0-9]{1,18}$'), '[]'::jsonb) else '[]'::jsonb end)"
+      'local_quotas', case when jsonb_typeof(n.beat -> 'local_quotas') = 'array' then coalesce((select jsonb_agg(jsonb_build_object(
+        'engine', e.elem -> 'engine', 'profile', e.elem -> 'profile', 'family', e.elem -> 'family', 'probed_at_ms', e.elem -> 'probed_at_ms',
+        'remaining_pct', case when (e.elem ->> 'remaining_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'remaining_pct')::int <= 100 then e.elem -> 'remaining_pct' end,
+        'five_hour_pct', case when (e.elem ->> 'five_hour_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'five_hour_pct')::int <= 100 then e.elem -> 'five_hour_pct' end,
+        'weekly_pct', case when (e.elem ->> 'weekly_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'weekly_pct')::int <= 100 then e.elem -> 'weekly_pct' end,
+        'disabled', coalesce((e.elem ->> 'disabled') = 'true', false), 'reset_at_ms', case when (e.elem ->> 'reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'reset_at_ms' end) order by e.ord)
+        from jsonb_array_elements(n.beat -> 'local_quotas') with ordinality as e(elem, ord) where e.ord <= 8 and jsonb_typeof(e.elem) = 'object' and (e.elem ->> 'engine') in ('agy', 'codex') and (e.elem ->> 'profile') ~ '^[A-Za-z0-9_-]{1,64}$' and (e.elem ->> 'family') in ('gemini', 'claude_gpt', 'codex') and (e.elem ->> 'probed_at_ms') ~ '^[0-9]{1,18}$'), '[]'::jsonb) else '[]'::jsonb end)"
 );
 
 /// Arguments for `POST /node/v1/enroll`.

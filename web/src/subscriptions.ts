@@ -113,22 +113,12 @@ const poolOf = (raw: unknown) => {
 export type QuotaPool = NonNullable<ReturnType<typeof poolOf>>;
 
 const readLocalQuota = wObj({
-  node: "s",
-  engine: "s",
-  profile: "s",
-  family: "s",
-  remaining_pct: "n?",
-  five_hour_pct: "n?",
-  weekly_pct: "n?",
-  disabled: "b",
-  available: "b",
-  reset_at_ms: "n?",
-  probed_at_ms: "n",
+  node: "s", engine: "s", profile: "s", family: "s",
+  remaining_pct: "n?", five_hour_pct: "n?", weekly_pct: "n?",
+  disabled: "b", available: "b", reset_at_ms: "n?", probed_at_ms: "n",
 });
 const localQuotaOf = (raw: unknown) =>
-  isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null
-    ? readLocalQuota(raw)
-    : null;
+  isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null ? readLocalQuota(raw) : null;
 
 const readPreset = wObj({
   preset_id: "s",

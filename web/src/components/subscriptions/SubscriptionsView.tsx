@@ -343,61 +343,28 @@ export function SubscriptionsView() {
             </Card>
 
             <Card>
-              <CardHeader
-                icon={<Server size={14} />}
-                title={t("各机本机订阅配额（官方实时探针）", "Per-node local subscription quotas")}
-                meta={
-                  <span className="tnum text-micro text-muted-foreground">
-                    {t(`${data.local_quotas.length} 项本地探针`, `${data.local_quotas.length} local probes`)}
-                  </span>
-                }
-              />
+              <CardHeader icon={<Server size={14} />} title={t("各机本机订阅配额（官方实时探针）", "Per-node local subscription quotas")} meta={<span className="tnum text-micro text-muted-foreground">{data.local_quotas.length}</span>} />
               {data.local_quotas.length === 0 ? (
-                <p className="px-4 py-3 text-caption text-faint-foreground">
-                  {t(
-                    "等待节点心跳上报本机 CLI 配额探针（每 5 分钟由各机本机 agy usage --json 自动刷新，零凭据离机）。",
-                    "Waiting for node heartbeats to report local CLI quota probes (refreshed every 5m locally via agy usage --json, zero credentials leave the node).",
-                  )}
-                </p>
+                <p className="px-4 py-3 text-caption text-faint-foreground">{t("等待节点心跳上报本机 CLI 配额探针（每 5 分钟本地刷新，零凭据离机）。", "Waiting for local CLI quota probes on node heartbeats (refreshed every 5m locally).")}</p>
               ) : (
                 <div className="grid gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
                   {data.local_quotas.map((q) => {
                     const pct = q.disabled ? 0 : (q.remaining_pct ?? 0);
-                    const familyLabel =
-                      q.family === "gemini"
-                        ? "Gemini"
-                        : q.family === "claude_gpt"
-                          ? "Claude / GPT"
-                          : q.family;
+                    const fam = q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family;
                     return (
-                      <div
-                        key={`${q.node}-${q.engine}-${q.profile}-${q.family}`}
-                        className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3"
-                      >
+                      <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
                         <div className="flex items-baseline justify-between gap-2 text-caption">
-                          <span className="truncate font-mono font-medium text-foreground">
-                            {q.node} · {familyLabel}
-                          </span>
-                          <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>
-                            {q.disabled ? t("已禁用", "disabled") : `${pct}%`}
-                          </span>
+                          <span className="truncate font-mono font-medium text-foreground">{q.node} · {fam}</span>
+                          <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : `${pct}%`}</span>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
-                          <div
-                            className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")}
-                            style={{ width: `${Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }}
-                          />
+                          <div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} />
                         </div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
                           <span className="font-mono">{q.engine}:{q.profile}</span>
                           {q.five_hour_pct !== null && <span className="tnum">· 5h {q.five_hour_pct}%</span>}
                           {q.weekly_pct !== null && <span className="tnum">· {t("周 ", "wk ")}{q.weekly_pct}%</span>}
-                          {q.reset_at_ms !== null && (
-                            <span className="tnum">
-                              · {t("重置 ", "resets ")}
-                              <Ago ms={q.reset_at_ms} />
-                            </span>
-                          )}
+                          {q.reset_at_ms !== null && <span className="tnum">· {t("重置 ", "resets ")}<Ago ms={q.reset_at_ms} /></span>}
                         </div>
                       </div>
                     );

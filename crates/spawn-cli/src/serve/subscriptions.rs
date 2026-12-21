@@ -502,46 +502,37 @@ fn add_fleet_digest_pools(
     }
 }
 
-fn local_quota_family(engine: &str, model: &str) -> Option<&'static str> {
-    let lower = model.to_ascii_lowercase();
-    if engine == "agy" {
-        if lower.contains("gemini") {
-            return Some("gemini");
-        }
-        if lower.contains("claude") || lower.contains("gpt") {
-            return Some("claude_gpt");
-        }
-    } else if engine == "codex" {
-        return Some("codex");
-    }
-    None
-}
-
 fn node_local_quota_availability(
     quotas: &[NodeLocalQuota],
     engine: &str,
     model: &str,
     now: i64,
 ) -> Option<(bool, Option<String>, Option<i64>)> {
-    let family = local_quota_family(engine, model)?;
-    let matching: Vec<&NodeLocalQuota> = quotas
+    let lower = model.to_ascii_lowercase();
+    let family = match engine {
+        "agy" if lower.contains("gemini") => "gemini",
+        "agy" if lower.contains("claude") || lower.contains("gpt") => "claude_gpt",
+        "codex" => "codex",
+        _ => return None,
+    };
+    let rows: Vec<&NodeLocalQuota> = quotas
         .iter()
         .filter(|q| q.engine == engine && q.family == family)
         .collect();
-    if matching.is_empty() {
+    if rows.is_empty() {
         return None;
     }
-    let any_ok = matching
+    if rows
         .iter()
-        .any(|q| !q.disabled && q.remaining_pct.is_none_or(|p| p > 0));
-    if any_ok {
+        .any(|q| !q.disabled && q.remaining_pct.is_none_or(|p| p > 0))
+    {
         return Some((true, None, None));
     }
-    let reset = matching
+    let reset = rows
         .iter()
         .filter_map(|q| q.reset_at_ms.filter(|&ms| ms > now))
         .min();
-    Some((false, Some("local quota exhausted".to_string()), reset))
+    Some((false, Some("local quota exhausted".into()), reset))
 }
 
 fn add_node_local_pools(
@@ -583,13 +574,11 @@ fn add_node_local_pools(
                     acc.accounts.insert(safe_account_id(model));
                     acc.billing_kinds.insert("node_local".to_string());
                     if live
-                        && let Some((q_ok, q_reason, q_reset)) =
+                        && let Some((ok, why, rst)) =
                             node_local_quota_availability(&node.local_quotas, engine, model, now)
                     {
-                        if q_reset.is_some() {
-                            acc.cooldown_until_ms = q_reset;
-                        }
-                        acc.note_availability(q_ok, || q_reason);
+                        acc.cooldown_until_ms = rst.or(acc.cooldown_until_ms);
+                        acc.note_availability(ok, || why);
                     } else {
                         acc.note_availability(live, || reason.clone());
                     }
@@ -737,29 +726,15 @@ fn view(
 
 fn build_local_quotas(fleet: &FleetSources<'_>, now: i64) -> Vec<Value> {
     let lost_ms = fleet.lost_after_ms.max(1);
-    let mut rows = Vec::new();
-    for node in fleet.nodes {
-        if node.status != NodeStatus::Active || super::v1_node_is_standby(node, now, lost_ms) {
-            continue;
-        }
-        for q in &node.local_quotas {
-            let available = !q.disabled && q.remaining_pct.is_none_or(|p| p > 0);
-            rows.push(json!({
-                "node": node.name,
-                "engine": q.engine,
-                "profile": q.profile,
-                "family": q.family,
-                "remaining_pct": q.remaining_pct,
-                "five_hour_pct": q.five_hour_pct,
-                "weekly_pct": q.weekly_pct,
-                "disabled": q.disabled,
-                "available": available,
-                "reset_at_ms": q.reset_at_ms,
-                "probed_at_ms": q.probed_at_ms,
-            }));
-        }
-    }
-    rows
+    fleet.nodes.iter()
+        .filter(|n| n.status == NodeStatus::Active && !super::v1_node_is_standby(n, now, lost_ms))
+        .flat_map(|node| node.local_quotas.iter().map(move |q| json!({
+            "node": node.name, "engine": q.engine, "profile": q.profile, "family": q.family,
+            "remaining_pct": q.remaining_pct, "five_hour_pct": q.five_hour_pct, "weekly_pct": q.weekly_pct,
+            "disabled": q.disabled, "available": !q.disabled && q.remaining_pct.is_none_or(|p| p > 0),
+            "reset_at_ms": q.reset_at_ms, "probed_at_ms": q.probed_at_ms,
+        })))
+        .collect()
 }
 
 fn view_with_fleet(
