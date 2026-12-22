@@ -328,10 +328,10 @@ pub fn tier_role(grade: Option<SkillGrade>) -> Option<&'static str> {
 }
 
 /// Default T3 (`l3`) strategic decision & L2 escalation preset id.
-pub const TOPDOWN_L3_PRESET_ID: &str = "topdown-l3-fable";
-const TOPDOWN_L3_ENGINE_LABEL: &str = "claude";
-const TOPDOWN_L3_MODEL_LABEL: &str = "claude-fable-5-2";
-const TOPDOWN_L3_EXECUTION_PROFILE: &str = "fable-5-2";
+pub const TOPDOWN_L3_PRESET_ID: &str = "topdown-l3-neon";
+const TOPDOWN_L3_ENGINE_LABEL: &str = "agy";
+const TOPDOWN_L3_MODEL_LABEL: &str = "gemini-pro-orchestrator-neon";
+const TOPDOWN_L3_EXECUTION_PROFILE: &str = "neon-top";
 const TOPDOWN_L3_COST_RANK: u32 = 30;
 
 /// Default T2 (`l2`) strong mainline supervisor/execution preset id.
@@ -344,7 +344,7 @@ const TOPDOWN_L2_COST_RANK: u32 = 20;
 /// Default T1 (`l1`) controlled deterministic mechanical offload preset id.
 pub const TOPDOWN_L1_PRESET_ID: &str = "topdown-l1-mechanical";
 const TOPDOWN_L1_ENGINE_LABEL: &str = "claude";
-const TOPDOWN_L1_MODEL_LABEL: &str = "deepseek-v4";
+const TOPDOWN_L1_MODEL_LABEL: &str = "passthrough/deepseek-v4-1-flash-261214";
 const TOPDOWN_L1_EXECUTION_PROFILE: &str = "mechanical-l1";
 const TOPDOWN_L1_COST_RANK: u32 = 10;
 
@@ -371,7 +371,7 @@ pub struct TopDownPresetSpec {
     pub lock_initial_grade: bool,
 }
 
-/// The default top-down stack: `T3` (`claude-fable-5-2`) and `T2`
+/// The default top-down stack: `T3` (`gemini-pro-orchestrator-neon`) and `T2`
 pub fn topdown_default_stack(
     include_l1: bool,
     l1_model_label: Option<&str>,
@@ -1852,5 +1852,57 @@ pub fn evaluate_pv5_window(
         window_start_ms,
         tier_samples,
         per_preset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topdown_default_stack_uses_live_defaults() {
+        let stack = topdown_default_stack(true, None);
+        let summary: Vec<_> = stack
+            .iter()
+            .map(|s| {
+                (
+                    s.preset_id,
+                    s.engine_label,
+                    s.model_label.as_str(),
+                    s.execution_profile,
+                    s.tier,
+                    s.initial_grade,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "topdown-l3-neon",
+                    "agy",
+                    "gemini-pro-orchestrator-neon",
+                    "neon-top",
+                    TopDownTier::TopDecision,
+                    SkillGrade::L3,
+                ),
+                (
+                    "topdown-l2-neon",
+                    "agy",
+                    "gemini-pro-orchestrator-neon",
+                    "neon-mainline",
+                    TopDownTier::Mainline,
+                    SkillGrade::L2,
+                ),
+                (
+                    "topdown-l1-mechanical",
+                    "claude",
+                    "passthrough/deepseek-v4-1-flash-261214",
+                    "mechanical-l1",
+                    TopDownTier::MechanicalOffload,
+                    SkillGrade::L1,
+                ),
+            ]
+        );
     }
 }

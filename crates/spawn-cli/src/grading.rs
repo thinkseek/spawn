@@ -65,9 +65,10 @@ pub(crate) const USAGE: &str = "usage:
        at most one per preset per interval)
   spawn grade init-topdown [--with-l1] [--l1-model <label>] [--json]
       (idempotently seeds the top-down 3-tier default catalog: locked l3 top-decision preset
-       topdown-l3-fable on claude / claude-fable-5-2, and locked l2 mainline preset
+       topdown-l3-neon on agy / gemini-pro-orchestrator-neon, and locked l2 mainline preset
        topdown-l2-neon on agy / gemini-pro-orchestrator-neon; --with-l1 also seeds and
-       onboards l1 mechanical-offload preset topdown-l1-mechanical on deepseek-v4 or
+       onboards l1 mechanical-offload preset topdown-l1-mechanical on
+       passthrough/deepseek-v4-1-flash-261214 or
        --l1-model, leaving existing presets untouched)
   spawn grade status [--json]
       (read-only catalog and PV5 28-day calibration window readiness status: presets with
