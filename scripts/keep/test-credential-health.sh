@@ -53,7 +53,7 @@ reset() {
   chmod 600 "$scratch/credentials/spawn-jev-relay.service/typesafe.api-key"
   printf '[Service]\nLoadCredential=typesafe.api-key:/run/keep/typesafe.api-key\nExecStart=/usr/bin/python3 relay\n' >"$scratch/unit"
   printf 'jev-relay: 200 600ms 5000B\n' >"$scratch/journal"
-  export FAKE_ACTIVE=active FAKE_STARTED="$(date -d '-5 min' '+%a %F %T %z')" FAKE_HEALTH=200 CH_UPTIME_S=100000
+  export FAKE_ACTIVE=active FAKE_STARTED="$(LC_ALL=C date -d '-5 min' '+%a %F %T %z')" FAKE_HEALTH=200 CH_UPTIME_S=100000
   unset FAKE_INV FAKE_UNITS FAKE_UNIT_STATES FAKE_UNIT_FAILED FAKE_REAL_CURL
 }
 run() {
@@ -82,13 +82,13 @@ reset; chmod 644 "$scratch/keep/typesafe.api-key"; run >/dev/null; expect_only d
 reset; : >"$scratch/keep/typesafe.api-key"; run >/dev/null; expect_only delivery_missing "empty delivery"
 
 # Issue #347: SHA-256 digest comparison vs mtime fallback
-reset; touch "$scratch/keep/typesafe.api-key"; FAKE_STARTED="$(date -d '-10 min' '+%a %F %T %z')" run >/dev/null
+reset; touch "$scratch/keep/typesafe.api-key"; FAKE_STARTED="$(LC_ALL=C date -d '-10 min' '+%a %F %T %z')" run >/dev/null
 expect_ok "same-bytes rewrite newer mtime stays healthy"
 reset; printf 'rotated-secret-9981\n' >"$scratch/keep/typesafe.api-key"; chmod 600 "$scratch/keep/typesafe.api-key"
 out=$(run); expect_only not_loaded "rotated delivery triggers not_loaded"
 grep -q "loaded credential digest" <<<"$out" && ! grep -q "rotated-secret-9981" <<<"$out" "$scratch/alerts" 2>/dev/null && pass "digest reason omits secret" || fail "digest reason/leak"
 reset; mkdir -p "$scratch/empty-creds"; touch "$scratch/keep/typesafe.api-key"
-out=$(CH_CREDENTIALS_ROOT="$scratch/empty-creds" FAKE_STARTED="$(date -d '-10 min' '+%a %F %T %z')" run)
+out=$(CH_CREDENTIALS_ROOT="$scratch/empty-creds" FAKE_STARTED="$(LC_ALL=C date -d '-10 min' '+%a %F %T %z')" run)
 expect_only not_loaded "mtime fallback flags newer delivery"; grep -q "mtime fallback" <<<"$out" && pass "fallback names mtime" || fail "fallback msg"
 
 reset; FAKE_ACTIVE=failed run >/dev/null; expect_only service_down "inactive unit"

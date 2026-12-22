@@ -506,11 +506,13 @@ pub(super) fn attach_runtime(terminals: &mut Value, board: &Value) {
         for key in ["execution_id", "live", "watched", "status", "authority"] {
             terminal[key] = row[key].clone();
         }
-        if terminal
-            .get("agent_status")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s == "unknown")
-            && let Some(derived) = board_agent_status(row)
+        let derived = board_agent_status(row);
+        if (derived == Some("blocked")
+            || terminal
+                .get("agent_status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == "unknown"))
+            && let Some(derived) = derived
         {
             terminal["agent_status"] = json!(derived);
         }
@@ -518,7 +520,9 @@ pub(super) fn attach_runtime(terminals: &mut Value, board: &Value) {
             .get("current_activity")
             .and_then(Value::as_str)
             .is_none_or(|s| s.trim().is_empty());
-        if empty_activity && let Some(activity) = board_activity_line(row) {
+        if (derived == Some("blocked") || empty_activity)
+            && let Some(activity) = board_activity_line(row)
+        {
             terminal["current_activity"] = json!(activity);
         }
     }
@@ -1051,6 +1055,11 @@ mod tests {
                 "origin": {"kind": "spawn_managed", "owner_session": "session_supervisor", "terminal_name": "keep"},
                 "labels": {}, "agent_status": "idle", "current_activity": "Custom node activity"
             },
+            {
+                "address": "n252/agent-blocked", "machine": "n252",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_guardian_n252", "terminal_name": "agent-blocked"},
+                "labels": {}, "agent_status": "working", "current_activity": "Objective 1"
+            },
         ]);
         attach_runtime(&mut terminals, &board);
 
@@ -1066,5 +1075,8 @@ mod tests {
         // Non-unknown agent_status & non-empty current_activity are preserved.
         assert_eq!(terminals[3]["agent_status"], "idle");
         assert_eq!(terminals[3]["current_activity"], "Custom node activity");
+        // Structured `needs_owner` always overrides stale `working` status & activity.
+        assert_eq!(terminals[4]["agent_status"], "blocked");
+        assert_eq!(terminals[4]["current_activity"], "Waiting for permission");
     }
 }

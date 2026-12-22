@@ -615,6 +615,10 @@ pub(crate) fn alert_untested(store: &spawn_postgres::PostgresStore) -> Option<St
             lock(&TOLD).insert(key.clone());
             Some(format!("capabilities: {key}"))
         }
+        Err(error) if error.to_string().contains("was already fired") => {
+            lock(&TOLD).insert(key.clone());
+            None
+        }
         Err(error) => Some(format!("capabilities: {key} not recorded yet: {error}")),
     }
 }

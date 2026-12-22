@@ -55,6 +55,14 @@ impl Prices {
         Ok(prices)
     }
 
+    pub(crate) fn with_store(store: &spawn_postgres::PostgresStore) -> Result<Self, String> {
+        let env = Self::from_env()?;
+        match store.cost_catalog(env.as_value()) {
+            Ok(merged) if merged.is_object() => Ok(Self(merged)),
+            _ => Ok(env),
+        }
+    }
+
     pub(crate) fn built_in() -> Self {
         let models = BUILT_IN
             .into_iter()
