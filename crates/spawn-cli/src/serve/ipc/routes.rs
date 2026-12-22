@@ -249,6 +249,13 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
         return handle_api_get("/api/hardware", req, state);
     }
 
+    if req.path == "/api/graft/monitor" {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return ipc_not_allowed("GET");
+        }
+        return handle_api_get("/api/graft/monitor", req, state);
+    }
+
     if let Some(agent_route) = serve::parse_agent_route(&req.path) {
         return handle_agent_ipc_route(agent_route, req, state);
     }
@@ -620,6 +627,7 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
                 "/api/features/truth" => serve::feature_map::feature_truth_answer(&req.query),
                 "/api/episodes" => serve::episodes_answer(&req.query),
                 "/api/hardware" => serve::hardware::hardware_answer(&req.query),
+                "/api/graft/monitor" => serve::graft_monitor::monitor_answer(&req.query),
                 _ => {
                     let Some(read) =
                         serve::reader(&req.path, &req.query, serve::Freshness::of(accepted))

@@ -3574,6 +3574,8 @@
         "crates/spawn-cli/src/serve/feature_map/tests/truth.rs",
         "crates/spawn-cli/src/serve/feature_map/truth.rs",
         "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
+        "crates/spawn-cli/src/serve/graft_monitor.rs",
+        "crates/spawn-cli/src/serve/graft_monitor_tests.rs",
         "crates/spawn-cli/src/serve/gzip.rs",
         "crates/spawn-cli/src/serve/hardware.rs",
         "crates/spawn-cli/src/serve/hardware_extra.rs",

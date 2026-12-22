@@ -19,6 +19,7 @@ mod device_auth;
 mod digest;
 mod drain;
 pub(crate) mod feature_map;
+mod graft_monitor;
 mod gzip;
 mod hardware;
 mod hardware_extra;
@@ -2627,6 +2628,12 @@ fn handle_api_request(
     if attach::is_attach_path(path) {
         return attach::handle_route(guarded, path, query, shared).map(|()| None);
     }
+    if path == "/api/graft/monitor"
+        && guarded.request().method() == &Method::Post
+        && graft_monitor::has_valid_ingest_token(guarded.request())
+    {
+        return finish(guarded, graft_monitor::respond_ingest);
+    }
     let dom = shared.cookie_domain.as_deref();
     let access = match access(
         guarded.request(),
@@ -2670,6 +2677,12 @@ fn handle_api_request(
     }
     if path == "/api/hardware" {
         return respond_get_answer(guarded, shared, || hardware::hardware_answer(query));
+    }
+    if path == "/api/graft/monitor" {
+        if guarded.request().method() == &Method::Post {
+            return finish(guarded, graft_monitor::respond_ingest);
+        }
+        return respond_get_answer(guarded, shared, || graft_monitor::monitor_answer(query));
     }
     if is_storage_read_route(path) {
         return finish(guarded, |r| respond_storage_read(r, path, query, shared));
