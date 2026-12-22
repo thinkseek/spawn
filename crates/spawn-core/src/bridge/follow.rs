@@ -82,16 +82,74 @@ pub(super) fn typed_since(
     ours: &dyn Fn(&CommandId) -> bool,
 ) -> bool {
     String::from_utf8_lossy(bytes).lines().any(|line| {
-        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
-            value["type"] == "USER_INPUT"
-                && value["created_at"]
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|value| line_typed_since(&value, not_before, ours))
+    })
+}
+
+fn line_typed_since(
+    value: &serde_json::Value,
+    not_before: u64,
+    ours: &dyn Fn(&CommandId) -> bool,
+) -> bool {
+    let has_marker = |text: &str| crate::message::markers(text).iter().any(ours);
+    let ts_ok = |raw: Option<&str>| {
+        raw.and_then(rfc3339_ms)
+            .and_then(|created| u64::try_from(created).ok())
+            .is_some_and(|created| created >= not_before)
+    };
+    match value["type"].as_str() {
+        // Agy native transcript
+        Some("USER_INPUT") => {
+            ts_ok(value["created_at"].as_str()) && value["content"].as_str().is_some_and(has_marker)
+        }
+        // Codex rollout `event_msg` (`user_message`)
+        Some("event_msg") if value["payload"]["type"] == "user_message" => {
+            ts_ok(
+                value["timestamp"]
                     .as_str()
-                    .and_then(rfc3339_ms)
-                    .and_then(|created| u64::try_from(created).ok())
-                    .is_some_and(|created| created >= not_before)
-                && value["content"]
+                    .or_else(|| value["created_at"].as_str()),
+            ) && value["payload"]["message"]
+                .as_str()
+                .or_else(|| value["payload"]["text"].as_str())
+                .is_some_and(has_marker)
+        }
+        // Codex rollout `response_item` (`role == "user"`)
+        Some("response_item") if value["payload"]["role"] == "user" => {
+            ts_ok(
+                value["timestamp"]
                     .as_str()
-                    .is_some_and(|content| crate::message::markers(content).iter().any(ours))
+                    .or_else(|| value["created_at"].as_str()),
+            ) && value_text_has_marker(&value["payload"]["content"], &has_marker)
+        }
+        // Gemini chat/stream user message
+        Some("user") => {
+            ts_ok(
+                value["timestamp"]
+                    .as_str()
+                    .or_else(|| value["created_at"].as_str()),
+            ) && value_text_has_marker(&value["content"], &has_marker)
+        }
+        Some("message") if value["role"] == "user" => {
+            ts_ok(
+                value["timestamp"]
+                    .as_str()
+                    .or_else(|| value["created_at"].as_str()),
+            ) && value_text_has_marker(&value["content"], &has_marker)
+        }
+        _ => false,
+    }
+}
+
+fn value_text_has_marker(val: &serde_json::Value, has_marker: &dyn Fn(&str) -> bool) -> bool {
+    if let Some(s) = val.as_str() {
+        return has_marker(s);
+    }
+    val.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.as_str().is_some_and(has_marker)
+                || item["text"].as_str().is_some_and(has_marker)
+                || item["content"].as_str().is_some_and(has_marker)
         })
     })
 }
@@ -191,5 +249,43 @@ impl Watching {
 impl Default for Watching {
     fn default() -> Self {
         Self::Watched { dirty: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_since_matches_agy_codex_and_gemini_user_lines() {
+        let target_cmd = CommandId(42);
+        let marker = crate::message::marker(target_cmd);
+        let ours = |id: &CommandId| *id == target_cmd;
+        let ts = "2026-12-22T12:00:00Z";
+        let not_before = u64::try_from(rfc3339_ms(ts).unwrap()).unwrap();
+
+        let agy = format!(r#"{{"type":"USER_INPUT","created_at":"{ts}","content":"hi {marker}"}}"#);
+        let codex_ev = format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"user_message","message":"run {marker}"}}}}"#
+        );
+        let codex_resp = format!(
+            r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"prompt {marker}"}}]}}}}"#
+        );
+        let gemini_chat =
+            format!(r#"{{"type":"user","timestamp":"{ts}","content":"ask {marker}"}}"#);
+        let gemini_stream = format!(
+            r#"{{"type":"message","role":"user","timestamp":"{ts}","content":"msg {marker}"}}"#
+        );
+        let stale = format!(
+            r#"{{"timestamp":"2020-01-01T00:00:00Z","type":"event_msg","payload":{{"type":"user_message","message":"{marker}"}}}}"#
+        );
+
+        for sample in [agy, codex_ev, codex_resp, gemini_chat, gemini_stream] {
+            assert!(
+                typed_since(sample.as_bytes(), not_before, &ours),
+                "missed: {sample}"
+            );
+        }
+        assert!(!typed_since(stale.as_bytes(), not_before, &ours));
     }
 }
