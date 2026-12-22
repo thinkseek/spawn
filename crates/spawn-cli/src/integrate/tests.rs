@@ -592,6 +592,67 @@ fn gate_acceptance_evidence_and_verifier_digest_contracts() {
     assert!(super::resolve_gate_verifier_digest(&good["inputs"], &json!({})).is_err());
 }
 
+#[test]
+fn gate_acceptance_evidence_verifies_cargo_test_target_and_filter_tokens() {
+    use spawn_core::coord::{Acceptance, NonEmpty, Text};
+
+    let cargo_verdict = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh"],
+        "verified_tests": [
+            "cargo-target::spawn-cli::test::verify_chain",
+            "cargo-target::spawn-cli::test::help",
+            "cargo-target::spawn-cli::bin::spawn",
+            "cargo-target::spawn-core::lib::spawn_core",
+            "cargo-target::spawn-core::doc::spawn_core",
+            "verify_chain_cli_receipt_negative_tamper_size_and_anchor_contracts",
+            "serve::approvals::tests::approves",
+            "serve::stream::tests::streams",
+            "transcripts::parses_line",
+        ]
+    });
+    for ok_cmd in [
+        "cargo test -p spawn-cli --test verify_chain",
+        "cargo test --package=spawn-cli --test=verify_chain",
+        "cargo test -p spawn-core",
+        "cargo test -p spawn-core --doc",
+        "cargo test -p spawn-core --lib transcripts",
+        "cargo test -p spawn-cli --test verify_chain --test help",
+        "cargo test -p spawn-cli --bin=spawn serve::approvals::tests",
+        "cargo test -p spawn-cli serve::approvals::tests && cargo test -p spawn-cli serve::stream::tests",
+    ] {
+        let acc = NonEmpty::new(vec![Acceptance::Test {
+            name: Text::new(ok_cmd).unwrap(),
+        }])
+        .unwrap();
+        super::verify_gate_acceptance_evidence(&acc, &cargo_verdict)
+            .unwrap_or_else(|e| panic!("expected {ok_cmd:?} to verify, got {e}"));
+    }
+    for bad_cmd in [
+        "cargo test -p spawn-cli --test missing_test",
+        "cargo test -p spawn-cli --test=definitely_missing_target",
+        "cargo test -p spawn-cli --bin=definitely_missing_bin",
+        "cargo test -p spawn-cli --test",
+        "cargo test -p spawn-cli --bin",
+        "cargo test -p",
+        "cargo test -p spawn-cli --test=",
+        "cargo test -p spawn-cli --doc",
+        "cargo test -p spawn-postgres",
+        "cargo test -p spawn-cli --bin spawn -- nonexistent_filter",
+        "cargo test -p spawn-cli --test verify_chain && node --test web/test/alerts.test.ts",
+        "cargo-target::spawn-cli::test::verify_chain",
+    ] {
+        let acc = NonEmpty::new(vec![Acceptance::Test {
+            name: Text::new(bad_cmd).unwrap(),
+        }])
+        .unwrap();
+        assert!(
+            super::verify_gate_acceptance_evidence(&acc, &cargo_verdict).is_err(),
+            "expected {bad_cmd:?} to fail closed"
+        );
+    }
+}
+
 const MIN: i64 = 60_000;
 const GAP: i64 = 5 * MIN;
 

@@ -6658,15 +6658,141 @@ fn collect_norm_set(value: Option<&Value>) -> BTreeSet<String> {
         .collect()
 }
 
+const CARGO_TARGET_PREFIX: &str = "cargo-target::";
+
 fn matches_test_token(entry: &str, expected: &str) -> bool {
     let (entry, expected) = (entry.trim(), expected.trim());
-    entry == expected
-        || entry
-            .strip_prefix(expected)
-            .is_some_and(|r| r.starts_with("::"))
-        || entry
-            .strip_suffix(expected)
-            .is_some_and(|p| p.ends_with("::"))
+    !entry.starts_with(CARGO_TARGET_PREFIX)
+        && (entry == expected
+            || entry
+                .strip_prefix(expected)
+                .is_some_and(|r| r.starts_with("::"))
+            || entry
+                .strip_suffix(expected)
+                .is_some_and(|p| p.ends_with("::")))
+}
+
+fn take_flag_value<'a>(
+    tokens: &[&'a str],
+    i: &mut usize,
+    tok: &'a str,
+    prefix: &str,
+) -> Option<&'a str> {
+    if let Some(val) = tok.strip_prefix(prefix) {
+        return (!val.is_empty() && !val.starts_with('-')).then_some(val);
+    }
+    let next = tokens.get(*i + 1).copied()?;
+    if next.is_empty() || next.starts_with('-') {
+        return None;
+    }
+    *i += 1;
+    Some(next)
+}
+
+struct CargoClause<'a> {
+    pkg: &'a str,
+    targets: Vec<(&'a str, Option<&'a str>)>,
+    filters: Vec<&'a str>,
+}
+
+fn parse_cargo_clause(clause: &str) -> Option<CargoClause<'_>> {
+    let tokens: Vec<&str> = clause.split_whitespace().collect();
+    if tokens.first().copied() != Some("cargo") || tokens.get(1).copied() != Some("test") {
+        return None;
+    }
+    let (mut pkg, mut after_sep) = (None::<&str>, false);
+    let (mut targets, mut filters) = (Vec::new(), Vec::new());
+    let mut i = 2;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if after_sep {
+            if !tok.starts_with('-') {
+                filters.push(tok);
+            }
+            i += 1;
+            continue;
+        }
+        match tok {
+            "--" => after_sep = true,
+            "-p" | "--package" => pkg = Some(take_flag_value(&tokens, &mut i, tok, "__none__")?),
+            t if t.starts_with("-p=") => pkg = Some(take_flag_value(&tokens, &mut i, t, "-p=")?),
+            t if t.starts_with("--package=") => {
+                pkg = Some(take_flag_value(&tokens, &mut i, t, "--package=")?);
+            }
+            "--test" => targets.push((
+                "test",
+                Some(take_flag_value(&tokens, &mut i, tok, "__none__")?),
+            )),
+            t if t.starts_with("--test=") => targets.push((
+                "test",
+                Some(take_flag_value(&tokens, &mut i, t, "--test=")?),
+            )),
+            "--bin" => targets.push((
+                "bin",
+                Some(take_flag_value(&tokens, &mut i, tok, "__none__")?),
+            )),
+            t if t.starts_with("--bin=") => {
+                targets.push(("bin", Some(take_flag_value(&tokens, &mut i, t, "--bin=")?)));
+            }
+            "--lib" => targets.push(("lib", None)),
+            "--doc" => targets.push(("doc", None)),
+            t if t.starts_with('-') => {}
+            other => filters.push(other),
+        }
+        i += 1;
+    }
+    Some(CargoClause {
+        pkg: pkg.filter(|p| !p.is_empty())?,
+        targets,
+        filters,
+    })
+}
+
+fn matches_cargo_clause(verified_tests: &[&str], clause: &str) -> bool {
+    let Some(c) = parse_cargo_clause(clause) else {
+        return false;
+    };
+    if c.targets.is_empty() {
+        let pkg_prefix = format!("{CARGO_TARGET_PREFIX}{}::", c.pkg);
+        if !verified_tests
+            .iter()
+            .any(|e| e.trim().starts_with(&pkg_prefix))
+        {
+            return false;
+        }
+    } else if c.targets.iter().any(|&(kind, name)| {
+        let prefix = match name {
+            Some(n) => format!("{CARGO_TARGET_PREFIX}{}::{kind}::{n}", c.pkg),
+            None => format!("{CARGO_TARGET_PREFIX}{}::{kind}::", c.pkg),
+        };
+        !verified_tests.iter().any(|e| match name {
+            Some(_) => e.trim() == prefix,
+            None => e.trim().starts_with(&prefix),
+        })
+    }) {
+        return false;
+    }
+    c.filters.iter().all(|f| {
+        verified_tests.iter().any(|e| {
+            let t = e.trim();
+            !t.starts_with(CARGO_TARGET_PREFIX) && (matches_test_token(t, f) || t.contains(f))
+        })
+    })
+}
+
+fn verified_test_evidence_matches(verified_tests: &[&str], expected: &str) -> bool {
+    let trimmed = expected.trim();
+    if verified_tests
+        .iter()
+        .any(|e| matches_test_token(e, trimmed))
+    {
+        return true;
+    }
+    if !trimmed.starts_with("cargo test") {
+        return false;
+    }
+    let mut clauses = trimmed.split("&&").map(str::trim).peekable();
+    clauses.peek().is_some() && clauses.all(|c| matches_cargo_clause(verified_tests, c))
 }
 
 #[cfg(test)]
@@ -6731,9 +6857,7 @@ pub(super) fn verify_gate_acceptance_evidence_with_review(
             }
             Acceptance::Test { name } => {
                 if !passed.contains("check-tests")
-                    || !verified_tests
-                        .iter()
-                        .any(|e| matches_test_token(e, name.as_str()))
+                    || !verified_test_evidence_matches(&verified_tests, name.as_str())
                 {
                     return Err(format!(
                         "gate verdict lacks verified test evidence for Test({})",

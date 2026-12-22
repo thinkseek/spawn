@@ -266,6 +266,26 @@ verified_lines() {
     awk '/^test [A-Za-z0-9_:-]+ \.\.\. ok$/ { print $2 }' "$@" | LC_ALL=C sort -u |
         awk '{ line = (n == 0) ? ("VERIFIED_TESTS " $0) : (line " " $0); n++; if (n == 40) { print line; n = 0 } }
              END { if (n > 0) print line }'
+    awk '
+        /^=== shard [0-9]+ target [^ ]+ start / { cur = $5; cur_ok = 0; doc_ok = 0; next }
+        /^[[:space:]]*Doc-tests / { doc_ok = 0; next }
+        /^test .+ \.\.\. ok$/ { cur_ok++; doc_ok++; next }
+        /^=== shard [0-9]+ target [^/]+\/(lib|bin|test|doc)\/[^ ]+ rc=0 / {
+            if ($5 ~ /\/doc\//) {
+                if (doc_ok > 0) {
+                    t = $5; gsub(/\//, "::", t)
+                    print "cargo-target::" t
+                }
+                doc_ok = 0
+            } else if ($5 == cur && cur_ok > 0) {
+                t = $5; gsub(/\//, "::", t)
+                print "cargo-target::" t
+                cur = ""; cur_ok = 0
+            }
+        }
+    ' "$@" | LC_ALL=C sort -u |
+        awk '{ line = (n == 0) ? ("VERIFIED_TESTS " $0) : (line " " $0); n++; if (n == 40) { print line; n = 0 } }
+             END { if (n > 0) print line }'
 }
 
 now_ms() {
