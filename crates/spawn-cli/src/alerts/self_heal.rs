@@ -37,6 +37,9 @@ const SUPERVISOR_STUCK_MIN: f64 = 0.70;
 pub(crate) const PERSISTENT_STUCK_MS: i64 = 900_000;
 pub(crate) const DEFAULT_DOCTOR_DWELL_MS: i64 = 180_000;
 pub(crate) const DEFAULT_DOCTOR_COOLDOWN_MS: i64 = 3_600_000;
+pub(crate) const DEFAULT_RESIDENT_COMPACT_TOKENS: i64 = 200_000;
+pub(crate) const RESIDENT_COMPACT_COOLDOWN_MS: i64 = 1_800_000;
+pub(crate) const DEFAULT_BLOCKED_TASK_DWELL_MS: i64 = 2_700_000;
 const DEFAULT_AUTO_RESUME_MAX: u32 = 3;
 const DEFAULT_DOCTOR_TIMEOUT: Duration = Duration::from_mins(5);
 const PROMPT_LOG_TAIL_BYTES: usize = 1200;
@@ -58,6 +61,15 @@ pub(crate) enum HealAction {
     },
     TriggerStuckDoctor {
         incident: DoctorIncident,
+    },
+    CompactResidentContext {
+        agent_id: String,
+        session_id: String,
+        context_tokens: i64,
+    },
+    CancelBlockedTask {
+        task: BlockedTask,
+        dwell_ms: i64,
     },
 }
 
@@ -122,6 +134,8 @@ pub(crate) struct Config {
     pub(crate) auto_resume_max: u32,
     pub(crate) state_dir: PathBuf,
     pub(crate) doctor_timeout: Duration,
+    pub(crate) resident_compact_tokens: i64,
+    pub(crate) blocked_task_dwell_ms: i64,
 }
 
 impl Default for Config {
@@ -133,6 +147,8 @@ impl Default for Config {
             auto_resume_max: DEFAULT_AUTO_RESUME_MAX,
             state_dir: PathBuf::from("/tmp/spawn-state"),
             doctor_timeout: DEFAULT_DOCTOR_TIMEOUT,
+            resident_compact_tokens: DEFAULT_RESIDENT_COMPACT_TOKENS,
+            blocked_task_dwell_ms: DEFAULT_BLOCKED_TASK_DWELL_MS,
         }
     }
 }
@@ -189,6 +205,16 @@ impl Config {
             auto_resume_max,
             state_dir,
             doctor_timeout: DEFAULT_DOCTOR_TIMEOUT,
+            resident_compact_tokens: parse_i64(
+                "SPAWN_RESIDENT_COMPACT_TOKENS",
+                DEFAULT_RESIDENT_COMPACT_TOKENS,
+                &mut warnings,
+            ),
+            blocked_task_dwell_ms: parse_i64(
+                "SPAWN_BLOCKED_TASK_DWELL_MS",
+                DEFAULT_BLOCKED_TASK_DWELL_MS,
+                &mut warnings,
+            ),
         };
         (cfg, warnings)
     }
@@ -199,6 +225,8 @@ pub(crate) struct FleetMember {
     #[serde(default)]
     pub(crate) agent_id: String,
     pub(crate) session_id: String,
+    #[serde(default)]
+    pub(crate) engine: String,
     #[serde(default)]
     pub(crate) live: bool,
     #[serde(default)]
@@ -265,6 +293,23 @@ pub(crate) struct TriggerRecord {
     pub(crate) at_ms: i64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ResidentContext {
+    pub(crate) session_id: String,
+    pub(crate) context_tokens: i64,
+    pub(crate) at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BlockedTask {
+    pub(crate) task_id: i64,
+    pub(crate) mission_id: i64,
+    pub(crate) job_id: String,
+    pub(crate) leased_at_ms: i64,
+    #[serde(default)]
+    pub(crate) detail: String,
+}
+
 /// One `rows` record: the row-level `state` gate plus the flattened alert payload.
 #[derive(Deserialize)]
 struct OpenAlertRow {
@@ -281,6 +326,8 @@ pub(crate) struct Snapshot {
     pub(crate) latest_gated: Vec<GatedSnapshot>,
     pub(crate) halted_missions: Vec<HaltedMission>,
     pub(crate) triggers: Vec<TriggerRecord>,
+    pub(crate) resident_context: Vec<ResidentContext>,
+    pub(crate) blocked_tasks: Vec<BlockedTask>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,7 +378,17 @@ impl SelfHealer {
         let resident_working = fleet.iter().any(|m| {
             m.live && m.session_id == RESIDENT_SESSION && m.state.eq_ignore_ascii_case("WORKING")
         });
-        if open_alerts.is_empty() && !resident_working {
+        let perpetual_waiting = self.config.resident_compact_tokens > 0
+            && fleet.iter().any(|m| {
+                m.live
+                    && matches!(m.session_id.as_str(), SUPERVISOR_SESSION | RESIDENT_SESSION)
+                    && m.state.eq_ignore_ascii_case("WAITING")
+            });
+        if open_alerts.is_empty()
+            && !resident_working
+            && !perpetual_waiting
+            && self.config.blocked_task_dwell_ms == 0
+        {
             self.next_due_ms = None;
             return Ok(Vec::new());
         }
@@ -340,6 +397,7 @@ impl SelfHealer {
             .doctor_cooldown_ms
             .max(WORKING_COOLDOWN_MS)
             .max(SUPERVISOR_COOLDOWN_MS)
+            .max(RESIDENT_COMPACT_COOLDOWN_MS)
             .saturating_add(PERSISTENT_STUCK_MS);
         let ctx_val = store
             .self_heal_context(now_ms.saturating_sub(lookback))
@@ -350,6 +408,8 @@ impl SelfHealer {
             latest_gated: parse_latest_gated(&ctx_val),
             halted_missions: parse_halted_missions(&ctx_val),
             triggers: parse_triggers(&ctx_val),
+            resident_context: parse_rows(&ctx_val["resident_context"]),
+            blocked_tasks: parse_rows(&ctx_val["blocked_tasks"]),
         };
         let (actions, due) = self.plan(&snapshot, now_ms);
         self.next_due_ms = due;
@@ -384,6 +444,8 @@ impl SelfHealer {
         }
         self.plan_mission_halted_doctors(snapshot, now_ms, &mut actions, &mut bump);
         self.plan_persistent_stuck_doctors(snapshot, now_ms, &mut actions, &mut bump);
+        self.plan_resident_compactions(snapshot, now_ms, &mut actions, &mut bump);
+        self.plan_blocked_task_timeouts(snapshot, now_ms, &mut actions, &mut bump);
         (actions, due)
     }
 
@@ -621,6 +683,170 @@ impl SelfHealer {
         }
     }
 
+    fn plan_resident_compactions(
+        &self,
+        snapshot: &Snapshot,
+        now_ms: i64,
+        actions: &mut Vec<HealAction>,
+        bump: &mut impl FnMut(i64),
+    ) {
+        if self.config.resident_compact_tokens <= 0 {
+            return;
+        }
+        for m in &snapshot.fleet {
+            let is_perpetual =
+                matches!(m.session_id.as_str(), SUPERVISOR_SESSION | RESIDENT_SESSION);
+            let is_claude = m.engine.is_empty() || m.engine.eq_ignore_ascii_case("claude");
+            if !m.live || !m.state.eq_ignore_ascii_case("WAITING") || !is_perpetual || !is_claude {
+                continue;
+            }
+            let Some(ctx) = snapshot.resident_context.iter().find(|c| {
+                c.session_id == m.session_id
+                    && c.context_tokens >= self.config.resident_compact_tokens
+            }) else {
+                continue;
+            };
+            let fp = resident_compact_fp(&m.session_id);
+            if self
+                .last_triggered
+                .get(&fp)
+                .is_some_and(|&last| ctx.at_ms <= last)
+            {
+                continue;
+            }
+            match self.cooldown_ready(&fp, now_ms, RESIDENT_COMPACT_COOLDOWN_MS) {
+                Err(next) => bump(next),
+                Ok(()) => actions.push(HealAction::CompactResidentContext {
+                    agent_id: m.agent_id.clone(),
+                    session_id: m.session_id.clone(),
+                    context_tokens: ctx.context_tokens,
+                }),
+            }
+        }
+    }
+
+    fn plan_blocked_task_timeouts(
+        &self,
+        snapshot: &Snapshot,
+        now_ms: i64,
+        actions: &mut Vec<HealAction>,
+        bump: &mut impl FnMut(i64),
+    ) {
+        if self.config.blocked_task_dwell_ms <= 0 {
+            return;
+        }
+        for bt in &snapshot.blocked_tasks {
+            let dwell_ms = now_ms.saturating_sub(bt.leased_at_ms);
+            if dwell_ms < self.config.blocked_task_dwell_ms {
+                bump(
+                    bt.leased_at_ms
+                        .saturating_add(self.config.blocked_task_dwell_ms),
+                );
+                continue;
+            }
+            if !self
+                .last_triggered
+                .contains_key(&blocked_task_fp(bt.task_id, &bt.job_id))
+            {
+                actions.push(HealAction::CancelBlockedTask {
+                    task: BlockedTask {
+                        detail: redact(&bt.detail),
+                        ..bt.clone()
+                    },
+                    dwell_ms,
+                });
+            }
+        }
+    }
+
+    fn exec_compact_resident(
+        &mut self,
+        store: &PostgresStore,
+        agent_id: &str,
+        session_id: &str,
+        context_tokens: i64,
+        now_ms: i64,
+    ) -> Result<Option<String>, String> {
+        let key = format!(
+            "self-heal-compact-{session_id}-{}",
+            now_ms / RESIDENT_COMPACT_COOLDOWN_MS.max(1)
+        );
+        let action = CommandAction::Input {
+            text: "/compact".into(),
+            tags: Vec::new(),
+        };
+        submit_command(store, agent_id, session_id, &key, action)?;
+        self.record_trigger(
+            store,
+            &resident_compact_fp(session_id),
+            "context_bloat",
+            "compact_resident_context",
+            now_ms,
+        )?;
+        Ok(Some(format!(
+            "[self-heal] compacted {session_id} ({context_tokens} context tokens)"
+        )))
+    }
+
+    fn exec_cancel_blocked_task(
+        &mut self,
+        store: &PostgresStore,
+        task: &BlockedTask,
+        dwell_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<String>, String> {
+        store
+            .task_cancel(task.task_id)
+            .map_err(|e| format!("task_cancel {}: {e}", task.task_id))?;
+        let fp = blocked_task_fp(task.task_id, &task.job_id);
+        self.record_trigger(
+            store,
+            &fp,
+            "blocked_task_timeout",
+            "cancel_blocked_task",
+            now_ms,
+        )?;
+        Ok(Some(format!(
+            "[self-heal] cancelled zombie blocked task #{} (mission #{}, job {}, dwell {} min): {}",
+            task.task_id,
+            task.mission_id,
+            task.job_id,
+            dwell_ms / 60_000,
+            task.detail
+        )))
+    }
+
+    fn exec_trigger_doctor(
+        &mut self,
+        store: &PostgresStore,
+        snapshot: &Snapshot,
+        incident: &DoctorIncident,
+        now_ms: i64,
+    ) -> Result<Option<String>, String> {
+        let fp = incident.fingerprint();
+        match self.dispatch_doctor(incident, snapshot, now_ms)? {
+            DoctorDispatch::Busy {} => Ok(Some(format!(
+                "[self-heal] doctor_busy kind={} fingerprint={fp}",
+                incident.kind()
+            ))),
+            DoctorDispatch::LoggedOnly {} => {
+                self.record_trigger(store, &fp, incident.kind(), "trigger_stuck_doctor", now_ms)?;
+                Ok(Some(format!(
+                    "[self-heal] doctor_needed kind={} fingerprint={fp}",
+                    incident.kind()
+                )))
+            }
+            DoctorDispatch::Spawned { bundle } => {
+                self.record_trigger(store, &fp, incident.kind(), "trigger_stuck_doctor", now_ms)?;
+                Ok(Some(format!(
+                    "[self-heal] doctor_spawned kind={} fingerprint={fp} bundle={}",
+                    incident.kind(),
+                    bundle.display()
+                )))
+            }
+        }
+    }
+
     fn execute(
         &mut self,
         store: &PostgresStore,
@@ -689,40 +915,15 @@ impl SelfHealer {
                 )))
             }
             HealAction::TriggerStuckDoctor { incident } => {
-                let fp = incident.fingerprint();
-                match self.dispatch_doctor(incident, snapshot, now_ms)? {
-                    DoctorDispatch::Busy {} => Ok(Some(format!(
-                        "[self-heal] doctor_busy kind={} fingerprint={fp}",
-                        incident.kind()
-                    ))),
-                    DoctorDispatch::LoggedOnly {} => {
-                        self.record_trigger(
-                            store,
-                            &fp,
-                            incident.kind(),
-                            "trigger_stuck_doctor",
-                            now_ms,
-                        )?;
-                        Ok(Some(format!(
-                            "[self-heal] doctor_needed kind={} fingerprint={fp}",
-                            incident.kind()
-                        )))
-                    }
-                    DoctorDispatch::Spawned { bundle } => {
-                        self.record_trigger(
-                            store,
-                            &fp,
-                            incident.kind(),
-                            "trigger_stuck_doctor",
-                            now_ms,
-                        )?;
-                        Ok(Some(format!(
-                            "[self-heal] doctor_spawned kind={} fingerprint={fp} bundle={}",
-                            incident.kind(),
-                            bundle.display()
-                        )))
-                    }
-                }
+                self.exec_trigger_doctor(store, snapshot, incident, now_ms)
+            }
+            HealAction::CompactResidentContext {
+                agent_id,
+                session_id,
+                context_tokens,
+            } => self.exec_compact_resident(store, agent_id, session_id, *context_tokens, now_ms),
+            HealAction::CancelBlockedTask { task, dwell_ms } => {
+                self.exec_cancel_blocked_task(store, task, *dwell_ms, now_ms)
             }
         }
     }
@@ -912,6 +1113,14 @@ fn supervisor_nudge_fp(session_id: &str) -> String {
     format!("supervisor_nudge:{session_id}")
 }
 
+fn resident_compact_fp(session_id: &str) -> String {
+    format!("resident_compact:{session_id}")
+}
+
+fn blocked_task_fp(task_id: i64, job_id: &str) -> String {
+    format!("blocked_task_cancel:{task_id}:{job_id}")
+}
+
 fn parse_mission_halted(alert: &OpenAlert) -> Option<(i64, i64, String)> {
     let rest = alert.key.strip_prefix("mission_halted:")?;
     let mut parts = rest.split(':');
@@ -1048,6 +1257,7 @@ mod tests {
         FleetMember {
             agent_id: RESIDENT_AGENT.to_string(),
             session_id: RESIDENT_SESSION.to_string(),
+            engine: "claude".to_string(),
             live: true,
             state: state.to_string(),
             stuck,
@@ -1060,6 +1270,7 @@ mod tests {
         FleetMember {
             agent_id: SUPERVISOR_AGENT.to_string(),
             session_id: SUPERVISOR_SESSION.to_string(),
+            engine: "claude".to_string(),
             live: true,
             state: "WAITING".to_string(),
             stuck,
@@ -1410,5 +1621,90 @@ mod tests {
         let encoded = serde_json::to_string(&action).unwrap();
         let decoded: HealAction = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, action);
+    }
+
+    #[test]
+    fn compact_resident_context_respects_threshold_turn_progress_and_cooldown() {
+        let mut healer = SelfHealer::new(Config::default());
+        let now = 10_000_000;
+        let base_snap = Snapshot {
+            fleet: vec![FleetMember {
+                agent_id: SUPERVISOR_AGENT.into(),
+                session_id: SUPERVISOR_SESSION.into(),
+                engine: "claude".into(),
+                live: true,
+                state: "WAITING".into(),
+                stuck: 0.0,
+                ambiguity: None,
+                last_event_at_ms: Some(now - 5_000),
+            }],
+            resident_context: vec![ResidentContext {
+                session_id: SUPERVISOR_SESSION.into(),
+                context_tokens: DEFAULT_RESIDENT_COMPACT_TOKENS + 50_000,
+                at_ms: now - 5_000,
+            }],
+            ..Snapshot::default()
+        };
+        let (actions, _) = healer.plan(&base_snap, now);
+        assert!(matches!(
+            actions.as_slice(),
+            [HealAction::CompactResidentContext { session_id, context_tokens, .. }]
+                if session_id == SUPERVISOR_SESSION && *context_tokens == DEFAULT_RESIDENT_COMPACT_TOKENS + 50_000
+        ));
+
+        // Same turn already compacted -> no loop even after cooldown.
+        let mut after_snap = base_snap.clone();
+        after_snap.triggers.push(TriggerRecord {
+            fingerprint: resident_compact_fp(SUPERVISOR_SESSION),
+            at_ms: now,
+        });
+        let (again, _) = healer.plan(&after_snap, now + RESIDENT_COMPACT_COOLDOWN_MS + 10_000);
+        assert!(again.is_empty(), "must not re-compact without a newer turn");
+
+        // Newer bloated turn within cooldown -> deferred until cooldown ends.
+        after_snap.resident_context[0].at_ms = now + 60_000;
+        let (cool, due) = healer.plan(&after_snap, now + 120_000);
+        assert!(cool.is_empty());
+        assert_eq!(due, Some(now + RESIDENT_COMPACT_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn blocked_task_cancels_after_dwell_cap_and_dedups_by_fingerprint() {
+        let mut healer = SelfHealer::new(Config::default());
+        let now = 20_000_000;
+        let snap = Snapshot {
+            blocked_tasks: vec![
+                BlockedTask {
+                    task_id: 101,
+                    mission_id: 9,
+                    job_id: "job-young".into(),
+                    leased_at_ms: now - DEFAULT_BLOCKED_TASK_DWELL_MS + 60_000,
+                    detail: "waiting".into(),
+                },
+                BlockedTask {
+                    task_id: 102,
+                    mission_id: 9,
+                    job_id: "job-zombie".into(),
+                    leased_at_ms: now - DEFAULT_BLOCKED_TASK_DWELL_MS - 1_000,
+                    detail: "blocked on permission".into(),
+                },
+            ],
+            ..Snapshot::default()
+        };
+        let (actions, due) = healer.plan(&snap, now);
+        assert!(matches!(
+            actions.as_slice(),
+            [HealAction::CancelBlockedTask { task, .. }]
+                if task.task_id == 102 && task.mission_id == 9 && task.job_id == "job-zombie"
+        ));
+        assert_eq!(due, Some(now + 60_000));
+
+        let mut dedup = snap;
+        dedup.triggers.push(TriggerRecord {
+            fingerprint: blocked_task_fp(102, "job-zombie"),
+            at_ms: now,
+        });
+        let (again, _) = healer.plan(&dedup, now + 5_000);
+        assert!(again.is_empty());
     }
 }
