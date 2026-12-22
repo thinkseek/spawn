@@ -8,6 +8,7 @@ pub mod codec;
 pub mod grant;
 pub mod handoff;
 pub mod json;
+pub mod raw_archive;
 pub mod recovery;
 pub mod refusal;
 pub mod result;
@@ -54,6 +55,10 @@ pub enum Limit {
     ResultBundle,
     /// A result's `verdict_raw`: 64 KiB.
     Verdict,
+    /// A raw session segment's metadata JSON line: 16 KiB.
+    RawSessionMeta,
+    /// A raw session segment's `SRW1` ciphertext payload: 16 MiB.
+    RawSessionCiphertext,
 }
 
 impl Limit {
@@ -72,6 +77,8 @@ impl Limit {
             Self::Grant => 32 * 1024,
             Self::ResultLog => 32 * 1024 * 1024,
             Self::ResultBundle => 64 * 1024 * 1024,
+            Self::RawSessionMeta => raw_archive::MAX_RAW_SESSION_META_BYTES,
+            Self::RawSessionCiphertext => raw_archive::MAX_RAW_SESSION_CIPHERTEXT_BYTES,
         }
     }
 }
@@ -158,7 +165,9 @@ impl Error {
                     | Limit::ResultBundle
                     | Limit::CasObject
                     | Limit::CasBatch
-                    | Limit::CasBatchGet,
+                    | Limit::CasBatchGet
+                    | Limit::RawSessionMeta
+                    | Limit::RawSessionCiphertext,
                 ..
             } => Refusal::TooLarge,
             _ => Refusal::BadRequest,

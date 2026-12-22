@@ -236,6 +236,13 @@ Integrator (`crates/spawn-cli/src/integrate/remote.rs`, `Primary`):
 | `SPAWN_NODE_ARTIFACTS` | required |
 | `SPAWN_NODE_RESULTS` | required (made when absent) |
 | `SPAWN_NODE_GATEWAY_CELLS` | `c0` (comma separated) |
+| `SPAWN_NODE_RAW_ARCHIVE_PUBKEY` | optional: non-secret `SRW1` X25519 public key (`srw1pub_...`) advertised on `Ack.raw_archive_pubkey` and enforced on `POST /node/v1/raw-sessions/segments` |
+| `SPAWN_NODE_RAW_SESSIONS_DIR` | optional: local immutable segment fallback directory (`<artifacts>/raw-sessions`) when S3 offload is unset |
+
+### Source-encrypted verbatim raw session archival (`POST /node/v1/raw-sessions/segments`, `SRW1`)
+
+- **Container (`SRW1`)**: 52-byte header (`"SRW1" || flags(0) || reserved[3] || recipient_key_id[8] || ephemeral_x25519_pub[32] || nonce_prefix[4]`) + chunked 64 KiB AES-256-GCM frames with `HKDF-SHA256(shared, eph_pub || recipient_pub, "spawn-raw-session-v1")` and per-chunk final-flag AAD. Nodes hold only the non-secret public key (`srw1pub_...`); only the offline Owner holding `srw1sec_...` can decrypt.
+- **Framing & fail-closed ingress**: `meta_line\n<SRW1 ciphertext>` (signature covers `meta_line`, max 16 KiB meta + 16 MiB ciphertext). Gateway verifies node signature, streams ciphertext while checking `SRW1` magic, `recipient_key_id`, and `ciphertext_sha256`, stores immutably under `raw-sessions/v1/<node>/<source_kind>/<2-hex>/<sha256>.srw1` in S3/R2 or local fallback, and indexes metadata-only rows via `spawn_node_gw_raw_session_segment` into `spawn_raw_session_segments` (zero plaintext in PG/logs, never GC-deleted).
 | `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX` | empty (`--public-prefix` overrides it) |
 | `SPAWN_NODE_GATEWAY_WORKERS` | `6` (synchronous worker threads, 1 PG connection each) |
 | `SPAWN_NODE_GATEWAY_ADMIN_LISTEN` / `SPAWN_NODE_GATEWAY_ADMIN_URL` | unset (loopback admin bridge listen / client URL, set with token file) |
