@@ -3111,24 +3111,38 @@ pub(super) struct GateJob {
     pub(super) required_labels: Vec<String>,
 }
 
+/// Mirror `spawn-node` `resolveL0Budget`: any L0 `cost.tmpfs_mb` grant strictly
+/// above 4 GiB reserves a 4 GiB host headroom slice, so mounted TMPDIR capacity
+/// is `grant - 4096` (while a 4 GiB grant mounts the full 4 GiB).
+const L0_TMPFS_HEADROOM_MB: i64 = 4_096;
+
+fn l0_usable_tmpfs_mb(grant_mb: i64) -> i64 {
+    if grant_mb > L0_TMPFS_HEADROOM_MB {
+        grant_mb - L0_TMPFS_HEADROOM_MB
+    } else {
+        grant_mb
+    }
+}
+
+fn grant_for_usable_tmpfs_mb(usable_mb: i64) -> i64 {
+    if usable_mb <= L0_TMPFS_HEADROOM_MB {
+        usable_mb
+    } else {
+        usable_mb.saturating_add(L0_TMPFS_HEADROOM_MB)
+    }
+}
+
 impl GateJob {
     pub(super) fn spec_with_tmpfs_mb(&self, tmpfs_mb: i64) -> RemoteJobSpec {
-        // Mirror spawn-node `resolveL0Budget`: `cost.tmpfs_mb` includes a 4 GiB
-        // host headroom slice, so the mounted TMPDIR capacity is `tmpfs_mb - 4096`
-        // whenever `tmpfs_mb > 4096`. Fitting against mounted usable MiB prevents
-        // 8 GiB grants (4 GiB mounted) from aborting with `4.0 GiB < 4 GiB`.
-        const L0_TMPFS_HEADROOM_MB: i64 = 4_096;
+        // Fit against mounted usable MiB so 8 GiB grants (4 GiB mounted) never
+        // abort with `4.0 GiB < 4 GiB`.
         let mut inputs = json!({"repo": self.repo});
         for field in super::inputs::FIELDS {
             inputs[field] = self.inputs.get(field).cloned().unwrap_or(Value::Null);
         }
         let mut env = self.env.clone();
         let default_floor_gb = NODE_MIN_FREE_GB.parse::<i64>().unwrap_or(8);
-        let usable_mb = if tmpfs_mb > L0_TMPFS_HEADROOM_MB {
-            tmpfs_mb - L0_TMPFS_HEADROOM_MB
-        } else {
-            tmpfs_mb
-        };
+        let usable_mb = l0_usable_tmpfs_mb(tmpfs_mb);
         let fitted_floor_gb = default_floor_gb.min((usable_mb / 1024 / 2).max(1));
         env.insert(
             "SPAWN_GATE_MIN_FREE_GB".to_string(),
@@ -3171,16 +3185,18 @@ pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
         .map(|p| {
             let headroom =
                 (p / 2).clamp(ADAPTIVE_TMPFS_MIN_HEADROOM_MB, ADAPTIVE_TMPFS_HEADROOM_MB);
-            p.saturating_mul(135)
-                .saturating_div(100)
-                .saturating_add(headroom)
+            grant_for_usable_tmpfs_mb(
+                p.saturating_mul(135)
+                    .saturating_div(100)
+                    .saturating_add(headroom),
+            )
         });
     let from_overflow = samples
         .iter()
         .filter(|s| s.overflowed && s.requested_mb > 0)
-        .map(|s| s.requested_mb)
+        .map(|s| l0_usable_tmpfs_mb(s.requested_mb))
         .max()
-        .map(|r| r.saturating_mul(3).saturating_div(2));
+        .map(|usable| grant_for_usable_tmpfs_mb(usable.saturating_mul(3).saturating_div(2)));
     let Some(raw) = from_peak.max(from_overflow) else {
         return ADAPTIVE_TMPFS_DEFAULT_MB;
     };
@@ -6645,23 +6661,32 @@ pub(super) mod tests {
             overflowed,
         };
         assert_eq!(adaptive_gate_tmpfs_mb(&[]), ADAPTIVE_TMPFS_DEFAULT_MB);
-        // Small repo (e.g. PA peaking at ~283 MiB) floors at 4 GiB instead of 24 GiB.
+        // Small repo (e.g. PA peaking at ~283 MiB) fits inside 4 GiB usable -> 4 GiB grant.
         assert_eq!(
             adaptive_gate_tmpfs_mb(&[s(Some(283), 24_576, false)]),
             4_096
         );
-        // Medium repo (5 GiB peak) gets proportional headroom (2.5 GiB) -> 9.25 GiB -> 12 GiB.
+        // Repo peaking at 2023 MiB needs 4779 MiB usable (>4 GiB) -> adds 4 GiB host headroom
+        // -> 12 GiB grant (8 GiB mounted usable), never the 8 GiB dead-zone (4 GiB mounted).
         assert_eq!(
-            adaptive_gate_tmpfs_mb(&[s(Some(5_000), 16_384, false)]),
+            adaptive_gate_tmpfs_mb(&[s(Some(2_023), 8_192, false)]),
             12_288
         );
-        // Large repo (Spawn peaking at 55 GiB) keeps full 12 GiB headroom -> 88 GiB.
+        // Medium repo (5 GiB peak) needs 9250 MiB usable -> +4 GiB headroom -> 16 GiB grant (12 GiB mounted).
+        assert_eq!(
+            adaptive_gate_tmpfs_mb(&[s(Some(5_000), 16_384, false)]),
+            16_384
+        );
+        // Large repo (Spawn peaking at 55 GiB) needs 86538 MiB usable -> +4 GiB headroom -> 92 GiB grant.
         assert_eq!(
             adaptive_gate_tmpfs_mb(&[s(Some(55_000), 81_920, false)]),
-            90_112
+            94_208
         );
-        // Overflow escalates 1.5x rounded up to the 4 GiB step.
-        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 4_096, true)]), 8_192);
+        // Overflow escalates mounted usable MiB by 1.5x (strictly past the 4 GiB == 8 GiB dead-zone).
+        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 4_096, true)]), 12_288);
+        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 8_192, true)]), 12_288);
+        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 12_288, true)]), 16_384);
+        assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 16_384, true)]), 24_576);
         // Ceiling clamp holds.
         assert_eq!(
             adaptive_gate_tmpfs_mb(&[s(Some(300_000), 262_144, false)]),

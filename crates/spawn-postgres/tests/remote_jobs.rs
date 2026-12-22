@@ -1565,3 +1565,94 @@ fn gate_strikes_defer_to_healthier_peer_and_skip_unplaceable_peer() {
     let g_big = grants(&beat_once(&store, &big, &b1, 3, &big_body));
     assert_eq!(g_big, vec![("gate-health-fallback".to_string(), 1)]);
 }
+
+#[test]
+fn recent_gate_tmpfs_samples_marks_l0_to_l1_spill_as_overflowed() {
+    let (store, _schema, mut client) = rj_fixture("gate_tmpfs_spill_samples");
+    let node = enroll_with(&store, "n-l0-l1", 41, &agent_spec("n-l0-l1"));
+
+    let mk = |id: &str| {
+        let mut j = gate_job(id);
+        j.spec = json!({"timeout_s": 600, "inputs": {"repo": "oge"}});
+        j.cost.insert("tmpfs_mb".into(), 8_192);
+        j
+    };
+
+    // 1) Normal L0 run reporting tmpfs_peak_mb.
+    store.remote_job_enqueue(&mk("gate-peak-01")).unwrap();
+    mark_completed_on(&mut client, "gate-peak-01", &node);
+    client
+        .execute(
+            "update spawn_remote_jobs set result = $1, finished_at_ms = spawn_now_ms() - 3_000 where job_id = 'gate-peak-01'",
+            &[&json!({"tmpfs_peak_mb": 2_023})],
+        )
+        .unwrap();
+
+    // 2) L0 tmpfs_budget_exceeded spill -> cost rewritten to scratch_mb & result cleared,
+    //    then Attempt 2 succeeds cleanly on L1 with no wrapper_error and no tmpfs_peak_mb.
+    store.remote_job_enqueue(&mk("gate-spill-02")).unwrap();
+    mark_completed_on(&mut client, "gate-spill-02", &node);
+    let _ = store
+        .remote_job_fault(
+            "gate-spill-02",
+            1,
+            "tmpfs_budget_exceeded",
+            false,
+            FaultNext::Queued,
+        )
+        .unwrap();
+    mark_completed_on(&mut client, "gate-spill-02", &node);
+    client
+        .execute(
+            "update spawn_remote_jobs set result = $1, finished_at_ms = spawn_now_ms() - 2_000 where job_id = 'gate-spill-02'",
+            &[&json!({"exit_code": 0})],
+        )
+        .unwrap();
+
+    // 3) Unspilled direct tmpfs_budget_exceeded (e.g. fallback_local).
+    store.remote_job_enqueue(&mk("gate-direct-03")).unwrap();
+    mark_completed_on(&mut client, "gate-direct-03", &node);
+    let _ = store
+        .remote_job_fault(
+            "gate-direct-03",
+            1,
+            "tmpfs_budget_exceeded",
+            false,
+            FaultNext::FallbackLocal,
+        )
+        .unwrap();
+    client
+        .execute(
+            "update spawn_remote_jobs set result = $1, finished_at_ms = spawn_now_ms() - 1_000 where job_id = 'gate-direct-03'",
+            &[&json!({"wrapper_error": "tmpfs_budget_exceeded"})],
+        )
+        .unwrap();
+
+    let samples = store.recent_gate_tmpfs_samples("oge", 10).unwrap();
+    assert_eq!(samples.len(), 3);
+    // Ordered newest first: direct overflow, spilled L1 completion, normal L0 peak.
+    assert_eq!(
+        (
+            samples[0].peak_mb,
+            samples[0].requested_mb,
+            samples[0].overflowed
+        ),
+        (None, 8_192, true)
+    );
+    assert_eq!(
+        (
+            samples[1].peak_mb,
+            samples[1].requested_mb,
+            samples[1].overflowed
+        ),
+        (None, 8_192, true)
+    );
+    assert_eq!(
+        (
+            samples[2].peak_mb,
+            samples[2].requested_mb,
+            samples[2].overflowed
+        ),
+        (Some(2_023), 8_192, false)
+    );
+}
