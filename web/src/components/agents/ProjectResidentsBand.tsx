@@ -94,7 +94,7 @@ export function ProjectResidentsBand(p: {
           <span className="tnum font-normal text-faint-foreground">({filtered.length})</span>
         </h2>
         <span className="text-micro text-faint-foreground">
-          {t("每 Mission 专属常驻 · 连续会话可跨算力节点完整恢复", "Per-mission resident · continuous cross-node portable session")}
+          {t("每项目专属常驻 · 连续会话可跨算力节点完整恢复", "Per-mission resident · continuous cross-node portable session")}
         </span>
       </div>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
@@ -104,7 +104,7 @@ export function ProjectResidentsBand(p: {
               <div className="flex items-center justify-between gap-1.5">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-caption font-semibold text-foreground">{card.name}</span>
-                  {card.missionId !== null && <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">M#{card.missionId}</span>}
+                  {card.missionId !== null && <span className="shrink-0 rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-muted-foreground">M#{card.missionId}</span>}
                 </div>
                 <ToneChip tone={card.tone}>{card.stateLabel}</ToneChip>
               </div>

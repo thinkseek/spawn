@@ -7,8 +7,9 @@ import {
   unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type Row,
 } from "../../cost.ts";
 import {
-  CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
+  CAPS_LABEL, Card, CardHeader, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
 } from "../ui";
+import { Loading, Skeleton } from "../ui/skeleton";
 import { CostCoverage } from "./CostCoverage";
 import { CostDashboard } from "./CostDashboard";
 import { CostReconciliation } from "./CostReconciliation";
@@ -244,7 +245,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
       bodyClassName="p-4 sm:p-5"
     >
       {data && figures ? (
-        <div className="flex flex-col gap-4">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
           <Notice figures={figures} />
           <CostDashboard view={dashboard(data, locale)} />
           <CostCoverage view={coverageView(data, locale)} />
@@ -299,7 +300,18 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
           )}
         </div>
       ) : (
-        <EmptyState title={t("正在加载…", "Loading…")} />
+        <Loading
+          label={t("正在加载费用统计…", "Loading cost overview…")}
+          className="mx-auto flex max-w-[1440px] flex-col gap-4"
+        >
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            {[0, 1, 2, 3].map((i) => (
+              <Skeleton key={i} width="100%" height={84} radius={10} />
+            ))}
+          </div>
+          <Skeleton width="100%" height={180} radius={12} />
+          <Skeleton width="100%" height={200} radius={12} />
+        </Loading>
       )}
     </PageShell>
   );

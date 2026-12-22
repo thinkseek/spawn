@@ -1,6 +1,7 @@
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
 import { memo, useEffect, useMemo } from "react";
 
+import { useLocale } from "../ui";
 import type { Stage, StageAgent } from "../../show";
 import {
   COLUMNS,
@@ -39,13 +40,17 @@ export function Scene(p: {
   onMarkDone: (id: number) => void;
 }) {
   const { stage, marks, reduced, onMarkDone } = p;
+  const { t } = useLocale();
   return (
     <svg
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
       preserveAspectRatio="xMidYMid meet"
       className="absolute inset-0 size-full"
       role="img"
-      aria-label="Spawn's compute, storage and control, with each logged event moving between them"
+      aria-label={t(
+        "Spawn 控制面、算力层与存储层的实时事件拓扑图",
+        "Spawn's compute, storage and control, with each logged event moving between them",
+      )}
     >
       <g aria-hidden="true">
         {COLUMNS.map((col) => (
@@ -59,7 +64,7 @@ export function Scene(p: {
             letterSpacing="0.14em"
             style={{ textTransform: "uppercase" }}
           >
-            {col.label}
+            {t(col.labelZh, col.label)}
           </text>
         ))}
         <g fill="none" stroke={GUIDE} strokeWidth={1}>
@@ -98,6 +103,7 @@ export function Scene(p: {
 }
 
 function PlaceNode({ place }: { place: PlaceSpec }) {
+  const { t } = useLocale();
   const big = place.label === "event log";
   return (
     <g>
@@ -116,7 +122,7 @@ function PlaceNode({ place }: { place: PlaceSpec }) {
         />
       )}
       <text x={place.x} y={place.y + (big ? 34 : 26)} textAnchor="middle" fill={MUTED} fontSize={13}>
-        {place.label}
+        {t(place.labelZh, place.label)}
       </text>
     </g>
   );

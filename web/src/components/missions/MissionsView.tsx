@@ -67,7 +67,7 @@ interface MissionsViewProps {
 }
 
 const GHOST_BAR_BTN = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium",
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium pointer-coarse:h-10",
   "text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
   FOCUS_RING,
 );
@@ -479,8 +479,9 @@ function InfoPanel({ mission }: { mission: Mission }) {
         : mission.accept;
   const budget = mission.budget
     ? [
-        mission.budget.minutes !== null && `${mission.budget.minutes} min`,
-        mission.budget.tool_calls !== null && `${mission.budget.tool_calls} tool calls`,
+        mission.budget.minutes !== null && t(`${mission.budget.minutes} 分钟`, `${mission.budget.minutes} min`),
+        mission.budget.tool_calls !== null &&
+          t(`${mission.budget.tool_calls} 次工具调用`, `${mission.budget.tool_calls} tool calls`),
       ]
         .filter(Boolean)
         .join(" · ")
@@ -587,6 +588,13 @@ const RESIDENT_STYLE: Record<Resident["state"], string> = {
   unknown: "bg-transparent text-faint-foreground ring-surface-border",
 };
 
+const RESIDENT_LABEL: Record<Resident["state"], [string, string]> = {
+  proposed: ["待审批", "proposed"],
+  approved: ["已启用", "approved"],
+  retired: ["已停用", "retired"],
+  unknown: ["未知", "unknown"],
+};
+
 function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClose: () => void }) {
   const { t } = useLocale();
   return (
@@ -619,7 +627,9 @@ function ResidentsDrawer({ residents, onClose }: { residents: Resident[]; onClos
                   RESIDENT_STYLE[r.state],
                 )}
               >
-                {r.state === "unknown" ? (r.raw_state ?? "unknown") : r.state}
+                {r.state === "unknown"
+                  ? (r.raw_state ?? t("未知", "unknown"))
+                  : t(...RESIDENT_LABEL[r.state])}
               </span>
             </div>
             {r.charter && <Markdown source={r.charter} className="text-muted-foreground" />}

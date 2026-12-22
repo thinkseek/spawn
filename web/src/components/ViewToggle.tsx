@@ -54,7 +54,7 @@ export function ViewToggle<T extends string>(p: {
           aria-checked={p.value === option.id}
           onClick={() => p.onChange(option.id)}
           className={cx(
-            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-caption font-medium transition-colors",
+            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-caption font-medium transition-colors pointer-coarse:h-9",
             p.value === option.id
               ? "bg-surface-selected text-foreground shadow-[var(--surface-shadow)]"
               : "text-muted-foreground hover:text-foreground",

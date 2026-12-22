@@ -15,6 +15,7 @@ export type Shape = "control" | "storage" | "compute";
 
 export interface PlaceSpec extends Point {
   label: string;
+  labelZh: string;
   shape: Shape;
 }
 
@@ -22,27 +23,28 @@ export const SOURCES: Point = { x: 1400, y: 560 };
 export const GITHUB_RADIUS = 92;
 
 export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
-  gateway: { x: 210, y: 480, label: "gateway", shape: "control" },
-  dispatcher: { x: 210, y: 650, label: "dispatcher", shape: "control" },
-  bridge: { x: 690, y: 770, label: "Bridge", shape: "control" },
-  integrator: { x: 1060, y: 740, label: "integrator", shape: "control" },
-  gate: { x: 1230, y: 740, label: "gate", shape: "control" },
-  log: { x: 1110, y: 330, label: "event log", shape: "storage" },
-  transcripts: { x: 1330, y: 250, label: "transcripts", shape: "storage" },
-  workspace: { x: 1060, y: 560, label: "workspaces", shape: "storage" },
-  sources: { ...SOURCES, label: "mission sources", shape: "storage" },
+  gateway: { x: 210, y: 480, label: "gateway", labelZh: "网关", shape: "control" },
+  dispatcher: { x: 210, y: 650, label: "dispatcher", labelZh: "调度器", shape: "control" },
+  bridge: { x: 690, y: 770, label: "Bridge", labelZh: "桥接器", shape: "control" },
+  integrator: { x: 1060, y: 740, label: "integrator", labelZh: "集成器", shape: "control" },
+  gate: { x: 1230, y: 740, label: "gate", labelZh: "门禁", shape: "control" },
+  log: { x: 1110, y: 330, label: "event log", labelZh: "事件日志", shape: "storage" },
+  transcripts: { x: 1330, y: 250, label: "transcripts", labelZh: "会话记录", shape: "storage" },
+  workspace: { x: 1060, y: 560, label: "workspaces", labelZh: "工作区", shape: "storage" },
+  sources: { ...SOURCES, label: "mission sources", labelZh: "项目代码库", shape: "storage" },
   github: {
     x: SOURCES.x + GITHUB_RADIUS * Math.cos(-Math.PI / 5),
     y: SOURCES.y + GITHUB_RADIUS * Math.sin(-Math.PI / 5),
     label: "GitHub",
+    labelZh: "GitHub",
     shape: "storage",
   },
 };
 
 export const COLUMNS = [
-  { x: 210, label: "control" },
-  { x: 690, label: "compute" },
-  { x: 1220, label: "storage" },
+  { x: 210, label: "control", labelZh: "控制面" },
+  { x: 690, label: "compute", labelZh: "算力层" },
+  { x: 1220, label: "storage", labelZh: "存储层" },
 ] as const;
 export const COLUMN_Y = 215;
 
@@ -116,12 +118,12 @@ export const TONE_COLOR: Record<Tone, string> = {
   trace: "var(--trace-command)",
 };
 
-export const TONE_LABEL: Record<Tone, string> = {
-  trace: "event appended",
-  commit: "commit",
-  command: "command",
-  task: "task / gate",
-  landing: "landing",
+export const TONE_LABEL: Record<Tone, [string, string]> = {
+  trace: ["事件写入", "event appended"],
+  commit: ["代码提交", "commit"],
+  command: ["控制指令", "command"],
+  task: ["任务 / 门禁", "task / gate"],
+  landing: ["交付落地", "landing"],
 };
 
 export const VERDICT_COLOR = { accepted: "var(--ok-mark)", rejected: "var(--fail-mark)" } as const;

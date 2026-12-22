@@ -204,15 +204,24 @@ export const approvePublishPayload = (runId: number): { op: "approve_publish"; r
   run_id: runId,
 });
 
-export function describeTrigger(spec: TriggerSpec): string {
+export function describeTrigger(spec: TriggerSpec, locale: "zh" | "en" = "en"): string {
+  const zh = locale === "zh";
   switch (spec.kind) {
     case "schedule":
-      return `cron "${spec.cron}" (${spec.timezone}, ${spec.misfire.kind})`;
+      return zh
+        ? `定时 "${spec.cron}"（${spec.timezone}，${spec.misfire.kind}）`
+        : `cron "${spec.cron}" (${spec.timezone}, ${spec.misfire.kind})`;
     case "interval":
-      return `every ${spec.every_secs}s (${spec.misfire.kind})`;
+      return zh
+        ? `每 ${spec.every_secs}s（${spec.misfire.kind}）`
+        : `every ${spec.every_secs}s (${spec.misfire.kind})`;
     case "event":
-      return `event ${spec.source}/${spec.event_type}`;
+      return zh
+        ? `事件 ${spec.source}/${spec.event_type}`
+        : `event ${spec.source}/${spec.event_type}`;
     case "long_running":
-      return `long-run max ${spec.limits.max_rounds} rounds / ${formatUsdMicros(spec.limits.max_spend_usd_micros)}`;
+      return zh
+        ? `长程上限 ${spec.limits.max_rounds} 轮 / ${formatUsdMicros(spec.limits.max_spend_usd_micros)}`
+        : `long-run max ${spec.limits.max_rounds} rounds / ${formatUsdMicros(spec.limits.max_spend_usd_micros)}`;
   }
 }

@@ -109,6 +109,13 @@ const LINE_NAMES: Record<string, string> = {
   observability: "Observability",
   recoverability: "Recoverability",
 };
+const LINE_NAMES_ZH: Record<string, string> = {
+  storage: "存储",
+  performance: "性能",
+  sustainability: "可持续性",
+  observability: "可观测性",
+  recoverability: "可恢复性",
+};
 const GROUPED = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const finite = (v: unknown): number | null =>
@@ -158,14 +165,20 @@ function boundWords(unit: string, bound: number): string {
   return unitWords(unit, bound);
 }
 
-export function rangeWords(unit: string, range: CoreRange | null | undefined): string {
+export function rangeWords(
+  unit: string,
+  range: CoreRange | null | undefined,
+  locale: "zh" | "en" = "en",
+): string {
   const min = finite(range?.min);
   const max = finite(range?.max);
   if (min !== null && max !== null)
-    return `between ${boundWords(unit, min)} and ${boundWords(unit, max)}`;
-  if (min !== null) return `${boundWords(unit, min)} or more`;
-  if (max !== null) return `${boundWords(unit, max)} or less`;
-  return "no range set";
+    return locale === "zh"
+      ? `${boundWords(unit, min)} – ${boundWords(unit, max)}`
+      : `between ${boundWords(unit, min)} and ${boundWords(unit, max)}`;
+  if (min !== null) return locale === "zh" ? `≥ ${boundWords(unit, min)}` : `${boundWords(unit, min)} or more`;
+  if (max !== null) return locale === "zh" ? `≤ ${boundWords(unit, max)}` : `${boundWords(unit, max)} or less`;
+  return locale === "zh" ? "未设阈值" : "no range set";
 }
 
 export function drillMark(raw: Partial<CoreDrill> | null | undefined, now: number) {
@@ -290,7 +303,8 @@ function turning(
   return name.includes(words[0]) ? { words, basis: !day } : null;
 }
 
-function mark(raw: unknown): CoreMark {
+function mark(raw: unknown, locale: "zh" | "en" = "en"): CoreMark {
+  const zh = locale === "zh";
   const f = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<CoreFigure>;
   const unit = typeof f.unit === "string" ? f.unit : "count";
   const signed = finite(f.value);
@@ -306,25 +320,35 @@ function mark(raw: unknown): CoreMark {
   const basis =
     turn === null || turn.basis
       ? f.basis === "fit"
-        ? " (the week's fit)"
+        ? zh
+          ? "（近 7 天拟合）"
+          : " (the week's fit)"
         : f.basis === "day"
-          ? " (the last day's fall)"
+          ? zh
+            ? "（近 24h 变化）"
+            : " (the last day's fall)"
           : ""
       : "";
   const said: CoreMark = {
     name: `${baseName}${windowWords(f.window)}${store}${basis}${judgedWords(f.judged)}`,
     value:
       value !== null
-        ? `${unitWords(unit, value)}${of !== null ? ` of ${GROUPED.format(of)}` : ""}`
+        ? `${unitWords(unit, value)}${of !== null ? (zh ? ` / ${GROUPED.format(of)}` : ` of ${GROUPED.format(of)}`) : ""}`
         : f.state === "not_measured_yet"
-          ? "not measured yet"
+          ? zh
+            ? "尚未采样"
+            : "not measured yet"
           : since !== null
-            ? `measuring since ${sinceWords(since)}`
-            : "not collected yet",
-    range: held ?? rangeWords(unit, f.range),
+            ? zh
+              ? `自 ${sinceWords(since)} 起统计`
+              : `measuring since ${sinceWords(since)}`
+            : zh
+              ? "尚未采集"
+              : "not collected yet",
+    range: held ?? rangeWords(unit, f.range, locale),
     tone: f.state === "in" ? "plain" : f.state === "out" ? "warning" : "muted",
   };
-  if (target !== null) said.target = `target ${boundWords(unit, target)}`;
+  if (target !== null) said.target = `${zh ? "目标" : "target"} ${boundWords(unit, target)}`;
   return said;
 }
 
@@ -350,7 +374,9 @@ function pendingWords(
 export function coreLinesView(
   answer: Partial<CoreLinesAnswer> | null | undefined,
   now: number = Date.now(),
+  locale: "zh" | "en" = "en",
 ) {
+  const zh = locale === "zh";
   const lines = Array.isArray(answer?.lines) ? answer.lines : [];
   const error =
     typeof answer?.ranges_error === "string" && answer.ranges_error !== ""
@@ -375,14 +401,20 @@ export function coreLinesView(
   }
   const landedRows = diagnostics.find((f) => f?.key === "storage.landed_scratch_bytes")?.by_owner;
   const byMission = lines.find((l) => l?.line === "performance")?.north_star?.by_mission;
+  const markL = (raw: unknown) => mark(raw, locale);
   return {
     rows: lines.map((l) => ({
-      line: LINE_NAMES[l?.line] ?? String(l?.line ?? ""),
-      north_star: mark(l?.north_star),
-      guardrails: Array.isArray(l?.guardrails) ? l.guardrails.map(mark) : [],
-      readings: readingsOf(l).map(mark),
+      line: (zh ? LINE_NAMES_ZH[l?.line] : LINE_NAMES[l?.line]) ?? String(l?.line ?? ""),
+      north_star: markL(l?.north_star),
+      guardrails: Array.isArray(l?.guardrails) ? l.guardrails.map(markL) : [],
+      readings: readingsOf(l).map(markL),
     })),
-    notice: error === null ? null : `ranges file unreadable: ${error}`,
+    notice:
+      error === null
+        ? null
+        : zh
+          ? `阈值文件不可读：${error}`
+          : `ranges file unreadable: ${error}`,
     ignored: ignored.map((e) => `${e?.key}: ${e?.reason}`),
     pending: ignored.map((e) => pendingWords(e, names)),
     drills: (Array.isArray(answer?.drills) ? answer.drills : []).map((d) => drillMark(d, now)),
@@ -391,19 +423,22 @@ export function coreLinesView(
     ),
     landedScratch: Array.isArray(landedRows) ? landedRows.map(landedScratchMark) : [],
     byMission: Array.isArray(byMission) ? byMission.map(missionMark) : [],
-    diagnostics: diagnostics.map(mark),
+    diagnostics: diagnostics.map(markL),
   };
 }
 
-export function trendView(figure: Partial<CoreFigure> | null | undefined) {
+export function trendView(figure: Partial<CoreFigure> | null | undefined, locale: "zh" | "en" = "en") {
   const points = (Array.isArray(figure?.trend) ? figure.trend : [])
     .map((p) => finite(p?.value))
     .filter((v): v is number => v !== null);
   if (points.length < 2 || points[0] === 0) return { points, change: null as string | null };
   const percent = ((points[points.length - 1] - points[0]) / Math.abs(points[0])) * 100;
-  if (Math.abs(percent) < 0.5) return { points, change: "steady" as string | null };
+  if (Math.abs(percent) < 0.5)
+    return { points, change: (locale === "zh" ? "持平" : "steady") as string | null };
   return {
     points,
-    change: `${percent > 0 ? "up" : "down"} ${Math.round(Math.abs(percent))}%` as string | null,
+    change: `${
+      locale === "zh" ? (percent > 0 ? "上升" : "下降") : percent > 0 ? "up" : "down"
+    } ${Math.round(Math.abs(percent))}%` as string | null,
   };
 }

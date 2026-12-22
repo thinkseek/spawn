@@ -6,7 +6,7 @@ import type { Fleet } from "../../fleet";
 import { clockTime } from "../../format";
 import { focusObjective, fetchDashboard, peekDashboard, type RsiMission } from "../../rsi";
 import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding, type Mode, type Tone } from "../../show";
-import { FilterChips, cx } from "../ui";
+import { FilterChips, cx, tr, useLocale, type Locale } from "../ui";
 import { TONE_COLOR, TONE_LABEL } from "./layout";
 import { Scene } from "./Scene";
 import { useShowFeed, type ShowFeed, type ShowNumbers } from "./useShowFeed";
@@ -52,15 +52,16 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
 }
 
 function Numbers({ numbers }: { numbers: ShowNumbers }) {
+  const { t } = useLocale();
   const rate = numbers.passRate === null ? "—" : `${Math.round(numbers.passRate * 100)}%`;
   const items: [string, string][] = [
-    [String(numbers.running), "agents running"],
-    [String(numbers.perMinute), "events / min"],
-    [String(numbers.landed), "landed today"],
-    [rate, "gate pass rate"],
+    [String(numbers.running), t("运行中 Agent", "agents running")],
+    [String(numbers.perMinute), t("事件 / 分钟", "events / min")],
+    [String(numbers.landed), t("今日落地", "landed today")],
+    [rate, t("门禁通过率", "gate pass rate")],
   ];
   return (
-    <dl className="pointer-events-none absolute top-6 left-8 flex flex-wrap gap-x-14 gap-y-4">
+    <dl className="pointer-events-none absolute top-6 left-8 flex flex-wrap gap-x-10 gap-y-4 sm:gap-x-14">
       {items.map(([value, label]) => (
         <div key={label} className="flex flex-col-reverse">
           <dt className="mt-1 text-caption text-muted-foreground">{label}</dt>
@@ -71,11 +72,11 @@ function Numbers({ numbers }: { numbers: ShowNumbers }) {
   );
 }
 
-function missionName(mission: RsiMission): string {
+function missionName(mission: RsiMission, locale: Locale): string {
   const resident = mission.resident?.name;
   if (resident === "rsi") return "Spawn";
   if (resident === "supply") return "Supply PA";
-  return mission.text?.split("\n")[0]?.slice(0, 40) || `mission ${mission.id}`;
+  return mission.text?.split("\n")[0]?.slice(0, 40) || tr(locale, `项目 #${mission.id}`, `mission ${mission.id}`);
 }
 
 function openObjective(mission: RsiMission) {
@@ -85,15 +86,20 @@ function openObjective(mission: RsiMission) {
     : (mission.objectives.find((o) => o.id === mission.next_objective) ?? null);
 }
 
-function landedText(at: number | null, now: number): string {
-  if (at === null) return "no landing yet";
+function landedText(at: number | null, now: number, locale: Locale): string {
+  if (at === null) return tr(locale, "尚无落地记录", "no landing yet");
   const minutes = Math.max(0, Math.round((now - at) / 60_000));
   const clock = clockTime(at).slice(0, 5);
-  if (minutes < 1) return `landed just now · ${clock}`;
-  return `landed ${minutes < 120 ? `${minutes}m` : `${Math.round(minutes / 60)}h`} ago · ${clock}`;
+  if (minutes < 1) return tr(locale, `刚刚落地 · ${clock}`, `landed just now · ${clock}`);
+  return tr(
+    locale,
+    `${minutes < 120 ? `${minutes} 分钟前` : `${Math.round(minutes / 60)} 小时前`}落地 · ${clock}`,
+    `landed ${minutes < 120 ? `${minutes}m` : `${Math.round(minutes / 60)}h`} ago · ${clock}`,
+  );
 }
 
 function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: ShowNumbers }) {
+  const { locale, t } = useLocale();
   if (missions.length === 0) return null;
   return (
     <div className="pointer-events-none flex min-w-0 flex-wrap gap-x-8 gap-y-2 lg:max-w-[55%]">
@@ -101,12 +107,16 @@ function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: Show
         const open = openObjective(mission)?.title ?? null;
         return (
           <div key={mission.id} className="min-w-0 max-w-80">
-            <div className="text-body font-medium text-foreground">{missionName(mission)}</div>
+            <div className="text-body font-medium text-foreground">{missionName(mission, locale)}</div>
             <div className="truncate text-caption text-muted-foreground">
-              {open ? `open: ${open}` : mission.halted ? "halted" : "no open objective"}
+              {open
+                ? t(`进行中目标：${open}`, `open: ${open}`)
+                : mission.halted
+                  ? t("已阻断", "halted")
+                  : t("暂无进行中目标", "no open objective")}
             </div>
             <div className="tnum text-caption text-faint-foreground">
-              {landedText(missionLastLanding(mission, numbers.landings, numbers.at), numbers.at)}
+              {landedText(missionLastLanding(mission, numbers.landings, numbers.at), numbers.at, locale)}
             </div>
           </div>
         );
@@ -116,20 +126,17 @@ function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: Show
 }
 
 const KEY_TONES: Tone[] = ["commit", "command", "task", "landing", "trace"];
-const MODE_OPTS: ReadonlyArray<{ id: Mode; label: string }> = [
-  { id: "live", label: "live" },
-  { id: "replay", label: "replay" },
-];
 const HOUR_OPTS = REPLAY_HOURS.map((h) => ({ id: h, label: `${h}h` }));
 const SPEED_OPTS = REPLAY_SPEEDS.map((s) => ({ id: s, label: `${s}×` }));
 
 function Key() {
+  const { t } = useLocale();
   return (
     <ul className="flex flex-wrap justify-end gap-x-4 gap-y-1 text-micro text-faint-foreground">
       {KEY_TONES.map((tone) => (
         <li key={tone} className="flex items-center gap-1.5">
           <span className="size-2 rounded-full" style={{ background: TONE_COLOR[tone] }} />
-          {TONE_LABEL[tone]}
+          {t(...TONE_LABEL[tone])}
         </li>
       ))}
     </ul>
@@ -146,6 +153,7 @@ function TimeControl(p: {
   onHours: (hours: number) => void;
 }) {
   const { feed, mode, speed, hours } = p;
+  const { t } = useLocale();
   const [now, setNow] = useState<number | null>(null);
   useMotionValueEvent(feed.clock, "change", (value) => {
     const second = Math.floor(value / 1000) * 1000;
@@ -157,31 +165,36 @@ function TimeControl(p: {
       ? Math.min(1, Math.max(0, (value - span.from) / (span.to - span.from)))
       : 0,
   );
+  const modeOpts: ReadonlyArray<{ id: Mode; label: string }> = [
+    { id: "live", label: t("实时", "live") },
+    { id: "replay", label: t("回放", "replay") },
+  ];
+  const modeLabel = mode === "live" ? t("实时", "live") : t("回放", "replay");
   const status =
     feed.status === "loading"
       ? mode === "replay"
-        ? `loading the last ${hours}h…`
-        : "connecting…"
+        ? t(`正在加载近 ${hours} 小时…`, `loading the last ${hours}h…`)
+        : t("连接中…", "connecting…")
       : feed.status === "error" || feed.error
-        ? "event log unreachable"
+        ? t("事件日志暂不可达", "event log unreachable")
         : null;
   return (
     <div className="flex max-w-full flex-col items-end gap-1.5">
       <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
         <span className="tnum text-micro text-faint-foreground">
-          {status ?? `${mode} · ${clockTime(now)}`}
+          {status ?? `${modeLabel} · ${clockTime(now)}`}
         </span>
-        <FilterChips label="Mode" options={MODE_OPTS} value={mode} onChange={p.onMode} />
+        <FilterChips label={t("模式", "Mode")} options={modeOpts} value={mode} onChange={p.onMode} />
         {mode === "replay" && (
           <>
             <FilterChips
-              label="Window"
+              label={t("时间窗", "Window")}
               options={HOUR_OPTS}
               value={hours as (typeof REPLAY_HOURS)[number]}
               onChange={p.onHours}
             />
             <FilterChips
-              label="Speed"
+              label={t("倍速", "Speed")}
               options={SPEED_OPTS}
               value={speed as (typeof REPLAY_SPEEDS)[number]}
               onChange={p.onSpeed}

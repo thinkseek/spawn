@@ -245,7 +245,7 @@ export function SubscriptionsView() {
       }
       bodyClassName="p-4 sm:p-6"
     >
-      <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-4">
+      <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-4">
         {data === null ? (
           <Card>
             <Loading

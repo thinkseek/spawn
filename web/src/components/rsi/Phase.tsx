@@ -1,4 +1,4 @@
-import { cx } from "../ui";
+import { cx, useLocale, verdictLabel } from "../ui";
 
 /** Badge colours of a gate verdict: tinted fill, text and inset ring, and
  * its dot. */
@@ -30,6 +30,7 @@ const VERDICT: Record<string, VerdictStyle> = {
 };
 
 export function VerdictBadge({ verdict }: { verdict: string }) {
+  const { locale } = useLocale();
   const style = VERDICT[verdict] ?? FALLBACK;
   return (
     <span
@@ -39,7 +40,7 @@ export function VerdictBadge({ verdict }: { verdict: string }) {
       )}
     >
       <span aria-hidden="true" className={cx("inline-block size-1.5 shrink-0 rounded-full", style.dot)} />
-      {verdict}
+      {verdictLabel(verdict, locale)}
     </span>
   );
 }

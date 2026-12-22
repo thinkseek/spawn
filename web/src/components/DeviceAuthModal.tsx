@@ -369,7 +369,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
                     type="button"
                     disabled={signOutBusy || revokingId !== null}
                     onClick={() => void handleSignOutCurrent(true)}
-                    className={cx(BTN_DANGER, "h-8 gap-1.5", FOCUS_RING)}
+                    className={cx(BTN_DANGER, "h-8 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}
                   >
                     <ShieldOff size={13} />
                     {t("退出并吊销本设备", "Sign out & revoke")}
@@ -379,7 +379,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
                   type="button"
                   disabled={signOutBusy || revokingId !== null}
                   onClick={() => void handleSignOutCurrent(false)}
-                  className={cx(BTN_SUBTLE, "h-8 gap-1.5 bg-inset disabled:opacity-50", FOCUS_RING)}
+                  className={cx(BTN_SUBTLE, "h-8 gap-1.5 bg-inset disabled:opacity-50 pointer-coarse:h-10", FOCUS_RING)}
                 >
                   <LogOut size={13} />
                   {t("退出登录", "Sign out")}
@@ -415,7 +415,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
                   type="button"
                   disabled={bindingBrowser}
                   onClick={() => void handleBindCurrentBrowser()}
-                  className={cx(BTN_PRIMARY, "h-9", FOCUS_RING)}
+                  className={cx(BTN_PRIMARY, "h-9 pointer-coarse:h-11", FOCUS_RING)}
                 >
                   <ShieldCheck size={14} />
                   {bindingBrowser
@@ -465,7 +465,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
                   type="button"
                   disabled={mintingPair}
                   onClick={() => void handleMintPairing()}
-                  className={cx(BTN_PRIMARY, "h-9", FOCUS_RING)}
+                  className={cx(BTN_PRIMARY, "h-9 pointer-coarse:h-11", FOCUS_RING)}
                 >
                   <Plus size={14} />
                   {mintingPair ? t("生成中…", "Generating…") : t("生成配对链接", "Create link")}

@@ -302,7 +302,10 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
       <div className="border-t border-surface-border px-4 py-3">
         <div
           className="flex h-1.5 overflow-hidden rounded-full bg-muted"
-          title={`rules ${j.rules} · Jev ${j.jev}${j.other ? ` · other ${j.other}` : ""}`}
+          title={t(
+            `规则 ${j.rules} · Jev ${j.jev}${j.other ? ` · 其他 ${j.other}` : ""}`,
+            `rules ${j.rules} · Jev ${j.jev}${j.other ? ` · other ${j.other}` : ""}`,
+          )}
         >
           {j.total > 0 &&
             segs.map(([cls, n]) => (

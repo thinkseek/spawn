@@ -54,7 +54,7 @@ export function CoveragePage() {
       })
       .catch((cause) => {
         if (isAbortError(cause) || !isCurrentCoverageScope(target, scopeRef.current)) return;
-        setTruthError(cause instanceof Error ? cause.message : "Failed to load dependency truth");
+        setTruthError(cause instanceof Error ? cause.message : t("依赖真值加载失败", "Failed to load dependency truth"));
         setTruthLoading(false);
       });
   }, []);
@@ -90,7 +90,7 @@ export function CoveragePage() {
       })
       .catch((cause) => {
         if (isAbortError(cause) || !isCurrentCoverageScope(started, scopeRef.current)) return;
-        setLoadError(cause instanceof Error ? cause.message : "Failed to load coverage");
+        setLoadError(cause instanceof Error ? cause.message : t("覆盖率加载失败", "Failed to load coverage"));
       });
     loadTruthForScope(started, controller.signal);
     return () => controller.abort();
@@ -212,7 +212,7 @@ export function CoveragePage() {
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-[1600px] px-4 pb-6 sm:px-5">
+          <div className="mx-auto max-w-[1440px] px-4 pb-6 sm:px-5">
             {tab === "files" ? (
               <WildFileScanPanel
                 key={scope.epoch}

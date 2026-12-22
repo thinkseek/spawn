@@ -34,6 +34,7 @@ import {
   cx,
   tr,
   useLocale,
+  verdictLabel,
   type Locale,
 } from "../ui";
 
@@ -105,7 +106,7 @@ export function AutomationView(p: {
     <PageShell
       repeatsNav
       title={<h1 className="truncate text-body font-semibold text-foreground">{t("自动化", "Automation")}</h1>}
-      bodyClassName="p-4 sm:p-6"
+      bodyClassName="p-4 sm:p-5"
       actions={
         <>
           <a
@@ -134,7 +135,7 @@ export function AutomationView(p: {
         </>
       }
     >
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-5">
+      <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
         <div
           role="note"
           data-testid="automation-runtime-scope"
@@ -307,7 +308,13 @@ export function AutomationView(p: {
                           {r.name ?? t("未命名常驻", "Unnamed resident")}
                         </span>
                         <span className="rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground">
-                          {r.state}
+                          {r.state === "proposed"
+                            ? t("待审批", "proposed")
+                            : r.state === "approved"
+                              ? t("已启用", "approved")
+                              : r.state === "retired"
+                                ? t("已停用", "retired")
+                                : r.state}
                         </span>
                         {sessionHash && (
                           <a
@@ -386,7 +393,7 @@ export function AutomationView(p: {
                               {row.missionLabel}
                               {row.updatedAt > 0 && ` · ${relativeTime(row.updatedAt, locale)}`}
                               {row.task.last_gate?.verdict &&
-                                ` · ${t("门禁", "Gate")}: ${row.task.last_gate.verdict}`}
+                                ` · ${t("门禁", "Gate")}: ${verdictLabel(row.task.last_gate.verdict, locale)}`}
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 text-micro">

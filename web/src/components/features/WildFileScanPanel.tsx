@@ -277,7 +277,7 @@ function WildFileRow(p: {
           className="max-w-full font-mono text-label font-semibold text-foreground"
         />
         <ToneChip tone="warn" className="font-normal">
-          {finding.tracked ? "git-tracked" : "untracked"}
+          {finding.tracked ? t("已纳入 Git", "git-tracked") : t("未跟踪", "untracked")}
         </ToneChip>
         <span className="tnum text-micro text-faint-foreground">{formatBytes(finding.size_bytes, 1024)}</span>
       </div>

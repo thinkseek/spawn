@@ -332,25 +332,43 @@ export function trendMark(
   };
 }
 
-export const partLabel = (key: string): string => key.replace(/_/g, " ");
-const countParts = (map: Record<string, number>): Part[] =>
+const PART_ZH: Record<string, string> = {
+  accepted: "通过",
+  rejected: "拒绝",
+  aborted: "中止",
+  conflict: "冲突",
+  incompatible: "基线冲突",
+  stale: "过期",
+  no_room: "无槽位",
+  host_fault: "主机故障",
+  command: "命令",
+  pause: "暂停",
+  resume: "恢复",
+  owner_task: "指派任务",
+  cancel_reassign: "取消改派",
+};
+
+export const partLabel = (key: string, locale: Locale = "en"): string =>
+  locale === "zh" ? (PART_ZH[key] ?? key.replace(/_/g, " ")) : key.replace(/_/g, " ");
+const countParts = (map: Record<string, number>, locale: Locale = "en"): Part[] =>
   Object.entries(map).map(([k, count]) => ({
-    label: partLabel(k),
+    label: partLabel(k, locale),
     value: formatDecimal(count, 3),
     title: k,
   }));
 const grp = (parts: Part[], title: string | null = null): PartGroup => ({ title, parts });
 const dec = (n: number) => formatDecimal(n, 0);
 
-export function dimensionParts(key: DimensionKey, dimensions: Dimensions): PartGroup[] {
+export function dimensionParts(key: DimensionKey, dimensions: Dimensions, locale: Locale = "en"): PartGroup[] {
+  const L = (zh: string, en: string) => tr(locale, zh, en);
   switch (key) {
     case "throughput": {
       const d = dimensions.throughput;
       return [
         grp([
-          { label: "landed", value: dec(d.landed) },
+          { label: L("已落地", "landed"), value: dec(d.landed) },
           {
-            label: "open hours",
+            label: L("开放时长（小时）", "open hours"),
             value: d.open_hours.toLocaleString("en-US", {
               minimumFractionDigits: 1,
               maximumFractionDigits: 1,
@@ -376,40 +394,47 @@ export function dimensionParts(key: DimensionKey, dimensions: Dimensions): PartG
         grp([
           { label: "p90", value: formatSpan(d.p90), title: msTitle(d.p90) },
           {
-            label: "not live yet",
+            label: L("尚未上线", "not live yet"),
             value: dec(d.not_live),
-            title: "Landings with no deploy since: left out of the figures",
+            title: L("尚无部署上线的落地任务，未计入分位统计", "Landings with no deploy since: left out of the figures"),
           },
         ]),
       ];
     }
     case "first_pass": {
       const d = dimensions.first_pass;
-      return [grp([{ label: "first pass", value: `${dec(d.first_pass)} of ${dec(d.n)}` }])];
+      return [
+        grp([
+          {
+            label: L("一次通过", "first pass"),
+            value: L(`${dec(d.first_pass)} / ${dec(d.n)}`, `${dec(d.first_pass)} of ${dec(d.n)}`),
+          },
+        ]),
+      ];
     }
     case "rework":
       return [
-        grp([{ label: "send-backs", value: dec(dimensions.rework.send_backs) }]),
-        grp(countParts(dimensions.rework.by_verdict), "by verdict"),
+        grp([{ label: L("打回次数", "send-backs"), value: dec(dimensions.rework.send_backs) }]),
+        grp(countParts(dimensions.rework.by_verdict, locale), L("按门禁结论", "by verdict")),
       ];
     case "autonomy":
       return [
-        grp([{ label: "interventions", value: dec(dimensions.autonomy.interventions) }]),
-        grp(countParts(dimensions.autonomy.by_kind), "by kind"),
+        grp([{ label: L("人工介入", "interventions"), value: dec(dimensions.autonomy.interventions) }]),
+        grp(countParts(dimensions.autonomy.by_kind, locale), L("按类型", "by kind")),
       ];
     case "reliability":
       return [
-        grp([{ label: "events", value: dec(dimensions.reliability.events) }]),
-        grp(countParts(dimensions.reliability.by_kind), "by kind"),
+        grp([{ label: L("异常事件", "events"), value: dec(dimensions.reliability.events) }]),
+        grp(countParts(dimensions.reliability.by_kind, locale), L("按类型", "by kind")),
       ];
     case "cost": {
       const d = dimensions.cost;
       return [
         grp([
-          { label: "tokens", value: compactCount(d.tokens), title: `${dec(d.tokens)} tokens` },
-          { label: "gate time", value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
+          { label: "Token", value: compactCount(d.tokens), title: `${dec(d.tokens)} tokens` },
+          { label: L("门禁耗时", "gate time"), value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
           {
-            label: "gate time per landing",
+            label: L("单次落地门禁耗时", "gate time per landing"),
             value: formatSpan(d.gate_ms_per_landed),
             title: msTitle(d.gate_ms_per_landed),
           },
@@ -420,7 +445,7 @@ export function dimensionParts(key: DimensionKey, dimensions: Dimensions): PartG
             value: modelCostText(e.tokens, e.per_landed),
             title: modelCostTitle(model, e.tokens, e.per_landed),
           })),
-          "by model",
+          L("按模型", "by model"),
         ),
       ];
     }
@@ -428,13 +453,19 @@ export function dimensionParts(key: DimensionKey, dimensions: Dimensions): PartG
       const d = dimensions.gate_time;
       return [
         grp([
-          { label: "runs", value: dec(d.runs), title: gateRunsText(d) },
-          { label: "the owner's", value: dec(d.owner_runs) },
-          { label: "tasks'", value: dec(d.task_runs) },
+          { label: L("门禁次数", "runs"), value: dec(d.runs), title: gateRunsText(d) },
+          { label: L("手动触发", "the owner's"), value: dec(d.owner_runs) },
+          { label: L("任务触发", "tasks'"), value: dec(d.task_runs) },
           {
-            label: "decided nothing",
-            value: `${formatSpan(d.undecided_ms)} · ${dec(d.undecided_runs)} ${d.undecided_runs === 1 ? "run" : "runs"}`,
-            title: `${msTitle(d.undecided_ms)} of ${msTitle(d.total_ms)}: aborted, no_room, host_fault or stale`,
+            label: L("未定论耗时", "decided nothing"),
+            value: L(
+              `${formatSpan(d.undecided_ms)} · ${dec(d.undecided_runs)} 次`,
+              `${formatSpan(d.undecided_ms)} · ${dec(d.undecided_runs)} ${d.undecided_runs === 1 ? "run" : "runs"}`,
+            ),
+            title: L(
+              `总耗时 ${msTitle(d.total_ms)} 中占 ${msTitle(d.undecided_ms)}（aborted / no_room / host_fault / stale）`,
+              `${msTitle(d.undecided_ms)} of ${msTitle(d.total_ms)}: aborted, no_room, host_fault or stale`,
+            ),
           },
         ]),
       ];

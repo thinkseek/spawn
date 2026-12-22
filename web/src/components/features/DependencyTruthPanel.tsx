@@ -160,14 +160,20 @@ export function DependencyTruthPanel(p: {
                   onClick={() => setSeverity(item)}
                   aria-pressed={severity === item}
                   className={cx(
-                    "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
+                    "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:px-2.5 pointer-coarse:py-1.5",
                     FOCUS_RING,
                     severity === item
                       ? "bg-foreground text-background"
                       : "bg-muted text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {item === "all" ? t("全部", "All") : item}
+                  {item === "all"
+                    ? t("全部", "All")
+                    : item === "error"
+                      ? t("阻断", "error")
+                      : item === "warn"
+                        ? t("警告", "warn")
+                        : t("提示", "info")}
                 </button>
               ))}
             </div>
@@ -229,12 +235,14 @@ export function DependencyTruthPanel(p: {
                     className="space-y-1.5 px-4 py-3"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <ToneChip tone={SEV_TONE[f.severity]}>{f.severity}</ToneChip>
+                      <ToneChip tone={SEV_TONE[f.severity]}>
+                      {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
+                    </ToneChip>
                       <span className={cx("font-mono text-foreground", CHIP_MUTED)}>{f.code}</span>
-                      {isEnforcedTruthFinding(f) && <ToneChip tone="fail">enforced</ToneChip>}
+                      {isEnforcedTruthFinding(f) && <ToneChip tone="fail">{t("强制门禁", "enforced")}</ToneChip>}
                       {f.waived && (
                         <span className="rounded-chip bg-surface-selected px-1.5 py-px text-micro text-muted-foreground">
-                          waived
+                          {t("已豁免", "waived")}
                         </span>
                       )}
                       {subject && (
@@ -257,22 +265,25 @@ export function DependencyTruthPanel(p: {
                             <span className="rounded bg-muted px-1 py-px text-faint-foreground">
                               {e.kind} · {e.scope}
                             </span>
-                            {e.via && <span className="text-faint-foreground">(via {e.via})</span>}
+                            {e.via && <span className="text-faint-foreground">({t(`经由 ${e.via}`, `via ${e.via}`)})</span>}
                           </li>
                         ))}
                         {f.evidence_total > f.evidence.length && (
                           <li className="text-faint-foreground">
-                            +{f.evidence_total - f.evidence.length} more evidence edge
-                            {f.evidence_total - f.evidence.length === 1 ? "" : "s"}
+                            {t(
+                              `另有 ${f.evidence_total - f.evidence.length} 条依赖证据边`,
+                              `+${f.evidence_total - f.evidence.length} more evidence edge${f.evidence_total - f.evidence.length === 1 ? "" : "s"}`,
+                            )}
                           </li>
                         )}
                       </ul>
                     )}
                     {f.suppressed && f.suppressed.pairs.length > 0 && (
                       <p className="text-micro text-faint-foreground">
-                        Suppressed within cycle: {f.suppressed.total} edge group
-                        {f.suppressed.total === 1 ? "" : "s"} ({f.suppressed.file_edges} prod file
-                        edges).
+                        {t(
+                          `环内已折叠：${f.suppressed.total} 组边（${f.suppressed.file_edges} 条生产文件依赖边）。`,
+                          `Suppressed within cycle: ${f.suppressed.total} edge group${f.suppressed.total === 1 ? "" : "s"} (${f.suppressed.file_edges} prod file edges).`,
+                        )}
                       </p>
                     )}
                   </li>
@@ -288,7 +299,11 @@ export function DependencyTruthPanel(p: {
           <CardHeader
             icon={<ShieldAlert size={14} />}
             title={t("语义纯净度问题", "Semantic purity findings")}
-            meta={<span className="tnum">{purity.counts.error} error / {purity.counts.warn} warn</span>}
+            meta={
+              <span className="tnum">
+                {t(`${purity.counts.error} 阻断 / ${purity.counts.warn} 警告`, `${purity.counts.error} error / ${purity.counts.warn} warn`)}
+              </span>
+            }
           />
           {filteredPurity.length === 0 ? (
             <p className="px-4 py-3 text-caption text-muted-foreground">
@@ -299,7 +314,9 @@ export function DependencyTruthPanel(p: {
               {filteredPurity.map((f, idx) => (
                 <li key={`${f.code}:${f.feature_id}:${idx}`} className="space-y-1.5 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <ToneChip tone={SEV_TONE[f.severity]}>{f.severity}</ToneChip>
+                    <ToneChip tone={SEV_TONE[f.severity]}>
+                      {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
+                    </ToneChip>
                     <span className={cx("font-mono text-foreground", CHIP_MUTED)}>
                       {purityCodeLabel(f.code)}
                     </span>
@@ -320,7 +337,11 @@ export function DependencyTruthPanel(p: {
                       ))}
                     </div>
                   )}
-                  {f.fix && <p className="text-micro text-faint-foreground">Fix: {f.fix}</p>}
+                  {f.fix && (
+                    <p className="text-micro text-faint-foreground">
+                      {t(`修复建议：${f.fix}`, `Fix: ${f.fix}`)}
+                    </p>
+                  )}
                 </li>
               ))}
             </ul>

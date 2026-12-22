@@ -17,6 +17,7 @@ import {
   TONE_DOT,
   cx,
   useLocale,
+  type Locale,
   type Tone,
 } from "../ui";
 
@@ -150,12 +151,22 @@ export const SectionLabel = (p: { children: ReactNode; trailing?: ReactNode }) =
   </div>
 );
 
-export function doingNow(agent: FleetAgent): { label: string; tool: boolean; job: boolean; at: number | null } {
+export function doingNow(
+  agent: FleetAgent,
+  locale: Locale = "en",
+): { label: string; tool: boolean; job: boolean; at: number | null } {
   const { activity } = agent;
   const tool = currentToolText(activity);
   if (tool) return { label: tool, tool: true, job: false, at: activity.last_event_at_ms };
   const jobs = onOwnJob(agent) ? jobsText(activity.jobs) : null;
-  if (jobs) return { label: `background job: ${jobs}`, tool: false, job: true, at: activity.last_event_at_ms };
+  if (jobs) {
+    return {
+      label: locale === "zh" ? `后台任务：${jobs}` : `background job: ${jobs}`,
+      tool: false,
+      job: true,
+      at: activity.last_event_at_ms,
+    };
+  }
   return { label: activity.last_event_name ?? "—", tool: false, job: false, at: activity.last_event_at_ms };
 }
 
@@ -202,7 +213,7 @@ export function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: st
         }
         aria-label={t("复制 Agent 与会话 ID", "Copy the agent and session ids")}
         className={cx(
-          "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro",
+          "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro pointer-coarse:h-9 pointer-coarse:px-2",
           "text-faint-foreground hover:bg-surface-hover hover:text-foreground",
           FOCUS_RING,
         )}

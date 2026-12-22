@@ -762,7 +762,7 @@ export function FeatureMindMap({
 
   const matchCount = layout.matchedIds.size;
   const hudButton =
-    "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground";
+    "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10";
   const glassPill =
     "border border-surface-border bg-surface/92 shadow-card backdrop-blur-sm";
 
@@ -1102,7 +1102,7 @@ export function FeatureMindMap({
               title={tr(locale, "缩小", "Zoom out")}
               aria-label={tr(locale, "缩小", "Zoom out")}
               className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
                 FOCUS_RING,
               )}
             >
@@ -1120,7 +1120,7 @@ export function FeatureMindMap({
               title={tr(locale, "放大", "Zoom in")}
               aria-label={tr(locale, "放大", "Zoom in")}
               className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
                 FOCUS_RING,
               )}
             >

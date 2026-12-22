@@ -41,7 +41,7 @@ import {
 import { taskRemoteLine } from "../../taskRemote";
 import { VerdictBadge } from "../rsi/Phase";
 import { DetailFact, SideDetailAside } from "../timeaxis/TimeAxis";
-import { BTN_PRIMARY, BTN_SUBTLE, CAPS_LABEL, FOCUS_RING, FoldSection, cx, useLocale } from "../ui";
+import { BTN_PRIMARY, BTN_SUBTLE, CAPS_LABEL, FOCUS_RING, FoldSection, cx, useLocale, verdictLabel } from "../ui";
 import { CopyCommand } from "./MissionActions";
 import { DeliverableShowcase, useDeliverableMedia } from "./DeliverableShowcase";
 import { TaskCheckpoints } from "./TaskCheckpoints";
@@ -499,7 +499,8 @@ export function TaskPanel(p: {
                   />
                   <span className="min-w-0 flex-1">
                     <span className="text-foreground">
-                      {v.by === "reviewed" ? t("评审", "review") : t("门禁", "gate")} {v.verdict}
+                      {v.by === "reviewed" ? t("评审", "review") : t("门禁", "gate")}{" "}
+                      {verdictLabel(v.verdict, locale)}
                     </span>
                     {v.sentBack && <span className="text-warning">{t(" · 已退回", " · sent back")}</span>}
                     {v.verdict === "host_fault" && (
