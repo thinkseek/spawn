@@ -1126,15 +1126,26 @@ pub(crate) struct ExternalMainDiff {
     pub(crate) subjects: Vec<String>,
 }
 
-pub(crate) fn external_main_poll_ms() -> i64 {
+pub(crate) fn external_main_poll_ms() -> Option<i64> {
     parse_external_main_poll_ms(crate::config::env_value(EXTERNAL_MAIN_POLL_ENV).as_deref())
 }
 
-fn parse_external_main_poll_ms(raw: Option<&str>) -> i64 {
-    raw.and_then(|t| t.trim().parse::<i64>().ok())
-        .filter(|s| (1..=EXTERNAL_MAIN_POLL_MAX_SECS).contains(s))
-        .unwrap_or(EXTERNAL_MAIN_POLL_DEFAULT_SECS)
-        .saturating_mul(1_000)
+fn parse_external_main_poll_ms(raw: Option<&str>) -> Option<i64> {
+    let trimmed = raw.map(str::trim);
+    if trimmed.is_some_and(|v| {
+        v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("disabled")
+            || v.eq_ignore_ascii_case("none")
+    }) {
+        return None;
+    }
+    Some(
+        trimmed
+            .and_then(|t| t.parse::<i64>().ok())
+            .filter(|s| (1..=EXTERNAL_MAIN_POLL_MAX_SECS).contains(s))
+            .unwrap_or(EXTERNAL_MAIN_POLL_DEFAULT_SECS)
+            .saturating_mul(1_000),
+    )
 }
 
 fn is_local_dir(source: &str) -> bool {
@@ -1909,16 +1920,25 @@ mod tests {
 
         assert_eq!(
             parse_external_main_poll_ms(None),
-            EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000
+            Some(EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000)
         );
         assert_eq!(
             parse_external_main_poll_ms(Some("0")),
-            EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000
+            Some(EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000)
         );
-        assert_eq!(parse_external_main_poll_ms(Some("60")), 60_000);
+        assert_eq!(parse_external_main_poll_ms(Some("60")), Some(60_000));
         assert_eq!(
             parse_external_main_poll_ms(Some("999999")),
-            EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000
+            Some(EXTERNAL_MAIN_POLL_DEFAULT_SECS * 1_000)
         );
+        for disabled in [
+            "off", "OFF", " off ", "disabled", "DISABLED", "none", "None",
+        ] {
+            assert_eq!(
+                parse_external_main_poll_ms(Some(disabled)),
+                None,
+                "{disabled}"
+            );
+        }
     }
 }

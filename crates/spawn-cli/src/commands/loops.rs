@@ -995,22 +995,23 @@ impl Fleet {
             }
             laps.lap("dead-letter-alerts");
         }
-        let poll_ms = u64::try_from(crate::dispatch::digest::external_main_poll_ms().max(0))
-            .unwrap_or(u64::MAX);
-        if self
-            .main_poll_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(poll_ms))
-        {
-            self.main_poll_at = Some(Instant::now());
-            crate::dispatch::digest::sync_external_main_cached(
-                open,
-                "loop-main-poll",
-                wm,
-                &mut self.main_poll_cache,
-                lines,
-            );
+        if let Some(poll_ms) = crate::dispatch::digest::external_main_poll_ms() {
+            let poll_ms = u64::try_from(poll_ms.max(0)).unwrap_or(u64::MAX);
+            if self
+                .main_poll_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(poll_ms))
+            {
+                self.main_poll_at = Some(Instant::now());
+                crate::dispatch::digest::sync_external_main_cached(
+                    open,
+                    "loop-main-poll",
+                    wm,
+                    &mut self.main_poll_cache,
+                    lines,
+                );
+            }
+            laps.lap("main-poll");
         }
-        laps.lap("main-poll");
     }
 
     fn recovery_step(

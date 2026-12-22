@@ -2359,7 +2359,10 @@ $$;
 -- The control stream (docs/fleet-architecture.md §10.1).
 create table if not exists mission_task_stage_facts (
     task_id bigint not null, session_seq bigint not null, event_type text not null,
-    recorded_at_ms bigint not null, verdict text, reason text, metric text, candidate text, binding jsonb not null default '{}'::jsonb, primary key (task_id, session_seq));
+    recorded_at_ms bigint not null, verdict text, reason text, metric text, candidate text,
+    binding jsonb not null default '{}'::jsonb, chain jsonb not null default '{}'::jsonb,
+    primary key (task_id, session_seq));
+alter table mission_task_stage_facts add column if not exists chain jsonb;
 create index if not exists mission_task_stage_facts_gated on mission_task_stage_facts (task_id, session_seq desc) where event_type = 'task.gated';
 -- Shared gate-evidence projection: present keys only (explicit JSON null survives), absent keys omitted.
 create or replace function spawn_task_stage_binding(p_type text, p_record jsonb) returns jsonb language sql immutable as $$
@@ -2373,14 +2376,55 @@ create or replace function spawn_task_stage_verdict(p_type text, p_record jsonb)
 select case p_type when 'task.gated' then p_record ->> 'verdict'
   when 'task.reviewed' then case when (p_record ->> 'accepted')::boolean then 'accepted' else 'rejected' end end $$;
 revoke execute on function spawn_task_stage_verdict(text, jsonb) from public;
+-- Compact coordination-chain projection for mission_task_chain!() (zero spawn_events detoasting).
+create or replace function spawn_task_stage_chain(p_type text, p_record jsonb) returns jsonb language sql immutable as $$
+select case p_type
+  when 'task.reported' then case when p_record ? 'handoff_digest' or p_record ? 'handoff' then
+    jsonb_strip_nulls(jsonb_build_object(
+      'contract', p_record -> 'handoff' ->> 'contract', 'handoff_digest', p_record ->> 'handoff_digest',
+      'commit', p_record -> 'handoff' ->> 'commit', 'touched', p_record -> 'handoff' -> 'touched'))
+    else '{}'::jsonb end
+  when 'task.gated' then case when p_record ? 'handoff_digest' then
+    jsonb_strip_nulls(jsonb_build_object(
+      'handoff_digest', p_record ->> 'handoff_digest', 'verifier', p_record ->> 'verifier',
+      'verifier_digest', p_record ->> 'verifier_digest',
+      'signed', nullif(p_record ->> 'attestation_signature', '') is not null))
+    else '{}'::jsonb end
+  when 'task.reviewed' then case when p_record ? 'handoff_digest' then
+    jsonb_strip_nulls(jsonb_build_object(
+      'handoff_digest', p_record ->> 'handoff_digest', 'by', p_record ->> 'by',
+      'signed', nullif(p_record ->> 'attestation_signature', '') is not null))
+    else '{}'::jsonb end
+  else '{}'::jsonb end $$;
+revoke execute on function spawn_task_stage_chain(text, jsonb) from public;
 -- Idempotent backfill from session_control; pure decimal ids, spawn_record_id skips overflow.
-insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding)
+insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding, chain)
 select spawn_record_id(r ->> 'id'), e.session_seq, r ->> 'type', e.recorded_at_ms, spawn_task_stage_verdict(r ->> 'type', r),
-       r ->> 'reason', r ->> 'metric', r ->> 'candidate', spawn_task_stage_binding(r ->> 'type', r)
+       r ->> 'reason', r ->> 'metric', r ->> 'candidate', spawn_task_stage_binding(r ->> 'type', r), spawn_task_stage_chain(r ->> 'type', r)
   from spawn_events e cross join lateral (select e.kind -> 'detail' -> 'record' as r) rec
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and r ->> 'type' like 'task.%' and r ->> 'id' ~ '^[0-9]+$' and spawn_record_id(r ->> 'id') is not null
  on conflict (task_id, session_seq) do nothing;
+-- One-shot upgrade backfill for existing rows added before `chain` existed; no-op once NOT NULL.
+update mission_task_stage_facts f
+   set chain = case when f.event_type in ('task.reported', 'task.gated', 'task.reviewed') then
+         coalesce((select spawn_task_stage_chain(f.event_type, e.kind -> 'detail' -> 'record')
+                     from spawn_events e
+                    where e.session_id = 'session_control' and e.session_seq = f.session_seq),
+                  '{}'::jsonb)
+       else '{}'::jsonb end
+ where f.chain is null;
+do $$
+begin
+    if exists (
+        select 1 from pg_attribute
+         where attrelid = 'mission_task_stage_facts'::regclass and attname = 'chain'
+           and not attisdropped and not attnotnull) then
+        alter table mission_task_stage_facts alter column chain set default '{}'::jsonb;
+        alter table mission_task_stage_facts alter column chain set not null;
+    end if;
+end
+$$;
 drop function if exists spawn_control_apply(jsonb, bigint);
 create or replace function spawn_control_apply(p_record jsonb, p_at bigint, p_event bigint) returns void language plpgsql as $$
 declare
@@ -2395,9 +2439,9 @@ declare
 begin
     perform spawn_lock_migrate_shared();
     -- Fold before dispatch/early-return so stale-revision gates are captured as logged; session_seq is the appended event's (missing event => no row).
-    insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding)
+    insert into mission_task_stage_facts (task_id, session_seq, event_type, recorded_at_ms, verdict, reason, metric, candidate, binding, chain)
     select v_id, e.session_seq, v_type, p_at, spawn_task_stage_verdict(v_type, p_record),
-           p_record ->> 'reason', p_record ->> 'metric', p_record ->> 'candidate', spawn_task_stage_binding(v_type, p_record)
+           p_record ->> 'reason', p_record ->> 'metric', p_record ->> 'candidate', spawn_task_stage_binding(v_type, p_record), spawn_task_stage_chain(v_type, p_record)
       from spawn_events e
      where e.id = p_event and v_type like 'task.%' and p_record ->> 'id' ~ '^[0-9]+$' and v_id is not null
     on conflict (task_id, session_seq) do nothing;

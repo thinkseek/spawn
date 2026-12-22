@@ -373,32 +373,44 @@ select jsonb_build_object('reds', coalesce((
 
 pub(crate) const HOST_FAULT_STREAKS: &str = r"
 with gated as (
-  select e.id as event_id, e.recorded_at_ms as at_ms, k.mission_id as mission,
-         e.kind -> 'detail' -> 'record' ->> 'id' as task_id,
-         e.kind -> 'detail' -> 'record' ->> 'verdict' as verdict,
-         e.kind -> 'detail' -> 'record' ->> 'evidence' as evidence
-    from spawn_events e join mission_tasks k on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id'
+  select f.session_seq, f.recorded_at_ms as at_ms, k.mission_id as mission,
+         f.task_id::text as task_id, f.verdict
+    from mission_task_stage_facts f
+    join mission_tasks k on k.id = f.task_id
     join mission_missions m on m.id = k.mission_id
-   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-     and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and m.state in ('open', 'active')
+   where f.event_type = 'task.gated' and m.state in ('open', 'active')
 ), numbered as (
-  select g.*, sum(case when g.verdict is distinct from 'host_fault' then 1 else 0 end)
-                over (partition by g.mission order by g.event_id rows between unbounded preceding and current row) as segment
+  select g.*,
+         sum(case when g.verdict is distinct from 'host_fault' then 1 else 0 end)
+           over (partition by g.mission order by g.session_seq
+                 rows between unbounded preceding and current row) as segment,
+         max(g.session_seq) over (partition by g.mission) as max_seq
     from gated g
+), latest_per_mission as (
+  select mission, segment
+    from numbered
+   where session_seq = max_seq and verdict = 'host_fault'
+), tail_runs as materialized (
+  select n.mission, n.session_seq, n.at_ms, n.task_id
+    from numbered n
+    join latest_per_mission l on l.mission = n.mission and l.segment = n.segment
+   where n.verdict = 'host_fault'
 ), runs as (
-  select mission, segment, count(*) as count, min(event_id) as first_event, max(event_id) as last_event,
-         min(at_ms) as first_ms, max(at_ms) as last_ms,
-         count(*) filter (where evidence = 'main_red') as main_reds,
-         count(*) filter (where evidence is distinct from 'main_red') as other_host_faults,
-         jsonb_agg(distinct task_id order by task_id) as task_ids
-    from numbered where verdict = 'host_fault' group by mission, segment
+  select t.mission, count(*) as count, min(e.id) as first_event, max(e.id) as last_event,
+         min(t.at_ms) as first_ms, max(t.at_ms) as last_ms,
+         count(*) filter (where e.kind -> 'detail' -> 'record' ->> 'evidence' = 'main_red') as main_reds,
+         count(*) filter (where e.kind -> 'detail' -> 'record' ->> 'evidence' is distinct from 'main_red') as other_host_faults,
+         jsonb_agg(distinct t.task_id order by t.task_id) as task_ids
+    from tail_runs t
+    join spawn_events e on e.session_id = 'session_control' and e.session_seq = t.session_seq
+   group by t.mission
 )
 select jsonb_build_object('streaks', coalesce((
   select jsonb_agg(jsonb_build_object(
            'mission', r.mission, 'count', r.count, 'first_event', r.first_event, 'last_event', r.last_event,
            'first_ms', r.first_ms, 'last_ms', r.last_ms, 'main_reds', r.main_reds,
            'other_host_faults', r.other_host_faults, 'task_ids', r.task_ids) order by r.mission)
-    from runs r where r.last_event = (select max(g.event_id) from gated g where g.mission = r.mission)), '[]'::jsonb)) as payload";
+    from runs r), '[]'::jsonb)) as payload";
 
 pub(crate) const DEPLOYS: &str = concat!(
     "with bounds as (select ",
