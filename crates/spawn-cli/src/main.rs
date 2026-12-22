@@ -51,6 +51,7 @@ mod objectives;
 mod ops;
 mod provenance;
 mod push;
+mod raw_archive;
 mod recover;
 mod remote_agent;
 mod remote_main_sync;
@@ -101,6 +102,7 @@ const MORE_USAGE: &str = concat!(
      spawn backup dump|bundle|verify [--root <dir>]\n       \
      spawn backup restore-drill [--root <dir>] [--into <dir>] [--keep] [--only missions|controllers|transcripts|sync]\n       \
      spawn backup cas snapshot|restore|verify|key-of [...]\n       \
+     spawn raw-archive pubkey|keygen|list|export|decrypt ...   (source-encrypted SRW1 raw session archive: spawn raw-archive --help for each verb's flags)\n       \
      spawn store put --area transcripts|sessions [--from <dir>] [--root <dir>]\n       \
      spawn store plan --area <area> [--from <dir>] [--root <dir>] [--list <file>]\n       \
      spawn store get --area <area> --path <file> --into <dir> [--root <dir>]\n       \
@@ -232,6 +234,7 @@ const COMMANDS: &[Command] = &[
         backup::command,
     ),
     cmd("store", &[backup::STORE_USAGE], backup::store_command),
+    cmd("raw-archive", &[raw_archive::USAGE], raw_archive::command),
     cmd("storage", &[storage::USAGE, disk::USAGE], storage::command),
     cmd("ack", &[ack::USAGE], ack::command),
     cmd("agent", &[agent_cmd::USAGE], agent_cmd::command),
@@ -780,7 +783,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 49));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 50));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);

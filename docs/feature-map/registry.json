@@ -3215,6 +3215,8 @@
         "crates/spawn-cli/src/backup/store.rs",
         "crates/spawn-cli/src/backup/store/tests.rs",
         "crates/spawn-cli/src/backup/sync_dir.rs",
+        "crates/spawn-cli/src/raw_archive.rs",
+        "crates/spawn-cli/src/raw_archive_tests.rs",
         "crates/spawn-cli/src/serve/core_lines/drills.rs",
         "crates/spawn-cli/src/serve/core_lines/recoverability.rs",
         "crates/spawn-cli/tests/recoverable_storage.rs",
