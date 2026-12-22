@@ -436,7 +436,7 @@ fn feature_translate_llm_config_with<F: Fn(&str) -> Option<String>>(
             _ => OpenAiChat,
         };
         let def = if protocol == AnthropicMessages {
-            "claude-haiku-4-5-20251001"
+            "passthrough/deepseek-v4-1-flash-261214"
         } else {
             "deepseek-chat"
         };
@@ -485,7 +485,8 @@ fn feature_translate_llm_config_with<F: Fn(&str) -> Option<String>>(
         };
         return Some(FeatureTranslateLlmConfig {
             url,
-            model: explicit_model.unwrap_or_else(|| "claude-haiku-4-5-20251001".to_string()),
+            model: explicit_model
+                .unwrap_or_else(|| "passthrough/deepseek-v4-1-flash-261214".to_string()),
             api_key: Some(api_key),
             protocol: AnthropicMessages,
         });
@@ -1648,12 +1649,28 @@ mod tests {
             feature_translate_cache_path_with(make_env(&[("XDG_CACHE_HOME", "/xdg")])),
             Some(PathBuf::from("/xdg/spawn/feature-map-zh-cache.json"))
         );
-        assert_eq!(
+        let deepseek =
             feature_translate_llm_config_with(make_env(&[("DEEPSEEK_API_KEY", "sk")]), None)
-                .unwrap()
-                .protocol,
-            FeatureTranslateProtocol::OpenAiChat
-        );
+                .unwrap();
+        assert_eq!(deepseek.protocol, FeatureTranslateProtocol::OpenAiChat);
+        let anthropic =
+            feature_translate_llm_config_with(make_env(&[("ANTHROPIC_API_KEY", "sk")]), None)
+                .unwrap();
+        let anthropic_url = feature_translate_llm_config_with(
+            make_env(&[
+                (
+                    "SPAWN_FEATURE_TRANSLATE_URL",
+                    "https://relay.example/v1/messages",
+                ),
+                ("SPAWN_FEATURE_TRANSLATE_API_KEY", "sk"),
+            ]),
+            None,
+        )
+        .unwrap();
+        for cfg in [&anthropic, &anthropic_url] {
+            assert_eq!(cfg.protocol, FeatureTranslateProtocol::AnthropicMessages);
+            assert_eq!(cfg.model, "passthrough/deepseek-v4-1-flash-261214");
+        }
         assert!(
             feature_translate_llm_config_with(
                 make_env(&[
