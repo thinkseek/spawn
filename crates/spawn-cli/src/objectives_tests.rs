@@ -909,3 +909,67 @@ fn standing_rules_align_with_delivery_footer_commit_directive() {
     assert!(STANDING_RULES.contains("never commit `.spawn/context/`"));
     assert!(crate::agent_jobs::HANDOFF_FOOTER.contains("git add -f .spawn/handoff.json"));
 }
+
+#[test]
+fn objective_files_extend_feature_contract_leases_and_reject_protected_paths() {
+    use spawn_core::coord::{LeaseMode, LeasePath, RepoPath};
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reg_bytes =
+        std::fs::read(root.join("docs/feature-map/registry.json")).expect("read registry");
+    let registry: FeatureRegistry =
+        serde_json::from_slice(&reg_bytes).expect("parse feature registry");
+    let backlog = load_backlog(&root.join("docs/feature-map/backlog/spawn")).expect("load spawn");
+    let obj1 = backlog.iter().find(|t| t.id == 1).expect("objective 1");
+    assert!(obj1.files.iter().any(|f| f == "spec/intent/"));
+
+    let spec = super::derive_feature_contract_spec(
+        obj1.feature.as_deref().expect("feature"),
+        &registry,
+        "registry",
+        &obj1.files,
+    )
+    .expect("derive objective 1 contract");
+
+    let lib_rs = LeasePath::File(RepoPath::new("crates/spawn-core/src/lib.rs").unwrap());
+    let verified_dir = LeasePath::Dir(RepoPath::new("crates/spawn-core/src/verified").unwrap());
+    let intent_dir = LeasePath::Dir(RepoPath::new("spec/intent").unwrap());
+    assert!(
+        spec.leases
+            .iter()
+            .any(|l| l.path == lib_rs && l.mode == LeaseMode::Shared)
+    );
+    assert!(
+        spec.leases
+            .iter()
+            .any(|l| l.path == verified_dir && l.mode == LeaseMode::Exclusive)
+    );
+    assert!(
+        spec.leases
+            .iter()
+            .any(|l| l.path == intent_dir && l.mode == LeaseMode::Exclusive)
+    );
+
+    // Reject globs and protected paths.
+    for bad in [
+        "spec/intent/*.ca",
+        "rsi/scenarios/001.sh",
+        "scripts/rsi/gate.sh",
+        "scripts/e2e.sh",
+        ".spawn/handoff.json",
+    ] {
+        let mut leases = spec.leases.clone();
+        let err = crate::coord_cli::revision::extend_leases_with_objective_files(
+            "cap-verifiable-chain-kernel",
+            &registry,
+            &[bad.to_string()],
+            &mut leases,
+        )
+        .expect_err("must reject bad objective file lease");
+        assert!(
+            err.contains("cannot") || err.contains("protected") || err.contains("glob"),
+            "unexpected err for {bad}: {err}"
+        );
+    }
+}

@@ -2,6 +2,15 @@
   "id": 4,
   "title": "Add Cairn-verified A/B gate policy kernel (spec/intent/gate_policy.ca) and surface live Cairn proof status in /api/features & Web UI",
   "feature": "cap-verifiable-chain-kernel",
+  "files": [
+    "crates/spawn-core/src/lib.rs",
+    "crates/spawn-core/src/verified/",
+    "spec/intent/",
+    "crates/spawn-cli/src/serve/feature_map/",
+    "web/src/components/features/FeatureMapView.tsx",
+    "web/src/features.ts",
+    "docs/api.md"
+  ],
   "after": [
     2,
     3

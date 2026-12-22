@@ -355,6 +355,86 @@ pub(crate) fn derive_feature_contract_spec(
     })
 }
 
+/// Merge objective-declared `"files"` (concrete file paths or trailing-`/`
+/// directory prefixes for greenfield/cross-feature work) into `leases`.
+/// Paths owned by another feature (or `docs/feature-map/registry.json`) are
+/// leased `Shared`; unowned or exclusively owned paths are leased `Exclusive`.
+pub(crate) fn extend_leases_with_objective_files(
+    feature_id: &str,
+    registry: &FeatureRegistry,
+    extra_files: &[String],
+    leases: &mut BTreeSet<FileLockLease>,
+) -> Result<(), String> {
+    if extra_files.is_empty() {
+        return Ok(());
+    }
+    let registry_rel = crate::feature_inventory::DEFAULT_REGISTRY_REL;
+    let other_files: BTreeSet<&str> = registry
+        .features
+        .iter()
+        .filter(|feat| feat.id != feature_id)
+        .flat_map(|feat| feat.files.iter().map(|r| r.trim().trim_start_matches("./")))
+        .collect();
+    for raw in extra_files {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            return Err(format!(
+                "feature `{feature_id}` objective has empty file lease"
+            ));
+        }
+        if trimmed.contains(['*', '?']) {
+            return Err(format!(
+                "feature `{feature_id}` objective lists glob path {raw:?}, which cannot be leased"
+            ));
+        }
+        let is_dir = trimmed.ends_with('/');
+        let norm = trimmed.trim_end_matches('/');
+        if norm.is_empty() {
+            return Err(format!(
+                "feature `{feature_id}` objective lists root path {raw:?}, which cannot be leased"
+            ));
+        }
+        let protected = matches!(
+            norm,
+            "rsi" | "scripts/rsi" | "scripts/blackbox" | "scripts/e2e.sh" | ".spawn"
+        ) || norm.starts_with("rsi/")
+            || norm.starts_with("scripts/rsi/")
+            || norm.starts_with("scripts/blackbox/")
+            || norm.starts_with(".spawn/");
+        if protected {
+            return Err(format!(
+                "feature `{feature_id}` objective cannot lease protected path {raw:?}"
+            ));
+        }
+        let repo_path = RepoPath::new(norm).map_err(|error| {
+            format!("feature `{feature_id}` objective invalid lease path {raw:?}: {error}")
+        })?;
+        let (lease_path, owned_by_other) = if is_dir {
+            let prefix = format!("{norm}/");
+            let other = other_files
+                .iter()
+                .any(|p| *p == norm || p.starts_with(&prefix));
+            (LeasePath::Dir(repo_path), other)
+        } else {
+            let other = norm == registry_rel || other_files.contains(norm);
+            (LeasePath::File(repo_path), other)
+        };
+        if leases.iter().any(|existing| existing.path == lease_path) {
+            continue;
+        }
+        let mode = if owned_by_other {
+            LeaseMode::Shared
+        } else {
+            LeaseMode::Exclusive
+        };
+        leases.insert(FileLockLease {
+            path: lease_path,
+            mode,
+        });
+    }
+    Ok(())
+}
+
 fn parent_or_dot(path: &Path) -> PathBuf {
     path.parent()
         .filter(|d| !d.as_os_str().is_empty())

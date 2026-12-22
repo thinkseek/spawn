@@ -2,6 +2,11 @@
   "id": 2,
   "title": "Add Cairn-verified quota-aware routing kernel (spec/intent/quota_routing.ca) and wire live into resource_routing",
   "feature": "cap-agent-grading",
+  "files": [
+    "crates/spawn-core/src/lib.rs",
+    "crates/spawn-core/src/verified/",
+    "spec/intent/"
+  ],
   "after": [
     1
   ],

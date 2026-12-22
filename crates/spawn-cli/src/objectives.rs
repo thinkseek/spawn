@@ -194,6 +194,7 @@ pub(crate) struct Task {
     pub(crate) owner_judged: bool,
     pub(crate) model: Option<ModelProfile>,
     pub(crate) feature: Option<String>,
+    pub(crate) files: Vec<String>,
     pub(crate) adt_contract: Option<AdtContract>,
 }
 
@@ -228,6 +229,7 @@ impl Task {
             owner_judged: false,
             model: None,
             feature: None,
+            files: Vec::new(),
             adt_contract: None,
         }
     }
@@ -434,6 +436,23 @@ fn task_of(text: &str, at: &str) -> Result<Task, String> {
                     .to_string(),
             ),
         },
+        files: match v.get("files") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(raw) => raw
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|i| {
+                            i.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .ok_or_else(|| format!("{at}: `files` must be a list of non-empty paths"))?,
+        },
         adt_contract: match v.get("adt_contract") {
             None | Some(Value::Null) => None,
             Some(c) => AdtContract::parse(c, at)?,
@@ -626,7 +645,7 @@ pub(crate) fn backlog_problems(
                 .feature
                 .as_deref()
                 .ok_or_else(|| "it names no feature".to_string())
-                .and_then(|id| derive_feature_contract_spec(id, registry, "registry"));
+                .and_then(|id| derive_feature_contract_spec(id, registry, "registry", &task.files));
             let problem = match spec {
                 Ok(s)
                     if !s
@@ -1230,6 +1249,7 @@ struct ObjectiveContractParams<'a> {
     store: &'a PostgresStore,
     root: Option<&'a Path>,
     feature_id: Option<&'a str>,
+    extra_files: &'a [String],
     assignment: ObjectiveAssignment<'a>,
 }
 
@@ -1275,13 +1295,21 @@ fn derive_feature_contract_spec(
     feature_id: &str,
     registry: &FeatureRegistry,
     source_label: &str,
+    extra_files: &[String],
 ) -> Result<crate::coord_cli::revision::DerivedFeatureSpec, String> {
-    crate::coord_cli::revision::derive_feature_contract_spec(
+    let mut spec = crate::coord_cli::revision::derive_feature_contract_spec(
         feature_id,
         registry,
         source_label,
         "objective feature id must be non-empty",
-    )
+    )?;
+    crate::coord_cli::revision::extend_leases_with_objective_files(
+        feature_id,
+        registry,
+        extra_files,
+        &mut spec.leases,
+    )?;
+    Ok(spec)
 }
 
 pub(crate) fn resolve_objective_base(
@@ -1374,7 +1402,7 @@ fn assign_contracted_objective(
     let (bytes, label) = load_feature_registry_bytes(&src_str, p.root)?;
     let registry: FeatureRegistry = serde_json::from_slice(&bytes)
         .map_err(|e| format!("parse feature registry {label}: {e}"))?;
-    let spec = derive_feature_contract_spec(feature_id, &registry, &label)?;
+    let spec = derive_feature_contract_spec(feature_id, &registry, &label, p.extra_files)?;
     let cas = resolve_objective_cas(p.root)?;
     let base = resolve_objective_base(p.store, cas.as_ref().map(ContextCas::root), &src_str)?;
     let folded = crate::coord_store::bundle::fold(
@@ -1551,6 +1579,7 @@ fn assign(
         store,
         root,
         feature_id: task.feature.as_deref(),
+        extra_files: &task.files,
         assignment: ObjectiveAssignment {
             mission: mission.id,
             objective: id,

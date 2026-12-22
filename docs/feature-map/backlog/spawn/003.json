@@ -2,6 +2,11 @@
   "id": 3,
   "title": "Add Cairn-verified node upgrade monotonicity & anti-rollback kernel (spec/intent/node_upgrade.ca) in spawn-core",
   "feature": "cap-node-registry",
+  "files": [
+    "crates/spawn-core/src/lib.rs",
+    "crates/spawn-core/src/verified/",
+    "spec/intent/"
+  ],
   "after": [
     1
   ],
