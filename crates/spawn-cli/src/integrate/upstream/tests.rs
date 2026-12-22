@@ -789,3 +789,217 @@ fn squash_graft_candidate_drops_raw_branch_parent_and_preserves_verified_tree() 
     assert!(!log.to_ascii_lowercase().contains("generated with"));
     assert!(log.contains("Spawn-Task: 1699"));
 }
+
+fn seed_origin_with_reference_tree(root: &Path) -> (String, String, String, String) {
+    let origin = root.join("origin.git").to_string_lossy().to_string();
+    let work = root.join("work-origin");
+    let url = format!("file://{origin}");
+    let ws = work.to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", "--initial-branch=main", &origin]).unwrap();
+    git(&["init", "-q", "--initial-branch=main", &ws]).unwrap();
+    std::fs::create_dir_all(work.join("engine")).unwrap();
+    std::fs::create_dir_all(work.join("reference/thirdparty")).unwrap();
+    std::fs::write(work.join("engine/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    std::fs::write(work.join("reference/README.md"), "# Reference\n").unwrap();
+    std::fs::write(work.join("reference/thirdparty/huge.txt"), "vendor\n").unwrap();
+    git(&["-C", &ws, "add", "."]).unwrap();
+    git(&[
+        "-C",
+        &ws,
+        "-c",
+        "user.name=upstream",
+        "-c",
+        "user.email=up@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    ])
+    .unwrap();
+    let u0 = git(&["-C", &ws, "rev-parse", "HEAD"]).unwrap();
+    let orig_ref = git(&["-C", &ws, "rev-parse", "HEAD:reference"]).unwrap();
+    git(&["-C", &ws, "remote", "add", "origin", &url]).unwrap();
+    push_main(&work);
+    (origin, url, u0, orig_ref)
+}
+
+fn build_candidate_with_handoff(root: &Path, local: &str, mirror: &Path) -> String {
+    let mpath = mirror.to_string_lossy().to_string();
+    let wt = root.join("agent-wt");
+    let wts = wt.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", local, &mpath]).unwrap();
+    git(&["clone", "-q", &mpath, &wts]).unwrap();
+    std::fs::write(wt.join("engine/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    std::fs::create_dir_all(wt.join(".spawn")).unwrap();
+    std::fs::write(wt.join(".spawn/handoff.json"), "{\"outcome\":\"done\"}\n").unwrap();
+    git(&["-C", &wts, "add", "-f", "."]).unwrap();
+    git(&[
+        "-C",
+        &wts,
+        "-c",
+        "user.name=agent",
+        "-c",
+        "user.email=agent@local",
+        "commit",
+        "-q",
+        "-m",
+        "wip 1",
+    ])
+    .unwrap();
+    let cand = git(&["-C", &wts, "rev-parse", "HEAD"]).unwrap();
+    let spec = format!("{cand}:refs/heads/agent-work");
+    git(&["-C", &wts, "push", "-q", "origin", &spec]).unwrap();
+    cand
+}
+
+fn assert_clean_pr_on_origin(origin: &str, u0: &str, orig_ref: &str) {
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            origin,
+            "rev-parse",
+            "refs/heads/feat/oge-pr:reference"
+        ])
+        .unwrap(),
+        orig_ref
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            origin,
+            "rev-list",
+            "--count",
+            &format!("{u0}..refs/heads/feat/oge-pr")
+        ])
+        .unwrap(),
+        "1"
+    );
+    assert!(
+        git(&[
+            "--git-dir",
+            origin,
+            "ls-tree",
+            "refs/heads/feat/oge-pr",
+            ".spawn"
+        ])
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            origin,
+            "log",
+            "-1",
+            "--format=%an <%ae>",
+            "refs/heads/feat/oge-pr"
+        ])
+        .unwrap(),
+        "contributor <contributor@users.noreply.github.com>"
+    );
+}
+
+#[test]
+fn per_repo_clean_pr_and_merkle_prune_roundtrip_preserves_reference_tree() {
+    use super::{GitHubRepoConfig, clean_pr_message, prepare_pr_commit};
+
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-upstream-prune-rt-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+
+    let (origin, url, u0, orig_ref) = seed_origin_with_reference_tree(&root.0);
+    let local = root.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &url, &local]).unwrap();
+    for (k, v) in [
+        ("spawn.upstream.autoMerge", "false"),
+        ("spawn.upstream.cleanPr", "true"),
+        ("spawn.upstream.branchPrefix", "feat/oge-"),
+        ("spawn.upstream.pruneTopTree", "reference"),
+        ("spawn.upstream.keepInPrunedTree", "reference/README.md"),
+        ("user.name", "contributor"),
+        ("user.email", "contributor@users.noreply.github.com"),
+    ] {
+        git(&["--git-dir", &local, "config", k, v]).unwrap();
+    }
+    let cfg = GitHubRepoConfig::load(&local);
+    assert_eq!(cfg.auto_merge, Some(false));
+    assert!(cfg.clean_pr);
+    assert_eq!(cfg.pr_branch(42, "abcdef123456"), "feat/oge-abcdef12");
+
+    let UpstreamSyncOutcome::Advanced { to: t0, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected initial pruned Advanced");
+    };
+    assert_eq!(
+        sync_bare_repo(&local, "main"),
+        UpstreamSyncOutcome::Unchanged {}
+    );
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &local,
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &t0,
+            "reference"
+        ])
+        .unwrap(),
+        "reference/README.md"
+    );
+
+    let mirror = root.0.join("mirror.git");
+    let cand = build_candidate_with_handoff(&root.0, &local, &mirror);
+    let task: super::super::Task = serde_json::from_value(json!({
+        "id": 99, "agent_id": "agent_oge", "session_id": "sess_oge", "state": "landing",
+        "objective": 7, "brief": "Objective 7: feat(engine): bump version (#233)\n\nDetails",
+        "report": "## What changed\nUpdated version. Refs #233\n\nCo-Authored-By: Bot <b@x>\nSpawn-Task: 99\n"
+    }))
+    .unwrap();
+    let msg = clean_pr_message(&task);
+    assert!(msg.starts_with("feat(engine): bump version (#233)\n\n") && msg.contains("Refs #233"));
+    assert!(!msg.contains("objective 7") && !msg.contains("Spawn-Task"));
+    assert!(!msg.to_ascii_lowercase().contains("co-authored-by"));
+
+    let (pr_oid, from_source) =
+        prepare_pr_commit(&mirror, &local, "main", (&t0, &cand), &msg, &cfg).expect("pr_commit");
+    assert!(from_source);
+    git(&[
+        "--git-dir",
+        &local,
+        "push",
+        "-q",
+        &url,
+        &format!("{pr_oid}:refs/heads/feat/oge-pr"),
+    ])
+    .unwrap();
+    assert_clean_pr_on_origin(&origin, &u0, &orig_ref);
+
+    git(&[
+        "--git-dir",
+        &origin,
+        "update-ref",
+        "refs/heads/main",
+        &pr_oid,
+        &u0,
+    ])
+    .unwrap();
+    let UpstreamSyncOutcome::Advanced {
+        from,
+        to,
+        archived_diverged: None,
+    } = sync_bare_repo(&local, "main")
+    else {
+        panic!("expected FF thin Advanced");
+    };
+    assert_eq!(from, t0);
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", &format!("{to}^")]).unwrap(),
+        t0
+    );
+    assert_eq!(
+        git(&["--git-dir", &local, "show", &format!("{to}:engine/lib.rs")]).unwrap(),
+        "pub fn v() -> u32 { 2 }"
+    );
+}

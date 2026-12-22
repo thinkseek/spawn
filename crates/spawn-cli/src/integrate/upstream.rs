@@ -1,8 +1,9 @@
 //! GitHub `origin/main` Single Source of Truth (SSOT) read/write loop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,7 +13,9 @@ use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
 use super::landing::{
-    Landing, commit_landing, finish_landing, judged_again, landing_message, short_commit,
+    LANDING_IDENTITY, Landing, TITLE_CHARS, commit_landing, commit_landing_with_identity, cut,
+    finish_landing, judged_again, landing_message, report_summary, short_commit,
+    strip_handoff_from_git_tree,
 };
 use super::remote::{
     GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_get_json, loopback_post_json,
@@ -76,10 +79,103 @@ pub(super) struct UpstreamState {
     last_sync: HashMap<String, Instant>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct GitHubRepoConfig {
+    pub(super) auto_merge: Option<bool>,
+    pub(super) clean_pr: bool,
+    pub(super) branch_prefix: Option<String>,
+    pub(super) prune_top_tree: Option<String>,
+    pub(super) keep_in_pruned_tree: Option<String>,
+    pub(super) author_name: Option<String>,
+    pub(super) author_email: Option<String>,
+}
+
+impl GitHubRepoConfig {
+    pub(super) fn load(source: &str) -> Self {
+        let get = |key: &str| {
+            git_in(source, &["config", "--get", key])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let auto_merge = get("spawn.upstream.autoMerge").and_then(|v| parse_git_bool(&v));
+        let clean_pr = get("spawn.upstream.cleanPr")
+            .and_then(|v| parse_git_bool(&v))
+            .unwrap_or(false);
+        let branch_prefix = get("spawn.upstream.branchPrefix").filter(|p| valid_branch_prefix(p));
+        let prune_top_tree = get("spawn.upstream.pruneTopTree").filter(|p| valid_top_dir(p));
+        let keep_in_pruned_tree = prune_top_tree.as_deref().and_then(|dir| {
+            get("spawn.upstream.keepInPrunedTree").filter(|k| valid_keep_path(dir, k))
+        });
+        Self {
+            auto_merge,
+            clean_pr,
+            branch_prefix,
+            prune_top_tree,
+            keep_in_pruned_tree,
+            author_name: get("user.name"),
+            author_email: get("user.email"),
+        }
+    }
+
+    pub(super) fn pr_branch(&self, task_id: i64, cand: &str) -> String {
+        let short = &cand[..cand.len().min(8)];
+        match self.branch_prefix.as_deref() {
+            Some(prefix) => format!("{prefix}{short}"),
+            None => format!("spawn/task-{task_id}-{short}"),
+        }
+    }
+
+    fn identity(&self) -> (&str, &str) {
+        match (self.author_name.as_deref(), self.author_email.as_deref()) {
+            (Some(n), Some(e)) => (n, e),
+            _ => LANDING_IDENTITY,
+        }
+    }
+}
+
+fn parse_git_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn valid_top_dir(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b.is_ascii_control())
+}
+
+fn valid_keep_path(top_dir: &str, rel: &str) -> bool {
+    rel.strip_prefix(top_dir)
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(valid_top_dir)
+}
+
+fn valid_branch_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && !prefix.starts_with('/')
+        && !prefix.contains("..")
+        && !prefix.contains("//")
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
 impl UpstreamPolicy {
     pub(super) fn detect(source: &str) -> Self {
         let sync = crate::config::env_value("SPAWN_UPSTREAM_SYNC");
-        let auto = crate::config::env_value("SPAWN_UPSTREAM_AUTO_MERGE");
+        let repo_cfg = GitHubRepoConfig::load(source);
+        let auto = match repo_cfg.auto_merge {
+            Some(true) => Some("1".to_string()),
+            Some(false) => Some("0".to_string()),
+            None => crate::config::env_value("SPAWN_UPSTREAM_AUTO_MERGE"),
+        };
         let graft = crate::config::env_value(GRAFT_CONFIG_ENV);
         let url = git_in(source, &["config", "--get", "remote.origin.url"]).ok();
         Self::detect_with_graft(
@@ -298,7 +394,161 @@ fn sync_one(
 }
 
 pub(super) fn sync_bare_repo(source: &str, branch: &str) -> UpstreamSyncOutcome {
+    let cfg = GitHubRepoConfig::load(source);
+    if let Some(prune_dir) = cfg.prune_top_tree.as_deref() {
+        return sync_bare_pruned(source, branch, prune_dir, &cfg);
+    }
     sync_bare_from_target(source, "origin", "refs/remotes/origin", branch, None)
+}
+
+fn git_mktree_missing(dir: &str, input: &str) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(dir)
+        .args(["mktree", "--missing"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn git mktree: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("write git mktree stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait git mktree: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git mktree --missing failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn rewrite_top_tree_entry(
+    dir: &str,
+    base_tree_rev: &str,
+    entry_name: &str,
+    replacement_line: Option<&str>,
+) -> Result<String, String> {
+    let listing = git_in(dir, &["ls-tree", base_tree_rev])?;
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in listing.lines() {
+        let Some((_, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if name == entry_name {
+            replaced = true;
+            if let Some(rep) = replacement_line {
+                out.push_str(rep.trim_end_matches('\n'));
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced && let Some(rep) = replacement_line {
+        out.push_str(rep.trim_end_matches('\n'));
+        out.push('\n');
+    }
+    git_mktree_missing(dir, &out)
+}
+
+fn hydrate_thin_commit_blobs(source: &str, commit: &str) -> Result<(), String> {
+    let status = Command::new("git")
+        .arg("--git-dir")
+        .arg(source)
+        .args(["archive", "--format=tar", commit])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("run git archive: {e}"))?;
+    if !status.status.success() {
+        return Err(format!(
+            "hydrate thin blobs (git archive): {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn sync_bare_pruned(
+    source: &str,
+    branch: &str,
+    prune_dir: &str,
+    cfg: &GitHubRepoConfig,
+) -> UpstreamSyncOutcome {
+    let run = || -> Result<UpstreamSyncOutcome, String> {
+        let head = format!("refs/heads/{branch}");
+        let rref = format!("refs/remotes/origin/{branch}");
+        let uref = format!("refs/spawn-upstream/{branch}");
+        let local = git_in(source, &["rev-parse", "--verify", "--quiet", &head])?;
+        let old_upstream = git_in(source, &["rev-parse", "--verify", "--quiet", &uref]).ok();
+        let spec = format!("+{head}:{rref}");
+        git_in(source, &["fetch", "--prune", "origin", &spec])?;
+        let remote_oid = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
+        if old_upstream.as_deref() == Some(remote_oid.as_str()) {
+            return Ok(UpstreamSyncOutcome::Unchanged {});
+        }
+        let replacement = match cfg.keep_in_pruned_tree.as_deref() {
+            Some(keep) => {
+                let keep_file = keep.rsplit_once('/').map_or(keep, |(_, f)| f);
+                if let Ok(blob_oid) = git_in(
+                    source,
+                    &["rev-parse", "--verify", &format!("{remote_oid}:{keep}")],
+                ) {
+                    let sub_tree = git_mktree_missing(
+                        source,
+                        &format!("100644 blob {blob_oid}\t{keep_file}\n"),
+                    )?;
+                    Some(format!("040000 tree {sub_tree}\t{prune_dir}"))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let thin_tree =
+            rewrite_top_tree_entry(source, &remote_oid, prune_dir, replacement.as_deref())?;
+        let ff_upstream = old_upstream
+            .as_deref()
+            .is_some_and(|old| git_is_ancestor(source, old, &remote_oid));
+        let msg = format!("Sync upstream {branch} ({})", short_commit(&remote_oid));
+        let (thin_commit, archived_diverged) = if ff_upstream {
+            let c = commit_landing_with_identity(
+                source,
+                cfg.identity(),
+                &[&thin_tree, "-p", &local, "-m", &msg],
+            )?;
+            (c, None)
+        } else {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let s8 = &local[..local.len().min(8)];
+            let arch = format!("refs/spawn-archive/diverged-{secs}-{s8}");
+            git_in(source, &["update-ref", &arch, &local])?;
+            let c =
+                commit_landing_with_identity(source, cfg.identity(), &[&thin_tree, "-m", &msg])?;
+            (c, Some(arch))
+        };
+        hydrate_thin_commit_blobs(source, &thin_commit)?;
+        git_in(source, &["update-ref", &uref, &remote_oid])?;
+        git_in(source, &["update-ref", &head, &thin_commit, &local])?;
+        Ok(UpstreamSyncOutcome::Advanced {
+            from: local,
+            to: thin_commit,
+            archived_diverged,
+        })
+    };
+    run().unwrap_or_else(UpstreamSyncOutcome::Failed)
 }
 
 pub(super) fn sync_bare_from_graft(
@@ -431,7 +681,8 @@ pub(super) fn land_upstream(
     else {
         return Err("land_upstream requires GitHubSingleTruth or GraftPrimary".into());
     };
-    let head = format!("spawn/task-{}-{}", task.id, &cand[..cand.len().min(8)]);
+    let repo_cfg = GitHubRepoConfig::load(source);
+    let head = repo_cfg.pr_branch(task.id, cand);
     let key = (task.id, cand.to_string());
     if let Ok(g) = pr_cache().lock()
         && let Some((u, at)) = g.get(&key)
@@ -447,6 +698,7 @@ pub(super) fn land_upstream(
             task,
             (base, cand, &head),
             (remote_url, repo_slug, branch, *write_mode),
+            &repo_cfg,
         ),
         Some(UpstreamPrStatus::Open { url }) => {
             set_pr_cache(key, Some(&url));
@@ -459,10 +711,11 @@ pub(super) fn land_upstream(
             }
             sources::refresh(mirror, source).se()?;
             import_d6(store, root, mirror, "upstream pr merged")?;
+            let (_, landed_tip) = source_head(source)?;
             let short = short_commit(&sha);
             println!("integrate: task {} PR {url} merged as {short}", task.id);
             let done = (true, true);
-            finish_landing(store, root, mirror, source, task, (base, &sha), done)
+            finish_landing(store, root, mirror, source, task, (base, &landed_tip), done)
                 .map_err(|error| error.to_string())
         }
         Some(UpstreamPrStatus::ChecksFailed { url, summary }) => {
@@ -478,11 +731,119 @@ pub(super) fn land_upstream(
     }
 }
 
+pub(super) fn clean_pr_message(task: &Task) -> String {
+    let first = task
+        .brief
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let raw_subject = match task.objective {
+        Some(obj) => first
+            .strip_prefix(&format!("Objective {obj}:"))
+            .map_or(first, str::trim),
+        None => first,
+    };
+    let subject = cut(raw_subject, TITLE_CHARS);
+    let title = if subject.is_empty() {
+        "Update".to_string()
+    } else {
+        subject.to_string()
+    };
+    let summary = sanitize_pr_body(&report_summary(task.report.as_deref().unwrap_or_default()));
+    if summary.is_empty() {
+        title
+    } else {
+        format!("{title}\n\n{summary}")
+    }
+}
+
+fn sanitize_pr_body(raw: &str) -> String {
+    let base = sanitize_graft_message(raw);
+    let mut kept = Vec::new();
+    for line in base.lines() {
+        let lower = line.trim_start().to_ascii_lowercase();
+        let is_spawn_trailer = lower.starts_with("spawn-task:")
+            || lower.starts_with("spawn-objective:")
+            || lower.starts_with("spawn-head:")
+            || lower.starts_with("spawn-change:");
+        if !is_spawn_trailer {
+            kept.push(line);
+        }
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    kept.join("\n")
+}
+
+pub(super) fn prepare_pr_commit(
+    mirror: &Path,
+    source: &str,
+    branch: &str,
+    (base, cand): (&str, &str),
+    message: &str,
+    cfg: &GitHubRepoConfig,
+) -> Result<(String, bool), String> {
+    if !cfg.clean_pr && cfg.prune_top_tree.is_none() {
+        return Ok((cand.to_string(), false));
+    }
+    let mpath = mirror.to_string_lossy();
+    let cand_tree = git_in(&mpath, &["rev-parse", &format!("{cand}^{{tree}}")])?;
+    let clean_tree = strip_handoff_from_git_tree(&mpath, base, &cand_tree)?;
+    let msg = sanitize_pr_body(message);
+    let body = if msg.is_empty() {
+        "Update"
+    } else {
+        msg.as_str()
+    };
+    let Some(prune_dir) = cfg.prune_top_tree.as_deref() else {
+        let oid = commit_landing_with_identity(
+            &mpath,
+            cfg.identity(),
+            &[&clean_tree, "-p", base, "-m", body],
+        )?;
+        return Ok((oid, false));
+    };
+    let uref = format!("refs/spawn-upstream/{branch}");
+    let upstream_main = git_in(source, &["rev-parse", "--verify", "--quiet", &uref])?;
+    let staged = commit_landing_with_identity(
+        &mpath,
+        cfg.identity(),
+        &[&clean_tree, "-p", base, "-m", body],
+    )?;
+    let stage_ref = "refs/spawn-staging/pr";
+    git_in(
+        &mpath,
+        &[
+            "push",
+            "--quiet",
+            "--force",
+            "--",
+            source,
+            &format!("{staged}:{stage_ref}"),
+        ],
+    )?;
+    let orig_entry = git_in(source, &["ls-tree", &upstream_main, "--", prune_dir])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reattached = rewrite_top_tree_entry(source, &clean_tree, prune_dir, orig_entry.as_deref());
+    let _ = git_in(source, &["update-ref", "-d", stage_ref]);
+    let pr_oid = commit_landing_with_identity(
+        source,
+        cfg.identity(),
+        &[&reattached?, "-p", &upstream_main, "-m", body],
+    )?;
+    Ok((pr_oid, true))
+}
+
 fn open_pr(
     (store, _, mirror, source): LandCtx<'_>,
     task: &Task,
     (base, cand, head): (&str, &str, &str),
     (remote_url, slug, branch, mode): (&str, &str, &str, UpstreamWriteMode),
+    cfg: &GitHubRepoConfig,
 ) -> Result<Landing, String> {
     let (src_br, before) = source_head(source)?;
     if before != base {
@@ -490,12 +851,23 @@ fn open_pr(
         println!("integrate: task {tid}: {src_br} moved to {before}; judging again");
         return judged_again(store, task, (base, cand), None);
     }
+    let msg = if cfg.clean_pr {
+        clean_pr_message(task)
+    } else {
+        landing_message(task, cand)
+    };
     let hold = sources::hold_safe_mirror(mirror).se()?;
-    let spec = format!("{cand}:refs/heads/{head}");
+    let (push_oid, push_from_source) =
+        prepare_pr_commit(mirror, source, branch, (base, cand), &msg, cfg)?;
+    let spec = format!("{push_oid}:refs/heads/{head}");
     let mpath = mirror.to_string_lossy();
-    git_in(&mpath, &["push", "--quiet", "--", remote_url, &spec])?;
+    let push_dir = if push_from_source {
+        source
+    } else {
+        mpath.as_ref()
+    };
+    git_in(push_dir, &["push", "--quiet", "--", remote_url, &spec])?;
     drop(hold);
-    let msg = landing_message(task, cand);
     let (title, body) = msg.split_once("\n\n").unwrap_or((msg.as_str(), ""));
     let args = [
         "--base", branch, "--head", head, "--title", title, "--body", body,
