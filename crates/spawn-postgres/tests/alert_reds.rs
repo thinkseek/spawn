@@ -163,7 +163,45 @@ fn source_reds_multi_scenario_green_reap_and_mission_lifecycle_reaping() {
 
 #[test]
 fn host_fault_streaks_reconstruct_trailing_run_partition_and_exclude_closed() {
-    let (store, _schema) = store("alert_reds_streaks");
+    let (store, schema) = store("alert_reds_streaks");
+    let mut db = admin(&schema);
+    let legacy_sql = r"
+with gated as (
+  select e.id as event_id, e.recorded_at_ms as at_ms, k.mission_id as mission,
+         e.kind -> 'detail' -> 'record' ->> 'id' as task_id,
+         e.kind -> 'detail' -> 'record' ->> 'verdict' as verdict,
+         e.kind -> 'detail' -> 'record' ->> 'evidence' as evidence
+    from spawn_events e join mission_tasks k on k.id::text = e.kind -> 'detail' -> 'record' ->> 'id'
+    join mission_missions m on m.id = k.mission_id
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+     and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and m.state in ('open', 'active')
+), numbered as (
+  select g.*, sum(case when g.verdict is distinct from 'host_fault' then 1 else 0 end)
+                over (partition by g.mission order by g.event_id rows between unbounded preceding and current row) as segment
+    from gated g
+), runs as (
+  select mission, segment, count(*) as count, min(event_id) as first_event, max(event_id) as last_event,
+         min(at_ms) as first_ms, max(at_ms) as last_ms,
+         count(*) filter (where evidence = 'main_red') as main_reds,
+         count(*) filter (where evidence is distinct from 'main_red') as other_host_faults,
+         jsonb_agg(distinct task_id order by task_id) as task_ids
+    from numbered where verdict = 'host_fault' group by mission, segment
+)
+select jsonb_build_object('streaks', coalesce((
+  select jsonb_agg(jsonb_build_object(
+           'mission', r.mission, 'count', r.count, 'first_event', r.first_event, 'last_event', r.last_event,
+           'first_ms', r.first_ms, 'last_ms', r.last_ms, 'main_reds', r.main_reds,
+           'other_host_faults', r.other_host_faults, 'task_ids', r.task_ids) order by r.mission)
+    from runs r where r.last_event = (select max(g.event_id) from gated g where g.mission = r.mission)), '[]'::jsonb))";
+    let assert_legacy_eq = |db: &mut Client| -> Value {
+        let got = store.alert_host_fault_streaks().unwrap();
+        let legacy: Value = db.query_one(legacy_sql, &[]).unwrap().get(0);
+        assert_eq!(got, legacy, "HOST_FAULT_STREAKS matches legacy SQL");
+        got
+    };
+
+    assert_eq!(assert_legacy_eq(&mut db), json!({"streaks": []}));
+
     let m1 = store.mission_add("m1", &json!([SRC]), "human").unwrap();
     store
         .mission_configure(m1, Some("/s"), "gate", None, None, &[])
@@ -175,11 +213,15 @@ fn host_fault_streaks_reconstruct_trailing_run_partition_and_exclude_closed() {
         .mission_configure(m2, Some("/s"), "gate", None, None, &[])
         .unwrap();
 
-    let (t1, t2) = (reported(&store, m1, "w1"), reported(&store, m2, "w2"));
+    let (t1, t1c, t2) = (
+        reported(&store, m1, "w1"),
+        reported(&store, m1, "w1c"),
+        reported(&store, m2, "w2"),
+    );
     host_fault(&store, t1, "cannot_judge");
-    host_fault(&store, t1, "main_red");
+    host_fault(&store, t1c, "main_red");
     host_fault(&store, t2, "cannot_judge");
-    let rows = store.alert_host_fault_streaks().unwrap();
+    let rows = assert_legacy_eq(&mut db);
     let by_m = |id: i64| {
         rows["streaks"]
             .as_array()
@@ -188,16 +230,30 @@ fn host_fault_streaks_reconstruct_trailing_run_partition_and_exclude_closed() {
             .find(|r| r["mission"] == id)
             .cloned()
     };
-    assert_eq!(by_m(m1).unwrap()["count"], 2);
+    let s1 = by_m(m1).unwrap();
+    assert_eq!(
+        (&s1["count"], &s1["main_reds"], &s1["other_host_faults"]),
+        (&json!(2), &json!(1), &json!(1))
+    );
+    let mut expected_tasks = [t1.to_string(), t1c.to_string()];
+    expected_tasks.sort();
+    assert_eq!(s1["task_ids"], json!(expected_tasks));
     assert_eq!(by_m(m2).unwrap()["count"], 1);
 
-    // Real verdict resets m1's trailing run without touching m2; closing m2 excludes it.
+    // Real verdict resets m1's trailing run (0 active streak on m1); closing m2 excludes it.
     store.integrator_record(&json!({"type": "task.gated", "id": t1, "revision": 0, "verdict": "rejected", "base": "b1", "note": "fix"})).unwrap();
+    assert_eq!(
+        assert_legacy_eq(&mut db)["streaks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let t1b = reported(&store, m1, "w1b");
     host_fault(&store, t1b, "cannot_judge");
     store.mission_close(m2, "done", "closed").unwrap();
 
-    let after = store.alert_host_fault_streaks().unwrap();
+    let after = assert_legacy_eq(&mut db);
     let arr = after["streaks"].as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(

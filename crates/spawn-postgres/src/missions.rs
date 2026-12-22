@@ -446,20 +446,22 @@ select jsonb_build_object(
          and e.kind -> 'detail' -> 'record' ->> 'type' in ('source.released', 'source.hold_expired')
          and e.kind -> 'detail' -> 'record' ->> 'source' = o.source
        order by e.session_seq desc limit 1) he on true), '[]'::jsonb),
-  'verdicts', coalesce((select jsonb_agg(v order by v.mission_id) from (
-      select distinct on (k.mission_id) k.mission_id, e.id,
-             e.kind -> 'detail' -> 'record' ->> 'verdict' as verdict,
-             e.kind -> 'detail' -> 'record' ->> 'id' as task,
-             e.recorded_at_ms as at_ms, (select ms from now) - e.recorded_at_ms as age_ms
+  'verdicts', coalesce((select jsonb_agg(jsonb_build_object(
+      'mission_id', v.mission_id, 'id', e.id, 'verdict', v.verdict,
+      'task', v.task_id::text, 'at_ms', v.recorded_at_ms,
+      'age_ms', (select ms from now) - v.recorded_at_ms) order by v.mission_id)
+    from (
+      select distinct on (k.mission_id) k.mission_id, f.session_seq,
+             f.verdict, f.task_id, f.recorded_at_ms
         from mission_tasks k
-        join spawn_events e
-          on e.session_id = 'session_control' and e.event_name = 'control.recorded'
-         and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+        join mission_task_stage_facts f
+          on f.task_id = k.id and f.event_type = 'task.gated'
        where k.mission_id in (select mission_id from open
                                where gated and state in ('reported', 'accepted'))
-         and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
-         and e.kind -> 'detail' -> 'record' ->> 'verdict' <> 'stale'
-       order by k.mission_id, e.session_seq desc) v), '[]'::jsonb),
+         and f.verdict <> 'stale'
+       order by k.mission_id, f.session_seq desc) v
+    join spawn_events e
+      on e.session_id = 'session_control' and e.session_seq = v.session_seq), '[]'::jsonb),
   'sessions', coalesce((select jsonb_agg(jsonb_build_object(
       'session_id', s.session_id, 'seq', f.session_seq, 'event_name', f.event_name,
       'at_ms', f.recorded_at_ms, 'age_ms', (select ms from now) - f.recorded_at_ms)
@@ -897,18 +899,15 @@ select coalesce(jsonb_agg(jsonb_build_object(
      from spawn_events e
     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
       and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+      and e.kind -> 'detail' -> 'record' ->> 'type' in ('task.cancelled', 'task.aborted')
    offset 0) x
  where k.state = 'cancelled' and k.objective is not null
-   and x.r ->> 'type' in ('task.cancelled', 'task.aborted') and x.r ->> 'yielded' = 'true'
-   and not exists (
-     select 1 from spawn_commands d
-      where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch'
-        and d.succeeded and jsonb_typeof(d.action -> 'tags') = 'array'
-        and d.action -> 'tags' ? ('missions objective-yielded-' || x.id))"
+   and x.r ->> 'yielded' = 'true'
+   and not exists (select 1 from told where tag = 'missions objective-yielded-' || x.id)"
     };
 }
 
-pub(crate) const OBJECTIVE_YIELDS: &str = objective_yields_body!();
+pub(crate) const OBJECTIVE_YIELDS: &str = concat!(supervisor_told_cte!(), objective_yields_body!());
 
 macro_rules! objective_solved_news_body {
     () => {
@@ -921,15 +920,12 @@ select coalesce(jsonb_agg(
   from spawn_events e
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved'
-   and not exists (
-     select 1 from spawn_commands d
-      where d.session_id = 'session_supervisor' and d.principal = 'spawn-dispatch'
-        and d.succeeded and jsonb_typeof(d.action -> 'tags') = 'array'
-        and d.action -> 'tags' ? ('missions objective-solved-' || e.id))"
+   and not exists (select 1 from told where tag = 'missions objective-solved-' || e.id)"
     };
 }
 
-pub(crate) const OBJECTIVE_SOLVED_NEWS: &str = objective_solved_news_body!();
+pub(crate) const OBJECTIVE_SOLVED_NEWS: &str =
+    concat!(supervisor_told_cte!(), objective_solved_news_body!());
 
 pub(crate) const OBJECTIVE_HISTORY: &str = r"
 select coalesce(jsonb_agg(z.h order by z.seq desc), '[]'::jsonb)
@@ -1330,12 +1326,9 @@ pub(crate) const OBJECTIVE_BACKLOGS: &str = objective_backlogs_body!();
 macro_rules! mission_task_chain {
     () => {
         r"'landed_seq', case when k.state = 'landed' then (
-                       select max(e.session_seq)
-                         from spawn_events e
-                        where e.session_id = 'session_control'
-                          and e.event_name = 'control.recorded'
-                          and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-                          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.landed'
+                       select max(f.session_seq)
+                         from mission_task_stage_facts f
+                        where f.task_id = k.id and f.event_type = 'task.landed'
                      ) end,
                      'chain', case when exists (select 1 from coord_contracts c where c.task = k.id) then (
                        select jsonb_build_object(
@@ -1356,48 +1349,39 @@ macro_rules! mission_task_chain {
                                 where c.task = k.id
                                 order by c.revision desc limit 1) ch
                          left join lateral (
-                           select e.session_seq as reported_seq,
-                                  rec ->> 'handoff_digest' as handoff_digest,
-                                  rec -> 'handoff' ->> 'commit' as commit,
-                                  rec -> 'handoff' -> 'touched' as touched
-                             from spawn_events e
-                            cross join lateral (select e.kind -> 'detail' -> 'record' as rec) x
-                            where e.session_id = 'session_control'
-                              and e.event_name = 'control.recorded'
-                              and rec ->> 'id' = k.id::text
-                              and rec ->> 'type' = 'task.reported'
-                              and rec -> 'handoff' ->> 'contract' = ch.contract_digest
-                            order by e.session_seq desc limit 1) rp on true
+                           select f.session_seq as reported_seq,
+                                  f.chain ->> 'handoff_digest' as handoff_digest,
+                                  f.chain ->> 'commit' as commit,
+                                  f.chain -> 'touched' as touched
+                             from mission_task_stage_facts f
+                            where f.task_id = k.id
+                              and f.event_type = 'task.reported'
+                              and f.chain ->> 'contract' = ch.contract_digest
+                            order by f.session_seq desc limit 1) rp on true
                          left join lateral (
-                           select gr ->> 'verdict' as gate_verdict,
-                                  gr ->> 'verifier' as gate_verifier,
-                                  gr ->> 'verifier_digest' as verifier_digest,
-                                  nullif(gr ->> 'attestation_signature', '') is not null as gate_signed
-                             from spawn_events e
-                            cross join lateral (select e.kind -> 'detail' -> 'record' as gr) gx
+                           select f.verdict as gate_verdict,
+                                  f.chain ->> 'verifier' as gate_verifier,
+                                  f.chain ->> 'verifier_digest' as verifier_digest,
+                                  coalesce((f.chain ->> 'signed')::boolean, false) as gate_signed
+                             from mission_task_stage_facts f
                             where rp.handoff_digest is not null
-                              and e.session_id = 'session_control'
-                              and e.event_name = 'control.recorded'
-                              and e.session_seq > rp.reported_seq
-                              and gr ->> 'type' = 'task.gated'
-                              and gr ->> 'id' = k.id::text
-                              and gr ->> 'verdict' = 'accepted'
-                              and gr ->> 'handoff_digest' = rp.handoff_digest
-                            order by e.session_seq desc limit 1) gt on true
+                              and f.task_id = k.id
+                              and f.session_seq > rp.reported_seq
+                              and f.event_type = 'task.gated'
+                              and f.verdict = 'accepted'
+                              and f.chain ->> 'handoff_digest' = rp.handoff_digest
+                            order by f.session_seq desc limit 1) gt on true
                          left join lateral (
-                           select rr ->> 'by' as review_by,
-                                  nullif(rr ->> 'attestation_signature', '') is not null as review_signed
-                             from spawn_events e
-                            cross join lateral (select e.kind -> 'detail' -> 'record' as rr) rx
+                           select f.chain ->> 'by' as review_by,
+                                  coalesce((f.chain ->> 'signed')::boolean, false) as review_signed
+                             from mission_task_stage_facts f
                             where rp.handoff_digest is not null
-                              and e.session_id = 'session_control'
-                              and e.event_name = 'control.recorded'
-                              and e.session_seq > rp.reported_seq
-                              and rr ->> 'type' = 'task.reviewed'
-                              and rr ->> 'id' = k.id::text
-                              and rr ->> 'accepted' = 'true'
-                              and rr ->> 'handoff_digest' = rp.handoff_digest
-                            order by e.session_seq desc limit 1) rv on true
+                              and f.task_id = k.id
+                              and f.session_seq > rp.reported_seq
+                              and f.event_type = 'task.reviewed'
+                              and f.verdict = 'accepted'
+                              and f.chain ->> 'handoff_digest' = rp.handoff_digest
+                            order by f.session_seq desc limit 1) rv on true
                      ) end"
     };
 }

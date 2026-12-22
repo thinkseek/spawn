@@ -478,9 +478,11 @@ Local directory mission sources are polled for out-of-band pushes to
 supervisor digests and `/api/alerts` notices (`notice: true`):
 
 - **Poll cadence (`SPAWN_EXTERNAL_MAIN_POLL_SECS`):** positive whole seconds
-  `1..=3600`, default `15` (unset, invalid, or out-of-range values fall back to
-  `15` s). Bounds `digest::external_main_poll_ms()` wakeups in `dispatch::step`
-  when local sources are watched and no database event moved the log watermark.
+  `1..=3600`, default `15` (unset, `0`, invalid, or out-of-range values fall
+  back to `15` s), or `off` (`disabled` / `none`, case-insensitive) to disable
+  the `spawn loop` `loop-main-poll` pass on mirrored `ControlPlaneOnly` hosts
+  where an authoritative integrator host already tracks `refs/heads/main`.
+  Bounds `digest::external_main_poll_ms()` wakeups in `spawn loop` when enabled.
 - **Notice kinds recorded in `spawn_alerts`:**
   - `source_main_synced`: durable non-escalating baseline / checkpoint recorded
     on initial observation and after `spawn integrate` landings or Step 0 owner

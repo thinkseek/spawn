@@ -18,11 +18,16 @@ pub(crate) const FLEET: &str = "select coalesce(jsonb_agg(row_to_json(f) order b
                        case when s.observation_seq is null and s.state = 'BLOCKED' then 1.0::float8 end) as needs_human, \
               (st.observation ->> 'stuck')::float8 as stuck, \
               st.observation ->> 'ambiguity' as ambiguity, \
-              (select left(t.prompt, 300) from spawn_read_tasks() t \
-                where t.session_id = s.session_id and t.prompt is not null \
-                order by t.command_id desc limit 1) as task \
-         from spawn_read_status() s left join spawn_read_state() st \
-           on st.session_id = s.session_id and s.observation_seq is not null) f";
+              tk.task \
+         from spawn_read_status() s \
+         left join spawn_read_state() st \
+           on st.session_id = s.session_id and s.observation_seq is not null \
+         left join ( \
+           select distinct on (t.session_id) t.session_id, left(t.prompt, 300) as task \
+             from spawn_read_tasks() t \
+            where t.prompt is not null \
+            order by t.session_id, t.command_id desc) tk \
+           on tk.session_id = s.session_id) f";
 
 pub(crate) const TAIL: &str = "select jsonb_build_object( \
     'session_id', $1::text, \
