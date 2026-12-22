@@ -971,6 +971,10 @@
         {
           "kind": "depends_on",
           "target": "cap-backup-and-drills"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-map-status"
         }
       ],
       "provenance": {
@@ -1744,6 +1748,10 @@
         {
           "kind": "depends_on",
           "target": "cap-serve-http-api"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-mission-dispatch"
         }
       ],
       "provenance": {
@@ -2167,6 +2175,10 @@
         {
           "kind": "depends_on",
           "target": "cap-feature-dependency-truth"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-shell-design-system"
         }
       ],
       "provenance": {
@@ -2400,6 +2412,10 @@
         {
           "kind": "depends_on",
           "target": "cap-git-workspaces"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-dependency-truth"
         }
       ],
       "provenance": {
@@ -2727,6 +2743,10 @@
         {
           "kind": "depends_on",
           "target": "cap-storage-lifecycle"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-cow-cas-workspaces"
         }
       ],
       "provenance": {
@@ -3698,6 +3718,14 @@
         {
           "kind": "depends_on",
           "target": "cap-node-registry"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-dependency-truth"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-git-workspaces"
         }
       ],
       "provenance": {
@@ -3928,6 +3956,14 @@
         {
           "kind": "depends_on",
           "target": "cap-web-subscriptions"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-agent-grading"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-map-status"
         }
       ],
       "provenance": {
@@ -3980,7 +4016,7 @@
       "title": "Capability Status Feature Map (`/api/features`, `#/features`)",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks.",
+      "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks. `spawn features priority` ranks capabilities by chain tier, verification metadata, Git churn and fan-in (PR #931).",
       "files": [
         "crates/spawn-cli/src/feature_landings.rs",
         "crates/spawn-cli/src/feature_observe.rs",
@@ -4075,6 +4111,10 @@
         {
           "kind": "depends_on",
           "target": "cap-backup-and-drills"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-cow-cas-workspaces"
         }
       ],
       "provenance": {

@@ -177,6 +177,13 @@ recomputes state.
 - **Accounting identities**: `covered + unassociated_wild == in_scope`; `in_scope + explicit_exclusions == total_seen`. Wild files, stale references, and explicit exclusions are never conflated.
 - **Disclosed `BoundaryPolicy` exclusions** (never counted in scope or linked): `vcs` (`.git/**`), `build-cache` (`target/**`, `web/dist/**`, `**/.cache/**`, `**/__pycache__/**`), `dependency-cache` (`**/node_modules/**`, `**/.pnpm-store/**`), `runtime-state` (`.spawn/**`, `.claude/**`, `rsi/.gate-owner/**`, `.controller`), `secrets` (`**/*.env`, `**/*.key`, `**/*.pem`, `**/*.gpg`, `**/secrets/**`), `editor-temp`, and `transient` (`**/*.log`, `**/*.tmp`, `**/*.part`).
 - **Semantic rules**: `domain` roots own zero direct files; no catch-all buckets; `spawn features check --purity enforce --deps enforce` exits `0` iff wild files, stale refs, graph issues, purity violations, and undeclared production import edges are all zero.
+- **Build dependency**: `cap-dual-arch-release-pipeline → cap-workspace-toolchain` stays `unverifiable` (info) because the import graph cannot observe `scripts/release-spawn.sh` reading the workspace version from `Cargo.toml` and running `cargo build --locked`.
+
+### 9.1 Capability priority
+
+`spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]` ranks capabilities by fatality (55%), normalized Git file churn (30%) and normalized fan-in (15%). Bands are P0 (75–100), P1 (50–74) and P2 (0–49).
+Fatality starts at 85/60/30 for main/core/support and adds 15 when the registry lacks a `verification` object. The ranking’s `verified` flag is independent of the evidence ladder’s `verified` state.
+The window defaults to 30 days (1–365). The default registry is `docs/feature-map/registry.json` under `--root` (default `.`). JSON includes chain rollups, ranked capabilities and up to 12 file hotspots.
 
 <a id="universal-file-provenance"></a>
 
