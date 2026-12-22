@@ -1,9 +1,11 @@
 // The browser journeys' geometric invariants (web/e2e/geometry.mjs,
 // docs/ui-blueprint.md Layer 4), checked without a browser.
 
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { VIEWPORTS } from "../e2e/cdp.mjs";
 import {
   aboveFold,
   alignedRow,
@@ -17,6 +19,7 @@ import {
   requestsBetween,
   unobstructed,
 } from "../e2e/geometry.mjs";
+import { ALL_NAV_VIEWS } from "../src/navigation.ts";
 
 const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
 
@@ -92,4 +95,65 @@ test("requests in a window: by path and time", () => {
   ];
   assert.equal(requestsBetween(log, /^\/api\/fleet$/).length, 3);
   assert.equal(requestsBetween(log, /^\/api\/fleet$/, 15, 30).length, 1);
+});
+
+test("Feature Map UI contract: every web UI capability is contained and verified by cap-web-e2e-journeys", () => {
+  const reg = JSON.parse(readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"));
+  const byId = new Map<string, {
+    id: string;
+    parent?: string;
+    relations?: Array<{ kind: string; target: string; label?: string }>;
+    provenance?: { tests?: string[] };
+  }>(reg.features.map((f: { id: string }) => [f.id, f]));
+
+  const domain = byId.get("domain-dashboard-web");
+  const e2e = byId.get("cap-web-e2e-journeys");
+  assert.ok(domain && e2e, "domain-dashboard-web and cap-web-e2e-journeys must exist in registry.json");
+
+  const contained = new Set((domain.relations ?? []).filter((r) => r.kind === "contains").map((r) => r.target));
+  for (const node of byId.values()) {
+    if (node.parent === "domain-dashboard-web") {
+      assert.ok(contained.has(node.id), `domain-dashboard-web missing contains relation for ${node.id}`);
+    }
+  }
+
+  const verified = new Map(
+    (e2e.relations ?? [])
+      .filter((r) => r.kind === "verifies")
+      .map((r) => [r.target, (r.label ?? "").trim()]),
+  );
+  const mustVerify = [
+    ...[...byId.values()]
+      .filter((n) => n.parent === "domain-dashboard-web" && n.id !== "cap-web-e2e-journeys" && n.id !== "cap-serve-http-api")
+      .map((n) => n.id),
+    "cap-agent-grading",
+    "cap-node-registry",
+  ];
+  for (const id of mustVerify) {
+    assert.ok(verified.get(id), `Feature Map contract gap: cap-web-e2e-journeys missing verifies edge with label for ${id}`);
+    const tests = byId.get(id)?.provenance?.tests ?? [];
+    assert.ok(tests.length > 0, `Feature Map contract gap: ${id} has empty provenance.tests`);
+  }
+});
+
+test("Feature Map UI contract: every primary SPA route and viewport is covered by both journeys.mjs and verify-live-ui.mjs", () => {
+  const journeysSrc = readFileSync(new URL("../e2e/journeys.mjs", import.meta.url), "utf8");
+  const liveUiSrc = readFileSync(new URL("../../scripts/verify-live-ui.mjs", import.meta.url), "utf8");
+
+  const requiredHashes = [
+    ...ALL_NAV_VIEWS.map((v) => `#/${v}`),
+    "#/show",
+    "#/features/coverage",
+    "#/settings/policies",
+  ];
+  for (const hash of requiredHashes) {
+    assert.ok(journeysSrc.includes(hash), `web/e2e/journeys.mjs missing route coverage for ${hash}`);
+    assert.ok(liveUiSrc.includes(hash), `scripts/verify-live-ui.mjs missing route coverage for ${hash}`);
+  }
+  for (const vp of ["desktop", "narrow", "tablet", "mobile"] as const) {
+    assert.ok(vp in VIEWPORTS, `web/e2e/cdp.mjs missing viewport ${vp}`);
+  }
+  for (const needle of ['name: "desktop"', 'name: "tablet"', 'name: "mobile"', "innerOverflows", "cardEscapes", "readyMatched"]) {
+    assert.ok(liveUiSrc.includes(needle), `scripts/verify-live-ui.mjs missing contract guard ${needle}`);
+  }
 });
