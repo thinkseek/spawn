@@ -4847,7 +4847,7 @@ fn grading() -> Result<Value, String> {
         .replay_episodes_in_memory(None, false, &crate::grading::GRADING_REPLAY_CACHE)
         .map(|(eps, _)| eps)
         .unwrap_or_default();
-    if let Ok(prices) = crate::model_prices::Prices::from_env() {
+    if let Ok(prices) = crate::model_prices::Prices::with_store(&store) {
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
             &catalog, &nodes, &episodes, &prices, now,
         );

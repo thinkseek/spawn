@@ -312,7 +312,7 @@ check_row() {
         fi
         if [ -z "$dm" ] && { [ -z "$loaded" ] || [ -z "$dd" ] || [ -z "$ld" ]; }; then
           started=$(systemctl --user show "$ru" -p ExecMainStartTimestamp --value 2>/dev/null)
-          started_s=$(date -d "$started" +%s 2>/dev/null || echo 0)
+          started_s=$(LC_ALL=C date -d "$started" +%s 2>/dev/null || echo 0)
           delivered_s=$(stat -c %Y "$file" 2>/dev/null || echo 0)
           [ "$started_s" -gt 0 ] && [ $((delivered_s - started_s)) -gt 60 ] &&
             fault "$id" not_loaded "$file delivered $((delivered_s - started_s))s after $ru started (loaded credential digest unavailable; mtime fallback)"

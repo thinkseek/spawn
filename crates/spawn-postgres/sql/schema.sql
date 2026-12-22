@@ -2625,6 +2625,28 @@ begin
         if not spawn_coord_task_open(v_id) then
             delete from coord_leases where task = v_id;
         end if;
+        -- A transient non-verdict (aborted, no_room, or host_fault other than main_red) never judged the candidate:
+        -- release its probed commit from mission_source_red_probes so a main-green repair is not deadlocked.
+        if v_verdict in ('aborted', 'no_room')
+           or (v_verdict = 'host_fault' and coalesce(p_record ->> 'evidence', '') <> 'main_red') then
+            update mission_source_red_probes p
+               set probed_candidates = coalesce((
+                   select jsonb_agg(elem)
+                     from jsonb_array_elements_text(p.probed_candidates) elem
+                    where elem <> coalesce(nullif(p_record ->> 'pushed', ''), p_record ->> 'candidate', '')
+                      and elem <> coalesce((
+                          select e.kind -> 'detail' -> 'record' ->> 'candidate'
+                            from spawn_events e
+                           where e.session_id = 'session_control'
+                             and e.event_name = 'control.recorded'
+                             and e.kind -> 'detail' -> 'record' ->> 'type' = 'source.main_probe'
+                             and (e.kind -> 'detail' -> 'record' ->> 'task')::bigint = v_id
+                           order by e.id desc limit 1
+                      ), '')
+               ), '[]'::jsonb)
+              from mission_missions m
+             where m.id = v_mission and p.source = m.sources ->> 0;
+        end if;
         update mission_missions set baseline = coalesce(baseline, p_record ->> 'base'),
                -- A recurring objective's own scenario that measured the candidate and found no improvement.
                gate_rejections = case when v_verdict = 'rejected' and p_record -> 'metric_only' = 'true'::jsonb

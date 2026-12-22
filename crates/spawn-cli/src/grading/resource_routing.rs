@@ -136,7 +136,7 @@ fn load_live_routing_inputs(
         catalog,
         nodes,
         episodes,
-        prices: Prices::from_env()?,
+        prices: Prices::with_store(store)?,
     })
 }
 

@@ -89,8 +89,15 @@ export function SnapshotScreenPre({
   fontSize: number;
   locale: Locale;
 }) {
+  const isPlain = styledLines === null;
   return (
-    <pre className="whitespace-pre font-[inherit]" style={{ fontSize }}>
+    <pre
+      className={cx(
+        "font-[inherit]",
+        isPlain ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+      )}
+      style={{ fontSize: isPlain ? 12 : fontSize }}
+    >
       {styledLines !== null ? (
         styledLines.length === 0 ? (
           <span className="text-faint-foreground">
