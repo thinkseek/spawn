@@ -232,7 +232,10 @@ pub use provenance::{
     ProvChangeRecord, ProvDirection, ProvEdgeInput, ProvEdgeKind, ProvEdgeRecord, ProvEntryClass,
     ProvEntryInput, ProvEntryRecord, ProvLink,
 };
-pub use raw_sessions::{RawSessionFilter, RawSessionSegmentRow};
+pub use raw_sessions::{
+    RawSessionBucketCount, RawSessionFilter, RawSessionSegmentRow, RawSessionSummaryFilter,
+    RawSessionSummaryRow, RawSessionTotals,
+};
 pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateDegradationRow, GateTmpfsSample,
