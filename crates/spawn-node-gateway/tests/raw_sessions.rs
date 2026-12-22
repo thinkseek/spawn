@@ -1,0 +1,300 @@
+//! End-to-end PostgreSQL + gateway HTTP contract for `SRW1` source-encrypted
+//! verbatim raw session archival (`POST /node/v1/raw-sessions/segments`).
+
+#![allow(clippy::disallowed_methods)]
+
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+use spawn_node_gateway::http::{Server, Timeouts};
+use spawn_node_gateway::{Connector, Gateway, Settings, StagingLimits, spawn_with};
+use spawn_node_proto::codec::sha256_hex;
+use spawn_node_proto::enroll::EnrollToken;
+use spawn_node_proto::heartbeat::Ack;
+use spawn_node_proto::raw_archive::{
+    ArchivePublicKey, ArchiveSecretKey, FEATURE_RAW_ARCHIVE, RAW_SESSION_SEGMENTS_PATH,
+    RawArtifactKind, RawSessionSegmentAnswer, RawSessionSegmentMeta, RawSourceKind, build_body,
+    open, seal,
+};
+use spawn_node_proto::{Method, NodeSigner, SigningKey, VERSION};
+use spawn_postgres::testing::{TestSchema, test_passfile};
+use spawn_postgres::{ConnectOptions, PostgresStore, RawSessionFilter};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn primary_key() -> SigningKey {
+    SigningKey::from_seed(&[0x11; 32]).unwrap()
+}
+
+fn node_signer() -> NodeSigner {
+    let key = SigningKey::from_seed(&[0x22; 32]).unwrap();
+    NodeSigner::new(key, "11111111111111111111111111111111").unwrap()
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn send_signed(
+    addr: SocketAddr,
+    node: &NodeSigner,
+    target: &str,
+    seq: u64,
+    signed_body: &[u8],
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let env = node
+        .sign(Method::Post, target, seq, now_ms(), signed_body)
+        .unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut head = format!(
+        "POST {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, val) in env.to_headers() {
+        let _ = write!(head, "{name}: {val}\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap();
+        }
+    }
+    let mut resp = vec![0u8; content_len];
+    reader.read_exact(&mut resp).unwrap();
+    (status, resp)
+}
+
+fn start_gateway(schema: &TestSchema, public_key: &ArchivePublicKey) -> (Server, PathBuf) {
+    let sep = if schema.url().contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{}{sep}options=-csearch_path%3D{}",
+        schema.url(),
+        schema.name()
+    );
+    let gw_url = spawn_postgres::role_url_with_passfile(&url, "spawn_node_gateway", None).unwrap();
+    let passfile = test_passfile();
+    let connector: Connector = Arc::new(move || {
+        PostgresStore::connect_with_options(
+            &gw_url,
+            &ConnectOptions {
+                passfile: passfile.clone(),
+                statement_timeout: None,
+            },
+        )
+        .map_err(|e| e.to_string())
+    });
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("spawn-raw-gw-{}-{seq}", std::process::id()));
+    let (artifacts, results, raw_dir) = (
+        root.join("artifacts"),
+        root.join("results"),
+        root.join("raw-sessions"),
+    );
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::create_dir_all(&results).unwrap();
+    let gw = Arc::new(
+        Gateway::new(Settings {
+            primary: primary_key(),
+            cells: vec!["c0".to_string()],
+            public_prefix: String::new(),
+            artifacts,
+            results,
+            cas_dir: None,
+            staging_limits: StagingLimits::default(),
+            s3_offload: None,
+            raw_archive_pubkey: Some(public_key.encode()),
+            raw_sessions_dir: Some(raw_dir.clone()),
+            clock: Arc::new(now_ms),
+            connector,
+            db_pool: spawn_node_gateway::DEFAULT_DB_POOL,
+        })
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = spawn_with(listener, &gw, 4, Timeouts::default()).unwrap();
+    (server, raw_dir)
+}
+
+fn enroll_and_beat(addr: SocketAddr, owner: &PostgresStore, node: &NodeSigner) -> Ack {
+    let token = EnrollToken::new([0x5a; 32], &primary_key().public_key());
+    let token_sha = spawn_node_proto::codec::sha256(token.as_str().as_bytes());
+    owner
+        .node_enroll_token("n252-test", Some("c0"), &token_sha, 60_000)
+        .unwrap();
+    let spec_bytes = spawn_node_proto::json::to_vec(&json!({
+        "v": 1, "name": "n252-test", "cell_id": "c0", "labels": ["linux", "x86_64"],
+        "resources_total": {"cores": 8, "mem_mb": 16384, "disk_mb": 100_000},
+        "capacities_total": {"gate_sandbox": 1}, "tmpfs_budget_mb": 4096,
+        "holds": {}, "versions": {}
+    }));
+    let mut enroll_body = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{}\",\"spec\":",
+        token.as_str(),
+        node.key.public_key().to_b64u(),
+    )
+    .into_bytes();
+    enroll_body.extend_from_slice(&spec_bytes);
+    enroll_body.push(b'}');
+    let (st, body) = send_signed(addr, node, "/node/v1/enroll", 0, &enroll_body, &enroll_body);
+    assert_eq!(st, 200, "enroll: {:?}", String::from_utf8_lossy(&body));
+
+    let beat_body = spawn_node_proto::json::to_vec(&json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "edge": "timer",
+        "spec_sha256": sha256_hex(&spec_bytes),
+        "capacities": {"gate_sandbox": {"free": 1, "total": 1}},
+        "tmpfs_budget_mb": {"free": 4096, "total": 4096}
+    }));
+    let (st, body) = send_signed(addr, node, "/node/v1/heartbeat", 1, &beat_body, &beat_body);
+    assert_eq!(st, 200, "beat: {:?}", String::from_utf8_lossy(&body));
+    Ack::parse(&body).unwrap()
+}
+
+fn post_segment(
+    addr: SocketAddr,
+    node: &NodeSigner,
+    seq: u64,
+    meta: &RawSessionSegmentMeta,
+    payload: &[u8],
+) -> (u16, Vec<u8>) {
+    let line = meta.to_bytes();
+    let body = build_body(&line, payload);
+    send_signed(addr, node, RAW_SESSION_SEGMENTS_PATH, seq, &line, &body)
+}
+
+#[test]
+fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
+    let schema = TestSchema::new("raw_sessions_e2e");
+    let owner = schema.store();
+    let secret_key = ArchiveSecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
+    let (server, raw_dir) = start_gateway(&schema, &public_key);
+    let addr = server.addr();
+    let node = node_signer();
+
+    // 1. Enroll + heartbeat advertises non-secret raw_archive_pubkey + feature flag.
+    let ack = enroll_and_beat(addr, &owner, &node);
+    assert_eq!(
+        ack.raw_archive_pubkey.as_deref(),
+        Some(public_key.encode().as_str())
+    );
+    assert_eq!(
+        ack.features
+            .as_ref()
+            .and_then(|f| f.get(FEATURE_RAW_ARCHIVE)),
+        Some(&1)
+    );
+
+    // 2. Fail-closed: plaintext upload pretending to be ciphertext MUST be refused with 400.
+    let plain = b"{\"role\":\"user\",\"content\":\"sk-ant-verbatim-secret-do-not-drop\"}\n";
+    let bad_meta = RawSessionSegmentMeta {
+        v: VERSION,
+        cell_id: "c0".into(),
+        source_kind: RawSourceKind::SpawnRemoteJob,
+        engine: "claude".into(),
+        artifact_kind: RawArtifactKind::NativeTranscript,
+        session_key: "job:agent-1:native".into(),
+        logical_path: "jobs/agent-1/1/native.jsonl".into(),
+        job_id: Some("agent-1".into()),
+        lease_epoch: Some(1),
+        spawn_session_id: Some("sess-1".into()),
+        native_session_id: Some("native-1".into()),
+        generation: 0,
+        byte_offset: 0,
+        plain_bytes: plain.len() as u64,
+        plain_sha256: sha256_hex(plain),
+        ciphertext_bytes: plain.len() as u64,
+        ciphertext_sha256: sha256_hex(plain),
+        recipient_key_id: public_key.key_id(),
+        captured_at_ms: now_ms(),
+    };
+    assert_eq!(post_segment(addr, &node, 2, &bad_meta, plain).0, 400);
+
+    // 3. Valid SRW1 upload -> 200 OK, stored immutably, indexed in PG, zero plaintext on disk.
+    let sealed = seal(&public_key, plain).unwrap();
+    let good_meta = RawSessionSegmentMeta {
+        ciphertext_bytes: sealed.len() as u64,
+        ciphertext_sha256: sha256_hex(&sealed),
+        ..bad_meta
+    };
+    let (st, ok_body) = post_segment(addr, &node, 3, &good_meta, &sealed);
+    assert_eq!(
+        st,
+        200,
+        "sealed upload: {:?}",
+        String::from_utf8_lossy(&ok_body)
+    );
+    let ans: RawSessionSegmentAnswer = serde_json::from_slice(&ok_body).unwrap();
+    assert!(!ans.deduplicated);
+    assert_eq!(ans.storage_backend, "local");
+
+    // 4. Retry identical segment -> idempotent deduplicated=true, same segment_id.
+    let (st_dup, dup_body) = post_segment(addr, &node, 4, &good_meta, &sealed);
+    assert_eq!(st_dup, 200);
+    let dup_ans: RawSessionSegmentAnswer = serde_json::from_slice(&dup_body).unwrap();
+    assert!(dup_ans.deduplicated);
+    assert_eq!(dup_ans.segment_id, ans.segment_id);
+
+    // 5. Verify Owner query + stored ciphertext contains zero plaintext + decrypts byte-for-byte.
+    let rows = owner
+        .list_raw_session_segments(&RawSessionFilter {
+            node_name: Some("n252-test"),
+            job_id: Some("agent-1"),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let stored_bytes = std::fs::read(raw_dir.join(&rows[0].storage_key)).unwrap();
+    assert!(!stored_bytes.windows(6).any(|w| w == b"sk-ant"));
+    assert_eq!(open(&secret_key, &stored_bytes).unwrap().as_slice(), plain);
+
+    // 6. Wrong recipient key_id -> fail-closed 400.
+    let foreign_key = ArchiveSecretKey::generate().unwrap().public_key();
+    let foreign_ct = seal(&foreign_key, plain).unwrap();
+    let foreign_meta = RawSessionSegmentMeta {
+        ciphertext_bytes: foreign_ct.len() as u64,
+        ciphertext_sha256: sha256_hex(&foreign_ct),
+        recipient_key_id: foreign_key.key_id(),
+        ..good_meta
+    };
+    assert_eq!(
+        post_segment(addr, &node, 5, &foreign_meta, &foreign_ct).0,
+        400
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(raw_dir.parent().unwrap());
+}

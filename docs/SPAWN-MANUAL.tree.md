@@ -80,7 +80,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │       ├── D6_CAS_Sole_Backend    ──> `SPAWN_WORKSPACE_BACKEND=d6` (未设默认 `d6`), 根标记 `<root>/.spawn-workspace-backend = d6` + `.d6/cas` + `.gc-fence` + `refs.journal` + PG `RefLedger`; `GitBorderAdapter` 仅在 `.sources/` 与门禁边界投影 (`>100 MiB` 切 `spawn-pointer-v1`); 单一配置 `SPAWN_GRAFT_CONFIG`（`0400/0600` JSON，`default_mode` 默认 `"off"`，按 `repos` 精确 `<owner>/<repo>` > `<owner>/*` > `default_mode` 封闭映射 `off`/`mirror`/`primary`，全局零误伤）统一控制 `UpstreamPolicy::GraftPrimary`（推 `refs/for/main` + 精确 `policy_hash` 证明 + Graft CAS 落地）与 `agent_jobs/graft_bridge.rs` 的 `AgentReturn` Bundle / `SignedCOB` 接入（未配零开销）
 │       ├── Adaptive_Tmpfs_L1      ──> `SPAWN_D6_TMPFS_ROOT` 有界 L1 内存层 (`SPAWN_D6_TMPFS_BUDGET_MB=2048`), 宿主机预留底线 + `>=80%`/`>=60s` 自动落盘, 压力超限无缝回退 L1 磁盘
 │       ├── Three_Layer_Auto_GC    ──> `spawn gc` + `spawn-gc.timer` (15m): (1) PG `spawn_gc_sweep` 清理过期分片/队列/终态远端任务; (2) 宿主机发布目录与孤儿产物 GC (`self-upgrade.lock`); (3) 手工 `spawn gc --host` L0 RAM 优先 -> L1 磁盘安全清扫
-│       └── Encrypted_R2_And_FMCAS ──> 每小时 `spawn backup dump` + 每日 `bundle`/`verify`/`restore-drill` 加密入桶锁 R2 (`spawn-store`, 本机无权删改锁定期对象) + `fm-cas/v1` 域分离确定性可恢复键 (`spawn backup cas`)
+│       └── Encrypted_R2_And_FMCAS ──> 每小时 `spawn backup dump` + 每日 `bundle`/`verify`/`restore-drill` 加密入桶锁 R2 (`spawn-store`, 本机无权删改锁定期对象) + `fm-cas/v1` 域分离确定性可恢复键 (`spawn backup cas`) + `SRW1` 全舰队端侧非对称加密原样原始会话归档 (`POST /node/v1/raw-sessions/segments` -> `spawn_raw_session_segments` + `spawn raw-archive keygen|list|export|decrypt`, 节点仅持公钥、零明文入库、永不 GC)
 │
 ├── 4_Web_UI_Mental_Model_Constitution (前端路由单责图 × `#/agents` 严格双屏宪法 × 只读诚实设置)
 │   ├── Top_Level_Routes (锚定 `web/src/navigation.ts::NavView` & `web/src/App.tsx` · 14 视图 / 5 主入口 + 演示屏)

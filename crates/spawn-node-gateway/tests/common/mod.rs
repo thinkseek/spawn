@@ -122,6 +122,8 @@ impl CoreHarness {
                 cas_dir: Some(cas_dir),
                 staging_limits,
                 s3_offload: None,
+                raw_archive_pubkey: None,
+                raw_sessions_dir: None,
                 clock: Arc::new(move || match ticking.load(Ordering::SeqCst) {
                     0 => now_ms(),
                     fixed => fixed,

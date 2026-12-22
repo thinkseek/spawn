@@ -75,6 +75,10 @@ pub struct Settings {
     pub staging_limits: crate::cas_sync::StagingLimits,
     /// Opt-in S3/R2/COS offload mirror and presigner.
     pub s3_offload: Option<Arc<S3Offload>>,
+    /// Optional non-secret `SRW1` X25519 recipient public key (`srw1pub_...`).
+    pub raw_archive_pubkey: Option<String>,
+    /// Optional local immutable directory for `SRW1` raw session segments.
+    pub raw_sessions_dir: Option<PathBuf>,
     /// Clock source for timestamps and signatures.
     pub clock: Clock,
     /// PostgreSQL store connector for the shared pool.
@@ -96,6 +100,9 @@ pub struct Gateway {
     pub(crate) cas_staging: Arc<StagingBudget>,
     pub(crate) cas_grants: Arc<JobGrants>,
     s3_offload: Option<Arc<S3Offload>>,
+    raw_archive_pubkey: Option<String>,
+    raw_archive_key_id: Option<String>,
+    raw_sessions_dir: PathBuf,
     clock: Clock,
     db_pool: Arc<PgPool>,
     pub(crate) keys: Arc<KeyCache>,
@@ -168,10 +175,10 @@ impl From<Refusal> for Answer {
 pub(crate) type Flow = Result<Response, Answer>;
 
 #[derive(Clone, Copy)]
-struct Call<'c, 'a> {
-    checked: &'c Checked<'a>,
-    now: u64,
-    rid: &'c Rid,
+pub(crate) struct Call<'c, 'a> {
+    pub(crate) checked: &'c Checked<'a>,
+    pub(crate) now: u64,
+    pub(crate) rid: &'c Rid,
 }
 
 pub(crate) const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
@@ -260,6 +267,14 @@ impl Gateway {
         let terminal_bridge = Arc::new(
             TerminalBridge::with_key_cache(Arc::clone(&keys)).with_runtime(Arc::clone(&db_pool)),
         );
+        let raw_archive_key_id = settings.raw_archive_pubkey.as_deref().and_then(|raw| {
+            spawn_node_proto::raw_archive::ArchivePublicKey::parse(raw)
+                .ok()
+                .map(|pk| pk.key_id())
+        });
+        let raw_sessions_dir = settings
+            .raw_sessions_dir
+            .unwrap_or_else(|| settings.artifacts.join("raw-sessions"));
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -270,6 +285,9 @@ impl Gateway {
             cas_staging: Arc::new(StagingBudget::new(settings.staging_limits)),
             cas_grants: Arc::new(JobGrants::new()),
             s3_offload: settings.s3_offload,
+            raw_archive_pubkey: settings.raw_archive_pubkey,
+            raw_archive_key_id,
+            raw_sessions_dir,
             clock: settings.clock,
             db_pool,
             keys,
@@ -370,6 +388,18 @@ impl Gateway {
         &self.keys
     }
 
+    pub(crate) fn raw_archive_key_id(&self) -> Option<&str> {
+        self.raw_archive_key_id.as_deref()
+    }
+
+    pub(crate) fn raw_sessions_dir(&self) -> &std::path::Path {
+        &self.raw_sessions_dir
+    }
+
+    pub(crate) fn raw_sessions_s3(&self) -> Option<&S3Offload> {
+        self.s3_offload.as_deref()
+    }
+
     /// Builds a response signed with the primary key over `status`, `rid`, `now`, and `body`.
     pub fn signed(&self, status: u16, rid: &Rid, now: u64, body: Vec<u8>) -> Response {
         let sig = sign_response(&self.primary, status, rid.id(), now, &body);
@@ -452,6 +482,7 @@ impl Gateway {
         if len > verb.body_cap() as u64 {
             return Err(match verb {
                 Verb::Result { .. }
+                | Verb::RawSessionSegment
                 | Verb::CasObjectPut { .. }
                 | Verb::CasBatchPut { .. }
                 | Verb::CasBatchGet => Refusal::TooLarge.into(),
@@ -465,7 +496,8 @@ impl Gateway {
             | Verb::CasObjectGet { .. }
             | Verb::CasObjectPut { .. }
             | Verb::CasBatchGet
-            | Verb::CasBatchPut { .. } => Class::Artifact,
+            | Verb::CasBatchPut { .. }
+            | Verb::RawSessionSegment => Class::Artifact,
             _ => Class::Api,
         };
         if !self
@@ -522,7 +554,15 @@ impl Gateway {
             Verb::CasBatchGet => self.handle_cas_batch_get(&checked, now, rid),
             Verb::CasBatchPut { query } => self.handle_cas_batch_put(&checked, query, now, rid),
             Verb::Checkpoint { job_id } => self.handle_checkpoint(&checked, job_id, now, rid),
-            Verb::RawSessionSegment => Err(BAD),
+            Verb::RawSessionSegment => self.handle_raw_session_segment(
+                request,
+                &Call {
+                    checked: &checked,
+                    now,
+                    rid,
+                },
+                len,
+            ),
             Verb::TerminalBridge => unreachable!(),
         }?;
         Ok(HandleOutcome::Response(response))
@@ -602,7 +642,7 @@ impl Gateway {
         }
     }
 
-    fn require_cached(&self, checked: &Checked<'_>) -> Result<Option<String>, Answer> {
+    pub(crate) fn require_cached(&self, checked: &Checked<'_>) -> Result<Option<String>, Answer> {
         let cached = self
             .keys
             .get(&checked.envelope.node_id)
@@ -614,7 +654,7 @@ impl Gateway {
         Ok(cached.node_name)
     }
 
-    fn serves(&self, cell_id: &str) -> bool {
+    pub(crate) fn serves(&self, cell_id: &str) -> bool {
         self.cells.iter().any(|cell| cell == cell_id)
     }
 
@@ -830,6 +870,16 @@ impl Gateway {
                 }
             })
             .collect();
+        let mut features = std::collections::BTreeMap::from([(
+            FEATURE_USAGE_REPORT.to_string(),
+            FEATURE_USAGE_REPORT_VERSION,
+        )]);
+        if self.raw_archive_pubkey.is_some() {
+            features.insert(
+                spawn_node_proto::raw_archive::FEATURE_RAW_ARCHIVE.to_string(),
+                spawn_node_proto::raw_archive::FEATURE_RAW_ARCHIVE_VERSION,
+            );
+        }
         let ack = Ack {
             v: VERSION,
             server_time_ms: now,
@@ -843,12 +893,9 @@ impl Gateway {
             grants,
             drain: answer["drain"] == true,
             release: release_from_answer(answer)?,
-            features: Some(std::collections::BTreeMap::from([(
-                FEATURE_USAGE_REPORT.to_string(),
-                FEATURE_USAGE_REPORT_VERSION,
-            )])),
+            features: Some(features),
             gate_toolchain: gate_toolchain_from_answer(answer)?,
-            raw_archive_pubkey: None,
+            raw_archive_pubkey: self.raw_archive_pubkey.clone(),
         };
         Ok(ack.to_bytes())
     }
@@ -1205,17 +1252,26 @@ fn source_address(request: &Request<'_>) -> IpAddr {
     request.peer
 }
 
-fn read_signed_body(request: &mut Request<'_>, verb: &Verb, len: u64) -> Result<Vec<u8>, Answer> {
+pub(crate) fn read_signed_body(
+    request: &mut Request<'_>,
+    verb: &Verb,
+    len: u64,
+) -> Result<Vec<u8>, Answer> {
     let mut body = Vec::new();
-    if let Verb::Result { .. } = verb {
-        let window = len.min(Limit::ResultMeta.bytes() as u64 + 1);
+    let line_cap = match verb {
+        Verb::Result { .. } => Some(Limit::ResultMeta.bytes()),
+        Verb::RawSessionSegment => Some(Limit::RawSessionMeta.bytes()),
+        _ => None,
+    };
+    if let Some(cap) = line_cap {
+        let window = len.min(cap as u64 + 1);
         request
             .body()
             .take(window)
             .read_until(b'\n', &mut body)
             .map_err(|_| BAD)?;
         if body.last() != Some(&b'\n') {
-            return Err(if body.len() > Limit::ResultMeta.bytes() {
+            return Err(if body.len() > cap {
                 Refusal::TooLarge.into()
             } else {
                 BAD
@@ -1345,6 +1401,8 @@ mod tests {
                 cas_dir: None,
                 staging_limits: crate::cas_sync::StagingLimits::default(),
                 s3_offload: s3,
+                raw_archive_pubkey: None,
+                raw_sessions_dir: None,
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock".into())),
                 db_pool: crate::dbpool::DEFAULT_DB_POOL,
