@@ -2,7 +2,7 @@
 
 use crate::codec::{is_lower_hex, parse_decimal, sha256_hex};
 use crate::keys::{PublicKey, SigningKey, decode_signature};
-use crate::{Error, Limit, cas_sync, json, result};
+use crate::{Error, Limit, cas_sync, json, raw_archive, result};
 use spawn_cas::Digest;
 
 /// First line of the request signing input.
@@ -114,6 +114,8 @@ pub enum Verb {
         /// Job identifier.
         job_id: String,
     },
+    /// `POST /node/v1/raw-sessions/segments`.
+    RawSessionSegment,
 }
 
 impl Verb {
@@ -129,13 +131,14 @@ impl Verb {
             "spec" => Self::Spec,
             "agent-events" => Self::AgentEvents,
             "terminal-bridge" if raw_query.is_none() => Self::TerminalBridge,
-            "terminal-bridge" => return Err(Error::Target),
             "registry-manifest" => Self::RegistryManifest,
             "cas/have" => Self::CasHave,
             "cas/batch-get" => Self::CasBatchGet,
             "cas/batch-put" => Self::CasBatchPut {
                 query: cas_sync::CasObjectQuery::parse_get(raw_query)?,
             },
+            "raw-sessions/segments" if raw_query.is_none() => Self::RawSessionSegment,
+            "terminal-bridge" | "raw-sessions/segments" => return Err(Error::Target),
             tail => Self::route_dynamic(method, tail, raw_query)?,
         };
         (verb.method() == method)
@@ -210,6 +213,9 @@ impl Verb {
                     + 1
                     + Limit::ResultLog.bytes()
                     + Limit::ResultBundle.bytes()
+            }
+            Self::RawSessionSegment => {
+                Limit::RawSessionMeta.bytes() + 1 + Limit::RawSessionCiphertext.bytes()
             }
             Self::Artifact(_)
             | Self::RegistryManifest
@@ -406,6 +412,7 @@ pub fn check_request<'a, 'h>(
     }
     let (signed_body, log) = match &verb {
         Verb::Result { .. } => result::split_body(body)?,
+        Verb::RawSessionSegment => raw_archive::split_body(body)?,
         other => {
             if body.len() > other.body_cap() {
                 return Err(Error::TooLarge {

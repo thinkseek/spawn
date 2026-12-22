@@ -2655,6 +2655,8 @@
         "crates/spawn-node-proto/src/heartbeat.rs",
         "crates/spawn-node-proto/src/keys.rs",
         "crates/spawn-node-proto/src/lib.rs",
+        "crates/spawn-node-proto/src/raw_archive.rs",
+        "crates/spawn-node-proto/src/raw_archive_tests.rs",
         "crates/spawn-node-proto/src/response.rs",
         "crates/spawn-node-proto/src/sigv4.rs",
         "crates/spawn-node-proto/src/terminal_bridge.rs",
