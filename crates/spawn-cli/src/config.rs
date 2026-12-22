@@ -169,7 +169,9 @@ pub(crate) fn gateway_admin_bridge_config() -> Result<Option<GatewayAdminBridgeC
             }
             Ok(Some(GatewayAdminBridgeConfig {
                 url: trimmed_url,
-                token: read_gateway_admin_token_file(&path)?,
+                token: SecretString::new(
+                    read_token_file(GATEWAY_ADMIN_TOKEN_FILE_ENV, &path)?.as_str(),
+                ),
             }))
         }
         _ => Err(format!(
@@ -178,12 +180,15 @@ pub(crate) fn gateway_admin_bridge_config() -> Result<Option<GatewayAdminBridgeC
     }
 }
 
-fn read_gateway_admin_token_file(path: &Path) -> Result<SecretString, String> {
+pub(crate) fn read_token_file(
+    env_name: &str,
+    path: &Path,
+) -> Result<zeroize::Zeroizing<String>, String> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let shown = path.display();
-    let fail = |e: std::io::Error| format!("{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown}: {e}");
+    let fail = |e: std::io::Error| format!("{env_name} {shown}: {e}");
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
         .bits()
         .cast_signed();
@@ -194,14 +199,12 @@ fn read_gateway_admin_token_file(path: &Path) -> Result<SecretString, String> {
         .map_err(fail)?;
     let meta = file.metadata().map_err(fail)?;
     if !meta.file_type().is_file() {
-        return Err(format!(
-            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} must be a regular file"
-        ));
+        return Err(format!("{env_name} {shown} must be a regular file"));
     }
     let mode = meta.mode() & 0o7777;
     if mode != 0o400 && mode != 0o600 {
         return Err(format!(
-            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} has mode {mode:o}: must be 0400 or 0600"
+            "{env_name} {shown} has mode {mode:o}: must be 0400 or 0600"
         ));
     }
     let mut bytes = Vec::new();
@@ -210,18 +213,17 @@ fn read_gateway_admin_token_file(path: &Path) -> Result<SecretString, String> {
         .map_err(fail)?;
     if bytes.len() as u64 > GATEWAY_ADMIN_MAX_TOKEN_FILE {
         return Err(format!(
-            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} is over {GATEWAY_ADMIN_MAX_TOKEN_FILE} bytes"
+            "{env_name} {shown} is over {GATEWAY_ADMIN_MAX_TOKEN_FILE} bytes"
         ));
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} is not UTF-8"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{env_name} {shown} is not UTF-8"))?;
     let trimmed = text.trim();
     if trimmed.len() < GATEWAY_ADMIN_MIN_TOKEN || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(format!(
-            "{GATEWAY_ADMIN_TOKEN_FILE_ENV} {shown} must hold one token of at least {GATEWAY_ADMIN_MIN_TOKEN} visible ASCII bytes"
+            "{env_name} {shown} must hold one token of at least {GATEWAY_ADMIN_MIN_TOKEN} visible ASCII bytes"
         ));
     }
-    Ok(SecretString::new(trimmed))
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
 }
 
 pub(crate) fn terminal_host_env() -> spawn_host::TerminalHostEnv {
