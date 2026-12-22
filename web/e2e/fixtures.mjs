@@ -443,18 +443,76 @@ function cost(now, window, missionRaw = null) {
   };
 }
 
+function scorecardFixture(now) {
+  const dayMs = 24 * HOUR;
+  const isoDay = (offset) => new Date(now - offset * dayMs).toISOString().slice(0, 10);
+  const dims = {
+    throughput: { value: 1.4, n: 14, enough: true, better: "higher", previous: 1.1, trend: "better", landed: 14, open_hours: 240 },
+    lead_time: { value: 1_920_000, n: 14, enough: true, better: "lower", previous: 2_400_000, trend: "better", p90: 4_800_000 },
+    report_to_live: { value: 420_000, n: 12, enough: true, better: "lower", previous: 540_000, trend: "better", p90: 960_000, not_live: 2 },
+    first_pass: { value: 0.78, n: 14, enough: true, better: "higher", previous: 0.71, trend: "better", first_pass: 11 },
+    rework: { value: 0.21, n: 14, enough: true, better: "lower", previous: 0.28, trend: "better", send_backs: 3, by_verdict: { rejected: 2, conflict: 1 } },
+    autonomy: { value: 0.06, n: 14, enough: true, better: "lower", previous: 0.09, trend: "better", interventions: 2, by_kind: { command: 2 } },
+    reliability: { value: 0.03, n: 14, enough: true, better: "lower", previous: 0.05, trend: "better", events: 1, by_kind: { host_fault: 1 } },
+    cost: { value: 12.4, n: 14, enough: true, better: "lower", previous: 14.1, trend: "better", tokens: 3_200_000, gate_ms: 840_000, gate_ms_per_landed: 60_000,
+      by_model: { "claude-opus-5-5": { tokens: 2_400_000, per_landed: 171_428 } } },
+    gate_time: { value: 60_000, n: 18, enough: true, better: "lower", previous: 72_000, trend: "better", runs: 18, task_runs: 16, owner_runs: 2, total_ms: 1_080_000,
+      undecided_ms: 45_000, undecided_runs: 1 },
+  };
+  const abExperiments = [
+    { seq: 101, at_ms: now - 3 * HOUR, mission_id: 4, task_id: 812, objective: 1, title: "Add Cairn-verified A/B gate policy kernel and surface live verification evidence",
+      feature_id: "scorecard", category: "feature", source_kind: "direct_gate", gate_verdict: "accepted", candidate: "79c84021", stage_id: "gate-feature",
+      base_value: null, cand_value: null, speedup: null, e2e_weight: null, amdahl_e2e_speedup: null, chained_e2e_speedup: null, bench_verdict: null, anchor_ref: null },
+    { seq: 102, at_ms: now - 2 * HOUR, mission_id: 4, task_id: 815, objective: 2, title: "Keep web bundle verification checks fast across all routes and viewports",
+      feature_id: "web-console", category: "policy", source_kind: "direct_gate", gate_verdict: "rejected", candidate: "91c4e08a", stage_id: "gate-policy",
+      base_value: null, cand_value: null, speedup: null, e2e_weight: null, amdahl_e2e_speedup: null, chained_e2e_speedup: null, bench_verdict: null, anchor_ref: null },
+  ];
+  return {
+    since_ms: now - 7 * dayMs, until_ms: now, previous_since_ms: now - 14 * dayMs, min_n: 5, settling: false,
+    scopes: [
+      { scope: "fleet", mission: null, dimensions: dims, ab_gains: { samples: 0, improved: 0, neutral_plateau: 0, regressed: 0, chained_amdahl_e2e_speedup: null, latest_anchor_e2e_speedup: null, eta_conversion: null }, ab_experiments: abExperiments, days: [{ day: isoDay(1), dimensions: dims }, { day: isoDay(0), dimensions: dims }] },
+      { scope: "mission", mission: 4, dimensions: dims, ab_gains: { samples: 0, improved: 0, neutral_plateau: 0, regressed: 0, chained_amdahl_e2e_speedup: null, latest_anchor_e2e_speedup: null, eta_conversion: null }, ab_experiments: abExperiments, days: [{ day: isoDay(0), dimensions: dims }] },
+    ],
+  };
+}
+
 function extraAnswer(url, now) {
   const routes = {
     "/api/cost": () => cost(now, url.searchParams.get("window"), url.searchParams.get("mission")),
-    "/api/scorecard": () => ({ since_ms: now - 7 * 24 * HOUR, until_ms: now, previous_since_ms: now - 14 * 24 * HOUR, min_n: 5, settling: false, scopes: [{ scope: "fleet", mission: null,
-      dimensions: {}, days: [] }] }),
+    "/api/scorecard": () => scorecardFixture(now),
     "/api/scorecard/fleet": () => ({ window: url.searchParams.get("window") ?? "7d", ladder: { rules: 12_400, model: 2_910, dispatcher: 140, supervisor: 31, human: 9, liveness: 0 },
       ladder_extra: [], judgements: { total: 15_310, by_judge: { rules: 12_400, jev: 2_910 } }, interventions: { by_kind: { input: 7, key: 2 } }, missions: [] }),
-    "/api/grading": () => ({ presets: [], profiles: [] }),
+    "/api/core-lines": () => ({
+      lines: [{ line: "performance", north_star: { key: "performance.report_to_live", name: "Report to live median", unit: "ms", value: 420_000, range: { max: 900_000 }, state: "in",
+        trend: [{ day: "2026-12-21", value: 480_000 }, { day: "2026-12-22", value: 420_000 }] }, guardrails: [{ key: "performance.gate_ms", name: "Gate duration", unit: "ms", value: 60_000, range: { max: 180_000 }, state: "in" }] }],
+      ranges_file: "docs/core-lines.toml", ranges_error: null, ignored_ranges: [], drills: [],
+    }),
+    "/api/grading": () => ({
+      presets: [
+        { preset_id: "claude-main", engine_label: "claude", model_label: "claude-opus-5-5", profile: "default", driver: "claude", state: "active", routing_grade: "l3",
+          calibrated_grade: "l3", onboarded_grade: "l3", locked_grade: null, cost_rank: 2, label_only: false, reprobe_due: false },
+        { preset_id: "codex-fast", engine_label: "codex", model_label: "gpt-6.2-sol", profile: "default", driver: "codex", state: "active", routing_grade: "l2",
+          calibrated_grade: "l2", onboarded_grade: "l2", locked_grade: null, cost_rank: 1, label_only: false, reprobe_due: false },
+      ],
+      profiles: ["default"],
+    }),
     "/api/episodes": () => ({
-      mission: url.searchParams.has("mission") ? Number(url.searchParams.get("mission")) : null, episodes: [], parity_ok: true, warnings: 0, drift_count: 0,
-      summary: { total: 0, landed: 0, accepted: 0, rejected: 0, cancelled: 0, aborted: 0, over_budget: 0, in_flight: 0, total_rework: 0, total_reroutes: 0, review_sync_points: 0,
-        gate_verdicts: 0, warnings: 0 },
+      mission: url.searchParams.has("mission") ? Number(url.searchParams.get("mission")) : null,
+      episodes: [{
+        task_id: 812, mission_id: 4, kind: "feature", agent_id: "agent_worker_7", session_id: WORKER, brief: "Hardware sampler keeps memory exact",
+        created_by: "supervisor", objective: 1, scenario: null, model: "gpt-6.2-sol", preset_id: "codex-fast", first_preset_id: "codex-fast",
+        engine: "codex", model_label: "gpt-6.2-sol", reissue_of: null, continues: null, reassign_of: null, state: "landed", rework: 1,
+        quality_rejections: 0, reroutes: 0, restarts: 0, steals: 0, deliveries: 2, reports: 2, last_command_id: 7001, last_report: "Verified",
+        last_report_commit: "79c84021", review_note: null, base: "470039c5", candidate: "79c84021", metric: null, last_gate_verdict: "accepted",
+        terminal_by: "integrator", terminal_reason: "landed", assigned_seq: 100, assigned_at_ms: now - 2 * HOUR, delivered_at_ms: now - HOUR,
+        closed_seq: 140, closed_at_ms: now - 30 * MIN, updated_at_ms: now - 30 * MIN, difficulty: "l2", pinned: false, outcome: "landed",
+        review_sync_points: [{ event_seq: 120, at_ms: now - 45 * MIN, revision: 1, accepted: true, note: "LGTM" }],
+        gate_verdicts: [{ event_seq: 135, at_ms: now - 35 * MIN, revision: 1, verdict: "accepted", class: "feature", base: "470039c5", candidate: "79c84021", note: null }],
+        stages: [{ event_seq: 100, at_ms: now - 2 * HOUR, kind: "assigned" }],
+      }],
+      parity_ok: true, warnings: 0, drift_count: 0,
+      summary: { total: 1, landed: 1, accepted: 1, rejected: 0, cancelled: 0, aborted: 0, over_budget: 0, in_flight: 0, total_rework: 1, total_reroutes: 0, review_sync_points: 1,
+        gate_verdicts: 1, warnings: 0 },
     }),
     "/api/objectives": () => ({ generated_at_ms: now, halt_after: 3, missions: [] }),
     "/api/subscriptions": () => ({
@@ -465,16 +523,35 @@ function extraAnswer(url, now) {
           expires_at_ms: now + 600_000 }],
       },
       accounts: [{ account_id: "claude-sub-primary", provider: "anthropic", billing_kind: "subscription", status: "active", status_reason: null, pool_id: "anthropic:keep:claude-main",
-        budget_micro_usd: null, budget_verified: false, spent_micro_usd: 0, committed_micro_usd: 0, in_flight_reserved_micro_usd: 0, available_micro_usd: null, updated_at_ms: now }],
+        budget_micro_usd: null, budget_verified: false, spent_micro_usd: 4_200, committed_micro_usd: 0, in_flight_reserved_micro_usd: 0, available_micro_usd: null, updated_at_ms: now }],
       pools: [{ id: "anthropic:keep:claude-main", provider: "anthropic", source: "keep+budget", available: true, availability: "available", unavailable_reason: null, counted_once: true,
-        nodes: ["n252"], accounts: ["claude-sub-primary"], billing_kinds: ["subscription"], leases_in_use: 1 }],
+        nodes: ["n252", "mac24-studio-prod-worker-01"], accounts: ["claude-sub-primary"], billing_kinds: ["subscription"], leases_in_use: 1 }],
+      local_quotas: [{ node: "mac24-studio-prod-worker-01", provider: "anthropic", engine: "claude", label: "Claude Max", remaining_pct: null, resets_at_ms: now + 3 * HOUR, updated_at_ms: now - 10_000, status: "fresh" }],
       presets: [{ preset_id: "claude-main", engine_label: "claude", model_label: "claude-opus-5-5", profile: "default", driver: "claude", state: "active", routing_grade: "l2", cost_rank: 1,
         routable: true, cooling_until_ms: null }],
       counts: { accounts: 1, pools: 1, available_pools: 1, leases_in_use: 1, presets: 1, routable_presets: 1 },
     }),
-    "/api/automations": () => ({ automations: [], timeline: [], summary: { total_runs: 0, completed_runs: 0, blocked_runs: 0, cancelled_runs: 0, total_cost_usd_micros: 0, paid_cost_usd_micros: 0,
-      deliverables: [], decisions_needed: [] } }),
+    "/api/subscriptions/traffic": () => cost(now, "24h"),
+    "/api/automations": () => ({
+      automations: [{
+        id: 11, name: "Nightly UI & regression patrol", mission_id: 4, trigger_spec: { kind: "schedule", cron: "0 2 * * *", timezone: "Asia/Shanghai", misfire: { kind: "skip" } },
+        paid_auth: { kind: "subscription_only" }, outbound_auth: { kind: "draft_only" }, state: { kind: "active" }, generation: 1, auth_epoch: 1, rounds_completed: 4,
+        spent_usd_micros: 12_500, next_due_ms: now + 6 * HOUR,
+      }],
+      timeline: [{
+        run_id: 301, automation_id: 11, automation_name: "Nightly UI & regression patrol", mission_id: 4, task_id: 812, trigger_kind: "schedule", dedup_key: "slot-2026-12-22",
+        slot_label: "2026-12-22 02:00", status: "completed", cost_usd_micros: 3_200, billing: "subscription", deliverable_ref: "pr#955",
+        outbound_state: { kind: "draft_ready" }, decision_needed: null, started_at_ms: now - 4 * HOUR, finished_at_ms: now - 3 * HOUR,
+      }],
+      summary: { total_runs: 1, completed_runs: 1, blocked_runs: 0, cancelled_runs: 0, total_cost_usd_micros: 3_200, paid_cost_usd_micros: 0,
+        deliverables: [], decisions_needed: [{ automation_id: 11, run_id: 301, category: "draft_awaiting_publish", summary: "Draft report ready for review", at_ms: now - 3 * HOUR }] },
+    }),
     "/api/deliverables": () => ({ items: [] }),
+    "/api/raw-sessions": () => ({ sessions: [], totals: { sessions: 0, segments: 0, plain_bytes: 0, ciphertext_bytes: 0 } }),
+    "/api/events": () => ({
+      events: [{ id: 90_499, agent_id: "agent_worker_7", session_id: WORKER, execution_id: "exec_worker_7_2", source: "agent", event_name: "tool.started", detail: { tool: "Bash" }, recorded_at_ms: now - 5_000 }],
+      next: 90_500, now_ms: now,
+    }),
     "/api/agents": () => ({ agents: [], count: 0 }),
   };
   return routes[url.pathname]?.();
@@ -497,8 +574,16 @@ export function answer(scenario, url, state) {
     "/api/missions": () => missions(now, query.get("summary") === "1"),
     "/api/hardware": () => hardware(now, query.get("window") ?? "24h", query.get("node")),
     "/api/features": () => featureMap(now, state),
-    "/api/features/truth": () => ({ schema_version: 1, generated_at_ms: now, counts: { errors: 0, warnings: 0, info: 0, waived: 0 }, findings: [], purity: { counts: { errors: 0, warnings: 0,
-      info: 0 }, findings: [] } }),
+    "/api/features/truth": () => ({
+      schema_version: 1, generated_at_ms: now, counts: { error: 0, warn: 1, info: 0, waived: 0, enforced_violations: 0, by_code: { undeclared_dependency: 1 } },
+      findings: [{
+        severity: "warn", code: "undeclared_dependency", enforced: false, waived: false, from_any_of: ["web-console"], to_any_of: ["scorecard"], features: [],
+        fix: "Declare dependency in docs/feature-map/registry.json",
+        evidence_total: 1,
+        evidence: [{ from: "crates/spawn-cli/src/serve/handlers/very_long_scorecard_handler_module_path.rs", line: 142, to: "web/src/components/scorecard/AbAutomationWorkbench.tsx", kind: "api", scope: "prod", via: null }],
+      }],
+      purity: { counts: { error: 0, warn: 0, info: 0 }, findings: [] },
+    }),
     "/api/features/coverage": () => ({
       root: "/srv/spawn", registry_path: "docs/feature-map/registry.json", registry_writable: false,
       read_only_reason: "the control plane serves a deployed tree; associate on a checkout", features: [], update: null,

@@ -21,6 +21,7 @@ const BANNED_JARGON = [
 
 const VIEWPORTS = [
   { name: "desktop", width: 1280, height: 800, mobile: false, deviceScaleFactor: 1 },
+  { name: "tablet", width: 720, height: 1024, mobile: true, deviceScaleFactor: 2 },
   { name: "mobile", width: 390, height: 844, mobile: true, deviceScaleFactor: 2 },
 ];
 
@@ -30,7 +31,7 @@ function printHelp() {
       "Usage: node scripts/verify-live-ui.mjs [options]",
       "",
       "Verify live Spawn API (/api/home, /api/agents) and headless Chrome CDP views",
-      "(Desktop 1280x800 & Mobile 390x844 on /#/, /#/agents, and Screen 2 terminal).",
+      "(Desktop 1280x800, Tablet 720x1024 & Mobile 390x844 across all SPA routes + live terminal).",
       "",
       "Options:",
       `  --url <base>         Base URL (default: ${DEFAULT_URL})`,
@@ -378,7 +379,8 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
     offLoad();
 
     // Wait for route readiness (SPA hydration + async API data / xterm mount).
-    const deadline = Date.now() + (route.expectXterm ? 10_000 : 6_000);
+    const deadline = Date.now() + (route.expectXterm ? 10_000 : 8_000);
+    let readyMatched = false;
     while (Date.now() < deadline) {
       const ready = await evalJson(
         cdp,
@@ -392,13 +394,16 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
           if (${JSON.stringify(route.readySelector)}) {
             return Boolean(document.querySelector(${JSON.stringify(route.readySelector)}));
           }
-          return (document.body?.innerText?.trim().length ?? 0) > 20;
+          return document.querySelector("main") !== null && !document.querySelector("main [aria-busy=true]") && (document.body?.innerText?.trim().length ?? 0) > 20;
         })()`,
       );
-      if (ready) break;
+      if (ready) {
+        readyMatched = true;
+        break;
+      }
       await sleep(250);
     }
-    await sleep(600);
+    await sleep(500);
 
     const dom = await evalJson(
       cdp,
@@ -410,6 +415,30 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
         const banned = ${JSON.stringify(BANNED_JARGON)}.filter((needle) => text.includes(needle));
         const scrollWidth = document.documentElement.scrollWidth;
         const innerWidth = window.innerWidth;
+        const main = document.querySelector("main") ?? document.body;
+        const innerOverflows = [];
+        for (const el of [main, ...main.querySelectorAll("*")]) {
+          if (el.closest(".overflow-x-auto, .xterm, .agent-observe-host, [data-xterm-host], [data-mindmap-root], [data-spine-scroll-shell], [data-allow-x-scroll], svg")) continue;
+          const st = getComputedStyle(el);
+          const scrolls = st.overflowX === "auto" || st.overflowX === "scroll" || st.overflowY === "auto" || st.overflowY === "scroll";
+          if (!scrolls || el.clientWidth < 120) continue;
+          if (el.scrollWidth > el.clientWidth + 2) {
+            innerOverflows.push(el.tagName.toLowerCase() + ":" + el.scrollWidth + ">" + el.clientWidth);
+          }
+        }
+        const cardEscapes = [];
+        for (const card of main.querySelectorAll(".rounded-card")) {
+          if (card.closest(".overflow-x-auto, [data-mindmap-root], [data-spine-scroll-shell]")) continue;
+          const cr = card.getBoundingClientRect();
+          if (cr.width < 120 || cr.height < 20) continue;
+          for (const child of card.querySelectorAll("table, aside, section, dl")) {
+            if (child.closest(".overflow-x-auto")) continue;
+            const r = child.getBoundingClientRect();
+            if (r.width > 0 && r.right > cr.right + 2) {
+              cardEscapes.push(child.tagName.toLowerCase() + ":" + Math.round(r.right) + ">" + Math.round(cr.right));
+            }
+          }
+        }
         const xtermEl = document.querySelector(".xterm");
         const xtermRect = xtermEl ? xtermEl.getBoundingClientRect() : null;
         return {
@@ -417,6 +446,8 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
           banned,
           scrollWidth,
           innerWidth,
+          innerOverflows: innerOverflows.slice(0, 5),
+          cardEscapes: cardEscapes.slice(0, 5),
           xterm: xtermRect ? { width: Math.round(xtermRect.width), height: Math.round(xtermRect.height) } : null,
         };
       })()`,
@@ -431,13 +462,22 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
 
     const violations = [];
     const tag = `${viewport.name}:${route.id}`;
+    if (!readyMatched) {
+      violations.push(`${tag} timed out waiting for ${route.readySelector ?? "route render"}`);
+    }
     if (consoleErrors.length > 0) violations.push(`${tag} console.error: ${consoleErrors.join(" | ")}`);
     if (pageErrors.length > 0) violations.push(`${tag} pageerror: ${pageErrors.join(" | ")}`);
     if (httpErrors.length > 0) violations.push(`${tag} HTTP>=400: ${httpErrors.join(" | ")}`);
     if (dom.miniMonitorCount > 0) violations.push(`${tag} MiniMonitor detected (${dom.miniMonitorCount})`);
     if (dom.banned.length > 0) violations.push(`${tag} banned jargon visible: ${dom.banned.join(", ")}`);
-    if (viewport.mobile && dom.scrollWidth > dom.innerWidth + 1) {
-      violations.push(`${tag} mobile horizontal overflow: scrollWidth=${dom.scrollWidth} > innerWidth=${dom.innerWidth}`);
+    if (dom.scrollWidth > dom.innerWidth + 1) {
+      violations.push(`${tag} horizontal overflow: scrollWidth=${dom.scrollWidth} > innerWidth=${dom.innerWidth}`);
+    }
+    if (dom.innerOverflows.length > 0) {
+      violations.push(`${tag} inner horizontal overflow: ${dom.innerOverflows.join(", ")}`);
+    }
+    if (dom.cardEscapes.length > 0) {
+      violations.push(`${tag} card boundary escape: ${dom.cardEscapes.join(", ")}`);
     }
     if (route.expectXterm && (!dom.xterm || dom.xterm.width <= 0 || dom.xterm.height <= 0)) {
       violations.push(`${tag} .xterm missing or zero-sized (${JSON.stringify(dom.xterm)})`);
@@ -469,8 +509,21 @@ async function runBrowserAudit(opts, token, liveTerminal) {
   let cdp = null;
 
   const routes = [
-    { id: "home", path: "/#/", readySelector: null, expectXterm: false },
+    { id: "home", path: "/#/fleet", readySelector: '[data-testid="system-tone"]', expectXterm: false },
+    { id: "inbox", path: "/#/inbox", readySelector: null, expectXterm: false },
+    { id: "missions", path: "/#/missions", readySelector: null, expectXterm: false },
+    { id: "features", path: "/#/features", readySelector: null, expectXterm: false },
+    { id: "coverage", path: "/#/features/coverage", readySelector: null, expectXterm: false },
     { id: "agents", path: "/#/agents", readySelector: '[data-testid="swarm-overview"]', expectXterm: false },
+    { id: "sessions", path: "/#/sessions", readySelector: null, expectXterm: false },
+    { id: "automation", path: "/#/automation", readySelector: '[data-testid="automation-runtime-scope"]', expectXterm: false },
+    { id: "settings", path: "/#/settings", readySelector: null, expectXterm: false },
+    { id: "policies", path: "/#/settings/policies", readySelector: null, expectXterm: false },
+    { id: "cost", path: "/#/cost", readySelector: null, expectXterm: false },
+    { id: "hardware", path: "/#/hardware", readySelector: null, expectXterm: false },
+    { id: "grading", path: "/#/grading", readySelector: null, expectXterm: false },
+    { id: "scorecard", path: "/#/scorecard", readySelector: null, expectXterm: false },
+    { id: "show", path: "/#/show", readySelector: null, expectXterm: false },
   ];
   if (liveTerminal) {
     const encoded = liveTerminal.split("/").map(encodeURIComponent).join("/");

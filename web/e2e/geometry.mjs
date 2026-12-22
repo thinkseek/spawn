@@ -70,6 +70,20 @@ export function noHorizontalOverflow(metrics, slack = 1) {
   return metrics.scrollWidth <= metrics.innerWidth + slack;
 }
 
+/** Return inner scroll containers whose content overflows horizontally past
+ * their own clientWidth (catches overflow hidden behind a root `h-dvh
+ * overflow-hidden` shell). */
+export function innerHorizontalOverflows(containers, slack = 2) {
+  return containers.filter((c) => c.scrollWidth > c.clientWidth + slack);
+}
+
+/** Return child boxes whose right edge protrudes past their enclosing card's
+ * right edge beyond `slack` px (catches uncontained tables/asides bursting out
+ * of rounded cards). */
+export function cardBoundaryEscapes(pairs, slack = 2) {
+  return pairs.filter((p) => p.childRight > p.cardRight + slack);
+}
+
 /** Requests in `log` whose path matches `pattern`, within [from, to). */
 export function requestsBetween(log, pattern, from = 0, to = Number.POSITIVE_INFINITY) {
   return log.filter((entry) => pattern.test(entry.path) && entry.at >= from && entry.at < to);

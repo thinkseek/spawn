@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import {
   aboveFold,
   alignedRow,
+  cardBoundaryEscapes,
   centerY,
+  innerHorizontalOverflows,
   inside,
   noHorizontalOverflow,
   noneOverlap,
@@ -65,6 +67,20 @@ test("above the fold: the whole box on the first screen", () => {
 test("horizontal overflow: a pixel of rounding passes, a wider document does not", () => {
   assert.equal(noHorizontalOverflow({ scrollWidth: 391, innerWidth: 390 }), true);
   assert.equal(noHorizontalOverflow({ scrollWidth: 412, innerWidth: 390 }), false);
+  assert.deepEqual(
+    innerHorizontalOverflows([
+      { label: "clean", scrollWidth: 720, clientWidth: 720 },
+      { label: "scorecard-body", scrollWidth: 912, clientWidth: 720 },
+    ]).map((c) => c.label),
+    ["scorecard-body"],
+  );
+  assert.deepEqual(
+    cardBoundaryEscapes([
+      { label: "fits", childRight: 700, cardRight: 704 },
+      { label: "table-blowout", childRight: 860, cardRight: 704 },
+    ]).map((p) => p.label),
+    ["table-blowout"],
+  );
 });
 
 test("requests in a window: by path and time", () => {
