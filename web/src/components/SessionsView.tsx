@@ -1,5 +1,5 @@
-import { PanelRight, PanelRightClose } from "lucide-react";
-import { useCallback } from "react";
+import { Archive, PanelRight, PanelRightClose } from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 
 import type { Freshness, Observation, OverviewSession, RsiSummary, SessionTail } from "../api";
 import { inputTarget } from "../commands";
@@ -7,7 +7,12 @@ import { relativeTime } from "../format";
 import { DetailsRail, ExecutionSummary, RailContent } from "./DetailsRail";
 import { SessionPicker } from "./SessionPicker";
 import { Timeline } from "./Timeline";
-import { Button, Drawer, EmptyState, LiveStatus, PageHeader, useLocale } from "./ui";
+import { Button, Drawer, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, useLocale } from "./ui";
+
+const RawArchiveView = lazy(() => import("./RawArchiveView").then((m) => ({ default: m.RawArchiveView })));
+
+const isArchiveHash = () =>
+  typeof window !== "undefined" && new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("tab") === "archive";
 
 export interface SessionsViewProps {
   sessions: OverviewSession[];
@@ -31,6 +36,23 @@ export function SessionsView(p: SessionsViewProps) {
   const { sessions, detail, sessionError, freshness, error, agentId, sessionId, sessionName } = p;
   const { rsi, observation, selectedId, pollNames, railOpen, onSelectSession, onSetRailOpen } = p;
   const { locale, t } = useLocale();
+  const [archiveMode, setArchiveMode] = useState(isArchiveHash);
+  useEffect(() => {
+    const sync = () => setArchiveMode(isArchiveHash());
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  const setMode = useCallback((archive: boolean) => {
+    setArchiveMode(archive);
+    if (typeof window === "undefined") return;
+    const [base = "#/sessions", rawQs = ""] = window.location.hash.split("?");
+    const params = new URLSearchParams(rawQs);
+    if (archive) params.set("tab", "archive");
+    else params.delete("tab");
+    const qs = params.toString();
+    const next = qs ? `${base}?${qs}` : base;
+    if (window.location.hash !== next) window.history.replaceState(null, "", next);
+  }, []);
   const nameOf = useCallback((id: string) => pollNames.get(id) ?? null, [pollNames]);
   const closeRail = useCallback(() => onSetRailOpen(false), [onSetRailOpen]);
 
@@ -40,14 +62,41 @@ export function SessionsView(p: SessionsViewProps) {
         <PageHeader
           title={
             <>
-              <SessionPicker
-                sessions={sessions}
-                selectedId={selectedId}
-                title={sessionName ?? agentId ?? sessionId ?? t("选择会话", "Choose a session")}
-                nameOf={nameOf}
-                onSelect={onSelectSession}
-              />
-              {sessionId && (sessionName || agentId) && (
+              <div className="inline-flex items-center rounded-control border border-surface-border bg-inset p-0.5 text-micro">
+                <button
+                  type="button"
+                  onClick={() => setMode(false)}
+                  className={cx(
+                    "rounded-chip px-2 py-1 font-medium transition-colors",
+                    !archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  {t("实时调用链", "Live traces")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode(true)}
+                  className={cx(
+                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium transition-colors",
+                    archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
+                    FOCUS_RING,
+                  )}
+                >
+                  <Archive size={12} aria-hidden="true" />
+                  <span>{t("原始归档", "Raw archive")}</span>
+                </button>
+              </div>
+              {!archiveMode && (
+                <SessionPicker
+                  sessions={sessions}
+                  selectedId={selectedId}
+                  title={sessionName ?? agentId ?? sessionId ?? t("选择会话", "Choose a session")}
+                  nameOf={nameOf}
+                  onSelect={onSelectSession}
+                />
+              )}
+              {!archiveMode && sessionId && (sessionName || agentId) && (
                 <span
                   className="hidden max-w-[16rem] truncate rounded bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground select-all xl:inline"
                   title={sessionId}
@@ -58,16 +107,16 @@ export function SessionsView(p: SessionsViewProps) {
             </>
           }
         >
-          {freshness && (
+          {!archiveMode && freshness && (
             <span className="tnum hidden text-caption text-muted-foreground lg:inline">
               {t(`${freshness.event_count} 条事件`, `${freshness.event_count} events`)}
               <span className="mx-1.5 text-faint-foreground">·</span>
               {relativeTime(freshness.last_event_at_ms, locale)}
             </span>
           )}
-          <ExecutionSummary detail={detail} className="hidden md:inline-flex" />
+          {!archiveMode && <ExecutionSummary detail={detail} className="hidden md:inline-flex" />}
           <LiveStatus error={error} label="" />
-          {selectedId && (
+          {!archiveMode && selectedId && (
             <Button
               onClick={() => onSetRailOpen(!railOpen)}
               title={railOpen ? t("收起详情", "Hide details") : t("会话详情", "Session details")}
@@ -79,7 +128,11 @@ export function SessionsView(p: SessionsViewProps) {
           )}
         </PageHeader>
 
-        {!selectedId ? (
+        {archiveMode ? (
+          <Suspense fallback={<p className="p-6 text-caption text-faint-foreground">{t("正在加载原始归档…", "Loading raw archive…")}</p>}>
+            <RawArchiveView />
+          </Suspense>
+        ) : !selectedId ? (
           <div className="grid min-h-0 flex-1 place-items-center px-6">
             <EmptyState
               title={t("暂无会话", "No sessions yet")}
@@ -108,7 +161,7 @@ export function SessionsView(p: SessionsViewProps) {
         )}
       </main>
 
-      {railOpen && selectedId && (
+      {!archiveMode && railOpen && selectedId && (
         <>
           <DetailsRail className="hidden lg:flex" rsi={rsi} detail={detail} observation={observation} />
           <div className="lg:hidden">

@@ -4935,6 +4935,7 @@
       "summary": "Session event timeline, terminal tail view, folding details rail, execution facts, time-axis window scrubber, trace span inspector, and the Sessions view's searchable session picker.",
       "files": [
         "web/src/components/DetailsRail.tsx",
+        "web/src/components/RawArchiveView.tsx",
         "web/src/components/SessionPicker.tsx",
         "web/src/components/SessionsView.tsx",
         "web/src/components/Terminal.tsx",
@@ -4951,6 +4952,7 @@
         "web/src/executionFacts.ts",
         "web/src/fleet.ts",
         "web/src/messages.ts",
+        "web/src/rawArchive.ts",
         "web/src/sessionPicker.ts",
         "web/src/sessionStream.ts",
         "web/src/sessionWindow.ts",
