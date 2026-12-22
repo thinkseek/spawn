@@ -12,7 +12,8 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftHealth, ResidentState, WakeDecision, decide_wake, evaluate_graft_responses,
+    GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision, decide_wake,
+    evaluate_graft_responses, evaluate_pending_wake,
     format_friction_rsi_wake, read_host_load,
 };
 use super::relay::RelayKind;
@@ -197,6 +198,35 @@ fn patrol_debounce_logic() {
             false
         ),
         WakeDecision::Skip("retry_after")
+    );
+}
+
+#[test]
+fn patrol_pending_wake_expires_instead_of_deadlocking_forever() {
+    // Confirmed message.taken always resolves to Confirmed regardless of age.
+    assert_eq!(
+        evaluate_pending_wake(10_000, 1_000, Some(1_020), 900),
+        PendingWakeOutcome::Confirmed { at: 1_020 }
+    );
+    // Fresh unconfirmed wake inside TTL stays pending.
+    assert_eq!(
+        evaluate_pending_wake(1_899, 1_000, None, 900),
+        PendingWakeOutcome::StillPending {}
+    );
+    // Unconfirmed wake at/past TTL expires so ops-patrol self-heals instead of wedging for days.
+    assert_eq!(
+        evaluate_pending_wake(1_900, 1_000, None, 900),
+        PendingWakeOutcome::Expired { age_secs: 900 }
+    );
+    // Missing/zero submitted_at with positive TTL expires immediately rather than blocking forever.
+    assert_eq!(
+        evaluate_pending_wake(1_900, 0, None, 900),
+        PendingWakeOutcome::Expired { age_secs: 1_900 }
+    );
+    // Non-positive TTL explicitly disables expiry.
+    assert_eq!(
+        evaluate_pending_wake(100_000, 1_000, None, 0),
+        PendingWakeOutcome::StillPending {}
     );
 }
 
