@@ -698,6 +698,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "sync" => cmd_sync(rest),
         "landings" => cmd_landings(rest),
         "truth" => cmd_truth(rest),
+        "priority" => crate::feature_priority::cmd_priority(rest),
         "verify" => crate::feature_verify::cmd_verify(rest),
         "observe" => crate::feature_observe::cmd_observe(rest),
         other => Err(format!(
