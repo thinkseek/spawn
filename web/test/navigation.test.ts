@@ -1,11 +1,24 @@
 // Navigation entrypoint vocabulary; full navigation contract lives in ./shellUi.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ALL_NAV_VIEWS, FIVE_ENTRIES, retiredRoute } from "../src/navigation.ts";
+import { ALL_NAV_VIEWS, FIVE_ENTRIES, hashFor, primaryEntryOf, retiredRoute, routeFromHash } from "../src/navigation.ts";
+import { graftMonitorUrl, normalizeGraftMonitor } from "../src/graftMonitor.ts";
 
 test("navigation entrypoint vocabulary", () => {
   assert.ok(ALL_NAV_VIEWS.length >= 5);
   assert.ok(FIVE_ENTRIES.length >= 1);
   assert.deepEqual(retiredRoute("#/alerts"), { view: "inbox", detail: null });
   assert.equal(retiredRoute("#/fleet"), null);
+  assert.deepEqual(routeFromHash("#/graft"), { view: "graft", detail: null });
+  assert.equal(hashFor({ view: "graft", detail: null }), "#/graft");
+  assert.equal(primaryEntryOf("graft"), "home");
+  assert.equal(graftMonitorUrl("7d"), "/api/graft/monitor?window=7d");
+  const normalized = normalizeGraftMonitor({
+    generated_at_ms: 1000, window: "24h",
+    summary: { status: "healthy", hosts_total: 1, hosts_healthy: 1 },
+    live_primary: { configured: true, healthy: true, repos: [] },
+    hosts: [], guardians: [], alerts: [],
+  });
+  assert.equal(normalized.summary.status, "healthy");
+  assert.equal(normalized.summary.console_url, "/graft/");
 });

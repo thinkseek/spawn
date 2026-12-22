@@ -4,6 +4,7 @@ import type { Locale } from "./i18n.ts";
 export type NavView =
   | "fleet"
   | "inbox"
+  | "graft"
   | "missions"
   | "agents"
   | "features"
@@ -30,7 +31,7 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
   {
     id: "home",
     defaultView: "fleet",
-    views: ["fleet", "inbox"],
+    views: ["fleet", "inbox", "graft"],
     description: {
       zh: "系统状态、待处理中心与活跃执行总览",
       en: "System health, focused action inbox and live fleet overview",
@@ -104,7 +105,7 @@ export interface Route {
   detail: string | null;
 }
 
-const PLAIN_VIEWS = ["missions", "automation", "cost", "grading", "show"] as const;
+const PLAIN_VIEWS = ["graft", "missions", "automation", "cost", "grading", "show"] as const;
 export const FEATURE_TABS = ["coverage"] as const;
 
 function decoded(part: string): string | null {
@@ -287,6 +288,7 @@ export function hashFor(route: Route, current = ""): string {
           ? "#/scorecard"
           : `#/scorecard?feature=${encodeURIComponent(route.detail)}`;
       break;
+    case "graft":
     case "missions":
     case "automation":
     case "cost":

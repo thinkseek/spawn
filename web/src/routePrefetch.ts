@@ -6,6 +6,7 @@ export type PrefetchTarget = NavView | "devices" | "master";
 
 export const PRIMARY_PREFETCH_ORDER: ReadonlyArray<PrefetchTarget> = [
   "inbox",
+  "graft",
   "missions",
   "agents",
   "features",
