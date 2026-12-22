@@ -426,26 +426,87 @@ fn open_file_for_read(
             None => OpenedTarget::Missing,
         });
     }
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(OpenedTarget::Missing),
-        Err(err) => return Err(TerminalError(format!("open {path}: {err}"))),
+    let open_regular_local = |candidate: &Path| -> Result<Option<OpenedTarget>, TerminalError> {
+        let shown = candidate.display().to_string();
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(candidate)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(TerminalError(format!("open {shown}: {err}"))),
+        };
+        if !file
+            .metadata()
+            .map_err(|err| TerminalError(format!("stat {shown}: {err}")))?
+            .is_file()
+        {
+            return Err(TerminalError(format!("{shown} is not a regular file")));
+        }
+        Ok(Some(OpenedTarget::File { file, shown }))
     };
-    if !file
-        .metadata()
-        .map_err(|err| TerminalError(format!("stat {path}: {err}")))?
-        .is_file()
-    {
-        return Err(TerminalError(format!("{path} is not a regular file")));
+    if let Some(opened) = open_regular_local(Path::new(path))? {
+        return Ok(opened);
     }
-    Ok(OpenedTarget::File {
-        file,
-        shown: path.to_string(),
-    })
+    if let Some(resolved) = resolve_nested_engine_transcript(Path::new(path))
+        && let Some(opened) = open_regular_local(&resolved)?
+    {
+        return Ok(opened);
+    }
+    Ok(OpenedTarget::Missing)
+}
+
+fn resolve_nested_engine_transcript(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let native = file_name.strip_suffix(".jsonl")?;
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("sessions") {
+        return find_matching_regular(parent, 4, &|name| {
+            spawn_core::driver_codex::is_codex_rollout_filename(name, native)
+        });
+    }
+    if parent.file_name().and_then(|n| n.to_str()) == Some("chats")
+        && let Some(tmp_dir) = parent.parent()
+        && tmp_dir.file_name().and_then(|n| n.to_str()) == Some("tmp")
+    {
+        return find_matching_regular(tmp_dir, 3, &|name| {
+            spawn_core::driver_gemini::is_gemini_chat_filename(name, native)
+        });
+    }
+    None
+}
+
+fn find_matching_regular(
+    dir: &Path,
+    depth_left: usize,
+    predicate: &dyn Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    if depth_left == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_file() {
+            if let Some(name) = entry.file_name().to_str()
+                && predicate(name)
+            {
+                return Some(p);
+            }
+        } else if ft.is_dir()
+            && let Some(found) = find_matching_regular(&p, depth_left - 1, predicate)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(crate) fn read_from_files(
@@ -716,3 +777,42 @@ macro_rules! delegate_terminal_host_file_ops {
 pub(crate) use {
     delegate_terminal_host_file_ops, delegate_terminal_host_terminal_ops, fwd_methods,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_nested_codex_and_gemini_transcripts() {
+        let base = std::env::temp_dir().join(format!("spawn-nested-tr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let codex_dir = base.join("codex/sessions/2026/12/22");
+        let gemini_dir = base.join("gemini/tmp/projhash/chats");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+
+        let codex_file = codex_dir.join("rollout-2026-12-22T01-02-03-abc12345.jsonl");
+        let gemini_file = gemini_dir.join("session-2026-12-22-deadbeef.jsonl");
+        std::fs::write(&codex_file, b"codex-raw\n").unwrap();
+        std::fs::write(&gemini_file, b"gemini-raw\n").unwrap();
+
+        let ws = WorkspaceId::new("local:/nonexistent-ws").unwrap();
+        let codex_flat = base.join("codex/sessions/abc12345.jsonl");
+        let got_codex = read_from_files(None, &ws, codex_flat.to_str().unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_codex, b"codex-raw\n");
+        assert_eq!(
+            file_length_files(None, &ws, codex_flat.to_str().unwrap()).unwrap(),
+            Some(10)
+        );
+
+        let gemini_flat = base.join("gemini/tmp/chats/deadbeef9999.jsonl");
+        let got_gemini = read_from_files(None, &ws, gemini_flat.to_str().unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_gemini, b"gemini-raw\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
