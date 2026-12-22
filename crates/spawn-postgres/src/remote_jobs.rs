@@ -300,7 +300,7 @@ pub struct GateTmpfsSample {
     pub peak_mb: Option<i64>,
     /// Requested tmpfs/scratch reservation in MiB.
     pub requested_mb: i64,
-    /// True when the job ended with `tmpfs_budget_exceeded`.
+    /// True when the job ended with `tmpfs_budget_exceeded` or spilled L0 `tmpfs_mb` -> L1 `scratch_mb`.
     pub overflowed: bool,
 }
 
@@ -2564,10 +2564,11 @@ impl PostgresStore {
             "select case when jsonb_typeof(result -> 'tmpfs_peak_mb') = 'number' and (result ->> 'tmpfs_peak_mb') ~ '^[1-9][0-9]{0,17}$' then (result ->> 'tmpfs_peak_mb')::bigint end, \
                     coalesce(case when jsonb_typeof(cost -> 'tmpfs_mb') = 'number' and (cost ->> 'tmpfs_mb') ~ '^[1-9][0-9]{0,17}$' then (cost ->> 'tmpfs_mb')::bigint end, \
                              case when jsonb_typeof(cost -> 'scratch_mb') = 'number' and (cost ->> 'scratch_mb') ~ '^[1-9][0-9]{0,17}$' then (cost ->> 'scratch_mb')::bigint end, 0::bigint), \
-                    coalesce(result ->> 'wrapper_error' = 'tmpfs_budget_exceeded', false) \
+                    coalesce(result ->> 'wrapper_error' = 'tmpfs_budget_exceeded', false) or (cost ? 'scratch_mb') \
                from spawn_remote_jobs \
               where kind in ('gate', 'gate_shadow') and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled') \
-                and spec -> 'inputs' ->> 'repo' = $1 and finished_at_ms is not null and finished_at_ms >= spawn_now_ms() - $2 and result is not null \
+                and spec -> 'inputs' ->> 'repo' = $1 and finished_at_ms is not null and finished_at_ms >= spawn_now_ms() - $2 \
+                and (result is not null or (cost ? 'scratch_mb')) \
               order by finished_at_ms desc, job_id desc limit $3",
             &[&repo, &WINDOW_MS, &clamped],
             |row| GateTmpfsSample {
