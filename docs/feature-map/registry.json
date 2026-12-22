@@ -4937,6 +4937,7 @@
         "web/src/components/DetailsRail.tsx",
         "web/src/components/RawArchiveDecryptPane.tsx",
         "web/src/components/RawArchiveView.tsx",
+        "web/src/components/RawTranscriptPane.tsx",
         "web/src/components/SessionPicker.tsx",
         "web/src/components/SessionsView.tsx",
         "web/src/components/Terminal.tsx",
@@ -4954,6 +4955,7 @@
         "web/src/fleet.ts",
         "web/src/messages.ts",
         "web/src/rawArchive.ts",
+        "web/src/rawTranscript.ts",
         "web/src/srw1.ts",
         "web/src/sessionPicker.ts",
         "web/src/sessionStream.ts",
@@ -4968,6 +4970,7 @@
         "web/src/sideChat.ts",
         "web/src/components/trace/SideChatPanel.tsx",
         "web/src/streamFind.ts",
+        "web/test/rawTranscript.test.ts",
         "web/test/srw1.test.ts",
         "web/test/traceSessions.test.ts"
       ],

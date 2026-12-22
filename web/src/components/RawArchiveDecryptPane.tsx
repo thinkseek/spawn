@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchRawSessionSegments, fetchSegmentCiphertext, formatBytes, saveRememberedArchiveKey, type RawSessionSummary } from "../rawArchive";
 import { openSrw1, parseArchiveKey, reassembleDecrypted, type ArchiveKey } from "../srw1";
+import { RawTranscriptPane } from "./RawTranscriptPane";
 import { BTN_PRIMARY, BTN_SUBTLE, CopyTextButton, FIELD_INPUT, FOCUS_RING, NoticeBanner, cx, useLocale } from "./ui";
 
 const KEYCHAIN_HINT = "security find-generic-password -s thinkseek.keep.master-key -w | pbcopy";
@@ -143,7 +144,7 @@ export function RawArchiveDecryptPane(p: {
             {plainBytes.byteLength > MAX_INLINE_PREVIEW_BYTES && (
               <div className="mb-3"><NoticeBanner tone="info">{t("文件超过 2 MiB，当前展示前 2 MiB，点击右上角「下载原文」获取完整文件。", "Showing first 2 MiB inline; use Download for the full verbatim file.")}</NoticeBanner></div>
             )}
-            <pre className="whitespace-pre-wrap break-words rounded-control border border-surface-border bg-surface p-3 font-mono text-micro leading-relaxed text-foreground">{previewText}</pre>
+            <RawTranscriptPane text={previewText} truncated={plainBytes.byteLength > MAX_INLINE_PREVIEW_BYTES} />
           </>
         )}
       </div>
