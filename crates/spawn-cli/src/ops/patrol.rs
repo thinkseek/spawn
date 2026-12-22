@@ -53,6 +53,31 @@ pub(super) enum WakeDecision {
     Skip(&'static str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingWakeOutcome {
+    Confirmed { at: i64 },
+    StillPending {},
+    Expired { age_secs: i64 },
+}
+
+pub(super) fn evaluate_pending_wake(
+    now: i64,
+    submitted_at: i64,
+    taken_at: Option<i64>,
+    ttl_secs: i64,
+) -> PendingWakeOutcome {
+    if let Some(at) = taken_at {
+        return PendingWakeOutcome::Confirmed { at };
+    }
+    let age = now.saturating_sub(submitted_at);
+    if ttl_secs > 0 && (submitted_at <= 0 || age >= ttl_secs) {
+        return PendingWakeOutcome::Expired {
+            age_secs: age.max(0),
+        };
+    }
+    PendingWakeOutcome::StillPending {}
+}
+
 fn env_or(a: &str, b: &str, def: &str) -> String {
     env_value(a)
         .or_else(|| env_value(b))
@@ -409,13 +434,24 @@ fn step_wake(
                 ok.then(|| e["recorded_at_ms"].as_i64().map_or(now, |m| m / 1_000))
             })
         });
-        let Some(at) = taken else {
-            return (format!("wake #{cmd} pending"), false);
-        };
-        state.insert("last_wake".into(), json!(sub.max(now.min(at))));
-        state.insert("last_fp".into(), json!(w["fp"].as_str().unwrap_or("")));
-        state.remove("wake");
-        confirmed = true;
+        let wake_ttl = env_i64("OPS_WAKE_TTL_SECS", "SPAWN_OPS_WAKE_TTL_SECS", 900);
+        match evaluate_pending_wake(now, sub, taken, wake_ttl) {
+            PendingWakeOutcome::Confirmed { at } => {
+                state.insert("last_wake".into(), json!(sub.max(now.min(at))));
+                state.insert("last_fp".into(), json!(w["fp"].as_str().unwrap_or("")));
+                state.remove("wake");
+                confirmed = true;
+            }
+            PendingWakeOutcome::StillPending {} => {
+                return (format!("wake #{cmd} pending"), false);
+            }
+            PendingWakeOutcome::Expired { age_secs } => {
+                eprintln!(
+                    "ops-patrol: clearing stale unconfirmed wake #{cmd} after {age_secs}s (ttl={wake_ttl}s)"
+                );
+                state.remove("wake");
+            }
+        }
     }
     let uniq: BTreeSet<_> = open_k.iter().cloned().collect();
     let fp = serde_json::to_string(&uniq).unwrap_or_else(|_| "[]".into());
