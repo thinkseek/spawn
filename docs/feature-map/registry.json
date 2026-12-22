@@ -3984,7 +3984,6 @@
       "files": [
         "crates/spawn-cli/src/feature_landings.rs",
         "crates/spawn-cli/src/feature_observe.rs",
-        "crates/spawn-cli/src/feature_priority.rs",
         "crates/spawn-cli/src/feature_verify.rs",
         "crates/spawn-cli/src/feature_verify/tests.rs",
         "crates/spawn-cli/src/serve/feature_map/answer.rs",

@@ -29,7 +29,6 @@ mod drift;
 mod feature_inventory;
 mod feature_landings;
 mod feature_observe;
-mod feature_priority;
 mod feature_sync;
 mod feature_verify;
 mod follow_up_cli;
