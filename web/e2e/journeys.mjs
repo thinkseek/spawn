@@ -462,7 +462,7 @@ function drawerHeader(page) {
     const header = dialog.querySelector("header");
     const box = (el) => (el ? el.getBoundingClientRect().toJSON() : null);
     const shown = (el) => el && getComputedStyle(el).display !== "none" && el.getBoundingClientRect().width > 0;
-    const close = header.querySelector("button[aria-label=Close]");
+    const close = header.querySelector("button[data-drawer-close]");
     const kbd = header.querySelector("kbd");
     const extra = [...header.querySelectorAll("button")].filter((el) => el !== close && shown(el) && el.innerText.trim() !== "");
     return {
@@ -604,7 +604,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 
     test("J-UI-02 Agent drawer: one header row, a remote screen without an error box or a 3 s pane poll", async () => {
       await journey("J-UI-02-supervisor", viewport, "remote-operator", `#/fleet/${SUPERVISOR}`, async (page) => {
-        await page.waitForElement("aside[role=dialog] header button[aria-label=Close]");
+        await page.waitForElement("aside[role=dialog] header button[data-drawer-close]");
         await page.waitForText(mobile ? "时间线" : "会话时间线");
         await page.frames(3);
         const header = await drawerHeader(page);
@@ -868,7 +868,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         assertHeaderRow(header, "master drawer");
         assert.ok(inside(await page.rect("aside[role=dialog] textarea"), header.dialog));
         await assertNoOverflow(page, "master drawer");
-        await page.click("aside[role=dialog] header button[aria-label=Close]");
+        await page.click("aside[role=dialog] header button[data-drawer-close]");
         await waitNoDialog(page);
 
         for (const [view, label] of [["missions", "项目"], ["agents", "对话"], ["automation", "自动化"], ["settings", "设置"], ["fleet", "首页"]]) {

@@ -239,7 +239,7 @@ export function ScorecardView({
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1600px] flex-col gap-5 p-4 sm:p-6">
+          <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
             {scorecard.error && (
               <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
                 <div className="text-label">
@@ -455,7 +455,7 @@ function DimensionTile(p: {
   const shown = showValue(dimKey, dimension, minN, locale);
   const mark = trendMark(dimension.trend, dimension.better, locale);
   const previous = formatValue(dimKey, dimension.previous);
-  const groups = dimensionParts(dimKey, dimensions);
+  const groups = dimensionParts(dimKey, dimensions, locale);
   const note = tileNote(dimKey, dimension as GateSpending, locale);
 
   return (

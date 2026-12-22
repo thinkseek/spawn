@@ -50,6 +50,8 @@ import { recentToolRows, rowText } from "../../trace";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { Badge } from "../aui/kit";
 import { CopyCommand, MissionDecisions } from "../missions/MissionActions";
+import { PrincipalBadge } from "../fleet/bits";
+import { verdictLabel } from "../rsi/Phase";
 import { useTaskTexts } from "../missions/TaskTexts";
 import { TriageFolds, TriageChip, UndoToast, useAttentionTriage } from "../home/AttentionTriage";
 import { ContextDetails, InboxKeyHint, useInboxNav } from "../home/TriagePanel";
@@ -419,7 +421,7 @@ function LinkedTaskContext(p: {
           <span className="font-medium text-foreground">
             {t("最近门禁：", "Latest gate: ")}
           </span>
-          {gateVerdict}
+          {verdictLabel(gateVerdict, locale)}
           {gateReason ? ` · ${gateReason}` : ""}
         </p>
       )}
@@ -637,9 +639,7 @@ function SessionLiveContext(p: {
                   return (
                     <li key={cmd.command_id} className="py-2 first:pt-0 last:pb-0 text-caption">
                       <div className="flex items-baseline gap-2">
-                        <span className="shrink-0 rounded bg-inset px-1.5 py-0.5 text-micro font-medium text-muted-foreground">
-                          {cmd.principal}
-                        </span>
+                        <PrincipalBadge principal={cmd.principal} />
                         <p className="min-w-0 flex-1 break-words text-foreground">
                           {cmd.text ?? summary}
                         </p>

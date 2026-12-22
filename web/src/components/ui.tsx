@@ -7,7 +7,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import type { SessionState } from "../api";
 import { copyText } from "../clipboard";
@@ -271,7 +271,7 @@ export function Button(
       title={title}
       {...rest}
       className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5",
+        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 pointer-coarse:h-10",
         "text-caption font-medium text-muted-foreground shadow-hairline",
         "transition-[color,box-shadow,background-color] hover:bg-surface-hover",
         "hover:text-foreground hover:shadow-raised focus-visible:outline-2",
@@ -309,13 +309,45 @@ export function Drawer(p: {
   children: ReactNode;
   width?: string;
 }) {
+  const { t } = useLocale();
+  const headingId = useId();
+  const dialogRef = useRef<HTMLElement>(null);
   const [slideIn] = useState(() => drawerFramesShowing === 0);
   useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const node = dialogRef.current;
+    const focusables = () =>
+      Array.from(
+        node?.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      ).filter((el) => el.offsetParent !== null);
+    if (node && !node.contains(document.activeElement)) {
+      (focusables()[0] ?? node).focus({ preventScroll: true });
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") p.onClose();
+      if (e.key === "Escape") {
+        p.onClose();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const list = focusables();
+      if (list.length === 0) return;
+      const first = list[0];
+      const last = list[list.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === node)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.({ preventScroll: true });
+    };
   }, [p.onClose]);
 
   return (
@@ -326,16 +358,19 @@ export function Drawer(p: {
         className="animate-fade-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
       />
       <aside
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={headingId}
+        tabIndex={-1}
         className={cx(
           slideIn && "animate-drawer-in",
-          "relative flex h-full w-full flex-col border-l border-border-strong bg-page-canvas shadow-[var(--floating-shadow)]",
+          "relative flex h-full w-full flex-col border-l border-border-strong bg-page-canvas shadow-[var(--floating-shadow)] focus:outline-none",
           p.width ?? "max-w-4xl",
         )}
       >
         <header className="flex min-h-14 shrink-0 items-start gap-2.5 border-b border-surface-border px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:gap-3 sm:px-5">
-          <div className={cx(DRAWER_ROW, "min-w-0 flex-1 gap-2 overflow-hidden sm:gap-2.5")}>
+          <div id={headingId} className={cx(DRAWER_ROW, "min-w-0 flex-1 gap-2 overflow-hidden sm:gap-2.5")}>
             {p.header}
           </div>
           <div className={cx(DRAWER_ROW, "shrink-0 gap-2")}>
@@ -345,8 +380,9 @@ export function Drawer(p: {
             </kbd>
             <button
               type="button"
+              data-drawer-close="true"
               onClick={p.onClose}
-              aria-label="Close"
+              aria-label={t("关闭", "Close")}
               className={cx(
                 "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
                 FOCUS_RING,
@@ -405,7 +441,7 @@ export function PageFrame({ title }: { title: ReactNode }) {
 
 export function chip(on: boolean): string {
   return cx(
-    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow]",
+    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow] pointer-coarse:h-10",
     on
       ? "bg-surface-selected font-medium text-foreground"
       : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -554,7 +590,7 @@ const TONE_BANNER: Record<Tone, string> = {
 };
 
 export const BTN_SUBTLE = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5",
+  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-10",
   "text-caption font-medium text-muted-foreground shadow-hairline transition-colors",
   "hover:bg-surface-hover hover:text-foreground",
 );
@@ -564,7 +600,7 @@ export const BTN_PRIMARY = cx(
   "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45",
 );
 export const BTN_ICON = cx(
-  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground",
+  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-10",
   "transition-colors hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_DANGER = cx(

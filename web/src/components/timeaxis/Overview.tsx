@@ -1,7 +1,8 @@
-import { useEffect, useRef, type PointerEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from "react";
 
 import { useLatestRef } from "../../hooks/useCommon";
 import { clampDomain, panDomain, zoomDomain, type Domain } from "../../timeWindow";
+import { FOCUS_RING, cx, useLocale } from "../ui";
 
 const HEIGHT = 40;
 const PAD_Y = 5;
@@ -29,6 +30,7 @@ export function Overview(p: {
   onGlide: (domain: Domain) => void;
 }) {
   const { lines, extent, domain, width, onDomain, onGlide } = p;
+  const { t } = useLocale();
   const ref = useRef<HTMLDivElement>(null);
   const grab = useRef<Grab | null>(null);
   const msPerPx = (extent.to - extent.from) / Math.max(width, 1);
@@ -96,19 +98,32 @@ export function Overview(p: {
     }
   };
 
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const step = (domain.to - domain.from) * 0.2;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      onGlide(panDomain(domain, -step, extent));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      onGlide(panDomain(domain, step, extent));
+    }
+  };
+
   return (
     <div
       ref={ref}
       role="slider"
-      aria-label="Visible time window"
+      tabIndex={0}
+      aria-label={t("可见时间窗口", "Visible time window")}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round((x0 / Math.max(width, 1)) * 100)}
+      onKeyDown={onKeyDown}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={() => (grab.current = null)}
-      className="relative shrink-0 cursor-crosshair touch-none select-none rounded-md bg-muted/60"
+      className={cx("relative shrink-0 cursor-crosshair touch-none select-none rounded-md bg-muted/60", FOCUS_RING)}
       style={{ width, height: HEIGHT }}
     >
       <svg width={width} height={HEIGHT} className="absolute inset-0" aria-hidden="true">

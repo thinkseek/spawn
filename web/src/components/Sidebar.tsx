@@ -233,9 +233,9 @@ function SidebarFooter(p: {
           {p.onSignOut && <SignOutButton onSignOut={p.onSignOut} iconOnly />}
         </>
       ) : (
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1">
           <LocaleSwitch />
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex items-center gap-1">
             <PaletteButton />
             {p.onSignOut && <SignOutButton onSignOut={p.onSignOut} />}
             <ThemeSwitch />

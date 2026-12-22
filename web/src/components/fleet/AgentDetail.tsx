@@ -448,7 +448,7 @@ function AgentSummary(p: {
   const { locale, t } = useLocale();
   const shown = agentPage.summaryTask(agent, held);
   const line = shown && "task" in shown ? shown.task : null;
-  const now = doingNow(agent);
+  const now = doingNow(agent, locale);
   const statusAt = agentStatus.statusSince(agent.status);
   const since = agentPage.forHowLong(statusAt, Date.now(), locale);
   const words = agentStatus.statusWords(agent.status, locale);

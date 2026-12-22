@@ -1451,7 +1451,13 @@ function FeatureReleaseEvidenceLine({
             )
           : tr(locale, "基线：无", "baseline: none")}
       </span>
-      <span>{tr(locale, `验证：${ev.verification.source}`, `proof: ${ev.verification.source}`)}</span>
+      <span>
+        {tr(
+          locale,
+          `验证：${ev.verification.source === "none" ? "无" : ev.verification.source === "gate" ? "门禁" : ev.verification.source}`,
+          `proof: ${ev.verification.source}`,
+        )}
+      </span>
       <span
         className={
           ev.runtime.state === "red"
@@ -1515,8 +1521,14 @@ function MissionEvidenceLine({
           : tr(locale, "基线：无", "baseline: none")}
       </span>
       <span data-evidence-kind="verification">
-        {tr(locale, `验证：${ev.verification.state}`, `verification: ${ev.verification.state}`)}
-        {ev.verification.source !== "none" ? ` · ${ev.verification.source}` : ""}
+        {tr(
+          locale,
+          `验证：${ev.verification.state === "verified" ? "已验证" : ev.verification.state === "failed" ? "未通过" : ev.verification.state === "stale" ? "已过期" : ev.verification.state === "unverified" ? "未验证" : ev.verification.state}`,
+          `verification: ${ev.verification.state}`,
+        )}
+        {ev.verification.source !== "none"
+          ? ` · ${locale === "zh" && ev.verification.source === "gate" ? "门禁" : ev.verification.source}`
+          : ""}
       </span>
       <span
         data-evidence-kind="runtime"

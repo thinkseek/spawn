@@ -57,7 +57,7 @@ function HomeSkeleton({ error }: { error: string | null }) {
   const { t } = useLocale();
   const safeError = sanitizeLinkError(error) ?? (error ? t("同步异常", "sync failed") : null);
   return (
-    <div className="mx-auto flex max-w-[1360px] flex-col gap-5 p-4 sm:p-6">
+    <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
       {safeError && (
         <NoticeBanner role="alert" tone="fail" align="center" className="justify-between">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -230,7 +230,7 @@ export function FleetView(p: FleetViewProps) {
               </div>
             );
             return (
-              <div className="mx-auto flex max-w-[1360px] flex-col gap-4 p-4 sm:p-5">
+              <div className="mx-auto flex max-w-[1440px] flex-col gap-4 p-4 sm:p-5">
                 {freshness?.level === "frozen" && (
                   <NoticeBanner role="status" tone="fail">
                     {t(

@@ -5,7 +5,9 @@ import type { Execution, Observation, RsiSummary, SessionDetail } from "../api";
 import { executionFields, executionLine } from "../executionFacts";
 import { relativeTime } from "../format";
 import { stateLabelUpper, type FleetState } from "../fleet";
-import { localizeHaltReason, stateWords } from "../ordering";
+import { taskLabelText } from "../home";
+import { localizeHaltReason } from "../ordering";
+import { verdictLabel } from "./rsi/Phase";
 import { Card, CardHeader, INSET_BOX, ProgressBar, cx, useLocale } from "./ui";
 
 interface DetailsRailProps {
@@ -193,12 +195,15 @@ export function RailContent(p: Omit<DetailsRailProps, "className"> & { withExecu
               label={t("当前任务", "Task")}
               value={
                 residentRsi.open_task
-                  ? `#${residentRsi.open_task.id} · ${stateWords(residentRsi.open_task.state)}`
+                  ? `#${residentRsi.open_task.id} · ${taskLabelText(residentRsi.open_task.state, locale)}`
                   : "—"
               }
             />
             {residentRsi.open_task?.last_verdict && (
-              <RowField label={t("最近结论", "Last verdict")} value={residentRsi.open_task.last_verdict} />
+              <RowField
+                label={t("最近结论", "Last verdict")}
+                value={verdictLabel(residentRsi.open_task.last_verdict, locale)}
+              />
             )}
             <RowField
               label={t("目标", "Objectives")}

@@ -179,7 +179,7 @@ export function GradingView({
             : t("正在加载评级目录…", "Loading grading catalog…")}
         </p>
       ) : (
-        <div className="mx-auto flex max-w-[1400px] flex-col gap-5 p-4 sm:p-6">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
           {hasSystemFriction(data.systemFriction) && (
             <Card>
               <div className="px-4 py-3">

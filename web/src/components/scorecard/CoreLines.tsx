@@ -26,12 +26,13 @@ const TREND_W = 56;
 const TREND_H = 16;
 
 function Trend({ figure }: { figure: CoreFigure | undefined }) {
-  const { points, change } = trendView(figure);
+  const { locale, t } = useLocale();
+  const { points, change } = trendView(figure, locale);
   if (points.length < 2) {
     return (
       <span
         className="shrink-0 text-micro text-faint-foreground"
-        title="no trend yet: fewer than two days sampled"
+        title={t("暂无趋势：采样天数不足 2 天", "no trend yet: fewer than two days sampled")}
       >
         –
       </span>
@@ -47,7 +48,7 @@ function Trend({ figure }: { figure: CoreFigure | undefined }) {
   const path = points
     .map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`)
     .join(" ");
-  const title = `7 days: ${change ?? "no change to say"}`;
+  const title = t(`7 天：${change ?? "无明显变化"}`, `7 days: ${change ?? "no change to say"}`);
   return (
     <svg
       className="shrink-0 text-muted-foreground"
@@ -116,16 +117,17 @@ function MetricList(p: {
 }
 
 function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null; now: number }) {
-  const view = p.answer ? coreLinesView(p.answer, p.now) : null;
+  const { locale, t } = useLocale();
+  const view = p.answer ? coreLinesView(p.answer, p.now, locale) : null;
   return (
     <div className="flex flex-col gap-4">
       {!view ? (
         p.error ? (
           <p className="text-caption text-faint-foreground" role="status">
-            Could not read the core lines: {p.error}
+            {t(`核心指标读取失败：${p.error}`, `Could not read the core lines: ${p.error}`)}
           </p>
         ) : (
-          <LoadingLines label="Loading the core lines" />
+          <LoadingLines label={t("正在加载核心指标", "Loading the core lines")} />
         )
       ) : (
         <>
@@ -169,12 +171,12 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                           ? row.north_star.range
                           : `${row.north_star.range} · ${row.north_star.target}`
                       }
-                      emptyText="no trend yet: fewer than two days sampled"
+                      emptyText={t("暂无趋势：采样天数不足 2 天", "no trend yet: fewer than two days sampled")}
                     />
                     <div className="min-w-0 space-y-3">
                       {(kind === "sustainability" || kind === "recoverability") && (
                         <MetricList
-                          label="Restore drills"
+                          label={t("恢复演练", "Restore drills")}
                           items={view.drills.map((d, i) => ({
                             key: `${i}:${d.name}`,
                             name: d.name,
@@ -186,7 +188,7 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                       )}
                       {kind === "performance" && (
                         <MetricList
-                          label="Report to live by mission"
+                          label={t("按项目统计提交到上线耗时", "Report to live by mission")}
                           heading
                           items={view.byMission.map((m, i) => ({
                             key: `${i}:${m.name}`,
@@ -199,7 +201,7 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                       {kind === "storage" && (
                         <>
                           <MetricList
-                            label="Scratch by owner"
+                            label={t("按归属统计临时区", "Scratch by owner")}
                             heading
                             items={view.scratch.map((f, i) => ({
                               key: `${i}:${f.detail}`,
@@ -210,7 +212,7 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                             }))}
                           />
                           <MetricList
-                            label="Scratch of landed objectives"
+                            label={t("已落地目标残留临时区", "Scratch of landed objectives")}
                             heading
                             items={view.landedScratch.map((o, i) => ({
                               key: `${i}:${o.name}`,
@@ -224,7 +226,7 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                       <GuardrailGrid
                         marks={row.readings}
                         figures={line?.readings}
-                        ariaLabel="Readings"
+                        ariaLabel={t("观测读数", "Readings")}
                       />
                     </div>
                   </div>

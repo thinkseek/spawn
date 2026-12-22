@@ -46,6 +46,7 @@ import { CopyCommand } from "./MissionActions";
 import { DeliverableShowcase, useDeliverableMedia } from "./DeliverableShowcase";
 import { TaskCheckpoints } from "./TaskCheckpoints";
 import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
+import { verdictLabel } from "../rsi/Phase";
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, TaskGradingDetails } from "./parts";
 
@@ -499,7 +500,8 @@ export function TaskPanel(p: {
                   />
                   <span className="min-w-0 flex-1">
                     <span className="text-foreground">
-                      {v.by === "reviewed" ? t("评审", "review") : t("门禁", "gate")} {v.verdict}
+                      {v.by === "reviewed" ? t("评审", "review") : t("门禁", "gate")}{" "}
+                      {verdictLabel(v.verdict, locale)}
                     </span>
                     {v.sentBack && <span className="text-warning">{t(" · 已退回", " · sent back")}</span>}
                     {v.verdict === "host_fault" && (

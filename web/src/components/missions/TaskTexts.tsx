@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import { fetchTaskTexts, type MissionTask, type TaskTexts } from "../../missions";
 import { formatBytes, isCut } from "../../validated";
-import { cx } from "../ui";
+import { cx, useLocale } from "../ui";
 import { Markdown } from "./Markdown";
 
 export function hasCutText(task: MissionTask): boolean {
@@ -57,6 +57,12 @@ export function useTaskTexts(task: MissionTask, opened: boolean): TaskTextsRead 
   };
 }
 
+const WHAT_ZH: Record<string, string> = {
+  report: "交付报告",
+  brief: "任务说明",
+  note: "评审意见",
+};
+
 export function TaskText({
   what,
   excerpt,
@@ -72,6 +78,8 @@ export function TaskText({
   read: TaskTextsRead;
   className?: string;
 }) {
+  const { t } = useLocale();
+  const whatZh = WHAT_ZH[what] ?? what;
   const whole = read.texts !== null ? (full ?? null) : null;
   const shown = whole ?? excerpt;
   const more = whole === null && isCut(excerpt, bytes ?? null);
@@ -82,14 +90,19 @@ export function TaskText({
         <p className={cx("text-caption", shown && "mt-1")}>
           {read.error && (
             <span className="text-destructive">
-              Could not read the {what}: {read.error}{" "}
+              {t(`无法读取${whatZh}：${read.error}`, `Could not read the ${what}: ${read.error}`)}{" "}
             </span>
           )}
           {read.loading ? (
-            <span className="text-faint-foreground">Reading the {what}…</span>
+            <span className="text-faint-foreground">
+              {t(`正在读取${whatZh}…`, `Reading the ${what}…`)}
+            </span>
           ) : (
             <button type="button" onClick={read.want} className="rounded text-info hover:underline">
-              {shown ? `Show the whole ${what}` : `Show the ${what}`} ({formatBytes(bytes ?? 0)})
+              {shown
+                ? t(`展开完整${whatZh}`, `Show the whole ${what}`)
+                : t(`查看${whatZh}`, `Show the ${what}`)}{" "}
+              ({formatBytes(bytes ?? 0)})
             </button>
           )}
         </p>

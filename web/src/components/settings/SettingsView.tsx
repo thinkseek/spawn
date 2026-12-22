@@ -32,9 +32,9 @@ export function SettingsView(p: {
           label={readOnly ? t("只读访问", "Read-only") : t("可操控权限", "Operator access")}
         />
       }
-      bodyClassName="p-4 sm:p-6"
+      bodyClassName="p-4 sm:p-5"
     >
-      <div className="mx-auto flex max-w-[1280px] flex-col gap-5">
+      <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
         <Card>
           <CardHeader
             icon={<ShieldCheck size={14} />}

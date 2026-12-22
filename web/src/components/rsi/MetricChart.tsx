@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 
 import { useElementWidth } from "../../hooks/useCommon";
 import { formatPercent, percentChange, ratchet, type Direction, type MetricPoint } from "../../rsi";
-import { cx } from "../ui";
+import { cx, useLocale } from "../ui";
 import { formatMetric, formatNumber } from "./Phase";
 
 interface MetricChartProps {
@@ -39,6 +39,7 @@ function niceTicks(low: number, high: number, count = 4): number[] {
  */
 export function MetricChart(p: MetricChartProps) {
   const { points, unit, direction, target, height = 196 } = p;
+  const { t } = useLocale();
   const ref = useRef<HTMLDivElement>(null);
   const width = useElementWidth(ref);
   const [hover, setHover] = useState<number | null>(null);
@@ -105,7 +106,10 @@ export function MetricChart(p: MetricChartProps) {
           width={width}
           height={height}
           role="img"
-          aria-label={`Landed metric values, ${direction} is better`}
+          aria-label={t(
+            `已落地指标走势，${direction === "lower" ? "越低越好" : "越高越好"}`,
+            `Landed metric values, ${direction} is better`,
+          )}
           onMouseLeave={() => setHover(null)}
           onMouseMove={(event) => {
             const box = event.currentTarget.getBoundingClientRect();
@@ -156,7 +160,7 @@ export function MetricChart(p: MetricChartProps) {
                 textAnchor="end"
                 className="tnum fill-success text-[11px] font-medium"
               >
-                {`target ${formatMetric(target, unit)}`}
+                {t(`目标 ${formatMetric(target, unit)}`, `target ${formatMetric(target, unit)}`)}
               </text>
             </g>
           )}
@@ -167,7 +171,7 @@ export function MetricChart(p: MetricChartProps) {
               y={PAD_TOP}
               width={band}
               height={bottom - PAD_TOP}
-              className="fill-white/[0.035]"
+              className="fill-foreground/[0.05]"
             />
           )}
 
@@ -214,7 +218,7 @@ export function MetricChart(p: MetricChartProps) {
             textAnchor="middle"
             className="fill-faint-foreground text-[11px]"
           >
-            start
+            {t("起点", "start")}
           </text>
           {usable.map((point, index) =>
             (slots - 1 - index) % every === 0 ? (
@@ -247,13 +251,13 @@ export function MetricChart(p: MetricChartProps) {
           }}
         >
           <div className="mb-1 flex items-center justify-between">
-            <span className="tnum font-medium text-foreground">Task #{hovered.task}</span>
-            <span className="text-success">landed</span>
+            <span className="tnum font-medium text-foreground">{t(`任务 #${hovered.task}`, `Task #${hovered.task}`)}</span>
+            <span className="text-success">{t("已落地", "landed")}</span>
           </div>
           {[
-            ["Candidate", formatMetric(hovered.candidate, unit)],
-            ["Baseline", formatMetric(hovered.baseline, unit)],
-            ["Change", formatPercent(hoverChange)],
+            [t("候选", "Candidate"), formatMetric(hovered.candidate, unit)],
+            [t("基线", "Baseline"), formatMetric(hovered.baseline, unit)],
+            [t("变化", "Change"), formatPercent(hoverChange)],
           ].map(([label, value]) => (
             <div key={label} className="flex items-baseline justify-between gap-3">
               <span className="text-muted-foreground">{label}</span>
@@ -263,7 +267,10 @@ export function MetricChart(p: MetricChartProps) {
         </div>
       )}
       <span className="sr-only">
-        Started at {formatMetric(start, unit)}, best {formatMetric(series.best, unit)}.
+        {t(
+          `起点 ${formatMetric(start, unit)}，最佳 ${formatMetric(series.best, unit)}。`,
+          `Started at ${formatMetric(start, unit)}, best ${formatMetric(series.best, unit)}.`,
+        )}
       </span>
     </div>
   );

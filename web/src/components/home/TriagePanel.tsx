@@ -3,19 +3,33 @@ import { useEffect, useRef } from "react";
 import { useTypingHold } from "../../composerTypingGuard.ts";
 import { focusOf } from "../../keys.ts";
 import { triageReducer } from "../../triage.ts";
+import { taskLabelText } from "../../home.ts";
 import type { HomeActionItem } from "../../homeModel.ts";
 import { useLocale } from "../ui";
 
+const PHASE_ZH: Record<string, string> = {
+  queued: "排队中",
+  leased: "运行中",
+  result_pending: "上报中",
+  stalled: "停滞",
+  recovering: "恢复中",
+  waiting: "等待中",
+};
+
 export function ContextDetails({ item, text }: { item: HomeActionItem; text: string }) {
+  const { locale } = useLocale();
   const s = item.subject;
+  const localizeJob = (v: string) => (locale === "zh" ? (PHASE_ZH[v] ?? taskLabelText(v, locale)) : v);
   return (
     <div className="mt-1 whitespace-pre-wrap break-words text-body text-muted-foreground">
       <p>{text}</p>
       {s.kind === "task_stall" && (
-        <p className="mt-1 font-mono text-caption">T{s.task} · {s.task_state} · {s.job} · {s.job_state}</p>
+        <p className="mt-1 font-mono text-caption">
+          T{s.task} · {taskLabelText(s.task_state, locale)} · {s.job} · {localizeJob(s.job_state)}
+        </p>
       )}
       {s.kind === "task_recovery" && (
-        <p className="mt-1 font-mono text-caption">{s.phase_kind}</p>
+        <p className="mt-1 font-mono text-caption">{localizeJob(s.phase_kind)}</p>
       )}
     </div>
   );

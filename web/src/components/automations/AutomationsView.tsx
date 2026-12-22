@@ -217,9 +217,9 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                       </Badge>
                     </div>
                     <div className="tnum text-caption text-muted-foreground">
-                      #{item.id} · mission #{item.mission_id} · {describeTrigger(item.trigger_spec)} ·{" "}
-                      {t("轮次", "rounds")} {item.rounds_completed} ·{" "}
-                      {formatUsdMicros(item.spent_usd_micros)}
+                      #{item.id} · {t(`项目 #${item.mission_id}`, `mission #${item.mission_id}`)} ·{" "}
+                      {describeTrigger(item.trigger_spec, locale)} · {t("轮次", "rounds")}{" "}
+                      {item.rounds_completed} · {formatUsdMicros(item.spent_usd_micros)}
                     </div>
                   </div>
                   {canMutate && (
@@ -262,7 +262,15 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                 className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
               >
                 <div className="flex min-w-0 items-start gap-2">
-                  <Badge tone="warning">{item.category}</Badge>
+                  <Badge tone="warning">
+                    {item.category === "draft_awaiting_publish"
+                      ? t("草稿待发布", "draft awaiting publish")
+                      : item.category === "budget_exceeded"
+                        ? t("预算超限", "budget exceeded")
+                        : item.category === "auth_revoked"
+                          ? t("授权已撤销", "auth revoked")
+                          : item.category}
+                  </Badge>
                   <span className="min-w-0 break-words">{item.summary}</span>
                 </div>
                 {canMutate && isDraftAwaitingPublishDecision(item) && (
@@ -309,7 +317,9 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                       ({run.slot_label ?? run.dedup_key})
                     </span>
                     {run.task_id !== null && (
-                      <span className="ml-2 text-muted-foreground">task #{run.task_id}</span>
+                      <span className="ml-2 text-muted-foreground">
+                        {t(`任务 #${run.task_id}`, `task #${run.task_id}`)}
+                      </span>
                     )}
                     {run.deliverable_ref && (
                       <span className="ml-2 font-mono text-micro text-foreground">

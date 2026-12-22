@@ -18,6 +18,8 @@ import type { ReactNode } from "react";
 
 import { categoryLabel, formatMetricPair, formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
 import { clockTime, relativeTime } from "../../format";
+import { taskLabelText } from "../../home";
+import { verdictLabel } from "../rsi/Phase";
 import {
   FEATURE_TRUTH_KINDS,
   TRUTH_INFO,
@@ -586,7 +588,19 @@ function FeatureDetailBody(p: {
                   <span className="min-w-0 flex-1 text-foreground">
                     {o.title ?? t("未命名目标", "Untitled objective")}
                   </span>
-                  {o.status && <span className={cx("shrink-0", CHIP_MUTED)}>{o.status}</span>}
+                  {o.status && (
+                    <span className={cx("shrink-0", CHIP_MUTED)}>
+                      {o.status === "open"
+                        ? t("进行中", "open")
+                        : o.status === "met"
+                          ? t("已达成", "met")
+                          : o.status === "dropped"
+                            ? t("已放弃", "dropped")
+                            : o.status === "superseded"
+                              ? t("已替代", "superseded")
+                              : o.status}
+                    </span>
+                  )}
                 </div>
                 <AdtContractCard contract={o.adt_contract} />
               </li>
@@ -1014,10 +1028,12 @@ function reviewText(task: FeatureTask, locale: FeatureLocale): string {
   if (task.review.sent_back) return tr(locale, "已打回", "sent back");
   if (task.review.accepted) {
     return gate
-      ? tr(locale, `门禁 ${gate.verdict}`, `gate ${gate.verdict}`)
+      ? tr(locale, `门禁 ${verdictLabel(gate.verdict, locale)}`, `gate ${gate.verdict}`)
       : tr(locale, `第 ${task.revisions} 版通过`, `accepted at revision ${task.revisions}`);
   }
-  return gate ? `${gate.verdict}${gate.reason ? `: ${gate.reason}` : ""}` : task.state;
+  return gate
+    ? `${verdictLabel(gate.verdict, locale)}${gate.reason ? `: ${gate.reason}` : ""}`
+    : taskLabelText(task.state, locale);
 }
 
 const deployTitle = (d: FeatureDeploy | null): string | undefined =>
