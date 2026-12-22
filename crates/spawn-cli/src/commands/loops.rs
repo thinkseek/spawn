@@ -24,6 +24,7 @@ const WATERMARK_HELD_WAIT: Duration = Duration::from_millis(100);
 const SLOW_PASS: Duration = Duration::from_secs(5);
 const DRAIN: Duration = Duration::from_secs(10);
 const COST_RETRY_MS: i64 = 30_000;
+const BUDGET_RECONCILE_EVERY_MS: i64 = 60_000;
 
 pub(crate) const TICK_USAGE: &str = "usage: spawn tick [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
                                      (one Bridge and Observer pass; --repo or SPAWN_GIT_REPO,\n       \
@@ -511,6 +512,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         workspace_root: root.clone(),
         backfill: StartupBackfill::Pending {},
         cost: Step::new(),
+        budget: Step::new(),
         alerts: Step::new(),
         interval,
     });
@@ -1229,6 +1231,7 @@ struct Housekeeping {
     workspace_root: Option<std::path::PathBuf>,
     backfill: StartupBackfill,
     cost: Step,
+    budget: Step,
     alerts: Step,
     interval: Duration,
 }
@@ -1278,7 +1281,7 @@ impl Housekeeping {
         passed.said(cost_step(&mut self.cost, watermark, now, || {
             cost::record(open, prices)
         }));
-        let _ = open.budget_reconcile();
+        budget_reconcile_step(&mut self.budget, watermark, now, || open.budget_reconcile());
         if self.alerts.runs(watermark, now) {
             let checked = self.alerting.check(open);
             let mut due = self.alerting.due_ms();
@@ -1342,6 +1345,23 @@ fn cost_step(
             Err(error)
         }
     }
+}
+
+fn budget_reconcile_step<T, E>(
+    step: &mut Step,
+    watermark: i64,
+    now: i64,
+    reconcile: impl FnOnce() -> Result<T, E>,
+) -> bool {
+    if !step.runs(watermark, now) {
+        return false;
+    }
+    let _ = reconcile();
+    step.ran(
+        watermark,
+        Some(now.saturating_add(BUDGET_RECONCILE_EVERY_MS)),
+    );
+    true
 }
 
 #[derive(Debug, Default)]
@@ -2039,5 +2059,31 @@ mod tests {
             poll_idx < observer_idx && poll_idx < disk_idx,
             "bridge.poll must run before steps (observer/disk/dispatch/supervise); got {names:?}"
         );
+    }
+
+    #[test]
+    fn budget_reconcile_step_skips_unchanged_watermark_within_cadence() {
+        let mut step = Step::new();
+        let calls = std::cell::Cell::new(0_u32);
+        let mut run = |wm, now| {
+            super::budget_reconcile_step(&mut step, wm, now, || -> Result<(), ()> {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+        };
+        assert!(run(10, 1_000), "first pass must run");
+        assert!(!run(10, 10_000), "unchanged watermark within 60s must skip");
+        assert!(!run(10, 60_999), "1ms before cadence must still skip");
+        assert_eq!(calls.get(), 1);
+
+        assert!(
+            run(10, 61_000),
+            "60s cadence must run even if watermark idle"
+        );
+        assert_eq!(calls.get(), 2);
+
+        assert!(run(11, 62_000), "watermark advance must run immediately");
+        assert!(!run(11, 63_000), "subsequent idle tick must skip");
+        assert_eq!(calls.get(), 3);
     }
 }

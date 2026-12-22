@@ -105,7 +105,7 @@ pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
             .parse::<i64>()
             .map_err(|_| format!("--since {text:?} is not an event id\n{USAGE}"))?
     } else {
-        let rows = store.alert_rows().map_err(|e| e.to_string())?;
+        let rows = store.open_alert_rows().map_err(|e| e.to_string())?;
         rows["cursor"].as_i64().unwrap_or_default()
     };
     follow_stream(&store, after, json)

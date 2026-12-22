@@ -481,3 +481,39 @@ fn alerts_and_active_alerts_bind_bigint_since_ms() {
     );
     assert_eq!(keys(store.alerts(future_ms).unwrap()), vec!["open:1"]);
 }
+
+#[test]
+fn open_alert_rows_returns_only_open_rows_with_full_cursor_and_uses_partial_index() {
+    let (store, schema) = store("alerts_open_rows");
+    store.alert_record(&fired("open:1", false)).unwrap();
+    store.alert_record(&fired("cleared:1", false)).unwrap();
+    let cleared_id = store.alert_record(&cleared("cleared:1")).unwrap();
+
+    let full = store.alert_rows().unwrap();
+    let open = store.open_alert_rows().unwrap();
+    assert_eq!(open["cursor"], full["cursor"]);
+    assert_eq!(open["cursor"].as_i64(), Some(cleared_id));
+
+    let full_rows = full["rows"].as_array().unwrap();
+    let open_rows = open["rows"].as_array().unwrap();
+    assert_eq!(full_rows.len(), 2);
+    assert_eq!(open_rows.len(), 1);
+    assert_eq!(open_rows[0]["key"], "open:1");
+    assert_eq!(open_rows[0]["state"], "open");
+
+    let mut client = admin(&schema);
+    client.batch_execute("analyze spawn_alerts").unwrap();
+    let mut tx = client.transaction().unwrap();
+    tx.batch_execute("set local enable_seqscan = off").unwrap();
+    let plan: Value = tx
+        .query_one(
+            "explain (format json, costs off) select a.key from spawn_alerts a where a.state = 'open'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        plan.to_string().contains("spawn_alerts_open"),
+        "expected spawn_alerts_open partial index in plan: {plan}"
+    );
+}

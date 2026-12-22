@@ -322,7 +322,9 @@ impl SelfHealer {
         store: &PostgresStore,
         now_ms: i64,
     ) -> Result<Vec<String>, String> {
-        let alerts_val = store.alert_rows().map_err(|e| format!("alert_rows: {e}"))?;
+        let alerts_val = store
+            .open_alert_rows()
+            .map_err(|e| format!("open_alert_rows: {e}"))?;
         let open_alerts = parse_open_alerts(&alerts_val);
         let fleet_val = store.fleet_json().map_err(|e| format!("fleet_json: {e}"))?;
         let fleet = parse_fleet(&fleet_val);

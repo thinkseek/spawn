@@ -104,12 +104,10 @@ create table if not exists spawn_dispatch_audit (
     evidence            jsonb  not null default '{}'::jsonb
 );
 
-create index if not exists spawn_dispatch_audit_task
-    on spawn_dispatch_audit (task_id, id desc) where task_id is not null;
+drop index if exists spawn_dispatch_audit_task;
 create index if not exists spawn_dispatch_audit_mission
     on spawn_dispatch_audit (mission_id, id desc) where mission_id is not null;
-create index if not exists spawn_dispatch_audit_time
-    on spawn_dispatch_audit (at_ms desc);
+drop index if exists spawn_dispatch_audit_time;
 
 create or replace function spawn_dispatch_policy_set(
     p_scope_kind text,
@@ -913,7 +911,7 @@ end $$;
 create or replace function spawn_budget_reconcile()
 returns jsonb language plpgsql as $$
 declare
-    v_now bigint := spawn_now_ms();
+    v_now bigint;
     v_res record;
     v_settled integer := 0;
     v_timed_out integer := 0;
@@ -923,6 +921,13 @@ declare
     v_out jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    if not exists (
+        select 1 from spawn_budget_reservations
+         where state in ('reserved', 'timed_out_unconfirmed')
+    ) then
+        return jsonb_build_object('settled', 0, 'timed_out', 0);
+    end if;
+    v_now := spawn_now_ms();
     for v_res in
         select reservation_id, execution_id, task_id, state, created_at_ms, expires_at_ms
           from spawn_budget_reservations
