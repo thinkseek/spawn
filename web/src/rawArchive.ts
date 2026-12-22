@@ -1,4 +1,4 @@
-import { readApi } from "./api";
+import { apiError, apiHeaders, readApi } from "./api";
 import { readList, readNumber, readObject, readOptionalTextAny, readText } from "./wire";
 
 export interface RawSessionBucket {
@@ -35,6 +35,17 @@ export interface RawSessionSummary {
   ciphertext_bytes: number;
   first_captured_at_ms: number;
   last_captured_at_ms: number;
+}
+
+export interface RawSessionSegment {
+  id: number;
+  byte_offset: number;
+  plain_bytes: number;
+  plain_sha256: string;
+  ciphertext_bytes: number;
+  ciphertext_sha256: string;
+  recipient_key_id: string;
+  ciphertext_url: string;
 }
 
 export interface RawSessionsIndex {
@@ -103,6 +114,40 @@ export function fetchRawSessionsIndex(
   const qs = p.toString();
   return readApi(qs ? `/api/raw-sessions?${qs}` : "/api/raw-sessions", signal, normalizeIndex);
 }
+
+function normalizeSegments(raw: unknown): { segments: RawSessionSegment[]; ciphertext_available: boolean } {
+  const r = readObject(raw);
+  return {
+    segments: readList(r.segments).map((item) => {
+      const o = readObject(item);
+      const id = readNumber(o.id);
+      return {
+        id, byte_offset: readNumber(o.byte_offset), plain_bytes: readNumber(o.plain_bytes),
+        plain_sha256: readText(o.plain_sha256), ciphertext_bytes: readNumber(o.ciphertext_bytes),
+        ciphertext_sha256: readText(o.ciphertext_sha256), recipient_key_id: readText(o.recipient_key_id),
+        ciphertext_url: readText(o.ciphertext_url) || `/api/raw-sessions/segments/${id}/ciphertext`,
+      };
+    }),
+    ciphertext_available: Boolean(r.ciphertext_available),
+  };
+}
+
+export const fetchRawSessionSegments = (node: string, sessionKey: string, generation: number, signal: AbortSignal) =>
+  readApi(`/api/raw-sessions?${new URLSearchParams({ node, session_key: sessionKey, generation: String(generation) })}`, signal, normalizeSegments);
+
+export async function fetchSegmentCiphertext(url: string, signal: AbortSignal): Promise<Uint8Array> {
+  const resp = await fetch(url, { credentials: "same-origin", headers: { ...apiHeaders(), Accept: "application/octet-stream" }, signal });
+  if (!resp.ok) throw apiError(resp.status, await resp.text().catch(() => ""), "read");
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+const KEY_STORAGE = "spawn.raw_archive_key_v1";
+export const loadRememberedArchiveKey = (): string => {
+  try { return typeof localStorage !== "undefined" ? (localStorage.getItem(KEY_STORAGE) ?? "") : ""; } catch { return ""; }
+};
+export const saveRememberedArchiveKey = (value: string | null): void => {
+  try { if (typeof localStorage !== "undefined") { if (value) localStorage.setItem(KEY_STORAGE, value); else localStorage.removeItem(KEY_STORAGE); } } catch { /* ignore */ }
+};
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
