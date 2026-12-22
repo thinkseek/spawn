@@ -3674,6 +3674,14 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
             FaultNext::FallbackLocal,
             format!("main is red on {scenario} on the node"),
         ),
+        (GateFailure::CannotJudge { scenario, .. }, _) if scenario == "dependencies" => {
+            Judged::fault(
+                "cannot_judge",
+                true,
+                FaultNext::Queued,
+                format!("the node cannot judge {scenario}"),
+            )
+        }
         (GateFailure::CannotJudge { scenario, .. }, _) => Judged::fault(
             "cannot_judge",
             false,
