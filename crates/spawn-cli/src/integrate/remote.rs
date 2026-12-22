@@ -5177,6 +5177,12 @@ pub(crate) fn resolve_graft_source_slug(source: &str) -> Option<(String, String)
     })
 }
 
+/// Canonical Graft `change_id` for a Spawn task, shared by `agent_jobs::graft_bridge`
+/// bundle/COB ingest and `integrate::upstream` `refs/for/<branch>` landing pushes.
+pub(crate) fn graft_change_id(task_id: i64) -> String {
+    format!("spawn-{task_id}")
+}
+
 /// Closed endpoint transport for Graft Control/Data Plane requests.
 /// Cleartext `http://` is strictly restricted to loopback; remote hosts require `https://`.
 #[derive(Debug, Clone, PartialEq, Eq)]

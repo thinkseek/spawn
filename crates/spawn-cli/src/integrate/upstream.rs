@@ -18,8 +18,8 @@ use super::landing::{
     strip_handoff_from_git_tree,
 };
 use super::remote::{
-    GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_get_json, loopback_post_json,
-    parse_graft_repo_slug, validate_repo_slug,
+    GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config, loopback_get_json,
+    loopback_post_json, parse_graft_repo_slug, validate_repo_slug,
 };
 use super::{
     Judge, MissionState, Task, bound, git_in, git_is_ancestor, inputs, parse_gated_missions,
@@ -1035,6 +1035,10 @@ fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<S
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+pub(super) fn graft_change_id_push_option(task_id: i64) -> String {
+    format!("change-id={}", graft_change_id(task_id))
+}
+
 pub(super) fn push_attest_and_land_graft(
     mirror: &Path,
     (graft_url, slug, branch): (&str, &str, &str),
@@ -1044,7 +1048,7 @@ pub(super) fn push_attest_and_land_graft(
     let git_url = format!("{graft_url}/{slug}.git");
     let spec = format!("{cand}:refs/for/{branch}");
     let opt_title = format!("title={title}");
-    let opt_cid = format!("change-id=spawn-task-{task_id}");
+    let opt_cid = graft_change_id_push_option(task_id);
     let mpath = mirror.to_string_lossy();
     git_in_with_bearer(
         &mpath,

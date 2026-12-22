@@ -11,11 +11,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::super::landing::commit_landing;
-use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config};
+use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config};
 use super::{
-    UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, parse_github_slug,
-    parse_pr_status, push_attest_and_land_graft, sanitize_graft_message, squash_graft_candidate,
-    sync_bare_from_graft, sync_bare_repo,
+    UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode,
+    graft_change_id_push_option, parse_github_slug, parse_pr_status, push_attest_and_land_graft,
+    sanitize_graft_message, squash_graft_candidate, sync_bare_from_graft, sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -627,6 +627,56 @@ fn build_merge_candidate_with_ai_trailer(
     (cand, tree)
 }
 
+fn preseed_graft_change(mirror: &Path, git_url: &str, oid: &str, change_id: &str, token: &str) {
+    let out = Command::new("git")
+        .args([
+            "--git-dir",
+            &mirror.to_string_lossy(),
+            "push",
+            "-o",
+            "title=pre-seed worker bundle",
+            "-o",
+            &format!("change-id={change_id}"),
+            "--",
+            git_url,
+            &format!("{oid}:refs/for/main"),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            format!("Authorization: Bearer {token}"),
+        )
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pre-seed push failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_single_merged_graft_change(graft_url: &str, slug: &str, token: &str, expected_cid: &str) {
+    let pulls_raw = super::super::remote::loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/pulls"),
+        Some(token),
+    )
+    .expect("list pulls after landing");
+    let pulls: Vec<Value> = serde_json::from_slice(&pulls_raw).unwrap();
+    assert_eq!(
+        pulls.len(),
+        1,
+        "landing must reuse existing {expected_cid} Change without creating a duplicate: {pulls:?}"
+    );
+    assert_eq!(pulls[0]["change_id"].as_str(), Some(expected_cid));
+    assert_eq!(pulls[0]["state"].as_str(), Some("merged"));
+}
+
 #[test]
 fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let graftd_bin = Path::new("/data01/graft/bin/graftd");
@@ -682,6 +732,11 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
 
     let msg = "feat: graft primary\n\nCo-Authored-By: Agent Bot <bot@example.com>\nSpawn-Task: 77";
     let (push_oid, title) = squash_graft_candidate(&mirror, &c0, &cand, msg).unwrap();
+
+    // Pre-seed queued Change with canonical `spawn-77` (matching graft_bridge / ingest-bundle),
+    // then verify landing updates that exact Change without creating a duplicate `spawn-task-77`.
+    preseed_graft_change(&mirror, &git_url, &push_oid, "spawn-77", &raw_tok);
+
     let landed_oid = push_attest_and_land_graft(
         &mirror,
         (&graft_url, "thinkseek/graft-primary-e2e", "main"),
@@ -690,6 +745,12 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     )
     .expect("push_attest_and_land_graft must succeed with squashed candidate");
     assert_ne!(landed_oid, c0);
+    assert_single_merged_graft_change(
+        &graft_url,
+        "thinkseek/graft-primary-e2e",
+        &raw_tok,
+        "spawn-77",
+    );
 
     let synced = sync_bare_from_graft(&source.to_string_lossy(), &git_url, "main", Some(&raw_tok));
     assert_eq!(
@@ -710,6 +771,21 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         .unwrap(),
         landed_oid
     );
+}
+
+#[test]
+fn graft_change_id_push_option_matches_bridge_format() {
+    for task_id in [1_i64, 77, 108, 2_048] {
+        let canonical = graft_change_id(task_id);
+        let push_opt = graft_change_id_push_option(task_id);
+        assert_eq!(canonical, format!("spawn-{task_id}"));
+        assert_eq!(push_opt, format!("change-id=spawn-{task_id}"));
+        assert_eq!(push_opt, format!("change-id={canonical}"));
+        assert!(
+            !push_opt.contains("spawn-task-"),
+            "must never emit legacy duplicate prefix: {push_opt}"
+        );
+    }
 }
 
 #[test]

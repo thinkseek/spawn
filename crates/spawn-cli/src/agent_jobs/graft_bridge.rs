@@ -16,7 +16,7 @@ use spawn_postgres::RemoteAgentCompleted;
 use zeroize::Zeroizing;
 
 use crate::integrate::remote::{
-    GRAFT_CONFIG_ENV, GraftRepoMode, load_graft_config, loopback_post_json,
+    GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config, loopback_post_json,
     resolve_graft_source_slug,
 };
 
@@ -133,10 +133,10 @@ pub(super) fn sign_change_cob(
     let (pk, repo, id, ts) = (
         encode_hex(kp.public_key().as_ref()),
         format!("{owner}/{name}"),
-        format!("spawn-{}", input.task_id),
+        graft_change_id(input.task_id),
         utc_rfc3339(SystemTime::now()),
     );
-    let payload = json!({ "base_oid": input.returned.base, "change_id": id, "head_oid": input.returned.head, "source_ref": format!("refs/changes/spawn-{}/head", input.task_id), "target_branch": "main", "title": input.title });
+    let payload = json!({ "base_oid": input.returned.base, "change_id": id, "head_oid": input.returned.head, "source_ref": format!("refs/changes/{id}/head"), "target_branch": "main", "title": input.title });
     let hash = encode_hex(&Sha256::digest(
         serde_json::to_vec(&payload).map_err(|e| format!("encode cob: {e}"))?,
     ));
