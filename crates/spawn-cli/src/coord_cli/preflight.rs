@@ -44,6 +44,17 @@ struct PreflightArgs {
     git_base: Option<String>,
 }
 
+impl PreflightArgs {
+    fn is_pure_plan_only(&self) -> bool {
+        self.plan.is_some()
+            && self.touched.is_empty()
+            && self.contract.is_none()
+            && self.protected.is_none()
+            && self.repo_root.is_none()
+            && self.git_base.is_none()
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct DagPreflightSummary {
     plan_id: String,
@@ -539,7 +550,9 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             }
         }
     }
-    let workspace_impact = if args.touched.is_empty() {
+    let workspace_impact = if args.is_pure_plan_only() {
+        None
+    } else if args.touched.is_empty() {
         let discovered = discover_changed_paths(repo_root, args.git_base.as_deref())?;
         if discovered.is_empty() {
             None

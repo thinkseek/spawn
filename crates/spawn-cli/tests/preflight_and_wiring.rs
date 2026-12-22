@@ -265,6 +265,54 @@ fn preflight_dag_plan_cycle_and_slice_contracts() {
 }
 
 #[test]
+fn preflight_pure_plan_runs_outside_git_repo() {
+    let plan = DagPlan {
+        schema_version: DAG_SCHEMA_VERSION.into(),
+        plan_id: "nongit".into(),
+        root_base: commit(),
+        budget: DagBudget {
+            max_depth: 2,
+            max_fanout: 2,
+            max_nodes: 4,
+            max_rework: 1,
+        },
+        nodes: vec![
+            dag_node("root", None, 0, NodeKind::ContractRoot, &[], None),
+            dag_node(
+                "a",
+                Some("root"),
+                1,
+                NodeKind::LeafUnit,
+                &[],
+                Some("src/a.rs"),
+            ),
+        ],
+    };
+    let non_git = ScratchDir::new("plan-nongit");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spawn"));
+    cmd.env_clear()
+        .current_dir(&non_git.0)
+        .args(["context", "preflight", "--plan", "-", "--changed-node", "a"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch = cmd.spawn().unwrap();
+    ch.stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&plan).unwrap())
+        .unwrap();
+    let out = ch.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json_out(&out)["ok"], true);
+}
+
+#[test]
 fn preflight_adr013_lease_protected_registry_and_broken_config_matrix() {
     let sc = ScratchDir::new("matrix");
     let rs = sc.0.to_str().unwrap();
