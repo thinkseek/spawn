@@ -13,8 +13,7 @@ use super::maintenance::{
 };
 use super::patrol::{
     GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision, decide_wake,
-    evaluate_graft_responses, evaluate_pending_wake,
-    format_friction_rsi_wake, read_host_load,
+    evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake, read_host_load,
 };
 use super::relay::RelayKind;
 
