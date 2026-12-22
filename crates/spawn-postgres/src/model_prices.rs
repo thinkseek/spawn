@@ -18,7 +18,10 @@ pub enum ModelPrice {
 impl PostgresStore {
     /// Effective model price catalog: builtin/env defaults overlaid by `spawn_model_prices`.
     pub fn cost_catalog(&self, prices: &Value) -> Result<Value, StoreError> {
-        self.query_json("select spawn_cost_catalog($1)", &[prices])
+        self.query_json(
+            "select $1::jsonb || coalesce(jsonb_object_agg(model, rates), '{}'::jsonb) from spawn_model_prices",
+            &[prices],
+        )
     }
 
     /// Refresh only managed defaults, preserving explicit registrations.
