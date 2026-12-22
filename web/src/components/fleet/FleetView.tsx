@@ -10,7 +10,6 @@ import type { FleetContext } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import {
   LinkHealthBadge,
-  LiveStatus,
   NoticeBanner,
   PageShell,
   useLocale,
@@ -168,20 +167,11 @@ export function FleetView(p: FleetViewProps) {
   return (
     <>
       <PageShell
+        hideHeader
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {t("系统总览", "Overview")}
           </h1>
-        }
-        actions={
-          <>
-            <LinkHealthBadge compact />
-            <LiveStatus
-              error={safeHomeError}
-              freshness={freshness?.level ?? "fresh"}
-              label={freshnessLabel}
-            />
-          </>
         }
       >
         {!data ? (
@@ -190,6 +180,54 @@ export function FleetView(p: FleetViewProps) {
           (() => {
             const allNodesWell = data.cluster.nodes.every(
               (n) => n.state === "live" || (n.state === "lost" && nodeAvailability(n).kind === "intermittent"),
+            );
+            const urgent =
+              data.system_status.tone !== "healthy" ||
+              data.action_required.act_count > 0 ||
+              !allNodesWell ||
+              Boolean(safeHomeError);
+            const quickRequest = !readOnly && (
+              <QuickRequestBar
+                missions={data.missions.items}
+                onOpenDetailed={onOpenNewTask}
+                onOpenMission={onOpenMission}
+              />
+            );
+            const statusHero = (
+              <SystemStatusHero
+                compact={!urgent}
+                status={data.system_status}
+                cluster={data.cluster}
+                alwaysOn={data.always_on}
+                agents={data.agents}
+                missions={data.missions}
+                freshness={data.freshness}
+                freshnessLabel={freshnessLabel}
+                error={safeHomeError}
+                onShowMissions={onShowMissions}
+                onShowAgents={onShowAgents}
+              />
+            );
+            const workGrid = (
+              <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+                <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+                  <MissionCompletionCard
+                    model={data.missions}
+                    onShowMissions={onShowMissions}
+                    onOpenMission={onOpenMission}
+                    onOpenTask={onOpenTask}
+                    onOpenNewTask={readOnly ? undefined : onOpenNewTask}
+                  />
+                </div>
+                <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
+                  <AgentsNowCard model={data.agents} onOpenAgent={openAgent} />
+                  <SupervisorCard
+                    supervisor={data.supervisor}
+                    onOpenAgent={openAgent}
+                    onOpenMaster={onOpenMaster}
+                  />
+                </div>
+              </div>
             );
             return (
               <div className="mx-auto flex max-w-[1360px] flex-col gap-4 p-4 sm:p-5">
@@ -202,50 +240,26 @@ export function FleetView(p: FleetViewProps) {
                   </NoticeBanner>
                 )}
                 <UpgradeNotices home={data} />
-                {!readOnly && (
-                  <QuickRequestBar
-                    missions={data.missions.items}
-                    onOpenDetailed={onOpenNewTask}
-                    onOpenMission={onOpenMission}
-                  />
-                )}
-                <SystemStatusHero
-                  status={data.system_status}
-                  cluster={data.cluster}
-                  alwaysOn={data.always_on}
-                  agents={data.agents}
-                  missions={data.missions}
-                  freshness={data.freshness}
-                  error={safeHomeError}
-                  onShowMissions={onShowMissions}
-                  onShowAgents={onShowAgents}
-                />
-                <AttentionEntryBanner
-                  items={data.action_required.items}
-                  actCount={data.action_required.act_count}
-                  supervisor={data.supervisor}
-                  onOpenInbox={onOpenInbox}
-                />
-                {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
-                <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
-                  <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
-                    <MissionCompletionCard
-                      model={data.missions}
-                      onShowMissions={onShowMissions}
-                      onOpenMission={onOpenMission}
-                      onOpenTask={onOpenTask}
-                      onOpenNewTask={readOnly ? undefined : onOpenNewTask}
-                    />
-                  </div>
-                  <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
-                    <AgentsNowCard model={data.agents} onOpenAgent={openAgent} />
-                    <SupervisorCard
+                {urgent ? (
+                  <>
+                    <AttentionEntryBanner
+                      items={data.action_required.items}
+                      actCount={data.action_required.act_count}
                       supervisor={data.supervisor}
-                      onOpenAgent={openAgent}
-                      onOpenMaster={onOpenMaster}
+                      onOpenInbox={onOpenInbox}
                     />
-                  </div>
-                </div>
+                    {statusHero}
+                    {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
+                    {quickRequest}
+                    {workGrid}
+                  </>
+                ) : (
+                  <>
+                    {statusHero}
+                    {quickRequest}
+                    {workGrid}
+                  </>
+                )}
                 {allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
               </div>
             );

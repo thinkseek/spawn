@@ -541,7 +541,7 @@ function coverageRowView(row: CostCoverageRow, locale: Locale) {
       ? "—"
       : unpriced > 0 && tokens - unpriced <= 0
         ? unpricedWord(locale)
-        : formatUsd(typeof row.estimate_usd === "number" ? row.estimate_usd : 0),
+        : formatUsd(typeof row.estimate_usd === "number" ? row.estimate_usd : null),
     paidText: tr(locale, "未知（无回执）", "unknown (no receipt)"),
     unpricedText: unpricedText(unpriced, locale),
   };

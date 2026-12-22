@@ -26,23 +26,25 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
       <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-page-canvas">
         <Scene stage={feed.stage} marks={feed.marks} reduced={reduced} onMarkDone={feed.removeMark} />
         <Numbers numbers={feed.numbers} />
-        <Missions missions={missions.data?.missions ?? []} numbers={feed.numbers} />
         <div
           className={cx(
-            "absolute right-6 bottom-5 flex flex-col items-end gap-3",
+            "pointer-events-none absolute inset-x-4 bottom-4 flex flex-col gap-3 sm:inset-x-6 sm:bottom-5 lg:flex-row lg:items-end lg:justify-between",
             present && "opacity-60 hover:opacity-100",
           )}
         >
-          <Key />
-          <TimeControl
-            feed={feed}
-            mode={mode}
-            speed={speed}
-            hours={hours}
-            onMode={setMode}
-            onSpeed={setSpeed}
-            onHours={setHours}
-          />
+          <Missions missions={missions.data?.missions ?? []} numbers={feed.numbers} />
+          <div className="pointer-events-auto flex min-w-0 flex-col items-end gap-2 lg:ml-auto">
+            <Key />
+            <TimeControl
+              feed={feed}
+              mode={mode}
+              speed={speed}
+              hours={hours}
+              onMode={setMode}
+              onSpeed={setSpeed}
+              onHours={setHours}
+            />
+          </div>
         </div>
       </main>
     </MotionConfig>
@@ -94,7 +96,7 @@ function landedText(at: number | null, now: number): string {
 function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: ShowNumbers }) {
   if (missions.length === 0) return null;
   return (
-    <div className="pointer-events-none absolute bottom-5 left-8 flex max-w-[60%] flex-wrap gap-x-12 gap-y-3">
+    <div className="pointer-events-none flex min-w-0 flex-wrap gap-x-8 gap-y-2 lg:max-w-[55%]">
       {missions.slice(0, 3).map((mission) => {
         const open = openObjective(mission)?.title ?? null;
         return (
@@ -164,8 +166,8 @@ function TimeControl(p: {
         ? "event log unreachable"
         : null;
   return (
-    <div className="flex flex-col items-end gap-1.5">
-      <div className="flex items-center gap-3">
+    <div className="flex max-w-full flex-col items-end gap-1.5">
+      <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
         <span className="tnum text-micro text-faint-foreground">
           {status ?? `${mode} · ${clockTime(now)}`}
         </span>

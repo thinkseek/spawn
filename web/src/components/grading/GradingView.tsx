@@ -328,7 +328,7 @@ export function GradingView({
                                 </div>
                                 {stats !== null &&
                                   (statItems ? (
-                                    <dl className="grid shrink-0 grid-cols-4 gap-4 text-right md:w-80">
+                                    <dl className="grid shrink-0 grid-cols-4 gap-4 text-left md:w-80 md:text-right">
                                       {statItems.map((s) => (
                                         <div key={s.label} className="min-w-0">
                                           <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
@@ -862,7 +862,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                 })()}
               </span>
             </div>
-            <div className="grid gap-2 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3 [&>*]:min-w-0">
               {replayCards.map((card) => (
                 <div
                   key={card.title}

@@ -202,8 +202,11 @@ export function poolsSummary(pools: readonly QuotaPool[], locale: Locale): strin
   );
 }
 
-export const formatMicroUsd = (micros: number | null): string =>
-  micros === null || !Number.isFinite(micros) ? "—" : `$${(micros / 1_000_000).toFixed(2)}`;
+export const formatMicroUsd = (micros: number | null): string => {
+  if (micros === null || !Number.isFinite(micros)) return "—";
+  const usd = micros / 1_000_000;
+  return usd > 0 && usd < 0.01 ? "<$0.01" : `$${usd.toFixed(2)}`;
+};
 
 export interface TrafficRow {
   model: string;

@@ -203,18 +203,9 @@ export function ScorecardView({
       null,
     [scopes, mission],
   );
-  const missionChoices = useMemo(
-    () =>
-      choices.map((id) => ({
-        id,
-        label: titles.get(id) ? `#${id} ${titles.get(id)!.slice(0, 18)}` : `#${id}`,
-      })),
-    [choices, titles],
-  );
-
   return (
     <PageShell
-      repeatsNav={false}
+      repeatsNav
       title={
         <h1 className="truncate text-body font-semibold text-foreground">
           {t("评分卡", "Scorecard")}
@@ -223,7 +214,7 @@ export function ScorecardView({
       actions={
         <>
           <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
-          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="hidden h-7 max-w-56 sm:block" />
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-9" />
           <LiveStatus
             error={scorecard.error}
             label={
@@ -238,11 +229,6 @@ export function ScorecardView({
       }
       bodyClassName="flex flex-col overflow-hidden"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-surface-border px-3 py-2 sm:hidden">
-        <span className="text-caption text-muted-foreground">{t("作用域", "Scope")}</span>
-        <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-9 min-w-0 flex-1 pointer-coarse:h-10" />
-      </div>
-
       {!data ? (
         <div className="grid flex-1 place-items-center px-6 text-center">
           <p className="max-w-xl text-caption text-faint-foreground">
@@ -273,8 +259,6 @@ export function ScorecardView({
               <AbAutomationWorkbench
                 scopeTitle={scopeLabel(primaryScope, locale)}
                 missionId={mission}
-                missionChoices={missionChoices}
-                onSelectMission={setMission}
                 gains={primaryScope.abGains}
                 experiments={primaryScope.abExperiments}
                 featureLookup={featureLookup}

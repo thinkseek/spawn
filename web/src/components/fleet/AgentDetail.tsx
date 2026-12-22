@@ -177,7 +177,7 @@ export function AgentDetail(p: AgentDetailProps) {
             onOpenTimeline={onOpenTimeline}
           />
         )}
-        <div className="grid gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
           <div className="flex min-w-0 flex-col gap-3">
             {inputMode.kind === "fallback" ? (
               <section
@@ -1260,7 +1260,7 @@ function JudgementHistory(p: {
           disabled={seq == null}
           onClick={() => seq != null && onSelect(seq)}
           className={cx(
-            "grid w-full grid-cols-[5.75rem_4.75rem_6.5rem_2.75rem_minmax(0,1fr)] items-center gap-2 px-4 py-1.5 text-left text-caption transition-colors",
+            "grid w-full grid-cols-1 items-center gap-x-2 gap-y-1 px-4 py-2 text-left text-caption transition-colors sm:grid-cols-[5.75rem_4.75rem_6.5rem_2.75rem_minmax(0,1fr)] sm:py-1.5",
             seq != null && seq === selectedSeq ? "bg-judge-tint" : "hover:bg-surface-hover",
           )}
         >
