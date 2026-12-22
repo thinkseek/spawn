@@ -11,7 +11,16 @@ import {
   OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, SUPERVISOR, WORKER,
 } from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
-import { aboveFold, alignedRow, inside, noHorizontalOverflow, noneOverlap, unobstructed } from "./geometry.mjs";
+import {
+  aboveFold,
+  alignedRow,
+  cardBoundaryEscapes,
+  innerHorizontalOverflows,
+  inside,
+  noHorizontalOverflow,
+  noneOverlap,
+  unobstructed,
+} from "./geometry.mjs";
 import { clusterWords, normalizeHome, reasonWords, supervisorBadge } from "../src/homeModel.ts";
 
 const SHOTS = process.env.SPAWN_WEB_E2E_SCREENSHOTS?.trim() || null;
@@ -81,8 +90,36 @@ function assertFields(obj, expected, where = "") {
 }
 
 async function assertNoOverflow(page, where) {
-  const m = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth }));
+  const m = await page.evaluate(() => {
+    const inner = [];
+    const main = document.querySelector("main") ?? document.body;
+    for (const el of [main, ...main.querySelectorAll("*")]) {
+      if (el.closest(".overflow-x-auto, .xterm, .agent-observe-host, [data-xterm-host], [data-mindmap-root], [data-spine-scroll-shell], [data-allow-x-scroll], svg")) continue;
+      const st = getComputedStyle(el);
+      const scrolls = st.overflowX === "auto" || st.overflowX === "scroll" || st.overflowY === "auto" || st.overflowY === "scroll";
+      if (!scrolls || el.clientWidth < 120) continue;
+      if (el.scrollWidth > el.clientWidth + 2) {
+        inner.push({ label: `${el.tagName.toLowerCase()}.${String(el.className ?? "").split(/\s+/).slice(0, 2).join(".")}`, scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
+      }
+    }
+    const escapes = [];
+    for (const card of main.querySelectorAll(".rounded-card")) {
+      if (card.closest(".overflow-x-auto, [data-mindmap-root], [data-spine-scroll-shell]")) continue;
+      const cr = card.getBoundingClientRect();
+      if (cr.width < 120 || cr.height < 20) continue;
+      for (const child of card.querySelectorAll("table, aside, section, dl")) {
+        if (child.closest(".overflow-x-auto")) continue;
+        const r = child.getBoundingClientRect();
+        if (r.width > 0 && r.right > cr.right + 2) {
+          escapes.push({ label: child.tagName.toLowerCase(), childRight: Math.round(r.right), cardRight: Math.round(cr.right) });
+        }
+      }
+    }
+    return { scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth, inner, escapes };
+  });
   assert.ok(noHorizontalOverflow(m), `${where}: page scrolls sideways (${m.scrollWidth} > ${m.innerWidth})`);
+  assert.deepEqual(innerHorizontalOverflows(m.inner), [], `${where}: inner horizontal overflow`);
+  assert.deepEqual(cardBoundaryEscapes(m.escapes), [], `${where}: element escapes card right edge`);
 }
 
 async function assertBannerAlignment(page, where, selector = '[data-testid="upgrade-notice-committed"] [role="status"], [data-testid="home-attention-banner"]') {
@@ -790,7 +827,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           ["#/agents", "#/agents"], ["#/chat", "#/agents"], ["#/features", "#/features"], ["#/automation", "#/automation"],
           ["#/settings", "#/settings"], ["#/settings/policies", "#/settings/policies"], ["#/cost", "#/cost"],
           ["#/hardware", "#/hardware"], ["#/scorecard", "#/scorecard"], ["#/grading", "#/grading"], ["#/sessions", "#/sessions"],
-          ["#/rsi", "#/missions"], ["#/coverage", "#/features/coverage"], ["#/alerts", "#/inbox"], ["#/storage", "#/hardware"],
+          ["#/show", "#/show"], ["#/rsi", "#/missions"], ["#/coverage", "#/features/coverage"], ["#/alerts", "#/inbox"], ["#/storage", "#/hardware"],
         ];
         for (const [hash, lands] of routes) {
           await setHash(page, hash);
@@ -959,6 +996,34 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitForElement('[data-testid="automation-runtime-scope"]');
         assert.equal(await page.exists('button[title^="暂停"]'), false);
         await assertNoOverflow(page, "J-UI-10 readonly");
+      });
+    });
+  });
+}
+
+const ALL_PRIMARY_ROUTES = [
+  ["fleet", "#/fleet"], ["inbox", "#/inbox"], ["missions", "#/missions"], ["features", "#/features"],
+  ["coverage", "#/features/coverage"], ["agents", "#/agents"], ["sessions", "#/sessions"],
+  ["automation", "#/automation"], ["settings", "#/settings"], ["policies", "#/settings/policies"],
+  ["cost", "#/cost"], ["hardware", "#/hardware"], ["grading", "#/grading"],
+  ["scorecard", "#/scorecard"], ["show", "#/show"],
+];
+const ZH_RAW_LEAKS = /\b(Show the whole |Could not read the |agents running|events \/ min|git-tracked|Suppressed within cycle)\b/;
+
+for (const vp of [VIEWPORTS.tablet, VIEWPORTS.narrow]) {
+  describe(`${vp.name} ${vp.width}×${vp.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {
+    test("J-UI-11 Full 16-route layout, card containment, and zh-i18n sweep", async () => {
+      await journey("J-UI-11", vp, "remote-operator", "#/fleet", async (page) => {
+        for (const [id, hash] of ALL_PRIMARY_ROUTES) {
+          await setHash(page, hash);
+          await page.waitFor(() => document.querySelector("main") !== null && !document.querySelector("main [aria-busy=true]"), { what: `${vp.name} ${hash} renders` });
+          await sleep(450);
+          const text = await bodyText(page);
+          assert.ok(!/出错了|Something went wrong|Invalid .* response|NaN|\[object Object\]/.test(text), `${vp.name} ${hash}: error or NaN`);
+          assert.ok(!ZH_RAW_LEAKS.test(text), `${vp.name} ${hash}: raw English leak (${text.match(ZH_RAW_LEAKS)?.[0]})`);
+          await assertNoOverflow(page, `${vp.name} ${hash}`);
+          if (SHOTS) await page.screenshot(join(SHOTS, `route-${id}-${vp.name}.png`)).catch(() => undefined);
+        }
       });
     });
   });

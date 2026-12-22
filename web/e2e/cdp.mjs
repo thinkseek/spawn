@@ -7,6 +7,8 @@ import { delimiter, join } from "node:path";
 
 export const VIEWPORTS = Object.freeze({
   desktop: Object.freeze({ name: "desktop", width: 1440, height: 900, mobile: false, scale: 1 }),
+  narrow: Object.freeze({ name: "narrow", width: 1024, height: 768, mobile: false, scale: 1 }),
+  tablet: Object.freeze({ name: "tablet", width: 720, height: 1024, mobile: true, scale: 2 }),
   mobile: Object.freeze({ name: "mobile", width: 390, height: 844, mobile: true, scale: 3 }),
 });
 
@@ -127,7 +129,7 @@ export async function launchBrowser({ binary = findChrome(), timeoutMs = 30_000 
   if (!binary) throw new Error("no Chrome or Chromium on this host");
   const profile = mkdtempSync(join(tmpdir(), "spawn-web-e2e-"));
   const args = [...CHROME_ARGS, `--user-data-dir=${profile}`, "about:blank"];
-  if (process.platform === "linux" && process.getuid?.() === 0) args.unshift("--no-sandbox");
+  if (process.platform === "linux" && (process.getuid?.() === 0 || process.env.CI === "true")) args.unshift("--no-sandbox");
   const child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4_000); });

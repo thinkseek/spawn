@@ -110,7 +110,7 @@ export function AbAutomationWorkbench(p: {
           <EmptyState icon={<FlaskConical size={18} />} title={t("当前筛选下暂无 A/B 实验", "No A/B experiments match")} hint={t("当 Spawn 或 PA 等项目的门禁产出配对基准、指标或交付记录时，来时的每一步都会自动呈现在此。", "Paired A/B benchmarks, metric gates, and landed runs appear here automatically.")} />
         ) : (
           <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_300px]">
-            <div className="min-w-0 max-h-[380px] overflow-auto rounded-control border border-surface-border">
+            <div data-allow-x-scroll="true" className="min-w-0 max-h-[380px] overflow-x-auto overflow-y-auto rounded-control border border-surface-border">
               <table className="w-full border-collapse text-left text-caption">
                 <thead className="sticky top-0 bg-surface">
                   <tr className="border-b border-surface-border">
