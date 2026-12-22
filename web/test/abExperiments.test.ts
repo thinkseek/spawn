@@ -110,10 +110,18 @@ test("SSR renders AbJourneyChart, AbAutomationWorkbench, and FeatureInspector li
   const emptyWb = render("en", AbAutomationWorkbench, { scopeTitle: "Mission #7", missionId: 7, missionChoices: [{ id: 7, label: "#7 PA" }], onSelectMission: noop, gains: normalizeAbGains({}), experiments: [], featureLookup: lookup });
   assert.ok(emptyWb.includes("No A/B experiments match"));
 
-  const fullWb = render("zh", AbAutomationWorkbench, { scopeTitle: "任务 #7", missionId: 7, missionChoices: [{ id: 1, label: "#1 Spawn" }, { id: 7, label: "#7 PA" }], onSelectMission: noop, gains, experiments: exps, featureLookup: lookup, initialFeatureId: "cap-pa-android-ui" });
-  for (const token of ["A/B 自动化实验台", "pa_core_ab", "Base A", "Cand B", "cap-pa-android-ui", "#/features?mission=7", "#/missions?mission=7&amp;task=156"]) {
+  const fullWb = render("zh", AbAutomationWorkbench, { scopeTitle: "任务 #7", missionId: 7, gains, experiments: exps, featureLookup: lookup, initialFeatureId: "cap-pa-android-ui" });
+  for (const token of ["A/B 自动化实验台", "pa_core_ab", "基线 A", "候选 B", "cap-pa-android-ui", "#/features?mission=7", "#/missions?mission=7&amp;task=156"]) {
     assert.ok(fullWb.includes(token), `workbench missing ${token}`);
   }
+  const directOnly = normalizeAbExperiments([
+    { seq: 11, at_ms: 1_700_000_000_000, mission_id: 7, task_id: 160, title: "feat(web): direct gate run", category: "feature", source_kind: "direct_gate", gate_verdict: "accepted" },
+    { seq: 12, at_ms: 1_700_000_060_000, mission_id: 7, task_id: 161, title: "policy(web): policy gate run", category: "policy", source_kind: "direct_gate", gate_verdict: "rejected" },
+  ]);
+  const directWb = render("zh", AbAutomationWorkbench, { scopeTitle: "全舰队", missionId: null, gains: normalizeAbGains({}), experiments: directOnly, featureLookup: lookup });
+  assert.ok(directWb.includes("门禁通过 / 拒绝走势"), "feature-only scope should render honest gate outcome strip");
+  assert.ok(directWb.includes("通过") && directWb.includes("拒绝"), "verdicts localized in zh mode");
+  assert.ok(!directWb.includes("基线 → 候选"), "empty speedup columns hidden when zero paired benchmarks");
 
   const map = normalizeFeatureMap({
     generated_at_ms: 1_700_000_000_000,

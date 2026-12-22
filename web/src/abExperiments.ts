@@ -178,3 +178,15 @@ export const categoryLabel = (c: AbCategory, locale: Locale): string =>
   c === "performance" ? tr(locale, "性能", "Perf") : c === "policy" ? tr(locale, "策略", "Policy") : tr(locale, "功能", "Feature");
 export const sourceLabel = (s: AbSourceKind, locale: Locale): string =>
   s === "paired_ab" ? tr(locale, "配对 A/B", "Paired A/B") : s === "metric_gate" ? tr(locale, "指标门禁", "Metric") : tr(locale, "功能门禁", "Direct Gate");
+export const verdictLabel = (v: string, locale: Locale): string => {
+  switch (v) {
+    case "accepted": return tr(locale, "通过", "Accepted");
+    case "rejected": return tr(locale, "拒绝", "Rejected");
+    case "improved": return tr(locale, "提升", "Improved");
+    case "neutral_plateau": return tr(locale, "持平", "Neutral");
+    case "regressed": return tr(locale, "回退", "Regressed");
+    default: return v;
+  }
+};
+export const hasMeasuredSpeedup = (e: AbExperiment): boolean =>
+  e.speedup !== null || e.chained_e2e_speedup !== null || e.anchor_ref !== null;

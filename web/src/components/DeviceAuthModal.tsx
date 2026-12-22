@@ -442,7 +442,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
                   "Create a one-time link; open it on a phone or tablet to sign in. This browser stays signed in.",
                 )}
               </p>
-              <div className="mt-3 grid gap-2.5 sm:grid-cols-[1fr_auto_auto]">
+              <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_auto_auto]">
                 <input
                   type="text"
                   value={pairLabel}

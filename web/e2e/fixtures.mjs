@@ -474,6 +474,7 @@ function extraAnswer(url, now) {
     }),
     "/api/automations": () => ({ automations: [], timeline: [], summary: { total_runs: 0, completed_runs: 0, blocked_runs: 0, cancelled_runs: 0, total_cost_usd_micros: 0, paid_cost_usd_micros: 0,
       deliverables: [], decisions_needed: [] } }),
+    "/api/deliverables": () => ({ items: [] }),
     "/api/agents": () => ({ agents: [], count: 0 }),
   };
   return routes[url.pathname]?.();

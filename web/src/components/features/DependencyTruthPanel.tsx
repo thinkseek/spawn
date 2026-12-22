@@ -238,22 +238,22 @@ export function DependencyTruthPanel(p: {
                         </span>
                       )}
                       {subject && (
-                        <span className="min-w-0 font-mono text-caption font-medium text-foreground">
+                        <span className="min-w-0 break-all font-mono text-caption font-medium text-foreground">
                           {subject}
                         </span>
                       )}
                     </div>
-                    {f.fix && <p className="text-caption text-muted-foreground">{f.fix}</p>}
+                    {f.fix && <p className="break-words text-caption text-muted-foreground">{f.fix}</p>}
                     {f.evidence.length > 0 && (
-                      <ul className={cx("space-y-1 px-3 py-2 font-mono text-micro", INSET_BOX)}>
+                      <ul className={cx("min-w-0 space-y-1 px-3 py-2 font-mono text-micro", INSET_BOX)}>
                         {f.evidence.map((e, i) => (
                           <li
                             key={`${e.from}:${e.line}:${e.to}:${i}`}
-                            className="flex flex-wrap items-baseline gap-1.5 text-muted-foreground"
+                            className="flex min-w-0 flex-wrap items-baseline gap-1.5 text-muted-foreground"
                           >
-                            <span className="text-foreground">{e.from}:{e.line}</span>
+                            <span className="min-w-0 break-all text-foreground">{e.from}:{e.line}</span>
                             <span>→</span>
-                            <span className="text-foreground">{e.to}</span>
+                            <span className="min-w-0 break-all text-foreground">{e.to}</span>
                             <span className="rounded bg-muted px-1 py-px text-faint-foreground">
                               {e.kind} · {e.scope}
                             </span>

@@ -188,7 +188,7 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
                 className={active > 0 ? "fill-surface stroke-success" : "fill-inset stroke-surface-border"}
               />
               <text x={12} y={19} className="fill-foreground font-mono text-[11.5px] font-medium">
-                {m}
+                {m.length > 14 ? `${m.slice(0, 13)}…` : m}
               </text>
               <text
                 x={colW.node - 10}
@@ -301,7 +301,7 @@ export function SubscriptionsView() {
                 }
               />
               <div className="space-y-3 px-4 py-3 text-caption">
-                <dl className="grid gap-3 sm:grid-cols-4">
+                <dl className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                   <Field label={t("节点", "Node")} value={keep?.node ?? t("未知", "unknown")} />
                   <Field label={t("模式", "Mode")} value={keep?.mode ?? t("未连接", "disconnected")} />
                   <Field
@@ -376,16 +376,17 @@ export function SubscriptionsView() {
               {data.local_quotas.length === 0 ? (
                 <p className="px-4 py-3 text-caption text-faint-foreground">{t("等待节点心跳上报本机 CLI 配额探针（每 5 分钟本地刷新，零凭据离机）。", "Waiting for local CLI quota probes on node heartbeats (refreshed every 5m locally).")}</p>
               ) : (
-                <div className="grid gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
                   {data.local_quotas.map((q) => {
-                    const pct = q.disabled ? 0 : (q.remaining_pct ?? 0);
+                    const knownPct = q.remaining_pct;
+                    const pct = q.disabled ? 0 : (knownPct ?? 0);
                     return (
                       <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
                         <div className="flex items-baseline justify-between gap-2 text-caption">
                           <span className="truncate font-mono font-medium text-foreground">{q.node} · {q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family}</span>
-                          <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : `${pct}%`}</span>
+                          <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : knownPct === null ? "—" : `${pct}%`}</span>
                         </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${knownPct === null ? 0 : Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
                           <span className="font-mono">{q.engine}:{q.profile}</span>
                           {q.five_hour_pct !== null && <span className="tnum">· 5h {q.five_hour_pct}%</span>}
@@ -491,7 +492,7 @@ export function SubscriptionsView() {
                   />
                 </div>
               ) : (
-                <div className="grid gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
                   {data.pools.map((pool) => (
                     <div
                       key={pool.id}

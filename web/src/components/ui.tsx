@@ -100,8 +100,14 @@ export function PageHeader(p: {
   leading?: ReactNode;
   children?: ReactNode;
 }) {
+  const emptyMobile = Boolean(p.repeatsNav) && !p.leading && !p.children;
   return (
-    <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5">
+    <header
+      className={cx(
+        "min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5",
+        emptyMobile ? "hidden md:flex" : "flex",
+      )}
+    >
       <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "sr-only md:not-sr-only md:flex" : "flex")}>
         {typeof p.title === "string" ? (
           <h1 className="truncate text-body font-semibold text-foreground">{p.title}</h1>
@@ -178,12 +184,15 @@ export function LiveStatus(p: {
     );
   }
   return (
-    <span className="inline-flex h-6 items-center gap-1.5 text-caption text-muted-foreground">
-      <span className="relative flex size-2">
+    <span
+      aria-label={!label ? tr(locale, "实时连接正常", "Live connection healthy") : undefined}
+      className="inline-flex h-6 items-center gap-1.5 text-caption text-muted-foreground"
+    >
+      <span className="relative flex size-2" aria-hidden="true">
         <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-success/50" />
         <span className="relative inline-flex size-2 rounded-full bg-success" />
       </span>
-      <span className="tnum">{label}</span>
+      {label && <span className="tnum">{label}</span>}
     </span>
   );
 }
@@ -646,6 +655,7 @@ export const NoticeBanner = (p: {
 export const PageShell = (p: {
   title: ReactNode;
   repeatsNav?: boolean;
+  hideHeader?: boolean;
   leading?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
@@ -653,9 +663,15 @@ export const PageShell = (p: {
   bodyClassName?: string;
 }) => (
   <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-    <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
-      {p.actions}
-    </PageHeader>
+    {p.hideHeader ? (
+      <div className="sr-only">
+        {typeof p.title === "string" ? <h1>{p.title}</h1> : p.title}
+      </div>
+    ) : (
+      <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
+        {p.actions}
+      </PageHeader>
+    )}
     <div
       className={cx(
         "min-h-0 flex-1",

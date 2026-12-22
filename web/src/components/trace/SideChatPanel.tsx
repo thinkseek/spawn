@@ -76,7 +76,7 @@ export function SideChatPanel(p: {
       aria-label={tr(locale, "侧聊（只读）", "Side chat (read-only)")}
       data-testid="side-chat"
       data-side-chat=""
-      className="absolute inset-0 z-20 flex min-h-0 flex-col border-l border-surface-border bg-surface sm:static sm:w-80 sm:shrink-0"
+      className="absolute inset-0 z-20 flex min-h-0 flex-col border-l border-surface-border bg-surface sm:left-auto sm:w-80 sm:shadow-overlay xl:static xl:shrink-0 xl:shadow-none"
     >
       <header className="flex h-10 shrink-0 items-center gap-2 border-b border-surface-border px-3">
         <MessageCircleQuestion size={14} className="text-info" aria-hidden="true" />

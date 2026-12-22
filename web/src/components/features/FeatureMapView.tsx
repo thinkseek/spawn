@@ -451,7 +451,7 @@ export function FeatureMapView({
         </div>
       )}
       <PageHeader
-        repeatsNav={!coverage}
+        repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}

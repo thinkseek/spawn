@@ -686,7 +686,6 @@ export function InboxView(p: InboxViewProps) {
   const {
     items,
     agents = NO_AGENTS,
-    actCount,
     error,
     home = null,
     fleet = null,
@@ -862,16 +861,12 @@ export function InboxView(p: InboxViewProps) {
 
   return (
     <PageShell
+      hideHeader
       title={
         <div className="flex min-w-0 items-center gap-2">
           <h1 className="truncate text-body font-semibold text-foreground">
             {t("待处理中心", "Action Inbox")}
           </h1>
-          {actCount > 0 && (
-            <span className="tnum inline-flex items-center rounded-chip bg-wait-tint px-2 py-0.5 text-micro font-semibold text-warning">
-              {t(`${actCount} 项待处理`, `${actCount} to act on`)}
-            </span>
-          )}
         </div>
       }
       scroll="none"

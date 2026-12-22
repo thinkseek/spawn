@@ -53,7 +53,6 @@ import { Button } from "../ui/button";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import {
   BTN_PRIMARY,
-  BTN_SUBTLE,
   FOCUS_RING,
   FOCUS_RING_INSET,
   LINK_MUTED,
@@ -198,17 +197,19 @@ const SYSTEM_TONE_META = {
 } as const;
 
 export function SystemStatusHero(p: {
+  compact?: boolean;
   status: HomeSystemStatus;
   cluster: ClusterNodesSummary;
   alwaysOn: AlwaysOnSummary;
   agents: AgentsSummary;
   missions: MissionsSummary;
   freshness?: HomeFreshness | null;
+  freshnessLabel?: string;
   error?: string | null;
   onShowMissions: () => void;
   onShowAgents: () => void;
 }) {
-  const { status, cluster, alwaysOn, agents, missions, freshness = null, error = null, onShowMissions, onShowAgents } = p;
+  const { compact = false, status, cluster, alwaysOn, agents, missions, freshness = null, freshnessLabel = "", error = null, onShowMissions, onShowAgents } = p;
   const { locale, t } = useLocale();
   const linkHealth = useLinkHealth();
   const linkTone = deriveLinkTone(linkHealth);
@@ -230,6 +231,55 @@ export function SystemStatusHero(p: {
     .join(" · ");
   const diagLinkCls = cx(LINK_MUTED, "text-muted-foreground", FOCUS_RING);
   const waitPillCls = cx(PILL, TONE_CHIP.warn, "hover:underline", FOCUS_RING);
+
+  if (compact && !hasDiagIssue && status.reasons.length === 0) {
+    const statBtn = cx("tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
+    return (
+      <section
+        aria-label={t("系统状态总览", "System status overview")}
+        className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card border border-surface-border bg-surface px-3 py-2 shadow-card sm:px-3.5"
+      >
+        <span
+          data-testid="system-tone"
+          className={cx("inline-flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
+        >
+          {toneMeta.icon}
+          {t(toneMeta.zh, toneMeta.en)}
+        </span>
+        <a href="#/hardware" data-testid="tile-nodes" title={nodes.line} className={statBtn}>
+          <Server size={12} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+          <span className="font-semibold text-foreground">{nodes.figure}</span>
+          <span>{t("节点", "nodes")}</span>
+          <span className="sr-only">{nodes.line}</span>
+        </a>
+        <span className="text-surface-border" aria-hidden="true">·</span>
+        <button type="button" onClick={onShowAgents} data-testid="tile-always-on" className={statBtn}>
+          <span className="font-semibold text-success">{alwaysOn.running}/{alwaysOn.expected}</span>
+          <span>{t("常驻", "always-on")}</span>
+        </button>
+        <span className="text-surface-border" aria-hidden="true">·</span>
+        <button type="button" onClick={onShowAgents} data-testid="tile-agents" className={statBtn}>
+          <span className="font-semibold text-foreground">{agents.running}</span>
+          <span>{t("运行中", "working")}</span>
+        </button>
+        <span className="text-surface-border" aria-hidden="true">·</span>
+        <button type="button" onClick={onShowMissions} className={statBtn}>
+          <span className={cx("font-semibold", missions.tasks.landed_today > 0 ? "text-success" : "text-foreground")}>
+            {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed`)}
+          </span>
+        </button>
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
+          {hostSummary && (
+            <a href="#/hardware" className={cx("tnum hidden rounded-chip bg-inset px-2 py-0.5 text-muted-foreground hover:text-foreground sm:inline-block", FOCUS_RING)}>
+              {hostSummary}
+            </a>
+          )}
+          {freshnessLabel && <span className="tnum hidden md:inline">{freshnessLabel}</span>}
+          <a href="#/hardware" className={diagLinkCls}>{t("硬件", "Hardware")} →</a>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -505,14 +555,36 @@ export function QuickRequestBar(p: {
     <section
       aria-label={t("快速下需求", "Quick requirement dispatch")}
       data-testid="home-quick-request"
-      className="rounded-card border border-surface-border bg-surface p-3 shadow-card sm:px-4"
+      className="rounded-card border border-surface-border bg-surface shadow-card transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:shadow-raised"
     >
-      <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="flex items-center gap-2">
-          <div className="flex shrink-0 items-center gap-1.5 text-caption font-semibold text-foreground">
-            <MessageSquarePlus size={14} className="shrink-0 text-accent-ink" aria-hidden="true" />
-            <span>{t("下需求", "New request")}</span>
-          </div>
+      <form onSubmit={(e) => void submit(e)} className="flex flex-col">
+        <div className="px-3.5 pt-3 pb-2">
+          <textarea
+            rows={2}
+            value={prompt}
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              if (error) setError(null);
+              if (sent) setSent(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (prompt.trim() !== "") void submit(e);
+              }
+            }}
+            placeholder={t(
+              "给主控下需求：描述要交付的结果、约束或验收条件…（Enter 派发，Shift+Enter 换行）",
+              "Dispatch a requirement: describe the outcome, constraints, or acceptance criteria… (Enter to send)",
+            )}
+            className="block w-full resize-none bg-transparent text-label leading-relaxed text-foreground placeholder:text-faint-foreground focus:outline-none"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-t border-surface-border/70 bg-inset/50 px-3 py-2">
+          <span className="inline-flex shrink-0 items-center gap-1 text-micro font-medium text-muted-foreground">
+            <MessageSquarePlus size={13} className="shrink-0 text-accent-ink" aria-hidden="true" />
+            <span className="hidden sm:inline">{t("归属项目", "Project")}</span>
+          </span>
           {selectable.length > 0 && (
             <select
               aria-label={t("所属项目", "Project")}
@@ -522,7 +594,7 @@ export function QuickRequestBar(p: {
                 setSent(null);
               }}
               className={cx(
-                "h-8 min-w-0 max-w-48 flex-1 truncate rounded-control border border-surface-border bg-inset px-2 text-caption text-foreground sm:flex-none pointer-coarse:h-10",
+                "h-7 min-w-0 max-w-44 truncate rounded-chip border border-surface-border bg-surface px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-9",
                 FOCUS_RING,
               )}
             >
@@ -535,75 +607,36 @@ export function QuickRequestBar(p: {
             </select>
           )}
           {onOpenDetailed && (
-            <span className="ml-auto inline-flex sm:hidden">
-              <button
-                type="button"
-                onClick={() => onOpenDetailed(effectiveId)}
-                title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
-                className={cx(
-                  BTN_SUBTLE,
-                  "h-8 bg-inset px-2.5 text-muted-foreground pointer-coarse:h-10",
-                  FOCUS_RING,
-                )}
-              >
-                <SlidersHorizontal size={12} aria-hidden="true" />
-                <span>{t("策略", "Options")}</span>
-              </button>
-            </span>
+            <button
+              type="button"
+              onClick={() => onOpenDetailed(effectiveId)}
+              title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
+              className={cx(
+                "inline-flex h-7 items-center gap-1 rounded-chip px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-9",
+                FOCUS_RING,
+              )}
+            >
+              <SlidersHorizontal size={12} aria-hidden="true" />
+              <span>{t("策略与详单", "Options")}</span>
+            </button>
           )}
-        </div>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <input
-            type="text"
-            value={prompt}
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              if (error) setError(null);
-              if (sent) setSent(null);
-            }}
-            placeholder={t(
-              "描述目标、交付物和验收条件…（回车立即派发给主控）",
-              "Describe the goal, deliverable, and acceptance criteria… (Enter to dispatch)",
-            )}
-            className={cx(
-              "h-8 min-w-0 flex-1 rounded-control border border-surface-border bg-page-canvas px-3 text-label text-foreground placeholder:text-faint-foreground pointer-coarse:h-10",
-              FOCUS_RING,
-            )}
-          />
           <button
             type="submit"
             disabled={busy || prompt.trim() === ""}
-            className={cx(BTN_PRIMARY, "h-8 px-3 pointer-coarse:h-10", FOCUS_RING)}
+            className={cx(BTN_PRIMARY, "ml-auto h-7 px-3 pointer-coarse:h-9", FOCUS_RING)}
           >
             <SendHorizontal size={12} aria-hidden="true" />
             {busy ? t("派发中…", "Sending…") : t("派发", "Dispatch")}
           </button>
-          {onOpenDetailed && (
-            <span className="hidden sm:inline-flex">
-              <button
-                type="button"
-                onClick={() => onOpenDetailed(effectiveId)}
-                title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
-                className={cx(
-                  BTN_SUBTLE,
-                  "h-8 bg-inset px-2.5 text-muted-foreground pointer-coarse:h-10",
-                  FOCUS_RING,
-                )}
-              >
-                <SlidersHorizontal size={12} aria-hidden="true" />
-                <span>{t("策略与详单", "Options")}</span>
-              </button>
-            </span>
-          )}
         </div>
       </form>
       {error && (
-        <p role="alert" className="mt-2 text-caption text-destructive">
+        <p role="alert" className="border-t border-surface-border px-3.5 py-2 text-caption text-destructive">
           {error}
         </p>
       )}
       {sent && (
-        <p role="status" className="mt-2 flex flex-wrap items-center gap-2 text-caption text-success">
+        <p role="status" className="flex flex-wrap items-center gap-2 border-t border-surface-border px-3.5 py-2 text-caption text-success">
           <CheckCircle2 size={13} className="shrink-0" aria-hidden="true" />
           <span>
             {sent.woke
@@ -812,7 +845,7 @@ export function SupervisorCard(p: {
           </div>
           <ul className="divide-y divide-surface-border">
             {notes.map((n, i) => {
-              const states = n.tasks.map((tk) => `T${tk.id} ${tk.state}`).join(", ");
+              const states = n.tasks.map((tk) => `T${tk.id} ${taskLabelText(tk.state, locale)}`).join(", ");
               const old = n.standing !== "current";
               return (
                 <li key={`${n.at_ms}-${i}`} className="flex min-w-0 items-baseline gap-3 py-2 first:pt-0 last:pb-0">
@@ -864,6 +897,11 @@ export function MissionCompletionCard(p: {
     (r) => r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0,
   );
   const quiet = model.items.filter((r) => !visible.includes(r));
+  const readyTasks = visible.flatMap((row) =>
+    row.in_flight
+      .filter((tk) => REVIEW_STATE_LABELS.has(tk.state_label))
+      .map((tk) => ({ missionId: row.id, missionName: row.name, task: tk })),
+  );
 
   return (
     <HomeCard
@@ -875,6 +913,41 @@ export function MissionCompletionCard(p: {
         </Button>
       }
     >
+      {readyTasks.length > 0 && (
+        <div
+          data-testid="home-ready-deliverables"
+          className="mb-3 rounded-control border border-success/25 bg-ok-tint/60 px-3 py-2"
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2 text-micro font-semibold text-success">
+            <span>{t(`${readyTasks.length} 项交付待验收`, `${readyTasks.length} ready to verify`)}</span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {readyTasks.slice(0, 6).map(({ missionId, missionName: mName, task }) => (
+              <button
+                key={`${missionId ?? "m"}-${task.task_id ?? task.title}`}
+                type="button"
+                onClick={() =>
+                  missionId !== null && task.task_id !== null && onOpenTask
+                    ? onOpenTask(missionId, task.task_id)
+                    : missionId !== null && onOpenMission
+                      ? onOpenMission(missionId)
+                      : onShowMissions()
+                }
+                className={cx(
+                  "inline-flex max-w-full items-center gap-1.5 rounded-chip border border-success/25 bg-surface px-2 py-1 text-micro font-medium text-foreground transition-colors hover:bg-surface-hover",
+                  FOCUS_RING,
+                )}
+              >
+                <span className="tnum shrink-0 font-mono text-faint-foreground">
+                  {task.task_id !== null ? `T${task.task_id}` : "T?"}
+                </span>
+                <span className="min-w-0 truncate">{task.title ?? mName}</span>
+                <span className="shrink-0 font-semibold text-success">{t("验交付", "Verify")} →</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {visible.length === 0 ? (
         <div className="space-y-1">
           <p className="text-caption text-muted-foreground">{t("当前没有进行中的任务。", "No active missions with tasks right now.")}</p>
@@ -889,8 +962,27 @@ export function MissionCompletionCard(p: {
           {visible.map((row) => {
             const pct = row.completion_pct ?? 0;
             const meta = MISSION_BADGE[row.status.kind];
-            const shown = row.in_flight.slice(0, 5);
-            const hiddenCount = row.in_flight.length - shown.length;
+            type TaskEntry =
+              | { kind: "single"; task: (typeof row.in_flight)[number] }
+              | { kind: "group"; title: string; tasks: (typeof row.in_flight)[number][] };
+            const grouped: TaskEntry[] = [];
+            const seenByTitle = new Map<string, number>();
+            for (const tk of row.in_flight) {
+              const isReady = REVIEW_STATE_LABELS.has(tk.state_label);
+              const cleanTitle = (tk.title ?? "").trim();
+              const canGroup = !isReady && !tk.conflicts && !tk.handler && cleanTitle.length > 0;
+              const existingIdx = canGroup ? seenByTitle.get(`${tk.state_label}::${cleanTitle}`) : undefined;
+              if (existingIdx !== undefined) {
+                const prev = grouped[existingIdx];
+                if (prev.kind === "single") grouped[existingIdx] = { kind: "group", title: cleanTitle, tasks: [prev.task, tk] };
+                else prev.tasks.push(tk);
+              } else {
+                if (canGroup) seenByTitle.set(`${tk.state_label}::${cleanTitle}`, grouped.length);
+                grouped.push({ kind: "single", task: tk });
+              }
+            }
+            const shown = grouped.slice(0, 5);
+            const hiddenCount = grouped.slice(5).reduce((n, e) => n + (e.kind === "single" ? 1 : e.tasks.length), 0);
             const openProject = () =>
               row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions();
             return (
@@ -946,7 +1038,40 @@ export function MissionCompletionCard(p: {
                 )}
                 {shown.length > 0 && (
                   <ul className="mt-2 space-y-0.5">
-                    {shown.map((task) => {
+                    {shown.map((entry) => {
+                      if (entry.kind === "group") {
+                        const first = entry.tasks[0];
+                        const oldestMs = entry.tasks.reduce<number | null>(
+                          (acc, tk) => (tk.since_ms !== null && (acc === null || tk.since_ms < acc) ? tk.since_ms : acc),
+                          null,
+                        );
+                        const ids = entry.tasks.map((tk) => (tk.task_id !== null ? `T${tk.task_id}` : "T?")).join("·");
+                        return (
+                          <li key={`grp:${entry.title}:${ids}`}>
+                            <button
+                              type="button"
+                              onClick={openProject}
+                              className={cx(
+                                "-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-control px-2 py-1 text-left text-caption transition-colors hover:bg-surface-hover",
+                                FOCUS_RING_INSET,
+                              )}
+                            >
+                              <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-semibold text-muted-foreground">
+                                ×{entry.tasks.length}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-foreground">
+                                {entry.title}
+                                <span className="ml-1.5 font-mono text-micro text-faint-foreground">{ids}</span>
+                              </span>
+                              <span className="tnum shrink-0 text-muted-foreground">
+                                {taskLabelText(first.state_label, locale)}
+                                {oldestMs !== null && ` ${sinceText(oldestMs, locale)}`}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      }
+                      const task = entry.task;
                       const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
                       const disp = task.handler ? handlerDisplay(task.handler, locale, now) : null;
                       const readyToVerify = REVIEW_STATE_LABELS.has(task.state_label);

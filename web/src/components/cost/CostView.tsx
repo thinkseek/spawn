@@ -200,7 +200,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
 
   return (
     <PageShell
-      repeatsNav={false}
+      repeatsNav
       title={<h1 className="text-body font-semibold text-foreground">{t("费用统计", "Cost")}</h1>}
       actions={
         <>
@@ -238,7 +238,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
             onChange={(value) => setPicked(value)}
             options={windowOptions}
           />
-          <LiveStatus error={poll.error} label="" />
+          <LiveStatus error={poll.error} label={t("已同步", "Live")} />
         </>
       }
       bodyClassName="p-4 sm:p-5"

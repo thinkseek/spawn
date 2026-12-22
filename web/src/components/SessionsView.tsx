@@ -115,7 +115,7 @@ export function SessionsView(p: SessionsViewProps) {
             </span>
           )}
           {!archiveMode && <ExecutionSummary detail={detail} className="hidden md:inline-flex" />}
-          <LiveStatus error={error} label="" />
+          <LiveStatus error={error} label={t("实时", "Live")} />
           {!archiveMode && selectedId && (
             <Button
               onClick={() => onSetRailOpen(!railOpen)}

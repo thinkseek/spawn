@@ -70,6 +70,7 @@ import {
   CloseBtn,
   DrawerFrame,
   FOCUS_RING,
+  LinkHealthBadge,
   PageFrame,
   cx,
   tr,
@@ -82,7 +83,6 @@ import { fetchMissions, fetchMissionsSummary, normalizeMissions, type Missions }
 import { subscribeMasterContext, type MasterContext } from "./masterContext";
 import {
   hashFor,
-  handleHashLinkClick,
   primaryEntryOf,
   routeContextFromHash,
   routeFromHash,
@@ -1110,6 +1110,7 @@ function DashboardShellBody(p: {
             makeTab("fleet", "系统总览", "Overview", { view: "fleet", detail: null }, view === "fleet"),
             makeTab("inbox", "待处理中心", "Action Inbox", { view: "inbox", detail: null }, view === "inbox", undefined, humanCount.count),
           ],
+          trailing: <LinkHealthBadge compact />,
         }
       : primaryEntry === "projects"
       ? {
@@ -1149,28 +1150,9 @@ function DashboardShellBody(p: {
                 makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies"),
                 makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
                 makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware"),
+                makeTab("grading", "评级", "Grading", { view: "grading", detail: null }, view === "grading"),
+                makeTab("scorecard", "评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard"),
               ],
-              trailing: (
-                <div className="flex items-center gap-1">
-                  {([["grading", "评级", "Grading"], ["scorecard", "评分卡", "Scorecard"]] as const).map(([id, zh, en]) => (
-                    <a
-                      key={id}
-                      href={`#/${id}`}
-                      aria-current={view === id ? "page" : undefined}
-                      onClick={(e) => handleHashLinkClick(e, `#/${id}`, navigateHash)}
-                      className={cx(
-                        "inline-flex h-7 items-center rounded-chip px-2 text-micro font-medium",
-                        view === id
-                          ? "bg-surface-selected text-foreground"
-                          : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                        FOCUS_RING,
-                      )}
-                    >
-                      {t(zh, en)}
-                    </a>
-                  ))}
-                </div>
-              ),
             }
           : null;
 
