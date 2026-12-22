@@ -136,17 +136,17 @@ backlog 64):
 
 ### 3.3 Spec
 
-`POST /node/v1/spec` (`<= 64 KiB`) sends `v`, `name`, `cell_id`, `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, `holds`, optional `versions`. Gateway computes `spec_sha256`;
+`POST /node/v1/spec` (`<= 64 KiB`) sends `v`, `name`, `cell_id`, `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, optional `gate_cap_mb` (effective per-gate L0 mount ceiling in MiB), optional `l0_headroom_mb` (per-gate host headroom slice in MiB, default `4096`), `holds`, optional `versions`. Gateway computes `spec_sha256`;
 requires current boot (`409 beat_first`). Label `availability:intermittent` (#622) marks `always_on: false` without changing scheduling.
 
 ### 3.4 Holds and scheduling
 
 `spec.holds` / `job.requires` cover `registry` (`tree_sha256_v1`), `web_lock`, `toolchain`, `pg`. Grants require `requires <@ holds` (else `need_sync`), healthy non-draining node, priority/age
-order, capacity/tmpfs fit, and `SKIP LOCKED`. Gate inputs are **delta-first**: `baseline_bundle` is omitted when `warm_bases` holds the base (`needs_baseline: false`).
+order, capacity/tmpfs fit (L0 gate placement also enforces mounted usable `tmpfs_mb` `<= spec.gate_cap_mb` when advertised, preventing silent truncation), and `SKIP LOCKED`. Gate inputs are **delta-first**: `baseline_bundle` is omitted when `warm_bases` holds the base (`needs_baseline: false`).
 
 ### 3.5 Result framing
 
-`POST /node/v1/jobs/<job_id>/result`: metadata JSON line (`<= 256 KiB`, signed without `\n`) + `\n` + raw log (`<= 32 MiB`, bound by `log_sha256`, truncated to first 4 MiB + tail per stream with
+`POST /node/v1/jobs/<job_id>/result`: metadata JSON line (`<= 256 KiB`, signed without `\n`; includes optional `tmpfs_peak_mb` measured by the L0 watchdog or L1 slot scan before cleanup) + `\n` + raw log (`<= 32 MiB`, bound by `log_sha256`, truncated to first 4 MiB + tail per stream with
 `truncated: true`).
 
 1. Read line (`413`/`400`), verify cached boot key (`409 beat_first`, `401`), check `job_id`, `log_bytes <= 32 MiB`, and reject `\u0000` (`400`).

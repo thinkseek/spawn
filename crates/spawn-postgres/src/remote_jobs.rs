@@ -296,12 +296,23 @@ fn node_return_event(
 /// Historical tmpfs sizing sample from a finished remote gate job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateTmpfsSample {
-    /// Peak tmpfs usage in MiB reported by the node watchdog.
+    /// Peak tmpfs usage in MiB reported by the node watchdog (L0) or slot scan (L1).
     pub peak_mb: Option<i64>,
     /// Requested tmpfs/scratch reservation in MiB.
     pub requested_mb: i64,
     /// True when the job ended with `tmpfs_budget_exceeded` or spilled L0 `tmpfs_mb` -> L1 `scratch_mb`.
     pub overflowed: bool,
+}
+
+/// Per-repo remote gate degradation counters within a rolling window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateDegradationRow {
+    /// Repository key (`spec.inputs.repo`).
+    pub repo: String,
+    /// Finished gate jobs that spilled L0 `tmpfs_mb` -> L1 `scratch_mb`.
+    pub spilled: i64,
+    /// Finished gate jobs that ended in `fallback_local`.
+    pub fallback_local: i64,
 }
 
 /// Unconsumed completed remote `agent` job.
@@ -2579,6 +2590,47 @@ impl PostgresStore {
                 peak_mb: row.get(0),
                 requested_mb: row.get(1),
                 overflowed: row.get(2),
+            },
+        )
+    }
+
+    /// Maximum advertised `l0_headroom_mb` across active gate-capable nodes (default 4096 MiB).
+    pub fn active_gate_l0_headroom_mb(&self) -> Result<i64, StoreError> {
+        self.query_scalar(
+            "select coalesce(max(case when jsonb_typeof(spec -> 'l0_headroom_mb') = 'number' \
+                                           and (spec ->> 'l0_headroom_mb') ~ '^[0-9]{1,18}$' \
+                                      then (spec ->> 'l0_headroom_mb')::bigint end), 4096::bigint) \
+               from spawn_node_state \
+              where status = 'active' and not drained and not degraded \
+                and coalesce((spec -> 'capacities_total' ->> 'gate_sandbox')::bigint, 0) > 0",
+            &[],
+        )
+    }
+
+    /// Per-repo L0->L1 spill and `fallback_local` counts for finished remote gates in `window_ms`.
+    pub fn recent_gate_degradation(
+        &self,
+        window_ms: i64,
+    ) -> Result<Vec<GateDegradationRow>, StoreError> {
+        let clamped = window_ms.clamp(60_000, 7 * 24 * 60 * 60 * 1_000);
+        self.query_map(
+            "select spec -> 'inputs' ->> 'repo', \
+                    count(*) filter (where cost ? 'scratch_mb'), \
+                    count(*) filter (where state = 'fallback_local') \
+               from spawn_remote_jobs \
+              where kind in ('gate', 'gate_shadow') \
+                and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled') \
+                and coalesce(finished_at_ms, enqueued_at_ms) >= spawn_now_ms() - $1 \
+                and spec -> 'inputs' ->> 'repo' is not null \
+              group by 1 \
+             having count(*) filter (where cost ? 'scratch_mb') > 0 \
+                 or count(*) filter (where state = 'fallback_local') > 0 \
+              order by 1",
+            &[&clamped],
+            |row| GateDegradationRow {
+                repo: row.get(0),
+                spilled: row.get(1),
+                fallback_local: row.get(2),
             },
         )
     }

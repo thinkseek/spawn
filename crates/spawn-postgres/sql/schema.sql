@@ -8424,10 +8424,26 @@ $$;
 create or replace function spawn_node_place(p_name text, p_spec jsonb, p_avail jsonb, p_warm text[], p_load1 bigint,
     p_job spawn_remote_jobs, out o_cost jsonb, out o_rank bigint[]) language plpgsql immutable as $$
 declare
-    v_engine text := p_job.spec #>> '{inputs,engine}';
-    v_pool   text := case when p_job.kind = 'agent' then 'agent_' || v_engine else 'gate_sandbox' end;
-    v_total  bigint := greatest(coalesce((p_spec -> 'capacities_total' ->> v_pool)::bigint, 0), 1);
-    v_cores  bigint := greatest(coalesce((p_spec #>> '{resources_total,cores}')::bigint, 1), 1);
+    v_engine    text := p_job.spec #>> '{inputs,engine}';
+    v_pool      text := case when p_job.kind = 'agent' then 'agent_' || v_engine else 'gate_sandbox' end;
+    v_total     bigint := greatest(coalesce((p_spec -> 'capacities_total' ->> v_pool)::bigint, 0), 1);
+    v_cores     bigint := greatest(coalesce((p_spec #>> '{resources_total,cores}')::bigint, 1), 1);
+    v_gate_cap  bigint := case when jsonb_typeof(p_spec -> 'gate_cap_mb') = 'number'
+                                    and (p_spec ->> 'gate_cap_mb') ~ '^[1-9][0-9]{0,17}$'
+                               then (p_spec ->> 'gate_cap_mb')::bigint end;
+    v_headroom  bigint := coalesce(case when jsonb_typeof(p_spec -> 'l0_headroom_mb') = 'number'
+                                             and (p_spec ->> 'l0_headroom_mb') ~ '^[0-9]{1,18}$'
+                                        then (p_spec ->> 'l0_headroom_mb')::bigint end, 4096);
+    v_l0_req    bigint := case when jsonb_typeof(p_job.cost -> 'tmpfs_mb') = 'number'
+                                    and not (p_job.cost ? 'scratch_mb')
+                                    and (p_job.cost ->> 'tmpfs_mb') ~ '^[1-9][0-9]{0,17}$'
+                               then (p_job.cost ->> 'tmpfs_mb')::bigint end;
+    v_l0_usable bigint := case when v_l0_req is null then null
+                               when v_l0_req > v_headroom then v_l0_req - v_headroom
+                               else v_l0_req end;
+    v_l0_cap_ok boolean := p_job.kind not in ('gate', 'gate_shadow')
+                           or v_gate_cap is null or v_l0_usable is null
+                           or v_l0_usable <= v_gate_cap;
 begin
     if not coalesce(p_job.requires <@ spawn_node_effective_holds(p_spec), false) then
         return;
@@ -8436,7 +8452,7 @@ begin
         return;
     end if;
     o_cost := p_job.cost;
-    if not spawn_node_fits(p_avail, o_cost) then                        -- W1: spill L0 -> L1
+    if not (v_l0_cap_ok and spawn_node_fits(p_avail, o_cost)) then      -- W1: spill L0 -> L1
         -- Only a positive L0 charge, never onto an L1 one (a zero L0 key must not replace it).
         if not coalesce(case when jsonb_typeof(o_cost -> 'tmpfs_mb') = 'number' and not (o_cost ? 'scratch_mb')
                              then (o_cost ->> 'tmpfs_mb')::numeric > 0 end, false) then

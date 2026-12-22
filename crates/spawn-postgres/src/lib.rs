@@ -235,10 +235,10 @@ pub use provenance::{
 pub use raw_sessions::{RawSessionFilter, RawSessionSegmentRow};
 pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
-    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateTmpfsSample, HeldReturn,
-    MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction,
-    NodeBeatCheck, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy, NodeGateToolchain,
-    NodeGateToolchainAsset, NodeGateToolchainBackoff, NodeGateToolchainBeat,
+    DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateDegradationRow, GateTmpfsSample,
+    HeldReturn, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS,
+    NodeAction, NodeBeatCheck, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy,
+    NodeGateToolchain, NodeGateToolchainAsset, NodeGateToolchainBackoff, NodeGateToolchainBeat,
     NodeGateToolchainReason, NodeGateToolchainState, NodeLocalQuota, NodeOutage, NodeRelease,
     NodeReturn, NodeStatus, NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication,
     RemoteAgentCompleted, RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob,

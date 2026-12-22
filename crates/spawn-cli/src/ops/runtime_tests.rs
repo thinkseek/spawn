@@ -12,8 +12,9 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision, decide_wake,
-    evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake, read_host_load,
+    GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision, classify_gate_degradation,
+    decide_wake, evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake,
+    read_host_load,
 };
 use super::relay::RelayKind;
 
@@ -416,4 +417,33 @@ fn patrol_graft_responses_cover_healthy_peers_health_and_404_branches() {
     };
     assert!(reason.contains("graft metrics failed"));
     assert!(summary.contains("metrics_err"));
+}
+
+#[test]
+fn patrol_gate_degradation_classifies_repeated_spills_and_fallbacks() {
+    use spawn_postgres::GateDegradationRow;
+
+    let rows = vec![
+        GateDegradationRow {
+            repo: "clean".into(),
+            spilled: 1,
+            fallback_local: 2,
+        },
+        GateDegradationRow {
+            repo: "oge".into(),
+            spilled: 2,
+            fallback_local: 0,
+        },
+        GateDegradationRow {
+            repo: "spawn".into(),
+            spilled: 0,
+            fallback_local: 3,
+        },
+    ];
+    let deg = classify_gate_degradation(&rows);
+    assert_eq!(deg.len(), 2);
+    assert_eq!(deg[0].0, "oge");
+    assert!(deg[0].1.contains("l0_to_l1_spills=2"));
+    assert_eq!(deg[1].0, "spawn");
+    assert!(deg[1].1.contains("fallback_local=3"));
 }

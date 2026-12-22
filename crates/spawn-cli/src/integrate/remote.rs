@@ -3111,38 +3111,48 @@ pub(super) struct GateJob {
     pub(super) required_labels: Vec<String>,
 }
 
-/// Mirror `spawn-node` `resolveL0Budget`: any L0 `cost.tmpfs_mb` grant strictly
-/// above 4 GiB reserves a 4 GiB host headroom slice, so mounted TMPDIR capacity
-/// is `grant - 4096` (while a 4 GiB grant mounts the full 4 GiB).
-const L0_TMPFS_HEADROOM_MB: i64 = 4_096;
+/// Fallback per-gate L0 host headroom slice when active nodes do not yet
+/// advertise `spec.l0_headroom_mb` (mirrors `spawn-node` `resolveL0Budget`).
+const DEFAULT_L0_TMPFS_HEADROOM_MB: i64 = 4_096;
 
-fn l0_usable_tmpfs_mb(grant_mb: i64) -> i64 {
-    if grant_mb > L0_TMPFS_HEADROOM_MB {
-        grant_mb - L0_TMPFS_HEADROOM_MB
+fn l0_usable_tmpfs_mb(grant_mb: i64, headroom_mb: i64) -> i64 {
+    let h = headroom_mb.max(0);
+    if h > 0 && grant_mb > h {
+        grant_mb - h
     } else {
         grant_mb
     }
 }
 
-fn grant_for_usable_tmpfs_mb(usable_mb: i64) -> i64 {
-    if usable_mb <= L0_TMPFS_HEADROOM_MB {
+fn grant_for_usable_tmpfs_mb(usable_mb: i64, headroom_mb: i64) -> i64 {
+    let h = headroom_mb.max(0);
+    if h == 0 || usable_mb <= h {
         usable_mb
     } else {
-        usable_mb.saturating_add(L0_TMPFS_HEADROOM_MB)
+        usable_mb.saturating_add(h)
     }
 }
 
 impl GateJob {
+    #[cfg(test)]
     pub(super) fn spec_with_tmpfs_mb(&self, tmpfs_mb: i64) -> RemoteJobSpec {
-        // Fit against mounted usable MiB so 8 GiB grants (4 GiB mounted) never
-        // abort with `4.0 GiB < 4 GiB`.
+        self.spec_with_tmpfs_mb_and_headroom(tmpfs_mb, DEFAULT_L0_TMPFS_HEADROOM_MB)
+    }
+
+    pub(super) fn spec_with_tmpfs_mb_and_headroom(
+        &self,
+        tmpfs_mb: i64,
+        headroom_mb: i64,
+    ) -> RemoteJobSpec {
+        // Fit against mounted usable MiB so grants right above `headroom_mb`
+        // never abort with `usable < SPAWN_GATE_MIN_FREE_GB`.
         let mut inputs = json!({"repo": self.repo});
         for field in super::inputs::FIELDS {
             inputs[field] = self.inputs.get(field).cloned().unwrap_or(Value::Null);
         }
         let mut env = self.env.clone();
         let default_floor_gb = NODE_MIN_FREE_GB.parse::<i64>().unwrap_or(8);
-        let usable_mb = l0_usable_tmpfs_mb(tmpfs_mb);
+        let usable_mb = l0_usable_tmpfs_mb(tmpfs_mb, headroom_mb);
         let fitted_floor_gb = default_floor_gb.min((usable_mb / 1024 / 2).max(1));
         env.insert(
             "SPAWN_GATE_MIN_FREE_GB".to_string(),
@@ -3177,7 +3187,12 @@ impl GateJob {
     }
 }
 
+#[cfg(test)]
 pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
+    adaptive_gate_tmpfs_mb_for(samples, DEFAULT_L0_TMPFS_HEADROOM_MB)
+}
+
+pub(super) fn adaptive_gate_tmpfs_mb_for(samples: &[GateTmpfsSample], headroom_mb: i64) -> i64 {
     let from_peak = samples
         .iter()
         .filter_map(|s| s.peak_mb.filter(|&mb| mb > 0))
@@ -3189,14 +3204,17 @@ pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
                 p.saturating_mul(135)
                     .saturating_div(100)
                     .saturating_add(headroom),
+                headroom_mb,
             )
         });
     let from_overflow = samples
         .iter()
         .filter(|s| s.overflowed && s.requested_mb > 0)
-        .map(|s| l0_usable_tmpfs_mb(s.requested_mb))
+        .map(|s| l0_usable_tmpfs_mb(s.requested_mb, headroom_mb))
         .max()
-        .map(|usable| grant_for_usable_tmpfs_mb(usable.saturating_mul(3).saturating_div(2)));
+        .map(|usable| {
+            grant_for_usable_tmpfs_mb(usable.saturating_mul(3).saturating_div(2), headroom_mb)
+        });
     let Some(raw) = from_peak.max(from_overflow) else {
         return ADAPTIVE_TMPFS_DEFAULT_MB;
     };
@@ -3207,8 +3225,11 @@ pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
 }
 
 pub(super) fn enqueue(store: &PostgresStore, job: &GateJob) -> Result<String, String> {
+    let headroom_mb = store
+        .active_gate_l0_headroom_mb()
+        .unwrap_or(DEFAULT_L0_TMPFS_HEADROOM_MB);
     let tmpfs_mb = match store.recent_gate_tmpfs_samples(&job.repo, ADAPTIVE_TMPFS_SAMPLE_LIMIT) {
-        Ok(samples) => adaptive_gate_tmpfs_mb(&samples),
+        Ok(samples) => adaptive_gate_tmpfs_mb_for(&samples, headroom_mb),
         Err(e) => {
             eprintln!(
                 "integrate: adaptive tmpfs lookup failed for {}: {e}; using default {} MiB",
@@ -3218,7 +3239,7 @@ pub(super) fn enqueue(store: &PostgresStore, job: &GateJob) -> Result<String, St
         }
     };
     store
-        .remote_job_enqueue(&job.spec_with_tmpfs_mb(tmpfs_mb))
+        .remote_job_enqueue(&job.spec_with_tmpfs_mb_and_headroom(tmpfs_mb, headroom_mb))
         .map_err(|e| e.to_string())
 }
 
@@ -6687,6 +6708,16 @@ pub(super) mod tests {
         assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 8_192, true)]), 12_288);
         assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 12_288, true)]), 16_384);
         assert_eq!(adaptive_gate_tmpfs_mb(&[s(None, 16_384, true)]), 24_576);
+        // Fleet-advertised l0_headroom_mb (e.g. 8 GiB) shifts grant without magic constants.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb_for(&[s(Some(5_000), 16_384, false)], 8_192),
+            20_480
+        );
+        // L1 spill reporting real peak jumps straight to peak-derived grant in 1 step.
+        assert_eq!(
+            adaptive_gate_tmpfs_mb_for(&[s(Some(22_528), 12_288, true)], 4_096),
+            49_152
+        );
         // Ceiling clamp holds.
         assert_eq!(
             adaptive_gate_tmpfs_mb(&[s(Some(300_000), 262_144, false)]),
