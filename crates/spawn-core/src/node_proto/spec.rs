@@ -83,6 +83,12 @@ pub struct NodeSpec {
     pub capacities_total: OrderedMap<u64>,
     /// Tmpfs budget in MiB.
     pub tmpfs_budget_mb: u64,
+    /// Effective per-gate L0 mount ceiling in MiB (optional, advertised by spawn-node >= 0.1.55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_cap_mb: Option<u64>,
+    /// Per-gate L0 host headroom slice in MiB subtracted from grants above it (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l0_headroom_mb: Option<u64>,
     /// Cached environment digests and tool versions.
     pub holds: Holds,
     /// Reported component versions.

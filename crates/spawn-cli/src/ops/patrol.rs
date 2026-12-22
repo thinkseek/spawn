@@ -12,7 +12,9 @@ use spawn_core::grading::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::port::CommandQueue;
 use spawn_core::redact::redact;
-use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobState, TaskFriction};
+use spawn_postgres::{
+    GateDegradationRow, PostgresStore, RemoteJobKind, RemoteJobState, TaskFriction,
+};
 
 use crate::alerts::time_text;
 use crate::config::{env_value, open_store};
@@ -187,6 +189,11 @@ pub(super) fn read_host_load(root: &Path) -> Option<HostLoad> {
 const GRAFT_ALERT_KIND: &str = "graft_unhealthy";
 const GRAFT_ALERT_SUBJECT: &str = "graftd";
 const GRAFT_ALERT_PREFIX: &str = "graft_unhealthy:graftd:";
+const GATE_DEG_ALERT_KIND: &str = "gate_degradation";
+const GATE_DEG_ALERT_PREFIX: &str = "gate_degradation:";
+const GATE_DEG_WINDOW_MS: i64 = 3_600_000;
+const GATE_SPILL_ALERT_MIN: i64 = 2;
+const GATE_FALLBACK_ALERT_MIN: i64 = 3;
 
 /// Health of the local graft daemon and its peer-sync counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +354,76 @@ fn step_graft(st: Option<&PostgresStore>, snap_only: bool, now: i64) -> String {
         GraftHealth::Unconfigured {} => "unconfigured".into(),
         GraftHealth::Healthy { summary } | GraftHealth::Unhealthy { summary, .. } => summary,
     }
+}
+
+/// Classify per-repo gate L0->L1 spills and `fallback_local` counts in the rolling window.
+pub(super) fn classify_gate_degradation(rows: &[GateDegradationRow]) -> Vec<(String, String)> {
+    let mut degraded = Vec::new();
+    for r in rows {
+        if r.spilled >= GATE_SPILL_ALERT_MIN || r.fallback_local >= GATE_FALLBACK_ALERT_MIN {
+            let reason = format!(
+                "repo {} degraded in last 60m: l0_to_l1_spills={} (min {}), fallback_local={} (min {})",
+                r.repo, r.spilled, GATE_SPILL_ALERT_MIN, r.fallback_local, GATE_FALLBACK_ALERT_MIN
+            );
+            degraded.push((r.repo.clone(), reason));
+        }
+    }
+    degraded
+}
+
+/// Fire/clear idempotent `gate_degradation:<repo>` alerts for repeated L0 spills or fallbacks.
+fn sync_gate_degradation_alerts(store: &PostgresStore, degraded: &[(String, String)]) {
+    let open = store
+        .open_alert_rows_of(&[GATE_DEG_ALERT_KIND])
+        .unwrap_or_default();
+    let open_keys: BTreeSet<&str> = open
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .filter(|key| key.starts_with(GATE_DEG_ALERT_PREFIX))
+        .collect();
+    let mut active_keys = BTreeSet::new();
+    for (repo, reason) in degraded {
+        let key = format!("{GATE_DEG_ALERT_PREFIX}{repo}");
+        active_keys.insert(key.clone());
+        if !open_keys.contains(key.as_str()) {
+            let rec = json!({"type": "alert.fired", "key": key,
+                "kind": GATE_DEG_ALERT_KIND, "subject": repo,
+                "evidence": {"source": "ops_patrol"}, "text": reason, "notice": false});
+            let _ = store.alert_record(&rec);
+        }
+    }
+    for key in open_keys {
+        if !active_keys.contains(key) {
+            let repo = key.strip_prefix(GATE_DEG_ALERT_PREFIX).unwrap_or(key);
+            let rec = json!({"type": "alert.cleared", "key": key,
+                "kind": GATE_DEG_ALERT_KIND, "subject": repo,
+                "evidence": {"source": "ops_patrol"}});
+            let _ = store.alert_record(&rec);
+        }
+    }
+}
+
+/// Scan recent remote gate spills / fallbacks and sync `gate_degradation` alerts.
+fn step_gate_degradation(st: Option<&PostgresStore>, snap_only: bool) -> String {
+    let Some(store) = st else {
+        return "no-db".into();
+    };
+    let rows = match store.recent_gate_degradation(GATE_DEG_WINDOW_MS) {
+        Ok(rows) => rows,
+        Err(err) => return format!("query error: {err}"),
+    };
+    let degraded = classify_gate_degradation(&rows);
+    if !snap_only {
+        sync_gate_degradation_alerts(store, &degraded);
+    }
+    if degraded.is_empty() {
+        return "ok".into();
+    }
+    degraded
+        .iter()
+        .map(|(_, reason)| reason.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn db_summary(
@@ -672,6 +749,7 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     // Probe/sync graft first so a freshly fired/cleared graft alert is visible
     // to the alert listing and wake fingerprint on this same tick.
     let graft_txt = step_graft(store.as_ref(), snap_only, now);
+    let gate_deg_txt = step_gate_degradation(store.as_ref(), snap_only);
     let (db_txt, open_k, res) = match store.as_ref() {
         Some(st) => db_summary(st, &ops_s, now.saturating_mul(1_000)),
         None => (String::new(), vec![], ResidentState::Offline),
@@ -690,7 +768,7 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

@@ -1656,3 +1656,92 @@ fn recent_gate_tmpfs_samples_marks_l0_to_l1_spill_as_overflowed() {
         (Some(2_023), 8_192, false)
     );
 }
+
+#[test]
+fn gate_cap_mb_prevents_silent_l0_truncation_and_degradation_summary_counts() {
+    let (store, _schema, mut client) = rj_fixture("gate_cap_and_degradation");
+    let mut capped_spec = agent_spec("n-capped");
+    capped_spec["tmpfs_budget_mb"] = json!(32_768);
+    capped_spec["gate_cap_mb"] = json!(8_192);
+    capped_spec["l0_headroom_mb"] = json!(4_096);
+    let capped = enroll_with(&store, "n-capped", 51, &capped_spec);
+
+    let mut roomy_spec = agent_spec("n-roomy");
+    roomy_spec["tmpfs_budget_mb"] = json!(131_072);
+    roomy_spec["gate_cap_mb"] = json!(126_976);
+    roomy_spec["l0_headroom_mb"] = json!(6_144);
+    let roomy = enroll_with(&store, "n-roomy", 52, &roomy_spec);
+
+    let b1 = boot(1);
+    let capped_beat = beat(&[], &[], 4, 32_768);
+    let roomy_beat = beat(&[], &[], 4, 131_072);
+    assert!(grants(&beat_once(&store, &capped, &b1, 1, &capped_beat)).is_empty());
+    assert!(grants(&beat_once(&store, &roomy, &b1, 1, &roomy_beat)).is_empty());
+
+    // Fleet headroom reads max advertised l0_headroom_mb across active gate nodes.
+    assert_eq!(store.active_gate_l0_headroom_mb().unwrap(), 6_144);
+
+    // Gate requesting tmpfs_mb=16384 -> usable=12288 > n-capped.gate_cap_mb (8192):
+    // n-capped (no L1) must refuse placement instead of silently truncating to 8192.
+    let mut big_gate = gate_job("gate-cap-check-01");
+    big_gate.spec = json!({"timeout_s": 600, "inputs": {"repo": "oge"}});
+    big_gate.cost.insert("tmpfs_mb".into(), 16_384);
+    store.remote_job_enqueue(&big_gate).unwrap();
+    assert!(
+        grants(&beat_once(&store, &capped, &b1, 2, &capped_beat)).is_empty(),
+        "node whose gate_cap_mb < usable tmpfs must not claim L0 gate"
+    );
+    let g_roomy = grants(&beat_once(&store, &roomy, &b1, 2, &roomy_beat));
+    assert_eq!(g_roomy, vec![("gate-cap-check-01".to_string(), 1)]);
+
+    // Degradation summary aggregates spilled (scratch_mb) and fallback_local per repo.
+    for id in ["gate-sp-1", "gate-sp-2"] {
+        let mut j = gate_job(id);
+        j.spec = json!({"timeout_s": 600, "inputs": {"repo": "oge"}});
+        j.cost.insert("tmpfs_mb".into(), 8_192);
+        store.remote_job_enqueue(&j).unwrap();
+        mark_completed_on(&mut client, id, &roomy);
+        let _ = store
+            .remote_job_fault(id, 1, "tmpfs_budget_exceeded", false, FaultNext::Queued)
+            .unwrap();
+        mark_completed_on(&mut client, id, &roomy);
+        client
+            .execute(
+                "update spawn_remote_jobs set result = $1, finished_at_ms = spawn_now_ms() - 1_000 where job_id = $2",
+                &[&json!({"exit_code": 0, "tmpfs_peak_mb": 10_500}), &id],
+            )
+            .unwrap();
+    }
+    let mut fb = gate_job("gate-fb-1");
+    fb.spec = json!({"timeout_s": 600, "inputs": {"repo": "spawn"}});
+    store.remote_job_enqueue(&fb).unwrap();
+    mark_completed_on(&mut client, "gate-fb-1", &roomy);
+    let _ = store
+        .remote_job_fault(
+            "gate-fb-1",
+            1,
+            "cannot_judge",
+            false,
+            FaultNext::FallbackLocal,
+        )
+        .unwrap();
+
+    let rows = store.recent_gate_degradation(3_600_000).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0].repo.as_str(),
+            rows[0].spilled,
+            rows[0].fallback_local
+        ),
+        ("oge", 2, 0)
+    );
+    assert_eq!(
+        (
+            rows[1].repo.as_str(),
+            rows[1].spilled,
+            rows[1].fallback_local
+        ),
+        ("spawn", 0, 1)
+    );
+}
