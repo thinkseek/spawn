@@ -1528,13 +1528,19 @@ fn gate_strikes_defer_to_healthier_peer_and_skip_unplaceable_peer() {
     assert!(grants(&beat_once(&store, &big, &b1, 1, &big_body)).is_empty());
     assert!(grants(&beat_once(&store, &small, &b1, 1, &small_body)).is_empty());
 
-    // Give big-faulty 1 gate strike (still not degraded).
+    // Give big-faulty 1 gate strike (still not degraded) and close out the prior job.
     store
         .remote_job_enqueue(&gate_job("gate-strike-01"))
         .unwrap();
     mark_completed_on(&mut client, "gate-strike-01", &big);
     let _ = store
-        .remote_job_fault("gate-strike-01", 1, "cannot_judge", true, FaultNext::Queued)
+        .remote_job_fault(
+            "gate-strike-01",
+            1,
+            "cannot_judge",
+            true,
+            FaultNext::FallbackLocal,
+        )
         .unwrap();
     assert_eq!(node_counters(&mut client, "big-faulty"), (0, 1, false));
 
