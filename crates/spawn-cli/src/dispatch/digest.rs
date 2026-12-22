@@ -1561,7 +1561,7 @@ impl SyncSourceCtx<'_> {
     fn record_advance(
         &self,
         source_hash: u64,
-        anchor_event: i64,
+        _anchor_event: i64,
         old_sha: &str,
         current_head: &str,
         (cacheable, lines): (&mut bool, &mut Vec<String>),
@@ -1569,7 +1569,7 @@ impl SyncSourceCtx<'_> {
         let diff = summarize_main_move(self.source, old_sha, current_head);
         let range_hash = crate::sources::fnv(&format!("{old_sha}..{current_head}"));
         if let Some(event_id) = self.record_notice(
-            &format!("source_main_advanced:{source_hash:016x}:{anchor_event}:{range_hash:016x}"),
+            &format!("source_main_advanced:{source_hash:016x}:{range_hash:016x}"),
             SOURCE_MAIN_ADVANCED_KIND,
             &format!(
                 "{} refs/heads/main moved externally {}..{} ({})",

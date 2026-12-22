@@ -740,6 +740,12 @@ impl Task {
         )
     }
 
+    pub(crate) fn is_main_green_repair(&self) -> bool {
+        self.agent_id.contains("main_green")
+            || self.brief.trim_start().starts_with("# Make main green")
+            || self.brief.trim_start().starts_with("Make main green")
+    }
+
     fn is_parked(&self) -> bool {
         matches!(
             self.load_sensitive_state(),
@@ -832,7 +838,11 @@ impl Mission {
 
     fn ready_in_fairness_order(&self) -> Vec<&Task> {
         let mut ready: Vec<&Task> = self.ready_tasks().collect();
-        ready.sort_by_key(|t| (t.updated_at_ms, t.id));
+        let red_active = self.red.is_some();
+        ready.sort_by_key(|t| {
+            let priority = u8::from(!(red_active && t.is_main_green_repair()));
+            (priority, t.updated_at_ms, t.id)
+        });
         ready
     }
 

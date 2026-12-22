@@ -1150,6 +1150,16 @@ fn apply_yields(
     Ok(yielded)
 }
 
+fn objective_from_brief(brief: &str) -> Option<u32> {
+    let first = brief.lines().find(|l| !l.trim().is_empty())?.trim();
+    let rest = first
+        .trim_start_matches('#')
+        .trim_start()
+        .strip_prefix("Objective ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
 pub(crate) fn assign_next(
     store: &PostgresStore,
     root: Option<&Path>,
@@ -1194,7 +1204,10 @@ pub(crate) fn assign_next(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("objective landings: {e}"))?;
-    let in_flight: BTreeSet<u32> = flying.iter().filter_map(|t| t.objective).collect();
+    let in_flight: BTreeSet<u32> = flying
+        .iter()
+        .filter_map(|t| t.objective.or_else(|| objective_from_brief(&t.brief)))
+        .collect();
     let mut held: BTreeSet<u32> = overs
         .iter()
         .filter(|(_, o)| holds(o, mission.configured_ms))
