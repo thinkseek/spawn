@@ -1,30 +1,48 @@
 use std::path::Path;
 
+use spawn_node_proto::raw_archive::{open, seal};
+
 use super::{
-    is_raw_sessions_route, parse_s3_credentials, parse_segment_ciphertext_id, raw_sessions_answer,
-    safe_local_storage_path,
+    SegmentView, is_raw_sessions_route, load_keys_from_paths, parse_s3_credentials,
+    parse_segment_route, raw_sessions_answer, safe_local_storage_path,
 };
 
 #[test]
 fn raw_sessions_route_matching_and_segment_ids() {
     assert!(is_raw_sessions_route("/api/raw-sessions"));
-    assert!(is_raw_sessions_route(
-        "/api/raw-sessions/segments/42/ciphertext"
-    ));
     assert_eq!(
-        parse_segment_ciphertext_id("/api/raw-sessions/segments/42/ciphertext"),
-        Some(42)
+        parse_segment_route("/api/raw-sessions/segments/42/ciphertext"),
+        Some((42, SegmentView::Ciphertext))
+    );
+    assert_eq!(
+        parse_segment_route("/api/raw-sessions/segments/42/plaintext"),
+        Some((42, SegmentView::Plaintext))
     );
     assert!(!is_raw_sessions_route(
         "/api/raw-sessions/segments/0/ciphertext"
     ));
     assert!(!is_raw_sessions_route(
-        "/api/raw-sessions/segments/-1/ciphertext"
+        "/api/raw-sessions/segments/-1/plaintext"
     ));
     assert!(!is_raw_sessions_route(
         "/api/raw-sessions/segments/abc/ciphertext"
     ));
     assert!(!is_raw_sessions_route("/api/raw-sessions/other"));
+}
+
+#[test]
+fn load_keys_from_paths_derives_existing_backup_key_and_opens_srw1() {
+    let dir = std::env::temp_dir().join(format!("spawn-raw-key-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let key_file = dir.join("backup.key.k2");
+    std::fs::write(&key_file, "existing-owner-backup-key-material-32bytes!\n").unwrap();
+    let keys = load_keys_from_paths(&[key_file.clone(), key_file.clone()]);
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].public_key().key_id(), "8c8f4e2166af8f3b");
+    let ct = seal(&keys[0].public_key(), b"verbatim-turn\n").unwrap();
+    assert_eq!(open(&keys[0], &ct).unwrap(), b"verbatim-turn\n");
+    let _ = std::fs::remove_file(&key_file);
+    let _ = std::fs::remove_dir(&dir);
 }
 
 #[test]
@@ -73,6 +91,7 @@ fn raw_sessions_answer_handles_unconfigured_db_and_bad_limit() {
         let body: serde_json::Value = serde_json::from_str(&ans.body).unwrap();
         assert_eq!(body["totals"]["sessions"], 0);
         assert_eq!(body["sessions"].as_array().unwrap().len(), 0);
+        assert!(body["server_decrypt_key_ids"].is_array());
 
         let bad = raw_sessions_answer("limit=notanumber");
         assert_eq!(bad.status, 400);

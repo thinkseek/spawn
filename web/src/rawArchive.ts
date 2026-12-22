@@ -46,12 +46,14 @@ export interface RawSessionSegment {
   ciphertext_sha256: string;
   recipient_key_id: string;
   ciphertext_url: string;
+  plaintext_url: string;
 }
 
 export interface RawSessionsIndex {
   totals: RawSessionTotals;
   sessions: RawSessionSummary[];
   ciphertext_available: boolean;
+  server_decrypt_key_ids: string[];
 }
 
 const readBucket = (raw: unknown): RawSessionBucket => {
@@ -99,6 +101,7 @@ function normalizeIndex(raw: unknown): RawSessionsIndex {
       };
     }),
     ciphertext_available: Boolean(r.ciphertext_available),
+    server_decrypt_key_ids: readList(r.server_decrypt_key_ids).map((v) => readText(v)).filter(Boolean),
   };
 }
 
@@ -126,6 +129,7 @@ function normalizeSegments(raw: unknown): { segments: RawSessionSegment[]; ciphe
         plain_sha256: readText(o.plain_sha256), ciphertext_bytes: readNumber(o.ciphertext_bytes),
         ciphertext_sha256: readText(o.ciphertext_sha256), recipient_key_id: readText(o.recipient_key_id),
         ciphertext_url: readText(o.ciphertext_url) || `/api/raw-sessions/segments/${id}/ciphertext`,
+        plaintext_url: readText(o.plaintext_url) || `/api/raw-sessions/segments/${id}/plaintext`,
       };
     }),
     ciphertext_available: Boolean(r.ciphertext_available),

@@ -12,10 +12,11 @@ const MAX_INLINE_PREVIEW_BYTES = 2 * 1024 * 1024;
 export function RawArchiveDecryptPane(p: {
   session: RawSessionSummary;
   archiveKey: ArchiveKey | null;
+  serverDecryptKeyIds: readonly string[];
   expectedKeyIds: readonly string[];
   onUnlocked: (key: ArchiveKey) => void;
 }) {
-  const { session, archiveKey, expectedKeyIds, onUnlocked } = p;
+  const { session, archiveKey, serverDecryptKeyIds, expectedKeyIds, onUnlocked } = p;
   const { locale, t } = useLocale();
   const [keyInput, setKeyInput] = useState("");
   const [rememberKey, setRememberKey] = useState(false);
@@ -23,23 +24,26 @@ export function RawArchiveDecryptPane(p: {
   const [plainBytes, setPlainBytes] = useState<Uint8Array | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [decryptError, setDecryptError] = useState<string | null>(null);
-  const keyMatches = Boolean(archiveKey && archiveKey.keyId === session.recipient_key_id);
+  const useServerDecrypt = serverDecryptKeyIds.includes(session.recipient_key_id);
+  const keyMatches = useServerDecrypt || Boolean(archiveKey && archiveKey.keyId === session.recipient_key_id);
 
   useEffect(() => {
     setPlainBytes(null);
     setDecryptError(null);
-    if (!archiveKey || !keyMatches) { setStatusNote(null); return; }
+    if (!keyMatches) { setStatusNote(null); return; }
     const ac = new AbortController();
     void (async () => {
       try {
-        setStatusNote(t("读取密文分片清单…", "Loading encrypted segment manifest…"));
+        setStatusNote(t("读取归档分片清单…", "Loading archive segment manifest…"));
         const { segments } = await fetchRawSessionSegments(session.node_name, session.session_key, session.generation, ac.signal);
         const parts: { byteOffset: number; plain: Uint8Array; plainSha256: string }[] = [];
         for (let i = 0; i < segments.length; i++) {
           const seg = segments[i]!;
-          setStatusNote(t(`本地解密分片 ${i + 1}/${segments.length}…`, `Decrypting segment ${i + 1}/${segments.length}…`));
-          const ct = await fetchSegmentCiphertext(seg.ciphertext_url, ac.signal);
-          parts.push({ byteOffset: seg.byte_offset, plain: await openSrw1(archiveKey, ct), plainSha256: seg.plain_sha256 });
+          setStatusNote(t(`加载分片 ${i + 1}/${segments.length}…`, `Loading segment ${i + 1}/${segments.length}…`));
+          const plain = useServerDecrypt
+            ? await fetchSegmentCiphertext(seg.plaintext_url, ac.signal)
+            : await openSrw1(archiveKey!, await fetchSegmentCiphertext(seg.ciphertext_url, ac.signal));
+          parts.push({ byteOffset: seg.byte_offset, plain, plainSha256: seg.plain_sha256 });
         }
         const merged = await reassembleDecrypted(parts);
         if (!ac.signal.aborted) { setPlainBytes(merged); setStatusNote(null); }
@@ -48,7 +52,7 @@ export function RawArchiveDecryptPane(p: {
       }
     })();
     return () => ac.abort();
-  }, [session, archiveKey, keyMatches, t]);
+  }, [session, archiveKey, keyMatches, useServerDecrypt, t]);
 
   const handleUnlock = useCallback(async () => {
     setKeyError(null);
