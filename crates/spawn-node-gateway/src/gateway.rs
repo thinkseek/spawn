@@ -522,6 +522,7 @@ impl Gateway {
             Verb::CasBatchGet => self.handle_cas_batch_get(&checked, now, rid),
             Verb::CasBatchPut { query } => self.handle_cas_batch_put(&checked, query, now, rid),
             Verb::Checkpoint { job_id } => self.handle_checkpoint(&checked, job_id, now, rid),
+            Verb::RawSessionSegment => Err(BAD),
             Verb::TerminalBridge => unreachable!(),
         }?;
         Ok(HandleOutcome::Response(response))
@@ -847,6 +848,7 @@ impl Gateway {
                 FEATURE_USAGE_REPORT_VERSION,
             )])),
             gate_toolchain: gate_toolchain_from_answer(answer)?,
+            raw_archive_pubkey: None,
         };
         Ok(ack.to_bytes())
     }

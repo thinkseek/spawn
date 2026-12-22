@@ -17,6 +17,7 @@ pub mod envelope;
 pub mod grant;
 pub mod heartbeat;
 pub mod keys;
+pub mod raw_archive;
 pub mod response;
 pub mod sigv4;
 pub mod terminal_bridge;
@@ -24,7 +25,8 @@ pub mod terminal_bridge;
 pub use spawn_cas::Digest;
 pub use spawn_core::node_proto::{
     Error, Limit, Reaction, Refusal, VERSION, agent, agent_events, artifact_path, cas_batch,
-    cas_sync, check_target, is_job_id, json, recovery, refusal, result, spec, strip_public_prefix,
+    cas_sync, check_target, is_job_id, json, raw_archive as raw_archive_wire, recovery, refusal,
+    result, spec, strip_public_prefix,
 };
 
 pub use envelope::{Checked, Envelope, Method, NodeSigner, Verb, check_request};

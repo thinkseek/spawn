@@ -918,6 +918,9 @@ pub struct Ack {
     /// Optional gate toolchain sync offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_toolchain: Option<GateToolchainOffer>,
+    /// Optional non-secret `SRW1` X25519 recipient public key (`srw1pub_...`) for verbatim raw session archival.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_archive_pubkey: Option<String>,
 }
 
 impl Ack {
@@ -931,6 +934,12 @@ impl Ack {
         }
         if let Some(gate_toolchain) = &ack.gate_toolchain {
             gate_toolchain.validate()?;
+        }
+        if let Some(pubkey) = ack.raw_archive_pubkey.as_deref() {
+            crate::ensure_body(
+                crate::raw_archive::is_valid_pubkey_str(pubkey),
+                "raw_archive_pubkey",
+            )?;
         }
         Ok(ack)
     }
