@@ -346,7 +346,7 @@ printf '#!/bin/sh\n# Check: no file named BAD.\n[ ! -e BAD ]\n' >"$gate/check-no
 printf '# nothing protected\n' >"$gate/protected"
 gm=$("$bin" mission add --text "E2E gated mission" --source "$gated" --gate "$gate" | jq -r .mission)
 ! sup mission configure --id "$gm" --gate "$gate" --accept gate >/dev/null 2>&1 || fail "supervisor set mission gate"
-integrate() { SPAWN_GATE=$root/scripts/rsi/gate.sh "$bin" integrate --once --root "$work/ws" >>"$work/integrate.log" 2>&1; }
+integrate() { SPAWN_GATE=$root/scripts/rsi/gate.sh SPAWN_GATE_MIN_FREE_GB=0 SPAWN_GATE_MIN_FREE_MEMORY_MB=1 "$bin" integrate --once --root "$work/ws" >>"$work/integrate.log" 2>&1; }
 on_main() { git --git-dir="$gated" cat-file -e "main:$1" 2>/dev/null; }
 t5=$(sup task assign --mission "$gm" --kind ephemeral --worker lander --brief "E2E:REPORT E2E:WRITE=FIRST_MARKER.txt" | jq -r .task)
 t6=$(sup task assign --mission "$gm" --kind ephemeral --worker second --brief "E2E:REPORT E2E:WRITE=SECOND_MARKER.txt" | jq -r .task)

@@ -2,6 +2,11 @@
   "id": 1,
   "title": "Add Cairn-verified Spawn task lifecycle & landing state machine (spec/intent/task_lifecycle.ca) as zero-unsafe kernel in spawn-core",
   "feature": "cap-verifiable-chain-kernel",
+  "files": [
+    "crates/spawn-core/src/lib.rs",
+    "crates/spawn-core/src/verified/",
+    "spec/intent/"
+  ],
   "after": [],
   "adt_contract": {
     "summary": "Specify Spawn's task & landing state machine (`Assigned -> Reported -> Gated -> Landing -> Landed | Revise | Cancelled`) in `spec/intent/task_lifecycle.ca`, compile & verify with `cairnc build --emit-rust` into zero-unsafe `crates/spawn-core/src/verified/task_lifecycle.rs`, seal `spec/intent/cairn.proof.json`, and wire live validation into `spawn-core` with exhaustive parity tests.",
