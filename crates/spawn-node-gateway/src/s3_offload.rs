@@ -506,6 +506,47 @@ impl S3Offload {
         Ok(true)
     }
 
+    /// Uploads an immutable content-addressed object at exact `object_key` (bucket-relative)
+    /// via `HEAD` + `PUT`, never overwriting an already-present object.
+    /// Returns `Ok(true)` if newly uploaded, `Ok(false)` if already present.
+    pub fn put_raw_object(
+        &self,
+        object_key: &str,
+        local_path: &Path,
+        payload_sha256_hex: &str,
+    ) -> Result<bool, String> {
+        let raw_path = format!("/{}/{}", self.config.bucket, object_key);
+        let url = format!("{}{}", self.config.endpoint, uri_encode(&raw_path, false));
+        let head_headers = self.signer().sign_headers(
+            "HEAD",
+            &raw_path,
+            &[],
+            &[],
+            EMPTY_SHA256,
+            current_unix_secs(),
+        );
+        let head_status = self.run_curl(&url, None, &head_headers)?;
+        if matches!(head_status, 200 | 204) {
+            return Ok(false);
+        }
+        if !matches!(head_status, 403 | 404) {
+            return Err(format!("S3 HEAD {object_key} returned HTTP {head_status}"));
+        }
+        let put_headers = self.signer().sign_headers(
+            "PUT",
+            &raw_path,
+            &[],
+            &[],
+            payload_sha256_hex,
+            current_unix_secs(),
+        );
+        let put_status = self.run_curl(&url, Some(local_path), &put_headers)?;
+        if !matches!(put_status, 200 | 201 | 204) {
+            return Err(format!("S3 PUT {object_key} returned HTTP {put_status}"));
+        }
+        Ok(true)
+    }
+
     fn record_mirrored(&self, digest: &Digest) {
         crate::lock(&self.mirrored).insert(digest);
     }

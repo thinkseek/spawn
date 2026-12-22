@@ -79,6 +79,8 @@ fn build_gateway(
             cas_dir: config.cas_dir.clone(),
             staging_limits: StagingLimits::default(),
             s3_offload,
+            raw_archive_pubkey: config.raw_archive_pubkey.clone(),
+            raw_sessions_dir: config.raw_sessions_dir.clone(),
             clock: system_clock(),
             connector: Arc::new(move || {
                 PostgresStore::connect_with_options(

@@ -63,6 +63,11 @@ pub const ENV_NOTIFY_SOCKET: &str = "NOTIFY_SOCKET";
 pub const ENV_ADMIN_LISTEN: &str = "SPAWN_NODE_GATEWAY_ADMIN_LISTEN";
 /// Loopback admin bridge bearer token file variable.
 pub const ENV_ADMIN_TOKEN_FILE: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE";
+/// Optional non-secret `SRW1` X25519 recipient public key (`srw1pub_...`) advertised in
+/// heartbeat acks and enforced on `POST /node/v1/raw-sessions/segments`.
+pub const ENV_RAW_ARCHIVE_PUBKEY: &str = "SPAWN_NODE_RAW_ARCHIVE_PUBKEY";
+/// Optional local immutable directory for `SRW1` raw session segments when S3 is unset.
+pub const ENV_RAW_SESSIONS_DIR: &str = "SPAWN_NODE_RAW_SESSIONS_DIR";
 /// Upper bound on per-window rate allowances.
 pub const MAX_PER_WINDOW: u32 = 100_000;
 /// Default listen socket address.
@@ -116,6 +121,10 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Optional S3/R2/COS offload configuration.
     pub s3_offload: Option<S3OffloadConfig>,
+    /// Optional non-secret `SRW1` X25519 recipient public key (`srw1pub_...`).
+    pub raw_archive_pubkey: Option<String>,
+    /// Optional local immutable directory for `SRW1` raw session segments.
+    pub raw_sessions_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Config {
@@ -137,6 +146,8 @@ impl std::fmt::Debug for Config {
             .field("notify_socket", &self.notify_socket)
             .field("admin", &self.admin)
             .field("s3_offload", &self.s3_offload)
+            .field("raw_archive_pubkey", &self.raw_archive_pubkey)
+            .field("raw_sessions_dir", &self.raw_sessions_dir)
             .finish()
     }
 }
@@ -210,6 +221,15 @@ impl Config {
         );
         let admin = admin_config(env)?;
         let s3_offload = S3OffloadConfig::from_env(env)?;
+        let raw_archive_pubkey = non_empty(ENV_RAW_ARCHIVE_PUBKEY)
+            .map(|v| {
+                let t = v.trim().to_string();
+                spawn_node_proto::raw_archive::ArchivePublicKey::parse(&t)
+                    .map_err(|e| format!("{ENV_RAW_ARCHIVE_PUBKEY}: {e}"))?;
+                Ok::<String, String>(t)
+            })
+            .transpose()?;
+        let raw_sessions_dir = non_empty(ENV_RAW_SESSIONS_DIR).map(PathBuf::from);
         let artifacts = PathBuf::from(required(ENV_ARTIFACTS)?);
         if admin.is_some() && !crate::admin::plain_dir(&artifacts) {
             return Err(format!(
@@ -233,6 +253,8 @@ impl Config {
             notify_socket: non_empty(ENV_NOTIFY_SOCKET),
             admin,
             s3_offload,
+            raw_archive_pubkey,
+            raw_sessions_dir,
         })
     }
 
@@ -258,6 +280,14 @@ impl Config {
                 ENV_ADMIN_TOKEN_FILE,
                 self.admin.as_ref().map(|a| &a.token_file)
                     != next.admin.as_ref().map(|a| &a.token_file),
+            ),
+            (
+                ENV_RAW_ARCHIVE_PUBKEY,
+                self.raw_archive_pubkey != next.raw_archive_pubkey,
+            ),
+            (
+                ENV_RAW_SESSIONS_DIR,
+                self.raw_sessions_dir != next.raw_sessions_dir,
             ),
         ]
         .into_iter()
