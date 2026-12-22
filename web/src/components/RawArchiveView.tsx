@@ -1,19 +1,22 @@
-import { Lock, RefreshCw, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Lock, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { relativeTime } from "../format";
 import {
   fetchRawSessionsIndex,
   formatBytes,
+  loadRememberedArchiveKey,
+  saveRememberedArchiveKey,
   type RawSessionSummary,
   type RawSessionsIndex,
 } from "../rawArchive";
+import { parseArchiveKey, type ArchiveKey } from "../srw1";
+import { RawArchiveDecryptPane } from "./RawArchiveDecryptPane";
 import {
   Button,
   EmptyState,
   FIELD_INPUT,
   FOCUS_RING,
-  Field,
   FilterChips,
   NoticeBanner,
   ToneChip,
@@ -33,6 +36,18 @@ export function RawArchiveView() {
   const [index, setIndex] = useState<RawSessionsIndex | null>(null);
   const [indexError, setIndexError] = useState<string | null>(null);
   const [selected, setSelected] = useState<RawSessionSummary | null>(null);
+  const [archiveKey, setArchiveKey] = useState<ArchiveKey | null>(null);
+
+  useEffect(() => {
+    const saved = loadRememberedArchiveKey();
+    if (!saved) return;
+    void parseArchiveKey(saved).then(setArchiveKey).catch(() => saveRememberedArchiveKey(null));
+  }, []);
+
+  const handleLock = useCallback(() => {
+    setArchiveKey(null);
+    saveRememberedArchiveKey(null);
+  }, []);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -86,10 +101,23 @@ export function RawArchiveView() {
           />
         </div>
         <div className="ml-auto flex items-center gap-1.5">
-          <ToneChip tone="warn">
-            <Lock size={12} />
-            <span>{t("SRW1 端到端加密", "SRW1 E2EE")}</span>
-          </ToneChip>
+          {archiveKey ? (
+            <>
+              <ToneChip tone="ok">
+                <ShieldCheck size={12} />
+                <span>{t(`已本地解锁 (${archiveKey.keyId.slice(0, 8)})`, `Unlocked (${archiveKey.keyId.slice(0, 8)})`)}</span>
+              </ToneChip>
+              <Button onClick={handleLock} title={t("清除浏览器本地密钥", "Lock & clear local key")}>
+                <Lock size={13} />
+                <span>{t("锁定", "Lock")}</span>
+              </Button>
+            </>
+          ) : (
+            <ToneChip tone="warn">
+              <Lock size={12} />
+              <span>{t("SRW1 端到端加密", "SRW1 E2EE")}</span>
+            </ToneChip>
+          )}
           <Button onClick={() => setReloadTick((n) => n + 1)} title={t("刷新归档索引", "Refresh archive index")}>
             <RefreshCw size={13} />
           </Button>
@@ -144,23 +172,18 @@ export function RawArchiveView() {
           )}
         </aside>
 
-        <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-5">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {!selected ? (
-            <div className="grid flex-1 place-items-center">
-              <EmptyState title={t("选择左侧会话查看归档详情", "Select a session to inspect archive metadata")} />
+            <div className="grid flex-1 place-items-center p-6">
+              <EmptyState title={t("选择左侧会话以本地解密查看", "Select a session to decrypt locally")} />
             </div>
           ) : (
-            <div className="max-w-2xl space-y-3 rounded-card border border-surface-border bg-surface p-4 shadow-surface">
-              <div className="font-mono text-caption font-semibold text-foreground break-all">{selected.logical_path}</div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Field label={t("节点", "Node")} value={selected.node_name} mono />
-                <Field label={t("来源 / 引擎", "Source / Engine")} value={`${selected.source_kind} · ${selected.engine}`} mono />
-                <Field label={t("大小 / 分片", "Size / Segments")} value={`${formatBytes(selected.plain_bytes)} · ${selected.segment_count}`} mono />
-                <Field label={t("接收密钥指纹", "Recipient Key ID")} value={selected.recipient_key_id} mono />
-                <Field label={t("最近采集", "Last Captured")} value={relativeTime(selected.last_captured_at_ms, locale)} />
-                {selected.job_id && <Field label={t("关联任务", "Job ID")} value={selected.job_id} mono />}
-              </div>
-            </div>
+            <RawArchiveDecryptPane
+              session={selected}
+              archiveKey={archiveKey}
+              expectedKeyIds={totals?.recipient_key_ids ?? []}
+              onUnlocked={setArchiveKey}
+            />
           )}
         </section>
       </div>
