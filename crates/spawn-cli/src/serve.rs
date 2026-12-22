@@ -29,6 +29,7 @@ mod ipc;
 mod labels;
 mod prov;
 mod pwa;
+mod raw_sessions;
 mod reload;
 mod side_chat;
 mod small_model;
@@ -2672,6 +2673,9 @@ fn handle_api_request(
     }
     if is_storage_read_route(path) {
         return finish(guarded, |r| respond_storage_read(r, path, query, shared));
+    }
+    if raw_sessions::is_raw_sessions_route(path) {
+        return finish(guarded, |r| raw_sessions::respond(r, path, query, shared));
     }
     if let Some(agent_route) = parse_agent_route(path) {
         return finish(guarded, |r| {

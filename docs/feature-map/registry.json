@@ -3677,6 +3677,8 @@
         "crates/spawn-cli/src/serve/prov.rs",
         "crates/spawn-cli/src/serve/digest.rs",
         "crates/spawn-cli/src/serve/pwa.rs",
+        "crates/spawn-cli/src/serve/raw_sessions.rs",
+        "crates/spawn-cli/src/serve/raw_sessions_tests.rs",
         "crates/spawn-cli/src/serve/stall.rs"
       ],
       "relations": [
