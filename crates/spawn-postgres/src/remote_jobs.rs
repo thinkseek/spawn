@@ -1936,6 +1936,10 @@ impl PostgresStore {
         pub fn node_gw_checkpoint(&self, node_id: &str, boot_id: &str, job_id: &str, lease_epoch: i64, checkpoint: &Value) -> Value {
             "select spawn_node_gw_checkpoint($1, $2, $3, $4, $5)", &node_id, &boot_id, &job_id, &lease_epoch, checkpoint
         }
+        /// `POST /node/v1/raw-sessions/segments` (`spawn_node_gw_raw_session_segment`).
+        pub fn node_gw_raw_session_segment(&self, node_id: &str, boot_id: &str, meta: &Value) -> Value {
+            "select spawn_node_gw_raw_session_segment($1, $2, $3)", &node_id, &boot_id, meta
+        }
     }
 
     pg_methods! {

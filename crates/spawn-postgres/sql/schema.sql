@@ -7498,6 +7498,45 @@ create table if not exists spawn_session_turn_items (
     unique(session_id,turn_id,seq));
 create index if not exists spawn_turn_page on spawn_session_turn_items(session_id,id);
 
+-- Immutable index of source-encrypted (SRW1) verbatim raw session segments.
+-- Stores routing metadata and ciphertext digests ONLY (zero plaintext, never GC-deleted).
+create table if not exists spawn_raw_session_segments (
+    id bigint generated always as identity primary key,
+    node_id text not null,
+    node_name text not null,
+    cell_id text not null,
+    source_kind text not null,
+    engine text not null,
+    artifact_kind text not null,
+    session_key text not null,
+    logical_path text not null,
+    job_id text,
+    lease_epoch bigint,
+    spawn_session_id text,
+    native_session_id text,
+    generation bigint not null check (generation >= 0),
+    byte_offset bigint not null check (byte_offset >= 0),
+    plain_bytes bigint not null check (plain_bytes > 0),
+    plain_sha256 text not null check (plain_sha256 ~ '^[0-9a-f]{64}$'),
+    ciphertext_bytes bigint not null check (ciphertext_bytes >= 52),
+    ciphertext_sha256 text not null check (ciphertext_sha256 ~ '^[0-9a-f]{64}$'),
+    recipient_key_id text not null check (recipient_key_id ~ '^[0-9a-f]{16}$'),
+    storage_backend text not null check (storage_backend in ('s3', 'local')),
+    storage_key text not null,
+    captured_at_ms bigint not null check (captured_at_ms > 0),
+    ingested_at_ms bigint not null check (ingested_at_ms > 0),
+    unique(node_id, session_key, generation, byte_offset, plain_sha256)
+);
+create index if not exists spawn_raw_segments_node_time
+    on spawn_raw_session_segments(node_name, source_kind, captured_at_ms desc);
+create index if not exists spawn_raw_segments_session_order
+    on spawn_raw_session_segments(session_key, generation, byte_offset);
+create index if not exists spawn_raw_segments_job
+    on spawn_raw_session_segments(job_id) where job_id is not null;
+create index if not exists spawn_raw_segments_spawn_session
+    on spawn_raw_session_segments(spawn_session_id) where spawn_session_id is not null;
+revoke all on spawn_raw_session_segments from public;
+
 -- A delegation is also the direct parent/child read grant and a one-shot subscription.
 create table if not exists spawn_notification_mailbox (
     -- A refold replaces the task projection within one transaction.
@@ -9358,6 +9397,120 @@ begin
         'ref_seq', v_ref_seq, 'ref_project', v_project, 'ref_name', 'remote-ckpt/' || p_job_id, 'old_snapshot', v_old_snapshot,
         -- R6 P1-3: the canonical spawn_snapshots id the ref row and log actually name.
         'ref_snapshot', v_ref_snapshot, 'git_oid', v_git_oid);
+end $$;
+
+-- 8 of 8. POST /node/v1/raw-sessions/segments (immutable SRW1 ciphertext metadata index).
+create or replace function spawn_node_gw_raw_session_segment(
+    p_node_id text, p_boot_id text, p_meta jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_pub text;
+    v_auth record;
+    v_cell_id text;
+    v_source_kind text;
+    v_engine text;
+    v_artifact_kind text;
+    v_session_key text;
+    v_logical_path text;
+    v_job_id text;
+    v_lease_epoch bigint;
+    v_spawn_session_id text;
+    v_native_session_id text;
+    v_generation bigint;
+    v_byte_offset bigint;
+    v_plain_bytes bigint;
+    v_plain_sha256 text;
+    v_ciphertext_bytes bigint;
+    v_ciphertext_sha256 text;
+    v_recipient_key_id text;
+    v_storage_backend text;
+    v_storage_key text;
+    v_captured_at_ms bigint;
+    v_id bigint;
+    v_dedup boolean := false;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_auth from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_n := v_auth.out_node; v_pub := v_auth.out_pub;
+    if p_meta is null or jsonb_typeof(p_meta) is distinct from 'object' then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
+    end if;
+    v_cell_id := p_meta ->> 'cell_id';
+    v_source_kind := p_meta ->> 'source_kind';
+    v_engine := p_meta ->> 'engine';
+    v_artifact_kind := p_meta ->> 'artifact_kind';
+    v_session_key := p_meta ->> 'session_key';
+    v_logical_path := p_meta ->> 'logical_path';
+    v_job_id := nullif(btrim(p_meta ->> 'job_id'), '');
+    v_spawn_session_id := nullif(btrim(p_meta ->> 'spawn_session_id'), '');
+    v_native_session_id := nullif(btrim(p_meta ->> 'native_session_id'), '');
+    v_plain_sha256 := p_meta ->> 'plain_sha256';
+    v_ciphertext_sha256 := p_meta ->> 'ciphertext_sha256';
+    v_recipient_key_id := p_meta ->> 'recipient_key_id';
+    v_storage_backend := p_meta ->> 'storage_backend';
+    v_storage_key := p_meta ->> 'storage_key';
+    if coalesce(v_cell_id, '') = '' or octet_length(v_cell_id) > 64
+       or v_source_kind not in ('spawn_remote_job', 'spawn_bridge', 'guardian', 't3_code', 'claude_cli', 'codex_cli', 'agy_cli', 'gemini_cli', 'pa_wal', 'pa_phone', 'other')
+       or coalesce(v_engine, '') = '' or octet_length(v_engine) > 32
+       or v_artifact_kind not in ('native_transcript', 'wire_log', 'prompt_brief', 'pa_wal', 'pa_phone_trace', 'session_sidecar')
+       or coalesce(v_session_key, '') = '' or octet_length(v_session_key) > 256
+       or coalesce(v_logical_path, '') = '' or octet_length(v_logical_path) > 512
+       or coalesce(v_plain_sha256, '') !~ '^[0-9a-f]{64}$'
+       or coalesce(v_ciphertext_sha256, '') !~ '^[0-9a-f]{64}$'
+       or coalesce(v_recipient_key_id, '') !~ '^[0-9a-f]{16}$'
+       or v_storage_backend not in ('s3', 'local')
+       or coalesce(v_storage_key, '') = '' or octet_length(v_storage_key) > 512
+       or coalesce(p_meta ->> 'generation', '') !~ '^[0-9]{1,16}$'
+       or coalesce(p_meta ->> 'byte_offset', '') !~ '^[0-9]{1,16}$'
+       or coalesce(p_meta ->> 'plain_bytes', '') !~ '^[0-9]{1,16}$'
+       or coalesce(p_meta ->> 'ciphertext_bytes', '') !~ '^[0-9]{1,16}$'
+       or coalesce(p_meta ->> 'captured_at_ms', '') !~ '^[0-9]{1,16}$' then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
+    end if;
+    if p_meta ? 'lease_epoch' and (p_meta -> 'lease_epoch') <> 'null'::jsonb then
+        if coalesce(p_meta ->> 'lease_epoch', '') !~ '^[0-9]{1,16}$' then
+            return spawn_node_gw_err('bad_request', v_now, v_pub);
+        end if;
+        v_lease_epoch := (p_meta ->> 'lease_epoch')::bigint;
+    end if;
+    v_generation := (p_meta ->> 'generation')::bigint;
+    v_byte_offset := (p_meta ->> 'byte_offset')::bigint;
+    v_plain_bytes := (p_meta ->> 'plain_bytes')::bigint;
+    v_ciphertext_bytes := (p_meta ->> 'ciphertext_bytes')::bigint;
+    v_captured_at_ms := (p_meta ->> 'captured_at_ms')::bigint;
+    if v_plain_bytes <= 0 or v_ciphertext_bytes < 52 or v_captured_at_ms <= 0 then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
+    end if;
+    insert into spawn_raw_session_segments (
+        node_id, node_name, cell_id, source_kind, engine, artifact_kind, session_key, logical_path,
+        job_id, lease_epoch, spawn_session_id, native_session_id, generation, byte_offset,
+        plain_bytes, plain_sha256, ciphertext_bytes, ciphertext_sha256, recipient_key_id,
+        storage_backend, storage_key, captured_at_ms, ingested_at_ms
+    ) values (
+        p_node_id, v_n.name, v_cell_id, v_source_kind, v_engine, v_artifact_kind, v_session_key, v_logical_path,
+        v_job_id, v_lease_epoch, v_spawn_session_id, v_native_session_id, v_generation, v_byte_offset,
+        v_plain_bytes, v_plain_sha256, v_ciphertext_bytes, v_ciphertext_sha256, v_recipient_key_id,
+        v_storage_backend, v_storage_key, v_captured_at_ms, v_now
+    )
+    on conflict (node_id, session_key, generation, byte_offset, plain_sha256) do nothing
+    returning id into v_id;
+    if v_id is null then
+        v_dedup := true;
+        select s.id, s.storage_backend, s.storage_key
+          into v_id, v_storage_backend, v_storage_key
+          from spawn_raw_session_segments s
+         where s.node_id = p_node_id and s.session_key = v_session_key
+           and s.generation = v_generation and s.byte_offset = v_byte_offset
+           and s.plain_sha256 = v_plain_sha256;
+    end if;
+    return jsonb_build_object(
+        'ok', true, 'pubkey', v_pub, 'server_time_ms', v_now, 'node_name', v_n.name,
+        'segment_id', v_id, 'dedup', v_dedup,
+        'storage_backend', v_storage_backend, 'storage_key', v_storage_key
+    );
 end $$;
 
 -- Owner side (never granted to the gateway).
@@ -13433,6 +13586,7 @@ begin
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
         'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
+        'spawn_node_gw_raw_session_segment(text, text, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)', 'spawn_node_set_release(text, text, jsonb)',
         'spawn_node_clear_release()', 'spawn_node_set_gate_toolchain(text, jsonb)', 'spawn_node_clear_gate_toolchain()',
         'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)', 'spawn_node_sweep()',
@@ -13548,7 +13702,8 @@ begin
         'spawn_node_gw_result(text, text, bigint, jsonb)', 'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
-        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
+        'spawn_node_gw_raw_session_segment(text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_fn, v_gw);
     end loop;
 
@@ -13557,7 +13712,7 @@ begin
         spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
     execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, '
                    'spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain, '
-                   'spawn_snapshots, spawn_refs, spawn_ref_log from %I', v_gw);
+                   'spawn_raw_session_segments, spawn_snapshots, spawn_refs, spawn_ref_log from %I', v_gw);
     execute format('grant select on all tables in schema %I to %I', current_schema(), v_reader);
     foreach v_base in array v_logins loop
         execute format('revoke all on table spawn_remote_return_locks, spawn_device_tokens, '
