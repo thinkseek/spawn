@@ -5,10 +5,8 @@ import type { Execution, Observation, RsiSummary, SessionDetail } from "../api";
 import { executionFields, executionLine } from "../executionFacts";
 import { relativeTime } from "../format";
 import { stateLabelUpper, type FleetState } from "../fleet";
-import { taskLabelText } from "../home";
 import { localizeHaltReason } from "../ordering";
-import { verdictLabel } from "./rsi/Phase";
-import { Card, CardHeader, INSET_BOX, ProgressBar, cx, useLocale } from "./ui";
+import { Card, CardHeader, INSET_BOX, ProgressBar, cx, taskStateLabel, useLocale, verdictLabel } from "./ui";
 
 interface DetailsRailProps {
   rsi: RsiSummary | null;
@@ -195,7 +193,7 @@ export function RailContent(p: Omit<DetailsRailProps, "className"> & { withExecu
               label={t("当前任务", "Task")}
               value={
                 residentRsi.open_task
-                  ? `#${residentRsi.open_task.id} · ${taskLabelText(residentRsi.open_task.state, locale)}`
+                  ? `#${residentRsi.open_task.id} · ${taskStateLabel(residentRsi.open_task.state, locale)}`
                   : "—"
               }
             />

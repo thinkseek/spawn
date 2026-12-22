@@ -18,7 +18,6 @@ import { localizeHaltReason, missionClass, missionName, taskTitle } from "../../
 import type { PollResult } from "../../storePoll";
 import { AutomationsView, warmAutomations } from "../automations/AutomationsView";
 import { MissionQuickActions, MissionRetryButtons } from "../missions/MissionActions";
-import { verdictLabel } from "../rsi/Phase";
 import {
   BTN_PRIMARY,
   BTN_SUBTLE,
@@ -35,6 +34,7 @@ import {
   cx,
   tr,
   useLocale,
+  verdictLabel,
   type Locale,
 } from "../ui";
 

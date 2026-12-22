@@ -51,7 +51,6 @@ import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { Badge } from "../aui/kit";
 import { CopyCommand, MissionDecisions } from "../missions/MissionActions";
 import { PrincipalBadge } from "../fleet/bits";
-import { verdictLabel } from "../rsi/Phase";
 import { useTaskTexts } from "../missions/TaskTexts";
 import { TriageFolds, TriageChip, UndoToast, useAttentionTriage } from "../home/AttentionTriage";
 import { ContextDetails, InboxKeyHint, useInboxNav } from "../home/TriagePanel";
@@ -66,6 +65,7 @@ import {
   sinceText,
   useLocale,
   useNow,
+  verdictLabel,
   type Locale,
 } from "../ui";
 

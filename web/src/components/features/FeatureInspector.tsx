@@ -18,8 +18,6 @@ import type { ReactNode } from "react";
 
 import { categoryLabel, formatMetricPair, formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
 import { clockTime, relativeTime } from "../../format";
-import { taskLabelText } from "../../home";
-import { verdictLabel } from "../rsi/Phase";
 import {
   FEATURE_TRUTH_KINDS,
   TRUTH_INFO,
@@ -80,8 +78,10 @@ import {
   StartTruncatedPath,
   ToneChip,
   cx,
+  taskStateLabel,
   tr,
   useLocale,
+  verdictLabel,
 } from "../ui";
 import { TruthBadge } from "./ActiveSpineView";
 
@@ -1033,7 +1033,7 @@ function reviewText(task: FeatureTask, locale: FeatureLocale): string {
   }
   return gate
     ? `${verdictLabel(gate.verdict, locale)}${gate.reason ? `: ${gate.reason}` : ""}`
-    : taskLabelText(task.state, locale);
+    : taskStateLabel(task.state, locale);
 }
 
 const deployTitle = (d: FeatureDeploy | null): string | undefined =>

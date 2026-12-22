@@ -34,6 +34,43 @@ import { Skeleton } from "./ui/skeleton";
 
 export { sinceText, tr, trKey, type Locale };
 
+const VERDICT_LABELS: Record<string, [string, string]> = {
+  accepted: ["通过", "accepted"],
+  rejected: ["拒绝", "rejected"],
+  aborted: ["中止", "aborted"],
+  conflict: ["冲突", "conflict"],
+  incompatible: ["基线冲突", "incompatible"],
+  stale: ["已过期", "stale"],
+  no_room: ["无并发槽位", "no_room"],
+  host_fault: ["主机故障", "host_fault"],
+};
+
+export const verdictLabel = (verdict: string, locale: Locale): string => {
+  const pair = VERDICT_LABELS[verdict];
+  return pair ? tr(locale, pair[0], pair[1]) : verdict;
+};
+
+const TASK_STATE_LABELS: Record<string, [string, string]> = {
+  assigned: ["已分配", "assigned"],
+  delivered: ["执行中", "delivered"],
+  in_progress: ["进行中", "in progress"],
+  revise: ["待修订", "revise"],
+  stuck: ["停滞", "stuck"],
+  idle: ["空闲", "idle"],
+  gating: ["门禁中", "gating"],
+  reported: ["已提交", "reported"],
+  accepted: ["已验收", "accepted"],
+  landing: ["落地中", "landing"],
+  landed: ["已落地", "landed"],
+  cancelled: ["已取消", "cancelled"],
+  aborted: ["已中止", "aborted"],
+};
+
+export const taskStateLabel = (state: string, locale: Locale): string => {
+  const pair = TASK_STATE_LABELS[state];
+  return pair ? tr(locale, pair[0], pair[1]) : state;
+};
+
 export function useLocale(): {
   locale: Locale;
   setLocale: (next: Locale) => void;

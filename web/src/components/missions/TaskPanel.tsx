@@ -41,12 +41,11 @@ import {
 import { taskRemoteLine } from "../../taskRemote";
 import { VerdictBadge } from "../rsi/Phase";
 import { DetailFact, SideDetailAside } from "../timeaxis/TimeAxis";
-import { BTN_PRIMARY, BTN_SUBTLE, CAPS_LABEL, FOCUS_RING, FoldSection, cx, useLocale } from "../ui";
+import { BTN_PRIMARY, BTN_SUBTLE, CAPS_LABEL, FOCUS_RING, FoldSection, cx, useLocale, verdictLabel } from "../ui";
 import { CopyCommand } from "./MissionActions";
 import { DeliverableShowcase, useDeliverableMedia } from "./DeliverableShowcase";
 import { TaskCheckpoints } from "./TaskCheckpoints";
 import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
-import { verdictLabel } from "../rsi/Phase";
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, TaskGradingDetails } from "./parts";
 

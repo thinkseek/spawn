@@ -1,4 +1,4 @@
-import { cx, trKey, useLocale, type Locale } from "../ui";
+import { cx, useLocale, verdictLabel } from "../ui";
 
 /** Badge colours of a gate verdict: tinted fill, text and inset ring, and
  * its dot. */
@@ -28,20 +28,6 @@ const VERDICT: Record<string, VerdictStyle> = {
   // verdict, not the work's. Not counted; judged again after a backoff.
   host_fault: INFO,
 };
-
-const VERDICT_LABELS: Record<string, [string, string]> = {
-  accepted: ["通过", "accepted"],
-  rejected: ["拒绝", "rejected"],
-  aborted: ["中止", "aborted"],
-  conflict: ["冲突", "conflict"],
-  incompatible: ["基线冲突", "incompatible"],
-  stale: ["已过期", "stale"],
-  no_room: ["无并发槽位", "no_room"],
-  host_fault: ["主机故障", "host_fault"],
-};
-
-export const verdictLabel = (verdict: string, locale: Locale): string =>
-  trKey(locale, VERDICT_LABELS, verdict);
 
 export function VerdictBadge({ verdict }: { verdict: string }) {
   const { locale } = useLocale();
