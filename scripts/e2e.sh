@@ -375,11 +375,15 @@ pass "work the gate rejects goes back to its worker with the gate's output"
 outside=$work/outside; git clone -q "$gated" "$outside"
 git_commit_file "$outside" OUTSIDE.txt x outside; git -C "$outside" push -q origin HEAD:main
 integrate
-board | jq -e --argjson id "$gm" '.missions[] | select(.id == $id) | .halted | test("last landing")' >/dev/null || fail "outside push did not halt mission"
+board | jq -e --argjson id "$gm" '.missions[] | select(.id == $id) | .halted == null' >/dev/null || fail "fast-forward outside push unexpectedly halted mission"
+git -C "$outside" reset -q --hard HEAD~1
+git_commit_file "$outside" REWRITTEN.txt x rewrite; git -C "$outside" push --force -q origin HEAD:main
+integrate
+board | jq -e --argjson id "$gm" '.missions[] | select(.id == $id) | .halted | test("last landing")' >/dev/null || fail "non-fast-forward outside push did not halt mission"
 ! sup mission resume --id "$gm" >/dev/null 2>&1 || fail "supervisor resumed halted mission"
 "$bin" mission resume --id "$gm" >/dev/null
 board | jq -e --argjson id "$gm" '.missions[] | select(.id == $id) | .halted == null' >/dev/null || fail "resume did not clear halt"
-pass "a push outside the gate halts the mission until a human resumes it"
+pass "a fast-forward outside push auto-syncs; a non-fast-forward rewrite halts the mission until a human resumes it"
 
 # --- RSI as a mission ---
 improved=$work/improved.git rsi_gate=$work/rsi-gate rsi_backlog=$work/rsi-backlog
