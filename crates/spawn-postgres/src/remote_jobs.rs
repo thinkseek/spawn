@@ -2278,6 +2278,9 @@ impl PostgresStore {
                   or (j.job_id is null and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote')) \
                 and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
                 and not exists (select 1 from mission_tasks sib where sib.session_id = k.session_id and sib.id <> k.id and sib.state = 'delivered') \
+                and not (coalesce(k.review_note, '') like '%ends as blocked (%' \
+                  and coalesce(k.report_contract, '') <> '' \
+                  and k.report_contract = (select c.digest from coord_contracts c where c.task = k.id order by c.revision desc limit 1)) \
               order by k.updated_at_ms asc, k.id asc",
             &[],
             |row| RemoteAgentRevision {
