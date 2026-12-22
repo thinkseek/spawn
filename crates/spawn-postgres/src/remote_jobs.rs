@@ -2620,7 +2620,7 @@ impl PostgresStore {
                from spawn_remote_jobs \
               where kind in ('gate', 'gate_shadow') \
                 and state in ('completed', 'fallback_local', 'dead_letter', 'cancelled') \
-                and finished_at_ms is not null and finished_at_ms >= spawn_now_ms() - $1 \
+                and coalesce(finished_at_ms, enqueued_at_ms) >= spawn_now_ms() - $1 \
                 and spec -> 'inputs' ->> 'repo' is not null \
               group by 1 \
              having count(*) filter (where cost ? 'scratch_mb') > 0 \
