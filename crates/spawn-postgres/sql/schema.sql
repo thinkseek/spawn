@@ -6911,11 +6911,15 @@ create index if not exists spawn_events_control_record on spawn_events ((kind ->
 create index if not exists spawn_events_control_record_id_type
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), (kind -> 'detail' -> 'record' ->> 'type'), session_seq desc)
     where session_id = 'session_control' and event_name = 'control.recorded';
-create index if not exists spawn_events_control_task_gated_non_accepted
+drop index if exists spawn_events_control_task_gated_non_accepted;
+create index if not exists spawn_events_control_task_gated_id_verdict
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), (kind -> 'detail' -> 'record' ->> 'verdict'), session_seq desc)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and (kind -> 'detail' -> 'record' ->> 'type') = 'task.gated';
+create index if not exists spawn_events_control_task_gated_verdict
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'verdict'), recorded_at_ms, session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded'
-      and (kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
-      and (kind -> 'detail' -> 'record' ->> 'verdict') is distinct from 'accepted';
+      and (kind -> 'detail' -> 'record' ->> 'type') = 'task.gated';
 create index if not exists spawn_events_control_source_away
     on spawn_events (session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded'

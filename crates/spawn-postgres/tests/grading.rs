@@ -423,6 +423,7 @@ fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
     );
     assert_cost_task_conflict_partial_index(client, m);
     assert_grading_frictions_stage_ms_and_evidence(store, client, m, task);
+    assert_task_gated_partial_indexes(store, client, task);
 }
 
 fn assert_grading_frictions_stage_ms_and_evidence(
@@ -564,5 +565,123 @@ fn assert_cost_task_conflict_partial_index(client: &mut Client, m: i64) {
         tx.query_one("select spawn_cost_task_conflict(102)", &[])
             .unwrap()
             .get::<_, bool>(0)
+    );
+}
+
+fn assert_explain_uses_index(
+    tx: &mut postgres::Transaction<'_>,
+    sql: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+    index_name: &str,
+) {
+    let plan: Value = tx.query_one(sql, params).unwrap().get(0);
+    assert!(plan.to_string().contains(index_name), "{plan}");
+}
+
+fn assert_task_gated_partial_indexes(store: &PostgresStore, client: &mut Client, task: i64) {
+    assert_eq!(
+        count(
+            client,
+            "select count(*) from pg_indexes where schemaname = current_schema() \
+              and indexname = 'spawn_events_control_task_gated_non_accepted'"
+        ),
+        0,
+        "dead 0-scan non_accepted index must be dropped"
+    );
+    for idx in [
+        "spawn_events_control_task_gated_verdict",
+        "spawn_events_control_task_gated_id_verdict",
+    ] {
+        let q = format!(
+            "select count(*) from pg_indexes where schemaname = current_schema() and indexname = '{idx}'"
+        );
+        assert_eq!(count(client, &q), 1, "missing partial index {idx}");
+    }
+    for verdict in ["accepted", "stale", "rejected", "host_fault"] {
+        let rec = json!({
+            "type": "task.gated", "id": task, "verdict": verdict,
+            "gate_ms": 12_000, "reason": format!("verdict-{verdict}"),
+        });
+        client
+            .query_one("select spawn_control_record($1)", &[&rec])
+            .unwrap();
+    }
+    client
+        .execute(
+            "select spawn_control_record(jsonb_build_object(\
+                'type', 'host.disk', 'path', '/tmp', 'free_bytes', g, 'state', 'recovered')) \
+               from generate_series(1, 500) g",
+            &[],
+        )
+        .unwrap();
+    client
+        .execute(
+            "select spawn_control_record(jsonb_build_object(\
+                'type', 'task.gated', 'id', case when g <= 30 then $1::bigint else $1::bigint + 1000 + g end, \
+                'verdict', case when g <= 30 then 'rejected' else 'accepted' end, \
+                'gate_ms', 5000, 'log', repeat('x', 400))) \
+               from generate_series(1, 250) g",
+            &[&task],
+        )
+        .unwrap();
+    client.batch_execute("analyze spawn_events").unwrap();
+    let frictions = store.grading_frictions(0).unwrap();
+    let samples: Vec<&str> = frictions
+        .iter()
+        .filter(|r| r.task_id == task)
+        .filter_map(|r| r.sample.as_deref())
+        .collect();
+    assert!(samples.contains(&"verdict-host_fault"), "{samples:?}");
+    for ignored in ["verdict-accepted", "verdict-stale", "verdict-rejected"] {
+        assert!(!samples.contains(&ignored), "{samples:?}");
+    }
+    assert_task_gated_index_plans(client, task);
+}
+
+fn assert_task_gated_index_plans(client: &mut Client, task: i64) {
+    let mut tx = client.transaction().unwrap();
+    tx.batch_execute(
+        "set local enable_seqscan = off; set local plan_cache_mode = force_generic_plan",
+    )
+    .unwrap();
+    let since_ms: i64 = tx
+        .query_one("select max(recorded_at_ms) from spawn_events", &[])
+        .unwrap()
+        .get(0);
+    assert_explain_uses_index(
+        &mut tx,
+        "explain (format json, costs off) \
+         select e.session_seq from unnest(array['conflict', 'incompatible', 'aborted', 'no_room', 'host_fault']) as v(verdict) \
+         cross join lateral ( \
+           select e.session_seq from spawn_events e \
+            where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+              and e.recorded_at_ms >= $1 and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated' \
+              and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict \
+            offset 0 \
+         ) e",
+        &[&since_ms],
+        "spawn_events_control_task_gated_verdict",
+    );
+    assert_explain_uses_index(
+        &mut tx,
+        "explain (format json, costs off) select e.id from spawn_events e \
+          where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+            and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated' \
+            and (e.kind -> 'detail' -> 'record' ->> 'verdict') = 'host_fault'",
+        &[],
+        "spawn_events_control_task_gated_verdict",
+    );
+    assert_explain_uses_index(
+        &mut tx,
+        "explain (format json, costs off) select e.session_seq from spawn_events e \
+          where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+            and e.session_seq > 0 \
+            and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated' \
+            and (e.kind -> 'detail' -> 'record' ->> 'id') = $1 \
+            and (e.kind -> 'detail' -> 'record' ->> 'verdict') = 'accepted' \
+            and (e.kind -> 'detail' -> 'record' ->> 'handoff_digest') = 'sha256:abc' \
+          order by e.session_seq desc limit 1",
+        &[&task.to_string()],
+        "spawn_events_control_task_gated_id_verdict",
     );
 }

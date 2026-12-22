@@ -554,3 +554,39 @@ fn only_live_prompts_and_unpaused_halts_require_decisions() {
             && i["capability"]["kind"] == "read_only"));
     }
 }
+
+#[test]
+fn reader_pool_helpers_stay_serial_outside_pooled_context_and_scope_cleanly() {
+    assert!(super::super::clone_reader_pool().is_none());
+    super::super::with_reader_url("postgres://example/unused", || {
+        assert!(super::super::clone_reader_pool().is_none());
+    });
+    let pool = super::super::ipc::RoleConnPool::new(
+        "reads",
+        zeroize::Zeroizing::new("postgres://example/unused".to_string()),
+        3,
+        std::time::Duration::from_millis(50),
+    );
+    let seen = super::super::run_with_reader_pool_status(
+        &pool,
+        false,
+        || {
+            let cloned = super::super::clone_reader_pool().expect("pooled context exposes pool");
+            assert_eq!(cloned.capacity(), 3);
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        super::super::with_scoped_reader(&cloned, || {
+                            Ok(super::super::clone_reader_pool().is_some())
+                        })
+                    })
+                    .join()
+                    .unwrap()
+            })
+        },
+        Result::is_err,
+        |e| Err(e.to_string()),
+    );
+    assert_eq!(seen, Ok(true));
+    assert!(super::super::clone_reader_pool().is_none());
+}
