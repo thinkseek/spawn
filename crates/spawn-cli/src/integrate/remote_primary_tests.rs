@@ -423,6 +423,15 @@ const FAULT_ROWS: &[FaultRow] = &[
         FL,
     ),
     FaultRow::new(
+        "cannot_judge",
+        Some(6),
+        Some(
+            r#"{"v":1,"cannot_judge":true,"scenario":"dependencies","reason":"offline crate missing"}"#,
+        ),
+        1,
+        Q,
+    ),
+    FaultRow::new(
         "main_red",
         Some(6),
         Some(

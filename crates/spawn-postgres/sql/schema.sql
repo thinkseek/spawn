@@ -8591,7 +8591,7 @@ begin
             select p.o_cost, p.o_rank into v_cost, v_rank
               from spawn_node_place(v_n.name, v_n.spec, v_avail, v_warm, v_load1, v_job) p;
             continue when v_cost is null;
-            -- Leave the job, for a short while, to a node that ranks strictly better.
+            -- Leave the job, for a short while, to a node that ranks strictly better (fewer kind-scoped strikes first).
             if v_now - v_job.enqueued_at_ms < c_defer_ms and exists (
                    select 1 from spawn_node_state o
                     cross join lateral spawn_node_place(o.name, o.spec, spawn_node_avail(o.beat), o.warm_bases,
@@ -8599,7 +8599,12 @@ begin
                     where o.cell_id = v_n.cell_id and o.status = 'active' and o.node_id <> p_node_id
                       and not o.drained and not o.degraded and o.last_beat_ms >= v_now - c_fresh_ms
                       and o.spec_sha256 is not distinct from (o.beat ->> 'spec_sha256')
-                      and spawn_node_ready(o.beat) and not (o.node_id = any(v_job.excluded_nodes)) and q.o_rank < v_rank) then
+                      and spawn_node_ready(o.beat) and not (o.node_id = any(v_job.excluded_nodes))
+                      and q.o_rank is not null
+                      and (array[case when v_job.kind in ('gate', 'gate_shadow') then o.gate_fault_strikes::bigint
+                                      else o.host_fault_strikes::bigint end] || q.o_rank)
+                        < (array[case when v_job.kind in ('gate', 'gate_shadow') then v_n.gate_fault_strikes::bigint
+                                      else v_n.host_fault_strikes::bigint end] || v_rank)) then
                 continue;
             end if;
             select coalesce(jsonb_object_agg(a.key, a.value::bigint - coalesce((v_cost ->> a.key)::bigint, 0)), '{}'::jsonb)

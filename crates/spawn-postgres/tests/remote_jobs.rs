@@ -1512,3 +1512,56 @@ fn control_refold_does_not_fence_active_remote_jobs() {
     assert_eq!(node_id.as_deref(), Some("n-refold"));
     assert!(reason.is_none());
 }
+
+#[test]
+fn gate_strikes_defer_to_healthier_peer_and_skip_unplaceable_peer() {
+    let (store, _schema, mut client) = rj_fixture("rj_gate_health_defer");
+    let big = enroll_with(&store, "big-faulty", 31, &agent_spec("big-faulty"));
+    let mut small_spec = agent_spec("small-healthy");
+    small_spec["capacities_total"]["gate_sandbox"] = json!(4);
+    small_spec["tmpfs_budget_mb"] = json!(65_536);
+    let small = enroll_with(&store, "small-healthy", 32, &small_spec);
+
+    let b1 = boot(1);
+    let big_body = beat(&[], &[], 12, 1_048_576);
+    let small_body = beat(&[], &[], 4, 65_536);
+    assert!(grants(&beat_once(&store, &big, &b1, 1, &big_body)).is_empty());
+    assert!(grants(&beat_once(&store, &small, &b1, 1, &small_body)).is_empty());
+
+    // Give big-faulty 1 gate strike (still not degraded) and close out the prior job.
+    store
+        .remote_job_enqueue(&gate_job("gate-strike-01"))
+        .unwrap();
+    mark_completed_on(&mut client, "gate-strike-01", &big);
+    let _ = store
+        .remote_job_fault(
+            "gate-strike-01",
+            1,
+            "cannot_judge",
+            true,
+            FaultNext::FallbackLocal,
+        )
+        .unwrap();
+    assert_eq!(node_counters(&mut client, "big-faulty"), (0, 1, false));
+
+    // Fresh gate: big-faulty has 16x more tmpfs, yet defers because small-healthy has 0 strikes.
+    let mut j1 = gate_job("gate-health-defer");
+    j1.cost.insert("tmpfs_mb".into(), 8_192);
+    store.remote_job_enqueue(&j1).unwrap();
+    assert!(
+        grants(&beat_once(&store, &big, &b1, 2, &big_body)).is_empty(),
+        "1-strike node must defer fresh gate to 0-strike peer"
+    );
+    let g_small = grants(&beat_once(&store, &small, &b1, 2, &small_body));
+    assert_eq!(g_small, vec![("gate-health-defer".to_string(), 1)]);
+
+    // Edge case: when small-healthy cannot place the job (0 free slots -> o_rank IS NULL),
+    // big-faulty must not defer to an unplaceable peer.
+    let small_full = beat(&[("gate-health-defer".to_string(), 1)], &[], 0, 65_536);
+    let _ = beat_once(&store, &small, &b1, 3, &small_full);
+    let mut j2 = gate_job("gate-health-fallback");
+    j2.cost.insert("tmpfs_mb".into(), 8_192);
+    store.remote_job_enqueue(&j2).unwrap();
+    let g_big = grants(&beat_once(&store, &big, &b1, 3, &big_body));
+    assert_eq!(g_big, vec![("gate-health-fallback".to_string(), 1)]);
+}
