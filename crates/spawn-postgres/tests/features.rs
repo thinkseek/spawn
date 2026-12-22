@@ -331,3 +331,38 @@ fn assert_multi_signer_attestations(store: &PostgresStore, commit: &str) {
             .is_empty()
     );
 }
+
+#[test]
+fn objective_outcomes_for_batches_multiple_missions_with_exact_parity() {
+    let (store, schema) = store("features_objective_outcomes_for");
+    let mut client = admin(&schema);
+    assert_eq!(store.objective_outcomes_for(&[]).unwrap(), json!({}));
+
+    let m1 = store.mission_add("M1", &json!([]), "human").unwrap();
+    let m2 = store.mission_add("M2", &json!([]), "human").unwrap();
+    let m3 = store.mission_add("M3", &json!([]), "human").unwrap();
+    for rec in [
+        json!({"type": "task.assigned", "id": 101, "mission_id": m1, "kind": "ephemeral", "agent_id": "agent_w_101", "session_id": "session_w_101", "brief": "obj 1", "created_by": "human", "objective": 1, "model": "default"}),
+        json!({"type": "task.assigned", "id": 102, "mission_id": m2, "kind": "ephemeral", "agent_id": "agent_w_102", "session_id": "session_w_102", "brief": "obj 2", "created_by": "human", "objective": 2, "model": "default"}),
+        json!({"type": "task.gated", "id": 101, "verdict": "accepted"}),
+        json!({"type": "task.cancelled", "id": 101, "yielded": true, "reason": "done"}),
+        json!({"type": "task.over_budget", "id": 102, "budget": 100}),
+    ] {
+        client
+            .query_one("select spawn_control_record($1)", &[&rec])
+            .unwrap();
+    }
+
+    let batched = store.objective_outcomes_for(&[m1, m2, m3]).unwrap();
+    assert_eq!(
+        batched[m1.to_string()],
+        store.objective_outcomes(m1).unwrap()
+    );
+    assert_eq!(
+        batched[m2.to_string()],
+        store.objective_outcomes(m2).unwrap()
+    );
+    assert_eq!(batched.get(m3.to_string()), None);
+    assert_eq!(batched[m1.to_string()].as_array().unwrap().len(), 2);
+    assert_eq!(batched[m2.to_string()].as_array().unwrap().len(), 1);
+}

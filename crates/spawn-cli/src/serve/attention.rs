@@ -37,12 +37,12 @@ fn read_dispatch_plan(
 pub(super) fn attention(freshness: super::Freshness) -> Result<Value, String> {
     let disk = super::host_disk(freshness)?;
     let labels = super::label_context(freshness);
-    attention_with(&disk, labels)
+    attention_with(&disk, labels.as_ref().map_err(String::as_str))
 }
 
 pub(super) fn attention_with(
     disk: &Value,
-    labels: Result<super::labels::Context, String>,
+    labels: Result<&super::labels::Context, &str>,
 ) -> Result<Value, String> {
     let store = super::open_store()?;
     let reading = read_dispatch_plan(&store, disk)?;
@@ -102,13 +102,15 @@ pub(super) fn attention_with(
         super::now_ms(),
     );
     super::set_field(&mut view, "holds", holds);
-    let context = labels.unwrap_or_else(|e| {
-        if let Some(w) = view.get_mut("warnings").and_then(Value::as_array_mut) {
-            w.push(json!(format!("attention: labels: {e}")));
+    match labels {
+        Ok(context) => super::labels::label_attention(&mut view, context),
+        Err(e) => {
+            if let Some(w) = view.get_mut("warnings").and_then(Value::as_array_mut) {
+                w.push(json!(format!("attention: labels: {e}")));
+            }
+            super::labels::label_attention(&mut view, &super::labels::Context::default());
         }
-        super::labels::Context::default()
-    });
-    super::labels::label_attention(&mut view, &context);
+    }
     Ok(view)
 }
 

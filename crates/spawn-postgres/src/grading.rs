@@ -50,11 +50,31 @@ const OUTCOMES: &str = concat!(
 );
 
 const FRICTIONS: &str = r"
-select (x.r ->> 'id')::bigint as task, k.mission_id as mission,
-       x.r ->> 'type' as source, x.r ->> 'verdict' as verdict,
-       (x.r ->> 'quality')::boolean as quality, x.r ->> 'refusal_kind' as refusal_kind,
-       coalesce(case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then (x.r ->> 'gate_ms')::bigint end,
-         (select (s.m[1])::bigint from regexp_matches(x.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
+with ev as (
+  select e.session_seq, e.recorded_at_ms, e.r
+    from unnest(array['conflict', 'incompatible', 'aborted', 'no_room', 'host_fault']) as v(verdict)
+   cross join lateral (
+     select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
+       from spawn_events e
+      where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+        and e.recorded_at_ms >= $1
+        and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+        and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict
+      offset 0
+   ) e
+  union all
+  select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
+    from spawn_events e
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+     and e.recorded_at_ms >= $1
+     and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
+     and (e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
+)
+select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
+       e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
+       (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
+       coalesce(case when jsonb_typeof(e.r -> 'gate_ms') = 'number' then (e.r ->> 'gate_ms')::bigint end,
+         (select (s.m[1])::bigint from regexp_matches(e.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
             with ordinality as s(m, i) order by s.i desc limit 1),
          (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms))
             from spawn_remote_jobs j
@@ -64,20 +84,13 @@ select (x.r ->> 'id')::bigint as task, k.mission_id as mission,
          case when k.created_at_ms is not null and e.recorded_at_ms > k.created_at_ms
               then least(e.recorded_at_ms - k.created_at_ms, 86400000) end,
          0) as wasted_ms,
-       nullif(left(trim(coalesce(nullif(x.r ->> 'reason', ''), nullif(x.r ->> 'note', ''), nullif(x.r ->> 'evidence', ''), '')), 160), '') as sample,
+       nullif(left(trim(coalesce(nullif(e.r ->> 'reason', ''), nullif(e.r ->> 'note', ''), nullif(e.r ->> 'evidence', ''), '')), 160), '') as sample,
        coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted')
                 or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
-  from spawn_events e
- cross join lateral (select e.kind -> 'detail' -> 'record' as r offset 0) x
+  from ev e
   left join mission_tasks k
-         on k.id = (case when (x.r ->> 'id') ~ '^[0-9]+$' then (x.r ->> 'id')::bigint end)
- where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-   and e.recorded_at_ms >= $1
-   and (x.r ->> 'id') ~ '^[0-9]+$'
-   and ((e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
-         and e.kind -> 'detail' -> 'record' ->> 'verdict' is distinct from 'accepted')
-        or (e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed'
-            and x.r -> 'quality' = 'false'::jsonb))
+         on k.id = (case when (e.r ->> 'id') ~ '^[0-9]+$' then (e.r ->> 'id')::bigint end)
+ where (e.r ->> 'id') ~ '^[0-9]+$'
  order by e.session_seq";
 
 const JUDGED_TASKS: &str = "select count(*)::bigint from mission_tasks where created_at_ms >= $1 \

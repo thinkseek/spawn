@@ -829,8 +829,9 @@ select coalesce(jsonb_agg(jsonb_build_object('objective', x.objective, 'metric',
      from mission_retired_objectives o
     where o.mission_id = $1) x";
 
-pub(crate) const OBJECTIVE_OUTCOMES: &str = r"
-select coalesce(jsonb_agg(jsonb_build_object(
+macro_rules! objective_outcomes_agg {
+    () => {
+        r"jsonb_agg(jsonb_build_object(
          'seq', o.seq, 'type', o.r ->> 'type', 'task', k.id, 'objective', k.objective,
          'verdict', o.r ->> 'verdict', 'merge', o.r ->> 'merge',
          'measure', o.r ->> 'measure', 'yielded', o.r -> 'yielded',
@@ -839,7 +840,14 @@ select coalesce(jsonb_agg(jsonb_build_object(
          'branch', o.r ->> 'branch', 'commit', o.r ->> 'commit', 'diff', o.r ->> 'diff',
          'tool_calls', o.r -> 'tool_calls', 'budget', o.r -> 'budget',
          'reason', o.r ->> 'reason')
-         order by o.seq), '[]'::jsonb)
+         order by o.seq)"
+    };
+}
+
+macro_rules! objective_outcomes_from {
+    ($filter:literal) => {
+        concat!(
+            r"
   from mission_tasks k
  cross join lateral (
    select e.id as event_id, e.recorded_at_ms as at_ms, e.session_seq as seq,
@@ -848,9 +856,30 @@ select coalesce(jsonb_agg(jsonb_build_object(
     where e.session_id = 'session_control' and e.event_name = 'control.recorded'
       and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
    offset 0) o
- where k.mission_id = $1 and k.objective is not null
+ where ",
+            $filter,
+            r" and k.objective is not null
    and (o.r ->> 'type' in ('task.gated', 'task.aborted', 'task.over_budget')
-        or (o.r ->> 'type' = 'task.cancelled' and o.r ->> 'yielded' = 'true'))";
+        or (o.r ->> 'type' = 'task.cancelled' and o.r ->> 'yielded' = 'true'))"
+        )
+    };
+}
+
+pub(crate) const OBJECTIVE_OUTCOMES: &str = concat!(
+    "select coalesce(",
+    objective_outcomes_agg!(),
+    ", '[]'::jsonb)",
+    objective_outcomes_from!("k.mission_id = $1"),
+);
+
+pub(crate) const OBJECTIVE_OUTCOMES_FOR: &str = concat!(
+    "select coalesce(jsonb_object_agg(x.mission_id::text, x.outcomes), '{}'::jsonb) from (\
+       select k.mission_id, ",
+    objective_outcomes_agg!(),
+    " as outcomes",
+    objective_outcomes_from!("k.mission_id = any($1)"),
+    " group by k.mission_id) x",
+);
 
 macro_rules! objective_yields_body {
     () => {
@@ -1881,6 +1910,10 @@ impl PostgresStore {
         }
         /// An objective mission's task outcomes, oldest first.
         pub fn objective_outcomes(&self, mission: i64) -> Result<Value, StoreError> { query_json(OBJECTIVE_OUTCOMES, &mission) }
+        /// Objective task outcomes for `mission_ids`, keyed by `mission_id::text`.
+        pub fn objective_outcomes_for(&self, mission_ids: &[i64]) -> Result<Value, StoreError> {
+            query_json(OBJECTIVE_OUTCOMES_FOR, &mission_ids)
+        }
         /// Objective yields not told to the supervisor yet.
         pub fn objective_yields(&self) -> Result<Value, StoreError> { query_json(OBJECTIVE_YIELDS) }
         /// Objectives solved on base not told to the supervisor yet.

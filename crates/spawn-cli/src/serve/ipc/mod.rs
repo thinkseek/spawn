@@ -355,6 +355,10 @@ impl RoleConnPool {
         target_of(&self.url)
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.max
+    }
+
     pub(crate) fn new(
         name: &'static str,
         url: Zeroizing<String>,

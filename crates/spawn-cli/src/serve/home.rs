@@ -217,57 +217,103 @@ pub(super) fn forget() {
     super::answers::ANSWERS.forget("/api/home");
 }
 
-fn read(freshness: super::Freshness) -> Result<Inputs, String> {
-    let label_ctx = super::label_context(freshness)?;
-    let disk_raw = super::host_disk(freshness)?;
-    let disk = crate::disk::report(&disk_raw);
-    let (agents, remote_agents, follow_ups, restarts_24h, now_ms, (home_facts, triage)) = {
-        let store = super::open_store()?;
-        let mut agents = store.fleet_board().map_err(super::err)?;
-        super::labels::label_fleet(&mut agents, &label_ctx);
-        super::agent_status::with_status(&mut agents);
-        super::agent_status::filter_synthetic_ghosts(&mut agents);
-        let remote_agents = store.home_remote_agents().map_err(super::err)?;
-        let follow_ups = store
-            .open_follow_ups()
-            .map(|(_, open)| open)
-            .map_err(super::err);
-        let (now, restarts) = store.home_liveness_24h().map_err(super::err)?;
-        let facts = store.home_mission_facts().map_err(super::err);
-        let triage = store.attention_triage().map_err(super::err);
-        (
-            agents,
-            remote_agents,
-            follow_ups,
-            restarts,
-            now,
-            (facts, triage),
-        )
-    };
-    let missions = super::missions("summary=1");
-    let approvals =
-        super::approvals::approvals_with(Some(&agents), missions.as_ref().ok(), Some(now_ms))
-            .map(|mut answer| answer["items"].take());
-    Ok(Inputs {
-        now_ms,
-        supervised: crate::config::supervised(),
+struct CoreReads {
+    agents: Value,
+    remote_agents: Value,
+    follow_ups: Result<Vec<spawn_core::follow_up::OpenFollowUp>, String>,
+    restarts_24h: i64,
+    now_ms: i64,
+    home_facts: Result<Value, String>,
+    triage: Result<spawn_postgres::TriageMarks, String>,
+    nodes: Result<Value, String>,
+    alerts: Result<Value, String>,
+}
+
+fn read_core(label_ctx: &super::labels::Context) -> Result<CoreReads, String> {
+    let store = super::open_store()?;
+    let mut agents = store.fleet_board().map_err(super::err)?;
+    super::labels::label_fleet(&mut agents, label_ctx);
+    super::agent_status::with_status(&mut agents);
+    super::agent_status::filter_synthetic_ghosts(&mut agents);
+    let remote_agents = store.home_remote_agents().map_err(super::err)?;
+    let follow_ups = store
+        .open_follow_ups()
+        .map(|(_, open)| open)
+        .map_err(super::err);
+    let (now_ms, restarts_24h) = store.home_liveness_24h().map_err(super::err)?;
+    let home_facts = store.home_mission_facts().map_err(super::err);
+    let triage = store.attention_triage().map_err(super::err);
+    drop(store);
+    Ok(CoreReads {
         agents,
         remote_agents,
         follow_ups,
         restarts_24h,
+        now_ms,
+        home_facts,
+        triage,
+        nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
+        alerts: super::alerts("active=1"),
+    })
+}
+
+fn read(freshness: super::Freshness) -> Result<Inputs, String> {
+    let label_ctx = super::label_context(freshness)?;
+    let disk_raw = super::host_disk(freshness)?;
+    let disk = crate::disk::report(&disk_raw);
+    let (core, missions, attention) =
+        if let Some(pool) = super::clone_reader_pool().filter(|pool| pool.capacity() >= 3) {
+            std::thread::scope(|scope| {
+                let missions = scope
+                    .spawn(|| super::with_scoped_reader(&pool, || super::missions("summary=1")));
+                let attention = scope.spawn(|| {
+                    super::with_scoped_reader(&pool, || {
+                        super::attention::attention_with(&disk_raw, Ok(&label_ctx))
+                    })
+                });
+                let core = read_core(&label_ctx);
+                let missions = missions
+                    .join()
+                    .unwrap_or_else(|_| Err("home: missions reader panicked".to_string()));
+                let attention = attention
+                    .join()
+                    .unwrap_or_else(|_| Err("home: attention reader panicked".to_string()));
+                (core, missions, attention)
+            })
+        } else {
+            (
+                read_core(&label_ctx),
+                super::missions("summary=1"),
+                super::attention::attention_with(&disk_raw, Ok(&label_ctx)),
+            )
+        };
+    let core = core?;
+    let approvals = super::approvals::approvals_with(
+        Some(&core.agents),
+        missions.as_ref().ok(),
+        Some(core.now_ms),
+    )
+    .map(|mut answer| answer["items"].take());
+    Ok(Inputs {
+        now_ms: core.now_ms,
+        supervised: crate::config::supervised(),
+        agents: core.agents,
+        remote_agents: core.remote_agents,
+        follow_ups: core.follow_ups,
+        restarts_24h: core.restarts_24h,
         disk,
         memory: crate::memory::report(),
-        nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
-        attention: super::attention::attention_with(&disk_raw, Ok(label_ctx)),
+        nodes: core.nodes,
+        attention,
         missions,
-        home_facts: Some(home_facts),
-        alerts: super::alerts("active=1"),
+        home_facts: Some(core.home_facts),
+        alerts: core.alerts,
         approvals,
         server_build_sha: spawn_core::server_error::build_sha(),
         upgrade_state: crate::config::upgrade_state_path()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|raw| serde_json::from_slice(&raw).ok()),
-        triage,
+        triage: core.triage,
     })
 }
 

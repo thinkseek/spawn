@@ -1975,6 +1975,20 @@ pub(super) fn run_with_reader_pool_status<T>(
     unreachable!("reader retry loop exits within two attempts")
 }
 
+pub(super) fn clone_reader_pool() -> Option<Arc<ipc::RoleConnPool>> {
+    READER_CONTEXT.with(|cell| match cell.borrow().as_ref() {
+        Some(ReaderContext::Pooled { pool, .. }) => Some(Arc::clone(pool)),
+        _ => None,
+    })
+}
+
+pub(super) fn with_scoped_reader<T>(
+    pool: &Arc<ipc::RoleConnPool>,
+    f: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    run_with_reader_pool_status(pool, false, f, Result::is_err, |e| Err(err(e)))
+}
+
 #[cfg(test)]
 pub(super) fn with_reader_url<T>(url: &str, f: impl FnOnce() -> T) -> T {
     let prev = READER_CONTEXT.with(|slot| {
@@ -5982,6 +5996,16 @@ fn with_backlogs(
     } else {
         store.feature_map_rows_for(&ids).map_err(err)?
     };
+    let outcome_ids: Vec<i64> = missions
+        .iter()
+        .filter(|m| !m["objectives"].is_null())
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    let mut outcomes = if outcome_ids.is_empty() {
+        json!({})
+    } else {
+        store.objective_outcomes_for(&outcome_ids).map_err(err)?
+    };
     missions
         .into_iter()
         .map(|mut mission| {
@@ -5990,11 +6014,11 @@ fn with_backlogs(
                 return Ok(mission);
             }
             if let Some(id) = mission["id"].as_i64() {
-                set_field(
-                    &mut mission,
-                    "outcomes",
-                    store.objective_outcomes(id).map_err(err)?,
-                );
+                let rows = outcomes
+                    .as_object_mut()
+                    .and_then(|map| map.remove(&id.to_string()))
+                    .unwrap_or_else(|| json!([]));
+                set_field(&mut mission, "outcomes", rows);
             }
             Ok(with_objectives(mission))
         })
