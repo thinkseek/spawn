@@ -121,6 +121,11 @@ create index if not exists spawn_events_session_started_time
     on spawn_events (session_id, recorded_at_ms desc, execution_id desc)
     where event_name = 'execution.started';
 
+-- Latest/earliest execution start per agent ordered by recorded_at_ms (spawn_cost_archive_record).
+create index if not exists spawn_events_agent_exec_started
+    on spawn_events (agent_id, recorded_at_ms desc, id desc)
+    where event_name = 'execution.started' and execution_id is not null;
+
 -- Serve watermark's non-telemetry session frontier (watermark.rs SERVE_WATERMARK).
 create index if not exists spawn_events_serve_session_watermark on spawn_events (id desc)
     where event_name not in ('agent.observed', 'model.usage', 'model.call', 'tool.started', 'tool.completed', 'assistant.text',
@@ -1676,7 +1681,7 @@ create table if not exists coord_splits (
     child_budgets   bigint[] not null check (cardinality(child_budgets) = cardinality(children)),
     split_edge      jsonb not null,
     at_ms           bigint not null);
-create index if not exists coord_splits_mission on coord_splits (mission);
+drop index if exists coord_splits_mission;
 
 -- `coord_leases`: the leases of each open task's latest contract revision, on its source.
 create table if not exists coord_leases (
@@ -7574,7 +7579,7 @@ $$;
 create index if not exists spawn_remote_jobs_queue
     on spawn_remote_jobs (cell_id, priority desc, enqueued_at_ms) where state = 'queued';
 create index if not exists spawn_remote_jobs_held on spawn_remote_jobs (node_id) where state in ('leased', 'result_pending');
-create index if not exists spawn_remote_jobs_judging on spawn_remote_jobs (judging_id) where judging_id is not null;
+drop index if exists spawn_remote_jobs_judging;
 create index if not exists spawn_remote_jobs_agent_finished on spawn_remote_jobs (finished_at_ms)
     where kind = 'agent' and finished_at_ms is not null;
 create index if not exists spawn_remote_jobs_task on spawn_remote_jobs (task_id, enqueued_at_ms desc)

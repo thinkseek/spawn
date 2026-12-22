@@ -261,6 +261,12 @@ pub(crate) const ROWS: &str = concat!(
     alert_rows!(),
     ") from spawn_alerts a), '[]'::jsonb))"
 );
+pub(crate) const OPEN_ROWS: &str = concat!(
+    "select jsonb_build_object('cursor', coalesce((select greatest(coalesce(max(fired_event_id), 0), coalesce(max(cleared_event_id), 0)) from spawn_alerts), 0), \
+     'rows', coalesce((select jsonb_agg(",
+    alert_rows!(),
+    ") from spawn_alerts a where a.state = 'open'), '[]'::jsonb))"
+);
 pub(crate) const ROWS_OF: &str = concat!(
     "select coalesce(jsonb_agg(",
     alert_rows!(),
@@ -606,6 +612,8 @@ impl PostgresStore {
         pub fn alert_mission_gates(&self) -> Result<Value, StoreError> { query_json(MISSION_GATES) }
         /// Every alert row and the newest transition's event id.
         pub fn alert_rows(&self) -> Result<Value, StoreError> { query_json(ROWS) }
+        /// Open alert rows and the newest transition's event id across all alerts.
+        pub fn open_alert_rows(&self) -> Result<Value, StoreError> { query_json(OPEN_ROWS) }
         /// Alert-family records since `since_ms`, optionally restricted to `snapshot`.
         pub fn alert_history_in_snapshot(&self, since_ms: i64, limit: i64, snapshot: Option<&str>) -> Result<Value, StoreError> {
             query_json(HISTORY, &since_ms, &limit, &snapshot)

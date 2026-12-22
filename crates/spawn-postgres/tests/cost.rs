@@ -900,3 +900,101 @@ fn assert_dup_charge_chain(store: &PostgresStore, schema: &str, mission: i64, no
         json!("timeout_possible_charge_retry")
     );
 }
+
+#[test]
+fn cost_archive_lookup_uses_agent_exec_started_index_and_drops_dead_indexes() {
+    let (store, schema) = store("cost_archive_exec_idx");
+    let mut client = admin(&schema);
+
+    // Simulate legacy live DB having all 4 0-scan indexes, then verify migrate() drops them.
+    client
+        .batch_execute(
+            "create index if not exists spawn_dispatch_audit_time on spawn_dispatch_audit (at_ms desc); \
+             create index if not exists spawn_dispatch_audit_task on spawn_dispatch_audit (task_id, id desc) where task_id is not null; \
+             create index if not exists spawn_remote_jobs_judging on spawn_remote_jobs (judging_id) where judging_id is not null; \
+             create index if not exists coord_splits_mission on coord_splits (mission);",
+        )
+        .unwrap();
+    store.migrate().unwrap();
+
+    for dead in [
+        "spawn_dispatch_audit_time",
+        "spawn_dispatch_audit_task",
+        "spawn_remote_jobs_judging",
+        "coord_splits_mission",
+    ] {
+        let count: i64 = client
+            .query_one(
+                "select count(*) from pg_indexes where schemaname = current_schema() and indexname = $1",
+                &[&dead],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 0, "0-scan index {dead} must be dropped by migrate()");
+    }
+
+    let present: i64 = client
+        .query_one(
+            "select count(*) from pg_indexes where schemaname = current_schema() and indexname = 'spawn_events_agent_exec_started'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        present, 1,
+        "missing partial index spawn_events_agent_exec_started"
+    );
+
+    // Seed execution.started events across multiple agents and verify EXPLAIN uses the partial index.
+    for i in 1..=25_u64 {
+        let w = Worker {
+            agent: format!("agent_arch_{i}"),
+            session: format!("session_arch_{i}"),
+        };
+        started(&store, &w, i, Some("claude-sonnet-4-5"));
+    }
+    client.batch_execute("analyze spawn_events").unwrap();
+
+    let mut tx = client.transaction().unwrap();
+    tx.batch_execute(
+        "set local enable_seqscan = off; set local plan_cache_mode = force_generic_plan",
+    )
+    .unwrap();
+    let now = store.now_ms().unwrap();
+    let latest_plan: Value = tx
+        .query_one(
+            "explain (format json, costs off) \
+             select s.execution_id, s.session_id, s.recorded_at_ms \
+               from spawn_events s \
+              where s.agent_id = $1 and s.event_name = 'execution.started' \
+                and s.execution_id is not null and s.recorded_at_ms <= $2 \
+              order by s.recorded_at_ms desc, s.id desc limit 1",
+            &[&"agent_arch_1", &now],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        latest_plan
+            .to_string()
+            .contains("spawn_events_agent_exec_started"),
+        "expected spawn_events_agent_exec_started in latest plan: {latest_plan}"
+    );
+    let earliest_plan: Value = tx
+        .query_one(
+            "explain (format json, costs off) \
+             select s.execution_id, s.session_id, s.recorded_at_ms \
+               from spawn_events s \
+              where s.agent_id = $1 and s.event_name = 'execution.started' \
+                and s.execution_id is not null \
+              order by s.recorded_at_ms, s.id limit 1",
+            &[&"agent_arch_1"],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        earliest_plan
+            .to_string()
+            .contains("spawn_events_agent_exec_started"),
+        "expected spawn_events_agent_exec_started in earliest plan: {earliest_plan}"
+    );
+}
