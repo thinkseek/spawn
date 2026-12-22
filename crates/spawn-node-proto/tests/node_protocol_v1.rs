@@ -679,7 +679,11 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
         Beat::parse(bad_cpu.to_string().as_bytes()).unwrap_err(),
         Error::Body("cpu_pct_tenths")
     );
+}
 
+#[test]
+fn ack_release_and_raw_archive_field_roundtrip() {
+    let da = sha_dig("a");
     let rel = Release {
         seq: 1,
         tag: "v1.0.0".into(),
@@ -709,6 +713,7 @@ fn envelope_routes_cas_go_parity_and_heartbeat_extensions() {
         release: Some(rel),
         features: Some(BTreeMap::from([(FEATURE_USAGE_REPORT.into(), 1)])),
         gate_toolchain: None,
+        raw_archive_pubkey: None,
     };
     assert_eq!(Ack::parse(&ack.to_bytes()).unwrap(), ack);
 }
