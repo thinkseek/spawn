@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use spawn_node_proto::codec::EMPTY_SHA256;
-use spawn_node_proto::raw_archive::SRW1_MAGIC;
+use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_MAGIC, SRW1_SECKEY_PREFIX, open};
 use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{
     RawSessionFilter, RawSessionSegmentRow, RawSessionSummaryFilter, RawSessionTotals,
@@ -27,18 +27,33 @@ use super::{
 
 const RAW_SESSIONS_PATH: &str = "/api/raw-sessions";
 const SEG_PREFIX: &str = "/api/raw-sessions/segments/";
-const SEG_SUFFIX: &str = "/ciphertext";
+const SEG_CT_SUFFIX: &str = "/ciphertext";
+const SEG_PT_SUFFIX: &str = "/plaintext";
 
-pub(super) fn parse_segment_ciphertext_id(path: &str) -> Option<i64> {
-    let mid = path.strip_prefix(SEG_PREFIX)?.strip_suffix(SEG_SUFFIX)?;
-    (!mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SegmentView {
+    Ciphertext,
+    Plaintext,
+}
+
+pub(super) fn parse_segment_route(path: &str) -> Option<(i64, SegmentView)> {
+    let rest = path.strip_prefix(SEG_PREFIX)?;
+    let (mid, view) = if let Some(m) = rest.strip_suffix(SEG_CT_SUFFIX) {
+        (m, SegmentView::Ciphertext)
+    } else if let Some(m) = rest.strip_suffix(SEG_PT_SUFFIX) {
+        (m, SegmentView::Plaintext)
+    } else {
+        return None;
+    };
+    let id = (!mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()))
         .then(|| mid.parse::<i64>().ok())
         .flatten()
-        .filter(|id| *id > 0)
+        .filter(|id| *id > 0)?;
+    Some((id, view))
 }
 
 pub(super) fn is_raw_sessions_route(path: &str) -> bool {
-    path == RAW_SESSIONS_PATH || parse_segment_ciphertext_id(path).is_some()
+    path == RAW_SESSIONS_PATH || parse_segment_route(path).is_some()
 }
 
 pub(super) fn respond(
@@ -50,8 +65,11 @@ pub(super) fn respond(
     if !is_read_method(&request) {
         return respond_not_allowed(request, "GET");
     }
-    if let Some(seg_id) = parse_segment_ciphertext_id(path) {
-        return respond_ciphertext(request, seg_id, shared);
+    if let Some((seg_id, view)) = parse_segment_route(path) {
+        return match view {
+            SegmentView::Ciphertext => respond_ciphertext(request, seg_id, shared),
+            SegmentView::Plaintext => respond_plaintext(request, seg_id, shared),
+        };
     }
     let answer = with_shared_reader(
         shared,
@@ -92,10 +110,22 @@ pub(super) fn raw_sessions_answer(query: &str) -> answers::Answer {
         let (generation, limit) = (opt_i64(query, "generation")?, opt_i64(query, "limit")?);
         let ct_ready = S3ReadConfig::from_env().is_ok_and(|c| c.is_some())
             || crate::env_value("SPAWN_NODE_ARTIFACTS").is_some();
+        let server_key_ids: Vec<String> = if ct_ready {
+            load_server_decrypt_keys()
+                .into_iter()
+                .map(|k| k.public_key().key_id())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let Some(store) = open_optional_store()? else {
-            return Ok(
-                json!({ "totals": RawSessionTotals::default(), "sessions": [], "segments": [], "ciphertext_available": ct_ready }),
-            );
+            return Ok(json!({
+                "totals": RawSessionTotals::default(),
+                "sessions": [],
+                "segments": [],
+                "ciphertext_available": ct_ready,
+                "server_decrypt_key_ids": server_key_ids,
+            }));
         };
         if let Some(session_key) = skey.as_deref() {
             let mut rows = store
@@ -113,15 +143,21 @@ pub(super) fn raw_sessions_answer(query: &str) -> answers::Answer {
             let segments: Vec<Value> = rows
                 .into_iter()
                 .map(|row| {
-                    let url = format!("{SEG_PREFIX}{}{SEG_SUFFIX}", row.id);
+                    let ct_url = format!("{SEG_PREFIX}{}{SEG_CT_SUFFIX}", row.id);
+                    let pt_url = format!("{SEG_PREFIX}{}{SEG_PT_SUFFIX}", row.id);
                     let mut v = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
                     if let Some(obj) = v.as_object_mut() {
-                        obj.insert("ciphertext_url".into(), json!(url));
+                        obj.insert("ciphertext_url".into(), json!(ct_url));
+                        obj.insert("plaintext_url".into(), json!(pt_url));
                     }
                     v
                 })
                 .collect();
-            return Ok(json!({ "segments": segments, "ciphertext_available": ct_ready }));
+            return Ok(json!({
+                "segments": segments,
+                "ciphertext_available": ct_ready,
+                "server_decrypt_key_ids": server_key_ids,
+            }));
         }
         let totals = store
             .raw_session_totals()
@@ -135,7 +171,12 @@ pub(super) fn raw_sessions_answer(query: &str) -> answers::Answer {
                 limit: limit.unwrap_or(150).clamp(1, 500),
             })
             .map_err(|e| format!("raw sessions summaries: {e}"))?;
-        Ok(json!({ "totals": totals, "sessions": sessions, "ciphertext_available": ct_ready }))
+        Ok(json!({
+            "totals": totals,
+            "sessions": sessions,
+            "ciphertext_available": ct_ready,
+            "server_decrypt_key_ids": server_key_ids,
+        }))
     })();
     answers::answer(RAW_SESSIONS_PATH, read, BAD_REQUEST)
 }
@@ -162,6 +203,17 @@ fn load_segment(
     }
 }
 
+fn fetch_verified_ciphertext(row: &RawSessionSegmentRow) -> Result<Vec<u8>, (u16, String)> {
+    let bytes = fetch_ciphertext_bytes(row)?;
+    if !bytes.starts_with(&SRW1_MAGIC)
+        || i64::try_from(bytes.len()).ok() != Some(row.ciphertext_bytes)
+        || sha256_hex(&bytes) != row.ciphertext_sha256
+    {
+        return Err((502, "ciphertext integrity mismatch".into()));
+    }
+    Ok(bytes)
+}
+
 fn respond_ciphertext(request: Request, seg_id: i64, shared: &Shared) -> Result<(), String> {
     let row = match load_segment(seg_id, shared) {
         Ok(Some(r)) => r,
@@ -180,16 +232,10 @@ fn respond_ciphertext(request: Request, seg_id: i64, shared: &Shared) -> Result<
         }
         return request.respond(resp).map_err(|e| e.to_string());
     }
-    let bytes = match fetch_ciphertext_bytes(&row) {
+    let bytes = match fetch_verified_ciphertext(&row) {
         Ok(b) => b,
         Err((status, msg)) => return respond_error(request, status, &msg),
     };
-    if !bytes.starts_with(&SRW1_MAGIC)
-        || i64::try_from(bytes.len()).ok() != Some(row.ciphertext_bytes)
-        || sha256_hex(&bytes) != row.ciphertext_sha256
-    {
-        return respond_error(request, 502, "ciphertext integrity mismatch");
-    }
     let mut resp = Response::from_data(bytes);
     for h in [
         static_header("Content-Type", "application/octet-stream"),
@@ -202,6 +248,90 @@ fn respond_ciphertext(request: Request, seg_id: i64, shared: &Shared) -> Result<
         resp.add_header(h);
     }
     request.respond(resp).map_err(|e| e.to_string())
+}
+
+fn respond_plaintext(request: Request, seg_id: i64, shared: &Shared) -> Result<(), String> {
+    let row = match load_segment(seg_id, shared) {
+        Ok(Some(r)) => r,
+        Ok(None) => return respond_error(request, 404, "raw session segment not found"),
+        Err((status, msg)) => return respond_error(request, status, &msg),
+    };
+    let Some(sk) = load_server_decrypt_keys()
+        .into_iter()
+        .find(|k| k.public_key().key_id() == row.recipient_key_id)
+    else {
+        return respond_error(
+            request,
+            403,
+            "segment uses an offline key not held by spawn-serve",
+        );
+    };
+    let ct = match fetch_verified_ciphertext(&row) {
+        Ok(b) => b,
+        Err((status, msg)) => return respond_error(request, status, &msg),
+    };
+    let Ok(plain) = open(&sk, &ct) else {
+        return respond_error(request, 502, "segment decryption failed");
+    };
+    if i64::try_from(plain.len()).ok() != Some(row.plain_bytes)
+        || sha256_hex(&plain) != row.plain_sha256
+    {
+        return respond_error(request, 502, "plaintext integrity mismatch");
+    }
+    let mut resp = Response::from_data(plain);
+    for h in [
+        static_header("Content-Type", "application/octet-stream"),
+        static_header("X-Content-Type-Options", "nosniff"),
+        static_header("Content-Security-Policy", "default-src 'none'; sandbox"),
+        static_header("Cache-Control", "private, no-store"),
+        no_referrer(),
+    ] {
+        resp.add_header(h);
+    }
+    request.respond(resp).map_err(|e| e.to_string())
+}
+
+pub(super) fn load_keys_from_paths(paths: &[PathBuf]) -> Vec<ArchiveSecretKey> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 8192 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path).map(Zeroizing::new) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        let key = if trimmed.starts_with(SRW1_SECKEY_PREFIX) {
+            ArchiveSecretKey::parse(trimmed)
+        } else {
+            ArchiveSecretKey::derive_from_seed(trimmed.as_bytes())
+        };
+        if let Ok(sk) = key
+            && seen.insert(sk.public_key().key_id())
+        {
+            out.push(sk);
+        }
+    }
+    out
+}
+
+fn load_server_decrypt_keys() -> Vec<ArchiveSecretKey> {
+    let mut paths = Vec::new();
+    if let Some(raw) = crate::env_value("SPAWN_RAW_ARCHIVE_KEY_FILES") {
+        for part in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            paths.push(PathBuf::from(part));
+        }
+    }
+    if let Some(dir) = crate::env_value("CREDENTIALS_DIRECTORY") {
+        for name in ["backup.key.k2", "backup.key.k1", "backup.encryption-key"] {
+            paths.push(PathBuf::from(&dir).join(name));
+        }
+    }
+    load_keys_from_paths(&paths)
 }
 
 pub(super) fn safe_local_storage_path(root: &Path, storage_key: &str) -> Result<PathBuf, String> {

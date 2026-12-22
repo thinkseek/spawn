@@ -101,7 +101,12 @@ export function RawArchiveView() {
           />
         </div>
         <div className="ml-auto flex items-center gap-1.5">
-          {archiveKey ? (
+          {index && index.server_decrypt_key_ids.length > 0 ? (
+            <ToneChip tone="ok">
+              <ShieldCheck size={12} />
+              <span>{t("已复用存储密钥直读", "Storage key ready")}</span>
+            </ToneChip>
+          ) : archiveKey ? (
             <>
               <ToneChip tone="ok">
                 <ShieldCheck size={12} />
@@ -181,6 +186,7 @@ export function RawArchiveView() {
             <RawArchiveDecryptPane
               session={selected}
               archiveKey={archiveKey}
+              serverDecryptKeyIds={index?.server_decrypt_key_ids ?? []}
               expectedKeyIds={totals?.recipient_key_ids ?? []}
               onUnlocked={setArchiveKey}
             />
