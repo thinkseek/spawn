@@ -785,12 +785,13 @@ const SUPERVISOR_FUNCTIONS: [&str; 23] = [
 /// (schema.sql, "spawn-node v1 ledger"): its five verbs, the read-only
 /// check of a result already acknowledged, and the two cross-host CAS
 /// sync verbs, plus the authenticated structured runtime bridge.
-const GATEWAY_FUNCTIONS: [&str; 9] = [
+const GATEWAY_FUNCTIONS: [&str; 10] = [
     "spawn_node_gw_agent_events(text,text,text,jsonb) EXECUTE",
     "spawn_node_gw_beat(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_cas_auth(text,text,text,bigint,boolean) EXECUTE",
     "spawn_node_gw_checkpoint(text,text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb) EXECUTE",
+    "spawn_node_gw_raw_session_segment(text,text,jsonb) EXECUTE",
     "spawn_node_gw_result(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_result_preflight(text,text,bigint,text) EXECUTE",
     "spawn_node_gw_runtime(text,text,jsonb) EXECUTE",

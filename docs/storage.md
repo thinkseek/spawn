@@ -369,7 +369,8 @@ From [`crates/spawn-cas/testdata/d6-cas-v1/manifest.json`](../crates/spawn-cas/t
 1. **D6 Host CAS (`spawn-cas`)**: `<cas>/{objects,chunk-index,pins,access,tmp}` + `.spawn-cas`; pure-D6 skips legacy `<cas>/<2 hex>` shards ([`docs/ops.md`](./ops.md)).
 2. **`fm-cas/v1` Backup CAS** ([#fm-cas-v1](#fm-cas-v1)): `<store_root>/fm-cas/v1/` with `spawn.cas.v1.*` tags and own `.cas.lock`/`snapshots.json`.
 3. **`spawn store` Off-Host Segments**: upload-only encrypted `transcripts/` and `sessions/` under `.json.gpg` manifests, independent of D6 CAS.
-4. **Tombstoned `Spawn-Large` Trailer** ([`docs/feature-map.md#universal-file-provenance`](./feature-map.md#universal-file-provenance)): permanently forbidden; large files use `spawn-chunks-v1` + `spawn-pointer-v1`.
+4. **`SRW1` Source-Encrypted Raw Session Archive (`spawn_raw_session_segments` / `spawn raw-archive`)**: immutable content-addressed X25519 + HKDF-SHA256 + chunked AES-256-GCM ciphertext segments uploaded verbatim by DB-blind nodes via `POST /node/v1/raw-sessions/segments` (`raw-sessions/v1/<node>/<source_kind>/<2-hex>/<sha256>.srw1`), indexed without plaintext or GC expiry, and recoverable offline/byte-for-byte via `spawn raw-archive keygen|list|export|decrypt`.
+5. **Tombstoned `Spawn-Large` Trailer** ([`docs/feature-map.md#universal-file-provenance`](./feature-map.md#universal-file-provenance)): permanently forbidden; large files use `spawn-chunks-v1` + `spawn-pointer-v1`.
 
 ### 8. D6 Environment Contract, Bounded L1 `tmpfs` & Crash-Recovery Runbook
 

@@ -151,6 +151,7 @@ mod model_prices;
 mod nodes;
 mod passfile;
 pub mod provenance;
+mod raw_sessions;
 mod recovery;
 mod remote_jobs;
 mod replay_cache;
@@ -231,6 +232,7 @@ pub use provenance::{
     ProvChangeRecord, ProvDirection, ProvEdgeInput, ProvEdgeKind, ProvEdgeRecord, ProvEntryClass,
     ProvEntryInput, ProvEntryRecord, ProvLink,
 };
+pub use raw_sessions::{RawSessionFilter, RawSessionSegmentRow};
 pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateTmpfsSample, HeldReturn,

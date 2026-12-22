@@ -2696,6 +2696,7 @@
         "crates/spawn-node-proto/testdata/spawn-e2e-v2/vectors.json",
         "crates/spawn-node-proto/tests/node_protocol_v1.rs",
         "crates/spawn-postgres/src/nodes.rs",
+        "crates/spawn-postgres/src/raw_sessions.rs",
         "crates/spawn-postgres/src/remote_jobs.rs",
         "crates/spawn-postgres/tests/nodes.rs",
         "crates/spawn-postgres/tests/remote_jobs.rs",
