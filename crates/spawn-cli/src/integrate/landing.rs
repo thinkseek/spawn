@@ -169,7 +169,7 @@ pub(crate) fn landing_message(task: &Task, head: &str) -> String {
     format!("{message}\n\n{trailers}")
 }
 
-fn report_summary(report: &str) -> String {
+pub(super) fn report_summary(report: &str) -> String {
     fn heading(line: &str) -> Option<&str> {
         let level = line.bytes().take_while(|&b| b == b'#').count();
         (1..=2)
@@ -237,7 +237,14 @@ pub(super) fn merged_tree(
 }
 
 pub(crate) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
-    let (name, email) = LANDING_IDENTITY;
+    commit_landing_with_identity(mirror_path, LANDING_IDENTITY, arguments)
+}
+
+pub(super) fn commit_landing_with_identity(
+    mirror_path: &str,
+    (name, email): (&str, &str),
+    arguments: &[&str],
+) -> Result<String, String> {
     let output = sources::controller_git()
         .args(["--git-dir", mirror_path, "commit-tree", "--no-gpg-sign"])
         .args(arguments)
@@ -963,7 +970,7 @@ fn remove_git_index_path(
     run_git_with_index(mirror_path, index_file, &args).map(|_| ())
 }
 
-fn strip_handoff_from_git_tree(
+pub(super) fn strip_handoff_from_git_tree(
     mirror_path: &str,
     main: &str,
     tree: &str,
