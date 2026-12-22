@@ -48,7 +48,25 @@ pub(crate) const SELF_HEAL_CONTEXT: &str = "select jsonb_build_object( \
            where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
              and e.kind -> 'detail' -> 'record' ->> 'type' = 'self_heal.triggered' \
              and e.recorded_at_ms >= $1 \
-           order by e.id desc limit 200) t), '[]'::jsonb))";
+           order by e.id desc limit 200) t), '[]'::jsonb), \
+    'resident_context', coalesce((select jsonb_agg(jsonb_build_object( \
+        'session_id', r.session_id, 'context_tokens', r.context_tokens, 'at_ms', r.at_ms) order by r.session_id) \
+        from (select distinct on (c.session_id) c.session_id, \
+                     (c.input_tokens + c.cache_read_tokens + c.cache_write_tokens) as context_tokens, \
+                     c.at_ms \
+                from spawn_cost_messages c \
+               where c.session_id in ('session_supervisor', 'session_resident_ops') \
+                 and c.at_ms >= $1 \
+               order by c.session_id, c.at_ms desc) r), '[]'::jsonb), \
+    'blocked_tasks', coalesce((select jsonb_agg(jsonb_build_object( \
+        'task_id', j.task_id, 'mission_id', k.mission_id, 'job_id', j.job_id, \
+        'leased_at_ms', j.leased_at_ms, 'detail', left(coalesce(j.runtime_detail, ''), 200)) order by j.leased_at_ms) \
+        from spawn_remote_jobs j \
+        join mission_tasks k on k.id = j.task_id \
+        join mission_missions m on m.id = k.mission_id \
+       where j.kind = 'agent' and j.state = 'leased' and j.runtime_phase = 'blocked' \
+         and k.state = 'delivered' and m.state in ('open', 'active') \
+         and j.attended_on is null), '[]'::jsonb))";
 
 /// Commit xid of event `$param` (or the newest below it, optionally under `$guard`).
 macro_rules! xid_for {
