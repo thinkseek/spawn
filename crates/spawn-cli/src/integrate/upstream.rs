@@ -645,6 +645,11 @@ fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
         cmd.arg(&script)
             .args(["update", name, source, commit])
             .env("SPAWN_LIVE", &live);
+        if crate::config::env_value("SPAWN_BIN").is_none()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            cmd.env("SPAWN_BIN", std::fs::canonicalize(&exe).unwrap_or(exe));
+        }
         let sc = short_commit(commit);
         match cmd.output() {
             Ok(o) if o.status.success() => println!("integrate: controller {name} -> {sc}"),

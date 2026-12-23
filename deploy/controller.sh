@@ -303,7 +303,12 @@ baseline_smoke_check() {
   if [ -n "$target" ]; then
     [ -f "$target/docs/feature-map/registry.json" ] || die "BaselineCheckFailed: SPAWN_CONTROLLER_SMOKE_TARGET $target holds no registry.json"
   elif [ ! -f "$ctree/docs/feature-map/registry.json" ]; then return 0; fi
-  [ "${SPAWN_BIN+x}" = x ] && bin=$SPAWN_BIN || bin=$(command -v spawn || true)
+  if [ "${SPAWN_BIN+x}" = x ]; then
+    bin=$SPAWN_BIN
+  else
+    bin=$(command -v spawn 2>/dev/null || true)
+    [ -n "$bin" ] || [ ! -x "$live/bin/spawn" ] || bin=$live/bin/spawn
+  fi
   (
     if [ -z "$target" ]; then
       target=$(mktemp -d) || exit 1; trap 'remove_tree "$target"' EXIT

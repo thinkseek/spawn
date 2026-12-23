@@ -239,3 +239,28 @@ fn latest_gate_wins_over_older_candidate_and_base_faults() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0]["scenario"], json!("check-credential-health.sh"));
 }
+
+#[test]
+fn stale_fault_on_healthy_node_expires_while_degraded_persists() {
+    let (store, schema) = store("node_gate_faults_stale_expiry");
+    let mut db = admin(&schema);
+    let healthy = node_id(88);
+    let degraded = node_id(89);
+    add_node(&mut db, "n-healthy", &healthy, 2, false);
+    add_node(&mut db, "n-degraded", &degraded, 6, true);
+
+    // Both nodes' last gate failed 5 hours ago (> 4h expiry window).
+    for (job, node) in [("gate-stale-ok", &healthy), ("gate-stale-deg", &degraded)] {
+        add_gate(
+            &mut db,
+            job,
+            node,
+            "fallback_local",
+            5 * 3_600_000,
+            Some(&verdict("candidate and base", "check-j12-hold-told.sh", "")),
+        );
+    }
+    let got = nodes(&store);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["node"], json!("n-degraded"));
+}
