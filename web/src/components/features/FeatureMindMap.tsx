@@ -31,7 +31,9 @@ import type {
   SingleTruthCounts,
 } from "../../features";
 import {
+  CHAIN_TIER_LABEL,
   FEATURE_TRUTH_KINDS,
+  PRIORITY_BAND_STYLE,
   RELATION_KINDS,
   STATE_INFO,
   TRUTH_INFO,
@@ -1592,6 +1594,26 @@ function MindMapNodeCard({
                 <span className={cx("size-1.5 rounded-full", TRUTH_INFO[feature.single_truth.kind].dot)} />
                 {featureTruthLabel(feature.single_truth.kind, locale)}
               </span>
+              {feature.priority && (feature.priority.band !== "P2" || feature.priority.chain === "main") && (
+                <span
+                  data-priority-band={feature.priority.band}
+                  data-chain-tier={feature.priority.chain}
+                  title={tr(
+                    locale,
+                    `重要性 ${feature.priority.priority_score} 分 (${CHAIN_TIER_LABEL[feature.priority.chain].zh} · 致命${feature.priority.fatality_score} / 热度${feature.priority.heat_score} / 影响${feature.priority.blast_score})`,
+                    `Priority ${feature.priority.priority_score} (${CHAIN_TIER_LABEL[feature.priority.chain].en} · Fatality ${feature.priority.fatality_score} / Heat ${feature.priority.heat_score} / Blast ${feature.priority.blast_score})`,
+                  )}
+                  className={cx(
+                    "tnum inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1 py-px font-mono text-micro font-semibold ring-1 ring-inset",
+                    PRIORITY_BAND_STYLE[feature.priority.band],
+                  )}
+                >
+                  {feature.priority.band}
+                  {feature.priority.chain === "main" && (
+                    <span className="font-sans font-medium opacity-85">·{CHAIN_TIER_LABEL.main[locale]}</span>
+                  )}
+                </span>
+              )}
               {feature.kind !== "capability" && (
                 <span className="truncate text-micro text-faint-foreground" title={feature.kind}>
                   {featureKindLabel(feature.kind, locale)}

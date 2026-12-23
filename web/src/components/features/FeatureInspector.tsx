@@ -19,7 +19,9 @@ import type { ReactNode } from "react";
 import { categoryLabel, formatMetricPair, formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
 import { clockTime, relativeTime } from "../../format";
 import {
+  CHAIN_TIER_LABEL,
   FEATURE_TRUTH_KINDS,
+  PRIORITY_BAND_STYLE,
   TRUTH_INFO,
   blockerText,
   deployNote,
@@ -149,6 +151,28 @@ export function FeatureInspector(p: FeatureInspectorProps) {
                   title={featureTruthBlurb(feature.single_truth.kind, locale)}
                   badgeAttr="data-single-truth-badge"
                 />
+                {feature.priority && (
+                  <>
+                    <span
+                      data-priority-band={feature.priority.band}
+                      className={cx(
+                        "tnum inline-flex items-center rounded-chip px-1.5 py-px font-mono text-micro font-semibold ring-1 ring-inset",
+                        PRIORITY_BAND_STYLE[feature.priority.band],
+                      )}
+                    >
+                      {feature.priority.band} · {feature.priority.priority_score}
+                    </span>
+                    <span
+                      data-chain-tier={feature.priority.chain}
+                      className={cx(
+                        "inline-flex items-center rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+                        CHAIN_TIER_LABEL[feature.priority.chain].badge,
+                      )}
+                    >
+                      {CHAIN_TIER_LABEL[feature.priority.chain][locale]}
+                    </span>
+                  </>
+                )}
                 {feature.kind !== "capability" && (
                   <span title={feature.kind} className={CHIP_MUTED}>
                     {featureKindLabel(feature.kind, locale)}
@@ -334,6 +358,46 @@ function FeatureDetailBody(p: {
         <NoticeBanner tone="fail" icon={<OctagonAlert size={14} />}>
           {blockerText(feature.blocked, locale)}
         </NoticeBanner>
+      )}
+
+      {feature.priority && (
+        <Section
+          title={t(
+            `重要性与热点 · ${feature.priority.band} (${feature.priority.priority_score}/100)`,
+            `Importance & Heat · ${feature.priority.band} (${feature.priority.priority_score}/100)`,
+          )}
+        >
+          <div className="flex flex-col gap-1.5 text-micro">
+            <div className="flex h-2 w-full overflow-hidden rounded-full bg-inset">
+              <div
+                style={{ width: `${Math.round((55 * feature.priority.fatality_score) / 100)}%` }}
+                className="h-full bg-destructive/80"
+                title={t(`致命度 ${feature.priority.fatality_score} (55%)`, `Fatality ${feature.priority.fatality_score} (55%)`)}
+              />
+              <div
+                style={{ width: `${Math.round((30 * feature.priority.heat_score) / 100)}%` }}
+                className="h-full bg-warning/85"
+                title={t(`代码热度 ${feature.priority.heat_score} (30%)`, `Code heat ${feature.priority.heat_score} (30%)`)}
+              />
+              <div
+                style={{ width: `${Math.round((15 * feature.priority.blast_score) / 100)}%` }}
+                className="h-full bg-info/85"
+                title={t(`影响半径 ${feature.priority.blast_score} (15%)`, `Blast radius ${feature.priority.blast_score} (15%)`)}
+              />
+            </div>
+            <div className="tnum flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+              <span>{t(`致命 ${feature.priority.fatality_score}`, `Fatality ${feature.priority.fatality_score}`)}</span>
+              <span>{t(`热度 ${feature.priority.heat_score} (${feature.priority.churn_commits}c/30d)`, `Heat ${feature.priority.heat_score} (${feature.priority.churn_commits}c/30d)`)}</span>
+              <span>{t(`影响 ${feature.priority.blast_score} (入度 ${feature.priority.fan_in}${feature.priority.cross_repo ? "+跨仓" : ""})`, `Blast ${feature.priority.blast_score} (fan ${feature.priority.fan_in}${feature.priority.cross_repo ? "+xrepo" : ""})`)}</span>
+              {feature.priority.friction_hits > 0 && (
+                <span className="text-destructive">{t(`14d 摩擦 ${feature.priority.friction_hits}`, `14d friction ${feature.priority.friction_hits}`)}</span>
+              )}
+              {feature.priority.unproven_penalty > 0 && (
+                <span className="text-warning">{t(`未验风险 +${feature.priority.unproven_penalty}`, `Unproven +${feature.priority.unproven_penalty}`)}</span>
+              )}
+            </div>
+          </div>
+        </Section>
       )}
 
       <Section title={t("负责人", "Owner")}>

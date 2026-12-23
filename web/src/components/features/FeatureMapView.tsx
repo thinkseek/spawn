@@ -39,7 +39,9 @@ import {
   type MissionStatusVerdictKind,
 } from "../../featureStatusVisual";
 import {
+  CHAIN_TIER_LABEL,
   FEATURE_TRUTH_KINDS,
+  PRIORITY_BAND_STYLE,
   TRUTH_INFO,
   backlogExplanation,
   blockerText,
@@ -157,6 +159,8 @@ export function FeatureMapView({
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   // The columns view filter: all, or one of the 5 closed FeatureTruth states.
   const [truthFilter, setTruthFilter] = useState<FeatureTruthKind | null>(null);
+  // Priority / chain-tier focus filter for columns view ("all" | "main" | "p01").
+  const [priorityFilter, setPriorityFilter] = useState<"all" | "main" | "p01">("all");
   // Root intent (Rule ①): all capabilities, or the ones one clause derives.
   const [intentFilter, setIntentFilter] = useState<IntentFilter>({ kind: "all" });
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
@@ -190,6 +194,18 @@ export function FeatureMapView({
     mission && intentFilter.kind === "all"
       ? mission.graph.single_truth_counts
       : countSingleTruth(intentFeatures);
+  const columnFeatures = useMemo(() => {
+    const filtered = intentFeatures.filter((f) => {
+      if (priorityFilter === "main") return f.priority?.chain === "main";
+      if (priorityFilter === "p01") return f.priority?.band === "P0" || f.priority?.band === "P1";
+      return true;
+    });
+    return [...filtered].sort(
+      (a, b) => (b.priority?.priority_score ?? -1) - (a.priority?.priority_score ?? -1),
+    );
+  }, [intentFeatures, priorityFilter]);
+  const columnTruthCounts =
+    priorityFilter === "all" ? intentTruthCounts : countSingleTruth(columnFeatures);
 
   // Non-blocking read-only enrichment from `/api/features/truth`: the map
   // renders without it, and the header says when it is missing or vacuous.
@@ -720,12 +736,54 @@ export function FeatureMapView({
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1600px] flex-col gap-3 px-3 py-3 sm:px-5">
-            <TruthFilter
-              features={intentFeatures}
-              counts={intentTruthCounts}
-              selected={truthFilter}
-              onSelect={setTruthFilter}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <TruthFilter
+                features={columnFeatures}
+                counts={columnTruthCounts}
+                selected={truthFilter}
+                onSelect={setTruthFilter}
+              />
+              {mission.priority_summary && (
+                <div
+                  data-priority-filter="true"
+                  className="ml-auto inline-flex items-center gap-1 rounded-control bg-surface p-0.5 text-micro shadow-card ring-1 ring-surface-border"
+                >
+                  {(
+                    [
+                      ["all", tr(locale, "全部", "All")],
+                      [
+                        "main",
+                        tr(
+                          locale,
+                          `主线 (${mission.priority_summary.chains.find((c) => c.tier === "main")?.capabilities ?? 0})`,
+                          `Main (${mission.priority_summary.chains.find((c) => c.tier === "main")?.capabilities ?? 0})`,
+                        ),
+                      ],
+                      [
+                        "p01",
+                        `P0/P1 (${mission.priority_summary.p0_count + mission.priority_summary.p1_count})`,
+                      ],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setPriorityFilter(key)}
+                      aria-pressed={priorityFilter === key}
+                      className={cx(
+                        "tnum rounded-chip px-2 py-0.5 font-medium transition-colors",
+                        priorityFilter === key
+                          ? "bg-surface-selected text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                        FOCUS_RING,
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
               <div
                 className={cx(
@@ -733,7 +791,7 @@ export function FeatureMapView({
                   truthFilter === null && "md:grid-cols-2 xl:grid-cols-5",
                 )}
               >
-                {groupByTruth(intentFeatures)
+                {groupByTruth(columnFeatures)
                   .filter((column) => truthFilter === null || column.kind === truthFilter)
                   .map((column) => (
                     <section
@@ -1373,6 +1431,25 @@ function FeatureCard({
             {title}
           </button>
         </h3>
+        {feature.priority && (
+          <span
+            data-priority-band={feature.priority.band}
+            title={tr(
+              locale,
+              `重要性 ${feature.priority.priority_score} 分 (${CHAIN_TIER_LABEL[feature.priority.chain].zh})`,
+              `Priority ${feature.priority.priority_score} (${CHAIN_TIER_LABEL[feature.priority.chain].en})`,
+            )}
+            className={cx(
+              "tnum inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1.5 py-px font-mono text-micro font-semibold ring-1 ring-inset",
+              PRIORITY_BAND_STYLE[feature.priority.band],
+            )}
+          >
+            {feature.priority.band}
+            {feature.priority.chain === "main" && (
+              <span className="font-sans font-medium opacity-85">·{CHAIN_TIER_LABEL.main[locale]}</span>
+            )}
+          </span>
+        )}
         {feature.unowned && (
           <span
             title={tr(locale, "没有在途任务且未上线：目前无人负责", "No task in flight and not live: nobody is working on it")}
