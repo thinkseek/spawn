@@ -62,12 +62,10 @@ pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FI
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 pub(super) const DEFAULT_GATE_MAX_ATTEMPTS: i32 = 3;
 pub(super) const GATE_TMPFS_MB: i64 = 81_920;
-pub(super) const ADAPTIVE_TMPFS_FLOOR_MB: i64 = 4_096;
+#[cfg(test)]
 pub(super) const ADAPTIVE_TMPFS_DEFAULT_MB: i64 = GATE_TMPFS_MB;
+#[cfg(test)]
 pub(super) const ADAPTIVE_TMPFS_CEILING_MB: i64 = 262_144;
-pub(super) const ADAPTIVE_TMPFS_MIN_HEADROOM_MB: i64 = 2_048;
-pub(super) const ADAPTIVE_TMPFS_HEADROOM_MB: i64 = 12_288;
-pub(super) const ADAPTIVE_TMPFS_STEP_MB: i64 = 4_096;
 const ADAPTIVE_TMPFS_SAMPLE_LIMIT: i64 = 10;
 pub(super) const NODE_MIN_FREE_GB: &str = "8";
 pub(super) const PG_MAJOR: &str = "16";
@@ -3112,26 +3110,9 @@ pub(super) struct GateJob {
 }
 
 /// Fallback per-gate L0 host headroom slice when active nodes do not yet
-/// advertise `spec.l0_headroom_mb` (mirrors `spawn-node` `resolveL0Budget`).
+/// advertise `spec.l0_headroom_mb` (mirrors `spawn-node` `resolveL0Budget` via
+/// the shared Cairn SSOT `spec/cairn/l0_budget.ca`).
 const DEFAULT_L0_TMPFS_HEADROOM_MB: i64 = 4_096;
-
-fn l0_usable_tmpfs_mb(grant_mb: i64, headroom_mb: i64) -> i64 {
-    let h = headroom_mb.max(0);
-    if h > 0 && grant_mb > h {
-        grant_mb - h
-    } else {
-        grant_mb
-    }
-}
-
-fn grant_for_usable_tmpfs_mb(usable_mb: i64, headroom_mb: i64) -> i64 {
-    let h = headroom_mb.max(0);
-    if h == 0 || usable_mb <= h {
-        usable_mb
-    } else {
-        usable_mb.saturating_add(h)
-    }
-}
 
 impl GateJob {
     #[cfg(test)]
@@ -3152,8 +3133,8 @@ impl GateJob {
         }
         let mut env = self.env.clone();
         let default_floor_gb = NODE_MIN_FREE_GB.parse::<i64>().unwrap_or(8);
-        let usable_mb = l0_usable_tmpfs_mb(tmpfs_mb, headroom_mb);
-        let fitted_floor_gb = default_floor_gb.min((usable_mb / 1024 / 2).max(1));
+        let fitted_floor_gb =
+            spawn_core::l0_budget::fitted_min_free_gb(tmpfs_mb, headroom_mb, default_floor_gb);
         env.insert(
             "SPAWN_GATE_MIN_FREE_GB".to_string(),
             fitted_floor_gb.to_string(),
@@ -3193,35 +3174,18 @@ pub(super) fn adaptive_gate_tmpfs_mb(samples: &[GateTmpfsSample]) -> i64 {
 }
 
 pub(super) fn adaptive_gate_tmpfs_mb_for(samples: &[GateTmpfsSample], headroom_mb: i64) -> i64 {
-    let from_peak = samples
+    let max_peak = samples
         .iter()
         .filter_map(|s| s.peak_mb.filter(|&mb| mb > 0))
         .max()
-        .map(|p| {
-            let headroom =
-                (p / 2).clamp(ADAPTIVE_TMPFS_MIN_HEADROOM_MB, ADAPTIVE_TMPFS_HEADROOM_MB);
-            grant_for_usable_tmpfs_mb(
-                p.saturating_mul(135)
-                    .saturating_div(100)
-                    .saturating_add(headroom),
-                headroom_mb,
-            )
-        });
-    let from_overflow = samples
+        .unwrap_or(0);
+    let max_overflow_req = samples
         .iter()
         .filter(|s| s.overflowed && s.requested_mb > 0)
-        .map(|s| l0_usable_tmpfs_mb(s.requested_mb, headroom_mb))
+        .map(|s| s.requested_mb)
         .max()
-        .map(|usable| {
-            grant_for_usable_tmpfs_mb(usable.saturating_mul(3).saturating_div(2), headroom_mb)
-        });
-    let Some(raw) = from_peak.max(from_overflow) else {
-        return ADAPTIVE_TMPFS_DEFAULT_MB;
-    };
-    raw.saturating_add(ADAPTIVE_TMPFS_STEP_MB - 1)
-        .saturating_div(ADAPTIVE_TMPFS_STEP_MB)
-        .saturating_mul(ADAPTIVE_TMPFS_STEP_MB)
-        .clamp(ADAPTIVE_TMPFS_FLOOR_MB, ADAPTIVE_TMPFS_CEILING_MB)
+        .unwrap_or(0);
+    spawn_core::l0_budget::adaptive_gate_grant_mb(max_peak, max_overflow_req, headroom_mb)
 }
 
 pub(super) fn enqueue(store: &PostgresStore, job: &GateJob) -> Result<String, String> {

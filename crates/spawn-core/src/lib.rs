@@ -132,6 +132,7 @@ pub mod follow_up;
 pub mod grading;
 pub mod id;
 pub mod ingest;
+pub mod l0_budget;
 pub mod mask;
 #[cfg(feature = "testing")]
 pub mod memory;

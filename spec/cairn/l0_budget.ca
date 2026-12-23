@@ -1,0 +1,186 @@
+unit spawn.l0_budget v1
+
+// Single Source of Truth (SSOT) for cross-repo L0 tmpfs budget math shared
+// between `thinkseek/spawn` (Rust control plane) and `thinkseek/spawn-node`
+// (pure Go `CGO_ENABLED=0` compute node).
+//
+// Compiled and formally proved over the full 32-bit domain by `cairnc`:
+//   cairnc build spec/cairn/l0_budget.ca --out spec/cairn/out --emit-rust --emit-go --go-package=executor --json
+
+type L0BudgetOut = { charge_mb: i32, mount_mb: i32 }
+
+// Mounted usable tmpfs MiB for a grant carrying `grant_mb` total L0 charge
+// and `headroom_mb` per-gate host headroom.
+op usable_tmpfs_mb(grant_mb: i32, headroom_mb: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when grant_mb >= 0 && headroom_mb >= 0 => out >= 0 && out <= grant_mb
+  rule   when grant_mb > headroom_mb && headroom_mb > 0 => out == grant_mb - headroom_mb && out > 0
+  rule   when grant_mb >= 0 && (headroom_mb <= 0 || grant_mb <= headroom_mb) => out == grant_mb
+{
+  if headroom_mb > 0 && grant_mb > headroom_mb {
+    return grant_mb - headroom_mb;
+  }
+  return grant_mb;
+}
+
+// Total L0 scheduler charge needed to deliver `usable_mb` mounted usable MiB
+// with `headroom_mb` host headroom (exact inverse of `usable_tmpfs_mb`,
+// preventing the 4 GiB == 8 GiB dead-zone).
+op grant_for_usable_mb(usable_mb: i32, headroom_mb: i32) -> i32
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when usable_mb >= 0 && headroom_mb >= 0 => out >= usable_mb
+  rule   when usable_mb >= 0 && headroom_mb > 0 && usable_mb > headroom_mb && usable_mb <= 2147483647 - headroom_mb => out == usable_mb + headroom_mb && out - headroom_mb == usable_mb
+  rule   when usable_mb >= 0 && (headroom_mb <= 0 || usable_mb <= headroom_mb) => out == usable_mb
+{
+  if headroom_mb <= 0 || usable_mb <= headroom_mb {
+    return usable_mb;
+  }
+  if usable_mb > 2147483647 - headroom_mb {
+    return 2147483647;
+  }
+  return usable_mb + headroom_mb;
+}
+
+// Reports whether a free-space floor of `floor_gb` GiB exceeds `cap_mb` MiB
+// (F4 guard, overflow-safe via division rather than `floor_gb * 1024`).
+op floor_over_cap(floor_gb: i32, cap_mb: i32) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when floor_gb >= 0 && cap_mb >= 0 && floor_gb <= cap_mb / 1024 => !out
+  rule   when floor_gb >= 0 && cap_mb >= 0 && floor_gb > cap_mb / 1024 => out
+{
+  return floor_gb > cap_mb / 1024;
+}
+
+// Fits `SPAWN_GATE_MIN_FREE_GB` against mounted usable MiB so grants right
+// above `headroom_mb` never abort on `spawn-node` with `floor_over_cap`.
+op fitted_min_free_gb(grant_mb: i32, headroom_mb: i32, default_floor_gb: i32) -> i32
+  budget mem <= 16B, steps <= 48
+  trace  forbid io
+  rule   when grant_mb >= 1024 && headroom_mb >= 0 && default_floor_gb >= 1 => out >= 1 && out <= default_floor_gb
+  rule   when headroom_mb > 0 && grant_mb <= 2147483647 && headroom_mb <= 2147482623 && grant_mb >= headroom_mb + 1024 && default_floor_gb >= 1 => out <= (grant_mb - headroom_mb) / 1024
+  rule   when grant_mb >= 1024 && (headroom_mb <= 0 || grant_mb <= headroom_mb) && default_floor_gb >= 1 => out <= grant_mb / 1024
+{
+  let usable: i32 = usable_tmpfs_mb(grant_mb, headroom_mb);
+  let half_gb: i32 = usable / 2048;
+  let cap_floor: i32 = half_gb;
+  if cap_floor < 1 {
+    cap_floor = 1;
+  }
+  if default_floor_gb < cap_floor {
+    return default_floor_gb;
+  }
+  return cap_floor;
+}
+
+// Derives the effective gate tmpfs ceiling from `tmpfs_budget_mb` when
+// `gate_cap_mb == 0` (auto): `tmpfs_budget_mb - 4096` whenever the budget
+// holds `HeadroomMB (4096)` plus at least `DefaultMinFreeGB (8 GiB = 8192)`,
+// else `DefaultGateCapMB (16384)`.
+op auto_gate_cap_mb(tmpfs_budget_mb: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when true => out >= 8192
+  rule   when tmpfs_budget_mb >= 12288 => out == tmpfs_budget_mb - 4096 && out / 1024 >= 8
+  rule   when tmpfs_budget_mb < 12288 => out == 16384
+{
+  if tmpfs_budget_mb >= 12288 {
+    return tmpfs_budget_mb - 4096;
+  }
+  return 16384;
+}
+
+op clamp_peak_headroom(h: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when true => out >= 2048 && out <= 12288
+{
+  if h < 2048 {
+    return 2048;
+  }
+  if h > 12288 {
+    return 12288;
+  }
+  return h;
+}
+
+// Adaptive L0 gate grant sizing from peak usage and overflow history
+// (`ADAPTIVE_TMPFS_DEFAULT_MB = 81920`, step `4096`, range `[4096, 262144]`).
+// Pass `max_peak_mb <= 0` when no peak sample exists, and
+// `max_overflow_req_mb <= 0` when no overflow sample exists.
+op adaptive_gate_grant_mb(max_peak_mb: i32, max_overflow_req_mb: i32, headroom_mb: i32) -> i32
+  budget mem <= 64B, steps <= 128
+  trace  forbid io
+  rule   when true => out >= 4096 && out <= 262144 && out % 4096 == 0
+  rule   when max_peak_mb <= 0 && max_overflow_req_mb <= 0 => out == 81920
+  rule   when (max_overflow_req_mb == 4096 || max_overflow_req_mb == 8192) && headroom_mb == 4096 => out >= 12288
+  rule   when max_overflow_req_mb > 8192 && max_overflow_req_mb < 262144 && max_overflow_req_mb % 4096 == 0 && headroom_mb == 4096 => out >= max_overflow_req_mb + 4096
+{
+  if max_peak_mb <= 0 && max_overflow_req_mb <= 0 {
+    return 81920;
+  }
+  let h: i32 = headroom_mb;
+  if h < 0 {
+    h = 0;
+  }
+  let from_peak: i32 = 0;
+  if max_peak_mb > 0 {
+    let p: i32 = max_peak_mb;
+    if p > 262144 {
+      p = 262144;
+    }
+    let p_head: i32 = clamp_peak_headroom(p / 2);
+    let peak_usable: i32 = (p * 135) / 100 + p_head;
+    from_peak = grant_for_usable_mb(peak_usable, h);
+  }
+  let from_ov: i32 = 0;
+  if max_overflow_req_mb > 0 {
+    let ov_u: i32 = usable_tmpfs_mb(max_overflow_req_mb, h);
+    if ov_u > 262144 {
+      ov_u = 262144;
+    }
+    let ov_scaled: i32 = (ov_u * 3) / 2;
+    from_ov = grant_for_usable_mb(ov_scaled, h);
+  }
+  let raw: i32 = from_peak;
+  if from_ov > raw {
+    raw = from_ov;
+  }
+  if raw <= 4096 {
+    return 4096;
+  }
+  if raw >= 262144 {
+    return 262144;
+  }
+  let rem: i32 = raw % 4096;
+  if rem == 0 {
+    return raw;
+  }
+  return raw + (4096 - rem);
+}
+
+// Resolves scheduler charge and mounted tmpfs size for an L0 gate on
+// `spawn-node` (`HeadroomMB = 4096`, `cap_mb` is strictly an upper ceiling
+// on `mount_mb`, never a refusal floor).
+op resolve_l0_budget(has_cost: bool, cost_mb: i32, cap_mb: i32) -> L0BudgetOut
+  budget mem <= 16B, steps <= 48
+  trace  forbid io
+  rule   when has_cost && cost_mb > 0 && cap_mb > 0 => out.charge_mb == cost_mb && out.mount_mb <= cap_mb && out.mount_mb <= out.charge_mb && out.mount_mb > 0
+  rule   when (!has_cost || cost_mb <= 0) && cap_mb > 0 && cap_mb <= 2147479551 => out.charge_mb == cap_mb + 4096 && out.mount_mb == cap_mb
+{
+  if has_cost && cost_mb > 0 {
+    let usable: i32 = usable_tmpfs_mb(cost_mb, 4096);
+    let mount: i32 = usable;
+    if cap_mb < mount {
+      mount = cap_mb;
+    }
+    return L0BudgetOut { charge_mb: cost_mb, mount_mb: mount };
+  }
+  let charge: i32 = 2147483647;
+  if cap_mb <= 2147483647 - 4096 {
+    charge = cap_mb + 4096;
+  }
+  return L0BudgetOut { charge_mb: charge, mount_mb: cap_mb };
+}

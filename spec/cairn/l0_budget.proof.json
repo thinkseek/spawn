@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
+  "sources": [
+    {"path": "l0_budget.ca", "sha256": "ddb23104666daf0ae6d8edb50904e3cb054591884fdfbef1796e4ebdad75d28c"}
+  ],
+  "canonical_ir_sha256": "3ca31799eca523939a3de4983e8df73d033d51213582e07211087ff603e1b437",
+  "verify_llvm_ir_sha256": "c4ea0af665256247dd0585860d2e277b982774ede901f41dd3c17175814aaaea",
+  "release_llvm_ir_sha256": "27b36cc77c5db394f26e1812a5efa0500c338dd7247f2d8355f45f590ad77030",
+  "header_sha256": "bf10f959b34dc305574ee41b31d768666008bfe24aeeadcacd9b8494dfdbe29c",
+  "rust_sha256": "a6736a48b8773d105452e969a249601d66c5b5898306b21851ac84f4cc19343a",
+  "go_package": "executor",
+  "go_sha256": "888f602aa1458effb047dfd058c28b0d7f1d64da599b0f1527fdbcd21d10027d",
+  "native_archive_sha256": "3ba847a17e004f42b61cc752fda6576b3b94c3359a102031446582331fcf218a",
+  "verified_cases": 28932,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}
