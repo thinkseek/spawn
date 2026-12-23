@@ -137,7 +137,11 @@ function normalizeSegments(raw: unknown): { segments: RawSessionSegment[]; ciphe
 }
 
 export const fetchRawSessionSegments = (node: string, sessionKey: string, generation: number, signal: AbortSignal) =>
-  readApi(`/api/raw-sessions?${new URLSearchParams({ node, session_key: sessionKey, generation: String(generation) })}`, signal, normalizeSegments);
+  readApi(
+    `/api/raw-sessions?node=${encodeURIComponent(node)}&session_key=${encodeURIComponent(sessionKey)}&generation=${generation}`,
+    signal,
+    normalizeSegments,
+  );
 
 export async function fetchSegmentCiphertext(url: string, signal: AbortSignal): Promise<Uint8Array> {
   const resp = await fetch(url, { credentials: "same-origin", headers: { ...apiHeaders(), Accept: "application/octet-stream" }, signal });

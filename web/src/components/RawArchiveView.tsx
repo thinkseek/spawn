@@ -69,17 +69,17 @@ export function RawArchiveView() {
   const totals = index?.totals;
   const nodeOptions = useMemo(
     () => [
-      { id: null as string | null, label: t("全部节点", "All nodes") },
+      { id: null as string | null, label: locale === "zh" ? "全部节点" : "All nodes" },
       ...(totals?.by_node.map((b) => ({ id: b.key, label: `${b.key} (${b.sessions})` })) ?? []),
     ],
-    [totals, t],
+    [totals, locale],
   );
   const sourceOptions = useMemo(
     () => [
-      { id: null as string | null, label: t("全部来源", "All sources") },
+      { id: null as string | null, label: locale === "zh" ? "全部来源" : "All sources" },
       ...(totals?.by_source.map((b) => ({ id: b.key, label: `${b.key} (${b.sessions})` })) ?? []),
     ],
-    [totals, t],
+    [totals, locale],
   );
 
   return (
