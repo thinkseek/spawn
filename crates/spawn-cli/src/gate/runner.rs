@@ -17,8 +17,9 @@ use super::decision::{
     has_load_timeout_signature, is_check_name, is_scenario_name, no_room, seen_base_check,
 };
 use super::room::{
-    Cpu, DEFAULT_MIN_FREE_GB, GateHost, GateRequest, LoadPolicy, env_value, host_cores,
-    load_domain_cores, measured_free_kb, measured_load_1m, on_shared_server, whole,
+    Cpu, DEFAULT_MIN_FREE_GB, DiskSpaceKb, GateHost, GateRequest, LoadPolicy, disk_room_short,
+    env_value, host_cores, load_domain_cores, measured_disk_space, measured_load_1m,
+    on_shared_server, whole,
 };
 
 pub(crate) const STOPPED: &str = "the gate was stopped (an owner's urgent landing)";
@@ -570,11 +571,17 @@ fn run_once(
         .map_or(Some(DEFAULT_MIN_FREE_GB), |t| t.parse::<u64>().ok());
     let tmpdir = PathBuf::from(env_value(env, "TMPDIR").unwrap_or("/tmp"));
     let short = |path: &Path, log: &str, why: &str| -> Option<GateFailure> {
-        let (min_gb, free) = (floor?, (host.free_kb)(path)?);
-        (free < min_gb.saturating_mul(1_048_576)).then(|| GateFailure::NoRoom {
-            short: Shortfall::Disk { free_kb: free, min_gb, tmpdir: path.display().to_string() },
+        let min_gb = floor?;
+        let space = (host.disk_space)(path)?;
+        disk_room_short(space.free_kb, space.total_kb, min_gb).then(|| GateFailure::NoRoom {
+            short: Shortfall::Disk {
+                free_kb: space.free_kb,
+                min_gb,
+                tmpdir: path.display().to_string(),
+            },
             log: format!(
-                "{log}! integrate: {why}; measured {free} KiB free in {}, under SPAWN_GATE_MIN_FREE_GB={min_gb}\n",
+                "{log}! integrate: {why}; measured {} KiB free in {}, under SPAWN_GATE_MIN_FREE_GB={min_gb}\n",
+                space.free_kb,
                 path.display()
             ),
         })
@@ -809,7 +816,7 @@ pub(crate) fn judge(
     let parent = crate::integrate::judging::directory().unwrap_or_else(std::env::temp_dir);
     let judged = judge_in(
         &parent,
-        &measured_free_kb,
+        &measured_disk_space,
         req,
         env,
         limit,
@@ -878,7 +885,7 @@ pub(super) fn judge_with_load(
 
 pub(super) fn judge_in(
     parent: &Path,
-    free_kb: &dyn Fn(&Path) -> Option<u64>,
+    disk_space: &dyn Fn(&Path) -> Option<DiskSpaceKb>,
     req: &GateRequest<'_>,
     env: &[(String, String)],
     limit: Duration,
@@ -895,7 +902,7 @@ pub(super) fn judge_in(
     );
     let host = GateHost {
         parent,
-        free_kb,
+        disk_space,
         load_1m: &measured_load_1m,
         sleep: &std::thread::sleep,
         policy,

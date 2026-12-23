@@ -26,7 +26,7 @@ use super::failure::{GateFailure, RedFailure, SandboxTree};
 use super::pg_url::{server_of, without_password};
 use super::policy::{GateHost, GateRequest, LoadPolicy};
 use super::private_dir::PrivateDirectory;
-use super::room::{Room, available_mb};
+use super::room::{DiskSpaceKb, Room, available_mb, disk_room_short};
 use super::runner::status_from;
 use super::shortfall::{RoomFailure, Shortfall};
 use super::unit::{UnitRun, now_ms, stop_unit, unit_name, units_available, wait_unit};
@@ -77,14 +77,14 @@ impl FakeGate {
         &self,
         env: &[(String, String)],
         parent: &Path,
-        free_kb: Option<u64>,
+        space: Option<DiskSpaceKb>,
     ) -> Result<super::Verdict, GateFailure> {
         let (load, limit) = (
             crate::config::GateLoadEnv::default(),
             Duration::from_secs(20),
         );
         self.with_req("base", "candidate", |req| {
-            judge_in(parent, &|_| free_kb, req, env, limit, &load, &mut None)
+            judge_in(parent, &|_| space, req, env, limit, &load, &mut None)
         })
     }
     fn with_req<T>(&self, base: &str, candidate: &str, f: impl FnOnce(&GateRequest<'_>) -> T) -> T {
@@ -465,6 +465,36 @@ fn mk_room(
     )
 }
 
+/// Like [`mk_room`], but injects both free and total KiB for the TMPDIR probe.
+fn mk_room_space(
+    ie: &[(&str, &str)],
+    space: Option<DiskSpaceKb>,
+    m: Option<u64>,
+    p: Result<(), ProbeFailure>,
+    log: &Arc<Mutex<Vec<String>>>,
+) -> Room {
+    let (d, mem, db) = (Arc::clone(log), Arc::clone(log), Arc::clone(log));
+    let ie: Vec<_> = ie
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    Room::from_env(move |n| ie.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()))
+        .measured_space_by(
+            move |pt| {
+                d.lock().unwrap().push(format!("disk {}", pt.display()));
+                space
+            },
+            move || {
+                mem.lock().unwrap().push("memory".into());
+                m
+            },
+            move |u| {
+                db.lock().unwrap().push(format!("db {u}"));
+                p.clone()
+            },
+        )
+}
+
 #[test]
 fn room_checks_contract() {
     let url = "postgres://gate:hun%40ter2@db.internal:5434/spawn_test";
@@ -549,6 +579,115 @@ fn room_checks_contract() {
         )
         .check(&ge(&[])),
         Err(RoomFailure::Bad(_))
+    ));
+}
+
+#[test]
+fn tmpdir_floor_sized_volume_with_setup_headroom_is_room() {
+    // RSI controller_host_fault: a dedicated TMPDIR provisioned at the 4 GiB
+    // floor loses a small, deterministic slice to wrapper/bwrap setup before
+    // the gate starts. The naive `free < floor` check aborted every attempt
+    // (n252: 4_178_856 KiB free vs 4_194_304 KiB floor). A volume sized at or
+    // just above the floor must therefore pass, while genuinely under-sized
+    // or genuinely full volumes still short.
+    const GIB: u64 = 1_048_576;
+    const FLOOR_KB: u64 = 4 * GIB;
+    const SETUP_KB: u64 = 15_448; // observed deficit: 4_194_304 - 4_178_856
+    let ge = || {
+        vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            (
+                "TMPDIR".to_string(),
+                "/data/spawn-node/work/w/g00/t".to_string(),
+            ),
+            ("SPAWN_GATE_MIN_FREE_GB".to_string(), "4".to_string()),
+        ]
+    };
+
+    // Pure volume-aware predicate: the exact fleet reading passes.
+    assert!(!disk_room_short(4_178_856, Some(FLOOR_KB), 4));
+    assert!(!disk_room_short(FLOOR_KB - SETUP_KB, Some(FLOOR_KB), 4));
+    // Sizing "just above" the floor with the same setup slice also passes.
+    for slack_kb in [1u64, 1024, GIB / 4, GIB] {
+        let total = FLOOR_KB + slack_kb;
+        let free = total.saturating_sub(SETUP_KB);
+        assert!(
+            !disk_room_short(free, Some(total), 4),
+            "floor+{slack_kb} KiB provisioning should pass"
+        );
+    }
+    // Exactly at/above the floor with no setup usage passes outright.
+    assert!(!disk_room_short(FLOOR_KB, Some(FLOOR_KB), 4));
+    assert!(!disk_room_short(FLOOR_KB + 1, Some(FLOOR_KB + 1), 4));
+
+    // Guard: a volume provisioned below the floor is no room, even when empty.
+    assert!(disk_room_short(FLOOR_KB - 1, Some(FLOOR_KB - 1), 4));
+    assert!(disk_room_short(0, Some(2 * GIB), 4));
+    assert!(disk_room_short(2 * GIB, Some(2 * GIB), 4));
+    // Guard: a large shared volume with genuinely low free still shorts.
+    assert!(disk_room_short(GIB, Some(100 * GIB), 4));
+    assert!(disk_room_short(FLOOR_KB - 512 * 1024, Some(100 * GIB), 4));
+
+    // Guard: without a total reading we keep the strict historical comparison.
+    assert!(disk_room_short(FLOOR_KB - SETUP_KB, None, 4));
+    assert!(!disk_room_short(FLOOR_KB, None, 4));
+
+    // End-to-end through Room::check with an injected total-aware probe.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let at_floor = DiskSpaceKb {
+        free_kb: FLOOR_KB - SETUP_KB,
+        total_kb: Some(FLOOR_KB),
+    };
+    let ok_room = mk_room_space(&[], Some(at_floor), Some(100 * GIB), Ok(()), &seen);
+    assert!(
+        ok_room.check(&ge()).is_ok(),
+        "floor-sized TMPDIR with wrapper setup must not short"
+    );
+    assert_eq!(
+        seen.lock().unwrap().first().map(String::as_str),
+        Some("disk /data/spawn-node/work/w/g00/t")
+    );
+
+    let below_floor = DiskSpaceKb {
+        free_kb: 2 * GIB,
+        total_kb: Some(2 * GIB),
+    };
+    let short_room = mk_room_space(
+        &[],
+        Some(below_floor),
+        Some(100 * GIB),
+        Ok(()),
+        &Arc::new(Mutex::new(vec![])),
+    );
+    assert!(matches!(
+        short_room.check(&ge()),
+        Err(RoomFailure::Short {
+            short: Shortfall::Disk {
+                min_gb: 4,
+                free_kb: 2_097_152,
+                ..
+            },
+            ..
+        })
+    ));
+
+    let full_shared = DiskSpaceKb {
+        free_kb: GIB,
+        total_kb: Some(100 * GIB),
+    };
+    let full_room = mk_room_space(
+        &[],
+        Some(full_shared),
+        Some(100 * GIB),
+        Ok(()),
+        &Arc::new(Mutex::new(vec![])),
+    );
+    assert!(matches!(
+        full_room.check(&ge()),
+        Err(RoomFailure::Short {
+            short: Shortfall::Disk { min_gb: 4, .. },
+            ..
+        })
     ));
 }
 
@@ -815,12 +954,15 @@ fn no_room_verdict_contract() {
             ..
         })
     ));
-    assert!(matches!(FakeGate::new("echo '{\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":2000,\"budget\":1}'\nexit 5\n").judge_room(&path_only(), &std::env::temp_dir(), Some(u64::MAX)), Err(GateFailure::NoRoom { short: Shortfall::Slot { waited_ms: 2000, budget: 1 }, .. })));
+    assert!(matches!(FakeGate::new("echo '{\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":2000,\"budget\":1}'\nexit 5\n").judge_room(&path_only(), &std::env::temp_dir(), Some(DiskSpaceKb { free_kb: u64::MAX, total_kb: None })), Err(GateFailure::NoRoom { short: Shortfall::Slot { waited_ms: 2000, budget: 1 }, .. })));
     assert!(matches!(
         FakeGate::new("exit 0\n").judge_room(
             &path_only(),
             Path::new("/nonexistent/full-tmp"),
-            Some(0)
+            Some(DiskSpaceKb {
+                free_kb: 0,
+                total_kb: None
+            })
         ),
         Err(GateFailure::NoRoom {
             short: Shortfall::Disk {
@@ -837,7 +979,14 @@ fn no_room_verdict_contract() {
         ("SPAWN_GATE_MIN_FREE_GB".into(), "4".into()),
     ]);
     assert!(matches!(
-        FakeGate::new("exit 5\n").judge_room(&env_full, &std::env::temp_dir(), Some(0)),
+        FakeGate::new("exit 5\n").judge_room(
+            &env_full,
+            &std::env::temp_dir(),
+            Some(DiskSpaceKb {
+                free_kb: 0,
+                total_kb: None
+            })
+        ),
         Err(GateFailure::NoRoom {
             short: Shortfall::Disk {
                 free_kb: 0,
@@ -848,8 +997,45 @@ fn no_room_verdict_contract() {
         })
     ));
     assert!(matches!(
-        FakeGate::new("exit 5\n").judge_room(&env_full, &std::env::temp_dir(), Some(4 * 1_048_576)),
+        FakeGate::new("exit 5\n").judge_room(
+            &env_full,
+            &std::env::temp_dir(),
+            Some(DiskSpaceKb {
+                free_kb: 4 * 1_048_576,
+                total_kb: None
+            })
+        ),
         Err(GateFailure::Aborted { .. })
+    ));
+    // RSI regression: a TMPDIR sized at the 4 GiB floor with ~15 MiB of
+    // wrapper setup (free 4_178_856) must not be reclassified as no_room by
+    // the runner's exit-5 fallback check; it stays an ordinary Aborted.
+    let floor_kb = 4 * 1_048_576;
+    assert!(matches!(
+        FakeGate::new("exit 5\n").judge_room(
+            &env_full,
+            &std::env::temp_dir(),
+            Some(DiskSpaceKb {
+                free_kb: 4_178_856,
+                total_kb: Some(floor_kb)
+            })
+        ),
+        Err(GateFailure::Aborted { .. })
+    ));
+    // ...but a 2 GiB TMPDIR (below the 4 GiB floor) still shorts.
+    assert!(matches!(
+        FakeGate::new("exit 5\n").judge_room(
+            &env_full,
+            &std::env::temp_dir(),
+            Some(DiskSpaceKb {
+                free_kb: 2 * 1_048_576,
+                total_kb: Some(2 * 1_048_576)
+            })
+        ),
+        Err(GateFailure::NoRoom {
+            short: Shortfall::Disk { min_gb: 4, .. },
+            ..
+        })
     ));
     assert!(matches!(
         verdict_exit(NO_ROOM_FACT, 3),
@@ -903,7 +1089,12 @@ fn load_policy_retries_and_runner_units_contract_matrix() {
     };
     let hi_host = GateHost {
         parent: pdir.path(),
-        free_kb: &|_| Some(100 * 1_048_576),
+        disk_space: &|_| {
+            Some(DiskSpaceKb {
+                free_kb: 100 * 1_048_576,
+                total_kb: None,
+            })
+        },
         load_1m: &|| Some(28.0),
         sleep: &|_| {},
         policy: pol,
@@ -983,7 +1174,12 @@ fn load_scope_runner_env_and_unit_runner_contract() {
     ));
     let scope_host = GateHost {
         parent: pdir.path(),
-        free_kb: &|_| Some(100 * 1_048_576),
+        disk_space: &|_| {
+            Some(DiskSpaceKb {
+                free_kb: 100 * 1_048_576,
+                total_kb: None,
+            })
+        },
         load_1m: &|| Some(254.0),
         sleep: &|_| panic!("no sleep"),
         policy: mpol,

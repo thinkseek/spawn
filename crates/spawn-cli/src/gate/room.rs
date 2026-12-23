@@ -31,6 +31,40 @@ const DEFAULT_MIN_FREE_MEMORY_MB: u64 = 2048;
 const DATABASE_PROBE_LIMIT: Duration = Duration::from_secs(10);
 const MAX_DEFAULT_JOBS: usize = 8;
 
+/// Bounded slice a dedicated TMPDIR loses to wrapper/bwrap setup before the
+/// gate's own scratch exists. Fleet measurements show ~15 MiB used on a 4 GiB
+/// floor-sized tmpfs; 64 MiB covers setup noise without excusing a real shortage.
+pub(super) const TMPDIR_SETUP_HEADROOM_KB: u64 = 64 * 1024;
+
+/// Free and total capacity of a filesystem, both in KiB. `total_kb` is `None`
+/// when only the free reading is available (legacy probe / injection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskSpaceKb {
+    pub(crate) free_kb: u64,
+    pub(crate) total_kb: Option<u64>,
+}
+
+/// Volume-aware disk-room decision. Returns `true` when the gate must short.
+///
+/// The floor is the free space the gate needs. When the free reading already
+/// meets it, there is no shortfall. Otherwise a shortfall is forgiven only
+/// when the TMPDIR was provisioned at least at the floor (a dedicated
+/// floor-sized/near-floor tmpfs) and the deficit is no larger than the small
+/// setup headroom the sandbox wrapper consumes deterministically. Without a
+/// total reading the check stays strictly `free < floor`.
+pub(crate) fn disk_room_short(free_kb: u64, total_kb: Option<u64>, min_gb: u64) -> bool {
+    let required_kb = min_gb.saturating_mul(1_048_576);
+    if free_kb >= required_kb {
+        return false;
+    }
+    let within_setup_headroom = required_kb.saturating_sub(free_kb) <= TMPDIR_SETUP_HEADROOM_KB;
+    let floor_sized_with_headroom = matches!(
+        total_kb,
+        Some(total_kb) if total_kb >= required_kb && within_setup_headroom
+    );
+    !floor_sized_with_headroom
+}
+
 // --- Postgres URL ---
 
 fn split_authority_host_port(authority: &str) -> (&str, Option<&str>) {
@@ -424,7 +458,7 @@ pub(crate) struct GateRequest<'a> {
 
 pub(super) struct GateHost<'a> {
     pub(super) parent: &'a Path,
-    pub(super) free_kb: &'a dyn Fn(&Path) -> Option<u64>,
+    pub(super) disk_space: &'a dyn Fn(&Path) -> Option<DiskSpaceKb>,
     pub(super) load_1m: &'a dyn Fn() -> Option<f64>,
     pub(super) sleep: &'a dyn Fn(Duration),
     pub(super) policy: LoadPolicy,
@@ -432,8 +466,12 @@ pub(super) struct GateHost<'a> {
 
 // --- Room Pre-Flight Checks ---
 
-pub(super) fn measured_free_kb(path: &Path) -> Option<u64> {
-    crate::disk::free_bytes(path).ok().map(|b| b / 1024)
+pub(super) fn measured_disk_space(path: &Path) -> Option<DiskSpaceKb> {
+    let space = crate::disk::space(path).ok()?;
+    Some(DiskSpaceKb {
+        free_kb: space.free / 1024,
+        total_kb: Some(space.total / 1024),
+    })
 }
 
 pub(super) fn available_mb(meminfo: &str) -> Option<u64> {
@@ -457,7 +495,7 @@ fn probed_database(url: &str) -> Result<(), spawn_postgres::ProbeFailure> {
     )
 }
 
-pub(crate) type FreeKb = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+pub(crate) type DiskSpaceProbe = dyn Fn(&Path) -> Option<DiskSpaceKb> + Send + Sync;
 pub(crate) type AvailableMb = dyn Fn() -> Option<u64> + Send + Sync;
 pub(crate) type DatabaseProbe =
     dyn Fn(&str) -> Result<(), spawn_postgres::ProbeFailure> + Send + Sync;
@@ -467,7 +505,7 @@ pub(crate) struct Room {
     min_free_memory_mb: Option<String>,
     test_database_url: Option<String>,
     no_test_database: bool,
-    free_kb: Arc<FreeKb>,
+    disk_space: Arc<DiskSpaceProbe>,
     available_mb: Arc<AvailableMb>,
     probe: Arc<DatabaseProbe>,
 }
@@ -479,7 +517,7 @@ impl Room {
             min_free_memory_mb: set("SPAWN_GATE_MIN_FREE_MEMORY_MB"),
             test_database_url: set("SPAWN_TEST_DATABASE_URL"),
             no_test_database: false,
-            free_kb: Arc::new(measured_free_kb),
+            disk_space: Arc::new(measured_disk_space),
             available_mb: Arc::new(measured_available_mb),
             probe: Arc::new(probed_database),
         }
@@ -500,8 +538,27 @@ impl Room {
         available_mb: impl Fn() -> Option<u64> + Send + Sync + 'static,
         probe: impl Fn(&str) -> Result<(), spawn_postgres::ProbeFailure> + Send + Sync + 'static,
     ) -> Self {
+        self.measured_space_by(
+            move |path| {
+                free_kb(path).map(|free_kb| DiskSpaceKb {
+                    free_kb,
+                    total_kb: None,
+                })
+            },
+            available_mb,
+            probe,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_space_by(
+        self,
+        disk_space: impl Fn(&Path) -> Option<DiskSpaceKb> + Send + Sync + 'static,
+        available_mb: impl Fn() -> Option<u64> + Send + Sync + 'static,
+        probe: impl Fn(&str) -> Result<(), spawn_postgres::ProbeFailure> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            free_kb: Arc::new(free_kb),
+            disk_space: Arc::new(disk_space),
             available_mb: Arc::new(available_mb),
             probe: Arc::new(probe),
             ..self
@@ -551,27 +608,28 @@ impl Room {
             log.push_str("disk: SPAWN_GATE_MIN_FREE_GB=0, not checked\n");
         } else {
             let tmpdir = env_value(env, "TMPDIR").unwrap_or("/tmp");
-            match (self.free_kb)(Path::new(tmpdir)) {
+            match (self.disk_space)(Path::new(tmpdir)) {
                 None => {
                     let _ = writeln!(
                         log,
                         "disk: the free space of {tmpdir} (TMPDIR) cannot be read; the gate checks it itself"
                     );
                 }
-                Some(free_kb) if free_kb < disk_gb.saturating_mul(1_048_576) => {
+                Some(space) if disk_room_short(space.free_kb, space.total_kb, disk_gb) => {
                     return Self::short(
                         Shortfall::Disk {
-                            free_kb,
+                            free_kb: space.free_kb,
                             min_gb: disk_gb,
                             tmpdir: tmpdir.to_string(),
                         },
                         log,
                     );
                 }
-                Some(free_kb) => {
+                Some(space) => {
                     let _ = writeln!(
                         log,
-                        "disk: {free_kb} KiB free in {tmpdir} (TMPDIR), SPAWN_GATE_MIN_FREE_GB={disk_gb}: ok"
+                        "disk: {} KiB free in {tmpdir} (TMPDIR), SPAWN_GATE_MIN_FREE_GB={disk_gb}: ok",
+                        space.free_kb
                     );
                 }
             }

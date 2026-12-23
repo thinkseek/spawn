@@ -3,6 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use spawn_cas::{
     ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry, NS_BLOB,
@@ -387,6 +388,57 @@ fn read_cas_get_bytes(
     }
 }
 
+/// Maximum time a leased object GET waits for a concurrently-fetched,
+/// lease-authorized object to be published into the local CAS.
+pub(crate) const LEASED_OBJECT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Wake/poll slice when no publication signal arrives; also caps how long a
+/// waiter can remain asleep after the deadline.
+pub(crate) const LEASED_OBJECT_READ_POLL_SLICE: Duration = Duration::from_millis(25);
+
+/// Read an object for a live lease, tolerating the fetch/populate race.
+///
+/// A node sandbox populates its CAS view through this endpoint while a gate
+/// fetch may still be publishing closure leaves. The old handler did one
+/// authorization check and one immediate read, so an object published a few
+/// milliseconds later produced `populate_failed: open ... no such file`.
+///
+/// The wait is bounded and re-evaluates the grant view on every iteration:
+/// closure expansion is retried (it is only cached on success), so a leaf
+/// whose absence previously made the whole root closure unexpandable becomes
+/// authorized once the fetch lands. Digests outside a fully-expanded grant
+/// fail immediately to preserve the no-presence-oracle contract.
+pub(crate) fn read_leased_object_wait(
+    cas: &Store,
+    grants: &JobGrants,
+    job_id: &str,
+    lease_epoch: u64,
+    digest: &Digest,
+    now_ms: u64,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, Answer> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+    let mut seen_version = cas.publish_version();
+    loop {
+        let view = grants.view(cas, job_id, lease_epoch, now_ms);
+        if view.allows(digest)
+            && let Some(bytes) = read_cas_get_bytes(cas, digest, OnDamage::Remove)?
+        {
+            return Ok(Some(bytes));
+        } else if !view.allows(digest) && view.closures_complete {
+            // The whole grant graph expanded and the digest is not in it.
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(LEASED_OBJECT_READ_POLL_SLICE);
+        seen_version = cas.wait_for_publish(seen_version, slice);
+    }
+}
+
 pub(crate) const MAX_TREE_DEPTH: u32 = 128;
 pub(crate) const MAX_LINEAGE_SNAPSHOTS: usize = 1_024;
 pub(crate) const JOB_GRANT_TTL_MS: u64 = 600_000;
@@ -593,6 +645,11 @@ pub(crate) struct JobGrantView {
     roots: Arc<HashSet<Digest>>,
     uploaded: Arc<RwLock<HashSet<Digest>>>,
     closures: Vec<Arc<HashSet<Digest>>>,
+    /// `false` when at least one root closure could not be expanded from the
+    /// local CAS (typically because a concurrent fetch has not landed all
+    /// leaves yet). A digest outside the currently expanded graph may still be
+    /// inside such an incomplete closure, so leased reads may wait and retry.
+    closures_complete: bool,
 }
 
 impl JobGrantView {
@@ -996,14 +1053,19 @@ impl JobGrants {
             grant.last_touch_ms = now_ms;
             (Arc::clone(&grant.roots), Arc::clone(&grant.uploaded))
         };
-        let closures = roots
-            .iter()
-            .filter_map(|r| self.closure_arc(cas, r))
-            .collect();
+        let mut closures = Vec::new();
+        let mut closures_complete = true;
+        for root in roots.iter() {
+            match self.closure_arc(cas, root) {
+                Some(closure) => closures.push(closure),
+                None => closures_complete = false,
+            }
+        }
         JobGrantView {
             roots,
             uploaded,
             closures,
+            closures_complete,
         }
     }
 }
@@ -1254,14 +1316,16 @@ impl Gateway {
     ) -> Flow {
         self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
-        if !self
-            .cas_grants
-            .view(cas, &query.job_id, query.lease_epoch, now)
-            .allows(digest)
-        {
-            return Err(Answer::NotFound);
-        }
-        let bytes = read_cas_get_bytes(cas, digest, OnDamage::Remove)?.ok_or(Answer::NotFound)?;
+        let bytes = read_leased_object_wait(
+            cas,
+            &self.cas_grants,
+            &query.job_id,
+            query.lease_epoch,
+            digest,
+            now,
+            LEASED_OBJECT_READ_TIMEOUT,
+        )?
+        .ok_or(Answer::NotFound)?;
         Ok(Response::bytes(200, bytes).header("Content-Type", "application/octet-stream"))
     }
 
@@ -1797,4 +1861,220 @@ fn resolve_checkpoint_git_oid(
     };
     memo.insert(root.clone(), oid);
     Ok(oid)
+}
+
+#[cfg(test)]
+mod leased_object_wait_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CAS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempCas {
+        dir: PathBuf,
+        cas: Arc<Store>,
+    }
+
+    impl TempCas {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "gw-leased-wait-{tag}-{}-{}",
+                std::process::id(),
+                CAS_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let cas = Arc::new(Store::open(&dir).unwrap());
+            Self { dir, cas }
+        }
+    }
+
+    impl Drop for TempCas {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+
+    /// Regression for the controller_host_fault `populate_failed ... no such
+    /// file` race: the leased sandbox read starts before a concurrent fetch has
+    /// published the authorized object, and must wait for it instead of failing.
+    #[test]
+    fn leased_read_waits_for_concurrent_fetch_of_root_object() {
+        let env = TempCas::new("root");
+        let cas = Arc::clone(&env.cas);
+        let payload = b"sha256 root-object payload used by the gate sandbox";
+        let digest = sha256_of(payload);
+
+        let grants = JobGrants::new();
+        grants.note_auth(
+            "node-1",
+            "job-race",
+            3,
+            HashSet::from([digest.clone()]),
+            NOW_MS,
+        );
+
+        let publisher_digest = digest.clone();
+        let publisher = std::thread::spawn(move || {
+            // Start the publish after the reader has entered its first miss;
+            // the wait/retry loop bridges this window.
+            std::thread::sleep(Duration::from_millis(200));
+            cas.put(
+                NS_BLOB,
+                &mut Cursor::new(payload.to_vec()),
+                &publisher_digest,
+            )
+            .expect("concurrent fetch publishes the object");
+        });
+
+        let got = read_leased_object_wait(
+            &env.cas,
+            &grants,
+            "job-race",
+            3,
+            &digest,
+            NOW_MS,
+            Duration::from_secs(2),
+        )
+        .expect("read path does not error");
+        publisher.join().unwrap();
+
+        let bytes = got.expect("leased object must be returned after the fetch lands");
+        assert_eq!(bytes, payload);
+    }
+
+    /// Same race through the real closure path: the granted root is a tree
+    /// whose file leaf is not fetched yet, so `view()` cannot expand the
+    /// closure on the first pass. The leaf arrives concurrently and the
+    /// retry must authorize and return it.
+    #[test]
+    fn leased_read_retries_incomplete_closure_until_fetch_lands() {
+        let env = TempCas::new("closure");
+        let cas = Arc::clone(&env.cas);
+        let payload = b"closure leaf payload for populate_failed regression";
+        let leaf = sha256_of(payload);
+        let tree = spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+            "tool",
+            &leaf,
+            u64::try_from(payload.len()).unwrap(),
+        )])
+        .unwrap();
+        let root = env.cas.put_tree(&tree).unwrap();
+
+        let grants = JobGrants::new();
+        grants.note_auth("node-1", "job-closure", 9, HashSet::from([root]), NOW_MS);
+
+        // Sanity: before the fetch the closure cannot expand and the leaf is
+        // not authorized.
+        let before = grants.view(&env.cas, "job-closure", 9, NOW_MS);
+        assert!(!before.allows(&leaf));
+        assert!(!before.closures_complete);
+
+        let publisher_leaf = leaf.clone();
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cas.put(NS_BLOB, &mut Cursor::new(payload.to_vec()), &publisher_leaf)
+                .expect("concurrent fetch publishes closure leaf");
+        });
+
+        let got = read_leased_object_wait(
+            &env.cas,
+            &grants,
+            "job-closure",
+            9,
+            &leaf,
+            NOW_MS,
+            Duration::from_secs(2),
+        )
+        .expect("read path does not error");
+        publisher.join().unwrap();
+
+        assert_eq!(got.expect("closure leaf returned after fetch"), payload);
+
+        let after = grants.view(&env.cas, "job-closure", 9, NOW_MS);
+        assert!(after.allows(&leaf));
+        assert!(after.closures_complete);
+    }
+
+    /// A digest outside a fully-expanded grant must still 404 immediately
+    /// rather than waiting out the timeout (no presence oracle / no stall).
+    #[test]
+    fn unauthorized_digest_of_complete_grant_fails_fast() {
+        let env = TempCas::new("deny");
+        let allowed_payload = b"allowed object";
+        let allowed = sha256_of(allowed_payload);
+        env.cas
+            .put(
+                NS_BLOB,
+                &mut Cursor::new(allowed_payload.to_vec()),
+                &allowed,
+            )
+            .unwrap();
+        let tree = spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+            "ok.txt",
+            &allowed,
+            u64::try_from(allowed_payload.len()).unwrap(),
+        )])
+        .unwrap();
+        let root = env.cas.put_tree(&tree).unwrap();
+        let outsider = sha256_of(b"not part of the grant");
+
+        let grants = JobGrants::new();
+        grants.note_auth("node-1", "job-deny", 1, HashSet::from([root]), NOW_MS);
+
+        let started = Instant::now();
+        let got = read_leased_object_wait(
+            &env.cas,
+            &grants,
+            "job-deny",
+            1,
+            &outsider,
+            NOW_MS,
+            Duration::from_secs(2),
+        )
+        .expect("read path does not error");
+        let elapsed = started.elapsed();
+
+        assert!(got.is_none(), "outsider digest must not be served");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "unauthorized read must fail fast, elapsed={elapsed:?}"
+        );
+    }
+
+    /// An authorized object that never arrives gives up at the bounded deadline.
+    #[test]
+    fn leased_read_times_out_bounded_when_object_never_published() {
+        let env = TempCas::new("timeout");
+        let digest = sha256_of(b"never published");
+        let grants = JobGrants::new();
+        grants.note_auth(
+            "node-1",
+            "job-timeout",
+            2,
+            HashSet::from([digest.clone()]),
+            NOW_MS,
+        );
+
+        let started = Instant::now();
+        let got = read_leased_object_wait(
+            &env.cas,
+            &grants,
+            "job-timeout",
+            2,
+            &digest,
+            NOW_MS,
+            Duration::from_millis(120),
+        )
+        .expect("read path does not error");
+        let elapsed = started.elapsed();
+
+        assert!(got.is_none());
+        assert!(elapsed >= Duration::from_millis(100));
+        assert!(elapsed < Duration::from_secs(1));
+    }
 }

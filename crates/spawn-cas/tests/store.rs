@@ -235,3 +235,38 @@ fn chunk_index_verify_and_self_healing_repair_contract() {
     assert!(store.verify_chunk_index(&file_id, &good).is_err() && c2_path.exists());
     assert!(store.stream_blob(&file_id, &mut Vec::new()).is_err());
 }
+
+#[test]
+fn publish_signal_wakes_waiter_when_object_lands() {
+    let scratch = Scratch::new("publish-signal");
+    let store = Arc::new(Store::open(&scratch.0).expect("open"));
+
+    let start = store.publish_version();
+    let waiter_store = Arc::clone(&store);
+    let waiter = std::thread::spawn(move || {
+        // Block until a publish advances the counter or 2 s elapse.
+        waiter_store.wait_for_publish(start, Duration::from_secs(2))
+    });
+
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        store.publish_version(),
+        start,
+        "no publish before the writer"
+    );
+    put_bytes(&store, NS_BLOB, b"signal-me");
+
+    let observed = waiter.join().unwrap();
+    assert!(
+        observed > start,
+        "waiter must observe the publication version"
+    );
+    assert_eq!(store.publish_version(), observed);
+
+    // A timed-out wait with no publish returns the same version and does not hang.
+    let v = store.publish_version();
+    let t0 = std::time::Instant::now();
+    let got = store.wait_for_publish(v, Duration::from_millis(60));
+    assert_eq!(got, v);
+    assert!(t0.elapsed() >= Duration::from_millis(50));
+}

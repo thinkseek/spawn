@@ -6,9 +6,9 @@ use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::digest::{Digest, Verified, is_lower_hex, verify_reader};
 use crate::gc::read_dir_or_empty;
@@ -30,6 +30,60 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// The system clock.
 pub fn system_clock() -> Clock {
     Arc::new(SystemTime::now)
+}
+
+/// In-process broadcast that a new object has just been published.
+///
+/// Leased gate jobs can be authorized before every closure leaf is materialized
+/// locally: a concurrent fetch/publish lands an object while the job's sandbox
+/// populate is already opening it. Readers that hit a not-yet-present object
+/// wait on this signal instead of racing the fetch and failing with ENOENT.
+/// The signal is best-effort wake-up; callers always re-check the store after
+/// waking and bound the wait, so a missed notification cannot hang a read.
+#[derive(Default)]
+pub(crate) struct PublishSignal {
+    version: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl PublishSignal {
+    fn notify_published(&self) {
+        let mut version = self
+            .version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *version = version.saturating_add(1);
+        self.wake.notify_all();
+    }
+
+    fn current_version(&self) -> u64 {
+        *self
+            .version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Block until the version advances past `seen` or `timeout` elapses.
+    /// Returns the version observed on wake/timeout.
+    fn wait_advance(&self, seen: u64, timeout: Duration) -> u64 {
+        let mut version = self
+            .version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + timeout;
+        while *version <= seen {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(version, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            version = guard;
+        }
+        *version
+    }
 }
 
 /// Whether `name` matches `[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}`.
@@ -225,6 +279,7 @@ pub struct Store {
     clock: Clock,
     created_shards: Box<[AtomicBool; 256]>,
     pins_dir_ready: AtomicBool,
+    publish: PublishSignal,
     #[cfg(not(target_os = "linux"))]
     pending_syncs: std::sync::Mutex<PendingSyncs>,
 }
@@ -329,6 +384,7 @@ impl Store {
             clock: system_clock(),
             created_shards: Box::new(std::array::from_fn(|_| AtomicBool::new(false))),
             pins_dir_ready: AtomicBool::new(true),
+            publish: PublishSignal::default(),
             #[cfg(not(target_os = "linux"))]
             pending_syncs: std::sync::Mutex::new(PendingSyncs::default()),
         })
@@ -344,6 +400,22 @@ impl Store {
     /// The root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Current publication counter. Every object newly stored via
+    /// [`Store::put`]/[`Store::commit`],
+    /// [`Store::put_or_repair_hashed_bytes_with_barrier`], or [`Store::publish`]
+    /// advances it and wakes waiters.
+    pub fn publish_version(&self) -> u64 {
+        self.publish.current_version()
+    }
+
+    /// Block until the publication counter advances past `seen_version` or
+    /// `timeout` elapses, returning the counter value observed. Callers must
+    /// re-check the object after waking: notifications are global and may be
+    /// spurious or for unrelated objects.
+    pub fn wait_for_publish(&self, seen_version: u64, timeout: Duration) -> u64 {
+        self.publish.wait_advance(seen_version, timeout)
     }
 
     /// Current time according to the store's clock.
@@ -638,6 +710,7 @@ impl Store {
         self.object_dir(want)?;
         self.rename_into_object(staged, want, &target)?;
         self.mark_present(namespace, want, &target, persistent)?;
+        self.publish.notify_published();
         Ok(target)
     }
 
@@ -754,7 +827,12 @@ impl Store {
             Ok(true)
         })();
         match publish {
-            Ok(stored) => Ok((target, stored)),
+            Ok(stored) => {
+                if stored {
+                    self.publish.notify_published();
+                }
+                Ok((target, stored))
+            }
             Err(e) => {
                 let _ = remove_missing_ok(&staged);
                 Err(e)
@@ -812,7 +890,10 @@ impl Store {
         let _repair_lock = self.lock_object_repair()?;
         self.object_dir(digest)?;
         match self.try_hardlink_into_object(staged, digest, &self.object_path(digest)) {
-            Ok(()) => Ok(Publish::Created),
+            Ok(()) => {
+                self.publish.notify_published();
+                Ok(Publish::Created)
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Publish::Exists),
             Err(e) => Err(e.into()),
         }
