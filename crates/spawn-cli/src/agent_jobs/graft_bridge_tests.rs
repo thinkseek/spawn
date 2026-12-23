@@ -15,7 +15,10 @@ use spawn_core::authority::FencingVerdict;
 use spawn_core::node_proto::result::AgentReturn;
 use spawn_postgres::RemoteAgentCompleted;
 
-use super::{MirrorInput, deliver_to_graft, encode_hex, sign_change_cob, utc_rfc3339};
+use super::{
+    MirrorInput, REVISION_EPOCH_STRIDE, deliver_to_graft, encode_hex, fencing_epoch,
+    sign_change_cob, utc_rfc3339,
+};
 use crate::integrate::remote::{
     GRAFT_CONFIG_ENV, GraftEndpoint, parse_graft_repo_slug, parse_graft_url,
     parse_loopback_http_url,
@@ -114,6 +117,7 @@ fn sign_change_cob_produces_verifiable_ed25519_canonical_wire() {
     let input = MirrorInput {
         source: "https://github.com/nwverse/persona.git",
         task_id: 108,
+        task_revisions: 0,
         job: &job,
         actor: "agent-alpha",
         title: "add decentralized bridge",
@@ -240,6 +244,7 @@ fn deliver_to_graft_posts_exact_spawn_wire_and_handles_chunked_response() {
     let input = MirrorInput {
         source: "https://github.com/nwverse/persona.git",
         task_id: 108,
+        task_revisions: 0,
         job: &job,
         actor: "agent-alpha",
         title: "wire spawn bundle ingest",
@@ -467,6 +472,7 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
     let input = MirrorInput {
         source: &git_url,
         task_id: 108,
+        task_revisions: 0,
         job: &job,
         actor: "spawn-rust",
         title: "live cross-language ingest",
@@ -495,4 +501,18 @@ fn live_graftd_cross_language_bundle_and_cob_ingest_if_installed() {
         stale_err.contains("HTTP 409"),
         "expected HTTP 409, got {stale_err}"
     );
+}
+
+#[test]
+fn fencing_epoch_advances_monotonically_across_task_revisions_and_lease_retries() {
+    assert_eq!(fencing_epoch(0, 7), 7);
+    assert_eq!(fencing_epoch(0, 0), 1);
+    assert_eq!(fencing_epoch(-3, 2), 2);
+    let rev0_retried = fencing_epoch(0, 3);
+    let rev1_fresh = fencing_epoch(1, 1);
+    let rev2_fresh = fencing_epoch(2, 1);
+    assert_eq!(rev1_fresh, REVISION_EPOCH_STRIDE + 1);
+    assert!(rev1_fresh > rev0_retried);
+    assert!(rev2_fresh > rev1_fresh);
+    assert!(fencing_epoch(1, 2) > rev1_fresh);
 }
