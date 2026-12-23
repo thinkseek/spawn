@@ -973,3 +973,257 @@ fn objective_files_extend_feature_contract_leases_and_reject_protected_paths() {
         );
     }
 }
+
+/// The exact RSI-001 shape: an objective whose `files` list names concrete
+/// new files under directories the registry does not know yet, plus a shared
+/// root module and the registry itself. The derived leases must cover every
+/// required path (including generated siblings) and no unrelated path.
+#[test]
+fn objective_contract_widens_new_files_to_greenfield_dirs_and_shares_root_files() {
+    use spawn_core::coord::{LeaseMode, LeasePath, RepoPath};
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    let registry: FeatureRegistry = serde_json::from_value(json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "D", "description": "d", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-kernel", "title": "Kernel", "kind": "capability", "summary": "s",
+             "files": ["crates/spawn-cli/src/coord_cli/chain.rs"],
+             "verification": {"check": {"kind": "test", "command": "cargo test -p spawn-cli"}, "invariants": ["leases_respected"]}},
+            {"id": "cap-bridge", "title": "Bridge", "kind": "capability", "summary": "s",
+             "files": ["crates/spawn-core/src/lib.rs"],
+             "verification": {"check": {"kind": "review"}, "invariants": []}}
+        ]
+    }))
+    .expect("registry");
+
+    let files = [
+        "spec/intent/task_lifecycle.ca",
+        "spec/intent/cairn.proof.json",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.release.ll",
+        "crates/spawn-core/src/verified/task_lifecycle.rs",
+        "crates/spawn-core/src/verified/mod.rs",
+        "crates/spawn-core/src/lib.rs",
+        "docs/feature-map/registry.json",
+    ]
+    .map(str::to_string);
+
+    let spec = super::derive_feature_contract_spec("cap-kernel", &registry, "registry", &files)
+        .expect("derive objective contract");
+
+    let dir = |p: &str| LeasePath::Dir(RepoPath::new(p).unwrap());
+    let file = |p: &str| LeasePath::File(RepoPath::new(p).unwrap());
+    let has = |path: &LeasePath, mode: LeaseMode| {
+        spec.leases
+            .iter()
+            .any(|l| l.path == *path && l.mode == mode)
+    };
+
+    // New directories are leased exclusively as directories, not as a set of
+    // concrete files that would miss generated siblings.
+    assert!(has(&dir("spec/intent"), LeaseMode::Exclusive));
+    assert!(has(
+        &dir("crates/spawn-core/src/verified"),
+        LeaseMode::Exclusive
+    ));
+    assert!(
+        !spec
+            .leases
+            .iter()
+            .any(|l| l.path == file("spec/intent/task_lifecycle.ca")),
+        "greenfield files collapse to their parent dir lease"
+    );
+
+    // Shared root files are file leases held Shared.
+    assert!(has(
+        &file("crates/spawn-core/src/lib.rs"),
+        LeaseMode::Shared
+    ));
+    assert!(
+        has(&file("docs/feature-map/registry.json"), LeaseMode::Shared),
+        "registry.json is always a shared lease"
+    );
+
+    // Every path the objective must create or edit is admitted...
+    for required in [
+        "spec/intent/task_lifecycle.ca",
+        "spec/intent/cairn.proof.json",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.release.ll",
+        "crates/spawn-core/src/verified/task_lifecycle.rs",
+        "crates/spawn-core/src/verified/mod.rs",
+        "crates/spawn-core/src/lib.rs",
+        "docs/feature-map/registry.json",
+    ] {
+        let p = RepoPath::new(required).unwrap();
+        assert!(
+            spec.leases.iter().any(|l| l.path.covers(&p)),
+            "required path {required} must be covered by a lease: {:?}",
+            spec.leases
+        );
+    }
+
+    // ...and unrelated paths stay outside the contract (the same predicate
+    // seal.rs::check and evaluate_pre_gate_contract_hygiene enforce).
+    for unrelated in [
+        "crates/spawn-core/src/other_module.rs",
+        "crates/spawn-cli/src/main.rs",
+        "spec/other/notes.md",
+        "scripts/rsi/run.sh",
+        "Cargo.toml",
+    ] {
+        let p = RepoPath::new(unrelated).unwrap();
+        assert!(
+            !spec.leases.iter().any(|l| l.path.covers(&p)),
+            "unrelated path {unrelated} must not be leased: {:?}",
+            spec.leases
+        );
+    }
+}
+
+/// The incident shape against the real feature map: concrete (non-trailing)
+/// objective files for objective 001 must widen to the two new directories
+/// and share the root module, while still covering every handoff path.
+#[test]
+fn objective_001_concrete_files_widen_to_new_dirs_in_real_registry() {
+    use spawn_core::coord::{LeaseMode, LeasePath, RepoPath};
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reg_bytes =
+        std::fs::read(root.join("docs/feature-map/registry.json")).expect("read registry");
+    let registry: FeatureRegistry =
+        serde_json::from_slice(&reg_bytes).expect("parse feature registry");
+
+    let files = [
+        "spec/intent/task_lifecycle.ca",
+        "spec/intent/cairn.proof.json",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.release.ll",
+        "crates/spawn-core/src/verified/task_lifecycle.rs",
+        "crates/spawn-core/src/verified/mod.rs",
+        "crates/spawn-core/src/lib.rs",
+        "docs/feature-map/registry.json",
+    ]
+    .map(str::to_string);
+
+    let spec = super::derive_feature_contract_spec(
+        "cap-verifiable-chain-kernel",
+        &registry,
+        "registry",
+        &files,
+    )
+    .expect("derive objective 001 contract");
+
+    assert!(spec.leases.contains(&spawn_core::coord::FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("spec/intent").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(spec.leases.contains(&spawn_core::coord::FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("crates/spawn-core/src/verified").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(spec.leases.contains(&spawn_core::coord::FileLockLease {
+        path: LeasePath::File(RepoPath::new("crates/spawn-core/src/lib.rs").unwrap()),
+        mode: LeaseMode::Shared,
+    }));
+
+    // The exact paths the blocked worker listed in its handoff `open`.
+    for open_path in [
+        "crates/spawn-core/src/lib.rs",
+        "crates/spawn-core/src/verified/mod.rs",
+        "crates/spawn-core/src/verified/task_lifecycle.rs",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.proof.json",
+        "spec/intent/cairn.release.ll",
+    ] {
+        let p = RepoPath::new(open_path).unwrap();
+        assert!(
+            spec.leases.iter().any(|l| l.path.covers(&p)),
+            "handoff open path {open_path} must be leased"
+        );
+    }
+}
+
+/// Sibling of the no-production-files repair: a feature whose registry entry
+/// only names test files is uncontractable on its own, but objective `files`
+/// naming production work rescues it; without any production path the
+/// derivation still fails with a clear reason instead of emitting a contract
+/// the worker must block on.
+#[test]
+fn objective_files_rescue_test_only_feature_and_fail_without_production() {
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    let registry: FeatureRegistry = serde_json::from_value(json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "D", "description": "d", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-tests-only", "title": "Tests", "kind": "capability", "summary": "s",
+             "files": ["crates/demo/tests/e2e.rs"],
+             "verification": {"check": {"kind": "test", "command": "cargo test"}, "invariants": []}}
+        ]
+    }))
+    .expect("registry");
+
+    // No objective files: still the clear no-production error.
+    let err = super::derive_feature_contract_spec("cap-tests-only", &registry, "registry", &[])
+        .err()
+        .expect("test-only feature without objective files must fail");
+    assert!(
+        err.contains("no production files"),
+        "unexpected error: {err}"
+    );
+
+    // Objective only adds more test paths: still no production work.
+    let err = super::derive_feature_contract_spec(
+        "cap-tests-only",
+        &registry,
+        "registry",
+        &["crates/demo/tests/extra.rs".to_string()],
+    )
+    .err()
+    .expect("test-only objective files must still fail");
+    assert!(
+        err.contains("no production files"),
+        "unexpected error: {err}"
+    );
+
+    // Objective supplies a production module in a new directory: rescued and
+    // widened to the new parent directory.
+    let spec = super::derive_feature_contract_spec(
+        "cap-tests-only",
+        &registry,
+        "registry",
+        &["crates/demo/src/lifecycle.rs".to_string()],
+    )
+    .expect("objective production files rescue the contract");
+    let p = spawn_core::coord::RepoPath::new("crates/demo/src/lifecycle.rs").unwrap();
+    assert!(spec.leases.iter().any(|l| l.path.covers(&p)));
+    let sibling = spawn_core::coord::RepoPath::new("crates/demo/src/mod.rs").unwrap();
+    assert!(
+        spec.leases.iter().any(|l| l.path.covers(&sibling)),
+        "the greenfield parent lease covers sibling modules"
+    );
+}
+
+/// Backlog parsing must carry the `files` list through `task_of` so the
+/// derivation sees it (regression for the contract gap).
+#[test]
+fn backlog_task_parses_files_list() {
+    let task = super::task_of(
+        r#"{"id":7,"title":"t","prompt":"p","feature":"f",
+            "files":["crates/a/src/lib.rs","spec/intent/"]}"#,
+        "007.json",
+    )
+    .expect("parse");
+    assert_eq!(
+        task.files,
+        vec![
+            "crates/a/src/lib.rs".to_string(),
+            "spec/intent/".to_string()
+        ]
+    );
+    let empty = super::task_of(r#"{"id":8,"title":"t","prompt":"p"}"#, "008.json").expect("parse");
+    assert!(empty.files.is_empty());
+}

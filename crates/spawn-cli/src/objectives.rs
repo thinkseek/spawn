@@ -1310,19 +1310,12 @@ fn derive_feature_contract_spec(
     source_label: &str,
     extra_files: &[String],
 ) -> Result<crate::coord_cli::revision::DerivedFeatureSpec, String> {
-    let mut spec = crate::coord_cli::revision::derive_feature_contract_spec(
+    crate::coord_cli::revision::derive_objective_feature_contract_spec(
         feature_id,
         registry,
         source_label,
-        "objective feature id must be non-empty",
-    )?;
-    crate::coord_cli::revision::extend_leases_with_objective_files(
-        feature_id,
-        registry,
         extra_files,
-        &mut spec.leases,
-    )?;
-    Ok(spec)
+    )
 }
 
 pub(crate) fn resolve_objective_base(

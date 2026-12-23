@@ -698,6 +698,67 @@ fn path_invariants_registry_coverage_and_leases_contract() {
     );
 }
 
+/// RSI lease-gap regression: a derived objective contract widens new files to
+/// exclusive parent-directory leases and shares root files. Seal enforcement
+/// must admit every generated sibling (cairn artifacts, `mod.rs`) while still
+/// refusing paths outside those leases.
+#[test]
+fn greenfield_dir_leases_admit_generated_siblings_and_reject_outside() {
+    let mut contract = held(1771, None).contract;
+    contract.invariants = [Invariant::LeasesRespected {}].into();
+    contract.leases = [
+        FileLockLease {
+            path: LeasePath::Dir(RepoPath::new("spec/intent").unwrap()),
+            mode: LeaseMode::Exclusive,
+        },
+        FileLockLease {
+            path: LeasePath::Dir(RepoPath::new("crates/spawn-core/src/verified").unwrap()),
+            mode: LeaseMode::Exclusive,
+        },
+        FileLockLease {
+            path: LeasePath::File(RepoPath::new("crates/spawn-core/src/lib.rs").unwrap()),
+            mode: LeaseMode::Shared,
+        },
+        FileLockLease {
+            path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").unwrap()),
+            mode: LeaseMode::Shared,
+        },
+    ]
+    .into();
+
+    let touched = repo_paths(&[
+        "spec/intent/task_lifecycle.ca",
+        "spec/intent/cairn.proof.json",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.release.ll",
+        "crates/spawn-core/src/verified/task_lifecycle.rs",
+        "crates/spawn-core/src/verified/mod.rs",
+        "crates/spawn-core/src/lib.rs",
+        "docs/feature-map/registry.json",
+    ]);
+    assert!(
+        check(&contract, &touched, &BTreeSet::new(), &FakeSrc::default())
+            .unwrap()
+            .is_empty(),
+        "the derived leases must admit every objective-required path"
+    );
+
+    let outside = repo_paths(&[
+        "crates/spawn-core/src/other_module.rs",
+        "spec/other/notes.md",
+    ]);
+    let violations = check(&contract, &outside, &BTreeSet::new(), &FakeSrc::default()).unwrap();
+    assert_eq!(
+        violations,
+        [Violation::OutsideLeases {
+            paths: vec![
+                RepoPath::new("crates/spawn-core/src/other_module.rs").unwrap(),
+                RepoPath::new("spec/other/notes.md").unwrap(),
+            ]
+        }]
+    );
+}
+
 #[test]
 fn delivery_rows_and_digest_news_contract() {
     // 2. Delivery rows: remote placement, predecessor lineage, invalid row refusal

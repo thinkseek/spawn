@@ -265,6 +265,57 @@ pub(crate) fn derive_feature_contract_spec(
     source_label: &str,
     empty_err: &str,
 ) -> Result<DerivedFeatureSpec, String> {
+    derive_feature_contract_spec_inner(feature_id, registry, source_label, empty_err, true)
+}
+
+/// Derive a contract for an objective: the feature's registry files plus the
+/// objective backlog's explicit `files` list. Unlike the plain `--feature`
+/// derivation, a feature whose registry entry lists no production file is not
+/// rejected up front: objective-declared production paths may supply the work
+/// (greenfield modules/directories). The merged set is validated afterwards so
+/// a contract is never emitted when it still cannot express any production
+/// work the objective must deliver.
+pub(crate) fn derive_objective_feature_contract_spec(
+    feature_id: &str,
+    registry: &FeatureRegistry,
+    source_label: &str,
+    extra_files: &[String],
+) -> Result<DerivedFeatureSpec, String> {
+    let spec = derive_feature_contract_spec_inner(
+        feature_id,
+        registry,
+        source_label,
+        "objective feature id must be non-empty",
+        false,
+    )?;
+    let mut spec = spec;
+    extend_leases_with_objective_files(feature_id, registry, extra_files, &mut spec.leases)?;
+    let node = registry
+        .features
+        .iter()
+        .find(|feat| feat.id == feature_id.trim())
+        .ok_or_else(|| format!("unknown feature `{feature_id}` in {source_label}"))?;
+    let declared = node
+        .files
+        .iter()
+        .map(String::as_str)
+        .chain(extra_files.iter().map(String::as_str));
+    if !declared_has_production(declared) {
+        return Err(format!(
+            "feature `{feature_id}` has no production files to lease: its registry entry and \
+             the objective `files` list name only tests or other non-production paths"
+        ));
+    }
+    Ok(spec)
+}
+
+fn derive_feature_contract_spec_inner(
+    feature_id: &str,
+    registry: &FeatureRegistry,
+    source_label: &str,
+    empty_err: &str,
+    require_registry_production: bool,
+) -> Result<DerivedFeatureSpec, String> {
     let feature_id = feature_id.trim();
     if feature_id.is_empty() {
         return Err(empty_err.to_string());
@@ -319,7 +370,7 @@ pub(crate) fn derive_feature_contract_spec(
             mode,
         });
     }
-    if !has_prod {
+    if !has_prod && require_registry_production {
         return Err(format!(
             "feature `{feature_id}` has no production files to lease"
         ));
@@ -357,8 +408,18 @@ pub(crate) fn derive_feature_contract_spec(
 
 /// Merge objective-declared `"files"` (concrete file paths or trailing-`/`
 /// directory prefixes for greenfield/cross-feature work) into `leases`.
-/// Paths owned by another feature (or `docs/feature-map/registry.json`) are
-/// leased `Shared`; unowned or exclusively owned paths are leased `Exclusive`.
+///
+/// Lease shape follows what the objective actually has to create:
+/// - a concrete path already known to the registry (an existing file), or a
+///   root/shared integration file, gets a `File` lease; paths owned by
+///   another feature or named as a shared root are leased `Shared`;
+/// - a concrete path the registry does not know, whose parent directory holds
+///   no registry-known file (a not-yet-created greenfield directory), is
+///   widened to an exclusive `Dir` lease on that parent so every file the
+///   objective generates there (siblings such as `mod.rs`, `.h`, proof
+///   manifests) is covered;
+/// - a trailing-`/` entry is an explicit directory lease, `Shared` when
+///   another feature owns anything under it and `Exclusive` otherwise.
 pub(crate) fn extend_leases_with_objective_files(
     feature_id: &str,
     registry: &FeatureRegistry,
@@ -369,6 +430,11 @@ pub(crate) fn extend_leases_with_objective_files(
         return Ok(());
     }
     let registry_rel = crate::feature_inventory::DEFAULT_REGISTRY_REL;
+    let all_files: BTreeSet<&str> = registry
+        .features
+        .iter()
+        .flat_map(|feat| feat.files.iter().map(|r| r.trim().trim_start_matches("./")))
+        .collect();
     let other_files: BTreeSet<&str> = registry
         .features
         .iter()
@@ -409,23 +475,47 @@ pub(crate) fn extend_leases_with_objective_files(
         let repo_path = RepoPath::new(norm).map_err(|error| {
             format!("feature `{feature_id}` objective invalid lease path {raw:?}: {error}")
         })?;
-        let (lease_path, owned_by_other) = if is_dir {
-            let prefix = format!("{norm}/");
-            let other = other_files
-                .iter()
-                .any(|p| *p == norm || p.starts_with(&prefix));
-            (LeasePath::Dir(repo_path), other)
-        } else {
-            let other = norm == registry_rel || other_files.contains(norm);
-            (LeasePath::File(repo_path), other)
-        };
-        if leases.iter().any(|existing| existing.path == lease_path) {
+        // Skip when an existing lease already covers the path (e.g. the feature
+        // derivation leased the concrete file, or a parent directory lease).
+        if leases
+            .iter()
+            .any(|existing| existing.path.covers(&repo_path))
+        {
             continue;
         }
-        let mode = if owned_by_other {
-            LeaseMode::Shared
+        let (lease_path, mode) = if is_dir {
+            let prefix = format!("{norm}/");
+            let owned_by_other = other_files
+                .iter()
+                .any(|p| *p == norm || p.starts_with(&prefix));
+            (
+                LeasePath::Dir(repo_path),
+                if owned_by_other {
+                    LeaseMode::Shared
+                } else {
+                    LeaseMode::Exclusive
+                },
+            )
         } else {
-            LeaseMode::Exclusive
+            let owned_by_other = norm == registry_rel || other_files.contains(norm);
+            let shared_root = is_shared_root_file(norm, registry_rel);
+            if owned_by_other || shared_root {
+                (LeasePath::File(repo_path), LeaseMode::Shared)
+            } else if let Some(parent) = parent_dir(norm)
+                && !parent_is_greenfield(parent, &all_files)
+            {
+                // Existing directory: the objective edits one concrete file in
+                // it; lease exactly that file rather than the whole tree.
+                (LeasePath::File(repo_path), LeaseMode::Exclusive)
+            } else {
+                // New file in a directory the registry does not know at all:
+                // widen to the parent directory so generated siblings are covered.
+                let parent = parent_dir(norm).unwrap_or(".");
+                let dir_path = RepoPath::new(parent).map_err(|error| {
+                    format!("feature `{feature_id}` objective invalid lease directory {parent:?}: {error}")
+                })?;
+                (LeasePath::Dir(dir_path), LeaseMode::Exclusive)
+            }
         };
         leases.insert(FileLockLease {
             path: lease_path,
@@ -433,6 +523,40 @@ pub(crate) fn extend_leases_with_objective_files(
         });
     }
     Ok(())
+}
+
+/// Whether `path` is a root/integration file that several objectives may need
+/// to wire into and therefore must be held `Shared`: the feature registry
+/// itself and crate root modules (`crates/<crate>/src/lib.rs`, `src/lib.rs`).
+fn is_shared_root_file(path: &str, registry_rel: &str) -> bool {
+    path == registry_rel || path == "src/lib.rs" || path.ends_with("/src/lib.rs")
+}
+
+/// The parent directory of a repository-relative file path, or `None` for a
+/// file at the repository root.
+fn parent_dir(path: &str) -> Option<&str> {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|p| !p.is_empty())
+}
+
+/// A parent directory is greenfield when no registry-known file lives at or
+/// below it: the directory (and the files the objective will create there) is
+/// not yet part of the feature map.
+fn parent_is_greenfield(parent: &str, all_files: &BTreeSet<&str>) -> bool {
+    let prefix = format!("{parent}/");
+    !all_files
+        .iter()
+        .any(|p| *p == parent || p.starts_with(&prefix))
+}
+
+/// Whether any declared path is production work under the same classifier the
+/// base feature derivation uses (test-only paths are excluded).
+fn declared_has_production<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    paths.into_iter().any(|raw| {
+        let norm = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        !classify_path(norm).is_excluded_from_prod_dep_graph()
+    })
 }
 
 fn parent_or_dot(path: &Path) -> PathBuf {
