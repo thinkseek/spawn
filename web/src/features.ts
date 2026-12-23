@@ -95,7 +95,6 @@ const readFeaturePriority = wOptObj({
   unproven_penalty: "n",
   cross_repo: "b",
 });
-export type FeaturePriority = NonNullable<ReturnType<typeof readFeaturePriority>>;
 
 const readChainRollup = wObj({
   chain: "s",
@@ -116,7 +115,6 @@ const readPrioritySummary = wOptObj({
   chains: wList(readChainRollup),
   top_hotspots: wList(readHotspot),
 });
-export type PrioritySummary = NonNullable<ReturnType<typeof readPrioritySummary>>;
 
 export const FEATURE_KINDS = [
   "domain",
