@@ -2276,6 +2276,7 @@
         "crates/spawn-core/src/l0_budget.rs",
         "crates/spawn-core/src/l0_budget/cairn_verified.rs",
         "crates/spawn-core/src/stage_progress.rs",
+        "crates/spawn-core/tests/l0_budget.rs",
         "spec/cairn/l0_budget.ca",
         "spec/cairn/l0_budget.proof.json",
         "deploy/gate-env.sh",
