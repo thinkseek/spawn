@@ -755,9 +755,12 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 23] = [
+const SUPERVISOR_FUNCTIONS: [&str; 24] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
+    // The contract-write fold's BUNDLE_HEAD/HANDOFF_PAGE call the open-task
+    // predicate inside latest_handoffs (RSI task-contract 42501 repair).
+    "spawn_coord_task_open(bigint) EXECUTE",
     "spawn_cost_task_conflict(bigint) EXECUTE",
     "spawn_decision_record(text) EXECUTE",
     "spawn_follow_up_cancel(bigint) EXECUTE",
@@ -1486,6 +1489,87 @@ fn spawn_reader_reads_the_coordinator_view_chain_but_not_mutators() {
 
     drop(reader_store);
     drop(reader);
+    drop(owner);
+    drop(store);
+    drop(schema);
+}
+
+/// RSI task-contract repair: the contract-write fold
+/// (`revision::write_revision` → `stage()` → `coord_store::bundle::fold` →
+/// `PostgresStore::fold_bundle`) runs `BUNDLE_HEAD`, whose `latest_handoffs`
+/// CTE calls `spawn_coord_task_open(bigint)`. That function is revoked from
+/// PUBLIC and was missing from the supervisor EXECUTE allowlist, so the fold
+/// failed with `42501 permission denied for function spawn_coord_task_open`
+/// for the supervisor login — blocking `spawn task contract --contract-file`,
+/// and the same fold behind `task assign --contract-file` and `task split`.
+/// The fold must succeed over a store connected as the supervisor login;
+/// PUBLIC stays revoked.
+#[test]
+fn the_supervisor_fold_bundle_can_call_coord_task_open() {
+    let (store, schema) = store("roles_sup_fold");
+    let mission = store
+        .mission_add("roles_sup_fold", &json!([READER_VIEW_SOURCE]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "roles_sup_fold",
+            "roles_sup_fold",
+            "default",
+        )
+        .expect("a task");
+    let leases = vec![lease("src/a/", Exclusive)];
+    let first = contract(task, mission, READER_VIEW_SOURCE, 1, &leases);
+    store.task_contract(&first).expect("revision 1");
+
+    // The CLI write path's store: this database's supervisor login.
+    let supervisor_store = common::login_store(&schema, "spawn_supervisor");
+    let () = supervisor_store
+        .fold_bundle(mission, task, |source| {
+            // HANDOFF_PAGE embeds the same `latest_handoffs` CTE.
+            source
+                .handoffs(0, 10)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .expect("the supervisor folds BUNDLE_HEAD and HANDOFF_PAGE");
+
+    // The grant is the supervisor's alone among the restricted logins;
+    // PUBLIC remains revoked (least privilege is unchanged).
+    let mut owner = admin(&schema);
+    let supervisor_role = common::login(&schema, "spawn_supervisor");
+    assert_catalog_function_matrix(
+        &mut owner,
+        &supervisor_role,
+        &["spawn_coord_task_open(bigint)"],
+        &[],
+    );
+    let public_execute: bool = owner
+        .query_one(
+            "select has_function_privilege('public', 'spawn_coord_task_open(bigint)', 'execute')",
+            &[],
+        )
+        .expect("PUBLIC's privilege")
+        .get(0);
+    assert!(
+        !public_execute,
+        "PUBLIC must not execute spawn_coord_task_open"
+    );
+    let reader_role = common::login(&schema, "spawn_reader");
+    let reader_execute: bool = owner
+        .query_one(
+            "select has_function_privilege($1::text, 'spawn_coord_task_open(bigint)', 'execute')",
+            &[&reader_role],
+        )
+        .expect("the reader's privilege")
+        .get(0);
+    assert!(
+        !reader_execute,
+        "the reader does not run BUNDLE_HEAD and must not gain this grant"
+    );
+
+    drop(supervisor_store);
     drop(owner);
     drop(store);
     drop(schema);

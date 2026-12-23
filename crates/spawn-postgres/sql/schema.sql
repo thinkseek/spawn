@@ -13719,6 +13719,9 @@ begin
     foreach v_fn in array array[
         'spawn_commit_now(text)', 'spawn_commit_now_rows(text)', 'spawn_mission_add(text, jsonb, text)',
         'spawn_mission_close(bigint, text, text)',
+        -- BUNDLE_HEAD/HANDOFF_PAGE fold via the latest_handoffs CTE calls this
+        -- open-task predicate; the supervisor's contract write folds first.
+        'spawn_coord_task_open(bigint)',
         'spawn_task_assign(bigint, text, text, text, text, boolean, boolean, integer, text, jsonb, text, text, text)',
         'spawn_task_review(bigint, boolean, text, integer, text, text, text)', 'spawn_task_cancel(bigint)',
         'spawn_task_restart(bigint, text)', 'spawn_task_reassign(bigint, text)',
