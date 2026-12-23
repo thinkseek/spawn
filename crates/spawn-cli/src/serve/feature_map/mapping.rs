@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
-use spawn_core::feature_coverage::{ChainTier, FeatureKind, FeatureVerificationSpec, IntentClause};
+use spawn_core::feature_coverage::{FeatureKind, FeatureVerificationSpec, IntentClause};
+use spawn_core::feature_priority::ChainTier;
 
 use super::fields::{
     files_of, optional_text, relations_of, required_text, tags_of, validate_feature_id,

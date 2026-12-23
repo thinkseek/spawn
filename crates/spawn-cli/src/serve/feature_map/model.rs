@@ -1,6 +1,7 @@
 //! Core feature map records: [`Spec`], [`Relation`], [`Source`], and [`Native`].
 
-use spawn_core::feature_coverage::{ChainTier, FeatureVerificationSpec};
+use spawn_core::feature_coverage::FeatureVerificationSpec;
+use spawn_core::feature_priority::ChainTier;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Spec {
