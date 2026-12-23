@@ -65,7 +65,7 @@ In a plain map, one objective belongs to at most one capability (duplicates refu
 ### 3.2 The curated registry as the mapping
 
 `docs/feature-map/registry.json` (`"schema_version": 1`) works directly as `--features`. Top level: `schema_version`, `initiative_id`, `boundary`, `features`.
-Node fields: `id`, `title`, `summary`, `kind`, `parent`, `tags`, `files`, `relations`, `provenance`, `status_note` (unknown fields or plain-map `sources` refused). `provenance` maps to sources:
+Node fields: `id`, `title`, `summary`, `kind`, `parent`, `tags`, `files`, `relations`, `provenance`, `status_note`, `verification`, `derives_from`, `chain_tier` (`"main" | "core" | "support"`, optional SSOT criticality tier; omitted defaults to `"support"`, unknown fields or plain-map `sources` refused). `provenance` maps to sources:
 
 | `provenance` list | Entry | Source |
 | --- | --- | --- |
@@ -181,9 +181,11 @@ recomputes state.
 
 ### 9.1 Capability priority
 
-`spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]` ranks capabilities by fatality (55%), normalized Git file churn (30%) and normalized fan-in (15%). Bands are P0 (75–100), P1 (50–74) and P2 (0–49).
-Fatality starts at 85/60/30 for main/core/support and adds 15 when the registry lacks a `verification` object. The ranking’s `verified` flag is independent of the evidence ladder’s `verified` state.
-The window defaults to 30 days (1–365). The default registry is `docs/feature-map/registry.json` under `--root` (default `.`). JSON includes chain rollups, ranked capabilities and up to 12 file hotspots.
+`spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]` (backed by the zero-IO `spawn_core::feature_priority` kernel) ranks capabilities with `score = (55 * fatality + 30 * heat + 15 * blast) / 100` (`P0: 75–100`, `P1: 50–74`, `P2: 0–49`):
+
+- **SSOT `chain_tier` (`Fatality 55%`)**: declared directly in `docs/feature-map/registry.json` (`main = 85`, `core = 60`, `support = 30`, default `support`). Adds `+15` when live `single_truth` is unproven/undefined/drift (offline CLI falls back to missing `verification` spec), plus `+5` per recent system-friction hit (capped at `+15`), clamped to `100`.
+- **Deduplicated code heat (`Heat 30%`)**: counts unique commits over non-doc/non-lockfile code paths (`docs/**`, `*.md`, `*.txt`, lockfiles excluded) and splits shared-file commit credit proportionally across owning capabilities (`100 / owners`) so shared files are never double-counted. `top_hotspots` lists up to 12 code files.
+- **Blast radius (`Blast 15%`)**: combines incoming dependency `fan_in` (`depends_on`, `uses`, `verified_by`, `implements`, `extends`) with cross-repo wire-protocol exposure (`+4` when owning `crates/spawn-node-proto/**`, `spec/cairn/**`, `docs/node-protocol-v1.md`, or tagged `cross-repo`/`wire-protocol`/`protocol`/`cairn`).
 
 <a id="universal-file-provenance"></a>
 

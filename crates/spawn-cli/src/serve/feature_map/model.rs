@@ -1,6 +1,6 @@
 //! Core feature map records: [`Spec`], [`Relation`], [`Source`], and [`Native`].
 
-use spawn_core::feature_coverage::FeatureVerificationSpec;
+use spawn_core::feature_coverage::{ChainTier, FeatureVerificationSpec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Spec {
@@ -16,6 +16,7 @@ pub(super) struct Spec {
     pub(super) sources: Vec<Source>,
     pub(super) verification: Option<FeatureVerificationSpec>,
     pub(super) derives_from: Vec<String>,
+    pub(super) chain_tier: Option<ChainTier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

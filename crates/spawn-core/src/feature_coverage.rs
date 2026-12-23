@@ -273,6 +273,60 @@ impl BoundaryPolicy {
     }
 }
 
+/// Priority chain tier declared in the feature registry (SSOT for criticality).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainTier {
+    /// Core execution & durability spine (`fatality_base = 85`).
+    Main,
+    /// Primary platform runtime, API & observability tier (`fatality_base = 60`).
+    Core,
+    /// Supporting surfaces & auxiliary tooling (`fatality_base = 30`).
+    #[default]
+    Support,
+}
+
+impl ChainTier {
+    /// Canonical lowercase tier identifier (`"main"`, `"core"`, `"support"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Core => "core",
+            Self::Support => "support",
+        }
+    }
+
+    /// Canonical chain rollup key (`"main_chain"`, `"core_chain"`, `"support_chain"`).
+    pub const fn chain_name(self) -> &'static str {
+        match self {
+            Self::Main => "main_chain",
+            Self::Core => "core_chain",
+            Self::Support => "support_chain",
+        }
+    }
+
+    /// Base fatality score (`0..=100`) before unproven/friction risk adjustments.
+    pub const fn fatality_base(self) -> u32 {
+        match self {
+            Self::Main => 85,
+            Self::Core => 60,
+            Self::Support => 30,
+        }
+    }
+
+    /// Parse a registry tier label (`main`, `core`, `support`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "main" | "main_chain" => Some(Self::Main),
+            "core" | "core_chain" => Some(Self::Core),
+            "support" | "support_chain" => Some(Self::Support),
+            _ => None,
+        }
+    }
+}
+
 /// Kind of feature node in the registry graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -402,6 +456,8 @@ pub struct FeatureProvenance {
     pub(crate) verification: Option<FeatureVerificationSpec>,
     #[serde(skip)]
     pub(crate) derives_from: Vec<String>,
+    #[serde(skip)]
+    pub(crate) chain_tier: Option<ChainTier>,
 }
 
 /// One genuine feature node in the project feature map.
@@ -459,6 +515,18 @@ impl FeatureNode {
         self.provenance.derives_from = ids;
         self
     }
+
+    /// Priority chain tier declared in the registry, if any.
+    pub const fn chain_tier(&self) -> Option<ChainTier> {
+        self.provenance.chain_tier
+    }
+
+    /// Attach or replace this feature node's declared priority chain tier.
+    #[must_use]
+    pub const fn with_chain_tier(mut self, tier: Option<ChainTier>) -> Self {
+        self.provenance.chain_tier = tier;
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -478,6 +546,8 @@ struct FeatureNodeRefWire<'a> {
     verification: Option<&'a FeatureVerificationSpec>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     derives_from: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_tier: Option<ChainTier>,
 }
 
 #[derive(Deserialize)]
@@ -500,6 +570,8 @@ struct FeatureNodeOwnedWire {
     verification: Option<FeatureVerificationSpec>,
     #[serde(default)]
     derives_from: Vec<String>,
+    #[serde(default)]
+    chain_tier: Option<ChainTier>,
 }
 
 impl Serialize for FeatureNode {
@@ -516,6 +588,7 @@ impl Serialize for FeatureNode {
             provenance: &self.provenance,
             verification: self.provenance.verification.as_ref(),
             derives_from: &self.provenance.derives_from,
+            chain_tier: self.provenance.chain_tier,
         }
         .serialize(serializer)
     }
@@ -526,6 +599,7 @@ impl<'de> Deserialize<'de> for FeatureNode {
         let mut wire = FeatureNodeOwnedWire::deserialize(deserializer)?;
         wire.provenance.verification = wire.verification;
         wire.provenance.derives_from = wire.derives_from;
+        wire.provenance.chain_tier = wire.chain_tier;
         Ok(Self {
             id: wire.id,
             title: wire.title,

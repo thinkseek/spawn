@@ -862,7 +862,8 @@
       "derives_from": [
         "intent-durable-execution",
         "intent-closed-contracts"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-cli-entrypoint",
@@ -1128,7 +1129,8 @@
       "derives_from": [
         "intent-durable-execution",
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-storage-lifecycle",
@@ -1417,7 +1419,8 @@
       "derives_from": [
         "intent-durable-execution",
         "intent-fail-closed-safety"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-herdr-runner",
@@ -1710,7 +1713,8 @@
       },
       "derives_from": [
         "intent-durable-execution"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-workspace-storage",
@@ -1843,7 +1847,8 @@
       },
       "derives_from": [
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-jev-judge-relay",
@@ -2231,7 +2236,8 @@
       "derives_from": [
         "intent-product-effect",
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-rsi-integration-gate",
@@ -2486,7 +2492,8 @@
       "derives_from": [
         "intent-fail-closed-safety",
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-agent-grading",
@@ -2600,7 +2607,8 @@
       "derives_from": [
         "intent-product-effect",
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-node-registry",
@@ -2804,7 +2812,8 @@
       },
       "derives_from": [
         "intent-durable-execution"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-scorecard-and-cost",
@@ -3113,7 +3122,8 @@
       "derives_from": [
         "intent-fail-closed-safety",
         "intent-human-clarity"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-secrets-and-masking",
@@ -3520,7 +3530,8 @@
       },
       "derives_from": [
         "intent-fail-closed-safety"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-serve-http-api",
@@ -3815,7 +3826,8 @@
       "derives_from": [
         "intent-closed-contracts",
         "intent-fail-closed-safety"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-web-dashboard",
@@ -4183,7 +4195,8 @@
       "derives_from": [
         "intent-human-clarity",
         "intent-objective-truth"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-web-shell-design-system",
@@ -5195,6 +5208,7 @@
         "Cargo.lock",
         "Cargo.toml",
         "crates/spawn-cli/src/feature_inventory.rs",
+        "crates/spawn-cli/src/feature_observe.rs",
         "crates/spawn-cli/tests/features_graph.rs",
         "crates/spawn-cli/tests/features_sync.rs",
         "crates/spawn-codegraph/Cargo.toml",
@@ -5216,11 +5230,12 @@
         "crates/spawn-codegraph/src/rust/tokens.rs",
         "crates/spawn-codegraph/src/scaffold.rs",
         "crates/spawn-codegraph/tests/rust_graph.rs",
-        "crates/spawn-core/src/feature_deps.rs",
-        "web/src/components/features/DependencyTruthPanel.tsx",
         "crates/spawn-core/src/feature_coverage.rs",
+        "crates/spawn-core/src/feature_deps.rs",
+        "crates/spawn-core/src/feature_priority.rs",
+        "crates/spawn-core/tests/feature_priority.rs",
         "rsi/scenarios/check-features.sh",
-        "crates/spawn-cli/src/feature_observe.rs",
+        "web/src/components/features/DependencyTruthPanel.tsx",
         "web/src/featureCoverage.ts"
       ],
       "relations": [
@@ -5331,7 +5346,8 @@
       },
       "derives_from": [
         "intent-durable-execution"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-fleet-self-healing",
@@ -5410,7 +5426,8 @@
       "derives_from": [
         "intent-durable-execution",
         "intent-fail-closed-safety"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-verifiable-chain-kernel",
@@ -5481,7 +5498,8 @@
       "derives_from": [
         "intent-objective-truth",
         "intent-durable-execution"
-      ]
+      ],
+      "chain_tier": "main"
     },
     {
       "id": "cap-mission-node-labels",
@@ -5605,7 +5623,8 @@
       },
       "derives_from": [
         "intent-fail-closed-safety"
-      ]
+      ],
+      "chain_tier": "core"
     },
     {
       "id": "cap-code-health-gates",
@@ -5727,7 +5746,8 @@
         "intent-durable-execution",
         "intent-closed-contracts",
         "intent-human-clarity"
-      ]
+      ],
+      "chain_tier": "core"
     }
   ],
   "intent": [

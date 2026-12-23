@@ -1079,6 +1079,7 @@ mod tests {
                 invariants: Vec::new(),
             }),
             derives_from: Vec::new(),
+            chain_tier: None,
         }
     }
 

@@ -128,6 +128,7 @@ pub mod driver_gemini;
 pub mod event;
 pub mod feature_coverage;
 pub mod feature_deps;
+pub mod feature_priority;
 pub mod follow_up;
 pub mod grading;
 pub mod id;

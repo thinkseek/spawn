@@ -1,0 +1,489 @@
+//! Pure zero-IO capability importance & priority scoring kernel.
+//!
+//! `score = (55 * fatality + 30 * heat + 15 * blast) / 100` (`0..=100`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::feature_coverage::ChainTier;
+
+const CROSS_REPO_FAN_BONUS: usize = 4;
+
+/// Closed priority band (`P0 >= 75`, `P1 = 50..=74`, `P2 = 0..=49`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum PriorityBand {
+    /// Highest-urgency capability (`score >= 75`).
+    P0,
+    /// High-priority capability (`score = 50..=74`).
+    P1,
+    /// Normal/supporting capability (`score = 0..=49`).
+    P2,
+}
+
+impl PriorityBand {
+    /// Derive priority band from `0..=100` score.
+    #[must_use]
+    pub const fn from_score(score: u32) -> Self {
+        if score >= 75 {
+            Self::P0
+        } else if score >= 50 {
+            Self::P1
+        } else {
+            Self::P2
+        }
+    }
+
+    /// Canonical label (`"P0"`, `"P1"`, `"P2"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P0 => "P0",
+            Self::P1 => "P1",
+            Self::P2 => "P2",
+        }
+    }
+
+    /// Remote gate job weight (strictly below `OWNER_PRIORITY = 10`).
+    #[must_use]
+    pub const fn gate_job_priority(self, is_main_green_repair: bool) -> i32 {
+        if is_main_green_repair {
+            8
+        } else {
+            match self {
+                Self::P0 => 6,
+                Self::P1 => 3,
+                Self::P2 => 0,
+            }
+        }
+    }
+
+    /// Local gate queue rank (lower runs first).
+    #[must_use]
+    pub const fn queue_rank(self) -> u8 {
+        match self {
+            Self::P0 => 0,
+            Self::P1 => 1,
+            Self::P2 => 2,
+        }
+    }
+}
+
+/// Capability record fed into [`score_capabilities`].
+pub struct CapabilityInput<'a> {
+    /// Capability identifier.
+    pub id: &'a str,
+    /// Parent domain identifier.
+    pub domain: &'a str,
+    /// Registry-declared criticality tier.
+    pub chain_tier: ChainTier,
+    /// Offline fallback when live single-truth is absent.
+    pub has_verification_spec: bool,
+    /// Owned repo-relative paths.
+    pub files: &'a [String],
+    /// Declared capability tags.
+    pub tags: &'a [String],
+    /// Static incoming relation count.
+    pub fan_in: usize,
+}
+
+/// Optional live runtime signals from single-truth and PG friction history.
+#[derive(Default)]
+pub struct LiveSignals<'a> {
+    /// Live `single_truth.kind` per capability (`"verified"`, `"live"`, `"unproven"`, ...).
+    pub truth_kinds: HashMap<&'a str, &'a str>,
+    /// Recent system-friction incident count per capability.
+    pub friction_hits: HashMap<String, usize>,
+}
+
+/// Deduplicated Git commit history over non-doc code files.
+#[derive(Debug, Clone, Default)]
+pub struct GitChurn {
+    /// Commit sequence numbers touching each code file.
+    pub file_commits: HashMap<String, Vec<u32>>,
+}
+
+impl GitChurn {
+    /// Parse `git log --name-only --pretty=format:COMMIT:%H` output.
+    #[must_use]
+    pub fn from_git_log_output(stdout: &str) -> Self {
+        let mut churn = Self::default();
+        let mut commit_idx: u32 = 0;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for line in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if line.starts_with("COMMIT:") {
+                commit_idx = commit_idx.saturating_add(1);
+                seen.clear();
+            } else if commit_idx > 0 && is_code_hotspot(line) && seen.insert(line) {
+                churn
+                    .file_commits
+                    .entry(line.into())
+                    .or_default()
+                    .push(commit_idx);
+            }
+        }
+        churn
+    }
+
+    /// Top `limit` code-file hotspots sorted by descending commit count.
+    #[must_use]
+    pub fn top_hotspots(&self, limit: usize) -> Vec<HotspotRow> {
+        let mut rows: Vec<_> = self
+            .file_commits
+            .iter()
+            .filter(|(p, _)| is_code_hotspot(p))
+            .map(|(path, commits)| HotspotRow {
+                path: path.clone(),
+                commits: commits.len(),
+            })
+            .collect();
+        rows.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.path.cmp(&b.path)));
+        rows.truncate(limit);
+        rows
+    }
+}
+
+/// Ranked code-file hotspot entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct HotspotRow {
+    /// Repo-relative path.
+    pub path: String,
+    /// Unique commits touching this file.
+    pub commits: usize,
+}
+
+/// Priority breakdown for one capability.
+#[derive(Debug, Clone, Serialize)]
+pub struct CapabilityPriority {
+    /// Capability id.
+    pub id: String,
+    /// Parent domain id.
+    pub domain: String,
+    /// Declared chain tier.
+    pub chain: ChainTier,
+    /// True when no unproven penalty applied.
+    pub verified: bool,
+    /// True when owning cross-repo wire/protocol surfaces.
+    pub cross_repo: bool,
+    /// Incoming static dependency count.
+    pub fan_in: usize,
+    /// Deduplicated rounded code commit count.
+    pub churn_commits: usize,
+    /// Recent friction incident count.
+    pub friction_hits: usize,
+    /// Live or offline unproven penalty (`0` or `15`).
+    pub unproven_penalty: u32,
+    /// Normalized heat (`0..=100`).
+    pub heat_score: u32,
+    /// Normalized blast (`0..=100`).
+    pub blast_score: u32,
+    /// Combined fatality (`0..=100`).
+    pub fatality_score: u32,
+    /// Weighted priority (`0..=100`).
+    pub priority_score: u32,
+    /// Closed band (`P0`/`P1`/`P2`).
+    pub band: PriorityBand,
+}
+
+/// Per-chain aggregate rollup.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainRollup {
+    /// Chain key (`main_chain`, `core_chain`, `support_chain`).
+    pub chain: &'static str,
+    /// Closed tier enum.
+    pub tier: ChainTier,
+    /// Capability count.
+    pub capabilities: usize,
+    /// `P0` count.
+    pub p0_count: usize,
+    /// `P1` count.
+    pub p1_count: usize,
+    /// `P2` count.
+    pub p2_count: usize,
+    /// Deduplicated code commits across chain.
+    pub total_churn: usize,
+    /// Mean priority score.
+    pub avg_priority: u32,
+}
+
+/// Full priority ranking report.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriorityReport {
+    /// Chain-level rollups.
+    pub chains: Vec<ChainRollup>,
+    /// Ranked capabilities.
+    pub capabilities: Vec<CapabilityPriority>,
+    /// Top code-file hotspots.
+    pub top_hotspots: Vec<HotspotRow>,
+}
+
+/// Exclude docs and lockfiles so code heat tracks real logic changes.
+#[must_use]
+pub fn is_code_hotspot(path: &str) -> bool {
+    let p = path.trim_start_matches("./");
+    if p.is_empty()
+        || p.starts_with("docs/")
+        || matches!(
+            p,
+            "Cargo.lock" | "pnpm-lock.yaml" | "web/pnpm-lock.yaml" | "package-lock.json"
+        )
+    {
+        return false;
+    }
+    !p.rsplit('.')
+        .next()
+        .filter(|_| p.contains('.'))
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
+}
+
+fn has_cross_repo_surface(files: &[String], tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "cross-repo" | "wire-protocol" | "protocol" | "cairn"
+        )
+    }) || files.iter().any(|f| {
+        let p = f.trim_start_matches("./");
+        p.starts_with("crates/spawn-node-proto/")
+            || p.starts_with("spec/cairn/")
+            || p == "docs/node-protocol-v1.md"
+    })
+}
+
+/// Score capabilities from inputs, deduplicated code churn, and live signals.
+#[must_use]
+pub fn score_capabilities(
+    inputs: &[CapabilityInput<'_>],
+    churn: &GitChurn,
+    signals: &LiveSignals<'_>,
+) -> PriorityReport {
+    let mut owners: HashMap<&str, usize> = HashMap::new();
+    for cap in inputs {
+        for f in cap
+            .files
+            .iter()
+            .map(|s| s.trim_start_matches("./"))
+            .filter(|p| is_code_hotspot(p))
+        {
+            *owners.entry(f).or_insert(0) += 1;
+        }
+    }
+    let raw: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, cap)| {
+            let mut credit: HashMap<u32, u64> = HashMap::new();
+            for p in cap
+                .files
+                .iter()
+                .map(|s| s.trim_start_matches("./"))
+                .filter(|p| is_code_hotspot(p))
+            {
+                let share = (100 / owners.get(p).copied().unwrap_or(1).max(1) as u64).max(1);
+                if let Some(commits) = churn.file_commits.get(p) {
+                    for &cid in commits {
+                        let e = credit.entry(cid).or_insert(0);
+                        *e = (*e).max(share);
+                    }
+                }
+            }
+            let cross = has_cross_repo_surface(cap.files, cap.tags);
+            let eff_fan = cap.fan_in + if cross { CROSS_REPO_FAN_BONUS } else { 0 };
+            let friction = signals.friction_hits.get(cap.id).copied().unwrap_or(0);
+            let unproven = match signals.truth_kinds.get(cap.id).copied() {
+                Some("verified" | "live") => 0,
+                Some(_) => 15,
+                None => u32::from(!cap.has_verification_spec) * 15,
+            };
+            (
+                idx,
+                credit.values().copied().sum::<u64>(),
+                eff_fan,
+                cross,
+                friction,
+                unproven,
+            )
+        })
+        .collect();
+    let max_centi = raw.iter().map(|r| r.1).max().unwrap_or(1).max(1);
+    let max_fan = raw.iter().map(|r| r.2).max().unwrap_or(1).max(1);
+    let mut caps: Vec<_> = raw
+        .into_iter()
+        .map(
+            |(idx, centi, eff_fan, cross_repo, friction_hits, unproven_penalty)| {
+                let cap = &inputs[idx];
+                let churn_commits = if centi == 0 {
+                    0
+                } else {
+                    usize::try_from((centi + 50) / 100)
+                        .unwrap_or(usize::MAX)
+                        .max(1)
+                };
+                let heat_score = u32::try_from((centi * 100) / max_centi).unwrap_or(100);
+                let blast_score = u32::try_from((eff_fan * 100) / max_fan).unwrap_or(100);
+                let f_pen = u32::try_from(friction_hits.min(3)).unwrap_or(3) * 5;
+                let fatality_score =
+                    (cap.chain_tier.fatality_base() + unproven_penalty + f_pen).min(100);
+                let priority_score =
+                    ((55 * fatality_score + 30 * heat_score + 15 * blast_score) / 100).min(100);
+                CapabilityPriority {
+                    id: cap.id.into(),
+                    domain: cap.domain.into(),
+                    chain: cap.chain_tier,
+                    verified: unproven_penalty == 0,
+                    cross_repo,
+                    fan_in: cap.fan_in,
+                    churn_commits,
+                    friction_hits,
+                    unproven_penalty,
+                    heat_score,
+                    blast_score,
+                    fatality_score,
+                    priority_score,
+                    band: PriorityBand::from_score(priority_score),
+                }
+            },
+        )
+        .collect();
+    caps.sort_by(|a, b| {
+        b.priority_score
+            .cmp(&a.priority_score)
+            .then_with(|| b.heat_score.cmp(&a.heat_score))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    PriorityReport {
+        chains: chain_rollups(&caps),
+        capabilities: caps,
+        top_hotspots: churn.top_hotspots(12),
+    }
+}
+
+struct OwnedCap {
+    id: String,
+    domain: String,
+    chain_tier: ChainTier,
+    has_ver: bool,
+    files: Vec<String>,
+    tags: Vec<String>,
+    fan: usize,
+}
+
+/// Score capabilities directly from a parsed `registry.json` value.
+#[must_use]
+pub fn compute_priority(
+    registry: &Value,
+    churn: &GitChurn,
+    signals: &LiveSignals<'_>,
+) -> PriorityReport {
+    let feats = registry["features"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut fan_in: HashMap<&str, usize> = HashMap::new();
+    for f in feats {
+        for rel in f["relations"].as_array().into_iter().flatten() {
+            if matches!(
+                rel["kind"].as_str(),
+                Some("depends_on" | "uses" | "verified_by" | "implements" | "extends")
+            ) && let Some(t) = rel["target"].as_str()
+            {
+                *fan_in.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+    let owned: Vec<OwnedCap> = feats
+        .iter()
+        .filter(|f| f["kind"].as_str() == Some("capability"))
+        .filter_map(|f| {
+            let id = f["id"].as_str()?.to_string();
+            let fan = fan_in.get(id.as_str()).copied().unwrap_or(0);
+            Some(OwnedCap {
+                id,
+                domain: f["parent"].as_str().unwrap_or("unknown").to_string(),
+                chain_tier: f["chain_tier"]
+                    .as_str()
+                    .and_then(ChainTier::parse)
+                    .unwrap_or(ChainTier::Support),
+                has_ver: f.get("verification").is_some_and(Value::is_object),
+                files: str_vec(&f["files"]),
+                tags: str_vec(&f["tags"]),
+                fan,
+            })
+        })
+        .collect();
+    let inputs: Vec<_> = owned
+        .iter()
+        .map(|c| CapabilityInput {
+            id: &c.id,
+            domain: &c.domain,
+            chain_tier: c.chain_tier,
+            has_verification_spec: c.has_ver,
+            files: &c.files,
+            tags: &c.tags,
+            fan_in: c.fan,
+        })
+        .collect();
+    score_capabilities(&inputs, churn, signals)
+}
+
+/// Map a task (via objective's feature or explicit `cap-*` mention in brief) to its highest [`PriorityBand`].
+#[must_use]
+pub fn task_priority_band<S1: BuildHasher, S2: BuildHasher>(
+    task_objective: Option<u32>,
+    task_brief: &str,
+    objective_features: &HashMap<u32, String, S1>,
+    priorities: &HashMap<String, CapabilityPriority, S2>,
+) -> PriorityBand {
+    let mut best = PriorityBand::P2;
+    if let Some(obj) = task_objective
+        && let Some(feat) = objective_features.get(&obj)
+        && let Some(cap) = priorities.get(feat)
+    {
+        best = best.min(cap.band);
+    }
+    for (id, cap) in priorities {
+        if task_brief.contains(id.as_str()) {
+            best = best.min(cap.band);
+        }
+    }
+    best
+}
+
+fn str_vec(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn chain_rollups(caps: &[CapabilityPriority]) -> Vec<ChainRollup> {
+    let mut m: BTreeMap<ChainTier, (usize, usize, usize, usize, usize, u32)> = BTreeMap::new();
+    for c in caps {
+        let e = m.entry(c.chain).or_default();
+        e.0 += 1;
+        e.1 += usize::from(c.band == PriorityBand::P0);
+        e.2 += usize::from(c.band == PriorityBand::P1);
+        e.3 += usize::from(c.band == PriorityBand::P2);
+        e.4 += c.churn_commits;
+        e.5 += c.priority_score;
+    }
+    [ChainTier::Main, ChainTier::Core, ChainTier::Support]
+        .into_iter()
+        .filter_map(|tier| {
+            let &(n, p0, p1, p2, churn, sum) = m.get(&tier)?;
+            Some(ChainRollup {
+                chain: tier.chain_name(),
+                tier,
+                capabilities: n,
+                p0_count: p0,
+                p1_count: p1,
+                p2_count: p2,
+                total_churn: churn,
+                avg_priority: sum / u32::try_from(n.max(1)).unwrap_or(1),
+            })
+        })
+        .collect()
+}
