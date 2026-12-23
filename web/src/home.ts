@@ -198,6 +198,7 @@ const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
   server_error: ["A server error was recorded", "已记录服务器错误"],
   source_main_red: ["A source main is red on a gate scenario", "源码 main 在门禁场景上为红"],
   host_fault_streak: ["A mission keeps getting host-fault verdicts", "任务线连续收到宿主故障裁决"],
+  node_gate_host_fault: ["A gate failed on candidate and base on a node", "节点门禁在候选与基线两侧均失败"],
   remote_agent_dead_letter: ["A remote agent job is dead-lettered", "远端代理作业进入死信"],
   remote_agent_unreported: ["A remote agent's report was refused", "远端代理提交被拒绝"],
   remote_queue_admission_blocked: [

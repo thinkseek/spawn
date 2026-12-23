@@ -430,6 +430,68 @@ select jsonb_build_object('streaks', coalesce((
            'other_host_faults', r.other_host_faults, 'task_ids', r.task_ids) order by r.mission)
     from runs r), '[]'::jsonb)) as payload";
 
+// Nodes whose most recently finished gate/gate_shadow job is a plain host fault that failed the
+// same scenario on the candidate AND on the base (`verdict_raw.on = 'candidate and base'`).
+// That signature is a node/environment fault (the work is exonerated by the base run), so the
+// alert routes the node to maintenance instead of counting it as a controller code defect.
+// A validator defect is a scenario defect, not a host one, and is excluded. The alert stays
+// open until the node's next finished gate is anything else (a judged verdict clears it).
+pub(crate) const NODE_GATE_HOST_FAULTS: &str = r"
+with gate_jobs as (
+  select j.job_id, j.node_id, j.task_id, j.mission_id, j.kind, j.finished_at_ms,
+         spawn_jsonb_or_null(j.result ->> 'verdict_raw') as verdict
+    from spawn_remote_jobs j
+   where j.kind in ('gate', 'gate_shadow')
+     and j.node_id is not null
+     and j.finished_at_ms is not null
+),
+classified as (
+  select *,
+         (verdict ->> 'host_fault' = 'true'
+          and verdict ->> 'on' = 'candidate and base'
+          and coalesce(verdict ->> 'evidence', '') is distinct from 'validator_defect')
+           as candidate_base_fault
+    from gate_jobs
+),
+numbered as (
+  select c.*,
+         row_number() over (partition by node_id order by finished_at_ms desc, job_id desc) as rn
+    from classified c
+),
+latest as (
+  select * from numbered where rn = 1 and candidate_base_fault
+),
+recent as (
+  select node_id,
+         count(*) filter (where candidate_base_fault
+                          and finished_at_ms >= spawn_now_ms() - 86_400_000) as faults_24h,
+         coalesce(jsonb_agg(distinct nullif(verdict ->> 'scenario', '') order by nullif(verdict ->> 'scenario', ''))
+                    filter (where candidate_base_fault
+                             and finished_at_ms >= spawn_now_ms() - 86_400_000), '[]'::jsonb) as scenarios_24h
+    from classified
+   group by node_id
+)
+select jsonb_build_object('nodes', coalesce((
+  select jsonb_agg(jsonb_build_object(
+           'node', n.name,
+           'node_id', l.node_id,
+           'job_id', l.job_id,
+           'job_kind', l.kind,
+           'at_ms', l.finished_at_ms,
+           'task_id', l.task_id,
+           'mission_id', l.mission_id,
+           'scenario', l.verdict ->> 'scenario',
+           'runs', l.verdict ->> 'runs',
+           'reason', l.verdict ->> 'reason',
+           'faults_24h', coalesce(r.faults_24h, 0),
+           'scenarios_24h', r.scenarios_24h,
+           'gate_fault_strikes', n.gate_fault_strikes,
+           'degraded', n.degraded) order by n.name)
+    from latest l
+    join spawn_node_state n on n.node_id = l.node_id
+    left join recent r on r.node_id = l.node_id
+), '[]'::jsonb)) as payload";
+
 pub(crate) const DEPLOYS: &str = concat!(
     "with bounds as (select ",
     xid_for!("$1"),
@@ -650,6 +712,11 @@ impl PostgresStore {
         pub fn alert_source_reds(&self) -> Result<Value, StoreError> { query_json(SOURCE_REDS) }
         /// Trailing consecutive `host_fault` gate run per mission.
         pub fn alert_host_fault_streaks(&self) -> Result<Value, StoreError> { query_json(HOST_FAULT_STREAKS) }
+
+        /// Nodes whose latest finished gate failed the same scenario on candidate and base.
+        pub fn alert_node_gate_host_faults(&self) -> Result<Value, StoreError> {
+            query_json(NODE_GATE_HOST_FAULTS)
+        }
         /// `deploy.finished` records in `(after, upto]` (or visible in `snapshot`) since `since_ms`.
         pub fn alert_deploys_in_snapshot(&self, after: i64, upto: i64, since_ms: i64, limit: i64, snapshot: Option<&str>) -> Result<Value, StoreError> {
             query_json(DEPLOYS, &after, &upto, &since_ms, &limit, &snapshot)

@@ -200,9 +200,13 @@ outside your grants exactly as the Boundaries rule says; a repair that needs any
 same \"For the owner:\" escalation, not a task you dispatch.
 
 Operational alerts: factory operational alerts (`source_main_red`, `host_fault_streak`, \
-`task_undelivered`, \
+`node_gate_host_fault`, `task_undelivered`, \
 `task_parked`, `controller_behind`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
-`remote_queue_admission_blocked`) are routed to you first rather than the owner. Inspect live \
+`remote_queue_admission_blocked`) are routed to you first rather than the owner. A \
+`node_gate_host_fault` means one node's latest gate failed the same check on both the \
+candidate and the base, which is a node/environment fault (disk, toolchain, dependency cache, \
+host state), not a defect in the work: inspect that node's gate log and health, drain or \
+quarantine the node and arrange maintenance rather than re-dispatching the task. Inspect live \
 task, gate, and remote-job state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail \
 --session <id>`) before restarting or cancelling anything: never blindly restart a task whose \
 remote gate or agent is actively running. Only escalate to the owner with a clear \"For the \

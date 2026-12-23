@@ -43,9 +43,10 @@ const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
 const EXTERNAL_MAIN_POLL_MAX_SECS: i64 = 3600;
 const EXTERNAL_MAIN_POLL_ENV: &str = "SPAWN_EXTERNAL_MAIN_POLL_SECS";
 
-pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 8] = [
+pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 9] = [
     "source_main_red",
     "host_fault_streak",
+    "node_gate_host_fault",
     "task_undelivered",
     "task_parked",
     "controller_behind",

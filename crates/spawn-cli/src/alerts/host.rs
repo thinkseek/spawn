@@ -411,6 +411,61 @@ impl Monitor {
         }
     }
 
+    pub(super) fn read_node_gate_host_faults(
+        &mut self,
+        store: &PostgresStore,
+        now: i64,
+        out: &mut Vec<Event>,
+        lines: &mut Vec<String>,
+    ) {
+        match store.alert_node_gate_host_faults() {
+            Ok(reading) => self.node_gate_host_faults(now, &reading, out),
+            Err(error) => lines.push(format!("alerts: node gate host faults: {error}")),
+        }
+    }
+
+    /// One open `node_gate_host_fault` alert per node whose latest gate failed on candidate
+    /// and base. A newer judged gate on the node removes it from the reading and clears it.
+    pub(super) fn node_gate_host_faults(
+        &mut self,
+        now: i64,
+        reading: &Value,
+        out: &mut Vec<Event>,
+    ) {
+        let mut qualified = BTreeSet::new();
+        for node in reading["nodes"].as_array().into_iter().flatten() {
+            let Some(name) = node["node"].as_str().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let key = format!("{NODE_GATE_FAULT_KIND}:{name}");
+            qualified.insert(key.clone());
+            self.push_fire_or_update(
+                Event::fire(
+                    key,
+                    NODE_GATE_FAULT_KIND,
+                    format!("node {name}"),
+                    node_gate_fault_evidence(now, node),
+                    node_gate_fault_text(now, node),
+                ),
+                |a, b| {
+                    a["job_id"] == b["job_id"]
+                        && a["at_ms"] == b["at_ms"]
+                        && a["scenario"] == b["scenario"]
+                        && a["faults_24h"] == b["faults_24h"]
+                },
+                out,
+            );
+        }
+        for (key, row) in &self.known {
+            if row.open() && row.kind == NODE_GATE_FAULT_KIND && !qualified.contains(key) {
+                out.push(Event::clear(
+                    key.clone(),
+                    json!({"node_gate_host_fault": false, "reading_ms": now}),
+                ));
+            }
+        }
+    }
+
     pub(super) fn read_gate_toolchain(
         &mut self,
         store: &PostgresStore,
@@ -614,6 +669,62 @@ fn streak_text(now: i64, s: &Value) -> String {
          since {} UTC ({}): the factory is running but no candidate can be judged{pointer}",
         time_text(first_ms),
         idle_words(now.saturating_sub(first_ms)),
+    )
+}
+
+pub(crate) const NODE_GATE_FAULT_KIND: &str = "node_gate_host_fault";
+
+fn node_gate_fault_evidence(now: i64, node: &Value) -> Value {
+    let at_ms = node["at_ms"].as_i64().unwrap_or(now);
+    json!({
+        "node": node["node"],
+        "node_id": node["node_id"],
+        "job_id": node["job_id"],
+        "job_kind": node["job_kind"],
+        "at_ms": at_ms,
+        "first_text_utc": time_text(at_ms),
+        "age_ms": now.saturating_sub(at_ms),
+        "task_id": node["task_id"],
+        "mission_id": node["mission_id"],
+        "scenario": node["scenario"],
+        "runs": node["runs"],
+        "reason": node["reason"],
+        "faults_24h": node["faults_24h"],
+        "scenarios_24h": node["scenarios_24h"],
+        "gate_fault_strikes": node["gate_fault_strikes"],
+        "degraded": node["degraded"],
+        "reading_ms": now,
+    })
+}
+
+fn node_gate_fault_text(now: i64, node: &Value) -> String {
+    let name = node["node"].as_str().unwrap_or("?");
+    let scenario = node["scenario"].as_str().unwrap_or("a gate scenario");
+    let runs = node["runs"].as_str().unwrap_or("");
+    let job = node["job_id"].as_str().unwrap_or("?");
+    let at_ms = node["at_ms"].as_i64().unwrap_or(now);
+    let faults_24h = node["faults_24h"].as_i64().unwrap_or(0);
+    let runs_text = if runs.is_empty() {
+        String::new()
+    } else {
+        format!(" ({runs})")
+    };
+    let repeated = if faults_24h >= 2 {
+        format!(" {faults_24h} such gates on this node in the last 24 h;")
+    } else {
+        String::new()
+    };
+    let degraded = if node["degraded"].as_bool() == Some(true) {
+        " The node is already marked degraded."
+    } else {
+        ""
+    };
+    format!(
+        "node {name}'s gate {scenario} failed on the candidate and on the base{runs_text} at {} UTC \
+         ({}): the same failure on both sides is a node/environment fault, not a verdict on the \
+         work — treat it as node maintenance and inspect the gate log for {job}.{repeated}{degraded}",
+        time_text(at_ms),
+        idle_words(now.saturating_sub(at_ms)),
     )
 }
 

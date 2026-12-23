@@ -12,7 +12,7 @@ use super::missions::{is_active_mission, mission_name};
 use super::{int, items, str_opt, str_or, text};
 
 pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
-pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 8] =
+pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 9] =
     crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS;
 pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;

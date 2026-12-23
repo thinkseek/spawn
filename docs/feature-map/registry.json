@@ -2980,6 +2980,7 @@
         "crates/spawn-postgres/src/alerts.rs",
         "crates/spawn-postgres/tests/alert_reds.rs",
         "crates/spawn-postgres/tests/alerts.rs",
+        "crates/spawn-postgres/tests/node_gate_faults.rs",
         "rsi/backlog/030.json",
         "rsi/backlog/045.json",
         "rsi/backlog/046.json",
@@ -3086,7 +3087,8 @@
         "commits": [],
         "tests": [
           "crates/spawn-postgres/tests/alerts.rs",
-          "crates/spawn-postgres/tests/alert_reds.rs"
+          "crates/spawn-postgres/tests/alert_reds.rs",
+          "crates/spawn-postgres/tests/node_gate_faults.rs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -3095,7 +3097,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-postgres --test alerts --test alert_reds"
+          "command": "cargo test -p spawn-postgres --test alerts --test alert_reds --test node_gate_faults"
         },
         "invariants": [
           "leases_respected",

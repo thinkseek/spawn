@@ -389,6 +389,69 @@ fn host_fault_streak_threshold_update_and_clear_contract() {
 }
 
 #[test]
+fn node_gate_host_fault_fire_update_and_clear_contract() {
+    let mut m = Monitor::with(settings());
+    let mut run = |rows: serde_json::Value| -> Vec<Event> {
+        let mut out = Vec::new();
+        m.node_gate_host_faults(1_734_000_000_000, &rows, &mut out);
+        let evs = decided(&m, out);
+        commit(&mut m, &evs);
+        evs
+    };
+    let fault = |job: &str, at: i64, scenario: &str, count: i64| {
+        json!({"node": "n252", "node_id": "a".repeat(64), "job_id": job, "job_kind": "gate",
+               "at_ms": at, "task_id": 1736, "mission_id": 10, "scenario": scenario,
+               "runs": "failed twice on the candidate and on the base (4 runs)",
+               "reason": "check-pa.sh failed twice on the candidate and on the base",
+               "faults_24h": count, "scenarios_24h": [scenario],
+               "gate_fault_strikes": count, "degraded": count >= 3})
+    };
+    assert!(run(json!({"nodes": []})).is_empty(), "nothing qualified");
+
+    let fired = run(
+        json!({"nodes": [fault("gate-aaaa1111-bb22cc33", 1_734_000_000_000, "check-pa.sh", 1)]}),
+    );
+    assert!(
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::Fire { key, kind, subject, .. }
+            if key == "node_gate_host_fault:n252"
+                && *kind == "node_gate_host_fault"
+                && subject == "node n252")),
+        "one node alert fires: {fired:?}"
+    );
+    let text = match &fired[0] {
+        Event::Fire { text, .. } => text.clone(),
+        _ => unreachable!(),
+    };
+    assert!(text.contains("check-pa.sh"), "{text}");
+    assert!(text.contains("candidate and on the base"), "{text}");
+    assert!(text.contains("node maintenance"), "{text}");
+    assert!(text.contains("gate-aaaa1111-bb22cc33"), "{text}");
+
+    // A second fault on the same node with a new job updates the open alert rather than refires.
+    let updated = run(
+        json!({"nodes": [fault("gate-bbbb2222-cc33dd44", 1_734_000_600_000, "check-tests.sh", 6)]}),
+    );
+    assert!(
+        updated.iter().any(|e| matches!(e, Event::Update { key, .. }
+            if key == "node_gate_host_fault:n252")),
+        "a newer fault updates: {updated:?}"
+    );
+
+    // The node's latest gate is no longer this fault class: the reading drops it and clears.
+    let cleared = run(json!({"nodes": []}));
+    assert!(
+        cleared.iter().any(|e| matches!(e, Event::Clear { key, .. }
+            if key == "node_gate_host_fault:n252")),
+        "recovery clears the node alert: {cleared:?}"
+    );
+
+    // Rows without a node name are ignored rather than keyed on an empty subject.
+    assert!(run(json!({"nodes": [{"job_id": "gate-x", "at_ms": 1}]})).is_empty());
+}
+
+#[test]
 fn gate_toolchain_unhealthy_fire_update_and_clear_contract() {
     use spawn_postgres::{
         NodeGateToolchain, NodeGateToolchainBeat, NodeGateToolchainReason, NodeGateToolchainState,

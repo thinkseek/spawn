@@ -10248,6 +10248,20 @@ begin
     return coalesce(v_done, false);
 end $$;
 
+-- Parse a verdict text the node uploaded as a JSON string (`result->>'verdict_raw'`);
+-- malformed or absent text reads as NULL so one bad row cannot fail a node-health reading.
+create or replace function spawn_jsonb_or_null(p_text text) returns jsonb
+language plpgsql immutable as $$
+begin
+    if p_text is null or btrim(p_text) = '' then
+        return null;
+    end if;
+    return p_text::jsonb;
+exception
+    when invalid_text_representation then
+        return null;
+end $$;
+
 -- The integrator's reading of a completed job (spawn-cli gate/decision.rs `decide`) when it is the node's fault.
 create or replace function spawn_remote_job_fault(
     p_job_id text, p_lease_epoch bigint, p_evidence text, p_strike boolean, p_next text
