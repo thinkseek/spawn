@@ -65,12 +65,11 @@ function TaskActivityLine(p: {
   const liveness = p.liveness ?? null;
   if (!p.activity && !liveness) return null;
   const line = p.activity ? activityLine(p.activity, p.now, locale) : null;
-  const textTone =
-    liveness?.state === "stalled" || line?.warning
-      ? "text-warning"
-      : liveness?.state === "briefed_quiet"
-        ? "text-info"
-        : "text-muted-foreground";
+  const textTone = line?.warning
+    ? "text-warning"
+    : liveness?.state === "briefed_quiet"
+      ? "text-info"
+      : "text-muted-foreground";
   const [badgeCls, dotCls] = liveness ? LIVENESS_TONE[liveness.tone] : ["", ""];
   return (
     <p className={cx("flex min-w-0 flex-wrap items-center gap-1.5 text-caption", textTone)} role="status">

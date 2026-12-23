@@ -24,7 +24,6 @@ const OUT_JEV_CALL_PATH: &str = "/out/v1/jev/call";
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024 + 64 * 1024;
 const QUESTION: &str = "semantic_state";
 const NEEDS_HUMAN: &str = "needs_human";
-const STUCK: &str = "stuck";
 const DEFAULT_MODEL: &str = "jev-latest";
 
 const INSTRUCTIONS: &str = "What is the semantic state of this coding agent session? \
@@ -35,8 +34,6 @@ or a request for a decision is BLOCKED, not WAITING. An agent whose task is \
 done and that says so is COMPLETED.";
 const NEEDS_HUMAN_INSTRUCTIONS: &str = "Does this agent need a human to answer, decide, \
 approve or fix something before it can continue its task?";
-const STUCK_INSTRUCTIONS: &str = "Is this agent stuck: repeating the same failing \
-action, looping, or making no progress toward its task?";
 
 fn description(state: SemanticState) -> &'static str {
     match state {
@@ -67,11 +64,10 @@ fn build_request_for(input: &JudgeInput, model: &str) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"model\":{},\"state\":{state},\"questions\":{{\"{QUESTION}\":{{\"type\":\"choice\",\"instructions\":{},\"criteria\":{{{criteria}}}}},\"{NEEDS_HUMAN}\":{{\"type\":\"noul\",\"instructions\":{}}},\"{STUCK}\":{{\"type\":\"noul\",\"instructions\":{}}}}}}}",
+        "{{\"model\":{},\"state\":{state},\"questions\":{{\"{QUESTION}\":{{\"type\":\"choice\",\"instructions\":{},\"criteria\":{{{criteria}}}}},\"{NEEDS_HUMAN}\":{{\"type\":\"noul\",\"instructions\":{}}}}}}}",
         j(model),
         j(INSTRUCTIONS),
         j(NEEDS_HUMAN_INSTRUCTIONS),
-        j(STUCK_INSTRUCTIONS),
     )
 }
 
@@ -131,7 +127,6 @@ pub fn parse_reply(body: &str) -> Result<Judgement, JudgeError> {
         confidence,
         probabilities,
         needs_human: yes(NEEDS_HUMAN),
-        stuck: yes(STUCK),
     })
 }
 

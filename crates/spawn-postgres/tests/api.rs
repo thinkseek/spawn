@@ -186,14 +186,13 @@ fn api_views_dispatch_facts_liveness_and_rbac_contract() {
             launch: None,
         },
     );
-    let mut obs = Observation::basic(
+    let obs = Observation::basic(
         SemanticState::Waiting,
         None,
         SessionSeq(1),
         Confidence::new(0.95).unwrap(),
         "jev",
     );
-    obs.stuck = Some(0.1);
     append(
         Source::Observer,
         "o1",

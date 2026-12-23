@@ -53,8 +53,6 @@ pub struct ModelVerdict {
     pub wait_reason: Option<WaitReason>,
     /// Model probability that a human must answer or decide.
     pub needs_human: Option<f64>,
-    /// Model probability that the agent is stuck or makes no progress.
-    pub stuck: Option<f64>,
     /// Whether the verdict raises attention for a person.
     pub attention: bool,
     /// One-word attention reason, or `human_question` when the reply ends
@@ -102,7 +100,6 @@ pub fn resolve_model_verdict(
         confidence,
         wait_reason,
         needs_human: judgement.needs_human,
-        stuck: judgement.stuck,
         attention,
         attention_reason,
         human_question: human_question_text,
@@ -578,7 +575,6 @@ impl Observer {
                 .collect::<BTreeMap<_, _>>()
         });
         observation.needs_human = verdict.needs_human;
-        observation.stuck = verdict.stuck;
         observation.attention = verdict.attention;
         observation.attention_reason = verdict.attention_reason;
         observation.human_question = verdict.human_question;
@@ -726,14 +722,12 @@ mod tests {
         confidence: f64,
         probabilities: [f64; 5],
         needs_human: f64,
-        stuck: f64,
     ) -> Judgement {
         Judgement {
             state,
             confidence: Confidence::new(confidence).unwrap(),
             probabilities: Some(probabilities),
             needs_human: Some(needs_human),
-            stuck: Some(stuck),
         }
     }
 
@@ -822,7 +816,6 @@ mod tests {
                 0.85,
                 [0.0, 0.12, 0.03, 0.85, 0.0],
                 0.04,
-                0.01,
             ),
         );
         assert_eq!(
@@ -854,7 +847,6 @@ mod tests {
                 0.92,
                 [0.0, 0.92, 0.04, 0.04, 0.0],
                 0.12,
-                0.02,
             ),
         );
         assert_eq!(
@@ -893,7 +885,6 @@ mod tests {
                 0.84,
                 [0.10, 0.84, 0.06, 0.0, 0.0],
                 0.12,
-                0.08,
             ),
         );
         assert_eq!(
@@ -917,7 +908,6 @@ mod tests {
                 0.80,
                 [0.0, 0.0, 0.20, 0.80, 0.0],
                 0.10,
-                0.05,
             ),
         );
         assert_eq!(

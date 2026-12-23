@@ -222,9 +222,6 @@ pub fn attention_reason(
     if judgement.needs_human.is_some_and(|value| value >= LIKELY) {
         return Some("needs_human");
     }
-    if judgement.stuck.is_some_and(|value| value >= LIKELY) {
-        return Some("stuck");
-    }
     let Some(probabilities) = &judgement.probabilities else {
         return (confidence.value() < CONFIDENT).then_some("low_confidence");
     };

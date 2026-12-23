@@ -19,7 +19,6 @@ mod start;
 mod state;
 mod step;
 mod storage_rules;
-mod stuck;
 mod tasks;
 mod util;
 
@@ -33,8 +32,6 @@ pub(crate) use util::{scrub, time_text};
 pub(crate) use host::{TMPFS_MAGIC, fs_type};
 #[cfg(test)]
 pub(crate) use settings::Settings;
-#[cfg(test)]
-pub(crate) use state::Dispatch;
 
 #[cfg(test)]
 mod tests;

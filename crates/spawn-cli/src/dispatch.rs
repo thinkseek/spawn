@@ -1752,7 +1752,6 @@ mod tests {
         );
         obs.ambiguity = Some(Ambiguity::TurnStoppedIdle);
         obs.needs_human = Some(0.05);
-        obs.stuck = Some(0.1);
         obs
     }
 

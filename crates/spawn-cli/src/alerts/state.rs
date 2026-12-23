@@ -277,8 +277,6 @@ pub(crate) struct Monitor {
     pub(super) pending: BTreeMap<i64, i64>,
     pub(super) messages_since: i64,
     pub(super) messages_previous_since: i64,
-    pub(super) supervisor: Option<Dispatch>,
-    pub(super) supervisor_due_ms: i64,
     pub(super) database_due_ms: i64,
     pub(super) guardrail_due_ms: i64,
     pub(super) guardrail_out: BTreeMap<String, i64>,
@@ -287,7 +285,6 @@ pub(crate) struct Monitor {
     pub(super) guardrail_seed: GuardrailSeed,
     pub(super) guardrail_judged: BTreeMap<String, i64>,
     pub(super) guardrail_in: BTreeMap<String, i64>,
-    pub(super) stuck_judged: BTreeMap<String, Option<i64>>,
     pub(super) archives_after: i64,
     pub(super) archives_due: bool,
     pub(super) archive_occurrences: BTreeMap<(String, String), storage_rules::Occurrence>,
@@ -296,37 +293,6 @@ pub(crate) struct Monitor {
     pub(super) server_shape_current: BTreeMap<(String, String), String>,
     pub(super) server_seed_watermarks: BTreeMap<(String, String), i64>,
     pub(super) drilled_pass_run: BTreeMap<super::operations::DrillScope, i64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct Dispatch {
-    pub(crate) question: bool,
-    pub(crate) items: Vec<DispatchItem>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DispatchItem {
-    pub(crate) tag: String,
-    pub(crate) agent: Option<String>,
-    pub(crate) judgement: bool,
-}
-
-impl Dispatch {
-    pub(crate) fn from_value(value: &Value) -> Self {
-        Self {
-            question: value["question"].as_bool().unwrap_or(false),
-            items: value["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|item| DispatchItem {
-                    tag: item["tag"].as_str().unwrap_or_default().to_string(),
-                    agent: item["agent_id"].as_str().map(str::to_string),
-                    judgement: item["judgement"].as_bool().unwrap_or(false),
-                })
-                .collect(),
-        }
-    }
 }
 
 impl Monitor {

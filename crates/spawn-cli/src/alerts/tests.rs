@@ -10,7 +10,7 @@ use super::storage_rules::crash_stamp;
 use super::storage_rules::{ratio_of, size_text};
 use super::util::scrub_value;
 use super::util::{civil, days_from_civil, parse_span};
-use super::{Dispatch, Event, Monitor, Settings, TMPFS_MAGIC, fs_type, scrub, time_text};
+use super::{Event, Monitor, Settings, TMPFS_MAGIC, fs_type, scrub, time_text};
 use serde_json::{Value, json};
 use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, SessionSeq, Source};
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
@@ -55,8 +55,6 @@ fn settings() -> Settings {
         guardrail_ms: 300_000,
         guardrail_raise_ms: 7_200_000,
         guardrail_clear_ms: 3_600_000,
-        stuck_idle_dwell_ms: 60_000,
-        stuck_quiet_dwell_ms: 180_000,
         server_error_quiet_ms: 1_800_000,
         server_error_log: None,
         host_fault_streak: super::settings::DEFAULT_HOST_FAULT_STREAK,
@@ -172,7 +170,6 @@ fn alerts_cli_time_scrub_host_and_task_notice_contract() {
     let srcs =
         host_sources(&json!([{"mission": 1, "sources": ["/srv/a.git", "https://ex/a.git"]}]));
     assert_eq!(srcs.len(), 1);
-    let _ = Dispatch::default();
 
     let mut m = monitor();
     let e1 = feed(
@@ -621,7 +618,8 @@ fn retired_task_stalled_alerts_auto_clear_and_never_fire() {
         {"key": "task_stalled:1:100", "kind": "task_stalled", "subject": "task #1", "state": "open", "evidence": {"task": 1}, "fired_event_id": 1, "fired_at_ms": T0},
         {"key": "task_revise_stalled:2:200", "kind": "task_revise_stalled", "subject": "task #2", "state": "open", "evidence": {"task": 2}, "fired_event_id": 2, "fired_at_ms": T0},
         {"key": "task_gate_wait_stalled:3:300", "kind": "task_gate_wait_stalled", "subject": "task #3", "state": "open", "evidence": {"task": 3}, "fired_event_id": 3, "fired_at_ms": T0},
-        {"key": "memory_low:1", "kind": "memory_low", "subject": "host", "state": "open", "evidence": {}, "fired_event_id": 4, "fired_at_ms": T0},
+        {"key": "agent_stuck:session_supervisor:400", "kind": "agent_stuck", "subject": "session_supervisor", "state": "open", "evidence": {"stuck": 0.5}, "fired_event_id": 4, "fired_at_ms": T0},
+        {"key": "memory_low:1", "kind": "memory_low", "subject": "host", "state": "open", "evidence": {}, "fired_event_id": 5, "fired_at_ms": T0},
     ]));
     feed(
         &mut m,
@@ -651,7 +649,7 @@ fn retired_task_stalled_alerts_auto_clear_and_never_fire() {
         .iter()
         .filter_map(|e| match e {
             Event::Clear { key, evidence }
-                if evidence["reason"].as_str() == Some("stalled alert kind retired") =>
+                if evidence["reason"].as_str() == Some("retired alert kind") =>
             {
                 Some(key.as_str())
             }
@@ -661,6 +659,7 @@ fn retired_task_stalled_alerts_auto_clear_and_never_fire() {
     assert_eq!(
         cleared,
         vec![
+            "agent_stuck:session_supervisor:400",
             "task_gate_wait_stalled:3:300",
             "task_revise_stalled:2:200",
             "task_stalled:1:100",
@@ -719,14 +718,13 @@ fn alerts_judge_each_and_batched_sql_start_step_through_postgres_contract() {
             },
         })
         .unwrap();
-    let mut obs = Observation::basic(
+    let obs = Observation::basic(
         SemanticState::Unknown,
         None,
         SessionSeq(1),
         Confidence::new(1.0).unwrap(),
         "jev",
     );
-    obs.stuck = Some(0.95);
     store
         .append(NewEvent {
             agent_id: agent.clone(),

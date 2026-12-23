@@ -314,7 +314,7 @@ function WorkerMoves(p: {
     <div className="flex flex-col gap-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className="flex flex-wrap items-center gap-2 text-caption">
         {moves.why !== null && <span className="text-faint-foreground">{moves.why}</span>}
-        {moves.offered.length > 0 && <span className="text-faint-foreground">{t("卡住了？", "Stalled?")}</span>}
+        {moves.offered.length > 0 && <span className="text-faint-foreground">{t("人工接管", "Intervention")}</span>}
         {moves.offered.map((move) => (
           <Button
             key={move}
@@ -754,7 +754,7 @@ function JevPanel(p: {
             </ul>
           </div>
         )}
-        {(judgement.rules_state || judgement.needs_human != null || judgement.stuck != null) && (
+        {(judgement.rules_state || judgement.needs_human != null) && (
           <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)]">
             <div className="col-span-2 min-w-0 sm:col-span-1">
               <div className="text-caption text-muted-foreground">{t("规则 → 最终", "Rules → final")}</div>
@@ -783,7 +783,6 @@ function JevPanel(p: {
               </div>
             </div>
             <Meter label={t("需要人工", "Needs human")} value={judgement.needs_human} />
-            <Meter label={t("卡住", "Stuck")} value={judgement.stuck} />
           </div>
         )}
         {evidence && (evidence.facts.length > 0 || evidence.task) && (

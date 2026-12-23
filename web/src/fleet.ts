@@ -123,7 +123,6 @@ export const normalizeJudgement = wOptObj({
   rules_state: optionalState,
   probabilities,
   needs_human: "n?",
-  stuck: "n?",
   latency_ms: "n?",
   attention: "b?",
   attention_reason: "s?",
@@ -397,7 +396,7 @@ export const ALLOWED_BY_AMBIGUITY: Record<string, FleetState[]> = {
 
 const AMBIGUITY_COPY: Record<string, [string, string]> = {
   turn_stopped_idle: ["turn ended and the agent went idle", "Is it waiting for input, blocked, or done?"],
-  quiet_live: ["engine alive but quiet", "Still working, waiting, or stuck?"],
+  quiet_live: ["engine alive but quiet", "Still working, waiting, or blocked?"],
   engine_error: ["engine reported an error", "Will it recover, or is it waiting or blocked?"],
   exited_on_its_own: ["engine exited on its own", "Did it finish, or fail and block?"],
   lost: ["engine lost without an exit report", "Unknown, blocked, or actually done?"],

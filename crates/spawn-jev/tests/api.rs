@@ -149,12 +149,12 @@ fn request_reply_and_endpoint_contract() {
         (
             &v["questions"]["semantic_state"]["type"],
             &v["questions"]["needs_human"]["type"],
-            &v["questions"]["stuck"]["type"]
+            v["questions"].get("stuck")
         ),
         (
             &serde_json::json!("choice"),
             &serde_json::json!("noul"),
-            &serde_json::json!("noul")
+            None
         )
     );
     let mut prev = 0;
@@ -174,7 +174,7 @@ fn request_reply_and_endpoint_contract() {
         j3.state == SemanticState::Blocked
             && (j3.probabilities.expect("dist")[2] - 0.82).abs() < 1e-9
     );
-    assert_eq!((j3.needs_human, j3.stuck), (Some(0.96), Some(0.22)));
+    assert_eq!(j3.needs_human, Some(0.96));
 
     let fb = parse_reply(
         r#"{"answers":{"semantic_state":{"probabilities":{"WORKING":0.2,"BLOCKED":0.7}}}}"#,

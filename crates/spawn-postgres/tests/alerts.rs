@@ -7,10 +7,6 @@ use serde_json::{Value, json};
 
 mod common;
 use common::{admin, schema_url, store};
-use spawn_core::event::{EventKind, NewEvent, SessionSeq, Source};
-use spawn_core::id::{AgentId, SessionId};
-use spawn_core::observation::{Confidence, Observation, SemanticState};
-use spawn_core::port::EventLog;
 use spawn_postgres::{
     CommittedWatermark, ConnectOptions, PostgresStore, PushRequest, role_url_with_passfile,
 };
@@ -160,41 +156,20 @@ fn alert_lifecycle_update_judge_refold_and_rbac_contract() {
 }
 
 fn assert_supervisor_rbac(store: &PostgresStore, schema: &common::Schema) {
-    let mut obs = Observation::basic(
-        SemanticState::Unknown,
-        None,
-        SessionSeq(1),
-        Confidence::new(1.0).unwrap(),
-        "jev",
-    );
-    obs.stuck = Some(0.9);
-    store
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_one").unwrap(),
-            session_id: SessionId::new("session_stuck").unwrap(),
-            execution_id: None,
-            source: Source::Observer,
-            source_event_id: None,
-            kind: EventKind::ObservationRecorded { observation: obs },
-        })
-        .unwrap();
-    let stuck_ev = json!({"type": "alert.fired", "key": "agent_stuck:session_stuck:1", "kind": "agent_stuck", "subject": "session_stuck", "evidence": {}, "text": "stuck", "notice": false});
-    store.alert_record(&stuck_ev).unwrap();
+    let mem_ev = fired("memory_low:rbac-check", false);
+    store.alert_record(&mem_ev).unwrap();
     let sup_url = role_url_with_passfile(&schema_url(schema), "spawn_supervisor", None).unwrap();
     let sup = PostgresStore::connect_with_options(&sup_url, &ConnectOptions::default()).unwrap();
     assert!(sup.alert_record(&fired("memory_low:3", false)).is_err());
-    assert!(
-        sup.alert_judge("agent_stuck:session_stuck:1", "false")
-            .is_err()
-    );
+    assert!(sup.alert_judge("memory_low:rbac-check", "false").is_err());
     let alerts = sup.alerts(0).unwrap();
-    let stuck = alerts
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["kind"] == "agent_stuck")
-        .unwrap();
-    assert!(stuck["scored_at_ms"].as_i64().is_some_and(|at| at > 0));
+    assert!(
+        alerts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["key"] == "memory_low:rbac-check")
+    );
 }
 
 #[test]

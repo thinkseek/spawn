@@ -417,17 +417,6 @@ impl Monitor {
                         json!({"waited_ms": record["waited_ms"], "event_id": event_id}),
                     ));
                 }
-                if let Some(session) = record["session_id"].as_str() {
-                    self.clear_open(
-                        "agent_stuck",
-                        session,
-                        &json!({
-                            "execution_cleared": execution, "session_id": session,
-                            "waited_ms": record["waited_ms"], "event_id": event_id,
-                        }),
-                        out,
-                    );
-                }
             }
             _ => {}
         }

@@ -182,10 +182,10 @@ function StepRow(p: { step: StreamStep; expanded: boolean; onToggle: () => void 
               title={
                 step.repeatPattern === "alternating"
                   ? t(
-                      "交替重复执行相同步骤序列（疑似 A→B→A→B 循环）",
-                      "Alternating repeated step sequence (possible A→B→A→B loop)",
+                      "交替重复执行相同步骤序列（A→B 交替重复）",
+                      "Alternating repeated step sequence (A→B cycle)",
                     )
-                  : t("连续重复执行相同操作（长程循环信号）", "Consecutive identical step (possible loop)")
+                  : t("连续重复执行相同操作", "Consecutive identical step")
               }
             >
               <Repeat size={10} aria-hidden="true" />×{step.repeatedCount}
@@ -708,7 +708,7 @@ export function SessionStreamView(p: {
         )}
         {s.repeatedSteps > 0 && (
           <ToneChip tone="warn" className="tnum">
-            {t(`${s.repeatedSteps} 疑似循环`, `${s.repeatedSteps} repeated`)}
+            {t(`${s.repeatedSteps} 次重复步骤`, `${s.repeatedSteps} repeated`)}
           </ToneChip>
         )}
       </div>

@@ -474,14 +474,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
                         or (p.event_name = 'artifact.committed' and coalesce(p.kind -> 'detail' ->> 'reason', '') <> 'base_merged'))) as progress_event
           from latest l left join current x using (session_id) order by l.session_id) o";
 
-pub(crate) const STUCK_ENDED: &str = r"
-select coalesce(jsonb_agg(h.session_id order by h.session_id), '[]'::jsonb)
-  from unnest($1::text[], $2::bigint[]) h(session_id, after)
- where exists (select 1 from spawn_events e where e.session_id = h.session_id and e.event_name = 'observation.recorded' and e.id > h.after
-   and case when jsonb_typeof(e.kind -> 'detail' -> 'observation' -> 'stuck') = 'number'
-            then (e.kind -> 'detail' -> 'observation' ->> 'stuck')::float8 < $3
-            else e.kind -> 'detail' -> 'observation' ->> 'judge' = 'rules' end)";
-
 pub(crate) const FAILED_COMMANDS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
     'command', c.id, 'agent_id', c.agent_id, 'session_id', c.session_id, 'principal', c.principal, \
     'action', c.action ->> 'type', 'key', c.idempotency_key, 'error', left(coalesce(c.error, ''), 300), \
@@ -664,10 +656,6 @@ impl PostgresStore {
         }
         /// Every session's latest judgement.
         pub fn alert_observations(&self) -> Result<Value, StoreError> { query_json(OBSERVATIONS) }
-        /// Sessions that ended their stuck stretch after each `after` id.
-        pub fn alert_stuck_ended(&self, sessions: &[String], after: &[i64], likely: f64) -> Result<Value, StoreError> {
-            query_json(STUCK_ENDED, &sessions, &after, &likely)
-        }
         /// Messages read at `message_not_taken` alert startup.
         pub fn alert_messages_all(&self, bound_ms: i64, open: &[i64]) -> Result<Value, StoreError> {
             query_json(MESSAGES_ALL, &bound_ms, &open)

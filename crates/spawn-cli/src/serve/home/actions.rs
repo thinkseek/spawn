@@ -17,7 +17,6 @@ pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 8] =
 pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
 
-const SUPERVISOR_STUCK_LIKELY: f64 = 0.5;
 const TERMINAL_TASK_STATES: [&str; 3] = ["cancelled", "accepted", "landed"];
 
 const NOISY_ALERTS: &[&str] = &[
@@ -393,10 +392,13 @@ fn commits_match(a: &str, b: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
 }
 
-fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
+fn moot(alert: &Value, _rows: &[Value], board: Option<&Value>) -> bool {
     let kind = text(alert, "kind");
     let subject = text(alert, "subject").unwrap_or_default();
-    if kind == Some("agent_stuck") && row_of(rows, subject).is_some_and(|row| row["live"] != true) {
+    if matches!(
+        kind,
+        Some("agent_stuck" | "task_stalled" | "task_revise_stalled" | "task_gate_wait_stalled")
+    ) {
         return true;
     }
     if kind == Some("mission_halted")
@@ -445,20 +447,6 @@ fn moot(alert: &Value, rows: &[Value], board: Option<&Value>) -> bool {
         }
     }
     false
-}
-
-fn stale(alert: &Value, rows: &[Value]) -> bool {
-    if text(alert, "kind") != Some("agent_stuck") {
-        return false;
-    }
-    let Some(row) = text(alert, "subject").and_then(|session| row_of(rows, session)) else {
-        return false;
-    };
-    let fired = int(alert, "fired_at_ms").unwrap_or(i64::MAX);
-    row["live"] == true
-        && int(row, "judged_at_ms").is_some_and(|judged| judged > fired)
-        && row["judgement"].is_object()
-        && row["judgement"]["stuck"].is_null()
 }
 
 pub(super) fn live_alerts_on<'a>(
@@ -650,17 +638,6 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
         .collect()
 }
 
-fn supervisor_judged_stuck(sup: &Value) -> bool {
-    match &sup["judgement"]["stuck"] {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(num) => num
-            .as_f64()
-            .is_none_or(|score| score >= SUPERVISOR_STUCK_LIKELY),
-        _ => true,
-    }
-}
-
 fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
     let Some(kind) = text(alert, "kind") else {
         return false;
@@ -671,23 +648,12 @@ fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
     let Some(sup) = row_of(sources.rows, "session_supervisor") else {
         return false;
     };
-    if sup["live"] != true
-        || matches!(text(&sup["status"], "kind"), Some("ended" | "unreachable"))
-        || supervisor_judged_stuck(sup)
+    if sup["live"] != true || matches!(text(&sup["status"], "kind"), Some("ended" | "unreachable"))
     {
         return false;
     }
-    let blocked =
-        live_alerts_on(sources.alerts, sources.rows, sources.board).any(|open| {
-            match text(open, "kind") {
-                Some("agent_stuck") => {
-                    text(open, "subject") == Some("session_supervisor")
-                        && !stale(open, sources.rows)
-                }
-                Some("judge_down") => true,
-                _ => false,
-            }
-        });
+    let blocked = live_alerts_on(sources.alerts, sources.rows, sources.board)
+        .any(|open| text(open, "kind") == Some("judge_down"));
     if blocked {
         return false;
     }
@@ -804,10 +770,7 @@ pub(super) fn owner_alerts<'a>(
 ) -> impl Iterator<Item = (&'a Value, Option<&'a Value>)> {
     live_alerts_on(sources.alerts, sources.rows, sources.board).filter_map(|alert| {
         let kind = text(alert, "kind")?;
-        if NOISY_ALERTS.contains(&kind)
-            || stale(alert, sources.rows)
-            || supervisor_handling_alert(alert, sources)
-        {
+        if NOISY_ALERTS.contains(&kind) || supervisor_handling_alert(alert, sources) {
             return None;
         }
         let row = text(alert, "subject").and_then(|id| live_row(sources.rows, id));

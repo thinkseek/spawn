@@ -1,4 +1,4 @@
-//! Native event-driven self-healer (Layer 1 in-process PG actions + Layer 2 on-demand stuck-doctor).
+//! Native event-driven self-healer (Layer 1 in-process PG actions + Layer 2 on-demand doctor).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -28,13 +28,10 @@ const SUPERVISOR_SESSION: &str = "session_supervisor";
 
 pub(crate) const WORKING_STALE_MS: i64 = 1_800_000;
 pub(crate) const WORKING_COOLDOWN_MS: i64 = 1_800_000;
-const WORKING_STUCK_MIN: f64 = 0.75;
 
 pub(crate) const SUPERVISOR_IDLE_MS: i64 = 900_000;
 pub(crate) const SUPERVISOR_COOLDOWN_MS: i64 = 900_000;
-const SUPERVISOR_STUCK_MIN: f64 = 0.70;
 
-pub(crate) const PERSISTENT_STUCK_MS: i64 = 900_000;
 pub(crate) const DEFAULT_DOCTOR_DWELL_MS: i64 = 180_000;
 pub(crate) const DEFAULT_DOCTOR_COOLDOWN_MS: i64 = 3_600_000;
 pub(crate) const DEFAULT_RESIDENT_COMPACT_TOKENS: i64 = 200_000;
@@ -52,14 +49,13 @@ pub(crate) enum HealAction {
         agent_id: String,
         session_id: String,
         idle_ms: i64,
-        stuck: f64,
     },
     NudgeSupervisor {
         session_id: String,
         open_alerts: usize,
         summary: String,
     },
-    TriggerStuckDoctor {
+    TriggerDoctor {
         incident: DoctorIncident,
     },
     CompactResidentContext {
@@ -83,11 +79,6 @@ pub(crate) enum DoctorIncident {
         latest_gate_reason: Option<String>,
         latest_gate_log_tail: Option<String>,
     },
-    AgentStuckPersistent {
-        session_id: String,
-        alert_key: String,
-        text: String,
-    },
 }
 
 impl DoctorIncident {
@@ -98,16 +89,12 @@ impl DoctorIncident {
                 halt_event,
                 ..
             } => format!("doctor:mission_halted:{mission_id}:{halt_event}"),
-            Self::AgentStuckPersistent { alert_key, .. } => {
-                format!("doctor:agent_stuck:{alert_key}")
-            }
         }
     }
 
     const fn kind(&self) -> &'static str {
         match self {
             Self::MissionHalted { .. } => "mission_halted",
-            Self::AgentStuckPersistent { .. } => "agent_stuck_persistent",
         }
     }
 
@@ -121,7 +108,6 @@ impl DoctorIncident {
                 latest_gate_reason.as_deref(),
                 latest_gate_log_tail.as_deref(),
             ),
-            Self::AgentStuckPersistent { .. } => (None, None),
         }
     }
 }
@@ -173,7 +159,8 @@ impl Config {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v >= 1)
             .unwrap_or(DEFAULT_AUTO_RESUME_MAX);
-        let doctor_cmd = env_value("SPAWN_STUCK_DOCTOR_CMD")
+        let doctor_cmd = env_value("SPAWN_DOCTOR_CMD")
+            .or_else(|| env_value("SPAWN_STUCK_DOCTOR_CMD"))
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         let state_dir = env_value("SPAWN_STATE_DIR")
@@ -190,13 +177,23 @@ impl Config {
                     .map(|h| PathBuf::from(h).join(".local/state/spawn"))
             })
             .unwrap_or_else(|| PathBuf::from("/tmp/spawn-state"));
+        let parse_i64_alias =
+            |primary: &str, legacy: &str, default: i64, warnings: &mut Vec<String>| -> i64 {
+                if env_value(primary).is_some() {
+                    parse_i64(primary, default, warnings)
+                } else {
+                    parse_i64(legacy, default, warnings)
+                }
+            };
         let cfg = Self {
-            doctor_dwell_ms: parse_i64(
+            doctor_dwell_ms: parse_i64_alias(
+                "SPAWN_DOCTOR_DWELL_MS",
                 "SPAWN_STUCK_DOCTOR_DWELL_MS",
                 DEFAULT_DOCTOR_DWELL_MS,
                 &mut warnings,
             ),
-            doctor_cooldown_ms: parse_i64(
+            doctor_cooldown_ms: parse_i64_alias(
+                "SPAWN_DOCTOR_COOLDOWN_MS",
                 "SPAWN_STUCK_DOCTOR_COOLDOWN_MS",
                 DEFAULT_DOCTOR_COOLDOWN_MS,
                 &mut warnings,
@@ -231,8 +228,6 @@ pub(crate) struct FleetMember {
     pub(crate) live: bool,
     #[serde(default)]
     pub(crate) state: String,
-    #[serde(default)]
-    pub(crate) stuck: f64,
     #[serde(default)]
     pub(crate) ambiguity: Option<String>,
     #[serde(default)]
@@ -397,8 +392,7 @@ impl SelfHealer {
             .doctor_cooldown_ms
             .max(WORKING_COOLDOWN_MS)
             .max(SUPERVISOR_COOLDOWN_MS)
-            .max(RESIDENT_COMPACT_COOLDOWN_MS)
-            .saturating_add(PERSISTENT_STUCK_MS);
+            .max(RESIDENT_COMPACT_COOLDOWN_MS);
         let ctx_val = store
             .self_heal_context(now_ms.saturating_sub(lookback))
             .map_err(|e| format!("self_heal_context: {e}"))?;
@@ -443,7 +437,6 @@ impl SelfHealer {
             actions.push(action);
         }
         self.plan_mission_halted_doctors(snapshot, now_ms, &mut actions, &mut bump);
-        self.plan_persistent_stuck_doctors(snapshot, now_ms, &mut actions, &mut bump);
         self.plan_resident_compactions(snapshot, now_ms, &mut actions, &mut bump);
         self.plan_blocked_task_timeouts(snapshot, now_ms, &mut actions, &mut bump);
         (actions, due)
@@ -480,9 +473,7 @@ impl SelfHealer {
         if !member.live || !member.state.eq_ignore_ascii_case("WORKING") {
             return None;
         }
-        let wedged =
-            member.stuck >= WORKING_STUCK_MIN || member.ambiguity.as_deref() == Some("quiet_live");
-        if !wedged {
+        if member.ambiguity.as_deref() != Some("quiet_live") {
             return None;
         }
         let last_ms = member.last_event_at_ms?;
@@ -500,7 +491,6 @@ impl SelfHealer {
             agent_id: member.agent_id.clone(),
             session_id: member.session_id.clone(),
             idle_ms,
-            stuck: member.stuck,
         })
     }
 
@@ -509,10 +499,7 @@ impl SelfHealer {
             .open_alerts
             .iter()
             .filter(|a| {
-                if a.kind == "unverified_landings" {
-                    return false;
-                }
-                if a.kind == "agent_stuck" && a.subject == SUPERVISOR_SESSION {
+                if a.kind == "unverified_landings" || a.kind == "agent_stuck" {
                     return false;
                 }
                 if a.kind == "mission_halted" {
@@ -542,27 +529,14 @@ impl SelfHealer {
         if !sup.live || !sup.state.eq_ignore_ascii_case("WAITING") {
             return None;
         }
-        let has_stuck_alert = snapshot
-            .open_alerts
-            .iter()
-            .any(|a| a.kind == "agent_stuck" && a.subject == SUPERVISOR_SESSION);
-        if !has_stuck_alert {
-            return None;
-        }
-        let idle_ms = sup.last_event_at_ms.map(|ms| now_ms.saturating_sub(ms));
-        let wedged = sup.stuck >= SUPERVISOR_STUCK_MIN
-            || (sup.ambiguity.as_deref() == Some("turn_stopped_idle")
-                && idle_ms.is_some_and(|ms| ms >= SUPERVISOR_IDLE_MS));
-        if !wedged {
-            if sup.ambiguity.as_deref() == Some("turn_stopped_idle")
-                && let Some(last) = sup.last_event_at_ms
-            {
-                bump(last.saturating_add(SUPERVISOR_IDLE_MS));
-            }
-            return None;
-        }
         let actionable = self.actionable_alerts_for_supervisor(snapshot);
         if actionable.is_empty() {
+            return None;
+        }
+        let last_ms = sup.last_event_at_ms?;
+        let idle_ms = now_ms.saturating_sub(last_ms);
+        if idle_ms < SUPERVISOR_IDLE_MS {
+            bump(last_ms.saturating_add(SUPERVISOR_IDLE_MS));
             return None;
         }
         let fp = supervisor_nudge_fp(&sup.session_id);
@@ -570,7 +544,8 @@ impl SelfHealer {
             bump(next);
             return None;
         }
-        let summary = build_supervisor_summary(sup, &actionable, &snapshot.latest_gated, idle_ms);
+        let summary =
+            build_supervisor_summary(sup, &actionable, &snapshot.latest_gated, Some(idle_ms));
         Some(HealAction::NudgeSupervisor {
             session_id: sup.session_id.clone(),
             open_alerts: actionable.len(),
@@ -623,63 +598,7 @@ impl SelfHealer {
                 bump(next);
                 continue;
             }
-            actions.push(HealAction::TriggerStuckDoctor { incident });
-        }
-    }
-
-    fn plan_persistent_stuck_doctors(
-        &self,
-        snapshot: &Snapshot,
-        now_ms: i64,
-        actions: &mut Vec<HealAction>,
-        bump: &mut impl FnMut(i64),
-    ) {
-        for alert in snapshot
-            .open_alerts
-            .iter()
-            .filter(|a| a.kind == "agent_stuck")
-        {
-            let session_id = &alert.subject;
-            let l1_at = [
-                supervisor_nudge_fp(session_id),
-                resident_escape_fp(session_id),
-            ]
-            .into_iter()
-            .filter_map(|fp| self.last_triggered.get(&fp).copied())
-            .max();
-            let Some(nudged_at) = l1_at else {
-                continue;
-            };
-            if nudged_at < alert.fired_at_ms {
-                continue;
-            }
-            if session_id == SUPERVISOR_SESSION
-                && !snapshot.open_alerts.iter().any(|a| {
-                    a.kind != "unverified_landings"
-                        && !(a.kind == "agent_stuck" && a.subject == SUPERVISOR_SESSION)
-                })
-            {
-                continue;
-            }
-            let waited = now_ms.saturating_sub(nudged_at);
-            if waited < PERSISTENT_STUCK_MS {
-                bump(nudged_at.saturating_add(PERSISTENT_STUCK_MS));
-                continue;
-            }
-            let incident = DoctorIncident::AgentStuckPersistent {
-                session_id: session_id.clone(),
-                alert_key: alert.key.clone(),
-                text: redact(&alert.text),
-            };
-            if let Err(next) = self.cooldown_ready(
-                &incident.fingerprint(),
-                now_ms,
-                self.config.doctor_cooldown_ms,
-            ) {
-                bump(next);
-                continue;
-            }
-            actions.push(HealAction::TriggerStuckDoctor { incident });
+            actions.push(HealAction::TriggerDoctor { incident });
         }
     }
 
@@ -830,14 +749,14 @@ impl SelfHealer {
                 incident.kind()
             ))),
             DoctorDispatch::LoggedOnly {} => {
-                self.record_trigger(store, &fp, incident.kind(), "trigger_stuck_doctor", now_ms)?;
+                self.record_trigger(store, &fp, incident.kind(), "trigger_doctor", now_ms)?;
                 Ok(Some(format!(
                     "[self-heal] doctor_needed kind={} fingerprint={fp}",
                     incident.kind()
                 )))
             }
             DoctorDispatch::Spawned { bundle } => {
-                self.record_trigger(store, &fp, incident.kind(), "trigger_stuck_doctor", now_ms)?;
+                self.record_trigger(store, &fp, incident.kind(), "trigger_doctor", now_ms)?;
                 Ok(Some(format!(
                     "[self-heal] doctor_spawned kind={} fingerprint={fp} bundle={}",
                     incident.kind(),
@@ -859,7 +778,6 @@ impl SelfHealer {
                 agent_id,
                 session_id,
                 idle_ms,
-                stuck,
             } => {
                 let bucket = now_ms / WORKING_COOLDOWN_MS.max(1);
                 let key = format!("self-heal-escape-{bucket}");
@@ -876,12 +794,12 @@ impl SelfHealer {
                 self.record_trigger(
                     store,
                     &fp,
-                    "resident_stuck",
+                    "resident_quiet_timeout",
                     "interrupt_working_resident",
                     now_ms,
                 )?;
                 Ok(Some(format!(
-                    "[self-heal] interrupted {session_id} with Escape (idle {} min, stuck {stuck:.2})",
+                    "[self-heal] interrupted {session_id} with Escape (quiet {} min)",
                     idle_ms / 60_000
                 )))
             }
@@ -909,12 +827,18 @@ impl SelfHealer {
                     }
                 }
                 let fp = supervisor_nudge_fp(session_id);
-                self.record_trigger(store, &fp, "supervisor_stuck", "nudge_supervisor", now_ms)?;
+                self.record_trigger(
+                    store,
+                    &fp,
+                    "supervisor_idle_nudge",
+                    "nudge_supervisor",
+                    now_ms,
+                )?;
                 Ok(Some(format!(
                     "[self-heal] nudged {session_id} ({open_alerts} actionable alert(s))"
                 )))
             }
-            HealAction::TriggerStuckDoctor { incident } => {
+            HealAction::TriggerDoctor { incident } => {
                 self.exec_trigger_doctor(store, snapshot, incident, now_ms)
             }
             HealAction::CompactResidentContext {
@@ -973,12 +897,12 @@ impl SelfHealer {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("spawn stuck-doctor {cmd:?}: {e}"))?;
+            .map_err(|e| format!("spawn self-heal-doctor {cmd:?}: {e}"))?;
         let timeout = self.config.doctor_timeout;
         std::thread::Builder::new()
-            .name("spawn-stuck-doctor".to_string())
+            .name("spawn-self-heal-doctor".to_string())
             .spawn(move || reap_doctor(child, timeout, guard))
-            .map_err(|e| format!("spawn stuck-doctor reaper: {e}"))?;
+            .map_err(|e| format!("spawn self-heal-doctor reaper: {e}"))?;
         Ok(DoctorDispatch::Spawned { bundle })
     }
 }
@@ -1020,7 +944,7 @@ fn write_doctor_bundle(
     now_ms: i64,
 ) -> Result<PathBuf, String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = state_dir.join("stuck-doctor");
+    let dir = state_dir.join("self-heal-doctor");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1253,51 +1177,48 @@ mod tests {
         dir
     }
 
-    fn resident(state: &str, stuck: f64, amb: Option<&str>, last_ms: i64) -> FleetMember {
+    fn resident(state: &str, amb: Option<&str>, last_ms: i64) -> FleetMember {
         FleetMember {
             agent_id: RESIDENT_AGENT.to_string(),
             session_id: RESIDENT_SESSION.to_string(),
             engine: "claude".to_string(),
             live: true,
             state: state.to_string(),
-            stuck,
             ambiguity: amb.map(str::to_string),
             last_event_at_ms: Some(last_ms),
         }
     }
 
-    fn supervisor(stuck: f64, amb: Option<&str>, last_ms: i64) -> FleetMember {
+    fn supervisor(amb: Option<&str>, last_ms: i64) -> FleetMember {
         FleetMember {
             agent_id: SUPERVISOR_AGENT.to_string(),
             session_id: SUPERVISOR_SESSION.to_string(),
             engine: "claude".to_string(),
             live: true,
             state: "WAITING".to_string(),
-            stuck,
             ambiguity: amb.map(str::to_string),
             last_event_at_ms: Some(last_ms),
         }
     }
 
     #[test]
-    fn working_quiet_stuck_resident_interrupt_and_cooldown() {
+    fn working_quiet_resident_interrupt_and_cooldown() {
         let now = 10_000_000;
         let mut healer = SelfHealer::new(Config::default());
 
         // Not yet stale (10 min < 30 min): schedules due_ms, emits nothing.
         let fresh = Snapshot {
-            fleet: vec![resident("WORKING", 0.9, Some("quiet_live"), now - 600_000)],
+            fleet: vec![resident("WORKING", Some("quiet_live"), now - 600_000)],
             ..Snapshot::default()
         };
         let (actions, due) = healer.plan(&fresh, now);
         assert!(actions.is_empty());
         assert_eq!(due, Some(now - 600_000 + WORKING_STALE_MS));
 
-        // Healthy stale-looking resident (stuck < 0.75, not quiet_live): ignored.
+        // Healthy resident (not quiet_live): ignored.
         let healthy = Snapshot {
             fleet: vec![resident(
                 "WORKING",
-                0.1,
                 Some("turn_stopped_idle"),
                 now - 2_400_000,
             )],
@@ -1306,14 +1227,9 @@ mod tests {
         let (actions, _) = healer.plan(&healthy, now);
         assert!(actions.is_empty());
 
-        // Wedged for 40 min: emits InterruptWorkingResident.
+        // Quiet-live for 40 min: emits InterruptWorkingResident deterministically.
         let wedged = Snapshot {
-            fleet: vec![resident(
-                "WORKING",
-                0.85,
-                Some("quiet_live"),
-                now - 2_400_000,
-            )],
+            fleet: vec![resident("WORKING", Some("quiet_live"), now - 2_400_000)],
             ..Snapshot::default()
         };
         let (actions, _) = healer.plan(&wedged, now);
@@ -1323,7 +1239,6 @@ mod tests {
                 agent_id: RESIDENT_AGENT.to_string(),
                 session_id: RESIDENT_SESSION.to_string(),
                 idle_ms: 2_400_000,
-                stuck: 0.85,
             }]
         );
 
@@ -1343,27 +1258,17 @@ mod tests {
         let now = 20_000_000;
         let mut healer = SelfHealer::new(Config::default());
 
-        // Owner-only (unverified_landings) + self agent_stuck -> skipped.
+        // Owner-only (unverified_landings) -> skipped.
         let owner_only = Snapshot {
-            fleet: vec![supervisor(0.9, Some("turn_stopped_idle"), now - 2_000_000)],
-            open_alerts: vec![
-                OpenAlert {
-                    key: "agent_stuck:session_supervisor:10".into(),
-                    kind: "agent_stuck".into(),
-                    subject: SUPERVISOR_SESSION.into(),
-                    text: "idle".into(),
-                    fired_at_ms: now - 1_000_000,
-                    evidence: json!({}),
-                },
-                OpenAlert {
-                    key: "unverified_landings:1".into(),
-                    kind: "unverified_landings".into(),
-                    subject: "mission #1".into(),
-                    text: "needs owner verify".into(),
-                    fired_at_ms: now - 1_000_000,
-                    evidence: json!({}),
-                },
-            ],
+            fleet: vec![supervisor(Some("turn_stopped_idle"), now - 2_000_000)],
+            open_alerts: vec![OpenAlert {
+                key: "unverified_landings:1".into(),
+                kind: "unverified_landings".into(),
+                subject: "mission #1".into(),
+                text: "needs owner verify".into(),
+                fired_at_ms: now - 1_000_000,
+                evidence: json!({}),
+            }],
             ..Snapshot::default()
         };
         let (actions, _) = healer.plan(&owner_only, now);
@@ -1426,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_incident_dwell_exhausted_cooldown_and_persistent_stuck() {
+    fn doctor_incident_dwell_exhausted_and_cooldown() {
         let now = 30_000_000;
         let mut healer = SelfHealer::new(Config::default());
 
@@ -1464,18 +1369,15 @@ mod tests {
         snap.halted_missions[0].auto_resume_count = 3;
         let (actions, _) = healer.plan(&snap, now);
         assert_eq!(actions.len(), 1);
-        let HealAction::TriggerStuckDoctor { incident } = &actions[0] else {
-            panic!("expected TriggerStuckDoctor, got {actions:?}");
+        let HealAction::TriggerDoctor { incident } = &actions[0] else {
+            panic!("expected TriggerDoctor, got {actions:?}");
         };
         let DoctorIncident::MissionHalted {
             mission_id,
             halt_event,
             latest_gate_log_tail,
             ..
-        } = incident
-        else {
-            panic!("expected MissionHalted");
-        };
+        } = incident;
         assert_eq!((*mission_id, *halt_event), (7, 501));
         assert!(
             !latest_gate_log_tail
@@ -1491,34 +1393,6 @@ mod tests {
         });
         let (actions, _) = healer.plan(&snap, now + 1_000_000);
         assert!(actions.is_empty());
-
-        // 4. Persistent agent_stuck >= 15 min after Layer 1 nudge triggers AgentStuckPersistent.
-        let stuck_snap = Snapshot {
-            open_alerts: vec![OpenAlert {
-                key: "agent_stuck:session_resident_ops:33".into(),
-                kind: "agent_stuck".into(),
-                subject: RESIDENT_SESSION.into(),
-                text: "resident quiet".into(),
-                fired_at_ms: now - 1_500_000,
-                evidence: json!({}),
-            }],
-            triggers: vec![TriggerRecord {
-                fingerprint: resident_escape_fp(RESIDENT_SESSION),
-                at_ms: now - PERSISTENT_STUCK_MS - 1_000,
-            }],
-            ..Snapshot::default()
-        };
-        let (actions, _) = healer.plan(&stuck_snap, now);
-        assert_eq!(
-            actions,
-            vec![HealAction::TriggerStuckDoctor {
-                incident: DoctorIncident::AgentStuckPersistent {
-                    session_id: RESIDENT_SESSION.into(),
-                    alert_key: "agent_stuck:session_resident_ops:33".into(),
-                    text: "resident quiet".into(),
-                }
-            }]
-        );
     }
 
     #[test]
@@ -1606,10 +1480,12 @@ mod tests {
     #[test]
     fn doctor_unset_cmd_logs_only_and_serde_roundtrips_cleanly() {
         let healer = SelfHealer::new(Config::default());
-        let incident = DoctorIncident::AgentStuckPersistent {
-            session_id: SUPERVISOR_SESSION.into(),
-            alert_key: "agent_stuck:session_supervisor:9".into(),
-            text: "still stuck".into(),
+        let incident = DoctorIncident::MissionHalted {
+            mission_id: 9,
+            halt_event: 42,
+            reason: "abort streak".into(),
+            latest_gate_reason: None,
+            latest_gate_log_tail: None,
         };
         assert_eq!(
             healer
@@ -1617,7 +1493,7 @@ mod tests {
                 .unwrap(),
             DoctorDispatch::LoggedOnly {}
         );
-        let action = HealAction::TriggerStuckDoctor { incident };
+        let action = HealAction::TriggerDoctor { incident };
         let encoded = serde_json::to_string(&action).unwrap();
         let decoded: HealAction = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, action);
@@ -1634,7 +1510,6 @@ mod tests {
                 engine: "claude".into(),
                 live: true,
                 state: "WAITING".into(),
-                stuck: 0.0,
                 ambiguity: None,
                 last_event_at_ms: Some(now - 5_000),
             }],

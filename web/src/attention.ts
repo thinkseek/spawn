@@ -34,7 +34,6 @@ function normalizeItem(value: unknown, told: boolean) {
 const readSupervisorJudgement = wOptObj({
   state: (v) => text(v, "UNKNOWN").toUpperCase(),
   needs_human: "n?",
-  stuck: "n?",
   ambiguity: "s?",
   confidence: "n?",
   judge: wStr("unknown"),

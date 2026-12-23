@@ -9,7 +9,6 @@ use super::{DispatchCommandState, Escalation, Facts, Order, Sent, Why};
 pub(super) const NUDGES_PER_HOUR: usize = 3;
 const NUDGE_CONFIDENCE: f64 = 0.7;
 const NUDGE_NEEDS_HUMAN: f64 = 0.2;
-const NUDGE_STUCK: f64 = 0.5;
 const NUDGE_KEY_PREFIX: &str = "dispatch-nudge-";
 const NUDGE_RETRIES: usize = 2;
 pub(super) const RECOVERY_COOLDOWN_MS: i64 = 120_000;
@@ -45,12 +44,8 @@ fn describe(obs: &Observation) -> String {
     if let Some(amb) = obs.ambiguity {
         parts.push(format!("rules could not decide: {amb:?}"));
     }
-    if obs.needs_human.is_some() || obs.stuck.is_some() {
-        parts.push(format!(
-            "needs_human {} stuck {}",
-            percent(obs.needs_human),
-            percent(obs.stuck)
-        ));
+    if obs.needs_human.is_some() {
+        parts.push(format!("needs_human {}", percent(obs.needs_human)));
     }
     if obs.reason == Some(WaitReason::JudgeUnavailable) {
         parts.push("Jev unreachable, rules' guess".to_string());
@@ -65,7 +60,6 @@ fn nudgeable(obs: &Observation) -> bool {
         && !obs.attention
         && obs.confidence.value() >= NUDGE_CONFIDENCE
         && obs.needs_human.is_some_and(|v| v <= NUDGE_NEEDS_HUMAN)
-        && obs.stuck.is_none_or(|v| v < NUDGE_STUCK)
 }
 
 fn resume_lost(facts: &Facts) -> Decision {

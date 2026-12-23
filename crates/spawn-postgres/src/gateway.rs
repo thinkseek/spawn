@@ -16,7 +16,6 @@ pub(crate) const FLEET: &str = "select coalesce(jsonb_agg(row_to_json(f) order b
                        s.observation_seq is null and s.state = 'BLOCKED', false) as attention, \
               coalesce((st.observation ->> 'needs_human')::float8, \
                        case when s.observation_seq is null and s.state = 'BLOCKED' then 1.0::float8 end) as needs_human, \
-              (st.observation ->> 'stuck')::float8 as stuck, \
               st.observation ->> 'ambiguity' as ambiguity, \
               tk.task \
          from spawn_read_status() s \

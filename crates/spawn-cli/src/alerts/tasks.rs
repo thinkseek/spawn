@@ -1,27 +1,9 @@
-//! Task alerts: `task_state` notices and retiring legacy `task_stalled` alerts.
+//! Task alerts: `task_state` notices and retiring legacy `task_stalled` / `agent_stuck` alerts.
 
 use serde_json::{Value, json};
 
 use super::missions::apply_cancel;
 use super::state::{Event, Monitor, Task};
-
-pub(super) const PART_DONE: [&str; 4] = ["reported", "accepted", "landing", "landed"];
-pub(super) const HELD: [&str; 6] = [
-    "delivered",
-    "revise",
-    "reported",
-    "accepted",
-    "landing",
-    "landed",
-];
-
-pub(super) fn ephemeral(agent: &str) -> bool {
-    agent.starts_with("agent_worker_")
-}
-
-pub(super) fn restart_command(task: i64) -> String {
-    format!("spawn task restart --id {task}")
-}
 
 fn task_state_after(record: &Value, accept_gate: bool, revisions: i64) -> Option<String> {
     if record["revision"].as_i64().is_some_and(|r| r != revisions) {
@@ -149,9 +131,6 @@ impl Monitor {
                         task.state.as_deref().unwrap_or("none")
                     ),
                 ));
-                if PART_DONE.contains(&after.as_str()) && ephemeral(&task.agent) {
-                    self.part_done(event_id, id, &task.agent, kind, &after, out);
-                }
             }
         }
         self.track_idle(event_id, at_ms, kind, task.mission, out);
@@ -171,7 +150,7 @@ impl Monitor {
         }
     }
 
-    pub(super) fn clear_retired_task_stalls(&self, now: i64, out: &mut Vec<Event>) {
+    pub(super) fn clear_retired_alerts(&self, now: i64, out: &mut Vec<Event>) {
         let retired: Vec<String> = self
             .known
             .iter()
@@ -179,41 +158,17 @@ impl Monitor {
                 row.open()
                     && matches!(
                         row.kind.as_str(),
-                        "task_stalled" | "task_revise_stalled" | "task_gate_wait_stalled"
+                        "task_stalled"
+                            | "task_revise_stalled"
+                            | "task_gate_wait_stalled"
+                            | "agent_stuck"
                     )
             })
             .map(|(k, _)| k.clone())
             .collect();
         Self::clear_keys(
             retired,
-            &json!({"reading_ms": now, "reason": "stalled alert kind retired"}),
-            out,
-        );
-    }
-
-    fn part_done(
-        &mut self,
-        event_id: i64,
-        task: i64,
-        agent: &str,
-        record: &str,
-        state: &str,
-        out: &mut Vec<Event>,
-    ) {
-        let open: Vec<String> = self
-            .known
-            .iter()
-            .filter(|(_, row)| {
-                row.open()
-                    && row.kind == "agent_stuck"
-                    && row.evidence["agent_id"].as_str() == Some(agent)
-                    && row.evidence["task"].as_i64().is_none_or(|n| n == task)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        Self::clear_keys(
-            open,
-            &json!({"event_id": event_id, "record": record, "task": task, "task_state": state}),
+            &json!({"reading_ms": now, "reason": "retired alert kind"}),
             out,
         );
     }
