@@ -333,6 +333,8 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
   const consoleErrors = [];
   const pageErrors = [];
   const httpErrors = [];
+  const archiveReqIds = new Set();
+  const archiveAborts = [];
 
   const offConsole = cdp.on("Runtime.consoleAPICalled", (p) => {
     if (p.type !== "error") return;
@@ -342,6 +344,12 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
   const offException = cdp.on("Runtime.exceptionThrown", (p) => {
     const desc = p.exceptionDetails?.exception?.description ?? p.exceptionDetails?.text ?? "uncaught exception";
     pageErrors.push(String(desc).slice(0, 200));
+  });
+  const offRequest = cdp.on("Network.requestWillBeSent", (p) => {
+    if (route.verifyArchive && String(p.request?.url ?? "").includes("/api/raw-sessions")) archiveReqIds.add(p.requestId);
+  });
+  const offFailed = cdp.on("Network.loadingFailed", (p) => {
+    if (route.verifyArchive && archiveReqIds.has(p.requestId) && (p.canceled || /ABORTED/i.test(p.errorText ?? ""))) archiveAborts.push(p.errorText || "canceled");
   });
   const offResponse = cdp.on("Network.responseReceived", (p) => {
     if ((p.response?.status ?? 0) >= 400) {
@@ -361,6 +369,8 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
     consoleErrors.length = 0;
     pageErrors.length = 0;
     httpErrors.length = 0;
+    archiveReqIds.clear();
+    archiveAborts.length = 0;
 
     let loadResolved = false;
     let resolveLoad = () => {};
@@ -379,7 +389,7 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
     offLoad();
 
     // Wait for route readiness (SPA hydration + async API data / xterm mount).
-    const deadline = Date.now() + (route.expectXterm ? 10_000 : 8_000);
+    const deadline = Date.now() + (route.expectXterm || route.verifyArchive ? 10_000 : 8_000);
     let readyMatched = false;
     while (Date.now() < deadline) {
       const ready = await evalJson(
@@ -390,6 +400,9 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
+          }
+          if (${JSON.stringify(Boolean(route.verifyArchive))}) {
+            return Boolean(document.querySelector("main aside button")) || (document.body?.innerText ?? "").includes("暂无匹配的原始会话");
           }
           if (${JSON.stringify(route.readySelector)}) {
             return Boolean(document.querySelector(${JSON.stringify(route.readySelector)}));
@@ -402,6 +415,17 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
         break;
       }
       await sleep(250);
+    }
+    let archiveRendered = !route.verifyArchive;
+    if (route.verifyArchive && readyMatched) {
+      const hasSession = await evalJson(cdp, `(() => { const b = document.querySelector("main aside button"); if (b) b.click(); return Boolean(b); })()`);
+      if (!hasSession) archiveRendered = true;
+      else {
+        for (const end = Date.now() + 10_000; Date.now() < end && !archiveRendered; ) {
+          archiveRendered = await evalJson(cdp, `Boolean(document.querySelector("main section article, main section pre"))`);
+          if (!archiveRendered) await sleep(250);
+        }
+      }
     }
     await sleep(500);
 
@@ -441,6 +465,7 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
         }
         const xtermEl = document.querySelector(".xterm");
         const xtermRect = xtermEl ? xtermEl.getBoundingClientRect() : null;
+        const archiveAbortText = /AbortError|signal is aborted/i.test(text);
         return {
           miniMonitorCount,
           banned,
@@ -448,6 +473,7 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
           innerWidth,
           innerOverflows: innerOverflows.slice(0, 5),
           cardEscapes: cardEscapes.slice(0, 5),
+          archiveAbortText,
           xterm: xtermRect ? { width: Math.round(xtermRect.width), height: Math.round(xtermRect.height) } : null,
         };
       })()`,
@@ -479,6 +505,10 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
     if (dom.cardEscapes.length > 0) {
       violations.push(`${tag} card boundary escape: ${dom.cardEscapes.join(", ")}`);
     }
+    if (route.verifyArchive && !archiveRendered) violations.push(`${tag} raw archive first session failed to render conversation card`);
+    if (route.verifyArchive && (archiveAborts.length > 0 || dom.archiveAbortText)) {
+      violations.push(`${tag} raw archive abort detected (network=${archiveAborts.length}, text=${dom.archiveAbortText})`);
+    }
     if (route.expectXterm && (!dom.xterm || dom.xterm.width <= 0 || dom.xterm.height <= 0)) {
       violations.push(`${tag} .xterm missing or zero-sized (${JSON.stringify(dom.xterm)})`);
     }
@@ -497,6 +527,8 @@ async function auditView(cdp, baseUrl, viewport, route, outDir) {
   } finally {
     offConsole();
     offException();
+    offRequest();
+    offFailed();
     offResponse();
   }
 }
@@ -517,6 +549,7 @@ async function runBrowserAudit(opts, token, liveTerminal) {
     { id: "coverage", path: "/#/features/coverage", readySelector: null, expectXterm: false },
     { id: "agents", path: "/#/agents", readySelector: '[data-testid="swarm-overview"]', expectXterm: false },
     { id: "sessions", path: "/#/sessions", readySelector: null, expectXterm: false },
+    { id: "sessions-archive", path: "/#/sessions?tab=archive", readySelector: null, expectXterm: false, verifyArchive: true },
     { id: "automation", path: "/#/automation", readySelector: '[data-testid="automation-runtime-scope"]', expectXterm: false },
     { id: "settings", path: "/#/settings", readySelector: null, expectXterm: false },
     { id: "policies", path: "/#/settings/policies", readySelector: null, expectXterm: false },

@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { VIEWPORTS, findChrome, launchBrowser } from "./cdp.mjs";
 import {
   DEEP_CHILD_TITLE, OBSERVE_ADDRESS, OBSERVE_EXT_ADDRESS, OBSERVE_EXT_UNDERLAY_MARKER,
-  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, SUPERVISOR, WORKER,
+  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, RAW_ARCHIVE_PROMPT, RAW_ARCHIVE_REPLY, SUPERVISOR, WORKER,
 } from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import {
@@ -996,6 +996,31 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitForElement('[data-testid="automation-runtime-scope"]');
         assert.equal(await page.exists('button[title^="暂停"]'), false);
         await assertNoOverflow(page, "J-UI-10 readonly");
+      });
+    });
+
+    test("J-UI-12 Raw archive (#/sessions?tab=archive): tab switch, session decrypt, turn cards render with zero abort loop", async () => {
+      await journey("J-UI-12-raw-archive", viewport, "remote-operator", "#/sessions", async (page) => {
+        await clickBtn(page, "原始归档");
+        await waitHash(page, "#/sessions?tab=archive", "archive tab hash");
+        await page.waitForText("已复用存储密钥直读");
+        await page.waitForElement("main aside button");
+        await page.click("main aside button");
+        await page.waitForText(RAW_ARCHIVE_PROMPT);
+        await page.waitForText(RAW_ARCHIVE_REPLY);
+        await sleep(600);
+        const res = await page.evaluate(() => ({
+          turns: document.querySelectorAll("main section article").length,
+          text: document.body.innerText,
+        }));
+        assert.equal(res.turns, 2, "two parsed conversation turn cards render");
+        assert.ok(!/AbortError|signal is aborted|出错了|Invalid .* response/i.test(res.text), "no abort or error text");
+        assert.equal(server.find(/^\/api\/raw-sessions\/segments\/901\/plaintext$/).length, 1, "plaintext fetched once (no abort loop)");
+        assert.ok(server.find(/^\/api\/raw-sessions$/).length <= 2, "index + segment manifest fetched without loop");
+        await page.evaluate(() => location.reload());
+        await waitHash(page, "#/sessions?tab=archive", "reload keeps archive tab");
+        await page.waitForText(RAW_ARCHIVE_REPLY);
+        await assertNoOverflow(page, "J-UI-12 raw archive");
       });
     });
   });

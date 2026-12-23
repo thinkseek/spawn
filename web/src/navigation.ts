@@ -271,9 +271,12 @@ export function hashFor(route: Route, current = ""): string {
           ? "#/agents"
           : `#/agents?terminal=${encodeURIComponent(route.detail)}`;
       break;
+    case "sessions":
+      base = route.detail !== null ? `#/sessions/${encodeURIComponent(route.detail)}`
+        : routeFromHash(current).view === "sessions" && queryParam(current, "tab") === "archive" ? "#/sessions?tab=archive" : "#/sessions";
+      break;
     case "fleet":
     case "inbox":
-    case "sessions":
     case "terminal":
     case "features":
     case "settings":
