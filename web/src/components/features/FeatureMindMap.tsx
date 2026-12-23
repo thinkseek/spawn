@@ -315,7 +315,7 @@ export function FeatureMindMap({
       const { x: left, y: top, width, height } = layoutSizeRef.current;
       const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
       const bottomHud = el.querySelector("[data-mindmap-bottom-hud]")?.clientHeight ?? 0;
-      const topPad = topHud + 20;
+      const topPad = topHud + 12;
       const bottomPad = bottomHud + 20;
       const sidePad = 16;
       const availW = Math.max(120, rect.width - sidePad * 2);

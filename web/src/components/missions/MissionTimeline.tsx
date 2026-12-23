@@ -91,7 +91,7 @@ import {
   useTimelineAxis,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, FilterChips, chip, cx, useLocale, useNow } from "../ui";
+import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, FilterChips, chip, cx, useLocale, useNow, verdictLabel } from "../ui";
 import { useStoredChoice } from "../ViewToggle";
 import { TaskPanel } from "./TaskPanel";
 import type { HaltGuards } from "./TaskGate";
@@ -1228,16 +1228,16 @@ function TaskTip(p: {
         <div className="flex items-center gap-2">
           <span className="size-2 shrink-0 rounded-full" style={{ background: verdictColor(verdict.verdict) }} />
           <span className="font-medium">
-            {verdict.by === "reviewed" ? t("评审", "Review") : t("门禁", "Gate")} {verdict.verdict}
+            {verdict.by === "reviewed" ? t("评审", "Review") : t("门禁", "Gate")} {verdictLabel(verdict.verdict, locale)}
           </span>
           <span className="text-white/50">
             {bar.label}
-            {bar.attempts > 1 && ` · try ${verdict.attempt}`}
+            {bar.attempts > 1 && t(` · 第 ${verdict.attempt} 次`, ` · try ${verdict.attempt}`)}
           </span>
         </div>
         <div className="tnum mt-0.5 text-white/60">
           {clockTime(verdict.at)}
-          {verdict.sentBack && " · sent back"}
+          {verdict.sentBack && t(" · 退回重做", " · sent back")}
         </div>
         {verdict.reason && <div className="mt-0.5 line-clamp-3 text-white/80">{verdict.reason}</div>}
       </>
@@ -1245,14 +1245,21 @@ function TaskTip(p: {
   }
   const seg = phaseAt(bar, time, now);
   const grading = formatTaskGrading(bar.task);
+  const outcomeWords: Record<TaskBar["outcome"], string> = {
+    open: bar.stalled ? t("停滞", "stalled") : t("进行中", "in flight"),
+    landed: t("已落地", "landed"),
+    accepted: t("已通过", "accepted"),
+    cancelled: t("已取消", "cancelled"),
+    aborted: t("已中止", "aborted"),
+  };
   return (
     <>
       <div className="flex items-center gap-2">
         <span className="font-medium">{bar.label}</span>
-        {bar.task.objective !== null && <span className="text-white/50">objective {bar.task.objective}</span>}
-        <span className="text-white/50">
-          {bar.outcome === "open" ? (bar.stalled ? t("停滞", "stalled") : t("进行中", "in flight")) : bar.outcome}
-        </span>
+        {bar.task.objective !== null && (
+          <span className="text-white/50">{t(`目标 #${bar.task.objective}`, `objective ${bar.task.objective}`)}</span>
+        )}
+        <span className="text-white/50">{outcomeWords[bar.outcome]}</span>
       </div>
       <div>{taskAgent(bar.task, locale)}</div>
       {seg?.phase === "working" && seg.end === null && bar.task.activity && (
@@ -1270,12 +1277,12 @@ function TaskTip(p: {
         <div className="mt-0.5 flex items-center gap-1.5">
           <span className="h-1.5 w-2.5 rounded-full" style={{ background: PHASE_COLOR[seg.phase] }} />
           {PHASE_LABEL[seg.phase][locale]}
-          {bar.attempts > 1 && <span className="text-white/50">try {seg.attempt}</span>}
+          {bar.attempts > 1 && <span className="text-white/50">{t(`第 ${seg.attempt} 次`, `try ${seg.attempt}`)}</span>}
           <span className="tnum text-white/60">{formatDuration((seg.end ?? now) - seg.start)}</span>
         </div>
       )}
       <div className="tnum mt-0.5 text-white/60">
-        {clockTime(bar.start)} → {bar.end === null ? "now" : clockTime(bar.end)} · {formatDuration((bar.end ?? now) - bar.start)}
+        {clockTime(bar.start)} → {bar.end === null ? t("当前", "now") : clockTime(bar.end)} · {formatDuration((bar.end ?? now) - bar.start)}
       </div>
     </>
   );

@@ -1,7 +1,7 @@
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
 import { memo, useEffect, useMemo } from "react";
 
-import { useLocale } from "../ui";
+import { useLocale, verdictLabel } from "../ui";
 import type { Stage, StageAgent } from "../../show";
 import {
   COLUMNS,
@@ -22,7 +22,7 @@ import type { SceneMark } from "./useShowFeed";
 const INK = "var(--ink)";
 const MUTED = "var(--ink-2)";
 const FAINT = "var(--ink-3)";
-const GUIDE = "color-mix(in oklch, var(--ink-2) 14%, transparent)";
+const GUIDE = "color-mix(in oklch, var(--ink-2) 24%, transparent)";
 const GUIDES = [
   ["supervisor", "gateway"],
   ["gateway", "dispatcher"],
@@ -200,6 +200,7 @@ function Travel(p: { mark: Extract<SceneMark, { kind: "travel" }>; reduced: bool
 
 const Mark = memo(function Mark(p: { mark: SceneMark; reduced: boolean; onDone: (id: number) => void }) {
   const { mark, reduced, onDone } = p;
+  const { locale } = useLocale();
   if (mark.kind === "travel") return <Travel mark={mark} reduced={reduced} onDone={onDone} />;
   if (mark.kind === "spark") {
     const rad = (mark.angle * Math.PI) / 180;
@@ -239,7 +240,7 @@ const Mark = memo(function Mark(p: { mark: SceneMark; reduced: boolean; onDone: 
         transition={{ duration: 3.2, times: [0, 0.2, 0.75, 1], delay: 0.6 }}
         onAnimationComplete={() => onDone(mark.id)}
       >
-        {mark.verdict}
+        {verdictLabel(mark.verdict, locale)}
       </motion.text>
     </g>
   );

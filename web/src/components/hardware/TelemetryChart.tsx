@@ -256,7 +256,7 @@ export function TelemetryChart(p: TelemetryChartProps) {
                 title={p.title}
                 onClick={() => setVisible((prev) => ({ ...prev, [p.kind]: !prev[p.kind] }))}
                 className={cx(
-                  "inline-flex h-7 min-w-0 max-w-full shrink-0 items-center gap-1.5 rounded-full px-2.5",
+                  "inline-flex h-7 min-w-0 max-w-full shrink-0 items-center gap-1.5 rounded-full px-2.5 pointer-coarse:h-10",
                   "text-caption font-medium transition-[color,background-color,box-shadow]",
                   "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                   on

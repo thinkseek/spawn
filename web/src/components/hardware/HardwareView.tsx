@@ -572,7 +572,8 @@ function HardwareBootstrap(p: {
 export function HardwareView({
   initialNode,
   onSelectNode,
-}: { initialNode?: string | null; onSelectNode?: (node: string | null) => void } = {}) {
+  readOnly = false,
+}: { initialNode?: string | null; onSelectNode?: (node: string | null) => void; readOnly?: boolean } = {}) {
   const { locale, t } = useLocale();
   const now = useNow(1_000);
   const [windowSpan, setWindowSpan] = useState<HardwareWindow>("24h");
@@ -682,7 +683,7 @@ export function HardwareView({
                     onPointerEnter={() => warmScope(opt.name)}
                     onFocus={() => warmScope(opt.name)}
                     className={cx(
-                      "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium",
+                      "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium pointer-coarse:h-9",
                       "transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                       on
                         ? "bg-surface text-foreground shadow-btn"
@@ -722,9 +723,9 @@ export function HardwareView({
       }
     >
       {data ? (
-        <div aria-busy={switching} className="flex min-w-0 flex-col gap-4">
-          <HostPressureBanner nodes={data.nodes} now={now} locale={locale} />
-          <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 xl:grid-cols-4 [&>*]:min-w-0">
+        <div aria-busy={switching} className="mx-auto flex max-w-[1440px] min-w-0 flex-col gap-4">
+          <HostPressureBanner nodes={data.nodes} now={now} locale={locale} canMutate={!readOnly} />
+          <div className="grid grid-cols-2 gap-3 xl:grid-cols-4 [&>*]:min-w-0">
             <StatTile
               icon={<Cpu size={12} />}
               label={t("CPU 使用率", "CPU Usage")}
@@ -839,26 +840,33 @@ export function HardwareView({
             </div>
           </Card>
 
-          <Card>
-            <CardHeader
-              icon={<SquareTerminal size={14} />}
-              title={t("算力节点实时运行面", "Compute node live workloads")}
-              meta={
-                <span className="tnum">
-                  {selectedNode ?? t("全部节点", "All nodes")}
-                  {!workloadLoading && ` · ${t(`${liveCount}/${totalCount} 活跃`, `${liveCount}/${totalCount} live`)}`}
-                </span>
-              }
-            />
-            {workloadLoading ? (
-              <p className="px-4 py-3 text-caption text-faint-foreground">
-                {t("正在读取算力节点终端与进程…", "Loading node terminals & processes…")}
-              </p>
-            ) : totalCount === 0 ? (
-              <p className="px-4 py-3 text-caption text-faint-foreground">
-                {t("当前节点暂无活跃终端或远端作业", "No live terminals or remote jobs reported")}
-              </p>
-            ) : (
+          {!workloadLoading && totalCount === 0 ? (
+            <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-caption text-muted-foreground">
+              <span className="flex items-center gap-2">
+                <SquareTerminal size={14} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+                <span>{t("算力节点实时运行面：当前节点暂无活跃终端或远端作业", "Compute live workloads: no live terminals or remote jobs")}</span>
+              </span>
+              <span className="tnum text-micro text-faint-foreground">
+                {selectedNode ?? t("全部节点", "All nodes")} · 0/0
+              </span>
+            </Card>
+          ) : (
+            <Card>
+              <CardHeader
+                icon={<SquareTerminal size={14} />}
+                title={t("算力节点实时运行面", "Compute node live workloads")}
+                meta={
+                  <span className="tnum">
+                    {selectedNode ?? t("全部节点", "All nodes")}
+                    {!workloadLoading && ` · ${t(`${liveCount}/${totalCount} 活跃`, `${liveCount}/${totalCount} live`)}`}
+                  </span>
+                }
+              />
+              {workloadLoading ? (
+                <p className="px-4 py-3 text-caption text-faint-foreground">
+                  {t("正在读取算力节点终端与进程…", "Loading node terminals & processes…")}
+                </p>
+              ) : (
               <ul className="divide-y divide-surface-border">
                 {(workloadRows ?? []).map((item) => {
                   const machine = terminalMachine(item);
@@ -913,6 +921,7 @@ export function HardwareView({
               </ul>
             )}
           </Card>
+          )}
 
           <section aria-label={t("节点硬件", "Node hardware")} className="flex min-w-0 flex-col gap-2">
             <div className={cx("flex min-w-0 flex-wrap items-baseline gap-x-2 px-1", CAPS_LABEL)}>

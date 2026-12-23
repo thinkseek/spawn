@@ -59,7 +59,7 @@ function eventItem(event: TimelineEvent, locale: Locale): FeedItem | null {
   };
 }
 
-function commandItem(record: CommandRecord): FeedItem | null {
+function commandItem(record: CommandRecord, locale: Locale): FeedItem | null {
   if (record.action !== "input" && record.action !== "side_chat") return null;
   const text = record.text?.trim();
   if (!text) return null;
@@ -68,7 +68,7 @@ function commandItem(record: CommandRecord): FeedItem | null {
     at: record.created_at_ms ?? 0,
     kind: "message",
     text,
-    detail: messageLine(record) ?? record.error,
+    detail: messageLine(record, locale) ?? record.error,
     failed: record.succeeded === false || record.error !== null,
   };
 }
@@ -89,7 +89,7 @@ export function MasterDrawer(p: MasterDrawerProps) {
 
   const items = useMemo(() => {
     const messages = (commands.data ?? [])
-      .map(commandItem)
+      .map((record) => commandItem(record, locale))
       .filter((item): item is FeedItem => item !== null);
     const activities = (tail.data?.timeline ?? [])
       .map((event) => eventItem(event, locale))

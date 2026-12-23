@@ -172,7 +172,7 @@ export function CoveragePage() {
             value={scope.mission === null ? "" : String(scope.mission)}
             onChange={(e) => selectMission(e.target.value === "" ? null : Number(e.target.value))}
             className={cx(
-              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
+              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline pointer-coarse:h-10",
               FOCUS_RING,
             )}
           >
@@ -185,7 +185,7 @@ export function CoveragePage() {
           </select>
         )}
         <div className="ml-auto flex items-center gap-2">
-          {data && (
+          {data && data.report.scanned_at_ms > 0 && (
             <span className="tnum text-caption text-faint-foreground">
               {t(`扫描于 ${relativeTime(data.report.scanned_at_ms, locale)}`, `Scanned ${relativeTime(data.report.scanned_at_ms, locale)}`)}
             </span>
@@ -195,7 +195,7 @@ export function CoveragePage() {
               type="button"
               onClick={() => void handleScan()}
               disabled={scanning}
-              className={cx(BTN_PRIMARY, "h-7 px-2.5 font-medium", FOCUS_RING)}
+              className={cx(BTN_PRIMARY, "h-7 px-2.5 font-medium pointer-coarse:h-10", FOCUS_RING)}
             >
               <RefreshCw size={12} aria-hidden="true" className={cx(scanning && "animate-spin")} />
               {scanning ? t("扫描中…", "Scanning…") : t("重新扫描", "Scan")}

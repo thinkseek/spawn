@@ -250,7 +250,7 @@ function MissionsBody(
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex max-h-[50%] shrink-0 flex-col gap-2 overflow-y-auto px-4 pt-3 empty:hidden sm:px-5">
+      <div className="flex max-h-[42%] shrink-0 flex-col gap-2 overflow-y-auto px-4 pt-3 empty:hidden sm:px-5">
         <ApprovalQueue residents={data.residents} />
         {focus && (
           <MissionBar
@@ -373,7 +373,7 @@ function MissionBar(p: {
               type="button"
               data-testid="project-new-task"
               onClick={() => p.onOpenNewTask?.(mission.id)}
-              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-9", FOCUS_RING)}
+              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-10", FOCUS_RING)}
             >
               <MessageSquarePlus size={12} aria-hidden="true" />
               {t("下需求", "New request")}
@@ -394,7 +394,7 @@ function MissionBar(p: {
             className={cx(GHOST_BAR_BTN, "gap-1")}
           >
             <FlaskConical size={12} aria-hidden="true" />
-            {t("A/B 实验", "A/B Trail")}
+            {t("A/B 实验", "A/B Trials")}
           </a>
           {hold && toggleBtn("hold", <Lock size={12} />, t("源已锁定", "Source held"))}
           {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}

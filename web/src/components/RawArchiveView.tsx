@@ -1,4 +1,4 @@
-import { Lock, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Lock, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { relativeTime } from "../format";
@@ -36,6 +36,7 @@ export function RawArchiveView() {
   const [index, setIndex] = useState<RawSessionsIndex | null>(null);
   const [indexError, setIndexError] = useState<string | null>(null);
   const [selected, setSelected] = useState<RawSessionSummary | null>(null);
+  const [mobileDetailFocused, setMobileDetailFocused] = useState(false);
   const [archiveKey, setArchiveKey] = useState<ArchiveKey | null>(null);
 
   useEffect(() => {
@@ -86,45 +87,51 @@ export function RawArchiveView() {
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2.5">
         <div className="flex items-center gap-2 text-caption text-muted-foreground tnum">
-          <ToneChip tone="ok">{t(`${totals?.sessions ?? 0} 条原始会话`, `${totals?.sessions ?? 0} raw sessions`)}</ToneChip>
+          <ToneChip tone="idle">{t(`${totals?.sessions ?? 0} 条原始会话`, `${totals?.sessions ?? 0} raw sessions`)}</ToneChip>
           <span>{t(`${totals?.segments ?? 0} 分片`, `${totals?.segments ?? 0} segments`)}</span>
           <span className="text-faint-foreground">·</span>
           <span>{formatBytes(totals?.plain_bytes ?? 0)}</span>
         </div>
         <div className="relative min-w-[12rem] flex-1 max-w-xs">
-          <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint-foreground" />
+          <Search size={13} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint-foreground" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label={t("按路径、会话或任务筛选原始归档", "Filter raw archive by path, session, or job")}
             placeholder={t("按路径 / 会话 / 任务筛选…", "Filter by path, session, or job…")}
-            className={cx(FIELD_INPUT, "h-8 w-full pl-8 text-caption")}
+            className={cx(FIELD_INPUT, "h-8 w-full pl-8 text-caption pointer-coarse:h-10")}
           />
         </div>
         <div className="ml-auto flex items-center gap-1.5">
           {index && index.server_decrypt_key_ids.length > 0 ? (
             <ToneChip tone="ok">
-              <ShieldCheck size={12} />
+              <ShieldCheck size={12} aria-hidden="true" />
               <span>{t("已复用存储密钥直读", "Storage key ready")}</span>
             </ToneChip>
           ) : archiveKey ? (
             <>
               <ToneChip tone="ok">
-                <ShieldCheck size={12} />
+                <ShieldCheck size={12} aria-hidden="true" />
                 <span>{t(`已本地解锁 (${archiveKey.keyId.slice(0, 8)})`, `Unlocked (${archiveKey.keyId.slice(0, 8)})`)}</span>
               </ToneChip>
               <Button onClick={handleLock} title={t("清除浏览器本地密钥", "Lock & clear local key")}>
-                <Lock size={13} />
+                <Lock size={13} aria-hidden="true" />
                 <span>{t("锁定", "Lock")}</span>
               </Button>
             </>
           ) : (
             <ToneChip tone="warn">
-              <Lock size={12} />
+              <Lock size={12} aria-hidden="true" />
               <span>{t("SRW1 端到端加密", "SRW1 E2EE")}</span>
             </ToneChip>
           )}
-          <Button onClick={() => setReloadTick((n) => n + 1)} title={t("刷新归档索引", "Refresh archive index")}>
-            <RefreshCw size={13} />
+          <Button
+            onClick={() => setReloadTick((n) => n + 1)}
+            title={t("刷新归档索引", "Refresh archive index")}
+            className="pointer-coarse:min-w-10 justify-center"
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            <span className="sr-only">{t("刷新归档索引", "Refresh archive index")}</span>
           </Button>
         </div>
       </div>
@@ -137,7 +144,12 @@ export function RawArchiveView() {
       {indexError && <div className="p-3"><NoticeBanner tone="fail">{indexError}</NoticeBanner></div>}
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
-        <aside className="flex max-h-64 shrink-0 flex-col overflow-y-auto border-b border-surface-border bg-surface md:max-h-none md:w-80 md:border-b-0 md:border-r lg:w-96">
+        <aside
+          className={cx(
+            "shrink-0 flex-col overflow-y-auto border-b border-surface-border bg-surface md:flex md:max-h-none md:w-80 md:border-b-0 md:border-r lg:w-96",
+            selected && mobileDetailFocused ? "hidden md:flex" : "flex max-h-36 md:max-h-none",
+          )}
+        >
           {!index ? (
             <p className="p-4 text-caption text-faint-foreground">{t("正在加载原始归档索引…", "Loading raw archive index…")}</p>
           ) : index.sessions.length === 0 ? (
@@ -149,7 +161,10 @@ export function RawArchiveView() {
                 <button
                   key={streamId(s)}
                   type="button"
-                  onClick={() => setSelected(s)}
+                  onClick={() => {
+                    setSelected(s);
+                    setMobileDetailFocused(true);
+                  }}
                   className={cx(
                     "flex w-full flex-col gap-1 border-b border-surface-border px-3.5 py-2.5 text-left transition-colors",
                     active ? "bg-surface-selected text-foreground" : "hover:bg-surface-hover text-foreground",
@@ -180,16 +195,33 @@ export function RawArchiveView() {
         <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {!selected ? (
             <div className="grid flex-1 place-items-center p-6">
-              <EmptyState title={t("选择左侧会话以本地解密查看", "Select a session to decrypt locally")} />
+              <EmptyState title={t("选择一个归档会话以本地解密查看", "Select an archived session to decrypt locally")} />
             </div>
           ) : (
-            <RawArchiveDecryptPane
-              session={selected}
-              archiveKey={archiveKey}
-              serverDecryptKeyIds={index?.server_decrypt_key_ids ?? []}
-              expectedKeyIds={totals?.recipient_key_ids ?? []}
-              onUnlocked={setArchiveKey}
-            />
+            <>
+              {mobileDetailFocused && (
+                <div className="flex shrink-0 items-center border-b border-surface-border bg-inset/50 px-3 py-1.5 md:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setMobileDetailFocused(false)}
+                    className={cx(
+                      "inline-flex min-h-9 items-center gap-1 rounded-control px-2 text-caption font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-10",
+                      FOCUS_RING,
+                    )}
+                  >
+                    <ArrowLeft size={13} aria-hidden="true" />
+                    <span>{t(`显示会话列表 (${index?.sessions.length ?? 0})`, `Sessions (${index?.sessions.length ?? 0})`)}</span>
+                  </button>
+                </div>
+              )}
+              <RawArchiveDecryptPane
+                session={selected}
+                archiveKey={archiveKey}
+                serverDecryptKeyIds={index?.server_decrypt_key_ids ?? []}
+                expectedKeyIds={totals?.recipient_key_ids ?? []}
+                onUnlocked={setArchiveKey}
+              />
+            </>
           )}
         </section>
       </div>

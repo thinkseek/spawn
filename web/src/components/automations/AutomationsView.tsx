@@ -116,7 +116,7 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
 
   const data = board.data;
   const hasSchedules = Boolean(data && (data.automations.length > 0 || data.timeline.length > 0 || data.summary.decisions_needed.length > 0));
-  if (data && !hasSchedules && !actError) {
+  if (data && !hasSchedules && !actError && !board.error) {
     return (
       <section aria-label={t("自动化与定时运行", "Automations & Schedules")}>
         <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-caption text-muted-foreground">
@@ -155,7 +155,62 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
       className="flex flex-col gap-5"
       aria-label={t("自动化与定时运行", "Automations & Schedules")}
     >
+      {board.error && (
+        <NoticeBanner tone="fail">
+          {data
+            ? t(`自动化列表刷新失败（当前展示缓存）：${board.error}`, `Failed to refresh automations (showing cached): ${board.error}`)
+            : t(`无法读取自动化列表：${board.error}`, `Could not load automations: ${board.error}`)}
+        </NoticeBanner>
+      )}
       {actError && <NoticeBanner tone="fail">{actError}</NoticeBanner>}
+
+      {data && data.summary.decisions_needed.length > 0 && (
+        <Card className="border-warning/35">
+          <CardHeader
+            icon={<CircleAlert size={14} className="text-warning" />}
+            title={t("需要决定的事项", "Decisions Needed")}
+            meta={
+              <span className="tnum text-caption text-faint-foreground">
+                {data.summary.decisions_needed.length}
+              </span>
+            }
+          />
+          <ul className="divide-y divide-surface-border text-caption">
+            {data.summary.decisions_needed.map((item, idx) => (
+              <li
+                key={`${item.automation_id}-${item.run_id ?? idx}`}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
+              >
+                <div className="flex min-w-0 items-start gap-2">
+                  <Badge tone="warning">
+                    {item.category === "draft_awaiting_publish"
+                      ? t("草稿待发布", "draft awaiting publish")
+                      : item.category === "budget_exceeded"
+                        ? t("预算超限", "budget exceeded")
+                        : item.category === "auth_revoked"
+                          ? t("授权已撤销", "auth revoked")
+                          : item.category}
+                  </Badge>
+                  <span className="min-w-0 break-words">{item.summary}</span>
+                </div>
+                {canMutate && isDraftAwaitingPublishDecision(item) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`approve-publish-${item.run_id}`}
+                    disabled={busyRunId === item.run_id}
+                    onClick={() => void runApprovePublish(item.run_id)}
+                  >
+                    {busyRunId === item.run_id
+                      ? t("审批中…", "Approving…")
+                      : t("批准发布", "Approve publish")}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       {stats.length > 0 && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 [&>*]:min-w-0">
@@ -177,7 +232,13 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
             )
           }
         />
-        {!data || data.automations.length === 0 ? (
+        {!data ? (
+          <p className="px-4 py-4 text-caption text-faint-foreground">
+            {board.error
+              ? t("读取自动化配置失败。", "Failed to load automation schedules.")
+              : t("正在读取自动化配置…", "Loading automation schedules…")}
+          </p>
+        ) : data.automations.length === 0 ? (
           <p className="px-4 py-4 text-caption text-muted-foreground">
             {t("暂无已配置的自动化任务。", "No automations configured yet.")}
           </p>
@@ -243,54 +304,6 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
           </div>
         )}
       </Card>
-
-      {data && data.summary.decisions_needed.length > 0 && (
-        <Card>
-          <CardHeader
-            icon={<CircleAlert size={14} />}
-            title={t("需要决定的事项", "Decisions Needed")}
-            meta={
-              <span className="tnum text-caption text-faint-foreground">
-                {data.summary.decisions_needed.length}
-              </span>
-            }
-          />
-          <ul className="divide-y divide-surface-border text-caption">
-            {data.summary.decisions_needed.map((item, idx) => (
-              <li
-                key={`${item.automation_id}-${item.run_id ?? idx}`}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
-              >
-                <div className="flex min-w-0 items-start gap-2">
-                  <Badge tone="warning">
-                    {item.category === "draft_awaiting_publish"
-                      ? t("草稿待发布", "draft awaiting publish")
-                      : item.category === "budget_exceeded"
-                        ? t("预算超限", "budget exceeded")
-                        : item.category === "auth_revoked"
-                          ? t("授权已撤销", "auth revoked")
-                          : item.category}
-                  </Badge>
-                  <span className="min-w-0 break-words">{item.summary}</span>
-                </div>
-                {canMutate && isDraftAwaitingPublishDecision(item) && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    data-testid={`approve-publish-${item.run_id}`}
-                    disabled={busyRunId === item.run_id}
-                    onClick={() => void runApprovePublish(item.run_id)}
-                  >
-                    {busyRunId === item.run_id
-                      ? t("审批中…", "Approving…")
-                      : t("批准发布", "Approve publish")}
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </Card>
-      )}
 
       {data && (
         <Card>

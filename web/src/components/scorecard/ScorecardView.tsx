@@ -214,7 +214,7 @@ export function ScorecardView({
       actions={
         <>
           <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
-          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-9" />
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-10" />
           <LiveStatus
             error={scorecard.error}
             label={

@@ -181,20 +181,32 @@ export function useWheelZoom(
   }, [ref, latest, setDomain, stop]);
 }
 
+const isCoarsePointer = () =>
+  typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches === true;
+
 export function useDragPan(view: TimeWindow) {
-  const drag = useRef<{ x: number; domain: Domain; moved: boolean } | null>(null);
+  const drag = useRef<{ x: number; y: number | null; domain: Domain; moved: boolean } | null>(null);
   const { latest, setDomain, stop } = view;
   return useMemo(
     () => ({
-      begin(clientX: number) {
+      begin(clientX: number, clientY?: number) {
         stop();
-        drag.current = { x: clientX, domain: latest.current.domain, moved: false };
+        drag.current = { x: clientX, y: clientY ?? null, domain: latest.current.domain, moved: false };
       },
-      move(clientX: number): boolean {
+      move(clientX: number, clientY?: number): boolean {
         const active = drag.current;
         if (!active) return false;
         const dx = clientX - active.x;
-        if (!active.moved && Math.abs(dx) < DRAG_PX) return false;
+        if (!active.moved) {
+          if (active.y !== null && clientY !== undefined) {
+            const dy = clientY - active.y;
+            if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) >= DRAG_PX) {
+              drag.current = null;
+              return false;
+            }
+          }
+          if (Math.abs(dx) < DRAG_PX) return false;
+        }
         active.moved = true;
         const { extent, scale } = latest.current;
         setDomain(panDomain(active.domain, -dx * scale, extent));
@@ -244,9 +256,9 @@ export function nearestPoint<T extends { at: number }>(
   items: readonly T[],
   x: number,
   px: (time: number) => number,
-  maxDist = 7,
+  maxDist?: number,
 ): T | null {
-  let best = maxDist;
+  let best = maxDist ?? (isCoarsePointer() ? 22 : 7);
   let found: T | null = null;
   for (const item of items) {
     const d = Math.abs(px(item.at) - x);
@@ -295,11 +307,11 @@ export function useAxisPointer<L extends { x: number }>(p: {
   return {
     onPointerDown: (e: PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 || locate(e).x < 0) return;
-      pan.begin(e.clientX);
+      pan.begin(e.clientX, e.clientY);
       e.currentTarget.setPointerCapture(e.pointerId);
     },
     onPointerMove: (e: PointerEvent<HTMLDivElement>) => {
-      if (pan.move(e.clientX)) {
+      if (pan.move(e.clientX, e.clientY)) {
         onHover(null, 0, 0);
         return;
       }

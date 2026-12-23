@@ -38,7 +38,7 @@ export function QuickKeyBar({
             aria-label={title}
             onClick={() => controllerRef.current?.sendInput(key.data)}
             className={cx(
-              "inline-flex h-8 min-w-8 shrink-0 items-center justify-center rounded border",
+              "inline-flex h-8 min-w-8 shrink-0 items-center justify-center rounded border pointer-coarse:h-10 pointer-coarse:min-w-10",
               "border-white/15 bg-black/30 px-2.5 font-mono text-micro text-foreground",
               "transition-colors hover:border-info/60 hover:text-info sm:h-7 sm:min-w-0",
               "disabled:cursor-not-allowed disabled:opacity-40",

@@ -136,14 +136,15 @@ export function spanWords(ms: number): string {
   return rest === 0 ? `${GROUPED.format(hours)} h` : `${GROUPED.format(hours)} h ${rest} min`;
 }
 
-export function unitWords(unit: string, value: number): string {
+export function unitWords(unit: string, value: number, locale: "zh" | "en" = "en"): string {
+  const zh = locale === "zh";
   switch (unit) {
     case "bytes":
       return storageSize(value);
     case "bytes_per_day":
-      return `${storageSize(value)} a day`;
+      return zh ? `${storageSize(value)}/天` : `${storageSize(value)} a day`;
     case "days":
-      return `${GROUPED.format(value)} days`;
+      return zh ? `${GROUPED.format(value)} 天` : `${GROUPED.format(value)} days`;
     case "ratio":
       return Math.abs(value) < 1 ? `${Number(value.toPrecision(2))}` : `${value.toFixed(1)}×`;
     case "ms":
@@ -157,12 +158,12 @@ export function unitWords(unit: string, value: number): string {
   }
 }
 
-function boundWords(unit: string, bound: number): string {
+function boundWords(unit: string, bound: number, locale: "zh" | "en" = "en"): string {
   if ((unit === "bytes" || unit === "bytes_per_day") && bound !== 0 && bound % 1e6 === 0) {
     const size = Math.abs(bound) >= 1e9 ? `${bound / 1e9} GB` : `${bound / 1e6} MB`;
-    return unit === "bytes_per_day" ? `${size} a day` : size;
+    return unit === "bytes_per_day" ? (locale === "zh" ? `${size}/天` : `${size} a day`) : size;
   }
-  return unitWords(unit, bound);
+  return unitWords(unit, bound, locale);
 }
 
 export function rangeWords(
@@ -174,10 +175,12 @@ export function rangeWords(
   const max = finite(range?.max);
   if (min !== null && max !== null)
     return locale === "zh"
-      ? `${boundWords(unit, min)} – ${boundWords(unit, max)}`
-      : `between ${boundWords(unit, min)} and ${boundWords(unit, max)}`;
-  if (min !== null) return locale === "zh" ? `≥ ${boundWords(unit, min)}` : `${boundWords(unit, min)} or more`;
-  if (max !== null) return locale === "zh" ? `≤ ${boundWords(unit, max)}` : `${boundWords(unit, max)} or less`;
+      ? `${boundWords(unit, min, locale)} – ${boundWords(unit, max, locale)}`
+      : `between ${boundWords(unit, min, locale)} and ${boundWords(unit, max, locale)}`;
+  if (min !== null)
+    return locale === "zh" ? `≥ ${boundWords(unit, min, locale)}` : `${boundWords(unit, min, locale)} or more`;
+  if (max !== null)
+    return locale === "zh" ? `≤ ${boundWords(unit, max, locale)}` : `${boundWords(unit, max, locale)} or less`;
   return locale === "zh" ? "未设阈值" : "no range set";
 }
 
@@ -333,7 +336,7 @@ function mark(raw: unknown, locale: "zh" | "en" = "en"): CoreMark {
     name: `${baseName}${windowWords(f.window)}${store}${basis}${judgedWords(f.judged)}`,
     value:
       value !== null
-        ? `${unitWords(unit, value)}${of !== null ? (zh ? ` / ${GROUPED.format(of)}` : ` of ${GROUPED.format(of)}`) : ""}`
+        ? `${unitWords(unit, value, locale)}${of !== null ? (zh ? ` / ${GROUPED.format(of)}` : ` of ${GROUPED.format(of)}`) : ""}`
         : f.state === "not_measured_yet"
           ? zh
             ? "尚未采样"
@@ -348,7 +351,7 @@ function mark(raw: unknown, locale: "zh" | "en" = "en"): CoreMark {
     range: held ?? rangeWords(unit, f.range, locale),
     tone: f.state === "in" ? "plain" : f.state === "out" ? "warning" : "muted",
   };
-  if (target !== null) said.target = `${zh ? "目标" : "target"} ${boundWords(unit, target)}`;
+  if (target !== null) said.target = `${zh ? "目标" : "target"} ${boundWords(unit, target, locale)}`;
   return said;
 }
 

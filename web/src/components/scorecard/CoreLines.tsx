@@ -165,7 +165,7 @@ function CoreLinesBody(p: { answer: CoreLinesAnswer | null; error: string | null
                           values: (line?.north_star?.trend ?? []).map((pt) => pt.value),
                         },
                       ]}
-                      format={(v) => unitWords(line?.north_star?.unit ?? "count", v)}
+                      format={(v) => unitWords(line?.north_star?.unit ?? "count", v, locale)}
                       footer={
                         row.north_star.target === undefined
                           ? row.north_star.range

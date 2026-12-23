@@ -48,7 +48,7 @@ export function DetailsRail({ rsi, detail, observation, className }: DetailsRail
     <aside
       aria-label={t("会话详情", "Session details")}
       className={cx(
-        "flex w-80 shrink-0 flex-col gap-3 overflow-y-auto border-l border-surface-border bg-app-shell p-3",
+        "flex w-80 shrink-0 flex-col gap-3 overflow-y-auto border-l border-surface-border bg-app-shell p-3 lg:w-72 xl:w-80",
         className,
       )}
     >
@@ -60,7 +60,10 @@ export function DetailsRail({ rsi, detail, observation, className }: DetailsRail
 const RowField = ({ label, value, wrap = false }: { label: string; value: ReactNode; wrap?: boolean }) => (
   <div className="flex items-baseline justify-between gap-3">
     <span className="shrink-0 text-label text-muted-foreground">{label}</span>
-    <span className={cx("min-w-0 text-right text-label text-foreground", wrap ? "text-pretty" : "truncate")}>
+    <span
+      title={typeof value === "string" || typeof value === "number" ? String(value) : undefined}
+      className={cx("min-w-0 text-right text-label text-foreground", wrap ? "text-pretty" : "truncate")}
+    >
       {value}
     </span>
   </div>

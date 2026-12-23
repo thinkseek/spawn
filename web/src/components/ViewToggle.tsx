@@ -7,7 +7,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 
 import { browserStorage, readStoredText, writeStoredText } from "../browserStorage";
-import { cx } from "./ui";
+import { FOCUS_RING, cx } from "./ui";
 
 export interface ViewOption<T extends string> {
   id: T;
@@ -55,6 +55,7 @@ export function ViewToggle<T extends string>(p: {
           onClick={() => p.onChange(option.id)}
           className={cx(
             "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-caption font-medium transition-colors pointer-coarse:h-9",
+            FOCUS_RING,
             p.value === option.id
               ? "bg-surface-selected text-foreground shadow-[var(--surface-shadow)]"
               : "text-muted-foreground hover:text-foreground",

@@ -5,7 +5,7 @@ import { Card, CardHeader } from "../aui/kit";
 const statusClass = (row: CoverageRowView) =>
   row.status === "collected" ? "text-foreground" : "text-warning";
 
-function CoverageRow({ row }: { row: CoverageRowView }) {
+function CoverageRow({ row, colLabels }: { row: CoverageRowView; colLabels: readonly string[] }) {
   const { t } = useLocale();
   const warnings = [row.reasonText, row.unpricedText, row.mismatchText].filter(Boolean);
   const cells: Array<{ text: string; cls: string; title?: string; isStatus?: boolean }> = [
@@ -46,7 +46,7 @@ function CoverageRow({ row }: { row: CoverageRowView }) {
         </span>
         <span className="shrink-0 text-micro text-faint-foreground">{row.outcomeText}</span>
       </div>
-      <div className="mt-0.5 grid grid-cols-4 gap-2 text-micro">
+      <div className="mt-0.5 grid grid-cols-2 gap-x-3 gap-y-1 text-micro sm:grid-cols-4 sm:gap-2">
         {cells.map((c, i) => (
           <span
             key={i}
@@ -54,6 +54,7 @@ function CoverageRow({ row }: { row: CoverageRowView }) {
             title={c.title}
             className={cx("min-w-0 truncate", c.cls)}
           >
+            <span className="mr-1 text-faint-foreground sm:hidden">{colLabels[i]}:</span>
             {c.text}
           </span>
         ))}
@@ -75,6 +76,20 @@ function CoverageRow({ row }: { row: CoverageRowView }) {
 export function CostCoverage({ view }: { view: CoverageView }) {
   const { t } = useLocale();
   const cols = [view.columns.status, view.columns.usage, view.columns.estimate, view.columns.paid];
+  if (view.total === 0) {
+    return (
+      <Card as="section" aria-label={t("每次执行的用量覆盖", "Usage coverage per execution")}>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
+          <h2 className="font-medium text-foreground">
+            {t("每次执行的用量覆盖", "Usage coverage per execution")}
+          </h2>
+          <span className="text-micro text-faint-foreground">
+            {t("本窗口无远端 Agent 执行。", "No remote agent execution in this window.")}
+          </span>
+        </div>
+      </Card>
+    );
+  }
   return (
     <Card as="section" aria-label={t("每次执行的用量覆盖", "Usage coverage per execution")}>
       <CardHeader
@@ -86,35 +101,27 @@ export function CostCoverage({ view }: { view: CoverageView }) {
         )}
       />
       <div className="min-w-0">
-        {view.total === 0 ? (
-          <p className="text-caption text-faint-foreground">
-            {t("本窗口无远端 Agent 执行。", "No remote agent execution in this window.")}
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-caption">
+          <span data-coverage-headline className="font-medium text-foreground">{view.headline}</span>
+          <span data-coverage-detail className="text-muted-foreground">{view.detail}</span>
+        </div>
+        <p data-coverage-outcomes className="mt-0.5 text-micro text-faint-foreground">{view.outcomes}</p>
+        <div className={cx("mt-1 hidden grid-cols-4 gap-2 sm:grid", CAPS_LABEL)}>
+          {cols.map((c) => (
+            <span key={c}>{c}</span>
+          ))}
+        </div>
+        <ul>
+          {view.rows.map((row) => (
+            <CoverageRow key={`${row.key}:${row.execution}`} row={row} colLabels={cols} />
+          ))}
+        </ul>
+        {view.truncated && (
+          <p data-coverage-truncated className="pt-1 text-micro text-faint-foreground">
+            {t(`显示前 ${view.shown} 条；其余按汇总计数。`, `Showing the first ${view.shown}; the rest are in the totals.`)}
           </p>
-        ) : (
-          <>
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-caption">
-              <span data-coverage-headline className="font-medium text-foreground">{view.headline}</span>
-              <span data-coverage-detail className="text-muted-foreground">{view.detail}</span>
-            </div>
-            <p data-coverage-outcomes className="mt-0.5 text-micro text-faint-foreground">{view.outcomes}</p>
-            <div className={cx("mt-1 grid grid-cols-4 gap-2", CAPS_LABEL)}>
-              {cols.map((c) => (
-                <span key={c}>{c}</span>
-              ))}
-            </div>
-            <ul>
-              {view.rows.map((row) => (
-                <CoverageRow key={`${row.key}:${row.execution}`} row={row} />
-              ))}
-            </ul>
-            {view.truncated && (
-              <p data-coverage-truncated className="pt-1 text-micro text-faint-foreground">
-                {t(`显示前 ${view.shown} 条；其余按汇总计数。`, `Showing the first ${view.shown}; the rest are in the totals.`)}
-              </p>
-            )}
-            <p data-coverage-paid-note className="pt-1 text-micro text-faint-foreground">{view.paidNote}</p>
-          </>
         )}
+        <p data-coverage-paid-note className="pt-1 text-micro text-faint-foreground">{view.paidNote}</p>
       </div>
     </Card>
   );

@@ -29,7 +29,7 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
         <div
           className={cx(
             "pointer-events-none absolute inset-x-4 bottom-4 flex flex-col gap-3 sm:inset-x-6 sm:bottom-5 lg:flex-row lg:items-end lg:justify-between",
-            present && "opacity-60 hover:opacity-100",
+            present && "opacity-60 hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
           )}
         >
           <Missions missions={missions.data?.missions ?? []} numbers={feed.numbers} />
@@ -61,7 +61,7 @@ function Numbers({ numbers }: { numbers: ShowNumbers }) {
     [rate, t("门禁通过率", "gate pass rate")],
   ];
   return (
-    <dl className="pointer-events-none absolute top-6 left-8 flex flex-wrap gap-x-10 gap-y-4 sm:gap-x-14">
+    <dl className="pointer-events-none absolute top-6 left-6 grid grid-cols-2 gap-x-8 gap-y-4 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14">
       {items.map(([value, label]) => (
         <div key={label} className="flex flex-col-reverse">
           <dt className="mt-1 text-caption text-muted-foreground">{label}</dt>
@@ -102,11 +102,11 @@ function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: Show
   const { locale, t } = useLocale();
   if (missions.length === 0) return null;
   return (
-    <div className="pointer-events-none flex min-w-0 flex-wrap gap-x-8 gap-y-2 lg:max-w-[55%]">
+    <div className="pointer-events-none flex min-w-0 flex-wrap gap-x-8 gap-y-2 lg:max-w-[60%]">
       {missions.slice(0, 3).map((mission) => {
         const open = openObjective(mission)?.title ?? null;
         return (
-          <div key={mission.id} className="min-w-0 max-w-80">
+          <div key={mission.id} className="min-w-0 max-w-[18rem]">
             <div className="text-body font-medium text-foreground">{missionName(mission, locale)}</div>
             <div className="truncate text-caption text-muted-foreground">
               {open

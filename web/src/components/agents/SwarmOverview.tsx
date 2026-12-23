@@ -1,4 +1,5 @@
 import {
+  ChevronDown,
   Cpu,
   History,
   LayoutGrid,
@@ -10,7 +11,7 @@ import {
   SquareTerminal,
   Terminal,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { terminalMachine } from "../../terminalGeometry.ts";
 import {
   compareTerminalListOrder,
@@ -548,7 +549,7 @@ export function deriveActiveSwarm(
     const engineHint = terminal?.agent ?? agent.engine ?? agent.remote?.engine ?? null;
     const displayName =
       role.kind === "supervisor"
-        ? tr(locale, "总管", "Supervisor")
+        ? tr(locale, "主控", "Supervisor")
         : shortAgentId(agent.agent_id || agent.session_id);
     items.push({
       key: `agent:${agent.session_id}`,
@@ -874,6 +875,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
 
   const density = effectiveSwarmDensity(p.densityMode, filteredSwarm.length);
   const agentsFailure = roster.agentsRead.kind === "failed" ? roster.agentsRead : null;
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const hasSecondaryActive = activeNodeFilter !== "all" || p.showExternal || p.showExited;
 
   const statusChips: Array<{
     id: SwarmStatusFilter;
@@ -908,7 +911,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   aria-pressed={active}
                   onClick={() => p.onStatusFilterChange(item.id)}
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-control border px-2.5 text-caption font-medium transition-colors",
+                    "inline-flex h-7 items-center gap-1.5 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
                     active
                       ? "border-foreground/25 bg-surface-selected text-foreground shadow-hairline"
                       : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -938,7 +941,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 placeholder={t("搜索节点或代理…", "Filter nodes or agents…")}
                 aria-label={t("搜索蜂群", "Filter swarm")}
                 className={cx(
-                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7",
+                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 pointer-coarse:h-10",
                   "text-caption text-foreground placeholder:text-faint-foreground",
                   FOCUS_RING_INSET,
                 )}
@@ -951,7 +954,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-effective-density={density}
               role="group"
               aria-label={t("密度切换", "Density switch")}
-              className="inline-flex h-7 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro"
+              className="inline-flex h-7 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:h-10"
             >
               {(
                 [
@@ -969,7 +972,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     aria-pressed={active}
                     onClick={() => p.onDensityModeChange(mode)}
                     className={cx(
-                      "inline-flex h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors",
+                      "inline-flex h-full items-center gap-1 rounded-[5px] px-2 font-medium transition-colors",
                       active
                         ? "bg-surface-selected text-foreground shadow-hairline"
                         : "text-muted-foreground hover:text-foreground",
@@ -982,18 +985,38 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 );
               })}
             </div>
+            <button
+              type="button"
+              aria-expanded={moreFiltersOpen || hasSecondaryActive}
+              onClick={() => setMoreFiltersOpen((v) => !v)}
+              className={cx(
+                "ml-auto inline-flex h-7 items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors pointer-coarse:h-10 md:hidden",
+                moreFiltersOpen || hasSecondaryActive
+                  ? "border-foreground/25 bg-surface-selected text-foreground"
+                  : "border-surface-border bg-surface text-muted-foreground",
+                FOCUS_RING,
+              )}
+            >
+              <span>{t("节点与更多", "Nodes & more")}</span>
+              <ChevronDown size={12} aria-hidden="true" className={cx((moreFiltersOpen || hasSecondaryActive) && "rotate-180")} />
+            </button>
           </div>
         </div>
 
-        {/* Node Filter Chips + Secondary Toggles (OFF by default) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-surface-border/70 pt-2">
+        {/* Node Filter Chips + Secondary Toggles (collapsed on mobile unless expanded/active) */}
+        <div
+          className={cx(
+            "flex-wrap items-center justify-between gap-2 border-t border-surface-border/70 pt-2",
+            moreFiltersOpen || hasSecondaryActive ? "flex" : "hidden md:flex",
+          )}
+        >
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("节点筛选", "Node filter")}>
             <button
               type="button"
               data-node-filter="all"
               aria-pressed={activeNodeFilter === "all"}
               onClick={() => p.onNodeFilterChange("all")}
-              className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro", FOCUS_RING)}
+              className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
             >
               {t("全部节点", "All nodes")} ({nodeOptions.length})
             </button>
@@ -1004,7 +1027,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 data-node-filter={n.name}
                 aria-pressed={activeNodeFilter === n.name}
                 onClick={() => p.onNodeFilterChange(n.name)}
-                className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro", FOCUS_RING)}
+                className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
               >
                 {n.name}
                 {n.count > 0 ? ` (${n.count})` : ""}
@@ -1019,7 +1042,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 data-toggle-external=""
                 aria-pressed={p.showExternal}
                 onClick={() => p.onShowExternalChange(!p.showExternal)}
-                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro", FOCUS_RING)}
+                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
               >
                 <Terminal size={11} aria-hidden="true" />
                 <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
@@ -1030,7 +1053,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-toggle-exited=""
               aria-pressed={p.showExited}
               onClick={() => p.onShowExitedChange(!p.showExited)}
-              className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro", FOCUS_RING)}
+              className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
             >
               <History size={11} aria-hidden="true" />
               <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
@@ -1070,8 +1093,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       {/* Tier 1 — Node Guardians Semantic Presence Wall */}
       <section data-testid="swarm-node-guardians" aria-label={t("节点守护", "Node Guardians")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-          <h2 className="flex items-center gap-1.5 text-caption font-semibold text-foreground">
-            <Server size={13} aria-hidden="true" className="text-muted-foreground" />
+          <h2 className="flex items-center gap-1.5 text-label font-semibold text-foreground">
+            <Server size={14} aria-hidden="true" className="text-muted-foreground" />
             <span>{t("节点守护", "Node Guardians")}</span>
             <span className="tnum font-normal text-faint-foreground">({filteredGuardians.length})</span>
           </h2>
@@ -1088,7 +1111,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             {t("当前筛选下暂无匹配的节点守护", "No node guardians match this filter")}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
             {filteredGuardians.map((card) => {
               const summoning = p.summoningNode === card.nodeName;
               const disabled = summoning || (!card.liveAddress && isReadOnly);
@@ -1167,7 +1190,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                           ? t("打开终端 ↗", "Open Terminal ↗")
                           : card.nodeOnline
                             ? t("唤醒上岗 ↗", "Wake Up ↗")
-                            : t("离线", "Offline")}
+                            : null}
                     </span>
                   </div>
                 </button>
@@ -1192,8 +1215,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       {/* Tier 2 — Active Agents (Deduplicated Task Workers, Residents & Supervisor) */}
       <section data-testid="swarm-active-list" data-swarm-density={density} aria-label={t("协作代理", "Active Agents")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-          <h2 className="flex items-center gap-1.5 text-caption font-semibold text-foreground">
-            <SquareTerminal size={13} aria-hidden="true" className="text-muted-foreground" />
+          <h2 className="flex items-center gap-1.5 text-label font-semibold text-foreground">
+            <SquareTerminal size={14} aria-hidden="true" className="text-muted-foreground" />
             <span>{t("协作代理", "Active Agents")}</span>
             <span className="tnum font-normal text-faint-foreground">({filteredSwarm.length})</span>
           </h2>
@@ -1278,7 +1301,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             })}
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 2xl:grid-cols-3">
             {filteredSwarm.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;

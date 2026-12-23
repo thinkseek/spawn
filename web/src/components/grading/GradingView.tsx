@@ -124,7 +124,8 @@ export async function warmGrading(): Promise<void> {
 
 export function GradingView({
   initialMissionId = null,
-}: { initialMissionId?: number | null } = {}) {
+  initialTaskId = null,
+}: { initialMissionId?: number | null; initialTaskId?: number | null } = {}) {
   const { locale, t } = useLocale();
   const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, {
     initial: peekGrading,
@@ -328,7 +329,7 @@ export function GradingView({
                                 </div>
                                 {stats !== null &&
                                   (statItems ? (
-                                    <dl className="grid shrink-0 grid-cols-4 gap-4 text-left md:w-80 md:text-right">
+                                    <dl className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 text-left sm:grid-cols-4 md:w-80 md:text-right">
                                       {statItems.map((s) => (
                                         <div key={s.label} className="min-w-0">
                                           <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
@@ -370,7 +371,12 @@ export function GradingView({
               </div>
             )}
           </Card>
-          <EpisodesTimelineSection data={epData} error={epError} initialMissionId={initialMissionId} />
+          <EpisodesTimelineSection
+            data={epData}
+            error={epError}
+            initialMissionId={initialMissionId}
+            initialTaskId={initialTaskId}
+          />
         </div>
       )}
     </PageShell>
@@ -381,8 +387,9 @@ function EpisodesTimelineSection(p: {
   data: EpisodesResponse | null;
   error: string | null;
   initialMissionId?: number | null;
+  initialTaskId?: number | null;
 }) {
-  const { data, error, initialMissionId = null } = p;
+  const { data, error, initialMissionId = null, initialTaskId = null } = p;
   const { locale, t } = useLocale();
   const [missionFilter, setMissionFilter] = useState<string>(() =>
     initialMissionId !== null ? String(initialMissionId) : "all",
@@ -393,6 +400,7 @@ function EpisodesTimelineSection(p: {
   const [outcomeFilter, setOutcomeFilter] = useState<EpisodeOutcome | "all">("all");
   const [reworkOnly, setReworkOnly] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const targetRef = useRef<HTMLLIElement | null>(null);
 
   const episodes = data?.episodes ?? [];
   const missionIds = availableMissionIds(episodes);
@@ -404,8 +412,20 @@ function EpisodesTimelineSection(p: {
   })
     .slice()
     .sort((a, b) => b.assigned_seq - a.assigned_seq);
-  const shown = showAll ? filtered : filtered.slice(0, EPISODE_PREVIEW);
-  const hidden = filtered.length - shown.length;
+  const targetIdx =
+    initialTaskId !== null ? filtered.findIndex((ep) => ep.task_id === initialTaskId) : -1;
+  const baseShown = showAll ? filtered : filtered.slice(0, EPISODE_PREVIEW);
+  const shown =
+    targetIdx >= baseShown.length
+      ? [filtered[targetIdx], ...baseShown]
+      : baseShown;
+  const hidden = Math.max(0, filtered.length - shown.length);
+
+  useEffect(() => {
+    if (initialTaskId !== null && targetRef.current) {
+      targetRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [initialTaskId, data]);
 
   return (
     <Card>
@@ -469,7 +489,7 @@ function EpisodesTimelineSection(p: {
                   ...EPISODE_OUTCOMES.map((out) => ({ value: out, label: trKey(locale, OUTCOME_LABELS, out) })),
                 ]}
               />
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-surface-border bg-surface px-2.5 py-1 text-caption text-foreground pointer-coarse:min-h-10">
                 <input type="checkbox" checked={reworkOnly} onChange={(e) => setReworkOnly(e.target.checked)} />
                 <span>{t("仅看返工", "Rework only")}</span>
               </label>
@@ -534,7 +554,12 @@ function EpisodesTimelineSection(p: {
             <>
               <ul className="divide-y divide-surface-border">
                 {shown.map((ep) => (
-                  <EpisodeRow key={ep.task_id} episode={ep} />
+                  <EpisodeRow
+                    key={ep.task_id}
+                    episode={ep}
+                    highlighted={initialTaskId !== null && ep.task_id === initialTaskId}
+                    rowRef={initialTaskId !== null && ep.task_id === initialTaskId ? targetRef : undefined}
+                  />
                 ))}
               </ul>
               {filtered.length > EPISODE_PREVIEW && (
@@ -554,7 +579,15 @@ function EpisodesTimelineSection(p: {
   );
 }
 
-function EpisodeRow({ episode }: { episode: TaskEpisode }) {
+function EpisodeRow({
+  episode,
+  highlighted = false,
+  rowRef,
+}: {
+  episode: TaskEpisode;
+  highlighted?: boolean;
+  rowRef?: React.Ref<HTMLLIElement>;
+}) {
   const { locale, t } = useLocale();
   const syncPoints = episodeSyncPoints(episode);
   const rerouted =
@@ -563,7 +596,14 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
     episode.first_preset_id !== episode.preset_id;
 
   return (
-    <li className="min-w-0 space-y-1.5 py-3 first:pt-0 last:pb-0">
+    <li
+      ref={rowRef}
+      className={
+        highlighted
+          ? "min-w-0 space-y-1.5 rounded-control bg-info-tint/30 px-2.5 py-3 ring-1 ring-info/40"
+          : "min-w-0 space-y-1.5 py-3 first:pt-0 last:pb-0"
+      }
+    >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-mono text-label font-semibold text-foreground">T{episode.task_id}</span>
         <a

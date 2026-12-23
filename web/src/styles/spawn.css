@@ -610,10 +610,17 @@ kbd {
 }
 .agent-observe-notice-retry:hover { background: rgba(255, 255, 255, 0.16); }
 
+@media (pointer: coarse) {
+  .ui-buttonc[data-size="sm"] { --h: 40px; }
+  .ui-buttonc[data-size="md"] { --h: 40px; }
+  .ui-buttonc[data-size="lg"] { --h: 42px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-drawer-in,
   .animate-fade-in,
   .animate-live-edge,
+  .animate-ping,
   .presence-anim-steam,
   .presence-anim-steam-2,
   .presence-anim-steam-3,

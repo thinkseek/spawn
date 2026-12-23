@@ -71,12 +71,12 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
   if (pools.some((x) => x.source.includes("budget"))) sources.push({ id: "budget", label: t("预算账本", "Budget") });
 
   const machineSet = new Set<string>();
-  const activeMachineCounts = new Map<string, number>();
+  const activeMachines = new Set<string>();
   for (const pool of pools) {
     for (const n of pool.authorized_nodes) machineSet.add(n);
     for (const n of pool.active_nodes) {
       machineSet.add(n);
-      activeMachineCounts.set(n, (activeMachineCounts.get(n) ?? 0) + Math.max(1, pool.leases_in_use));
+      activeMachines.add(n);
     }
   }
   const machines = Array.from(machineSet).sort();
@@ -85,8 +85,8 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
   const rows = Math.max(sources.length, pools.length, machines.length, 1);
   const height = Math.max(120, rows * rowH + 28);
   const width = 860;
-  const colX = { src: 16, pool: 270, node: 660 };
-  const colW = { src: 148, pool: 260, node: 184 };
+  const colX = { src: 16, pool: 256, node: 636 };
+  const colW = { src: 144, pool: 268, node: 208 };
   const boxH = 30;
   const centerY = (idx: number, total: number) => {
     const span = total * rowH;
@@ -178,25 +178,26 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
         })}
         {machines.map((m) => {
           const y = (nodeY.get(m) ?? 0) - boxH / 2;
-          const active = activeMachineCounts.get(m) ?? 0;
+          const active = activeMachines.has(m);
           return (
             <g key={m} transform={`translate(${colX.node}, ${y})`}>
+              <title>{m}</title>
               <rect
                 width={colW.node}
                 height={boxH}
                 rx={6}
-                className={active > 0 ? "fill-surface stroke-success" : "fill-inset stroke-surface-border"}
+                className={active ? "fill-surface stroke-success" : "fill-inset stroke-surface-border"}
               />
               <text x={12} y={19} className="fill-foreground font-mono text-[11.5px] font-medium">
-                {m.length > 14 ? `${m.slice(0, 13)}…` : m}
+                {m.length > 15 ? `${m.slice(0, 14)}…` : m}
               </text>
               <text
                 x={colW.node - 10}
                 y={19}
                 textAnchor="end"
-                className={active > 0 ? "fill-success text-[10.5px] font-medium" : "fill-faint-foreground text-[10.5px]"}
+                className={active ? "fill-success text-[10.5px] font-medium" : "fill-faint-foreground text-[10.5px]"}
               >
-                {active > 0 ? t(`在用 ${active}`, `active ${active}`) : t("待命", "standby")}
+                {active ? t("在用", "active") : t("待命", "standby")}
               </text>
             </g>
           );
@@ -243,7 +244,7 @@ export function SubscriptionsView() {
           <LiveStatus error={poll.error} label={t("订阅", "subscriptions")} />
         </>
       }
-      bodyClassName="p-4 sm:p-6"
+      bodyClassName="p-4 sm:p-5"
     >
       <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-4">
         {data === null ? (
@@ -380,15 +381,24 @@ export function SubscriptionsView() {
                   {data.local_quotas.map((q) => {
                     const knownPct = q.remaining_pct;
                     const pct = q.disabled ? 0 : (knownPct ?? 0);
+                    const familyLabel =
+                      q.family === "gemini"
+                        ? "Gemini"
+                        : q.family === "claude_gpt"
+                          ? "Claude / GPT"
+                          : q.family?.trim() || null;
+                    const engineLabel = q.profile?.trim() ? `${q.engine}:${q.profile}` : q.engine;
                     return (
                       <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
                         <div className="flex items-baseline justify-between gap-2 text-caption">
-                          <span className="truncate font-mono font-medium text-foreground">{q.node} · {q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family}</span>
+                          <span className="truncate font-mono font-medium text-foreground">
+                            {familyLabel ? `${q.node} · ${familyLabel}` : q.node}
+                          </span>
                           <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : knownPct === null ? "—" : `${pct}%`}</span>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${knownPct === null ? 0 : Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
-                          <span className="font-mono">{q.engine}:{q.profile}</span>
+                          <span className="font-mono">{engineLabel}</span>
                           {q.five_hour_pct !== null && <span className="tnum">· 5h {q.five_hour_pct}%</span>}
                           {q.weekly_pct !== null && <span className="tnum">· {t("周 ", "wk ")}{q.weekly_pct}%</span>}
                           {q.reset_at_ms !== null && <span className="tnum">· {t("重置 ", "resets ")}<Ago ms={q.reset_at_ms} /></span>}
@@ -597,7 +607,13 @@ export function SubscriptionsView() {
                             <span key={tag} className={TAG_CLS}>{tag}</span>
                           ))}
                           <span className={cx("text-micro font-medium", a.status === "active" ? "text-success" : "text-warning")}>
-                            {a.status}
+                            {a.status === "active"
+                              ? t("正常", "active")
+                              : a.status === "exhausted"
+                                ? t("耗尽", "exhausted")
+                                : a.status === "disabled"
+                                  ? t("已停用", "disabled")
+                                  : a.status}
                           </span>
                         </div>
                         {a.status_reason && <p className="text-micro text-muted-foreground">{a.status_reason}</p>}
@@ -678,7 +694,15 @@ export function SubscriptionsView() {
                             ? t("可路由", "routable")
                             : p.cooling_until_ms !== null
                               ? t("冷却中", "cooling")
-                              : p.state}
+                              : p.state === "active"
+                                ? t("启用", "active")
+                                : p.state === "disabled"
+                                  ? t("停用", "disabled")
+                                  : p.state === "demoted"
+                                    ? t("降级", "demoted")
+                                    : p.state === "unexamined"
+                                      ? t("未考核", "unexamined")
+                                      : p.state}
                         </span>
                       </div>
                     </li>

@@ -224,7 +224,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                 onClick={clearMissionFilter}
                 aria-label={t("清除项目筛选", "Clear project filter")}
                 className={cx(
-                  "inline-flex size-4 items-center justify-center rounded-full hover:bg-info/15",
+                  "inline-flex size-4 items-center justify-center rounded-full hover:bg-info/15 pointer-coarse:-mr-1 pointer-coarse:size-9",
                   FOCUS_RING,
                 )}
               >

@@ -146,7 +146,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       const labelAgentId = selectedSummary.labels?.["spawn_agent_id"];
       const labelSessionId = selectedSummary.labels?.["spawn_session_id"];
       if (labelAgentId === "agent_supervisor" || labelSessionId === "session_supervisor") {
-        return t("总管", "Supervisor");
+        return t("主控", "Supervisor");
       }
       if (labelAgentId) {
         return shortAgentId(labelAgentId);
