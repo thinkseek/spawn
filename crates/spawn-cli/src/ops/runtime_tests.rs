@@ -12,9 +12,10 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision, classify_gate_degradation,
-    decide_wake, evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake,
-    read_host_load,
+    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
+    classify_gate_degradation, decide_wake, evaluate_graft_alert_transition,
+    evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake,
+    is_patrol_wake_alert, read_host_load,
 };
 use super::relay::RelayKind;
 
@@ -446,4 +447,77 @@ fn patrol_gate_degradation_classifies_repeated_spills_and_fallbacks() {
     assert!(deg[0].1.contains("l0_to_l1_spills=2"));
     assert_eq!(deg[1].0, "spawn");
     assert!(deg[1].1.contains("fallback_local=3"));
+}
+
+#[test]
+fn patrol_filters_non_ops_alerts_and_debounces_single_probe_graft_flap() {
+    for quiet_kind in [
+        "unverified_landings",
+        "mission_idle",
+        "admission_wait",
+        "guardrail_out_of_range",
+        "source_away",
+    ] {
+        assert!(
+            !is_patrol_wake_alert(quiet_kind, "any", "session_resident_ops"),
+            "{quiet_kind} must not trigger ops anomaly wake"
+        );
+    }
+    assert!(!is_patrol_wake_alert(
+        "message_not_taken",
+        "session_resident_ops",
+        "session_resident_ops"
+    ));
+    assert!(is_patrol_wake_alert(
+        "message_not_taken",
+        "session_other",
+        "session_resident_ops"
+    ));
+    for actionable in [
+        "server_error",
+        "graft_unhealthy",
+        "gate_degradation",
+        "host_pressure",
+        "source_main_red",
+    ] {
+        assert!(
+            is_patrol_wake_alert(actionable, "subj", "session_resident_ops"),
+            "{actionable} must wake ops"
+        );
+    }
+
+    let bad = GraftHealth::Unhealthy {
+        reason: "graft peer sync unhealthy: [thinkseek/spawn]".into(),
+        summary: "degraded".into(),
+    };
+    let ok = GraftHealth::Healthy {
+        summary: "ok".into(),
+    };
+    assert_eq!(
+        evaluate_graft_alert_transition(&bad, 0, 2),
+        (
+            1,
+            GraftAlertAction::Defer {
+                streak: 1,
+                required: 2
+            }
+        )
+    );
+    assert_eq!(
+        evaluate_graft_alert_transition(&bad, 1, 2),
+        (
+            2,
+            GraftAlertAction::Fire {
+                reason: "graft peer sync unhealthy: [thinkseek/spawn]".into()
+            }
+        )
+    );
+    assert_eq!(
+        evaluate_graft_alert_transition(&ok, 2, 2),
+        (0, GraftAlertAction::Clear {})
+    );
+    assert_eq!(
+        evaluate_graft_alert_transition(&GraftHealth::Unconfigured {}, 2, 2),
+        (0, GraftAlertAction::Noop {})
+    );
 }

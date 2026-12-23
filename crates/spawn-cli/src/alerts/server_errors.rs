@@ -19,6 +19,9 @@ pub(super) const MAX_SHAPES_PER_SERVICE: usize = 256;
 pub(super) const OVERFLOW_FINGERPRINT: &str = "overflow";
 pub(super) const MAX_RETAINED_EPISODES: usize = 4_096;
 pub(super) const MAX_RETAINED_SHAPE_CURRENT: usize = 1_024;
+/// Transient 503 overload/lock-busy episodes (e.g. rolling deploy `init-db`) clear
+/// after 3 minutes of quiet instead of lingering for the full 30-minute 500 window.
+pub(super) const TRANSIENT_503_QUIET_MS: i64 = 180_000;
 
 pub(super) fn episode_key(service: Service, fingerprint: &str, first_at_ms: i64) -> String {
     format!("{KIND}:{}:{fingerprint}:{first_at_ms}", service.slug())
@@ -140,6 +143,14 @@ impl ServerEpisode {
             "route": self.route, "status": self.status, "sample": self.sample,
             "build_sha": self.build_sha, "overflow": self.overflow, "reading_ms": now,
         })
+    }
+
+    fn quiet_threshold_ms(&self, configured_quiet_ms: i64) -> i64 {
+        if self.status == 503 {
+            configured_quiet_ms.min(TRANSIENT_503_QUIET_MS)
+        } else {
+            configured_quiet_ms
+        }
     }
 
     fn clear_evidence(&self, now: i64, quiet_ms: i64) -> Value {
@@ -533,8 +544,8 @@ impl Monitor {
     ) -> Option<String> {
         let key = self.server_shape_current.get(shape)?;
         let ep = self.server_episodes.get(key)?;
-        (record_at_ms.saturating_sub(ep.last_at_ms) < self.settings.server_error_quiet_ms)
-            .then(|| key.clone())
+        let quiet_ms = ep.quiet_threshold_ms(self.settings.server_error_quiet_ms);
+        (record_at_ms.saturating_sub(ep.last_at_ms) < quiet_ms).then(|| key.clone())
     }
 
     fn retained_normal_shape_count(&self, service_slug: &str) -> usize {
@@ -549,14 +560,15 @@ impl Monitor {
     }
 
     fn prune_server_state(&mut self, now: i64) {
-        let quiet_ms = self.settings.server_error_quiet_ms;
+        let configured_quiet_ms = self.settings.server_error_quiet_ms;
         let aged_out: Vec<String> = self
             .server_episodes
             .iter()
             .filter(|(key, ep)| {
                 ep.sync == EpisodeSync::Synced
                     && self.is_closed_alert(key)
-                    && now.saturating_sub(ep.last_at_ms) >= quiet_ms
+                    && now.saturating_sub(ep.last_at_ms)
+                        >= ep.quiet_threshold_ms(configured_quiet_ms)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -604,12 +616,13 @@ impl Monitor {
     }
 
     fn emit_server_error_events(&mut self, now: i64, out: &mut Vec<Event>) {
-        let quiet_ms = self.settings.server_error_quiet_ms;
+        let configured_quiet_ms = self.settings.server_error_quiet_ms;
         let keys: Vec<String> = self.server_episodes.keys().cloned().collect();
         for key in keys {
             let Some(ep) = self.server_episodes.get(&key) else {
                 continue;
             };
+            let quiet_ms = ep.quiet_threshold_ms(configured_quiet_ms);
             let event = match self.known.get(&key) {
                 None => Some(Event::fire(
                     key.clone(),

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 use spawn_host::systemd::{Notice, Notify};
 
 use super::STATEMENT_TIMEOUT;
@@ -32,7 +32,7 @@ impl Signals {
     pub(super) fn register() -> Result<Self, String> {
         let signals = Self::unregistered();
         let said = |error: std::io::Error| format!("serve: signal handlers: {error}");
-        for signal in [SIGTERM, SIGINT] {
+        for signal in [SIGTERM, SIGINT, SIGUSR1] {
             signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&signals.stop))
                 .map_err(said)?;
             signal_hook::flag::register(signal, Arc::clone(&signals.stop)).map_err(said)?;

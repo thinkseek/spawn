@@ -633,6 +633,33 @@ fn server_error_episode_key_fire_update_and_quiet_clear_contract() {
             .iter()
             .any(|e| matches!(e, Event::Clear { .. }))
     );
+
+    // Transient 503 (e.g. rolling deploy PG lock timeout) clears after 3m quiet, not 30m.
+    let fp_503 = "abcdef0123456789";
+    let t_503 = 3_000 + 1_900_000;
+    spool
+        .append(&ServerErrorRecord {
+            service: Service::SpawnServe,
+            route: "/api/home".into(),
+            status: 503,
+            fingerprint: fp_503.into(),
+            summary: "busy".into(),
+            at_ms: t_503,
+            build_sha: None,
+        })
+        .unwrap();
+    let key_503 = episode_key(Service::SpawnServe, fp_503, t_503);
+    assert_eq!(fires(&run(t_503 + 1_000)), [key_503.as_str()]);
+    assert!(
+        run(t_503 + 179_000).is_empty(),
+        "503 episode must stay open before transient quiet threshold"
+    );
+    assert!(
+        run(t_503 + 180_000)
+            .iter()
+            .any(|e| matches!(e, Event::Clear { key, .. } if key == &key_503)),
+        "503 episode must clear after 3m quiet"
+    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}.lock", path.display()));
 }

@@ -24,9 +24,22 @@ use crate::integrate::remote::{
 #[path = "graft_bridge_tests.rs"]
 mod tests;
 
+pub(super) const REVISION_EPOCH_STRIDE: u64 = 1_000_000;
+
+/// Combine task revision round and per-job lease epoch into a strictly monotonic
+/// per-task Graft fencing epoch so re-dispatched revisions never regress below an
+/// earlier job's lease epoch while preserving raw `lease_epoch` on revision 0.
+pub(super) fn fencing_epoch(task_revisions: i32, lease_epoch: i64) -> u64 {
+    let rev = u64::try_from(task_revisions).unwrap_or(0);
+    let lease = u64::try_from(lease_epoch).unwrap_or(1).max(1);
+    rev.saturating_mul(REVISION_EPOCH_STRIDE)
+        .saturating_add(lease)
+}
+
 pub(super) struct MirrorInput<'a> {
     pub(super) source: &'a str,
     pub(super) task_id: i64,
+    pub(super) task_revisions: i32,
     pub(super) job: &'a RemoteAgentCompleted,
     pub(super) actor: &'a str,
     pub(super) title: &'a str,
@@ -81,7 +94,7 @@ pub(super) fn deliver_to_graft(
         return Ok(None);
     }
     let bytes = std::fs::read(bundle_path).map_err(|e| format!("read bundle: {e}"))?;
-    let epoch = u64::try_from(input.job.lease_epoch).unwrap_or(1).max(1);
+    let epoch = fencing_epoch(input.task_revisions, input.job.lease_epoch);
     let authority = FencingToken {
         holder: NodeAuthority {
             node_id: input.job.node.clone(),

@@ -1480,6 +1480,7 @@ fn mirror_to_graft(
         &graft_bridge::MirrorInput {
             source,
             task_id: facts.id,
+            task_revisions: facts.revisions,
             job,
             actor: &facts.agent_id,
             title: &facts.brief,

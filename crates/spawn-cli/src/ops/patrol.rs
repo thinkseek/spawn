@@ -189,11 +189,66 @@ pub(super) fn read_host_load(root: &Path) -> Option<HostLoad> {
 const GRAFT_ALERT_KIND: &str = "graft_unhealthy";
 const GRAFT_ALERT_SUBJECT: &str = "graftd";
 const GRAFT_ALERT_PREFIX: &str = "graft_unhealthy:graftd:";
+const GRAFT_UNHEALTHY_MIN_STREAK: u64 = 2;
 const GATE_DEG_ALERT_KIND: &str = "gate_degradation";
 const GATE_DEG_ALERT_PREFIX: &str = "gate_degradation:";
 const GATE_DEG_WINDOW_MS: i64 = 3_600_000;
 const GATE_SPILL_ALERT_MIN: i64 = 2;
 const GATE_FALLBACK_ALERT_MIN: i64 = 3;
+
+/// Alert kinds owned by humans/product policy rather than `agent_resident_ops`;
+/// still recorded in the patrol snapshot text, never used to trigger ops anomaly wakes.
+const NON_OPS_WAKE_ALERT_KINDS: &[&str] = &[
+    "unverified_landings",
+    "mission_idle",
+    "admission_wait",
+    "guardrail_out_of_range",
+    "source_away",
+];
+
+/// Whether an open alert should wake `agent_resident_ops` as an anomaly.
+pub(super) fn is_patrol_wake_alert(kind: &str, subject: &str, ops_session: &str) -> bool {
+    if kind == "message_not_taken" && subject == ops_session {
+        return false;
+    }
+    !NON_OPS_WAKE_ALERT_KINDS.contains(&kind)
+}
+
+/// Action to take on `graft_unhealthy` alerts after applying consecutive-probe debounce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GraftAlertAction {
+    Noop {},
+    Clear {},
+    Defer { streak: u64, required: u64 },
+    Fire { reason: String },
+}
+
+/// Require `min_streak` consecutive unhealthy probes before firing `graft_unhealthy`,
+/// while clearing immediately on the first healthy probe.
+pub(super) fn evaluate_graft_alert_transition(
+    health: &GraftHealth,
+    prev_streak: u64,
+    min_streak: u64,
+) -> (u64, GraftAlertAction) {
+    let required = min_streak.max(1);
+    match health {
+        GraftHealth::Unconfigured {} => (0, GraftAlertAction::Noop {}),
+        GraftHealth::Healthy { .. } => (0, GraftAlertAction::Clear {}),
+        GraftHealth::Unhealthy { reason, .. } => {
+            let streak = prev_streak.saturating_add(1);
+            if streak >= required {
+                (
+                    streak,
+                    GraftAlertAction::Fire {
+                        reason: reason.clone(),
+                    },
+                )
+            } else {
+                (streak, GraftAlertAction::Defer { streak, required })
+            }
+        }
+    }
+}
 
 /// Health of the local graft daemon and its peer-sync counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +365,7 @@ fn probe_graft(cfg_path: &str) -> GraftHealth {
 }
 
 /// Fire/clear the idempotent `graft_unhealthy:graftd:` alert set.
-fn sync_graft_alerts(store: &PostgresStore, health: &GraftHealth, now: i64) {
+fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction, now: i64) {
     let open = store
         .open_alert_rows_of(&[GRAFT_ALERT_KIND])
         .unwrap_or_default();
@@ -319,8 +374,8 @@ fn sync_graft_alerts(store: &PostgresStore, health: &GraftHealth, now: i64) {
         .filter_map(|row| row["key"].as_str())
         .filter(|key| key.starts_with(GRAFT_ALERT_PREFIX))
         .collect();
-    match health {
-        GraftHealth::Unhealthy { reason, .. } => {
+    match action {
+        GraftAlertAction::Fire { reason } => {
             if keys.is_empty() {
                 let rec = json!({"type": "alert.fired",
                     "key": format!("{GRAFT_ALERT_PREFIX}{now}"),
@@ -329,7 +384,7 @@ fn sync_graft_alerts(store: &PostgresStore, health: &GraftHealth, now: i64) {
                 let _ = store.alert_record(&rec);
             }
         }
-        GraftHealth::Healthy { .. } => {
+        GraftAlertAction::Clear {} => {
             for key in keys {
                 let rec = json!({"type": "alert.cleared", "key": key,
                     "kind": GRAFT_ALERT_KIND, "subject": GRAFT_ALERT_SUBJECT,
@@ -337,22 +392,52 @@ fn sync_graft_alerts(store: &PostgresStore, health: &GraftHealth, now: i64) {
                 let _ = store.alert_record(&rec);
             }
         }
-        GraftHealth::Unconfigured {} => {}
+        GraftAlertAction::Noop {} | GraftAlertAction::Defer { .. } => {}
     }
 }
 
-/// Probe graftd and sync its alert; returns the single snapshot line.
-fn step_graft(st: Option<&PostgresStore>, snap_only: bool, now: i64) -> String {
+/// Probe graftd and sync its alert with consecutive-probe debounce; returns the snapshot line.
+fn step_graft(
+    st: Option<&PostgresStore>,
+    state: &mut Map<String, Value>,
+    snap_only: bool,
+    now: i64,
+) -> String {
     let health = match env_value(GRAFT_CONFIG_ENV) {
         None => GraftHealth::Unconfigured {},
         Some(cfg_path) => probe_graft(&cfg_path),
     };
-    if !snap_only && let Some(store) = st {
-        sync_graft_alerts(store, &health, now);
+    let prev_streak = state
+        .get("graft_unhealthy_streak")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let min_streak = u64::try_from(env_i64(
+        "GRAFT_UNHEALTHY_STREAK",
+        "SPAWN_OPS_GRAFT_UNHEALTHY_STREAK",
+        i64::try_from(GRAFT_UNHEALTHY_MIN_STREAK).unwrap_or(2),
+    ))
+    .unwrap_or(GRAFT_UNHEALTHY_MIN_STREAK)
+    .max(1);
+    let (next_streak, action) = evaluate_graft_alert_transition(&health, prev_streak, min_streak);
+    if !snap_only {
+        if next_streak == 0 {
+            state.remove("graft_unhealthy_streak");
+        } else {
+            state.insert("graft_unhealthy_streak".into(), json!(next_streak));
+        }
+        if let Some(store) = st {
+            sync_graft_alerts(store, &action, now);
+        }
     }
     match health {
         GraftHealth::Unconfigured {} => "unconfigured".into(),
-        GraftHealth::Healthy { summary } | GraftHealth::Unhealthy { summary, .. } => summary,
+        GraftHealth::Healthy { summary } => summary,
+        GraftHealth::Unhealthy { summary, .. } => match action {
+            GraftAlertAction::Defer { streak, required } => {
+                format!("{summary} (debounced {streak}/{required})")
+            }
+            _ => summary,
+        },
     }
 }
 
@@ -463,7 +548,7 @@ fn db_summary(
                 "[{kind}] {key} | {}",
                 it["text"].as_str().unwrap_or("")
             );
-            if !(kind == "message_not_taken" && subj == ops_s) {
+            if is_patrol_wake_alert(kind, subj, ops_s) {
                 keys.push(key);
             }
         }
@@ -745,19 +830,19 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
             let _ = write!(load, "\n{:.0}% pid={} {} {}", s.pct, s.pid, s.flags, s.comm);
         }
     }
+    let sp = sdir.join("ops-patrol.state.json");
+    let sn = sdir.join("ops-health-snapshot.txt");
+    let raw_st = fs::read_to_string(&sp).unwrap_or_default();
+    let mut state: Map<String, Value> = serde_json::from_str(&raw_st).unwrap_or_default();
     let store = open_store().ok();
     // Probe/sync graft first so a freshly fired/cleared graft alert is visible
     // to the alert listing and wake fingerprint on this same tick.
-    let graft_txt = step_graft(store.as_ref(), snap_only, now);
+    let graft_txt = step_graft(store.as_ref(), &mut state, snap_only, now);
     let gate_deg_txt = step_gate_degradation(store.as_ref(), snap_only);
     let (db_txt, open_k, res) = match store.as_ref() {
         Some(st) => db_summary(st, &ops_s, now.saturating_mul(1_000)),
         None => (String::new(), vec![], ResidentState::Offline),
     };
-    let sp = sdir.join("ops-patrol.state.json");
-    let sn = sdir.join("ops-health-snapshot.txt");
-    let raw_st = fs::read_to_string(&sp).unwrap_or_default();
-    let mut state: Map<String, Value> = serde_json::from_str(&raw_st).unwrap_or_default();
     let (wake_txt, failed) = match (!snap_only, store.as_ref()) {
         (true, Some(st)) => step_wake(st, &mut state, &open_k, res, &sn, now),
         _ => ("skipped".into(), false),
