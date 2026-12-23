@@ -1,8 +1,8 @@
 use super::{
     ACTIVE_MEASURE, Attempts, GateRecord, Landing, Outcome, PriorWork, STANDING_RULES, Task,
-    attempt_limit, attempts, brief, choose, grading_text, holds, is_open, load_backlog,
-    metric_lines, next_open, order_problems, overruns, recurring, verification_policy_line,
-    workers, yields,
+    attempt_limit, attempts, brief, choose, choose_prioritized, grading_text, holds, is_open,
+    load_backlog, metric_lines, next_open, order_problems, overruns, recurring,
+    verification_policy_line, workers, yields,
 };
 use serde_json::json;
 use spawn_core::stage_progress::{AbPolicy, AbReason, GateStage, GateStageProgress, ProgressDelta};
