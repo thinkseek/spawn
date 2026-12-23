@@ -836,12 +836,25 @@ impl Mission {
             .filter(|t| !t.is_parked() && self.can_judge(t))
     }
 
+    #[cfg(test)]
     fn ready_in_fairness_order(&self) -> Vec<&Task> {
+        self.ready_in_fairness_order_with_priorities(&HashMap::new())
+    }
+
+    fn ready_in_fairness_order_with_priorities(
+        &self,
+        task_bands: &HashMap<i64, spawn_core::feature_priority::PriorityBand>,
+    ) -> Vec<&Task> {
         let mut ready: Vec<&Task> = self.ready_tasks().collect();
         let red_active = self.red.is_some();
         ready.sort_by_key(|t| {
-            let priority = u8::from(!(red_active && t.is_main_green_repair()));
-            (priority, t.updated_at_ms, t.id)
+            let repair = u8::from(!(red_active && t.is_main_green_repair()));
+            let band = task_bands
+                .get(&t.id)
+                .copied()
+                .unwrap_or(spawn_core::feature_priority::PriorityBand::P2)
+                .queue_rank();
+            (repair, band, t.updated_at_ms, t.id)
         });
         ready
     }
@@ -2201,8 +2214,39 @@ struct Ready {
     gated: Mission,
     count: u32,
     task: Task,
+    priority_band: spawn_core::feature_priority::PriorityBand,
     probe: Option<String>,
     candidate: Option<String>,
+}
+
+fn mission_task_bands(
+    mission: &Mission,
+    root: Option<&Path>,
+) -> HashMap<i64, spawn_core::feature_priority::PriorityBand> {
+    let priorities = objectives::priority_scores_for_source(mission.source.as_deref(), root);
+    if priorities.is_empty() {
+        return HashMap::new();
+    }
+    let obj_features: HashMap<u32, String> = objectives::backlog_of(mission, root)
+        .and_then(Result::ok)
+        .and_then(|at| at.load().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|o| o.feature.map(|f| (o.id, f)))
+        .collect();
+    mission
+        .tasks
+        .iter()
+        .map(|t| {
+            let band = spawn_core::feature_priority::task_priority_band(
+                t.objective,
+                &t.brief,
+                &obj_features,
+                &priorities,
+            );
+            (t.id, band)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3810,7 +3854,8 @@ impl Integrator {
             return Ok(false);
         };
         self.parked(store, mission, source, &mirror)?;
-        for task in mission.ready_in_fairness_order() {
+        let task_bands = mission_task_bands(mission, Some(self.judge.root.as_path()));
+        for task in mission.ready_in_fairness_order_with_priorities(&task_bands) {
             if self.backs_off(mission, task).is_some() {
                 continue;
             }
@@ -3827,6 +3872,10 @@ impl Integrator {
             let mut gated = mission.clone();
             gated.gate = scenarios.to_string_lossy().into_owned();
             gated.scenarios_now = Some(names);
+            let priority_band = task_bands
+                .get(&task.id)
+                .copied()
+                .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
             ready.push(Ready {
                 mission: mission.id,
                 source: source.to_string(),
@@ -3835,6 +3884,7 @@ impl Integrator {
                 gated,
                 count,
                 task: task.clone(),
+                priority_band,
                 probe,
                 candidate: pushed_candidate,
             });
@@ -3853,7 +3903,10 @@ impl Integrator {
                 .unwrap_or(0);
             c.task.updated_at_ms.max(ended)
         };
-        ready.sort_by_key(|c| (since(c), c.task.id));
+        ready.sort_by_key(|c| {
+            let repair = u8::from(!(c.gated.red.is_some() && c.task.is_main_green_repair()));
+            (repair, c.priority_band.queue_rank(), since(c), c.task.id)
+        });
         for candidate in ready {
             if self
                 .running
@@ -3901,6 +3954,7 @@ impl Integrator {
             gated,
             count,
             task,
+            priority_band: _,
             probe,
             candidate: pinned_candidate,
         } = candidate;
@@ -5760,10 +5814,15 @@ impl Judge {
             );
             return None;
         }
+        let gate_band = mission_task_bands(req.mission, Some(self.root.as_path()))
+            .get(&req.task.id)
+            .copied()
+            .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
+        let gate_prio = gate_band.gate_job_priority(req.task.is_main_green_repair());
         let request = remote::PrimaryRequest {
             task: Some(req.task.id),
             whose: format!("task {}", req.task.id),
-            priority: None,
+            priority: (gate_prio > 0).then_some(gate_prio),
             prefix: "gate",
             judging_id: judging::current_id(),
             repo: req.mirror,
@@ -5832,10 +5891,12 @@ impl Judge {
         let remote::Route::Nodes(primary) = &self.remote else {
             return None;
         };
+        let head_prio = spawn_core::feature_priority::PriorityBand::P2
+            .gate_job_priority(task.is_main_green_repair());
         let request = remote::PrimaryRequest {
             task: Some(task.id),
             whose: format!("task {}'s head", task.id),
-            priority: None,
+            priority: (head_prio > 0).then_some(head_prio),
             prefix: "gate",
             judging_id: judging::current_id(),
             repo: head.mirror,

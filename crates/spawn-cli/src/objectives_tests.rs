@@ -238,6 +238,26 @@ fn selection_workers_limits_and_metrics_matrix() {
         ),
         (1, 3, 3, 5, Some(1021.0))
     );
+    let mut low = objective(10, false);
+    low.feature = Some("cap-support".to_string());
+    let mut high = objective(11, false);
+    high.feature = Some("cap-main".to_string());
+    let scores = std::collections::HashMap::from([
+        ("cap-support".to_string(), 20),
+        ("cap-main".to_string(), 82),
+    ]);
+    assert_eq!(
+        ids(&choose_prioritized(
+            &[low, high],
+            &[],
+            &BTreeSet::new(),
+            &untried(),
+            &BTreeSet::new(),
+            &scores,
+            2,
+        )),
+        vec![11, 10]
+    );
 }
 
 #[test]

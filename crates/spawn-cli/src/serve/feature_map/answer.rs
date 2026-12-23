@@ -4,7 +4,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use spawn_postgres::SourceMovedEdge;
+use spawn_core::feature_priority::{
+    CapabilityInput, CapabilityPriority, ChainTier, GitChurn, LiveSignals, PriorityBand,
+    score_capabilities,
+};
+use spawn_postgres::{SourceMovedEdge, TaskFriction};
+
+use crate::objectives::cached_git_churn;
 
 use crate::serve::{
     BAD_REQUEST, err, feature_missions_for, now_ms, open_store, parameter, trimmed,
@@ -161,11 +167,15 @@ pub(crate) fn read_map(
             ))
         })
         .collect();
+    let frictions = store
+        .grading_frictions(now.saturating_sub(14 * 86_400_000))
+        .unwrap_or_default();
     Ok(build_map(
         &missions,
         &deployments,
         &live_anchor,
         &blockers,
+        &frictions,
         MapOptions {
             release_head: release_head.as_deref(),
             fallback,
@@ -230,6 +240,7 @@ pub(super) fn build(
         deployments,
         live_anchor,
         blockers,
+        &[],
         MapOptions {
             release_head: None,
             fallback: None,
@@ -248,7 +259,7 @@ pub(super) fn build_with_fallback(
     blockers: &Value,
     opts: MapOptions<'_>,
 ) -> Value {
-    build_map(missions, deployments, live_anchor, blockers, opts)
+    build_map(missions, deployments, live_anchor, blockers, &[], opts)
 }
 
 fn build_map(
@@ -256,6 +267,7 @@ fn build_map(
     deployments: &Value,
     live_anchor: &Value,
     blockers: &Value,
+    frictions: &[TaskFriction],
     opts: MapOptions<'_>,
 ) -> Value {
     let deployments = deployments.as_array().map_or(&[][..], Vec::as_slice);
@@ -269,6 +281,7 @@ fn build_map(
                 deployments,
                 anchor_for(m, anchor, opts.canonical),
                 blockers,
+                frictions,
                 opts.fallback,
                 opts.single_truth,
             )
@@ -510,11 +523,121 @@ fn spec_row(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Value {
     })
 }
 
+fn mission_friction_hits(
+    mission: &Value,
+    specs: &[Spec],
+    frictions: &[TaskFriction],
+) -> HashMap<String, usize> {
+    let mut obj_to_cap: HashMap<u32, &str> = HashMap::new();
+    for spec in specs.iter().filter(|s| s.kind == "capability") {
+        for &obj in &spec.objectives {
+            obj_to_cap.insert(obj, spec.id.as_str());
+        }
+    }
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
+    let task_obj: HashMap<i64, u32> = mission_items(mission, "tasks")
+        .iter()
+        .filter_map(|t| {
+            Some((
+                t["id"].as_i64()?,
+                u32::try_from(t["objective"].as_u64()?).ok()?,
+            ))
+        })
+        .collect();
+    let mut hits: HashMap<String, usize> = HashMap::new();
+    for f in frictions
+        .iter()
+        .filter(|f| f.mission_id == Some(mission_id))
+    {
+        if let Some(obj) = task_obj.get(&f.task_id)
+            && let Some(&cap_id) = obj_to_cap.get(obj)
+        {
+            *hits.entry(cap_id.to_string()).or_insert(0) += 1;
+        }
+    }
+    hits
+}
+
+fn attach_priority(
+    mission: &Value,
+    specs: &[Spec],
+    frictions: &[TaskFriction],
+    features: &mut [Value],
+) -> Value {
+    let mut fan_in: HashMap<&str, usize> = HashMap::new();
+    for spec in specs {
+        for rel in &spec.relations {
+            if matches!(
+                rel.kind.as_str(),
+                "depends_on" | "uses" | "verified_by" | "implements" | "extends"
+            ) {
+                *fan_in.entry(rel.target.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    let inputs: Vec<CapabilityInput<'_>> = specs
+        .iter()
+        .filter(|s| s.kind == "capability")
+        .map(|s| CapabilityInput {
+            id: s.id.as_str(),
+            domain: s.parent.as_deref().unwrap_or("unknown"),
+            chain_tier: s.chain_tier.unwrap_or(ChainTier::Support),
+            has_verification_spec: s.verification.is_some(),
+            files: &s.files,
+            tags: &s.tags,
+            fan_in: fan_in.get(s.id.as_str()).copied().unwrap_or(0),
+        })
+        .collect();
+    let truth_kinds: HashMap<&str, &str> = features
+        .iter()
+        .filter_map(|item| Some((item["id"].as_str()?, item["single_truth"]["kind"].as_str()?)))
+        .collect();
+    let repo_dir = mission["backlog_mirror"]
+        .as_str()
+        .or_else(|| first_source(mission))
+        .map(Path::new)
+        .filter(|p| p.is_dir());
+    let churn = repo_dir.map_or_else(GitChurn::default, |dir| {
+        cached_git_churn(dir, trimmed(&mission["baseline"]), 30)
+    });
+    let report = score_capabilities(
+        &inputs,
+        &churn,
+        &LiveSignals {
+            truth_kinds,
+            friction_hits: mission_friction_hits(mission, specs, frictions),
+        },
+    );
+    let by_id: HashMap<&str, &CapabilityPriority> = report
+        .capabilities
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    for item in features.iter_mut() {
+        if let Some(id) = item["id"].as_str()
+            && let Some(p) = by_id.get(id)
+            && let Some(obj) = item.as_object_mut()
+        {
+            obj.insert("priority".to_string(), json!(p));
+        }
+    }
+    let count_band = |b| report.capabilities.iter().filter(|c| c.band == b).count();
+    json!({
+        "window_days": 30,
+        "p0_count": count_band(PriorityBand::P0),
+        "p1_count": count_band(PriorityBand::P1),
+        "p2_count": count_band(PriorityBand::P2),
+        "chains": report.chains,
+        "top_hotspots": report.top_hotspots,
+    })
+}
+
 fn mission_row(
     mission: &Value,
     deployments: &[Value],
     anchor: Option<&Value>,
     blockers: &[Value],
+    frictions: &[TaskFriction],
     fallback: Option<ControlPlaneFallback<'_>>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
@@ -529,6 +652,7 @@ fn mission_row(
     let default_ctx = SingleTruthContext::default();
     let truth_ctx = single_truth_by_mission.get(&id).unwrap_or(&default_ctx);
     let single_truth_summary = attach_single_truth(&specs, anchor, truth_ctx, &mut features);
+    let priority_summary = attach_priority(mission, &specs, frictions, &mut features);
     features.sort_by_cached_key(|item| {
         (
             truth_rank(&item["single_truth"]["kind"]),
@@ -581,6 +705,7 @@ fn mission_row(
         "mapping": mapping, "intent": intent, "truth_supported": truth_supported,
         "blocker": blocker, "release_evidence": release_evidence,
         "graph": merge_single_truth_into_graph(graph_summary(&specs), &single_truth_summary),
+        "priority_summary": priority_summary,
         "features": features, "unmapped": unmapped,
     })
 }

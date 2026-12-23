@@ -186,6 +186,7 @@ recomputes state.
 - **SSOT `chain_tier` (`Fatality 55%`)**: declared directly in `docs/feature-map/registry.json` (`main = 85`, `core = 60`, `support = 30`, default `support`). Adds `+15` when live `single_truth` is unproven/undefined/drift (offline CLI falls back to missing `verification` spec), plus `+5` per recent system-friction hit (capped at `+15`), clamped to `100`.
 - **Deduplicated code heat (`Heat 30%`)**: counts unique commits over non-doc/non-lockfile code paths (`docs/**`, `*.md`, `*.txt`, lockfiles excluded) and splits shared-file commit credit proportionally across owning capabilities (`100 / owners`) so shared files are never double-counted. `top_hotspots` lists up to 12 code files.
 - **Blast radius (`Blast 15%`)**: combines incoming dependency `fan_in` (`depends_on`, `uses`, `verified_by`, `implements`, `extends`) with cross-repo wire-protocol exposure (`+4` when owning `crates/spawn-node-proto/**`, `spec/cairn/**`, `docs/node-protocol-v1.md`, or tagged `cross-repo`/`wire-protocol`/`protocol`/`cairn`).
+- **Live runtime wiring**: attached per capability (`priority`) and per mission (`priority_summary`) on `GET /api/features` (feeding live `single_truth` + 14d `grading_frictions` + cached 30d code churn), used by `objectives::choose_prioritized` (`auto_assign` + `next_objective`) to dispatch high-priority capabilities first, and wired into `integrate` local/remote gate queue priority (`make-main-green = 8 > P0 = 6 > P1 = 3 > P2 = 0`, all below `OWNER_PRIORITY = 10`).
 
 <a id="universal-file-provenance"></a>
 

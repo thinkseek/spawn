@@ -720,12 +720,33 @@ fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     found
 }
 
+#[cfg(test)]
 pub(crate) fn choose<'a>(
     backlog: &'a [Task],
     landings: &[Landing],
     in_flight: &BTreeSet<u32>,
     attempts: &BTreeMap<u32, Attempts>,
     held: &BTreeSet<u32>,
+    free: usize,
+) -> Vec<&'a Task> {
+    choose_prioritized(
+        backlog,
+        landings,
+        in_flight,
+        attempts,
+        held,
+        &std::collections::HashMap::new(),
+        free,
+    )
+}
+
+pub(crate) fn choose_prioritized<'a>(
+    backlog: &'a [Task],
+    landings: &[Landing],
+    in_flight: &BTreeSet<u32>,
+    attempts: &BTreeMap<u32, Attempts>,
+    held: &BTreeSet<u32>,
+    priority_scores: &std::collections::HashMap<String, u32>,
     free: usize,
 ) -> Vec<&'a Task> {
     let mut open: Vec<&Task> = backlog
@@ -739,9 +760,15 @@ pub(crate) fn choose<'a>(
         .collect();
     open.sort_by_key(|t| {
         let a = attempts.get(&t.id);
+        let score = t
+            .feature
+            .as_deref()
+            .and_then(|f| priority_scores.get(f).copied())
+            .unwrap_or(0);
         (
             a.map_or(0, |x| x.yields),
             a.map_or(0, |x| x.failures.len()),
+            std::cmp::Reverse(score),
             t.id,
         )
     });
@@ -1221,8 +1248,17 @@ pub(crate) fn assign_next(
         );
     }
     gaps::hold(mission, &gaps, &objectives, &landings, &mut held);
+    let priority_scores = priority_score_map(mission.source.as_deref(), root);
     let (mut assigned, mut first) = (Vec::new(), None);
-    for task in choose(&objectives, &landings, &in_flight, &att, &held, usize::MAX) {
+    for task in choose_prioritized(
+        &objectives,
+        &landings,
+        &in_flight,
+        &att,
+        &held,
+        &priority_scores,
+        usize::MAX,
+    ) {
         if assigned.len() == free {
             break;
         }
@@ -1266,7 +1302,7 @@ struct ObjectiveContractParams<'a> {
     assignment: ObjectiveAssignment<'a>,
 }
 
-fn load_feature_registry_bytes(
+pub(crate) fn load_feature_registry_bytes(
     source: &str,
     root: Option<&Path>,
 ) -> Result<(Vec<u8>, String), String> {
@@ -1302,6 +1338,103 @@ fn load_feature_registry_bytes(
         return read_file(&r.join(rel));
     }
     Err(format!("cannot locate {rel} for source {source}"))
+}
+
+type ChurnCache = std::sync::Mutex<
+    std::collections::HashMap<(PathBuf, String, u32), spawn_core::feature_priority::GitChurn>,
+>;
+
+pub(crate) fn git_churn_snapshot(repo: &Path, days: u32) -> spawn_core::feature_priority::GitChurn {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "log",
+            &format!("--since={days} days ago"),
+            "--name-only",
+            "--pretty=format:COMMIT:%H",
+        ])
+        .output()
+    else {
+        return spawn_core::feature_priority::GitChurn::default();
+    };
+    if !out.status.success() {
+        return spawn_core::feature_priority::GitChurn::default();
+    }
+    spawn_core::feature_priority::GitChurn::from_git_log_output(&String::from_utf8_lossy(
+        &out.stdout,
+    ))
+}
+
+pub(crate) fn cached_git_churn(
+    repo: &Path,
+    head: Option<&str>,
+    days: u32,
+) -> spawn_core::feature_priority::GitChurn {
+    static CACHE: std::sync::OnceLock<ChurnCache> = std::sync::OnceLock::new();
+    let key = (repo.to_path_buf(), head.unwrap_or("HEAD").to_string(), days);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let computed = git_churn_snapshot(repo, days);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, computed.clone());
+    }
+    computed
+}
+
+pub(crate) fn priority_scores_for_source(
+    source: Option<&str>,
+    root: Option<&Path>,
+) -> std::collections::HashMap<String, spawn_core::feature_priority::CapabilityPriority> {
+    let Some(src) = source.filter(|s| !s.is_empty()) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok((bytes, _)) = load_feature_registry_bytes(src, root) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(registry) = serde_json::from_slice::<Value>(&bytes) else {
+        return std::collections::HashMap::new();
+    };
+    let git_repo = Path::new(src)
+        .is_dir()
+        .then(|| PathBuf::from(src))
+        .or_else(|| {
+            root.map(Path::to_path_buf)
+                .or_else(crate::config::workspace_root_dir)
+                .and_then(|ws| crate::sources::mirror_path(&ws, Some(src)).ok())
+                .filter(|m| m.is_dir())
+        });
+    let churn = git_repo
+        .as_deref()
+        .map_or_else(spawn_core::feature_priority::GitChurn::default, |r| {
+            cached_git_churn(r, None, 30)
+        });
+    spawn_core::feature_priority::compute_priority(
+        &registry,
+        &churn,
+        &spawn_core::feature_priority::LiveSignals::default(),
+    )
+    .capabilities
+    .into_iter()
+    .map(|c| (c.id.clone(), c))
+    .collect()
+}
+
+pub(crate) fn priority_score_map(
+    source: Option<&str>,
+    root: Option<&Path>,
+) -> std::collections::HashMap<String, u32> {
+    priority_scores_for_source(source, root)
+        .into_iter()
+        .map(|(k, v)| (k, v.priority_score))
+        .collect()
 }
 
 fn derive_feature_contract_spec(

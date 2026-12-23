@@ -1,30 +1,9 @@
 //! `spawn features priority`: CLI wrapper over `spawn_core::feature_priority`.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use spawn_core::feature_priority::{GitChurn, LiveSignals, compute_priority};
-
-fn git_churn_snapshot(repo: &Path, days: u32) -> GitChurn {
-    let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "log",
-            &format!("--since={days} days ago"),
-            "--name-only",
-            "--pretty=format:COMMIT:%H",
-        ])
-        .output()
-    else {
-        return GitChurn::default();
-    };
-    if !out.status.success() {
-        return GitChurn::default();
-    }
-    GitChurn::from_git_log_output(&String::from_utf8_lossy(&out.stdout))
-}
+use spawn_core::feature_priority::{LiveSignals, compute_priority};
 
 const USAGE: &str =
     "usage: spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]";
@@ -59,7 +38,7 @@ pub(crate) fn cmd_priority(args: &[String]) -> Result<i32, String> {
             .map_err(|e| format!("read {}: {e}", reg_path.display()))?,
     )
     .map_err(|e| format!("parse {}: {e}", reg_path.display()))?;
-    let churn = git_churn_snapshot(&root, days);
+    let churn = crate::objectives::git_churn_snapshot(&root, days);
     let report = compute_priority(&registry, &churn, &LiveSignals::default());
     if flags.switch("json") {
         let out = json!({
