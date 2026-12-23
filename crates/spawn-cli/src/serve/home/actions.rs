@@ -27,6 +27,7 @@ const NOISY_ALERTS: &[&str] = &[
     "message_not_taken",
     "source_away",
     "guardrail_out_of_range",
+    "unverified_landings",
 ];
 const SUPERVISOR_NEVER_MASKED: &[&str] = &[
     "task_undelivered",

@@ -445,7 +445,9 @@ select jsonb_build_object('streaks', coalesce((
 // That signature is a node/environment fault (the work is exonerated by the base run), so the
 // alert routes the node to maintenance instead of counting it as a controller code defect.
 // A validator defect is a scenario defect, not a host one, and is excluded. The alert stays
-// open until the node's next finished gate is anything else (a judged verdict clears it).
+// open until the node's next finished gate is anything else (a judged verdict clears it) or,
+// on a healthy non-degraded node, until the fault ages past 4 hours (preventing permanent
+// starvation deadlocks when `gate_fault_strikes` routes subsequent gates to other nodes).
 pub(crate) const NODE_GATE_HOST_FAULTS: &str = r"
 with gate_jobs as (
   select j.job_id, j.node_id, j.task_id, j.mission_id, j.kind, j.finished_at_ms,
@@ -500,6 +502,7 @@ select jsonb_build_object('nodes', coalesce((
     from latest l
     join spawn_node_state n on n.node_id = l.node_id
     left join recent r on r.node_id = l.node_id
+   where l.finished_at_ms >= spawn_now_ms() - 14_400_000 or n.degraded
 ), '[]'::jsonb)) as payload";
 
 pub(crate) const DEPLOYS: &str = concat!(

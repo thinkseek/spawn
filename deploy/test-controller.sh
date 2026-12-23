@@ -310,4 +310,17 @@ assert_grep "#677 reports BaselineCheckFailed" "BaselineCheckFailed" "$scratch/6
 SPAWN_BIN="" ctl switch t677 "$G1" >/dev/null 2>&1
 assert_eq "#677 rollback switch to G1 succeeds without SPAWN_BIN" "$(readlink "$dir/t677")" "t677-$G1"
 
+# Fallback to $SPAWN_LIVE/bin/spawn when SPAWN_BIN is unset and spawn is not on PATH
+git -C "$s677" checkout -q "$G2" -- rsi/scenarios
+echo "v3" >"$s677/rsi/scenarios/011.sh"
+git -C "$s677" add -A && git -C "$s677" -c user.name=t -c user.email=t@t commit -qm G3
+G3=$(git -C "$s677" rev-parse HEAD)
+mkdir -p "$SPAWN_LIVE/bin"
+cp "$scratch/fake-spawn-677" "$SPAWN_LIVE/bin/spawn"
+chmod +x "$SPAWN_LIVE/bin/spawn"
+rc=0; env -u SPAWN_BIN PATH="/usr/bin:/bin" bash "$script" update t677 "$s677/.git" "$G3" "" >/dev/null 2>"$scratch/677-fallback.err" || rc=$?
+assert_eq "#677 fallback to SPAWN_LIVE/bin/spawn succeeds without PATH spawn" "$rc" "0"
+assert_grep "#677 fallback ran smoke check" "baseline smoke passed" "$scratch/677-fallback.err"
+assert_eq "#677 fallback switched current to G3" "$(readlink "$dir/t677")" "t677-$G3"
+
 finish_suite "test-controller"

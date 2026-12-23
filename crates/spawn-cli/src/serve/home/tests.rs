@@ -513,7 +513,8 @@ fn only_live_prompts_and_unpaused_halts_require_decisions() {
     input.alerts = Ok(json!([
         {"kind":"mission_halted","subject":"mission #1","state":"open"},
         {"kind":"mission_halted","subject":"mission #2","state":"open"},
-        {"kind":"agent_stuck","subject":"session_done","state":"open"}
+        {"kind":"agent_stuck","subject":"session_done","state":"open"},
+        {"kind":"unverified_landings","subject":"objectives","state":"open"}
     ]));
     input.approvals = Ok(json!([
         {"id":"mission:2:20","kind":"mission_halted","resume":{"endpoint":"/api/missions/2/resume","halt":20}},

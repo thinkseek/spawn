@@ -621,6 +621,7 @@ const nodeHref = (nodes: readonly string[]) =>
 
 function diagnosticHref(kind: string): string {
   if (["credential_health", "model_auth"].includes(kind)) return "#/settings/subscriptions";
+  if (kind === "unverified_landings") return "#/features";
   if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
     return "#/missions";
   if (["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale",
