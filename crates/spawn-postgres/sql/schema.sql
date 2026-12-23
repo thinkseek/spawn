@@ -3007,11 +3007,14 @@ begin
         update spawn_follow_ups set status = 'told', closed_at_ms = p_at, told_command_id = (p_record ->> 'command_id')::bigint
          where id = v_id and status = 'open';
     -- Audit-only control records read directly from the log, folded into no projection table.
+    -- `task.pr_opened` records the upstream GitHub PR opened by the integrator; the PR is
+    -- re-discovered from `gh pr list`/the log, and no task column projects it today.
     when 'host.disk', 'host.storage', 'host.core_lines', 'host.storage_bytes', 'host.judge', 'host.gc',
          'host.messages_marked', 'host.loop_started', 'self_heal.triggered', 'deploy.finished', 'objective.verified',
          'backup.dumped', 'backup.bundled', 'backup.verified', 'backup.stored', 'backup.drilled.transcripts',
          'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync', 'execution.interrupted',
          'execution.cleared', 'task.report_unfinished', 'task.fork_failed', 'task.shadow_gated', 'task.drifted',
+         'task.pr_opened',
          'source.push_requested', 'source.push_refused', 'source.push_no_verdict',
          'integrator.draining', 'integrator.drained', 'integrator.drain_expired', 'integrator.started' then
         null;
