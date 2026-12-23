@@ -479,7 +479,8 @@ pub enum ChainViolation {
         /// Digest recorded in `handoff.contract`.
         actual: Sha256,
     },
-    /// Link handoff outcome is not [`Outcome::Done`].
+    /// Link handoff outcome is not [`Outcome::Done`] and the link carries no
+    /// independent gate verdict accepting the candidate bound to that handoff.
     LinkNotDone {
         /// Zero-based link index.
         index: usize,
@@ -1223,7 +1224,17 @@ fn verify_link_continuity(
             handoff_task: link.handoff.task,
         });
     }
-    if link.handoff.outcome != (Outcome::Done {}) {
+    // The worker's sealed outcome is its own account of the turn. A `blocked`
+    // seal can be conservative (e.g. a `Lease` blocker naming paths the turn
+    // never touched and did not need); the independent gate's accepted verdict
+    // is the contract's authoritative acceptance and signs a statement over the
+    // exact handoff digest, outcome included. When such a gate attestation is
+    // present, the outcome label alone must not refuse the link. The
+    // attestation's signature, signer trust, and verifier digest are checked
+    // separately below and still fail closed, so a forged or untrusted gate
+    // cannot use this exemption. Without a gate verdict the worker's `done`
+    // claim remains mandatory.
+    if link.handoff.outcome != (Outcome::Done {}) && !is_gate_attestation(&link.attestation) {
         violations.push(ChainViolation::LinkNotDone { index });
     }
 }

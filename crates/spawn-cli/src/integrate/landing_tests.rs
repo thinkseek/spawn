@@ -632,6 +632,127 @@ fn blocked_lease_outcome() -> Outcome {
     }
 }
 
+/// Reproduces mission #7 / task #1738 (2026-12-21): the worker completed the
+/// work inside its lease (`rustfmt.toml` here) but sealed `blocked` on two
+/// paths that were neither in the contract leases nor touched by the turn. The
+/// independent gate nevertheless accepted the candidate and signed a statement
+/// over the exact blocked handoff. The task must land instead of spinning in
+/// `landing` on repeated `link_not_done` refusals.
+fn incident_unleased_blocked_outcome() -> Outcome {
+    let paths = NonEmpty::new(BTreeSet::from([
+        RepoPath::new("clients/android/app/src/main/cpp/CMakeLists.txt").unwrap(),
+        RepoPath::new("clients/android/app/src/main/cpp/pa_cairn_jni.c").unwrap(),
+    ]))
+    .unwrap();
+    Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Lease { paths }]).unwrap(),
+    }
+}
+
+#[test]
+fn gate_accepted_blocked_report_on_unleased_paths_lands_instead_of_looping() {
+    let h = ContractedHarness::new();
+    // The actual edit stays inside the one leased file; the blocked paths are
+    // untouched and outside the lease set, matching the live incident.
+    let (cand_sha, task) = h.prepare_task(
+        (&h.base_sha, "w-blocked-lands"),
+        "rustfmt.toml",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# conditional wiring only when the files exist\n",
+        false,
+        incident_unleased_blocked_outcome(),
+    );
+
+    // Before the chain relaxation this returned Cryptographic(LinkNotDone) and
+    // left the task stuck in landing on every integrator pass.
+    assert_eq!(
+        h.land(&task)
+            .expect("a gate-accepted blocked report must verify and land"),
+        super::Landing::Landed
+    );
+    assert_eq!(
+        h.source_main(),
+        cand_sha,
+        "main advances to the accepted candidate"
+    );
+    assert!(h.store.get_chain_bundle(task.id).unwrap().is_some());
+
+    // The landing event folded the task out of `landing`. The gated projection
+    // the integrator polls must show no landing head and no task still in
+    // `landing` (a landed ephemeral task drops out of the gated task set).
+    let missions =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let m = missions.iter().find(|m| m.id == h.mission).unwrap();
+    assert!(
+        m.landing().is_none(),
+        "no landing head remains queue-blocked"
+    );
+    assert!(
+        !m.tasks
+            .iter()
+            .any(|t| t.id == task.id && t.state == TaskState::Landing),
+        "gate-accepted blocked task must not remain in landing"
+    );
+    assert!(
+        !m.tasks.iter().any(|t| t.state == TaskState::Landing),
+        "no task may sit in landing after the accepted blocked report lands"
+    );
+}
+
+#[test]
+fn gate_accepted_blocked_report_advances_through_integrator_queue() {
+    let h = ContractedHarness::new();
+    let (cand_sha, task) = h.prepare_task(
+        (&h.base_sha, "w-blocked-queue"),
+        "rustfmt.toml",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# queue-level blocked seal\n",
+        false,
+        incident_unleased_blocked_outcome(),
+    );
+
+    // Drive the real integrator source step (the loop that emitted the repeated
+    // `verify_chain refused ... link_not_done` log in the incident).
+    let room = crate::gate::Room::from_env(|_| None).measured_by(
+        |_| Some(u64::MAX),
+        || Some(u64::MAX),
+        |_| Ok(()),
+    );
+    let integrator = super::super::Integrator::new(
+        h.root.clone(),
+        h.dir.0.join("gate.sh"),
+        Vec::new(),
+        room,
+        super::super::DEFAULT_GATES,
+    );
+    let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let mission = missions.iter().find(|m| m.id == h.mission).unwrap().clone();
+    let pending = std::collections::HashMap::new();
+    let scenarios = h.dir.0.join("scenarios");
+    let step = crate::coord_cli::with_test_trust_policy(&h.trust, || {
+        integrator.advance_mission_source(
+            &h.store, &missions, &mission, &h.source, &scenarios, &pending,
+        )
+    })
+    .expect("the accepted blocked report must resolve the landing step, not error");
+    assert!(
+        matches!(step, super::super::SourceStep::Done(true)),
+        "a successful landing must complete the source step"
+    );
+    assert_eq!(h.source_main(), cand_sha);
+
+    // A second poll finds no landing head: the task is out of `landing` and the
+    // integrator will not re-emit verify_chain refusals for it.
+    let after = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let m = after.iter().find(|m| m.id == h.mission).unwrap();
+    assert!(m.landing().is_none());
+    assert!(
+        !m.tasks
+            .iter()
+            .any(|t| t.id == task.id && t.state == TaskState::Landing)
+    );
+}
+
 #[test]
 fn blocked_handoff_is_rejected_pre_gate_and_refused_by_signer() {
     let h = ContractedHarness::new();

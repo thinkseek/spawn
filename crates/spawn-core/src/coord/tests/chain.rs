@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::samples::{lease, path, sha, text};
 use crate::coord::fission::MAX_CHILDREN_PER_SPLIT;
 use crate::coord::{
-    Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Canonical,
+    Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Blocker, Canonical,
     ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ContextRef,
     ContractSplitRef, FileLockLease, FileMode, HandoffPacket, Invariant, LeaseMode, LeasePath,
     MergeCandidateBinding, MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource,
@@ -2018,5 +2018,154 @@ fn standalone_and_chained_siblings_with_stale_contract_base_verify() {
             .expect("[c1, c2]")
             .link_count,
         2
+    );
+}
+
+/// The two paths from mission #7 / task #1738's `blocked` seal: neither was in
+/// the task's contract leases nor in `docs/feature-map/registry.json`.
+fn incident_blocked_outcome() -> Outcome {
+    let blocked_paths = NonEmpty::new(BTreeSet::from([
+        path("clients/android/app/src/main/cpp/CMakeLists.txt"),
+        path("clients/android/app/src/main/cpp/pa_cairn_jni.c"),
+    ]))
+    .expect("non-empty blocker paths");
+    Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Lease {
+            paths: blocked_paths,
+        }])
+        .expect("non-empty blockers"),
+    }
+}
+
+/// Like [`seal_with_gate`] but seals an arbitrary worker outcome (the default
+/// helper hard-codes [`Outcome::Done`]). The gate statement is signed over the
+/// exact handoff digest, outcome included.
+fn seal_gate_with_outcome(
+    params: SealParams<'_>,
+    outcome: Outcome,
+    verifier: &str,
+    tag: &str,
+) -> ChainLink {
+    let contract_digest = digest(&params.contract);
+    let handoff_commit = match &params.result_merge {
+        ResultMerge::Direct {} | ResultMerge::Rebased { .. } => params.result.commit.clone(),
+        ResultMerge::Merged(m) => m.handoff_commit.clone(),
+    };
+    let touched: BTreeSet<RepoPath> = params
+        .merkle_changes
+        .iter()
+        .map(|c| c.path().clone())
+        .collect();
+    let handoff = HandoffPacket {
+        task: params.contract.task,
+        contract: contract_digest,
+        commit: handoff_commit,
+        outcome,
+        summary: text("conditional CMake wiring completed inside leases"),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched,
+        open: Vec::new(),
+    };
+    let handoff_digest = handoff.digest().expect("handoff digest");
+    let (verifier_digest, evidence_digest) = (
+        sha(&format!("verifier:{tag}")),
+        sha(&format!("evidence:{tag}")),
+    );
+    let stmt = make_stmt(
+        &params,
+        contract_digest,
+        handoff_digest,
+        verifier,
+        AttestationKind::Gate {
+            verifier_digest,
+            evidence_digest,
+        },
+    );
+    finalize_link(
+        params,
+        handoff,
+        ChainAttestation::Gate {
+            verifier: text(verifier),
+            verifier_digest,
+            evidence_digest,
+            signature: sign_statement(verifier, &stmt),
+        },
+    )
+}
+
+fn blocked_gate_link() -> ChainLink {
+    let anchor = num_ref(1, "snap-0");
+    let result = num_ref(2, "snap-1");
+    let contract = scoped_file(1738, anchor.clone(), CHAIN_RS);
+    let params = SealParams::code(
+        contract,
+        result,
+        ResultMerge::Direct {},
+        WORKER,
+        CHAIN_RS,
+        SAMPLE_PROD_CODE,
+    );
+    seal_gate_with_outcome(params, incident_blocked_outcome(), GATE, "blocked-1738")
+}
+
+fn trust_for_blocked_tag() -> TrustPolicy {
+    let mut trust = default_trust();
+    trust.insert_gate_verifier_digest(GATE, sha("verifier:blocked-1738"));
+    trust
+}
+
+#[test]
+fn gate_accepted_blocked_handoff_on_unleased_paths_verifies() {
+    let anchor = num_ref(1, "snap-0");
+    let link = blocked_gate_link();
+    let bundle = bundle_of(anchor, vec![link]);
+    let receipt = verify_chain(&bundle, &trust_for_blocked_tag(), test_verify_sig)
+        .expect("a gate-accepted blocked report must not be refused as link_not_done");
+    assert_eq!(receipt.link_count, 1);
+}
+
+#[test]
+fn gate_accepted_blocked_handoff_with_forged_signature_still_fails_closed() {
+    let anchor = num_ref(1, "snap-0");
+    let mut link = blocked_gate_link();
+    // Replace the valid gate signature with a structurally valid signature over
+    // a different message, then re-seal the proof so only the signature is bad.
+    if let ChainAttestation::Gate { signature, .. } = &mut link.attestation {
+        *signature = sign_bytes(GATE, b"forged statement");
+    } else {
+        panic!("expected gate attestation");
+    }
+    link.proof = proof_of(&link);
+    let bundle = bundle_of(anchor, vec![link]);
+    let errs = verify_chain(&bundle, &trust_for_blocked_tag(), test_verify_sig)
+        .expect_err("forged gate signature must refuse the chain");
+    assert!(
+        errs.iter().any(|v| matches!(
+            v,
+            ChainViolation::InvalidAttestationSignature { index: 0, .. }
+        )),
+        "expected InvalidAttestationSignature, got {errs:?}"
+    );
+    // The outcome exemption must not mask the cryptographic failure.
+    assert!(
+        !errs
+            .iter()
+            .any(|v| matches!(v, ChainViolation::LinkNotDone { .. })),
+        "LinkNotDone should be absent once a gate attestation is present: {errs:?}"
+    );
+}
+
+#[test]
+fn blocked_handoff_without_gate_attestation_still_refuses_link_not_done() {
+    let anchor = num_ref(1, "snap-0");
+    let mut link = blocked_gate_link();
+    link.attestation = ChainAttestation::Unverified {};
+    link.proof = proof_of(&link);
+    let bundle = bundle_of(anchor, vec![link]);
+    let errs = check(&bundle).expect_err("ungated blocked handoff must still be refused");
+    assert!(
+        errs.contains(&ChainViolation::LinkNotDone { index: 0 }),
+        "expected LinkNotDone, got {errs:?}"
     );
 }
