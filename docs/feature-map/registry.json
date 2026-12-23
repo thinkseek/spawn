@@ -515,6 +515,10 @@
         {
           "kind": "contains",
           "target": "cap-feature-dependency-truth"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-web-subscriptions"
         }
       ],
       "provenance": {
@@ -4449,7 +4453,11 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/home.test.ts",
+          "web/test/triage.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4530,7 +4538,9 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "web/test/webRenderSmoke.test.ts"
+          "web/test/webRenderSmoke.test.ts",
+          "web/test/fleetNodes.test.ts",
+          "web/e2e/journeys.mjs"
         ],
         "deploys": [],
         "artifacts": [],
@@ -4580,7 +4590,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/alerts.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4623,7 +4636,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/alerts.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": [
@@ -4714,7 +4730,11 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/abExperiments.test.ts",
+          "web/test/costScore.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4768,7 +4788,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/shellUi.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4852,7 +4875,11 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/missions.test.ts",
+          "web/test/deliverableShowcase.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4916,7 +4943,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/webRenderSmoke.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4996,7 +5026,10 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/traceSessions.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -5019,7 +5052,7 @@
       "title": "Web UI Blueprint & Real-Browser Journey Suite",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "The console's information architecture and four-layer audit standard (`docs/ui-blueprint.md`), and the zero-dependency browser journeys J-UI-01 to J-UI-08 (`scripts/web-e2e.sh`, `web/e2e/`): a headless Chrome driven over the DevTools Protocol at desktop 1440x900 and mobile 390x844, against the built UI and a scenario-switchable fixture `spawn serve` (remote operator, read-only viewer, local operator).",
+      "summary": "The console's Feature Map UI verification contract and zero-dependency browser journey suite (J-UI-01 to J-UI-11 in `scripts/web-e2e.sh`, `web/e2e/`, plus `scripts/verify-live-ui.mjs`): drives headless Chrome over CDP across desktop 1440x900, narrow 1024x768, tablet 720x1024, and mobile 390x844 against realistic fixtures, enforcing inner-scroll and card-boundary containment, zero zh raw-enum leaks, memory soak bounds, and 100% primary SPA route coverage.",
       "files": [
         "scripts/web-e2e.sh",
         "web/e2e/cdp.mjs",
@@ -5037,27 +5070,77 @@
         {
           "kind": "verifies",
           "target": "cap-web-home-core-lines",
-          "label": "J-UI-01 Action Required, J-UI-08 navigation"
+          "label": "J-UI-01/08/11: #/fleet (1A state-adaptive), #/inbox — 4 viewports, containment & zh-i18n"
         },
         {
           "kind": "verifies",
           "target": "cap-web-fleet-board",
-          "label": "J-UI-01 reply in place, J-UI-02 agent drawer, J-UI-06 polling"
+          "label": "J-UI-01/02/06/11: AgentDetail drawer (390px reflow), live polling, 4 viewports"
         },
         {
           "kind": "verifies",
           "target": "cap-web-shell-design-system",
-          "label": "J-UI-02/05/08 drawer header row, routes and retired redirects"
+          "label": "J-UI-02/05/08/11: Drawer focus-trap/a11y, unified tabs, single-row header & retired routes"
         },
         {
           "kind": "verifies",
           "target": "cap-feature-map-status",
-          "label": "J-UI-03 deep child click and progressive links; J-UI-07 blocker banner, view modes, Coverage tab"
+          "label": "J-UI-03/07/11: #/features mind map, spine/status modes, blocker banner, 4 viewports"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-feature-dependency-truth",
+          "label": "J-UI-07/11: #/features/coverage long mono-path wrapping & zh truth/purity findings"
         },
         {
           "kind": "verifies",
           "target": "cap-node-registry",
-          "label": "J-UI-04 hardware telemetry and instant switching"
+          "label": "J-UI-04/11: #/hardware cached switching, telemetry curves & 4-viewport containment"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-scorecard-cost",
+          "label": "J-UI-05/11: #/scorecard (2A layered A/B, zero card blowout) & #/cost (null vs $0.00)"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-subscriptions",
+          "label": "J-UI-05/11: #/settings Keep topology truncation, null quota (—), <$0.01 & 4 viewports"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-missions-view",
+          "label": "J-UI-05/10/11: #/missions & #/automation deep-links, read-only gating, zh TaskTexts & triggers"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-rsi-view",
+          "label": "J-UI-05/11: MetricChart light/dark hover & localized VerdictBadge across views"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-show-view",
+          "label": "J-UI-05/11: #/show non-overlapping bottom controls & bilingual topology labels"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-session-trace-views",
+          "label": "J-UI-05/10/11: #/sessions Trace/Stream/RawArchive, xl SideChatPanel & DetailsRail"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-dashboard",
+          "label": "J-UI-01/05/08/09/10/11: #/agents Observe/Swarm, #/settings/policies, MasterDrawer & verify-live-ui"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-agent-grading",
+          "label": "J-UI-05/10/11: #/grading tier catalog, episode replay, md:text-right & 4 viewports"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-alerts-view",
+          "label": "J-UI-05: #/alerts redirect to #/inbox renders clean across viewports"
         },
         {
           "kind": "depends_on",
@@ -5073,7 +5156,8 @@
           "web/test/e2eGeometry.test.ts",
           "web/e2e/journeys.mjs",
           "web/test/e2eMemory.test.ts",
-          "web/e2e/memorySoak.mjs"
+          "web/e2e/memorySoak.mjs",
+          "scripts/verify-live-ui.mjs"
         ],
         "deploys": [],
         "artifacts": [
