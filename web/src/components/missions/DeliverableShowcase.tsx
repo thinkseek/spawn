@@ -143,7 +143,7 @@ export function DeliverableShowcase({
             )}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-            {(showAllMedia ? media.slice(0, 12) : media.slice(0, 4)).map((item) => {
+            {(showAllMedia ? media : media.slice(0, 4)).map((item) => {
               const [zh, en] = KIND_LABELS[item.kind] ?? [item.kind, item.kind];
               return (
                 <button
