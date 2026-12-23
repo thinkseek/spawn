@@ -1,5 +1,6 @@
 // Scenario answers for fixture-server.mjs, shaped as `spawn serve` answers them.
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator", "observe-452", "observe-ext-403", "observe-switch-452"];
@@ -14,6 +15,15 @@ export const PROMPTED = "session_worker_local";
 export const READONLY_ERROR = "read-only viewer token cannot mutate state";
 export const DEEP_CHILD = "slice-mindmap-overlay-inspector";
 export const DEEP_CHILD_TITLE = "Overlay inspector keeps the map's width";
+export const RAW_ARCHIVE_PROMPT = "Archive E2E prompt: verify zero-abort render";
+export const RAW_ARCHIVE_REPLY = "Archive E2E reply: conversation turn rendered cleanly";
+export const RAW_ARCHIVE_PLAINTEXT = Buffer.from(
+  `${JSON.stringify({ type: "USER_INPUT", content: RAW_ARCHIVE_PROMPT, timestamp: "2026-12-22T15:00:00Z" })}\n` +
+    `${JSON.stringify({ type: "PLANNER_RESPONSE", content: RAW_ARCHIVE_REPLY, model: "gemini-3-pro", timestamp: "2026-12-22T15:00:02Z" })}\n`,
+  "utf8",
+);
+const RAW_KEY_ID = "db56cf9ddc3eda80";
+const RAW_ARCHIVE_SHA256 = createHash("sha256").update(RAW_ARCHIVE_PLAINTEXT).digest("hex");
 
 const [MIN, HOUR, GIB] = [60_000, 3_600_000, 1024 ** 3];
 const WINDOW_MS = { "1h": HOUR, "6h": 6 * HOUR, "24h": 24 * HOUR, "7d": 7 * 24 * HOUR };
@@ -547,7 +557,24 @@ function extraAnswer(url, now) {
         deliverables: [], decisions_needed: [{ automation_id: 11, run_id: 301, category: "draft_awaiting_publish", summary: "Draft report ready for review", at_ms: now - 3 * HOUR }] },
     }),
     "/api/deliverables": () => ({ items: [] }),
-    "/api/raw-sessions": () => ({ sessions: [], totals: { sessions: 0, segments: 0, plain_bytes: 0, ciphertext_bytes: 0 } }),
+    "/api/raw-sessions": () => {
+      const bytes = RAW_ARCHIVE_PLAINTEXT.length;
+      if (url.searchParams.has("session_key")) {
+        return { ciphertext_available: true, segments: [{ id: 901, byte_offset: 0, plain_bytes: bytes, plain_sha256: RAW_ARCHIVE_SHA256,
+          ciphertext_bytes: bytes + 64, ciphertext_sha256: RAW_ARCHIVE_SHA256, recipient_key_id: RAW_KEY_ID,
+          ciphertext_url: "/api/raw-sessions/segments/901/ciphertext", plaintext_url: "/api/raw-sessions/segments/901/plaintext" }] };
+      }
+      return {
+        totals: { sessions: 1, segments: 1, plain_bytes: bytes, ciphertext_bytes: bytes + 64, recipient_key_ids: [RAW_KEY_ID],
+          by_node: [{ key: "mac24", sessions: 1, segments: 1, plain_bytes: bytes }],
+          by_source: [{ key: "t3_code", sessions: 1, segments: 1, plain_bytes: bytes }] },
+        sessions: [{ node_name: "mac24", source_kind: "t3_code", engine: "agy", artifact_kind: "transcript", session_key: "e2e-raw-session-1",
+          logical_path: "t3/e2e-raw-session-1/transcript.jsonl", generation: 0, job_id: null, spawn_session_id: null,
+          native_session_id: "e2e-raw-session-1", recipient_key_id: RAW_KEY_ID, segment_count: 1, plain_bytes: bytes,
+          ciphertext_bytes: bytes + 64, first_captured_at_ms: now - 5 * MIN, last_captured_at_ms: now - MIN }],
+        ciphertext_available: true, server_decrypt_key_ids: [RAW_KEY_ID],
+      };
+    },
     "/api/graft/monitor": () => ({
       generated_at_ms: now, window: url.searchParams.get("window") ?? "24h",
       summary: {

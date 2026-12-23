@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { OBSERVE_EXT_ADDRESS, OBSERVE_SWITCH_SCENARIO, READONLY_ERROR, SCENARIOS, answer } from "./fixtures.mjs";
+import { OBSERVE_EXT_ADDRESS, OBSERVE_SWITCH_SCENARIO, RAW_ARCHIVE_PLAINTEXT, READONLY_ERROR, SCENARIOS, answer } from "./fixtures.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
@@ -365,6 +365,10 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
     if (state.latencyMs > 0) await new Promise((wake) => setTimeout(wake, state.latencyMs));
     if (request.method === "POST") return handleWrite(request, response, path, raw);
     if (request.method !== "GET") return json(response, 405, { error: "method not allowed" });
+    if (path === "/api/raw-sessions/segments/901/plaintext") {
+      response.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": RAW_ARCHIVE_PLAINTEXT.length, "Cache-Control": "no-store" });
+      return response.end(RAW_ARCHIVE_PLAINTEXT);
+    }
     const value = answer(state.scenario, url, state);
     if (value === undefined) {
       unhandled.push(`${request.method} ${path}${url.search}`);
