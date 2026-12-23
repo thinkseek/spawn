@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use spawn_core::event::ModelProfile;
 use spawn_core::grading::{
     DifficultyClassification, GradedPreset, RoutingDecision, RoutingError, TaskDifficulty,
-    classify_difficulty, route_preset_at, route_with_reprobe,
+    classify_difficulty, route_preset_at, route_preset_balanced_at, route_with_reprobe_balanced,
 };
 use spawn_core::mission::WorkspaceKind;
 use spawn_core::port::StoreError;
@@ -28,6 +28,8 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission objectives [--mission N]
   spawn mission pause --id N [--reason <text>]
   spawn mission resume --id N
+  spawn mission resync-d6 --id N [--source <git repo path or URL>] [--root <workspace root>]
+      (re-anchor the D6 main ref onto the source's current main after a non-fast-forward external move)
   spawn mission push --source <path> --commit <commit> [--repo <dir>] [--wait <seconds>] [--gated] [--urgent] [--reason <text>]
   spawn mission push --withdraw <request>
   spawn mission pushes --source <path> [--commit <hash or prefix>] [--limit N]
@@ -129,6 +131,31 @@ fn landing(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
         object.insert("main".to_string(), json!(main));
     }
     Ok(read)
+}
+
+/// `spawn mission resync-d6 --id N [--source <src>] [--root <dir>]`: re-anchor the
+/// D6 project's `main` onto the source's current main after a non-fast-forward
+/// external move (the manual counterpart of the integrator's `d6:main_resync`).
+fn resync_d6(store: &Arc<PostgresStore>, flags: &Flags) -> Result<Value, String> {
+    let id = id(flags, "id")?;
+    let root = crate::config::workspace_root(flags)
+        .ok_or_else(|| "--root or SPAWN_WORKSPACE_ROOT is required".to_string())?;
+    let source = match flags.get("source") {
+        Some(source) if !source.trim().is_empty() => source.clone(),
+        _ => {
+            let mission = store
+                .mission_by_id(id)
+                .se()?
+                .ok_or_else(|| format!("mission #{id} not found"))?;
+            mission["sources"]
+                .as_array()
+                .and_then(|sources| sources.first())
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("mission #{id} has no source; pass --source"))?
+        }
+    };
+    crate::integrate::resync_source_main(store, Path::new(&root), &source)
 }
 
 fn deployed(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
@@ -853,13 +880,26 @@ fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if explicit {
-        let catalog = store.grading_catalog().se()?;
-        return route_preset_at(
+        let now_ms = crate::grading::now_ms();
+        let raw_catalog = store.grading_catalog().se()?;
+        let catalog = if preset.is_none() {
+            let nodes = store.nodes_v1().unwrap_or_default();
+            crate::grading::resource_routing::filter_catalog_by_live_nodes(
+                raw_catalog,
+                &nodes,
+                now_ms,
+            )
+        } else {
+            raw_catalog
+        };
+        let in_flight = store.grading_in_flight().unwrap_or_default();
+        return route_preset_balanced_at(
             difficulty.unwrap_or_default(),
             0,
             preset.as_deref(),
             &catalog,
-            crate::grading::now_ms(),
+            (&in_flight, crate::grading::preset_soft_cap()),
+            now_ms,
         )
         .map(|decision| Placement::Routed(decision, None, None))
         .map_err(|e| format!("agent grading: {e}"));
@@ -928,9 +968,17 @@ fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
-    route_with_reprobe(target, &catalog, &activity, now_ms, reprobe_interval_ms)
-        .map(|decision| CatalogRoute::Routed(decision, classified))
-        .map_err(|e| format!("agent grading: {e}"))
+    let in_flight = store.grading_in_flight().unwrap_or_default();
+    route_with_reprobe_balanced(
+        target,
+        &catalog,
+        &activity,
+        (&in_flight, crate::grading::preset_soft_cap()),
+        now_ms,
+        reprobe_interval_ms,
+    )
+    .map(|decision| CatalogRoute::Routed(decision, classified))
+    .map_err(|e| format!("agent grading: {e}"))
 }
 
 pub(crate) fn route_notes(
@@ -1695,7 +1743,7 @@ fn format_mission_board_table(board: &Value) -> String {
 
 pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
     let (verb, flags) = split_mission(rest)?;
-    let store = open_store()?;
+    let store = Arc::new(open_store()?);
     match verb {
         "add" => print(&json!({ "mission": add(&store, &flags)? })),
         "configure" => {
@@ -1709,6 +1757,7 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
             store.mission_resume(mission).se()?;
             print(&json!({ "mission": mission, "resumed": true }));
         }
+        "resync-d6" => print(&resync_d6(&store, &flags)?),
         "push" => return push(&store, &flags),
         "pushes" => print(&pushes(&store, &flags)?),
         "moved" => print(&moved(&store, &flags)?),

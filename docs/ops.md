@@ -115,6 +115,7 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_UPSTREAM_SYNC` | `1` | `spawn integrate` | Enables upstream SSOT read/write loop (`GitHubSingleTruth` by default, or `GraftPrimary` for repos scoped to `"primary"` in `SPAWN_GRAFT_CONFIG`; `0` forces `LocalOnly`) |
 | `SPAWN_UPSTREAM_AUTO_MERGE` | `1` | `spawn integrate` | Enables best-effort `gh pr merge --auto --squash --delete-branch` when opening an upstream landing PR (`0` switches to `PullRequestManual`) |
 | `SPAWN_UPSTREAM_SYNC_INTERVAL_SECS` | `30` | `spawn integrate` | Minimum per-source read-sync and per-PR poll interval (seconds) for GitHub `origin/main` SSOT synchronization |
+| `SPAWN_PRESET_SOFT_CAP` | `3` | `spawn task assign` / `integrate` | Per-preset in-flight concurrency soft cap (`assigned`/`revise`/`delivered`) before automatic grading routing spills overflow tasks to the next-cheapest eligible preset of the same grade (`0` disables spreading) |
 
 ### 7. Gemini CLI driver (issue #383)
 

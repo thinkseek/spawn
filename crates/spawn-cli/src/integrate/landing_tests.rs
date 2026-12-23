@@ -209,12 +209,11 @@ impl ContractedHarness {
 
     fn sign_and_record_gate(
         &self,
+        base_sha: &str,
         d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
-        task_id: i64,
-        producer: &str,
+        (task_id, producer, tamper_sig): (i64, &str, bool),
         (cand_sha, base_tree, cand_snap): (&str, &str, &spawn_postgres::SnapshotRow),
         (contract_digest, handoff_digest, acceptance): (Sha256, Sha256, NonEmpty<Vec<Acceptance>>),
-        tamper_sig: bool,
     ) {
         let merkle = crate::coord_store::keys::compute_d6_merkle_changes(
             d6.store(),
@@ -225,7 +224,7 @@ impl ContractedHarness {
         let verifier_digest = Sha256::of(b"gate-script-v1");
         let mut gated = serde_json::json!({
             "type": "task.gated", "id": task_id, "verdict": "accepted", "revision": 0,
-            "base": self.base_sha, "candidate": cand_sha, "handoff_commit": cand_sha,
+            "base": base_sha, "candidate": cand_sha, "handoff_commit": cand_sha,
             "handoff_digest": handoff_digest.to_string(), "project": self.d6_project,
             "verifier": VERIFIER, "verifier_digest": verifier_digest.to_string(), "log": "ok",
         });
@@ -260,10 +259,10 @@ impl ContractedHarness {
     }
 
     fn landing_task(
-        &self,
         id: i64,
         agent: &str,
         producer: String,
+        base_sha: &str,
         cand_sha: String,
     ) -> super::Task {
         super::Task {
@@ -271,7 +270,7 @@ impl ContractedHarness {
             agent_id: producer,
             session_id: format!("session-{id}"),
             state: TaskState::Landing,
-            base: Some(self.base_sha.clone()),
+            base: Some(base_sha.to_string()),
             candidate: Some(cand_sha),
             scenario: None,
             delivered_at_ms: Some(1),
@@ -291,7 +290,7 @@ impl ContractedHarness {
 
     fn prepare_task(
         &self,
-        agent: &str,
+        (base_sha, agent): (&str, &str),
         leased_file: &str,
         edited_file: &str,
         content: &str,
@@ -304,11 +303,7 @@ impl ContractedHarness {
                 .expect("workspace");
         let d6 = ws.d6_workspace();
         super::Judge::import_bare_d6(d6, &self.mirror, "candidate").expect("import candidate");
-        let base_snap = self
-            .store
-            .get_snapshot_by_oid(&self.base_sha)
-            .unwrap()
-            .unwrap();
+        let base_snap = self.store.get_snapshot_by_oid(base_sha).unwrap().unwrap();
         let cand_snap = self.store.get_snapshot_by_oid(&cand_sha).unwrap().unwrap();
         let cas = crate::coord_store::cas::ContextCas::open(&self.root.join(".d6/cas")).unwrap();
         let brief = format!("task for {agent}");
@@ -323,7 +318,7 @@ impl ContractedHarness {
                     mission: self.mission,
                     source: Text::new(&self.source).unwrap(),
                     base: BaseRef {
-                        commit: CommitId::new(&self.base_sha).unwrap(),
+                        commit: CommitId::new(base_sha).unwrap(),
                         snapshot: base_snap.id.parse().unwrap(),
                     },
                     goal: Text::new(format!("Update {leased_file} ({agent})")).unwrap(),
@@ -370,18 +365,17 @@ impl ContractedHarness {
             .unwrap()
             .producer;
         self.sign_and_record_gate(
+            base_sha,
             d6,
-            task_id,
-            &producer,
+            (task_id, &producer, tamper_sig),
             (&cand_sha, &base_snap.tree, &cand_snap),
             (
                 contract_digest,
                 handoff_digest,
                 contracted.contract.acceptance,
             ),
-            tamper_sig,
         );
-        let task = self.landing_task(task_id, agent, producer, cand_sha.clone());
+        let task = Self::landing_task(task_id, agent, producer, base_sha, cand_sha.clone());
         (cand_sha, task)
     }
 
@@ -395,6 +389,32 @@ impl ContractedHarness {
     fn source_main(&self) -> String {
         git(&["--git-dir", &self.source, "rev-parse", "refs/heads/main"]).expect("main")
     }
+
+    fn d6_main_oid(&self) -> String {
+        let ws =
+            crate::sources::open_workspace_store_readonly(&self.mirror, &self.root, &self.store)
+                .expect("workspace");
+        ws.d6_workspace()
+            .main_snapshot()
+            .expect("main snapshot")
+            .expect("D6 main ref")
+            .git_oid
+            .to_hex()
+    }
+
+    fn archive_refs(&self) -> Vec<String> {
+        git(&[
+            "--git-dir",
+            &self.mirror.to_string_lossy(),
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/spawn-archive",
+        ])
+        .expect("for-each-ref archive")
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
 }
 
 #[test]
@@ -402,7 +422,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
     let h = ContractedHarness::new();
 
     let (_, bad_sig) = h.prepare_task(
-        "w-badsig",
+        (&h.base_sha, "w-badsig"),
         "rustfmt.toml",
         "rustfmt.toml",
         "edition = \"2024\"\n# sig\n",
@@ -417,7 +437,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
     assert_eq!(h.source_main(), h.base_sha);
 
     let (_, oob) = h.prepare_task(
-        "w-oob",
+        (&h.base_sha, "w-oob"),
         "Cargo.lock",
         "outside.rs",
         "pub fn tampered() {}\n",
@@ -433,7 +453,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
     assert_eq!(h.source_main(), h.base_sha);
 
     let (good_cand, good_task) = h.prepare_task(
-        "w-ok",
+        (&h.base_sha, "w-ok"),
         "clippy.toml",
         "clippy.toml",
         "msrv = \"1.95\"\n# valid\n",
@@ -452,7 +472,7 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
 fn read_main_autosyncs_fast_forward_and_halts_on_diverged_main() {
     let h = ContractedHarness::new();
     let (_, seed_task) = h.prepare_task(
-        "w-seed",
+        (&h.base_sha, "w-seed"),
         "clippy.toml",
         "clippy.toml",
         "msrv = \"1.95\"\n# seed\n",
@@ -616,7 +636,7 @@ fn blocked_lease_outcome() -> Outcome {
 fn blocked_handoff_is_rejected_pre_gate_and_refused_by_signer() {
     let h = ContractedHarness::new();
     let (_, task) = h.prepare_task(
-        "w-blocked",
+        (&h.base_sha, "w-blocked"),
         "rustfmt.toml",
         "rustfmt.toml",
         "edition = \"2024\"\n# blocked\n",
@@ -662,7 +682,7 @@ fn cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue() {
     let h = ContractedHarness::new();
     // A tampered gate signature is a permanent chain/trust refusal: retrying cannot fix it.
     let (cand_sha, task) = h.prepare_task(
-        "w-crypto-unblock",
+        (&h.base_sha, "w-crypto-unblock"),
         "rustfmt.toml",
         "rustfmt.toml",
         "edition = \"2024\"\n# bad sig\n",
@@ -750,7 +770,7 @@ fn cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue() {
 fn transient_landing_error_is_classified_and_does_not_move_the_task() {
     let h = ContractedHarness::new();
     let (_, task) = h.prepare_task(
-        "w-transient",
+        (&h.base_sha, "w-transient"),
         "clippy.toml",
         "clippy.toml",
         "msrv = \"1.95\"\n# transient\n",
@@ -779,4 +799,252 @@ fn transient_landing_error_is_classified_and_does_not_move_the_task() {
         m.landing().is_some(),
         "transient error keeps the task landing"
     );
+}
+
+/// Build a non-fast-forward rewrite of `h.source`'s main off the given base and
+/// force-push it. Returns the new main commit.
+fn rewrite_source_main_non_ff(h: &ContractedHarness, base: &str, label: &str) -> String {
+    let dir = h.dir.0.join(format!("rewrite-{label}"));
+    let dir_s = dir.to_string_lossy().to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    git(&["clone", "-q", &h.source, &dir_s]).expect("clone rewrite");
+    git(&["-C", &dir_s, "reset", "-q", "--hard", base]).expect("rewind to base");
+    std::fs::write(dir.join(format!("{label}.txt")), "rewritten line\n").expect("write rewrite");
+    super::super::tests::commit_in(&dir_s, &format!("non-ff rewrite {label}"));
+    let new_main = git(&["-C", &dir_s, "rev-parse", "HEAD"]).expect("new main");
+    git(&["-C", &dir_s, "push", "-q", "--force", "origin", "main"]).expect("force push");
+    new_main
+}
+
+fn assert_d6_resync_audit(h: &ContractedHarness, old_main: &str, new_main: &str) {
+    let reason = super::MAIN_RESYNC_REASON;
+    let log = h
+        .store
+        .list_ref_log_for_project(&h.d6_project, 100)
+        .expect("ref log");
+    assert!(
+        log.iter().any(|r| r.reason == reason && r.name == "main"),
+        "expected a {reason} main ref-log row, got reasons {:?}",
+        log.iter().map(|r| (&r.name, &r.reason)).collect::<Vec<_>>()
+    );
+    let archives = h.archive_refs();
+    assert!(
+        archives.iter().any(|r| r.contains("d6-main-resync")),
+        "expected a d6-main-resync archive ref, got {archives:?}"
+    );
+    // The archived ref must preserve the stranded old main commit.
+    let listing = git(&[
+        "--git-dir",
+        &h.mirror.to_string_lossy(),
+        "for-each-ref",
+        "--format=%(objectname) %(refname)",
+        "refs/spawn-archive",
+    ])
+    .expect("for-each-ref archive oids");
+    assert!(
+        listing
+            .lines()
+            .any(|l| l.starts_with(&format!("{old_main} "))),
+        "archive should preserve old main {old_main}, got {listing}"
+    );
+    let _ = new_main;
+}
+
+#[test]
+fn d6_blocks_resyncs_diverged_main_onto_new_source_line() {
+    let h = ContractedHarness::new();
+    let (seed_cand, seed_task) = h.prepare_task(
+        (&h.base_sha, "w-seed"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# seed\n",
+        false,
+        Outcome::Done {},
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing"),
+        super::Landing::Landed
+    );
+    let old_main = h.source_main();
+    assert_eq!(old_main, seed_cand);
+    assert_eq!(h.d6_main_oid(), old_main);
+
+    // External non-fast-forward move leaves D6's main on the stranded old line.
+    let new_main = rewrite_source_main_non_ff(&h, &h.base_sha, "d6blocks");
+    assert_ne!(new_main, old_main);
+
+    // An accepted gate on the new line.
+    let (new_cand, new_task) = h.prepare_task(
+        (&new_main, "w-newline"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# new line\n",
+        false,
+        Outcome::Done {},
+    );
+
+    // Direct unit coverage of d6_blocks with a diverged D6 main: it re-syncs and
+    // reports the task as bound (no stale/unbound block).
+    let blocked = super::d6_blocks(
+        &h.store,
+        &h.root,
+        &h.mirror,
+        &h.source,
+        &new_task,
+        (&new_main, &new_cand),
+    )
+    .expect("d6_blocks resyncs instead of erroring");
+    assert_eq!(blocked, None, "bound accepted gate must not be blocked");
+    assert_eq!(
+        h.d6_main_oid(),
+        new_main,
+        "D6 main must be re-anchored to the source's current main (not the candidate yet)"
+    );
+    assert_d6_resync_audit(&h, &old_main, &new_main);
+}
+
+#[test]
+fn non_ff_main_rewrite_then_resume_lands_new_line_candidate() {
+    let h = ContractedHarness::new();
+    // First landing advances D6 main to the old line's head.
+    let (_seed_cand, seed_task) = h.prepare_task(
+        (&h.base_sha, "w-seed"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# seed\n",
+        false,
+        Outcome::Done {},
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing"),
+        super::Landing::Landed
+    );
+    let old_main = h.source_main();
+
+    // The owner rewrites spawn.git main non-fast-forward and the integrator halts.
+    let new_main = rewrite_source_main_non_ff(&h, &h.base_sha, "regression");
+    assert_ne!(new_main, old_main);
+    h.store
+        .integrator_record(&serde_json::json!({
+            "type": "mission.halted", "id": h.mission, "cause": "main_moved",
+            "reason": "the source's main moved non-fast-forward", "source": h.source,
+            "from": old_main, "to": new_main,
+        }))
+        .unwrap();
+    // Human resumes; the next accepted gate records the new main as baseline.
+    h.store.mission_resume(h.mission).unwrap();
+
+    let (new_cand, new_task) = h.prepare_task(
+        (&new_main, "w-rsi"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# rsi repair\n",
+        false,
+        Outcome::Done {},
+    );
+
+    // Before the fix this returned the permanent "ancestor of neither" error every
+    // pass and the task stayed in landing forever. Now the landing resyncs D6 main,
+    // pushes the candidate, and advances D6 main to it.
+    let landed = h
+        .land(&new_task)
+        .expect("landing after a non-FF main rewrite");
+    assert_eq!(landed, super::Landing::Landed);
+    assert_eq!(
+        h.source_main(),
+        new_cand,
+        "the candidate must be pushed to source main"
+    );
+    assert_eq!(
+        h.d6_main_oid(),
+        new_cand,
+        "D6 main must advance all the way to the landed candidate"
+    );
+    assert_d6_resync_audit(&h, &old_main, &new_main);
+
+    // A further divergence check is a clean no-op (D6 main already equals the
+    // candidate), not the old "ancestor of neither" loop.
+    let blocked = super::d6_blocks(
+        &h.store,
+        &h.root,
+        &h.mirror,
+        &h.source,
+        &new_task,
+        (&new_main, &new_cand),
+    )
+    .expect("post-landing d6_blocks is clean");
+    assert_eq!(blocked, None);
+    assert_eq!(h.source_main(), new_cand);
+    assert_eq!(h.d6_main_oid(), new_cand);
+}
+
+#[test]
+fn resync_source_main_verb_reanchors_a_diverged_dot_sources_project() {
+    let h = ContractedHarness::new();
+    // Advance the source and the primary D6 project onto the old line.
+    let (seed_cand, seed_task) = h.prepare_task(
+        (&h.base_sha, "w-cli-seed"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# cli seed\n",
+        false,
+        Outcome::Done {},
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing"),
+        super::Landing::Landed
+    );
+    let old_main = h.source_main();
+    assert_eq!(old_main, seed_cand);
+
+    // A second workspace root using the production `.sources/<name>.git` layout.
+    let root = h.dir.0.join("cli-root");
+    std::fs::create_dir_all(root.join(".d6/cas")).expect("cas dir");
+    spawn_cas::Store::open(root.join(".d6/cas")).expect("open cas");
+    let mirror = crate::sources::mirror_path(&root, Some(&h.source)).expect("mirror path");
+    let mirror_s = mirror.to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", "--", &h.source, &mirror_s]).expect("bare mirror");
+    let ws = crate::sources::open_workspace_store_readonly(&mirror, &root, &h.store).expect("ws");
+    let d6 = ws.d6_workspace();
+    super::Judge::import_bare_d6(d6, &mirror, "cli seed").expect("seed import");
+    let project = d6.project_name().to_string();
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("snap")
+            .expect("main")
+            .git_oid
+            .to_hex(),
+        old_main
+    );
+
+    // Non-fast-forward rewrite leaves this project on the stranded line.
+    let new_main = rewrite_source_main_non_ff(&h, &h.base_sha, "cli");
+    assert_ne!(new_main, old_main);
+
+    let out = super::resync_source_main(&h.store, &root, &h.source).expect("resync verb");
+    assert_eq!(out["resynced"], true, "{out}");
+    assert_eq!(out["to"], new_main);
+    let ws2 = crate::sources::open_workspace_store_readonly(&mirror, &root, &h.store).expect("ws2");
+    assert_eq!(
+        ws2.d6_workspace()
+            .main_snapshot()
+            .expect("snap")
+            .expect("main")
+            .git_oid
+            .to_hex(),
+        new_main
+    );
+    let log = h
+        .store
+        .list_ref_log_for_project(&project, 100)
+        .expect("ref log");
+    let reason = super::MAIN_RESYNC_REASON;
+    assert!(
+        log.iter().any(|r| r.reason == reason && r.name == "main"),
+        "the CLI resync must leave a {reason} ref-log row"
+    );
+
+    // Running it again is an idempotent no-op.
+    let again = super::resync_source_main(&h.store, &root, &h.source).expect("idempotent");
+    assert_eq!(again["resynced"], false, "{again}");
 }

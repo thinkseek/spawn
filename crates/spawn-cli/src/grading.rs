@@ -695,6 +695,19 @@ pub(crate) fn reprobe_interval_ms() -> i64 {
     ms
 }
 
+pub(crate) fn preset_soft_cap() -> usize {
+    match crate::config::env_value("SPAWN_PRESET_SOFT_CAP")
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => spawn_core::grading::DEFAULT_PRESET_SOFT_CAP,
+        Some(raw) => raw
+            .parse::<usize>()
+            .unwrap_or(spawn_core::grading::DEFAULT_PRESET_SOFT_CAP),
+    }
+}
+
 pub(crate) fn classification_record(
     classified: &DifficultyClassification,
     decision: &RoutingDecision,

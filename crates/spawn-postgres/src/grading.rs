@@ -1,5 +1,7 @@
 //! Agent grading catalog (`grading_presets`), calibration outcomes, friction tax, and rerouting.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::Value;
 use spawn_core::event::ModelProfile;
@@ -30,6 +32,10 @@ const CATALOG: &str = "select preset_id, engine_label, model_label, model_profil
 
 const ACTIVITY: &str = "select first_preset_id, difficulty, max(created_at_ms) from mission_tasks \
     where first_preset_id is not null group by first_preset_id, difficulty order by first_preset_id, difficulty";
+
+const IN_FLIGHT: &str = "select preset_id, count(*)::bigint from mission_tasks \
+    where preset_id is not null and state in ('assigned', 'revise', 'delivered') \
+    group by preset_id";
 
 const PV5_SAMPLES: &str = concat!(
     "select k.first_preset_id, k.difficulty, count(*)::bigint as total, \
@@ -221,6 +227,17 @@ impl PostgresStore {
     /// Whole grading catalog ordered by preset id.
     pub fn grading_catalog(&self) -> Result<Vec<GradedPreset>, StoreError> {
         self.query_vec(CATALOG, &[], preset)
+    }
+
+    /// Count of active in-flight tasks (`assigned`/`revise`/`delivered`) per `preset_id`.
+    pub fn grading_in_flight(&self) -> Result<BTreeMap<String, usize>, StoreError> {
+        let mut counts = BTreeMap::new();
+        for row in self.query(IN_FLIGHT, &[])? {
+            let id: String = row.get(0);
+            let n: i64 = row.get(1);
+            counts.insert(id, usize::try_from(n).unwrap_or(0));
+        }
+        Ok(counts)
     }
 
     /// Closed outcome samples for `(preset, difficulty)` since `since_ms`.
