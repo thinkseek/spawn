@@ -125,3 +125,53 @@ test("feature api cache and backlog explanation", () => {
   assert.ok(F.backlogExplanation(emptyMission, "en").length > 0);
   assert.equal(F.normalizeAdtContract(null), null);
 });
+
+test("priority normalization preserves bands, chain tiers, and mission rollups", () => {
+  const map = F.normalizeFeatureMap({
+    generated_at_ms: 1000,
+    missions: [
+      {
+        id: 1,
+        text: "Core",
+        priority_summary: {
+          window_days: 30,
+          p0_count: 1,
+          p1_count: 0,
+          p2_count: 1,
+          chains: [{ chain: "main_chain", tier: "main", capabilities: 1, p0_count: 1, p1_count: 0, p2_count: 0, total_churn: 42, avg_priority: 80 }],
+          top_hotspots: [{ path: "crates/spawn-cli/src/serve.rs", commits: 15 }],
+        },
+        features: [
+          {
+            id: "cap-a",
+            title: "A",
+            single_truth: { kind: "live", commit: "abc", proof_hash: "def", deploy_event: 1 },
+            priority: {
+              chain: "main",
+              band: "P0",
+              priority_score: 82,
+              fatality_score: 85,
+              heat_score: 80,
+              blast_score: 75,
+              churn_commits: 42,
+              fan_in: 12,
+              friction_hits: 1,
+              unproven_penalty: 0,
+              cross_repo: true,
+            },
+          },
+          {
+            id: "cap-b",
+            title: "B",
+            single_truth: { kind: "undefined" },
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(map.missions[0].priority_summary?.p0_count, 1);
+  assert.equal(map.missions[0].features[0].priority?.band, "P0");
+  assert.equal(map.missions[0].features[0].priority?.chain, "main");
+  assert.equal(map.missions[0].features[0].priority?.cross_repo, true);
+  assert.equal(map.missions[0].features[1].priority, null);
+});

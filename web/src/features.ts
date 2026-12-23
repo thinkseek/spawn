@@ -64,6 +64,58 @@ export type FeatureTruth =
 
 export const ITERATIONS = ["iterating", "stable", "pending"] as const;
 
+export const PRIORITY_BANDS = ["P0", "P1", "P2"] as const;
+export type PriorityBand = (typeof PRIORITY_BANDS)[number];
+
+export const CHAIN_TIERS = ["main", "core", "support"] as const;
+export type ChainTier = (typeof CHAIN_TIERS)[number];
+
+export const PRIORITY_BAND_STYLE: Record<PriorityBand, string> = {
+  P0: "bg-fail-tint text-destructive ring-destructive/30",
+  P1: "bg-wait-tint text-warning ring-warning/30",
+  P2: "bg-idle-tint text-muted-foreground ring-surface-border",
+};
+
+export const CHAIN_TIER_LABEL: Record<ChainTier, { zh: string; en: string; badge: string }> = {
+  main: { zh: "主线", en: "Main", badge: "bg-fail-tint/70 text-destructive ring-destructive/25" },
+  core: { zh: "核心", en: "Core", badge: "bg-wait-tint/70 text-warning ring-warning/25" },
+  support: { zh: "外围", en: "Support", badge: "bg-idle-tint text-faint-foreground ring-surface-border" },
+};
+
+const readFeaturePriority = wOptObj({
+  chain: wEnum(CHAIN_TIERS, "support"),
+  band: wEnum(PRIORITY_BANDS, "P2"),
+  priority_score: "n",
+  fatality_score: "n",
+  heat_score: "n",
+  blast_score: "n",
+  churn_commits: "n",
+  fan_in: "n",
+  friction_hits: "n",
+  unproven_penalty: "n",
+  cross_repo: "b",
+});
+
+const readChainRollup = wObj({
+  chain: "s",
+  tier: wEnum(CHAIN_TIERS, "support"),
+  capabilities: "n",
+  p0_count: "n",
+  p1_count: "n",
+  p2_count: "n",
+  total_churn: "n",
+  avg_priority: "n",
+});
+const readHotspot = wObj({ path: "s", commits: "n" });
+const readPrioritySummary = wOptObj({
+  window_days: "n",
+  p0_count: "n",
+  p1_count: "n",
+  p2_count: "n",
+  chains: wList(readChainRollup),
+  top_hotspots: wList(readHotspot),
+});
+
 export const FEATURE_KINDS = [
   "domain",
   "capability",
@@ -618,6 +670,7 @@ function normalizeFeature(v: unknown) {
   const single_truth = normalizeSingleTruth(r.single_truth);
   return {
     ...readFeatureCore(r),
+    priority: readFeaturePriority(r.priority),
     release_evidence: normalizeFeatureReleaseEvidence(r.release_evidence, single_truth),
     single_truth,
   };
@@ -685,6 +738,7 @@ function normalizeMission(v: unknown) {
     truth_supported: r.truth_supported == null ? true : bool(r.truth_supported),
     counts,
     graph: normalizeMissionGraph(r.graph, features),
+    priority_summary: readPrioritySummary(r.priority_summary),
     features,
   };
 }
