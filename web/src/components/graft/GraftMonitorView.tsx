@@ -156,7 +156,7 @@ export function GraftMonitorView() {
   return (
     <PageShell
       title={t("Graft 长效监控", "Graft Monitor")}
-      bodyClassName="mx-auto max-w-[1440px] space-y-4 p-4 sm:p-5"
+      bodyClassName="p-4 sm:p-5"
       actions={
         <>
           {sum && (
@@ -182,12 +182,13 @@ export function GraftMonitorView() {
         </>
       }
     >
+      <div className="mx-auto flex w-full max-w-[1440px] min-w-0 flex-col gap-4">
       {poll.error && <NoticeBanner tone="fail">{poll.error}</NoticeBanner>}
       {!data && !poll.error && <Card className="p-6 text-center text-muted-foreground">{t("加载 Graft 监控数据…", "Loading Graft monitor…")}</Card>}
 
       {data && sum && (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 [&>*]:min-w-0">
             <StatTile label={t("在线节点", "Nodes")} value={`${sum.hosts_healthy}/${sum.hosts_total}`} sub={sum.hosts_stale ? t(`${sum.hosts_stale} 滞后`, `${sum.hosts_stale} stale`) : t("5m Watchdog 正常", "5m watchdog live")} />
             <StatTile label={t("总 VmRSS", "Total VmRSS")} value={sum.total_rss_mib.toFixed(1)} unit="MiB" sub={`warn ${data.thresholds.rss_warn_mib} / heal ${data.thresholds.rss_heal_mib}`} />
             <StatTile label={t("Primary 同步", "Primary Sync")} value={lp?.configured ? `${syncedRepos}/${lp.repos.length}` : "—"} sub={sum.unhealthy_peers ? t(`${sum.unhealthy_peers} 异常`, `${sum.unhealthy_peers} unhealthy`) : lp?.commit ? lp.commit.slice(0, 12) : "—"} />
@@ -234,17 +235,17 @@ export function GraftMonitorView() {
           </Card>
 
           {hosts.some((h) => h.series.length > 0) && (
-            <div className="grid gap-3 lg:grid-cols-2">
+            <div className="grid gap-3 lg:grid-cols-2 [&>*]:min-w-0">
               <TrendChart title={t("VmRSS 趋势 (MiB)", "VmRSS Trend (MiB)")} unit=" MiB" hosts={hosts} warn={data.thresholds.rss_warn_mib} pick={(p) => p.rss_mib} />
               <TrendChart title={t("/api/v1/metrics 延迟 (ms)", "/api/v1/metrics Latency (ms)")} unit=" ms" hosts={hosts} warn={data.thresholds.metrics_ms_warn} pick={(p) => p.metrics_ms} />
             </div>
           )}
 
           {lp?.configured && (
-            <Card>
+            <Card className="min-w-0">
               <CardHeader title={t("Live Primary 仓库对账", "Live Primary Peer Sync")} meta={`${syncedRepos}/${lp.repos.length} ${t("已对齐", "synced/equal")} · ${lp.version || "graft"}`} />
               {lp.error && <div className="p-3"><NoticeBanner tone="fail">{lp.error}</NoticeBanner></div>}
-              <div className="overflow-x-auto">
+              <div data-allow-x-scroll="true" className="overflow-x-auto">
                 <table className="w-full text-left text-micro">
                   <thead className="border-b border-border/60 text-muted-foreground">
                     <tr>
@@ -275,7 +276,7 @@ export function GraftMonitorView() {
             </Card>
           )}
 
-          <div className="grid gap-3 lg:grid-cols-2">
+          <div className="grid gap-3 lg:grid-cols-2 [&>*]:min-w-0">
             <Card>
               <CardHeader title={t("节点守护", "Node Guardians")} meta={t(`${sum.guardians_live}/${sum.guardians_total} 在线`, `${sum.guardians_live}/${sum.guardians_total} live`)} />
               <div className="divide-y divide-border/40">
@@ -320,6 +321,7 @@ export function GraftMonitorView() {
           </div>
         </>
       )}
+      </div>
     </PageShell>
   );
 }
