@@ -639,11 +639,12 @@ pub fn route_preset_balanced_at(
         return Ok(decide(preset, grade, true));
     }
     let bucket = |id: &str| {
-        if soft_cap == 0 {
-            0
-        } else {
-            in_flight.get(id).copied().unwrap_or(0) / soft_cap
-        }
+        in_flight
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .checked_div(soft_cap)
+            .unwrap_or(0)
     };
     catalog
         .iter()
@@ -1731,7 +1732,7 @@ pub fn route_with_reprobe_balanced(
         .filter(|preset| {
             preset.preset_id != base.preset_id
                 && !preset.is_cooling_at(now_ms)
-                && preset.routing_grade() == Some(required)
+                && preset.calibrated_grade == Some(required)
                 && reprobe_due(preset, activity, now_ms, interval_ms)
         })
         .min_by(|a, b| {
@@ -2018,11 +2019,19 @@ mod tests {
     }
 
     #[test]
-    fn reprobe_includes_locked_grade_presets() {
+    fn route_with_reprobe_balanced_spills_locked_presets_by_in_flight() {
         let catalog = vec![sample_l2("seed", 1), sample_l2("volc", 2)];
-        let d = route_with_reprobe(TaskDifficulty::L2, &catalog, &[], 10_000, 3_000)
-            .expect("reprobe");
+        let inflight = BTreeMap::from([("seed".to_string(), 3)]);
+        let d = route_with_reprobe_balanced(
+            TaskDifficulty::L2,
+            &catalog,
+            &[],
+            (&inflight, 3),
+            10_000,
+            3_000,
+        )
+        .expect("balanced route");
         assert_eq!(d.preset_id, "volc");
-        assert!(d.reprobe);
+        assert!(!d.reprobe);
     }
 }
