@@ -48,7 +48,7 @@ use landing::{
     landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
     solved_on_base, stale_on_main_move, unlandable,
 };
-pub(crate) use landing::{SOLVED_ON_BASE, commit_landing, landing_message};
+pub(crate) use landing::{SOLVED_ON_BASE, commit_landing, landing_message, resync_source_main};
 
 #[cfg(test)]
 use verdicts::{CANNOT_JUDGE, before_the_candidate, cannot_judge_cause};

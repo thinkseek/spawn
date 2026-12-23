@@ -24,6 +24,22 @@ pub(super) const DROPPED_CANDIDATE: &str =
     "the candidate was dropped by the history rewrite (the commit map names it dropped)";
 pub(crate) const SOLVED_ON_BASE: &str = "scenario already passes on the base";
 
+/// Audit reason written to `spawn_ref_log` when D6's `main` is re-anchored onto
+/// the source's current main line after a non-fast-forward external move.
+pub(super) const MAIN_RESYNC_REASON: &str = "d6:main_resync";
+
+/// Outcome of the automatic D6-main re-sync attempted from [`d6_blocks`].
+pub(super) enum MainResync {
+    /// D6's main was retired from the rewritten line and bootstrapped at `to`.
+    Resynced { to: String },
+    /// The candidate does not descend from the source's current main: the accepted
+    /// verdict predates the newest source line and must be judged again.
+    NotOnSourceLine { now: String },
+    /// D6's main names a commit the source mirror does not contain, so it may carry
+    /// unlanded D6-local work that a reset would orphan.
+    LocalOnlyCommit { now: String },
+}
+
 pub(super) fn main_moved(source: &str, main: &str) -> Result<Option<String>, String> {
     crate::gate::validate_revision("base", main)?;
     let (_, now) = source_head(source)?;
@@ -471,6 +487,7 @@ fn d6_blocks(
     store: &Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
+    source: &str,
     task: &Task,
     (base, candidate): (&str, &str),
 ) -> Result<Option<String>, String> {
@@ -481,21 +498,189 @@ fn d6_blocks(
     };
     let main = main.git_oid.to_hex();
     let mirror_path = mirror.to_string_lossy();
-    let _hold = sources::hold_safe_mirror(mirror).se()?;
+    let hold = sources::hold_safe_mirror(mirror).se()?;
     if main == candidate || git_is_ancestor(&mirror_path, candidate, &main) {
         return Ok(None);
     }
     if !git_is_ancestor(&mirror_path, &main, candidate) {
-        return Err(format!(
-            "task {}: D6 project {}'s main {main} is an ancestor of neither the source's base \
-             {base} nor the candidate {candidate}: the source's main left D6's main's line, so \
-             no landing can advance D6's main; nothing was pushed",
-            task.id,
-            d6.project_name()
-        ));
+        // The source's main was rewritten non-fast-forward after D6's last landing.
+        // A gate accepted on the new line is the human-reviewed authorization to
+        // re-anchor D6's main to that line; do it once instead of looping forever.
+        drop(hold);
+        match resync_d6_main(mirror, source, d6, &main, candidate)? {
+            MainResync::Resynced { to, .. } => {
+                println!(
+                    "integrate: task {}: D6 project {} main re-synced to {} onto the source's \
+                     current main line so the landing can advance",
+                    task.id,
+                    d6.project_name(),
+                    short_commit(&to)
+                );
+            }
+            MainResync::NotOnSourceLine { now } => {
+                return Ok(Some(format!(
+                    "task {}: D6 project {}'s main {main} is on a rewritten line and the \
+                     candidate {candidate} does not descend from the source's current main \
+                     {now}; the accepted verdict is not on the newest source line, so it is \
+                     judged again",
+                    task.id,
+                    d6.project_name()
+                )));
+            }
+            MainResync::LocalOnlyCommit { now } => {
+                return Err(format!(
+                    "task {}: D6 project {}'s main {main} is an ancestor of neither the base \
+                     {base} nor the candidate {candidate}, and that commit is absent from the \
+                     source mirror (the source's main is now {now}): D6's main may hold \
+                     unlanded local commits. Land or push that line to {source} first; then the \
+                     integrator re-syncs D6's main automatically (reason {}). To force the \
+                     re-sync yourself, run `spawn mission resync-d6 --id <mission-id> \
+                     --root <workspace-root>` (add `--source {source}` if needed); it archives \
+                     the stranded line under refs/spawn-archive and re-imports D6's main",
+                    task.id,
+                    d6.project_name(),
+                    MAIN_RESYNC_REASON
+                ));
+            }
+        }
     }
     let bound = store.task_landing_bound(d6.project_name(), task.id).se()?;
     Ok((!bound).then(|| UNBOUND_ACCEPTANCE.to_string()))
+}
+
+/// Re-anchor a diverged D6 `main` ref onto the source's current main line.
+///
+/// The Postgres ledger only allows `main` to advance along its current line
+/// (`spawn_ref_land_main` requires the new snapshot to descend from the old one), so a
+/// non-fast-forward rewrite cannot be expressed as an ordinary landing. The proven
+/// recovery (same as the upstream diverged-sync path) is to archive the stranded line
+/// in the mirror, retire the project's live refs with an audit reason, and re-import:
+/// the absent `main` is bootstrapped at the mirror's current `refs/heads/main` with
+/// [`MAIN_RESYNC_REASON`], and every other mirror ref is republished.
+fn resync_d6_main(
+    mirror: &Path,
+    source: &str,
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+    old_main: &str,
+    candidate: &str,
+) -> Result<MainResync, String> {
+    let mirror_path = mirror.to_string_lossy().to_string();
+    let now = refresh_source_main(mirror, source)?;
+    let _hold = sources::hold_safe_mirror(mirror).se()?;
+    if !git_is_ancestor(&mirror_path, &now, candidate) {
+        return Ok(MainResync::NotOnSourceLine { now });
+    }
+    if !git_has_commit(&mirror_path, old_main) {
+        return Ok(MainResync::LocalOnlyCommit { now });
+    }
+    apply_main_resync(mirror, d6, old_main, &now)?;
+    Ok(MainResync::Resynced { to: now })
+}
+
+/// Refresh the mirror from `source` and return its current `refs/heads/main`.
+fn refresh_source_main(mirror: &Path, source: &str) -> Result<String, String> {
+    sources::refresh(mirror, source)
+        .map_err(|e| format!("refresh {source} before D6 main resync: {e}"))?;
+    git_in(&mirror.to_string_lossy(), &["rev-parse", "refs/heads/main"])
+}
+
+/// Archive the stranded D6 main line, retire the project's refs, and re-import so
+/// `main` bootstraps at `now` with reason [`MAIN_RESYNC_REASON`].
+fn apply_main_resync(
+    mirror: &Path,
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+    old_main: &str,
+    now: &str,
+) -> Result<(), String> {
+    let project = d6.project_name().to_string();
+    let mirror_path = mirror.to_string_lossy().to_string();
+    let archive = archive_diverged_main(&mirror_path, old_main)?;
+    // Import the new line and all its snapshots before touching the refs.
+    Judge::import_bare_d6(d6, mirror, MAIN_RESYNC_REASON).ctx(format_args!(
+        "import the rewritten source main {now} into D6 project {project} for the main resync"
+    ))?;
+    let retired_refs = d6
+        .ledger()
+        .retire_project_refs(&project, MAIN_RESYNC_REASON)
+        .ctx(format_args!(
+            "retire stranded D6 refs for project {project}"
+        ))?;
+    // Re-import with no live refs: `main` is bootstrapped at `now` with the resync
+    // reason and the remaining mirror refs are republished. The distinct ref-log
+    // reason is the durable audit record of this event (the integrator control-event
+    // allowlist is unchanged), alongside the refs.journal entries and this log line.
+    Judge::import_bare_d6(d6, mirror, MAIN_RESYNC_REASON).ctx(format_args!(
+        "re-import D6 refs for project {project} after the main resync"
+    ))?;
+    println!(
+        "integrate: D6 project {project} main {} -> {} after a non-fast-forward source move \
+         (reason {MAIN_RESYNC_REASON}, {retired_refs} ref(s) retired); the stranded line is \
+         archived at {}",
+        short_commit(old_main),
+        short_commit(now),
+        archive.as_deref().unwrap_or("-"),
+    );
+    Ok(())
+}
+
+/// Operator-facing recovery: re-anchor one source's D6 `main` onto the source's
+/// current main after a non-fast-forward external move. The integrator performs the
+/// same resync automatically once a gate on the new line is accepted; this verb is
+/// the manual escape hatch for the refused/local-only edge.
+pub(crate) fn resync_source_main(
+    store: &Arc<PostgresStore>,
+    root: &Path,
+    source: &str,
+) -> Result<Value, String> {
+    let mirror = sources::ensure_mirror(root, Some(source)).se()?;
+    let workspace = sources::open_workspace_store_readonly(&mirror, root, store)?;
+    let d6 = workspace.d6_workspace();
+    let project = d6.project_name().to_string();
+    let Some(main_snap) = d6.main_snapshot().se()? else {
+        return Ok(json!({
+            "resynced": false, "project": project, "source": source,
+            "reason": "D6 has no main ref yet; the next import/hydrate bootstraps it",
+        }));
+    };
+    let old_main = main_snap.git_oid.to_hex();
+    let now = refresh_source_main(&mirror, source)?;
+    if old_main == now {
+        return Ok(json!({
+            "resynced": false, "project": project, "source": source, "main": now,
+            "reason": "D6 main already matches the source's current main",
+        }));
+    }
+    let mirror_path = mirror.to_string_lossy().to_string();
+    if git_is_ancestor(&mirror_path, &old_main, &now) {
+        return Ok(json!({
+            "resynced": false, "project": project, "source": source,
+            "from": old_main, "to": now,
+            "reason": "the move is a fast-forward; the next landing advances D6 main",
+        }));
+    }
+    let _hold = sources::hold_safe_mirror(&mirror).se()?;
+    if !git_has_commit(&mirror_path, &old_main) {
+        return Err(format!(
+            "D6 project {project}'s main {old_main} is absent from the source mirror \
+             (source main is {now}): it may hold unlanded local commits. Land or push that \
+             line to {source} first; refusing to reset it"
+        ));
+    }
+    apply_main_resync(&mirror, d6, &old_main, &now)?;
+    Ok(json!({
+        "resynced": true, "project": project, "source": source,
+        "from": old_main, "to": now, "reason": MAIN_RESYNC_REASON,
+    }))
+}
+
+fn archive_diverged_main(mirror_path: &str, old_main: &str) -> Result<Option<String>, String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let s8 = old_main.get(..8).unwrap_or(old_main);
+    let archive = format!("refs/spawn-archive/d6-main-resync-{secs}-{s8}");
+    git_in(mirror_path, &["update-ref", &archive, old_main])?;
+    Ok(Some(archive))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,7 +790,7 @@ pub(super) fn land(
         super::upstream::UpstreamPolicy::GitHubSingleTruth { .. }
             | super::upstream::UpstreamPolicy::GraftPrimary { .. }
     ) {
-        if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
+        if let Some(reason) = d6_blocks(store, root, mirror, source, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);
             return judged_again(store, task, (base, candidate), Some(&reason))
                 .map_err(LandError::from);
@@ -622,7 +807,7 @@ pub(super) fn land(
     let mirror_path = mirror.to_string_lossy();
     let (branch, before) = source_head(source)?;
     let (pushed, chain_verified) = if before == base {
-        if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
+        if let Some(reason) = d6_blocks(store, root, mirror, source, task, (base, candidate))? {
             println!("integrate: task {}: {reason}; judging again", task.id);
             return judged_again(store, task, (base, candidate), Some(&reason))
                 .map_err(LandError::from);

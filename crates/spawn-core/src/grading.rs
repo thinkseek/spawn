@@ -27,6 +27,11 @@ pub const RESTORE_MIN_TOTAL: u32 = 8;
 /// ...and when at least this percent of them passed first time. Between
 pub const RESTORE_AT_PERCENT: u32 = 90;
 
+/// Default per-preset in-flight concurrency soft cap before automatic routing
+/// spills overflow assignments to the next-cheapest eligible preset in the
+/// same grade (`SPAWN_PRESET_SOFT_CAP`, `0` disables spreading).
+pub const DEFAULT_PRESET_SOFT_CAP: usize = 3;
+
 const PRESET_ID_MAX: usize = 64;
 
 /// What a preset has proven it can do: `l1` (simple, well-specified
@@ -560,6 +565,29 @@ pub fn route_preset_at(
     catalog: &[GradedPreset],
     now_ms: i64,
 ) -> Result<RoutingDecision, RoutingError> {
+    route_preset_balanced_at(
+        difficulty,
+        quality_rejections,
+        explicit_preset,
+        catalog,
+        (&BTreeMap::new(), 0),
+        now_ms,
+    )
+}
+
+/// [`route_preset_at`] with in-flight concurrency load spreading: when
+/// `soft_cap > 0` and no explicit preset is locked, presets are grouped into
+/// saturation buckets (`in_flight / soft_cap`) before sorting by `cost_rank`,
+/// so bursts spill cleanly across peer presets instead of tripping one
+/// upstream's per-user RPM cap.
+pub fn route_preset_balanced_at(
+    difficulty: TaskDifficulty,
+    quality_rejections: u32,
+    explicit_preset: Option<&str>,
+    catalog: &[GradedPreset],
+    (in_flight, soft_cap): (&BTreeMap<String, usize>, usize),
+    now_ms: i64,
+) -> Result<RoutingDecision, RoutingError> {
     let routed_difficulty = difficulty.for_rework(quality_rejections);
     let required = routed_difficulty.required_grade();
     let decide = |preset: &GradedPreset, grade: SkillGrade, explicit: bool| RoutingDecision {
@@ -610,6 +638,14 @@ pub fn route_preset_at(
         }
         return Ok(decide(preset, grade, true));
     }
+    let bucket = |id: &str| {
+        in_flight
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+            .checked_div(soft_cap)
+            .unwrap_or(0)
+    };
     catalog
         .iter()
         .filter(|preset| !preset.is_cooling_at(now_ms))
@@ -619,6 +655,7 @@ pub fn route_preset_at(
             a_grade
                 .cmp(b_grade)
                 .then((a.state != PresetState::Active).cmp(&(b.state != PresetState::Active)))
+                .then(bucket(&a.preset_id).cmp(&bucket(&b.preset_id)))
                 .then(a.cost_rank.cmp(&b.cost_rank))
                 .then_with(|| a.preset_id.cmp(&b.preset_id))
         })
@@ -1660,7 +1697,26 @@ pub fn route_with_reprobe(
     now_ms: i64,
     interval_ms: i64,
 ) -> Result<RoutingDecision, RoutingError> {
-    let base = route_preset_at(difficulty, 0, None, catalog, now_ms)?;
+    route_with_reprobe_balanced(
+        difficulty,
+        catalog,
+        activity,
+        (&BTreeMap::new(), 0),
+        now_ms,
+        interval_ms,
+    )
+}
+
+/// [`route_with_reprobe`] with in-flight preset load spreading.
+pub fn route_with_reprobe_balanced(
+    difficulty: TaskDifficulty,
+    catalog: &[GradedPreset],
+    activity: &[PresetActivity],
+    load: (&BTreeMap<String, usize>, usize),
+    now_ms: i64,
+    interval_ms: i64,
+) -> Result<RoutingDecision, RoutingError> {
+    let base = route_preset_balanced_at(difficulty, 0, None, catalog, load, now_ms)?;
     let required = difficulty.required_grade();
     let last = |preset: &GradedPreset| {
         activity
@@ -1904,5 +1960,81 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn sample_l2(id: &str, rank: u32) -> GradedPreset {
+        GradedPreset {
+            preset_id: id.into(),
+            engine_label: "claude".into(),
+            model_label: format!("model/{id}"),
+            model_profile: ModelProfile::Default,
+            cost_rank: rank,
+            execution_profile: None,
+            state: PresetState::Active,
+            onboarded_grade: Some(SkillGrade::L3),
+            calibrated_grade: Some(SkillGrade::L3),
+            locked_grade: Some(SkillGrade::L2),
+            window_start_ms: 1_000,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_event: 1,
+            cooling_until_ms: None,
+        }
+    }
+
+    #[test]
+    fn balanced_routing_spills_past_soft_cap_in_cost_order() {
+        let catalog = vec![
+            sample_l2("seed", 1),
+            sample_l2("volc", 2),
+            sample_l2("fw", 7),
+        ];
+        let mut inflight = BTreeMap::new();
+        let mut picked = Vec::new();
+        for _ in 0..7 {
+            let d = route_preset_balanced_at(
+                TaskDifficulty::L2,
+                0,
+                None,
+                &catalog,
+                (&inflight, 3),
+                5_000,
+            )
+            .expect("route");
+            *inflight.entry(d.preset_id.clone()).or_insert(0) += 1;
+            picked.push(d.preset_id);
+        }
+        assert_eq!(
+            picked,
+            ["seed", "seed", "seed", "volc", "volc", "volc", "fw"]
+        );
+        // Explicit preset lock still honors the named preset past soft cap.
+        let locked = route_preset_balanced_at(
+            TaskDifficulty::L2,
+            0,
+            Some("seed"),
+            &catalog,
+            (&inflight, 3),
+            5_000,
+        )
+        .expect("explicit");
+        assert_eq!(locked.preset_id, "seed");
+    }
+
+    #[test]
+    fn route_with_reprobe_balanced_spills_locked_presets_by_in_flight() {
+        let catalog = vec![sample_l2("seed", 1), sample_l2("volc", 2)];
+        let inflight = BTreeMap::from([("seed".to_string(), 3)]);
+        let d = route_with_reprobe_balanced(
+            TaskDifficulty::L2,
+            &catalog,
+            &[],
+            (&inflight, 3),
+            10_000,
+            3_000,
+        )
+        .expect("balanced route");
+        assert_eq!(d.preset_id, "volc");
+        assert!(!d.reprobe);
     }
 }
