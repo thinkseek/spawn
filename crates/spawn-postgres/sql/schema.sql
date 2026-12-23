@@ -6687,8 +6687,11 @@ begin
        and (coalesce(p_record ->> 'evidence', '') not in ('failures', 'server_log', 'base_disagrees', 'gate', 'cannot_judge',
                                                           'sandbox_never_started', 'main_red', 'test_server_never_started',
                                                           'validator_defect', 'abandoned', 'load_sensitive',
-                                                          'load_sensitive_parked')
+                                                          'load_sensitive_parked', 'gate_evidence_gap')
             or jsonb_typeof(p_record -> 'backoff_ms') is distinct from 'number'
+            or (p_record ->> 'evidence' = 'gate_evidence_gap'
+                and (coalesce(p_record ->> 'missing_evidence', '') = ''
+                     or jsonb_typeof(p_record -> 'missing_evidence') is distinct from 'string'))
             or (p_record ->> 'evidence' in ('failures', 'server_log')
                 and (case when jsonb_typeof(p_record -> 'failures') = 'array'
                           then jsonb_array_length(p_record -> 'failures') else 0 end = 0

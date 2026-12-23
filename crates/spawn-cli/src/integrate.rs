@@ -4207,6 +4207,23 @@ impl<'a> VerdictSink<'a> {
         }
     }
 
+    /// Persists the named non-counting infrastructure fault for an accepted
+    /// verdict that failed the contract evidence check, with bounded backoff.
+    fn record_evidence_gap(&self, accepted: &Value, error: &str) -> Result<(), String> {
+        let task = self.req.task;
+        let faults = self.req.mission.gate_host_faults.saturating_add(1);
+        let backoff = host_fault_backoff(self.judge.host.backoff, faults);
+        let fault = gate_evidence_gap_fault(
+            task.id,
+            task.revisions,
+            self.req.main,
+            accepted,
+            error,
+            backoff,
+        );
+        record_gated(self.req.store, &fault).map(|_| ())
+    }
+
     fn gated(&self, verdict: &str, extra: Value) -> Result<(), String> {
         let (task, main, mission, count) = (
             self.req.task,
@@ -4280,12 +4297,26 @@ impl<'a> VerdictSink<'a> {
         }
         if verdict == "accepted" {
             let mut prepared = judging::named(&bound(&rec)).into_owned();
-            attach_gate_attestation(
+            match attach_gate_attestation(
                 self.req.store,
                 self.repo.d6_workspace().store().as_ref(),
                 task.id,
                 &mut prepared,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(error) if is_gate_evidence_gap_error(&error) => {
+                    // Surface the contract mismatch immediately as a named,
+                    // non-counting infrastructure fault instead of letting it
+                    // silently repeat through full re-gates before the bound.
+                    self.record_evidence_gap(&rec, &error)?;
+                    println!(
+                        "integrate: task {} gated: host_fault ({GATE_EVIDENCE_GAP}: {error})",
+                        task.id
+                    );
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
             rec = prepared;
         }
         let rerouted = record_gated(self.req.store, &rec)?;
@@ -6161,6 +6192,14 @@ fn judged_or_aborted(env: &OutcomeEnv<'_>, judging: impl FnOnce() -> Result<bool
                 "integrate: mission {}: task {}: {error}",
                 env.mission, env.task.id
             );
+            if is_gate_evidence_gap_error(&error) {
+                // `Judge::gated` already persisted one named, backoff'd
+                // `gate_evidence_gap` infrastructure record for this mismatch;
+                // do not stack a silent-repeat episode and burn more gates
+                // before the contract mismatch is surfaced.
+                env.silent.reset(env.task.id);
+                return;
+            }
             let note = env.silent.note(env.task.id, env.task.revisions, &error);
             if note.streak < SILENT_REPEAT_LIMIT {
                 return;
@@ -6793,6 +6832,67 @@ fn verified_test_evidence_matches(verified_tests: &[&str], expected: &str) -> bo
     }
     let mut clauses = trimmed.split("&&").map(str::trim).peekable();
     clauses.peek().is_some() && clauses.all(|c| matches_cargo_clause(verified_tests, c))
+}
+
+/// Evidence marker for an accepted gate verdict that the contract evidence
+/// check refused because the record lacked the required per-test/check/scenario
+/// evidence. It is an infrastructure/contract gap between the gate verdict
+/// shape and the integrator's evidence contract — never a verdict on the work
+/// and never a host-capacity fault — so it is named in full and counted apart
+/// from genuine host faults (see `TASK_HOST_FAULTS` and the
+/// `host_fault_streak` alert SQL).
+pub(crate) const GATE_EVIDENCE_GAP: &str = "gate_evidence_gap";
+
+/// The exact refusal prefixes emitted by
+/// [`verify_gate_acceptance_evidence_with_review`] for missing evidence.
+pub(crate) fn is_gate_evidence_gap_error(error: &str) -> bool {
+    error.contains("gate verdict lacks verified test evidence for Test(")
+        || error.contains("gate verdict lacks passed check evidence for Check(")
+        || error.contains("gate verdict lacks executed Scenario(")
+}
+
+/// Builds the surfaced infrastructure record for an evidence-contract mismatch.
+///
+/// The record keeps the accepted verdict's own evidence lists (`passed`,
+/// `verified_tests`, …) so an operator can see what the gate actually carried,
+/// and names the exact missing evidence in `missing_evidence`/`reason`. It is a
+/// `host_fault` verdict so the existing bounded backoff re-judges the task, but
+/// its `evidence` marker excludes it from host-fault caps and the
+/// `host_fault_streak` alert.
+pub(crate) fn gate_evidence_gap_fault(
+    task_id: i64,
+    revision: i32,
+    main: &str,
+    accepted: &Value,
+    error: &str,
+    backoff: Duration,
+) -> Value {
+    let mut fault = accepted.clone();
+    fault["type"] = json!("task.gated");
+    fault["id"] = json!(task_id);
+    fault["revision"] = json!(revision);
+    fault["base"] = json!(main);
+    fault["verdict"] = json!("host_fault");
+    fault["evidence"] = json!(GATE_EVIDENCE_GAP);
+    fault["missing_evidence"] = json!(error);
+    fault["evidence_gap"] = json!(true);
+    fault["escalate"] = json!(false);
+    fault["backoff_ms"] = json!(u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX));
+    fault["reason"] = json!(format!(
+        "gate evidence contract mismatch: the node's gate was believed accepted but its verdict \
+         record lacks the verified evidence this task's contract requires: {error}; this is a \
+         gate/controller evidence-contract gap, not a verdict on the work and not a host fault, \
+         so it is counted apart from host-fault streaks and judged again after backoff"
+    ));
+    // The accepted attestation was never signed; drop any half-populated fields.
+    if let Some(obj) = fault.as_object_mut() {
+        obj.remove("attestation_signature");
+        obj.remove("handoff_digest");
+        obj.remove("handoff_commit");
+        obj.remove("verifier");
+        obj.remove("verifier_digest");
+    }
+    fault
 }
 
 #[cfg(test)]

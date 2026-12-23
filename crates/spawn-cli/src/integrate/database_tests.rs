@@ -741,6 +741,66 @@ fn a_judging_that_panics_before_its_verdict_is_recorded_aborted() {
     cleanup_paths(&[&base]);
 }
 
+#[test]
+fn evidence_gap_error_is_not_silently_bounded_into_a_host_fault_loop() {
+    // The gated layer persists one named `gate_evidence_gap` infrastructure
+    // record (with backoff) before the evidence error propagates. At the
+    // judging boundary that same shape must not accumulate a silent-repeat
+    // streak and must not be re-recorded/bounded into `cannot_judge`/aborted
+    // after three repeats.
+    let db = Db::new("evidence_gap_repeat");
+    let mission = db
+        .store
+        .mission_add("eg", &json!(["/data01/evidence-gap"]), "human")
+        .expect("mission");
+    let scenarios = scratch_dir("spawn-eg-scenarios");
+    db.store
+        .mission_configure(
+            mission,
+            Some(&scenarios.to_string_lossy()),
+            "gate",
+            None,
+            None,
+            &[],
+        )
+        .expect("configure");
+    let task = db.reported_task(mission, "w");
+    let silent = super::SilentRepeatTracker::new();
+    let error = "gate verdict lacks verified test evidence for Test(cargo test -p spawn-cli --test verify_chain)".to_string();
+
+    let limit = super::SILENT_REPEAT_LIMIT as usize;
+    for _ in 0..super::SILENT_REPEAT_LIMIT {
+        // What Judge::gated records immediately when the evidence check fails.
+        db.record(&json!({
+            "type": "task.gated", "id": task, "revision": 0, "verdict": "host_fault",
+            "base": "b1", "evidence": super::GATE_EVIDENCE_GAP,
+            "missing_evidence": error, "reason": error, "backoff_ms": 300_000,
+            "escalate": false
+        }));
+        judge_aborted(&db, task, "b1", mission, &silent, || Err(error.clone()));
+    }
+
+    let verdicts = db.verdicts(task);
+    assert_eq!(
+        verdicts,
+        vec!["host_fault"; limit],
+        "each surfaced attempt is the named fault; the boundary adds no abort or second record"
+    );
+    let records = db.control_records("task.gated");
+    let gap_records = records
+        .iter()
+        .filter(|r| r["id"] == task && r["evidence"] == super::GATE_EVIDENCE_GAP)
+        .count();
+    assert_eq!(gap_records, limit);
+    assert!(
+        records
+            .iter()
+            .all(|r| r["evidence"] != "cannot_judge" || r["scenario"] != "integrator-silent-repeat"),
+        "the generic silent-repeat bound must not fire for an evidence gap"
+    );
+    let _ = std::fs::remove_dir_all(&scenarios);
+}
+
 fn assert_gate_room_shown(db: &Db, mission: i64) {
     let health = db.store.fleet_health().expect("health");
     assert!(health.get("attention").is_none());

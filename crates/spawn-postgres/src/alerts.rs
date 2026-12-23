@@ -414,14 +414,24 @@ with gated as (
     join latest_per_mission l on l.mission = n.mission and l.segment = n.segment
    where n.verdict = 'host_fault'
 ), runs as (
-  select t.mission, count(*) as count, min(e.id) as first_event, max(e.id) as last_event,
+  select t.mission,
+         -- A gate/controller evidence-contract gap is an infrastructure
+         -- mismatch, not a fleet host fault: it is named on its record but
+         -- does not count toward the host-fault streak.
+         count(*) filter (where coalesce(e.kind -> 'detail' -> 'record' ->> 'evidence', '')
+                                <> 'gate_evidence_gap') as count,
+         min(e.id) as first_event, max(e.id) as last_event,
          min(t.at_ms) as first_ms, max(t.at_ms) as last_ms,
          count(*) filter (where e.kind -> 'detail' -> 'record' ->> 'evidence' = 'main_red') as main_reds,
-         count(*) filter (where e.kind -> 'detail' -> 'record' ->> 'evidence' is distinct from 'main_red') as other_host_faults,
+         count(*) filter (where e.kind -> 'detail' -> 'record' ->> 'evidence' is distinct from 'main_red'
+                           and coalesce(e.kind -> 'detail' -> 'record' ->> 'evidence', '')
+                               <> 'gate_evidence_gap') as other_host_faults,
          jsonb_agg(distinct t.task_id order by t.task_id) as task_ids
     from tail_runs t
     join spawn_events e on e.session_id = 'session_control' and e.session_seq = t.session_seq
    group by t.mission
+  having count(*) filter (where coalesce(e.kind -> 'detail' -> 'record' ->> 'evidence', '')
+                           <> 'gate_evidence_gap') > 0
 )
 select jsonb_build_object('streaks', coalesce((
   select jsonb_agg(jsonb_build_object(

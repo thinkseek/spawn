@@ -2382,6 +2382,7 @@
         "scripts/timing/shim-spawn.bash",
         "scripts/timing/timing.sh",
         "scripts/timing/with.sh",
+        "crates/spawn-postgres/tests/evidence_gap.rs",
         "crates/spawn-postgres/tests/upgrade.rs"
       ],
       "relations": [

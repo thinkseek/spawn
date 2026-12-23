@@ -653,6 +653,168 @@ fn gate_acceptance_evidence_verifies_cargo_test_target_and_filter_tokens() {
     }
 }
 
+#[test]
+fn gate_evidence_gap_classifier_names_each_missing_evidence_shape() {
+    let shapes = [
+        "gate verdict lacks verified test evidence for Test(cargo test -p spawn-cli --test verify_chain)",
+        "gate verdict lacks passed check evidence for Check(check-tests)",
+        "gate verdict lacks executed Scenario(040) evidence",
+    ];
+    for error in shapes {
+        assert!(
+            super::is_gate_evidence_gap_error(error),
+            "expected evidence-gap classification for {error}"
+        );
+    }
+    for other in [
+        "cannot sign gate attestation unless verdict is accepted",
+        "the gate timed out",
+        "host fault on check-tests.sh: no room",
+        "task 1778: patch is larger than 100000 bytes",
+    ] {
+        assert!(
+            !super::is_gate_evidence_gap_error(other),
+            "must not classify {other:?} as an evidence gap"
+        );
+    }
+}
+
+#[test]
+fn gate_evidence_gap_fault_is_named_non_counting_and_keeps_gate_evidence() {
+    let accepted = json!({
+        "type": "task.gated", "id": 1778, "verdict": "accepted",
+        "revision": 3, "base": "68dca287bcc09bf1cdc2219c13cc6250cc8b72f1",
+        "candidate": "85aee4470c650301a3b3470817304111ce70bd98",
+        "passed": ["check-tests.sh", "040.sh", "check-web.sh"],
+        "verified_tests": ["cargo-target::spawn-cli::test::help"],
+        "attestation_signature": "should-be-dropped",
+    });
+    let error = "gate verdict lacks verified test evidence for Test(cargo test -p spawn-cli --test verify_chain)";
+    let fault = super::gate_evidence_gap_fault(
+        1778,
+        3,
+        "68dca287bcc09bf1cdc2219c13cc6250cc8b72f1",
+        &accepted,
+        error,
+        std::time::Duration::from_mins(5),
+    );
+    assert_eq!(fault["verdict"], "host_fault");
+    assert_eq!(fault["evidence"], super::GATE_EVIDENCE_GAP);
+    assert_eq!(fault["missing_evidence"], error);
+    assert_eq!(fault["evidence_gap"], true);
+    assert_eq!(fault["escalate"], false);
+    assert_eq!(fault["backoff_ms"], 300_000);
+    assert!(
+        fault["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test -p spawn-cli --test verify_chain")
+    );
+    // The gate's actual evidence stays attached for diagnosis.
+    assert_eq!(fault["passed"], accepted["passed"]);
+    assert_eq!(
+        fault["verified_tests"],
+        json!(["cargo-target::spawn-cli::test::help"])
+    );
+    // No half-signed attestation may ride along on a fault record.
+    assert!(fault.get("attestation_signature").is_none());
+}
+
+#[test]
+fn gate_built_verdict_round_trips_through_integrator_evidence_check() {
+    use spawn_core::coord::{Acceptance, NonEmpty, Text};
+    use std::os::unix::process::ExitStatusExt;
+
+    // Exactly the shape `scripts/rsi/gate.sh` emits on an accepted gate:
+    // VERIFIED_TESTS lines from check-tests.sh followed by the single-line
+    // verdict fact (`verdict_raw`), which itself carries only scenario names.
+    let verdict_raw = r#"{"v":1,"verdict":"accepted","passed":["check-tests.sh","040.sh","check-web.sh"],"base":"68dca287bcc09bf1cdc2219c13cc6250cc8b72f1","candidate":"85aee4470c650301a3b3470817304111ce70bd98"}"#;
+    let stdout = format!(
+        "| == check-tests\nVERIFIED_TESTS cargo-target::spawn-cli::test::verify_chain \
+         verify_chain_cli_receipt_negative_tamper_size_and_anchor_contracts\n{verdict_raw}\n"
+    );
+    let run = crate::gate::Run {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout,
+        stderr: String::new(),
+    };
+    let verdict = crate::gate::decide(&run, Some(verdict_raw)).expect("gate verdict parses");
+    assert!(verdict.accepted);
+    assert!(
+        verdict
+            .verified_tests
+            .contains(&"cargo-target::spawn-cli::test::verify_chain".to_string())
+    );
+
+    // Mirror VerdictSink::record_verdict_fields: the parsed evidence is what
+    // reaches the attested record.
+    let mut record = json!({
+        "verdict": "accepted",
+        "passed": verdict.passed,
+    });
+    if !verdict.verified_tests.is_empty() {
+        record["verified_tests"] = json!(verdict.verified_tests);
+    }
+    let acceptance = NonEmpty::new(vec![Acceptance::Test {
+        name: Text::new("cargo test -p spawn-cli --test verify_chain").unwrap(),
+    }])
+    .unwrap();
+    super::verify_gate_acceptance_evidence(&acceptance, &record)
+        .expect("a verdict built by the gate must satisfy the integrator evidence check");
+
+    // The incident shape: the same accepted verdict with NO per-test evidence
+    // (old gate/check-tests) is refused once, naming the exact missing entry.
+    let bare_stdout = format!("| == check-tests\n{verdict_raw}\n");
+    let bare_run = crate::gate::Run {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: bare_stdout,
+        stderr: String::new(),
+    };
+    let bare = crate::gate::decide(&bare_run, Some(verdict_raw)).expect("bare verdict parses");
+    assert!(bare.verified_tests.is_empty());
+    let bare_record = json!({"verdict": "accepted", "passed": bare.passed});
+    let err = super::verify_gate_acceptance_evidence(&acceptance, &bare_record)
+        .expect_err("a verdict without test evidence must fail closed");
+    assert!(
+        err.contains("gate verdict lacks verified test evidence for Test(cargo test -p spawn-cli --test verify_chain)"),
+        "unexpected actionable error: {err}"
+    );
+}
+
+#[test]
+fn gate_acceptance_evidence_verifies_a_new_scalar_test_entry() {
+    use spawn_core::coord::{Acceptance, NonEmpty, Text};
+
+    // A brand-new scalar `#[test]` entry (not a cargo clause) is verified by
+    // the exact-token / namespace-prefix rule against the names check-tests
+    // prints.
+    let record = json!({
+        "verdict": "accepted",
+        "passed": ["check-tests.sh"],
+        "verified_tests": [
+            "verify_chain::tests::new_scalar_anchor_contract",
+            "other_crate::tests::unrelated"
+        ]
+    });
+    let acc = NonEmpty::new(vec![Acceptance::Test {
+        name: Text::new("verify_chain::tests::new_scalar_anchor_contract").unwrap(),
+    }])
+    .unwrap();
+    super::verify_gate_acceptance_evidence(&acc, &record).unwrap();
+
+    let prefix_acc = NonEmpty::new(vec![Acceptance::Test {
+        name: Text::new("verify_chain::tests").unwrap(),
+    }])
+    .unwrap();
+    super::verify_gate_acceptance_evidence(&prefix_acc, &record).unwrap();
+
+    let missing = NonEmpty::new(vec![Acceptance::Test {
+        name: Text::new("verify_chain::tests::does_not_exist").unwrap(),
+    }])
+    .unwrap();
+    assert!(super::verify_gate_acceptance_evidence(&missing, &record).is_err());
+}
+
 const MIN: i64 = 60_000;
 const GAP: i64 = 5 * MIN;
 
