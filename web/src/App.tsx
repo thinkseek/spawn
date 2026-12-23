@@ -126,6 +126,7 @@ const LOADERS = {
   cost: () => import("./components/cost/CostView"),
   devices: () => import("./components/DeviceAuthModal"),
   features: () => import("./components/features/FeatureMapView"),
+  graft: () => import("./components/graft/GraftMonitorView"),
   grading: () => import("./components/grading/GradingView"),
   hardware: () => import("./components/hardware/HardwareView"),
   inbox: () => import("./components/inbox/InboxView"),
@@ -144,6 +145,7 @@ const DOMAIN_WARMERS = {
   automation: () => LOADERS.automation().then((m) => m.warmAutomations()),
   cost: () => LOADERS.cost().then((m) => m.warmCost()),
   features: () => LOADERS.features().then((m) => m.warmFeatureMap()),
+  graft: () => LOADERS.graft().then((m) => m.warmGraftMonitor()),
   grading: () => LOADERS.grading().then((m) => m.warmGrading()),
   hardware: () => LOADERS.hardware().then((m) => m.warmHardware()),
   settings: () => LOADERS.settings().then((m) => m.warmSubscriptions()),
@@ -151,6 +153,7 @@ const DOMAIN_WARMERS = {
 type DomainWarmer = keyof typeof DOMAIN_WARMERS;
 const DOMAIN_FRESH_URL: Partial<Record<DomainWarmer, string>> = {
   features: "/api/features",
+  graft: "/api/graft/monitor?window=24h",
   hardware: "/api/hardware?window=24h",
 };
 function warmDomain(view: DomainWarmer, signal?: AbortSignal): Promise<void> {
@@ -166,6 +169,7 @@ registerDataWarmers({
   automation: () => warmDomain("automation"),
   cost: () => warmDomain("cost"),
   features: () => warmDomain("features"),
+  graft: () => warmDomain("graft"),
   grading: () => warmDomain("grading"),
   hardware: () => warmDomain("hardware"),
   settings: () => warmDomain("settings"),
@@ -177,6 +181,7 @@ const AutomationView = lazyOf(LOADERS.automation, (m) => m.AutomationView);
 const CostView = lazyOf(LOADERS.cost, (m) => m.CostView);
 const DeviceAuthModal = lazyOf(LOADERS.devices, (m) => m.DeviceAuthModal);
 const FeatureMapView = lazyOf(LOADERS.features, (m) => m.FeatureMapView);
+const GraftMonitorView = lazyOf(LOADERS.graft, (m) => m.GraftMonitorView);
 const GradingView = lazyOf(LOADERS.grading, (m) => m.GradingView);
 const HardwareView = lazyOf(LOADERS.hardware, (m) => m.HardwareView);
 const InboxView = lazyOf(LOADERS.inbox, (m) => m.InboxView);
@@ -1109,6 +1114,7 @@ function DashboardShellBody(p: {
           tabs: [
             makeTab("fleet", "系统总览", "Overview", { view: "fleet", detail: null }, view === "fleet"),
             makeTab("inbox", "待处理中心", "Action Inbox", { view: "inbox", detail: null }, view === "inbox", undefined, humanCount.count),
+            makeTab("graft", "Graft 监控", "Graft Monitor", { view: "graft", detail: null }, view === "graft"),
           ],
           trailing: <LinkHealthBadge compact />,
         }
@@ -1223,6 +1229,8 @@ function DashboardShellBody(p: {
                   onOpenTask={selectTaskInProjects}
                   onBackToHome={backToHome}
                 />
+              ) : view === "graft" ? (
+                <GraftMonitorView />
               ) : view === "agents" ? (
                 <AgentsConsoleView
                   role={tokenRole}
