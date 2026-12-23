@@ -33,5 +33,5 @@ pub const RETRY_MAX: Duration = Duration::from_mins(10);
 
 pub(crate) const CONFIDENT: f64 = 0.6;
 
-/// At or above this probability `needs_human` or `stuck` asks for attention.
+/// At or above this probability `needs_human` asks for attention.
 pub const LIKELY: f64 = 0.5;

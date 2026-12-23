@@ -1,6 +1,9 @@
 // Missions, timeline, activity, checkpoints, recovery, episodes, policy, and shift-guard contracts.
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import * as M from "../src/missions.ts";
 import * as TL from "../src/missionTimeline.ts";
 import * as ACT from "../src/taskActivity.ts";
@@ -44,14 +47,38 @@ test("timeline empty-state guards, filters and labels", () => {
 
 test("task activity liveness words", () => {
   assert.equal(ACT.QUIET_MS, 600_000);
-  assert.equal(ACT.STALLED_MS, 1_200_000);
   assert.equal(ACT.spanWords(60_000), "1m");
   assert.equal(ACT.spanWords(3_600_000), "1h 0m");
   assert.equal(ACT.normalizeActivity(null), null);
+  assert.equal(ACT.normalizeTaskLivenessState("stalled"), null);
   const line = ACT.activityLine({ current_tool: "cargo", last_event_at_ms: 1000 } as never, 2000, "en");
   assert.ok(line !== null);
-  const live = ACT.taskLiveness({ state: "delivered", last_event_at_ms: 1000 } as never, 2000);
-  assert.ok(ACT.livenessLabel(live, "en").length > 0);
+  const quietLong = ACT.taskLiveness({ state: "delivered", last_event_at_ms: 1000 } as never, false, 1000 + 25 * 60_000);
+  assert.equal(quietLong.state, "briefed_quiet");
+  assert.equal(ACT.livenessLabel(quietLong, "zh"), "静默运行");
+  assert.equal(ACT.livenessLabel(quietLong, "en"), "Quiet");
+});
+
+test("zero suspected-stuck wording anywhere in web/src or docs", () => {
+  const root = fileURLToPath(new URL("../..", import.meta.url));
+  const forbidden = [/疑似/, /An agent looks stuck/, /Possibly stalled/, /Stalled\?/];
+  const walk = (dir: string, out: string[] = []): string[] => {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full, out);
+      else if (/\.(ts|tsx|md)$/.test(name)) out.push(full);
+    }
+    return out;
+  };
+  const hits: string[] = [];
+  for (const file of [...walk(join(root, "web/src")), ...walk(join(root, "docs"))]) {
+    const body = readFileSync(file, "utf8");
+    for (const pat of forbidden) {
+      if (pat.test(body)) hits.push(`${file.slice(root.length)}: matched ${pat}`);
+    }
+  }
+  assert.deepEqual(hits, []);
 });
 
 test("checkpoints url/digest/risk labels", () => {

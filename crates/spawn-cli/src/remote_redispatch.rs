@@ -14,9 +14,6 @@ use crate::agent_jobs::{self, MAX_REVISIONS_ENV, Remote, max_auto_remote_revisio
 pub(crate) use crate::agent_jobs::{MAX_AUTO_REMOTE_REVISIONS, max_auto_remote_revisions_from};
 use crate::integrate::AgentResults;
 
-#[path = "integrate/watchdog.rs"]
-pub(crate) mod watchdog;
-
 pub(crate) const FIRST_DELIVERY: i32 = 0;
 const KILL_SWITCH_ENV: &str = "SPAWN_REMOTE_AGENT_AUTO_REDISPATCH";
 

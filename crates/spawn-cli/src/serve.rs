@@ -104,7 +104,6 @@ const STORAGE_HISTORY_MAX: usize = 80;
 const SNAPSHOT_ANCESTOR_MAX_DEPTH: usize = 32;
 const SNAPSHOT_CHILDREN_SCAN_MAX: usize = 256;
 const LIVENESS_TASK_QUIET_MS: i64 = 10 * 60_000;
-const LIVENESS_TASK_STALLED_MS: i64 = 20 * 60_000;
 const BACKUPS_TTL: Duration = Duration::from_secs(30);
 const HOST_DISK_TTL: Duration = Duration::from_secs(5);
 const LABEL_FACTS_TTL: Duration = Duration::from_secs(3);
@@ -5903,9 +5902,7 @@ fn with_task_liveness(board: &mut Value, now_ms: i64) {
                     let since_ms = act.and_then(|a| a.get("since_ms")).and_then(Value::as_i64);
                     let last = engine_at_ms.or(since_ms).or(fallback_ts);
                     let silence = last.map(|ts| now_ms.saturating_sub(ts).max(0));
-                    let liveness = if silence.is_some_and(|ms| ms >= LIVENESS_TASK_STALLED_MS) {
-                        "stalled"
-                    } else if engine_at_ms.is_none()
+                    let liveness = if engine_at_ms.is_none()
                         || silence.is_some_and(|ms| ms >= LIVENESS_TASK_QUIET_MS)
                     {
                         "briefed_quiet"

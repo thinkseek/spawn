@@ -1,13 +1,10 @@
 //! Alert monitor startup: mirror seeding, snapshot-consistent history replay, and startup reconciliation.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 use spawn_postgres::{CommittedWatermark, PostgresStore};
 
 use super::operations::deploy_cursor;
 use super::state::{Mission, MissionPause, MissionWorkSource, Monitor, MonitorBoot, Row, Task};
-use super::stuck::LIKELY;
 
 const HISTORY_MS: i64 = 7 * 86_400_000;
 const HISTORY_LIMIT: i64 = 5_000;
@@ -166,7 +163,6 @@ impl Monitor {
         self.seed_mirror(&mirror);
         self.seed_rows(&rows["rows"]);
         let pre_existing_halted = self.pre_existing_halted_missions();
-        self.seed_stuck_ended(store)?;
         let replay = HistoryReplay {
             mirror_wm,
             snapshot: mirror_snapshot.as_deref(),
@@ -177,12 +173,11 @@ impl Monitor {
         self.closed_defects(None, now, &mut events);
         self.reconcile_mission_halted(now, &mut events);
         self.start_parked(&mirror, now, &mut events);
+        self.clear_retired_alerts(now, &mut events);
         self.commands_after = now.saturating_sub(COMMAND_LOOKBACK_MS);
-        let (observations, commands) = store
+        let (_observations, commands) = store
             .alert_changes(self.commands_after)
             .map_err(|e| e.to_string())?;
-        self.read_supervisor(store, now, &observations, lines);
-        self.observe(&observations, &mut events);
         self.commands(&commands, &mut events);
         let messages = store
             .alert_messages_all(self.settings.message_taken_ms, &self.open_messages())
@@ -227,67 +222,10 @@ impl Monitor {
             }
         }
         self.seed_judged(rows);
-        self.seed_stuck_judged(rows);
         self.seed_red();
         self.seed_defects();
         self.seed_parked();
         self.seed_server_errors(rows);
-    }
-
-    fn seed_stuck_judged(&mut self, rows: &Value) {
-        let mut newest: BTreeMap<String, (i64, Option<Option<i64>>)> = BTreeMap::new();
-        for row in rows.as_array().into_iter().flatten() {
-            if row["kind"] != "agent_stuck" {
-                continue;
-            }
-            let Some(session) = row["subject"].as_str() else {
-                continue;
-            };
-            let fired = row["fired_at_ms"].as_i64().unwrap_or(0);
-            let judged = row["cleared_evidence"]["judged"]
-                .is_string()
-                .then(|| row["evidence"]["execution_event"].as_i64());
-            if newest.get(session).is_none_or(|(at, _)| fired >= *at) {
-                newest.insert(session.to_string(), (fired, judged));
-            }
-        }
-        for (session, (_, judged)) in newest {
-            if let Some(execution) = judged {
-                self.stuck_judged.insert(session, execution);
-            }
-        }
-    }
-
-    fn seed_stuck_ended(&mut self, store: &PostgresStore) -> Result<(), String> {
-        if self.stuck_judged.is_empty() {
-            return Ok(());
-        }
-        let (sessions, after): (Vec<String>, Vec<i64>) = self
-            .stuck_judged
-            .keys()
-            .map(|session| {
-                let after = self
-                    .known
-                    .values()
-                    .filter(|r| r.kind == "agent_stuck" && r.subject == *session)
-                    .filter_map(|r| r.evidence["event_id"].as_i64())
-                    .max()
-                    .unwrap_or(0);
-                (session.clone(), after)
-            })
-            .unzip();
-        let ended = store
-            .alert_stuck_ended(&sessions, &after, LIKELY)
-            .map_err(|e| e.to_string())?;
-        for session in ended
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            self.stuck_judged.remove(session);
-        }
-        Ok(())
     }
 
     fn seed_mirror(&mut self, mirror: &Value) {

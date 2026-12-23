@@ -172,9 +172,6 @@ pub struct Observation {
     /// Probability that a human must answer or decide before work continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_human: Option<f64>,
-    /// Probability that the agent loops or makes no progress.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stuck: Option<f64>,
     /// Model judge round trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
@@ -219,7 +216,6 @@ impl Observation {
             rules_state: None,
             probabilities: None,
             needs_human: None,
-            stuck: None,
             latency_ms: None,
             attention: false,
             evidence: None,

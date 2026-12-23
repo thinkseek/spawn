@@ -1008,7 +1008,7 @@ const ALL_PRIMARY_ROUTES = [
   ["cost", "#/cost"], ["hardware", "#/hardware"], ["grading", "#/grading"],
   ["scorecard", "#/scorecard"], ["show", "#/show"],
 ];
-const ZH_RAW_LEAKS = /\b(Show the whole |Could not read the |agents running|events \/ min|git-tracked|Suppressed within cycle)\b/;
+const ZH_RAW_LEAKS = /疑似|\b(Show the whole |Could not read the |agents running|events \/ min|git-tracked|Suppressed within cycle)\b/;
 
 for (const vp of [VIEWPORTS.tablet, VIEWPORTS.narrow]) {
   describe(`${vp.name} ${vp.width}×${vp.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {

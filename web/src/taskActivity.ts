@@ -9,12 +9,10 @@ export interface TaskActivity {
 }
 
 export const QUIET_MS = 10 * 60_000;
-export const STALLED_MS = 20 * 60_000;
 
 const LIVENESS_STATES = [
   "active_working",
   "briefed_quiet",
-  "stalled",
   "waiting_review",
   "terminal",
 ] as const;
@@ -85,7 +83,6 @@ const LIVENESS_EN: Record<string, string> = {
   实时推进: "Working",
   "已下发·静默": "Delivered · quiet",
   静默运行: "Quiet",
-  疑似停滞: "Possibly stalled",
   待审核: "Awaiting review",
   已结束: "Ended",
   待下发: "Not yet delivered",
@@ -101,7 +98,6 @@ const LIVENESS_META: Record<
   Pick<TaskLivenessView, "label" | "tone" | "pulse">
 > = {
   active_working: { label: "实时推进", tone: "success", pulse: true },
-  stalled: { label: "疑似停滞", tone: "warning", pulse: false },
   waiting_review: { label: "待审核", tone: "muted", pulse: false },
   terminal: { label: "已结束", tone: "muted", pulse: false },
 };
@@ -152,14 +148,12 @@ export function taskLiveness(
     lastEventAtMs !== null ? Math.max(0, now - lastEventAtMs) : (task.silence_ms ?? null);
 
   const state: TaskLivenessState =
-    silenceMs !== null && silenceMs >= STALLED_MS
-      ? "stalled"
-      : (task.activity !== null && engineAtMs === null) ||
-          (silenceMs !== null && silenceMs >= QUIET_MS)
-        ? "briefed_quiet"
-        : engineAtMs !== null
-          ? "active_working"
-          : (task.liveness_state ?? "briefed_quiet");
+    (task.activity !== null && engineAtMs === null) ||
+    (silenceMs !== null && silenceMs >= QUIET_MS)
+      ? "briefed_quiet"
+      : engineAtMs !== null
+        ? "active_working"
+        : (task.liveness_state ?? "briefed_quiet");
 
   if (state === "briefed_quiet") {
     return view(

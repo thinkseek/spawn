@@ -52,7 +52,7 @@ export const CAUSAL_STATUS_WORDS: Record<CausalStatus, { zh: string; en: string 
   owner_judged: { zh: "Owner 已判定", en: "Owner judged" },
   holding: { zh: "等待处理", en: "Holding" },
   main_red: { zh: "主线红灯", en: "Main red" },
-  flaky: { zh: "疑似波动", en: "Flaky" },
+  flaky: { zh: "结果不稳定", en: "Flaky" },
 };
 
 export const CAUSAL_STATUS_TONE: Record<CausalStatus, CausalTone> = {

@@ -36,7 +36,7 @@ fn board_enrichment_objectives_gates_jobs_and_liveness_matrix() {
     assert_eq!(board["generated_at_ms"], 2_000_000_000);
     let tasks = &board["missions"][0]["tasks"];
     assert_eq!(tasks[0]["liveness_state"], "active_working");
-    assert_eq!(tasks[1]["liveness_state"], "stalled");
+    assert_eq!(tasks[1]["liveness_state"], "briefed_quiet");
     assert_eq!(tasks[2]["liveness_state"], "waiting_review");
     assert_eq!(tasks[3]["liveness_state"], "terminal");
 

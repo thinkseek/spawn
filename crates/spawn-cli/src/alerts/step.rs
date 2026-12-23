@@ -86,11 +86,9 @@ impl Monitor {
         let moved = clock_wm > self.watermark_pos();
         if moved {
             self.advance_control(store, now, clock_wm, &mut lines)?;
-            let (observations, commands) = store
+            let (_observations, commands) = store
                 .alert_changes(self.commands_after)
                 .map_err(|e| e.to_string())?;
-            self.read_supervisor(store, now, &observations, &mut lines);
-            self.observe(&observations, &mut events);
             self.commands(&commands, &mut events);
             self.commands_after = now.saturating_sub(1000);
         }
@@ -202,17 +200,12 @@ impl Monitor {
             && row.open()
         {
             row.state = "cleared".to_string();
-            if row.kind == guardrails::KIND || row.kind == "agent_stuck" {
-                stretch = Some((row.kind.clone(), row.subject.clone(), row.evidence.clone()));
+            if row.kind == guardrails::KIND {
+                stretch = Some((row.subject.clone(), row.evidence.clone()));
             }
         }
-        match stretch {
-            Some((kind, subject, evidence)) if kind == "agent_stuck" => {
-                self.stuck_judged
-                    .insert(subject, evidence["execution_event"].as_i64());
-            }
-            Some((_, subject, evidence)) => self.judged_stretch(&subject, &evidence),
-            None => {}
+        if let Some((subject, evidence)) = stretch {
+            self.judged_stretch(&subject, &evidence);
         }
     }
 
@@ -249,7 +242,7 @@ impl Monitor {
                 ),
             ));
         }
-        self.clear_retired_task_stalls(now, out);
+        self.clear_retired_alerts(now, out);
         for (matched, pending) in &self.admitted {
             let key = format!("admission_wait:{}", pending.event_id);
             if now < pending.at_ms.saturating_add(self.settings.admission_ms)

@@ -181,8 +181,6 @@ pub struct Judgement {
     pub probabilities: Option<[f64; 5]>,
     /// Probability that a human must answer or decide.
     pub needs_human: Option<f64>,
-    /// Probability that the agent loops or makes no progress.
-    pub stuck: Option<f64>,
 }
 
 impl Judgement {
@@ -193,7 +191,6 @@ impl Judgement {
             confidence,
             probabilities: None,
             needs_human: None,
-            stuck: None,
         }
     }
 }

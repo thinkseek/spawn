@@ -114,75 +114,6 @@ pub(super) fn attention_with(
     Ok(view)
 }
 
-pub(crate) fn supervisor_dispatch(store: &spawn_postgres::PostgresStore) -> Result<Value, String> {
-    let disk = store.host_disk().map_err(super::err)?;
-    let reading = read_dispatch_plan(store, &disk)?;
-    let question = reading
-        .rows
-        .iter()
-        .find(|f| f.session_id == SUPERVISOR_SESSION)
-        .is_some_and(|f| asks(f).is_some());
-    let (items, owner_review) = dispatch_items(
-        &reading.rows,
-        &reading.work,
-        reading.plan.pending.iter().chain(&reading.plan.told),
-    );
-    Ok(json!({
-        "question": question, "items": items, "owner_review": owner_review,
-        "lines": reading.lines,
-    }))
-}
-
-fn dispatch_items<'a>(
-    rows: &[Facts],
-    work: &crate::deliver::Work,
-    escalations: impl Iterator<Item = &'a Escalation>,
-) -> (Vec<Value>, Vec<String>) {
-    let agents: BTreeMap<&str, &str> = rows
-        .iter()
-        .map(|f| (f.session_id.as_str(), f.agent_id.as_str()))
-        .collect();
-    let (mut items, mut owner_review) = (Vec::new(), Vec::new());
-    for escalation in escalations {
-        if waits_on_owner_review(escalation, work) {
-            owner_review.push(escalation.tag());
-            continue;
-        }
-        items.push(json!({
-            "tag": escalation.tag(),
-            "session_id": escalation.session_id,
-            "agent_id": agents.get(escalation.session_id.as_str()),
-            "why": dispatch::heading(escalation.why),
-            "judgement": matches!(
-                escalation.why,
-                dispatch::Why::Attention | dispatch::Why::Idle | dispatch::Why::NudgeFailed
-            ),
-        }));
-    }
-    (items, owner_review)
-}
-
-fn waits_on_owner_review(escalation: &Escalation, work: &crate::deliver::Work) -> bool {
-    let task = match escalation.why {
-        dispatch::Why::Report => escalation
-            .id
-            .strip_prefix("report-")
-            .and_then(|rest| rest.split('-').next()),
-        dispatch::Why::Stalled => escalation
-            .id
-            .strip_prefix("stall-")
-            .and_then(|rest| rest.split_once('-'))
-            .and_then(|(task, step)| step.starts_with("judgement-").then_some(task)),
-        _ => None,
-    };
-    let Some(task) = task.and_then(|t| t.parse::<i64>().ok()) else {
-        return false;
-    };
-    work.tasks.iter().any(|row| {
-        row.id == task && row.state == spawn_core::mission::TaskState::Reported && !row.gated
-    })
-}
-
 fn waiting_holds(holds: &Value) -> Value {
     Value::Array(
         holds["holds"]
@@ -249,7 +180,7 @@ fn on_own_jobs(rows: &[Facts]) -> Vec<Value> {
 fn supervisor(facts: &Facts, question: &Value, for_owner: &Value) -> Value {
     let judgement = facts.observation.as_ref().map(|obs| {
         json!({
-            "state": obs.state.key(), "needs_human": obs.needs_human, "stuck": obs.stuck,
+            "state": obs.state.key(), "needs_human": obs.needs_human,
             "ambiguity": obs.ambiguity, "confidence": obs.confidence.value(),
             "judge": obs.judge, "attention": obs.attention,
             "attention_reason": obs.attention_reason, "judged_at_ms": facts.observation_at_ms,
@@ -778,7 +709,7 @@ mod tests {
         json!({
             "state": state, "reason": null, "based_on_seq": seq, "confidence": 0.9,
             "judge": "jev", "ambiguity": "turn_stopped_idle", "needs_human": needs_human,
-            "stuck": 0.1, "attention": attention,
+            "attention": attention,
             "evidence": {"screen_tail": "⏺ Should I stop objective_87 now?\n╭──╮\n│ > │"},
         })
     }
