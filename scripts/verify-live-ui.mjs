@@ -511,6 +511,7 @@ async function runBrowserAudit(opts, token, liveTerminal) {
   const routes = [
     { id: "home", path: "/#/fleet", readySelector: '[data-testid="system-tone"]', expectXterm: false },
     { id: "inbox", path: "/#/inbox", readySelector: null, expectXterm: false },
+    { id: "graft", path: "/#/graft", readySelector: null, expectXterm: false },
     { id: "missions", path: "/#/missions", readySelector: null, expectXterm: false },
     { id: "features", path: "/#/features", readySelector: null, expectXterm: false },
     { id: "coverage", path: "/#/features/coverage", readySelector: null, expectXterm: false },

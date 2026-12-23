@@ -548,6 +548,32 @@ function extraAnswer(url, now) {
     }),
     "/api/deliverables": () => ({ items: [] }),
     "/api/raw-sessions": () => ({ sessions: [], totals: { sessions: 0, segments: 0, plain_bytes: 0, ciphertext_bytes: 0 } }),
+    "/api/graft/monitor": () => ({
+      generated_at_ms: now, window: url.searchParams.get("window") ?? "24h",
+      summary: {
+        status: "healthy", hosts_total: 2, hosts_healthy: 2, hosts_stale: 0, total_rss_mib: 96, unhealthy_peers: 0,
+        open_alerts: 0, guardians_live: 1, guardians_total: 1, l1_heals_window: 0, console_url: "/graft/",
+      },
+      thresholds: { rss_warn_mib: 256, rss_heal_mib: 512, cp_state_warn_mib: 64, metrics_ms_warn: 150, shadow_ms_warn: 30_000 },
+      live_primary: {
+        configured: true, healthy: true, commit: "79c84021", version: "0.4.2", uptime_secs: 7200, error: null, unhealthy_peers: [],
+        repos: [{ repo: "spawn", mode: "mirror", open_changes: 1, peer_state: "ready", relation: "primary", failures: 0, last_synced_oid: "79c84021", last_error: "" }],
+      },
+      hosts: [{
+        host: "n252", stale: false, age_ms: 15_000,
+        latest: {
+          ts: new Date(now).toISOString(), at_ms: now - 15_000, commit: "79c84021", active: true, nrestarts: 0,
+          rss_mib: 48, rss_anon_mib: 32, cp_state_mib: 8, health_ok: true, metrics_ms: 12, repos: 4,
+          unhealthy_peers: [], l1_actions: [], alerts: [], shadow_ms: 420, public_ok: true, public_ms: 28,
+          public_304: true, guardian_live: true, guardian_cwd_deleted: false,
+        },
+        stats: { samples: 12, rss_min_mib: 44, rss_avg_mib: 48, rss_max_mib: 52, metrics_avg_ms: 11, metrics_max_ms: 16, alert_ticks: 0, l1_heal_ticks: 0 },
+        series: [{ at_ms: now - 15_000, ts: new Date(now).toISOString(), rss_mib: 48, metrics_ms: 12, cp_state_mib: 8, alerts: [], l1_actions: [] }],
+        recent_events: [],
+      }],
+      guardians: [{ node: "n252", node_status: "online", enabled: true, state: "running", engine: "claude", model: "claude-opus-5-5", terminal: "term-1", restarts: 0, activity: "watching", error: "" }],
+      alerts: [],
+    }),
     "/api/events": () => ({
       events: [{ id: 90_499, agent_id: "agent_worker_7", session_id: WORKER, execution_id: "exec_worker_7_2", source: "agent", event_name: "tool.started", detail: { tool: "Bash" }, recorded_at_ms: now - 5_000 }],
       next: 90_500, now_ms: now,

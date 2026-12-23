@@ -1002,7 +1002,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 }
 
 const ALL_PRIMARY_ROUTES = [
-  ["fleet", "#/fleet"], ["inbox", "#/inbox"], ["missions", "#/missions"], ["features", "#/features"],
+  ["fleet", "#/fleet"], ["inbox", "#/inbox"], ["graft", "#/graft"], ["missions", "#/missions"], ["features", "#/features"],
   ["coverage", "#/features/coverage"], ["agents", "#/agents"], ["sessions", "#/sessions"],
   ["automation", "#/automation"], ["settings", "#/settings"], ["policies", "#/settings/policies"],
   ["cost", "#/cost"], ["hardware", "#/hardware"], ["grading", "#/grading"],
