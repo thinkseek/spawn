@@ -80,6 +80,33 @@ function parseJsonRecord(rec: Record<string, unknown>, out: TranscriptItem[]): v
     return;
   }
 
+  // Antigravity (`agy` / `t3_code`) transcript JSONL
+  if (type === "USER_INPUT") {
+    const txt = str(rec.content);
+    if (txt.trim()) out.push({ id: out.length, role: "user", title: "User", text: txt, timestamp: ts || undefined });
+    return;
+  }
+  if (type === "PLANNER_RESPONSE") {
+    const thinking = str(rec.thinking);
+    if (thinking.trim()) out.push({ id: out.length, role: "thinking", title: "Thinking", text: thinking, timestamp: ts || undefined });
+    const reply = str(rec.content);
+    const model = str(rec.model);
+    if (reply.trim()) out.push({ id: out.length, role: "assistant", title: model ? `Assistant (${model})` : "Assistant", text: reply, timestamp: ts || undefined });
+    if (Array.isArray(rec.tool_calls)) {
+      for (const tc of rec.tool_calls) {
+        if (!isObj(tc)) continue;
+        out.push({ id: out.length, role: "tool", title: `Tool Call: ${str(tc.name) || "tool"}`, text: pretty(tc.args ?? tc.arguments ?? tc.input ?? ""), timestamp: ts || undefined });
+      }
+    }
+    return;
+  }
+  if (type === "GENERIC") {
+    const txt = str(rec.content) || str(rec.error);
+    const code = typeof rec.exit_code === "number" ? ` (exit ${rec.exit_code})` : "";
+    if (txt.trim()) out.push({ id: out.length, role: "tool", title: `${str(rec.source) || "Tool Output"}${code}`, text: txt, timestamp: ts || undefined });
+    return;
+  }
+
   // Codex rollout JSONL (`response_item` / `event_msg`)
   if (type === "response_item" && isObj(rec.payload)) {
     const p = rec.payload;

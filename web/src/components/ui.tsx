@@ -7,7 +7,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import type { SessionState } from "../api";
 import { copyText } from "../clipboard";
@@ -80,7 +80,7 @@ export function useLocale(): {
   useEffect(() => {
     syncDocumentLocale(locale);
   }, [locale]);
-  const t = (zh: string, en: string) => (locale === "zh" ? zh : en);
+  const t = useCallback((zh: string, en: string) => (locale === "zh" ? zh : en), [locale]);
   return { locale, setLocale, t };
 }
 
