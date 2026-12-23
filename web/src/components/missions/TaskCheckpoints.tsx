@@ -95,7 +95,7 @@ export function TaskCheckpoints(p: {
   };
 
   return (
-    <section className="space-y-2 rounded-md border border-border/70 bg-muted/25 p-2.5">
+    <section className="space-y-2 rounded-md border border-surface-border bg-inset/50 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <span className={`inline-flex items-center gap-1 ${CAPS_LABEL}`}>
           {sync && (sync.unsynced_risk === "high" || sync.unsynced_risk === "unrecoverable") ? (
@@ -137,7 +137,7 @@ export function TaskCheckpoints(p: {
               <span>
                 {t("可恢复范围：", "Recoverable scope: ")}
                 <span className="font-mono">
-                  turn #{sync.recoverable_scope.turn_seq} · {shortDigest(sync.recoverable_scope.snapshot_digest)}
+                  {t(`第 ${sync.recoverable_scope.turn_seq} 轮`, `turn #${sync.recoverable_scope.turn_seq}`)} · {shortDigest(sync.recoverable_scope.snapshot_digest)}
                 </span>
                 {sync.recoverable_scope.has_context_bundle && (
                   <span className="ml-1.5 text-faint-foreground">{t("含任务上下文", "context included")}</span>
@@ -189,11 +189,11 @@ export function TaskCheckpoints(p: {
               return (
                 <li
                   key={`${entry.job_id}:${entry.lease_epoch}:${entry.turn_seq}`}
-                  className="rounded border border-border/60 bg-background/70 px-2 py-1.5 text-caption"
+                  className="rounded border border-surface-border bg-surface/80 px-2 py-1.5 text-caption"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="tnum font-mono text-micro font-medium text-foreground">
-                      turn #{entry.turn_seq}
+                      {t(`第 ${entry.turn_seq} 轮`, `turn #${entry.turn_seq}`)}
                     </span>
                     <span className="font-mono text-micro text-muted-foreground" title={entry.snapshot_digest}>
                       {shortDigest(entry.snapshot_digest)}

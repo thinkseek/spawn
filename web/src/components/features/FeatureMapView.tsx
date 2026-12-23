@@ -376,6 +376,8 @@ export function FeatureMapView({
         `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
       )
     : tr(locale, "连接中", "Connecting");
+  const liveTotal = mission ? mission.features.length : 0;
+  const liveReady = mission ? mission.graph.single_truth_counts.live : 0;
   const detailsButton = mission ? (
     <button
       type="button"
@@ -396,6 +398,11 @@ export function FeatureMapView({
           ? tr(locale, `根意图 ${mission.intent.length}`, `Intent ${mission.intent.length}`)
           : tr(locale, "详情", "Details")}
       </span>
+      {liveTotal > 0 && (
+        <span className="hidden rounded-chip bg-ok-tint px-1.5 py-px text-micro font-medium text-success sm:inline">
+          {tr(locale, `已上线 ${liveReady}/${liveTotal}`, `${liveReady}/${liveTotal} live`)}
+        </span>
+      )}
       {mission.unmapped.length > 0 && (
         <span className="hidden sm:inline text-faint-foreground">
           {tr(locale, `· 未映射 ${mission.unmapped.length}`, `· ${mission.unmapped.length} unmapped`)}

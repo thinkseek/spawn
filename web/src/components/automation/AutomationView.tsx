@@ -113,7 +113,7 @@ export function AutomationView(p: {
             href="#/scorecard"
             onClick={(e) => handleHashLinkClick(e, "#/scorecard", onNavigateHash)}
             className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption font-medium",
+              "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption font-medium pointer-coarse:min-h-10",
               "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
             )}
@@ -136,20 +136,6 @@ export function AutomationView(p: {
       }
     >
       <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
-        <div
-          role="note"
-          data-testid="automation-runtime-scope"
-          className="flex flex-wrap items-center gap-2 rounded-card border border-surface-border bg-inset px-3.5 py-2.5 text-caption text-muted-foreground"
-        >
-          <Clock size={14} className="shrink-0 text-info" aria-hidden="true" />
-          <span className="min-w-0 flex-1">
-            {t(
-              "当前接入真实任务线、常驻循环、已授权定时/事件触发器、长期目标与执行时间线；付费与外发授权保持严格分离。",
-              "Connected to live task lines, resident loops, authorized schedules/event triggers, long-running goals, and execution timelines with separate paid and outbound authorizations.",
-            )}
-          </span>
-        </div>
-
         <AutomationsView canMutate={!readOnly} />
 
         {!data && missions.error ? (
@@ -288,50 +274,86 @@ export function AutomationView(p: {
                   title={t("常驻运行循环", "Resident loops")}
                   meta={
                     <span className="tnum text-caption text-faint-foreground">
-                      {residents.length || liveResidents.length}
+                      {residents.length > 0 ? residents.length : liveResidents.length}
                     </span>
                   }
                 />
                 <ul className="divide-y divide-surface-border">
-                  {residents.map((r, idx) => {
-                    const sessionHash = r.session_id
-                      ? withRouteContext(`#/sessions/${encodeURIComponent(r.session_id)}`, {
-                          from: "#/automation",
-                        })
-                      : null;
-                    return (
-                      <li
-                        key={r.name ?? `res-${idx}`}
-                        className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-caption"
-                      >
-                        <span className="font-medium text-foreground">
-                          {r.name ?? t("未命名常驻", "Unnamed resident")}
-                        </span>
-                        <span className="rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground">
-                          {r.state === "proposed"
-                            ? t("待审批", "proposed")
-                            : r.state === "approved"
-                              ? t("已启用", "approved")
-                              : r.state === "retired"
-                                ? t("已停用", "retired")
-                                : r.state}
-                        </span>
-                        {sessionHash && (
-                          <a
-                            href={sessionHash}
-                            onClick={(e) => handleHashLinkClick(e, sessionHash, onNavigateHash)}
-                            className={cx(
-                              "ml-auto inline-flex items-center gap-1 rounded-chip text-info hover:underline",
-                              FOCUS_RING,
-                            )}
+                  {residents.length > 0
+                    ? residents.map((r, idx) => {
+                        const sessionHash = r.session_id
+                          ? withRouteContext(`#/sessions/${encodeURIComponent(r.session_id)}`, {
+                              from: "#/automation",
+                            })
+                          : null;
+                        return (
+                          <li
+                            key={r.name ?? `res-${idx}`}
+                            className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-caption"
                           >
-                            {t("调用链", "Call chain")}
-                            <ArrowRight size={11} aria-hidden="true" />
-                          </a>
-                        )}
-                      </li>
-                    );
-                  })}
+                            <span className="font-medium text-foreground">
+                              {r.name ?? t("未命名常驻", "Unnamed resident")}
+                            </span>
+                            <span className="rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground">
+                              {r.state === "proposed"
+                                ? t("待审批", "proposed")
+                                : r.state === "approved"
+                                  ? t("已启用", "approved")
+                                  : r.state === "retired"
+                                    ? t("已停用", "retired")
+                                    : r.state}
+                            </span>
+                            {sessionHash && (
+                              <a
+                                href={sessionHash}
+                                onClick={(e) => handleHashLinkClick(e, sessionHash, onNavigateHash)}
+                                className={cx(
+                                  "ml-auto inline-flex items-center gap-1 rounded-chip text-info hover:underline",
+                                  FOCUS_RING,
+                                )}
+                              >
+                                {t("调用链", "Call chain")}
+                                <ArrowRight size={11} aria-hidden="true" />
+                              </a>
+                            )}
+                          </li>
+                        );
+                      })
+                    : liveResidents.map((r, idx) => {
+                        const kind = r.state.kind;
+                        const tone: Tone =
+                          kind === "working"
+                            ? "ok"
+                            : kind === "waiting"
+                              ? "info"
+                              : kind === "idle"
+                                ? "idle"
+                                : "warn";
+                        const stateLabel =
+                          kind === "working"
+                            ? t(`执行中 #${r.state.task}`, `Working #${r.state.task}`)
+                            : kind === "waiting"
+                              ? t(`等待子任务 (${r.state.children.length})`, `Waiting (${r.state.children.length})`)
+                              : kind === "idle"
+                                ? t("待命", "Idle")
+                                : t("离线", "Down");
+                        return (
+                          <li
+                            key={r.name ?? `live-res-${idx}`}
+                            className="flex flex-wrap items-center gap-2 px-4 py-2.5 text-caption"
+                          >
+                            <span className="font-medium text-foreground">{r.name}</span>
+                            <ToneChip tone={tone} className="h-5 px-2">
+                              {stateLabel}
+                            </ToneChip>
+                            {r.remote && (
+                              <span className="rounded-chip bg-inset px-2 py-0.5 text-micro text-faint-foreground">
+                                {t("远端节点", "Remote")}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
                 </ul>
               </Card>
             )}
@@ -439,6 +461,19 @@ export function AutomationView(p: {
             </Card>
           </>
         )}
+        <p
+          role="note"
+          data-testid="automation-runtime-scope"
+          className="flex items-center gap-1.5 px-1 text-micro text-faint-foreground"
+        >
+          <Clock size={12} className="shrink-0 text-info" aria-hidden="true" />
+          <span>
+            {t(
+              "实时接入任务线、常驻循环、已授权定时/事件触发器、长期目标与执行时间线；付费与外发授权保持分离。",
+              "Live task lines, resident loops, authorized schedules/triggers, goals, and timelines; paid and outbound authorizations stay separate.",
+            )}
+          </span>
+        </p>
       </div>
     </PageShell>
   );

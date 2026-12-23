@@ -635,7 +635,7 @@ function SessionLiveContext(p: {
               <ul className="divide-y divide-surface-border">
                 {recentCommands.map((cmd) => {
                   const summary = commandSummary(cmd.action, cmd.text);
-                  const life = messageLine(cmd);
+                  const life = messageLine(cmd, locale);
                   return (
                     <li key={cmd.command_id} className="py-2 first:pt-0 last:pb-0 text-caption">
                       <div className="flex items-baseline gap-2">
@@ -901,7 +901,7 @@ export function InboxView(p: InboxViewProps) {
                   onSelectKey?.(null);
                 }}
                 className={cx(
-                  "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-9",
+                  "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
                   tab === id
                     ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",

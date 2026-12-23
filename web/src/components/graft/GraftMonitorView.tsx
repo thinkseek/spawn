@@ -51,23 +51,39 @@ function TrendChart({
   const xOf = (t: number) => P.l + ((maxT > minT ? (t - minT) / (maxT - minT) : 0.5) * (W - P.l - P.r));
   const yOf = (v: number) => H - P.b - (Math.min(v, maxY) / maxY) * (H - P.t - P.b);
 
+  const latestText = pts
+    .map((s) => {
+      const last = s.list[s.list.length - 1];
+      return last ? `${s.host} ${pick(last).toFixed(maxY >= 100 ? 1 : 2)}${unit}` : null;
+    })
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <Card>
       <CardHeader
         title={title}
         meta={
           <span className="flex flex-wrap items-center gap-3 font-mono text-micro">
-            {pts.map((s) => (
-              <span key={s.host} className="inline-flex items-center gap-1.5">
-                <span className="inline-block size-2 rounded-full" style={{ background: s.color }} />
-                {s.host}
-              </span>
-            ))}
+            {pts.map((s) => {
+              const last = s.list[s.list.length - 1];
+              return (
+                <span key={s.host} className="inline-flex items-center gap-1.5">
+                  <span className="inline-block size-2 rounded-full" style={{ background: s.color }} />
+                  <span>{s.host}</span>
+                  {last && (
+                    <span className="text-foreground">
+                      {pick(last).toFixed(maxY >= 100 ? 1 : 2)}{unit}
+                    </span>
+                  )}
+                </span>
+              );
+            })}
           </span>
         }
       />
       <div className="px-3 pb-3 pt-2">
-        <svg viewBox={`0 0 ${W} ${H}`} className="h-36 w-full select-none" role="img" aria-label={title}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="h-36 w-full select-none" role="img" aria-label={latestText ? `${title}: ${latestText}` : title}>
           {[0, 0.5, 1].map((f) => {
             const y = H - P.b - f * (H - P.t - P.b);
             return (
@@ -98,8 +114,14 @@ function TrendChart({
               </g>
             );
           })}
-          <text x={P.l} y={H - 5} className="fill-muted-foreground text-[9px] font-mono">{fmtClock(minT)}</text>
-          <text x={W - P.r} y={H - 5} textAnchor="end" className="fill-muted-foreground text-[9px] font-mono">{fmtClock(maxT)}</text>
+          {maxT > minT ? (
+            <>
+              <text x={P.l} y={H - 5} className="fill-muted-foreground text-[9px] font-mono">{fmtClock(minT)}</text>
+              <text x={W - P.r} y={H - 5} textAnchor="end" className="fill-muted-foreground text-[9px] font-mono">{fmtClock(maxT)}</text>
+            </>
+          ) : (
+            <text x={(P.l + W - P.r) / 2} y={H - 5} textAnchor="middle" className="fill-muted-foreground text-[9px] font-mono">{fmtClock(maxT)}</text>
+          )}
         </svg>
       </div>
     </Card>
@@ -134,7 +156,7 @@ export function GraftMonitorView() {
   return (
     <PageShell
       title={t("Graft 长效监控", "Graft Monitor")}
-      bodyClassName="space-y-4 p-4 sm:p-5"
+      bodyClassName="p-4 sm:p-5"
       actions={
         <>
           {sum && (
@@ -149,27 +171,28 @@ export function GraftMonitorView() {
             onChange={setWin}
             options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w }))}
           />
-          <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5", FOCUS_RING)}>
+          <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}>
             <RefreshCw size={13} aria-hidden="true" />
             {t("刷新", "Refresh")}
           </button>
-          <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "h-8 gap-1.5 no-underline", FOCUS_RING)}>
+          <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "h-8 gap-1.5 no-underline pointer-coarse:h-10", FOCUS_RING)}>
             <span>Graft Console</span>
             <ExternalLink size={12} aria-hidden="true" />
           </a>
         </>
       }
     >
+      <div className="mx-auto flex w-full max-w-[1440px] min-w-0 flex-col gap-4">
       {poll.error && <NoticeBanner tone="fail">{poll.error}</NoticeBanner>}
       {!data && !poll.error && <Card className="p-6 text-center text-muted-foreground">{t("加载 Graft 监控数据…", "Loading Graft monitor…")}</Card>}
 
       {data && sum && (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 [&>*]:min-w-0">
             <StatTile label={t("在线节点", "Nodes")} value={`${sum.hosts_healthy}/${sum.hosts_total}`} sub={sum.hosts_stale ? t(`${sum.hosts_stale} 滞后`, `${sum.hosts_stale} stale`) : t("5m Watchdog 正常", "5m watchdog live")} />
             <StatTile label={t("总 VmRSS", "Total VmRSS")} value={sum.total_rss_mib.toFixed(1)} unit="MiB" sub={`warn ${data.thresholds.rss_warn_mib} / heal ${data.thresholds.rss_heal_mib}`} />
-            <StatTile label={t("Primary 同步", "Primary Sync")} value={lp?.configured ? `${syncedRepos}/${lp.repos.length}` : "—"} sub={sum.unhealthy_peers ? `${sum.unhealthy_peers} unhealthy` : lp?.commit ? lp.commit.slice(0, 12) : "—"} />
-            <StatTile label="Node Guardians" value={`${sum.guardians_live}/${sum.guardians_total}`} sub={t("本地守护就绪", "Guardians ready")} />
+            <StatTile label={t("Primary 同步", "Primary Sync")} value={lp?.configured ? `${syncedRepos}/${lp.repos.length}` : "—"} sub={sum.unhealthy_peers ? t(`${sum.unhealthy_peers} 异常`, `${sum.unhealthy_peers} unhealthy`) : lp?.commit ? lp.commit.slice(0, 12) : "—"} />
+            <StatTile label={t("节点守护", "Node Guardians")} value={`${sum.guardians_live}/${sum.guardians_total}`} sub={t("本地守护就绪", "Guardians ready")} />
             <StatTile label={t("自愈 / 告警", "Heals / Alerts")} value={`${sum.l1_heals_window} / ${sum.open_alerts}`} sub={`${t("窗口", "Window")} ${win} · ${fmtClock(data.generated_at_ms)}`} />
           </div>
 
@@ -178,7 +201,7 @@ export function GraftMonitorView() {
             {hosts.length === 0 ? (
               <div className="p-4"><EmptyState title={t("暂无节点上报", "No watchdog samples yet")} hint={t("等待 n252 / desktop 5 分钟定时上报至 /api/graft/monitor。", "Waiting for 5m watchdog reports to /api/graft/monitor.")} /></div>
             ) : (
-              <div className="grid gap-3 p-3.5 md:grid-cols-2">
+              <div className={cx("grid gap-3 p-3.5", hosts.length > 1 && "md:grid-cols-2")}>
                 {hosts.map((h) => {
                   const l = h.latest;
                   const tone: BadgeTone = l.alerts.length || !l.active || !l.health_ok ? "bad" : h.stale ? "warn" : "ok";
@@ -212,20 +235,28 @@ export function GraftMonitorView() {
           </Card>
 
           {hosts.some((h) => h.series.length > 0) && (
-            <div className="grid gap-3 lg:grid-cols-2">
+            <div className="grid gap-3 lg:grid-cols-2 [&>*]:min-w-0">
               <TrendChart title={t("VmRSS 趋势 (MiB)", "VmRSS Trend (MiB)")} unit=" MiB" hosts={hosts} warn={data.thresholds.rss_warn_mib} pick={(p) => p.rss_mib} />
               <TrendChart title={t("/api/v1/metrics 延迟 (ms)", "/api/v1/metrics Latency (ms)")} unit=" ms" hosts={hosts} warn={data.thresholds.metrics_ms_warn} pick={(p) => p.metrics_ms} />
             </div>
           )}
 
           {lp?.configured && (
-            <Card>
-              <CardHeader title={t("Live Primary 仓库对账", "Live Primary Peer Sync")} meta={`${syncedRepos}/${lp.repos.length} synced/equal · ${lp.version || "graft"}`} />
+            <Card className="min-w-0">
+              <CardHeader title={t("Live Primary 仓库对账", "Live Primary Peer Sync")} meta={`${syncedRepos}/${lp.repos.length} ${t("已对齐", "synced/equal")} · ${lp.version || "graft"}`} />
               {lp.error && <div className="p-3"><NoticeBanner tone="fail">{lp.error}</NoticeBanner></div>}
-              <div className="overflow-x-auto">
+              <div data-allow-x-scroll="true" className="overflow-x-auto">
                 <table className="w-full text-left text-micro">
                   <thead className="border-b border-border/60 text-muted-foreground">
-                    <tr><th className="px-3 py-2">Repo</th><th className="px-3 py-2">Mode</th><th className="px-3 py-2">Peer</th><th className="px-3 py-2">Relation</th><th className="px-3 py-2">Changes</th><th className="px-3 py-2">Fails</th><th className="px-3 py-2">Synced OID</th></tr>
+                    <tr>
+                      <th className="px-3 py-2">{t("仓库", "Repo")}</th>
+                      <th className="px-3 py-2">{t("模式", "Mode")}</th>
+                      <th className="px-3 py-2">{t("对端状态", "Peer")}</th>
+                      <th className="px-3 py-2">{t("关系", "Relation")}</th>
+                      <th className="px-3 py-2">{t("变更", "Changes")}</th>
+                      <th className="px-3 py-2">{t("失败", "Fails")}</th>
+                      <th className="px-3 py-2">{t("同步提交", "Synced OID")}</th>
+                    </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40 font-mono">
                     {lp.repos.map((r) => (
@@ -245,9 +276,9 @@ export function GraftMonitorView() {
             </Card>
           )}
 
-          <div className="grid gap-3 lg:grid-cols-2">
+          <div className="grid gap-3 lg:grid-cols-2 [&>*]:min-w-0">
             <Card>
-              <CardHeader title="Node Guardians" meta={`${sum.guardians_live}/${sum.guardians_total} live`} />
+              <CardHeader title={t("节点守护", "Node Guardians")} meta={t(`${sum.guardians_live}/${sum.guardians_total} 在线`, `${sum.guardians_live}/${sum.guardians_total} live`)} />
               <div className="divide-y divide-border/40">
                 {data.guardians.length === 0 ? (
                   <div className="p-4 text-micro text-muted-foreground">{t("无守护心跳记录", "No guardian heartbeats")}</div>
@@ -290,6 +321,7 @@ export function GraftMonitorView() {
           </div>
         </>
       )}
+      </div>
     </PageShell>
   );
 }

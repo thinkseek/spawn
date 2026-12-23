@@ -36,7 +36,15 @@ const CHOICE_TEXT: Record<HostPressureMuteChoice, readonly [string, string]> = {
   until_tomorrow_morning: ["静音到明早 9 点", "Mute until 9am"],
 };
 
-function OffenderRow({ offender, locale }: { offender: TopResourceOffender; locale: Locale }) {
+function OffenderRow({
+  offender,
+  locale,
+  canMutate,
+}: {
+  offender: TopResourceOffender;
+  locale: Locale;
+  canMutate: boolean;
+}) {
   const t = (zh: string, en: string) => tr(locale, zh, en);
   const [phase, setPhase] = useState<"idle" | "confirm" | "busy">("idle");
   const [result, setResult] = useState<string | null>(null);
@@ -56,7 +64,7 @@ function OffenderRow({ offender, locale }: { offender: TopResourceOffender; loca
       <span className="tnum text-muted-foreground">
         RSS {formatMemBytes(offender.rssBytes)} · pid {offender.pid}
       </span>
-      {phase === "confirm" ? (
+      {canMutate && (phase === "confirm" ? (
         <>
           <Button size="sm" variant="destructive" onClick={() => void stop()}>
             {t(`确认中断 ${offender.label}`, `Confirm interrupt ${offender.label}`)}
@@ -77,14 +85,19 @@ function OffenderRow({ offender, locale }: { offender: TopResourceOffender; loca
         >
           {t("止损中断", "Interrupt")}
         </Button>
-      )}
+      ))}
       {result && <span role="status" className="text-muted-foreground">{result}</span>}
     </li>
   );
 }
 
-export function HostPressureBanner(p: { nodes: readonly HardwareNode[]; now: number; locale: Locale }) {
-  const { nodes, now, locale } = p;
+export function HostPressureBanner(p: {
+  nodes: readonly HardwareNode[];
+  now: number;
+  locale: Locale;
+  canMutate?: boolean;
+}) {
+  const { nodes, now, locale, canMutate = true } = p;
   const t = (zh: string, en: string) => tr(locale, zh, en);
   const [mutes, setMutes] = useState(() => readMutes(browserStorage()));
   const [agents, setAgents] = useState<DiscoveredTerminal[]>(() => peekGlobalAgents()?.agents ?? []);
@@ -145,7 +158,7 @@ export function HostPressureBanner(p: { nodes: readonly HardwareNode[]; now: num
             {offenders.length > 0 && (
               <ul aria-label={t("最耗内存的 Agent", "Heaviest agents")} className="flex min-w-0 flex-col gap-1 pl-5">
                 {offenders.map((offender) => (
-                  <OffenderRow key={offender.address} offender={offender} locale={locale} />
+                  <OffenderRow key={offender.address} offender={offender} locale={locale} canMutate={canMutate} />
                 ))}
               </ul>
             )}

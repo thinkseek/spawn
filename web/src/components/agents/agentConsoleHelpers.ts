@@ -443,15 +443,15 @@ export function terminalControlBadge(
   };
 }
 
-export const DARK_TOOLBAR_HEIGHT = "h-7 pointer-coarse:h-8";
+export const DARK_TOOLBAR_HEIGHT = "h-7 pointer-coarse:h-10";
 export const DARK_SEGMENTED_SHELL =
-  "inline-flex h-7 items-center rounded-md border border-white/[0.12] bg-white/[0.04] p-0.5 font-mono text-[11px] pointer-coarse:h-8";
+  "inline-flex h-7 items-center rounded-md border border-white/[0.12] bg-white/[0.04] p-0.5 font-mono text-[11px] pointer-coarse:h-10";
 export const DARK_SEGMENTED_ITEM =
   "inline-flex h-full items-center rounded-[5px] px-2 leading-none whitespace-nowrap transition-colors";
 export const DARK_SEGMENTED_ACTIVE = "bg-white/[0.14] font-medium text-foreground";
 export const DARK_SEGMENTED_INACTIVE = "text-muted-foreground hover:text-foreground";
 export const DARK_TOOLBAR_BUTTON =
-  "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] leading-none whitespace-nowrap transition-colors pointer-coarse:h-8";
+  "inline-flex h-7 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] leading-none whitespace-nowrap transition-colors pointer-coarse:h-10";
 export const DARK_BTN = cx(
   DARK_TOOLBAR_BUTTON,
   "border-white/[0.14] bg-white/[0.05] text-foreground hover:bg-white/[0.1]",

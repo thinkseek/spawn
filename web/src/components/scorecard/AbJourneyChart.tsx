@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { categoryLabel, etaConversionOf, formatSpeedup, hasMeasuredSpeedup, verdictLabel, type AbExperiment } from "../../abExperiments";
 import { relativeTime } from "../../format";
-import { cx, useLocale } from "../ui";
+import { FOCUS_RING, cx, useLocale } from "../ui";
 
 const H = 172, L = 44, R = 16, T = 14, B = 24;
 
@@ -72,7 +72,7 @@ function GateOutcomeStrip(p: {
           <span className="inline-flex items-center gap-1"><span className="size-2 rounded-full bg-destructive" />{t("拒绝", "Rejected")}</span>
         </span>
       </div>
-      <div className="flex h-20 items-end gap-1.5" role="img" aria-label={t("按天门禁通过拒绝分布", "Daily gate accepted vs rejected bars")}>
+      <div className="flex h-20 items-end gap-1.5" role="group" aria-label={t("按天门禁通过拒绝分布", "Daily gate accepted vs rejected bars")}>
         {list.map((b, i) => {
           const total = b.accepted + b.rejected;
           const totalPct = Math.max(12, Math.round((total / maxTotal) * 100));
@@ -85,7 +85,7 @@ function GateOutcomeStrip(p: {
               onMouseLeave={() => setHovered(null)}
               onClick={() => p.onSelect(b.latest)}
               title={`${b.day}: ${t(`通过 ${b.accepted} · 拒绝 ${b.rejected}`, `${b.accepted} accepted · ${b.rejected} rejected`)}`}
-              className="group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1 focus:outline-none"
+              className={cx("group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1 rounded-sm", FOCUS_RING)}
             >
               <div className="flex w-full max-w-10 flex-col justify-end overflow-hidden rounded-t-sm bg-inset" style={{ height: `${totalPct}%` }}>
                 {b.rejected > 0 && <div className="w-full bg-destructive/80" style={{ height: `${100 - accPct}%` }} />}

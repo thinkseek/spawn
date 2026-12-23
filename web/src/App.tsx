@@ -1272,7 +1272,7 @@ function DashboardShellBody(p: {
                   onNavigateHash={navigateHash}
                 />
               ) : view === "grading" ? (
-                <GradingView initialMissionId={routeContext.missionId} />
+                <GradingView initialMissionId={routeContext.missionId} initialTaskId={routeContext.taskId} />
               ) : view === "features" ? (
                 <FeatureMapView
                   onOpenSession={selectSession}
@@ -1291,7 +1291,7 @@ function DashboardShellBody(p: {
               ) : view === "cost" ? (
                 <CostView initialMissionId={routeContext.missionId} onNavigateHash={navigateHash} />
               ) : view === "hardware" ? (
-                <HardwareView initialNode={route.detail} onSelectNode={showHardware} />
+                <HardwareView initialNode={route.detail} onSelectNode={showHardware} readOnly={isReadOnly} />
               ) : view === "show" ? (
                 <ShowView fleet={fleet} present={false} />
               ) : (

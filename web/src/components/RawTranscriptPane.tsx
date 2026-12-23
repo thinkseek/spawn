@@ -12,7 +12,16 @@ const ROLE_TONE: Record<TranscriptRole, Tone> = {
   system: "idle",
 };
 
+const ROLE_LABEL: Record<TranscriptRole, readonly [string, string]> = {
+  user: ["用户", "User"],
+  assistant: ["助手", "Assistant"],
+  thinking: ["思考", "Thinking"],
+  tool: ["工具", "Tool"],
+  system: ["系统", "System"],
+};
+
 function TurnCard({ item }: { item: TranscriptItem }) {
+  const { t } = useLocale();
   const collapsible = item.role === "thinking" || item.role === "tool" || item.text.length > 1800;
   const [open, setOpen] = useState(!collapsible);
   return (
@@ -23,11 +32,12 @@ function TurnCard({ item }: { item: TranscriptItem }) {
         {collapsible && (
           <button
             type="button"
+            aria-expanded={open}
             onClick={() => setOpen((v) => !v)}
-            className={cx("ml-auto inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}
+            className={cx("ml-auto inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-10", FOCUS_RING)}
           >
-            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            <span>{open ? "收起" : `展开 (${item.text.length} 字符)`}</span>
+            {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+            <span>{open ? t("收起", "Collapse") : t(`展开 (${item.text.length} 字符)`, `Expand (${item.text.length} chars)`)}</span>
           </button>
         )}
       </div>
@@ -71,26 +81,28 @@ export function RawTranscriptPane(p: { text: string; truncated: boolean }) {
           <button
             type="button"
             disabled={parsed.items.length === 0}
+            aria-pressed={effectiveMode === "turns"}
             onClick={() => setMode("turns")}
             className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium",
+              "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium pointer-coarse:min-h-10",
               effectiveMode === "turns" ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
               FOCUS_RING,
             )}
           >
-            <MessageSquareText size={12} />
+            <MessageSquareText size={12} aria-hidden="true" />
             <span>{t(`对话视图 (${parsed.items.length})`, `Conversation (${parsed.items.length})`)}</span>
           </button>
           <button
             type="button"
+            aria-pressed={effectiveMode === "raw"}
             onClick={() => setMode("raw")}
             className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium",
+              "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium pointer-coarse:min-h-10",
               effectiveMode === "raw" ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
               FOCUS_RING,
             )}
           >
-            <Code2 size={12} />
+            <Code2 size={12} aria-hidden="true" />
             <span>{t(`原始 JSONL (${parsed.totalLines} 行)`, `Raw JSONL (${parsed.totalLines} lines)`)}</span>
           </button>
         </div>
@@ -98,27 +110,29 @@ export function RawTranscriptPane(p: { text: string; truncated: boolean }) {
         {effectiveMode === "turns" && (
           <>
             <div className="relative min-w-[10rem] flex-1 max-w-xs">
-              <Search size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint-foreground" />
+              <Search size={12} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint-foreground" />
               <input
                 value={needle}
                 onChange={(e) => setNeedle(e.target.value)}
+                aria-label={t("会话内全文搜索", "Search within session")}
                 placeholder={t("会话内全文搜索…", "Search within session…")}
-                className={cx(FIELD_INPUT, "h-7 w-full pl-7 text-micro")}
+                className={cx(FIELD_INPUT, "h-7 w-full pl-7 text-micro pointer-coarse:h-10")}
               />
             </div>
-            <div className="flex items-center gap-1 text-micro">
+            <div className="flex flex-wrap items-center gap-1 text-micro" role="group" aria-label={t("按角色筛选", "Filter by role")}>
               {(["all", "user", "assistant", "thinking", "tool"] as const).map((r) => (
                 <button
                   key={r}
                   type="button"
+                  aria-pressed={roleFilter === r}
                   onClick={() => setRoleFilter(r)}
                   className={cx(
-                    "rounded-chip px-2 py-0.5",
+                    "inline-flex items-center rounded-chip px-2 py-0.5 pointer-coarse:min-h-10 pointer-coarse:px-2.5",
                     roleFilter === r ? "bg-surface-selected font-medium text-foreground" : "text-muted-foreground hover:bg-surface-hover",
                     FOCUS_RING,
                   )}
                 >
-                  {r === "all" ? t("全部", "All") : r}
+                  {r === "all" ? t("全部", "All") : t(ROLE_LABEL[r][0], ROLE_LABEL[r][1])}
                 </button>
               ))}
             </div>

@@ -696,7 +696,7 @@ test("swarm overview deduplicates node guardians, propagates screen_preview, and
   assert.equal(counts.working, 3);
   assert.equal(counts.idle, 1);
   assert.equal(filterSwarmItems(swarm, "all", "n252", "").length, 1);
-  assert.equal(swarm.find((s) => s.role === "supervisor")?.name, "总管");
+  assert.equal(swarm.find((s) => s.role === "supervisor")?.name, "主控");
 });
 
 test("deriveAgentPresence scrubs CLI updater/URL/changelog noise and productizes ops protocol lines", () => {
@@ -914,7 +914,7 @@ test("SwarmOverview renders productized headings, engine labels, and hides raw p
     "64 核",
     "打开终端 ↗",
     "唤醒上岗 ↗",
-    "总管",
+    "主控",
     "已完成本轮巡检，一切正常",
     "节点守护正常 · 随时可派活",
   ]) {

@@ -6,12 +6,13 @@ import { FOCUS_RING, cx, useLocale } from "../ui";
 
 const HEIGHT = 40;
 const PAD_Y = 5;
-const EDGE_PX = 6;
+const edgePx = () =>
+  typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches ? 18 : 6;
 
 type Grab =
-  | { mode: "move"; x: number; domain: Domain }
+  | { mode: "move"; x: number; y: number; domain: Domain }
   | { mode: "from" | "to"; domain: Domain }
-  | { mode: "select"; x: number; moved: boolean };
+  | { mode: "select"; x: number; y: number; moved: boolean };
 
 export interface OverviewLine {
   id: string;
@@ -65,23 +66,36 @@ export function Overview(p: {
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const x = event.clientX - ref.current!.getBoundingClientRect().left;
-    if (!whole && Math.abs(x - x0) <= EDGE_PX) grab.current = { mode: "from", domain };
-    else if (!whole && Math.abs(x - x1) <= EDGE_PX) grab.current = { mode: "to", domain };
-    else if (!whole && x > x0 && x < x1) grab.current = { mode: "move", x: event.clientX, domain };
-    else grab.current = { mode: "select", x: event.clientX, moved: false };
+    const edge = edgePx();
+    if (!whole && Math.abs(x - x0) <= edge) grab.current = { mode: "from", domain };
+    else if (!whole && Math.abs(x - x1) <= edge) grab.current = { mode: "to", domain };
+    else if (!whole && x > x0 && x < x1) grab.current = { mode: "move", x: event.clientX, y: event.clientY, domain };
+    else grab.current = { mode: "select", x: event.clientX, y: event.clientY, moved: false };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const active = grab.current;
     if (!active) return;
     if (active.mode === "move") {
+      if (Math.abs(event.clientY - active.y) > Math.abs(event.clientX - active.x) + 8) {
+        grab.current = null;
+        return;
+      }
       onDomain(panDomain(active.domain, (event.clientX - active.x) * msPerPx, extent));
     } else if (active.mode === "from") {
       onDomain(clampDomain({ from: Math.min(timeAt(event.clientX), active.domain.to - 1), to: active.domain.to }, extent));
     } else if (active.mode === "to") {
       onDomain(clampDomain({ from: active.domain.from, to: Math.max(timeAt(event.clientX), active.domain.from + 1) }, extent));
     } else if (active.mode === "select") {
-      if (!active.moved && Math.abs(event.clientX - active.x) < 3) return;
+      if (!active.moved) {
+        const dx = Math.abs(event.clientX - active.x);
+        const dy = Math.abs(event.clientY - active.y);
+        if (dy > dx && dy >= 3) {
+          grab.current = null;
+          return;
+        }
+        if (dx < 3) return;
+      }
       active.moved = true;
       const a = timeAt(active.x);
       const b = timeAt(event.clientX);

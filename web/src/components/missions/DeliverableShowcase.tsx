@@ -1,7 +1,7 @@
 import {
   Camera, CheckCircle2, Code2, FileCheck2, FileText, Gauge, Image as ImageIcon, Layers, ShieldCheck, Smartphone, X,
 } from "lucide-react";
-import { useEffect, useState, type ComponentType } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 
 import { readApi } from "../../api";
 import { relativeTime } from "../../format";
@@ -106,6 +106,21 @@ export function DeliverableShowcase({
 }) {
   const { locale, t } = useLocale();
   const [active, setActive] = useState<DeliverableMediaItem | null>(null);
+  const [showAllMedia, setShowAllMedia] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!active) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setActive(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.({ preventScroll: true });
+    };
+  }, [active]);
   if (media.length === 0 && deliverables.length === 0) return null;
   const mediaByTask = new Map<number, DeliverableMediaItem>();
   for (const m of media) if (m.task_id !== null && !mediaByTask.has(m.task_id)) mediaByTask.set(m.task_id, m);
@@ -117,9 +132,18 @@ export function DeliverableShowcase({
             <Camera size={12} aria-hidden="true" />
             <span>{t("视觉成果与截图", "Visual deliverables & screenshots")}</span>
             <span className="tnum rounded-chip bg-inset px-1.5 py-px text-faint-foreground">{media.length}</span>
+            {media.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setShowAllMedia((v) => !v)}
+                className={cx("ml-auto rounded-chip px-1.5 py-0.5 text-micro text-accent-ink hover:underline pointer-coarse:min-h-9", FOCUS_RING)}
+              >
+                {showAllMedia ? t("收起", "Less") : t(`展开全部 (${media.length})`, `Show all (${media.length})`)}
+              </button>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-            {media.slice(0, 8).map((item) => {
+            {(showAllMedia ? media : media.slice(0, 4)).map((item) => {
               const [zh, en] = KIND_LABELS[item.kind] ?? [item.kind, item.kind];
               return (
                 <button
@@ -130,9 +154,9 @@ export function DeliverableShowcase({
                 >
                   <div className="relative aspect-[16/10] w-full overflow-hidden bg-surface">
                     <img src={item.url} alt={item.title} loading="lazy" className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]" />
-                    <span className="absolute left-1.5 top-1.5 rounded-chip bg-canvas/85 px-1.5 py-0.5 text-[10px] font-medium text-foreground backdrop-blur-xs">{t(zh, en)}</span>
+                    <span className="absolute left-1.5 top-1.5 rounded-chip border border-surface-border/70 bg-surface/90 px-1.5 py-0.5 text-micro font-medium text-foreground shadow-hairline backdrop-blur-xs">{t(zh, en)}</span>
                     {item.task_id !== null && (
-                      <span className="tnum absolute bottom-1.5 right-1.5 rounded-chip bg-canvas/85 px-1.5 py-0.5 font-mono text-[10px] text-foreground backdrop-blur-xs">T{item.task_id}</span>
+                      <span className="tnum absolute bottom-1.5 right-1.5 rounded-chip border border-surface-border/70 bg-surface/90 px-1.5 py-0.5 font-mono text-micro text-foreground shadow-hairline backdrop-blur-xs">T{item.task_id}</span>
                     )}
                   </div>
                   <div className="flex min-w-0 flex-col gap-0.5 px-2 py-1.5">
@@ -193,7 +217,15 @@ export function DeliverableShowcase({
         </div>
       )}
       {active && (
-        <div role="dialog" aria-modal="true" onClick={() => setActive(null)} className="fixed inset-0 z-50 flex items-center justify-center bg-canvas/90 p-6 backdrop-blur-sm">
+        <div
+          ref={dialogRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label={active.title}
+          onClick={() => setActive(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm focus:outline-none"
+        >
           <div onClick={(e) => e.stopPropagation()} className="flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-card border border-surface-border bg-surface shadow-card">
             <div className="flex items-center justify-between gap-4 border-b border-surface-border px-3 py-2">
               <div className="min-w-0">
@@ -205,7 +237,7 @@ export function DeliverableShowcase({
                   {active.created_at_ms > 0 && <span>{relativeTime(active.created_at_ms, locale)}</span>}
                 </div>
               </div>
-              <button type="button" aria-label={t("关闭预览", "Close preview")} onClick={() => setActive(null)} className={cx("rounded-control p-1 text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}><X size={16} /></button>
+              <button type="button" aria-label={t("关闭预览", "Close preview")} onClick={() => setActive(null)} className={cx("grid size-8 shrink-0 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11", FOCUS_RING)}><X size={16} /></button>
             </div>
             <img src={active.url} alt={active.title} className="max-h-[75vh] max-w-[88vw] bg-inset object-contain" />
             {active.caption && <p className="border-t border-surface-border px-3 py-2 text-caption text-muted-foreground">{active.caption}</p>}

@@ -703,7 +703,7 @@ function FeatureDetailBody(p: {
               <li key={`${f.code}:${idx}`} className={INSET_BOX}>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ToneChip tone={f.severity === "error" ? "fail" : f.severity === "warn" ? "warn" : "info"}>
-                    {f.severity}
+                    {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
                   </ToneChip>
                   <span className="font-mono text-foreground">{f.code}</span>
                   {f.waived && <span className="text-faint-foreground">{t("（已豁免）", "(waived)")}</span>}
@@ -719,7 +719,9 @@ function FeatureDetailBody(p: {
             {truthSummary.purityFindings.map((f, idx) => (
               <li key={`${f.code}:purity:${idx}`} className="rounded-control border border-destructive/30 bg-fail-tint/40 px-2.5 py-1.5">
                 <div className="flex items-center gap-1.5">
-                  <ToneChip tone="fail">{f.severity}</ToneChip>
+                  <ToneChip tone="fail">
+                    {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
+                  </ToneChip>
                   <span className="font-mono text-foreground">{purityCodeLabel(f.code)}</span>
                 </div>
                 <p className="mt-1 text-muted-foreground">{f.detail}</p>

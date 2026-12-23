@@ -203,15 +203,16 @@ export function RawArchiveDecryptPane(p: {
             value={keyInput}
             onChange={(e) => setKeyInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && keyInput.trim()) void handleUnlock(); }}
+            aria-label={t("主密钥或 srw1sec_ 私钥", "Master key or srw1sec_ private key")}
             placeholder={t("粘贴主密钥或 srw1sec_…", "Paste master-key or srw1sec_…")}
-            className={cx(FIELD_INPUT, "h-9 w-full font-mono text-caption")}
+            className={cx(FIELD_INPUT, "h-9 w-full font-mono text-caption pointer-coarse:h-11")}
           />
           <label className="flex items-center gap-2 text-caption text-muted-foreground">
             <input type="checkbox" checked={rememberKey} onChange={(e) => setRememberKey(e.target.checked)} />
             <span>{t("仅记住在当前浏览器本地（随时可锁定清除）", "Remember locally in this browser only")}</span>
           </label>
           {keyError && <NoticeBanner tone="fail">{keyError}</NoticeBanner>}
-          <button type="button" disabled={!keyInput.trim()} onClick={() => void handleUnlock()} className={cx(BTN_PRIMARY, "h-9 w-full justify-center", FOCUS_RING)}>
+          <button type="button" disabled={!keyInput.trim()} onClick={() => void handleUnlock()} className={cx(BTN_PRIMARY, "h-9 w-full justify-center pointer-coarse:h-11", FOCUS_RING)}>
             {t("本地验证并解锁", "Verify & Unlock Locally")}
           </button>
         </div>
@@ -228,14 +229,14 @@ export function RawArchiveDecryptPane(p: {
           <div className="text-micro text-muted-foreground tnum">{nodeName} · {session.source_kind} · {session.engine} · {formatBytes(session.plain_bytes)}</div>
         </div>
         {(plainBytes || allSegments.length > 0) && (
-          <button type="button" disabled={downloadingFull} onClick={handleDownload} className={cx(BTN_SUBTLE, "h-8 gap-1.5", FOCUS_RING)}>
-            <Download size={13} />
+          <button type="button" disabled={downloadingFull} onClick={handleDownload} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}>
+            <Download size={13} aria-hidden="true" />
             <span>{downloadingFull ? t("打包下载中…", "Downloading…") : t("下载原文", "Download")}</span>
           </button>
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {statusNote && <p className="mb-2 text-caption text-muted-foreground">{statusNote}</p>}
+        {statusNote && <p role="status" className="mb-2 text-caption text-muted-foreground">{statusNote}</p>}
         {decryptError && <NoticeBanner tone="fail">{decryptError}</NoticeBanner>}
         {plainBytes && (
           <>

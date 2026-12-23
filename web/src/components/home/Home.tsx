@@ -298,27 +298,17 @@ export function SystemStatusHero(p: {
             {t(toneMeta.zh, toneMeta.en)}
           </span>
         </div>
-        {!hasDiagIssue && (
-          <span
-            data-testid="system-diagnostics"
-            className="tnum hidden items-center gap-1 text-micro text-faint-foreground sm:inline-flex"
-          >
-            <CheckCircle2 size={11} className="shrink-0 text-success" aria-hidden="true" />
-            {t(`实时通道在线 · ${linkHealth.lastRttMs ?? "—"}ms`, `SSE live · ${linkHealth.lastRttMs ?? "—"}ms`)}
-          </span>
-        )}
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {hostSummary && (
             <a
               href="#/hardware"
               title={t("查看硬件与资源", "Open Hardware")}
-              className={cx("tnum rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground", FOCUS_RING)}
+              className={cx("tnum inline-flex items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-10 pointer-coarse:px-2.5", FOCUS_RING)}
             >
-              {hostSummary}
+              <span>{hostSummary}</span>
+              <ArrowRight size={10} className="shrink-0 opacity-60" aria-hidden="true" />
             </a>
           )}
-          <a href="#/hardware" className={cx("text-micro", diagLinkCls)}>{t("硬件", "Hardware")}</a>
-          <button type="button" onClick={onShowAgents} className={cx("text-micro", diagLinkCls)}>{t("终端", "Agents")}</button>
         </div>
       </div>
 
@@ -330,7 +320,7 @@ export function SystemStatusHero(p: {
               : [reason],
           ).map((reason, index) => {
             const words = reasonWords(reason, locale);
-            const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn);
+            const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn, "pointer-coarse:min-h-9 pointer-coarse:px-2.5");
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
                 {words.href ? (
@@ -551,16 +541,25 @@ export function QuickRequestBar(p: {
     }
   };
 
+  const multiline = prompt.includes("\n") || prompt.length > 72;
+
   return (
     <section
       aria-label={t("快速下需求", "Quick requirement dispatch")}
       data-testid="home-quick-request"
       className="rounded-card border border-surface-border bg-surface shadow-card transition-[border-color,box-shadow] focus-within:border-ring/60 focus-within:shadow-raised"
     >
-      <form onSubmit={(e) => void submit(e)} className="flex flex-col">
-        <div className="px-3.5 pt-3 pb-2">
+      <form
+        onSubmit={(e) => void submit(e)}
+        className={cx(
+          "flex gap-2 p-2.5 sm:px-3 sm:py-2",
+          multiline ? "flex-col" : "flex-col md:flex-row md:items-center",
+        )}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
+          <MessageSquarePlus size={14} className="shrink-0 text-accent-ink" aria-hidden="true" />
           <textarea
-            rows={2}
+            rows={multiline ? 3 : 1}
             value={prompt}
             onChange={(e) => {
               setPrompt(e.target.value);
@@ -574,17 +573,20 @@ export function QuickRequestBar(p: {
               }
             }}
             placeholder={t(
-              "给主控下需求：描述要交付的结果、约束或验收条件…（Enter 派发，Shift+Enter 换行）",
-              "Dispatch a requirement: describe the outcome, constraints, or acceptance criteria… (Enter to send)",
+              "给主控下需求：描述目标或验收条件…",
+              "Dispatch a goal or acceptance criteria…",
             )}
-            className="block w-full resize-none bg-transparent text-label leading-relaxed text-foreground placeholder:text-faint-foreground focus:outline-none"
+            className="block min-h-7 w-full resize-none bg-transparent py-1 text-label leading-snug text-foreground placeholder:truncate placeholder:text-faint-foreground focus:outline-none"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-2 border-t border-surface-border/70 bg-inset/50 px-3 py-2">
-          <span className="inline-flex shrink-0 items-center gap-1 text-micro font-medium text-muted-foreground">
-            <MessageSquarePlus size={13} className="shrink-0 text-accent-ink" aria-hidden="true" />
-            <span className="hidden sm:inline">{t("归属项目", "Project")}</span>
-          </span>
+        <div
+          className={cx(
+            "flex shrink-0 items-center gap-1.5",
+            multiline
+              ? "border-t border-surface-border/70 pt-2"
+              : "border-t border-surface-border/60 pt-2 md:border-t-0 md:pt-0",
+          )}
+        >
           {selectable.length > 0 && (
             <select
               aria-label={t("所属项目", "Project")}
@@ -594,7 +596,7 @@ export function QuickRequestBar(p: {
                 setSent(null);
               }}
               className={cx(
-                "h-7 min-w-0 max-w-44 truncate rounded-chip border border-surface-border bg-surface px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-9",
+                "h-8 min-w-0 max-w-40 truncate rounded-control border border-surface-border bg-inset px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-10",
                 FOCUS_RING,
               )}
             >
@@ -611,19 +613,20 @@ export function QuickRequestBar(p: {
               type="button"
               onClick={() => onOpenDetailed(effectiveId)}
               title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
+              aria-label={t("策略与详单", "Options")}
               className={cx(
-                "inline-flex h-7 items-center gap-1 rounded-chip px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-9",
+                "inline-flex h-8 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10",
                 FOCUS_RING,
               )}
             >
-              <SlidersHorizontal size={12} aria-hidden="true" />
-              <span>{t("策略与详单", "Options")}</span>
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span className="hidden sm:inline">{t("详单", "Options")}</span>
             </button>
           )}
           <button
             type="submit"
             disabled={busy || prompt.trim() === ""}
-            className={cx(BTN_PRIMARY, "ml-auto h-7 px-3 pointer-coarse:h-9", FOCUS_RING)}
+            className={cx(BTN_PRIMARY, "ml-auto h-8 shrink-0 px-3 pointer-coarse:h-10 md:ml-0", FOCUS_RING)}
           >
             <SendHorizontal size={12} aria-hidden="true" />
             {busy ? t("派发中…", "Sending…") : t("派发", "Dispatch")}
@@ -665,9 +668,9 @@ export function ClusterNodesStrip(p: {
 }) {
   const { cluster, onShowHardware } = p;
   const { locale, t } = useLocale();
-  if (cluster.nodes.length === 0) return null;
   const [cachedHardware, setCachedHardware] = useState<HardwareResponse | null>(null);
   useEffect(() => {
+    if (cluster.nodes.length === 0) return;
     let active = true;
     void import("../../hardware").then(({ peekHardware }) => {
       if (active) setCachedHardware(peekHardware());
@@ -675,7 +678,8 @@ export function ClusterNodesStrip(p: {
     return () => {
       active = false;
     };
-  }, []);
+  }, [cluster.nodes.length]);
+  if (cluster.nodes.length === 0) return null;
   const hwByName = new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e]));
   const liveCount = cluster.nodes.filter((n) => n.state === "live").length;
   const allWell = cluster.nodes.every(
@@ -734,6 +738,7 @@ export function ClusterNodesStrip(p: {
                       ? t("间歇节点", "Intermittent")
                       : t("节点", "Worker")}
                 </span>
+                <ArrowRight size={11} className="shrink-0 text-faint-foreground/70" aria-hidden="true" />
               </div>
               <div className="tnum flex items-center justify-between gap-2 text-micro">
                 <span className={cx("font-medium", tone.text)}>{t(tone.zh, tone.en)}</span>
@@ -742,7 +747,7 @@ export function ClusterNodesStrip(p: {
                   <HeartbeatAge ms={node.last_seen_ms} locale={locale} />
                 </span>
               </div>
-              {hw ? (
+              {hw && (
                 <div className="tnum space-y-1 border-t border-surface-border/60 pt-1.5 text-micro">
                   <MetricBar
                     label="CPU"
@@ -757,10 +762,6 @@ export function ClusterNodesStrip(p: {
                     fill="bg-hw-mem"
                   />
                 </div>
-              ) : (
-                <p className="border-t border-surface-border/60 pt-1.5 text-micro text-faint-foreground">
-                  {t("点击查看 CPU 与内存曲线 →", "Open hardware metrics →")}
-                </p>
               )}
             </button>
           );
@@ -1052,7 +1053,7 @@ export function MissionCompletionCard(p: {
                               type="button"
                               onClick={openProject}
                               className={cx(
-                                "-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-control px-2 py-1 text-left text-caption transition-colors hover:bg-surface-hover",
+                                "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-10",
                                 FOCUS_RING_INSET,
                               )}
                             >
@@ -1088,7 +1089,7 @@ export function MissionCompletionCard(p: {
                             type="button"
                             onClick={openTask}
                             className={cx(
-                              "-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-control px-2 py-1 text-left text-caption transition-colors hover:bg-surface-hover",
+                              "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-10",
                               FOCUS_RING_INSET,
                             )}
                           >
@@ -1160,15 +1161,22 @@ const remoteNodeLine = (agent: AgentsSummary["items"][number]): string | null =>
     ? [agent.remote.node, [agent.remote.engine, agent.remote.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") || null
     : null;
 
-export function AgentsNowCard(p: { model: AgentsSummary; onOpenAgent: (session: string) => void }) {
-  const { model, onOpenAgent } = p;
+export function AgentsNowCard(p: {
+  model: AgentsSummary;
+  excludeSessionId?: string | null;
+  onOpenAgent: (session: string) => void;
+}) {
+  const { model, excludeSessionId = null, onOpenAgent } = p;
   const { locale, t } = useLocale();
-  if (model.total === 0) return null;
-  const rows = model.items.filter(
+  const visibleItems = excludeSessionId
+    ? model.items.filter((a) => a.session_id !== excludeSessionId)
+    : model.items;
+  if (visibleItems.length === 0) return null;
+  const rows = visibleItems.filter(
     (a) => a.bucket === "running" || a.bucket === "queued" || a.bucket === "waiting_human",
   );
-  const idle = model.items.filter((a) => a.bucket === "idle");
-  const unreachable = model.items.filter((a) => a.bucket === "unreachable");
+  const idle = visibleItems.filter((a) => a.bucket === "idle");
+  const unreachable = visibleItems.filter((a) => a.bucket === "unreachable");
   const foldedLine = (agents: typeof idle, label: string, tone: string, title?: string) =>
     agents.length > 0 && (
       <p
@@ -1210,8 +1218,8 @@ export function AgentsNowCard(p: { model: AgentsSummary; onOpenAgent: (session: 
                   type="button"
                   onClick={() => onOpenAgent(agent.session_id)}
                   className={cx(
-                    "-mx-2 grid w-[calc(100%+1rem)] grid-cols-1 items-baseline gap-x-3 rounded-control",
-                    "px-2 py-2 text-left hover:bg-surface-hover",
+                    "grid w-full grid-cols-1 items-baseline gap-x-3 rounded-control",
+                    "px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11",
                     "sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,16rem)]",
                     FOCUS_RING_INSET,
                   )}

@@ -145,6 +145,7 @@ function metricOf(text: string) {
 }
 
 function GateLog({ log }: { log: string }) {
+  const { t } = useLocale();
   return (
     <div className="py-2 font-mono text-[12px] leading-5">
       {log.replace(/\n+$/, "").split("\n").map((line, index) => {
@@ -163,7 +164,7 @@ function GateLog({ log }: { log: string }) {
               )}
             >
               <span className="font-sans text-label font-semibold">
-                Verdict: {verdict.accepted ? "accepted" : "rejected"}
+                {verdict.accepted ? t("结论：通过", "Verdict: accepted") : t("结论：拒绝", "Verdict: rejected")}
               </span>
               {verdict.reason && <span className="min-w-0 break-words text-foreground/80">{verdict.reason}</span>}
             </div>

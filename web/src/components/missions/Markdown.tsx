@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { cx } from "../ui";
+import { CloseBtn, FOCUS_RING, cx, useLocale } from "../ui";
 
 // A markdown renderer for task briefs and reports: headings, GFM tables,
 // safe images (with click-to-zoom lightbox), lists, fenced code, blockquotes,
@@ -227,7 +227,22 @@ export function Markdown({
   source: string | null | undefined;
   className?: string;
 }) {
+  const { t } = useLocale();
   const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!zoom) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoom(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.({ preventScroll: true });
+    };
+  }, [zoom]);
   if (!source) return null;
   const blocks = parse(source);
   return (
@@ -290,7 +305,7 @@ export function Markdown({
                 <button
                   type="button"
                   onClick={() => setZoom({ src: block.src, alt: block.alt })}
-                  className="block w-full cursor-zoom-in text-left"
+                  className={cx("block w-full cursor-zoom-in rounded-card text-left", FOCUS_RING)}
                 >
                   <img
                     src={block.src}
@@ -344,16 +359,26 @@ export function Markdown({
       })}
       {zoom && (
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
+          aria-label={zoom.alt || t("图片预览", "Image preview")}
           onClick={() => setZoom(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-canvas/90 p-6 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm focus:outline-none"
         >
-          <img
-            src={zoom.src}
-            alt={zoom.alt || "deliverable"}
-            className="max-h-[88vh] max-w-[92vw] rounded-card border border-surface-border bg-surface object-contain shadow-card"
-          />
+          <div onClick={(e) => e.stopPropagation()} className="relative max-h-[90vh] max-w-[92vw]">
+            <CloseBtn
+              onClick={() => setZoom(null)}
+              label={t("关闭预览", "Close preview")}
+              className="absolute right-2 top-2 z-10 bg-surface/90 shadow-hairline"
+            />
+            <img
+              src={zoom.src}
+              alt={zoom.alt || "deliverable"}
+              className="max-h-[88vh] max-w-[92vw] rounded-card border border-surface-border bg-surface object-contain shadow-card"
+            />
+          </div>
         </div>
       )}
     </div>

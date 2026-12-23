@@ -332,22 +332,16 @@ function TurnCardSlot(p: {
               {turn.executionId}
             </span>
           )}
-          <span
-            className={cx(
-              "rounded-chip px-1.5 py-px text-micro font-medium",
-              turn.status === "failed"
-                ? TONE_CHIP.fail
-                : turn.status === "running"
-                  ? "bg-muted text-info"
-                  : TONE_CHIP.ok,
-            )}
-          >
-            {turn.status === "failed"
-              ? t("异常结束", "Failed")
-              : turn.status === "running"
-                ? t("执行中", "Running")
-                : t("完成", "Done")}
-          </span>
+          {(turn.status === "failed" || turn.status === "running") && (
+            <span
+              className={cx(
+                "rounded-chip px-1.5 py-px text-micro font-medium",
+                turn.status === "failed" ? TONE_CHIP.fail : "bg-muted text-info",
+              )}
+            >
+              {turn.status === "failed" ? t("异常结束", "Failed") : t("执行中", "Running")}
+            </span>
+          )}
           {turn.coarseOnly && (
             <span
               className="inline-flex items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
@@ -603,9 +597,11 @@ export function SessionStreamView(p: {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const [noiseOpen, setNoiseOpen] = useState(false);
+
   const chipBtn = (active: boolean) =>
     cx(
-      "rounded-chip px-2 py-0.5 text-micro font-medium transition-colors",
+      "inline-flex items-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5",
       FOCUS_RING_INSET,
       active
         ? "bg-surface-selected text-foreground shadow-hairline"
@@ -643,7 +639,19 @@ export function SessionStreamView(p: {
             </button>
           ))}
         </div>
-        <div role="group" aria-label={t("工具降噪", "Tool noise")} className="flex items-center gap-1">
+        <button
+          type="button"
+          aria-expanded={noiseOpen}
+          onClick={() => setNoiseOpen((v) => !v)}
+          className={cx(chipBtn(noiseOpen || noiseKind !== "show_all"), "sm:hidden")}
+        >
+          {t("降噪", "Noise")}
+        </button>
+        <div
+          role="group"
+          aria-label={t("工具降噪", "Tool noise")}
+          className={cx(noiseOpen ? "flex flex-wrap" : "hidden sm:flex", "items-center gap-1")}
+        >
           {TOOL_NOISE_MODES.map((id) => (
             <button
               key={id}
@@ -660,7 +668,7 @@ export function SessionStreamView(p: {
             </button>
           ))}
         </div>
-        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground">
+        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground pointer-coarse:h-10 pointer-coarse:px-2.5">
           <Search size={12} aria-hidden="true" />
           <input
             type="search"
@@ -668,7 +676,7 @@ export function SessionStreamView(p: {
             onChange={(e) => setQuery(e.target.value)}
             aria-label={t("查找步骤（展开被隐藏的匹配项）", "Find steps (shows hidden matches)")}
             placeholder={t("查找", "Find")}
-            className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground"
+            className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground sm:w-28"
           />
         </label>
         <button
@@ -681,7 +689,7 @@ export function SessionStreamView(p: {
           aria-pressed={sideChat.kind !== "discarded"}
           title={t("选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
           className={cx(
-            "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover",
+            "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-10 pointer-coarse:px-2.5",
             FOCUS_RING_INSET,
           )}
         >

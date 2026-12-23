@@ -220,7 +220,13 @@ export function FleetView(p: FleetViewProps) {
                   />
                 </div>
                 <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
-                  <AgentsNowCard model={data.agents} onOpenAgent={openAgent} />
+                  <AgentsNowCard
+                    model={data.agents}
+                    excludeSessionId={
+                      data.supervisor.state.kind !== "not_started" ? data.supervisor.state.session_id : null
+                    }
+                    onOpenAgent={openAgent}
+                  />
                   <SupervisorCard
                     supervisor={data.supervisor}
                     onOpenAgent={openAgent}

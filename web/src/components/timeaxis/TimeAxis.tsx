@@ -238,7 +238,7 @@ export function AxisRow(p: {
             className="tnum absolute top-1/2 whitespace-nowrap text-micro text-muted-foreground"
             style={{
               left: tick.x,
-              transform: `translate(${index === 0 && tick.x < 30 ? "0" : "-50%"}, -50%)`,
+              transform: `translate(${index === 0 && tick.x < 30 ? "0" : tick.x > p.plotW - 28 ? "-100%" : "-50%"}, -50%)`,
             }}
           >
             {tick.label}
@@ -415,7 +415,7 @@ export function SideDetailAside(p: {
       transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}
       className={cx(
         "absolute inset-y-0 right-0 z-10 flex w-full flex-col border-l border-surface-border",
-        "bg-surface shadow-[var(--floating-shadow)] lg:static lg:shadow-none",
+        "bg-surface shadow-[var(--floating-shadow)] xl:static xl:shadow-none",
         p.width,
       )}
     >

@@ -58,7 +58,7 @@ export function LiveBadge(p: { live: boolean; known?: boolean; pulse?: boolean; 
         DARK_TOOLBAR_HEIGHT,
         live
           ? "bg-ok-tint text-success ring-success/25"
-          : "bg-white/[0.04] text-muted-foreground ring-white/[0.12]",
+          : "bg-white/[0.08] text-foreground/80 ring-white/[0.18]",
       )}
     >
       <span

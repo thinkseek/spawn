@@ -1,4 +1,5 @@
 // Read model for `/api/missions` and `/api/tasks/<n>` (pure at module load).
+import { readApi } from "./api.ts";
 import { labels, type Labels } from "./label.ts";
 import {
   gradeTone,
@@ -284,12 +285,10 @@ export function normalizeMissions(value: unknown): Missions {
 }
 
 export async function fetchMissions(signal: AbortSignal): Promise<Missions> {
-  const { readApi } = await import("./api.ts");
   return readApi("/api/missions", signal, normalizeMissions);
 }
 
 export async function fetchMissionsSummary(signal: AbortSignal): Promise<Missions> {
-  const { readApi } = await import("./api.ts");
   return readApi("/api/missions?summary=1", signal, normalizeMissions);
 }
 
@@ -303,7 +302,6 @@ export const normalizeTaskTexts = wObj({
 export type TaskTexts = ReturnType<typeof normalizeTaskTexts>;
 
 export async function fetchTaskTexts(task: number, signal: AbortSignal): Promise<TaskTexts> {
-  const { readApi } = await import("./api.ts");
   return readApi(`/api/tasks/${task}`, signal, normalizeTaskTexts);
 }
 

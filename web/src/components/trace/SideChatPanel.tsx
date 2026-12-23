@@ -33,9 +33,20 @@ export function SideChatPanel(p: {
   const aborts = useRef<AbortController | null>(null);
   useEffect(() => () => aborts.current?.abort(), []);
   useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (excerpt) setQuestion(seededQuestion(excerpt));
     area.current?.focus({ preventScroll: true });
+    return () => {
+      prev?.focus?.({ preventScroll: true });
+    };
   }, [excerpt]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   const turns = state.kind === "active_read_only" ? state.turns : [];
 
   const ask = async () => {
@@ -73,6 +84,7 @@ export function SideChatPanel(p: {
 
   return (
     <aside
+      role="dialog"
       aria-label={tr(locale, "侧聊（只读）", "Side chat (read-only)")}
       data-testid="side-chat"
       data-side-chat=""
@@ -109,7 +121,7 @@ export function SideChatPanel(p: {
               type="button"
               onClick={() => quote(at, turn.answer)}
               className={cx(
-                "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-info hover:bg-surface-hover",
+                "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-10",
                 FOCUS_RING_INSET,
               )}
             >
@@ -152,7 +164,7 @@ export function SideChatPanel(p: {
             disabled={pending || question.trim() === ""}
             aria-label={tr(locale, "发送侧聊问题", "Ask")}
             className={cx(
-              "inline-flex h-8 items-center rounded bg-surface-selected px-2 text-foreground disabled:opacity-50",
+              "inline-flex h-8 items-center rounded bg-surface-selected px-2 text-foreground disabled:opacity-50 pointer-coarse:h-10 pointer-coarse:px-3",
               FOCUS_RING_INSET,
             )}
           >

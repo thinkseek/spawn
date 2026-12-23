@@ -22,7 +22,7 @@ const SRCS: ReadonlyArray<{ id: AbSourceKind | "all"; zh: string; en: string }> 
 const VERDICTS: ReadonlyArray<{ id: AbFilter["verdict"]; zh: string; en: string }> = [
   { id: "all", zh: "全部结论", en: "All" }, { id: "accepted", zh: "通过", en: "Accepted" }, { id: "rejected", zh: "拒绝", en: "Rejected" },
 ];
-const pill = (on: boolean) => cx("rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-8", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
+const pill = (on: boolean) => cx("rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
 const vTone = (e: AbExperiment): "ok" | "fail" | "idle" =>
   e.gate_verdict !== "accepted" || e.bench_verdict === "regressed" ? "fail" : e.bench_verdict === "improved" || (e.speedup !== null && e.speedup > 1.05) ? "ok" : "idle";
 
@@ -82,34 +82,34 @@ export function AbAutomationWorkbench(p: {
             </>
           ) : (
             <>
-              <KpiTile label={t("门禁通过率", "Gate Pass Rate")} value={passRate === null ? "—" : `${passRate}%`} sub={t(`通过 ${stats.accepted} · 拒绝 ${stats.rejected}`, `${stats.accepted} accepted · ${stats.rejected} rejected`)} accent={passRate !== null && passRate >= 70 ? "text-success" : undefined} />
+              <KpiTile label={t("门禁通过率", "Gate Pass Rate")} value={passRate === null ? "—" : `${passRate}%`} sub={t(`近窗共 ${p.experiments.length} 次门禁`, `${p.experiments.length} gated runs in window`)} accent={passRate !== null && passRate >= 70 ? "text-success" : undefined} />
               <KpiTile label={t("配对性能基准", "Paired Benchmarks")} value={String(p.gains.samples)} sub={t("出现配对样本后自动展示 E2E 加速曲线", "Amdahl curve activates once paired runs land")} />
             </>
           )}
-          <KpiTile label={t("通过 / 拒绝", "Accepted / Rejected")} value={`${stats.accepted} / ${stats.rejected}`} sub={t(`共 ${p.experiments.length} 次门禁记录`, `${p.experiments.length} gated runs`)} />
+          <KpiTile label={t("通过 / 拒绝", "Accepted / Rejected")} value={`${stats.accepted} / ${stats.rejected}`} sub={t(`通过 ${stats.accepted} · 拒绝 ${stats.rejected}`, `${stats.accepted} accepted · ${stats.rejected} rejected`)} />
           <KpiTile label={t("优化维度分布", "Optimization Mix")} value={`${stats.byCat.feature} / ${stats.byCat.performance} / ${stats.byCat.policy}`} sub={t("功能 · 性能 · 策略", "feature · perf · policy")} />
         </div>
         <AbJourneyChart experiments={filtered} selectedSeq={selected?.seq ?? null} onSelect={(e) => setSelectedSeq(e.seq)} />
         <div className="flex min-w-0 flex-wrap items-center gap-2 border-y border-surface-border py-2">
-          <div className="flex flex-wrap items-center gap-1">{CATS.map((o) => <button key={o.id} type="button" onClick={() => setCategory(o.id)} className={pill(category === o.id)}>{t(o.zh, o.en)}</button>)}</div>
-          <span className="h-3.5 w-px bg-surface-border" aria-hidden="true" />
-          <div className="flex flex-wrap items-center gap-1">{SRCS.map((o) => <button key={o.id} type="button" onClick={() => setSource(o.id)} className={pill(source === o.id)}>{t(o.zh, o.en)}</button>)}</div>
-          <span className="h-3.5 w-px bg-surface-border" aria-hidden="true" />
-          <div className="flex flex-wrap items-center gap-1">{VERDICTS.map((o) => <button key={o.id} type="button" onClick={() => setVerdict(o.id)} className={pill(verdict === o.id)}>{t(o.zh, o.en)}</button>)}</div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("优化维度筛选", "Filter by category")}>{CATS.map((o) => <button key={o.id} type="button" aria-pressed={category === o.id} onClick={() => setCategory(o.id)} className={pill(category === o.id)}>{t(o.zh, o.en)}</button>)}</div>
+          <span className="hidden h-3.5 w-px bg-surface-border sm:block" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("来源筛选", "Filter by source")}>{SRCS.map((o) => <button key={o.id} type="button" aria-pressed={source === o.id} onClick={() => setSource(o.id)} className={pill(source === o.id)}>{t(o.zh, o.en)}</button>)}</div>
+          <span className="hidden h-3.5 w-px bg-surface-border sm:block" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("结论筛选", "Filter by verdict")}>{VERDICTS.map((o) => <button key={o.id} type="button" aria-pressed={verdict === o.id} onClick={() => setVerdict(o.id)} className={pill(verdict === o.id)}>{t(o.zh, o.en)}</button>)}</div>
           {activeFeature && (
-            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 font-mono text-micro text-info", FOCUS_RING)}>
+            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 font-mono text-micro text-info pointer-coarse:min-h-10", FOCUS_RING)}>
               <Network size={11} />{activeFeature}<X size={11} />
             </button>
           )}
           <label className="relative ml-auto min-w-[160px] flex-1 sm:max-w-[230px]">
-            <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-faint-foreground" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground", FOCUS_RING)} />
+            <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-faint-foreground" aria-hidden="true" />
+            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("筛选阶段、提交或能力", "Filter stage, commit, or feature")} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-10", FOCUS_RING)} />
           </label>
         </div>
         {filtered.length === 0 ? (
           <EmptyState icon={<FlaskConical size={18} />} title={t("当前筛选下暂无 A/B 实验", "No A/B experiments match")} hint={t("当 Spawn 或 PA 等项目的门禁产出配对基准、指标或交付记录时，来时的每一步都会自动呈现在此。", "Paired A/B benchmarks, metric gates, and landed runs appear here automatically.")} />
         ) : (
-          <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_300px]">
+          <div className="grid min-w-0 grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_300px]">
             <div data-allow-x-scroll="true" className="min-w-0 max-h-[380px] overflow-x-auto overflow-y-auto rounded-control border border-surface-border">
               <table className="w-full border-collapse text-left text-caption">
                 <thead className="sticky top-0 bg-surface">
@@ -135,7 +135,18 @@ export function AbAutomationWorkbench(p: {
                       <tr key={`${exp.seq}-${idx}`} onClick={() => setSelectedSeq(exp.seq)} className={cx("cursor-pointer transition-colors hover:bg-surface-hover", selected?.seq === exp.seq && "bg-surface-selected/70")}>
                         <td className={cx(TD_CLS, "tnum whitespace-nowrap font-mono text-faint-foreground")}><div>#{filtered.length - idx}</div><div className="text-micro">{relativeTime(exp.at_ms, locale)}</div></td>
                         <td className={cx(TD_CLS, "max-w-[220px]")}>
-                          <div className="truncate font-medium text-foreground" title={exp.title || exp.stage_id || ""}>{exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`)}</div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedSeq(exp.seq);
+                            }}
+                            aria-pressed={selected?.seq === exp.seq}
+                            className={cx("block w-full truncate rounded-sm text-left font-medium text-foreground", FOCUS_RING)}
+                            title={exp.title || exp.stage_id || ""}
+                          >
+                            {exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`)}
+                          </button>
                           <div className="truncate text-micro text-muted-foreground">{sourceLabel(exp.source_kind, locale)}{exp.candidate ? ` · ${exp.candidate}` : ""}{exp.stage_id && exp.title ? ` · ${exp.title}` : ""}</div>
                         </td>
                         <td className={TD_CLS}><ToneChip tone={exp.category === "policy" ? "warn" : exp.category === "performance" ? "info" : "idle"}>{categoryLabel(exp.category, locale)}</ToneChip></td>
