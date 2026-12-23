@@ -2004,7 +2004,10 @@ mod tests {
             *inflight.entry(d.preset_id.clone()).or_insert(0) += 1;
             picked.push(d.preset_id);
         }
-        assert_eq!(picked, ["seed", "seed", "seed", "volc", "volc", "volc", "fw"]);
+        assert_eq!(
+            picked,
+            ["seed", "seed", "seed", "volc", "volc", "volc", "fw"]
+        );
         // Explicit preset lock still honors the named preset past soft cap.
         let locked = route_preset_balanced_at(
             TaskDifficulty::L2,
