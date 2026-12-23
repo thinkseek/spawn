@@ -563,6 +563,25 @@ fn host_fact(file: &str, log: String) -> Option<GateFailure> {
                     .collect()
             })
             .unwrap_or_default();
+        if ok && scenario == "dependencies" {
+            // A stale gate CARGO_HOME fails offline locked metadata with a
+            // missing-crate download signature. The deployed shell gate turns
+            // that into a bare dependencies cannot_judge, which the control
+            // plane counts as a gate abort and halts the mission after three
+            // strikes. Reclassify it here, from the captured log, as a base
+            // host fault naming the exact crate so it routes to host-fault
+            // bookkeeping and the operator refresh step instead.
+            if let Some(gap) = cargo_offline_registry_gap(&log) {
+                return Some(GateFailure::HostFault {
+                    scenario: scenario.to_string(),
+                    tree: None,
+                    on: "base".to_string(),
+                    runs: text("runs").unwrap_or_else(|| "1".to_string()),
+                    reason: cargo_registry_gap_reason(&gap),
+                    log,
+                });
+            }
+        }
         return ok.then(|| GateFailure::CannotJudge {
             scenario: scenario.to_string(),
             log,
@@ -570,6 +589,77 @@ fn host_fact(file: &str, log: String) -> Option<GateFailure> {
         });
     }
     None
+}
+
+/// The crate/version pair extracted from a cargo offline download failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoRegistryGap {
+    name: String,
+    version: String,
+}
+
+/// Detect the cargo offline registry-drift signature in gate output and return
+/// the first missing `name version` pair.
+///
+/// Reproduced with cargo 1.95 against a CARGO_HOME missing only the cached
+/// `anstream` crate:
+/// ```text
+/// error: failed to download `anstream v1.0.0`
+/// Caused by:
+///   attempting to make an HTTP request, but --offline was specified
+/// ```
+/// Gate output prefixes every captured line with `| metadata: ` (and the
+/// control plane prefixes stderr with `! `), so matching is line-oriented and
+/// prefix-tolerant. The offline marker is required so an ordinary network or
+/// parse failure keeps its original verdict.
+fn cargo_offline_registry_gap(log: &str) -> Option<CargoRegistryGap> {
+    let offline = log.lines().any(|line| {
+        line.contains("--offline was specified")
+            || line.contains("you are in the offline mode")
+            || line.contains("in offline mode")
+            || line.contains("CARGO_NET_OFFLINE")
+    });
+    if !offline {
+        return None;
+    }
+    for line in log.lines() {
+        let Some(rest) = line.split("failed to download `").nth(1) else {
+            continue;
+        };
+        let Some(spec) = rest.split('`').next() else {
+            continue;
+        };
+        let mut parts = spec.split_whitespace();
+        let Some(name) = parts.next() else { continue };
+        let Some(version) = parts.next() else {
+            continue;
+        };
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || !version.chars().any(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        return Some(CargoRegistryGap {
+            name: name.to_string(),
+            version: version.trim_start_matches('v').to_string(),
+        });
+    }
+    None
+}
+
+/// Human-facing host-fault reason naming the missing crate and the refresh
+/// remedy. The wording is part of the verdict contract tested by the ledger
+/// and ops runbook.
+fn cargo_registry_gap_reason(gap: &CargoRegistryGap) -> String {
+    format!(
+        "the gate cargo registry is missing {} v{} required by the locked dependency graph \
+         (cargo metadata --offline failed to download it); this is host toolchain registry \
+         drift, not a verdict on the candidate - refresh the gate CARGO_HOME with \
+         cargo fetch --locked for this source repo",
+        gap.name, gap.version
+    )
 }
 
 // --- Decide ---
@@ -810,5 +900,62 @@ mod stage_progress_tests {
         assert!(!bad.accepted);
         assert_eq!(bad.stage_progress.reached, GateStage::FullRegression {});
         assert!(bad.stage_progress.failed_checks >= 1);
+    }
+}
+
+#[cfg(test)]
+mod cargo_registry_gap_tests {
+    use super::*;
+
+    // Exact shape captured on the gate node (cargo 1.95, CARGO_NET_OFFLINE=true):
+    // the shell `bar` helper prefixes every metadata.log line with "| metadata: ".
+    const GATE_LOG: &str = "| metadata: error: failed to download `anstream v1.0.0`\n\
+                            | metadata: \n\
+                            | metadata: Caused by:\n\
+                            | metadata:   attempting to make an HTTP request, but --offline was specified\n";
+
+    #[test]
+    fn extracts_missing_crate_from_prefixed_offline_signature() {
+        let gap = cargo_offline_registry_gap(GATE_LOG).expect("gap detected");
+        assert_eq!(gap.name, "anstream");
+        assert_eq!(gap.version, "1.0.0");
+        let reason = cargo_registry_gap_reason(&gap);
+        assert!(reason.contains("anstream v1.0.0"));
+        assert!(reason.contains("cargo fetch --locked"));
+        assert!(reason.contains("host toolchain registry drift"));
+    }
+
+    #[test]
+    fn tolerates_control_plane_stderr_prefix_and_v_prefix() {
+        let log = "! error: failed to download `clap_builder v4.5.0`\n\
+                   ! Caused by: you are in the offline mode\n";
+        let gap = cargo_offline_registry_gap(log).expect("gap detected");
+        assert_eq!(gap.name, "clap_builder");
+        assert_eq!(gap.version, "4.5.0");
+    }
+
+    #[test]
+    fn ignores_download_failure_without_offline_marker() {
+        // A network/registry outage without the offline marker is not the
+        // stale-CARGO_HOME drift this classification targets.
+        let log = "error: failed to download `anstream v1.0.0`\n\
+                   Caused by: failed to connect to static.crates.io\n";
+        assert!(cargo_offline_registry_gap(log).is_none());
+    }
+
+    #[test]
+    fn ignores_offline_error_without_download_signature() {
+        let log = "error: manifest path `/repo/Cargo.toml` does not exist\n\
+                   note: run with `--offline` to disable network access\n";
+        assert!(cargo_offline_registry_gap(log).is_none());
+    }
+
+    #[test]
+    fn first_download_match_wins() {
+        let log = "error: failed to download `aaa v0.1.0`\n\
+                   error: failed to download `bbb v2.3.4`\n\
+                   attempting to make an HTTP request, but --offline was specified\n";
+        let gap = cargo_offline_registry_gap(log).expect("gap detected");
+        assert_eq!((gap.name.as_str(), gap.version.as_str()), ("aaa", "0.1.0"));
     }
 }

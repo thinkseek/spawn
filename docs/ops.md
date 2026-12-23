@@ -262,3 +262,46 @@ Compute nodes running remote gates share a single relocatable, glibc-2.28-compat
   - `spawn node toolchain set --manifest deploy/gate/toolchain-manifest.json` — owner-only; validates manifest digests/sizes, converts `linux-x86_64` to canonical `linux/amd64`, and arms singleton `spawn_node_gate_toolchain` so `spawn_node_gw_beat` pushes `gate_toolchain` offers to gate-capable nodes automatically (suppressing offers during active 10m `syncing` TTL, recording `node.gate_toolchain_failed`/`node.gate_toolchain_ready` facts, and re-pushing failed nodes with capped exponential backoff `30s..30m`; persistent failures with `attempts >= 3` raise `gate_toolchain_unhealthy` alerts until `state == "ready"`).
   - `spawn node toolchain status [--json]` — displays the armed target and per-gate-node `version`, `state`, `probe_sha256`, `attempts`, `reason`, and `unready` reasons.
   - `spawn node toolchain off` — owner-only; disarms control-plane gate toolchain auto-push.
+
+### Gate cargo registry drift: classify, verify, and refresh the gate CARGO_HOME
+
+The gate's `dependencies` stage resolves the candidate and base lockfiles with `cargo metadata --offline --locked` inside the `bwrap` sandbox, with the node's host-provisioned `CARGO_HOME/registry` and `CARGO_HOME/git` bound read-only (the gate sets `CARGO_HOME=/tmp/cargo-home` and `CARGO_NET_OFFLINE=true` inside the sandbox; the host directory is `$CARGO_HOME` of the gate process, default `~/.cargo` of the service user — see `cargo_home=${CARGO_HOME:-$HOME/.cargo}` and the `--ro-bind "$cargo_home/registry" /tmp/cargo-home/registry` lines in `scripts/rsi/gate.sh`). The pinned toolchain bundle ships a Rust toolchain but **not** a complete crate registry: whenever a `Cargo.lock` gains a registry crate that the gate registry has not fetched (the `anstream v1.0.0` entry pulled in by the `clap_builder` bump in #117 is the incident case), every gate on a stale-registry node fails to resolve both candidate and base. The old bare `cannot_judge` was recorded as an aborted gate, incremented `gate_aborts`, and after three strikes halted the mission while auto-resume kept burning retries on the unfixable node.
+
+**Classification (control plane, no gate redeploy needed).** The `spawn` control-plane gate parser (`crates/spawn-cli/src/gate/decision.rs::cargo_offline_registry_gap`) inspects the captured gate log whenever a `dependencies` `cannot_judge` fact arrives. When the log contains the cargo offline signature — `failed to download \`<name> <version>\`` together with `--offline was specified` / `in the offline mode` / `CARGO_NET_OFFLINE` — it reclassifies the verdict as `HostFault { scenario: "dependencies", on: "base" }` whose reason names the exact crate/version (e.g. `anstream v1.0.0`) and the `cargo fetch --locked` refresh step. This works against the shell gate revision already deployed on nodes, which keeps emitting the bare fact; an explicit `host_fault` fact with the same shape is honored directly. A base host fault is infrastructure drift: it is routed to the fault queue with a node strike but increments `gate_host_faults`, **not** `gate_aborts`, so it cannot trigger the three-abort mission halt, and it does not reject the candidate. A `dependencies` cannot_judge without the download signature (or the signature in another scenario) keeps the conservative `cannot_judge` verdict. Regression coverage: `cargo_registry_gap_tests` in `decision.rs`, `bare_cannot_judge_with_offline_gap_log_reclassifies_as_base_host_fault` in `crates/spawn-cli/src/gate/tests/mod.rs`, and the matching `FAULT_ROWS` ledger row in `crates/spawn-cli/src/integrate/remote_primary_tests.rs`.
+
+**Refresh on each gate node (the actual host unblock).** The registry is bound read-only and the gate runs offline by design, so the missing crate must be fetched on the host with network access using the **same `CARGO_HOME` the gate process uses**. Identify it from the spawn-node service environment / unit file (`CARGO_HOME=...`; otherwise the service user's `~/.cargo`), then for every source repo whose lockfile the gates resolve — `spawn` and the configured task sources such as `cairn`, `pa` — fetch and verify:
+
+```sh
+# <gate-cargo-home> is the host CARGO_HOME bound into the gate sandbox.
+export CARGO_HOME=<gate-cargo-home>
+
+# Refresh the locked graph for one source checkout (network needed once).
+cargo fetch --locked --manifest-path /path/to/<repo>/Cargo.toml
+
+# Verify the exact gate operation now succeeds offline (add
+# --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" for exact parity
+# with the gate's host-filtered metadata call).
+cargo metadata --offline --locked --format-version 1 \
+  --manifest-path /path/to/<repo>/Cargo.toml >/dev/null
+echo "OK: <repo> offline locked metadata resolves"
+```
+
+Run this for every configured source repo base before dispatching missions to a freshly provisioned node and after any merged `Cargo.lock` change that adds crates. The refresh is shared by all gates on the node because they bind the same host registry; no mission restart is required — the next gate run succeeds. A ready-to-paste loop for the standard source set (`spawn`, `cairn`, `pa`; adjust paths to the node's checkouts):
+
+```sh
+export CARGO_HOME=<gate-cargo-home>
+for repo in /path/to/spawn /path/to/cairn /path/to/pa; do
+  [ -f "$repo/Cargo.toml" ] || { echo "SKIP $repo (no Cargo.toml)"; continue; }
+  cargo fetch --locked --manifest-path "$repo/Cargo.toml" || { echo "REFRESH-FAIL $repo"; continue; }
+  if cargo metadata --offline --locked --format-version 1 \
+      --manifest-path "$repo/Cargo.toml" >/dev/null 2>"$repo/.offline-meta.err"; then
+    echo "OK   $repo"
+  else
+    echo "FAIL $repo: $(grep -E 'failed to download|offline' "$repo/.offline-meta.err" | head -2 | tr '\n' ' ')"
+  fi
+done
+```
+
+If `cargo fetch --locked` reports the lockfile needs an update, the repo's `Cargo.lock` is out of date with its `Cargo.toml`; update and commit the lockfile through the normal candidate flow rather than loosening `--locked`.
+
+**Rollout note.** The reclassification lives in the `spawn` control-plane binary, so the host running the integrator must run a build containing this change for the abort-counting behavior to stop; until then the manual refresh above is the complete fix for a stale node. Owner-side provisioning may alternatively vendor the full locked registry into the toolchain bundle so new nodes never hit this drift.

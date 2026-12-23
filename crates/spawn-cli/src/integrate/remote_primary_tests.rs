@@ -431,6 +431,35 @@ const FAULT_ROWS: &[FaultRow] = &[
         1,
         Q,
     ),
+    // Stale gate cargo registry: the missing-crate case is classified by gate.sh
+    // as a base host_fault naming the crate, so it routes host_fault/queued and
+    // never lands as an aborted mission halt.
+    FaultRow::new(
+        "host_fault",
+        Some(6),
+        Some(
+            r#"{"v":1,"host_fault":true,"scenario":"dependencies","on":"base","runs":"1","reason":"the gate cargo registry is missing anstream v1.0.0 required by the locked dependency graph (cargo metadata --offline failed to download it); refresh the gate CARGO_HOME with cargo fetch --locked"}"#,
+        ),
+        1,
+        Q,
+    ),
+    // The gate revision already deployed on nodes emits only the bare
+    // dependencies cannot_judge fact; the offline download signature is in the
+    // captured stdout. The control plane reclassifies that shape itself as a
+    // base host fault, so the fleet is repaired by the binary rollout without
+    // a gate.sh redeploy.
+    FaultRow::new(
+        "host_fault",
+        Some(6),
+        Some(r#"{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}"#),
+        1,
+        Q,
+    )
+    .stdout(
+        "| metadata: error: failed to download `anstream v1.0.0`\n\
+         | metadata: Caused by:\n\
+         | metadata:   attempting to make an HTTP request, but --offline was specified\n",
+    ),
     FaultRow::new(
         "main_red",
         Some(6),

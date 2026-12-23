@@ -942,6 +942,110 @@ fn host_fault_and_cannot_judge_contract() {
 }
 
 #[test]
+fn offline_registry_gap_is_base_host_fault_naming_crate() {
+    // Regression: a stale gate CARGO_HOME missing a crate the locked graph needs
+    // (anstream v1.0.0 after the clap_builder bump) used to surface as a bare
+    // dependencies cannot_judge, which the remote-required control plane maps to
+    // Aborted and counts toward the mission halt streak. The verdict contract
+    // accepts an explicit base host_fault fact naming the crate and the cargo
+    // fetch remediation; decision.rs also reclassifies the bare fact from the
+    // captured cargo signature (see bare_cannot_judge_offline_gap... below).
+    let gap_fact = r#"{"v":1,"host_fault":true,"scenario":"dependencies","on":"base","runs":"1","reason":"the gate cargo registry is missing anstream v1.0.0 required by the locked dependency graph (cargo metadata --offline failed to download it); this is host toolchain registry drift, not a verdict on the candidate - refresh the gate CARGO_HOME with cargo fetch --locked for this source repo"}"#;
+    let Err(GateFailure::HostFault {
+        scenario,
+        on,
+        reason,
+        ..
+    }) = verdict_exit(gap_fact, 6)
+    else {
+        panic!("registry gap must classify as a base host fault")
+    };
+    assert_eq!(scenario, "dependencies");
+    assert_eq!(on, "base");
+    assert!(
+        reason.contains("anstream v1.0.0"),
+        "reason names crate/version: {reason}"
+    );
+    assert!(
+        reason.contains("cargo fetch --locked"),
+        "reason gives refresh step: {reason}"
+    );
+
+    // The same bare fact without the offline download signature stays a
+    // dependencies cannot_judge (the contract that preserves the old behavior
+    // for genuinely unresolvable graphs).
+    let cj_fact = r#"{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}"#;
+    assert!(matches!(
+        verdict_exit(cj_fact, 6),
+        Err(GateFailure::CannotJudge { scenario, .. }) if scenario == "dependencies"
+    ));
+}
+
+#[test]
+fn bare_cannot_judge_with_offline_gap_log_reclassifies_as_base_host_fault() {
+    // The deployed gate (the one already running on gate nodes) emits only a
+    // bare dependencies cannot_judge fact; the cargo signature is in the
+    // captured gate output with the shell `bar` prefix. The control plane must
+    // reclassify it from that log so the new binary repairs the fleet without
+    // needing a gate.sh redeploy.
+    let body = r#"cat <<'GATELOG'
+| metadata: error: failed to download `anstream v1.0.0`
+| metadata:
+| metadata: Caused by:
+| metadata:   attempting to make an HTTP request, but --offline was specified
+GATELOG
+echo '{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}' >"$SPAWN_GATE_VERDICT"
+exit 6
+"#;
+    let Err(GateFailure::HostFault {
+        scenario,
+        on,
+        runs,
+        reason,
+        log,
+        ..
+    }) = FakeGate::new(body).judge(&path_only())
+    else {
+        panic!("bare cannot_judge with the offline gap signature must reclassify")
+    };
+    assert_eq!(scenario, "dependencies");
+    assert_eq!(on, "base");
+    assert_eq!(runs, "1");
+    assert!(reason.contains("anstream v1.0.0"), "reason: {reason}");
+    assert!(reason.contains("cargo fetch --locked"), "reason: {reason}");
+    assert!(log.contains("failed to download `anstream v1.0.0`"));
+}
+
+#[test]
+fn bare_cannot_judge_with_unrelated_offline_output_stays_cannot_judge() {
+    // An offline cargo failure that does not name a missing downloaded crate
+    // (e.g. a malformed manifest) must keep the conservative cannot_judge
+    // verdict rather than being mislabeled as registry drift.
+    let body = r#"cat <<'GATELOG'
+| metadata: error: failed to parse manifest at `/repo/Cargo.toml`
+| metadata: Caused by: this is not valid TOML
+GATELOG
+echo '{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}' >"$SPAWN_GATE_VERDICT"
+exit 6
+"#;
+    assert!(matches!(
+        FakeGate::new(body).judge(&path_only()),
+        Err(GateFailure::CannotJudge { scenario, .. }) if scenario == "dependencies"
+    ));
+
+    // The signature in a different scenario is not reclassified.
+    let body_other = r#"echo '| metadata: error: failed to download `anstream v1.0.0`'
+echo '| metadata: --offline was specified'
+echo '{"v":1,"cannot_judge":true,"scenario":"check-tests.sh","runs":"1"}' >"$SPAWN_GATE_VERDICT"
+exit 6
+"#;
+    assert!(matches!(
+        FakeGate::new(body_other).judge(&path_only()),
+        Err(GateFailure::CannotJudge { scenario, .. }) if scenario == "check-tests.sh"
+    ));
+}
+
+#[test]
 fn no_room_verdict_contract() {
     assert!(matches!(
         verdict_exit(NO_ROOM_FACT, 5),
