@@ -1,8 +1,8 @@
 use super::{
     ACTIVE_MEASURE, Attempts, GateRecord, Landing, Outcome, PriorWork, STANDING_RULES, Task,
-    attempt_limit, attempts, brief, choose, grading_text, holds, is_open, load_backlog,
-    metric_lines, next_open, order_problems, overruns, recurring, verification_policy_line,
-    workers, yields,
+    attempt_limit, attempts, brief, choose, choose_prioritized, grading_text, holds, is_open,
+    load_backlog, metric_lines, next_open, order_problems, overruns, recurring,
+    verification_policy_line, workers, yields,
 };
 use serde_json::json;
 use spawn_core::stage_progress::{AbPolicy, AbReason, GateStage, GateStageProgress, ProgressDelta};
@@ -237,6 +237,26 @@ fn selection_workers_limits_and_metrics_matrix() {
             metric_lines("METRIC ingest_total_ns baseline=1573 candidate=1021")[0].candidate
         ),
         (1, 3, 3, 5, Some(1021.0))
+    );
+    let mut low = objective(10, false);
+    low.feature = Some("cap-support".to_string());
+    let mut high = objective(11, false);
+    high.feature = Some("cap-main".to_string());
+    let scores = std::collections::HashMap::from([
+        ("cap-support".to_string(), 20),
+        ("cap-main".to_string(), 82),
+    ]);
+    assert_eq!(
+        ids(&choose_prioritized(
+            &[low, high],
+            &[],
+            &BTreeSet::new(),
+            &untried(),
+            &BTreeSet::new(),
+            &scores,
+            2,
+        )),
+        vec![11, 10]
     );
 }
 

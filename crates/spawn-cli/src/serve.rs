@@ -63,8 +63,8 @@ use tiny_http::{Header, Method, Request, Response};
 
 use self::agent_queue::agent_error_tuple;
 use crate::objectives::{
-    BacklogAt, Direction, Landing, Outcome, Task, attempts, choose, holds, landed_value,
-    load_backlog, metric_lines, overruns,
+    BacklogAt, Direction, Landing, Outcome, Task, attempts, choose_prioritized, holds,
+    landed_value, load_backlog, metric_lines, overruns,
 };
 use crate::{Flags, env_or, env_value};
 
@@ -6280,12 +6280,15 @@ fn next_objective(
         .filter(|(_, o)| holds(o, configured_ms))
         .map(|(obj, _)| *obj)
         .collect();
-    choose(
+    let priority_scores =
+        crate::objectives::priority_score_map(mission["sources"][0].as_str(), None);
+    choose_prioritized(
         objectives,
         &landings,
         &in_flight,
         &attempts(outcomes),
         &held,
+        &priority_scores,
         1,
     )
     .first()
