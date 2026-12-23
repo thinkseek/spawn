@@ -1928,9 +1928,14 @@ mod tests {
         assert_eq!(bridge_fleet.schedule.alive.mark(), None);
         assert_eq!(bridge_fleet.node_undegrade_at, None);
         assert_eq!(bridge_fleet.dead_letter_mark, None);
-        assert_eq!(
+        assert_eq!(bridge_fleet.schedule.recovery.due, None);
+        assert_eq!(bridge_fleet.schedule.dispatch.due, None);
+        assert_eq!(bridge_fleet.schedule.automations.due, None);
+        assert_eq!(bridge_fleet.schedule.residents.due, None);
+        assert_eq!(bridge_fleet.schedule.alive.due, None);
+        assert_ne!(
             bridge_fleet.schedule.earliest(),
-            None,
+            Some(0),
             "disabled control-plane steps must not pin earliest() to Some(0)"
         );
     }

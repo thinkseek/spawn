@@ -119,8 +119,7 @@ for v in SPAWN_SERVE_LOCAL_OPEN SPAWN_DATABASE_LOG SPAWN_ALERT_CHECK_SECS \
     SPAWN_ALERT_BACKUP_DUMP_MAX_AGE_SECS SPAWN_ALERT_BACKUP_BUNDLE_MAX_AGE_SECS \
     SPAWN_ALERT_MEMORY_LOW_MB SPAWN_ALERT_MEMORY_OK_MB SPAWN_ALERT_TMPFS_PATH \
     SPAWN_ALERT_TMPFS_HIGH_MB SPAWN_ALERT_TMPFS_OK_MB SPAWN_ALERT_WINDOW_SECS \
-    SPAWN_ALERT_PG_QUIET_SECS SPAWN_ALERT_STUCK_IDLE_DWELL_SECS \
-    SPAWN_ALERT_STUCK_QUIET_DWELL_SECS; do
+    SPAWN_ALERT_PG_QUIET_SECS; do
     unset "$v" 2>/dev/null || true
 done
 bb_export_loop_env "$repo" "$WORK/claude"
@@ -130,11 +129,9 @@ done
 SPAWN_SUPERVISOR=1 SPAWN_JUDGE_URL="http://127.0.0.1:$judge_port"
 SPAWN_ALERT_UNDELIVERED_SECS=3 SPAWN_ALERT_ADMISSION_SECS=3
 SPAWN_ALERT_BACKUP_DUMP_MAX_AGE_SECS=4 SPAWN_ALERT_BACKUP_BUNDLE_MAX_AGE_SECS=4
-SPAWN_ALERT_STUCK_IDLE_DWELL_SECS=0 SPAWN_ALERT_STUCK_QUIET_DWELL_SECS=0
 SPAWN_TEST_DATABASE_LOG=$testlog SPAWN_DATABASE_LOG=$livelog SPAWN_ALERT_TMPFS_PATH=$ram
 export SPAWN_SUPERVISOR SPAWN_JUDGE_URL SPAWN_ALERT_UNDELIVERED_SECS SPAWN_ALERT_ADMISSION_SECS \
     SPAWN_ALERT_BACKUP_DUMP_MAX_AGE_SECS SPAWN_ALERT_BACKUP_BUNDLE_MAX_AGE_SECS \
-    SPAWN_ALERT_STUCK_IDLE_DWELL_SECS SPAWN_ALERT_STUCK_QUIET_DWELL_SECS \
     SPAWN_TEST_DATABASE_LOG SPAWN_DATABASE_LOG SPAWN_ALERT_TMPFS_PATH
 USUAL="SPAWN_ALERT_MEMORY_LOW_MB=1 SPAWN_ALERT_MEMORY_OK_MB=1 SPAWN_ALERT_TMPFS_HIGH_MB=100000000"
 USUAL="$USUAL SPAWN_ALERT_TMPFS_OK_MB=100000000 SPAWN_DISK_FLOOR_GB=0 SPAWN_DISPATCH=1"
@@ -385,54 +382,33 @@ cleared 10 task_undelivered "task #$t2" "(6) task #$t2 delivered"
     fail "(6) task #$t2 clearing names $(field '.cleared_evidence | tostring'), not $t2_delivered"
 provoked cleared
 
-echo "j12: [030 (7)] agent_stuck fires once after a stuck judgement and clears after a not-stuck one"
+echo "j12: [030 (7)] retired agent_stuck never fires from judgements and legacy open rows auto-clear on start"
 poke() {
     jn_submit_ok bb-harness agent_resident_r1 session_resident_r1 "bb-030-poke-$run-$1" \
         "{\"type\":\"input\",\"text\":\"BB:NOOP $1\"}"
 }
-wait_stuck_clear() { # <key> <want_open> <seconds>
-    wsc_end=$(($(now) + $3))
-    while :; do
-        refresh
-        st=$(matching agent_stuck session_resident_r1 | jq -r --arg k "$1" 'map(select(.key == $k)) | .[0].state // empty')
-        oc=$(matching agent_stuck session_resident_r1 | jq '[.[] | select(.state == "open")] | length')
-        [ "$st" = cleared ] && [ "$oc" -eq "$2" ] && break
-        [ "$(now)" -lt "$wsc_end" ] || break
-        jn_ping_supervisor 030
-        sleep 0.5
-    done
-    alert=$(matching agent_stuck session_resident_r1 | jq -c --arg k "$1" 'map(select(.key == $k)) | .[0] // {}')
-    key=$1
-}
 echo session_resident_r1 >"$WORK/stuck-sessions"
 poke stuck-1
-fired 30 agent_stuck session_resident_r1 "(7) r1 stuck" "r1 judged stuck (0.9) after a turn"
-obs=$(field '.evidence.event_id // empty')
-stuck1_key=$key
-[ -n "$obs" ] && [ "$(field '.evidence.stuck >= 0.5')" = true ] ||
-    fail "(7) r1 agent_stuck missing judgement evidence: $alert"
-within "(7) r1 judged stuck" "$(jn_rec_ms "$obs")" 5000
-[ "$(grep -c 'session_resident_r1 0.9' "$WORK/judge.log" || true)" -ge 1 ] ||
-    harness "fake judge was never asked about r1"
+deadline=$(($(now) + 30))
+while [ "$(grep -c 'session_resident_r1 0.9' "$WORK/judge.log" || true)" -lt 1 ]; do
+    [ "$(now)" -lt "$deadline" ] || harness "fake judge was never asked about r1"
+    jn_ping_supervisor 030
+    sleep 0.5
+done
 pause 3
 refresh
-one agent_stuck session_resident_r1 "(7) r1 stays one alert within same stuck stretch"
-poke stuck-2
-wait_stuck_clear "$stuck1_key" 1 20
-[ "$(field '.state // empty')" = cleared ] &&
-    [ "$(field '(.cleared_evidence.judge == "rules") or (.cleared_evidence.progress_event != null)')" = true ] ||
-    fail "(7) r1 first agent_stuck ($stuck1_key) not cleared by progress: $alert"
-provoked cleared
-open_list=$(matching agent_stuck session_resident_r1 | jq -c '[.[] | select(.state == "open")]')
-[ "$(printf '%s' "$open_list" | jq length)" -eq 1 ] ||
-    fail "(7) expected 1 open agent_stuck after stuck-2, got $(matching agent_stuck session_resident_r1)"
-stuck2_key=$(printf '%s' "$open_list" | jq -r '.[0].key')
+[ "$(matching agent_stuck session_resident_r1 | jq length)" -eq 0 ] ||
+    fail "(7) retired agent_stuck fired for r1: $(matching agent_stuck session_resident_r1)"
 : >"$WORK/stuck-sessions"
-poke unstuck
-wait_stuck_clear "$stuck2_key" 0 30
-[ "$(field '.state // empty')" = cleared ] || fail "(7) $stuck2_key not cleared within 30 s: $alert"
-[ "$(field '((.cleared_evidence.stuck // 1) < 0.5) or (.cleared_evidence.judge == "rules") or (.cleared_evidence.progress_event != null)')" = true ] ||
-    fail "(7) r1 agent_stuck clearing missing not-stuck/working evidence: $(field '.cleared_evidence | tostring')"
+stop_loop_030
+legacy_key="agent_stuck:session_resident_r1:legacy-$run"
+q "select spawn_alert_record('{\"type\":\"alert.fired\",\"key\":\"$legacy_key\",\"kind\":\"agent_stuck\",\"subject\":\"session_resident_r1\",\"evidence\":{\"stuck\":0.9},\"text\":\"legacy stuck\",\"notice\":false}'::jsonb)" >/dev/null ||
+    harness "failed to seed legacy agent_stuck row"
+# shellcheck disable=SC2086
+start_loop_env $USUAL
+cleared 15 agent_stuck session_resident_r1 "(7) legacy agent_stuck auto-clears on start"
+[ "$key" = "$legacy_key" ] && [ "$(field '.cleared_evidence.reason // empty')" = "retired alert kind" ] ||
+    fail "(7) legacy agent_stuck clearing mismatch: $alert"
 provoked cleared
 
 echo "j12: [030 (8)] the records of 028, 029, 031 and 033 fire their alerts and the later ones clear them"
