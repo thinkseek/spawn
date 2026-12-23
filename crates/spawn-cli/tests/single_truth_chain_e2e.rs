@@ -1045,10 +1045,35 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
         .query_one("select pg_advisory_unlock(1399957337)", &[])
         .unwrap()
         .get(0);
-    assert_eq!(
-        json_out(&env.run_spawn(&abort, None, &[]))["aborted_landing"],
-        true
-    );
+    // The L1 landing-hold lock (1399957337) is a single database-global
+    // advisory lock: the gate's sharded check-tests multiplexes every target
+    // into one disposable database (unique schemas isolate tables, not this
+    // lock), so a concurrent landing/drop/abort in another shard can hold it in
+    // the gap after the test's own unlock. abort-landing takes a non-blocking
+    // try-lock and answers 55P03 ("retry after landing hold clears"), so retry
+    // exactly that transient condition like the operator/integrator does. Any
+    // other failure is a real regression and panics with the command's stderr.
+    let mut abort_out = None;
+    for attempt in 0..100u32 {
+        let out = env.run_spawn(&abort, None, &[]);
+        if out.status.success() {
+            abort_out = Some(out);
+            break;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lock_busy = stderr.contains("55P03") || stderr.contains("landing push is in flight");
+        assert!(
+            lock_busy,
+            "second abort-landing failed for a non-lock reason: {stderr}"
+        );
+        assert!(
+            attempt < 99,
+            "abort-landing stayed lock-busy after 100 attempts: {stderr}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let abort_out = abort_out.expect("abort-landing retry loop must record an output");
+    assert_eq!(json_out(&abort_out)["aborted_landing"], true);
     let leases: i64 = c
         .query_one("select count(*) from coord_leases where task = $1", &[&tid])
         .unwrap()

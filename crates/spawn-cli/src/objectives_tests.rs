@@ -974,6 +974,155 @@ fn objective_files_extend_feature_contract_leases_and_reject_protected_paths() {
     }
 }
 
+#[test]
+fn examples_tests_only_feature_objective_derives_contract_with_objective_files() {
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath};
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    // RSI repair regression (mission #10 objective 18, cap-cairn-pa-examples):
+    // the registry feature owns only examples/ and tests/ files, and the
+    // objective additionally names an examples directory prefix and a golden
+    // test. The objective wrapper must still produce a lease contract.
+    let registry: FeatureRegistry = serde_json::from_value(json!({
+        "schema_version": 1, "initiative_id": "cairn",
+        "boundary": {"project_name": "Cairn", "description": "T", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-cairn-pa-examples", "title": "Cairn PA examples", "kind": "capability", "summary": "S",
+             "files": ["examples/pa/basic.rs", "examples/pa/advanced.rs", "tests/ffi_golden.rs"],
+             "verification": {"check": {"kind": "check", "name": "check-cairn"}, "invariants": []}}
+        ]
+    }))
+    .expect("registry");
+    let extra = vec![
+        "examples/pa/".to_string(),
+        "tests/ffi_struct_golden.rs".to_string(),
+    ];
+
+    let spec = super::derive_feature_contract_spec(
+        "cap-cairn-pa-examples",
+        &registry,
+        "docs/feature-map/registry.json",
+        &extra,
+    )
+    .expect("objective contract derives for non-production-only feature");
+
+    // The registry's own files get concrete exclusive file leases.
+    for path in [
+        "examples/pa/basic.rs",
+        "examples/pa/advanced.rs",
+        "tests/ffi_golden.rs",
+    ] {
+        assert!(
+            spec.leases.contains(&FileLockLease {
+                path: LeasePath::File(RepoPath::new(path).unwrap()),
+                mode: LeaseMode::Exclusive,
+            }),
+            "missing exclusive file lease for {path}: {:?}",
+            spec.leases
+        );
+    }
+    // The objective-added golden file is covered by the exclusive `tests/`
+    // directory lease derived from the registry's own tests/ file (the same
+    // owned-dir rule that widens greenfield siblings).
+    let extra_golden = RepoPath::new("tests/ffi_struct_golden.rs").unwrap();
+    assert!(
+        spec.leases
+            .iter()
+            .any(|l| l.mode == LeaseMode::Exclusive && l.path.covers(&extra_golden)),
+        "objective golden file must be covered by an exclusive lease: {:?}",
+        spec.leases
+    );
+    assert!(spec.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("tests").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    // The objective's trailing-slash directory prefix merges with the dir lease
+    // already derived from the registry files (same path, de-duplicated).
+    assert!(spec.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("examples/pa").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(spec.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").unwrap()),
+        mode: LeaseMode::Shared,
+    }));
+}
+
+#[test]
+fn examples_tests_only_objective_is_assigned_with_contracted_lease() {
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath};
+
+    let registry = json!({
+        "schema_version": 1, "initiative_id": "cairn",
+        "boundary": {"project_name": "Cairn", "description": "T", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-cairn-pa-examples", "title": "Cairn PA examples", "kind": "capability", "summary": "S",
+             "files": ["examples/pa/basic.rs", "tests/ffi_golden.rs"],
+             "verification": {"check": {"kind": "check", "name": "check-cairn"}, "invariants": []}}
+        ]
+    });
+    let f = ObjectiveFixture::new("pa_examples_only", &registry);
+    // The cairn gate owns the check-cairn script; without it the gap hold would
+    // defer the objective independently of the lease bug under repair.
+    std::fs::write(f.dir.join("gate/check-cairn.sh"), "#!/bin/sh\n").unwrap();
+    f.write_objective(
+        "018.json",
+        &json!({
+            "id": 18,
+            "title": "Cairn PA examples",
+            "prompt": "Add PA examples and golden test",
+            "feature": "cap-cairn-pa-examples",
+            "files": ["examples/pa/", "tests/ffi_struct_golden.rs"]
+        }),
+    );
+
+    let none = BTreeSet::new();
+    let assigned = super::assign_next(&f.store, Some(&f.ws_root), &f.mission_snapshot(), &none)
+        .expect("the examples/tests-only objective must be assigned, not retried forever");
+    assert_eq!(assigned.len(), 1, "expected exactly objective 18 to assign");
+
+    let held = f
+        .store
+        .task_contract_held(assigned[0])
+        .unwrap()
+        .expect("assigned task carries a derived contract");
+    assert_eq!(held.contract.mission, f.mission_id);
+    // Registry-owned files get concrete exclusive file leases.
+    for path in ["examples/pa/basic.rs", "tests/ffi_golden.rs"] {
+        assert!(
+            held.contract.leases.contains(&FileLockLease {
+                path: LeasePath::File(RepoPath::new(path).unwrap()),
+                mode: LeaseMode::Exclusive,
+            }),
+            "contract missing lease {path}: {:?}",
+            held.contract.leases
+        );
+    }
+    // The objective-added golden file is covered by the exclusive tests/ dir
+    // lease; the examples directory prefix is likewise covered by its dir lease.
+    let extra_golden = RepoPath::new("tests/ffi_struct_golden.rs").unwrap();
+    assert!(
+        held.contract
+            .leases
+            .iter()
+            .any(|l| l.mode == LeaseMode::Exclusive && l.path.covers(&extra_golden)),
+        "contract must exclusively cover objective file tests/ffi_struct_golden.rs: {:?}",
+        held.contract.leases
+    );
+    assert!(held.contract.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("tests").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(held.contract.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("examples/pa").unwrap()),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert!(held.contract.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").unwrap()),
+        mode: LeaseMode::Shared,
+    }));
+}
+
 /// The exact RSI-001 shape: an objective whose `files` list names concrete
 /// new files under directories the registry does not know yet, plus a shared
 /// root module and the registry itself. The derived leases must cover every
@@ -1146,13 +1295,23 @@ fn objective_001_concrete_files_widen_to_new_dirs_in_real_registry() {
     }
 }
 
-/// Sibling of the no-production-files repair: a feature whose registry entry
-/// only names test files is uncontractable on its own, but objective `files`
-/// naming production work rescues it; without any production path the
-/// derivation still fails with a clear reason instead of emitting a contract
-/// the worker must block on.
+/// Two RSI repairs meet here and the gate keeps this test's name across the
+/// merge, so the assertions below were updated for the later policy change:
+///
+/// - task 1787 (greenfield rescue): objective `files` naming production work
+///   rescues a test-only registry entry and widens the new module to its
+///   greenfield parent dir;
+/// - task 1793 (mission #10 / objective 18, `cap-cairn-pa-examples`): an
+///   objective may deliver ONLY non-production work (`examples/`, external
+///   `tests/`), so the objective derivation accepts that declaration instead
+///   of failing. The strict "fail without production" guarantee survives on the
+///   manual `--feature` derivation ([`crate::coord_cli::revision::derive_feature_contract_spec`]),
+///   which never merges objective files;
+/// - a declaration that names no path at all still fails closed instead of
+///   emitting a vacuous contract.
 #[test]
 fn objective_files_rescue_test_only_feature_and_fail_without_production() {
+    use spawn_core::coord::RepoPath;
     use spawn_core::feature_coverage::FeatureRegistry;
 
     let registry: FeatureRegistry = serde_json::from_value(json!({
@@ -1166,27 +1325,46 @@ fn objective_files_rescue_test_only_feature_and_fail_without_production() {
     }))
     .expect("registry");
 
-    // No objective files: still the clear no-production error.
-    let err = super::derive_feature_contract_spec("cap-tests-only", &registry, "registry", &[])
-        .err()
-        .expect("test-only feature without objective files must fail");
+    // The strict manual --feature derivation still fails for a test-only
+    // feature: it requires a production path and does not merge objective
+    // files. This is the "fail without production" half of the test's name.
+    let err = crate::coord_cli::revision::derive_feature_contract_spec(
+        "cap-tests-only",
+        &registry,
+        "registry",
+        "objective feature id must be non-empty",
+    )
+    .err()
+    .expect("strict manual derivation must reject a test-only feature");
     assert!(
         err.contains("no production files"),
         "unexpected error: {err}"
     );
 
-    // Objective only adds more test paths: still no production work.
-    let err = super::derive_feature_contract_spec(
+    // The objective derivation is lenient after task 1793: with no objective
+    // files the registry's own test file is legitimate objective work.
+    let spec = super::derive_feature_contract_spec("cap-tests-only", &registry, "registry", &[])
+        .expect("test-only feature must derive an objective contract");
+    let e2e = RepoPath::new("crates/demo/tests/e2e.rs").unwrap();
+    assert!(
+        spec.leases.iter().any(|l| l.path.covers(&e2e)),
+        "test-only registry file must be leased: {:?}",
+        spec.leases
+    );
+
+    // Objective only adds more test paths: still a valid non-production contract.
+    let spec = super::derive_feature_contract_spec(
         "cap-tests-only",
         &registry,
         "registry",
         &["crates/demo/tests/extra.rs".to_string()],
     )
-    .err()
-    .expect("test-only objective files must still fail");
+    .expect("additional test paths are valid objective work");
+    let extra = RepoPath::new("crates/demo/tests/extra.rs").unwrap();
     assert!(
-        err.contains("no production files"),
-        "unexpected error: {err}"
+        spec.leases.iter().any(|l| l.path.covers(&extra)),
+        "extra test path must be leased: {:?}",
+        spec.leases
     );
 
     // Objective supplies a production module in a new directory: rescued and
@@ -1198,13 +1376,29 @@ fn objective_files_rescue_test_only_feature_and_fail_without_production() {
         &["crates/demo/src/lifecycle.rs".to_string()],
     )
     .expect("objective production files rescue the contract");
-    let p = spawn_core::coord::RepoPath::new("crates/demo/src/lifecycle.rs").unwrap();
+    let p = RepoPath::new("crates/demo/src/lifecycle.rs").unwrap();
     assert!(spec.leases.iter().any(|l| l.path.covers(&p)));
-    let sibling = spawn_core::coord::RepoPath::new("crates/demo/src/mod.rs").unwrap();
+    let sibling = RepoPath::new("crates/demo/src/mod.rs").unwrap();
     assert!(
         spec.leases.iter().any(|l| l.path.covers(&sibling)),
         "the greenfield parent lease covers sibling modules"
     );
+
+    // A feature/objective that names no path whatsoever still fails closed.
+    let empty_registry: FeatureRegistry = serde_json::from_value(json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "D", "description": "d", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-empty", "title": "Empty", "kind": "capability", "summary": "s",
+             "files": [],
+             "verification": {"check": {"kind": "test", "command": "cargo test"}, "invariants": []}}
+        ]
+    }))
+    .expect("empty registry");
+    let err = super::derive_feature_contract_spec("cap-empty", &empty_registry, "registry", &[])
+        .err()
+        .expect("a declaration with no files must not produce a contract");
+    assert!(err.contains("no files to lease"), "unexpected error: {err}");
 }
 
 /// Backlog parsing must carry the `files` list through `task_of` so the

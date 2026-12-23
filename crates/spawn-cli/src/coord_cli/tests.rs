@@ -378,6 +378,78 @@ fn feature_contract_leases_cover_tests_registry_and_owned_dirs() {
     }
 }
 
+#[test]
+fn objective_derivation_accepts_examples_and_tests_only_feature() {
+    use spawn_core::feature_coverage::FeatureRegistry;
+
+    // RSI repair regression: a feature owning only `examples/` and `tests/`
+    // paths (excluded from the production dep graph) used to fail derivation
+    // with "has no production files to lease", so an objective bound to it
+    // could never be assigned. The manual `--feature` path stays strict.
+    let registry: FeatureRegistry = serde_json::from_value(json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "D", "description": "T", "included_categories": [], "exclusions": []},
+        "features": [
+            {"id": "cap-cairn-pa-examples", "title": "Cairn PA examples", "kind": "capability", "summary": "S",
+             "files": ["examples/pa/basic.rs", "examples/pa/advanced.rs", "tests/ffi_golden.rs"],
+             "verification": {"check": {"kind": "check", "name": "check-cairn"}, "invariants": []}}
+        ]
+    }))
+    .expect("registry");
+
+    let strict = super::revision::derive_feature_contract_spec(
+        "cap-cairn-pa-examples",
+        &registry,
+        "registry.json",
+        "empty feature id",
+    );
+    assert!(
+        strict
+            .err()
+            .expect("manual --feature derivation must reject non-production-only features")
+            .contains("has no production files to lease"),
+        "manual --feature derivation must keep rejecting non-production-only features"
+    );
+
+    let spec = super::revision::derive_objective_feature_contract_spec(
+        "cap-cairn-pa-examples",
+        &registry,
+        "registry.json",
+        &[],
+    )
+    .expect("objective derivation must accept an examples/tests-only feature");
+
+    for path in [
+        "examples/pa/basic.rs",
+        "examples/pa/advanced.rs",
+        "tests/ffi_golden.rs",
+    ] {
+        assert!(
+            spec.leases.contains(&FileLockLease {
+                path: LeasePath::File(RepoPath::new(path).expect("p")),
+                mode: LeaseMode::Exclusive,
+            }),
+            "missing exclusive lease for {path}; leases={:?}",
+            spec.leases
+        );
+    }
+    assert!(spec.leases.contains(&FileLockLease {
+        path: LeasePath::File(RepoPath::new("docs/feature-map/registry.json").expect("p")),
+        mode: LeaseMode::Shared,
+    }));
+    assert!(spec.leases.contains(&FileLockLease {
+        path: LeasePath::Dir(RepoPath::new("examples/pa").expect("p")),
+        mode: LeaseMode::Exclusive,
+    }));
+    assert_eq!(
+        spec.acceptance.as_slice(),
+        [Acceptance::Check {
+            name: Text::new("check-cairn").expect("t")
+        }]
+    );
+    assert!(spec.invariants.contains(&Invariant::LeasesRespected {}));
+}
+
 fn seed_bare_ff(root: &Path) -> (String, String, String, PathBuf) {
     use crate::sources::test_git;
     let (seed, src) = (root.join("seed"), root.join("source.git"));

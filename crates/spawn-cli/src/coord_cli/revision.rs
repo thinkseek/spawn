@@ -269,12 +269,18 @@ pub(crate) fn derive_feature_contract_spec(
 }
 
 /// Derive a contract for an objective: the feature's registry files plus the
-/// objective backlog's explicit `files` list. Unlike the plain `--feature`
-/// derivation, a feature whose registry entry lists no production file is not
-/// rejected up front: objective-declared production paths may supply the work
-/// (greenfield modules/directories). The merged set is validated afterwards so
-/// a contract is never emitted when it still cannot express any production
-/// work the objective must deliver.
+/// objective backlog's explicit `files` list.
+///
+/// Unlike the manual `--feature` derivation ([`derive_feature_contract_spec`]),
+/// a feature whose registry entry lists no production file is not rejected up
+/// front: objective-declared production paths may supply greenfield work, and
+/// an objective may itself deliver only non-production work — an `examples/`
+/// showcase or an external golden test under `tests/`. Those paths are still
+/// leased with the same exclusive/shared mode rules, and the objective's own
+/// `files` are merged below. Returning a contract is what lets such an
+/// objective be assigned (RSI mission #10 objective 18,
+/// `cap-cairn-pa-examples`). The merged declaration is still checked so a
+/// contract is never emitted for a feature that names no file at all.
 pub(crate) fn derive_objective_feature_contract_spec(
     feature_id: &str,
     registry: &FeatureRegistry,
@@ -295,15 +301,13 @@ pub(crate) fn derive_objective_feature_contract_spec(
         .iter()
         .find(|feat| feat.id == feature_id.trim())
         .ok_or_else(|| format!("unknown feature `{feature_id}` in {source_label}"))?;
-    let declared = node
-        .files
-        .iter()
-        .map(String::as_str)
-        .chain(extra_files.iter().map(String::as_str));
-    if !declared_has_production(declared) {
+    // The objective path is allowed to be non-production-only (examples/tests
+    // work). The only remaining fail-closed case is a declaration that names
+    // nothing whatsoever, which would otherwise yield a vacuous contract.
+    if node.files.is_empty() && extra_files.is_empty() {
         return Err(format!(
-            "feature `{feature_id}` has no production files to lease: its registry entry and \
-             the objective `files` list name only tests or other non-production paths"
+            "feature `{feature_id}` has no files to lease: its registry entry and the \
+             objective `files` list are both empty"
         ));
     }
     Ok(spec)
@@ -548,15 +552,6 @@ fn parent_is_greenfield(parent: &str, all_files: &BTreeSet<&str>) -> bool {
     !all_files
         .iter()
         .any(|p| *p == parent || p.starts_with(&prefix))
-}
-
-/// Whether any declared path is production work under the same classifier the
-/// base feature derivation uses (test-only paths are excluded).
-fn declared_has_production<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    paths.into_iter().any(|raw| {
-        let norm = raw.trim().trim_start_matches("./").trim_end_matches('/');
-        !classify_path(norm).is_excluded_from_prod_dep_graph()
-    })
 }
 
 fn parent_or_dot(path: &Path) -> PathBuf {
