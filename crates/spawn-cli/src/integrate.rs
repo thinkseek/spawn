@@ -836,11 +836,6 @@ impl Mission {
             .filter(|t| !t.is_parked() && self.can_judge(t))
     }
 
-    #[cfg(test)]
-    fn ready_in_fairness_order(&self) -> Vec<&Task> {
-        self.ready_in_fairness_order_with_priorities(&HashMap::new())
-    }
-
     fn ready_in_fairness_order_with_priorities(
         &self,
         task_bands: &HashMap<i64, spawn_core::feature_priority::PriorityBand>,
