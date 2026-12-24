@@ -15,7 +15,8 @@ use spawn_core::node_proto::grant::{
 };
 use spawn_core::node_proto::result::{
     AUTH_FAILURE, AUTH_REVOKED, AgentReturn, PANE_KILLED, QUOTA_EXHAUSTED, RATE_LIMITED,
-    ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, Termination, WrapperErrorKind,
+    ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED, Termination, WrapperDisposition,
+    WrapperErrorKind,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
@@ -1076,45 +1077,51 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
         Err(error) => Failure::node("corrupt_result", format!("meta.json: {error:?}")),
         Ok(RunOutcome::TimedOut) => Failure::dead("timed_out", "the agent ran past its wall clock"),
         Ok(RunOutcome::SelfFenced) => Failure::requeue("self_fenced", "the node fenced itself"),
-        Ok(RunOutcome::WrapperError(wrapper)) => match WrapperErrorKind::classify(wrapper) {
-            WrapperErrorKind::TmpfsBudgetExceeded {} | WrapperErrorKind::AgentDrained {} => {
-                Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
-            }
-            WrapperErrorKind::ScratchBudgetExceeded {} => {
-                Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
-            }
-            WrapperErrorKind::PaneKilled {} => Failure::node(
-                PANE_KILLED,
-                "the agent's pane was externally killed before hand-back",
-            ),
-            WrapperErrorKind::QuotaExhausted {} => Failure::dead(
-                QUOTA_EXHAUSTED,
-                "the engine's account is out of quota (quota_exhausted)",
-            ),
-            WrapperErrorKind::RateLimited {} => Failure::dead(
-                RATE_LIMITED,
-                "the engine hit a transient HTTP 429 rate limit (rate_limited)",
-            ),
-            WrapperErrorKind::AuthFailure {} => Failure::dead(
-                AUTH_FAILURE,
-                "the engine failed authentication (auth_failure)",
-            ),
-            WrapperErrorKind::AuthRevoked {} => Failure::dead(
-                AUTH_REVOKED,
-                "the engine's account authorization was revoked (auth_revoked)",
-            ),
-            WrapperErrorKind::SandboxFailed {} if meta.is_post_run_handback_failure() => {
-                Failure::requeue(
+        Ok(RunOutcome::WrapperError(wrapper)) => {
+            let kind = WrapperErrorKind::classify(wrapper);
+            match kind.disposition(meta.exit_code, meta.seconds) {
+                WrapperDisposition::Requeue => {
+                    Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
+                }
+                WrapperDisposition::HandbackRequeue => Failure::requeue(
                     "agent_handback_failed",
                     format!(
                         "the agent ran for {}s and its wrapper failed hand-back (exit {:?}, \
                          sandbox_failed): check `.spawn/context/` or bundle size limits",
                         meta.seconds, meta.exit_code
                     ),
-                )
+                ),
+                WrapperDisposition::Dead => match kind {
+                    WrapperErrorKind::QuotaExhausted {} => Failure::dead(
+                        QUOTA_EXHAUSTED,
+                        "the engine's account is out of quota (quota_exhausted)",
+                    ),
+                    WrapperErrorKind::RateLimited {} => Failure::dead(
+                        RATE_LIMITED,
+                        "the engine hit a transient HTTP 429 rate limit (rate_limited)",
+                    ),
+                    WrapperErrorKind::AuthFailure {} => Failure::dead(
+                        AUTH_FAILURE,
+                        "the engine failed authentication (auth_failure)",
+                    ),
+                    WrapperErrorKind::AuthRevoked {} => Failure::dead(
+                        AUTH_REVOKED,
+                        "the engine's account authorization was revoked (auth_revoked)",
+                    ),
+                    _ => Failure::dead(wrapper, format!("the engine failed: {wrapper}")),
+                },
+                WrapperDisposition::NodeFault => match kind {
+                    WrapperErrorKind::ScratchBudgetExceeded {} => {
+                        Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
+                    }
+                    WrapperErrorKind::PaneKilled {} => Failure::node(
+                        PANE_KILLED,
+                        "the agent's pane was externally killed before hand-back",
+                    ),
+                    _ => Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}")),
+                },
             }
-            _ => Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}")),
-        },
+        }
         Ok(outcome @ (RunOutcome::Signalled(_) | RunOutcome::Exited { .. })) => {
             match &meta.agent_return {
                 Some(returned) => {

@@ -1,0 +1,91 @@
+// Formally verified cross-repo ResultMeta outcome & wrapper-disposition kernel
+// shared by `thinkseek/spawn` (Rust) and `thinkseek/spawn-node` (Go); mirrors node-protocol-v1 §3.5 & §6.2.
+
+unit spawn.result_outcome v1
+
+type OutcomeKind = InvalidTimedOutAndSelfFenced | InvalidExitAndSignal | InvalidExitCode
+  | InvalidWrapperError | InvalidNoOutcome | SelfFenced | WrapperError | TimedOut | Signalled | Exited
+
+type WrapperKind = TmpfsBudgetExceeded | ScratchBudgetExceeded | AgentDrained | PaneKilled
+  | FetchFailed | DigestMismatch | InputsMissing | ScenariosMismatch | RequiresNotHeld
+  | FloorOverCap | MountFailed | ForbiddenPathReadable | CapDropFailed | PopulateFailed
+  | SandboxFailed | UnsupportedKind | QuotaExhausted | RateLimited | AuthFailure
+  | AuthRevoked | Unknown
+
+type WrapperDisposition = Requeue | Dead | NodeFault | HandbackRequeue
+type WrapperField = Absent | Empty | Present
+type ProcessStatus = Neither | Exited | Signalled | Both
+
+type ResultWireInput = {
+  timed_out: bool, self_fenced: bool, wrapper_field: WrapperField,
+  process_status: ProcessStatus, exit_code: i64
+}
+
+// Validate mutually exclusive wire flags & exit_code bounds, then classify §6.2 precedence:
+// SelfFenced > WrapperError > TimedOut > Signalled > Exited.
+op classify_wire_outcome(req: ResultWireInput) -> OutcomeKind
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when req.timed_out && req.self_fenced => out == OutcomeKind.InvalidTimedOutAndSelfFenced
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status == ProcessStatus.Both => out == OutcomeKind.InvalidExitAndSignal
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64) => out == OutcomeKind.InvalidExitCode
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status != ProcessStatus.Both && !(req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64)) && req.wrapper_field == WrapperField.Empty => out == OutcomeKind.InvalidWrapperError
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status != ProcessStatus.Both && !(req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64)) && req.wrapper_field != WrapperField.Empty && req.self_fenced => out == OutcomeKind.SelfFenced
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status != ProcessStatus.Both && !(req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64)) && !req.self_fenced && req.wrapper_field == WrapperField.Present => out == OutcomeKind.WrapperError
+  rule   when !(req.timed_out && req.self_fenced) && req.process_status != ProcessStatus.Both && !(req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64)) && !req.self_fenced && req.wrapper_field == WrapperField.Absent && req.timed_out => out == OutcomeKind.TimedOut
+  rule   when !req.timed_out && !req.self_fenced && req.wrapper_field == WrapperField.Absent && req.process_status == ProcessStatus.Signalled => out == OutcomeKind.Signalled
+  rule   when !req.timed_out && !req.self_fenced && req.wrapper_field == WrapperField.Absent && req.process_status == ProcessStatus.Exited && req.exit_code >= 0i64 && req.exit_code <= 255i64 => out == OutcomeKind.Exited
+  rule   when !req.timed_out && !req.self_fenced && req.wrapper_field == WrapperField.Absent && req.process_status == ProcessStatus.Neither => out == OutcomeKind.InvalidNoOutcome
+{
+  if req.timed_out && req.self_fenced { return OutcomeKind.InvalidTimedOutAndSelfFenced; }
+  if req.process_status == ProcessStatus.Both { return OutcomeKind.InvalidExitAndSignal; }
+  if req.process_status == ProcessStatus.Exited && (req.exit_code < 0i64 || req.exit_code > 255i64) { return OutcomeKind.InvalidExitCode; }
+  if req.wrapper_field == WrapperField.Empty { return OutcomeKind.InvalidWrapperError; }
+  if req.self_fenced { return OutcomeKind.SelfFenced; }
+  if req.wrapper_field == WrapperField.Present { return OutcomeKind.WrapperError; }
+  if req.timed_out { return OutcomeKind.TimedOut; }
+  if req.process_status == ProcessStatus.Signalled { return OutcomeKind.Signalled; }
+  if req.process_status == ProcessStatus.Exited { return OutcomeKind.Exited; }
+  return OutcomeKind.InvalidNoOutcome;
+}
+
+// Post-run hand-back failure: sandbox_failed with exit 0 OR (exit 125 && seconds >= 60).
+op is_post_run_handback_failure(wrapper: WrapperKind, has_exit_code: bool, exit_code: i64, seconds: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when wrapper != WrapperKind.SandboxFailed => out == false
+  rule   when !has_exit_code => out == false
+  rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && exit_code == 0i64 => out == true
+  rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && exit_code == 125i64 && seconds >= 60i64 => out == true
+  rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && exit_code == 125i64 && seconds < 60i64 => out == false
+  rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && exit_code != 0i64 && exit_code != 125i64 => out == false
+{
+  if wrapper != WrapperKind.SandboxFailed || !has_exit_code { return false; }
+  if exit_code == 0i64 { return true; }
+  return exit_code == 125i64 && seconds >= 60i64;
+}
+
+// Compile-time exhaustive dispatch over all 21 WrapperKind variants (zero wildcard fallback).
+op classify_wrapper_disposition(wrapper: WrapperKind, has_exit_code: bool, exit_code: i64, seconds: i64) -> WrapperDisposition
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when wrapper == WrapperKind.TmpfsBudgetExceeded || wrapper == WrapperKind.AgentDrained => out == WrapperDisposition.Requeue
+  rule   when wrapper == WrapperKind.QuotaExhausted || wrapper == WrapperKind.RateLimited || wrapper == WrapperKind.AuthFailure || wrapper == WrapperKind.AuthRevoked => out == WrapperDisposition.Dead
+  rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && (exit_code == 0i64 || (exit_code == 125i64 && seconds >= 60i64)) => out == WrapperDisposition.HandbackRequeue
+  rule   when wrapper == WrapperKind.SandboxFailed && (!has_exit_code || (exit_code != 0i64 && !(exit_code == 125i64 && seconds >= 60i64))) => out == WrapperDisposition.NodeFault
+  rule   when wrapper == WrapperKind.ScratchBudgetExceeded || wrapper == WrapperKind.PaneKilled || wrapper == WrapperKind.Unknown => out == WrapperDisposition.NodeFault
+{
+  match wrapper {
+    WrapperKind.TmpfsBudgetExceeded | WrapperKind.AgentDrained => { return WrapperDisposition.Requeue; }
+    WrapperKind.QuotaExhausted | WrapperKind.RateLimited | WrapperKind.AuthFailure | WrapperKind.AuthRevoked => { return WrapperDisposition.Dead; }
+    WrapperKind.SandboxFailed => {
+      if is_post_run_handback_failure(wrapper, has_exit_code, exit_code, seconds) { return WrapperDisposition.HandbackRequeue; }
+      return WrapperDisposition.NodeFault;
+    }
+    WrapperKind.ScratchBudgetExceeded | WrapperKind.PaneKilled | WrapperKind.FetchFailed
+      | WrapperKind.DigestMismatch | WrapperKind.InputsMissing | WrapperKind.ScenariosMismatch
+      | WrapperKind.RequiresNotHeld | WrapperKind.FloorOverCap | WrapperKind.MountFailed
+      | WrapperKind.ForbiddenPathReadable | WrapperKind.CapDropFailed | WrapperKind.PopulateFailed
+      | WrapperKind.UnsupportedKind | WrapperKind.Unknown => { return WrapperDisposition.NodeFault; }
+  }
+}

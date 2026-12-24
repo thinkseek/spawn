@@ -4,8 +4,18 @@ use serde::{Deserialize, Serialize};
 
 use super::codec::{EMPTY_SHA256, is_lower_hex, sha256_hex};
 use super::json::{self, OrderedMap};
+use super::result_outcome_verified::{
+    SpawnResultOutcomeOutcomeKind, SpawnResultOutcomeProcessStatus,
+    SpawnResultOutcomeResultWireInput, SpawnResultOutcomeWrapperDisposition,
+    SpawnResultOutcomeWrapperField, SpawnResultOutcomeWrapperKind,
+    spawn_result_outcome_classify_wire_outcome, spawn_result_outcome_classify_wrapper_disposition,
+    spawn_result_outcome_is_post_run_handback_failure,
+};
 use super::target::is_job_id;
 use super::{Error, Limit, VERSION};
+
+/// Verified failure disposition for a node `wrapper_error` wire code.
+pub use super::result_outcome_verified::SpawnResultOutcomeWrapperDisposition as WrapperDisposition;
 
 /// The signal a gate died of: a number, or a name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +142,50 @@ impl<'a> WrapperErrorKind<'a> {
             AUTH_REVOKED => WrapperErrorKind::AuthRevoked {},
             unknown => WrapperErrorKind::Unknown { code: unknown },
         }
+    }
+
+    /// Map this classified wire code onto its Cairn-verified closed enum discriminant.
+    #[must_use]
+    pub const fn as_verified_kind(self) -> SpawnResultOutcomeWrapperKind {
+        match self {
+            Self::TmpfsBudgetExceeded {} => SpawnResultOutcomeWrapperKind::TmpfsBudgetExceeded,
+            Self::ScratchBudgetExceeded {} => SpawnResultOutcomeWrapperKind::ScratchBudgetExceeded,
+            Self::AgentDrained {} => SpawnResultOutcomeWrapperKind::AgentDrained,
+            Self::PaneKilled {} => SpawnResultOutcomeWrapperKind::PaneKilled,
+            Self::FetchFailed {} => SpawnResultOutcomeWrapperKind::FetchFailed,
+            Self::DigestMismatch {} => SpawnResultOutcomeWrapperKind::DigestMismatch,
+            Self::InputsMissing {} => SpawnResultOutcomeWrapperKind::InputsMissing,
+            Self::ScenariosMismatch {} => SpawnResultOutcomeWrapperKind::ScenariosMismatch,
+            Self::RequiresNotHeld {} => SpawnResultOutcomeWrapperKind::RequiresNotHeld,
+            Self::FloorOverCap {} => SpawnResultOutcomeWrapperKind::FloorOverCap,
+            Self::MountFailed {} => SpawnResultOutcomeWrapperKind::MountFailed,
+            Self::ForbiddenPathReadable {} => SpawnResultOutcomeWrapperKind::ForbiddenPathReadable,
+            Self::CapDropFailed {} => SpawnResultOutcomeWrapperKind::CapDropFailed,
+            Self::PopulateFailed {} => SpawnResultOutcomeWrapperKind::PopulateFailed,
+            Self::SandboxFailed {} => SpawnResultOutcomeWrapperKind::SandboxFailed,
+            Self::UnsupportedKind {} => SpawnResultOutcomeWrapperKind::UnsupportedKind,
+            Self::QuotaExhausted {} => SpawnResultOutcomeWrapperKind::QuotaExhausted,
+            Self::RateLimited {} => SpawnResultOutcomeWrapperKind::RateLimited,
+            Self::AuthFailure {} => SpawnResultOutcomeWrapperKind::AuthFailure,
+            Self::AuthRevoked {} => SpawnResultOutcomeWrapperKind::AuthRevoked,
+            Self::Unknown { .. } => SpawnResultOutcomeWrapperKind::Unknown,
+        }
+    }
+
+    /// Evaluate the Cairn-verified failure disposition for this wrapper error.
+    #[must_use]
+    pub fn disposition(
+        self,
+        exit_code: Option<i64>,
+        seconds: u64,
+    ) -> SpawnResultOutcomeWrapperDisposition {
+        let secs = i64::try_from(seconds).unwrap_or(i64::MAX);
+        spawn_result_outcome_classify_wrapper_disposition(
+            self.as_verified_kind(),
+            exit_code.is_some(),
+            exit_code.unwrap_or(0),
+            secs,
+        )
     }
 }
 
@@ -386,14 +440,16 @@ impl ResultMeta {
     /// These are not host sandbox-startup failures and should not strike the
     /// compute node.
     pub fn is_post_run_handback_failure(&self) -> bool {
-        matches!(
-            self.wrapper_error
-                .as_deref()
-                .map(WrapperErrorKind::classify),
-            Some(WrapperErrorKind::SandboxFailed {})
-        ) && (self.exit_code == Some(0)
-            || (self.exit_code == Some(WRAP_FAILED_EXIT)
-                && self.seconds >= POST_RUN_HANDBACK_MIN_SECONDS))
+        let Some(wrapper) = self.wrapper_error.as_deref() else {
+            return false;
+        };
+        let secs = i64::try_from(self.seconds).unwrap_or(i64::MAX);
+        spawn_result_outcome_is_post_run_handback_failure(
+            WrapperErrorKind::classify(wrapper).as_verified_kind(),
+            self.exit_code.is_some(),
+            self.exit_code.unwrap_or(0),
+            secs,
+        )
     }
 
     /// The length of the bundle that follows the log: an agent's return's,
@@ -405,35 +461,48 @@ impl ResultMeta {
 
     /// How the job ended ([`RunOutcome`]). Refuses a line whose ending
     pub fn outcome(&self) -> Result<RunOutcome<'_>, Error> {
-        enum Status<'a> {
-            Exited(u8),
-            Signalled(&'a Signal),
-        }
-        let status = match (self.exit_code, &self.signal) {
-            (Some(_), Some(_)) => return Err(Error::Body("exit_code and signal")),
-            (Some(code), None) => Some(Status::Exited(
-                u8::try_from(code).map_err(|_| Error::Body("exit_code"))?,
+        use SpawnResultOutcomeOutcomeKind as K;
+        use SpawnResultOutcomeProcessStatus as P;
+        use SpawnResultOutcomeWrapperField as W;
+
+        let wrapper = self.wrapper_error.as_deref();
+        let wrapper_field = match wrapper {
+            None => W::Absent,
+            Some("") => W::Empty,
+            Some(_) => W::Present,
+        };
+        let process_status = match (self.exit_code.is_some(), self.signal.is_some()) {
+            (false, false) => P::Neither,
+            (true, false) => P::Exited,
+            (false, true) => P::Signalled,
+            (true, true) => P::Both,
+        };
+        match spawn_result_outcome_classify_wire_outcome(SpawnResultOutcomeResultWireInput {
+            timed_out: self.termination == Termination::TimedOut,
+            self_fenced: self.termination == Termination::SelfFenced,
+            wrapper_field,
+            process_status,
+            exit_code: self.exit_code.unwrap_or(0),
+        }) {
+            K::InvalidTimedOutAndSelfFenced => Err(Error::Body("timed_out and self_fenced")),
+            K::InvalidExitAndSignal => Err(Error::Body("exit_code and signal")),
+            K::InvalidExitCode => Err(Error::Body("exit_code")),
+            K::InvalidWrapperError => Err(Error::Body("wrapper_error")),
+            K::InvalidNoOutcome => Err(Error::Body("no outcome")),
+            K::SelfFenced => Ok(RunOutcome::SelfFenced),
+            K::WrapperError => Ok(RunOutcome::WrapperError(
+                wrapper.expect("checked non-empty wrapper_error"),
             )),
-            (None, Some(signal)) => Some(Status::Signalled(signal)),
-            (None, None) => None,
-        };
-        let wrapper = match self.wrapper_error.as_deref() {
-            Some("") => return Err(Error::Body("wrapper_error")),
-            wrapper => wrapper,
-        };
-        Ok(match (self.termination, wrapper, status) {
-            (Termination::SelfFenced, _, _) => RunOutcome::SelfFenced,
-            (_, Some(error), _) => RunOutcome::WrapperError(error),
-            (Termination::TimedOut, None, _) => RunOutcome::TimedOut,
-            (Termination::Ran, None, Some(Status::Signalled(signal))) => {
-                RunOutcome::Signalled(signal)
-            }
-            (Termination::Ran, None, Some(Status::Exited(code))) => RunOutcome::Exited {
-                code,
+            K::TimedOut => Ok(RunOutcome::TimedOut),
+            K::Signalled => Ok(RunOutcome::Signalled(
+                self.signal.as_ref().expect("checked signal present"),
+            )),
+            K::Exited => Ok(RunOutcome::Exited {
+                code: u8::try_from(self.exit_code.expect("checked exit_code present"))
+                    .map_err(|_| Error::Body("exit_code"))?,
                 verdict: self.verdict_raw.as_deref(),
-            },
-            (Termination::Ran, None, None) => return Err(Error::Body("no outcome")),
-        })
+            }),
+        }
     }
 
     /// The metadata line (without its newline): the signed body.
