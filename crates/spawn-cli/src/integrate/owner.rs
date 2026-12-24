@@ -1494,6 +1494,9 @@ fn no_verdict(failure: crate::gate::GateFailure) -> String {
         GateFailure::HostFault {
             scenario, reason, ..
         } => format!("the host's fault on {scenario}: {reason}"),
+        GateFailure::MemoryLimit { scope, .. } => {
+            format!("the gate was killed by its memory limit ({scope})")
+        }
         GateFailure::CannotJudge { scenario, .. } => format!("the host cannot judge {scenario}"),
         GateFailure::ValidatorDefect { defects, .. } => format!(
             "a validator defect on {} (no verdict: the gate judged it as a task's)",

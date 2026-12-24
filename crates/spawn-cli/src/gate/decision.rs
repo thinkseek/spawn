@@ -161,6 +161,14 @@ pub(crate) enum GateFailure {
         tree: Option<SandboxTree>,
         log: String,
     },
+    MemoryLimit {
+        scope: String,
+        memory_high: u64,
+        memory_max: u64,
+        oom_kills: u64,
+        memory_peak: Option<u64>,
+        log: String,
+    },
     ValidatorDefect {
         scenario: String,
         runs: String,

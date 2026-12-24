@@ -44,6 +44,18 @@ systemctl --user daemon-reload && systemctl --user enable --now spawn-hc
 ls -l "/run/user/$(id -u)/herdr-core/default.sock"
 ```
 
+### Resource envelopes (`spawn.slice`)
+
+When `SPAWN_ENVELOPE=systemd` (default) and the user manager delegates cgroup v2 `memory`, `spawn loop` and
+`spawn integrate` configure `SPAWN_SLICE` (default `spawn.slice`: `MemoryHigh=16G`, `MemoryMax=20G`, `CPUWeight=50`)
+and place every execution (`<stem>-<exec_id>.scope`) and local gate (`<stem>-gate-<task_id>-<n>.scope`) in its own
+transient scope (`MemoryHigh=10G`, `MemoryMax=12G`, `MemorySwapMax=4G`, `OOMPolicy=stop`). Inspect live usage with:
+
+```sh
+systemctl --user status spawn.slice
+systemd-cgtop
+```
+
 Install core user units once: copy to `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl
 --user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path
 spawn-model-relay`.

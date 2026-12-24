@@ -171,6 +171,12 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
   `--dry-run` / `SPAWN_MAINTENANCE_DRY_RUN=1`) reaps dead `spawn-gate.XXXXXX` dirs, rotates `spawn-*.dump` beyond newest 5, vacuums test catalogs, and cleans stale workspace archives/idle workers. Does not prune kache, `.sources`, or
   `.transcripts`.
 
+## Resource envelopes
+
+- **Settings**: `SPAWN_ENVELOPE` (`systemd` default, `off`), `SPAWN_SLICE` (`spawn.slice`), slice limits `SPAWN_SLICE_MEMORY_HIGH` (`16G`), `SPAWN_SLICE_MEMORY_MAX` (`20G`), `SPAWN_SLICE_CPU_WEIGHT` (`50`), and per-execution / per-gate `MemoryHigh` (`10G`), `MemoryMax` (`12G`), `MemorySwapMax` (`4G`). Invalid or inconsistent bounds fail startup on both `spawn loop` and `spawn integrate`.
+- **Scopes & recovery**: each execution runs in `<stem>-<execution_id>.scope` and each local gate runs in `<stem>-gate-<task_id>-<n>.scope` under `SPAWN_SLICE` with `OOMPolicy=stop`. Cgroup `memory.events` `oom_kill` or unit `Result=oom-kill` classifies execution OOM kills as `execution.interrupted` (`cause: "memory_limit"`, `path: "resume"`) and gate OOM kills as `task.gated` (`verdict: "host_fault"`, `evidence: "memory_limit"`, exponential backoff, never counted toward halt).
+- **Admission**: new execution starts/resumes and local gates check slice `anon + shmem <= slice_max - envelope_max` first, then host `MemAvailable >= envelope_max`; waiting starts record `admission.waiting` once and `admission.admitted` with DB-clock `waited_ms` upon admission. Live cgroup stats and waiting agents appear in `spawn fleet` and `GET /api/fleet`.
+
 <a id="systemic-auto-gc"></a>
 
 ### Systemic Auto-GC (`spawn gc` & `spawn-gc.timer`)

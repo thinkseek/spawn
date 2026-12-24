@@ -60,6 +60,20 @@ pub(crate) const ADMISSION_OPEN_WAIT: &str = "select r.at_ms \
              and e.kind -> 'detail' -> 'record' ->> $2 = $3 \
            order by e.session_seq desc limit 1) r \
    where r.rec ->> 'type' = 'admission.waiting'";
+pub(crate) const TASK_GATED_COUNT: &str = "select count(*)::bigint from mission_task_stage_facts where task_id = $1 and event_type = 'task.gated'";
+pub(crate) const ADMISSION_OPEN_WAITS: &str = "select coalesce(jsonb_agg(jsonb_build_object(\
+    'agent_id', r.rec ->> 'agent_id', 'session_id', r.rec ->> 'session_id', \
+    'command_id', (r.rec ->> 'command_id')::bigint, 'envelope_bytes', (r.rec ->> 'envelope_bytes')::bigint, \
+    'measure', r.rec ->> 'measure', 'measured_bytes', (r.rec ->> 'measured_bytes')::bigint, \
+    'threshold_bytes', (r.rec ->> 'threshold_bytes')::bigint, 'at_ms', r.at_ms) order by r.at_ms), '[]'::jsonb) \
+    from (select distinct on (e.kind -> 'detail' -> 'record' ->> 'agent_id') \
+            e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' as rec \
+            from spawn_events e \
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+             and e.kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted') \
+             and e.kind -> 'detail' -> 'record' ->> 'kind' = 'execution' \
+           order by e.kind -> 'detail' -> 'record' ->> 'agent_id', e.session_seq desc) r \
+   where r.rec ->> 'type' = 'admission.waiting'";
 
 pub(crate) const HOST_STORAGE: &str = concat!(
     "with samples as ( \
@@ -418,6 +432,14 @@ impl PostgresStore {
         /// Timestamp (`at_ms`) of an open `admission.waiting` record for `(kind, subject_key = subject_id)`, if un-admitted.
         pub fn admission_open_wait(&self, kind: &str, subject_key: &str, subject_id: i64) -> Result<Option<i64>, StoreError> {
             query_opt_scalar(ADMISSION_OPEN_WAIT, &kind, &subject_key, &subject_id.to_string())
+        }
+        /// Number of `task.gated` records recorded for `task_id`.
+        pub fn task_gated_count(&self, task_id: i64) -> Result<i64, StoreError> {
+            query_scalar(TASK_GATED_COUNT, &task_id)
+        }
+        /// Currently open `admission.waiting` records for execution starts.
+        pub fn admission_open_waits(&self) -> Result<Value, StoreError> {
+            query_json(ADMISSION_OPEN_WAITS)
         }
         /// Latest `host.judge` record per judge.
         pub fn host_judge(&self) -> Result<Value, StoreError> { query_json(HOST_JUDGE) }

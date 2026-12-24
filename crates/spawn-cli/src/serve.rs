@@ -6531,10 +6531,14 @@ fn fleet_with_bridge(
     health["memory"] = crate::memory::report();
     health["storage"] = storage;
     health["backups"] = Value::clone(&backups);
+    let host_env = store.host_envelope().unwrap_or(Value::Null);
+    let open_waits = store.admission_open_waits().unwrap_or_else(|_| json!([]));
+    health["envelope"] = crate::envelope::slice_report(&host_env);
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &context);
     agent_status::with_status(&mut agents);
     agent_status::filter_synthetic_ghosts(&mut agents);
+    crate::envelope::enrich_fleet(&mut agents, &host_env, &open_waits);
     let remote_agents = store.home_remote_agents().map_err(err)?;
     if let Some(rows) = agents.as_array_mut() {
         home::merge_remote_agents(rows, &remote_agents);
