@@ -87,6 +87,7 @@ pub(super) struct HomeFreshness {
 #[serde(rename_all = "snake_case")]
 pub(super) enum SystemHealthTone {
     Healthy,
+    Recovering,
     Attention,
     Degraded,
 }
@@ -202,10 +203,21 @@ pub(super) struct DiskCapacity {
     pub(super) low: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct AutoHandledAlert {
+    pub(super) key: String,
+    pub(super) kind: String,
+    pub(super) subject: String,
+    pub(super) text: String,
+    pub(super) handler: actions::OpsHandler,
+    pub(super) fired_at_ms: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct HomeSystemStatus {
     pub(super) tone: SystemHealthTone,
     pub(super) reasons: Vec<HealthReason>,
+    pub(super) ops_handling: Vec<AutoHandledAlert>,
     pub(super) host_resources: HostResources,
 }
 
@@ -452,8 +464,35 @@ fn collect_system_status(
     summary: &StatusSummary<'_>,
 ) -> HomeSystemStatus {
     let mut reasons = Vec::new();
-    reasons.extend(outage_reason(sources));
-    reasons.extend(ops_alert_reason(sources));
+    let escalated_ids = actions::escalated_ops_event_ids(sources);
+    let mut outages = Vec::new();
+    let mut ops_visible = Vec::new();
+    let mut ops_handling = Vec::new();
+    for alert in actions::live_alerts(sources) {
+        match actions::classify_alert(alert, sources, &escalated_ids) {
+            actions::AlertDisposition::Ignore {} => {}
+            actions::AlertDisposition::Outage {} => outages.push(alert_ref(alert)),
+            actions::AlertDisposition::AutoHandling { handler } => {
+                ops_handling.push(AutoHandledAlert {
+                    key: str_or(alert, "key"),
+                    kind: str_or(alert, "kind"),
+                    subject: str_or(alert, "subject"),
+                    text: str_or(alert, "text"),
+                    handler,
+                    fired_at_ms: int(alert, "fired_at_ms"),
+                });
+            }
+            actions::AlertDisposition::EscalateToHealth {} => ops_visible.push(alert_ref(alert)),
+        }
+    }
+    if !outages.is_empty() {
+        reasons.push(HealthReason::OutageAlert { alerts: outages });
+    }
+    if !ops_visible.is_empty() {
+        reasons.push(HealthReason::OpsAlert {
+            alerts: ops_visible,
+        });
+    }
     reasons.extend(fleet::node_reasons(summary.cluster, summary.idle));
     if let Some(halted) = summary.missions.halted_refs() {
         reasons.push(HealthReason::MissionHalted { missions: halted });
@@ -481,15 +520,18 @@ fn collect_system_status(
         .iter()
         .map(HealthReason::tone)
         .max()
-        .unwrap_or(SystemHealthTone::Healthy);
+        .unwrap_or(if ops_handling.is_empty() {
+            SystemHealthTone::Healthy
+        } else {
+            SystemHealthTone::Recovering
+        });
     HomeSystemStatus {
         tone,
         reasons,
+        ops_handling,
         host_resources: host_resources(memory, disk),
     }
 }
-
-const OUTAGE_ALERT_KINDS: [&str; 3] = ["deploy_failed", "integrator_down", "judge_down"];
 
 pub(super) fn can_decide_halt(mission: &Value) -> bool {
     matches!(text(mission, "state"), Some("open" | "active"))
@@ -502,24 +544,6 @@ fn alert_ref(alert: &Value) -> AlertRef {
         kind: str_or(alert, "kind"),
         subject: str_or(alert, "subject"),
     }
-}
-
-fn outage_reason(sources: &actions::Sources) -> Option<HealthReason> {
-    let alerts: Vec<_> = actions::live_alerts_on(sources.alerts, sources.rows, sources.board)
-        .filter(|alert| OUTAGE_ALERT_KINDS.contains(&text(alert, "kind").unwrap_or_default()))
-        .map(alert_ref)
-        .collect();
-    (!alerts.is_empty()).then_some(HealthReason::OutageAlert { alerts })
-}
-
-fn ops_alert_reason(sources: &actions::Sources) -> Option<HealthReason> {
-    let alerts: Vec<_> = actions::owner_alerts(sources)
-        .filter(|(alert, row)| {
-            row.is_none() && !OUTAGE_ALERT_KINDS.contains(&text(alert, "kind").unwrap_or_default())
-        })
-        .map(|(alert, _)| alert_ref(alert))
-        .collect();
-    (!alerts.is_empty()).then_some(HealthReason::OpsAlert { alerts })
 }
 
 const TMPDIR_LABEL: &str = "tmpdir";

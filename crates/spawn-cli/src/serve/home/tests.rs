@@ -359,9 +359,6 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
         Why::DeliveryFailed,
         Why::NudgeFailed,
         Why::ResumeFailed,
-        Why::DiskRecovered,
-        Why::MainGreen,
-        Why::SourceBack,
         Why::Charter,
         Why::BackgroundJob,
         Why::ObjectiveYielded,
@@ -422,28 +419,188 @@ fn pending_supervisor_internal_escalations_stay_know_while_owner_escalations_sta
 }
 
 #[test]
+fn host_ops_digests_do_not_leak_into_inbox() {
+    use crate::dispatch::{Why, heading};
+
+    for why in [
+        Why::OperationalAlert,
+        Why::Disk,
+        Why::DiskRecovered,
+        Why::GateRoom,
+        Why::GateHostFault,
+        Why::GateBaseDisagrees,
+        Why::MainRed,
+        Why::MainGreen,
+        Why::SourceAway,
+        Why::SourceBack,
+        Why::DrainExpired,
+    ] {
+        let mut input = inputs(super::test_fixtures::healthy_supervisor());
+        input.attention = Ok(json!({
+            "pending": [{
+                "session_id": "host",
+                "agent_id": null,
+                "why": heading(why),
+                "line": "host ops digest",
+                "tag": format!("host-{why:?}"),
+                "since_ms": NOW - 30_000,
+            }],
+            "told": [],
+            "holds": [],
+            "supervisor": null,
+        }));
+        let check = build(input);
+        assert_eq!(check.action_required.act_count, 0, "why={why:?}");
+        assert_eq!(check.action_required.know_count, 0, "why={why:?}");
+        assert_eq!(
+            check.system_status.tone,
+            SystemHealthTone::Healthy,
+            "why={why:?}"
+        );
+    }
+}
+
+#[test]
 fn inbox_partitions_live_decisions_and_diagnostic_alerts() {
-    let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    use super::actions::{ActionCapability, OpsHandler};
+
+    let mut rows = super::test_fixtures::healthy_supervisor();
+    rows.as_array_mut().unwrap().push(row(
+        "session_resident_ops",
+        "agent_resident_ops",
+        "worker",
+        &idle(),
+    ));
+    let mut input = inputs(rows);
     input.alerts = Ok(json!([
-        {"kind":"credential_health","state":"open","subject":"pool","evidence":{"command":"check"}},
-        {"kind":"archive_failed","state":"open","subject":"disk"},
-        {"kind":"drill_failed","state":"open","subject":"host"},
-        {"kind":"server_error","state":"open","subject":"control"},
-        {"kind":"unknown","state":"open","subject":"ctl"},
-        {"kind":"mission_idle","state":"open"},
-        {"kind":"disk_low","state":"cleared"},
-        {"kind":"source_main_red","state":"open","fired_at_ms":NOW},
-        {"kind":"command_failed","state":"open","key":"live","subject":"session_supervisor"}
+        {"kind":"credential_health","state":"open","subject":"pool","fired_at_ms":NOW - 60_000,"evidence":{"command":"check"}},
+        {"kind":"archive_failed","state":"open","key":"archive:1","subject":"disk","fired_at_ms":NOW - 60_000,"text":"archive failed"},
+        {"kind":"drill_failed","state":"open","key":"drill:1","subject":"host","fired_at_ms":NOW - 60_000,"text":"drill failed"},
+        {"kind":"server_error","state":"open","key":"server_error:1","subject":"control","fired_at_ms":NOW - 60_000,"text":"http 500"},
+        {"kind":"unknown","state":"open","subject":"ctl","fired_at_ms":NOW - 60_000},
+        {"kind":"mission_idle","state":"open","fired_at_ms":NOW - 60_000},
+        {"kind":"disk_low","state":"cleared","fired_at_ms":NOW - 60_000},
+        {"kind":"source_main_red","state":"open","key":"main_red:1","fired_at_ms":NOW - 60_000,"text":"main red"},
+        {"kind":"command_failed","state":"open","key":"cmd:live","subject":"session_supervisor","fired_event_id":401,"fired_at_ms":NOW - 60_000,"text":"cmd exited 1"}
     ]));
     let home = build(input);
+    // Owner-boundary (`credential_health`) and unclassified (`unknown`) surface as OpsAlert (Attention).
     assert_eq!(home.system_status.tone, SystemHealthTone::Attention);
-    assert!(home.system_status.reasons.iter().any(|r| matches!(r, HealthReason::OpsAlert {alerts}
-        if alerts.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>() == ["credential_health","archive_failed","drill_failed","server_error","unknown"])));
-    assert_eq!(home.action_required.items.len(), 1);
-    assert_eq!(home.action_required.act_count, 1);
-    assert!(
-        matches!(&home.action_required.items[0].capability, super::actions::ActionCapability::InlineText { session_id, .. } if session_id=="session_supervisor")
+    assert!(home.system_status.reasons.iter().any(|r| matches!(r, HealthReason::OpsAlert { alerts }
+        if alerts.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>() == ["credential_health", "unknown"])));
+    // Ordinary ops alerts (including command_failed targeting a live session) are auto-handled,
+    // never promoted to Inbox Act without an explicit supervisor owner-decision escalation.
+    assert_eq!(home.action_required.act_count, 0);
+    assert_eq!(home.action_required.items.len(), 0);
+    let handled_kinds: Vec<(&str, OpsHandler)> = home
+        .system_status
+        .ops_handling
+        .iter()
+        .map(|a| (a.kind.as_str(), a.handler))
+        .collect();
+    assert_eq!(
+        handled_kinds,
+        vec![
+            ("archive_failed", OpsHandler::OpsResident),
+            ("drill_failed", OpsHandler::OpsResident),
+            ("server_error", OpsHandler::Supervisor),
+            ("source_main_red", OpsHandler::Supervisor),
+            ("command_failed", OpsHandler::Supervisor),
+        ]
     );
+
+    // Explicit supervisor `For the owner: [ops:<fired_event_id>] ...` promotes ONLY that bound alert to Act.
+    let mut escalated = inputs(super::test_fixtures::healthy_supervisor());
+    escalated.alerts = Ok(json!([
+        {"kind":"server_error","state":"open","key":"server_error:2","subject":"spawn-serve","fired_event_id":777,"fired_at_ms":NOW - 60_000,"text":"500 on /api/x"},
+        {"kind":"graft_unhealthy","state":"open","key":"graft:1","subject":"graftd","fired_event_id":778,"fired_at_ms":NOW - 60_000,"text":"graft lag"}
+    ]));
+    escalated.attention = Ok(json!({
+        "pending": [],
+        "told": [],
+        "holds": [],
+        "supervisor": {
+            "session_id": "session_supervisor",
+            "agent_id": "agent_supervisor",
+            "execution_id": "exec_session_supervisor",
+            "question": null,
+            "for_owner": [
+                {"text": "[ops:777] 3 repair cycles failed on /api/x; approve rollback?", "at_ms": NOW - 10_000, "current": true, "settled": false, "tasks": []},
+                {"text": "[ops:778] stale note before firing", "at_ms": NOW - 90_000, "current": true, "settled": false, "tasks": []}
+            ]
+        }
+    }));
+    let esc_home = build(escalated);
+    assert_eq!(esc_home.action_required.act_count, 1);
+    assert_eq!(esc_home.action_required.items[0].key, "ops-decision:777");
+    assert!(matches!(
+        &esc_home.action_required.items[0].capability,
+        ActionCapability::InlineText { session_id, .. } if session_id == "session_supervisor"
+    ));
+    // Alert 777 is now escalated (no longer quietly auto-handling); alert 778 remains in ops_handling.
+    assert_eq!(
+        esc_home
+            .system_status
+            .ops_handling
+            .iter()
+            .map(|a| a.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["graft_unhealthy"]
+    );
+}
+
+#[test]
+fn ordinary_ops_alerts_recover_quietly_never_green_and_escalate_on_boundaries() {
+    // 1. Ordinary ops alerts with healthy supervisor -> Recovering (NOT Healthy/green, NOT Attention),
+    // zero Inbox Act/Know, full queryable ops_handling state.
+    let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    input.alerts = Ok(json!([
+        {"kind":"server_error","state":"open","key":"se:1","subject":"spawn-serve","fired_event_id":10,"fired_at_ms":NOW - 30_000,"text":"500 on /api/foo"},
+        {"kind":"node_gate_host_fault","state":"open","key":"nghf:n1","subject":"n1","fired_event_id":11,"fired_at_ms":NOW - 30_000,"text":"gate host fault"}
+    ]));
+    let recovering = build(input);
+    assert_eq!(recovering.system_status.tone, SystemHealthTone::Recovering);
+    assert!(recovering.system_status.reasons.is_empty());
+    assert_eq!(recovering.system_status.ops_handling.len(), 2);
+    assert_eq!(recovering.action_required.act_count, 0);
+    assert_eq!(recovering.action_required.know_count, 0);
+
+    // 2. Backstop (>4h) or host_fault_streak >= 10 escalates to OpsAlert (Attention).
+    let mut expired = inputs(super::test_fixtures::healthy_supervisor());
+    expired.alerts = Ok(json!([
+        {"kind":"server_error","state":"open","key":"se:old","subject":"spawn-serve","fired_at_ms":NOW - super::actions::SUPERVISOR_ESCALATION_WINDOW_MS - 1,"text":"old 500"},
+        {"kind":"host_fault_streak","state":"open","key":"hfs:1","subject":"m1","fired_at_ms":NOW - 10_000,"evidence":{"streak":10},"text":"10 faults"}
+    ]));
+    let exp_home = build(expired);
+    assert_eq!(exp_home.system_status.tone, SystemHealthTone::Attention);
+    assert!(exp_home.system_status.ops_handling.is_empty());
+    assert!(
+        exp_home
+            .system_status
+            .reasons
+            .iter()
+            .any(|r| matches!(r, HealthReason::OpsAlert { alerts } if alerts.len() == 2))
+    );
+
+    // 3. Supervisor down or judge_down or major outage -> fails closed (Degraded / OpsAlert).
+    let mut outage = inputs(super::test_fixtures::healthy_supervisor());
+    outage.alerts = Ok(json!([
+        {"kind":"postgres_crash","state":"open","key":"pg:1","subject":"pg","fired_at_ms":NOW - 5_000,"text":"PANIC"},
+        {"kind":"rewrite_refused","state":"open","key":"rw:1","subject":"repo","fired_at_ms":NOW - 5_000,"text":"force push refused"},
+        {"kind":"judge_down","state":"open","key":"jd:1","subject":"jev","fired_at_ms":NOW - 5_000,"text":"judge down"},
+        {"kind":"server_error","state":"open","key":"se:2","subject":"serve","fired_at_ms":NOW - 5_000,"text":"500"}
+    ]));
+    let out_home = build(outage);
+    assert_eq!(out_home.system_status.tone, SystemHealthTone::Degraded);
+    assert!(out_home.system_status.ops_handling.is_empty());
+    assert!(
+        out_home
+            .system_status
+            .reasons
+            .iter()
+            .any(|r| matches!(r, HealthReason::OutageAlert { alerts } if alerts.len() == 3))
+    );
+    assert!(out_home.system_status.reasons.iter().any(|r| matches!(r, HealthReason::OpsAlert { alerts } if alerts.len() == 1 && alerts[0].kind == "server_error")));
 }
 
 #[test]
