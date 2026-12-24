@@ -95,6 +95,7 @@ create unique index if not exists spawn_events_session_seq on spawn_events (sess
 create unique index if not exists spawn_events_source_key on spawn_events (session_id, source, source_event_id)
     where source_event_id is not null;
 create index if not exists spawn_events_session_name on spawn_events (session_id, event_name, id);
+create index if not exists spawn_events_session_name_seq on spawn_events (session_id, event_name, session_seq, id);
 
 -- One outcome of each kind per judging (gate v2, design-gate-survives- restart.md D4).
 create unique index if not exists spawn_events_control_judging_outcome on spawn_events ((kind #>> '{detail,record,judging}'),
@@ -375,8 +376,16 @@ create table if not exists spawn_commands (
     shard_total     integer,
     shard_index     integer,
     unique (principal, idempotency_key));
-alter table spawn_commands add column if not exists shard_total integer;
-alter table spawn_commands add column if not exists shard_index integer;
+do $$ begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_commands'::regclass and attname = 'shard_total' and not attisdropped) then
+        alter table spawn_commands add column shard_total integer;
+    end if;
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_commands'::regclass and attname = 'shard_index' and not attisdropped) then
+        alter table spawn_commands add column shard_index integer;
+    end if;
+end $$;
 do $$ begin
     if exists (select 1 from pg_index ix join pg_class i on i.oid = ix.indexrelid
                join pg_namespace n on n.oid = i.relnamespace
@@ -416,10 +425,22 @@ create table if not exists spawn_bridge_shards (
     checked_backend_start timestamptz,
     checked_executions  text[],
     check (shard_index < shard_total));
-alter table spawn_bridge_shards add column if not exists checked_ms bigint;
-alter table spawn_bridge_shards add column if not exists checked_pid integer;
-alter table spawn_bridge_shards add column if not exists checked_backend_start timestamptz;
-alter table spawn_bridge_shards add column if not exists checked_executions text[];
+do $$
+declare
+    v_col text[];
+begin
+    foreach v_col slice 1 in array array[
+        array['checked_ms', 'bigint'],
+        array['checked_pid', 'integer'],
+        array['checked_backend_start', 'timestamptz'],
+        array['checked_executions', 'text[]']
+    ] loop
+        if not exists (select 1 from pg_attribute
+                        where attrelid = 'spawn_bridge_shards'::regclass and attname = v_col[1] and not attisdropped) then
+            execute format('alter table spawn_bridge_shards add column %I %s', v_col[1], v_col[2]);
+        end if;
+    end loop;
+end $$;
 
 -- Whether a Bridge vouches now for execution `p_execution` of session `p_session`.
 drop function if exists spawn_watched_executions();
@@ -465,8 +486,13 @@ create table if not exists spawn_grants (
     scope     text not null default 'all',
     primary key (principal, agent_id));
 
--- Every start migrates in place.
-alter table spawn_grants add column if not exists scope text not null default 'all';
+-- Every start migrates in place (guarded so re-runs never take AccessExclusiveLock on spawn_grants).
+do $$ begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_grants'::regclass and attname = 'scope' and not attisdropped) then
+        alter table spawn_grants add column scope text not null default 'all';
+    end if;
+end $$;
 
 create or replace function spawn_grant_matches(p_pattern text, p_agent text) returns boolean language sql immutable as $$
     select p_pattern = '*' or p_pattern = p_agent or (right(p_pattern, 1) = '*'
@@ -672,9 +698,15 @@ begin
     return new;
 end
 $$;
-drop trigger if exists spawn_commands_tag_shard on spawn_commands;
-create trigger spawn_commands_tag_shard before insert on spawn_commands
-    for each row execute function spawn_commands_tag_shard_fn();
+do $$ begin
+    if not exists (select 1 from pg_trigger
+                    where tgrelid = 'spawn_commands'::regclass
+                      and tgname = 'spawn_commands_tag_shard'
+                      and not tgisinternal) then
+        create trigger spawn_commands_tag_shard before insert on spawn_commands
+            for each row execute function spawn_commands_tag_shard_fn();
+    end if;
+end $$;
 
 -- Register a live worker's shard assignment at Bridge startup (`recover`), rejecting mixed `shard_total` when other live workers exist.
 drop function if exists spawn_register_bridge_shard(text, integer, integer, integer);
@@ -3127,6 +3159,7 @@ begin
     if p_record ->> 'type' in ('task.aborted', 'task.over_budget', 'task.cancelled') and p_record ->> 'id' ~ '^[0-9]+$' then
         update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_at, lease_epoch = j.lease_epoch + 1,
                node_id = null, boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
+               runtime_phase = case when j.runtime_phase is not null then 'done' else null end,
                result = coalesce(j.result, '{}'::jsonb) || jsonb_build_object('cancelled_reason', 'task_terminal')
          where j.task_id = (p_record ->> 'id')::bigint and j.kind = 'agent' and j.state in ('queued', 'leased', 'result_pending')
            and not exists (select 1 from spawn_remote_return_locks l where l.task_id = j.task_id);
@@ -7535,6 +7568,15 @@ begin
 end $$;
 create index if not exists spawn_structured_leases on spawn_remote_jobs(task_id)
     where state = 'leased' and runtime_phase is not null;
+do $$ begin
+    if exists (select 1 from spawn_remote_jobs
+                where state in ('completed', 'cancelled', 'dead_letter', 'fallback_local')
+                  and runtime_phase is not null and runtime_phase <> 'done' limit 1) then
+        update spawn_remote_jobs set runtime_phase = 'done'
+         where state in ('completed', 'cancelled', 'dead_letter', 'fallback_local')
+           and runtime_phase is not null and runtime_phase <> 'done';
+    end if;
+end $$;
 
 create table if not exists spawn_session_turn_items (
     id bigint generated always as identity primary key,
@@ -9051,6 +9093,7 @@ begin
            -- Stamped with its epoch, named or not (an IPC result may omit it): collection, GC and a retry read it there.
            result = p_result || jsonb_build_object('lease_epoch', p_lease_epoch), result_sha256 = p_result ->> 'result_sha256',
            log_sha256 = p_result ->> 'log_sha256', log_bytes = (p_result ->> 'log_bytes')::bigint,
+           runtime_phase = case when runtime_phase is not null then 'done' else null end,
            lease_expires_ms = null, grace_until_ms = null
      where job_id = p_job_id and lease_epoch = p_lease_epoch and state in ('leased', 'result_pending') and node_id = p_node_id
        -- Active leases require the current boot incarnation.
@@ -9661,6 +9704,7 @@ begin
     -- Recheck state under the row lock. A concurrent grant wins outright.
     with cancelled as (
         update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
+               runtime_phase = case when j.runtime_phase is not null then 'done' else null end,
                result = jsonb_build_object('cancelled_reason', q.cancelled_reason)
           from spawn_remote_queue q
          where j.job_id = q.job_id and j.kind = 'agent' and j.state = 'queued' and q.cancelled_reason is not null
@@ -9675,6 +9719,7 @@ begin
     with terminal as (
         update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
                node_id = null, boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
+               runtime_phase = case when j.runtime_phase is not null then 'done' else null end,
                result = coalesce(j.result, '{}'::jsonb) || jsonb_build_object('cancelled_reason', term.cancel_reason)
           from (select j2.job_id, case when t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
                                        then 'task_terminal' else 'mission_terminal' end as cancel_reason
@@ -9942,7 +9987,8 @@ begin
     with dead as (
         update spawn_remote_jobs j set lease_epoch = j.lease_epoch + 1, state = 'dead_letter',
                node_id = null, boot_id = null, lease_expires_ms = null,
-               grace_until_ms = null, grant_seq = null, finished_at_ms = spawn_now_ms()
+               grace_until_ms = null, grant_seq = null, finished_at_ms = spawn_now_ms(),
+               runtime_phase = case when j.runtime_phase is not null then 'done' else null end
          where j.kind = 'agent' and j.attended_on = p_name and j.state in ('queued', 'leased', 'result_pending')
         returning j.job_id, j.lease_epoch, j.state, j.kind)
     select coalesce(jsonb_agg(jsonb_build_object('name', p_name, 'type', 'remote_job.lease_fenced',
@@ -10296,7 +10342,8 @@ begin
         raise exception 'only the owner takes a remote job back; % may not', session_user using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
-    update spawn_remote_jobs set state = 'fallback_local', lease_epoch = lease_epoch + 1, finished_at_ms = spawn_now_ms()
+    update spawn_remote_jobs set state = 'fallback_local', lease_epoch = lease_epoch + 1, finished_at_ms = spawn_now_ms(),
+           runtime_phase = case when runtime_phase is not null then 'done' else null end
      where job_id = p_job_id and lease_epoch = p_lease_epoch and state = 'queued'
     returning true into v_done;
     return coalesce(v_done, false);
@@ -10811,7 +10858,8 @@ begin
     if v_old.state in ('queued', 'leased', 'result_pending') then
         v_fenced_epoch := v_old.lease_epoch + 1;
         update spawn_remote_jobs set state = 'cancelled', lease_epoch = v_fenced_epoch, finished_at_ms = v_now, node_id = null,
-               boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null
+               boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
+               runtime_phase = case when runtime_phase is not null then 'done' else null end
          where job_id = p_job_id;
         v_facts := v_facts || jsonb_build_array(jsonb_build_object('name', v_origin_name, 'type', 'remote_job.lease_fenced',
             'fields', jsonb_build_object('job_id', p_job_id, 'lease_epoch', v_fenced_epoch,

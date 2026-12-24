@@ -834,11 +834,11 @@ fn agent_inputs_full_field_set_is_accepted_by_schema_contract() {
 fn migrate_avoids_hot_table_exclusive_locks_and_admits_checks_gate_and_pg() {
     let (store, schema) = store("migrate_hot_locks_admits");
     let mut reader = admin(&schema);
-    // Hold AccessShareLock on mission_missions and spawn_events in reverse order of schema.sql;
-    // re-running migrate() must NOT acquire AccessExclusiveLock on either hot table (no 40P01 deadlock).
+    // Hold AccessShareLock on spawn_commands, mission_missions and spawn_events in reverse order of schema.sql;
+    // re-running migrate() must NOT acquire AccessExclusiveLock on any hot table (no 40P01 deadlock).
     reader
         .batch_execute(
-            "begin; select count(*) from mission_missions; select count(*) from spawn_events;",
+            "begin; select count(*) from spawn_commands; select count(*) from mission_missions; select count(*) from spawn_events;",
         )
         .expect("hold reader share locks");
     store
