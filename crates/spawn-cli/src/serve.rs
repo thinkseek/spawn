@@ -19,7 +19,7 @@ mod device_auth;
 mod digest;
 mod drain;
 pub(crate) mod feature_map;
-pub(crate) mod graft_monitor;
+mod graft_monitor;
 mod gzip;
 mod hardware;
 mod hardware_extra;

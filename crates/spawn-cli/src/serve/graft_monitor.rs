@@ -67,14 +67,7 @@ fn clean_str(s: &str, cap: usize) -> String {
 }
 
 fn monitor_dir() -> PathBuf {
-    if let Some(d) = env_nonempty("SPAWN_GRAFT_MONITOR_DIR") {
-        return PathBuf::from(d);
-    }
-    let base = env_nonempty("SPAWN_STATE_DIR")
-        .or_else(|| env_nonempty("XDG_STATE_HOME").map(|p| format!("{p}/spawn")))
-        .or_else(|| env_nonempty("HOME").map(|h| format!("{h}/.local/state/spawn")))
-        .unwrap_or_else(|| "/tmp/spawn-state".into());
-    PathBuf::from(base).join("graft-monitor")
+    crate::alerts::graft_monitor_dir()
 }
 
 /// Matches Bearer token against `SPAWN_GRAFT_MONITOR_TOKEN_FILE` (`O_NOFOLLOW`, `0400`/`0600`)
@@ -210,7 +203,12 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
         let stored = ingest_sample_into(&dir, sample, ts_ms)
             .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
         if let Ok(Some(store)) = open_optional_store() {
-            sync_monitor_alerts_in(&store, &dir, ts_ms, &expected_monitor_hosts());
+            crate::alerts::sync_graft_monitor_alerts_in(
+                &store,
+                &dir,
+                ts_ms,
+                &crate::alerts::expected_graft_monitor_hosts(),
+            );
         }
         Ok(json!({"ok": true, "host": host, "stored": stored}))
     })() {
@@ -221,141 +219,7 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-const WATCHDOG_STALE_MS: i64 = 900_000;
 const GUARDIAN_RETIRED_MS: i64 = 86_400_000;
-const MONITOR_ALERT_KINDS: &[&str] = &["graft_watchdog_stale", "graft_host_alert"];
-
-fn expected_monitor_hosts() -> Vec<String> {
-    env_nonempty("SPAWN_GRAFT_MONITOR_HOSTS")
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Evaluate disk-persisted `graft-monitor/*.jsonl` samples into desired open
-/// PG alert keys `(key, kind, subject, text)`.
-pub(super) fn desired_monitor_alerts(
-    dir: &Path,
-    at_ms: i64,
-    expected_hosts: &[String],
-) -> Vec<(String, &'static str, String, String)> {
-    let mut out = Vec::new();
-    let mut seen_hosts = std::collections::BTreeSet::new();
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|s| s == "jsonl"))
-        .collect();
-    paths.sort();
-    paths.truncate(16);
-    for path in paths {
-        let Some(latest) = fs::read_to_string(&path).ok().and_then(|raw| {
-            raw.lines()
-                .rev()
-                .find_map(|l| serde_json::from_str::<WatchdogSample>(l).ok())
-        }) else {
-            continue;
-        };
-        let host = latest.host.trim().to_ascii_lowercase();
-        if host.is_empty() {
-            continue;
-        }
-        seen_hosts.insert(host.clone());
-        let age_ms = at_ms.saturating_sub(latest.at_ms);
-        if age_ms > WATCHDOG_STALE_MS {
-            out.push((
-                format!("graft_watchdog_stale:{host}"),
-                "graft_watchdog_stale",
-                host.clone(),
-                format!(
-                    "graft watchdog on {host} stale for {}m (last sample {})",
-                    age_ms / 60_000,
-                    latest.ts
-                ),
-            ));
-        }
-        if !latest.alerts.is_empty() || !latest.health_ok || !latest.active {
-            let codes = if latest.alerts.is_empty() {
-                "graftd_unhealthy".to_string()
-            } else {
-                latest.alerts.join(",")
-            };
-            out.push((
-                format!("graft_host_alert:{host}"),
-                "graft_host_alert",
-                host,
-                format!("graft host alert: {codes}"),
-            ));
-        }
-    }
-    for host in expected_hosts {
-        if !seen_hosts.contains(host) {
-            out.push((
-                format!("graft_watchdog_stale:{host}"),
-                "graft_watchdog_stale",
-                host.clone(),
-                format!("graft watchdog on expected host {host} has never reported"),
-            ));
-        }
-    }
-    out
-}
-
-pub(super) fn sync_monitor_alerts_in(
-    store: &PostgresStore,
-    dir: &Path,
-    at_ms: i64,
-    expected_hosts: &[String],
-) {
-    let desired = desired_monitor_alerts(dir, at_ms, expected_hosts);
-    let open = store
-        .open_alert_rows_of(MONITOR_ALERT_KINDS)
-        .unwrap_or_default();
-    let open_map: std::collections::BTreeMap<String, String> = open
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["key"].as_str()?.to_string(),
-                r["kind"].as_str()?.to_string(),
-            ))
-        })
-        .collect();
-    let mut want_keys = std::collections::BTreeSet::new();
-    for (key, kind, subject, text) in desired {
-        want_keys.insert(key.clone());
-        if !open_map.contains_key(&key) {
-            let rec = json!({
-                "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
-                "evidence": {"source": "graft_monitor"}, "text": redact(&text), "notice": false,
-            });
-            let _ = store.alert_record(&rec);
-        }
-    }
-    for (key, kind) in open_map {
-        if !want_keys.contains(&key) {
-            let rec = json!({
-                "type": "alert.cleared", "key": key, "kind": kind,
-                "evidence": {"source": "graft_monitor"},
-            });
-            let _ = store.alert_record(&rec);
-        }
-    }
-}
-
-/// Periodic dead-man's switch called by `alerts::Monitor::check` on the control plane.
-pub(crate) fn sync_monitor_alerts(store: &PostgresStore, at_ms: i64) {
-    let dir = monitor_dir();
-    let expected = expected_monitor_hosts();
-    if dir.is_dir() || !expected.is_empty() {
-        sync_monitor_alerts_in(store, &dir, at_ms, &expected);
-    }
-}
 
 fn build_host_card(path: &Path, cutoff: i64, at_ms: i64) -> Option<Value> {
     if fs::metadata(path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {

@@ -158,7 +158,7 @@ fn graft_monitor_desired_alerts_and_staged_fields() {
         "desktop".to_string(),
         "mac24".to_string(),
     ];
-    let desired = desired_monitor_alerts(&dir, now, &expected);
+    let desired = crate::alerts::desired_graft_monitor_alerts(&dir, now, &expected);
     let keys: Vec<&str> = desired.iter().map(|(k, _, _, _)| k.as_str()).collect();
     assert!(keys.contains(&"graft_watchdog_stale:desktop"), "{keys:?}");
     assert!(keys.contains(&"graft_host_alert:desktop"), "{keys:?}");
