@@ -3110,6 +3110,10 @@ pub(crate) fn without_transaction_timeout(sql: &str, major: u32) -> String {
     kept
 }
 
+pub(crate) fn restore_script_path<'a>(script: &'a Path, filtered: Option<&'a Path>) -> &'a Path {
+    filtered.unwrap_or(script)
+}
+
 fn restore_into(
     settings: &Settings,
     url: &PgUrl,
@@ -3149,7 +3153,7 @@ fn restore_into(
         url,
         database,
         None,
-        filtered.as_deref(),
+        Some(restore_script_path(&script, filtered.as_deref())),
         "the restore failed",
     )?;
     let counts = psql_ok(
@@ -3250,8 +3254,8 @@ mod tests {
         R2, Settings, Stamp, Tier, bundle_compression, bundle_stamps, copy_events, full_bundle,
         get_options, get_pause_secs, is_plain_md5, md5_hex, not_locked_forever, object_length,
         parse_env_file, parse_listing, parse_listing_tagged, parse_pg_url, put_object,
-        read_bundle_records, read_dump_records, server_major, suspect, tiers_for,
-        transcript_offset, window_files, within_limit, without_transaction_timeout,
+        read_bundle_records, read_dump_records, restore_script_path, server_major, suspect,
+        tiers_for, transcript_offset, window_files, within_limit, without_transaction_timeout,
     };
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -3418,6 +3422,10 @@ mod tests {
         assert!(!without_transaction_timeout(sql, 16).contains("transaction_timeout"));
         assert!(without_transaction_timeout(sql, 16).contains("statement_timeout"));
         assert!(without_transaction_timeout(sql, 17).contains("transaction_timeout"));
+        let raw = Path::new("/tmp/restore.sql");
+        let filt = Path::new("/tmp/restore.filtered.sql");
+        assert_eq!(restore_script_path(raw, None), raw);
+        assert_eq!(restore_script_path(raw, Some(filt)), filt);
     }
 
     #[test]
