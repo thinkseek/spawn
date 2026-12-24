@@ -296,7 +296,8 @@ fn build_map(
     json!({
         "generated_at_ms": opts.now, "server_build_head": server_build_head,
         "deploy": deployments.first().cloned().unwrap_or(Value::Null),
-        "live_anchor": live_anchor.clone(), "missions": rows,
+        "live_anchor": live_anchor.clone(), "cairn_proof": super::cairn_proof::summary(),
+        "missions": rows,
     })
 }
 

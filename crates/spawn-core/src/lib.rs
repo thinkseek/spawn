@@ -153,6 +153,10 @@ pub mod task_recovery;
 pub mod time;
 pub mod transcripts;
 pub mod tui;
+pub mod verified;
+
+/// Cairn-verified node upgrade monotonicity decision (see [`verified::decide_upgrade`]).
+pub use verified::{UpgradeDecision, decide_upgrade};
 
 /// Forward selected [`port::TerminalHost`] methods to a struct field.
 #[macro_export]

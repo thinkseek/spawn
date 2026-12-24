@@ -14,6 +14,7 @@ use super::truth::{TruthCache, compute_or_get_truth_answer};
 use super::truth_target::{resolve_truth_target, with_test_default_project};
 
 mod baseline;
+mod cairn_proof;
 mod chain_proof_e2e;
 mod contract;
 mod control_plane;
