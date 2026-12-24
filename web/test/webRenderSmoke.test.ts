@@ -200,12 +200,38 @@ test("Fleet shows every diagnostic link in a mixed ops group", () => {
   const home = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
   const alerts = ["credential_health", "archive_failed", "source_main_red", "server_error"]
     .map((kind) => ({ key: kind, kind, subject: "host" }));
-  const status = { ...home.system_status, tone: "attention", reasons: [{ kind: "ops_alert", alerts }] };
+  const status = { ...home.system_status, tone: "attention", reasons: [{ kind: "ops_alert", alerts }], ops_handling: [] };
   const props = { ...home, status, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop };
   const zh = renderAt("zh", SystemStatusHero, props);
   hasAll(zh, ["凭据健康异常", "会话归档失败", "已记录服务器错误", 'href="#/missions"', 'href="#/settings/subscriptions"', 'href="#/hardware"', 'href="#/fleet"']);
   lacksAll(zh, ['href="#/inbox"']);
   hasAll(renderAt("en", SystemStatusHero, props), ["Credential health check failed", "Transcript archive failed"]);
+});
+
+test("SystemStatusHero renders calm compact recovering bar with inspectable ops toggle and never reports green", () => {
+  const home = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
+  const status = {
+    ...home.system_status,
+    tone: "recovering",
+    reasons: [],
+    ops_handling: [
+      {
+        key: "server_error:serve:1",
+        kind: "server_error",
+        subject: "spawn-serve",
+        text: "http 500 on /api/x",
+        handler: "supervisor",
+        fired_at_ms: T0,
+      },
+    ],
+  };
+  const props = { ...home, compact: true, status, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop };
+  const zh = renderAt("zh", SystemStatusHero, props);
+  hasAll(zh, ['data-testid="system-tone"', "自动处置中", 'data-testid="ops-handling-toggle"', "1 项运维自愈中"]);
+  lacksAll(zh, ["运行正常", "需要关注", "系统降级", 'data-testid="system-reasons"']);
+  const en = renderAt("en", SystemStatusHero, props);
+  hasAll(en, ["Self-healing", "1 auto-handling"]);
+  lacksAll(en, ["Healthy", "Attention", "Degraded"]);
 });
 
 test("CausalChain task inspector bounds a long excerpt and offers expand + gate jump", () => {

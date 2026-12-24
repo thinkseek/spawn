@@ -211,6 +211,18 @@ const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
   code_bloat: ["Code bloat semantic audit flagged", "代码肥语义巡检发现问题"],
   graft_unhealthy: ["Graft sync is unhealthy", "Graft 同步异常"],
   unverified_landings: ["Landed objectives awaiting verification", "已落地目标待验证"],
+  postgres_crash: ["Database crash recorded in log", "数据库日志出现崩溃记录"],
+  model_auth: ["Model authentication requires renewal", "模型认证需要重新授权"],
+  cost_budget: ["Cost budget limit reached", "费用预算达到上限"],
+  disk_low: ["Disk space is running low", "磁盘空间不足"],
+  memory_low: ["Available memory is running low", "可用内存不足"],
+  tmpfs_high: ["Tmpfs usage is high", "内存盘使用率偏高"],
+  database_size: ["Database size grew past threshold", "数据库体积超出阈值"],
+  gate_degradation: ["Gate execution is degraded", "门禁执行出现降级"],
+  gate_toolchain_unhealthy: ["Node gate toolchain is unhealthy", "节点门禁工具链异常"],
+  command_failed: ["Session command failed", "会话指令执行失败"],
+  agy_version_untested: ["Untested AGY version detected", "检测到未验证的 AGY 版本"],
+  core_lines_stale: ["Core telemetry lines are stale", "核心遥测指标已过期"],
 };
 
 const UNREAD_TITLE = [

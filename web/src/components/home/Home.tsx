@@ -13,23 +13,26 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Target,
+  Wrench,
 } from "lucide-react";
 
-import { postMaster } from "../../api";
+import { fetchAlertHistory, postMaster, type Alert } from "../../api";
 import { newKey, textProblem } from "../../input";
 import { masterBody, masterVerdict } from "../../master";
 import { formatPct, relativeTime } from "../../format";
 import type { HardwareNode, HardwareResponse } from "../../hardware";
-import { conflictText, localizeHaltReason, taskLabelText } from "../../home";
+import { alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass } from "../../taskRecovery";
 import {
   MISSION_BADGE,
   bucketWords,
   clusterWords,
+  diagnosticHref,
   doingText,
   gib,
   homeAgentName,
   nodeAvailability,
+  opsHandlerLabel,
   reasonTone,
   reasonWords,
   subjectWords,
@@ -37,6 +40,7 @@ import {
   supervisorLine,
   type AgentsSummary,
   type AlwaysOnSummary,
+  type AutoHandledAlert,
   type ClusterNodesSummary,
   type HomeActionItem,
   type HomeFreshness,
@@ -193,8 +197,94 @@ export function AttentionEntryBanner(p: {
 const SYSTEM_TONE_META = {
   degraded: { pill: TONE_CHIP.fail, icon: <ShieldAlert size={14} className="shrink-0 text-destructive" />, zh: "系统降级", en: "Degraded" },
   attention: { pill: TONE_CHIP.warn, icon: <CircleAlert size={14} className="shrink-0 text-warning" />, zh: "需要关注", en: "Attention" },
+  recovering: { pill: TONE_CHIP.info, icon: <Wrench size={14} className="shrink-0 text-info" />, zh: "自动处置中", en: "Self-healing" },
   healthy: { pill: TONE_CHIP.ok, icon: <CheckCircle2 size={14} className="shrink-0 text-success" />, zh: "运行正常", en: "Healthy" },
 } as const;
+
+function OpsHandlingPanel({ items }: { items: readonly AutoHandledAlert[] }) {
+  const { locale, t } = useLocale();
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<Alert[] | null>(null);
+  const [historyErr, setHistoryErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen || history !== null) return;
+    const ac = new AbortController();
+    void fetchAlertHistory(ac.signal, "24h")
+      .then((rows) => setHistory(rows))
+      .catch((err) => {
+        if (!ac.signal.aborted) setHistoryErr(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
+  }, [historyOpen, history]);
+
+  return (
+    <div
+      data-testid="ops-handling-panel"
+      className="mt-2.5 w-full rounded-control border border-info/25 bg-inset/70 px-3 py-2.5 text-caption"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-micro font-medium text-muted-foreground">
+          {t(
+            "以下运维问题正由自动化链路分流、自愈并复验，仅需人工决策项会进入待处理中心。",
+            "Automated ops handling is triaging, self-healing, and re-verifying these alerts; only owner decisions enter Inbox.",
+          )}
+        </span>
+        <button
+          type="button"
+          onClick={() => setHistoryOpen((v) => !v)}
+          className={cx("text-micro font-medium text-info hover:underline", FOCUS_RING)}
+        >
+          {historyOpen ? t("收起近 24h 历史", "Hide 24h history") : t("查看近 24h 告警历史", "View 24h alert history")}
+        </button>
+      </div>
+      <ul className="mt-2 divide-y divide-surface-border/70">
+        {items.map((item) => (
+          <li key={item.key} className="flex flex-wrap items-baseline gap-2 py-1.5 first:pt-0 last:pb-0">
+            <a
+              href={diagnosticHref(item.kind)}
+              className={cx("font-medium text-foreground hover:underline", FOCUS_RING)}
+            >
+              {alertTitle(item, null, locale)}
+            </a>
+            <span className={cx(PILL, TONE_CHIP.info)}>{opsHandlerLabel(item.handler, locale)}</span>
+            {item.fired_at_ms !== null && (
+              <span className="tnum text-micro text-faint-foreground">{sinceText(item.fired_at_ms, locale)}</span>
+            )}
+            {item.text && (
+              <span className="min-w-0 flex-1 truncate text-micro text-muted-foreground" title={item.text}>
+                {item.text}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {historyOpen && (
+        <div className="mt-2.5 border-t border-surface-border pt-2">
+          {historyErr ? (
+            <p className="text-micro text-destructive">{historyErr}</p>
+          ) : history === null ? (
+            <p className="text-micro text-faint-foreground">{t("正在读取近 24h 告警历史…", "Loading 24h alert history…")}</p>
+          ) : history.length === 0 ? (
+            <p className="text-micro text-faint-foreground">{t("近 24h 无告警记录。", "No alert records in the last 24h.")}</p>
+          ) : (
+            <ul className="max-h-44 space-y-1 overflow-y-auto text-micro">
+              {history.slice(0, 20).map((row) => (
+                <li key={`${row.key}:${row.fired_event_id}`} className="flex flex-wrap items-center gap-2">
+                  <span className={cx(PILL, row.state === "cleared" ? TONE_CHIP.ok : TONE_CHIP.info)}>
+                    {row.state === "cleared" ? t("已复验恢复", "Verified clear") : t("处置中", "Open")}
+                  </span>
+                  <span className="font-medium text-foreground">{alertTitle(row, null, locale)}</span>
+                  <span className="tnum text-faint-foreground">{relativeTime(row.cleared_at_ms ?? row.fired_at_ms, locale)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SystemStatusHero(p: {
   compact?: boolean;
@@ -211,9 +301,11 @@ export function SystemStatusHero(p: {
 }) {
   const { compact = false, status, cluster, alwaysOn, agents, missions, freshness = null, freshnessLabel = "", error = null, onShowMissions, onShowAgents } = p;
   const { locale, t } = useLocale();
+  const [opsOpen, setOpsOpen] = useState(false);
   const linkHealth = useLinkHealth();
   const linkTone = deriveLinkTone(linkHealth);
-  const toneMeta = SYSTEM_TONE_META[status.tone === "degraded" ? "degraded" : status.tone === "attention" ? "attention" : "healthy"];
+  const opsHandling = status.ops_handling ?? [];
+  const toneMeta = SYSTEM_TONE_META[status.tone] ?? SYSTEM_TONE_META.healthy;
   const nodes = clusterWords(cluster.topology, locale);
   const { memory, disk } = status.host_resources;
   const alwaysOnDown = alwaysOn.missing.length > 0;
@@ -237,46 +329,60 @@ export function SystemStatusHero(p: {
     return (
       <section
         aria-label={t("系统状态总览", "System status overview")}
-        className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card border border-surface-border bg-surface px-3 py-2 shadow-card sm:px-3.5"
+        className="rounded-card border border-surface-border bg-surface px-3 py-2 shadow-card sm:px-3.5"
       >
-        <span
-          data-testid="system-tone"
-          className={cx("inline-flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
-        >
-          {toneMeta.icon}
-          {t(toneMeta.zh, toneMeta.en)}
-        </span>
-        <a href="#/hardware" data-testid="tile-nodes" title={nodes.line} className={statBtn}>
-          <Server size={12} className="shrink-0 text-faint-foreground" aria-hidden="true" />
-          <span className="font-semibold text-foreground">{nodes.figure}</span>
-          <span>{t("节点", "nodes")}</span>
-          <span className="sr-only">{nodes.line}</span>
-        </a>
-        <span className="text-surface-border" aria-hidden="true">·</span>
-        <button type="button" onClick={onShowAgents} data-testid="tile-always-on" className={statBtn}>
-          <span className="font-semibold text-success">{alwaysOn.running}/{alwaysOn.expected}</span>
-          <span>{t("常驻", "always-on")}</span>
-        </button>
-        <span className="text-surface-border" aria-hidden="true">·</span>
-        <button type="button" onClick={onShowAgents} data-testid="tile-agents" className={statBtn}>
-          <span className="font-semibold text-foreground">{agents.running}</span>
-          <span>{t("运行中", "working")}</span>
-        </button>
-        <span className="text-surface-border" aria-hidden="true">·</span>
-        <button type="button" onClick={onShowMissions} className={statBtn}>
-          <span className={cx("font-semibold", missions.tasks.landed_today > 0 ? "text-success" : "text-foreground")}>
-            {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed`)}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <span
+            data-testid="system-tone"
+            className={cx("inline-flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
+          >
+            {toneMeta.icon}
+            {t(toneMeta.zh, toneMeta.en)}
           </span>
-        </button>
-        <div className="ml-auto flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
-          {hostSummary && (
-            <a href="#/hardware" className={cx("tnum hidden rounded-chip bg-inset px-2 py-0.5 text-muted-foreground hover:text-foreground sm:inline-block", FOCUS_RING)}>
-              {hostSummary}
-            </a>
+          {opsHandling.length > 0 && (
+            <button
+              type="button"
+              data-testid="ops-handling-toggle"
+              aria-expanded={opsOpen}
+              onClick={() => setOpsOpen((v) => !v)}
+              className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
+            >
+              {t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`)}
+            </button>
           )}
-          {freshnessLabel && <span className="tnum hidden md:inline">{freshnessLabel}</span>}
-          <a href="#/hardware" className={diagLinkCls}>{t("硬件", "Hardware")} →</a>
+          <a href="#/hardware" data-testid="tile-nodes" title={nodes.line} className={statBtn}>
+            <Server size={12} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+            <span className="font-semibold text-foreground">{nodes.figure}</span>
+            <span>{t("节点", "nodes")}</span>
+            <span className="sr-only">{nodes.line}</span>
+          </a>
+          <span className="text-surface-border" aria-hidden="true">·</span>
+          <button type="button" onClick={onShowAgents} data-testid="tile-always-on" className={statBtn}>
+            <span className="font-semibold text-success">{alwaysOn.running}/{alwaysOn.expected}</span>
+            <span>{t("常驻", "always-on")}</span>
+          </button>
+          <span className="text-surface-border" aria-hidden="true">·</span>
+          <button type="button" onClick={onShowAgents} data-testid="tile-agents" className={statBtn}>
+            <span className="font-semibold text-foreground">{agents.running}</span>
+            <span>{t("运行中", "working")}</span>
+          </button>
+          <span className="text-surface-border" aria-hidden="true">·</span>
+          <button type="button" onClick={onShowMissions} className={statBtn}>
+            <span className={cx("font-semibold", missions.tasks.landed_today > 0 ? "text-success" : "text-foreground")}>
+              {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed`)}
+            </span>
+          </button>
+          <div className="ml-auto flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
+            {hostSummary && (
+              <a href="#/hardware" className={cx("tnum hidden rounded-chip bg-inset px-2 py-0.5 text-muted-foreground hover:text-foreground sm:inline-block", FOCUS_RING)}>
+                {hostSummary}
+              </a>
+            )}
+            {freshnessLabel && <span className="tnum hidden md:inline">{freshnessLabel}</span>}
+            <a href="#/hardware" className={diagLinkCls}>{t("硬件", "Hardware")} →</a>
+          </div>
         </div>
+        {opsOpen && opsHandling.length > 0 && <OpsHandlingPanel items={opsHandling} />}
       </section>
     );
   }
@@ -340,6 +446,23 @@ export function SystemStatusHero(p: {
             );
           })}
         </ul>
+      )}
+
+      {opsHandling.length > 0 && (
+        <div className="mt-2">
+          <button
+            type="button"
+            data-testid="ops-handling-toggle"
+            aria-expanded={opsOpen}
+            onClick={() => setOpsOpen((v) => !v)}
+            className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
+          >
+            {status.reasons.length > 0
+              ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
+              : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`)}
+          </button>
+          {opsOpen && <OpsHandlingPanel items={opsHandling} />}
+        </div>
       )}
 
       {hasDiagIssue && (

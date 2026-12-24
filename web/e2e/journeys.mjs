@@ -526,7 +526,12 @@ async function assertHomeIsTheAnswer(page, where) {
       body: document.body.innerText,
     };
   });
-  const tone = { healthy: "运行正常", attention: "需要关注", degraded: "系统降级" }[home.system_status.tone];
+  const tone = {
+    healthy: "运行正常",
+    recovering: "自动处置中",
+    attention: "需要关注",
+    degraded: "系统降级",
+  }[home.system_status.tone];
   assert.ok(seen.tone?.includes(tone), `${where}: tone ${seen.tone} != ${tone}`);
   assert.deepEqual(seen.reasons, home.system_status.reasons.map((r) => reasonWords(r, "zh").text));
   const nodes = clusterWords(home.cluster.topology, "zh");

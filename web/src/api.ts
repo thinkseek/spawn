@@ -577,6 +577,32 @@ export const fetchOverview = (signal: AbortSignal): Promise<Overview> =>
 export const fetchAttention = (signal: AbortSignal): Promise<Attention> =>
   readApi("/api/attention", signal, normalizeAttention);
 
+const normalizeAlertRow = (v: unknown): Alert | null => {
+  const r = isRecord(v) ? v : null;
+  if (!r || typeof r.key !== "string" || typeof r.kind !== "string") return null;
+  const rawState = r.state;
+  const state: Alert["state"] = rawState === "open" || rawState === "notice" ? rawState : "cleared";
+  return {
+    key: r.key,
+    kind: r.kind,
+    subject: text(r.subject),
+    state,
+    fired_event_id: num(r.fired_event_id),
+    fired_at_ms: num(r.fired_at_ms),
+    evidence: r.evidence ?? null,
+    cleared_event_id: optNum(r.cleared_event_id),
+    cleared_at_ms: optNum(r.cleared_at_ms),
+    cleared_evidence: r.cleared_evidence ?? null,
+    text: text(r.text),
+    verdict: optText(r.verdict),
+  };
+};
+
+export const fetchAlertHistory = (signal: AbortSignal, since = "24h"): Promise<Alert[]> =>
+  readApi(`/api/alerts?since=${encodeURIComponent(since)}`, signal, (raw) =>
+    Array.isArray(raw) ? raw.map(normalizeAlertRow).filter((a): a is Alert => a !== null) : [],
+  );
+
 const keyHeader = (body: Record<string, unknown>): Record<string, string> =>
   typeof body.key === "string" ? { "Idempotency-Key": body.key } : {};
 

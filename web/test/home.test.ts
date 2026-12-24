@@ -114,6 +114,40 @@ test("graft_unhealthy alert has localized titles", () => {
   assert.match(alertTitle(alert, null, "zh"), /Graft 同步异常/);
 });
 
+test("recovering system status decodes ops_handling without marking healthy or attention", () => {
+  const recovering = normalizeHome({
+    ...answer,
+    system_status: {
+      ...answer.system_status,
+      tone: "recovering",
+      reasons: [],
+      ops_handling: [
+        {
+          key: "server_error:serve:abc",
+          kind: "server_error",
+          subject: "spawn-serve",
+          text: "500 on /api/home",
+          handler: "supervisor",
+          fired_at_ms: 1_700_000_000_000,
+        },
+        {
+          key: "graft_unhealthy:graftd:1",
+          kind: "graft_unhealthy",
+          subject: "graftd",
+          text: "peer lag",
+          handler: "ops_resident",
+          fired_at_ms: 1_700_000_010_000,
+        },
+      ],
+    },
+  });
+  assert.equal(recovering.system_status.tone, "recovering");
+  assert.equal(recovering.system_status.reasons.length, 0);
+  assert.equal(recovering.system_status.ops_handling.length, 2);
+  assert.equal(recovering.system_status.ops_handling[0]?.handler, "supervisor");
+  assert.equal(recovering.system_status.ops_handling[1]?.handler, "ops_resident");
+});
+
 test("attention normalization and needsHuman aggregation", () => {
   assert.equal(lastParagraph("a\n\nb"), "b");
   assert.equal(lastParagraph(""), null);
