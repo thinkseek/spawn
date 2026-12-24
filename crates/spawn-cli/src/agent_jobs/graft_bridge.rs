@@ -123,6 +123,9 @@ pub(super) fn deliver_to_graft(
     )?;
     let resp: BundleIngestResponse =
         serde_json::from_slice(&raw).map_err(|e| format!("decode graft response: {e}"))?;
+    // Best-effort issue lease held by the Spawn service token (`ttl_seconds=3600`).
+    // When `spawn-integrate` re-pushes `change-id=spawn-{task_id}` under the same token
+    // before landing, Graft's `auto_release_for_change` releases this lease on merge.
     if let Some(num) = resp.change["number"].as_i64().filter(|&n| n > 0) {
         let lease_body = json!({
             "scope_kind": "issue",

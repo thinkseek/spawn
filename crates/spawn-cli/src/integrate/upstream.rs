@@ -1138,31 +1138,49 @@ fn post_graft_attestation(
     Ok(())
 }
 
-fn probe_graft_radar(graft_url: &str, slug: &str, change_num: i64, token: Option<&str>) {
+pub(super) fn parse_graft_radar_overlaps(
+    report: &Value,
+    change_num: i64,
+) -> Vec<(i64, bool, usize)> {
+    let mut out = Vec::new();
+    for p in report["pair_overlaps"].as_array().into_iter().flatten() {
+        let a = p["change_a"].as_i64().unwrap_or(0);
+        let b = p["change_b"].as_i64().unwrap_or(0);
+        if a != change_num && b != change_num {
+            continue;
+        }
+        let other = if a == change_num { b } else { a };
+        let mc = p["merge_conflict"].as_bool().unwrap_or(false);
+        let paths = p["shared_paths"].as_array().map_or(0, Vec::len);
+        out.push((other, mc, paths));
+    }
+    out
+}
+
+pub(super) fn probe_graft_radar(
+    graft_url: &str,
+    slug: &str,
+    change_num: i64,
+    token: Option<&str>,
+) -> Vec<(i64, bool, usize)> {
     let Ok(raw) = loopback_get_json(
         graft_url,
         GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/radar"),
         token,
     ) else {
-        return;
+        return Vec::new();
     };
     let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
-        return;
+        return Vec::new();
     };
-    for p in v["overlap_pairs"].as_array().into_iter().flatten() {
-        let a = p["a_number"].as_i64().unwrap_or(0);
-        let b = p["b_number"].as_i64().unwrap_or(0);
-        if a != change_num && b != change_num {
-            continue;
-        }
-        let other = if a == change_num { b } else { a };
-        let mc = p["merge_conflict"].as_bool().unwrap_or(false);
-        let paths = p["overlap_paths"].as_array().map_or(0, Vec::len);
+    let hits = parse_graft_radar_overlaps(&v, change_num);
+    for &(other, mc, paths) in &hits {
         println!(
-            "integrate: graft radar {slug} #{change_num} overlaps #{other} (merge_conflict={mc}, paths={paths})"
+            "integrate: graft radar {slug} #{change_num} overlaps #{other} (merge_conflict={mc}, shared_paths={paths})"
         );
     }
+    hits
 }
 
 fn try_land_via_graft_train(
@@ -1282,7 +1300,7 @@ pub(super) fn push_attest_and_land_graft(
     )?;
 
     let change_num = find_graft_change_number(graft_url, slug, &expected_cid, cand, token)?;
-    probe_graft_radar(graft_url, slug, change_num, token);
+    let _ = probe_graft_radar(graft_url, slug, change_num, token);
     post_graft_attestation(
         graft_url,
         slug,
