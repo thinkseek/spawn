@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -20,6 +21,16 @@ const HOST: &str = "spawn-units";
 const CRED_CLS: &str = "delivery_missing not_loaded service_down legacy_env";
 const UPSTREAM_CLS: &str = "upstream_down";
 const GO_UNITS: &str = "spawn-node-edge.service spawn-node-gw.service spawn-node-out.service";
+
+/// Total probe attempts per upstream before `upstream_down` fires, including
+/// the first attempt (one retry). A single transient `000` (the 5 s curl cap,
+/// DNS/TLS hiccup, connection reset) or 5xx paged on 2026-12-24 while the
+/// relay was healthy; the next 5-minute patrol cleared it. Two attempts keep
+/// a worst-case probe at roughly 11 s (2 x 5 s curl + 1 s pause).
+const UPSTREAM_PROBE_ATTEMPTS: usize = 2;
+/// Pause between attempts. Short enough that a patrol probing several
+/// upstreams still finishes well inside its 5-minute timer.
+const UPSTREAM_PROBE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ManifestRow {
@@ -367,11 +378,78 @@ fn probe_health_with_bearer(url: &str, token: Option<&str>) -> String {
     }
 }
 
+/// Retry policy for a failed upstream probe.
+///
+/// Every non-200 code gets one retry except `401`/`403`: those are definitive
+/// authentication failures (bad or missing bearer credential) that a short
+/// backoff cannot fix, while transport failures (`000`), 5xx and other 4xx
+/// (e.g. a route that is momentarily wrong) can clear within the pause.
+fn upstream_code_retried(code: &str) -> bool {
+    !matches!(code, "401" | "403")
+}
+
+/// Run one upstream probe with a bounded retry.
+///
+/// `probe` returns the HTTP code (`"000"` for a transport failure); `sleep` is
+/// called with `pause` after each retryable failed attempt. Returns `None`
+/// once a `200` is observed (healthy); otherwise the fault detail to record,
+/// naming the last code and the number of attempts when a retry was made.
+///
+/// The loop is pure apart from the injected closures, so unit tests drive
+/// code sequences without spawning curl or sleeping.
+fn upstream_probe_fault<F, S>(
+    attempts: usize,
+    pause: Duration,
+    mut probe: F,
+    mut sleep: S,
+) -> Option<String>
+where
+    F: FnMut() -> String,
+    S: FnMut(Duration),
+{
+    let max_attempts = attempts.max(1);
+    let mut code = probe();
+    let mut made = 1;
+    while made < max_attempts && code != "200" && upstream_code_retried(&code) {
+        sleep(pause);
+        code = probe();
+        made += 1;
+    }
+    if code == "200" {
+        return None;
+    }
+    let detail = if made > 1 {
+        format!("probe {code} after {made} attempts")
+    } else {
+        format!("probe {code}")
+    };
+    Some(detail)
+}
+
 fn check_upstream_probes(
     probes: &[(String, String, Option<String>)],
     keep_dir: &Path,
     faults: &mut BTreeMap<(String, String), String>,
 ) {
+    check_upstream_probes_with(
+        probes,
+        keep_dir,
+        faults,
+        probe_health_with_bearer,
+        std::thread::sleep,
+    );
+}
+
+fn check_upstream_probes_with<P, S>(
+    probes: &[(String, String, Option<String>)],
+    keep_dir: &Path,
+    faults: &mut BTreeMap<(String, String), String>,
+    mut probe: P,
+    mut sleep: S,
+) where
+    P: FnMut(&str, Option<&str>) -> String,
+    S: FnMut(Duration),
+{
     for (name, url, cred_id) in probes {
         let token = match cred_id {
             Some(cid) => {
@@ -387,9 +465,13 @@ fn check_upstream_probes(
             }
             None => None,
         };
-        let code = probe_health_with_bearer(url, token.as_deref());
-        if code != "200" {
-            faults.insert((name.clone(), UPSTREAM_CLS.into()), format!("probe {code}"));
+        if let Some(detail) = upstream_probe_fault(
+            UPSTREAM_PROBE_ATTEMPTS,
+            UPSTREAM_PROBE_RETRY_PAUSE,
+            || probe(url, token.as_deref()),
+            &mut sleep,
+        ) {
+            faults.insert((name.clone(), UPSTREAM_CLS.into()), detail);
         }
     }
 }
@@ -553,4 +635,176 @@ fn run_audit(json_out: bool) -> i32 {
         );
     }
     i32::from(!ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scratch::TestScratch;
+
+    #[test]
+    fn upstream_probe_000_then_200_succeeds_after_one_retry() {
+        let codes = ["000", "200"];
+        let mut calls = 0;
+        let mut pauses = Vec::new();
+        let fault = upstream_probe_fault(
+            UPSTREAM_PROBE_ATTEMPTS,
+            Duration::from_millis(123),
+            || {
+                let code = codes[calls];
+                calls += 1;
+                code.into()
+            },
+            |d| pauses.push(d),
+        );
+        assert_eq!(fault, None, "a later 200 must clear the probe");
+        assert_eq!(calls, 2);
+        assert_eq!(pauses, vec![Duration::from_millis(123)]);
+    }
+
+    #[test]
+    fn upstream_probe_persistent_000_records_attempt_count() {
+        let mut calls = 0;
+        let mut pauses = 0;
+        let fault = upstream_probe_fault(
+            UPSTREAM_PROBE_ATTEMPTS,
+            Duration::ZERO,
+            || {
+                calls += 1;
+                "000".into()
+            },
+            |_| pauses += 1,
+        );
+        assert_eq!(
+            fault.as_deref(),
+            Some("probe 000 after 2 attempts"),
+            "persistent transport failure must name attempts"
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(pauses, 1);
+    }
+
+    #[test]
+    fn upstream_probe_500_then_200_succeeds_after_one_retry() {
+        let codes = ["500", "200"];
+        let mut calls = 0;
+        let fault = upstream_probe_fault(
+            UPSTREAM_PROBE_ATTEMPTS,
+            Duration::ZERO,
+            || {
+                let code = codes[calls];
+                calls += 1;
+                code.into()
+            },
+            |_| {},
+        );
+        assert_eq!(fault, None);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn upstream_probe_401_and_403_are_not_retried() {
+        for code in ["401", "403"] {
+            let mut calls = 0;
+            let mut pauses = 0;
+            let fault = upstream_probe_fault(
+                UPSTREAM_PROBE_ATTEMPTS,
+                Duration::ZERO,
+                || {
+                    calls += 1;
+                    code.into()
+                },
+                |_| pauses += 1,
+            );
+            let expected = format!("probe {code}");
+            assert_eq!(fault.as_deref(), Some(expected.as_str()));
+            assert_eq!(calls, 1, "{code} is an auth failure and must not retry");
+            assert_eq!(pauses, 0);
+        }
+    }
+
+    #[test]
+    fn upstream_probe_attempt_count_is_injectable() {
+        let mut calls = 0;
+        let fault = upstream_probe_fault(
+            1,
+            Duration::ZERO,
+            || {
+                calls += 1;
+                "000".into()
+            },
+            |_| {},
+        );
+        assert_eq!(fault.as_deref(), Some("probe 000"));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn check_upstream_probes_retries_before_recording_fault() {
+        let sc = TestScratch::new("ops", "upstream-retry");
+        fs::write(sc.path().join("astergate.key"), "secret-token").unwrap();
+
+        let probes = vec![
+            (
+                "astergate".to_string(),
+                "http://up/ok".to_string(),
+                Some("astergate.key".to_string()),
+            ),
+            ("flaky".to_string(), "http://up/flaky".to_string(), None),
+            (
+                "deadcred".to_string(),
+                "http://up/dead".to_string(),
+                Some("missing.key".to_string()),
+            ),
+        ];
+        let mut faults = BTreeMap::new();
+        let mut calls: Vec<(String, Option<String>)> = Vec::new();
+        let mut scripts = BTreeMap::from([
+            (
+                "http://up/ok".to_string(),
+                vec!["000".to_string(), "200".to_string()],
+            ),
+            (
+                "http://up/flaky".to_string(),
+                vec!["503".to_string(), "503".to_string()],
+            ),
+        ]);
+        let probe = |url: &str, token: Option<&str>| {
+            calls.push((url.to_string(), token.map(str::to_owned)));
+            let queue = scripts.get_mut(url).expect("unexpected probe url");
+            if queue.len() > 1 {
+                queue.remove(0)
+            } else {
+                queue[0].clone()
+            }
+        };
+
+        check_upstream_probes_with(&probes, sc.path(), &mut faults, probe, |_| {});
+
+        // Transient 000 then 200: no fault, bearer token loaded from keep dir.
+        assert_eq!(calls.iter().filter(|(u, _)| u == "http://up/ok").count(), 2);
+        assert!(
+            calls
+                .iter()
+                .any(|(u, t)| u == "http://up/ok" && t.as_deref() == Some("secret-token"))
+        );
+        assert!(!faults.contains_key(&("astergate".to_string(), UPSTREAM_CLS.to_string())));
+
+        // Persistent 5xx: the fault is recorded with the attempt count.
+        assert_eq!(
+            faults
+                .get(&("flaky".to_string(), UPSTREAM_CLS.to_string()))
+                .map(String::as_str),
+            Some("probe 503 after 2 attempts")
+        );
+
+        // Unreadable credential keeps its existing fault and is never probed.
+        assert_eq!(
+            faults
+                .get(&("deadcred".to_string(), UPSTREAM_CLS.to_string()))
+                .map(String::as_str),
+            Some("cred missing.key unreadable")
+        );
+        assert!(!calls.iter().any(|(u, _)| u == "http://up/dead"));
+    }
 }
