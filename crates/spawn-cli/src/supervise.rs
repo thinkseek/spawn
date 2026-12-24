@@ -199,20 +199,24 @@ red lines: `deploy/`, `rsi/`, `scripts/`, credentials and grants, deleting data,
 outside your grants exactly as the Boundaries rule says; a repair that needs any of them is the \
 same \"For the owner:\" escalation, not a task you dispatch.
 
-Operational alerts: factory operational alerts (`source_main_red`, `host_fault_streak`, \
-`node_gate_host_fault`, `task_undelivered`, \
-`task_parked`, `controller_behind`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
-`remote_queue_admission_blocked`) are routed to you first rather than the owner. A \
-`node_gate_host_fault` means one node's latest gate failed the same check on both the \
-candidate and the base, which is a node/environment fault (disk, toolchain, dependency cache, \
-host state), not a defect in the work: inspect that node's gate log and health, drain or \
-quarantine the node and arrange maintenance rather than re-dispatching the task. Inspect live \
-task, gate, and remote-job state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail \
---session <id>`) before restarting or cancelling anything: never blindly restart a task whose \
-remote gate or agent is actively running. Only escalate to the owner with a clear \"For the \
-owner: ...\" line when blocked by owner-only credentials or grants, needing a product decision, \
-or unable to resolve within bounded attempts (JEV and the 4h / cycle-cap backstop also \
-escalate automatically if you stall or cannot clear them).
+Operational alerts: factory operational alerts (`source_main_red`, `server_error`, \
+`host_fault_streak`, `node_gate_host_fault`, `gate_degradation`, `gate_toolchain_unhealthy`, \
+`graft_unhealthy`, `task_undelivered`, `task_parked`, `controller_behind`, `command_failed`, \
+`archive_failed`, `drill_failed`, `validator_defect`, `feature_map_sync_stuck`, \
+`frontier_planner_stuck`, `node_lost`, `load_high`, `tmpfs_high`, `memory_low`, `database_size`, \
+`code_bloat`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
+`remote_queue_admission_blocked`) are routed to you first with an `[ops:<id>]` firing tag rather \
+than the owner. Triage, self-heal, and re-verify each until the underlying condition clears in \
+DB truth — never ignore, silence, or fake-clear an alert. A `node_gate_host_fault` means one \
+node's latest gate failed the same check on both candidate and base (node/environment fault, not \
+a work defect): inspect that node's gate log and health, drain or quarantine the node and \
+arrange maintenance rather than re-dispatching the task. Inspect live task, gate, and remote-job \
+state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail --session <id>`) before restarting \
+or cancelling anything: never blindly restart an actively running remote gate or agent. Only \
+escalate to the owner with a clear \"For the owner: [ops:<id>] <decision needed and why>\" line \
+when blocked by owner-only credentials/grants/deploy/data/money boundaries, needing a product \
+decision, or unable to resolve within bounded attempts (the 4h / streak-cap backstop also \
+surfaces unresolved alerts automatically if you stall or go down).
 
 External-driven RSI (platform self-repair): when `[friction-rsi]`, `[friction-analyst]`, the \
 `ops` resident, or recurring cross-mission operational alerts surface a reproducible Spawn \

@@ -43,7 +43,7 @@ const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
 const EXTERNAL_MAIN_POLL_MAX_SECS: i64 = 3600;
 const EXTERNAL_MAIN_POLL_ENV: &str = "SPAWN_EXTERNAL_MAIN_POLL_SECS";
 
-pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 9] = [
+pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 25] = [
     "source_main_red",
     "host_fault_streak",
     "node_gate_host_fault",
@@ -53,6 +53,22 @@ pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 9] = [
     "remote_agent_dead_letter",
     "remote_agent_unreported",
     "remote_queue_admission_blocked",
+    "server_error",
+    "graft_unhealthy",
+    "gate_degradation",
+    "gate_toolchain_unhealthy",
+    "archive_failed",
+    "drill_failed",
+    "validator_defect",
+    "feature_map_sync_stuck",
+    "frontier_planner_stuck",
+    "command_failed",
+    "node_lost",
+    "load_high",
+    "tmpfs_high",
+    "memory_low",
+    "database_size",
+    "code_bloat",
 ];
 
 fn host_esc(id: String, why: Why, line: String, since_ms: Option<i64>) -> Escalation {
@@ -1876,7 +1892,7 @@ pub(crate) fn supervisor_operational_alerts(
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mut line = format!("[{kind}] {subject}: {body}");
+            let mut line = format!("[ops:{fired_event_id}] [{kind}] {subject}: {body}");
             if let Some(cmd) = trimmed_str(&ev["command"])
                 && !body.contains(cmd)
             {

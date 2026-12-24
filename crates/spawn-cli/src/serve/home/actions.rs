@@ -12,28 +12,56 @@ use super::missions::{is_active_mission, mission_name};
 use super::{int, items, str_opt, str_or, text};
 
 pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
-pub(in crate::serve) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 9] =
-    crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS;
 pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
-
 const TERMINAL_TASK_STATES: [&str; 3] = ["cancelled", "accepted", "landed"];
 
-const NOISY_ALERTS: &[&str] = &[
-    "mission_idle",
-    "admission_wait",
-    "backup_stale",
-    "validator_defect",
-    "message_not_taken",
+pub(super) const OUTAGE_ALERT_KINDS: [&str; 5] = [
+    "deploy_failed",
+    "integrator_down",
+    "judge_down",
+    "postgres_crash",
+    "rewrite_refused",
+];
+const INFO_ONLY_ALERT_KINDS: [&str; 3] = ["mission_idle", "admission_wait", "unverified_landings"];
+const AUTO_HANDLED_EXTRA_OPS_KINDS: [&str; 7] = [
+    "disk_low",
     "source_away",
+    "backup_stale",
+    "message_not_taken",
     "guardrail_out_of_range",
-    "unverified_landings",
+    "core_lines_stale",
+    "agy_version_untested",
 ];
-const SUPERVISOR_NEVER_MASKED: &[&str] = &[
-    "task_undelivered",
-    "remote_agent_dead_letter",
-    "remote_agent_unreported",
+const OPS_RESIDENT_ALERT_KINDS: [&str; 12] = [
+    "graft_unhealthy",
+    "disk_low",
+    "memory_low",
+    "tmpfs_high",
+    "load_high",
+    "backup_stale",
+    "archive_failed",
+    "drill_failed",
+    "database_size",
+    "gate_toolchain_unhealthy",
+    "node_lost",
+    "agy_version_untested",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum OpsHandler {
+    Supervisor,
+    OpsResident,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AlertDisposition {
+    Ignore {},
+    Outage {},
+    AutoHandling { handler: OpsHandler },
+    EscalateToHealth {},
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -282,8 +310,27 @@ fn task_stall_is_settled(sources: &Sources, tag: &str, escalation_session: Optio
 }
 
 fn escalation_is_duplicate(escalation: &Value, sources: &Sources) -> bool {
+    use crate::dispatch::{Why, heading};
+
     let tag = text(escalation, "tag").unwrap_or_default();
-    tag.split_whitespace().any(|p| p.starts_with("op-alert-"))
+    // Host digests are work for the supervisor, including their recovery messages.
+    let why = text(escalation, "why").unwrap_or_default();
+    [
+        Why::OperationalAlert,
+        Why::Disk,
+        Why::DiskRecovered,
+        Why::GateRoom,
+        Why::GateHostFault,
+        Why::GateBaseDisagrees,
+        Why::MainRed,
+        Why::MainGreen,
+        Why::SourceAway,
+        Why::SourceBack,
+        Why::DrainExpired,
+    ]
+    .into_iter()
+    .any(|w| heading(w) == why)
+        || tag.split_whitespace().any(|p| p.starts_with("op-alert-"))
         || stall_prefix_id(tag, "stall-mission-")
             .and_then(|id| board_mission(sources.board, id))
             .is_some()
@@ -393,7 +440,7 @@ fn commits_match(a: &str, b: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(short))
 }
 
-fn moot(alert: &Value, _rows: &[Value], board: Option<&Value>) -> bool {
+fn moot(alert: &Value, board: Option<&Value>) -> bool {
     let kind = text(alert, "kind");
     let subject = text(alert, "subject").unwrap_or_default();
     if matches!(
@@ -450,16 +497,13 @@ fn moot(alert: &Value, _rows: &[Value], board: Option<&Value>) -> bool {
     false
 }
 
-pub(super) fn live_alerts_on<'a>(
-    alerts: Option<&'a Value>,
-    rows: &'a [Value],
-    board: Option<&'a Value>,
-) -> impl Iterator<Item = &'a Value> {
-    alerts
+pub(super) fn live_alerts<'a>(sources: &'a Sources) -> impl Iterator<Item = &'a Value> {
+    sources
+        .alerts
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(move |alert| text(alert, "state") == Some("open") && !moot(alert, rows, board))
+        .filter(move |alert| text(alert, "state") == Some("open") && !moot(alert, sources.board))
 }
 
 fn inline_text(session: &str) -> ActionCapability {
@@ -510,9 +554,6 @@ fn supervisor_internal(why: &str) -> bool {
         Why::DeliveryFailed,
         Why::NudgeFailed,
         Why::ResumeFailed,
-        Why::DiskRecovered,
-        Why::MainGreen,
-        Why::SourceBack,
         Why::Charter,
         Why::BackgroundJob,
         Why::ObjectiveYielded,
@@ -520,7 +561,6 @@ fn supervisor_internal(why: &str) -> bool {
         Why::MainAdvanced,
         Why::FollowUp,
         Why::Drift,
-        Why::OperationalAlert,
     ];
     let normalized = why.trim();
     SUPERVISOR_INTERNAL_WHYS
@@ -639,42 +679,6 @@ fn holds(sources: &Sources) -> Vec<HomeActionItem> {
         .collect()
 }
 
-fn supervisor_handling_alert(alert: &Value, sources: &Sources) -> bool {
-    let Some(kind) = text(alert, "kind") else {
-        return false;
-    };
-    if SUPERVISOR_NEVER_MASKED.contains(&kind) || !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
-        return false;
-    }
-    let Some(sup) = row_of(sources.rows, "session_supervisor") else {
-        return false;
-    };
-    if sup["live"] != true || matches!(text(&sup["status"], "kind"), Some("ended" | "unreachable"))
-    {
-        return false;
-    }
-    let blocked = live_alerts_on(sources.alerts, sources.rows, sources.board)
-        .any(|open| text(open, "kind") == Some("judge_down"));
-    if blocked {
-        return false;
-    }
-    let Some(fired_at_ms) = int(alert, "fired_at_ms") else {
-        return false;
-    };
-    if sources.now.saturating_sub(fired_at_ms) >= SUPERVISOR_ESCALATION_WINDOW_MS {
-        return false;
-    }
-    if kind == "host_fault_streak" {
-        let streak = int(&alert["evidence"], "count")
-            .or_else(|| int(&alert["evidence"], "streak"))
-            .unwrap_or(0);
-        if streak >= SUPERVISOR_HOST_FAULT_STREAK_CAP {
-            return false;
-        }
-    }
-    true
-}
-
 fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
     let mut out = Vec::new();
     let mut covered_tasks = BTreeSet::new();
@@ -766,48 +770,140 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
     (out, covered_tasks)
 }
 
-pub(super) fn owner_alerts<'a>(
-    sources: &'a Sources,
-) -> impl Iterator<Item = (&'a Value, Option<&'a Value>)> {
-    live_alerts_on(sources.alerts, sources.rows, sources.board).filter_map(|alert| {
-        let kind = text(alert, "kind")?;
-        if NOISY_ALERTS.contains(&kind) || supervisor_handling_alert(alert, sources) {
-            return None;
-        }
-        let row = text(alert, "subject").and_then(|id| live_row(sources.rows, id));
-        Some((alert, row))
+fn is_auto_ops_kind(kind: &str) -> bool {
+    crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind)
+        || AUTO_HANDLED_EXTRA_OPS_KINDS.contains(&kind)
+}
+
+fn session_healthy_for_ops(rows: &[Value], session_id: &str) -> bool {
+    row_of(rows, session_id).is_some_and(|row| {
+        row["live"] == true
+            && !matches!(text(&row["status"], "kind"), Some("ended" | "unreachable"))
     })
 }
 
-fn alerts<'a>(
-    sources: &'a Sources,
-    covered: &'a mut BTreeSet<i64>,
-) -> impl Iterator<Item = HomeActionItem> + 'a {
-    owner_alerts(sources).filter_map(|(alert, row)| {
-        let row = row?;
-        let subject = text(row, "session_id")?;
-        let kind = text(alert, "kind")?;
-        if (SUPERVISOR_NEVER_MASKED.contains(&kind) || kind == "remote_queue_admission_blocked")
-            && let Some(task) = alert_task_id(alert, subject)
-            && !covered.insert(task)
-        {
+fn automation_can_handle_alert(
+    alert: &Value,
+    sources: &Sources,
+    escalated_ids: &BTreeSet<i64>,
+) -> Option<OpsHandler> {
+    let kind = text(alert, "kind")?;
+    if !is_auto_ops_kind(kind) {
+        return None;
+    }
+    if int(alert, "fired_event_id").is_some_and(|id| escalated_ids.contains(&id)) {
+        return None;
+    }
+    if !session_healthy_for_ops(sources.rows, crate::supervise::SUPERVISOR_SESSION) {
+        return None;
+    }
+    if live_alerts(sources).any(|open| text(open, "kind") == Some("judge_down")) {
+        return None;
+    }
+    let fired_at_ms = int(alert, "fired_at_ms")?;
+    if sources.now.saturating_sub(fired_at_ms) >= SUPERVISOR_ESCALATION_WINDOW_MS {
+        return None;
+    }
+    if kind == "host_fault_streak" {
+        let streak = int(&alert["evidence"], "count")
+            .or_else(|| int(&alert["evidence"], "streak"))
+            .unwrap_or(0);
+        if streak >= SUPERVISOR_HOST_FAULT_STREAK_CAP {
             return None;
         }
-        Some(HomeActionItem::active(
-            format!("alert:{}", str_or(alert, "key")),
-            int(alert, "fired_at_ms"),
-            Some(subject.to_string()),
-            str_opt(row, "agent_id"),
-            ActionSubject::Alert {
-                alert_key: str_or(alert, "key"),
-                alert_kind: kind.to_string(),
-                subject: subject.to_string(),
-                text: str_or(alert, "text"),
-                verdict: crate::serve::trimmed(&alert["verdict"]).map(str::to_string),
-            },
-            inline_text(subject),
-        ))
-    })
+    }
+    let handler = if OPS_RESIDENT_ALERT_KINDS.contains(&kind)
+        && session_healthy_for_ops(sources.rows, "session_resident_ops")
+    {
+        OpsHandler::OpsResident
+    } else {
+        OpsHandler::Supervisor
+    };
+    Some(handler)
+}
+
+pub(super) fn classify_alert(
+    alert: &Value,
+    sources: &Sources,
+    escalated_ids: &BTreeSet<i64>,
+) -> AlertDisposition {
+    let Some(kind) = text(alert, "kind") else {
+        return AlertDisposition::EscalateToHealth {};
+    };
+    if INFO_ONLY_ALERT_KINDS.contains(&kind) {
+        return AlertDisposition::Ignore {};
+    }
+    if OUTAGE_ALERT_KINDS.contains(&kind) {
+        return AlertDisposition::Outage {};
+    }
+    if let Some(handler) = automation_can_handle_alert(alert, sources, escalated_ids) {
+        return AlertDisposition::AutoHandling { handler };
+    }
+    AlertDisposition::EscalateToHealth {}
+}
+
+// A session named by an alert is the affected resource, never authority to ask
+// the owner. Bind a supervisor decision to one still-open firing and execution.
+fn ops_decision_entries(sources: &Sources) -> Vec<(i64, HomeActionItem)> {
+    use crate::supervise::SUPERVISOR_SESSION;
+    let Some(sup) = sources.attention.map(|a| &a["supervisor"]) else {
+        return Vec::new();
+    };
+    let Some(row) = live_row(sources.rows, SUPERVISOR_SESSION) else {
+        return Vec::new();
+    };
+    if text(sup, "session_id") != Some(SUPERVISOR_SESSION)
+        || row["watched"] != true
+        || text(row, "execution_id").is_none()
+        || row["execution_id"] != sup["execution_id"]
+    {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    items(sup, "for_owner")
+        .filter(|note| note["current"] == true && note["settled"] == false)
+        .filter_map(|note| {
+            let (id, decision) = text(note, "text")?.strip_prefix("[ops:")?.split_once(']')?;
+            let id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
+            let at = int(note, "at_ms")?;
+            let alert = live_alerts(sources).find(|a| int(a, "fired_event_id") == Some(id))?;
+            let decision = decision.trim();
+            if decision.is_empty() || at < int(alert, "fired_at_ms")? || !seen.insert(id) {
+                return None;
+            }
+            Some((
+                id,
+                HomeActionItem::active(
+                    format!("ops-decision:{id}"),
+                    Some(at),
+                    Some(SUPERVISOR_SESSION.to_string()),
+                    str_opt(row, "agent_id"),
+                    ActionSubject::Alert {
+                        alert_key: str_or(alert, "key"),
+                        alert_kind: str_or(alert, "kind"),
+                        subject: str_or(alert, "subject"),
+                        text: decision.to_string(),
+                        verdict: crate::serve::trimmed(&alert["verdict"]).map(str::to_string),
+                    },
+                    inline_text(SUPERVISOR_SESSION),
+                ),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn escalated_ops_event_ids(sources: &Sources) -> BTreeSet<i64> {
+    ops_decision_entries(sources)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn ops_decisions(sources: &Sources) -> Vec<HomeActionItem> {
+    ops_decision_entries(sources)
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
 }
 
 fn stalled_tasks(sources: &Sources, covered: &BTreeSet<i64>) -> Vec<HomeActionItem> {
@@ -970,9 +1066,9 @@ pub(in crate::serve) fn action_required(sources: &Sources) -> ActionRequiredSumm
     needs.extend(escalations(sources));
     needs.extend(halted(sources));
     needs.extend(holds(sources));
-    let (recovery_items, mut covered) = task_recoveries(sources);
+    let (recovery_items, covered) = task_recoveries(sources);
     needs.extend(recovery_items);
-    needs.extend(alerts(sources, &mut covered));
+    needs.extend(ops_decisions(sources));
     needs.extend(stalled_tasks(sources, &covered));
     let approvals: Vec<HomeActionItem> = sources
         .approvals

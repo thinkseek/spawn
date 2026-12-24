@@ -244,6 +244,8 @@ pub(crate) struct OpenAlert {
     #[serde(default)]
     pub(crate) text: String,
     #[serde(default)]
+    pub(crate) fired_event_id: i64,
+    #[serde(default)]
     pub(crate) fired_at_ms: i64,
     #[serde(default)]
     pub(crate) evidence: Value,
@@ -499,7 +501,15 @@ impl SelfHealer {
             .open_alerts
             .iter()
             .filter(|a| {
-                if a.kind == "unverified_landings" || a.kind == "agent_stuck" {
+                if matches!(
+                    a.kind.as_str(),
+                    "unverified_landings"
+                        | "agent_stuck"
+                        | "mission_idle"
+                        | "admission_wait"
+                        | "guardrail_out_of_range"
+                        | "core_lines_stale"
+                ) {
                     return false;
                 }
                 if a.kind == "mission_halted" {
@@ -1095,7 +1105,14 @@ fn build_supervisor_summary(
     let preview: Vec<String> = actionable
         .iter()
         .take(3)
-        .map(|a| format!("{} ({})", a.key, redact(&a.subject)))
+        .map(|a| {
+            let tag = if a.fired_event_id > 0 {
+                format!("[ops:{}] ", a.fired_event_id)
+            } else {
+                String::new()
+            };
+            format!("{tag}{} ({})", a.key, redact(&a.subject))
+        })
         .collect();
     let extra = if actionable.len() > 3 {
         format!(" (+{} more)", actionable.len() - 3)
@@ -1123,7 +1140,10 @@ fn build_supervisor_summary(
             let _ = write!(msg, " Log tail:\n{tail}");
         }
     }
-    msg.push_str(" Inspect live DB truth and handle the open escalations/missions.");
+    msg.push_str(
+        " Inspect live DB truth, self-heal and re-verify open alerts (never ignore or auto-ack); \
+         escalate with 'For the owner: [ops:<id>] <decision>' only when blocked on an owner decision or boundary.",
+    );
     msg
 }
 
@@ -1266,6 +1286,7 @@ mod tests {
                 kind: "unverified_landings".into(),
                 subject: "mission #1".into(),
                 text: "needs owner verify".into(),
+                fired_event_id: 0,
                 fired_at_ms: now - 1_000_000,
                 evidence: json!({}),
             }],
@@ -1282,6 +1303,7 @@ mod tests {
             kind: "mission_halted".into(),
             subject: "mission #1".into(),
             text: "mission #1 halted: 3 gate aborts".into(),
+            fired_event_id: 900,
             fired_at_ms: now - 60_000,
             evidence: json!({"event_id": 900, "reason": "3 gate aborts"}),
         });
@@ -1305,6 +1327,7 @@ mod tests {
         };
         assert_eq!(session_id, SUPERVISOR_SESSION);
         assert_eq!(*open_alerts, 1);
+        assert!(summary.contains("[ops:900]"), "{summary}");
         assert!(
             summary.contains("mission #1, task #42, verdict=aborted"),
             "{summary}"
@@ -1342,6 +1365,7 @@ mod tests {
                 kind: "mission_halted".into(),
                 subject: "mission #7".into(),
                 text: "mission #7 halted: abort streak".into(),
+                fired_event_id: 501,
                 fired_at_ms: now - 60_000,
                 evidence: json!({"event_id": 501, "reason": "abort streak"}),
             }],
@@ -1435,6 +1459,7 @@ mod tests {
                 kind: "mission_halted".into(),
                 subject: "mission #7".into(),
                 text: "token=sk-live-secret-token-1234567890".into(),
+                fired_event_id: 501,
                 fired_at_ms: now - 60_000,
                 evidence: json!({}),
             }],

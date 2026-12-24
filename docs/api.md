@@ -518,7 +518,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
   "freshness": {"generated_at_ms", "stale_after_ms": 180000, "frozen_after_ms": 600000,
                 "incomplete": [{"source": "nodes"|"attention"|"missions"|"alerts"|"approvals", "error"}]},
   "system_status": {
-    "tone": "healthy" | "attention" | "degraded",      // the worst reason's, healthy with none
+    "tone": "healthy" | "recovering" | "attention" | "degraded", // worst reason's; recovering when only ops_handling is non-empty; healthy with none
     "reasons": [                                        // worst first
         {"kind": "outage_alert", "alerts": [{"key", "kind", "subject"}]}        // degraded
       | {"kind": "node_offline", "nodes": ["n252"]}                             // degraded
@@ -534,6 +534,7 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
       | {"kind": "low_disk", "label", "free_bytes", "warn_bytes"}               // attention
       | {"kind": "freshness_stale", "sources": ["approvals"]}                   // attention
     ],
+    "ops_handling": [{"key", "kind", "subject", "text", "handler": "supervisor" | "ops_resident", "fired_at_ms"}],
     "host_resources": {"memory": null | {"available_bytes", "total_bytes", "low"},
                        "disk": null | {"label", "available_bytes", "total_bytes", "low"}}
   },
@@ -650,17 +651,16 @@ class changes no scheduling.
 **Inbox 决策门槛**。服务端由 `capability` 决定 `tone`。只有以下三类进入 `act`。
 
 - `choices` 至少有两个选项，终端提示不足两项时降为 `inline_text`。审批带上原提示和选项 ID，危险选项需要确认。
-- `inline_text` 指向可回复的实时会话。主控提问、等待输入的 Agent 和有实时会话的告警可直接回复。若关联任务为 `delivered`，还可重启任务。
+- `inline_text` 指向可回复的实时会话：主控提问、等待输入的 Agent，以及主控针对仍开放的告警显式升级的决策请求（`For the owner: [ops:<fired_event_id>] <decision>`，绑定当前活跃主控执行与对应告警触发事件，不因普通告警 `subject` 碰巧匹配在线会话而误报进待办）。若关联任务为 `delivered`，还可重启任务。
 - `resume_mission` 只针对 `open` 或 `active` 且有阻断事件、没有 `paused.event_id` 的项目。可以恢复、以 `Paused from Inbox` 暂停，或通过 `/api/master/message` 的 `auto` 模式携项目上下文交主控排查。暂停和恢复会移除该待办，交主控排查保留阻断状态。项目、审批和告警按项目去重。
 
 `read_only` 和 `info_only` 均进入 `know`，包括源码锁、缺少事件的阻断、主控内部通知和只读恢复建议。
 远端作业进入死信、租约或宽限期到期、排队超时且尚无恢复记录时，`task_stall` 提供可复制的重启命令。
 待处理和仅知悉均可延后 1 小时，仅知悉可用 `settle` 确认，5 秒内可撤回。
 
-**系统健康**。`deploy_failed`、`integrator_down` 和 `judge_down` 属于 `outage_alert`。
-其余没有实时会话的有效开放告警归入 `ops_alert`，排除过期、主控正在处理、项目阻断重复和低信号告警
-(`mission_idle`、`admission_wait`、`backup_stale`、`validator_defect`、`message_not_taken`、`source_away`、`guardrail_out_of_range`)。
-`#/fleet` 按每条告警的类型链接至订阅、项目、硬件或舰队诊断页，运维告警不增加待处理计数。
+**系统健康**。重大故障与安全边界（`deploy_failed`、`integrator_down`、`judge_down`、`postgres_crash`、`rewrite_refused`）始终归入 `outage_alert`（`degraded`）。
+普通运维告警在自动化链路健康（`session_supervisor` 在线、无 `judge_down`、未超 4 小时兜底窗口且未触达连错上限、未被主控显式升级给 Owner）时自动分流至主控或运维常驻自愈与复验，记入 `system_status.ops_handling`（可按需展开与查 `/api/alerts` 历史），不进待办、不增角标、不弹桌面通知，且当仅存在 `ops_handling` 时 `system_status.tone` 为 `recovering`（从不把开放故障报绿）。
+需要 Owner 凭据/预算边界（`credential_health`、`model_auth`、`cost_budget`）、未知告警类型，或自动化失效/超时/超限的开放运维告警归入 `ops_alert`（`attention`），按类型链接至对应诊断页；主控内部运维摘要不泄漏到待办队列。
 
 ## An agent's status (`GET /api/fleet` `agents[].status`)
 

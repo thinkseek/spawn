@@ -122,7 +122,13 @@ fn read_only_recoveries_stay_in_know_and_dead_letter_stays_in_health() {
     assert_eq!(t1.next_retry_at_ms, Some(retry_at));
     assert!(matches!(t1.handler, Some(HandlerKind::AutoRetry { .. })));
 
-    assert!(home.system_status.reasons.iter().any(|r| matches!(r, super::HealthReason::OpsAlert { alerts } if alerts[0].kind == "remote_agent_dead_letter")));
+    assert_eq!(home.system_status.tone, super::SystemHealthTone::Recovering);
+    assert!(
+        home.system_status
+            .ops_handling
+            .iter()
+            .any(|a| a.kind == "remote_agent_dead_letter")
+    );
     let items = &home.action_required.items;
     assert!(
         !items.iter().any(|i| matches!(&i.subject, ActionSubject::Alert { alert_kind, .. } if alert_kind == "remote_agent_dead_letter")),
