@@ -30,6 +30,7 @@ export interface GraftMonitorResponse {
   live_primary: {
     configured: boolean; healthy: boolean; commit: string; version: string; uptime_secs: number; error: string | null; unhealthy_peers: string[];
     staged_peers: Array<{ repo: string; branch: string; staged_oid: string; staged_at: string; staged_age_secs: number }>;
+    totals: { lands_ok: number; train_executes: number; changes_queued: number; quarantine_rejected: number };
     repos: Array<{ repo: string; mode: string; open_changes: number; peer_state: string; relation: string; failures: number; last_synced_oid: string; staged_oid: string; staged_at: string; last_error: string }>;
   };
   hosts: GraftHostCard[];
@@ -73,6 +74,10 @@ export function normalizeGraftMonitor(raw: unknown): GraftMonitorResponse {
         const s = obj(it), repo = txt(s?.repo);
         return s && repo ? { repo, branch: txt(s.branch) ?? "", staged_oid: txt(s.staged_oid) ?? "", staged_at: txt(s.staged_at) ?? "", staged_age_secs: readNonNeg(s.staged_age_secs) } : null;
       }),
+      totals: (() => {
+        const tot = obj(lp?.totals);
+        return { lands_ok: readNonNeg(tot?.lands_ok), train_executes: readNonNeg(tot?.train_executes), changes_queued: readNonNeg(tot?.changes_queued), quarantine_rejected: readNonNeg(tot?.quarantine_rejected) };
+      })(),
       repos: arr(lp?.repos, (it) => {
         const r = obj(it), repo = txt(r?.repo);
         return r && repo ? { repo, mode: txt(r.mode) ?? "", open_changes: readNonNeg(r.open_changes), peer_state: txt(r.peer_state) ?? "", relation: txt(r.relation) ?? "", failures: readNonNeg(r.failures), last_synced_oid: txt(r.last_synced_oid) ?? "", staged_oid: txt(r.staged_oid) ?? "", staged_at: txt(r.staged_at) ?? "", last_error: txt(r.last_error) ?? "" } : null;

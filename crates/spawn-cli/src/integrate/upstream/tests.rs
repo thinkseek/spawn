@@ -659,6 +659,50 @@ fn preseed_graft_change(mirror: &Path, git_url: &str, oid: &str, change_id: &str
     );
 }
 
+fn acquire_issue_lease(graft_url: &str, slug: &str, scope: &str, token: &str) {
+    let body = serde_json::to_vec(&json!({
+        "scope_kind": "issue", "scope_value": scope, "ttl_seconds": 3600,
+    }))
+    .unwrap();
+    let _ = super::super::remote::loopback_post_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/leases"),
+        Some(token),
+        &body,
+    )
+    .expect("acquire issue lease");
+}
+
+fn assert_train_land_metrics_and_lease_released(graft_url: &str, slug: &str, token: &str) {
+    let m_raw = super::super::remote::loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        "/api/v1/metrics",
+        Some(token),
+    )
+    .expect("fetch graft metrics");
+    let mv: Value = serde_json::from_slice(&m_raw).unwrap();
+    for field in ["train_executes", "lands_ok", "changes_queued"] {
+        assert!(
+            mv["totals"][field].as_u64().unwrap_or(0) >= 1,
+            "expected {field} >= 1: {mv}"
+        );
+    }
+    let leases_raw = super::super::remote::loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/leases"),
+        Some(token),
+    )
+    .expect("list leases after land");
+    let leases: Vec<Value> = serde_json::from_slice(&leases_raw).unwrap();
+    assert!(
+        leases.is_empty(),
+        "issue lease #1 must auto-release on train land: {leases:?}"
+    );
+}
+
 fn assert_single_merged_graft_change(graft_url: &str, slug: &str, token: &str, expected_cid: &str) {
     let pulls_raw = super::super::remote::loopback_get_json(
         graft_url,
@@ -733,9 +777,8 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let msg = "feat: graft primary\n\nCo-Authored-By: Agent Bot <bot@example.com>\nSpawn-Task: 77";
     let (push_oid, title) = squash_graft_candidate(&mirror, &c0, &cand, msg).unwrap();
 
-    // Pre-seed queued Change with canonical `spawn-77` (matching graft_bridge / ingest-bundle),
-    // then verify landing updates that exact Change without creating a duplicate `spawn-task-77`.
     preseed_graft_change(&mirror, &git_url, &push_oid, "spawn-77", &raw_tok);
+    acquire_issue_lease(&graft_url, "thinkseek/graft-primary-e2e", "#1", &raw_tok);
 
     let landed_oid = push_attest_and_land_graft(
         &mirror,
@@ -743,9 +786,13 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         (77, &title, &c0, &push_oid),
         Some(&raw_tok),
     )
-    .expect("push_attest_and_land_graft must succeed with squashed candidate");
+    .expect("push_attest_and_land_graft must succeed via merge train");
     assert_ne!(landed_oid, c0);
-    // Stale expected_base must fail closed with HTTP 409 before posting any attestation.
+    assert_train_land_metrics_and_lease_released(
+        &graft_url,
+        "thinkseek/graft-primary-e2e",
+        &raw_tok,
+    );
     let stale_err = push_attest_and_land_graft(
         &mirror,
         (&graft_url, "thinkseek/graft-primary-e2e", "main"),
@@ -753,10 +800,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         Some(&raw_tok),
     )
     .expect_err("stale expected_base must fail closed with HTTP 409");
-    assert!(
-        stale_err.contains("HTTP 409"),
-        "expected HTTP 409 on stale base_oid, got: {stale_err}"
-    );
+    assert!(stale_err.contains("HTTP 409"), "got: {stale_err}");
     assert_single_merged_graft_change(
         &graft_url,
         "thinkseek/graft-primary-e2e",
