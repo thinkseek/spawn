@@ -179,3 +179,68 @@ fn graft_monitor_desired_alerts_and_staged_fields() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sync_graft_monitor_alerts_clears_legacy_and_refires_in_pg() {
+    if crate::config::env_value("SPAWN_TEST_DATABASE_URL").is_none() {
+        return;
+    }
+    let schema = spawn_postgres::testing::TestSchema::new("graft_mon_alert_clear");
+    let store = schema.store();
+    let dir = std::env::temp_dir().join(format!("spawn-gm-pg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    let expected = vec!["desktop".to_string()];
+    let t0 = 1_798_200_000_000_i64;
+
+    // Seed a legacy non-timestamped open alert (the exact shape stuck in prod before this fix).
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": "graft_host_alert:desktop",
+            "kind": "graft_host_alert", "subject": "desktop",
+            "evidence": {"source": "graft_monitor"}, "text": "legacy stuck", "notice": false,
+        }))
+        .unwrap();
+
+    // 1. Clean sample clears the legacy alert (alert.cleared carries `subject`).
+    ingest_sample_into(&dir, sample("desktop", t0, 42.0), t0).unwrap();
+    crate::alerts::sync_graft_monitor_alerts_in(&store, &dir, t0, &expected);
+    let open = store
+        .open_alert_rows_of(&["graft_host_alert", "graft_watchdog_stale"])
+        .unwrap();
+    assert!(open.is_empty(), "legacy alert should clear: {open:?}");
+
+    // 2. Subsequent unhealthy sample fires a fresh episode without colliding with the legacy key.
+    let t1 = t0 + 60_000;
+    let mut bad = sample("desktop", t1, 45.0);
+    bad.alerts = vec!["graft_unhealthy_peers".into()];
+    ingest_sample_into(&dir, bad, t1).unwrap();
+    crate::alerts::sync_graft_monitor_alerts_in(&store, &dir, t1, &expected);
+    let open = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    let first_key = open[0]["key"].as_str().unwrap().to_string();
+    assert_eq!(first_key, format!("graft_host_alert:desktop:{t1}"));
+
+    // 3. Recovery clears episode 1, and a second outage refires episode 2 with a distinct key.
+    let t2 = t1 + 60_000;
+    ingest_sample_into(&dir, sample("desktop", t2, 41.0), t2).unwrap();
+    crate::alerts::sync_graft_monitor_alerts_in(&store, &dir, t2, &expected);
+    assert!(
+        store
+            .open_alert_rows_of(&["graft_host_alert"])
+            .unwrap()
+            .is_empty()
+    );
+
+    let t3 = t2 + 60_000;
+    let mut bad2 = sample("desktop", t3, 46.0);
+    bad2.alerts = vec!["graft_obs_drift".into()];
+    ingest_sample_into(&dir, bad2, t3).unwrap();
+    crate::alerts::sync_graft_monitor_alerts_in(&store, &dir, t3, &expected);
+    let open = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_ne!(open[0]["key"].as_str().unwrap(), first_key);
+    assert_eq!(open[0]["key"], format!("graft_host_alert:desktop:{t3}"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
