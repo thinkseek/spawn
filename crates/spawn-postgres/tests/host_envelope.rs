@@ -5,7 +5,7 @@ use spawn_postgres::testing::TestDatabase;
 
 #[test]
 fn host_envelope_records_validate_and_read_latest() {
-    let db = TestDatabase::new("host_envelope_029");
+    let db = TestDatabase::new("env_029");
     let store = db.store();
 
     assert_eq!(store.host_envelope().unwrap(), json!(null));
