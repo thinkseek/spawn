@@ -461,51 +461,47 @@ impl ResultMeta {
 
     /// How the job ended ([`RunOutcome`]). Refuses a line whose ending
     pub fn outcome(&self) -> Result<RunOutcome<'_>, Error> {
+        use SpawnResultOutcomeOutcomeKind as K;
+        use SpawnResultOutcomeProcessStatus as P;
+        use SpawnResultOutcomeWrapperField as W;
+
         let wrapper = self.wrapper_error.as_deref();
         let wrapper_field = match wrapper {
-            None => SpawnResultOutcomeWrapperField::Absent,
-            Some("") => SpawnResultOutcomeWrapperField::Empty,
-            Some(_) => SpawnResultOutcomeWrapperField::Present,
+            None => W::Absent,
+            Some("") => W::Empty,
+            Some(_) => W::Present,
         };
         let process_status = match (self.exit_code.is_some(), self.signal.is_some()) {
-            (false, false) => SpawnResultOutcomeProcessStatus::Neither,
-            (true, false) => SpawnResultOutcomeProcessStatus::Exited,
-            (false, true) => SpawnResultOutcomeProcessStatus::Signalled,
-            (true, true) => SpawnResultOutcomeProcessStatus::Both,
+            (false, false) => P::Neither,
+            (true, false) => P::Exited,
+            (false, true) => P::Signalled,
+            (true, true) => P::Both,
         };
-        let kind = spawn_result_outcome_classify_wire_outcome(SpawnResultOutcomeResultWireInput {
+        match spawn_result_outcome_classify_wire_outcome(SpawnResultOutcomeResultWireInput {
             timed_out: self.termination == Termination::TimedOut,
             self_fenced: self.termination == Termination::SelfFenced,
             wrapper_field,
             process_status,
             exit_code: self.exit_code.unwrap_or(0),
-        });
-        match kind {
-            SpawnResultOutcomeOutcomeKind::InvalidTimedOutAndSelfFenced => {
-                Err(Error::Body("timed_out and self_fenced"))
-            }
-            SpawnResultOutcomeOutcomeKind::InvalidExitAndSignal => {
-                Err(Error::Body("exit_code and signal"))
-            }
-            SpawnResultOutcomeOutcomeKind::InvalidExitCode => Err(Error::Body("exit_code")),
-            SpawnResultOutcomeOutcomeKind::InvalidWrapperError => Err(Error::Body("wrapper_error")),
-            SpawnResultOutcomeOutcomeKind::InvalidNoOutcome => Err(Error::Body("no outcome")),
-            SpawnResultOutcomeOutcomeKind::SelfFenced => Ok(RunOutcome::SelfFenced),
-            SpawnResultOutcomeOutcomeKind::WrapperError => Ok(RunOutcome::WrapperError(
+        }) {
+            K::InvalidTimedOutAndSelfFenced => Err(Error::Body("timed_out and self_fenced")),
+            K::InvalidExitAndSignal => Err(Error::Body("exit_code and signal")),
+            K::InvalidExitCode => Err(Error::Body("exit_code")),
+            K::InvalidWrapperError => Err(Error::Body("wrapper_error")),
+            K::InvalidNoOutcome => Err(Error::Body("no outcome")),
+            K::SelfFenced => Ok(RunOutcome::SelfFenced),
+            K::WrapperError => Ok(RunOutcome::WrapperError(
                 wrapper.expect("checked non-empty wrapper_error"),
             )),
-            SpawnResultOutcomeOutcomeKind::TimedOut => Ok(RunOutcome::TimedOut),
-            SpawnResultOutcomeOutcomeKind::Signalled => Ok(RunOutcome::Signalled(
+            K::TimedOut => Ok(RunOutcome::TimedOut),
+            K::Signalled => Ok(RunOutcome::Signalled(
                 self.signal.as_ref().expect("checked signal present"),
             )),
-            SpawnResultOutcomeOutcomeKind::Exited => {
-                let code = u8::try_from(self.exit_code.expect("checked exit_code present"))
-                    .map_err(|_| Error::Body("exit_code"))?;
-                Ok(RunOutcome::Exited {
-                    code,
-                    verdict: self.verdict_raw.as_deref(),
-                })
-            }
+            K::Exited => Ok(RunOutcome::Exited {
+                code: u8::try_from(self.exit_code.expect("checked exit_code present"))
+                    .map_err(|_| Error::Body("exit_code"))?,
+                verdict: self.verdict_raw.as_deref(),
+            }),
         }
     }
 
