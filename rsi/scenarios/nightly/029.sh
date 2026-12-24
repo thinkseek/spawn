@@ -34,14 +34,23 @@ grep -qw memory "/sys/fs/cgroup$manager_cg/cgroup.subtree_control" 2>/dev/null |
     cannot_judge "memory controller not delegated"
 
 jn_init_herdr_world 029 bb_029_envelope 029 psql git jq od bash sed awk sha256sum python3 systemctl
+if [ -n "${real_runtime-}" ] && [ "$XDG_RUNTIME_DIR" != "$real_runtime" ]; then
+    [ -S "$real_runtime/bus" ] && ln -sf "$real_runtime/bus" "$XDG_RUNTIME_DIR/bus"
+    if [ -S "$real_runtime/systemd/private" ]; then
+        mkdir -p "$XDG_RUNTIME_DIR/systemd"
+        chmod 700 "$XDG_RUNTIME_DIR/systemd"
+        ln -sf "$real_runtime/systemd/private" "$XDG_RUNTIME_DIR/systemd/private"
+    fi
+fi
 stem="bb029_$run"
 slice="$stem.slice"
 slice_dir="/sys/fs/cgroup$manager_cg/$slice"
 cleanup() {
     bb_scenario_kill_pid "$loop_pid"
+    rm -f "$XDG_RUNTIME_DIR/bus" "$XDG_RUNTIME_DIR/systemd/private" 2>/dev/null || true
     herdr_cleanup
-    systemctl --user stop "$slice" >/dev/null 2>&1 || true
-    systemctl --user reset-failed "$stem-*" >/dev/null 2>&1 || true
+    XDG_RUNTIME_DIR="${real_runtime:-$XDG_RUNTIME_DIR}" systemctl --user stop "$slice" >/dev/null 2>&1 || true
+    XDG_RUNTIME_DIR="${real_runtime:-$XDG_RUNTIME_DIR}" systemctl --user reset-failed "$stem-*" >/dev/null 2>&1 || true
     if [ -n "${real_runtime-}" ] && [ -d "$real_runtime/systemd/user.control/$slice.d" ]; then
         bb_rm_tree "$real_runtime/systemd/user.control/$slice.d"
     fi
@@ -49,9 +58,10 @@ cleanup() {
     bb_scenario_remove_work_writable
 }
 scenario_diagnostics() {
-    jn_dump_tail "029: loop.log" "$WORK/loop.log" 12
+    jn_dump_tail "029: loop.log" "$WORK/loop.log" 30
     jn_dump_tail "029: engines.log" "$WORK/engines.log" 20
     jn_dump_tail "029: gate.log" "$WORK/gate.log" 10
+    jn_dump_tail "029: integrate.log" "$WORK/integrate.log" 15
 }
 finish() { bb_scenario_finish_hook scenario_diagnostics; }
 trap finish EXIT
