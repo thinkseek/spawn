@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::super::cairn_proof::summarize_root;
+use super::super::cairn_proof::{summarize_embedded, summarize_root};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -189,4 +189,14 @@ fn bad_schema_still_fails() {
     proof["schema"] = json!("cairn.proof.v9");
     fixture.write_proof(&proof);
     assert_eq!(summarize_root(&fixture.root)["verified_ok"], json!(false));
+}
+
+#[test]
+fn embedded_fallback_verifies_four_units_four_ops_and_1588_cases() {
+    let summary = summarize_embedded();
+    assert_eq!(summary["verified_ok"], json!(true), "{summary}");
+    assert_eq!(summary["units"], json!(4));
+    assert_eq!(summary["ops_count"], json!(4));
+    assert_eq!(summary["verified_cases"], json!(1588));
+    assert_eq!(summary["sources_verified"], json!(4));
 }

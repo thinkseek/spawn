@@ -1143,9 +1143,10 @@ pub(in crate::serve) fn always_on(
     for (idx, resident) in context.residents.iter().enumerate() {
         let row = best_row[idx].map(|(_, r)| r);
         // A resident bound only to terminal (done/dropped) missions is no longer always-on:
-        // it must not stay flagged ResidentMissing after its mission closed. Standalone
-        // residents (ops/rsi) are in neither mission set and remain expected.
-        if row.is_none()
+        // it must not stay flagged ResidentMissing after its mission closed, even when a
+        // historical ended session row remains in PG. Standalone residents (ops/rsi) are in
+        // neither mission set and remain expected.
+        if row.is_none_or(|r| bucket(r).is_none())
             && context.any_mission_residents.contains(&resident.name)
             && !context.active_mission_residents.contains(&resident.name)
         {
