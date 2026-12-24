@@ -225,12 +225,26 @@ fn run(tree: &Path, argv: &[String], base: Option<&Path>) -> Result<(i32, Vec<u8
     Ok((out.status.code().unwrap_or(-1), out.stdout))
 }
 
+pub(super) const SCENARIO_ENV_STRIP: &[&str] = &[
+    "SPAWN_BASELINE_TREE",
+    "SPAWN_SERVE_LOCAL_OPEN",
+    "SPAWN_SERVE_OPEN_NETWORKS",
+    "SPAWN_WORKSPACE_BACKEND",
+    "SPAWN_D6_TMPFS_ROOT",
+    "SPAWN_DEFAULT_ENGINE",
+    "SPAWN_ENGINES",
+    "SPAWN_DEFAULT_MODEL_LABEL",
+    "SPAWN_AGY_MODEL",
+    "SPAWN_CLAUDE_MODEL",
+    "SPAWN_ENGINE",
+    "SPAWN_MODEL",
+    "SPAWN_GATEWAY_SESSIONS",
+    "SPAWN_GATE_PG_BIN",
+    "SPAWN_GATE_PG_IMAGE",
+];
+
 fn scenario_env(command: &mut Command, spawn_bin: Option<String>) {
-    for k in [
-        "SPAWN_BASELINE_TREE",
-        "SPAWN_SERVE_LOCAL_OPEN",
-        "SPAWN_SERVE_OPEN_NETWORKS",
-    ] {
+    for k in SCENARIO_ENV_STRIP {
         command.env_remove(k);
     }
     if spawn_bin.is_none_or(|b| b.trim().is_empty())
