@@ -923,4 +923,32 @@ fn real_extents_script_bound_and_unlisted_contract() {
         read["sources"][1],
         json!({"name": "build_cache", "bytes": 0, "files": 0, "unreadable": 0, "seconds": read["sources"][1]["seconds"]})
     );
+
+    // Thin control-plane / self-upgraded release directories without storage-extents.py
+    // on disk fall back to the compile-time embedded script cleanly; other missing paths fail.
+    let missing_default = rdir.join("pruned-release").join(SCRIPT);
+    let embedded = run_script(
+        &missing_default,
+        &script_input(&empty, BOUND_SECS),
+        Duration::from_mins(1),
+        &go,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            &embedded["sources"][0]["bytes"],
+            &embedded["sources"][0]["files"]
+        ),
+        (&json!(0), &json!(0))
+    );
+    let missing_other = rdir.join("pruned-release").join("other.py");
+    assert!(
+        run_script(
+            &missing_other,
+            &script_input(&empty, BOUND_SECS),
+            Duration::from_mins(1),
+            &go
+        )
+        .is_err()
+    );
 }

@@ -469,7 +469,7 @@ pub(crate) fn graft_monitor_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(base).join("graft-monitor")
 }
 
-pub(crate) fn expected_graft_monitor_hosts() -> Vec<String> {
+fn expected_graft_monitor_hosts() -> Vec<String> {
     env_nonempty("SPAWN_GRAFT_MONITOR_HOSTS")
         .map(|raw| {
             raw.split(',')
@@ -574,24 +574,28 @@ pub(crate) fn sync_graft_monitor_alerts_in(
     let open = store
         .open_alert_rows_of(GRAFT_MONITOR_ALERT_KINDS)
         .unwrap_or_default();
-    // key -> (kind, subject): the clear record must carry the open row's subject,
-    // otherwise `spawn_alert_record` rejects it and the alert never clears.
-    let open_map: std::collections::BTreeMap<String, (String, String)> = open
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["key"].as_str()?.to_string(),
-                (
-                    r["kind"].as_str()?.to_string(),
-                    r["subject"].as_str()?.to_string(),
-                ),
-            ))
-        })
-        .collect();
-    let mut want_keys = std::collections::BTreeSet::new();
-    for (key, kind, subject, text) in desired {
-        want_keys.insert(key.clone());
-        if !open_map.contains_key(&key) {
+    // Group open rows by (kind, subject) so both legacy static keys (`graft_host_alert:desktop`)
+    // and timestamped episode keys (`graft_host_alert:desktop:<at_ms>`) deduplicate and clear
+    // cleanly, while future episodes can re-fire without violating unique `spawn_alerts.key`.
+    let mut open_by_scope: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for r in &open {
+        if let (Some(key), Some(kind), Some(subject)) =
+            (r["key"].as_str(), r["kind"].as_str(), r["subject"].as_str())
+        {
+            open_by_scope
+                .entry((kind.to_string(), subject.to_string()))
+                .or_default()
+                .push(key.to_string());
+        }
+    }
+    let stamp = at_ms.max(0);
+    let mut want_scopes = std::collections::BTreeSet::new();
+    for (prefix, kind, subject, text) in desired {
+        let scope = (kind.to_string(), subject.clone());
+        want_scopes.insert(scope.clone());
+        if !open_by_scope.contains_key(&scope) {
+            let key = format!("{prefix}:{stamp}");
             let rec = json!({
                 "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
                 "evidence": {"source": "graft_monitor"},
@@ -602,14 +606,16 @@ pub(crate) fn sync_graft_monitor_alerts_in(
             }
         }
     }
-    for (key, (kind, subject)) in open_map {
-        if !want_keys.contains(&key) {
-            let rec = json!({
-                "type": "alert.cleared", "key": key, "kind": kind, "subject": subject,
-                "evidence": {"source": "graft_monitor"},
-            });
-            if let Err(error) = store.alert_record(&rec) {
-                eprintln!("spawn alerts: graft_monitor rejected alert.cleared {key}: {error}");
+    for ((kind, subject), keys) in open_by_scope {
+        if !want_scopes.contains(&(kind.clone(), subject.clone())) {
+            for key in keys {
+                let rec = json!({
+                    "type": "alert.cleared", "key": key, "kind": kind, "subject": subject,
+                    "evidence": {"source": "graft_monitor"},
+                });
+                if let Err(error) = store.alert_record(&rec) {
+                    eprintln!("spawn alerts: graft_monitor rejected alert.cleared {key}: {error}");
+                }
             }
         }
     }

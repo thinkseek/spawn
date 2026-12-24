@@ -21,6 +21,7 @@ pub(crate) const BOUND_SECS: u64 = 1200;
 pub(crate) const WHY_MAX_CHARS: usize = 300;
 const HOLD_LOOK_MS: i64 = 5_000;
 pub(crate) const SCRIPT: &str = "storage-extents.py";
+const EMBEDDED_SCRIPT: &str = include_str!("../../../scripts/storage-extents.py");
 
 pub(crate) const TRANSCRIPTS: &str = "transcripts";
 pub(crate) const BUILD_CACHE: &str = "build_cache";
@@ -335,9 +336,14 @@ pub(crate) fn run_script(
     stop: &AtomicBool,
 ) -> Result<Value, String> {
     use std::os::unix::process::CommandExt as _;
-    let mut child = Command::new("nice")
-        .args(["-n", "19", "python3", "-I", "-B"])
-        .arg(script)
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "python3", "-I", "-B"]);
+    if !script.is_file() && script.file_name().is_some_and(|name| name == SCRIPT) {
+        cmd.args(["-c", EMBEDDED_SCRIPT]);
+    } else {
+        cmd.arg(script);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

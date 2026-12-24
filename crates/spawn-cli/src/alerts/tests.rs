@@ -1011,6 +1011,44 @@ fn graft_monitor_healthy_sync_records_subject_bearing_clears_contract() {
             "healthy samples must clear both graft monitor alerts: {open_after:?}"
         );
         assert_graft_clears_accepted(client, &open_subject);
+
+        // Second episode for desktop must fire with a distinct episode key (not collide
+        // with the cleared legacy key `graft_host_alert:desktop`) and clear on recovery.
+        let t2 = at_ms + 60_000;
+        let bad = json!({
+            "host": "desktop", "ts": "2026-12-24T04:31:00Z", "at_ms": t2,
+            "active": true, "health_ok": false, "alerts": ["graft_unhealthy_peers"],
+        });
+        std::fs::write(
+            dir.join("desktop.jsonl"),
+            format!("{}\n", serde_json::to_string(&bad).unwrap()),
+        )
+        .unwrap();
+        let hosts = ["desktop".to_string(), "laptop".to_string()];
+        super::sync_graft_monitor_alerts_in(store, &dir, t2, &hosts);
+        let open_ep2 = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+        assert_eq!(open_ep2.len(), 1, "second episode must fire: {open_ep2:?}");
+        assert_eq!(open_ep2[0]["key"], format!("graft_host_alert:desktop:{t2}"));
+
+        // Repeating sync while still unhealthy must not duplicate the open episode.
+        super::sync_graft_monitor_alerts_in(store, &dir, t2 + 30_000, &hosts);
+        assert_eq!(
+            store
+                .open_alert_rows_of(&["graft_host_alert"])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let t3 = t2 + 60_000;
+        write_healthy_graft_sample(&dir, "desktop", t3);
+        super::sync_graft_monitor_alerts_in(store, &dir, t3, &hosts);
+        assert!(
+            store
+                .open_alert_rows_of(&["graft_host_alert", "graft_watchdog_stale"])
+                .unwrap()
+                .is_empty()
+        );
     });
 
     let _ = std::fs::remove_dir_all(&dir);

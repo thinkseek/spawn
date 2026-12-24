@@ -202,14 +202,6 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
         let ts_ms = now_ms();
         let stored = ingest_sample_into(&dir, sample, ts_ms)
             .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
-        if let Ok(Some(store)) = open_optional_store() {
-            crate::alerts::sync_graft_monitor_alerts_in(
-                &store,
-                &dir,
-                ts_ms,
-                &crate::alerts::expected_graft_monitor_hosts(),
-            );
-        }
         Ok(json!({"ok": true, "host": host, "stored": stored}))
     })() {
         Ok(v) => (200, v),
