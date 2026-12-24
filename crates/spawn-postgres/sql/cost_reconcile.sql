@@ -44,9 +44,9 @@ returns boolean language sql immutable parallel safe as $$
                     select nullif(regexp_replace(regexp_replace(regexp_replace(regexp_replace(lower(btrim(
                                         regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
                                         E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))),
-                                        '^(passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', ''),
-                                        '-(low|medium|high|xhigh|max)$', ''),
-                                '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''), '') as c) s
+                                        '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', ''),
+                                        '-(low|medium|high|xhigh|max|ultrafast)$', ''),
+                                '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''), '') as c) s
                 where s.c is not null)
             select case
                 when exists (

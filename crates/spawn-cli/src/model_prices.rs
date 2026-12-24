@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 30] = [
+const BUILT_IN: [(&str, [f64; 4]); 32] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
@@ -37,6 +37,8 @@ const BUILT_IN: [(&str, [f64; 4]); 30] = [
     ("gpt-6.2-sol", [1.25, 10.0, 1.25, 0.3125]),
     ("gpt-6-astra", [10.0, 50.0, 10.0, 1.0]),
     ("glm-5-4", [1.40, 4.40, 1.40, 0.14]),
+    ("glm-5p3-flash", [0.20, 0.60, 0.20, 0.02]),
+    ("qwen4-max", [0.40, 1.20, 0.40, 0.04]),
     ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.184]),
     ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
@@ -141,7 +143,9 @@ impl Prices {
         fn strip_vendor_prefix(name: &str) -> Option<&str> {
             [
                 "passthrough/accounts/fireworks/models/",
+                "passthrough/accounts/fireworks/routers/",
                 "accounts/fireworks/models/",
+                "accounts/fireworks/routers/",
                 "passthrough/",
                 "anthropic/",
                 "openai/",
@@ -328,12 +332,35 @@ mod tests {
             "deepseek-v4p1-flash-1214",
             "deepseek-v4p1-flash-1214-ultrafast",
             "passthrough/deepseek-v4p1-flash-1214",
+            "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214",
             "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214-ultrafast",
+            "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
         ] {
             assert!(
                 (bi.usd(fw_model, [1_000_000, 0, 0, 0]).unwrap() - 0.27).abs() < 1e-12,
                 "{fw_model} should match deepseek-v4p1-flash pricing"
             );
         }
+        assert!(
+            (bi.usd(
+                "passthrough/accounts/fireworks/models/glm-5p3-flash",
+                [1_000_000, 0, 0, 0]
+            )
+            .unwrap()
+                - 0.20)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (bi.usd(
+                "passthrough/accounts/fireworks/models/qwen4-max",
+                [1_000_000, 0, 0, 0]
+            )
+            .unwrap()
+                - 0.40)
+                .abs()
+                < 1e-12
+        );
     }
 }
