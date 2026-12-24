@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,13 @@ const FLOOR_MB: u64 = 40_960;
 const TRANSCRIPTS: &str = "transcripts";
 const MISSIONS: &str = "missions";
 const REASON_CHARS: usize = 500;
+/// Pause between the first `fsck` failure and the single retry, giving memory
+/// pressure or a racing background git process time to settle.
+const FSCK_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Bound the pack/cgroup diagnostic snapshot attached to an fsck failure.
+const DIAG_MAX_CHARS: usize = 4000;
+/// Bound the whole error returned for a failed fsck, retry included.
+const FSCK_ERROR_MAX_CHARS: usize = 9000;
 
 pub(super) fn restore_drill(flags: &Flags) -> Result<i32, String> {
     let Some((only, resources)) = resources_of(flags) else {
@@ -893,12 +900,18 @@ fn restore_repos(
         };
         let heads = parse_heads(&repo["heads"]);
         let mirror = repos.join(format!("repo-{index}.git"));
-        if let Err(e) = restore_repo(source, unpacked, &heads, &mirror) {
-            lines.push(format!(
-                "restore-drill: missions {source}: not restored: {e}"
-            ));
-            mismatches.push(format!("{source}: not restored: {e}"));
-            continue;
+        let restored = match restore_repo_with_note(source, unpacked, &heads, &mirror) {
+            Ok(note) => note,
+            Err(e) => {
+                lines.push(format!(
+                    "restore-drill: missions {source}: not restored: {e}"
+                ));
+                mismatches.push(format!("{source}: not restored: {e}"));
+                continue;
+            }
+        };
+        if let Some(note) = restored {
+            lines.push(format!("restore-drill: missions {source}: {note}"));
         }
         let live_read = super::recoverable::prepare_source_for_bundle(store, root, source)
             .and_then(|prepared| {
@@ -1700,12 +1713,45 @@ fn git_dir_run(mirror: &Path, args: &[&str], what: &str) -> Result<String, Strin
     crate::sources::git_checked(mirror, args, what)
 }
 
+/// Config applied to every git command that writes or verifies a restored
+/// mirror. `gc.auto=0` and `maintenance.auto=false` stop a background repack
+/// from rewriting/deleting a pack while `fsck` reads it (the intermittent
+/// "packfile ... cannot be accessed" failure under memory pressure);
+/// `fetch.writeCommitGraph=false` avoids a commit-graph write;
+/// `pack.writeReverseIndex=false` avoids writing the `.rev` files that a
+/// truncated or corrupt reverse index makes `fsck` reject. Older git versions
+/// ignore unknown `-c` keys, so the reverse-index setting is safe to pass
+/// even where the key is not understood.
+const GIT_HARDENING: &[(&str, &str)] = &[
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("fetch.writeCommitGraph", "false"),
+    ("pack.writeReverseIndex", "false"),
+];
+
+fn harden_git(command: &mut Command) {
+    for (key, value) in GIT_HARDENING {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
+}
+
 fn restore_repo(
     source: &str,
     unpacked: &[(PathBuf, Value)],
     heads: &BTreeMap<String, String>,
     mirror: &Path,
 ) -> Result<(), String> {
+    restore_repo_with_note(source, unpacked, heads, mirror).map(|_| ())
+}
+
+/// Restore one repository from its bundle chain. Returns a non-empty note
+/// when the fsck retry path recovered from a transient pack/rev-index error.
+fn restore_repo_with_note(
+    source: &str,
+    unpacked: &[(PathBuf, Value)],
+    heads: &BTreeMap<String, String>,
+    mirror: &Path,
+) -> Result<Option<String>, String> {
     let mut bundles = Vec::new();
     for (dir, manifest) in unpacked {
         if let Some(file) = manifest["repos"]
@@ -1724,12 +1770,13 @@ fn restore_repo(
         let mut init = git();
         init.args(["init", "-q", "--bare"]).arg(mirror);
         run_git(init, "git init --bare")?;
-        return Ok(());
+        return Ok(None);
     }
     let Some((first, rest)) = bundles.split_first() else {
         return Err("no bundle of the chain holds it".to_string());
     };
     let mut clone = git();
+    harden_git(&mut clone);
     clone
         .args(["clone", "-q", "--mirror"])
         .arg(first)
@@ -1737,6 +1784,7 @@ fn restore_repo(
     run_git(clone, "git clone --mirror")?;
     for bundle in rest {
         let mut fetch = git();
+        harden_git(&mut fetch);
         fetch
             .arg("--git-dir")
             .arg(mirror)
@@ -1757,12 +1805,309 @@ fn restore_repo(
         git_dir_run(mirror, &["update-ref", name, commit], "git update-ref")
             .map_err(|e| format!("{name} at {commit}: the restored objects lack it ({e})"))?;
     }
-    git_dir_run(
-        mirror,
-        &["fsck", "--full", "--no-dangling", "--no-progress"],
-        "git fsck --full",
-    )?;
-    Ok(())
+    fsck_restored_mirror(mirror, FSCK_RETRY_DELAY)
+}
+
+fn run_fsck(mirror: &Path) -> Result<(), String> {
+    let mut fsck = git();
+    harden_git(&mut fsck);
+    fsck.arg("--git-dir")
+        .arg(mirror)
+        .args(["fsck", "--full", "--no-dangling", "--no-progress"]);
+    run_git(fsck, "git fsck --full")
+        .map(|_| ())
+        .map_err(|e| cap_chars(&e, 2000))
+}
+
+/// fsck a restored mirror, retrying once for pack/rev-index access failures.
+///
+/// A failure matching a pack or reverse-index message is usually transient
+/// (memory pressure, a background repack) or caused by a derived `.rev` file;
+/// those files are regenerable and missing ones are tolerated, so remove them,
+/// wait briefly, and run fsck once more. A genuine corrupt bundle fails the
+/// retry too and is returned with diagnostics; the retry is never used to
+/// silence a real object error.
+fn fsck_restored_mirror(mirror: &Path, pause: Duration) -> Result<Option<String>, String> {
+    let first = match run_fsck(mirror) {
+        Ok(()) => return Ok(None),
+        Err(err) => err,
+    };
+    let diagnostics = pack_diagnostics(mirror, &first);
+    if !is_pack_rev_index_error(&first) {
+        return Err(cap_chars(
+            &format!("{first}\n{diagnostics}"),
+            FSCK_ERROR_MAX_CHARS,
+        ));
+    }
+    let cleanup = remove_reverse_indexes(mirror);
+    if !pause.is_zero() {
+        std::thread::sleep(pause);
+    }
+    match run_fsck(mirror) {
+        Ok(()) => {
+            let reason = cap_chars(first.lines().next().unwrap_or("git fsck failed"), 300);
+            Ok(Some(format!(
+                "fsck --full first failed ({reason}); {cleanup}, waited {pause:?}, and the retry passed"
+            )))
+        }
+        Err(retry) => Err(cap_chars(
+            &format!(
+                "git fsck --full failed on the first attempt and again after a single retry ({cleanup}, waited {pause:?}).\n\
+                 first attempt: {first}\n\
+                 retry: {retry}\n\
+                 {diagnostics}"
+            ),
+            FSCK_ERROR_MAX_CHARS,
+        )),
+    }
+}
+
+fn is_pack_rev_index_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "reverse-index",
+        "rev-index",
+        "packfile",
+        "index not opened",
+        "cannot be accessed",
+        "does not match index",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Remove every `*.rev` reverse-index file under `objects/pack`, returning a
+/// human-readable summary (including unlink errors, e.g. a read-only dir).
+fn remove_reverse_indexes(mirror: &Path) -> String {
+    let dir = mirror.join("objects").join("pack");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return format!("could not list {}", dir.display());
+    };
+    let mut removed = 0usize;
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if Path::new(&name)
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("rev"))
+        {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    let mut summary = format!("removed {removed} .rev file(s)");
+    if !errors.is_empty() {
+        let _ = write!(summary, "; could not remove: {}", errors.join("; "));
+    }
+    summary
+}
+
+/// Collect a bounded snapshot of the mirror's pack directory, `count-objects`,
+/// free memory and the cgroup memory limit/current usage. Entries for the
+/// pack named in the fsck error are listed first.
+fn pack_diagnostics(mirror: &Path, error: &str) -> String {
+    let dir = mirror.join("objects").join("pack");
+    let mentioned = pack_hashes(error);
+    let mut rows: Vec<(bool, String)> = Vec::new();
+    let mut header = format!("objects/pack entries under {}", dir.display());
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let focus = mentioned.iter().any(|hash| name.contains(hash));
+                let detail = match fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => pack_entry_line(&name, &meta),
+                    Err(e) => format!("{name}: stat failed: {e}"),
+                };
+                rows.push((focus, detail));
+            }
+        }
+        Err(e) => {
+            let _ = write!(header, ": readdir failed: {e}");
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let tail = pack_tail(mirror);
+    let budget = DIAG_MAX_CHARS.saturating_sub(header.chars().count() + tail.chars().count() + 64);
+    let mut out = header;
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    for (_, row) in &rows {
+        let line = format!("  {row}");
+        if used + line.chars().count() > budget {
+            break;
+        }
+        out.push('\n');
+        out.push_str(&line);
+        used += line.chars().count() + 1;
+        shown += 1;
+    }
+    if shown < rows.len() {
+        let _ = write!(
+            out,
+            "\n  ... {} more pack entries omitted",
+            rows.len() - shown
+        );
+    }
+    if !tail.is_empty() {
+        out.push('\n');
+        out.push_str(&tail);
+    }
+    cap_chars(&out, DIAG_MAX_CHARS)
+}
+
+fn pack_entry_line(name: &str, meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{name} size={} mode={:04o} nlink={}",
+            meta.len(),
+            meta.mode() & 0o7777,
+            meta.nlink()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{name} size={}", meta.len())
+    }
+}
+
+fn pack_tail(mirror: &Path) -> String {
+    let mut tail = String::new();
+    match git_dir_run(mirror, &["count-objects", "-v"], "git count-objects -v") {
+        Ok(out) => {
+            tail.push_str("git count-objects -v:\n");
+            for line in out.lines() {
+                tail.push_str("  ");
+                tail.push_str(line);
+                tail.push('\n');
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(tail, "git count-objects -v failed: {e}");
+        }
+    }
+    let memory = memory_diagnostics();
+    if !memory.is_empty() {
+        tail.push_str("memory (MemAvailable / cgroup):\n");
+        for line in memory.lines() {
+            tail.push_str("  ");
+            tail.push_str(line);
+            tail.push('\n');
+        }
+    }
+    cap_chars(&tail, 1200)
+}
+
+/// Free memory from `/proc/meminfo` plus the cgroup v1/v2 memory current and
+/// limit for the drill process (parsed from `/proc/self/cgroup`).
+fn memory_diagnostics() -> String {
+    let mut lines = Vec::new();
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for key in ["MemAvailable:", "MemFree:"] {
+            if let Some(line) = meminfo.lines().find(|l| l.starts_with(key)) {
+                lines.push(line.trim().to_string());
+            }
+        }
+    }
+    for dir in cgroup_memory_dirs() {
+        let v2 = dir.join("memory.current").is_file();
+        let v1 = dir.join("memory.usage_in_bytes").is_file();
+        if !v2 && !v1 {
+            continue;
+        }
+        let (usage_name, limit_name, peak_name) = if v2 {
+            ("memory.current", "memory.max", "memory.peak")
+        } else {
+            (
+                "memory.usage_in_bytes",
+                "memory.limit_in_bytes",
+                "memory.max_usage_in_bytes",
+            )
+        };
+        let usage_path = dir.join(usage_name);
+        let Ok(usage) = fs::read_to_string(&usage_path) else {
+            continue;
+        };
+        let limit = fs::read_to_string(dir.join(limit_name))
+            .map_or_else(|_| "unreadable".to_string(), |s| s.trim().to_string());
+        let peak = fs::read_to_string(dir.join(peak_name))
+            .map_or_else(|_| "unreadable".to_string(), |s| s.trim().to_string());
+        lines.push(format!(
+            "{}={} limit {} peak {} (cgroup {})",
+            usage_path.display(),
+            usage.trim(),
+            limit,
+            peak,
+            dir.display()
+        ));
+    }
+    lines.join("\n")
+}
+
+fn cgroup_memory_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Ok(cgroup) = fs::read_to_string("/proc/self/cgroup") {
+        for line in cgroup.lines() {
+            // Format: "<hierarchy-id>:<controllers>:<path>" (v1) or
+            // "0::<path>" (v2 unified).
+            let parts: Vec<&str> = line.splitn(3, ':').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let controllers = parts[1];
+            let relative = parts[2].trim_start_matches('/');
+            if controllers.split(',').any(|c| c == "memory") {
+                push(PathBuf::from("/sys/fs/cgroup/memory").join(relative));
+            } else if controllers.is_empty() {
+                push(PathBuf::from("/sys/fs/cgroup").join(relative));
+            }
+        }
+    }
+    push(PathBuf::from("/sys/fs/cgroup/memory"));
+    push(PathBuf::from("/sys/fs/cgroup"));
+    dirs
+}
+
+/// Extract every `pack-<40-or-64-hex>` name mentioned in a git error.
+fn pack_hashes(text: &str) -> BTreeSet<String> {
+    let bytes = text.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut i = 0usize;
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 5] == b"pack-" {
+            let rest = &bytes[i + 5..];
+            let len = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            if (len == 40 || len == 64) && i + 5 + len <= bytes.len() {
+                if let Ok(hash) = std::str::from_utf8(&rest[..len]) {
+                    found.insert(hash.to_string());
+                }
+                i += 5 + len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut capped: String = text.chars().take(max).collect();
+    capped.push_str("\n... truncated");
+    capped
 }
 
 fn descends(source: &str, old: &str, new: &str) -> bool {
@@ -1869,9 +2214,11 @@ fn why(now: CommitNow, commit: &str) -> String {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
-        Chain, ChainKey, DrillDir, Only, Outcome, chain_key, chain_of, compare_refs,
-        compare_transcripts, drill_parent, floor_refusal, judge_by_record, missions_members,
-        only_of, outcome, sha256_prefix, transcripts_bytes, transcripts_members,
+        Chain, ChainKey, DrillDir, GIT_HARDENING, Only, Outcome, chain_key, chain_of, compare_refs,
+        compare_transcripts, drill_parent, floor_refusal, fsck_restored_mirror,
+        is_pack_rev_index_error, judge_by_record, memory_diagnostics, missions_members, only_of,
+        outcome, pack_hashes, restore_repo, run_fsck, sha256_prefix, transcripts_bytes,
+        transcripts_members,
     };
     use crate::backup::BundleRecord;
     use crate::commit_now::CommitNow;
@@ -1879,6 +2226,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     struct Own(PathBuf);
     impl Own {
@@ -2415,5 +2763,251 @@ mod tests {
             .unwrap();
             witness.join().unwrap();
         }
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = super::git()
+            .args([
+                "-c",
+                "user.name=spawn-test",
+                "-c",
+                "user.email=spawn@localhost",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Build a source repo with a full bundle and an incremental bundle,
+    /// laid out as the drill's selective unpack (`bundle-i/unpacked/repos/`).
+    fn bundle_chain(
+        own: &Own,
+    ) -> (
+        Vec<(PathBuf, serde_json::Value)>,
+        BTreeMap<String, String>,
+        PathBuf,
+    ) {
+        let root = &own.0;
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        git_in(&work, &["init", "-q", "-b", "main"]);
+        git_in(&work, &["commit", "--allow-empty", "-qm", "first"]);
+        let full = root.join("full.bundle");
+        git_in(
+            &work,
+            &[
+                "bundle",
+                "create",
+                full.to_str().unwrap(),
+                "--branches",
+                "--tags",
+            ],
+        );
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+        write(&work.join("note.txt"), b"second\n");
+        git_in(&work, &["add", "note.txt"]);
+        git_in(&work, &["commit", "-qm", "second"]);
+        let incr = root.join("incr.bundle");
+        git_in(
+            &work,
+            &[
+                "bundle",
+                "create",
+                incr.to_str().unwrap(),
+                "--branches",
+                "--tags",
+                "--not",
+                &base,
+            ],
+        );
+        let head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let mut unpacked = Vec::new();
+        for (i, bundle) in [full, incr].into_iter().enumerate() {
+            let dir = root.join(format!("bundle-{i}")).join("unpacked");
+            let repos = dir.join("repos");
+            fs::create_dir_all(&repos).unwrap();
+            let file = "repos/oge.git.bundle";
+            fs::copy(&bundle, repos.join("oge.git.bundle")).unwrap();
+            let manifest = json!({
+                "kind": if i == 0 { "full" } else { "incremental" },
+                "repos": [{"source": "oge.git", "file": file}]
+            });
+            write(
+                &dir.join("manifest.json"),
+                &serde_json::to_vec(&manifest).unwrap(),
+            );
+            unpacked.push((dir, manifest));
+        }
+        let mirror = root.join("repos").join("repo-0.git");
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        let heads = BTreeMap::from([("refs/heads/main".to_string(), head)]);
+        (unpacked, heads, mirror)
+    }
+
+    fn first_pack(mirror: &Path) -> PathBuf {
+        fs::read_dir(mirror.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "pack"))
+            .expect("a packfile was written")
+    }
+
+    #[test]
+    fn drill_git_hardening_disables_background_gc_and_rev_index() {
+        let args: Vec<String> = GIT_HARDENING
+            .iter()
+            .flat_map(|(key, value)| ["-c".to_string(), format!("{key}={value}")])
+            .collect();
+        for (key, value) in [
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("fetch.writeCommitGraph", "false"),
+            ("pack.writeReverseIndex", "false"),
+        ] {
+            let assignment = format!("{key}={value}");
+            assert!(
+                args.windows(2).any(|w| w == ["-c", assignment.as_str()]),
+                "expected `-c {key}={value}` in clone/fetch hardening"
+            );
+        }
+    }
+
+    #[test]
+    fn drill_restore_repo_full_plus_incremental_bundle_contract() {
+        let own = Own::new("bundle-restore");
+        let (unpacked, heads, mirror) = bundle_chain(&own);
+        restore_repo("oge.git", &unpacked, &heads, &mirror).unwrap();
+        let head = heads["refs/heads/main"].clone();
+        let got = super::git_dir_run(&mirror, &["rev-parse", "refs/heads/main"], "git rev-parse")
+            .unwrap();
+        assert_eq!(got, head);
+        let mut rev_files = Vec::new();
+        for entry in fs::read_dir(mirror.join("objects/pack")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rev"))
+            {
+                rev_files.push(name);
+            }
+        }
+        assert!(
+            rev_files.is_empty(),
+            "hardened clone/fetch must not write .rev files: {rev_files:?}"
+        );
+        run_fsck(&mirror).unwrap();
+    }
+
+    #[test]
+    fn drill_fsck_recovers_from_stray_truncated_rev_index() {
+        let own = Own::new("rev-recover");
+        let (unpacked, heads, mirror) = bundle_chain(&own);
+        restore_repo("oge.git", &unpacked, &heads, &mirror).unwrap();
+
+        // Simulate the Dec-23 failure: a truncated reverse-index file that
+        // exists despite the hardening (e.g. left by an earlier git version).
+        let rev = first_pack(&mirror).with_extension("rev");
+        write(&rev, b"xx");
+
+        let note = fsck_restored_mirror(&mirror, Duration::ZERO)
+            .expect("a stray truncated .rev is removed and fsck retried clean")
+            .expect("recovery reports a note");
+        assert!(note.contains("retry passed"), "note was: {note}");
+        assert!(!rev.exists(), "the stray .rev must be removed");
+        run_fsck(&mirror).unwrap();
+    }
+
+    #[test]
+    fn drill_fsck_error_classification_and_pack_hash_scan() {
+        assert!(is_pack_rev_index_error(
+            "error: unable to load rev-index for pack '/x/pack-abc.pack'"
+        ));
+        assert!(is_pack_rev_index_error(
+            "error: reverse-index file /x/pack-abc.rev is too small"
+        ));
+        assert!(is_pack_rev_index_error(
+            "error: packfile /x/pack-abc.pack cannot be accessed"
+        ));
+        assert!(is_pack_rev_index_error(
+            "error: packfile /x/pack-abc.pack index not opened"
+        ));
+        // A genuine missing object is not a pack-access race: no point retrying.
+        assert!(!is_pack_rev_index_error(
+            "error: missing object 0123456789abcdef"
+        ));
+        let hashes =
+            pack_hashes("pack-273b6f7068a0bbb5ea414cb95815ef8eee1cf938.pack and pack-deadbeef");
+        assert!(hashes.contains("273b6f7068a0bbb5ea414cb95815ef8eee1cf938"));
+        assert!(!hashes.contains("deadbeef"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drill_memory_diagnostics_reads_meminfo_and_cgroup() {
+        let mem = memory_diagnostics();
+        assert!(mem.contains("MemAvailable:"), "{mem}");
+        assert!(
+            mem.contains("memory.current") || mem.contains("memory.usage_in_bytes"),
+            "cgroup usage missing: {mem}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drill_fsck_passes_with_read_only_pack_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let own = Own::new("ro-pack");
+        let (unpacked, heads, mirror) = bundle_chain(&own);
+        restore_repo("oge.git", &unpacked, &heads, &mirror).unwrap();
+        let pack_dir = mirror.join("objects/pack");
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run_fsck(&mirror);
+        // Restore owner write so Own::drop can remove the scratch tree.
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        result.expect("read-only pack directory does not stop a read-only fsck");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drill_fsck_does_not_hide_a_corrupt_pack_and_attaches_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let own = Own::new("corrupt-pack");
+        let (unpacked, heads, mirror) = bundle_chain(&own);
+        restore_repo("oge.git", &unpacked, &heads, &mirror).unwrap();
+
+        let pack = first_pack(&mirror);
+        let mut perms = fs::metadata(&pack).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&pack, perms).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&pack).unwrap();
+        file.set_len(32).unwrap();
+        drop(file);
+
+        let err = fsck_restored_mirror(&mirror, Duration::ZERO)
+            .expect_err("a genuinely truncated pack must fail both attempts");
+        assert!(err.contains("first attempt"), "retry not reported: {err}");
+        assert!(err.contains("retry"), "retry not reported: {err}");
+        assert!(err.contains("objects/pack"), "pack listing missing: {err}");
+        assert!(
+            err.contains("count-objects"),
+            "count-objects missing: {err}"
+        );
+        assert!(err.contains("memory"), "memory diagnostics missing: {err}");
+        assert!(
+            err.chars().count() <= super::FSCK_ERROR_MAX_CHARS + 200,
+            "error must stay bounded ({} chars)",
+            err.chars().count()
+        );
     }
 }
