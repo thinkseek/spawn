@@ -26,6 +26,7 @@ mod deliver;
 mod disk;
 mod dispatch;
 mod drift;
+mod envelope;
 mod feature_inventory;
 mod feature_landings;
 mod feature_observe;

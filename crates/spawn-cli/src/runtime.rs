@@ -117,6 +117,18 @@ fn runtime_with(flags: &Flags, lease_recovery: LeaseRecovery) -> Result<Runtime,
     let workspaces: Arc<dyn WorkspaceStore> = missions.clone();
     let mut host = crate::config::terminal_host()?;
     let mut config = bridge_config_for(true, root_path)?;
+    let envelope_settings = crate::envelope::EnvelopeSettings::from_lookup(&env_value)?;
+    let active_envelope = crate::envelope::ActiveEnvelope::activate(envelope_settings);
+    if let crate::envelope::ActiveEnvelope::Unavailable { ref error } = active_envelope {
+        eprintln!("spawn loop: resource envelopes unavailable ({error}); running without scopes");
+    }
+    if let Err(e) = active_envelope.record_if_changed(&store) {
+        eprintln!("spawn: host.envelope: {e}");
+    }
+    for (k, v) in active_envelope.launch_env(&env_value) {
+        config.environment.retain(|(known, _)| *known != k);
+        config.environment.push((k, v));
+    }
     let judge_url = resolve_judge_url(flags, env_value);
     let preflight = preflight_model_endpoints_with(
         config.model_relay.take(),
