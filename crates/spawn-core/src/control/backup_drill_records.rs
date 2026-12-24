@@ -31,6 +31,7 @@ record_struct! {
         opt controller: String,
         opt missions: Vec<i64>,
         opt source: String,
+        opt failure_category: String,
         opt current: Value,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present_value")]
         prev: Option<Value>,
@@ -150,5 +151,58 @@ impl BackupDrilledControllersRecord {
             controller,
             outcome,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::control::{ControlRecord, ControllersDrillOutcome, DrillOutcome};
+
+    #[test]
+    fn controllers_drill_accepts_null_and_string_failure_category_strictly() {
+        for (ok, reason, cat) in [
+            (true, "", json!(null)),
+            (false, "spawn: mismatch", json!("controller_drift")),
+        ] {
+            let rec = ControlRecord::from_value_strict(&json!({
+                "type": "backup.drilled.controllers",
+                "ok": ok,
+                "reason": reason,
+                "bundle": "b.tar.zst.gpg",
+                "bundle_event_id": 1,
+                "mismatches": u64::from(!ok),
+                "duration_ms": 100,
+                "run": 1_798_000_000_000_i64,
+                "controller": "spawn",
+                "missions": [1],
+                "source": "spawn.git",
+                "failure_category": cat,
+                "current": {"ok": ok},
+                "prev": null,
+                "left_out": [],
+            }))
+            .expect("backup.drilled.controllers with failure_category parses strictly");
+            let ControlRecord::BackupDrilledControllers(payload) = rec else {
+                panic!("expected BackupDrilledControllers");
+            };
+            assert!(payload.extra.is_empty());
+            if ok {
+                assert_eq!(
+                    payload.outcome().unwrap(),
+                    ControllersDrillOutcome::Compared {
+                        controller: "spawn",
+                        outcome: DrillOutcome::Passed,
+                    }
+                );
+                assert_eq!(payload.failure_category, None);
+            } else {
+                assert_eq!(
+                    payload.failure_category.as_deref(),
+                    Some("controller_drift")
+                );
+            }
+        }
     }
 }
