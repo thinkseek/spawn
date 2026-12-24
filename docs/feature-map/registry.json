@@ -584,6 +584,7 @@
       "parent": "domain-workspace-foundation",
       "summary": "Workspace Cargo.toml, lockfile, pinned Rust toolchain, rustfmt configuration, repository gitignore, and the CI workflow that runs the documentation consistency gate.",
       "files": [
+        ".gitattributes",
         ".github/workflows/docs-check.yml",
         ".gitignore",
         "Cargo.lock",
@@ -883,15 +884,6 @@
         "crates/spawn-cli/src/commands/queue.rs",
         "crates/spawn-cli/src/config.rs",
         "crates/spawn-cli/src/config_file.rs",
-        "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
-        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
-        "crates/spawn-cli/src/coord_cli/export_chain.rs",
-        "crates/spawn-cli/src/coord_cli/preflight.rs",
-        "crates/spawn-cli/src/coord_cli/split.rs",
-        "crates/spawn-cli/src/coord_store/bundle.rs",
-        "crates/spawn-cli/src/coord_store/cas.rs",
-        "crates/spawn-cli/src/coord_store/dag.rs",
-        "crates/spawn-cli/src/coord_store/keys.rs",
         "crates/spawn-cli/src/main.rs",
         "crates/spawn-cli/src/ops.rs",
         "crates/spawn-cli/src/ops/controller.rs",
@@ -3146,6 +3138,8 @@
         "crates/spawn-core/src/mask.rs",
         "crates/spawn-core/src/redact.rs",
         "crates/spawn-core/src/server_error.rs",
+        "crates/spawn-core/tests/redact_handoff_policy.rs",
+        "crates/spawn-core/tests/redact_matrix.rs",
         "crates/spawn-kdf/Cargo.toml",
         "crates/spawn-kdf/src/lib.rs",
         "crates/spawn-postgres/src/control_mask.rs",
@@ -3168,10 +3162,10 @@
         "rsi/backlog/206.json",
         "rsi/scenarios/check-credential-health.sh",
         "rsi/scenarios/check-credential-prints.sh",
-        "rsi/scenarios/nightly/matrix-secrets-masking.sh",
-        "rsi/scenarios/nightly/matrix-backup-restore.sh",
         "rsi/scenarios/nightly/175.sh",
         "rsi/scenarios/nightly/201.sh",
+        "rsi/scenarios/nightly/matrix-backup-restore.sh",
+        "rsi/scenarios/nightly/matrix-secrets-masking.sh",
         "scripts/keep/credential-health.sh",
         "scripts/keep/credentials.manifest",
         "scripts/keep/test-credential-health.sh",
@@ -3179,9 +3173,7 @@
         "scripts/redact/secret-values.py",
         "scripts/redact/test-secret-values.sh",
         "scripts/rsi/check-credential-prints.py",
-        "scripts/rsi/test-check-credential-prints.sh",
-        "crates/spawn-core/tests/redact_matrix.rs",
-        "crates/spawn-core/tests/redact_handoff_policy.rs"
+        "scripts/rsi/test-check-credential-prints.sh"
       ],
       "relations": [
         {
@@ -4066,6 +4058,7 @@
       "parent": "domain-dashboard-web",
       "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks. `spawn features priority` ranks capabilities by chain tier, verification metadata, Git churn and fan-in (PR #931).",
       "files": [
+        "crates/spawn-cli/src/feature_inventory.rs",
         "crates/spawn-cli/src/feature_landings.rs",
         "crates/spawn-cli/src/feature_observe.rs",
         "crates/spawn-cli/src/feature_priority.rs",
@@ -4104,17 +4097,17 @@
         "crates/spawn-postgres/src/features.rs",
         "crates/spawn-postgres/tests/features.rs",
         "docs/feature-map.md",
+        "docs/feature-map/registry.json",
         "docs/feature-map/translations.zh.json",
         "web/src/components/features/ActiveSpineView.tsx",
+        "web/src/components/features/CoveragePage.tsx",
         "web/src/components/features/FeatureInspector.tsx",
         "web/src/components/features/FeatureMapView.tsx",
         "web/src/components/features/FeatureMindMap.tsx",
         "web/src/components/features/RootIntentBar.tsx",
+        "web/src/components/features/WildFileScanPanel.tsx",
+        "web/src/featureCoverage.ts",
         "web/src/featureStatusVisual.ts",
-        "web/src/objectiveAdt.ts",
-        "web/src/features.ts",
-        "web/src/featuresApi.ts",
-        "web/src/featuresGraph.ts",
         "web/src/features-graph/canvas.ts",
         "web/src/features-graph/edges.ts",
         "web/src/features-graph/layout.ts",
@@ -4122,16 +4115,15 @@
         "web/src/features-graph/tree.ts",
         "web/src/features-graph/types.ts",
         "web/src/features-graph/viewport.ts",
+        "web/src/features.ts",
+        "web/src/featuresApi.ts",
+        "web/src/featuresGraph.ts",
+        "web/src/objectiveAdt.ts",
         "web/test/featureContract.test.ts",
-        "web/test/featuresGraph.test.ts",
-        "web/test/fixtures/feature-contract.json",
-        "docs/feature-map/registry.json",
-        "web/src/components/features/CoveragePage.tsx",
-        "web/src/components/features/WildFileScanPanel.tsx",
-        "web/src/featureCoverage.ts",
         "web/test/featureCoverage.test.ts",
-        "crates/spawn-cli/src/feature_inventory.rs",
-        "web/test/featuresCore.test.ts"
+        "web/test/featuresCore.test.ts",
+        "web/test/featuresGraph.test.ts",
+        "web/test/fixtures/feature-contract.json"
       ],
       "relations": [
         {
@@ -5449,6 +5441,15 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
+        "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
+        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
+        "crates/spawn-cli/src/coord_cli/export_chain.rs",
+        "crates/spawn-cli/src/coord_cli/preflight.rs",
+        "crates/spawn-cli/src/coord_cli/split.rs",
+        "crates/spawn-cli/src/coord_store/bundle.rs",
+        "crates/spawn-cli/src/coord_store/cas.rs",
+        "crates/spawn-cli/src/coord_store/dag.rs",
+        "crates/spawn-cli/src/coord_store/keys.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
@@ -5477,6 +5478,14 @@
         {
           "kind": "depends_on",
           "target": "cap-mission-dispatch"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-cli-entrypoint"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
         }
       ],
       "provenance": {
