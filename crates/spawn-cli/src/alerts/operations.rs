@@ -574,12 +574,17 @@ pub(crate) fn sync_graft_monitor_alerts_in(
     let open = store
         .open_alert_rows_of(GRAFT_MONITOR_ALERT_KINDS)
         .unwrap_or_default();
-    let open_map: std::collections::BTreeMap<String, String> = open
+    // key -> (kind, subject): the clear record must carry the open row's subject,
+    // otherwise `spawn_alert_record` rejects it and the alert never clears.
+    let open_map: std::collections::BTreeMap<String, (String, String)> = open
         .iter()
         .filter_map(|r| {
             Some((
                 r["key"].as_str()?.to_string(),
-                r["kind"].as_str()?.to_string(),
+                (
+                    r["kind"].as_str()?.to_string(),
+                    r["subject"].as_str()?.to_string(),
+                ),
             ))
         })
         .collect();
@@ -592,16 +597,20 @@ pub(crate) fn sync_graft_monitor_alerts_in(
                 "evidence": {"source": "graft_monitor"},
                 "text": spawn_core::redact::redact(&text), "notice": false,
             });
-            let _ = store.alert_record(&rec);
+            if let Err(error) = store.alert_record(&rec) {
+                eprintln!("spawn alerts: graft_monitor rejected alert.fired {key}: {error}");
+            }
         }
     }
-    for (key, kind) in open_map {
+    for (key, (kind, subject)) in open_map {
         if !want_keys.contains(&key) {
             let rec = json!({
-                "type": "alert.cleared", "key": key, "kind": kind,
+                "type": "alert.cleared", "key": key, "kind": kind, "subject": subject,
                 "evidence": {"source": "graft_monitor"},
             });
-            let _ = store.alert_record(&rec);
+            if let Err(error) = store.alert_record(&rec) {
+                eprintln!("spawn alerts: graft_monitor rejected alert.cleared {key}: {error}");
+            }
         }
     }
 }

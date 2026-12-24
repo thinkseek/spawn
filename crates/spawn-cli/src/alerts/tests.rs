@@ -854,3 +854,164 @@ fn alerts_judge_each_and_batched_sql_start_step_through_postgres_contract() {
             .is_empty()
     );
 }
+
+fn write_healthy_graft_sample(dir: &std::path::Path, host: &str, at_ms: i64) {
+    let sample = json!({
+        "host": host,
+        "ts": "2026-12-24T04:30:00Z",
+        "at_ms": at_ms - 60_000,
+        "active": true,
+        "health_ok": true,
+        "alerts": [],
+    });
+    std::fs::write(
+        dir.join(format!("{host}.jsonl")),
+        format!("{}\n", serde_json::to_string(&sample).unwrap()),
+    )
+    .unwrap();
+}
+
+fn fire_graft_monitor_alert(
+    store: &PostgresStore,
+    key: &str,
+    kind: &str,
+    subject: &str,
+    text: &str,
+) {
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
+            "evidence": {"source": "graft_monitor"}, "text": text, "notice": false,
+        }))
+        .unwrap();
+}
+
+fn graft_open_subjects(store: &PostgresStore) -> std::collections::BTreeMap<String, String> {
+    store
+        .open_alert_rows_of(&["graft_host_alert", "graft_watchdog_stale"])
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["key"].as_str().unwrap().to_string(),
+                r["subject"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Assert every open graft-monitor alert folded to `cleared` and that its
+/// `alert.cleared` control record names the same non-empty key/kind/subject.
+fn assert_graft_clears_accepted(
+    client: &mut postgres::Client,
+    open_subject: &std::collections::BTreeMap<String, String>,
+) {
+    let rows = client
+        .query(
+            "select key, kind, subject, state, cleared_at_ms is not null as cleared \
+             from spawn_alerts \
+             where key in ('graft_host_alert:desktop', 'graft_watchdog_stale:laptop') \
+             order by key",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), open_subject.len());
+    for row in &rows {
+        let key: String = row.get(0);
+        let kind: String = row.get(1);
+        let subject: String = row.get(2);
+        let state: String = row.get(3);
+        let cleared: bool = row.get(4);
+        assert_eq!(state, "cleared", "{key}");
+        assert!(cleared, "{key}");
+        assert!(!key.is_empty() && !kind.is_empty() && !subject.is_empty());
+        assert_eq!(subject, open_subject[&key]);
+    }
+    let records = client
+        .query(
+            "select e.kind -> 'detail' -> 'record' as rec \
+             from spawn_events e \
+             where e.event_name = 'control.recorded' \
+               and e.kind -> 'detail' -> 'record' ->> 'type' = 'alert.cleared' \
+             order by e.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        records.len(),
+        open_subject.len(),
+        "one accepted clear per open alert"
+    );
+    for row in &records {
+        let rec: Value = row.get::<_, Value>("rec");
+        let key = rec["key"].as_str().expect("clear key");
+        let kind = rec["kind"].as_str().expect("clear kind");
+        let subject = rec["subject"].as_str().expect("clear subject");
+        assert!(!key.is_empty(), "clear record must name a key: {rec}");
+        assert!(!kind.is_empty(), "clear record must name a kind: {rec}");
+        assert!(
+            !subject.is_empty(),
+            "clear record must name a subject: {rec}"
+        );
+        assert_eq!(subject, open_subject[key]);
+        assert_eq!(rec["evidence"]["source"], json!("graft_monitor"));
+    }
+}
+
+#[test]
+fn graft_monitor_healthy_sync_records_subject_bearing_clears_contract() {
+    // Regression (2026-12-24): the graft_monitor clear branch built
+    // `alert.cleared` without `subject`, so `spawn_alert_record` rejected it
+    // ("an alert record names a key, a kind and a subject") and the swallowed
+    // error left `graft_host_alert` / `graft_watchdog_stale` open forever.
+    let at_ms = 1_798_100_000_000_i64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("spawn-gm-clear-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_healthy_graft_sample(&dir, "desktop", at_ms);
+    write_healthy_graft_sample(&dir, "laptop", at_ms);
+
+    in_schema("graft_clear_subject", |store, client| {
+        // An open host alert and an open stale-watchdog alert, both recovered
+        // by the fresh healthy samples written above.
+        fire_graft_monitor_alert(
+            store,
+            "graft_host_alert:desktop",
+            "graft_host_alert",
+            "desktop",
+            "graft host alert: graft_unhealthy_peers",
+        );
+        fire_graft_monitor_alert(
+            store,
+            "graft_watchdog_stale:laptop",
+            "graft_watchdog_stale",
+            "laptop",
+            "graft watchdog on laptop stale for 20m",
+        );
+        let open_subject = graft_open_subjects(store);
+        assert_eq!(open_subject["graft_host_alert:desktop"], "desktop");
+        assert_eq!(open_subject["graft_watchdog_stale:laptop"], "laptop");
+
+        super::sync_graft_monitor_alerts_in(
+            store,
+            &dir,
+            at_ms,
+            &["desktop".to_string(), "laptop".to_string()],
+        );
+
+        // Empty open set means both clear records were accepted by
+        // `spawn_alert_record` (a rejection would leave the rows open).
+        let open_after = store
+            .open_alert_rows_of(&["graft_host_alert", "graft_watchdog_stale"])
+            .unwrap();
+        assert!(
+            open_after.is_empty(),
+            "healthy samples must clear both graft monitor alerts: {open_after:?}"
+        );
+        assert_graft_clears_accepted(client, &open_subject);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
