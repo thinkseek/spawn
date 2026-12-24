@@ -18,6 +18,7 @@ pub(super) const DEFAULT_MANIFEST: &str =
 const KIND: &str = "credential_health";
 const HOST: &str = "spawn-units";
 const CRED_CLS: &str = "delivery_missing not_loaded service_down legacy_env";
+const UPSTREAM_CLS: &str = "upstream_down";
 const GO_UNITS: &str = "spawn-node-edge.service spawn-node-gw.service spawn-node-out.service";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,11 +291,52 @@ fn check_row(
     }
 }
 
-fn sync_alerts(rows: &[ManifestRow], faults: &BTreeMap<(String, String), String>) {
+pub(super) fn parse_upstream_probes(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let ok_c = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    for item in raw.split([',', '\n']) {
+        let Some((name, url)) = item.trim().split_once('=') else {
+            continue;
+        };
+        let (name, url) = (name.trim(), url.trim());
+        if name.is_empty()
+            || !name.chars().all(ok_c)
+            || !ok_url(url)
+            || url == "-"
+            || !seen.insert(name.to_string())
+        {
+            continue;
+        }
+        out.push((name.to_string(), url.to_string()));
+    }
+    out
+}
+
+fn check_upstream_probes(
+    probes: &[(String, String)],
+    faults: &mut BTreeMap<(String, String), String>,
+) {
+    for (name, url) in probes {
+        let code = probe_health(url);
+        if code != "200" {
+            faults.insert((name.clone(), UPSTREAM_CLS.into()), format!("probe {code}"));
+        }
+    }
+}
+
+fn sync_alerts(
+    rows: &[ManifestRow],
+    probes: &[(String, String)],
+    faults: &BTreeMap<(String, String), String>,
+) {
     let Ok(store) = open_store() else { return };
     let open = store.open_alert_rows_of(&[KIND]).unwrap_or_default();
     let now = spawn_core::server_error::now_ms() / 1_000;
     let mut subjs: Vec<_> = rows.iter().map(|r| (r.id.clone(), CRED_CLS)).collect();
+    for (name, _) in probes {
+        subjs.push((name.clone(), UPSTREAM_CLS));
+    }
     subjs.push((HOST.into(), "go_unit_pg_isolation"));
     for (subj, clist) in subjs {
         for cls in clist.split_whitespace() {
@@ -341,6 +383,11 @@ fn run_check(manifest_path: Option<&Path>) -> Result<i32, String> {
     for r in &rows {
         check_row(r, (&keep, &udir, &cred), &units, &mut faults);
     }
+    let upstream_raw = env_value("CH_UPSTREAM_PROBES")
+        .or_else(|| env_value("SPAWN_CREDENTIAL_UPSTREAM_PROBES"))
+        .unwrap_or_default();
+    let probes = parse_upstream_probes(&upstream_raw);
+    check_upstream_probes(&probes, &mut faults);
     let pg = |t: &str| t.contains("spawn.env") || t.contains("DATABASE_URL");
     for gu in GO_UNITS.split_whitespace() {
         let f_pg = fs::read_to_string(udir.join(gu)).is_ok_and(|t| pg(&t));
@@ -355,9 +402,13 @@ fn run_check(manifest_path: Option<&Path>) -> Result<i32, String> {
         println!("credential-health: FAULT {c}: {s}: {w}");
     }
     if faults.is_empty() {
-        println!("credential-health: ok ({} row(s))", rows.len());
+        println!(
+            "credential-health: ok ({} row(s), {} upstream probe(s))",
+            rows.len(),
+            probes.len()
+        );
     }
-    sync_alerts(&rows, &faults);
+    sync_alerts(&rows, &probes, &faults);
     Ok(0)
 }
 

@@ -69,6 +69,8 @@ class Upstream:
                     self.end_headers()
                 elif req.get("unauthorized"):
                     self._json(401, {"type": "error", "error": {"type": "authentication_error"}})
+                elif req.get("fail_on") == up.name:
+                    self._json(req.get("fail_status", 503), {"type": "error", "error": {"type": "no_account"}})
                 elif req.get("hang_up"):
                     self.close_connection = True
                 elif req.get("stream") and up.plan:
@@ -163,12 +165,17 @@ class RelayTest(unittest.TestCase):
         self.gateway.release.set(); self.deepseek.release.set()
         self.gateway.close(); self.deepseek.close()
 
-    def start_relay(self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as=""):
+    def start_relay(
+        self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as="",
+        fallback_upstream="", fallback_model="",
+    ):
         srv = relay.serve(relay.config({
             "DEEPSEEK_API_KEY": FAKE_KEY, "DEEPSEEK_ANTHROPIC_URL": deepseek,
             "MODEL_RELAY_UPSTREAM": upstream, "MODEL_RELAY_ADDRESS": "127.0.0.1:0",
             "MODEL_RELAY_MAX_BODY": str(max_body), "MODEL_RELAY_CLIENT_TIMEOUT": str(client_timeout),
             "MODEL_RELAY_EVERY_MODEL_AS": every_model_as,
+            "MODEL_RELAY_FALLBACK_UPSTREAM": fallback_upstream,
+            "MODEL_RELAY_FALLBACK_MODEL": fallback_model,
         }))
         threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
@@ -394,6 +401,56 @@ class RelayTest(unittest.TestCase):
         self.assertEqual((st, hdrs.get("Content-Type"), body), (200, "application/json", b'{"ok":true}'))
         self.assertEqual(self.req("POST", "/healthz", b"{}")[0], 404)
         self.assertEqual(self.req("GET", "/admin")[0], 404)
+
+    def test_upstream_and_deepseek_failover(self):
+        backup = Upstream("backup")
+        backup.release.set()
+        self.addCleanup(backup.close)
+        fb_srv = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/deepseek-v4-1-flash-261214",
+        )
+        # 1. Primary upstream returns 503 no_account -> automatic failover to backup with fallback model.
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 503}, srv=fb_srv)
+        self.assertEqual(st, 200)
+        got = json.loads(pay)
+        self.assertEqual((got["from"], got["model"]), ("backup", "passthrough/deepseek-v4-1-flash-261214"))
+        self.assertEqual(len(self.gateway.requests), 1)
+        self.assertEqual(len(backup.requests), 1)
+
+        # 2. Primary unreachable (closed port) -> automatic failover to healthy backup upstream with fallback model.
+        closed = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler); port = closed.server_port; closed.server_close()
+        fb_unreach = self.start_relay(
+            f"http://127.0.0.1:{port}",
+            self.deepseek.url + "/anthropic",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/deepseek-v4-1-flash-261214",
+        )
+        backup.requests.clear()
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=fb_unreach)
+        self.assertEqual(st, 200)
+        got = json.loads(pay)
+        self.assertEqual((got["from"], got["model"]), ("backup", "passthrough/deepseek-v4-1-flash-261214"))
+        self.assertEqual(backup.requests[0]["headers"].get("authorization"), CLIENT_TOKEN)
+
+        # 3. Primary deepseek stream returns 402 Insufficient Balance -> automatic failover to backup upstream.
+        self.deepseek.requests.clear(); backup.requests.clear()
+        self.deepseek.failures, self.deepseek.failure_status = 1, 402
+        c, r = self.stream({"model": "deepseek-v4-flash", "stream": True}, srv=fb_srv)
+        raw = r.read(); c.close()
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"message_stop", raw)
+        self.assertEqual(len(self.deepseek.requests), 1)
+        self.assertEqual(json.loads(backup.requests[0]["body"])["model"], "passthrough/deepseek-v4-1-flash-261214")
+
+        # 4. Client 401 auth error must NOT fail over.
+        backup.requests.clear()
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "unauthorized": True}, srv=fb_srv)
+        self.assertEqual(st, 401)
+        self.assertEqual(backup.requests, [])
 
     def test_credentials_subprocess_config_and_not_dumpable(self):
         env_key, cred_key = "ds-env-sentinel", "ds-keep-cred"

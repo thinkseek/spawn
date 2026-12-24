@@ -829,3 +829,79 @@ fn agent_inputs_full_field_set_is_accepted_by_schema_contract() {
         .expect("resume AgentInputs with resume_native_session_id must be accepted");
     assert!(store.remote_job(resume_id).unwrap().is_some());
 }
+
+#[test]
+fn migrate_avoids_hot_table_exclusive_locks_and_admits_checks_gate_and_pg() {
+    let (store, schema) = store("migrate_hot_locks_admits");
+    let mut reader = admin(&schema);
+    // Hold AccessShareLock on mission_missions and spawn_events in reverse order of schema.sql;
+    // re-running migrate() must NOT acquire AccessExclusiveLock on either hot table (no 40P01 deadlock).
+    reader
+        .batch_execute(
+            "begin; select count(*) from mission_missions; select count(*) from spawn_events;",
+        )
+        .expect("hold reader share locks");
+    store
+        .migrate()
+        .expect("re-running migrate() under concurrent hot-table readers must not deadlock");
+    reader.batch_execute("rollback").expect("release reader");
+
+    // A non-gate node (no gate_sandbox capacity, no pg hold, like mac24) must not be admitted
+    // for gate jobs or receive static pg in need_sync.
+    let mut db = admin(&schema);
+    let mac_spec = json!({
+        "labels": ["darwin", "aarch64", "mac24"],
+        "capacities_total": {"agent_agy": 4},
+        "holds": {},
+        "versions": {"agent-runtime": "2", "spawn-hc": "1"}
+    });
+    let linux_spec = json!({
+        "labels": ["linux", "x86_64", "n252"],
+        "capacities_total": {"gate_sandbox": 4},
+        "holds": {"pg": "16"},
+        "versions": {"agent-runtime": "2", "spawn-hc": "1"}
+    });
+    let gate_job = RemoteJobSpec {
+        job_id: "gate-mac-pg-guard-1".into(),
+        kind: RemoteJobKind::Gate,
+        cell_id: Some("c0".into()),
+        priority: Some(10),
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"timeout_s": 60}),
+        requires: BTreeMap::from([
+            ("pg".into(), "16".into()),
+            ("registry".into(), "a".repeat(64)),
+        ]),
+        cost: BTreeMap::from([("gate_sandbox".into(), 1_i64)]),
+        base_commit: None,
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    store.remote_job_enqueue(&gate_job).unwrap();
+    let mac_admits: bool = db
+        .query_one(
+            "select spawn_node_admits('mac24', $1, (select j from spawn_remote_jobs j where j.job_id = $2))",
+            &[&mac_spec, &gate_job.job_id],
+        )
+        .unwrap()
+        .get(0);
+    let linux_admits: bool = db
+        .query_one(
+            "select spawn_node_admits('n252', $1, (select j from spawn_remote_jobs j where j.job_id = $2))",
+            &[&linux_spec, &gate_job.job_id],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        !mac_admits,
+        "zero gate_sandbox / missing pg must reject gate job"
+    );
+    assert!(
+        linux_admits,
+        "linux node with gate_sandbox>0 and matching pg must admit gate job"
+    );
+}

@@ -397,6 +397,7 @@ build() {
   set_mode "$tmp" a-w || die "failed to lock staging tree read-only"
   baseline_smoke_check "$tmp"
   mv -T -- "$tmp" "$target" || die "failed to publish $target; active controller unchanged"
+  cache_gate_slots "$name" "$target"
   trap - EXIT; write_pin "$target" || die "failed to write build pin for $target"
   say "built $(basename "$target")"; printf '%s\n' "$target"
 }
@@ -504,20 +505,48 @@ verify() {
   printf '%s\n' "$line"
 }
 
+cache_gate_slots() {
+  local name=$1 gen=$2 cache=$dir/.gate-slots/$1 rel src dst
+  [ -d "$gen/bin" ] || return 0
+  if ! gate_src_strict "$gen/$SLOT_REL_LEGACY" && ! gate_src_strict "$gen/$SLOT_REL_X86_64" && ! gate_src_strict "$gen/$SLOT_REL_AARCH64"; then
+    return 0
+  fi
+  mkdir -p -- "$cache/bin" || return 0
+  for rel in "${SLOT_RELS[@]}"; do
+    src=$gen/$rel dst=$cache/$rel
+    gate_src_strict "$src" || continue
+    if install -T -m 0755 -- "$src" "$dst.tmp.$$"; then
+      mv -f -- "$dst.tmp.$$" "$dst" || rm -f -- "$dst.tmp.$$"
+    else
+      rm -f -- "$dst.tmp.$$"
+    fi
+  done
+}
+
+adopt_gate_slots_from() {
+  local root=$1 label=$2
+  [ -d "$root/bin" ] || return 1
+  if gate_src_strict "$root/$SLOT_REL_LEGACY" || gate_src_strict "$root/$SLOT_REL_X86_64" || gate_src_strict "$root/$SLOT_REL_AARCH64"; then
+    gate_src_strict "$root/$SLOT_REL_LEGACY" && { BUILD_POS[3]=${BUILD_POS[3]-}; BUILD_POS[4]=$root/$SLOT_REL_LEGACY; }
+    gate_src_strict "$root/$SLOT_REL_X86_64" && OPT_GATE_X86_64=$root/$SLOT_REL_X86_64
+    gate_src_strict "$root/$SLOT_REL_AARCH64" && OPT_GATE_AARCH64=$root/$SLOT_REL_AARCH64
+    say "carrying over gate slot(s) from $label"
+    return 0
+  fi
+  return 1
+}
+
 inherit_gate_slots() {
-  local name=$1 base cand
+  local name=$1 base cand entry
   [ -z "${BUILD_POS[4]-}$OPT_GATE_X86_64$OPT_GATE_AARCH64" ] || return 0
   for cand in "$dir/$name" "$dir/$name.prev"; do
     [ -L "$cand" ] || continue
     base=$(readlink "$cand") || continue
-    [ -d "$dir/$base/bin" ] || continue
-    if gate_src_strict "$dir/$base/$SLOT_REL_LEGACY" || gate_src_strict "$dir/$base/$SLOT_REL_X86_64" || gate_src_strict "$dir/$base/$SLOT_REL_AARCH64"; then
-      gate_src_strict "$dir/$base/$SLOT_REL_LEGACY" && { BUILD_POS[3]=${BUILD_POS[3]-}; BUILD_POS[4]=$dir/$base/$SLOT_REL_LEGACY; }
-      gate_src_strict "$dir/$base/$SLOT_REL_X86_64" && OPT_GATE_X86_64=$dir/$base/$SLOT_REL_X86_64
-      gate_src_strict "$dir/$base/$SLOT_REL_AARCH64" && OPT_GATE_AARCH64=$dir/$base/$SLOT_REL_AARCH64
-      say "carrying over gate slot(s) from $base"
-      return 0
-    fi
+    adopt_gate_slots_from "$dir/$base" "$base" && return 0
+  done
+  adopt_gate_slots_from "$dir/.gate-slots/$name" ".gate-slots/$name" && return 0
+  for entry in "$dir/$name-"*; do
+    [ -d "$entry" ] && adopt_gate_slots_from "$entry" "${entry##*/}" && return 0
   done
 }
 

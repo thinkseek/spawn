@@ -6,7 +6,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use crate::test_scratch::TestScratch;
 
 use super::credential_health::{
-    DEFAULT_MANIFEST, parse_manifest, sha256_file_hex, sha256_prefix16, unit_has_legacy_env_file,
+    DEFAULT_MANIFEST, parse_manifest, parse_upstream_probes, sha256_file_hex, sha256_prefix16,
+    unit_has_legacy_env_file,
 };
 use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
@@ -331,6 +332,17 @@ fn credential_health_manifest_legacy_env_and_sha256_prefix() {
     assert_ne!(h1, h2);
     assert_eq!(sha256_prefix16(&h1).len(), 16);
     assert!(!h1.contains("super-secret"));
+
+    let probes = parse_upstream_probes(
+        "astergate=http://127.0.0.1:8080/healthz, bad space=http://x, relay=http://127.0.0.1:8791/healthz, astergate=http://dup",
+    );
+    assert_eq!(
+        probes,
+        vec![
+            ("astergate".into(), "http://127.0.0.1:8080/healthz".into()),
+            ("relay".into(), "http://127.0.0.1:8791/healthz".into()),
+        ]
+    );
 }
 
 #[test]
