@@ -2064,6 +2064,8 @@ struct Integrator {
     upstream: RefCell<upstream::UpstreamState>,
     /// Per-task throttle for unrecoverable `landing::land` errors so a hot retry logs once/minute.
     landing_backoff: RefCell<HashMap<i64, Instant>>,
+    /// Per-mission deduplication of `abort-halt auto-resume budget exhausted` stderr notices by `halt_at_ms`.
+    exhausted_halt_logged: RefCell<HashMap<i64, i64>>,
 }
 
 fn red_for(ms: i64) -> String {
@@ -2398,6 +2400,7 @@ impl Integrator {
             reads: RefCell::new(reads::PassReads::default()),
             upstream: RefCell::new(upstream::UpstreamState::default()),
             landing_backoff: RefCell::new(HashMap::new()),
+            exhausted_halt_logged: RefCell::new(HashMap::new()),
         }
     }
 
@@ -3794,6 +3797,10 @@ impl Integrator {
         Ok(SourceStep::Continue { judgeable, held })
     }
 
+    fn maybe_auto_resume(&self, store: &PostgresStore, mission: &Mission) -> Result<bool, String> {
+        maybe_auto_resume_abort_halt(store, mission, &mut self.exhausted_halt_logged.borrow_mut())
+    }
+
     fn mission(
         &self,
         store: &Arc<PostgresStore>,
@@ -3804,8 +3811,9 @@ impl Integrator {
         fresh: bool,
     ) -> Result<bool, String> {
         if mission.halted.is_some() {
-            return maybe_auto_resume_abort_halt(store, mission);
+            return self.maybe_auto_resume(store, mission);
         }
+        self.exhausted_halt_logged.borrow_mut().remove(&mission.id);
         let scenarios = pinned(Path::new(&mission.gate));
         let names = gate::scenario_names(&scenarios)?;
         let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
@@ -7902,7 +7910,23 @@ pub(crate) fn auto_resume_halt_time(
     mission.halt_at_ms
 }
 
-fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Result<bool, String> {
+pub(crate) fn should_log_abort_halt_exhausted(
+    logged: &mut HashMap<i64, i64>,
+    mission_id: i64,
+    halt_at_ms: i64,
+) -> bool {
+    if logged.get(&mission_id) == Some(&halt_at_ms) {
+        return false;
+    }
+    logged.insert(mission_id, halt_at_ms);
+    true
+}
+
+fn maybe_auto_resume_abort_halt(
+    store: &PostgresStore,
+    mission: &Mission,
+    exhausted_logged: &mut HashMap<i64, i64>,
+) -> Result<bool, String> {
     if mission
         .halted
         .as_deref()
@@ -7919,7 +7943,14 @@ fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Res
     let cooldown_ms = env_secs_ms("SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS", 600);
     let now = mission.now_ms.unwrap_or_else(now_ms);
     let Some(halt_at) = auto_resume_halt_time(mission, now, max, cooldown_ms) else {
-        if !mission.paused && mission.auto_resume_count >= max {
+        if !mission.paused
+            && mission.auto_resume_count >= max
+            && should_log_abort_halt_exhausted(
+                exhausted_logged,
+                mission.id,
+                mission.halt_at_ms.unwrap_or(0),
+            )
+        {
             eprintln!(
                 "integrate: mission {}: abort-halt auto-resume budget ({max}) exhausted; \
                  the halt stays for a human (`spawn mission resume --id {})",
@@ -8341,6 +8372,17 @@ mod adt_tests {
         assert_eq!(patch_bytes(Some("-1")), MAX_PATCH_BYTES);
         assert_eq!(patch_bytes_words(64 << 20), "64 MiB");
         assert_eq!(patch_bytes_words(1_500_000), "1500000 bytes");
+    }
+
+    #[test]
+    fn abort_halt_exhausted_log_deduplicates_per_mission_and_halt_timestamp() {
+        let mut seen = HashMap::new();
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 10_000));
+        assert!(!should_log_abort_halt_exhausted(&mut seen, 1, 10_000));
+        assert!(should_log_abort_halt_exhausted(&mut seen, 13, 10_000));
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 20_000));
+        seen.remove(&1);
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 20_000));
     }
 
     #[test]

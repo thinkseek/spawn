@@ -900,6 +900,23 @@ fn open_pr(
     Ok(Landing::PendingUpstreamPr { url })
 }
 
+fn reject_landing_record(
+    task_id: i64,
+    revisions: i32,
+    (base, cand): (&str, &str),
+    pr_url: Option<&str>,
+    reason: &str,
+) -> Value {
+    let mut rec = json!({
+        "type": "task.gated", "id": task_id, "verdict": "rejected", "revision": revisions,
+        "inputs": inputs::known(Some(base), Some(cand)), "reason": reason, "note": reason,
+    });
+    if let Some(url) = pr_url {
+        rec["pr_url"] = json!(url);
+    }
+    rec
+}
+
 fn reject_landing(
     store: &PostgresStore,
     task: &Task,
@@ -908,13 +925,7 @@ fn reject_landing(
     reason: &str,
 ) -> Result<Landing, String> {
     println!("integrate: task {}: {reason}", task.id);
-    let mut rec = json!({
-        "type": "task.gated", "id": task.id, "verdict": "rejected", "revision": task.revisions,
-        "inputs": inputs::known(Some(base), Some(cand)), "reason": reason,
-    });
-    if let Some(url) = pr_url {
-        rec["pr_url"] = json!(url);
-    }
+    let rec = reject_landing_record(task.id, task.revisions, (base, cand), pr_url, reason);
     store.integrator_record(&bound(&rec)).se()?;
     Ok(Landing::Gone)
 }
@@ -1444,4 +1455,29 @@ fn land_graft_primary(
         (true, true),
     )
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod reject_landing_tests {
+    use super::reject_landing_record;
+
+    #[test]
+    fn reject_landing_record_sets_note_for_review_note_projection() {
+        let reason = "graft rejected landing: [graft] REJECT (privacy_violation / github-pat)";
+        let rec = reject_landing_record(
+            1792,
+            7,
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            None,
+            reason,
+        );
+        assert_eq!(rec["type"], "task.gated");
+        assert_eq!(rec["verdict"], "rejected");
+        assert_eq!(rec["reason"], reason);
+        assert_eq!(rec["note"], reason);
+        assert!(rec.get("pr_url").is_none());
+    }
 }
