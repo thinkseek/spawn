@@ -944,6 +944,29 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       await journey("J-UI-09d-mobile-visibility", viewport, OBSERVE_SWITCH_SCENARIO, "#/agents", (page) => runJUi09MobileVisibility(page, mobile));
     });
 
+    test("J-UI-09e Host agents are visible, snapshot-only, and distinct from archive updates", async () => {
+      await journey("J-UI-09e", viewport, OBSERVE_SWITCH_SCENARIO, "#/agents", async (page) => {
+        const host = '[data-agent-row-address="n252/proc-712"]';
+        await page.waitForElement(host);
+        await waitAttr(page, host, "data-agent-status", "working", "host is working");
+        await page.waitForText("Review build");
+        await page.waitForElement('[data-testid="recent-sources"] a');
+        await assertNoOverflow(page, "J-UI-09e overview");
+        await page.click('[data-status-filter="working"]');
+        await waitGone(page, '[data-testid="recent-sources"]', "archive excluded from running");
+        await page.click(host);
+        await page.waitForText("只读快照");
+        await page.waitForText(OBSERVE_UNDERLAY_MARKER);
+        assert.equal(postsOf(/\/attach-ticket$/).length + server.attach.upgrades.length, 0);
+        await page.click("[data-mobile-back]");
+        await page.waitForElement('[data-testid="recent-sources"] a');
+        await page.click('[data-testid="recent-sources"] a');
+        await waitHash(page, "#/sessions?tab=archive&node=mac24&source=t3_code", "scoped archive");
+        await page.waitForText("transcript.jsonl");
+        assert.ok(server.find(/^\/api\/raw-sessions$/).some((r) => r.search?.includes("node=mac24") && r.search.includes("source=t3_code")));
+      });
+    });
+
     test("J-UI-10 Five-entry IA (#738): deep-link refresh, browser back/forward, policy-inherited new chat, detail-to-trace/grading, and read-only hiding", async () => {
       await journey("J-UI-10-operator", viewport, "remote-operator", "#/missions?mission=4&task=812", async (page) => {
         await page.waitForText("Spawn self-iteration");

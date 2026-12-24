@@ -272,8 +272,15 @@ export function hashFor(route: Route, current = ""): string {
           : `#/agents?terminal=${encodeURIComponent(route.detail)}`;
       break;
     case "sessions":
-      base = route.detail !== null ? `#/sessions/${encodeURIComponent(route.detail)}`
-        : routeFromHash(current).view === "sessions" && queryParam(current, "tab") === "archive" ? "#/sessions?tab=archive" : "#/sessions";
+      base = route.detail !== null ? `#/sessions/${encodeURIComponent(route.detail)}` : "#/sessions";
+      if (!route.detail && routeFromHash(current).view === "sessions" && queryParam(current, "tab") === "archive") {
+        const params = new URLSearchParams({ tab: "archive" });
+        for (const key of ["node", "source"]) {
+          const value = queryParam(current, key);
+          if (value) params.set(key, value);
+        }
+        base += `?${params}`;
+      }
       break;
     case "fleet":
     case "inbox":

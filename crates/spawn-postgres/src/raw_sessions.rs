@@ -256,6 +256,22 @@ impl PostgresStore {
         Ok(row.as_ref().map(row_to_segment))
     }
 
+    /// Recent captures by device and source. A capture is not proof of a live turn.
+    pub fn recent_raw_sources(&self, now_ms: i64) -> Result<Vec<serde_json::Value>, StoreError> {
+        self.lock()
+            .query(
+                "select jsonb_build_object('node', node_name, 'source', source_kind, \
+                        'streams', count(distinct (session_key, generation)), \
+                        'latest_ms', max(captured_at_ms)) \
+                   from spawn_raw_session_segments \
+                  where captured_at_ms between $1 and $2 \
+                  group by node_name, source_kind order by max(captured_at_ms) desc, 1",
+                &[&now_ms.saturating_sub(600_000), &now_ms],
+            )
+            .map(|rows| rows.iter().map(|r| r.get(0)).collect())
+            .map_err(|e| StoreError::Backend(format!("recent_raw_sources: {e}")))
+    }
+
     /// Returns fleet-wide totals and node/source breakdowns over `spawn_raw_session_segments`.
     pub fn raw_session_totals(&self) -> Result<RawSessionTotals, StoreError> {
         let mut client = self.lock();

@@ -979,3 +979,37 @@ test("fetchAgentsWithFetch sends Cache-Control: max-age=1 on reads for server co
   assert.equal(r2.ok, true);
   assert.equal(seenHeaders[1]["Cache-Control"], "no-cache");
 });
+
+test("host agents share status, search and node filters without counting shells or queued work", () => {
+  const host = {
+    address: "n252/proc-42", machine: "n252", name: "proc-42", title: "Review build",
+    origin: { kind: "external" }, state: { state: "live", pid: 42 },
+    agent: "codex", agent_status: "working", labels: { "spawn.control": "observe_only", "spawn.source": "t3_code" },
+    cwd: "/work/core", argv: [], current_activity: "cargo test", cols: 80, rows: 24, turn: 0, keep: false,
+  };
+  const agent = { agent_id: "agent_worker_7", session_id: "session_worker_7", activity: {}, status: { kind: "queued" } };
+  const items = deriveActiveSwarm([{ agent, terminal: null }] as never, [
+    host, host,
+    { ...host, address: "n252/proc-43", agent_status: "unknown" },
+    { ...host, address: "n252/proc-44", agent_status: "blocked" },
+    { ...host, address: "n252/shell", agent: null, labels: {} },
+    { ...host, address: "n252/gone", state: { state: "exited" } },
+  ] as never, "zh");
+  assert.deepEqual(countSwarmBuckets(items), { all: 4, attention: 1, working: 1, queued: 1, unknown: 1, idle: 0, error: 0 });
+  const [running] = filterSwarmItems(items, "working", "n252", "T3 Code");
+  assert.equal(running.name, "Review build");
+  assert.equal(running.interactive, false);
+  assert.equal(running.sessionId, null);
+  assert.equal(filterSwarmItems(items, "working", "all", "").length, 1);
+  assert.equal(filterSwarmItems(items, "unknown", "n252", "core").length, 1);
+  assert.equal(deriveAgentPresence({ bucket: "unknown", activity: "cargo test" }, "zh").verb, "状态未知");
+  assert.equal(deriveAgentPresence({ bucket: "queued", activity: "cargo test" }, "zh").verb, "排队中");
+  assert.equal(deriveAgentPresence({ bucket: "idle", activity: "tool: Bash (cargo test)" }, "zh").kind, "idle");
+  for (const [kind, state, expected] of [["idle", "working", "working"], ["working", "blocked", "attention"], ["needs_owner", "working", "attention"]]) {
+    const status = kind === "needs_owner" ? { kind, ask: { what: "permission", summary: "approve deploy" } } : { kind };
+    const entry = { agent: { ...agent, status }, terminal: { ...host, agent_status: state } };
+    assert.equal(deriveActiveSwarm([entry] as never, [], "zh")[0].bucket, expected);
+  }
+  const archive = "#/sessions?tab=archive&node=n252&source=t3_code";
+  assert.equal(hashFor(routeFromHash(archive), archive), archive);
+});

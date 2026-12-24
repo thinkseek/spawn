@@ -52,10 +52,10 @@ import {
 } from "./agentPresence.ts";
 import { AgentPresenceScene, PRESENCE_ACTIVE_KINDS } from "./AgentPresenceScene";
 
-export type SwarmStatusFilter = "all" | "working" | "attention" | "idle" | "error";
+export type SwarmStatusFilter = "all" | SwarmPulseBucket;
 export type SwarmDensityMode = "auto" | "cards" | "compact";
 export type SwarmRoleKind = "supervisor" | "guardian" | "resident" | "worker";
-export type SwarmPulseBucket = "attention" | "working" | "queued" | "idle" | "error";
+export type SwarmPulseBucket = "attention" | "working" | "queued" | "idle" | "unknown" | "error";
 export type GuardianCardStatus = "running" | "idle" | "recovering" | "offline";
 
 export const SWARM_COMPACT_THRESHOLD = 12;
@@ -109,7 +109,8 @@ const BUCKET_RANK: Record<SwarmPulseBucket, number> = {
   working: 1,
   queued: 2,
   idle: 3,
-  error: 4,
+  unknown: 4,
+  error: 5,
 };
 
 const ROLE_ORDER: Record<SwarmRoleKind, number> = {
@@ -138,7 +139,7 @@ function formatCoresLabel(coresHint: string | null, locale: Locale): string | nu
 function shortPresenceBadge(kind: AgentPresenceKind, verb: string, locale: Locale): string {
   switch (kind) {
     case "idle":
-      return tr(locale, "待命", "Idle");
+      return verb === tr(locale, "状态未知", "Unknown") ? verb : tr(locale, "待命", "Idle");
     case "reading":
       return tr(locale, "看文件", "Read");
     case "editing":
@@ -233,7 +234,7 @@ function guardianMatchesStatusFilter(status: GuardianCardStatus, filter: SwarmSt
   if (filter === "working") return status === "running";
   if (filter === "attention") return status === "recovering";
   if (filter === "idle") return status === "idle";
-  return status === "offline";
+  return filter === "error" && status === "offline";
 }
 
 function pickPreviewLines(
@@ -254,7 +255,7 @@ function guardianStatusOf(
     if (livePane.agent_status === "working") return "running";
     if (livePane.agent_status === "blocked") return "recovering";
     if (livePane.agent_status === "idle") return "idle";
-    return rawState === "idle" ? "idle" : "running";
+    // A live carrier alone does not prove a running turn.
   }
   if (!nodeOnline) return "offline";
   const s = (rawState ?? "").toLowerCase();
@@ -448,19 +449,24 @@ function swarmRoleOf(entry: RosterAgent): { kind: SwarmRoleKind; label: (locale:
   return { kind: "worker", label: (l) => tr(l, "代理", "Worker") };
 }
 
-function swarmBucketOfAgent(entry: RosterAgent): SwarmPulseBucket {
-  const kind = entry.agent.status?.kind ?? null;
-  if (kind === "needs_owner") return "attention";
-  if (kind === "working") return "working";
+function terminalBucket(t: DiscoveredTerminal): SwarmPulseBucket {
+  return t.agent_status === "blocked" ? "attention" : t.agent_status;
+}
+
+function swarmBucketOfAgent({ agent, terminal }: RosterAgent): SwarmPulseBucket {
+  const kind = agent.status?.kind;
+  const live = terminal?.state.state === "live" ? terminalBucket(terminal) : null;
+  if (kind === "needs_owner" || live === "attention") return "attention";
+  if (live === "working" || kind === "working") return "working";
   if (kind === "queued") return "queued";
-  if (kind === "idle") return "idle";
-  if (kind === "unreachable") return "error";
-  if (entry.terminal?.state.state === "live") {
-    if (entry.terminal.agent_status === "working") return "working";
-    if (entry.terminal.agent_status === "blocked") return "attention";
-    return "idle";
-  }
-  return "error";
+  if (live === "idle" || kind === "idle") return "idle";
+  return live ?? "error";
+}
+
+// Plain external shells stay in Other Sessions. An identified host agent is
+// part of the same roster, status counters and node filters as a managed one.
+function otherShell(t: DiscoveredTerminal): boolean {
+  return t.origin.kind === "external" && !t.agent?.trim() && !t.session && !isObserveOnlyTerminal(t);
 }
 
 function swarmBucketLabel(bucket: SwarmPulseBucket, locale: Locale): string {
@@ -473,6 +479,8 @@ function swarmBucketLabel(bucket: SwarmPulseBucket, locale: Locale): string {
       return tr(locale, "排队中", "Queued");
     case "idle":
       return tr(locale, "待命", "Idle");
+    case "unknown":
+      return tr(locale, "状态未知", "Unknown");
     case "error":
       return tr(locale, "异常/离线", "Unreachable");
   }
@@ -531,6 +539,7 @@ export function deriveActiveSwarm(
       if (rawAddr) seenAddresses.add(rawAddr);
       continue;
     }
+    if (terminalAddress && seenAddresses.has(terminalAddress)) continue;
     const bucket = swarmBucketOfAgent(entry);
     const words = statusWords(agent.status, locale);
     if (terminalAddress) seenAddresses.add(terminalAddress);
@@ -583,10 +592,10 @@ export function deriveActiveSwarm(
   }
 
   for (const t of unmatchedTerminals) {
-    if (t.state.state !== "live" || t.origin.kind !== "spawn_managed") continue;
+    if (t.state.state !== "live" || otherShell(t)) continue;
     if (seenAddresses.has(t.address)) continue;
     const isGuardian = t.labels?.["spawn_role"] === "node_guardian";
-    const ownerSession = t.labels?.["spawn_session_id"] ?? t.origin.owner_session;
+    const ownerSession = t.origin.kind === "spawn_managed" ? t.origin.owner_session : null;
     const labelAgentId = t.labels?.["spawn_agent_id"];
     if (
       isGuardian ||
@@ -599,26 +608,24 @@ export function deriveActiveSwarm(
     }
     seenAddresses.add(t.address);
     const node = t.machine?.trim() || terminalMachine(t.address) || "orb";
-    const bucket: SwarmPulseBucket =
-      t.agent_status === "blocked"
-        ? "attention"
-        : t.agent_status === "working"
-          ? "working"
-          : "idle";
+    const bucket = terminalBucket(t);
     const row = terminalSidebarRow(t, locale);
-    const displayName = labelAgentId ? shortAgentId(labelAgentId) : row.title;
-    const activity =
-      paneActivityText(t) ??
-      (bucket === "working"
-        ? tr(locale, "终端执行中", "Running in terminal")
-        : tr(locale, "实时终端待命", "Live terminal standby"));
+    const external = t.origin.kind === "external";
+    const source = t.labels?.["spawn.source"];
+    const engine = formatEngineLabel(t.agent) || tr(locale, "设备代理", "Host agent");
+    const displayName = external
+      ? t.title?.trim() || engine
+      : labelAgentId ? shortAgentId(labelAgentId) : row.title;
+    const activity = t.current_activity?.trim() || t.telemetry?.active_command?.trim() ||
+      (external ? "" : t.title?.trim()) || "";
     const screenPreview = pickPreviewLines(t.screen_preview);
     items.push({
       key: `term:${t.address}`,
       name: displayName,
       fullId: t.address,
       role: "worker",
-      roleLabel: tr(locale, "代理", "Worker"),
+      roleLabel: source === "t3_code" ? "T3 Code" : source === "pa_wal" ? "PA" :
+        external ? tr(locale, "设备", "Host") : tr(locale, "代理", "Worker"),
       bucket,
       statusLabel: swarmBucketLabel(bucket, locale),
       node,
@@ -627,9 +634,9 @@ export function deriveActiveSwarm(
       screenPreview,
       sinceMs: null,
       terminalAddress: t.address,
-      sessionId: t.origin.owner_session || null,
+      sessionId: ownerSession || null,
       interactive: !isObserveOnlyTerminal(t),
-      searchHaystack: [displayName, row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent ?? ""]
+      searchHaystack: [displayName, row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent, engine, t.cwd, source, source?.replaceAll("_", " "), t.session?.native_session_id]
         .join(" ")
         .toLowerCase(),
     });
@@ -650,6 +657,8 @@ export function countSwarmBuckets(
   const counts: Record<SwarmStatusFilter, number> = {
     all: items.length + guardians.length,
     working: 0,
+    queued: 0,
+    unknown: 0,
     attention: 0,
     idle: 0,
     error: 0,
@@ -660,12 +669,7 @@ export function countSwarmBuckets(
     else if (g.status === "idle") counts.idle += 1;
     else counts.error += 1;
   }
-  for (const item of items) {
-    if (item.bucket === "working" || item.bucket === "queued") counts.working += 1;
-    else if (item.bucket === "attention") counts.attention += 1;
-    else if (item.bucket === "idle") counts.idle += 1;
-    else counts.error += 1;
-  }
+  for (const item of items) counts[item.bucket] += 1;
   return counts;
 }
 
@@ -677,10 +681,7 @@ export function filterSwarmItems(
 ): SwarmAgentItem[] {
   const needle = query.trim().toLowerCase();
   return items.filter((item) => {
-    if (statusFilter === "working" && item.bucket !== "working" && item.bucket !== "queued") return false;
-    if (statusFilter === "attention" && item.bucket !== "attention") return false;
-    if (statusFilter === "idle" && item.bucket !== "idle") return false;
-    if (statusFilter === "error" && item.bucket !== "error") return false;
+    if (statusFilter !== "all" && item.bucket !== statusFilter) return false;
     if (nodeFilter !== "all" && item.node !== nodeFilter) return false;
     if (needle && !item.searchHaystack.includes(needle)) return false;
     return true;
@@ -730,6 +731,7 @@ export interface SwarmOverviewProps {
   onQueryChange: (next: string) => void;
   showExternal: boolean;
   onShowExternalChange: (next: boolean) => void;
+  recentSources?: React.ReactNode;
   showExited: boolean;
   onShowExitedChange: (next: boolean) => void;
   summoningNode: string | null;
@@ -847,7 +849,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       roster.terminals
         .filter(
           (term) =>
-            term.origin.kind === "external" &&
+            otherShell(term) &&
             term.state.state === "live" &&
             (activeNodeFilter === "all" ||
               (term.machine ?? terminalMachine(term.address) ?? "orb") === activeNodeFilter) &&
@@ -857,7 +859,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     [roster.terminals, activeNodeFilter, p.query],
   );
   const totalExternalCount = useMemo(
-    () => roster.terminals.filter((term) => term.origin.kind === "external" && term.state.state === "live").length,
+    () => roster.terminals.filter((term) => otherShell(term) && term.state.state === "live").length,
     [roster.terminals],
   );
 
@@ -884,8 +886,10 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     count: number;
     dot?: { tone: "green" | "amber" | "slate" | "red"; animated?: boolean };
   }> = [
-    { id: "all", label: t("全部活跃", "All active"), count: bucketCounts.all },
+    { id: "all", label: t("全部代理", "All agents"), count: bucketCounts.all },
     { id: "working", label: t("执行中", "Working"), count: bucketCounts.working, dot: { tone: "green", animated: bucketCounts.working > 0 } },
+    { id: "queued", label: t("排队中", "Queued"), count: bucketCounts.queued },
+    { id: "unknown", label: t("状态未知", "Unknown"), count: bucketCounts.unknown },
     { id: "attention", label: t("需关注", "Attention"), count: bucketCounts.attention, dot: { tone: "amber", animated: bucketCounts.attention > 0 } },
     { id: "idle", label: t("待命", "Standby"), count: bucketCounts.idle, dot: { tone: "slate" } },
     { id: "error", label: t("异常/离线", "Error"), count: bucketCounts.error, dot: { tone: "red" } },
@@ -901,7 +905,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("状态筛选", "Status filter")}>
-            {statusChips.map((item) => {
+            {statusChips.filter((c) => c.count || c.id === p.statusFilter || (c.id !== "queued" && c.id !== "unknown")).map((item) => {
               const active = p.statusFilter === item.id;
               return (
                 <button
@@ -1249,6 +1253,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 <button
                   key={item.key}
                   type="button"
+                  data-agent-status={item.bucket}
                   data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
                   data-agent-row-address={item.terminalAddress ?? undefined}
                   data-swarm-tile="compact"
@@ -1277,7 +1282,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       {engineLabel}
                     </span>
                   )}
-                  <span className="hidden shrink-0 rounded bg-inset/70 px-1.5 py-px text-[10px] text-faint-foreground sm:inline">
+                  <span className="max-w-20 shrink-0 truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-muted-foreground">
                     {item.node}
                   </span>
                   <PresenceStatusPill presence={presence} locale={locale} />
@@ -1294,7 +1299,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     </span>
                   )}
                   <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                    {item.terminalAddress ? t("打开终端 ↗", "Open Terminal ↗") : t("查看 ↗", "Inspect ↗")}
+                    {item.terminalAddress ? !item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : t("打开终端 ↗", "Open Terminal ↗") : t("查看 ↗", "Inspect ↗")}
                   </span>
                 </button>
               );
@@ -1312,6 +1317,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 <button
                   key={item.key}
                   type="button"
+                  data-agent-status={item.bucket}
                   data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
                   data-agent-row-address={item.terminalAddress ?? undefined}
                   data-swarm-tile="card"
@@ -1362,14 +1368,14 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       <span className="truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-faint-foreground">
                         {item.node}
                       </span>
-                      {item.terminalAddress && !item.interactive && (
+                      {item.terminalAddress && (!item.interactive || isReadOnly) && (
                         <span className="shrink-0 rounded bg-inset px-1 py-px text-[10px] text-faint-foreground">
                           {t("只读", "Read-only")}
                         </span>
                       )}
                     </div>
                     <span className="shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                      {item.terminalAddress ? t("打开终端 ↗", "Open Terminal ↗") : t("查看详情 ↗", "Inspect ↗")}
+                      {item.terminalAddress ? !item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : t("打开终端 ↗", "Open Terminal ↗") : t("查看详情 ↗", "Inspect ↗")}
                     </span>
                   </div>
                 </button>
@@ -1378,6 +1384,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
         )}
       </section>
+
+      {p.recentSources}
 
       {/* Optional Other Sessions Section (OFF by default) */}
       {!isReadOnly && p.showExternal && (

@@ -405,8 +405,11 @@ function observeAnswer(scenario, url, now) {
   if (path === "/api/agents") {
     if (!isSwitch) return { agents: [], count: 0 };
     return {
-      count: 2,
+      count: 3,
       agents: [
+        { address: "n252/proc-712", machine: "n252", name: "proc-712", origin: { kind: "external" }, state: { state: "live", pid: 712 },
+          cwd: "/work", title: "Review build", argv: [], labels: { "spawn.control": "observe_only", "spawn.source": "t3_code" },
+          cols: 80, rows: 24, agent: "codex", agent_status: "working", current_activity: "cargo test", turn: 1, keep: false },
         { address: OBSERVE_EXT_ADDRESS, machine: null, name: "external-ext-403", origin: { kind: "external" }, state: { state: "live", pid: 4031 }, cwd: "/data01/external-ext",
           title: "external-menu", argv: ["python3", "external_menu.py"], labels: {}, cols: 80, rows: 24, agent: null, agent_status: "blocked", turn: 0, keep: true },
         { address: OBSERVE_ADDRESS, machine: null, name: "observe-shell-452", origin: { kind: "spawn_managed", owner_session: "sess-observe-switch-452", terminal_name: "observe-452",
@@ -415,7 +418,7 @@ function observeAnswer(scenario, url, now) {
       ],
     };
   }
-  const addresses = isSwitch ? [OBSERVE_EXT_ADDRESS, OBSERVE_ADDRESS] : [scenario === OBSERVE_ADDRESS ? OBSERVE_ADDRESS : OBSERVE_EXT_ADDRESS];
+  const addresses = isSwitch ? [OBSERVE_EXT_ADDRESS, OBSERVE_ADDRESS, "n252/proc-712"] : [scenario === OBSERVE_ADDRESS ? OBSERVE_ADDRESS : OBSERVE_EXT_ADDRESS];
   for (const addr of addresses) {
     const enc = encodeURIComponent(addr);
     if (path === `/api/agents/${enc}/snapshot`) return observeSnapshot(addr, isSwitch && addr === OBSERVE_EXT_ADDRESS ? OBSERVE_EXT_UNDERLAY_MARKER : OBSERVE_UNDERLAY_MARKER);
@@ -558,6 +561,7 @@ function extraAnswer(url, now) {
     }),
     "/api/deliverables": () => ({ items: [] }),
     "/api/raw-sessions": () => {
+      if (url.searchParams.has("recent")) return { sources: [{ node: "mac24", source: "t3_code", streams: 2, latest_ms: now - MIN }] };
       const bytes = RAW_ARCHIVE_PLAINTEXT.length;
       if (url.searchParams.has("session_key")) {
         return { ciphertext_available: true, segments: [{ id: 901, byte_offset: 0, plain_bytes: bytes, plain_sha256: RAW_ARCHIVE_SHA256,

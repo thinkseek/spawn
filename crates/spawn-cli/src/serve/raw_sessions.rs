@@ -100,6 +100,15 @@ fn opt_i64(query: &str, key: &str) -> Result<Option<i64>, String> {
 
 pub(super) fn raw_sessions_answer(query: &str) -> answers::Answer {
     let read = (|| -> Result<Value, String> {
+        if query == "recent=1" {
+            let sources = match open_optional_store()? {
+                Some(store) => store
+                    .recent_raw_sources(super::now_ms())
+                    .map_err(|e| e.to_string())?,
+                None => vec![],
+            };
+            return Ok(json!({ "sources": sources }));
+        }
         let (node, source, engine, q, skey) = (
             opt_param(query, "node")?,
             opt_param(query, "source")?,

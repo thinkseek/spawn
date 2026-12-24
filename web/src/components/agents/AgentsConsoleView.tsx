@@ -15,6 +15,8 @@ import {
   fetchGlobalAgents,
   postNodeGuardianEnsure,
 } from "../../globalAgents";
+import { fetchRecentSources } from "../../rawArchive";
+import { relativeTime } from "../../format";
 import { getAuthEpoch } from "../../api";
 import {
   useAuthReset,
@@ -42,6 +44,36 @@ interface AgentsConsoleViewProps {
   missions?: readonly Mission[];
   liveResidents?: readonly LiveResidentSummary[];
   onOpenMission?: (missionId: number) => void;
+}
+
+function RecentSources({ node }: { node: string }) {
+  const { locale, t } = useLocale();
+  const [sources, setSources] = useState<Awaited<ReturnType<typeof fetchRecentSources>> | null>(null);
+  useAuthReset(() => setSources(null));
+  useVisiblePoll(true, 60_000, async (signal) => {
+    const epoch = getAuthEpoch();
+    const rows = await fetchRecentSources(signal).catch(() => null);
+    if (!signal.aborted && epoch === getAuthEpoch()) setSources(rows);
+  }, []);
+  const visible = sources?.filter((s) => node === "all" || s.node === node);
+  if (!visible?.length) return null;
+  return (
+    <section data-testid="recent-sources" className="space-y-2 border-t border-surface-border pt-3">
+      <h2 className="text-caption font-semibold text-foreground">
+        {t("近 10 分钟有归档更新", "Archive updates in the last 10 minutes")}
+        <span className="ml-2 font-normal text-muted-foreground">{t("按记录流统计，独立于执行中数量", "Streams counted separately from running agents")}</span>
+      </h2>
+      <div className="flex flex-wrap gap-2">
+        {visible.map(({ node, source, streams, latest }) => (
+          <a key={node + "/" + source} href={"#/sessions?" + new URLSearchParams({ tab: "archive", node, source })}
+            className="inline-flex min-h-10 items-center gap-2 rounded-control border border-surface-border bg-surface px-3 text-caption hover:bg-surface-hover">
+            <span className="font-medium">{node} · {source === "t3_code" ? "T3 Code" : source.replaceAll("_", " ")}</span>
+            <span className="tnum text-muted-foreground">{streams} · {relativeTime(latest, locale)} ↗</span>
+          </a>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 export function AgentsConsoleView(p: AgentsConsoleViewProps) {
@@ -183,6 +215,7 @@ export function AgentsConsoleView(p: AgentsConsoleViewProps) {
         onQueryChange={setQuery}
         showExternal={showExternal}
         onShowExternalChange={setShowExternal}
+        recentSources={!isReadOnly && statusFilter === "all" && !query.trim() && <RecentSources node={nodeFilter} />}
         showExited={showExited}
         onShowExitedChange={setShowExited}
         summoningNode={summoningNode}
