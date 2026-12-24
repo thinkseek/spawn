@@ -1,0 +1,31 @@
+// Spawn Per-Node Local-Quota Routing Admission Kernel (Cairn Verified Core).
+// 5 atomic primitives only: type, op, rule, trace, budget.
+
+unit spawn.quota_routing v1
+
+type QuotaAdmitVerdict = Admit | CoolUntilReset | RejectExhausted | DeferBusy
+
+op admit_node_quota(remaining_pct: i32, disabled: bool, reset_in_future: bool, has_free_slot: bool) -> QuotaAdmitVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when (disabled == true || remaining_pct <= 0) => out != Admit
+  rule   when (disabled == true || remaining_pct <= 0) && reset_in_future == true => out == CoolUntilReset
+  rule   when (disabled == true || remaining_pct <= 0) && reset_in_future == false => out == RejectExhausted
+  rule   when disabled == false && remaining_pct > 0 && has_free_slot == false => out == DeferBusy
+  rule   when disabled == false && remaining_pct > 0 && has_free_slot == true => out == Admit
+  rule   when out == Admit => disabled == false && remaining_pct > 0 && has_free_slot == true
+  rule   when out == CoolUntilReset => (disabled == true || remaining_pct <= 0) && reset_in_future == true
+  rule   when out == RejectExhausted => (disabled == true || remaining_pct <= 0) && reset_in_future == false
+  rule   when out == DeferBusy => disabled == false && remaining_pct > 0 && has_free_slot == false
+{
+  if disabled || remaining_pct <= 0 {
+    if reset_in_future {
+      return CoolUntilReset;
+    }
+    return RejectExhausted;
+  }
+  if has_free_slot == false {
+    return DeferBusy;
+  }
+  return Admit;
+}

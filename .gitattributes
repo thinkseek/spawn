@@ -1,0 +1,2 @@
+crates/spawn-core/src/verified/cairn_verified.rs -whitespace
+spec/intent/cairn.release.ll -whitespace

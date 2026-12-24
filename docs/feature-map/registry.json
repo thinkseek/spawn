@@ -584,6 +584,7 @@
       "parent": "domain-workspace-foundation",
       "summary": "Workspace Cargo.toml, lockfile, pinned Rust toolchain, rustfmt configuration, repository gitignore, and the CI workflow that runs the documentation consistency gate.",
       "files": [
+        ".gitattributes",
         ".github/workflows/docs-check.yml",
         ".gitignore",
         "Cargo.lock",
@@ -3132,10 +3133,12 @@
       "parent": "domain-observability-ops",
       "summary": "Secret generation/rotation, credential health checks, HMAC fingerprints, transcript/control-stream redaction, and output masking hooks.",
       "files": [
+        ".graft/policy.json",
         "crates/spawn-cli/src/mask.rs",
         "crates/spawn-core/src/mask.rs",
         "crates/spawn-core/src/redact.rs",
         "crates/spawn-core/src/server_error.rs",
+        "crates/spawn-core/tests/redact_matrix.rs",
         "crates/spawn-kdf/Cargo.toml",
         "crates/spawn-kdf/src/lib.rs",
         "crates/spawn-postgres/src/control_mask.rs",
@@ -3158,10 +3161,10 @@
         "rsi/backlog/206.json",
         "rsi/scenarios/check-credential-health.sh",
         "rsi/scenarios/check-credential-prints.sh",
-        "rsi/scenarios/nightly/matrix-secrets-masking.sh",
-        "rsi/scenarios/nightly/matrix-backup-restore.sh",
         "rsi/scenarios/nightly/175.sh",
         "rsi/scenarios/nightly/201.sh",
+        "rsi/scenarios/nightly/matrix-backup-restore.sh",
+        "rsi/scenarios/nightly/matrix-secrets-masking.sh",
         "scripts/keep/credential-health.sh",
         "scripts/keep/credentials.manifest",
         "scripts/keep/test-credential-health.sh",
@@ -3169,8 +3172,7 @@
         "scripts/redact/secret-values.py",
         "scripts/redact/test-secret-values.sh",
         "scripts/rsi/check-credential-prints.py",
-        "scripts/rsi/test-check-credential-prints.sh",
-        "crates/spawn-core/tests/redact_matrix.rs"
+        "scripts/rsi/test-check-credential-prints.sh"
       ],
       "relations": [
         {
@@ -5436,7 +5438,6 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
-        ".graft/policy.json",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
         "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
         "crates/spawn-cli/src/coord_cli/export_chain.rs",
@@ -5450,7 +5451,13 @@
         "docs/feature-map/backlog/spawn/001.json",
         "docs/feature-map/backlog/spawn/002.json",
         "docs/feature-map/backlog/spawn/003.json",
-        "docs/feature-map/backlog/spawn/004.json"
+        "docs/feature-map/backlog/spawn/004.json",
+        "spec/intent/cairn.h",
+        "spec/intent/cairn.release.ll",
+        "spec/intent/gate_policy.ca",
+        "spec/intent/node_upgrade.ca",
+        "spec/intent/quota_routing.ca",
+        "spec/intent/task_lifecycle.ca"
       ],
       "relations": [
         {

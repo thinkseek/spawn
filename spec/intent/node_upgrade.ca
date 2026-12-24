@@ -1,0 +1,40 @@
+// Spawn Fleet Node Upgrade Monotonicity & Anti-Rollback Kernel (Cairn Verified Core).
+// Pure decision kernel: sequence monotonicity, hash fail-closed, strike-limit rollback.
+// 5 atomic primitives only: type, op, rule, trace, budget.
+//
+// Precedence (the three contract invariants overlap on contradictory inputs, so a
+// total order is fixed here):
+//   1. offered_seq < current_seq  -> RejectRollback      (anti-rollback is absolute)
+//   2. offered_seq == current_seq -> IgnoreAlreadyAtSeq
+//   3. trial_attempts >= max_attempts -> RollbackTrialExceeded (newer offer only)
+//   4. hash_ok == false           -> RejectRollback       (never ApplyOffer)
+//   5. otherwise                  -> ApplyOffer
+
+unit spawn.node_upgrade v1
+
+type UpgradeDecision = ApplyOffer | IgnoreAlreadyAtSeq | RejectRollback | RollbackTrialExceeded
+
+op decide_upgrade(current_seq: i32, offered_seq: i32, trial_attempts: i32, max_attempts: i32, hash_ok: bool) -> UpgradeDecision
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when offered_seq < current_seq => out == RejectRollback
+  rule   when offered_seq == current_seq => out == IgnoreAlreadyAtSeq
+  rule   when offered_seq > current_seq && trial_attempts >= max_attempts => out == RollbackTrialExceeded
+  rule   when offered_seq > current_seq && trial_attempts < max_attempts && hash_ok == false => out == RejectRollback
+  rule   when offered_seq > current_seq && trial_attempts < max_attempts && hash_ok == true => out == ApplyOffer
+  rule   when hash_ok == false => out != ApplyOffer
+{
+  if offered_seq < current_seq {
+    return RejectRollback;
+  }
+  if offered_seq == current_seq {
+    return IgnoreAlreadyAtSeq;
+  }
+  if trial_attempts >= max_attempts {
+    return RollbackTrialExceeded;
+  }
+  if !hash_ok {
+    return RejectRollback;
+  }
+  return ApplyOffer;
+}
