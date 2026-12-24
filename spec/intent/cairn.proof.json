@@ -1,0 +1,21 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "gate_policy.ca", "sha256": "b845f2f8620933fe9291dbb246971709fbe3d746e8ba371aff5071dc715100d3"},
+    {"path": "node_upgrade.ca", "sha256": "3099db53e48a8f96a2cdda76176c96ea2a4fbb04711372b97a97394f7d91f1b1"},
+    {"path": "quota_routing.ca", "sha256": "ce51db268523a1155bd0942abbc410f7e822420f197c8e59e53798b9024d9ec8"},
+    {"path": "task_lifecycle.ca", "sha256": "675a18b7876dbd226a69f533d30db1a60e71977188cc8972573fa3676dd89f4f"}
+  ],
+  "canonical_ir_sha256": "cfd0231b7b39381adcd5ba6164b4c8d07920126d55bb9915255c284c27070edb",
+  "verify_llvm_ir_sha256": "962364f2156e2f6a692d21c993833719c7ae202a1327b0d66aca2c0cf8c04582",
+  "release_llvm_ir_sha256": "5e8b8a5ae82a304895c2fe10a8f8750e125b902dd8c6af8aaf6a303b68136111",
+  "header_sha256": "2526b99ec4573b31af65abdb6333769257f6236d10e5e9649311af3ea6e61401",
+  "rust_sha256": "ff341e3874dffc26d4194aa5b7f37cff1fde5e05ee0721daad642c250ea44151",
+  "native_archive_sha256": "2ddfa0e5e6aa914c0778d6654563da80ee0ab9db5f2fb0aed5740a8b96bc918b",
+  "verified_cases": 1588,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}
