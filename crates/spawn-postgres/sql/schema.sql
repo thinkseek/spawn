@@ -77,8 +77,11 @@ create table if not exists spawn_events (
     recorded_at_ms  bigint not null,
     event_name      text generated always as (kind ->> 'name') stored,
     commit_xid      xid8   not null default pg_current_xact_id());
-alter table spawn_events add column if not exists commit_xid xid8 not null default '3'::xid8;
 do $$ begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_events'::regclass and attname = 'commit_xid' and not attisdropped) then
+        alter table spawn_events add column commit_xid xid8 not null default '3'::xid8;
+    end if;
     if exists (
         select 1 from pg_attribute a
           left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
@@ -1502,44 +1505,51 @@ create table if not exists mission_tasks (
     -- The task this one takes over (its `task.assigned` names it).
     reassign_of     bigint);
 
--- Columns added since the first shape of these tables (see spawn_grants).
-alter table mission_missions add column if not exists gate text;
-alter table mission_missions add column if not exists accept text not null default 'review'
-    check (accept in ('review', 'gate'));
-alter table mission_missions add column if not exists budget jsonb;
-alter table mission_missions add column if not exists baseline text;
-alter table mission_missions add column if not exists halted text;
-alter table mission_missions add column if not exists scenario_floor integer not null default 0;
-alter table mission_missions add column if not exists gate_rejections integer not null default 0;
-alter table mission_missions add column if not exists gate_aborts integer not null default 0;
--- Self-healing abort backoff (PR 2026-12-05, production task #4).
-alter table mission_missions add column if not exists gate_abort_due_ms bigint;
-alter table mission_missions add column if not exists gate_room_task bigint;
-alter table mission_missions add column if not exists gate_room_since_ms bigint;
-alter table mission_missions add column if not exists gate_room_last_ms bigint;
-alter table mission_missions add column if not exists gate_room_waits integer not null default 0;
-alter table mission_missions add column if not exists gate_room_escalated boolean not null default false;
-alter table mission_missions add column if not exists objectives jsonb;
-alter table mission_missions add column if not exists gate_host_faults integer not null default 0;
-alter table mission_missions add column if not exists gate_host_task bigint;
-alter table mission_missions add column if not exists gate_host_due_ms bigint;
-alter table mission_missions add column if not exists gate_base_disagrees integer not null default 0;
-alter table mission_missions add column if not exists gate_rejection_objective integer;
-alter table mission_missions add column if not exists scenario_names jsonb;
-alter table mission_missions add column if not exists halt_event bigint;
-alter table mission_missions add column if not exists halt_at_ms bigint;
-alter table mission_missions add column if not exists halt_gone jsonb;
--- Bounded automatic recovery of an abort-streak halt (PR self-heal).
-alter table mission_missions add column if not exists auto_resume_count integer not null default 0
-    check (auto_resume_count >= 0);
-alter table mission_missions add column if not exists last_auto_resume_ms bigint;
-alter table mission_missions add column if not exists pause_event bigint;
-alter table mission_missions add column if not exists pause_at_ms bigint;
-alter table mission_missions add column if not exists pause_reason text;
-alter table mission_missions add column if not exists unpause_event bigint;
-alter table mission_missions add column if not exists unpause_at_ms bigint;
--- The labels every node that runs the mission's agent and gate jobs must advertise in its `spec.labels` (canonical.
-alter table mission_missions add column if not exists node_labels text[] not null default '{}';
+-- Columns added since the first shape of these tables (guarded by pg_attribute so re-runs never take AccessExclusiveLock).
+do $$
+declare
+    v_col text[];
+begin
+    foreach v_col slice 1 in array array[
+        array['gate', 'text'],
+        array['accept', 'text not null default ''review'' check (accept in (''review'', ''gate''))'],
+        array['budget', 'jsonb'],
+        array['baseline', 'text'],
+        array['halted', 'text'],
+        array['scenario_floor', 'integer not null default 0'],
+        array['gate_rejections', 'integer not null default 0'],
+        array['gate_aborts', 'integer not null default 0'],
+        array['gate_abort_due_ms', 'bigint'],
+        array['gate_room_task', 'bigint'],
+        array['gate_room_since_ms', 'bigint'],
+        array['gate_room_last_ms', 'bigint'],
+        array['gate_room_waits', 'integer not null default 0'],
+        array['gate_room_escalated', 'boolean not null default false'],
+        array['objectives', 'jsonb'],
+        array['gate_host_faults', 'integer not null default 0'],
+        array['gate_host_task', 'bigint'],
+        array['gate_host_due_ms', 'bigint'],
+        array['gate_base_disagrees', 'integer not null default 0'],
+        array['gate_rejection_objective', 'integer'],
+        array['scenario_names', 'jsonb'],
+        array['halt_event', 'bigint'],
+        array['halt_at_ms', 'bigint'],
+        array['halt_gone', 'jsonb'],
+        array['auto_resume_count', 'integer not null default 0 check (auto_resume_count >= 0)'],
+        array['last_auto_resume_ms', 'bigint'],
+        array['pause_event', 'bigint'],
+        array['pause_at_ms', 'bigint'],
+        array['pause_reason', 'text'],
+        array['unpause_event', 'bigint'],
+        array['unpause_at_ms', 'bigint'],
+        array['node_labels', 'text[] not null default ''{}''']
+    ] loop
+        if not exists (select 1 from pg_attribute
+                        where attrelid = 'mission_missions'::regclass and attname = v_col[1] and not attisdropped) then
+            execute format('alter table mission_missions add column %I %s', v_col[1], v_col[2]);
+        end if;
+    end loop;
+end $$;
 -- A mission halted before its halt was folded: its latest `mission.halted`.
 update mission_missions m set halt_event = h.id, halt_at_ms = h.recorded_at_ms,
        halt_gone = case when jsonb_typeof(h.r -> 'gone') = 'array' then h.r -> 'gone' end
@@ -1549,36 +1559,47 @@ update mission_missions m set halt_event = h.id, halt_at_ms = h.recorded_at_ms,
            and e.kind -> 'detail' -> 'record' ->> 'type' = 'mission.halted'
          order by e.kind -> 'detail' -> 'record' ->> 'id', e.id desc) h
  where m.halted is not null and m.halt_event is null and h.r ->> 'id' = m.id::text;
-alter table mission_tasks add column if not exists base text;
-alter table mission_tasks add column if not exists candidate text;
-alter table mission_tasks add column if not exists gate_log text;
-alter table mission_tasks add column if not exists metric text;
-alter table mission_tasks add column if not exists objective integer;
-alter table mission_tasks add column if not exists scenario text;
-alter table mission_tasks add column if not exists delivered_at_ms bigint;
--- Work stealing (objective 239): a resident's pool (null: none, it neither takes nor gives a task), from its `resident.proposed`.
-alter table mission_residents add column if not exists pool text;
-alter table mission_tasks add column if not exists model text not null default 'default' check (model in ('default', 'cheap'));
-alter table mission_tasks add column if not exists held_by bigint;
-alter table mission_tasks add column if not exists reissue_of bigint;
-alter table mission_tasks add column if not exists continues bigint;
-alter table mission_tasks add column if not exists reassign_of bigint;
--- The re-judge bound of a load-sensitive regression (sync/design-load- sensitive-bound.md).
-alter table mission_tasks add column if not exists gate_load_sensitive_pushed text;
-alter table mission_tasks add column if not exists gate_load_sensitive_scenarios jsonb;
-alter table mission_tasks add column if not exists gate_parked_pushed text;
--- Work stealing (objective 239).
-alter table mission_tasks add column if not exists pinned boolean not null default false;
-alter table mission_tasks add column if not exists stolen_at_ms bigint;
--- Agent grading (docs/agent-grading.md).
-alter table mission_tasks add column if not exists difficulty smallint not null default 2 check (difficulty in (1, 2, 3));
-alter table mission_tasks add column if not exists preset_id text;
-alter table mission_tasks add column if not exists first_preset_id text;
-alter table mission_tasks add column if not exists quality_rejections integer not null default 0;
-alter table mission_tasks add column if not exists engine text;
-alter table mission_tasks add column if not exists model_label text;
--- The contract digest the task's latest report was sealed under (its handoff's `contract`, `task.reported`); null for a prose report.
-alter table mission_tasks add column if not exists report_contract text;
+do $$
+declare
+    v_col text[];
+begin
+    foreach v_col slice 1 in array array[
+        array['base', 'text'],
+        array['candidate', 'text'],
+        array['gate_log', 'text'],
+        array['metric', 'text'],
+        array['objective', 'integer'],
+        array['scenario', 'text'],
+        array['delivered_at_ms', 'bigint'],
+        array['model', 'text not null default ''default'' check (model in (''default'', ''cheap''))'],
+        array['held_by', 'bigint'],
+        array['reissue_of', 'bigint'],
+        array['continues', 'bigint'],
+        array['reassign_of', 'bigint'],
+        array['gate_load_sensitive_pushed', 'text'],
+        array['gate_load_sensitive_scenarios', 'jsonb'],
+        array['gate_parked_pushed', 'text'],
+        array['pinned', 'boolean not null default false'],
+        array['stolen_at_ms', 'bigint'],
+        array['difficulty', 'smallint not null default 2 check (difficulty in (1, 2, 3))'],
+        array['preset_id', 'text'],
+        array['first_preset_id', 'text'],
+        array['quality_rejections', 'integer not null default 0'],
+        array['engine', 'text'],
+        array['model_label', 'text'],
+        array['report_contract', 'text'],
+        array['placement', 'text check (placement in (''local'', ''remote''))']
+    ] loop
+        if not exists (select 1 from pg_attribute
+                        where attrelid = 'mission_tasks'::regclass and attname = v_col[1] and not attisdropped) then
+            execute format('alter table mission_tasks add column %I %s', v_col[1], v_col[2]);
+        end if;
+    end loop;
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'mission_residents'::regclass and attname = 'pool' and not attisdropped) then
+        alter table mission_residents add column pool text;
+    end if;
+end $$;
 -- A record's id as the fold reads it.
 create or replace function spawn_record_id(p_value text) returns bigint language plpgsql immutable as $$
 begin
@@ -1606,8 +1627,7 @@ begin
 end
 $$;
 
--- Where an ephemeral task runs when its assigner said (`task.assigned` `placement`, `spawn task assign --placement`).
-alter table mission_tasks add column if not exists placement text check (placement in ('local', 'remote'));
+-- Placement column is ensured in the guarded mission_tasks migration block above.
 
 -- Agent grading: a grade or difficulty's rank from its wire name (`l1` to `l3`), or from a bare rank (`1` to `3`) as a record might hold.
 create or replace function spawn_grade_rank(p_grade text) returns smallint language sql immutable as $$
@@ -1975,8 +1995,16 @@ create index if not exists spawn_alerts_cleared_time on spawn_alerts (cleared_at
     where cleared_at_ms is not null;
 
 -- The owner's judgement of an alert (objective 092, `spawn alert judge`).
-alter table spawn_alerts add column if not exists verdict text;
-alter table spawn_alerts add column if not exists judged_at_ms bigint;
+do $$ begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_alerts'::regclass and attname = 'verdict' and not attisdropped) then
+        alter table spawn_alerts add column verdict text;
+    end if;
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_alerts'::regclass and attname = 'judged_at_ms' and not attisdropped) then
+        alter table spawn_alerts add column judged_at_ms bigint;
+    end if;
+end $$;
 
 -- When each open agent_stuck alert's session was last scored (its latest judgement carrying `stuck`).
 create or replace view spawn_alert_scores as
@@ -7490,10 +7518,21 @@ create table if not exists spawn_remote_jobs (
 
 -- Only a currently leased agent can bind a structured session. The job keeps
 -- its workspace lease while the inference slot is parked.
-alter table spawn_remote_jobs add column if not exists runtime_phase text
-    check (runtime_phase in ('starting','active','blocked','waiting','done'));
-alter table spawn_remote_jobs add column if not exists runtime_turn text;
-alter table spawn_remote_jobs add column if not exists runtime_detail text;
+do $$
+declare
+    v_col text[];
+begin
+    foreach v_col slice 1 in array array[
+        array['runtime_phase', 'text check (runtime_phase in (''starting'',''active'',''blocked'',''waiting'',''done''))'],
+        array['runtime_turn', 'text'],
+        array['runtime_detail', 'text']
+    ] loop
+        if not exists (select 1 from pg_attribute
+                        where attrelid = 'spawn_remote_jobs'::regclass and attname = v_col[1] and not attisdropped) then
+            execute format('alter table spawn_remote_jobs add column %I %s', v_col[1], v_col[2]);
+        end if;
+    end loop;
+end $$;
 create index if not exists spawn_structured_leases on spawn_remote_jobs(task_id)
     where state = 'leased' and runtime_phase is not null;
 
@@ -7705,24 +7744,27 @@ do $$ begin
             check (result is null or octet_length(result::text) <= 524288);
     end if;
 end $$;
--- Null: unattended (it needs the jail); a node's name: only that node, whose operator watches it (owner decision 5A).
-alter table spawn_remote_jobs add column if not exists attended_on text;
-do $$ begin
+do $$
+declare
+    v_col text[];
+begin
+    foreach v_col slice 1 in array array[
+        array['attended_on', 'text'],
+        array['holders', 'text[] not null default ''{}'''],
+        array['drain_refunds', 'integer not null default 0 check (drain_refunds >= 0)'],
+        array['grant_lost_counts', 'jsonb not null default ''{}''::jsonb'],
+        array['required_labels', 'text[] not null default ''{}''']
+    ] loop
+        if not exists (select 1 from pg_attribute
+                        where attrelid = 'spawn_remote_jobs'::regclass and attname = v_col[1] and not attisdropped) then
+            execute format('alter table spawn_remote_jobs add column %I %s', v_col[1], v_col[2]);
+        end if;
+    end loop;
     if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
                       and conname = 'spawn_remote_jobs_attended_on_check') then
         alter table spawn_remote_jobs add constraint spawn_remote_jobs_attended_on_check check (attended_on is null
                    or (kind = 'agent' and attended_on ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'));
     end if;
-end $$;
--- Every node a lease of the job was ever granted to, in grant order.
-alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
--- Graceful cooperative drains (`wrapper_error = 'agent_drained'`, a node's rolling upgrade/restart handing the agent session off) are.
-alter table spawn_remote_jobs add column if not exists drain_refunds integer not null default 0 check (drain_refunds >= 0);
--- A `grant_lost` is a missed answer, not a host fault.
-alter table spawn_remote_jobs add column if not exists grant_lost_counts jsonb not null default '{}'::jsonb;
--- The labels a node's `spec.labels` must hold to run the job (its mission's `node_labels`; spawn_node_admits). Empty: any node.
-alter table spawn_remote_jobs add column if not exists required_labels text[] not null default '{}';
-do $$ begin
     if not exists (select 1 from pg_constraint where conrelid = 'spawn_remote_jobs'::regclass
                       and conname = 'spawn_remote_jobs_grant_lost_counts_check') then
         alter table spawn_remote_jobs add constraint spawn_remote_jobs_grant_lost_counts_check
@@ -8418,10 +8460,16 @@ returns boolean language sql immutable as $$
                          ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
            and case when p_job.attended_on is null then coalesce(p_spec #>> '{versions,agent-jail}', '') <> ''
                          and coalesce(p_spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
-                    else p_job.attended_on = p_name end, false)) and (not (p_job.requires ? 'os')
+                    else p_job.attended_on = p_name end, false))
+       and (p_job.kind not in ('gate', 'gate_shadow')
+            or jsonb_typeof(p_spec -> 'capacities_total') is distinct from 'object'
+            or coalesce((p_spec -> 'capacities_total' ->> 'gate_sandbox')::bigint, 0) > 0)
+       and (not (p_job.requires ? 'os')
             or (spawn_node_effective_holds(p_spec) ->> 'os') is not distinct from (p_job.requires ->> 'os'))
        and (not (p_job.requires ? 'arch') or (spawn_node_effective_holds(p_spec) ->> 'arch')
                is not distinct from (p_job.requires ->> 'arch'))
+       and (not (p_job.requires ? 'pg') or (spawn_node_effective_holds(p_spec) ->> 'pg')
+               is not distinct from (p_job.requires ->> 'pg'))
        -- Every job kind: a node advertises each of the job's required labels.
        and (cardinality(p_job.required_labels) = 0 or (jsonb_typeof(p_spec -> 'labels') = 'array'
                 and (p_spec -> 'labels') ?& p_job.required_labels))
@@ -8645,7 +8693,7 @@ begin
             if not (v_job.requires <@ spawn_node_effective_holds(v_n.spec)) then
                 -- need_registry_sync and its kin: never leased until held.
                 if v_need_sync = '{}'::jsonb then
-                    v_need_sync := v_job.requires - 'os' - 'arch';
+                    v_need_sync := v_job.requires - 'os' - 'arch' - 'pg';
                 end if;
                 continue;
             end if;

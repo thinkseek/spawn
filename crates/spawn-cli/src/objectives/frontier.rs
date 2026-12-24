@@ -55,8 +55,18 @@ pub(crate) fn plan_due(
         if !src.is_empty() && busy_sources.contains(&src) {
             continue;
         }
-        let Ok(at) = ready(store, &missions, &blockers, m) else {
-            continue;
+        let at = match ready(store, &missions, &blockers, m) {
+            Ok(at) => at,
+            Err(err) => {
+                if err.contains("is not in ") {
+                    let mid = m["id"].as_i64().unwrap_or(0);
+                    let once = format!("skip:{mid}:{err}");
+                    if SETTLED.lock().map_or(true, |mut s| s.insert(once)) {
+                        log(format!("mission {mid} skipped: {err}"));
+                    }
+                }
+                continue;
+            }
         };
         match plan_stalled(store, &at, cas, read_map) {
             Ok(true) => {

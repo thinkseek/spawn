@@ -30,6 +30,7 @@ STREAM_ATTEMPTS = 5
 STREAM_BACKOFF = (2, 4, 8, 16)
 STREAM_TAIL = CHUNK + 64
 SERVER_ERRORS = {429, 500, 502, 503, 504, 529}
+FAILOVER_ERRORS = {402, 429, 500, 502, 503, 504, 529}
 DEEPSEEK_SILENCE = 60
 STREAM_BUDGET = 120
 CREDENTIAL = "deepseek.api-key"
@@ -93,6 +94,8 @@ def config(environ):
         "max_body": int(environ.get("MODEL_RELAY_MAX_BODY", str(32 * 1024 * 1024))),
         "client_timeout": float(environ.get("MODEL_RELAY_CLIENT_TIMEOUT", "60")),
         "every_model_as": environ.get("MODEL_RELAY_EVERY_MODEL_AS", ""),
+        "fallback_upstream": environ.get("MODEL_RELAY_FALLBACK_UPSTREAM", "").rstrip("/"),
+        "fallback_model": environ.get("MODEL_RELAY_FALLBACK_MODEL", "").strip(),
     }
 
 
@@ -122,6 +125,19 @@ def as_model(body, model):
         if not any(isinstance(b, dict) and b.get("type") == "thinking" for b in content):
             content.insert(0, dict(EMPTY_THINKING))
         message["content"] = content
+    return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def replace_model(body, model):
+    if not body or not model:
+        return body
+    try:
+        request = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return body
+    if not isinstance(request, dict):
+        return body
+    request["model"] = model
     return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -221,18 +237,20 @@ def handler(settings):
                 self._reply(400, error_body("body is shorter than Content-Length"), close=True)
                 return
 
+            orig_body = body
             model = routed_model(body) if body else ""
             sent_as = model
             if model and not model.startswith("deepseek-") and settings["every_model_as"]:
                 sent_as = settings["every_model_as"]
                 body = as_model(body, sent_as)
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            orig_headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             if sent_as.startswith("deepseek-"):
                 route, base = "deepseek", settings["deepseek"]
-                headers = {k: v for k, v in headers.items() if k.lower() in DEEPSEEK_HEADERS}
+                headers = {k: v for k, v in orig_headers.items() if k.lower() in DEEPSEEK_HEADERS}
                 headers["x-api-key"] = settings["key"]
             else:
                 route, base = "upstream", settings["upstream"]
+                headers = orig_headers
             request = urllib.request.Request(
                 base + self.path,
                 data=body if self.command not in ("GET", "HEAD") else None,
@@ -240,17 +258,70 @@ def handler(settings):
                 headers=headers,
             )
 
+            fb_base = settings.get("fallback_upstream") or settings["upstream"]
+            fb_model = settings.get("fallback_model") or ""
+            can_failover = bool(
+                (settings.get("fallback_upstream") or fb_model)
+                and fb_base
+                and (fb_base != base or (fb_model and fb_model != sent_as))
+            )
+
+            def open_fallback(reason):
+                nonlocal route, sent_as, body
+                self._failures.append(reason)
+                self._attempts += 1
+                target_model = fb_model or sent_as
+                fb_body = replace_model(orig_body, target_model) if fb_model else orig_body
+                if target_model.startswith("deepseek-"):
+                    fb_url = settings["deepseek"] + self.path
+                    fb_headers = {k: v for k, v in orig_headers.items() if k.lower() in DEEPSEEK_HEADERS}
+                    fb_headers["x-api-key"] = settings["key"]
+                else:
+                    fb_url = fb_base + self.path
+                    fb_headers = dict(orig_headers)
+                fb_req = urllib.request.Request(
+                    fb_url,
+                    data=fb_body if self.command not in ("GET", "HEAD") else None,
+                    method=self.command,
+                    headers=fb_headers,
+                )
+                route, sent_as, body = "fallback", target_model, fb_body
+                try:
+                    resp = opener().open(fb_req, timeout=TIMEOUT)
+                except urllib.error.HTTPError as err:
+                    resp = err
+                fb_status = resp.status if hasattr(resp, "status") else resp.code
+                self._pass(resp, fb_status)
+
             self._error_head, cut, self._attempts, self._failures = b"", "", 1, []
             try:
                 if route == "deepseek" and wants_stream(body):
-                    cut = self._pass_deepseek_stream(request)
+                    cut = self._pass_deepseek_stream(request, allow_failover=can_failover)
+                    if cut == "__failover__" and not self._started:
+                        cut = ""
+                        open_fallback(f"deepseek {self._failures[-1] if self._failures else 'failed'}")
                 else:
                     try:
                         response = opener().open(request, timeout=TIMEOUT)
                     except urllib.error.HTTPError as error:
                         response = error
-                    status = response.status if hasattr(response, "status") else response.code
-                    self._pass(response, status)
+                    except Exception as error:
+                        if can_failover and not self._started:
+                            open_fallback(f"{route} {type(error).__name__}")
+                            response = None
+                        else:
+                            raise
+                    if response is not None:
+                        status = response.status if hasattr(response, "status") else response.code
+                        if can_failover and not self._started and status in FAILOVER_ERRORS:
+                            try:
+                                self._error_head = response.read(300)
+                            except OSError as read_err:
+                                self._error_head = repr(read_err).encode()[:300]
+                            response.close()
+                            open_fallback(f"{route} {status}")
+                        else:
+                            self._pass(response, status)
             except ClientGone as error:
                 self.close_connection = True
                 cut = f"client gone: {error}"
@@ -349,7 +420,7 @@ def handler(settings):
             response.close()
             return None, why
 
-        def _pass_deepseek_stream(self, request):
+        def _pass_deepseek_stream(self, request, allow_failover=False):
             end = self._arrived + STREAM_BUDGET
             self._attempts = 0
             while True:
@@ -360,6 +431,14 @@ def handler(settings):
                     if start is not None:
                         return self._pass_live(response, start)
                 elif response is not None and status not in SERVER_ERRORS:
+                    if allow_failover and status in FAILOVER_ERRORS:
+                        try:
+                            self._error_head = response.read(300)
+                        except OSError as read_err:
+                            self._error_head = repr(read_err).encode()[:300]
+                        response.close()
+                        self._failures.append(str(status))
+                        return "__failover__"
                     self._pass(response, status)
                     return ""
                 elif response is not None:
@@ -368,6 +447,8 @@ def handler(settings):
                 self._failures.append(why)
                 backoff = STREAM_BACKOFF[min(self._attempts, len(STREAM_BACKOFF)) - 1]
                 if self._attempts >= STREAM_ATTEMPTS or time.monotonic() + backoff >= end:
+                    if allow_failover:
+                        return "__failover__"
                     self._reply(529, error_body(f"DeepSeek failed {self._attempts} times; try again", "overloaded_error"))
                     return ""
                 time.sleep(backoff)

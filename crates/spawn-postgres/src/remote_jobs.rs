@@ -12,7 +12,7 @@ pub(crate) const GATEWAY_LOGIN: &str = "spawn_node_gateway";
 
 pub(super) const GATEWAY_TIMEOUTS: [(&str, &str); 3] = [
     ("statement_timeout", "5s"),
-    ("lock_timeout", "2s"),
+    ("lock_timeout", "4s"),
     ("idle_in_transaction_session_timeout", "5s"),
 ];
 
