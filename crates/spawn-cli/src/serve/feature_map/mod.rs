@@ -3,6 +3,7 @@
 use std::path::Path;
 
 mod answer;
+mod cairn_proof;
 mod chain_proof;
 mod fields;
 mod graph;

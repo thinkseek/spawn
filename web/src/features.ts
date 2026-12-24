@@ -748,11 +748,21 @@ function normalizeMission(v: unknown) {
 }
 export type FeatureMission = ReturnType<typeof normalizeMission>;
 
+export const normalizeCairnProof = wOptObj({
+  verified_ok: "b",
+  units: "i+",
+  ops_count: "i+",
+  ir_sha256: "s?",
+  unit_names: "s[]",
+  verified_cases: "i+?",
+});
+
 export const normalizeFeatureMap = wObj({
   generated_at_ms: "n",
   deploy: normalizeDeploy,
   live_anchor: normalizeDeploy,
   server_build_head: "s?",
+  cairn_proof: normalizeCairnProof,
   missions: wList(normalizeMission),
   i18n: readI18n,
 });
