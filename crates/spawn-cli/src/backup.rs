@@ -2998,6 +2998,14 @@ fn psql(
     sql: Option<&str>,
     file: Option<&Path>,
 ) -> Result<(bool, String, String), String> {
+    if sql.is_none() && file.is_none() {
+        return Err(
+            "psql: refusing to run with neither sql nor file (would read stdin and exit 0 doing nothing)"
+                .to_string(),
+        );
+    }
+    // Callers pass either `sql` or `file`, never both; if both were ever passed,
+    // psql would receive both `-c` and `-f`.
     let mut cmd = Command::new(settings.pg_tool("psql"));
     cmd.args(["-X", "-q", "-tA", "-d", database]);
     if file.is_some() {
@@ -3253,7 +3261,7 @@ mod tests {
     use super::{
         R2, Settings, Stamp, Tier, bundle_compression, bundle_stamps, copy_events, full_bundle,
         get_options, get_pause_secs, is_plain_md5, md5_hex, not_locked_forever, object_length,
-        parse_env_file, parse_listing, parse_listing_tagged, parse_pg_url, put_object,
+        parse_env_file, parse_listing, parse_listing_tagged, parse_pg_url, psql, put_object,
         read_bundle_records, read_dump_records, restore_script_path, server_major, suspect,
         tiers_for, transcript_offset, window_files, within_limit, without_transaction_timeout,
     };
@@ -3426,6 +3434,18 @@ mod tests {
         let filt = Path::new("/tmp/restore.filtered.sql");
         assert_eq!(restore_script_path(raw, None), raw);
         assert_eq!(restore_script_path(raw, Some(filt)), filt);
+    }
+
+    #[test]
+    fn psql_refuses_call_with_neither_sql_nor_file() {
+        let settings = made_up_r2_settings(None);
+        let url = parse_pg_url("postgres://u:p@127.0.0.1:5432/db").expect("valid test pg url");
+        let err = psql(&settings, &url, "db", None, None)
+            .expect_err("psql must refuse a call with neither sql nor file");
+        assert!(
+            err.contains("neither sql nor file"),
+            "unexpected error message: {err}"
+        );
     }
 
     #[test]
