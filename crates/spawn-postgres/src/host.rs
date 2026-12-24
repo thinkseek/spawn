@@ -44,6 +44,22 @@ macro_rules! schemas_count_sql {
 
 pub(crate) const HOST_DISK: &str = latest_by_key!("host.disk", "path");
 pub(crate) const HOST_JUDGE: &str = latest_by_key!("host.judge", "judge");
+pub(crate) const HOST_ENVELOPE: &str = concat!(
+    "select coalesce((select (e.kind -> 'detail' -> 'record') \
+        || jsonb_build_object('event_id', e.id, 'at_ms', e.recorded_at_ms) \
+        from spawn_events e where ",
+    ctrl_type!("host.envelope"),
+    " order by e.session_seq desc limit 1), 'null'::jsonb)"
+);
+pub(crate) const ADMISSION_OPEN_WAIT: &str = "select r.at_ms \
+    from (select e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' as rec \
+            from spawn_events e \
+           where e.session_id = 'session_control' and e.event_name = 'control.recorded' \
+             and e.kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted') \
+             and e.kind -> 'detail' -> 'record' ->> 'kind' = $1 \
+             and e.kind -> 'detail' -> 'record' ->> $2 = $3 \
+           order by e.session_seq desc limit 1) r \
+   where r.rec ->> 'type' = 'admission.waiting'";
 
 pub(crate) const HOST_STORAGE: &str = concat!(
     "with samples as ( \
@@ -397,6 +413,12 @@ impl PostgresStore {
         }
         /// Latest `host.disk` record per path.
         pub fn host_disk(&self) -> Result<Value, StoreError> { query_json(HOST_DISK) }
+        /// Latest `host.envelope` record, or JSON `null` if none exists.
+        pub fn host_envelope(&self) -> Result<Value, StoreError> { query_json(HOST_ENVELOPE) }
+        /// Timestamp (`at_ms`) of an open `admission.waiting` record for `(kind, subject_key = subject_id)`, if un-admitted.
+        pub fn admission_open_wait(&self, kind: &str, subject_key: &str, subject_id: i64) -> Result<Option<i64>, StoreError> {
+            query_opt_scalar(ADMISSION_OPEN_WAIT, &kind, &subject_key, &subject_id.to_string())
+        }
         /// Latest `host.judge` record per judge.
         pub fn host_judge(&self) -> Result<Value, StoreError> { query_json(HOST_JUDGE) }
         /// Record a masked `backup.*` fact through `spawn_backup_record`.

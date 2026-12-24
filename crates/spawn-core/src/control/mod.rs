@@ -200,9 +200,10 @@ pub use grading::{
     PresetOnboardedRecord, PresetRegisteredRecord, PresetRegradedRecord, PresetStateChangedRecord,
 };
 pub use host_records::{
-    AlertClearedRecord, AlertFiredRecord, AlertJudgedRecord, AlertUpdatedRecord,
-    DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
-    HostDiskRecord, HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
+    AdmissionAdmittedRecord, AdmissionWaitingRecord, AlertClearedRecord, AlertFiredRecord,
+    AlertJudgedRecord, AlertUpdatedRecord, DeployFinishedRecord, ExecutionClearedRecord,
+    ExecutionInterruptedRecord, HostCoreLinesRecord, HostDiskRecord, HostEnvelopeRecord,
+    HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
     HostStorageBytesRecord, HostStorageRecord, IntegratorDrainRecord, IntegratorStartedRecord,
     ProcessAncestor, SelfHealTriggeredRecord,
 };
@@ -233,8 +234,8 @@ pub use task_records::{
 };
 pub use task_reported::{ReportBody, TaskReportedRecord};
 pub use vocab::{
-    AcceptMode, AlertVerdict, BackupArea, DeployBy, GateVerdict, GateVerdictClass, HostDiskState,
-    HostJudgeState, InterruptionCause, MissionCloseState, ObjectiveRetireKind, RecoveryPath,
-    TaskKind, VerificationResult,
+    AcceptMode, AdmissionKind, AdmissionMeasure, AlertVerdict, BackupArea, DeployBy, GateVerdict,
+    GateVerdictClass, HostDiskState, HostEnvelopeState, HostJudgeState, InterruptionCause,
+    MissionCloseState, ObjectiveRetireKind, RecoveryPath, TaskKind, VerificationResult,
 };
 pub use wire::GradeWire;

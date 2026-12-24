@@ -1127,3 +1127,9 @@ pub trait StartWorkspaceHook: Send + Sync {
         Ok(())
     }
 }
+
+/// Host resource-envelope admission gate checked before mounting/starting an execution.
+pub trait ExecutionAdmission: Send + Sync {
+    /// Return `Ok(Some(retry))` to hold `claimed` until room is available, or `Ok(None)` to admit.
+    fn check(&self, claimed: &Claimed) -> Result<Option<std::time::Duration>, StoreError>;
+}

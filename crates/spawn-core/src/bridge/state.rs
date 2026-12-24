@@ -35,6 +35,7 @@ pub struct Bridge {
     pub(super) transcripts: Option<Arc<dyn TranscriptArchive>>,
     pub(super) archive_mask: Option<Arc<dyn crate::port::ArchiveMask>>,
     pub(super) start_hook: Option<Arc<dyn crate::port::StartWorkspaceHook>>,
+    pub(super) execution_admission: Option<Arc<dyn crate::port::ExecutionAdmission>>,
     pub(super) ended_archives: std::sync::Mutex<BTreeMap<(AgentId, String), EndedArchive>>,
     pub(super) archive_events: std::sync::Mutex<HashMap<(AgentId, String), ArchiveEvents>>,
     pub(super) archive_keys: std::sync::atomic::AtomicU64,

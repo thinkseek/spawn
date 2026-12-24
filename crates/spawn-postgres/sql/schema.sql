@@ -3069,7 +3069,8 @@ begin
     -- Audit-only control records read directly from the log, folded into no projection table.
     -- `task.pr_opened` records the upstream GitHub PR opened by the integrator; the PR is
     -- re-discovered from `gh pr list`/the log, and no task column projects it today.
-    when 'host.disk', 'host.storage', 'host.core_lines', 'host.storage_bytes', 'host.judge', 'host.gc',
+    when 'host.disk', 'host.envelope', 'admission.waiting', 'admission.admitted',
+         'host.storage', 'host.core_lines', 'host.storage_bytes', 'host.judge', 'host.gc',
          'host.messages_marked', 'host.loop_started', 'self_heal.triggered', 'deploy.finished', 'objective.verified',
          'backup.dumped', 'backup.bundled', 'backup.verified', 'backup.stored', 'backup.drilled.transcripts',
          'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync', 'execution.interrupted',
@@ -6748,8 +6749,13 @@ begin
        and (coalesce(p_record ->> 'evidence', '') not in ('failures', 'server_log', 'base_disagrees', 'gate', 'cannot_judge',
                                                           'sandbox_never_started', 'main_red', 'test_server_never_started',
                                                           'validator_defect', 'abandoned', 'load_sensitive',
-                                                          'load_sensitive_parked', 'gate_evidence_gap')
+                                                          'load_sensitive_parked', 'gate_evidence_gap', 'memory_limit')
             or jsonb_typeof(p_record -> 'backoff_ms') is distinct from 'number'
+            or (p_record ->> 'evidence' = 'memory_limit'
+                and (coalesce(p_record ->> 'scope', '') = ''
+                     or jsonb_typeof(p_record -> 'memory_max') is distinct from 'number'
+                     or jsonb_typeof(p_record -> 'oom_kills') is distinct from 'number'
+                     or (p_record ->> 'oom_kills')::numeric <= 0))
             or (p_record ->> 'evidence' = 'gate_evidence_gap'
                 and (coalesce(p_record ->> 'missing_evidence', '') = ''
                      or jsonb_typeof(p_record -> 'missing_evidence') is distinct from 'string'))
@@ -7100,6 +7106,53 @@ begin
            or jsonb_typeof(p_record -> 'free_bytes') is distinct from 'number' then
             raise exception 'a host.disk record has a path, free_bytes and state low or recovered: %', p_record;
         end if;
+    elsif v_type = 'host.envelope' then
+        if p_record ->> 'state' not in ('systemd', 'unavailable', 'off') then
+            raise exception 'a host.envelope record has state systemd, unavailable or off: %', p_record;
+        end if;
+        if p_record ->> 'state' = 'systemd'
+           and (coalesce(p_record ->> 'slice', '') = ''
+                or jsonb_typeof(p_record -> 'memory_high') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'memory_max') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'cpu_weight') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'execution_memory_high') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'execution_memory_max') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'execution_memory_swap_max') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'gate_memory_high') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'gate_memory_max') is distinct from 'number'
+                or jsonb_typeof(p_record -> 'gate_memory_swap_max') is distinct from 'number') then
+            raise exception 'a host.envelope systemd record names slice and every limit in bytes: %', p_record;
+        end if;
+        if p_record ->> 'state' = 'unavailable' and coalesce(p_record ->> 'error', '') = '' then
+            raise exception 'a host.envelope unavailable record names error: %', p_record;
+        end if;
+    elsif v_type = 'admission.waiting' then
+        if p_record ->> 'kind' not in ('execution', 'gate')
+           or p_record ->> 'measure' not in ('slice', 'host')
+           or jsonb_typeof(p_record -> 'envelope_bytes') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'measured_bytes') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'threshold_bytes') is distinct from 'number'
+           or (p_record ->> 'kind' = 'execution'
+               and (coalesce(p_record ->> 'agent_id', '') = ''
+                    or coalesce(p_record ->> 'session_id', '') = ''
+                    or jsonb_typeof(p_record -> 'command_id') is distinct from 'number'))
+           or (p_record ->> 'kind' = 'gate'
+               and jsonb_typeof(p_record -> 'task') is distinct from 'number') then
+            raise exception 'an admission.waiting record names kind, subject, measure, envelope_bytes, measured_bytes and threshold_bytes: %', p_record;
+        end if;
+    elsif v_type = 'admission.admitted' then
+        if p_record ->> 'kind' not in ('execution', 'gate')
+           or jsonb_typeof(p_record -> 'envelope_bytes') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'waited_ms') is distinct from 'number'
+           or (p_record ->> 'waited_ms')::numeric < 0
+           or (p_record ->> 'kind' = 'execution'
+               and (coalesce(p_record ->> 'agent_id', '') = ''
+                    or coalesce(p_record ->> 'session_id', '') = ''
+                    or jsonb_typeof(p_record -> 'command_id') is distinct from 'number'))
+           or (p_record ->> 'kind' = 'gate'
+               and jsonb_typeof(p_record -> 'task') is distinct from 'number') then
+            raise exception 'an admission.admitted record names kind, subject, envelope_bytes and waited_ms: %', p_record;
+        end if;
     elsif v_type = 'host.storage' then
         -- What the transcript archive and Claude Code's own transcripts hold, sampled by the loop at its start and hourly.
         if jsonb_typeof(p_record -> 'archive_bytes') is distinct from 'number'
@@ -7217,6 +7270,15 @@ create index if not exists spawn_events_recovery
 create index if not exists spawn_events_host_disk on spawn_events (session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded'
       and kind -> 'detail' -> 'record' ->> 'type' = 'host.disk';
+
+-- The `host.envelope` and `admission.*` records (objective 029).
+create index if not exists spawn_events_host_envelope on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'host.envelope';
+
+create index if not exists spawn_events_admission on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted');
 
 -- The `host.storage` samples, found without reading the rest of the stream.
 create index if not exists spawn_events_host_storage on spawn_events (recorded_at_ms)

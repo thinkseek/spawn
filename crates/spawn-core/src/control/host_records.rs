@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::vocab::{
-    AlertVerdict, DeployBy, HostDiskState, HostJudgeState, InterruptionCause, RecoveryPath,
+    AdmissionKind, AdmissionMeasure, AlertVerdict, DeployBy, HostDiskState, HostEnvelopeState,
+    HostJudgeState, InterruptionCause, RecoveryPath,
 };
 
 /// Parent/ancestor process entry recorded in [`IntegratorStartedRecord`].
@@ -52,6 +53,52 @@ record_struct! {
         opt warn_bytes: u64,
         opt floor_bytes: u64,
         opt reason: String,
+    }
+}
+
+record_struct! {
+    /// Payload for `host.envelope`.
+    pub struct HostEnvelopeRecord {
+        state: HostEnvelopeState,
+        opt slice: String,
+        opt memory_high: u64,
+        opt memory_max: u64,
+        opt cpu_weight: u64,
+        opt execution_memory_high: u64,
+        opt execution_memory_max: u64,
+        opt execution_memory_swap_max: u64,
+        opt gate_memory_high: u64,
+        opt gate_memory_max: u64,
+        opt gate_memory_swap_max: u64,
+        opt error: String,
+    }
+}
+
+record_struct! {
+    /// Payload for `admission.waiting`.
+    pub struct AdmissionWaitingRecord {
+        kind: AdmissionKind,
+        opt agent_id: String,
+        opt session_id: String,
+        opt command_id: i64,
+        opt task: i64,
+        envelope_bytes: u64,
+        measure: AdmissionMeasure,
+        measured_bytes: u64,
+        threshold_bytes: u64,
+    }
+}
+
+record_struct! {
+    /// Payload for `admission.admitted`.
+    pub struct AdmissionAdmittedRecord {
+        kind: AdmissionKind,
+        opt agent_id: String,
+        opt session_id: String,
+        opt command_id: i64,
+        opt task: i64,
+        envelope_bytes: u64,
+        waited_ms: i64,
     }
 }
 

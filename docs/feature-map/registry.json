@@ -1593,6 +1593,7 @@
       "parent": "domain-host-execution",
       "summary": "Owner-judged objective 4/029, not landed: each execution and each gate in a systemd user scope of Spawn's slice with limits that hold, a memory-limit kill that ends one execution and is resumed, a gate its envelope kills judged again as a host fault, and admission that waits for room.",
       "files": [
+        "crates/spawn-postgres/tests/host_envelope.rs",
         "rsi/backlog/029.json",
         "rsi/scenarios/nightly/029.sh"
       ],
