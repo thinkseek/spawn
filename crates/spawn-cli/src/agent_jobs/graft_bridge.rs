@@ -121,9 +121,33 @@ pub(super) fn deliver_to_graft(
         cfg.token.as_deref().map(String::as_str),
         &body,
     )?;
-    serde_json::from_slice(&raw)
-        .map(Some)
-        .map_err(|e| format!("decode graft response: {e}"))
+    let resp: BundleIngestResponse =
+        serde_json::from_slice(&raw).map_err(|e| format!("decode graft response: {e}"))?;
+    // Best-effort issue lease held by the Spawn service token (`ttl_seconds=3600`).
+    // When `spawn-integrate` re-pushes `change-id=spawn-{task_id}` under the same token
+    // before landing, Graft's `auto_release_for_change` releases this lease on merge.
+    if let Some(num) = resp.change["number"].as_i64().filter(|&n| n > 0) {
+        let lease_body = json!({
+            "scope_kind": "issue",
+            "scope_value": format!("#{num}"),
+            "ttl_seconds": 3600,
+        });
+        if let Ok(encoded) = serde_json::to_vec(&lease_body)
+            && let Err(why) = loopback_post_json(
+                &cfg.url,
+                GRAFT_CONFIG_ENV,
+                &format!("/api/v1/repos/{owner}/{name}/leases"),
+                cfg.token.as_deref().map(String::as_str),
+                &encoded,
+            )
+        {
+            eprintln!(
+                "spawn: task #{}: graft lease #{num} skipped ({why})",
+                input.task_id
+            );
+        }
+    }
+    Ok(Some(resp))
 }
 
 pub(super) fn sign_change_cob(

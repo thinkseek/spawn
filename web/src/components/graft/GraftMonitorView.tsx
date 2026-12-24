@@ -253,7 +253,10 @@ export function GraftMonitorView() {
 
           {lp?.configured && (
             <Card className="min-w-0">
-              <CardHeader title={t("Live Primary 仓库对账", "Live Primary Peer Sync")} meta={`${syncedRepos}/${lp.repos.length} ${t("已对齐", "synced/equal")} · ${lp.version || "graft"}`} />
+              <CardHeader
+                title={t("Live Primary 仓库对账", "Live Primary Peer Sync")}
+                meta={`${syncedRepos}/${lp.repos.length} ${t("已对齐", "synced/equal")} · lands ${lp.totals.lands_ok} · train ${lp.totals.train_executes} · queued ${lp.totals.changes_queued}`}
+              />
               {lp.error && <div className="p-3"><NoticeBanner tone="fail">{lp.error}</NoticeBanner></div>}
               <div data-allow-x-scroll="true" className="overflow-x-auto">
                 <table className="w-full text-left text-micro">

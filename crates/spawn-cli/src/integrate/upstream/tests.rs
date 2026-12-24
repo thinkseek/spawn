@@ -14,8 +14,9 @@ use super::super::landing::commit_landing;
 use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config};
 use super::{
     UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode,
-    graft_change_id_push_option, parse_github_slug, parse_pr_status, push_attest_and_land_graft,
-    sanitize_graft_message, squash_graft_candidate, sync_bare_from_graft, sync_bare_repo,
+    graft_change_id_push_option, parse_github_slug, parse_graft_radar_overlaps, parse_pr_status,
+    probe_graft_radar, push_attest_and_land_graft, sanitize_graft_message, squash_graft_candidate,
+    sync_bare_from_graft, sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -659,6 +660,50 @@ fn preseed_graft_change(mirror: &Path, git_url: &str, oid: &str, change_id: &str
     );
 }
 
+fn acquire_issue_lease(graft_url: &str, slug: &str, scope: &str, token: &str) {
+    let body = serde_json::to_vec(&json!({
+        "scope_kind": "issue", "scope_value": scope, "ttl_seconds": 3600,
+    }))
+    .unwrap();
+    let _ = super::super::remote::loopback_post_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/leases"),
+        Some(token),
+        &body,
+    )
+    .expect("acquire issue lease");
+}
+
+fn assert_train_land_metrics_and_lease_released(graft_url: &str, slug: &str, token: &str) {
+    let m_raw = super::super::remote::loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        "/api/v1/metrics",
+        Some(token),
+    )
+    .expect("fetch graft metrics");
+    let mv: Value = serde_json::from_slice(&m_raw).unwrap();
+    for field in ["train_executes", "lands_ok", "changes_queued"] {
+        assert!(
+            mv["totals"][field].as_u64().unwrap_or(0) >= 1,
+            "expected {field} >= 1: {mv}"
+        );
+    }
+    let leases_raw = super::super::remote::loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/leases"),
+        Some(token),
+    )
+    .expect("list leases after land");
+    let leases: Vec<Value> = serde_json::from_slice(&leases_raw).unwrap();
+    assert!(
+        leases.is_empty(),
+        "issue lease #1 must auto-release on train land: {leases:?}"
+    );
+}
+
 fn assert_single_merged_graft_change(graft_url: &str, slug: &str, token: &str, expected_cid: &str) {
     let pulls_raw = super::super::remote::loopback_get_json(
         graft_url,
@@ -733,9 +778,8 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let msg = "feat: graft primary\n\nCo-Authored-By: Agent Bot <bot@example.com>\nSpawn-Task: 77";
     let (push_oid, title) = squash_graft_candidate(&mirror, &c0, &cand, msg).unwrap();
 
-    // Pre-seed queued Change with canonical `spawn-77` (matching graft_bridge / ingest-bundle),
-    // then verify landing updates that exact Change without creating a duplicate `spawn-task-77`.
     preseed_graft_change(&mirror, &git_url, &push_oid, "spawn-77", &raw_tok);
+    acquire_issue_lease(&graft_url, "thinkseek/graft-primary-e2e", "#1", &raw_tok);
 
     let landed_oid = push_attest_and_land_graft(
         &mirror,
@@ -743,9 +787,13 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         (77, &title, &c0, &push_oid),
         Some(&raw_tok),
     )
-    .expect("push_attest_and_land_graft must succeed with squashed candidate");
+    .expect("push_attest_and_land_graft must succeed via merge train");
     assert_ne!(landed_oid, c0);
-    // Stale expected_base must fail closed with HTTP 409 before posting any attestation.
+    assert_train_land_metrics_and_lease_released(
+        &graft_url,
+        "thinkseek/graft-primary-e2e",
+        &raw_tok,
+    );
     let stale_err = push_attest_and_land_graft(
         &mirror,
         (&graft_url, "thinkseek/graft-primary-e2e", "main"),
@@ -753,10 +801,7 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         Some(&raw_tok),
     )
     .expect_err("stale expected_base must fail closed with HTTP 409");
-    assert!(
-        stale_err.contains("HTTP 409"),
-        "expected HTTP 409 on stale base_oid, got: {stale_err}"
-    );
+    assert!(stale_err.contains("HTTP 409"), "got: {stale_err}");
     assert_single_merged_graft_change(
         &graft_url,
         "thinkseek/graft-primary-e2e",
@@ -1089,5 +1134,62 @@ fn per_repo_clean_pr_and_merkle_prune_roundtrip_preserves_reference_tree() {
     assert_eq!(
         git(&["--git-dir", &local, "show", &format!("{to}:engine/lib.rs")]).unwrap(),
         "pub fn v() -> u32 { 2 }"
+    );
+}
+
+#[test]
+fn parse_graft_radar_overlaps_matches_graft_wire_schema() {
+    let report = json!({
+        "pair_overlaps": [
+            {"change_a": 1, "change_b": 2, "shared_paths": ["src/a.rs", "src/b.rs"], "merge_conflict": true},
+            {"change_a": 3, "change_b": 4, "shared_paths": ["README.md"], "merge_conflict": false},
+            {"change_a": 5, "change_b": 1, "shared_paths": ["Cargo.toml"], "merge_conflict": false}
+        ]
+    });
+    assert_eq!(
+        parse_graft_radar_overlaps(&report, 1),
+        vec![(2, true, 2), (5, false, 1)]
+    );
+    assert_eq!(parse_graft_radar_overlaps(&report, 2), vec![(1, true, 2)]);
+    assert!(parse_graft_radar_overlaps(&report, 99).is_empty());
+}
+
+#[test]
+fn live_graft_radar_detects_real_pair_overlaps_if_installed() {
+    let graftd_bin = Path::new("/data01/graft/bin/graftd");
+    if !graftd_bin.is_file() {
+        return;
+    }
+    let root =
+        TempDir(std::env::temp_dir().join(format!("spawn-graft-radar-e2e-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (addr, raw_tok, _guard) = spawn_initialized_graftd(graftd_bin, &root.0);
+    let body = json!({"owner": "thinkseek", "name": "radar-e2e", "default_branch": "main", "mode": "primary"}).to_string();
+    assert!(post_graft_repo(&addr, &raw_tok, body.as_bytes()).contains("201"));
+
+    let graft_url = format!("http://{addr}");
+    let git_url = format!("{graft_url}/thinkseek/radar-e2e.git");
+    let work = root.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let ws = work.to_string_lossy().to_string();
+    git(&["init", "-q", "-b", "main", &ws]).unwrap();
+    let c0 = commit_file(&work, "shared.txt", "line0\n", "base");
+    push_branch_with_bearer(&work, &git_url, "main", &raw_tok);
+
+    git(&["-C", &ws, "checkout", "-q", "-b", "br1", &c0]).unwrap();
+    let c1 = commit_file(&work, "shared.txt", "change-1\n", "c1");
+    git(&["-C", &ws, "checkout", "-q", "-b", "br2", &c0]).unwrap();
+    let c2 = commit_file(&work, "shared.txt", "change-2\n", "c2");
+    let mirror = root.0.join("mirror.git");
+    git(&["clone", "-q", "--bare", &ws, &mirror.to_string_lossy()]).unwrap();
+    preseed_graft_change(&mirror, &git_url, &c1, "spawn-101", &raw_tok);
+    preseed_graft_change(&mirror, &git_url, &c2, "spawn-102", &raw_tok);
+
+    let hits = probe_graft_radar(&graft_url, "thinkseek/radar-e2e", 1, Some(&raw_tok));
+    assert_eq!(
+        hits,
+        vec![(2, true, 1)],
+        "real graftd /radar must report conflicting overlap #1 <-> #2 on shared.txt"
     );
 }

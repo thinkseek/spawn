@@ -168,6 +168,7 @@ test("graftMonitor normalizes Wave 1 staged peers, ground-truth obs, and pr-veri
     summary: { status: "healthy", hosts_total: 1, hosts_healthy: 1 },
     live_primary: {
       configured: true, healthy: true, commit: "abc123", version: "0.1.0", uptime_secs: 60,
+      totals: { lands_ok: 4, train_executes: 3, changes_queued: 5, quarantine_rejected: 1 },
       staged_peers: [{ repo: "thinkseek/spawn", branch: "main", staged_oid: "deadbeef1234", staged_at: "2026-12-24T01:00:00Z", staged_age_secs: 45 }],
       repos: [{ repo: "thinkseek/spawn", mode: "primary", open_changes: 1, peer_state: "pending_push", relation: "local_ahead", failures: 0, last_synced_oid: "11112222", staged_oid: "deadbeef1234", staged_at: "2026-12-24T01:00:00Z", last_error: "" }],
     },
@@ -180,6 +181,8 @@ test("graftMonitor normalizes Wave 1 staged peers, ground-truth obs, and pr-veri
   });
   assert.equal(gm.live_primary.staged_peers[0]?.staged_oid, "deadbeef1234");
   assert.equal(gm.live_primary.repos[0]?.staged_oid, "deadbeef1234");
+  assert.equal(gm.live_primary.totals.train_executes, 3);
+  assert.equal(gm.live_primary.totals.changes_queued, 5);
   assert.equal(gm.hosts[0]?.latest.obs_checked, 9);
   assert.equal(gm.hosts[0]?.latest.obs_drift_count, 0);
   assert.equal(gm.hosts[0]?.latest.pr_verify_ok, true);
