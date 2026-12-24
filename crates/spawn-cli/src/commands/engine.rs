@@ -33,19 +33,39 @@ fn run_to(rest: &[String], exit_file: Option<&str>) -> Result<i32, String> {
     let (program, arguments) = words
         .split_first()
         .ok_or_else(|| "run needs a program after --".to_string())?;
-    let status = Command::new(program)
-        .args(arguments)
+    let scope_env = crate::envelope::execution_scope_from_lookup(&env_value);
+    let mut cmd = if let Some(env) = &scope_env {
+        crate::envelope::execution_scope_command(env, program, arguments)
+    } else {
+        let mut c = Command::new(program);
+        c.args(arguments);
+        c
+    };
+    let status = cmd
         .spawn()
         .map_err(|e| format!("start {program}: {e}"))?
         .wait()
         .map_err(|e| e.to_string())?;
+    let oom = scope_env.as_ref().and_then(|env| {
+        crate::envelope::inspect_and_reset_scope(
+            &env.manager_cg,
+            &env.slice,
+            &env.scope,
+            env.limits.max,
+        )
+    });
     let code = status.code();
     if let Some(path) = exit_file {
         if let Some(parent) = std::path::Path::new(path).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = code.map_or_else(String::new, |c| c.to_string());
-        write_atomic(path, &text);
+        let envelope_path = format!("{path}.envelope");
+        match &oom {
+            Some(fact) => write_atomic(&envelope_path, &fact.to_evidence_json().to_string()),
+            None => {
+                let _ = std::fs::remove_file(&envelope_path);
+            }
+        }
         let signal_path = format!("{path}.signal");
         match status.signal() {
             Some(sig) => write_atomic(&signal_path, &sig.to_string()),
@@ -53,6 +73,8 @@ fn run_to(rest: &[String], exit_file: Option<&str>) -> Result<i32, String> {
                 let _ = std::fs::remove_file(&signal_path);
             }
         }
+        let text = code.map_or_else(String::new, |c| c.to_string());
+        write_atomic(path, &text);
     }
     Ok(code.unwrap_or(1))
 }
