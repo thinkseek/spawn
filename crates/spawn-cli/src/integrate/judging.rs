@@ -126,6 +126,26 @@ impl Judging {
 thread_local! {
     static CURRENT: RefCell<Option<Judging>> = const { RefCell::new(None) };
     static ADOPTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static GATE_SCOPE: RefCell<Option<crate::envelope::GateScopeSpec>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn gate_scope() -> Option<crate::envelope::GateScopeSpec> {
+    GATE_SCOPE.with(|s| s.borrow().clone())
+}
+
+pub(crate) fn with_gate_scope<T>(
+    spec: Option<crate::envelope::GateScopeSpec>,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<crate::envelope::GateScopeSpec>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GATE_SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = GATE_SCOPE.with(|s| s.replace(spec));
+    let _reset = Reset(prev);
+    body()
 }
 
 pub(crate) fn take_adopted() -> Option<PathBuf> {

@@ -113,12 +113,55 @@ pub(crate) fn base_disagrees_fields(
     fields
 }
 
+fn memory_limit_fault_fields(
+    scope: &str,
+    (memory_high, memory_max, oom_kills, memory_peak): (u64, u64, u64, Option<u64>),
+    log: &str,
+    faults: u32,
+    backoff: Duration,
+    escalate: bool,
+) -> Value {
+    let peak = memory_peak.map_or_else(|| "unknown".to_string(), crate::envelope::format_bytes);
+    let reason = format!(
+        "host fault: the gate was killed by its memory limit (MemoryMax {}, peak {peak}), \
+         not a verdict, judged again later",
+        crate::envelope::format_bytes(memory_max)
+    );
+    let mut f = fault_base(&reason, log, "memory_limit", faults, backoff, escalate);
+    extend_json(
+        &mut f,
+        &json!({"scope": scope, "memory_high": memory_high, "memory_max": memory_max, "oom_kills": oom_kills}),
+    );
+    if let Some(p) = memory_peak {
+        f["memory_peak"] = json!(p);
+    }
+    f
+}
+
 pub(crate) fn gate_host_fault_fields(
     failure: &GateFailure,
     faults: u32,
     backoff: Duration,
 ) -> Value {
     let escalate = faults == HOST_FAULT_ESCALATE_AT;
+    if let GateFailure::MemoryLimit {
+        scope,
+        memory_high,
+        memory_max,
+        oom_kills,
+        memory_peak,
+        log,
+    } = failure
+    {
+        return memory_limit_fault_fields(
+            scope,
+            (*memory_high, *memory_max, *oom_kills, *memory_peak),
+            log,
+            faults,
+            backoff,
+            escalate,
+        );
+    }
     if let GateFailure::ValidatorDefect {
         scenario,
         runs,
@@ -693,6 +736,7 @@ pub(super) fn rejection(
             failure @ (GateFailure::NoRoom { .. }
             | GateFailure::BaseDisagrees { .. }
             | GateFailure::HostFault { .. }
+            | GateFailure::MemoryLimit { .. }
             | GateFailure::CannotJudge { .. }),
         ) => Rejection::HeadFailure {
             failure,
@@ -741,6 +785,20 @@ pub(super) fn aborted(failure: &GateFailure) -> Value {
         } => {
             json!({"reason": format!("the gate found {scenario} failing on the {on}"), "log": log})
         }
+        GateFailure::MemoryLimit {
+            scope,
+            memory_max,
+            oom_kills,
+            log,
+            ..
+        } => json!({
+            "reason": format!("host fault: the gate was killed by its memory limit ({scope})"),
+            "evidence": "memory_limit",
+            "scope": scope,
+            "memory_max": memory_max,
+            "oom_kills": oom_kills,
+            "log": log,
+        }),
         GateFailure::ValidatorDefect { defects, log, .. } => json!({
             "reason": format!(
                 "validator defect: {} fails on the base too; not a verdict on the work",

@@ -3663,6 +3663,12 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
             },
             format!("a host fault on the node, on {on} ({scenario})"),
         ),
+        (GateFailure::MemoryLimit { scope, .. }, _) => Judged::fault(
+            "host_fault",
+            true,
+            FaultNext::Queued,
+            format!("the gate was killed by its memory limit on the node ({scope})"),
+        ),
         (GateFailure::ValidatorDefect { scenario, .. }, _) => Judged::fault(
             "validator_defect",
             true,

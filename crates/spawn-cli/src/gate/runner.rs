@@ -498,6 +498,37 @@ fn outcome(directory: &Path, ran: &Run) -> Run {
     }
 }
 
+fn run_scoped_gate(
+    runner: &Command,
+    spec: &crate::envelope::GateScopeSpec,
+    limit: Duration,
+    directory: &Path,
+    own: &Path,
+) -> Result<Run, GateFailure> {
+    let cmd = crate::envelope::gate_scope_command(spec, runner);
+    let ran = run_bounded(cmd, limit, own);
+    let oom = crate::envelope::inspect_and_reset_scope(
+        &spec.manager_cg,
+        &spec.slice,
+        &spec.scope,
+        spec.limits.max,
+    );
+    let ran = ran?;
+    let out = outcome(directory, &ran);
+    if let Some(fact) = oom {
+        let log = format!("{}{}", out.stdout, out.stderr);
+        return Err(GateFailure::MemoryLimit {
+            scope: fact.scope,
+            memory_high: spec.limits.high,
+            memory_max: fact.memory_max,
+            oom_kills: fact.oom_kills,
+            memory_peak: fact.memory_peak,
+            log,
+        });
+    }
+    Ok(out)
+}
+
 fn run_gate(
     command: &Command,
     env: &[(String, String)],
@@ -532,6 +563,9 @@ fn run_gate(
         .arg(command.get_program())
         .args(command.get_args())
         .env_clear();
+    if let Some(spec) = crate::integrate::judging::gate_scope() {
+        return run_scoped_gate(&runner, &spec, limit, directory, &own);
+    }
     let ran = if crate::integrate::judging::units() {
         run_unit(&runner, limit, directory)?
     } else {

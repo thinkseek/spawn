@@ -147,6 +147,7 @@ pub(super) fn gate_failure_log(failure: &GateFailure) -> Option<&str> {
         GateFailure::Aborted { log, .. }
         | GateFailure::NoRoom { log, .. }
         | GateFailure::HostFault { log, .. }
+        | GateFailure::MemoryLimit { log, .. }
         | GateFailure::ValidatorDefect { log, .. }
         | GateFailure::MainRed { log, .. }
         | GateFailure::CannotJudge { log, .. }
@@ -1501,6 +1502,16 @@ impl RunMode {
     }
 }
 
+fn activate_integrate_envelope(
+    settings: crate::envelope::EnvelopeSettings,
+) -> crate::envelope::ActiveEnvelope {
+    let active = crate::envelope::ActiveEnvelope::activate(settings);
+    if let crate::envelope::ActiveEnvelope::Unavailable { ref error } = active {
+        eprintln!("integrate: resource envelopes unavailable ({error}); gates run without scopes");
+    }
+    active
+}
+
 pub(crate) fn integrate(rest: &[String], read_map: MapReader) -> Result<i32, String> {
     let (mode, valued) = RunMode::parse(rest)?;
     let flags = Flags::parse(&valued).map_err(|e| format!("{e}\n{USAGE}"))?;
@@ -1512,6 +1523,8 @@ pub(crate) fn integrate(rest: &[String], read_map: MapReader) -> Result<i32, Str
     }
     let once = mode == RunMode::Once;
     let drain_bound = drain_secs(crate::config::env_value(DRAIN_ENV).as_deref())?;
+    let envelope_settings =
+        crate::envelope::EnvelopeSettings::from_lookup(&crate::config::env_value)?;
     let drain_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(&drain_asked))
         .ctx("cannot take drain requests (SIGUSR1)")?;
@@ -1554,6 +1567,7 @@ pub(crate) fn integrate(rest: &[String], read_map: MapReader) -> Result<i32, Str
         );
     }
     let mut integrator = Integrator::new(root, gate, gate_env, host_room, gates).with_units(units);
+    integrator.judge.active_envelope = activate_integrate_envelope(envelope_settings);
     integrator.judge.owner_database_url = crate::config::process_var("SPAWN_DATABASE_URL").ok();
     integrator.judge.pg_passfile = crate::config::pg_passfile();
     integrator.judge.host_load_env = crate::config::gate_load_env();
@@ -2096,6 +2110,7 @@ struct Judge {
     owner_database_url: Option<String>,
     pg_passfile: Option<PathBuf>,
     host_load_env: crate::config::GateLoadEnv,
+    active_envelope: crate::envelope::ActiveEnvelope,
 }
 
 struct RemoteJudged {
@@ -2376,6 +2391,7 @@ impl Integrator {
                 owner_database_url: None,
                 pg_passfile: None,
                 host_load_env: crate::config::GateLoadEnv::default(),
+                active_envelope: crate::envelope::ActiveEnvelope::Off,
             },
             gates,
             cpu: None,
@@ -4528,7 +4544,9 @@ impl<'a> VerdictSink<'a> {
                 let extra = self.main_red_extra(scenario, runs, &pairs, log, window)?;
                 ("host_fault", attach(extra, true))
             }
-            failure @ (GateFailure::HostFault { .. } | GateFailure::ValidatorDefect { .. }) => (
+            failure @ (GateFailure::HostFault { .. }
+            | GateFailure::MemoryLimit { .. }
+            | GateFailure::ValidatorDefect { .. }) => (
                 "host_fault",
                 attach(self.judge.gate_host_fault(mission, task.id, &failure), true),
             ),
@@ -5296,6 +5314,17 @@ impl Judge {
                     sink.req.task.id,
                     checks.lines().collect::<Vec<_>>().join("; ")
                 );
+                if !crate::envelope::check_gate_admission(
+                    sink.req.store,
+                    &self.active_envelope,
+                    sink.req.task.id,
+                )? {
+                    println!(
+                        "integrate: task {}: waiting for envelope admission; the gate does not run",
+                        sink.req.task.id
+                    );
+                    return Ok(false);
+                }
                 Ok(true)
             }
             Err(RoomFailure::Short { short, log }) => {
@@ -5473,19 +5502,25 @@ impl Judge {
             sink.bound.replace(Some((r.given, r.env)));
             return Ok((r.judged, r.base_check));
         }
-        let (judged, base_check) = gate::judge(
-            &gate::GateRequest {
-                gate: gate_path,
-                repo: req.mirror,
-                base: req.main,
-                candidate,
-                scenarios: spec.scenarios,
-                scenario: spec.scenario,
-            },
-            spec.gate_env,
-            gate_wall_clock(),
-            &self.host_load_env,
-        );
+        let start_n = u64::try_from(req.store.task_gated_count(req.task.id).unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        let scope = crate::envelope::next_gate_scope(&self.active_envelope, req.task.id, start_n);
+        let (judged, base_check) = judging::with_gate_scope(scope, || {
+            gate::judge(
+                &gate::GateRequest {
+                    gate: gate_path,
+                    repo: req.mirror,
+                    base: req.main,
+                    candidate,
+                    scenarios: spec.scenarios,
+                    scenario: spec.scenario,
+                },
+                spec.gate_env,
+                gate_wall_clock(),
+                &self.host_load_env,
+            )
+        });
         let mut env = inputs::env_here(gate_log(&judged));
         inputs::with_gate_script_sha256(&mut env, gate_script_sha256.as_deref());
         sink.bound.replace(Some((given, env)));
@@ -5642,19 +5677,25 @@ impl Judge {
             head_spec.scenarios,
             head_spec.scenario,
         )));
-        gate::judge(
-            &gate::GateRequest {
-                gate: gate_path,
-                repo: req.mirror,
-                base,
-                candidate: judged,
-                scenarios: head_spec.scenarios,
-                scenario: head_spec.scenario,
-            },
-            head_spec.gate_env,
-            gate_wall_clock(),
-            &self.host_load_env,
-        )
+        let start_n = u64::try_from(req.store.task_gated_count(req.task.id).unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        let scope = crate::envelope::next_gate_scope(&self.active_envelope, req.task.id, start_n);
+        judging::with_gate_scope(scope, || {
+            gate::judge(
+                &gate::GateRequest {
+                    gate: gate_path,
+                    repo: req.mirror,
+                    base,
+                    candidate: judged,
+                    scenarios: head_spec.scenarios,
+                    scenario: head_spec.scenario,
+                },
+                head_spec.gate_env,
+                gate_wall_clock(),
+                &self.host_load_env,
+            )
+        })
         .0
     }
 

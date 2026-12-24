@@ -108,26 +108,25 @@ fn query_scope_state(scope: &str) -> Option<ScopeUnitState> {
         "Result",
         "-p",
         "MemoryPeak",
-        "--value",
         "--",
         scope,
     ])
     .ok()?;
-    let mut ls = txt.lines();
-    Some(ScopeUnitState {
-        active: ls.next().unwrap_or_default().trim().to_string(),
-        load: ls.next().unwrap_or_default().trim().to_string(),
-        result: ls
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        peak: ls
-            .next()
-            .map(str::trim)
-            .and_then(|s| s.parse().ok())
-            .filter(|&v| v < u64::MAX),
-    })
+    let mut state = ScopeUnitState::default();
+    for line in txt.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k {
+            "ActiveState" => state.active = v.to_string(),
+            "LoadState" => state.load = v.to_string(),
+            "Result" if !v.is_empty() => state.result = Some(v.to_string()),
+            "MemoryPeak" => state.peak = v.parse::<u64>().ok().filter(|&n| n < u64::MAX),
+            _ => {}
+        }
+    }
+    Some(state)
 }
 
 pub(crate) fn inspect_and_reset_scope(

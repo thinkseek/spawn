@@ -293,9 +293,14 @@ fn probe_and_configure_slice(s: &EnvelopeSettings) -> Result<String, String> {
 }
 
 pub(crate) mod exec;
+pub(crate) mod gate;
 pub(crate) use exec::{
     HostExecutionAdmission, execution_scope_command, execution_scope_from_lookup,
     inspect_and_reset_scope, parse_memory_limit_evidence,
+};
+pub(crate) use gate::{
+    GateScopeSpec, check_gate_admission, enrich_fleet, format_bytes, gate_scope_command,
+    next_gate_scope, slice_report,
 };
 
 #[cfg(test)]

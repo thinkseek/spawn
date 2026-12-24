@@ -52,7 +52,10 @@ pub(crate) fn status(flags: &Flags) -> Result<i32, String> {
 
 pub(crate) fn fleet() -> Result<i32, String> {
     let store = open_store()?;
-    let fleet = store.fleet_json().map_err(|e| e.to_string())?;
+    let mut fleet = store.fleet_json().map_err(|e| e.to_string())?;
+    let host_env = store.host_envelope().unwrap_or(Value::Null);
+    let open_waits = store.admission_open_waits().unwrap_or_else(|_| json!([]));
+    crate::envelope::enrich_fleet(&mut fleet, &host_env, &open_waits);
     print_pretty(&fleet, "[]");
     Ok(0)
 }

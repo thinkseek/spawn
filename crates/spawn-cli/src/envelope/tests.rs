@@ -283,3 +283,70 @@ fn oom_classification_requires_cgroup_or_unit_result_never_exit_137_alone() {
         .is_none()
     );
 }
+
+#[test]
+fn gate_scope_naming_command_bytes_format_and_fleet_enrichment() {
+    use super::gate::{
+        enrich_fleet, format_bytes, gate_scope_command, gate_scope_name, read_cgroup_stats,
+    };
+    use super::{GateScopeSpec, ScopeLimits};
+
+    assert_eq!(
+        gate_scope_name("spawn.slice", 42, 1),
+        "spawn-gate-42-1.scope"
+    );
+    assert_eq!(
+        gate_scope_name("bb029_3.slice", 7, 2),
+        "bb029_3-gate-7-2.scope"
+    );
+    assert_eq!(format_bytes(32 * 1024 * 1024), "32 MiB");
+    assert_eq!(format_bytes(12 * 1024 * 1024 * 1024), "12 GiB");
+
+    let spec = GateScopeSpec {
+        slice: "bb029_3.slice".to_string(),
+        manager_cg: "/user.slice".to_string(),
+        scope: "bb029_3-gate-7-1.scope".to_string(),
+        limits: ScopeLimits {
+            high: 30 * 1024 * 1024,
+            max: 32 * 1024 * 1024,
+            swap: 8 * 1024 * 1024,
+        },
+    };
+    let mut inner = std::process::Command::new("/bin/sh");
+    inner.args(["/tmp/run.sh", "/tmp/dir"]);
+    let cmd = gate_scope_command(&spec, &inner);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cmd.get_program(), "systemd-run");
+    assert!(args.contains(&"--slice=bb029_3.slice".to_string()));
+    assert!(args.contains(&"--unit=bb029_3-gate-7-1.scope".to_string()));
+    assert!(args.contains(&"/usr/bin/env".to_string()));
+    assert!(args.contains(&"/bin/sh".to_string()));
+
+    let dir = std::env::temp_dir().join(format!("spawn-cg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.current"), "1048576\n").unwrap();
+    std::fs::write(dir.join("memory.peak"), "2097152\n").unwrap();
+    std::fs::write(dir.join("memory.high"), "31457280\n").unwrap();
+    std::fs::write(dir.join("memory.max"), "33554432\n").unwrap();
+    std::fs::write(dir.join("memory.swap.current"), "4096\n").unwrap();
+    std::fs::write(dir.join("memory.events"), "low 0\nhigh 5\nmax 1\n").unwrap();
+    let stats = read_cgroup_stats(&dir.to_string_lossy()).expect("stats");
+    assert_eq!(stats["memory_current"], json!(1_048_576));
+    assert_eq!(stats["memory_peak"], json!(2_097_152));
+    assert_eq!(stats["memory_swap_current"], json!(4096));
+    assert_eq!(stats["memory_high_events"], json!(5));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut agents = json!([{"agent_id": "agent_resident_late", "live": false}]);
+    let waits = json!([{
+        "agent_id": "agent_resident_late", "measure": "slice",
+        "measured_bytes": 58_720_256, "threshold_bytes": 50_331_648,
+        "envelope_bytes": 100_663_296, "at_ms": 1234
+    }]);
+    enrich_fleet(&mut agents, &json!({"state": "off"}), &waits);
+    assert_eq!(agents[0]["admission_waiting"]["measure"], json!("slice"));
+}
