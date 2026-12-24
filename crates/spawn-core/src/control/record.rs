@@ -1,4 +1,4 @@
-//! The [`ControlRecord`] ADT (75 variants) and its compatible reading.
+//! The [`ControlRecord`] ADT (78 variants) and its compatible reading.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,9 +10,10 @@ use super::backup_records::{
 use super::coord_records::{DecisionRecordedRecord, TaskContractedRecord, TaskDriftedRecord};
 use super::follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUpToldRecord};
 use super::host_records::{
-    AlertClearedRecord, AlertFiredRecord, AlertJudgedRecord, AlertUpdatedRecord,
-    DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
-    HostDiskRecord, HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
+    AdmissionAdmittedRecord, AdmissionWaitingRecord, AlertClearedRecord, AlertFiredRecord,
+    AlertJudgedRecord, AlertUpdatedRecord, DeployFinishedRecord, ExecutionClearedRecord,
+    ExecutionInterruptedRecord, HostCoreLinesRecord, HostDiskRecord, HostEnvelopeRecord,
+    HostGcRecord, HostJudgeRecord, HostLoopStartedRecord, HostMessagesMarkedRecord,
     HostStorageBytesRecord, HostStorageRecord, IntegratorDrainRecord, IntegratorStartedRecord,
     SelfHealTriggeredRecord,
 };
@@ -38,7 +39,7 @@ use super::task_records::{
 use super::task_reported::TaskReportedRecord;
 
 tagged_record_enum! {
-    kind: ControlRecordKind (75),
+    kind: ControlRecordKind (78),
     record: ControlRecord,
     variants: {
         MissionAdded("mission.added") => MissionAddedRecord,
@@ -89,6 +90,9 @@ tagged_record_enum! {
         IntegratorDrained("integrator.drained") => IntegratorDrainRecord,
         IntegratorDrainExpired("integrator.drain_expired") => IntegratorDrainRecord,
         HostDisk("host.disk") => Box<HostDiskRecord>,
+        HostEnvelope("host.envelope") => Box<HostEnvelopeRecord>,
+        AdmissionWaiting("admission.waiting") => Box<AdmissionWaitingRecord>,
+        AdmissionAdmitted("admission.admitted") => Box<AdmissionAdmittedRecord>,
         HostStorage("host.storage") => HostStorageRecord,
         HostCoreLines("host.core_lines") => HostCoreLinesRecord,
         HostStorageBytes("host.storage_bytes") => HostStorageBytesRecord,

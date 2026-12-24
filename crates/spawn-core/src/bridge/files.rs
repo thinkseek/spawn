@@ -82,3 +82,7 @@ pub(super) fn exit_file(active: &Active) -> String {
 pub(super) fn signal_file(active: &Active) -> String {
     format!("{}.signal", exit_file(active))
 }
+
+pub(super) fn envelope_file(active: &Active) -> String {
+    format!("{}.envelope", exit_file(active))
+}

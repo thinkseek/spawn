@@ -141,6 +141,38 @@ pub enum HostDiskState {
     Recovered,
 }
 
+/// Active mode recorded by `host.envelope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostEnvelopeState {
+    /// Enforced via systemd user slice and per-execution/per-gate scopes.
+    Systemd,
+    /// Requested `systemd`, but no user manager with delegated memory answered.
+    Unavailable,
+    /// Explicitly disabled via `SPAWN_ENVELOPE=off`.
+    Off,
+}
+
+/// Work kind checked by resource-envelope admission (`admission.waiting` / `admission.admitted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionKind {
+    /// Engine execution start or resume.
+    Execution,
+    /// Integration gate run.
+    Gate,
+}
+
+/// Resource measure that held an admission decision (`admission.waiting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionMeasure {
+    /// Slice `anon + shmem` exceeded `slice_max - envelope_max`.
+    Slice,
+    /// Host `MemAvailable` fell below `envelope_max`.
+    Host,
+}
+
 /// Health crossing state on `host.judge`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

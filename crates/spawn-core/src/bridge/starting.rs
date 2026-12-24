@@ -35,6 +35,11 @@ impl Bridge {
         if let Some(handled) = self.started_before(claimed, prompt) {
             return handled;
         }
+        if let Some(admission) = &self.execution_admission
+            && let Some(retry) = admission.check(claimed)?
+        {
+            return Ok(Handled::Waiting { retry });
+        }
         let branch = BranchName::for_agent(&claimed.agent_id);
         let prepared = match self.prepare_start(claimed, &branch, begin, report)? {
             Ok(prepared) => prepared,

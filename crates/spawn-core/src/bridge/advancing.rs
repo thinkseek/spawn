@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::active::{Active, Ending};
-use super::files::{exit_file, signal_file};
+use super::files::{envelope_file, exit_file, signal_file};
 use super::prefetch::{AdvancePrefetch, FollowPrefetch, PrefetchedPass, RunningSession};
 use super::report::TickReport;
 use super::state::Bridge;
@@ -199,6 +199,17 @@ impl Bridge {
             .ok()
             .flatten()
             .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse().ok());
+        if let Some(env_bytes) = self
+            .terminals
+            .read_from(&active.workspace, &envelope_file(active), 0)
+            .ok()
+            .flatten()
+        {
+            let env_text = String::from_utf8_lossy(&env_bytes).trim().to_string();
+            if !env_text.is_empty() {
+                active.follow.evidence = Some(env_text);
+            }
+        }
         Some((EndCause::Exited, text.trim().parse().ok(), signal))
     }
 

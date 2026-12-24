@@ -37,6 +37,11 @@ record_struct! {
         opt scenarios: u32,
         opt scenario_names: Vec<String>,
         opt pushed: String,
+        opt scope: String,
+        opt memory_high: u64,
+        opt memory_max: u64,
+        opt oom_kills: u64,
+        opt memory_peak: u64,
         #[serde(flatten, default)]
         host_flags: HostFaultFlags,
         opt sensitive: Vec<String>,

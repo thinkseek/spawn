@@ -37,6 +37,7 @@ impl Bridge {
             transcripts: None,
             archive_mask: None,
             start_hook: None,
+            execution_admission: None,
             ended_archives: std::sync::Mutex::default(),
             archive_events: std::sync::Mutex::default(),
             archive_keys: std::sync::atomic::AtomicU64::new(0),
@@ -84,6 +85,16 @@ impl Bridge {
         hook: Arc<dyn crate::port::StartWorkspaceHook>,
     ) -> Self {
         self.start_hook = Some(hook);
+        self
+    }
+
+    /// Check host resource-envelope room before mounting and starting an execution.
+    #[must_use]
+    pub fn with_execution_admission(
+        mut self,
+        admission: Arc<dyn crate::port::ExecutionAdmission>,
+    ) -> Self {
+        self.execution_admission = Some(admission);
         self
     }
 
