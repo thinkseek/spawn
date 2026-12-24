@@ -2714,13 +2714,15 @@ fn handle_api_request(
 
 fn handle_captured(guarded: GuardedRequest, shared: &Arc<Shared>) -> Result<(), String> {
     let raw_route = guarded.request().url().to_owned();
+    let method = guarded.request().method().as_str().to_owned();
+    let started = std::time::Instant::now();
     let _scope = server_error::enter_request_scope(&raw_route);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle_guarded(guarded, shared)
     })) {
         Ok(result) => result,
         Err(payload) => {
-            let route = server_error::current_route().unwrap_or(raw_route);
+            let route = server_error::current_route().unwrap_or(raw_route.clone());
             let redacted =
                 server_error::capture_panic(ServerErrorService::SpawnServe, &route, &*payload);
             eprintln!(
@@ -2729,7 +2731,17 @@ fn handle_captured(guarded: GuardedRequest, shared: &Arc<Shared>) -> Result<(), 
             );
             Ok(())
         }
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    let clean_path = server_error::sanitize_route(&raw_route);
+    if elapsed_ms >= 500
+        && clean_path.starts_with("/api/")
+        && !clean_path.starts_with("/api/events")
+        && !clean_path.contains("/attach")
+    {
+        eprintln!("serve: slow {method} {clean_path} ({elapsed_ms}ms)");
     }
+    outcome
 }
 
 fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String> {
