@@ -169,7 +169,10 @@ impl PostgresStore {
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  on conflict (mission_id, target_kind, target) do update set \
                  (commit, status, source, detail, observed_at_ms, expires_at_ms) = \
-                 (excluded.commit, excluded.status, excluded.source, excluded.detail, excluded.observed_at_ms, excluded.expires_at_ms)",
+                 (excluded.commit, excluded.status, excluded.source, excluded.detail, excluded.observed_at_ms, excluded.expires_at_ms) \
+                 where excluded.observed_at_ms > mission_feature_runtime_probes.observed_at_ms \
+                    or (excluded.observed_at_ms = mission_feature_runtime_probes.observed_at_ms \
+                        and excluded.status = 'red' and mission_feature_runtime_probes.status = 'healthy')",
                 &probe.mission_id, &probe.target_kind, &probe.target, &probe.commit, &probe.status,
                 &probe.source, &probe.detail, &probe.observed_at_ms, &probe.expires_at_ms
             )

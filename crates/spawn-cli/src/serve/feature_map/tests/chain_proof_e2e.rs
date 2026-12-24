@@ -353,6 +353,7 @@ fn single_truth_drift_deploy_evidence_and_rollback_contract() {
             objective: None,
             touched_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
             commit: Some("bbbb2222".to_string()),
+            landed_commit: None,
             reason: "verify_chain refused task #10: invalid_attestation_signature".to_string(),
         }],
         unverified_landed_tasks: vec![UnverifiedLandedTask {
@@ -360,6 +361,7 @@ fn single_truth_drift_deploy_evidence_and_rollback_contract() {
             objective: None,
             touched_files_set: BTreeSet::from(["crates/d/lib.rs".to_string()]),
             commit: Some("aaaa1111".to_string()),
+            landed_commit: None,
         }],
         ..Default::default()
     };
@@ -1529,4 +1531,143 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
         .collect();
     assert_eq!(kinds, ["live", "live", "unproven", "live"], "{rows2:?}");
     assert_eq!(summary2.unverified_live_drift, 0);
+}
+
+#[test]
+fn live_closure_source_move_trust_error_and_squash_drift_contract() {
+    let fix = setup_warm_split_fixture("closure_squash", 37);
+    let mission = fix.mission();
+    let (mut c1, mut c2) = (mission_task(&mission, fix.c1), mission_task(&mission, fix.c2));
+    c1["landed_seq"] = json!(10);
+    c2["landed_seq"] = json!(20);
+    let (a, c) = (
+        c1["candidate"].as_str().unwrap().to_string(),
+        c2["base"].as_str().unwrap().to_string(),
+    );
+    let c2_head = c2["candidate"].as_str().unwrap().to_string();
+    let edge = SourceMovedEdge { session_seq: 11, from: a.clone(), to: c };
+
+    // 1. Across an unsigned source.moved, pre-move commit `a` is cleared from verified_chain_commits
+    //    and cannot become Live on post-move anchor `c2_head`; live_closure also holds back a domain
+    //    and a dependent capability whose dep `leaf-a` is only Verified (not Live).
+    let bridged = shared_source_ctx(&fix, &[c1.clone(), c2.clone()], &[&c1, &c2], &[edge]);
+    assert!(bridged.verified_chain_commits.contains(&c2_head));
+    assert!(!bridged.verified_chain_commits.contains(&a));
+    let mut dep_spec = fix.specs[1].clone();
+    dep_spec.relations.push(Relation {
+        kind: "depends_on".into(),
+        target: "leaf-a".into(),
+        label: None,
+    });
+    let dom = test_spec("domain-all", "domain", None, None, &[], false);
+    let mut child_a = fix.specs[0].clone();
+    child_a.parent = Some("domain-all".into());
+    dep_spec.parent = Some("domain-all".into());
+    let specs = vec![dom, child_a, dep_spec];
+    let anchor = json!({"event": 91, "ok": true, "head": c2_head, "at_ms": crate::serve::now_ms()});
+    let mut rows = rows_for(&["domain-all", "leaf-a", "leaf-b"]);
+    let summary = attach_single_truth(&specs, Some(&anchor), &bridged, &mut rows);
+    assert_eq!((summary.live, summary.verified), (0, 3), "{rows:?}");
+
+    // 2. Missing trust config with zero tasks reports verification_unavailable (not missing_signature).
+    let no_trust = VerifyEnv {
+        cas_dir: None,
+        trust: None,
+        trust_digest: None,
+        config_error: None,
+        clock: VerifyClock::from_env(crate::serve::now_ms()),
+        prefetched_probes: None,
+        prefetched_source_reds: None,
+    };
+    let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
+    let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);
+    let mut nt_rows = rows_for(&["leaf-a"]);
+    attach_single_truth(&fix.specs[..1], None, &ctx_nt, &mut nt_rows);
+    assert_eq!(nt_rows[0]["single_truth"]["cause"], "verification_unavailable");
+
+    // 3. Squash landing (`landed_commit != candidate`): unverified squash landing on deploy anchor
+    //    surfaces UnverifiedLiveDrift naming both commits; verified candidate stays Verified (never Live).
+    let (cand, squash) = ("d".repeat(40), "e".repeat(40));
+    let sq_anchor = json!({"event": 92, "ok": true, "head": squash, "at_ms": crate::serve::now_ms()});
+    let unv_task = json!({"id": 9_201, "state": "landed", "landed_seq": 30,
+                          "candidate": cand, "landed_commit": squash,
+                          "chain": {"touched": ["src/a.rs"]}});
+    let sq_m = json!({"id": fix.mission_id, "baseline": "f".repeat(40), "tasks": [unv_task]});
+    let ctx_sq = verify_mission_tasks_crypto(
+        &fix.store,
+        &sq_m,
+        None,
+        Some(&sq_anchor),
+        &fix.verify_env(Some(&fix.cas_dir)),
+    );
+    let mut sq_rows = rows_for(&["leaf-a"]);
+    let sq_sum = attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &ctx_sq, &mut sq_rows);
+    assert_eq!(sq_sum.unverified_live_drift, 1, "{sq_rows:?}");
+    let reason = sq_rows[0]["single_truth"]["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("squash") && reason.contains(&cand[..12]), "{reason}");
+
+    let mut ver_rows = rows_for(&["leaf-a"]);
+    attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &bridged, &mut ver_rows);
+    assert_eq!(ver_rows[0]["single_truth"]["kind"], "verified");
+}
+
+#[test]
+fn read_map_surfaces_task_evidence_gate_gap_and_squash_commit_from_pg() {
+    let schema = TestSchema::new("fm_read_map_evidence");
+    let store = schema.store();
+    let dir = crate::test_scratch::TestScratch::new("fm", "evidence-pg");
+    let reg = dir.join("registry.json");
+    std::fs::write(
+        &reg,
+        json!({
+            "schema_version": 1, "initiative_id": "demo",
+            "boundary": {"project_name": "demo", "description": "d", "included_categories": [], "exclusions": []},
+            "features": [{
+                "id": "cap-demo", "title": "Demo", "kind": "capability", "parent": null,
+                "summary": "demo", "files": ["src/demo.rs"], "relations": [],
+                "provenance": {"objectives": ["001"], "tasks": [], "agents": [], "commits": [],
+                               "tests": [], "deploys": [], "artifacts": [], "discussions": []}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let m = store.mission_add("Demo", &json!(["/tmp/demo.git"]), "human").unwrap();
+    let cfg = json!({"backlog": "/tmp/missing-backlog", "resident": "demo", "features": reg.display().to_string()});
+    store.mission_configure(m, Some("/g"), "gate", None, Some(&cfg), &[]).unwrap();
+    let (cand, squash) = ("1".repeat(40), "2".repeat(40));
+    let t_sq = store.task_assign(m, "ephemeral", "w1", "squash", "default").unwrap();
+    store.task_delivered(t_sq, 1).unwrap();
+    assert!(store.task_reported(t_sq, "done").unwrap());
+    store.integrator_record(&json!({"type": "task.gated", "id": t_sq, "revision": 0, "verdict": "accepted", "base": "0".repeat(40), "candidate": cand})).unwrap();
+    store.integrator_record(&json!({"type": "task.landed", "id": t_sq, "from": "0".repeat(40), "to": squash})).unwrap();
+    let t_gap = store.task_assign(m, "ephemeral", "w2", "gap", "default").unwrap();
+    store.task_delivered(t_gap, 2).unwrap();
+    assert!(store.task_reported(t_gap, "done").unwrap());
+    let missing = "missing Test(cargo test -p spawn-cli)";
+    store.integrator_record(&json!({"type": "task.gated", "id": t_gap, "revision": 0, "verdict": "host_fault", "base": squash, "evidence": "gate_evidence_gap", "missing_evidence": missing, "reason": missing, "backoff_ms": 1_000, "escalate": false})).unwrap();
+    std::fs::write(
+        &reg,
+        json!({
+            "schema_version": 1, "initiative_id": "demo",
+            "boundary": {"project_name": "demo", "description": "d", "included_categories": [], "exclusions": []},
+            "features": [{
+                "id": "cap-demo", "title": "Demo", "kind": "capability", "parent": null,
+                "summary": "demo", "files": ["src/demo.rs"], "relations": [],
+                "provenance": {"objectives": [], "tasks": [t_sq.to_string(), t_gap.to_string()], "agents": [], "commits": [],
+                               "tests": [], "deploys": [], "artifacts": [], "discussions": []}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let map = super::read_map(&store, Some(m), 10).unwrap();
+    let feat = &map["missions"][0]["features"][0];
+    let tasks = feat["evidence"]["tasks"].as_array().unwrap();
+    assert_eq!(feat["evidence"]["tasks_total"], 2);
+    let sq = tasks.iter().find(|t| t["id"] == t_sq).unwrap();
+    assert_eq!((&sq["candidate"], &sq["landed_commit"]), (&json!(cand), &json!(squash)));
+    let gap = tasks.iter().find(|t| t["id"] == t_gap).unwrap();
+    assert_eq!(gap["gate_gap"]["missing"], missing);
 }

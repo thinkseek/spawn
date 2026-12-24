@@ -94,8 +94,8 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
         return Err(format!("--ttl-secs must be within 1..={MAX_TTL_SECS}"));
     }
     let observed_at_ms = opt_i64("--observed-at-ms", clock_ms)?;
-    if observed_at_ms <= 0 {
-        return Err("--observed-at-ms must be positive".into());
+    if observed_at_ms <= 0 || observed_at_ms > clock_ms {
+        return Err("--observed-at-ms must be positive and not in the future".into());
     }
     let expires_at_ms = observed_at_ms
         .checked_add(ttl_secs.saturating_mul(1_000))
@@ -115,7 +115,7 @@ fn parse_args(args: &[String], clock_ms: i64) -> Result<ParsedObserve, String> {
 
 pub(crate) fn cmd_observe(args: &[String]) -> Result<i32, String> {
     let p = parse_args(args, crate::serve::now_ms())?;
-    crate::config::open_store()?
+    let written = crate::config::open_store()?
         .feature_runtime_probe_upsert(&FeatureRuntimeProbe {
             mission_id: p.mission_id,
             target_kind: p.target_kind,
@@ -128,6 +128,9 @@ pub(crate) fn cmd_observe(args: &[String]) -> Result<i32, String> {
             expires_at_ms: p.expires_at_ms,
         })
         .map_err(|e| e.to_string())?;
+    if written == 0 {
+        return Err("probe superseded by an observation at the same or a later time".into());
+    }
     println!(
         "{}",
         json!({
@@ -197,56 +200,11 @@ mod tests {
         );
 
         for case in [
-            vec![
-                "--mission",
-                "4",
-                "--commit",
-                &sha,
-                "--route",
-                "/api/features",
-                "--file",
-                "a.rs",
-                "--status",
-                "healthy",
-                "--source",
-                "p",
-            ],
-            vec![
-                "--mission",
-                "4",
-                "--commit",
-                "short",
-                "--route",
-                "/api/features",
-                "--status",
-                "healthy",
-                "--source",
-                "p",
-            ],
-            vec![
-                "--mission",
-                "4",
-                "--commit",
-                &sha,
-                "--route",
-                "api/features",
-                "--status",
-                "healthy",
-                "--source",
-                "p",
-            ],
-            vec![
-                "--mission",
-                "4",
-                "--commit",
-                &sha,
-                "--scenario",
-                "check-web",
-                "--status",
-                "unknown",
-                "--source",
-                "p",
-            ],
+            vec!["--mission", "4", "--commit", &sha, "--route", "/api/features", "--file", "a.rs", "--status", "healthy", "--source", "p"],
+            vec!["--mission", "4", "--commit", "short", "--route", "/api/features", "--status", "healthy", "--source", "p"],
+            vec!["--mission", "4", "--commit", &sha, "--route", "api/features", "--status", "healthy", "--source", "p"],
+            vec!["--mission", "4", "--commit", &sha, "--scenario", "check-web", "--status", "unknown", "--source", "p"],
+            vec!["--mission", "4", "--commit", &sha, "--route", "/api/features", "--status", "healthy", "--source", "p", "--observed-at-ms", "2000"],
         ] {
             assert!(parse_args(&args(&case), 1_000).is_err(), "{case:?}");
         }

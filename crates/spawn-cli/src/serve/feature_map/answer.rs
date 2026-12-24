@@ -137,23 +137,16 @@ pub(crate) fn read_map(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let prefetched_probes = (!all_mission_ids.is_empty())
-        .then(|| store.feature_runtime_probes_get(&all_mission_ids).ok())
-        .flatten();
-    let prefetched_source_reds = (!sources.is_empty())
-        .then(|| store.feature_source_reds(&sources).ok())
-        .flatten();
+    let prefetched_probes = store.feature_runtime_probes_get(&all_mission_ids).map_err(err)?;
+    let prefetched_source_reds = store.feature_source_reds(&sources).map_err(err)?;
     let verify_env = VerifyEnv {
         cas_dir: cas_dir.as_deref(),
         trust: trust.as_ref(),
         trust_digest: trust_digest.as_deref(),
         config_error: trust_err.as_deref(),
         clock: VerifyClock::from_env(now),
-        prefetched_probes: prefetched_probes
-            .as_ref()
-            .and_then(Value::as_array)
-            .map(Vec::as_slice),
-        prefetched_source_reds: prefetched_source_reds.as_ref(),
+        prefetched_probes: prefetched_probes.as_array().map(Vec::as_slice),
+        prefetched_source_reds: Some(&prefetched_source_reds),
     };
     let single_truth: BTreeMap<i64, SingleTruthContext> = missions
         .iter()
@@ -510,8 +503,69 @@ fn objective_rows(spec: &Spec, index: &MissionIndex<'_>) -> Vec<Value> {
         .collect()
 }
 
+// Associations explain the task trail only. Proofs come exclusively from chain_proof.
+fn task_evidence(spec: &Spec, mission: &Value) -> Vec<Value> {
+    let files: BTreeSet<_> = spec.files.iter().map(String::as_str).collect();
+    mission_items(mission, "tasks")
+        .iter()
+        .filter_map(|task| {
+            let id = task["id"].as_i64()?;
+            let linked = spec.sources.iter().any(|s| s.native == Some(Native::Task(id)))
+                || task["contract_goal"]
+                    .as_str()
+                    .and_then(crate::scorecard::extract_feature_from_goal)
+                    .as_deref()
+                    == Some(&spec.id)
+                || task["objective"]
+                    .as_u64()
+                    .is_some_and(|o| spec.objectives.iter().any(|&n| u64::from(n) == o))
+                || mission_items(&task["chain"], "touched")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|p| {
+                        files.contains(p.trim_start_matches("./"))
+                            && !spawn_core::feature_deps::is_test_only_path(p)
+                    });
+            let gates = mission_items(task, "gates");
+            let last_gate = gates.last().cloned().unwrap_or(Value::Null);
+            let state = task["state"].as_str().unwrap_or_default();
+            let sent_back = matches!(
+                last_gate["verdict"].as_str(),
+                Some("rejected" | "conflict" | "incompatible")
+            );
+            let accepted = matches!(state, "accepted" | "landing" | "landed")
+                || last_gate["verdict"].as_str() == Some("accepted");
+            linked.then(|| {
+                json!({
+                    "id": id,
+                    "state": task["state"],
+                    "kind": task["kind"],
+                    "agent_id": task["agent_id"],
+                    "session_id": task["session_id"],
+                    "objective": task["objective"],
+                    "revisions": task["revisions"].as_u64().unwrap_or(0),
+                    "candidate": task["candidate"],
+                    "base": task["base"],
+                    "landed_commit": task["landed_commit"],
+                    "updated_at_ms": task["updated_at_ms"],
+                    "gate_gap": task["gate_gap"],
+                    "gates": gates,
+                    "review": {
+                        "note": task["review_note"],
+                        "accepted": accepted,
+                        "sent_back": sent_back,
+                        "last_gate": last_gate,
+                    },
+                })
+            })
+        })
+        .collect()
+}
+
 fn spec_row(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Value {
+    let tasks = task_evidence(spec, mission);
     json!({
+        "evidence": {"tasks_total": tasks.len(), "tasks": tasks},
         "id": spec.id, "title": spec.title, "summary": spec.summary, "parent": spec.parent,
         "kind": spec.kind, "tags": spec.tags, "files": spec.files,
         "relations": spec.relations.iter().map(|rel| json!({

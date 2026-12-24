@@ -366,3 +366,77 @@ fn objective_outcomes_for_batches_multiple_missions_with_exact_parity() {
     assert_eq!(batched[m1.to_string()].as_array().unwrap().len(), 2);
     assert_eq!(batched[m2.to_string()].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn feature_missions_project_gate_gap_squash_landed_commit_and_monotonic_probes() {
+    let (store, _schema) = store("features_gap_squash_probes");
+    let src = "/m/proof-chain.git";
+    let m = store.mission_add("Proof", &json!([src]), "human").unwrap();
+    store
+        .mission_configure(m, Some("/s"), "gate", None, None, &[])
+        .unwrap();
+
+    // 1. Reported task with `gate_evidence_gap` exposes `{event, missing, at_ms}`.
+    let t_gap = store
+        .task_assign(m, "ephemeral", "w1", "gap task", "default")
+        .unwrap();
+    store.task_delivered(t_gap, 1).unwrap();
+    assert!(store.task_reported(t_gap, "done").unwrap());
+    let missing = "gate verdict lacks verified test evidence for Test(cargo test)";
+    store
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t_gap, "revision": 0, "verdict": "host_fault",
+            "base": "1".repeat(40), "evidence": "gate_evidence_gap",
+            "missing_evidence": missing, "reason": missing, "backoff_ms": 1_000, "escalate": false
+        }))
+        .unwrap();
+
+    // 2. Landed task whose `task.landed.to` differs from `task.candidate` (Squash).
+    let (cand, squash) = ("a".repeat(40), "b".repeat(40));
+    let t_sq = store
+        .task_assign(m, "ephemeral", "w2", "squash task", "default")
+        .unwrap();
+    store.task_delivered(t_sq, 2).unwrap();
+    assert!(store.task_reported(t_sq, "done").unwrap());
+    store
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t_sq, "revision": 0, "verdict": "accepted",
+            "base": "1".repeat(40), "candidate": cand
+        }))
+        .unwrap();
+    store
+        .integrator_record(&json!({
+            "type": "task.landed", "id": t_sq, "from": "1".repeat(40), "to": squash
+        }))
+        .unwrap();
+
+    let rows = store.feature_missions_for(Some(m)).unwrap();
+    let tasks = rows[0]["tasks"].as_array().unwrap();
+    let gap_row = tasks.iter().find(|t| t["id"] == t_gap).unwrap();
+    assert_eq!(gap_row["gate_gap"]["missing"], missing);
+    assert!(gap_row["gate_gap"]["event"].is_i64());
+    assert!(gap_row["gate_gap"]["at_ms"].is_i64());
+    let sq_row = tasks.iter().find(|t| t["id"] == t_sq).unwrap();
+    assert_eq!(sq_row["candidate"], cand);
+    assert_eq!(sq_row["landed_commit"], squash);
+
+    // 3. Monotonic runtime probe upsert: older rejected, same-ts red beats healthy, healthy cannot overwrite red.
+    let probe = |status: &'static str, ts: i64| FeatureRuntimeProbe {
+        mission_id: m,
+        target_kind: "route",
+        target: "/api/features/truth",
+        commit: &squash,
+        status,
+        source: "probe",
+        detail: None,
+        observed_at_ms: ts,
+        expires_at_ms: ts + 60_000,
+    };
+    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_000)).unwrap(), 1);
+    assert_eq!(store.feature_runtime_probe_upsert(&probe("red", 1_999)).unwrap(), 0);
+    assert_eq!(store.feature_runtime_probe_upsert(&probe("red", 2_000)).unwrap(), 1);
+    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_000)).unwrap(), 0);
+    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_001)).unwrap(), 1);
+    let got = store.feature_runtime_probes_get(&[m]).unwrap();
+    assert_eq!((&got[0]["status"], &got[0]["observed_at_ms"]), (&json!("healthy"), &json!(2_001)));
+}

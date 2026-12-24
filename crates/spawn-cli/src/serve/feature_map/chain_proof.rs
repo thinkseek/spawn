@@ -93,6 +93,7 @@ pub(super) struct RejectedTaskProof {
     pub(super) objective: Option<u32>,
     pub(super) touched_files_set: BTreeSet<String>,
     pub(super) commit: Option<String>,
+    pub(super) landed_commit: Option<String>,
     pub(super) reason: String,
 }
 
@@ -102,6 +103,7 @@ pub(super) struct UnverifiedLandedTask {
     pub(super) objective: Option<u32>,
     pub(super) touched_files_set: BTreeSet<String>,
     pub(super) commit: Option<String>,
+    pub(super) landed_commit: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +462,10 @@ fn is_contracted_task(task: &Value) -> bool {
     task.get("chain").and_then(Value::as_object).is_some()
 }
 
+fn task_landed_commit(task: &Value) -> Option<String> {
+    trimmed(&task["landed_commit"]).map(str::to_string)
+}
+
 fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask> {
     tasks
         .iter()
@@ -470,6 +476,7 @@ fn collect_unverified_landed_tasks(tasks: &[Value]) -> Vec<UnverifiedLandedTask>
                 objective: task_objective(task),
                 touched_files_set: task_raw_touched_prod(task),
                 commit: task_commit(task),
+                landed_commit: task_landed_commit(task),
             })
         })
         .collect()
@@ -666,6 +673,7 @@ fn push_rejected_task(out: &mut SingleTruthContext, task: &Value, task_id: i64, 
         objective: task_objective(task),
         touched_files_set: task_raw_touched_prod(task),
         commit: task_commit(task),
+        landed_commit: task_landed_commit(task),
         reason,
     });
 }
@@ -707,8 +715,10 @@ fn verify_landed_sequence(
         }) {
             Ok(outcome) => {
                 out.verified_chain_head = outcome.verified_head;
-                out.verified_chain_anchor =
-                    out.verified_chain_anchor.take().or(outcome.verified_anchor);
+                // A recorded source move permits verifying the next segment, but
+                // cannot carry a proof across the unsigned change.
+                out.verified_chain_anchor = outcome.verified_anchor;
+                out.verified_chain_commits.clear();
                 for link in outcome.verified_links {
                     verified_ids.insert(link.task_id);
                     out.verified_chain_commits.insert(link.commit.clone());
@@ -967,9 +977,7 @@ pub(super) fn verify_mission_tasks_crypto(
     ctx.baseline = loaded.valid;
     ctx.baseline_stale = loaded.stale;
     ctx.baseline_rejected = loaded.rejected;
-    let Some(tasks) = mission["tasks"].as_array() else {
-        return ctx;
-    };
+    let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
     let attested = match trust {
         Some(_) => store
             .feature_attestation_commits(&missions)
@@ -1031,12 +1039,12 @@ fn begin_verification<'a>(
     let empty = partition.contiguous_landed.is_empty()
         && partition.post_gap_contracted.is_empty()
         && partition.other_contracted.is_empty();
-    let reason = if empty {
-        None
-    } else if let Some(err) = config_error {
+    let reason = if let Some(err) = config_error {
         Some(err.to_string())
     } else if trust.is_none() {
         Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string())
+    } else if empty {
+        None
     } else {
         return trust;
     };
@@ -1392,9 +1400,9 @@ fn derive_node_base_truth(
         .and_then(Result::err)
         .filter(|_| !own);
     let task_rejection = match_rejected_task_reason(spec, ctx);
-    let rejected = task_rejection
-        .clone()
-        .or_else(|| ctx.verification_error.clone());
+    let rejected = ctx.verification_error.clone()
+        .or_else(|| task_rejection.clone())
+        .or_else(|| ctx.baseline_rejected.clone());
     let cause = if baseline_failure.is_some() {
         EvidenceGap::VerificationFailed
     } else if own {
@@ -1405,7 +1413,7 @@ fn derive_node_base_truth(
         EvidenceGap::ChainBroken
     } else if ctx.baseline_rejected.is_some() {
         EvidenceGap::UntrustedSignature
-    } else if ctx.baseline_stale.is_some() || ctx.baseline.is_some() {
+    } else if ctx.baseline_stale.is_some() {
         EvidenceGap::StaleSignature
     } else {
         EvidenceGap::MissingSignature
@@ -1448,15 +1456,25 @@ fn unverified_live_drift_reason(
         .as_ref()
         .is_some_and(|b| b.statement.commit.as_str() == anchor_head);
     let baseline_matches = !anchor_attested && ctx.mission_baseline.as_deref() == Some(anchor_head);
-    let on_anchor = |obj, files: &BTreeSet<String>, commit: Option<&str>| {
-        spec_matches_task(spec, &prod_files, obj, files)
-            && (commit == Some(anchor_head) || baseline_matches)
-    };
+    let on_anchor =
+        |obj, files: &BTreeSet<String>, commit: Option<&str>, landed_commit: Option<&str>| {
+            spec_matches_task(spec, &prod_files, obj, files)
+                && (commit == Some(anchor_head)
+                    || landed_commit == Some(anchor_head)
+                    || baseline_matches)
+        };
     let short = short_commit(anchor_head);
     if let Some(rej) = ctx
         .rejected_tasks
         .iter()
-        .filter(|e| on_anchor(e.objective, &e.touched_files_set, e.commit.as_deref()))
+        .filter(|e| {
+            on_anchor(
+                e.objective,
+                &e.touched_files_set,
+                e.commit.as_deref(),
+                e.landed_commit.as_deref(),
+            )
+        })
         .max_by_key(|e| e.task_id)
     {
         return Some(format!(
@@ -1466,14 +1484,56 @@ fn unverified_live_drift_reason(
     }
     ctx.unverified_landed_tasks
         .iter()
-        .filter(|e| on_anchor(e.objective, &e.touched_files_set, e.commit.as_deref()))
-        .max_by_key(|e| e.task_id)
-        .map(|landed| {
-            format!(
-                "landed task #{} on deploy anchor {short} lacks cryptographic chain proof",
-                landed.task_id
+        .filter(|e| {
+            on_anchor(
+                e.objective,
+                &e.touched_files_set,
+                e.commit.as_deref(),
+                e.landed_commit.as_deref(),
             )
         })
+        .max_by_key(|e| e.task_id)
+        .map(|landed| {
+            if landed.landed_commit.as_deref() == Some(anchor_head)
+                && let Some(cand) = landed.commit.as_deref().filter(|c| *c != anchor_head)
+            {
+                format!(
+                    "landed task #{} (squash {short} != candidate {}) on deploy anchor {short} lacks cryptographic chain proof",
+                    landed.task_id,
+                    short_commit(cand)
+                )
+            } else {
+                format!(
+                    "landed task #{} on deploy anchor {short} lacks cryptographic chain proof",
+                    landed.task_id
+                )
+            }
+        })
+}
+
+// Live requires the entire proven subtree and production dependency closure
+// on the deploy anchor. A domain's representative SHA alone cannot show this.
+fn live_closure<'a>(
+    graph: &SingleTruthGraph,
+    proven: &'a BTreeMap<String, (String, String)>,
+    ctx: &SingleTruthContext,
+    anchor: Option<&LiveAnchor>,
+) -> BTreeSet<&'a str> {
+    let Some(anchor) = anchor else { return BTreeSet::new() };
+    let mut live: BTreeSet<_> = proven.iter().filter_map(|(id, (commit, _))| {
+        (anchor.head == *commit
+            || (ctx.verified_chain_head.as_deref() == Some(&anchor.head)
+                && ctx.verified_chain_commits.contains(commit))).then_some(id.as_str())
+    }).collect();
+    loop {
+        let before = live.len();
+        for (id, refs) in graph.children_by_parent.iter().chain(&graph.prod_deps_by_id) {
+            if refs.iter().any(|r| !live.contains(r.as_str())) {
+                live.remove(id.as_str());
+            }
+        }
+        if live.len() == before { return live; }
+    }
 }
 
 fn reconcile_with_live_anchor(
@@ -1481,13 +1541,11 @@ fn reconcile_with_live_anchor(
     base_truth: FeatureTruth,
     ctx: &SingleTruthContext,
     anchor_info: Option<&LiveAnchor>,
+    live: &BTreeSet<&str>,
 ) -> FeatureTruth {
     match base_truth {
         FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some(anchor)
-                if anchor.head == commit
-                    || (ctx.verified_chain_head.as_deref() == Some(anchor.head.as_str())
-                        && ctx.verified_chain_commits.contains(&commit)) =>
+            Some(anchor) if live.contains(spec.id.as_str()) =>
             {
                 FeatureTruth::Live {
                     commit,
@@ -1559,6 +1617,7 @@ pub(super) fn attach_single_truth(
         })
         .collect();
     let proven = solve_least_fixed_point(specs, &graph, &own_verified);
+    let live = live_closure(&graph, &proven, ctx, anchor_info.as_ref());
     let mut summary = SingleTruthSummary {
         runtime: summarize_runtime(specs, &runtime_verdicts),
         ..SingleTruthSummary::default()
@@ -1568,7 +1627,7 @@ pub(super) fn attach_single_truth(
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let final_truth = reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref());
+        let final_truth = reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref(), &live);
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,
