@@ -450,3 +450,166 @@ impl Monitor {
         }
     }
 }
+
+const WATCHDOG_STALE_MS: i64 = 900_000;
+const GRAFT_MONITOR_ALERT_KINDS: &[&str] = &["graft_watchdog_stale", "graft_host_alert"];
+
+fn env_nonempty(k: &str) -> Option<String> {
+    crate::config::env_value(k).filter(|v| !v.trim().is_empty())
+}
+
+pub(crate) fn graft_monitor_dir() -> std::path::PathBuf {
+    if let Some(d) = env_nonempty("SPAWN_GRAFT_MONITOR_DIR") {
+        return std::path::PathBuf::from(d);
+    }
+    let base = env_nonempty("SPAWN_STATE_DIR")
+        .or_else(|| env_nonempty("XDG_STATE_HOME").map(|p| format!("{p}/spawn")))
+        .or_else(|| env_nonempty("HOME").map(|h| format!("{h}/.local/state/spawn")))
+        .unwrap_or_else(|| "/tmp/spawn-state".into());
+    std::path::PathBuf::from(base).join("graft-monitor")
+}
+
+pub(crate) fn expected_graft_monitor_hosts() -> Vec<String> {
+    env_nonempty("SPAWN_GRAFT_MONITOR_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Evaluate disk-persisted `graft-monitor/*.jsonl` samples into desired open
+/// PG alert keys `(key, kind, subject, text)`.
+pub(crate) fn desired_graft_monitor_alerts(
+    dir: &std::path::Path,
+    at_ms: i64,
+    expected_hosts: &[String],
+) -> Vec<(String, &'static str, String, String)> {
+    let mut out = Vec::new();
+    let mut seen_hosts = std::collections::BTreeSet::new();
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|s| s == "jsonl"))
+        .collect();
+    paths.sort();
+    paths.truncate(16);
+    for path in paths {
+        let Some(latest) = std::fs::read_to_string(&path).ok().and_then(|raw| {
+            raw.lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l).ok())
+        }) else {
+            continue;
+        };
+        let host = latest["host"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        seen_hosts.insert(host.clone());
+        let sample_at = latest["at_ms"].as_i64().unwrap_or(0);
+        let age_ms = at_ms.saturating_sub(sample_at);
+        if age_ms > WATCHDOG_STALE_MS {
+            let ts = latest["ts"].as_str().unwrap_or("");
+            out.push((
+                format!("graft_watchdog_stale:{host}"),
+                "graft_watchdog_stale",
+                host.clone(),
+                format!(
+                    "graft watchdog on {host} stale for {}m (last sample {ts})",
+                    age_ms / 60_000,
+                ),
+            ));
+        }
+        let alerts: Vec<&str> = latest["alerts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let active = latest["active"].as_bool().unwrap_or(false);
+        let health_ok = latest["health_ok"].as_bool().unwrap_or(false);
+        if !alerts.is_empty() || !health_ok || !active {
+            let codes = if alerts.is_empty() {
+                "graftd_unhealthy".to_string()
+            } else {
+                alerts.join(",")
+            };
+            out.push((
+                format!("graft_host_alert:{host}"),
+                "graft_host_alert",
+                host,
+                format!("graft host alert: {codes}"),
+            ));
+        }
+    }
+    for host in expected_hosts {
+        if !seen_hosts.contains(host) {
+            out.push((
+                format!("graft_watchdog_stale:{host}"),
+                "graft_watchdog_stale",
+                host.clone(),
+                format!("graft watchdog on expected host {host} has never reported"),
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn sync_graft_monitor_alerts_in(
+    store: &spawn_postgres::PostgresStore,
+    dir: &std::path::Path,
+    at_ms: i64,
+    expected_hosts: &[String],
+) {
+    let desired = desired_graft_monitor_alerts(dir, at_ms, expected_hosts);
+    let open = store
+        .open_alert_rows_of(GRAFT_MONITOR_ALERT_KINDS)
+        .unwrap_or_default();
+    let open_map: std::collections::BTreeMap<String, String> = open
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["key"].as_str()?.to_string(),
+                r["kind"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let mut want_keys = std::collections::BTreeSet::new();
+    for (key, kind, subject, text) in desired {
+        want_keys.insert(key.clone());
+        if !open_map.contains_key(&key) {
+            let rec = json!({
+                "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
+                "evidence": {"source": "graft_monitor"},
+                "text": spawn_core::redact::redact(&text), "notice": false,
+            });
+            let _ = store.alert_record(&rec);
+        }
+    }
+    for (key, kind) in open_map {
+        if !want_keys.contains(&key) {
+            let rec = json!({
+                "type": "alert.cleared", "key": key, "kind": kind,
+                "evidence": {"source": "graft_monitor"},
+            });
+            let _ = store.alert_record(&rec);
+        }
+    }
+}
+
+pub(super) fn sync_graft_monitor_alerts(store: &spawn_postgres::PostgresStore, at_ms: i64) {
+    let dir = graft_monitor_dir();
+    let expected = expected_graft_monitor_hosts();
+    if dir.is_dir() || !expected.is_empty() {
+        sync_graft_monitor_alerts_in(store, &dir, at_ms, &expected);
+    }
+}

@@ -504,6 +504,23 @@ verify() {
   printf '%s\n' "$line"
 }
 
+inherit_gate_slots() {
+  local name=$1 base cand
+  [ -z "${BUILD_POS[4]-}$OPT_GATE_X86_64$OPT_GATE_AARCH64" ] || return 0
+  for cand in "$dir/$name" "$dir/$name.prev"; do
+    [ -L "$cand" ] || continue
+    base=$(readlink "$cand") || continue
+    [ -d "$dir/$base/bin" ] || continue
+    if gate_src_strict "$dir/$base/$SLOT_REL_LEGACY" || gate_src_strict "$dir/$base/$SLOT_REL_X86_64" || gate_src_strict "$dir/$base/$SLOT_REL_AARCH64"; then
+      gate_src_strict "$dir/$base/$SLOT_REL_LEGACY" && { BUILD_POS[3]=${BUILD_POS[3]-}; BUILD_POS[4]=$dir/$base/$SLOT_REL_LEGACY; }
+      gate_src_strict "$dir/$base/$SLOT_REL_X86_64" && OPT_GATE_X86_64=$dir/$base/$SLOT_REL_X86_64
+      gate_src_strict "$dir/$base/$SLOT_REL_AARCH64" && OPT_GATE_AARCH64=$dir/$base/$SLOT_REL_AARCH64
+      say "carrying over gate slot(s) from $base"
+      return 0
+    fi
+  done
+}
+
 [ $# -ge 1 ] || usage
 verb=$1; shift
 case $verb in
@@ -512,6 +529,7 @@ case $verb in
   switch) [ $# -eq 2 ] || usage; switch "$@" ;;
   update)
     parse_build_args "$@"; [ "${#BUILD_POS[@]}" -ge 3 ] && [ "${#BUILD_POS[@]}" -le 5 ] || usage
+    inherit_gate_slots "${BUILD_POS[0]}"
     sha=$(deps_sha "${BUILD_POS[1]}" "${BUILD_POS[2]}")
     [ -z "$sha" ] || [ -f "$deps/${BUILD_POS[0]}/$sha/.deps" ] || deps "${BUILD_POS[0]}" "${BUILD_POS[1]}" "${BUILD_POS[2]}" >/dev/null
     built=$(build "${BUILD_POS[@]}") || die "update: build failed for ${BUILD_POS[0]}; active controller unchanged"

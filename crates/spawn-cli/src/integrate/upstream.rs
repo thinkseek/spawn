@@ -208,7 +208,9 @@ impl UpstreamPolicy {
             let cfg = match load_graft_config(cfg_path) {
                 Ok(c) => c,
                 Err(why) => {
-                    eprintln!("integrate: {why}");
+                    eprintln!(
+                        "integrate: WARNING invalid {GRAFT_CONFIG_ENV} ({cfg_path:?}): {why} — falling back to LocalOnly"
+                    );
                     return Self::LocalOnly {};
                 }
             };
@@ -1044,15 +1046,102 @@ pub(super) fn graft_change_id_push_option(task_id: i64) -> String {
     format!("change-id={}", graft_change_id(task_id))
 }
 
+pub(super) fn push_owner_to_graft(
+    dir: &str,
+    source: &str,
+    branch: &str,
+    expected_main: &str,
+    new_oid: &str,
+) -> Result<bool, String> {
+    let UpstreamPolicy::GraftPrimary {
+        graft_url,
+        repo_slug,
+        branch: default_branch,
+    } = UpstreamPolicy::detect(source)
+    else {
+        return Ok(false);
+    };
+    let token = load_graft_token()?;
+    let short_br = branch
+        .strip_prefix("refs/heads/")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_branch);
+    let git_url = format!("{graft_url}/{repo_slug}.git");
+    let lease = format!("--force-with-lease=refs/heads/{short_br}:{expected_main}");
+    let spec = format!("{new_oid}:refs/heads/{short_br}");
+    git_in_with_bearer(
+        dir,
+        &["push", "--quiet", &lease, "--", &git_url, &spec],
+        token.as_deref().map(String::as_str),
+    )?;
+    Ok(true)
+}
+
+fn find_graft_change_number(
+    graft_url: &str,
+    slug: &str,
+    expected_cid: &str,
+    cand: &str,
+    token: Option<&str>,
+) -> Result<i64, String> {
+    for path in [
+        format!("/api/v1/repos/{slug}/pulls?state=queued&limit=50&compact=1"),
+        format!("/api/v1/repos/{slug}/pulls?limit=50&compact=1"),
+    ] {
+        let pulls_raw = loopback_get_json(graft_url, GRAFT_CONFIG_ENV, &path, token)?;
+        let pulls: Vec<Value> =
+            serde_json::from_slice(&pulls_raw).map_err(|e| format!("graft pulls JSON: {e}"))?;
+        if let Some(num) = pulls
+            .iter()
+            .filter(|c| c["change_id"].as_str() == Some(expected_cid))
+            .filter_map(|c| c["number"].as_i64())
+            .max()
+        {
+            return Ok(num);
+        }
+        if let Some(num) = pulls
+            .iter()
+            .filter(|c| c["head_oid"].as_str() == Some(cand))
+            .filter_map(|c| c["number"].as_i64())
+            .max()
+        {
+            return Ok(num);
+        }
+    }
+    Err(format!(
+        "graft change not found for change_id {expected_cid} / head {cand}"
+    ))
+}
+
 pub(super) fn push_attest_and_land_graft(
     mirror: &Path,
     (graft_url, slug, branch): (&str, &str, &str),
-    (task_id, title, cand): (i64, &str, &str),
+    (task_id, title, expected_base, cand): (i64, &str, &str, &str),
     token: Option<&str>,
 ) -> Result<String, String> {
+    let policy_raw = loopback_get_json(
+        graft_url,
+        GRAFT_CONFIG_ENV,
+        &format!("/api/v1/repos/{slug}/policy"),
+        token,
+    )?;
+    let policy_v: Value =
+        serde_json::from_slice(&policy_raw).map_err(|e| format!("graft policy JSON: {e}"))?;
+    let base_oid = policy_v["base_oid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("graft policy missing base_oid")?;
+    if base_oid != expected_base {
+        return Err(format!(
+            "HTTP 409: graft policy base_oid {base_oid} != verified base {expected_base}"
+        ));
+    }
+    let policy_hash = policy_v["policy"]["policy_hash"].as_str().unwrap_or("");
+
     let git_url = format!("{graft_url}/{slug}.git");
     let spec = format!("{cand}:refs/for/{branch}");
     let opt_title = format!("title={title}");
+    let expected_cid = graft_change_id(task_id);
     let opt_cid = graft_change_id_push_option(task_id);
     let mpath = mirror.to_string_lossy();
     git_in_with_bearer(
@@ -1072,34 +1161,7 @@ pub(super) fn push_attest_and_land_graft(
         token,
     )?;
 
-    let policy_raw = loopback_get_json(
-        graft_url,
-        GRAFT_CONFIG_ENV,
-        &format!("/api/v1/repos/{slug}/policy"),
-        token,
-    )?;
-    let policy_v: Value =
-        serde_json::from_slice(&policy_raw).map_err(|e| format!("graft policy JSON: {e}"))?;
-    let base_oid = policy_v["base_oid"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("graft policy missing base_oid")?;
-    let policy_hash = policy_v["policy"]["policy_hash"].as_str().unwrap_or("");
-
-    let pulls_raw = loopback_get_json(
-        graft_url,
-        GRAFT_CONFIG_ENV,
-        &format!("/api/v1/repos/{slug}/pulls"),
-        token,
-    )?;
-    let pulls: Vec<Value> =
-        serde_json::from_slice(&pulls_raw).map_err(|e| format!("graft pulls JSON: {e}"))?;
-    let change_num = pulls
-        .iter()
-        .filter(|c| c["head_oid"].as_str() == Some(cand))
-        .filter_map(|c| c["number"].as_i64())
-        .max()
-        .ok_or_else(|| format!("graft change not found for head {cand}"))?;
+    let change_num = find_graft_change_number(graft_url, slug, &expected_cid, cand, token)?;
 
     let att_body = serde_json::to_vec(&json!({
         "check_id": "spawn-gate",
@@ -1200,21 +1262,21 @@ fn land_graft_primary(
     let landed = push_attest_and_land_graft(
         mirror,
         (graft_url, repo_slug, branch),
-        (task.id, &title, &push_oid),
+        (task.id, &title, base, &push_oid),
         token.as_deref().map(String::as_str),
     );
     drop(hold);
     let sha = match landed {
         Ok(oid) => oid,
-        Err(why) if why.contains("HTTP 409") => {
+        Err(why) if why.contains("HTTP 409") || why.contains("HTTP 412") => {
             println!(
-                "integrate: task {}: graft base moved ({why}); judging again",
+                "integrate: task {}: graft base/policy moved ({why}); judging again",
                 task.id
             );
             return judged_again(store, task, (base, cand), Some(&why));
         }
-        Err(why) if why.contains("[graft] REJECT (") => {
-            let reason = format!("graft quarantine rejected landing: {why}");
+        Err(why) if why.contains("[graft] REJECT (") || why.contains("HTTP 400") => {
+            let reason = format!("graft rejected landing: {why}");
             return reject_landing(store, task, (base, cand), None, &reason);
         }
         Err(why) => return Err(why),

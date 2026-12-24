@@ -323,4 +323,11 @@ assert_eq "#677 fallback to SPAWN_LIVE/bin/spawn succeeds without PATH spawn" "$
 assert_grep "#677 fallback ran smoke check" "baseline smoke passed" "$scratch/677-fallback.err"
 assert_eq "#677 fallback switched current to G3" "$(readlink "$dir/t677")" "t677-$G3"
 
+# 9. 3-arg update (used by upstream refresh_controllers) carries over all gate slots
+r_co=$(commit RCarryOver)
+ctl update r10 "$git_dir" "$r_co" >/dev/null 2>"$scratch/rco.err"
+assert_grep "3-arg update carries over gate slots" "carrying over gate slot" "$scratch/rco.err"
+rco_v=$(ctl verify r10 2>/dev/null)
+check "3-arg update preserved legacy/x86_64/aarch64 slots" bash -c 'echo "$1" | grep -q "gate-sha256=" && echo "$1" | grep -q "gate-linux-x86_64-sha256=" && echo "$1" | grep -q "gate-linux-aarch64-sha256="' _ "$rco_v"
+
 finish_suite "test-controller"

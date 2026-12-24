@@ -67,14 +67,7 @@ fn clean_str(s: &str, cap: usize) -> String {
 }
 
 fn monitor_dir() -> PathBuf {
-    if let Some(d) = env_nonempty("SPAWN_GRAFT_MONITOR_DIR") {
-        return PathBuf::from(d);
-    }
-    let base = env_nonempty("SPAWN_STATE_DIR")
-        .or_else(|| env_nonempty("XDG_STATE_HOME").map(|p| format!("{p}/spawn")))
-        .or_else(|| env_nonempty("HOME").map(|h| format!("{h}/.local/state/spawn")))
-        .unwrap_or_else(|| "/tmp/spawn-state".into());
-    PathBuf::from(base).join("graft-monitor")
+    crate::alerts::graft_monitor_dir()
 }
 
 /// Matches Bearer token against `SPAWN_GRAFT_MONITOR_TOKEN_FILE` (`O_NOFOLLOW`, `0400`/`0600`)
@@ -116,6 +109,7 @@ pub(super) fn map_live_repo(r: &Value) -> Value {
         "repo": r["repo"], "mode": r["mode"], "open_changes": r["open_changes"],
         "peer_state": p["state"]["kind"], "relation": p["relation"]["kind"],
         "failures": p["consecutive_failures"], "last_synced_oid": p["last_synced_oid"],
+        "staged_oid": p["staged_oid"], "staged_at": p["staged_at"],
         "last_error": err,
     })
 }
@@ -163,11 +157,11 @@ pub(super) fn ingest_sample_into(
     s.alerts = clean_v(s.alerts, 16);
     let mut kept = 0_usize;
     s.extra.retain(|_, v| {
-        if matches!(v, Value::Array(_) | Value::Object(_)) || kept >= 24 {
+        if matches!(v, Value::Array(_) | Value::Object(_)) || kept >= 40 {
             return false;
         }
         if let Value::String(t) = v {
-            *t = clean_str(t, 120);
+            *t = clean_str(t, 160);
         }
         kept += 1;
         true
@@ -204,8 +198,18 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
         let sample: WatchdogSample = serde_json::from_slice(&body)
             .map_err(|e| (400, format!("{BAD_REQUEST}invalid sample: {e}")))?;
         let host = sample.host.trim().to_ascii_lowercase();
-        let stored = ingest_sample_into(&monitor_dir(), sample, now_ms())
+        let dir = monitor_dir();
+        let ts_ms = now_ms();
+        let stored = ingest_sample_into(&dir, sample, ts_ms)
             .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
+        if let Ok(Some(store)) = open_optional_store() {
+            crate::alerts::sync_graft_monitor_alerts_in(
+                &store,
+                &dir,
+                ts_ms,
+                &crate::alerts::expected_graft_monitor_hosts(),
+            );
+        }
         Ok(json!({"ok": true, "host": host, "stored": stored}))
     })() {
         Ok(v) => (200, v),
@@ -214,6 +218,8 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
     req.respond(json_response(code, &val))
         .map_err(|e| e.to_string())
 }
+
+const GUARDIAN_RETIRED_MS: i64 = 86_400_000;
 
 fn build_host_card(path: &Path, cutoff: i64, at_ms: i64) -> Option<Value> {
     if fs::metadata(path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
@@ -292,7 +298,8 @@ fn probe_live_primary() -> Value {
             json!({
                 "configured": true, "healthy": h["ok"] == true && bad.is_empty(),
                 "commit": h["commit"], "version": m["version"], "uptime_secs": m["uptime_secs"],
-                "unhealthy_peers": bad, "totals": m["totals"], "repos": repos,
+                "unhealthy_peers": bad, "staged_peers": m["staged_peers"],
+                "runtime": m["runtime"], "totals": m["totals"], "repos": repos,
             })
         }
         (Err(e), _) | (_, Err(e)) => {
@@ -334,7 +341,10 @@ pub(super) fn build_monitor_payload(
         for n in st.nodes_v1().unwrap_or_default() {
             let g = n.guardian.as_ref();
             let on = g.is_some_and(|x| x["enabled"] == true);
-            if on || g.is_some() {
+            let recently_seen = n
+                .last_beat_ms
+                .is_some_and(|b| at_ms.saturating_sub(b) <= GUARDIAN_RETIRED_MS);
+            if (on || g.is_some()) && n.status.as_str() == "active" && recently_seen {
                 guardians.push(map_guardian_entry(
                     &n.name,
                     n.status.as_str(),

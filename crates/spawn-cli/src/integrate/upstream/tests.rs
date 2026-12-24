@@ -740,11 +740,23 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
     let landed_oid = push_attest_and_land_graft(
         &mirror,
         (&graft_url, "thinkseek/graft-primary-e2e", "main"),
-        (77, &title, &push_oid),
+        (77, &title, &c0, &push_oid),
         Some(&raw_tok),
     )
     .expect("push_attest_and_land_graft must succeed with squashed candidate");
     assert_ne!(landed_oid, c0);
+    // Stale expected_base must fail closed with HTTP 409 before posting any attestation.
+    let stale_err = push_attest_and_land_graft(
+        &mirror,
+        (&graft_url, "thinkseek/graft-primary-e2e", "main"),
+        (78, &title, &c0, &push_oid),
+        Some(&raw_tok),
+    )
+    .expect_err("stale expected_base must fail closed with HTTP 409");
+    assert!(
+        stale_err.contains("HTTP 409"),
+        "expected HTTP 409 on stale base_oid, got: {stale_err}"
+    );
     assert_single_merged_graft_change(
         &graft_url,
         "thinkseek/graft-primary-e2e",
