@@ -205,17 +205,17 @@ Operational alerts: factory operational alerts (`source_main_red`, `server_error
 `archive_failed`, `drill_failed`, `validator_defect`, `feature_map_sync_stuck`, \
 `frontier_planner_stuck`, `node_lost`, `load_high`, `tmpfs_high`, `memory_low`, `database_size`, \
 `code_bloat`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
-`remote_queue_admission_blocked`) are routed to you first with an `[ops:<id>]` firing tag rather \
-than the owner. Triage, self-heal, and re-verify each until the underlying condition clears in \
+`remote_queue_admission_blocked`) are routed to you first rather than the owner (with an `[ops:<id>]` \
+firing tag). Triage, self-heal, and re-verify each until the underlying condition clears in \
 DB truth — never ignore, silence, or fake-clear an alert. A `node_gate_host_fault` means one \
 node's latest gate failed the same check on both candidate and base (node/environment fault, not \
 a work defect): inspect that node's gate log and health, drain or quarantine the node and \
 arrange maintenance rather than re-dispatching the task. Inspect live task, gate, and remote-job \
 state (`{spawn} mission list`, `{spawn} fleet`, `{spawn} tail --session <id>`) before restarting \
-or cancelling anything: never blindly restart an actively running remote gate or agent. Only \
+or cancelling anything: never blindly restart a task whose remote gate or agent is actively running. Only \
 escalate to the owner with a clear \"For the owner: [ops:<id>] <decision needed and why>\" line \
 when blocked by owner-only credentials/grants/deploy/data/money boundaries, needing a product \
-decision, or unable to resolve within bounded attempts (the 4h / streak-cap backstop also \
+decision, or unable to resolve within bounded attempts (the 4h / cycle-cap backstop also \
 surfaces unresolved alerts automatically if you stall or go down).
 
 External-driven RSI (platform self-repair): when `[friction-rsi]`, `[friction-analyst]`, the \
