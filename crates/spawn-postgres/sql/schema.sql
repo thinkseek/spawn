@@ -2104,14 +2104,14 @@ $$;
 
 -- The price of one model name under `p_prices` (`{<model>.
 create or replace function spawn_cost_price_lookup(p_prices jsonb, p_model text) returns jsonb language sql immutable as $$
-    with base(m, bare) as (select p_model, regexp_replace(p_model, '^(passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', '')),
+    with base(m, bare) as (select p_model, regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', '')),
          keys(ord, k) as (select v.ord, v.k from base b cross join lateral (values
-                (1, b.m), (2, regexp_replace(b.m, '-(low|medium|high|xhigh|max)$', '')),
-                (3, regexp_replace(b.m, '-[0-9]{6,8}$', '')), (4, regexp_replace(regexp_replace(b.m, '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', '')),
-                (5, regexp_replace(regexp_replace(b.m, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', '')),
-                (6, b.bare), (7, regexp_replace(b.bare, '-(low|medium|high|xhigh|max)$', '')),
-                (8, regexp_replace(b.bare, '-[0-9]{6,8}$', '')), (9, regexp_replace(regexp_replace(b.bare, '-(low|medium|high|xhigh|max)$', ''), '-[0-9]{6,8}$', '')),
-                (10, regexp_replace(regexp_replace(b.bare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max)$', ''))) v(ord, k))
+                (1, b.m), (2, regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (3, regexp_replace(b.m, '-[0-9]{6,8}$', '')), (4, regexp_replace(regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
+                (5, regexp_replace(regexp_replace(b.m, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (6, b.bare), (7, regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (8, regexp_replace(b.bare, '-[0-9]{6,8}$', '')), (9, regexp_replace(regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
+                (10, regexp_replace(regexp_replace(b.bare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''))) v(ord, k))
     select (select p_prices -> k from keys
              where nullif(k, '') is not null and p_prices -> k is not null order by ord limit 1)
       where p_prices is not null and nullif(p_model, '') is not null

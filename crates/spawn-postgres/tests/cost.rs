@@ -671,6 +671,54 @@ fn assert_attestation_and_alias_parity(
             .get(0);
         assert_eq!(got, want, "({req:?},{rep:?},{att:?})");
     }
+    assert_fireworks_alias_and_price_parity(db);
+}
+
+fn assert_fireworks_alias_and_price_parity(db: &mut Client) {
+    for (req, rep, want) in [
+        (
+            "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            "deepseek-v4p1-flash-1214",
+            false,
+        ),
+        (
+            "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            "deepseek-v4p1-flash-1214",
+            false,
+        ),
+        (
+            "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            "claude-opus-5-5",
+            true,
+        ),
+    ] {
+        let got: bool = db
+            .query_one(
+                "select spawn_cost_model_mismatch($1,$2,$3)",
+                &[&Some(req), &Some(rep), &None::<&str>],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(got, want, "({req},{rep})");
+    }
+    let fw_prices = json!({
+        "deepseek-v4p1-flash-1214": {"input": 0.27, "output": 1.1, "cache_write": 0.27, "cache_read": 0.07},
+        "glm-5p3-flash": {"input": 0.2, "output": 0.6, "cache_write": 0.2, "cache_read": 0.02},
+    });
+    for fw_model in [
+        "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        "accounts/fireworks/routers/glm-5p3-flash-ultrafast",
+    ] {
+        let got: Option<Value> = db
+            .query_one(
+                "select spawn_cost_price_lookup($1::jsonb, $2)",
+                &[&fw_prices, &fw_model],
+            )
+            .unwrap()
+            .get(0);
+        assert!(got.is_some(), "SQL lookup should price {fw_model}");
+    }
 }
 
 #[test]
