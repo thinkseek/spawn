@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::OFlags;
 use zeroize::Zeroizing;
 
-use crate::dbpool::DEFAULT_DB_POOL;
+use crate::dbpool::{DEFAULT_DB_ACQUIRE_MS, DEFAULT_DB_POOL};
 use crate::limits::{API_PER_WINDOW, ARTIFACT_PER_WINDOW, Rates};
 use crate::s3_offload::S3OffloadConfig;
 
@@ -51,6 +51,12 @@ pub const ENV_PUBLIC_PREFIX: &str = "SPAWN_NODE_GATEWAY_PUBLIC_PREFIX";
 pub const ENV_WORKERS: &str = "SPAWN_NODE_GATEWAY_WORKERS";
 /// Shared PostgreSQL pool size variable.
 pub const ENV_DB_POOL: &str = "SPAWN_NODE_GATEWAY_DB_POOL";
+/// Per-attempt PostgreSQL pool acquire timeout in milliseconds variable.
+///
+/// When all [`DEFAULT_DB_POOL`] connections are checked out, an acquire waits
+/// this long before returning the `busy` refusal. Bumping it (or the pool
+/// size) gives heartbeats a fair chance during backup-dump slowdowns.
+pub const ENV_DB_ACQUIRE_MS: &str = "SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS";
 /// API requests-per-window variable (SIGHUP reloadable).
 pub const ENV_API_PER_WINDOW: &str = "SPAWN_NODE_GATEWAY_API_PER_WINDOW";
 /// Artifact requests-per-window variable (SIGHUP reloadable).
@@ -109,6 +115,8 @@ pub struct Config {
     pub workers: usize,
     /// Shared PostgreSQL connection pool size.
     pub db_pool: usize,
+    /// Per-attempt pool acquire timeout in milliseconds (positive).
+    pub db_acquire_ms: u64,
     /// Optional libpq passfile path.
     pub passfile: Option<PathBuf>,
     /// Rate-limit allowances (SIGHUP reloadable).
@@ -140,6 +148,7 @@ impl std::fmt::Debug for Config {
             .field("public_prefix", &self.public_prefix)
             .field("workers", &self.workers)
             .field("db_pool", &self.db_pool)
+            .field("db_acquire_ms", &self.db_acquire_ms)
             .field("passfile", &self.passfile)
             .field("rates", &self.rates)
             .field("reload_file", &self.reload_file)
@@ -210,6 +219,7 @@ impl Config {
         }
         let workers = parse_positive_usize(env, ENV_WORKERS, DEFAULT_WORKERS)?;
         let db_pool = parse_positive_usize(env, ENV_DB_POOL, DEFAULT_DB_POOL)?;
+        let db_acquire_ms = parse_positive_u64(env, ENV_DB_ACQUIRE_MS, DEFAULT_DB_ACQUIRE_MS)?;
         let rates = Rates {
             api: per_window(env, ENV_API_PER_WINDOW, API_PER_WINDOW)?,
             artifact: per_window(env, ENV_ARTIFACT_PER_WINDOW, ARTIFACT_PER_WINDOW)?,
@@ -247,6 +257,7 @@ impl Config {
             public_prefix: normalize_prefix(&public_prefix)?,
             workers,
             db_pool,
+            db_acquire_ms,
             passfile,
             rates,
             reload_file: non_empty(ENV_RELOAD_FILE).map(PathBuf::from),
@@ -271,6 +282,7 @@ impl Config {
             (ENV_PUBLIC_PREFIX, self.public_prefix != next.public_prefix),
             (ENV_WORKERS, self.workers != next.workers),
             (ENV_DB_POOL, self.db_pool != next.db_pool),
+            (ENV_DB_ACQUIRE_MS, self.db_acquire_ms != next.db_acquire_ms),
             ("PGPASSFILE", self.passfile != next.passfile),
             (
                 ENV_ADMIN_LISTEN,
@@ -344,6 +356,22 @@ fn parse_positive_usize(
             .ok()
             .filter(|v| *v >= 1)
             .ok_or_else(|| format!("{name} must be an integer >= 1")),
+    }
+}
+
+fn parse_positive_u64(
+    env: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+) -> Result<u64, String> {
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| format!("{name} must be a whole number of milliseconds >= 1")),
     }
 }
 
@@ -493,5 +521,76 @@ pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
         Err(format!(
             "{ENV_PUBLIC_PREFIX} (or --public-prefix) is not /path/segments"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn env_with(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let mut map = BTreeMap::from([
+            (
+                ENV_DATABASE_URL.to_string(),
+                "postgres://u:p@127.0.0.1:5432/x".to_string(),
+            ),
+            (ENV_KEY_FILE.to_string(), "/tmp/key".to_string()),
+            (ENV_ARTIFACTS.to_string(), "/tmp/artifacts".to_string()),
+            (ENV_RESULTS.to_string(), "/tmp/results".to_string()),
+        ]);
+        for (name, value) in extra {
+            map.insert((*name).to_string(), (*value).to_string());
+        }
+        move |name: &str| map.get(name).cloned()
+    }
+
+    fn parse(extra: &[(&str, &str)]) -> Result<Config, String> {
+        Config::parse_with_db_override(&env_with(extra), None, &[])
+    }
+
+    #[test]
+    fn db_acquire_ms_defaults_to_historical_5000() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.db_acquire_ms, DEFAULT_DB_ACQUIRE_MS);
+        assert_eq!(config.db_acquire_ms, 5_000);
+        assert_eq!(config.db_pool, DEFAULT_DB_POOL);
+    }
+
+    #[test]
+    fn db_acquire_ms_parses_trimmed_positive_value() {
+        let config = parse(&[(ENV_DB_ACQUIRE_MS, "  1234 ")]).unwrap();
+        assert_eq!(config.db_acquire_ms, 1_234);
+    }
+
+    #[test]
+    fn db_acquire_ms_rejects_values_that_are_not_positive_whole_ms() {
+        for bad in ["0", "-1", "abc", "1.5", "100ms", ""] {
+            let error = parse(&[(ENV_DB_ACQUIRE_MS, bad)])
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"));
+            assert!(
+                error.contains(ENV_DB_ACQUIRE_MS),
+                "error {error:?} should name {ENV_DB_ACQUIRE_MS}"
+            );
+        }
+    }
+
+    #[test]
+    fn db_pool_still_requires_positive() {
+        assert!(parse(&[(ENV_DB_POOL, "0")]).is_err());
+        assert_eq!(parse(&[(ENV_DB_POOL, "3")]).unwrap().db_pool, 3);
+    }
+
+    #[test]
+    fn db_acquire_ms_change_is_restart_only() {
+        let base = parse(&[]).unwrap();
+        let mut next = base.clone();
+        next.db_acquire_ms = 9_000;
+        let changed = base.immutable_changes(&next);
+        assert!(
+            changed.contains(&ENV_DB_ACQUIRE_MS),
+            "expected {ENV_DB_ACQUIRE_MS} in immutable changes, got {changed:?}"
+        );
     }
 }

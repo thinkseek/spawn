@@ -2238,9 +2238,10 @@ mod tests {
         "#).unwrap();
             owner.migrate().unwrap(); // import the seeded mission into the control stream
             let schema_name = schema.to_string();
-            let pool = Arc::new(crate::dbpool::PgPool::new(
+            let pool = Arc::new(crate::dbpool::PgPool::with_acquire_timeout(
                 Arc::new(move || Ok(login_store(&schema_name, "spawn_node_gateway"))),
                 3,
+                std::time::Duration::from_millis(crate::dbpool::DEFAULT_DB_ACQUIRE_MS),
             ));
             let bridge = TerminalBridge::new().with_runtime(pool);
             let mut socket = attach_timed(&bridge, "a", "b", "node");

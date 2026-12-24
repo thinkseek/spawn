@@ -35,7 +35,7 @@ use spawn_postgres::{Committed, NodeEnroll, PostgresStore, ResultPreflight};
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
 use crate::cas_sync::{JobGrants, StagingBudget};
-use crate::dbpool::PgPool;
+use crate::dbpool::{PgPool, PooledStore};
 use crate::http::{self, HandleOutcome, Request, Response, UpgradeResponse};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
@@ -85,6 +85,8 @@ pub struct Settings {
     pub connector: Connector,
     /// Maximum live connections in the shared PostgreSQL pool.
     pub db_pool: usize,
+    /// Per-attempt pool acquire timeout in milliseconds.
+    pub db_acquire_ms: u64,
 }
 
 const NODE_AUTH_LOCK_STRIPES: usize = 256;
@@ -263,7 +265,11 @@ impl Gateway {
             spawn_cas::Store::open(dir).ok().map(Arc::new)
         });
         let keys = Arc::new(KeyCache::default());
-        let db_pool = Arc::new(PgPool::new(settings.connector, settings.db_pool));
+        let db_pool = Arc::new(PgPool::with_acquire_timeout(
+            settings.connector,
+            settings.db_pool,
+            std::time::Duration::from_millis(settings.db_acquire_ms),
+        ));
         let terminal_bridge = Arc::new(
             TerminalBridge::with_key_cache(Arc::clone(&keys)).with_runtime(Arc::clone(&db_pool)),
         );
@@ -371,6 +377,12 @@ impl Gateway {
     /// Total database calls made so far.
     pub fn db_calls(&self) -> u64 {
         self.db_calls.load(Ordering::SeqCst)
+    }
+
+    /// Current shared-pool occupancy and busy-timeout counters for status
+    /// surfaces (capacity, live, idle, timeouts, retries).
+    pub fn db_pool_stats(&self) -> crate::dbpool::PoolStats {
+        self.db_pool.stats()
     }
 
     /// Shared in-flight result tracker for the admin bridge.
@@ -662,11 +674,36 @@ impl Gateway {
         &self,
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
     ) -> Result<T, Answer> {
+        let mut pooled = self.acquire_ledger()?;
+        Self::run_ledger(&mut pooled, call)
+    }
+
+    /// Checks out a pool connection with bounded busy retry and counts the
+    /// ledger call. Callers that additionally take a per-node auth stripe must
+    /// acquire the connection **before** that lock so a saturation wait (which
+    /// can run for seconds) never blocks other nodes sharing the stripe or
+    /// enroll's epoch write.
+    pub(crate) fn acquire_ledger(&self) -> Result<PooledStore<'_>, Answer> {
         self.db_calls.fetch_add(1, Ordering::SeqCst);
-        let mut pooled = self.db_pool.acquire().map_err(|err| {
-            eprintln!("spawn-node-gateway: database: {err}");
-            Answer::Refuse(Refusal::Unavailable)
-        })?;
+        // Retry only pool-busy timeouts (bounded jittered backoff); connector
+        // errors and query failures still surface immediately.
+        self.db_pool
+            .acquire_with_busy_retry(
+                crate::dbpool::DEFAULT_ACQUIRE_RETRIES,
+                crate::dbpool::RETRY_BACKOFF_BASE,
+            )
+            .map_err(|err| {
+                eprintln!("spawn-node-gateway: database: {err}");
+                Answer::Refuse(Refusal::Unavailable)
+            })
+    }
+
+    /// Runs a ledger call on an already-checked-out connection, mapping query
+    /// failures to [`Refusal::Unavailable`] and discarding the suspect connection.
+    pub(crate) fn run_ledger<T, E: std::fmt::Display>(
+        pooled: &mut PooledStore<'_>,
+        call: impl FnOnce(&PostgresStore) -> Result<T, E>,
+    ) -> Result<T, Answer> {
         call(pooled.get()).map_err(|err| {
             eprintln!("spawn-node-gateway: database: {err}");
             pooled.discard();
@@ -684,20 +721,26 @@ impl Gateway {
         call: impl FnOnce(&PostgresStore, &mut dyn FnMut(&Value) -> bool) -> Result<Committed<Value>, E>,
     ) -> Result<(Committed<Value>, PublicKey), (bool, Answer)> {
         let env = &checked.envelope;
+        // Acquire (and wait/retry on pool saturation) before taking the auth
+        // stripe: the wait must not serialize other nodes on this stripe. This
+        // establishes a uniform pool -> auth-lock lock order across the gateway.
+        let mut pooled = self.acquire_ledger().map_err(|err| (false, err))?;
         let _auth = self.lock_node_auth(&env.node_id);
         let mut verified = None;
-        let called = self
-            .ledger(|ledger| {
-                let mut commit = |answer: &Value| {
-                    let Some(key) = verify_with_cached(checked, cached_key, answer) else {
-                        return false;
-                    };
-                    verified = Some(key);
-                    answer["ok"] == true
+        let called = Self::run_ledger(&mut pooled, |ledger| {
+            let mut commit = |answer: &Value| {
+                let Some(key) = verify_with_cached(checked, cached_key, answer) else {
+                    return false;
                 };
-                call(ledger, &mut commit)
-            })
-            .map_err(|err| (verified.is_some(), err))?;
+                verified = Some(key);
+                answer["ok"] == true
+            };
+            call(ledger, &mut commit)
+        })
+        .map_err(|err| (verified.is_some(), err))?;
+        // The ledger call is committed; return the connection before the
+        // in-memory refusal/key-cache work below.
+        drop(pooled);
         self.refused(&called.answer, verified.is_some(), &env.node_id)
             .map_err(|err| (verified.is_some(), err))?;
         let (Some(key), true) = (verified, called.committed) else {
@@ -812,10 +855,17 @@ impl Gateway {
         let value: Value = serde_json::from_slice(checked.signed_body).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
+        // Check out the pool connection (including the bounded busy retry)
+        // BEFORE taking the per-node auth stripe. A saturated-pool wait can
+        // last several seconds; holding the stripe (and the global epoch read
+        // guard) across it would stall every other node hashed to this stripe
+        // and block enroll's epoch write. The beat is exactly one ledger
+        // roundtrip (`node_gw_beat`), so moving the wait out loses no batching.
+        let mut pooled = self.acquire_ledger()?;
         let answer = {
             let _auth = self.lock_node_auth(&envelope.node_id);
             let mut verified = None;
-            let called = self.ledger(|ledger| {
+            let called = Self::run_ledger(&mut pooled, |ledger| {
                 ledger.node_gw_beat(
                     &envelope.node_id,
                     &envelope.boot_id,
@@ -830,6 +880,9 @@ impl Gateway {
                     },
                 )
             })?;
+            // The beat function has committed; release the connection before
+            // in-memory refusal classification and key-cache publication.
+            drop(pooled);
             self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
             let (Some(key), true) = (verified, called.committed) else {
                 return Err(Refusal::Unavailable.into());
@@ -1406,6 +1459,7 @@ mod tests {
                 clock: system_clock(),
                 connector: Arc::new(|| Err("unused mock".into())),
                 db_pool: crate::dbpool::DEFAULT_DB_POOL,
+                db_acquire_ms: crate::dbpool::DEFAULT_DB_ACQUIRE_MS,
             })
             .unwrap(),
         );

@@ -140,6 +140,7 @@ fn start_gateway(schema: &TestSchema, public_key: &ArchivePublicKey) -> (Server,
             clock: Arc::new(now_ms),
             connector,
             db_pool: spawn_node_gateway::DEFAULT_DB_POOL,
+            db_acquire_ms: spawn_node_gateway::dbpool::DEFAULT_DB_ACQUIRE_MS,
         })
         .unwrap(),
     );

@@ -93,6 +93,7 @@ fn build_gateway(
                 .map_err(|e| e.to_string())
             }),
             db_pool: config.db_pool,
+            db_acquire_ms: config.db_acquire_ms,
         })
         .map_err(|e| {
             cfg_err(
@@ -113,7 +114,7 @@ fn run() -> Result<(), ConfigError> {
             "usage: spawn-node-gateway [--public-prefix /path]\n\
              environment: SPAWN_NODE_GATEWAY_DATABASE_URL (or $CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url), \
              SPAWN_NODE_GATEWAY_KEY_FILE, SPAWN_NODE_ARTIFACTS, SPAWN_NODE_RESULTS (required); \
-             SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (64), SPAWN_NODE_GATEWAY_DB_POOL (6), SPAWN_NODE_GATEWAY_API_PER_WINDOW (200), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (2000), SPAWN_RELOAD_FILE (read again on SIGHUP); \
+             SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (64), SPAWN_NODE_GATEWAY_DB_POOL (6), SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS (5000), SPAWN_NODE_GATEWAY_API_PER_WINDOW (200), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (2000), SPAWN_RELOAD_FILE (read again on SIGHUP); \
              SPAWN_NODE_GATEWAY_ADMIN_LISTEN (loopback) with SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE (the admin bridge, both or neither); \
              SPAWN_NODE_ARTIFACTS_S3_ENDPOINT, SPAWN_NODE_ARTIFACTS_S3_BUCKET, and $CREDENTIALS_DIRECTORY/artifacts-s3.credentials or SPAWN_NODE_ARTIFACTS_S3_CREDENTIALS_FILE (opt-in S3/R2/COS offload)"
         );
@@ -159,11 +160,12 @@ fn run() -> Result<(), ConfigError> {
     }
     let primary = gateway.primary_key();
     eprintln!(
-        "spawn-node-gateway: listening on {} (cells {}, workers {}, db_pool {}, primary key {} ({}))",
+        "spawn-node-gateway: listening on {} (cells {}, workers {}, db_pool {}, db_acquire_ms {}, primary key {} ({}))",
         server.addr(),
         config.cells.join(","),
         config.workers,
         config.db_pool,
+        config.db_acquire_ms,
         primary.key_id(),
         primary.to_b64u()
     );

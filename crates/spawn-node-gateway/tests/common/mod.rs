@@ -130,6 +130,7 @@ impl CoreHarness {
                 }),
                 connector,
                 db_pool: spawn_node_gateway::DEFAULT_DB_POOL,
+                db_acquire_ms: spawn_node_gateway::dbpool::DEFAULT_DB_ACQUIRE_MS,
             })
             .expect("the results spool is this gateway's"),
         );
