@@ -551,19 +551,42 @@ fn inbox_partitions_live_decisions_and_diagnostic_alerts() {
 
 #[test]
 fn ordinary_ops_alerts_recover_quietly_never_green_and_escalate_on_boundaries() {
-    // 1. Ordinary ops alerts with healthy supervisor -> Recovering (NOT Healthy/green, NOT Attention),
+    // 1. Universal default-autonomous ops alerts (including graft_host_alert and brand-new
+    // operational kinds) with healthy supervisor -> Recovering (NOT Healthy/green, NOT Attention),
     // zero Inbox Act/Know, full queryable ops_handling state.
     let mut input = inputs(super::test_fixtures::healthy_supervisor());
     input.alerts = Ok(json!([
         {"kind":"server_error","state":"open","key":"se:1","subject":"spawn-serve","fired_event_id":10,"fired_at_ms":NOW - 30_000,"text":"500 on /api/foo"},
-        {"kind":"node_gate_host_fault","state":"open","key":"nghf:n1","subject":"n1","fired_event_id":11,"fired_at_ms":NOW - 30_000,"text":"gate host fault"}
+        {"kind":"graft_host_alert","state":"open","key":"graft_host_alert:desktop","subject":"desktop","fired_event_id":11,"fired_at_ms":NOW - 30_000,"text":"graft unhealthy peers"},
+        {"kind":"custom_future_ops_alert","state":"open","key":"custom:1","subject":"svc","fired_event_id":12,"fired_at_ms":NOW - 30_000,"text":"generic new ops alert"}
     ]));
     let recovering = build(input);
     assert_eq!(recovering.system_status.tone, SystemHealthTone::Recovering);
     assert!(recovering.system_status.reasons.is_empty());
-    assert_eq!(recovering.system_status.ops_handling.len(), 2);
+    assert_eq!(recovering.system_status.ops_handling.len(), 3);
     assert_eq!(recovering.action_required.act_count, 0);
     assert_eq!(recovering.action_required.know_count, 0);
+
+    // 1b. Explicit OwnerBoundary alerts (credentials/auth/budget) always surface to Attention.
+    let mut boundary = inputs(super::test_fixtures::healthy_supervisor());
+    boundary.alerts = Ok(json!([
+        {"kind":"credential_health","state":"open","key":"cred:1","subject":"claude","fired_event_id":13,"fired_at_ms":NOW - 10_000,"text":"account expired"}
+    ]));
+    let bound_home = build(boundary);
+    assert_eq!(bound_home.system_status.tone, SystemHealthTone::Attention);
+    assert!(bound_home.system_status.ops_handling.is_empty());
+
+    // 1c. Blocked/needs_owner supervisor cannot claim autonomous handling -> fails closed.
+    let mut blocked_sup = inputs(json!([{
+        "agent_id": "agent_supervisor", "session_id": "session_supervisor", "live": true,
+        "status": {"kind": "needs_owner", "ask": {"what": "permission", "summary": "API 503"}}
+    }]));
+    blocked_sup.alerts = Ok(json!([
+        {"kind":"graft_host_alert","state":"open","key":"graft_host_alert:desktop","subject":"desktop","fired_event_id":14,"fired_at_ms":NOW - 10_000,"text":"graft unhealthy"}
+    ]));
+    let blocked_home = build(blocked_sup);
+    assert_eq!(blocked_home.system_status.tone, SystemHealthTone::Attention);
+    assert!(blocked_home.system_status.ops_handling.is_empty());
 
     // 2. Backstop (>4h) or host_fault_streak >= 10 escalates to OpsAlert (Attention).
     let mut expired = inputs(super::test_fixtures::healthy_supervisor());

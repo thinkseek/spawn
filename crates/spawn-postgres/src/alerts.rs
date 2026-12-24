@@ -642,16 +642,12 @@ impl PostgresStore {
         Ok(grouped)
     }
 
-    /// Read dispatch digest feeds, both alert sets, and stall clocks together.
-    pub fn dispatch_alert_inputs(
-        &self,
-        notices: &[&str],
-        operational: &[&str],
-    ) -> Result<[Value; 4], StoreError> {
+    /// Read dispatch digest feeds, notice alerts, all open alerts, and stall clocks together.
+    pub fn dispatch_alert_inputs(&self, notices: &[&str]) -> Result<[Value; 4], StoreError> {
         use crate::missions::{DISPATCH_RECORDS, STALL_FACTS};
-        let open = OPEN_ROWS_OF.replace("$1", "$2");
-        let sql = format!("select ({DISPATCH_RECORDS}), ({ROWS_OF}), ({open}), ({STALL_FACTS})");
-        let row = self.query_one(&sql, &[&notices, &operational])?;
+        let sql =
+            format!("select ({DISPATCH_RECORDS}), ({ROWS_OF}), ({OPEN_ROWS}), ({STALL_FACTS})");
+        let row = self.query_one(&sql, &[&notices])?;
         Ok(std::array::from_fn(|index| row.get(index)))
     }
 
