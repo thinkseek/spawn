@@ -292,5 +292,11 @@ fn probe_and_configure_slice(s: &EnvelopeSettings) -> Result<String, String> {
     Ok(cg)
 }
 
+pub(crate) mod exec;
+pub(crate) use exec::{
+    HostExecutionAdmission, execution_scope_command, execution_scope_from_lookup,
+    inspect_and_reset_scope, parse_memory_limit_evidence,
+};
+
 #[cfg(test)]
 mod tests;

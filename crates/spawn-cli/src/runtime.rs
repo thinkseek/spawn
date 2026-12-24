@@ -163,6 +163,11 @@ fn runtime_with(flags: &Flags, lease_recovery: LeaseRecovery) -> Result<Runtime,
     .with_transcript_archive(Arc::new(transcripts))
     .with_archive_mask(Arc::new(archive_mask))
     .with_start_workspace_hook(context_start_hook(&store, root_path)?);
+    if let Some(admission) =
+        crate::envelope::HostExecutionAdmission::from_active(Arc::clone(&store), &active_envelope)
+    {
+        bridge = bridge.with_execution_admission(admission);
+    }
     if env_value("SPAWN_FOLD_SNAPSHOTS").as_deref() != Some("0") {
         let fold_store: Arc<dyn spawn_core::port::SessionFoldSnapshotStore> = store.clone();
         let ms = env_value("SPAWN_FOLD_SNAPSHOT_FLUSH_MS")

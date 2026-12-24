@@ -433,11 +433,12 @@ impl One<'_> {
             .flatten();
         let below = disk.as_ref().filter(|s| s.reading.free < s.floor).cloned();
         let after = self.interruptions().last().map_or(0, |r| r.fact_event_id);
+        let memory_ev = crate::envelope::parse_memory_limit_evidence(end.evidence.as_deref());
         let facts = Facts {
             end: Some(end),
             stop: stop_fact(&self.row.stops, &self.row.session_id, self.work),
             over_budget: self.row.over_budget.as_ref(),
-            memory: None,
+            memory: memory_ev.as_ref(),
             terminal_server_gone: server_gone(
                 self.execution.terminal_server.as_ref(),
                 self.execution.started_at_ms,
@@ -515,6 +516,9 @@ impl One<'_> {
                 if let Some(m) = facts.memory {
                     for k in ["scope", "memory_max", "oom_kills"] {
                         ev.insert(k.to_string(), m[k].clone());
+                    }
+                    if let Some(peak) = m.get("memory_peak").filter(|v| v.is_number()) {
+                        ev.insert("memory_peak".to_string(), peak.clone());
                     }
                 }
             }
