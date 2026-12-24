@@ -1186,10 +1186,24 @@ fn live_graft_radar_detects_real_pair_overlaps_if_installed() {
     preseed_graft_change(&mirror, &git_url, &c1, "spawn-101", &raw_tok);
     preseed_graft_change(&mirror, &git_url, &c2, "spawn-102", &raw_tok);
 
-    let hits = probe_graft_radar(&graft_url, "thinkseek/radar-e2e", 1, Some(&raw_tok));
+    let hits = probe_graft_radar(&graft_url, "thinkseek/radar-e2e", 1, Some(&raw_tok))
+        .expect("authorized radar probe should succeed");
     assert_eq!(
         hits,
         vec![(2, true, 1)],
         "real graftd /radar must report conflicting overlap #1 <-> #2 on shared.txt"
+    );
+    assert_eq!(
+        probe_graft_radar(&graft_url, "thinkseek/radar-e2e", 999, Some(&raw_tok)),
+        Ok(Vec::new()),
+        "zero-overlap change should return Ok(empty)"
+    );
+    assert!(
+        probe_graft_radar(&graft_url, "thinkseek/radar-e2e", 1, None).is_err(),
+        "unauthenticated 401 radar probe must return Err, not Ok(empty)"
+    );
+    assert!(
+        probe_graft_radar(&graft_url, "thinkseek/missing-repo", 1, Some(&raw_tok)).is_err(),
+        "missing repo 404 radar probe must return Err, not Ok(empty)"
     );
 }
