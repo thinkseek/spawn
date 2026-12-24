@@ -232,7 +232,10 @@ fn truth_utc_today() -> String {
 }
 
 fn is_git_oid(sha: &str) -> bool {
-    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    (sha.len() == 40 || sha.len() == 64)
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn resolve_rel(base: &Path, raw: &str) -> PathBuf {

@@ -545,7 +545,10 @@ fn invalid_relations_and_orphans_are_not_clean_and_refused_on_land() {
         }]
     })
     .to_string();
-    let base = repo.commit(&[("src/lib.rs", "pub fn a() {}\n"), (REGISTRY, &bad_reg)], "main");
+    let base = repo.commit(
+        &[("src/lib.rs", "pub fn a() {}\n"), (REGISTRY, &bad_reg)],
+        "main",
+    );
     let id = store
         .mission_add("demo", &json!([repo.bare]), "human")
         .unwrap();
@@ -554,7 +557,10 @@ fn invalid_relations_and_orphans_are_not_clean_and_refused_on_land() {
     assert_eq!(snapped["counts"]["unassociated_wild"], 0);
     assert_eq!(snapped["counts"]["stale_references"], 0);
     assert!(snapped["counts"]["invalid_relations"].as_u64().unwrap() > 0);
-    assert!(snapped["sync_task"].is_i64(), "dirty invalid_relations must dispatch sync: {snapped}");
+    assert!(
+        snapped["sync_task"].is_i64(),
+        "dirty invalid_relations must dispatch sync: {snapped}"
+    );
 
     // Landing a branch whose registry still has invalid relations is refused.
     let bad_reg_v2 = bad_reg.replace("dangling relation", "still dangling relation");
@@ -562,5 +568,9 @@ fn invalid_relations_and_orphans_are_not_clean_and_refused_on_land() {
     repo.reset(&base);
     let (m, r) = pending(&store, id, "bad", Value::Null, &base, &base);
     sync(&store, &repo, &m, &r, false);
-    assert_eq!(repo.main(), base, "must not land registry with invalid relations");
+    assert_eq!(
+        repo.main(),
+        base,
+        "must not land registry with invalid relations"
+    );
 }

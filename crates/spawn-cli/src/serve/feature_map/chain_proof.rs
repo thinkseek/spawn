@@ -1400,7 +1400,9 @@ fn derive_node_base_truth(
         .and_then(Result::err)
         .filter(|_| !own);
     let task_rejection = match_rejected_task_reason(spec, ctx);
-    let rejected = ctx.verification_error.clone()
+    let rejected = ctx
+        .verification_error
+        .clone()
         .or_else(|| task_rejection.clone())
         .or_else(|| ctx.baseline_rejected.clone());
     let cause = if baseline_failure.is_some() {
@@ -1519,20 +1521,32 @@ fn live_closure<'a>(
     ctx: &SingleTruthContext,
     anchor: Option<&LiveAnchor>,
 ) -> BTreeSet<&'a str> {
-    let Some(anchor) = anchor else { return BTreeSet::new() };
-    let mut live: BTreeSet<_> = proven.iter().filter_map(|(id, (commit, _))| {
-        (anchor.head == *commit
-            || (ctx.verified_chain_head.as_deref() == Some(&anchor.head)
-                && ctx.verified_chain_commits.contains(commit))).then_some(id.as_str())
-    }).collect();
+    let Some(anchor) = anchor else {
+        return BTreeSet::new();
+    };
+    let mut live: BTreeSet<_> = proven
+        .iter()
+        .filter_map(|(id, (commit, _))| {
+            (anchor.head == *commit
+                || (ctx.verified_chain_head.as_deref() == Some(&anchor.head)
+                    && ctx.verified_chain_commits.contains(commit)))
+            .then_some(id.as_str())
+        })
+        .collect();
     loop {
         let before = live.len();
-        for (id, refs) in graph.children_by_parent.iter().chain(&graph.prod_deps_by_id) {
+        for (id, refs) in graph
+            .children_by_parent
+            .iter()
+            .chain(&graph.prod_deps_by_id)
+        {
             if refs.iter().any(|r| !live.contains(r.as_str())) {
                 live.remove(id.as_str());
             }
         }
-        if live.len() == before { return live; }
+        if live.len() == before {
+            return live;
+        }
     }
 }
 
@@ -1545,14 +1559,11 @@ fn reconcile_with_live_anchor(
 ) -> FeatureTruth {
     match base_truth {
         FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some(anchor) if live.contains(spec.id.as_str()) =>
-            {
-                FeatureTruth::Live {
-                    commit,
-                    proof_hash,
-                    deploy_event: anchor.event,
-                }
-            }
+            Some(anchor) if live.contains(spec.id.as_str()) => FeatureTruth::Live {
+                commit,
+                proof_hash,
+                deploy_event: anchor.event,
+            },
             _ => FeatureTruth::Verified { commit, proof_hash },
         },
         other => {
@@ -1627,7 +1638,8 @@ pub(super) fn attach_single_truth(
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let final_truth = reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref(), &live);
+        let final_truth =
+            reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref(), &live);
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,

@@ -534,7 +534,10 @@ fn route_matches_prefix(route: &str, prefix: &str) -> bool {
 
 fn route_owning_file(route: &str) -> Option<&'static str> {
     const TABLE: &[(&str, &str)] = &[
-        ("/api/features/truth", "crates/spawn-cli/src/serve/feature_map/truth.rs"),
+        (
+            "/api/features/truth",
+            "crates/spawn-cli/src/serve/feature_map/truth.rs",
+        ),
         (
             "/api/features",
             "crates/spawn-cli/src/serve/feature_map/answer.rs",

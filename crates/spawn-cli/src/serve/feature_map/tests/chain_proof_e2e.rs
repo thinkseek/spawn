@@ -1537,7 +1537,10 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
 fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let fix = setup_warm_split_fixture("closure_squash", 37);
     let mission = fix.mission();
-    let (mut c1, mut c2) = (mission_task(&mission, fix.c1), mission_task(&mission, fix.c2));
+    let (mut c1, mut c2) = (
+        mission_task(&mission, fix.c1),
+        mission_task(&mission, fix.c2),
+    );
     c1["landed_seq"] = json!(10);
     c2["landed_seq"] = json!(20);
     let (a, c) = (
@@ -1545,7 +1548,11 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
         c2["base"].as_str().unwrap().to_string(),
     );
     let c2_head = c2["candidate"].as_str().unwrap().to_string();
-    let edge = SourceMovedEdge { session_seq: 11, from: a.clone(), to: c };
+    let edge = SourceMovedEdge {
+        session_seq: 11,
+        from: a.clone(),
+        to: c,
+    };
 
     // 1. Across an unsigned source.moved, pre-move commit `a` is cleared from verified_chain_commits
     //    and cannot become Live on post-move anchor `c2_head`; live_closure also holds back a domain
@@ -1583,12 +1590,16 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);
     let mut nt_rows = rows_for(&["leaf-a"]);
     attach_single_truth(&fix.specs[..1], None, &ctx_nt, &mut nt_rows);
-    assert_eq!(nt_rows[0]["single_truth"]["cause"], "verification_unavailable");
+    assert_eq!(
+        nt_rows[0]["single_truth"]["cause"],
+        "verification_unavailable"
+    );
 
     // 3. Squash landing (`landed_commit != candidate`): unverified squash landing on deploy anchor
     //    surfaces UnverifiedLiveDrift naming both commits; verified candidate stays Verified (never Live).
     let (cand, squash) = ("d".repeat(40), "e".repeat(40));
-    let sq_anchor = json!({"event": 92, "ok": true, "head": squash, "at_ms": crate::serve::now_ms()});
+    let sq_anchor =
+        json!({"event": 92, "ok": true, "head": squash, "at_ms": crate::serve::now_ms()});
     let unv_task = json!({"id": 9_201, "state": "landed", "landed_seq": 30,
                           "candidate": cand, "landed_commit": squash,
                           "chain": {"touched": ["src/a.rs"]}});
@@ -1604,7 +1615,10 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let sq_sum = attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &ctx_sq, &mut sq_rows);
     assert_eq!(sq_sum.unverified_live_drift, 1, "{sq_rows:?}");
     let reason = sq_rows[0]["single_truth"]["reason"].as_str().unwrap_or("");
-    assert!(reason.contains("squash") && reason.contains(&cand[..12]), "{reason}");
+    assert!(
+        reason.contains("squash") && reason.contains(&cand[..12]),
+        "{reason}"
+    );
 
     let mut ver_rows = rows_for(&["leaf-a"]);
     attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &bridged, &mut ver_rows);
@@ -1632,16 +1646,28 @@ fn read_map_surfaces_task_evidence_gate_gap_and_squash_commit_from_pg() {
         .to_string(),
     )
     .unwrap();
-    let m = store.mission_add("Demo", &json!(["/tmp/demo.git"]), "human").unwrap();
+    let m = store
+        .mission_add("Demo", &json!(["/tmp/demo.git"]), "human")
+        .unwrap();
     let cfg = json!({"backlog": "/tmp/missing-backlog", "resident": "demo", "features": reg.display().to_string()});
-    store.mission_configure(m, Some("/g"), "gate", None, Some(&cfg), &[]).unwrap();
+    store
+        .mission_configure(m, Some("/g"), "gate", None, Some(&cfg), &[])
+        .unwrap();
     let (cand, squash) = ("1".repeat(40), "2".repeat(40));
-    let t_sq = store.task_assign(m, "ephemeral", "w1", "squash", "default").unwrap();
+    let t_sq = store
+        .task_assign(m, "ephemeral", "w1", "squash", "default")
+        .unwrap();
     store.task_delivered(t_sq, 1).unwrap();
     assert!(store.task_reported(t_sq, "done").unwrap());
     store.integrator_record(&json!({"type": "task.gated", "id": t_sq, "revision": 0, "verdict": "accepted", "base": "0".repeat(40), "candidate": cand})).unwrap();
-    store.integrator_record(&json!({"type": "task.landed", "id": t_sq, "from": "0".repeat(40), "to": squash})).unwrap();
-    let t_gap = store.task_assign(m, "ephemeral", "w2", "gap", "default").unwrap();
+    store
+        .integrator_record(
+            &json!({"type": "task.landed", "id": t_sq, "from": "0".repeat(40), "to": squash}),
+        )
+        .unwrap();
+    let t_gap = store
+        .task_assign(m, "ephemeral", "w2", "gap", "default")
+        .unwrap();
     store.task_delivered(t_gap, 2).unwrap();
     assert!(store.task_reported(t_gap, "done").unwrap());
     let missing = "missing Test(cargo test -p spawn-cli)";
@@ -1667,7 +1693,10 @@ fn read_map_surfaces_task_evidence_gate_gap_and_squash_commit_from_pg() {
     let tasks = feat["evidence"]["tasks"].as_array().unwrap();
     assert_eq!(feat["evidence"]["tasks_total"], 2);
     let sq = tasks.iter().find(|t| t["id"] == t_sq).unwrap();
-    assert_eq!((&sq["candidate"], &sq["landed_commit"]), (&json!(cand), &json!(squash)));
+    assert_eq!(
+        (&sq["candidate"], &sq["landed_commit"]),
+        (&json!(cand), &json!(squash))
+    );
     let gap = tasks.iter().find(|t| t["id"] == t_gap).unwrap();
     assert_eq!(gap["gate_gap"]["missing"], missing);
 }

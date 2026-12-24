@@ -432,11 +432,39 @@ fn feature_missions_project_gate_gap_squash_landed_commit_and_monotonic_probes()
         observed_at_ms: ts,
         expires_at_ms: ts + 60_000,
     };
-    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_000)).unwrap(), 1);
-    assert_eq!(store.feature_runtime_probe_upsert(&probe("red", 1_999)).unwrap(), 0);
-    assert_eq!(store.feature_runtime_probe_upsert(&probe("red", 2_000)).unwrap(), 1);
-    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_000)).unwrap(), 0);
-    assert_eq!(store.feature_runtime_probe_upsert(&probe("healthy", 2_001)).unwrap(), 1);
+    assert_eq!(
+        store
+            .feature_runtime_probe_upsert(&probe("healthy", 2_000))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .feature_runtime_probe_upsert(&probe("red", 1_999))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .feature_runtime_probe_upsert(&probe("red", 2_000))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .feature_runtime_probe_upsert(&probe("healthy", 2_000))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .feature_runtime_probe_upsert(&probe("healthy", 2_001))
+            .unwrap(),
+        1
+    );
     let got = store.feature_runtime_probes_get(&[m]).unwrap();
-    assert_eq!((&got[0]["status"], &got[0]["observed_at_ms"]), (&json!("healthy"), &json!(2_001)));
+    assert_eq!(
+        (&got[0]["status"], &got[0]["observed_at_ms"]),
+        (&json!("healthy"), &json!(2_001))
+    );
 }

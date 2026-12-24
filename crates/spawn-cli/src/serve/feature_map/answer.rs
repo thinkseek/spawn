@@ -137,7 +137,9 @@ pub(crate) fn read_map(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let prefetched_probes = store.feature_runtime_probes_get(&all_mission_ids).map_err(err)?;
+    let prefetched_probes = store
+        .feature_runtime_probes_get(&all_mission_ids)
+        .map_err(err)?;
     let prefetched_source_reds = store.feature_source_reds(&sources).map_err(err)?;
     let verify_env = VerifyEnv {
         cas_dir: cas_dir.as_deref(),
@@ -510,7 +512,10 @@ fn task_evidence(spec: &Spec, mission: &Value) -> Vec<Value> {
         .iter()
         .filter_map(|task| {
             let id = task["id"].as_i64()?;
-            let linked = spec.sources.iter().any(|s| s.native == Some(Native::Task(id)))
+            let linked = spec
+                .sources
+                .iter()
+                .any(|s| s.native == Some(Native::Task(id)))
                 || task["contract_goal"]
                     .as_str()
                     .and_then(crate::scorecard::extract_feature_from_goal)

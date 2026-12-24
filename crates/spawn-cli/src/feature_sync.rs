@@ -5,7 +5,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
-    BoundaryPolicy, FeatureRegistry, InventoryEntry, SCHEMA_VERSION, ScanCounts, ScanReport, scan_coverage,
+    BoundaryPolicy, FeatureRegistry, InventoryEntry, SCHEMA_VERSION, ScanCounts, ScanReport,
+    scan_coverage,
 };
 use spawn_postgres::{FeatureMapUpsert, PostgresStore};
 
@@ -302,7 +303,9 @@ fn land(
         .ok()
         .and_then(|_| git(&["cat-file", "blob", &at_main]).ok())
         .and_then(|t| serde_json::from_str(&t).ok());
-    if main_reg.as_ref().is_some_and(|r| r.schema_version == SCHEMA_VERSION)
+    if main_reg
+        .as_ref()
+        .is_some_and(|r| r.schema_version == SCHEMA_VERSION)
         && coverage(source, &main, main_reg.as_ref())?.is_clean()
     {
         return Ok("skipped: main is already clean".into());
