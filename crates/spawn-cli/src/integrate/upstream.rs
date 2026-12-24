@@ -1173,25 +1173,35 @@ pub(super) fn probe_graft_radar(
     slug: &str,
     change_num: i64,
     token: Option<&str>,
-) -> Vec<(i64, bool, usize)> {
-    let Ok(raw) = loopback_get_json(
+) -> Result<Vec<(i64, bool, usize)>, String> {
+    let raw = loopback_get_json(
         graft_url,
         GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/radar"),
         token,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let hits = parse_graft_radar_overlaps(&v, change_num);
-    for &(other, mc, paths) in &hits {
-        println!(
-            "integrate: graft radar {slug} #{change_num} overlaps #{other} (merge_conflict={mc}, shared_paths={paths})"
+    )
+    .inspect_err(|e| {
+        eprintln!(
+            "integrate: graft radar {slug} #{change_num}: probe failed: {}",
+            spawn_core::redact::redact(e)
         );
+    })?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|e| {
+        let msg = format!("graft radar JSON: {e}");
+        eprintln!("integrate: graft radar {slug} #{change_num}: {msg}");
+        msg
+    })?;
+    let hits = parse_graft_radar_overlaps(&v, change_num);
+    if hits.is_empty() {
+        println!("integrate: graft radar {slug} #{change_num}: 0 overlaps");
+    } else {
+        for &(other, mc, paths) in &hits {
+            println!(
+                "integrate: graft radar {slug} #{change_num} overlaps #{other} (merge_conflict={mc}, shared_paths={paths})"
+            );
+        }
     }
-    hits
+    Ok(hits)
 }
 
 fn try_land_via_graft_train(
@@ -1200,17 +1210,30 @@ fn try_land_via_graft_train(
     (task_id, change_num, base_oid, policy_hash, cand_tree_oid): (i64, i64, &str, &str, &str),
     token: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let Ok(mat_raw) = loopback_post_json(
+    let mat_raw = match loopback_post_json(
         graft_url,
         GRAFT_CONFIG_ENV,
         &format!("/api/v1/repos/{slug}/train/materialize"),
         token,
         b"{}",
-    ) else {
-        return Ok(None);
+    ) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!(
+                "integrate: graft train {slug} #{change_num}: materialize failed, falling back to direct land: {}",
+                spawn_core::redact::redact(&e)
+            );
+            return Ok(None);
+        }
     };
-    let Ok(mat) = serde_json::from_slice::<Value>(&mat_raw) else {
-        return Ok(None);
+    let mat = match serde_json::from_slice::<Value>(&mat_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "integrate: graft train {slug} #{change_num}: materialize JSON error, falling back to direct land: {e}"
+            );
+            return Ok(None);
+        }
     };
     let Some(entry) = mat["entries"].as_array().into_iter().flatten().find(|e| {
         e["change_number"].as_i64() == Some(change_num)
@@ -1218,6 +1241,9 @@ fn try_land_via_graft_train(
             && e["position"].as_i64() == Some(1)
             && e["cumulative_tree_oid"].as_str() == Some(cand_tree_oid)
     }) else {
+        println!(
+            "integrate: graft train {slug} #{change_num}: not eligible for pos-1 clean slot, falling back to direct land"
+        );
         return Ok(None);
     };
     let Some(spec_oid) = entry["speculative_commit_oid"]
@@ -1251,6 +1277,7 @@ fn try_land_via_graft_train(
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or(spec_oid);
+        println!("integrate: graft train {slug} #{change_num}: landed via train as {oid}");
         return Ok(Some(oid.to_string()));
     }
     if contains("evicted_numbers") {
