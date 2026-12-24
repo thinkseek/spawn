@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use spawn_cas::{Digest, TreeEntryKind, TreeMutation, empty_tree_digest};
 use spawn_core::coord::{
-    Canonical, Evidence, FileLockLease, HandoffDraft, HandoffPacket, Invariant, LeaseMode,
-    LeasePath, MAGIC, RECORD_CAP, RepoPath, Sha256,
+    Canonical, DraftFact, Evidence, EvidenceRef, FileLockLease, HandoffDraft, HandoffPacket,
+    Invariant, LeaseMode, LeasePath, MAGIC, RECORD_CAP, RepoPath, Sha256, Text,
 };
 use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
@@ -895,5 +895,92 @@ fn git_branched_merge_measurement_and_disjoint_shared_lines_contract() {
         )
         .unwrap_err()
         .contains("does not hold contract base")
+    );
+}
+
+#[test]
+fn handoff_credential_gate_seals_wordlike_names_and_names_token_fields() {
+    // The Objective-45 incident selectors: long, purely alphabetic mixed-case
+    // test names that the Log redactor flags as stray key rows but the
+    // structured record gate must accept.
+    const COMPANION_PROGRESS: &str =
+        "companionApplyLiveProgressSupportsBothPrefixesAndUpdatesTurnPhase";
+    const COMPANION_STREAM: &str =
+        "companionTurnStreamPhaseStreamingDeltaConfirmationAndInterruptLifecycle";
+
+    let golden = HandoffDraft::decode(GOLDEN_DRAFT).unwrap();
+    let sealing = || Sealing {
+        task: 7,
+        contract: golden.contract,
+        commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+        touched: BTreeSet::new(),
+    };
+
+    let mut clean = golden.clone();
+    clean.artifacts.clear();
+    clean.summary = Text::new(
+        "Companion turn-stream work verified; release.ll=26fae89176e8 matches the build.",
+    )
+    .unwrap();
+    clean.facts = vec![
+        DraftFact {
+            claim: Text::new("release.ll=26fae89176e8 reproduced green").unwrap(),
+            evidence: EvidenceRef::Check {
+                name: Text::new("release-ll-verification").unwrap(),
+                passed: true,
+            },
+        },
+        DraftFact {
+            claim: Text::new("live progress companion test passes").unwrap(),
+            evidence: EvidenceRef::Test {
+                name: Text::new(COMPANION_PROGRESS).unwrap(),
+                passed: true,
+            },
+        },
+        DraftFact {
+            claim: Text::new("stream phase lifecycle companion test passes").unwrap(),
+            evidence: EvidenceRef::Test {
+                name: Text::new(COMPANION_STREAM).unwrap(),
+                passed: true,
+            },
+        },
+    ];
+
+    let (packet, _) =
+        seal(clean, sealing(), &FakeTree::default()).expect("objective-45-shaped draft seals");
+    spawn_postgres::credential_free("handoff", &packet)
+        .expect("word-like selectors and release.ll hex must pass the credential gate");
+
+    // A genuine token is refused at the same gate with the field path, rule and
+    // a masked excerpt — never the raw secret. Build the synthetic PAT at
+    // runtime from split pieces so source secret-pattern gates (Graft
+    // github-pat) do not see a literal prefix-plus-token run; the concatenated
+    // value is unchanged.
+    let token = concat!("ghp_", "0123456789abcdefABCDEF0123");
+    let mut bad = golden.clone();
+    bad.artifacts.clear();
+    bad.facts = vec![DraftFact {
+        claim: Text::new(format!("rotated deploy token {token}")).unwrap(),
+        evidence: EvidenceRef::Check {
+            name: Text::new("deploy").unwrap(),
+            passed: true,
+        },
+    }];
+    let (bad_packet, _) = seal(bad, sealing(), &FakeTree::default()).unwrap();
+    let message = spawn_postgres::credential_free("handoff", &bad_packet)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("$.facts[0].claim"),
+        "field path missing: {message}"
+    );
+    assert!(message.contains("prefixed-key"), "rule missing: {message}");
+    assert!(
+        message.contains("[redacted]"),
+        "masked excerpt missing: {message}"
+    );
+    assert!(
+        !message.contains(token),
+        "raw token leaked into refusal: {message}"
     );
 }

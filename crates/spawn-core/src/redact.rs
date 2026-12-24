@@ -10,16 +10,80 @@ use crate::event::EventKind;
 /// What a credential is replaced with.
 pub const REDACTED: &str = "[redacted]";
 
+/// One span a redaction pass replaced and the rule that matched it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionHit {
+    /// Stable slug of the pass that made the replacement: `private-key-block`,
+    /// `stray-key-row`, `prefixed-key`, `bearer-token`, `credential-header`,
+    /// `url-userinfo`, `json-secret-key`, `credential-flag` or
+    /// `secret-assignment`.
+    pub rule: &'static str,
+    /// The exact text that was replaced in that pass's input.
+    pub matched: String,
+}
+
+/// How aggressively a text is treated as credential-shaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    /// Free text / log sanitization: maximum recall. A lone row of 60+ mixed-case
+    /// base64-ish characters goes even when it is a word-like identifier.
+    Log,
+    /// Structured records (handoffs, contracts): only high-precision shapes are
+    /// refused. A lone long *pure-alphabetic* mixed-case row is a name (for
+    /// example a Swift test method), not a key fragment; rows carrying digits or
+    /// base64 punctuation still go.
+    Record,
+}
+
+/// Collects the rules a pipeline fires, for actionable refusals.
+#[derive(Default)]
+struct Trace {
+    hits: Vec<RedactionHit>,
+}
+
+impl Trace {
+    fn push(&mut self, rule: &'static str, matched: &[u8]) {
+        self.hits.push(RedactionHit {
+            rule,
+            matched: String::from_utf8_lossy(matched).into_owned(),
+        });
+    }
+}
+
 /// `text` with every credential of an obvious shape replaced by
 pub fn redact(text: &str) -> String {
-    let text = private_keys(text);
-    let text = prefixed_keys(&text);
-    let text = bearer(&text);
-    let text = headers(&text);
-    let text = userinfo(&text);
-    let text = json_keys(&text);
-    let text = flags(&text);
-    assignments(&text)
+    run(text, Policy::Log, None)
+}
+
+/// Redact a structured record's string value with the precision policy used by
+/// the handoff/contract credential gate. See [`Policy::Record`].
+pub fn redact_record(text: &str) -> String {
+    run(text, Policy::Record, None)
+}
+
+/// [`redact`] plus the rule and exact span each replacement matched.
+pub fn redact_traced(text: &str) -> (String, Vec<RedactionHit>) {
+    let mut trace = Trace::default();
+    let out = run(text, Policy::Log, Some(&mut trace));
+    (out, trace.hits)
+}
+
+/// [`redact_record`] plus the rule and exact span each replacement matched.
+pub fn redact_record_traced(text: &str) -> (String, Vec<RedactionHit>) {
+    let mut trace = Trace::default();
+    let out = run(text, Policy::Record, Some(&mut trace));
+    (out, trace.hits)
+}
+
+fn run(text: &str, policy: Policy, mut trace: Option<&mut Trace>) -> String {
+    let text = private_keys(text, policy, trace.as_deref_mut());
+    let text = prefixed_keys(&text, trace.as_deref_mut());
+    let text = bearer(&text, trace.as_deref_mut());
+    let text = headers(&text, trace.as_deref_mut());
+    let text = userinfo(&text, trace.as_deref_mut());
+    let text = json_keys(&text, trace.as_deref_mut());
+    let text = flags(&text, trace.as_deref_mut());
+    assignments(&text, trace)
 }
 
 /// Redact the free-text fields of `kind`: engine and command errors,
@@ -131,6 +195,8 @@ fn text_of(bytes: Vec<u8>) -> String {
 
 fn rewrite_bytes(
     text: &str,
+    rule: &'static str,
+    mut trace: Option<&mut Trace>,
     mut step: impl FnMut(&[u8], usize) -> Result<(usize, usize), usize>,
 ) -> String {
     let bytes = text.as_bytes();
@@ -139,6 +205,9 @@ fn rewrite_bytes(
     while at < bytes.len() {
         match step(bytes, at) {
             Ok((keep_to, skip_to)) => {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.push(rule, &bytes[keep_to..skip_to]);
+                }
                 out.extend_from_slice(&bytes[at..keep_to]);
                 out.extend_from_slice(REDACTED.as_bytes());
                 at = skip_to;
@@ -167,7 +236,7 @@ const KEY_LAST_ROW: usize = 2;
 const KEY_RUN: usize = 2;
 const STRAY_KEY_ROW: usize = 60;
 
-fn private_keys(text: &str) -> Cow<'_, str> {
+fn private_keys<'a>(text: &'a str, policy: Policy, mut trace: Option<&mut Trace>) -> Cow<'a, str> {
     let mut out = String::new();
     let mut copied = 0;
     let mut cut = |start: usize, stop: usize| {
@@ -197,12 +266,15 @@ fn private_keys(text: &str) -> Cow<'_, str> {
             }
         };
         for (from, to) in cuts.into_iter().filter(|(from, to)| from < to) {
-            stray_rows(text, at, from, &mut cut);
+            stray_rows(text, at, from, &mut cut, policy, trace.as_deref_mut());
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.push("private-key-block", &text.as_bytes()[from..to]);
+            }
             cut(from, to);
             at = to;
         }
     }
-    stray_rows(text, at, text.len(), &mut cut);
+    stray_rows(text, at, text.len(), &mut cut, policy, trace);
     if copied == 0 {
         return Cow::Borrowed(text);
     }
@@ -348,7 +420,14 @@ fn beside_marker(line: &str, before_end: bool) -> (usize, Beyond) {
     (far, beyond)
 }
 
-fn stray_rows(text: &str, from: usize, to: usize, cut: &mut impl FnMut(usize, usize)) {
+fn stray_rows(
+    text: &str,
+    from: usize,
+    to: usize,
+    cut: &mut impl FnMut(usize, usize),
+    policy: Policy,
+    mut trace: Option<&mut Trace>,
+) {
     let mut start = from;
     for row in text[from..to].split('\n') {
         let stray = row.len() >= STRAY_KEY_ROW
@@ -356,8 +435,17 @@ fn stray_rows(text: &str, from: usize, to: usize, cut: &mut impl FnMut(usize, us
                 token.len() >= STRAY_KEY_ROW
                     && token.bytes().any(|byte| byte.is_ascii_uppercase())
                     && token.bytes().any(|byte| byte.is_ascii_lowercase())
+                    // In structured records a long pure-alphabetic mixed-case
+                    // row is a word-like identifier (a test method or symbol),
+                    // not key material; require a digit or base64 punctuation
+                    // to keep catching raw encoded keys.
+                    && (policy == Policy::Log
+                        || token.bytes().any(|byte| !byte.is_ascii_alphabetic()))
             });
         if stray {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.push("stray-key-row", row.as_bytes());
+            }
             cut(start, start + row.len());
         }
         start += row.len() + 1;
@@ -421,7 +509,7 @@ fn gutter(c: char) -> bool {
         || "\u{2502}\u{2503}\u{2551}|\u{23bf}".contains(c)
 }
 
-fn prefixed_keys(text: &str) -> String {
+fn prefixed_keys(text: &str, trace: Option<&mut Trace>) -> String {
     const PREFIXES: [(&str, usize); 7] = [
         ("github_pat_", 20),
         ("ghp_", 20),
@@ -431,7 +519,7 @@ fn prefixed_keys(text: &str) -> String {
         ("ghr_", 20),
         ("sk-", 16),
     ];
-    rewrite_bytes(text, |bytes, at| {
+    rewrite_bytes(text, "prefixed-key", trace, |bytes, at| {
         if word_boundary(bytes, at) {
             let length = PREFIXES.iter().find_map(|(prefix, least)| {
                 let rest = bytes[at..].strip_prefix(prefix.as_bytes())?;
@@ -476,8 +564,8 @@ fn elided_sk_key_len(bytes: &[u8]) -> Option<usize> {
     (tail >= 4).then_some(3 + head + dots + tail)
 }
 
-fn bearer(text: &str) -> String {
-    rewrite_bytes(text, |bytes, at| {
+fn bearer(text: &str, trace: Option<&mut Trace>) -> String {
+    rewrite_bytes(text, "bearer-token", trace, |bytes, at| {
         if word_boundary(bytes, at) && starts_with_ignoring_case(bytes, at, "bearer") {
             let start = skip_hspace(bytes, at + 6);
             let end = skip_while(bytes, start, |b| {
@@ -786,9 +874,9 @@ fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usiz
     }
 }
 
-fn headers(text: &str) -> String {
+fn headers(text: &str, trace: Option<&mut Trace>) -> String {
     let mut authority_host_start: Option<usize> = None;
-    rewrite_bytes(text, |bytes, at| {
+    rewrite_bytes(text, "credential-header", trace, |bytes, at| {
         if let Some(host_start) = authority_host_start_at(bytes, at) {
             authority_host_start = Some(host_start);
         }
@@ -983,8 +1071,8 @@ fn userinfo_token_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn userinfo(text: &str) -> String {
-    rewrite_bytes(text, |bytes, at| {
+fn userinfo(text: &str, trace: Option<&mut Trace>) -> String {
+    rewrite_bytes(text, "url-userinfo", trace, |bytes, at| {
         if bytes[at..].starts_with(b"://") {
             let start = at + 3;
             let token = &bytes[start..userinfo_token_end(bytes, start)];
@@ -1016,8 +1104,8 @@ fn secret_name(name: &[u8]) -> bool {
             .any(|w| upper.windows(w.len()).any(|win| win == w.as_bytes()))
 }
 
-fn json_keys(text: &str) -> String {
-    rewrite_bytes(text, |bytes, at| {
+fn json_keys(text: &str, trace: Option<&mut Trace>) -> String {
+    rewrite_bytes(text, "json-secret-key", trace, |bytes, at| {
         if bytes[at] == b'"' {
             let close = skip_while(bytes, at + 1, word_byte);
             if close > at + 1
@@ -1044,10 +1132,10 @@ fn json_keys(text: &str) -> String {
     })
 }
 
-fn flags(text: &str) -> String {
+fn flags(text: &str, trace: Option<&mut Trace>) -> String {
     let lower = text.to_ascii_lowercase();
     let mut line_start = 0;
-    rewrite_bytes(text, |bytes, at| {
+    rewrite_bytes(text, "credential-flag", trace, |bytes, at| {
         if bytes[at] == b'\n' {
             line_start = at + 1;
         }
@@ -1087,8 +1175,8 @@ fn flags(text: &str) -> String {
     })
 }
 
-fn assignments(text: &str) -> String {
-    rewrite_bytes(text, |bytes, at| {
+fn assignments(text: &str, trace: Option<&mut Trace>) -> String {
+    rewrite_bytes(text, "secret-assignment", trace, |bytes, at| {
         if bytes[at] == b'=' {
             let name = assignment_ident_suffix(&bytes[..at]);
             if !name.is_empty() && secret_name(name) {

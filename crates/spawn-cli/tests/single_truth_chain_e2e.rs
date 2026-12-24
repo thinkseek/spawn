@@ -34,8 +34,35 @@ use pg_schema::schema_url;
 use serve_proc::ServeProcess;
 use spawn_host::{CasMerkleStore, GitBorderAdapter, bind_store_gc_fence};
 use spawn_node_proto::SigningKey;
-use spawn_postgres::testing::TestSchema;
+use spawn_postgres::testing::{TestDatabase, TestSchema};
 use spawn_postgres::{PostgresStore, evidence_record_digest};
+
+/// Schema- or database-scoped cleanup guard for an [`TruthE2eEnv`]. The
+/// advisory-lock test opts into a dedicated database so the database-global
+/// L1 landing lock cannot be contended by parallel test targets sharing the
+/// run database. The inner handles are retained only for their [`Drop`] impls;
+/// underscore-prefixed fields stay alive until the guard (and hence the env)
+/// drops without a dead-code suppression.
+struct DbGuard {
+    _schema: Option<TestSchema>,
+    _database: Option<TestDatabase>,
+}
+
+impl DbGuard {
+    fn schema(schema: TestSchema) -> Self {
+        Self {
+            _schema: Some(schema),
+            _database: None,
+        }
+    }
+
+    fn database(database: TestDatabase) -> Self {
+        Self {
+            _schema: None,
+            _database: Some(database),
+        }
+    }
+}
 
 const SPAWN_BIN: &str = env!("CARGO_BIN_EXE_spawn");
 
@@ -99,7 +126,6 @@ enum GateSigningMode<'a> {
 
 struct TruthE2eEnv {
     _scratch: ScratchDir,
-    _schema: TestSchema,
     db_url: String,
     store: Arc<PostgresStore>,
     base_dir: PathBuf,
@@ -114,6 +140,9 @@ struct TruthE2eEnv {
     verifier_digest: Sha256,
     cas_merkle: CasMerkleStore,
     ledger: TestPgRefLedger,
+    // Dropped last: keep the dedicated database/schema alive until every
+    // client connection is gone, then tear it down.
+    _db_guard: DbGuard,
 }
 
 fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
@@ -157,9 +186,24 @@ fn init_seed_bare_repo(base_dir: &Path) -> PathBuf {
 
 impl TruthE2eEnv {
     fn new(tag: &str) -> Self {
-        let (scratch, schema) = (scratch(tag), TestSchema::new(tag));
+        let schema = TestSchema::new(tag);
         let db_url = schema_url(&schema);
         let store = Arc::new(schema.store());
+        Self::assemble(tag, db_url, store, DbGuard::schema(schema))
+    }
+
+    /// Build the environment in a database dedicated to this test. Advisory
+    /// locks are database-local, so this keeps the fixed L1 landing lock away
+    /// from every other test target sharing the run database.
+    fn new_isolated(tag: &str) -> Self {
+        let database = TestDatabase::new(tag);
+        let db_url = database.url().to_string();
+        let store = Arc::new(database.store());
+        Self::assemble(tag, db_url, store, DbGuard::database(database))
+    }
+
+    fn assemble(tag: &str, db_url: String, store: Arc<PostgresStore>, db_guard: DbGuard) -> Self {
+        let scratch = scratch(tag);
         let base_dir = scratch.0.clone();
         let (ws_root, thin_ws_root) = (base_dir.join("ws"), base_dir.join("thin-empty"));
         let cas_dir = ws_root.join(".d6/cas");
@@ -212,7 +256,7 @@ impl TruthE2eEnv {
         fs::write(&anchors_path, serde_json::to_vec(&json!({"gate_keys": {verifier: gate_key.public_key().to_b64u()}, "gate_verifier_digests": {verifier: [verifier_digest.to_string()]}, "review_keys": {}, "producer_keys": {}})).unwrap()).unwrap();
         Self {
             _scratch: scratch,
-            _schema: schema,
+            _db_guard: db_guard,
             db_url,
             store,
             base_dir,
@@ -1015,7 +1059,11 @@ fn scenario_4_negative_signatures_and_unverified_live_drift() {
 
 #[test]
 fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
-    let env = TruthE2eEnv::new("s6_abort");
+    // A dedicated database is required: the landing lock key is database-global,
+    // and check-tests runs many test targets against one run database. Without
+    // isolation a concurrent landing in another target can hold the same key in
+    // the window after this test releases its own lock.
+    let env = TruthE2eEnv::new_isolated("s6_abort");
     let (tid, base, _) = env.execute_candidate_and_gate(
         "w-ab",
         "cap-workspace-toolchain",
@@ -1040,40 +1088,45 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
         .unwrap();
     let ts = tid.to_string();
     let abort = ["task", "abort-landing", "--id", &ts, "--reason", "op"];
-    assert!(!env.run_spawn(&abort, None, &[]).status.success());
+    let first = env.run_spawn(&abort, None, &[]);
+    assert!(
+        !first.status.success(),
+        "abort while the landing lock is held must be refused: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     let _: bool = c
         .query_one("select pg_advisory_unlock(1399957337)", &[])
         .unwrap()
         .get(0);
-    // The L1 landing-hold lock (1399957337) is a single database-global
-    // advisory lock: the gate's sharded check-tests multiplexes every target
-    // into one disposable database (unique schemas isolate tables, not this
-    // lock), so a concurrent landing/drop/abort in another shard can hold it in
-    // the gap after the test's own unlock. abort-landing takes a non-blocking
-    // try-lock and answers 55P03 ("retry after landing hold clears"), so retry
-    // exactly that transient condition like the operator/integrator does. Any
-    // other failure is a real regression and panics with the command's stderr.
-    let mut abort_out = None;
+    // The landing-hold key (1399957337) is a single database-global advisory
+    // lock: abort-landing takes a non-blocking try-lock and answers 55P03 with
+    // "task <id> landing push is in flight; retry after landing hold clears"
+    // while another landing/drop/abort holds it. new_isolated() gives this test
+    // its own database so sharded check-tests targets cannot contend across
+    // databases, but another backend inside this database can still hold the
+    // key in the gap after the test's own unlock. Boundedly retry only that
+    // lock-busy condition, as the operator/integrator does; any other failure
+    // is a real regression and panics immediately with the command output.
+    let mut second = None;
     for attempt in 0..100u32 {
         let out = env.run_spawn(&abort, None, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
-            abort_out = Some(out);
+            second = Some(out);
             break;
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let lock_busy = stderr.contains("55P03") || stderr.contains("landing push is in flight");
+        let lock_busy = stderr.contains("55P03")
+            || stderr.contains("landing push is in flight")
+            || stderr.contains("retry after landing hold clears");
         assert!(
             lock_busy,
-            "second abort-landing failed for a non-lock reason: {stderr}"
-        );
-        assert!(
-            attempt < 99,
-            "abort-landing stayed lock-busy after 100 attempts: {stderr}"
+            "abort after unlock failed for a non-lock reason (attempt {attempt}):\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&out.stdout)
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let abort_out = abort_out.expect("abort-landing retry loop must record an output");
-    assert_eq!(json_out(&abort_out)["aborted_landing"], true);
+    let second = second.expect("abort-landing did not succeed within the retry window");
+    assert_eq!(json_out(&second)["aborted_landing"], true);
     let leases: i64 = c
         .query_one("select count(*) from coord_leases where task = $1", &[&tid])
         .unwrap()

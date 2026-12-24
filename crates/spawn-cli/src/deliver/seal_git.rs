@@ -953,7 +953,10 @@ pub(crate) fn remote_report(
     };
     if head == base {
         return Ok(work_invalid(format!(
-            "the returned commit {head} is its delivery's base: a contracted task commits a new \
+            "the returned commit {head} is its delivery's base {base}: this delivery made no \
+             new commit. Rewrite `{HANDOFF}` afresh with this delivery's work (and commit any \
+             code changes), then run `git add -f {HANDOFF}` and `git commit`, push the new \
+             commit, and return that new commit hash; a contracted task commits a new \
              `{HANDOFF}` with its work for each delivery"
         )));
     }
@@ -1057,8 +1060,12 @@ pub(super) fn fresh_draft(
     };
     if matches!(delivered.find(&path)?, Some(Found::File { oid: prior, .. }) if prior == oid) {
         return Ok(Err(format!(
-            "`{HANDOFF}` in the returned commit {head} is the one its delivery's base {base} \
-             holds: a contracted task writes its handoff afresh for each delivery"
+            "`{HANDOFF}` in the returned commit {head} is byte-identical to the one its \
+             delivery's base {base} holds: the new commit did not update the handoff for this \
+             delivery. Rewrite `{HANDOFF}` afresh with this delivery's work, run \
+             `git add -f {HANDOFF}` and `git commit` (a follow-up commit is fine), push it, \
+             and return the new commit; a contracted task writes its handoff afresh for each \
+             delivery"
         )));
     }
     Ok(parse_draft_for_seal(&bytes).map_err(|r| r.describe()))

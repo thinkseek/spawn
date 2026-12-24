@@ -3180,7 +3180,8 @@
         "scripts/redact/test-secret-values.sh",
         "scripts/rsi/check-credential-prints.py",
         "scripts/rsi/test-check-credential-prints.sh",
-        "crates/spawn-core/tests/redact_matrix.rs"
+        "crates/spawn-core/tests/redact_matrix.rs",
+        "crates/spawn-core/tests/redact_handoff_policy.rs"
       ],
       "relations": [
         {
