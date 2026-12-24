@@ -334,13 +334,17 @@ fn credential_health_manifest_legacy_env_and_sha256_prefix() {
     assert!(!h1.contains("super-secret"));
 
     let probes = parse_upstream_probes(
-        "astergate=http://127.0.0.1:8080/healthz, bad space=http://x, relay=http://127.0.0.1:8791/healthz, astergate=http://dup",
+        "astergate=http://127.0.0.1:8080/v1/models|desktop.astergate.vultr.key, bad space=http://x, badcred=http://127.0.0.1/x|../etc/passwd, relay=http://127.0.0.1:8791/healthz, astergate=http://dup",
     );
     assert_eq!(
         probes,
         vec![
-            ("astergate".into(), "http://127.0.0.1:8080/healthz".into()),
-            ("relay".into(), "http://127.0.0.1:8791/healthz".into()),
+            (
+                "astergate".into(),
+                "http://127.0.0.1:8080/v1/models".into(),
+                Some("desktop.astergate.vultr.key".into()),
+            ),
+            ("relay".into(), "http://127.0.0.1:8791/healthz".into(), None),
         ]
     );
 }

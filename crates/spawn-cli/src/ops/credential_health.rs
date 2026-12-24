@@ -291,15 +291,25 @@ fn check_row(
     }
 }
 
-pub(super) fn parse_upstream_probes(raw: &str) -> Vec<(String, String)> {
+pub(super) fn parse_upstream_probes(raw: &str) -> Vec<(String, String, Option<String>)> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let ok_c = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     for item in raw.split([',', '\n']) {
-        let Some((name, url)) = item.trim().split_once('=') else {
+        let Some((name, rhs)) = item.trim().split_once('=') else {
             continue;
         };
-        let (name, url) = (name.trim(), url.trim());
+        let (url, cred) = match rhs.split_once('|') {
+            Some((u, c)) if !u.trim().starts_with("unix://") => {
+                let cid = c.trim();
+                if cid.is_empty() || cid.contains("..") || !cid.chars().all(ok_c) {
+                    continue;
+                }
+                (u.trim(), Some(cid.to_string()))
+            }
+            _ => (rhs.trim(), None),
+        };
+        let name = name.trim();
         if name.is_empty()
             || !name.chars().all(ok_c)
             || !ok_url(url)
@@ -308,17 +318,76 @@ pub(super) fn parse_upstream_probes(raw: &str) -> Vec<(String, String)> {
         {
             continue;
         }
-        out.push((name.to_string(), url.to_string()));
+        out.push((name.to_string(), url.to_string(), cred));
     }
     out
 }
 
+fn probe_health_with_bearer(url: &str, token: Option<&str>) -> String {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let Some(tok) = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.contains(['\r', '\n', '"']))
+    else {
+        return probe_health(url);
+    };
+    let Ok(mut child) = Command::new("curl")
+        .args([
+            "-s",
+            "-m",
+            "5",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-K",
+            "-",
+            "--",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return "000".into();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("header = \"Authorization: Bearer {tok}\"\n").as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return "000".into();
+    };
+    let c = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()) {
+        c
+    } else {
+        "000".into()
+    }
+}
+
 fn check_upstream_probes(
-    probes: &[(String, String)],
+    probes: &[(String, String, Option<String>)],
+    keep_dir: &Path,
     faults: &mut BTreeMap<(String, String), String>,
 ) {
-    for (name, url) in probes {
-        let code = probe_health(url);
+    for (name, url, cred_id) in probes {
+        let token = match cred_id {
+            Some(cid) => {
+                let p = keep_dir.join(cid);
+                let Ok(tok) = fs::read_to_string(&p) else {
+                    faults.insert(
+                        (name.clone(), UPSTREAM_CLS.into()),
+                        format!("cred {cid} unreadable"),
+                    );
+                    continue;
+                };
+                Some(tok)
+            }
+            None => None,
+        };
+        let code = probe_health_with_bearer(url, token.as_deref());
         if code != "200" {
             faults.insert((name.clone(), UPSTREAM_CLS.into()), format!("probe {code}"));
         }
@@ -327,14 +396,14 @@ fn check_upstream_probes(
 
 fn sync_alerts(
     rows: &[ManifestRow],
-    probes: &[(String, String)],
+    probes: &[(String, String, Option<String>)],
     faults: &BTreeMap<(String, String), String>,
 ) {
     let Ok(store) = open_store() else { return };
     let open = store.open_alert_rows_of(&[KIND]).unwrap_or_default();
     let now = spawn_core::server_error::now_ms() / 1_000;
     let mut subjs: Vec<_> = rows.iter().map(|r| (r.id.clone(), CRED_CLS)).collect();
-    for (name, _) in probes {
+    for (name, _, _) in probes {
         subjs.push((name.clone(), UPSTREAM_CLS));
     }
     subjs.push((HOST.into(), "go_unit_pg_isolation"));
@@ -387,7 +456,7 @@ fn run_check(manifest_path: Option<&Path>) -> Result<i32, String> {
         .or_else(|| env_value("SPAWN_CREDENTIAL_UPSTREAM_PROBES"))
         .unwrap_or_default();
     let probes = parse_upstream_probes(&upstream_raw);
-    check_upstream_probes(&probes, &mut faults);
+    check_upstream_probes(&probes, &keep, &mut faults);
     let pg = |t: &str| t.contains("spawn.env") || t.contains("DATABASE_URL");
     for gu in GO_UNITS.split_whitespace() {
         let f_pg = fs::read_to_string(udir.join(gu)).is_ok_and(|t| pg(&t));
