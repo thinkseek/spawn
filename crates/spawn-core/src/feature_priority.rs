@@ -8,6 +8,9 @@ use serde_json::Value;
 
 const CROSS_REPO_FAN_BONUS: usize = 4;
 
+/// Continuous queue wait threshold (`30 min`) per anti-starvation priority promotion step.
+pub const AGING_STEP_MS: i64 = 30 * 60 * 1_000;
+
 /// Criticality chain tier declared in `registry.json` (SSOT).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -108,6 +111,35 @@ impl PriorityBand {
             Self::P2 => 2,
         }
     }
+    /// Anti-starvation aged band: promote 1 tier per 30 min waiting (capped at `P0`).
+    #[must_use]
+    pub const fn aged(self, wait_ms: i64) -> Self {
+        if wait_ms <= 0 {
+            return self;
+        }
+        let steps = wait_ms / AGING_STEP_MS;
+        match (self, steps) {
+            (Self::P1, 0) | (Self::P2, 1) => Self::P1,
+            (Self::P2, 0) => Self::P2,
+            _ => Self::P0,
+        }
+    }
+    /// Remote gate priority weight with anti-starvation aging (never preempts red-main repair `8`).
+    #[must_use]
+    pub const fn aged_gate_job_priority(self, is_main_green_repair: bool, wait_ms: i64) -> i32 {
+        self.aged(wait_ms).gate_job_priority(is_main_green_repair)
+    }
+}
+
+/// Pure deterministic `A3` WSJF + 30m anti-starvation sort key (smaller tuple runs first).
+#[must_use]
+pub fn wsjf_priority_key(score: u32, wait_ms: i64, est_effort_min: u32) -> (u8, u32) {
+    let eff_band = PriorityBand::from_score(score).aged(wait_ms);
+    let eff_min = u64::from(est_effort_min.max(1));
+    let denom = (eff_min * 10_000).isqrt().max(1);
+    let wsjf_x100 = (u64::from(score) * 10_000) / denom;
+    let clamped = u32::try_from(wsjf_x100).unwrap_or(u32::MAX);
+    (eff_band.queue_rank(), u32::MAX - clamped)
 }
 
 /// Capability record fed into [`score_capabilities`].
