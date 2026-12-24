@@ -11,8 +11,8 @@ use spawn_node_proto::SigningKey;
 use crate::missions::TempDirGuard;
 
 use super::{
-    cmd_verify, judge, merge, resolve_gate, resolve_web_node_modules, run, scenario_env, select,
-    verifier_digest, web_deps_lock_sha,
+    SCENARIO_ENV_STRIP, cmd_verify, judge, merge, resolve_gate, resolve_web_node_modules, run,
+    scenario_env, select, verifier_digest, web_deps_lock_sha,
 };
 
 fn scratch(tag: &str) -> TempDirGuard {
@@ -220,12 +220,8 @@ fn scenario_env_and_selection_contract() {
     let real = std::fs::canonicalize(&exe).unwrap_or(exe).into_os_string();
     for bin in [None, Some(""), Some(" \t")] {
         let set = envs(bin);
-        for k in [
-            "SPAWN_BASELINE_TREE",
-            "SPAWN_SERVE_LOCAL_OPEN",
-            "SPAWN_SERVE_OPEN_NETWORKS",
-        ] {
-            assert_eq!(set.get(OsStr::new(k)), Some(&None));
+        for k in SCENARIO_ENV_STRIP {
+            assert_eq!(set.get(OsStr::new(k)), Some(&None), "must strip {k}");
         }
         assert_eq!(set.get(OsStr::new("SPAWN_BIN")), Some(&Some(real.clone())));
     }
