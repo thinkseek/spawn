@@ -7,7 +7,7 @@ export type AbSourceKind = "paired_ab" | "metric_gate" | "direct_gate";
 export type AbBenchVerdictKind = "improved" | "neutral_plateau" | "regressed";
 
 export interface AbFeatureRef {
-  id: string; title: string; objectives: readonly number[];
+  id: string; title: string; kind?: string; objectives: readonly number[];
   evidence: { tasks: readonly { id: number | null }[]; landings: readonly { task: number | null }[] };
 }
 export interface AbFeatureMissionRef { id: number | null; features: readonly AbFeatureRef[]; }
@@ -92,7 +92,7 @@ export function normalizeFeatureRefs(value: unknown): AbFeatureMissionRef[] {
       features: readList(m.features).map((rawF) => {
         const f = readObject(rawF), ev = readObject(f.evidence);
         return {
-          id: readText(f.id), title: readText(f.title),
+          id: readText(f.id), title: readText(f.title), kind: readText(f.kind) || undefined,
           objectives: readList(f.objectives).map((n) => readNumber(n)).filter((n) => n > 0),
           evidence: {
             tasks: readList(ev.tasks).map((tk) => ({ id: readNumber(readObject(tk).id) })),
@@ -106,13 +106,17 @@ export function normalizeFeatureRefs(value: unknown): AbFeatureMissionRef[] {
 
 export function buildFeatureLookup(missions: readonly AbFeatureMissionRef[]): FeatureLookup {
   const byId = new Map<string, AbFeatureRef>(), byTask = new Map<number, string>(), byMissionObjective = new Map<string, string>();
+  const setPreferred = <K,>(map: Map<K, string>, key: K, f: AbFeatureRef) => {
+    const prev = map.get(key);
+    if (!prev || (byId.get(prev)?.kind === "domain" && f.kind !== "domain")) map.set(key, f.id);
+  };
   for (const m of missions) {
     for (const f of m.features) {
       if (!f.id) continue;
       byId.set(f.id, f);
-      for (const tk of f.evidence.tasks) if (tk.id !== null && tk.id > 0) byTask.set(tk.id, f.id);
-      for (const l of f.evidence.landings) if (l.task !== null) byTask.set(l.task, f.id);
-      if (m.id !== null) for (const obj of f.objectives) byMissionObjective.set(`${m.id}:${obj}`, f.id);
+      for (const tk of f.evidence.tasks) if (tk.id !== null && tk.id > 0) setPreferred(byTask, tk.id, f);
+      for (const l of f.evidence.landings) if (l.task !== null) setPreferred(byTask, l.task, f);
+      if (m.id !== null) for (const obj of f.objectives) setPreferred(byMissionObjective, `${m.id}:${obj}`, f);
     }
   }
   return { byId, byTask, byMissionObjective };

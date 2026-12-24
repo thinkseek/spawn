@@ -48,3 +48,25 @@ fn truth_target_and_cache_compute_serve_and_hit_matrix() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snapshot_truth_refuses_uppercase_hex_snapshot_head() {
+    let dir = crate::test_scratch::TestScratch::new("fm", "truth-upper-oid");
+    let cov = dir.join("feature-coverage.json");
+    let truth = dir.join("feature-truth.json");
+    let upper = "A".repeat(40);
+    std::fs::write(&cov, "{}").unwrap();
+    std::fs::write(
+        &truth,
+        json!({"snapshot_head": upper, "registry_sha256": "b".repeat(64)}).to_string(),
+    )
+    .unwrap();
+    crate::serve::with_test_feature_coverage_source(
+        FeatureCoverageSource::PrecomputedSnapshot { snapshot_path: cov },
+        || {
+            let ans = crate::serve::feature_map::feature_truth_answer("");
+            assert_eq!(ans.status, 503);
+            assert!(ans.body.contains("lowercase hex"), "{}", ans.body);
+        },
+    );
+}

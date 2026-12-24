@@ -175,3 +175,27 @@ test("priority normalization preserves bands, chain tiers, and mission rollups",
   assert.equal(map.missions[0].features[0].priority?.cross_repo, true);
   assert.equal(map.missions[0].features[1].priority, null);
 });
+
+test("task evidence preserves squash landed_commit and GATE_EVIDENCE_GAP missing reason", () => {
+  const map = F.normalizeFeatureMap({
+    generated_at_ms: 2000,
+    missions: [{
+      id: 4, text: "Spawn",
+      features: [{
+        id: "cap-proof", title: "Proof", single_truth: { kind: "unproven", reason: "no proof" },
+        evidence: {
+          tasks_total: 2,
+          tasks: [
+            { id: 11, state: "landed", candidate: "aaaa1111bbbb2222", landed_commit: "cccc3333dddd4444", updated_at_ms: 1900 },
+            { id: 12, state: "reported", candidate: "eeee5555", gate_gap: { event: 77, missing: "missing Test(cargo test)", at_ms: 1950 }, updated_at_ms: 1950 },
+          ],
+        },
+      }],
+    }],
+  });
+  const tasks = map.missions[0].features[0].evidence.tasks;
+  assert.equal(tasks[0].candidate, "aaaa1111bbbb2222");
+  assert.equal(tasks[0].landed_commit, "cccc3333dddd4444");
+  assert.equal(tasks[0].gate_gap, null);
+  assert.deepEqual(tasks[1].gate_gap, { event: 77, missing: "missing Test(cargo test)", at_ms: 1950 });
+});

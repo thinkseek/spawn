@@ -1388,7 +1388,7 @@ macro_rules! mission_task_chain {
 }
 
 macro_rules! mission_rows {
-    ($missions:literal) => {
+    ($missions:literal $(, $feature_fields:literal)?) => {
         concat!(
             r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
@@ -1429,6 +1429,7 @@ from (
                      'delivered_at_ms', k.delivered_at_ms, 'updated_at_ms', k.updated_at_ms,
                      ",
             mission_task_chain!(),
+            $($feature_fields,)?
             r",
                      'gates', coalesce((
                         select jsonb_agg(jsonb_build_object(
@@ -1459,7 +1460,24 @@ select coalesce(jsonb_agg(jsonb_build_object(
 pub(crate) const FEATURE_MISSIONS_FOR: &str = mission_rows!(
     "(m.objectives is not null or jsonb_array_length(m.sources) > 0) \
      and m.state in ('open', 'active') \
-     and ($1::bigint is null or m.id = $1::bigint)"
+     and ($1::bigint is null or m.id = $1::bigint)",
+    r",
+                     'contract_goal', (select c.contract ->> 'goal' from coord_contracts c
+                                        where c.task = k.id order by c.revision desc limit 1),
+                     'landed_commit', case when k.state = 'landed' then (
+                       select e.kind #>> '{detail,record,to}'
+                         from spawn_events e where e.session_id = 'session_control'
+                          and e.event_name = 'control.recorded'
+                          and e.session_seq = (select max(f.session_seq) from mission_task_stage_facts f
+                             where f.task_id = k.id and f.event_type = 'task.landed')) end,
+                     'gate_gap', case when k.state = 'reported' then (
+                       select jsonb_build_object('event', e.id, 'missing', r ->> 'missing_evidence', 'at_ms', e.recorded_at_ms)
+                         from spawn_events e cross join lateral (select e.kind #> '{detail,record}' as r) x
+                        where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+                          and e.session_seq = (select max(f.session_seq) from mission_task_stage_facts f
+                             where f.task_id = k.id and f.event_type in ('task.gated','task.reported'))
+                          and r ->> 'type' = 'task.gated' and r ->> 'verdict' = 'host_fault'
+                          and r ->> 'revision' = k.revisions::text and r ->> 'evidence' = 'gate_evidence_gap') end"
 );
 
 pub(crate) const SOURCE_MISSIONS: &str = concat!(

@@ -16,7 +16,14 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 
-import { categoryLabel, formatMetricPair, formatSpeedup, type FeatureAbRollup } from "../../abExperiments";
+import {
+  categoryLabel,
+  formatMetricPair,
+  formatSpeedup,
+  sourceLabel as abSourceLabel,
+  verdictLabel as abVerdictLabel,
+  type FeatureAbRollup,
+} from "../../abExperiments";
 import { clockTime, relativeTime } from "../../format";
 import {
   CHAIN_TIER_LABEL,
@@ -272,6 +279,10 @@ function FeatureDetailBody(p: {
     (best, item) => (!best || (item.updated_at_ms ?? 0) > (best.updated_at_ms ?? 0) ? item : best),
     null,
   );
+  const recentTasks = [...feature.evidence.tasks]
+    .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0))
+    .slice(0, 4);
+  const gateGapTasks = recentTasks.filter((tk) => tk.gate_gap?.missing);
   const parentNode = feature.parent ? tree.nodes[feature.parent] : null;
   const childIds = tree.nodes[feature.id]?.children ?? [];
   const summary = featureSummary(feature, locale);
@@ -456,6 +467,105 @@ function FeatureDetailBody(p: {
             </>
           )}
         </dl>
+        {gateGapTasks.length > 0 && (
+          <div
+            data-gate-evidence-gap="true"
+            className="mt-1.5 flex flex-col gap-1 rounded-control border border-warning/35 bg-wait-tint px-2.5 py-2 text-micro"
+          >
+            <p className="font-medium text-warning">
+              {t("门禁缺证阻断（GATE_EVIDENCE_GAP）", "Gate evidence gap (GATE_EVIDENCE_GAP)")}
+            </p>
+            {gateGapTasks.map((tk) => (
+              <div key={tk.id ?? "gap"} className="flex flex-col gap-0.5 text-foreground">
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-faint-foreground">
+                  {tk.id !== null && (
+                    <a
+                      href={`#/missions?mission=${mission.id}&task=${tk.id}`}
+                      className={cx("font-medium text-info hover:underline", FOCUS_RING)}
+                    >
+                      #{tk.id}
+                    </a>
+                  )}
+                  {tk.gate_gap?.event !== null && tk.gate_gap?.event !== undefined && (
+                    <span>event #{tk.gate_gap.event}</span>
+                  )}
+                  {tk.gate_gap?.at_ms ? <span>· {relativeTime(tk.gate_gap.at_ms, locale)}</span> : null}
+                </div>
+                <p className="break-words text-foreground">{tk.gate_gap?.missing}</p>
+              </div>
+            ))}
+          </div>
+        )}
+        {recentTasks.length > 0 && (
+          <ul
+            data-linked-tasks="true"
+            className={cx(INSET_BOX, "mt-1.5 flex flex-col divide-y divide-surface-border p-2 text-micro")}
+          >
+            {recentTasks.map((tk, i) => {
+              const cand = tk.candidate ? tk.candidate.slice(0, 8) : null;
+              const landed = tk.landed_commit ? tk.landed_commit.slice(0, 8) : null;
+              const squashed = Boolean(tk.landed_commit && tk.candidate && tk.landed_commit !== tk.candidate);
+              return (
+                <li key={tk.id ?? i} className="flex flex-col gap-0.5 py-1 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {tk.id !== null ? (
+                      <a
+                        href={`#/missions?mission=${mission.id}&task=${tk.id}`}
+                        className={cx("font-mono font-medium text-info hover:underline", FOCUS_RING)}
+                      >
+                        #{tk.id}
+                      </a>
+                    ) : (
+                      <span className="font-mono text-faint-foreground">#?</span>
+                    )}
+                    <span className={CHIP_MUTED}>{taskStateLabel(tk.state, locale)}</span>
+                    {tk.objective !== null && (
+                      <span className="font-mono text-faint-foreground">
+                        {objectiveName(mission.id, tk.objective)}
+                      </span>
+                    )}
+                    {tk.updated_at_ms ? (
+                      <span className="text-faint-foreground">{relativeTime(tk.updated_at_ms, locale)}</span>
+                    ) : null}
+                    {tk.session_id && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenSession(tk.session_id!)}
+                        className={cx("ml-auto inline-flex items-center gap-0.5 text-info hover:underline", FOCUS_RING)}
+                      >
+                        {t("会话", "Session")} <ArrowUpRight size={10} />
+                      </button>
+                    )}
+                  </div>
+                  {(cand || landed) && (
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-faint-foreground">
+                      {squashed ? (
+                        <span
+                          data-squash-commit-mismatch="true"
+                          className="text-warning"
+                          title={t(
+                            `Squash 实际落地 ${tk.landed_commit} 与已签候选 ${tk.candidate} 不同`,
+                            `Squash landed ${tk.landed_commit} differs from signed candidate ${tk.candidate}`,
+                          )}
+                        >
+                          {t(`Squash 落地 ${landed} ≠ 已签候选 ${cand}`, `Squash landed ${landed} ≠ signed cand ${cand}`)}
+                        </span>
+                      ) : landed ? (
+                        <span title={tk.landed_commit ?? undefined}>
+                          {t(`落地 ${landed}`, `landed ${landed}`)}
+                        </span>
+                      ) : (
+                        <span title={tk.candidate ?? undefined}>
+                          {t(`候选 ${cand}`, `cand ${cand}`)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </Section>
 
       <SingleTruthPanel feature={feature} mission={mission} onSelectNode={onSelectNode} />
@@ -616,15 +726,28 @@ function FeatureDetailBody(p: {
             </div>
             <ul className="divide-y divide-surface-border">
               {[...abRollup.experiments].reverse().slice(0, 4).map((e, i) => (
-                <li key={`${e.seq}-${i}`} className="flex items-center justify-between gap-2 py-1 text-micro">
+                <li key={`${e.seq}-${i}`} data-ab-trace-row="true" className="flex items-center justify-between gap-2 py-1 text-micro">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-foreground">{e.stage_id ?? (e.title || `#${e.task_id ?? "?"}`)}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate font-medium text-foreground">{e.stage_id ?? (e.title || `#${e.task_id ?? "?"}`)}</span>
+                      {e.task_id !== null && (
+                        <a
+                          href={`#/missions?mission=${mission.id}&task=${e.task_id}`}
+                          className={cx("shrink-0 font-mono text-info hover:underline", FOCUS_RING)}
+                        >
+                          #{e.task_id}
+                        </a>
+                      )}
+                    </div>
                     <div className="truncate font-mono text-faint-foreground">
-                      {categoryLabel(e.category, locale)} · {formatMetricPair(e)} · {relativeTime(e.at_ms, locale)}
+                      {categoryLabel(e.category, locale)} · {abSourceLabel(e.source_kind, locale)} · {formatMetricPair(e)}
+                      {e.candidate ? ` · ${e.candidate.slice(0, 8)}` : ""}
+                      {e.anchor_ref ? ` · anchor:${e.anchor_ref.slice(0, 8)}` : ""}
+                      {` · ${relativeTime(e.at_ms, locale)}`}
                     </div>
                   </div>
                   <ToneChip tone={e.gate_verdict !== "accepted" || e.bench_verdict === "regressed" ? "fail" : e.bench_verdict === "improved" ? "ok" : "idle"}>
-                    {e.speedup !== null ? formatSpeedup(e.speedup) : (e.bench_verdict ?? e.gate_verdict)}
+                    {e.speedup !== null ? formatSpeedup(e.speedup) : abVerdictLabel(e.bench_verdict ?? e.gate_verdict, locale)}
                   </ToneChip>
                 </li>
               ))}

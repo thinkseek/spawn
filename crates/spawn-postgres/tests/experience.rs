@@ -16,6 +16,23 @@ use spawn_core::port::EventLog;
 
 const LEGACY_MISSION_PREFIX: &str = include_str!("fixtures/legacy_mission_rows_prefix.sql");
 
+fn strip_feature_task_extras(mut missions: Value) -> Value {
+    if let Some(arr) = missions.as_array_mut() {
+        for m in arr {
+            if let Some(tasks) = m.get_mut("tasks").and_then(Value::as_array_mut) {
+                for t in tasks {
+                    if let Some(obj) = t.as_object_mut() {
+                        obj.remove("contract_goal");
+                        obj.remove("landed_commit");
+                        obj.remove("gate_gap");
+                    }
+                }
+            }
+        }
+    }
+    missions
+}
+
 fn ctrl(client: &mut Client, rec: &Value) -> i64 {
     client
         .query_one("select spawn_control_record($1)", &[rec])
@@ -179,7 +196,7 @@ fn stage_facts_fold_matches_legacy_mission_rows_and_survives_refold() {
         "{LEGACY_MISSION_PREFIX} (m.objectives is not null or jsonb_array_length(m.sources) > 0) and m.state in ('open','active')) x"
     );
     let legacy_feat: Value = db.query_one(&legacy_sql, &[]).unwrap().get(0);
-    let current_feat = store.feature_missions().unwrap();
+    let current_feat = strip_feature_task_extras(store.feature_missions().unwrap());
     assert_eq!(
         current_feat, legacy_feat,
         "feature_missions matches legacy SQL exactly"
@@ -191,7 +208,10 @@ fn stage_facts_fold_matches_legacy_mission_rows_and_survives_refold() {
     db.batch_execute("select spawn_control_refold()").unwrap();
     assert_eq!(store.task_stages(ta).unwrap(), stages_before);
     assert_eq!(store.last_gates().unwrap(), gates_before);
-    assert_eq!(store.feature_missions().unwrap(), legacy_feat);
+    assert_eq!(
+        strip_feature_task_extras(store.feature_missions().unwrap()),
+        legacy_feat
+    );
 }
 
 fn seed_chain_parity_mission(store: &spawn_postgres::PostgresStore, db: &mut Client) -> (i64, i64) {
@@ -287,7 +307,10 @@ fn stage_facts_chain_projection_matches_legacy_oracle_across_upgrade_and_refold(
         "{LEGACY_MISSION_PREFIX} (m.objectives is not null or jsonb_array_length(m.sources) > 0) and m.state in ('open','active')) x"
     );
     let legacy: Value = db.query_one(&legacy_sql, &[]).unwrap().get(0);
-    assert_eq!(store.feature_missions().unwrap(), legacy);
+    assert_eq!(
+        strip_feature_task_extras(store.feature_missions().unwrap()),
+        legacy
+    );
     assert_eq!(store.objective_missions().unwrap(), legacy);
 
     let tasks = legacy[0]["tasks"].as_array().unwrap();
@@ -319,10 +342,16 @@ fn stage_facts_chain_projection_matches_legacy_oracle_across_upgrade_and_refold(
         col.get::<_, Option<String>>(1).as_deref(),
         Some("'{}'::jsonb")
     );
-    assert_eq!(store.feature_missions().unwrap(), legacy);
+    assert_eq!(
+        strip_feature_task_extras(store.feature_missions().unwrap()),
+        legacy
+    );
 
     db.batch_execute("select spawn_control_refold()").unwrap();
-    assert_eq!(store.feature_missions().unwrap(), legacy);
+    assert_eq!(
+        strip_feature_task_extras(store.feature_missions().unwrap()),
+        legacy
+    );
 }
 
 #[test]

@@ -5,7 +5,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
-    BoundaryPolicy, FeatureRegistry, InventoryEntry, SCHEMA_VERSION, ScanCounts, scan_coverage,
+    BoundaryPolicy, FeatureRegistry, InventoryEntry, SCHEMA_VERSION, ScanCounts, ScanReport,
+    scan_coverage,
 };
 use spawn_postgres::{FeatureMapUpsert, PostgresStore};
 
@@ -126,8 +127,9 @@ fn sync_source(
     }
     let found = crate::sources::main_blob(Path::new(source), REGISTRY)?;
     let parsed = found.as_deref().and_then(|t| serde_json::from_str(t).ok());
-    let counts = coverage(source, &head, parsed.as_ref())?;
-    let clean = parsed.is_some() && counts.unassociated_wild == 0 && counts.stale_references == 0;
+    let scan = coverage(source, &head, parsed.as_ref())?;
+    let clean = parsed.is_some_and(|r| r.schema_version == SCHEMA_VERSION) && scan.is_clean();
+    let counts = scan.counts;
     for (m, dir) in due {
         let backlog = dir
             .as_deref()
@@ -243,7 +245,7 @@ fn dispatch(
     }
     let (wild, stale) = (counts.unassociated_wild, counts.stale_references);
     let brief = format!(
-        "Generate or update {REGISTRY} so that every in-scope file belongs to a feature (now \
+        "Generate or update {REGISTRY} with schema v{SCHEMA_VERSION}, no orphan or invalid relations, and ensure every in-scope file belongs to a feature (now \
          {wild} wild) and no feature names a missing file (now {stale} stale): `spawn features \
          check --purity enforce --deps enforce` must pass. Change {REGISTRY} and nothing else."
     );
@@ -257,7 +259,7 @@ fn dispatch(
     Ok(())
 }
 
-fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fallible<ScanCounts> {
+fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fallible<ScanReport> {
     let listed = crate::sources::git(&["--git-dir", source, "ls-tree", "-r", "-l", "-z", head])?;
     let inventory: Vec<InventoryEntry> = listed
         .split('\0')
@@ -280,7 +282,7 @@ fn coverage(source: &str, head: &str, registry: Option<&FeatureRegistry>) -> Fal
         intent: Vec::new(),
     };
     let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
-    Ok(scan_coverage(registry.unwrap_or(&generic), &inventory, now).counts)
+    Ok(scan_coverage(registry.unwrap_or(&generic), &inventory, now))
 }
 
 fn land(
@@ -301,11 +303,12 @@ fn land(
         .ok()
         .and_then(|_| git(&["cat-file", "blob", &at_main]).ok())
         .and_then(|t| serde_json::from_str(&t).ok());
-    if main_reg.is_some() {
-        let counts = coverage(source, &main, main_reg.as_ref())?;
-        if counts.unassociated_wild + counts.stale_references + counts.invalid_relations == 0 {
-            return Ok("skipped: main is already clean".into());
-        }
+    if main_reg
+        .as_ref()
+        .is_some_and(|r| r.schema_version == SCHEMA_VERSION)
+        && coverage(source, &main, main_reg.as_ref())?.is_clean()
+    {
+        return Ok("skipped: main is already clean".into());
     }
     let commit = git(&[
         "rev-parse",
@@ -327,10 +330,9 @@ fn land(
     }
     let text = git(&["cat-file", "blob", &format!("{commit}:{REGISTRY}")])?;
     let registry: FeatureRegistry = serde_json::from_str(&text)?;
-    let counts = coverage(source, &commit, Some(&registry))?;
-    let bad = counts.unassociated_wild + counts.stale_references + counts.invalid_relations;
-    if registry.schema_version != SCHEMA_VERSION || bad > 0 {
-        return Err(format!("{REGISTRY} there is not clean: {}", json!(counts)).into());
+    let scan = coverage(source, &commit, Some(&registry))?;
+    if registry.schema_version != SCHEMA_VERSION || !scan.is_clean() {
+        return Err(format!("{REGISTRY} there is not clean: {}", json!(scan.counts)).into());
     }
     let tree = git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
     let message = format!("feature map: land task {} ({REGISTRY})", task["id"]);

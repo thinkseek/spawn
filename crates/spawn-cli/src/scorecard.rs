@@ -20,6 +20,7 @@ use spawn_core::port::TranscriptArchive as _;
 use spawn_core::stage_progress::summarize_ab_gains;
 use spawn_postgres::PostgresStore;
 
+pub(crate) use ab::extract_feature_from_goal;
 use ab::fold_ab_trail;
 use history::{Facts, History};
 use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction};
