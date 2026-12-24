@@ -528,3 +528,49 @@ fn relative_backlog_owner_and_snapshot_contract() {
     );
     assert_eq!(row(&store, bid)["updated_at_ms"], snapped["updated_at_ms"]);
 }
+
+#[test]
+fn invalid_relations_and_orphans_are_not_clean_and_refused_on_land() {
+    let schema = TestSchema::new("feature_sync_invalid_rel");
+    let store = schema.store();
+    let repo = Repo::new("invalid-rel");
+    let bad_reg = json!({
+        "schema_version": 1, "initiative_id": "demo",
+        "boundary": {"project_name": "demo", "description": "all", "included_categories": [], "exclusions": []},
+        "features": [{
+            "id": "cap-orphan", "title": "Orphan", "kind": "capability", "parent": null,
+            "summary": "dangling relation", "files": ["src/lib.rs", REGISTRY],
+            "relations": [{"kind": "depends_on", "target": "cap-missing"}],
+            "provenance": {"objectives": [], "tasks": [], "agents": [], "commits": [], "tests": [], "deploys": [], "artifacts": [], "discussions": []}
+        }]
+    })
+    .to_string();
+    let base = repo.commit(
+        &[("src/lib.rs", "pub fn a() {}\n"), (REGISTRY, &bad_reg)],
+        "main",
+    );
+    let id = store
+        .mission_add("demo", &json!([repo.bare]), "human")
+        .unwrap();
+    sync(&store, &repo, &mission(&store, id), &Value::Null, false);
+    let snapped = row(&store, id);
+    assert_eq!(snapped["counts"]["unassociated_wild"], 0);
+    assert_eq!(snapped["counts"]["stale_references"], 0);
+    assert!(snapped["counts"]["invalid_relations"].as_u64().unwrap() > 0);
+    assert!(
+        snapped["sync_task"].is_i64(),
+        "dirty invalid_relations must dispatch sync: {snapped}"
+    );
+
+    // Landing a branch whose registry still has invalid relations is refused.
+    let bad_reg_v2 = bad_reg.replace("dangling relation", "still dangling relation");
+    repo.commit(&[(REGISTRY, &bad_reg_v2)], "spawn/bad");
+    repo.reset(&base);
+    let (m, r) = pending(&store, id, "bad", Value::Null, &base, &base);
+    sync(&store, &repo, &m, &r, false);
+    assert_eq!(
+        repo.main(),
+        base,
+        "must not land registry with invalid relations"
+    );
+}

@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 28] = [
+const BUILT_IN: [(&str, [f64; 4]); 30] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
@@ -21,6 +21,8 @@ const BUILT_IN: [(&str, [f64; 4]); 28] = [
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
     ("claude-opus-5", [4.0, 20.0, 5.0, 0.2]),
     ("deepseek-v4-1-flash", [0.27, 1.10, 0.27, 0.07]),
+    ("deepseek-v4p1-flash", [0.27, 1.10, 0.27, 0.07]),
+    ("deepseek-v4p1-flash-1214", [0.27, 1.10, 0.27, 0.07]),
     ("deepseek-flash", [0.30, 1.20, 0.30, 0.006]),
     ("gemini-4-neon", [1.25, 10.0, 1.25, 0.3125]),
     ("gemini-4-carbon", [2.00, 10.00, 2.00, 0.10]),
@@ -131,13 +133,15 @@ impl Prices {
                 .then_some(&name[..dash])
         }
         fn strip_effort(name: &str) -> &str {
-            ["-low", "-medium", "-high", "-xhigh", "-max"]
+            ["-low", "-medium", "-high", "-xhigh", "-max", "-ultrafast"]
                 .into_iter()
                 .find_map(|s| name.strip_suffix(s))
                 .unwrap_or(name)
         }
         fn strip_vendor_prefix(name: &str) -> Option<&str> {
             [
+                "passthrough/accounts/fireworks/models/",
+                "accounts/fireworks/models/",
                 "passthrough/",
                 "anthropic/",
                 "openai/",
@@ -315,5 +319,21 @@ mod tests {
         .unwrap();
         assert!((ov.usd("gemini-4-neon-high", [1_000_000, 0, 0, 0]).unwrap() - 9.0).abs() < 1e-12);
         assert!((ov.usd("gemini-4-neon", [1_000_000, 0, 0, 0]).unwrap() - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn deepseek_v4p1_fireworks_aliases_match_built_in_rates() {
+        let bi = Prices::built_in();
+        for fw_model in [
+            "deepseek-v4p1-flash-1214",
+            "deepseek-v4p1-flash-1214-ultrafast",
+            "passthrough/deepseek-v4p1-flash-1214",
+            "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214-ultrafast",
+        ] {
+            assert!(
+                (bi.usd(fw_model, [1_000_000, 0, 0, 0]).unwrap() - 0.27).abs() < 1e-12,
+                "{fw_model} should match deepseek-v4p1-flash pricing"
+            );
+        }
     }
 }

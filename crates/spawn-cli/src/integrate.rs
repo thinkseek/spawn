@@ -842,12 +842,15 @@ impl Mission {
     ) -> Vec<&Task> {
         let mut ready: Vec<&Task> = self.ready_tasks().collect();
         let red_active = self.red.is_some();
+        let now_ms = self.now_ms;
         ready.sort_by_key(|t| {
             let repair = u8::from(!(red_active && t.is_main_green_repair()));
+            let wait_ms = now_ms.map_or(0, |now| now.saturating_sub(t.updated_at_ms).max(0));
             let band = task_bands
                 .get(&t.id)
                 .copied()
                 .unwrap_or(spawn_core::feature_priority::PriorityBand::P2)
+                .aged(wait_ms)
                 .queue_rank();
             (repair, band, t.updated_at_ms, t.id)
         });
@@ -2061,6 +2064,8 @@ struct Integrator {
     upstream: RefCell<upstream::UpstreamState>,
     /// Per-task throttle for unrecoverable `landing::land` errors so a hot retry logs once/minute.
     landing_backoff: RefCell<HashMap<i64, Instant>>,
+    /// Per-mission deduplication of `abort-halt auto-resume budget exhausted` stderr notices by `halt_at_ms`.
+    exhausted_halt_logged: RefCell<HashMap<i64, i64>>,
 }
 
 fn red_for(ms: i64) -> String {
@@ -2212,6 +2217,17 @@ struct Ready {
     priority_band: spawn_core::feature_priority::PriorityBand,
     probe: Option<String>,
     candidate: Option<String>,
+}
+
+fn remote_gate_priority(mission: &Mission, task: &Task, root: &Path) -> i32 {
+    let band = mission_task_bands(mission, Some(root))
+        .get(&task.id)
+        .copied()
+        .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
+    let wait_ms = mission
+        .now_ms
+        .map_or(0, |now| now.saturating_sub(task.updated_at_ms).max(0));
+    band.aged_gate_job_priority(task.is_main_green_repair(), wait_ms)
 }
 
 fn mission_task_bands(
@@ -2384,6 +2400,7 @@ impl Integrator {
             reads: RefCell::new(reads::PassReads::default()),
             upstream: RefCell::new(upstream::UpstreamState::default()),
             landing_backoff: RefCell::new(HashMap::new()),
+            exhausted_halt_logged: RefCell::new(HashMap::new()),
         }
     }
 
@@ -3780,6 +3797,10 @@ impl Integrator {
         Ok(SourceStep::Continue { judgeable, held })
     }
 
+    fn maybe_auto_resume(&self, store: &PostgresStore, mission: &Mission) -> Result<bool, String> {
+        maybe_auto_resume_abort_halt(store, mission, &mut self.exhausted_halt_logged.borrow_mut())
+    }
+
     fn mission(
         &self,
         store: &Arc<PostgresStore>,
@@ -3790,8 +3811,9 @@ impl Integrator {
         fresh: bool,
     ) -> Result<bool, String> {
         if mission.halted.is_some() {
-            return maybe_auto_resume_abort_halt(store, mission);
+            return self.maybe_auto_resume(store, mission);
         }
+        self.exhausted_halt_logged.borrow_mut().remove(&mission.id);
         let scenarios = pinned(Path::new(&mission.gate));
         let names = gate::scenario_names(&scenarios)?;
         let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
@@ -3900,7 +3922,16 @@ impl Integrator {
         };
         ready.sort_by_key(|c| {
             let repair = u8::from(!(c.gated.red.is_some() && c.task.is_main_green_repair()));
-            (repair, c.priority_band.queue_rank(), since(c), c.task.id)
+            let wait_ms = c
+                .gated
+                .now_ms
+                .map_or(0, |now| now.saturating_sub(since(c)).max(0));
+            (
+                repair,
+                c.priority_band.aged(wait_ms).queue_rank(),
+                since(c),
+                c.task.id,
+            )
         });
         for candidate in ready {
             if self
@@ -5809,11 +5840,7 @@ impl Judge {
             );
             return None;
         }
-        let gate_band = mission_task_bands(req.mission, Some(self.root.as_path()))
-            .get(&req.task.id)
-            .copied()
-            .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
-        let gate_prio = gate_band.gate_job_priority(req.task.is_main_green_repair());
+        let gate_prio = remote_gate_priority(req.mission, req.task, self.root.as_path());
         let request = remote::PrimaryRequest {
             task: Some(req.task.id),
             whose: format!("task {}", req.task.id),
@@ -7883,7 +7910,23 @@ pub(crate) fn auto_resume_halt_time(
     mission.halt_at_ms
 }
 
-fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Result<bool, String> {
+pub(crate) fn should_log_abort_halt_exhausted(
+    logged: &mut HashMap<i64, i64>,
+    mission_id: i64,
+    halt_at_ms: i64,
+) -> bool {
+    if logged.get(&mission_id) == Some(&halt_at_ms) {
+        return false;
+    }
+    logged.insert(mission_id, halt_at_ms);
+    true
+}
+
+fn maybe_auto_resume_abort_halt(
+    store: &PostgresStore,
+    mission: &Mission,
+    exhausted_logged: &mut HashMap<i64, i64>,
+) -> Result<bool, String> {
     if mission
         .halted
         .as_deref()
@@ -7900,7 +7943,14 @@ fn maybe_auto_resume_abort_halt(store: &PostgresStore, mission: &Mission) -> Res
     let cooldown_ms = env_secs_ms("SPAWN_MISSION_AUTO_RESUME_COOLDOWN_SECS", 600);
     let now = mission.now_ms.unwrap_or_else(now_ms);
     let Some(halt_at) = auto_resume_halt_time(mission, now, max, cooldown_ms) else {
-        if !mission.paused && mission.auto_resume_count >= max {
+        if !mission.paused
+            && mission.auto_resume_count >= max
+            && should_log_abort_halt_exhausted(
+                exhausted_logged,
+                mission.id,
+                mission.halt_at_ms.unwrap_or(0),
+            )
+        {
             eprintln!(
                 "integrate: mission {}: abort-halt auto-resume budget ({max}) exhausted; \
                  the halt stays for a human (`spawn mission resume --id {})",
@@ -8322,6 +8372,17 @@ mod adt_tests {
         assert_eq!(patch_bytes(Some("-1")), MAX_PATCH_BYTES);
         assert_eq!(patch_bytes_words(64 << 20), "64 MiB");
         assert_eq!(patch_bytes_words(1_500_000), "1500000 bytes");
+    }
+
+    #[test]
+    fn abort_halt_exhausted_log_deduplicates_per_mission_and_halt_timestamp() {
+        let mut seen = HashMap::new();
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 10_000));
+        assert!(!should_log_abort_halt_exhausted(&mut seen, 1, 10_000));
+        assert!(should_log_abort_halt_exhausted(&mut seen, 13, 10_000));
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 20_000));
+        seen.remove(&1);
+        assert!(should_log_abort_halt_exhausted(&mut seen, 1, 20_000));
     }
 
     #[test]

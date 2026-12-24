@@ -61,7 +61,10 @@ test("resolves 3-tier implicit Feature Map linkage, filtering, and per-feature r
   const lookup = buildFeatureLookup(normalizeFeatureRefs({
     missions: [{
       id: 7,
-      features: [{ id: "cap-pa-android", title: "Android", objectives: [5], evidence: { tasks: [{ id: 133 }], landings: [{ task: 155 }] } }],
+      features: [
+        { id: "cap-pa-android", title: "Android", kind: "capability", objectives: [5], evidence: { tasks: [{ id: 133 }], landings: [{ task: 155 }] } },
+        { id: "domain-pa", title: "PA Domain", kind: "domain", objectives: [5], evidence: { tasks: [{ id: 133 }], landings: [] } },
+      ],
     }],
   }));
   const exps = normalizeAbExperiments([
@@ -125,7 +128,19 @@ test("SSR renders AbJourneyChart, AbAutomationWorkbench, and FeatureInspector li
 
   const map = normalizeFeatureMap({
     generated_at_ms: 1_700_000_000_000,
-    missions: [{ id: 7, text: "PA", features: [{ id: "cap-pa-android-ui", title: "Android UI", kind: "capability", objectives: [6], evidence: { tasks: [{ id: 155 }] } }] }],
+    missions: [{
+      id: 7, text: "PA",
+      features: [{
+        id: "cap-pa-android-ui", title: "Android UI", kind: "capability", objectives: [6],
+        evidence: {
+          tasks_total: 2,
+          tasks: [
+            { id: 155, state: "landed", candidate: "6ec771ea04f4aaaa", landed_commit: "9999888877776666", updated_at_ms: 1_700_000_000_000 },
+            { id: 156, state: "reported", candidate: "badc0ffee999", gate_gap: { event: 404, missing: "missing Test(cargo test -p spawn-cli)", at_ms: 1_700_000_060_000 }, updated_at_ms: 1_700_000_060_000 },
+          ],
+        },
+      }],
+    }],
   });
   const mission = map.missions[0], tree = buildFeatureMindMapTree(mission);
   const abByFeature = rollupAbByFeature(exps, buildFeatureLookup([mission]));
@@ -135,7 +150,13 @@ test("SSR renders AbJourneyChart, AbAutomationWorkbench, and FeatureInspector li
     fileIndex: buildFileIndex(mission.features), relationIndex: buildRelationIndex(mission.features),
     abRollup: rollup, onSelectNode: noop, onOpenSession: noop, onClose: noop,
   });
-  for (const token of ["隐式关联 A/B 实验（2）", "累积 E2E", "×1.33", "#/scorecard?feature=cap-pa-android-ui&amp;mission=7"]) {
+  for (const token of [
+    "隐式关联 A/B 实验（2）", "累积 E2E", "×1.33",
+    "#/scorecard?feature=cap-pa-android-ui&amp;mission=7",
+    "data-gate-evidence-gap=\"true\"", "missing Test(cargo test -p spawn-cli)",
+    "data-squash-commit-mismatch=\"true\"", "99998888", "6ec771ea",
+    "data-ab-trace-row=\"true\"", "#/missions?mission=7&amp;task=155", "anchor:6834226",
+  ]) {
     assert.ok(inspHtml.includes(token), `inspector missing ${token}`);
   }
   const mindHtml = render("zh", FeatureMindMap, {

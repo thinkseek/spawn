@@ -246,6 +246,8 @@ export type FeatureSource = ReturnType<typeof readSource>;
 
 const readGate = wObj({ verdict: wStr("unknown"), reason: "s?", at_ms: "n?" });
 
+const readGateGap = wOptObj({ event: "n?", missing: "s?", at_ms: "n?" });
+
 const readTask = wObj({
   id: "n?",
   state: wStr("unknown"),
@@ -256,7 +258,9 @@ const readTask = wObj({
   revisions: "n",
   candidate: "s?",
   base: "s?",
+  landed_commit: "s?",
   updated_at_ms: "n?",
+  gate_gap: readGateGap,
   review: wObj({ note: "s?", accepted: "b", sent_back: "b", last_gate: wOpt(readGate) }),
   gates: wList(readGate),
 });

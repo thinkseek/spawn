@@ -28,6 +28,7 @@ import {
 } from "../src/home.ts";
 import { coreLinesView, spanWords, trendView, unitWords } from "../src/coreLines.ts";
 import { lastParagraph, needsHuman, normalizeAttention } from "../src/attention.ts";
+import { normalizeGraftMonitor } from "../src/graftMonitor.ts";
 
 const answer = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
 
@@ -97,6 +98,7 @@ test("health reasons decode and route each alert to its diagnostic page", () => 
   const groups = {
     "#/settings/subscriptions": ["credential_health", "model_auth"],
     "#/missions": ["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"],
+    "#/graft": ["graft_watchdog_stale", "graft_host_alert"],
     "#/hardware": ["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale", "backup_budget", "drill_failed", "graft_unhealthy", "database_size"],
     "#/fleet": ["server_error", "deploy_failed", "unknown"],
   };
@@ -112,6 +114,42 @@ test("graft_unhealthy alert has localized titles", () => {
   const alert = { key: "graft_unhealthy:graftd:1", kind: "graft_unhealthy", subject: "graftd" };
   assert.match(alertTitle(alert, null, "en"), /Graft sync is unhealthy/);
   assert.match(alertTitle(alert, null, "zh"), /Graft 同步异常/);
+  assert.match(alertTitle({ key: "graft_watchdog_stale:n252", kind: "graft_watchdog_stale", subject: "n252" }, null, "zh"), /巡检上报中断/);
+  assert.match(alertTitle({ key: "graft_host_alert:desktop", kind: "graft_host_alert", subject: "desktop" }, null, "zh"), /节点巡检告警/);
+});
+
+test("recovering system status decodes ops_handling without marking healthy or attention", () => {
+  const recovering = normalizeHome({
+    ...answer,
+    system_status: {
+      ...answer.system_status,
+      tone: "recovering",
+      reasons: [],
+      ops_handling: [
+        {
+          key: "server_error:serve:abc",
+          kind: "server_error",
+          subject: "spawn-serve",
+          text: "500 on /api/home",
+          handler: "supervisor",
+          fired_at_ms: 1_700_000_000_000,
+        },
+        {
+          key: "graft_unhealthy:graftd:1",
+          kind: "graft_unhealthy",
+          subject: "graftd",
+          text: "peer lag",
+          handler: "ops_resident",
+          fired_at_ms: 1_700_000_010_000,
+        },
+      ],
+    },
+  });
+  assert.equal(recovering.system_status.tone, "recovering");
+  assert.equal(recovering.system_status.reasons.length, 0);
+  assert.equal(recovering.system_status.ops_handling.length, 2);
+  assert.equal(recovering.system_status.ops_handling[0]?.handler, "supervisor");
+  assert.equal(recovering.system_status.ops_handling[1]?.handler, "ops_resident");
 });
 
 test("attention normalization and needsHuman aggregation", () => {
@@ -121,4 +159,32 @@ test("attention normalization and needsHuman aggregation", () => {
   assert.deepEqual(att.pending, []);
   const nh = needsHuman(att, []);
   assert.equal(nh.count, 0);
+});
+
+test("graftMonitor normalizes Wave 1 staged peers, ground-truth obs, and pr-verify fields", () => {
+  const gm = normalizeGraftMonitor({
+    generated_at_ms: 1798100000000,
+    window: "24h",
+    summary: { status: "healthy", hosts_total: 1, hosts_healthy: 1 },
+    live_primary: {
+      configured: true, healthy: true, commit: "abc123", version: "0.1.0", uptime_secs: 60,
+      totals: { lands_ok: 4, train_executes: 3, changes_queued: 5, quarantine_rejected: 1 },
+      staged_peers: [{ repo: "thinkseek/spawn", branch: "main", staged_oid: "deadbeef1234", staged_at: "2026-12-24T01:00:00Z", staged_age_secs: 45 }],
+      repos: [{ repo: "thinkseek/spawn", mode: "primary", open_changes: 1, peer_state: "pending_push", relation: "local_ahead", failures: 0, last_synced_oid: "11112222", staged_oid: "deadbeef1234", staged_at: "2026-12-24T01:00:00Z", last_error: "" }],
+    },
+    hosts: [{
+      host: "n252", stale: false, age_ms: 1000,
+      latest: { ts: "2026-12-24T01:00:00Z", at_ms: 1798100000000, commit: "abc", active: true, health_ok: true, rss_mib: 32, metrics_ms: 1.2, dp_repos_mib: 512.5, obs_checked: 9, obs_drift_count: 0, pr_verify_ok: true, pr_verify_age_s: 30, pr_verify_outbox: 0 },
+      stats: { samples: 1 }, series: [], recent_events: [],
+    }],
+    guardians: [], alerts: [],
+  });
+  assert.equal(gm.live_primary.staged_peers[0]?.staged_oid, "deadbeef1234");
+  assert.equal(gm.live_primary.repos[0]?.staged_oid, "deadbeef1234");
+  assert.equal(gm.live_primary.totals.train_executes, 3);
+  assert.equal(gm.live_primary.totals.changes_queued, 5);
+  assert.equal(gm.hosts[0]?.latest.obs_checked, 9);
+  assert.equal(gm.hosts[0]?.latest.obs_drift_count, 0);
+  assert.equal(gm.hosts[0]?.latest.pr_verify_ok, true);
+  assert.equal(gm.hosts[0]?.latest.dp_repos_mib, 512.5);
 });

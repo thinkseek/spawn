@@ -3141,6 +3141,7 @@
       "parent": "domain-observability-ops",
       "summary": "Secret generation/rotation, credential health checks, HMAC fingerprints, transcript/control-stream redaction, and output masking hooks.",
       "files": [
+        ".graft/policy.json",
         "crates/spawn-cli/src/mask.rs",
         "crates/spawn-core/src/mask.rs",
         "crates/spawn-core/src/redact.rs",

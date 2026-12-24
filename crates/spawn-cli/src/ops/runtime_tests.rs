@@ -359,15 +359,16 @@ fn patrol_graft_responses_cover_healthy_peers_health_and_404_branches() {
     let metrics_ok = json!({
         "repos": [{"repo": "thinkseek/spawn"}],
         "totals": {"git_fetches": 12, "git_pushes": 3, "lands_ok": 5,
-                   "lands_failed": 1, "peer_reconcile_ok": 9, "peer_pushes": 4,
-                   "peer_diverged": 2},
+                   "lands_failed": 1, "quarantine_rejected": 2, "peer_reconcile_ok": 9,
+                   "peer_pushes": 4, "peer_diverged": 2},
+        "staged_peers": [{"repo": "thinkseek/spawn"}],
         "unhealthy_peers": [],
     });
     assert_eq!(
         evaluate_graft_responses(Ok(&health_ok), Ok(&metrics_ok)),
         GraftHealth::Healthy {
             summary: "ok commit=abc1234 repos=1 fetches=12 pushes=3 lands=5/1 \
-                      peer_pushes=4 diverged=2 unhealthy=0"
+                      quarantine_rej=2 peer_pushes=4 staged=1 diverged=2 unhealthy=0"
                 .into(),
         }
     );

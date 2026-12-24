@@ -261,6 +261,44 @@ fn selection_workers_limits_and_metrics_matrix() {
 }
 
 #[test]
+fn a3_wsjf_and_aging_prioritizes_fast_and_starved_objectives() {
+    // A3 WSJF + 30m anti-starvation aging: 60m-aged P2 (obj 10) outranks fresh P1 (obj 12),
+    // while fast P0 (obj 13, est=2m) outranks slow P0 (obj 11, est=25m).
+    let mut low_a3 = objective(10, false);
+    low_a3.feature = Some("cap-support".to_string());
+    let mut high_a3 = objective(11, false);
+    high_a3.feature = Some("cap-main".to_string());
+    let mut mid = objective(12, false);
+    mid.feature = Some("cap-core".to_string());
+    let mut fast_p0 = objective(13, false);
+    fast_p0.feature = Some("cap-main".to_string());
+    let scores_a3 = std::collections::HashMap::from([
+        ("cap-support".to_string(), 20),
+        ("cap-core".to_string(), 65),
+        ("cap-main".to_string(), 82),
+    ]);
+    let waits = std::collections::HashMap::from([(10, 60 * 60 * 1_000)]);
+    let efforts = std::collections::HashMap::from([(11, 25), (13, 2)]);
+    let ctx = super::PriorityContext {
+        scores: Some(&scores_a3),
+        wait_ms: Some(&waits),
+        est_effort_min: Some(&efforts),
+    };
+    assert_eq!(
+        ids(&super::choose_prioritized_a3(
+            &[low_a3, high_a3, mid, fast_p0],
+            &[],
+            &BTreeSet::new(),
+            &untried(),
+            &BTreeSet::new(),
+            &ctx,
+            4,
+        )),
+        vec![13, 10, 11, 12]
+    );
+}
+
+#[test]
 fn attempts_yields_mission4_fixtures_and_order_problems_matrix() {
     // 1. Evidence-against-work counting & yields.
     let outcomes = [

@@ -1,6 +1,6 @@
 //! Native event-driven self-healer (Layer 1 in-process PG actions + Layer 2 on-demand doctor).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -34,6 +34,7 @@ pub(crate) const SUPERVISOR_COOLDOWN_MS: i64 = 900_000;
 
 pub(crate) const DEFAULT_DOCTOR_DWELL_MS: i64 = 180_000;
 pub(crate) const DEFAULT_DOCTOR_COOLDOWN_MS: i64 = 3_600_000;
+pub(crate) const MAX_DOCTORS_PER_HALT: usize = 2;
 pub(crate) const DEFAULT_RESIDENT_COMPACT_TOKENS: i64 = 200_000;
 pub(crate) const RESIDENT_COMPACT_COOLDOWN_MS: i64 = 1_800_000;
 pub(crate) const DEFAULT_BLOCKED_TASK_DWELL_MS: i64 = 2_700_000;
@@ -244,6 +245,8 @@ pub(crate) struct OpenAlert {
     #[serde(default)]
     pub(crate) text: String,
     #[serde(default)]
+    pub(crate) fired_event_id: i64,
+    #[serde(default)]
     pub(crate) fired_at_ms: i64,
     #[serde(default)]
     pub(crate) evidence: Value,
@@ -334,6 +337,7 @@ struct NudgedHalt {
 pub(crate) struct SelfHealer {
     config: Config,
     last_triggered: HashMap<String, i64>,
+    doctor_trigger_times: HashMap<String, BTreeSet<i64>>,
     last_nudged_halts: HashMap<i64, NudgedHalt>,
     doctor_in_flight: Arc<AtomicBool>,
     next_due_ms: Option<i64>,
@@ -349,6 +353,7 @@ impl SelfHealer {
         Self {
             config,
             last_triggered: HashMap::new(),
+            doctor_trigger_times: HashMap::new(),
             last_nudged_halts: HashMap::new(),
             doctor_in_flight: Arc::new(AtomicBool::new(false)),
             next_due_ms: None,
@@ -448,6 +453,12 @@ impl SelfHealer {
                 .entry(tr.fingerprint.clone())
                 .and_modify(|at| *at = (*at).max(tr.at_ms))
                 .or_insert(tr.at_ms);
+            if tr.fingerprint.starts_with("doctor:") {
+                self.doctor_trigger_times
+                    .entry(tr.fingerprint.clone())
+                    .or_default()
+                    .insert(tr.at_ms);
+            }
         }
     }
 
@@ -499,7 +510,15 @@ impl SelfHealer {
             .open_alerts
             .iter()
             .filter(|a| {
-                if a.kind == "unverified_landings" || a.kind == "agent_stuck" {
+                if matches!(
+                    a.kind.as_str(),
+                    "unverified_landings"
+                        | "agent_stuck"
+                        | "mission_idle"
+                        | "admission_wait"
+                        | "guardrail_out_of_range"
+                        | "core_lines_stale"
+                ) {
                     return false;
                 }
                 if a.kind == "mission_halted" {
@@ -590,11 +609,15 @@ impl SelfHealer {
                     .filter(|g| !g.log_tail.is_empty())
                     .map(|g| bounded_redacted_tail(&g.log_tail, BUNDLE_LOG_TAIL_BYTES)),
             };
-            if let Err(next) = self.cooldown_ready(
-                &incident.fingerprint(),
-                now_ms,
-                self.config.doctor_cooldown_ms,
-            ) {
+            let fp = incident.fingerprint();
+            if self
+                .doctor_trigger_times
+                .get(&fp)
+                .is_some_and(|seen| seen.len() >= MAX_DOCTORS_PER_HALT)
+            {
+                continue;
+            }
+            if let Err(next) = self.cooldown_ready(&fp, now_ms, self.config.doctor_cooldown_ms) {
                 bump(next);
                 continue;
             }
@@ -870,6 +893,12 @@ impl SelfHealer {
             }))
             .map_err(|e| format!("self_heal.triggered: {e}"))?;
         self.last_triggered.insert(fingerprint.to_string(), at_ms);
+        if fingerprint.starts_with("doctor:") {
+            self.doctor_trigger_times
+                .entry(fingerprint.to_string())
+                .or_default()
+                .insert(at_ms);
+        }
         Ok(())
     }
 
@@ -1095,7 +1124,14 @@ fn build_supervisor_summary(
     let preview: Vec<String> = actionable
         .iter()
         .take(3)
-        .map(|a| format!("{} ({})", a.key, redact(&a.subject)))
+        .map(|a| {
+            let tag = if a.fired_event_id > 0 {
+                format!("[ops:{}] ", a.fired_event_id)
+            } else {
+                String::new()
+            };
+            format!("{tag}{} ({})", a.key, redact(&a.subject))
+        })
         .collect();
     let extra = if actionable.len() > 3 {
         format!(" (+{} more)", actionable.len() - 3)
@@ -1123,7 +1159,10 @@ fn build_supervisor_summary(
             let _ = write!(msg, " Log tail:\n{tail}");
         }
     }
-    msg.push_str(" Inspect live DB truth and handle the open escalations/missions.");
+    msg.push_str(
+        " Inspect live DB truth, self-heal and re-verify open alerts (never ignore or auto-ack); \
+         escalate with 'For the owner: [ops:<id>] <decision>' only when blocked on an owner decision or boundary.",
+    );
     msg
 }
 
@@ -1266,6 +1305,7 @@ mod tests {
                 kind: "unverified_landings".into(),
                 subject: "mission #1".into(),
                 text: "needs owner verify".into(),
+                fired_event_id: 0,
                 fired_at_ms: now - 1_000_000,
                 evidence: json!({}),
             }],
@@ -1282,6 +1322,7 @@ mod tests {
             kind: "mission_halted".into(),
             subject: "mission #1".into(),
             text: "mission #1 halted: 3 gate aborts".into(),
+            fired_event_id: 900,
             fired_at_ms: now - 60_000,
             evidence: json!({"event_id": 900, "reason": "3 gate aborts"}),
         });
@@ -1305,6 +1346,7 @@ mod tests {
         };
         assert_eq!(session_id, SUPERVISOR_SESSION);
         assert_eq!(*open_alerts, 1);
+        assert!(summary.contains("[ops:900]"), "{summary}");
         assert!(
             summary.contains("mission #1, task #42, verdict=aborted"),
             "{summary}"
@@ -1342,6 +1384,7 @@ mod tests {
                 kind: "mission_halted".into(),
                 subject: "mission #7".into(),
                 text: "mission #7 halted: abort streak".into(),
+                fired_event_id: 501,
                 fired_at_ms: now - 60_000,
                 evidence: json!({"event_id": 501, "reason": "abort streak"}),
             }],
@@ -1393,6 +1436,20 @@ mod tests {
         });
         let (actions, _) = healer.plan(&snap, now + 1_000_000);
         assert!(actions.is_empty());
+
+        // 4. One retry allowed after 1 hour; 3rd escalation for the same halt_event is capped.
+        let t2 = now + 3_600_000;
+        let (actions, _) = healer.plan(&snap, t2);
+        assert_eq!(actions.len(), 1);
+        snap.triggers.push(TriggerRecord {
+            fingerprint: incident.fingerprint(),
+            at_ms: t2,
+        });
+        let (actions, _) = healer.plan(&snap, t2 + 3_600_000);
+        assert!(
+            actions.is_empty(),
+            "same halt_event must stop escalating after MAX_DOCTORS_PER_HALT"
+        );
     }
 
     #[test]
@@ -1435,6 +1492,7 @@ mod tests {
                 kind: "mission_halted".into(),
                 subject: "mission #7".into(),
                 text: "token=sk-live-secret-token-1234567890".into(),
+                fired_event_id: 501,
                 fired_at_ms: now - 60_000,
                 evidence: json!({}),
             }],

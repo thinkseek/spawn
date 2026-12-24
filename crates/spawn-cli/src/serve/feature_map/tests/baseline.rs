@@ -66,18 +66,38 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
         prefetched_source_reds: None,
     };
     let ctx = verify_mission_tasks_crypto(&store, &mission_v, None, Some(&anchor), &env);
-    let specs = vec![test_spec("leaf-a", "capability", None, None, &[], true)];
-    let mut rows = vec![json!({"id": "leaf-a", "status": "planned", "sources": []})];
+    let specs = vec![
+        test_spec("leaf-a", "capability", None, None, &[], true),
+        test_spec("leaf-b", "capability", None, None, &[], true),
+    ];
+    let mut rows = vec![
+        json!({"id": "leaf-a", "status": "planned", "sources": []}),
+        json!({"id": "leaf-b", "status": "planned", "sources": []}),
+    ];
     let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
-    assert!(summary.verified > 0 || rows[0]["single_truth"].is_object());
+    assert_eq!((summary.live, summary.unproven), (1, 1));
+    assert_eq!(
+        rows[1]["single_truth"]["cause"], "missing_signature",
+        "uncovered feature on a valid signed baseline must report missing_signature: {rows:?}"
+    );
 
     store
         .feature_attestation_upsert(mission_id, head, "{}", "bad-sig")
         .unwrap();
     let ctx_bad = verify_mission_tasks_crypto(&store, &mission_v, None, Some(&anchor), &env);
-    let mut bad_rows = vec![json!({"id": "leaf-a", "status": "planned", "sources": []})];
+    let mut bad_rows = vec![
+        json!({"id": "leaf-a", "status": "planned", "sources": []}),
+        json!({"id": "leaf-b", "status": "planned", "sources": []}),
+    ];
     let bad_sum = attach_single_truth(&specs, Some(&anchor), &ctx_bad, &mut bad_rows);
     assert_eq!(bad_sum.verified, 0);
+    assert_eq!(bad_rows[0]["single_truth"]["cause"], "untrusted_signature");
+    assert!(
+        bad_rows[0]["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("canonical statement")),
+        "tampered baseline rejection reason must surface: {bad_rows:?}"
+    );
 }
 
 fn check_result(id: &str, passed: bool) -> BaselineCheckResult {

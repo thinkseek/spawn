@@ -182,7 +182,8 @@ export function FleetView(p: FleetViewProps) {
               (n) => n.state === "live" || (n.state === "lost" && nodeAvailability(n).kind === "intermittent"),
             );
             const urgent =
-              data.system_status.tone !== "healthy" ||
+              data.system_status.tone === "attention" ||
+              data.system_status.tone === "degraded" ||
               data.action_required.act_count > 0 ||
               !allNodesWell ||
               Boolean(safeHomeError);

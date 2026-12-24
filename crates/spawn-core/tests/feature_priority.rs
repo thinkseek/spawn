@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use spawn_core::feature_priority::{
-    GitChurn, LiveSignals, PriorityBand, compute_priority, task_priority_band,
+    AGING_STEP_MS, GitChurn, LiveSignals, PriorityBand, compute_priority, task_priority_band,
+    wsjf_priority_key,
 };
 
 #[test]
@@ -101,4 +102,39 @@ fn git_log_parser_filters_docs_and_task_band_matches_objective_or_brief() {
         task_priority_band(None, "misc cleanup", &obj_feats, &map),
         PriorityBand::P2
     );
+}
+
+#[test]
+fn a3_aging_and_wsjf_boundaries_prevent_starvation_without_preempting_repair() {
+    // Exact 30m / 60m aging steps + negative/extreme wait safety.
+    assert_eq!(PriorityBand::P2.aged(i64::MIN), PriorityBand::P2);
+    assert_eq!(PriorityBand::P2.aged(0), PriorityBand::P2);
+    assert_eq!(PriorityBand::P2.aged(AGING_STEP_MS - 1), PriorityBand::P2);
+    assert_eq!(PriorityBand::P2.aged(AGING_STEP_MS), PriorityBand::P1);
+    assert_eq!(
+        PriorityBand::P2.aged(2 * AGING_STEP_MS - 1),
+        PriorityBand::P1
+    );
+    assert_eq!(PriorityBand::P2.aged(2 * AGING_STEP_MS), PriorityBand::P0);
+    assert_eq!(PriorityBand::P2.aged(i64::MAX), PriorityBand::P0);
+    assert_eq!(PriorityBand::P1.aged(AGING_STEP_MS), PriorityBand::P0);
+
+    // Aged P2 waiting 24h promotes to P0 (prio=6) but NEVER preempts red-main repair (prio=8).
+    let day_ms = 24 * 60 * 60 * 1_000;
+    assert_eq!(PriorityBand::P2.aged_gate_job_priority(false, day_ms), 6);
+    assert_eq!(PriorityBand::P2.aged_gate_job_priority(true, 0), 8);
+    assert!(
+        PriorityBand::P2.aged_gate_job_priority(true, 0)
+            > PriorityBand::P2.aged_gate_job_priority(false, day_ms)
+    );
+
+    // WSJF: within same band, fast P0 (est=2m) sorts ahead of slow P0 (est=20m);
+    // aged P2 (score=30, waited 60m -> P0) sorts ahead of fresh P1 (score=70, waited 0m -> P1).
+    let fast_p0 = wsjf_priority_key(80, 0, 2);
+    let slow_p0 = wsjf_priority_key(85, 0, 20);
+    assert!(fast_p0 < slow_p0, "fast P0 should beat slow P0 via WSJF");
+
+    let aged_p2 = wsjf_priority_key(30, 2 * AGING_STEP_MS, 5);
+    let fresh_p1 = wsjf_priority_key(70, 0, 1);
+    assert!(aged_p2 < fresh_p1, "60m-aged P2 should outrank fresh P1");
 }

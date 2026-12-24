@@ -41,7 +41,8 @@ const unknownKind = (p: string, kind: never): never => {
   throw new HomeSchemaError(`${p}.kind`, `a known kind (got ${String(kind)})`);
 };
 
-const TONES = ["healthy", "attention", "degraded"] as const;
+const TONES = ["healthy", "recovering", "attention", "degraded"] as const;
+const OPS_HANDLERS = ["supervisor", "ops_resident"] as const;
 const SOURCES = ["nodes", "attention", "missions", "alerts", "approvals"] as const;
 const DOWN_CAUSES = ["unreachable", "no_session", "ended"] as const;
 const NODE_KINDS = ["control_plane", "worker"] as const;
@@ -55,6 +56,7 @@ const ACTION_TONES = ["act", "know"] as const;
 const CHOICE_ACTIONS = ["allow", "allow_always", "deny", "keys"] as const;
 
 export type SystemHealthTone = (typeof TONES)[number];
+export type OpsHandler = (typeof OPS_HANDLERS)[number];
 export type HomeSource = (typeof SOURCES)[number];
 export type SupervisorDownCause = (typeof DOWN_CAUSES)[number];
 export type AgentLiveBucket = (typeof BUCKETS)[number];
@@ -64,6 +66,14 @@ export type NodeAvailabilityClass =
 export type BadgeTone = "success" | "info" | "warning" | "danger" | "neutral";
 
 const readAlertRef = S.obj({ key: "s", kind: "s", subject: "s" });
+const readAutoHandledAlert = S.obj({
+  key: "s",
+  kind: "s",
+  subject: "s",
+  text: "s",
+  handler: S.oneOf(OPS_HANDLERS),
+  fired_at_ms: "n?",
+});
 const readCapacity = S.obj({ available_bytes: "n", total_bytes: "n", low: "b" });
 const readDisk = S.obj({ available_bytes: "n", total_bytes: "n", low: "b", label: "s" });
 
@@ -115,14 +125,18 @@ function readReason(v: unknown, p: string) {
   }
 }
 
-const readSystemStatus = S.obj({
-  tone: S.oneOf(TONES),
-  reasons: S.arr(readReason),
-  host_resources: S.obj({
-    memory: S.nullable(readCapacity),
-    disk: S.nullable(readDisk),
-  }),
-});
+const readSystemStatus = (v: unknown, p: string) => {
+  const s = R(v, p);
+  return {
+    tone: s.oneOf("tone", TONES),
+    reasons: s.arr("reasons", readReason),
+    ops_handling: s.o.ops_handling === undefined ? [] : s.arr("ops_handling", readAutoHandledAlert),
+    host_resources: S.obj({
+      memory: S.nullable(readCapacity),
+      disk: S.nullable(readDisk),
+    })(s.o.host_resources, `${p}.host_resources`),
+  };
+};
 
 const readTopology = (v: unknown, p: string) => {
   const t = R(v, p);
@@ -568,6 +582,7 @@ const readHome = S.obj({
 });
 
 export type HealthReason = ReturnType<typeof readReason>;
+export type AutoHandledAlert = ReturnType<typeof readAutoHandledAlert>;
 export type HomeSystemStatus = ReturnType<typeof readSystemStatus>;
 export type HomeNodeSummary = ReturnType<typeof readHomeNode>;
 export type ClusterTopology = ReturnType<typeof readTopology>;
@@ -619,14 +634,23 @@ const names = (list: readonly string[], locale: Locale, shown = 3): string => {
 const nodeHref = (nodes: readonly string[]) =>
   nodes[0] ? `#/hardware?node=${encodeURIComponent(nodes[0])}` : "#/hardware";
 
-function diagnosticHref(kind: string): string {
+export function diagnosticHref(kind: string): string {
   if (["credential_health", "model_auth"].includes(kind)) return "#/settings/subscriptions";
+  if (kind === "cost_budget") return "#/cost";
   if (kind === "unverified_landings") return "#/features";
   if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
     return "#/missions";
-  if (["disk_low", "memory_low", "tmpfs_high", "node_lost", "archive_failed", "backup_stale",
-       "backup_budget", "drill_failed", "graft_unhealthy", "database_size"].includes(kind)) return "#/hardware";
+  if (["graft_watchdog_stale", "graft_host_alert"].includes(kind)) return "#/graft";
+  if (["disk_low", "memory_low", "tmpfs_high", "load_high", "node_lost", "archive_failed", "backup_stale",
+       "backup_budget", "drill_failed", "graft_unhealthy", "database_size", "gate_degradation",
+       "gate_toolchain_unhealthy"].includes(kind)) return "#/hardware";
   return "#/fleet";
+}
+
+export function opsHandlerLabel(handler: OpsHandler, locale: Locale): string {
+  return handler === "ops_resident"
+    ? tr(locale, "运维常驻自愈", "Ops resident")
+    : tr(locale, "主控自愈", "Supervisor");
 }
 
 export function reasonWords(
@@ -720,7 +744,9 @@ const DEGRADED_REASONS = new Set<HealthReason["kind"]>([
   "disk_full",
 ]);
 
-export const reasonTone = (reason: HealthReason): Exclude<SystemHealthTone, "healthy"> =>
+export const reasonTone = (
+  reason: HealthReason,
+): Exclude<SystemHealthTone, "healthy" | "recovering"> =>
   DEGRADED_REASONS.has(reason.kind) ? "degraded" : "attention";
 
 export function clusterWords(

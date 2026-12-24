@@ -311,6 +311,8 @@ pub(super) fn evaluate_graft_responses(
         metric_u64(totals, "peer_pushes"),
         metric_u64(totals, "peer_diverged"),
     );
+    let quarantine_rejected = metric_u64(totals, "quarantine_rejected");
+    let staged_peers = metrics["staged_peers"].as_array().map_or(0, Vec::len);
     let unhealthy_peers: Vec<&str> = metrics["unhealthy_peers"]
         .as_array()
         .map_or(Vec::new(), |peers| {
@@ -318,7 +320,8 @@ pub(super) fn evaluate_graft_responses(
         });
     let mut summary = format!(
         "commit={commit} repos={repos} fetches={fetches} pushes={pushes} \
-         lands={lands_ok}/{lands_failed} peer_pushes={peer_pushes} \
+         lands={lands_ok}/{lands_failed} quarantine_rej={quarantine_rejected} \
+         peer_pushes={peer_pushes} staged={staged_peers} \
          diverged={diverged} unhealthy={}",
         unhealthy_peers.len()
     );

@@ -29,8 +29,10 @@ const shortPath = (p: string) => p.split("/").slice(-2).join("/") || p;
 
 export function RawArchiveView() {
   const { locale, t } = useLocale();
-  const [node, setNode] = useState<string | null>(null);
-  const [source, setSource] = useState<string | null>(null);
+  const filter = (key: string) => typeof window === "undefined" ? null :
+    new URLSearchParams(window.location.hash.split("?")[1]).get(key);
+  const [node, setNode] = useState(() => filter("node"));
+  const [source, setSource] = useState(() => filter("source"));
   const [query, setQuery] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
   const [index, setIndex] = useState<RawSessionsIndex | null>(null);
