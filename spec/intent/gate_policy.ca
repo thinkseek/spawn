@@ -1,0 +1,40 @@
+// Spawn A/B PR Gate Policy Kernel (Cairn Verified Core).
+// Pure decision kernel: regression veto, paired A/B requirement, low-ROI LOC bloat cap.
+// 5 atomic primitives only: type, op, rule, trace, budget.
+//
+// Precedence (the two contract invariants overlap on contradictory inputs, so a
+// total order is fixed here, mirroring node_upgrade.ca):
+//   1. regressed == true                              -> RejectRegressed
+//      (a performance regression is the absolute veto; it outranks every budget rule)
+//   2. paired_required && prod_net_loc > loc_cap
+//      && improved == false                           -> RejectLowRoiBloat
+//      (paired A/B evidence is mandatory; a net-LOC expansion over the cap that
+//       does not clear the improvement bar is low-ROI bloat)
+//   3. otherwise                                       -> Accept
+//      (direct_verify mode, within-cap LOC, or an improvement that justifies
+//       the expansion all accept)
+
+unit spawn.gate_policy v1
+
+type GateVerdict = Accept | RejectRegressed | RejectLowRoiBloat
+
+op evaluate_gate_policy(paired_required: bool, prod_net_loc: i32, loc_cap: i32, improved: bool, regressed: bool) -> GateVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when regressed == true => out == RejectRegressed
+  rule   when regressed == false && paired_required == true && prod_net_loc > loc_cap && improved == false => out == RejectLowRoiBloat
+  rule   when regressed == false && paired_required == false => out == Accept
+  rule   when regressed == false && prod_net_loc <= loc_cap => out == Accept
+  rule   when regressed == false && improved == true => out == Accept
+  rule   when out == RejectRegressed => regressed == true
+  rule   when out == RejectLowRoiBloat => regressed == false && paired_required == true && prod_net_loc > loc_cap && improved == false
+  rule   when out == Accept => regressed == false && (paired_required == false || prod_net_loc <= loc_cap || improved == true)
+{
+  if regressed {
+    return RejectRegressed;
+  }
+  if paired_required && prod_net_loc > loc_cap && !improved {
+    return RejectLowRoiBloat;
+  }
+  return Accept;
+}

@@ -1,0 +1,53 @@
+// Spawn Task Lifecycle & Landing State Machine (Cairn Verified Core).
+// 5 atomic primitives only: type, op, rule, trace, budget.
+
+unit spawn.task_lifecycle v1
+
+type TaskStep  = Assigned | Reported | Gated | Landing | Landed | Revise | Cancelled
+type TaskEvent = SubmitReport | GateAccept | GateReject | BeginLand | LandCommit | LandAbort | Cancel
+
+op step(cur: TaskStep, ev: TaskEvent, gate_accepted: bool) -> TaskStep
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when cur == Landed => out == Landed
+  rule   when cur == Cancelled => out == Cancelled
+  rule   when cur != Landed && cur != Cancelled && ev == Cancel => out == Cancelled
+  rule   when (cur == Assigned || cur == Revise) && ev == SubmitReport => out == Reported
+  rule   when cur == Reported && ev == GateAccept => out == Gated
+  rule   when (cur == Reported || cur == Gated) && ev == GateReject => out == Revise
+  rule   when cur != Landed && ev == GateReject => out != Landed
+  rule   when cur == Gated && ev == BeginLand && gate_accepted == true => out == Landing
+  rule   when ev == BeginLand && (cur != Gated || gate_accepted == false) => out == cur
+  rule   when cur != Landing && out == Landing => cur == Gated && ev == BeginLand && gate_accepted == true
+  rule   when cur == Landing && ev == LandCommit && gate_accepted == true => out == Landed
+  rule   when ev == LandCommit && (cur != Landing || gate_accepted == false) => out == cur
+  rule   when cur != Landed && out == Landed => cur == Landing && ev == LandCommit && gate_accepted == true
+  rule   when cur == Landing && ev == LandAbort => out == Revise
+  rule   when ev == LandAbort && cur != Landing => out == cur
+{
+  if cur == Landed || cur == Cancelled {
+    return cur;
+  }
+  if ev == Cancel {
+    return Cancelled;
+  }
+  if ev == SubmitReport && (cur == Assigned || cur == Revise) {
+    return Reported;
+  }
+  if ev == GateAccept && cur == Reported {
+    return Gated;
+  }
+  if ev == GateReject && (cur == Reported || cur == Gated) {
+    return Revise;
+  }
+  if ev == BeginLand && cur == Gated && gate_accepted {
+    return Landing;
+  }
+  if ev == LandCommit && cur == Landing && gate_accepted {
+    return Landed;
+  }
+  if ev == LandAbort && cur == Landing {
+    return Revise;
+  }
+  return cur;
+}
