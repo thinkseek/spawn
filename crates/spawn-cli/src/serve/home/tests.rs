@@ -637,6 +637,24 @@ fn terminal_mission_only_residents_are_not_flagged_missing() {
         })
     );
 
+    // Same terminal-mission exemption holds when a historical ended session row still exists.
+    let ended_rows = vec![json!({
+        "session_id": "session_media",
+        "agent_id": "agent_media",
+        "status": {"kind": "ended"},
+    })];
+    let with_ended = super::fleet::always_on(&ended_rows, &context, false, 0);
+    assert!(
+        !with_ended.residents.iter().any(|r| r.name == "media"),
+        "historical ended row for a terminal-mission resident must not trigger ResidentMissing: {with_ended:?}"
+    );
+    assert_eq!(
+        with_ended.resident_reason(),
+        Some(HealthReason::ResidentMissing {
+            residents: vec!["live".to_string(), "ops".to_string()]
+        })
+    );
+
     // A resident referenced by BOTH a done and an active mission stays expected.
     let mixed = json!({
         "residents": [

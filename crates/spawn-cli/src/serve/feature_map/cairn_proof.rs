@@ -15,17 +15,64 @@ const ARTIFACTS: [(&str, &str); 3] = [
         "rust_sha256",
     ),
 ];
+const EMBEDDED_PROOF: &[u8] = include_bytes!("../../../../../spec/intent/cairn.proof.json");
+const EMBEDDED_FILES: [(&str, &[u8]); 7] = [
+    (
+        "spec/intent/cairn.h",
+        include_bytes!("../../../../../spec/intent/cairn.h"),
+    ),
+    (
+        "spec/intent/cairn.release.ll",
+        include_bytes!("../../../../../spec/intent/cairn.release.ll"),
+    ),
+    (
+        "crates/spawn-core/src/verified/cairn_verified.rs",
+        include_bytes!("../../../../../crates/spawn-core/src/verified/cairn_verified.rs"),
+    ),
+    (
+        "spec/intent/gate_policy.ca",
+        include_bytes!("../../../../../spec/intent/gate_policy.ca"),
+    ),
+    (
+        "spec/intent/node_upgrade.ca",
+        include_bytes!("../../../../../spec/intent/node_upgrade.ca"),
+    ),
+    (
+        "spec/intent/quota_routing.ca",
+        include_bytes!("../../../../../spec/intent/quota_routing.ca"),
+    ),
+    (
+        "spec/intent/task_lifecycle.ca",
+        include_bytes!("../../../../../spec/intent/task_lifecycle.ca"),
+    ),
+];
 
 pub(super) fn summary() -> Value {
-    resolve_root().map_or_else(
-        || fail("proof_root_not_found"),
-        |root| summarize_root(&root),
-    )
+    resolve_root().map_or_else(summarize_embedded, |root| summarize_root(&root))
+}
+
+/// Verify the compile-time embedded sealed manifest and artifacts (used on thin
+/// control-plane hosts that ship only the binary without a local git checkout).
+pub(super) fn summarize_embedded() -> Value {
+    summarize_with(Some(EMBEDDED_PROOF.to_vec()), |rel| {
+        EMBEDDED_FILES
+            .iter()
+            .find_map(|(k, v)| (*k == rel).then(|| (*v).to_vec()))
+    })
 }
 
 /// Verify the manifest under `root` and build the summary.
 pub(super) fn summarize_root(root: &Path) -> Value {
-    let Ok(bytes) = std::fs::read(root.join(PROOF_REL)) else {
+    summarize_with(std::fs::read(root.join(PROOF_REL)).ok(), |rel| {
+        std::fs::read(root.join(rel)).ok()
+    })
+}
+
+fn summarize_with(
+    proof_bytes: Option<Vec<u8>>,
+    read_file: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Value {
+    let Some(bytes) = proof_bytes else {
         return fail("proof_missing");
     };
     let Ok(proof) = serde_json::from_slice::<Value>(&bytes) else {
@@ -42,7 +89,6 @@ pub(super) fn summarize_root(root: &Path) -> Value {
     if sources.is_none() {
         ok = false;
     }
-    let intent = root.join("spec/intent");
     if let Some(sources) = sources {
         for src in sources {
             let (Some(rel), Some(want)) = (
@@ -56,18 +102,19 @@ pub(super) fn summarize_root(root: &Path) -> Value {
                 ok = false;
                 continue;
             }
-            let path = intent.join(rel);
-            let matched = hash_file(&path).as_deref() == Some(want);
+            let full_rel = format!("spec/intent/{rel}");
+            let data = read_file(&full_rel);
+            let matched = data.as_deref().map(hash_bytes).as_deref() == Some(want);
             ok &= matched;
             sources_ok += usize::from(matched);
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(text) = data.and_then(|raw| String::from_utf8(raw).ok()) {
                 count_decls(&text, &mut units, &mut ops);
             }
         }
     }
     for (rel, key) in ARTIFACTS {
         let want = proof.get(key).and_then(Value::as_str).unwrap_or("");
-        ok &= is_hex64(want) && hash_file(&root.join(rel)).as_deref() == Some(want);
+        ok &= is_hex64(want) && read_file(rel).as_deref().map(hash_bytes).as_deref() == Some(want);
     }
     json!({
         "verified_ok": ok, "units": units.len(), "ops_count": ops,
@@ -119,14 +166,14 @@ fn resolve_root() -> Option<PathBuf> {
         .filter(|p| p.join(PROOF_REL).is_file())
 }
 
-fn hash_file(path: &Path) -> Option<String> {
-    let digest = Sha256::digest(std::fs::read(path).ok()?);
+fn hash_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
-    Some(hex)
+    hex
 }
 
 fn is_hex64(value: &str) -> bool {

@@ -884,6 +884,15 @@
         "crates/spawn-cli/src/commands/queue.rs",
         "crates/spawn-cli/src/config.rs",
         "crates/spawn-cli/src/config_file.rs",
+        "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
+        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
+        "crates/spawn-cli/src/coord_cli/export_chain.rs",
+        "crates/spawn-cli/src/coord_cli/preflight.rs",
+        "crates/spawn-cli/src/coord_cli/split.rs",
+        "crates/spawn-cli/src/coord_store/bundle.rs",
+        "crates/spawn-cli/src/coord_store/cas.rs",
+        "crates/spawn-cli/src/coord_store/dag.rs",
+        "crates/spawn-cli/src/coord_store/keys.rs",
         "crates/spawn-cli/src/main.rs",
         "crates/spawn-cli/src/ops.rs",
         "crates/spawn-cli/src/ops/controller.rs",
@@ -4157,6 +4166,10 @@
         {
           "kind": "depends_on",
           "target": "cap-cow-cas-workspaces"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-verifiable-chain-kernel"
         }
       ],
       "provenance": {
@@ -5441,15 +5454,6 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
-        "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
-        "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
-        "crates/spawn-cli/src/coord_cli/export_chain.rs",
-        "crates/spawn-cli/src/coord_cli/preflight.rs",
-        "crates/spawn-cli/src/coord_cli/split.rs",
-        "crates/spawn-cli/src/coord_store/bundle.rs",
-        "crates/spawn-cli/src/coord_store/cas.rs",
-        "crates/spawn-cli/src/coord_store/dag.rs",
-        "crates/spawn-cli/src/coord_store/keys.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
@@ -5478,14 +5482,6 @@
         {
           "kind": "depends_on",
           "target": "cap-mission-dispatch"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-cli-entrypoint"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-node-registry"
         }
       ],
       "provenance": {
