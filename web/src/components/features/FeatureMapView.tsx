@@ -90,7 +90,7 @@ import {
   mindMapEscapeAction,
   validateFeatureGraph,
 } from "../../featuresGraph";
-import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
+import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, TONE_CHIP, chip, cx, tr, useLocale } from "../ui";
 import { ActiveSpineView } from "./ActiveSpineView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
@@ -242,6 +242,7 @@ export function FeatureMapView({
   // show a clear reload notice instead of mixing a new API with stale cached
   // PWA JavaScript.
   const serverBuildHead = data?.server_build_head ?? null;
+  const cairnProof = data?.cairn_proof ?? null;
   useEffect(() => {
     const decision = buildUpdateDecision(serverBuildHead, CLIENT_BUILD_HEAD);
     if (decision.kind !== "update-available") {
@@ -547,6 +548,14 @@ export function FeatureMapView({
               </option>
             ))}
           </select>
+        )}
+        {!coverage && cairnProof?.verified_ok && (
+          <span data-testid="cairn-proof-badge"
+            title={tr(locale, `Cairn 证明离线校验通过：${cairnProof.units} 单元 / ${cairnProof.ops_count} 操作`, `Cairn proof verified offline: ${cairnProof.units} units / ${cairnProof.ops_count} ops`)}
+            className={cx("inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium", TONE_CHIP.ok, FOCUS_RING)}>
+            <ShieldCheck size={12} aria-hidden="true" />
+            {tr(locale, `Cairn 已验证 · ${cairnProof.units} 单元`, `Cairn verified · ${cairnProof.units} units`)}
+          </span>
         )}
         {!coverage && detailsButton}
         {!coverage &&
