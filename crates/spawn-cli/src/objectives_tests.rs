@@ -258,8 +258,16 @@ fn selection_workers_limits_and_metrics_matrix() {
         )),
         vec![11, 10]
     );
+}
+
+#[test]
+fn a3_wsjf_and_aging_prioritizes_fast_and_starved_objectives() {
     // A3 WSJF + 30m anti-starvation aging: 60m-aged P2 (obj 10) outranks fresh P1 (obj 12),
     // while fast P0 (obj 13, est=2m) outranks slow P0 (obj 11, est=25m).
+    let mut low_a3 = objective(10, false);
+    low_a3.feature = Some("cap-support".to_string());
+    let mut high_a3 = objective(11, false);
+    high_a3.feature = Some("cap-main".to_string());
     let mut mid = objective(12, false);
     mid.feature = Some("cap-core".to_string());
     let mut fast_p0 = objective(13, false);
@@ -271,10 +279,6 @@ fn selection_workers_limits_and_metrics_matrix() {
     ]);
     let waits = std::collections::HashMap::from([(10, 60 * 60 * 1_000)]);
     let efforts = std::collections::HashMap::from([(11, 25), (13, 2)]);
-    let mut low_a3 = objective(10, false);
-    low_a3.feature = Some("cap-support".to_string());
-    let mut high_a3 = objective(11, false);
-    high_a3.feature = Some("cap-main".to_string());
     let ctx = super::PriorityContext {
         scores: Some(&scores_a3),
         wait_ms: Some(&waits),
