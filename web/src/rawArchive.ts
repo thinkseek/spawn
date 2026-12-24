@@ -1,6 +1,15 @@
 import { apiError, apiHeaders, readApi } from "./api";
 import { readList, readNumber, readObject, readOptionalTextAny, readText } from "./wire";
 
+export const fetchRecentSources = (signal: AbortSignal) =>
+  readApi("/api/raw-sessions?recent=1", signal, (raw) =>
+    readList(readObject(raw).sources).map((item) => {
+      const row = readObject(item);
+      return { node: readText(row.node), source: readText(row.source),
+        streams: readNumber(row.streams), latest: readNumber(row.latest_ms) };
+    }),
+  );
+
 export interface RawSessionBucket {
   key: string;
   sessions: number;

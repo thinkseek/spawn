@@ -157,9 +157,10 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     return stripTerminalMachine(activeAddress, machine);
   }, [activeAddress, selectedSummary, machine, locale, t]);
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary);
+  const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary) ||
+    /(^|\/)proc-/.test(activeAddress ?? "");
   const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
-  const liveStreamAllowed = activeAddress !== null && !capabilities.terminalExited;
+  const liveStreamAllowed = activeAddress !== null && !observeOnlyCarrier && !capabilities.terminalExited;
   const interactiveLive =
     interactiveCapable &&
     liveStreamAllowed &&
@@ -183,7 +184,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       : null;
   const [streamZh, streamEn] = capabilities.terminalExited
     ? ["已退出", "Exited"]
-    : STREAM_LABELS[attachState.kind];
+    : observeOnlyCarrier ? ["只读快照", "Snapshot"] : STREAM_LABELS[attachState.kind];
   const canRetryFallback =
     liveStreamAllowed && attachState.kind === "fallback" && attachState.canRetry;
   const canReconnect =
@@ -234,7 +235,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
           {activeAddress && (
             <span
               className="agent-observe-badge"
-              data-attach-state={capabilities.terminalExited ? "exited" : attachState.kind}
+              data-attach-state={capabilities.terminalExited ? "exited" : observeOnlyCarrier ? "snapshot" : attachState.kind}
               title={activeAddress}
             >
               <span

@@ -20,7 +20,7 @@ export interface AgentPresence {
 }
 
 export interface AgentPresenceInput {
-  bucket?: "attention" | "working" | "queued" | "idle" | "error";
+  bucket?: "attention" | "working" | "queued" | "idle" | "unknown" | "error";
   guardianStatus?: "running" | "idle" | "recovering" | "offline";
   summoning?: boolean;
   nodeOnline?: boolean;
@@ -457,6 +457,23 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
       detail: truncateText(detail, 72),
     };
   }
+  if (input.bucket === "unknown") {
+    return {
+      kind: "idle",
+      verb: tr(locale, "状态未知", "Unknown"),
+      detail: tr(locale, "进程在线，尚未确认当前回合", "Online, no confirmed turn state"),
+    };
+  }
+  if (input.bucket === "queued") {
+    return {
+      kind: "coordinating",
+      verb: tr(locale, "排队中", "Queued"),
+      detail:
+        cleanActivitySummary ||
+        findCleanSummaryLine(meaningfulPreview, locale) ||
+        tr(locale, "任务已入队，等待执行槽位", "Queued and waiting for an execution slot"),
+    };
+  }
   const newestFirstCandidates = [
     ...(cleanActivity ? [cleanActivity] : []),
     ...[...meaningfulPreview].reverse(),
@@ -477,14 +494,8 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
 
   // 3. Active tool / action extraction
   const isWorking =
-    input.bucket === "working" || input.bucket === "queued" || input.guardianStatus === "running";
+    input.bucket === "working" || input.guardianStatus === "running";
   const isIdle = !isWorking && (input.bucket === "idle" || input.guardianStatus === "idle");
-
-  // Even when status reports idle, honor an explicit live tool call in `activity`.
-  if (isIdle && cleanActivity && EXPLICIT_TOOL_CALL_RE.test(cleanActivity)) {
-    const activeTool = classifyActiveLine(cleanActivity);
-    if (activeTool) return buildActivePresence(activeTool, locale);
-  }
 
   if (isWorking || !isIdle) {
     for (const candidate of newestFirstCandidates) {
@@ -496,16 +507,6 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
         }
         return res;
       }
-    }
-    if (input.bucket === "queued") {
-      return {
-        kind: "coordinating",
-        verb: tr(locale, "排队中", "Queued"),
-        detail:
-          cleanActivitySummary ||
-          findCleanSummaryLine(meaningfulPreview, locale) ||
-          tr(locale, "任务已入队，等待执行槽位", "Queued and waiting for an execution slot"),
-      };
     }
     if (isWorking) {
       return {

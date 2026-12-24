@@ -86,6 +86,14 @@ fn raw_session_totals_summaries_and_segment_lookup() {
         }),
     );
 
+    let recent = store.recent_raw_sources(2_500).unwrap();
+    assert_eq!(
+        recent,
+        vec![json!({"node":"mac24", "source":"claude_cli", "streams":1, "latest_ms":2000})]
+    );
+    assert_eq!(store.recent_raw_sources(603_000).unwrap().len(), 1);
+    assert!(store.recent_raw_sources(603_001).unwrap().is_empty());
+
     let totals = store.raw_session_totals().unwrap();
     assert_eq!(
         (totals.sessions, totals.segments, totals.plain_bytes),
