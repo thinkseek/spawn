@@ -757,8 +757,11 @@ fn record_items(
             "alert rows",
         )?;
         let operational = match store.open_alert_rows() {
-            Ok(v) => serde_json::from_value(v)
-                .map_err(|e| format!("open operational alert rows: {e}"))?,
+            Ok(mut v) => serde_json::from_value(
+                v.get_mut("rows")
+                    .map_or_else(|| Value::Array(Vec::new()), Value::take),
+            )
+            .map_err(|e| format!("open operational alert rows: {e}"))?,
             Err(StoreError::Rejected(_)) => Vec::new(),
             Err(e) => return Err(format!("open operational alert rows: {e}")),
         };
