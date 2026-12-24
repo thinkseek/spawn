@@ -477,6 +477,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         env_value("SPAWN_CONTROL_PLANE").as_deref(),
     )?;
     let config = crate::recover::Config::from_env()?;
+    let _ = crate::envelope::EnvelopeSettings::from_lookup(&env_value)?;
     let stopping = stop_on_signal()?;
     let (bounds, mut warnings) = dispatch::Bounds::from_env();
     let (waits, m) = crate::deliver::Waits::from_env();

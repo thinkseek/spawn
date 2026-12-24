@@ -991,6 +991,10 @@
         {
           "kind": "depends_on",
           "target": "cap-feature-map-status"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-resource-envelopes"
         }
       ],
       "provenance": {
@@ -1591,8 +1595,10 @@
       "title": "Per-Execution & Per-Gate systemd Resource Envelopes",
       "kind": "capability",
       "parent": "domain-host-execution",
-      "summary": "Owner-judged objective 4/029, not landed: each execution and each gate in a systemd user scope of Spawn's slice with limits that hold, a memory-limit kill that ends one execution and is resumed, a gate its envelope kills judged again as a host fault, and admission that waits for room.",
+      "summary": "Per-execution and per-gate systemd user scopes in Spawn's slice with bounded memory/swap/CPU limits, isolated memory-limit kill and resume recovery, gate memory-limit host_fault backoff, and slice/host admission control (objective 4/029).",
       "files": [
+        "crates/spawn-cli/src/envelope/tests.rs",
+        "crates/spawn-cli/src/envelope.rs",
         "crates/spawn-postgres/tests/host_envelope.rs",
         "rsi/backlog/029.json",
         "rsi/scenarios/nightly/029.sh"
@@ -1609,6 +1615,10 @@
         {
           "kind": "relates_to",
           "target": "cap-deploy-and-systemd"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-postgres-event-log"
         }
       ],
       "provenance": {
