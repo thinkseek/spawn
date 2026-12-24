@@ -740,6 +740,14 @@ pub(crate) fn choose<'a>(
     )
 }
 
+/// Optional A3 priority context (feature scores, queue wait times, and effort estimates).
+#[derive(Default)]
+pub(crate) struct PriorityContext<'a> {
+    pub(crate) scores: Option<&'a std::collections::HashMap<String, u32>>,
+    pub(crate) wait_ms: Option<&'a std::collections::HashMap<u32, i64>>,
+    pub(crate) est_effort_min: Option<&'a std::collections::HashMap<u32, u32>>,
+}
+
 pub(crate) fn choose_prioritized<'a>(
     backlog: &'a [Task],
     landings: &[Landing],
@@ -747,6 +755,22 @@ pub(crate) fn choose_prioritized<'a>(
     attempts: &BTreeMap<u32, Attempts>,
     held: &BTreeSet<u32>,
     priority_scores: &std::collections::HashMap<String, u32>,
+    free: usize,
+) -> Vec<&'a Task> {
+    let ctx = PriorityContext {
+        scores: Some(priority_scores),
+        ..PriorityContext::default()
+    };
+    choose_prioritized_a3(backlog, landings, in_flight, attempts, held, &ctx, free)
+}
+
+pub(crate) fn choose_prioritized_a3<'a>(
+    backlog: &'a [Task],
+    landings: &[Landing],
+    in_flight: &BTreeSet<u32>,
+    attempts: &BTreeMap<u32, Attempts>,
+    held: &BTreeSet<u32>,
+    ctx: &PriorityContext<'_>,
     free: usize,
 ) -> Vec<&'a Task> {
     let mut open: Vec<&Task> = backlog
@@ -763,17 +787,69 @@ pub(crate) fn choose_prioritized<'a>(
         let score = t
             .feature
             .as_deref()
-            .and_then(|f| priority_scores.get(f).copied())
+            .and_then(|f| ctx.scores.and_then(|m| m.get(f).copied()))
             .unwrap_or(0);
+        let wait_ms = ctx.wait_ms.and_then(|m| m.get(&t.id).copied()).unwrap_or(0);
+        let effort = ctx
+            .est_effort_min
+            .and_then(|m| m.get(&t.id).copied())
+            .unwrap_or(1);
+        let (aged_rank, inv_wsjf) =
+            spawn_core::feature_priority::wsjf_priority_key(score, wait_ms, effort);
         (
             a.map_or(0, |x| x.yields),
             a.map_or(0, |x| x.failures.len()),
-            std::cmp::Reverse(score),
+            aged_rank,
+            inv_wsjf,
             t.id,
         )
     });
     open.truncate(free);
     open
+}
+
+fn prioritized_mission_candidates<'a>(
+    (mission, root): (&Mission, Option<&Path>),
+    objectives: &'a [Task],
+    (landings, in_flight, att, held): (
+        &[Landing],
+        &BTreeSet<u32>,
+        &BTreeMap<u32, Attempts>,
+        &BTreeSet<u32>,
+    ),
+    outcomes: &[Outcome],
+) -> Vec<&'a Task> {
+    let scores = priority_score_map(mission.source.as_deref(), root);
+    let waits = mission
+        .now_ms
+        .map(|now| objective_wait_ms(outcomes, now))
+        .unwrap_or_default();
+    let ctx = PriorityContext {
+        scores: Some(&scores),
+        wait_ms: Some(&waits),
+        est_effort_min: None,
+    };
+    choose_prioritized_a3(objectives, landings, in_flight, att, held, &ctx, usize::MAX)
+}
+
+/// Compute per-objective queue wait duration (`ms`) since the latest recorded outcome.
+pub(crate) fn objective_wait_ms(
+    outcomes: &[Outcome],
+    now_ms: i64,
+) -> std::collections::HashMap<u32, i64> {
+    let mut latest: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
+    for o in outcomes {
+        if let Some(at) = o.at_ms {
+            latest
+                .entry(o.objective)
+                .and_modify(|prev| *prev = (*prev).max(at))
+                .or_insert(at);
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(obj, at)| (obj, now_ms.saturating_sub(at).max(0)))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1248,16 +1324,12 @@ pub(crate) fn assign_next(
         );
     }
     gaps::hold(mission, &gaps, &objectives, &landings, &mut held);
-    let priority_scores = priority_score_map(mission.source.as_deref(), root);
     let (mut assigned, mut first) = (Vec::new(), None);
-    for task in choose_prioritized(
+    for task in prioritized_mission_candidates(
+        (mission, root),
         &objectives,
-        &landings,
-        &in_flight,
-        &att,
-        &held,
-        &priority_scores,
-        usize::MAX,
+        (&landings, &in_flight, &att, &held),
+        &outcomes,
     ) {
         if assigned.len() == free {
             break;

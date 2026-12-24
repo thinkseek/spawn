@@ -842,12 +842,15 @@ impl Mission {
     ) -> Vec<&Task> {
         let mut ready: Vec<&Task> = self.ready_tasks().collect();
         let red_active = self.red.is_some();
+        let now_ms = self.now_ms;
         ready.sort_by_key(|t| {
             let repair = u8::from(!(red_active && t.is_main_green_repair()));
+            let wait_ms = now_ms.map_or(0, |now| now.saturating_sub(t.updated_at_ms).max(0));
             let band = task_bands
                 .get(&t.id)
                 .copied()
                 .unwrap_or(spawn_core::feature_priority::PriorityBand::P2)
+                .aged(wait_ms)
                 .queue_rank();
             (repair, band, t.updated_at_ms, t.id)
         });
@@ -2212,6 +2215,17 @@ struct Ready {
     priority_band: spawn_core::feature_priority::PriorityBand,
     probe: Option<String>,
     candidate: Option<String>,
+}
+
+fn remote_gate_priority(mission: &Mission, task: &Task, root: &Path) -> i32 {
+    let band = mission_task_bands(mission, Some(root))
+        .get(&task.id)
+        .copied()
+        .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
+    let wait_ms = mission
+        .now_ms
+        .map_or(0, |now| now.saturating_sub(task.updated_at_ms).max(0));
+    band.aged_gate_job_priority(task.is_main_green_repair(), wait_ms)
 }
 
 fn mission_task_bands(
@@ -3900,7 +3914,16 @@ impl Integrator {
         };
         ready.sort_by_key(|c| {
             let repair = u8::from(!(c.gated.red.is_some() && c.task.is_main_green_repair()));
-            (repair, c.priority_band.queue_rank(), since(c), c.task.id)
+            let wait_ms = c
+                .gated
+                .now_ms
+                .map_or(0, |now| now.saturating_sub(since(c)).max(0));
+            (
+                repair,
+                c.priority_band.aged(wait_ms).queue_rank(),
+                since(c),
+                c.task.id,
+            )
         });
         for candidate in ready {
             if self
@@ -5809,11 +5832,7 @@ impl Judge {
             );
             return None;
         }
-        let gate_band = mission_task_bands(req.mission, Some(self.root.as_path()))
-            .get(&req.task.id)
-            .copied()
-            .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
-        let gate_prio = gate_band.gate_job_priority(req.task.is_main_green_repair());
+        let gate_prio = remote_gate_priority(req.mission, req.task, self.root.as_path());
         let request = remote::PrimaryRequest {
             task: Some(req.task.id),
             whose: format!("task {}", req.task.id),

@@ -35,6 +35,7 @@ import tasks
 
 GW_LIB_RS = """#![forbid(unsafe_code)]
 pub trait GatewayWire: serde::Serialize {}
+pub type WireJson = serde_json::Value;
 pub mod stage1_router;
 pub mod stage2_auth_rl;
 pub mod stage3_upstream;
@@ -1829,7 +1830,7 @@ default_profile = "pr"
 meta_paths = ["gate.toml"]
 paired_paths = []
 non_prod_globs = ["**/tests/**", "scripts/**"]
-max_prod_net_loc = 360
+max_prod_net_loc = 500
 check_commit_hygiene = false
 
 [[stage]]
@@ -1914,6 +1915,18 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
             errors.append(str(r["error"]))
         return r["text"]
 
+    def clippy_short_diag(target_test: str | None = None) -> str:
+        cmd = ["cargo", "clippy", "--lib"]
+        if target_test:
+            cmd += ["--test", target_test]
+        else:
+            cmd += ["--all-targets"]
+        cmd += ["--message-format=short"]
+        _, oc, ec, _ = runner.run_cmd(cmd, str(trial_dir), env={"CARGO_TARGET_DIR": cargo_target}, timeout=90)
+        lines = [ln for ln in (oc + "\n" + ec).splitlines() if ": warning:" in ln or ": error" in ln]
+        return "\n".join(lines[:60])[:4000]
+
+    halted_at_stage: str | None = None
     try:
         if arm == "no_verify":
             files = runner.extract_files(do_llm(GW_FULL_SPEC), prod_files)
@@ -1962,7 +1975,10 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
                     gate_accepted = True
                     break
                 fb = runner.format_gate_feedback(vdata, require_improved=False, stall_count=stall)
-                snap = "\n".join(f"--- {p} ---\n{(trial_dir / p).read_text('utf-8', errors='ignore')[:3000]}" for p in prod_files)
+                c_diag = clippy_short_diag()
+                if c_diag:
+                    fb = f"{fb}\n\n=== EXACT CLIPPY / COMPILER DIAGNOSTICS ===\n{c_diag}"
+                snap = "\n".join(f"--- {p} ---\n{(trial_dir / p).read_text('utf-8', errors='ignore')[:8000]}" for p in prod_files)
                 prompt = f"{GW_FULL_SPEC}\n\nPrevious code:\n{snap}\n\n=== SPAWN GATE DIAGNOSTICS (Round {rnd}) ===\n{fb}\n\nFix every issue and output all 5 files."
                 prev_v = cur_v
 
@@ -1977,6 +1993,7 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
             locked: dict[str, str] = {}
             all_ok = True
             for snum, rel, sspec, trel, tsrc in stages:
+                tname = pathlib.Path(trel).stem
                 runner.write_text(trial_dir / trel, tsrc)
                 runner.write_text(trial_dir / "gate.toml", build_gw_stage_gate_toml(snum))
                 runner.run_cmd(["git", "add", "-A"], str(trial_dir))
@@ -1987,11 +2004,11 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
                         f"=== LOCKED UPSTREAM `{p}` (sha256={h[:12]}) ===\n{(trial_dir / p).read_text('utf-8', errors='ignore')}"
                         for p, h in locked.items()
                     ) + "\n\n"
-                base_p = f"{up_ctx}{sspec}\n\nOutput ONLY a single fenced Rust block tagged ```rust:{rel} containing the complete file."
+                base_p = f"{up_ctx}{sspec}\n\nKeep total workspace production LOC concise (<= 1500 across all 5 stages). Output ONLY a single fenced Rust block tagged ```rust:{rel} containing the complete file."
                 prompt = base_p
                 prev_v = None
                 s_ok = False
-                for lr in range(1, 3):
+                for lr in range(1, 4):
                     files = runner.extract_files(do_llm(prompt), [rel])
                     if rel in files:
                         runner.write_text(trial_dir / rel, files[rel])
@@ -2003,18 +2020,37 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
                     cur_v = trial_dir / f".v_s{snum}_r{lr}.json"
                     rc, vdata, gw = runner.run_spawn_gate(trial_dir, "pr", cargo_target, prev_v, cur_v, False)
                     gate_wall_s += gw
-                    passed = (rc == 0) and (vdata.get("overall") == "passed")
-                    funnel.append({"stage": f"s{snum}", "round": lr, "passed": passed, "wall_ms": round(gw * 1000, 1), "reached": ((vdata.get("stage_progress") or {}).get("reached") or {}).get("stage")})
+                    cum_loc = runner.count_prod_loc(trial_dir, prod_files)
+                    passed = (rc == 0) and (vdata.get("overall") == "passed") and (cum_loc <= 1500)
+                    funnel.append({"stage": f"s{snum}", "round": lr, "passed": passed, "cum_loc": cum_loc, "wall_ms": round(gw * 1000, 1), "reached": ((vdata.get("stage_progress") or {}).get("reached") or {}).get("stage")})
                     if passed:
                         s_ok = True
                         break
                     fb = runner.format_gate_feedback(vdata, require_improved=False, stall_count=0)
-                    cur_code = (trial_dir / rel).read_text("utf-8", errors="ignore")[:4500]
+                    if cum_loc > 1500:
+                        fb = f"{fb}\n\nTotal cumulative prod LOC is {cum_loc} > 1500 cap; trim verbosity."
+                    c_diag = clippy_short_diag(tname)
+                    if c_diag:
+                        fb = f"{fb}\n\n=== EXACT CLIPPY / COMPILER DIAGNOSTICS ===\n{c_diag}"
+                    cur_code = (trial_dir / rel).read_text("utf-8", errors="ignore")[:16000]
                     prompt = f"{base_p}\n\nYour previous `{rel}`:\n{cur_code}\n\n=== LINK GATE (Stage {snum} Attempt {lr}) ===\n{fb}\n\nFix `{rel}` and output the complete file."
                     prev_v = cur_v
-                locked[rel] = hashlib.sha256((trial_dir / rel).read_bytes()).hexdigest()
-                if not s_ok:
+                if s_ok:
+                    locked[rel] = hashlib.sha256((trial_dir / rel).read_bytes()).hexdigest()
+                else:
+                    # Never lock uncompilable or broken-test code downstream.
+                    rc_c, _, _, _ = runner.run_cmd(["cargo", "check", "--lib"], str(trial_dir), env={"CARGO_TARGET_DIR": cargo_target}, timeout=90)
+                    rc_t, _, _, _ = (
+                        runner.run_cmd(["cargo", "test", "--test", tname], str(trial_dir), env={"CARGO_TARGET_DIR": cargo_target}, timeout=90)
+                        if rc_c == 0
+                        else (1, "", "", 0.0)
+                    )
                     all_ok = False
+                    if rc_c == 0 and rc_t == 0 and runner.count_prod_loc(trial_dir, prod_files) <= 1500:
+                        locked[rel] = hashlib.sha256((trial_dir / rel).read_bytes()).hexdigest()
+                    else:
+                        halted_at_stage = f"s{snum}"
+                        break
             gate_accepted = all_ok
 
         # Final identical hidden adversarial holdout evaluation across ALL arms!
@@ -2058,6 +2094,9 @@ def run_live_gateway_trial(slot: int, model: str, arm: str, repeat: int, out_jso
         "code_health_violations": health["total_violations"],
         "code_health_signals": health["signals"],
         "clippy_warnings": clippy_warnings,
+        "functional_clean": compiles and holdout_passed and health["clean"],
+        "strict_clean_landing": compiles and holdout_passed and health["clean"] and clippy_warnings == 0,
+        "halted_at_stage": halted_at_stage,
         "prod_loc": prod_loc,
         "llm_calls": llm_calls,
         "input_tokens": in_toks,
