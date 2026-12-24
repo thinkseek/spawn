@@ -12,6 +12,11 @@ pub mod raw_archive;
 pub mod recovery;
 pub mod refusal;
 pub mod result;
+/// Cairn-verified zero-unsafe ResultMeta §6.2 outcome and wrapper-disposition kernel
+/// (`spec/cairn/result_outcome.ca`, `spec/cairn/result_outcome.proof.json`).
+#[allow(missing_docs)]
+#[rustfmt::skip]
+pub mod result_outcome_verified;
 pub mod spec;
 pub mod target;
 pub mod usage_report;
