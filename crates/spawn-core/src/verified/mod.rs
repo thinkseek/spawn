@@ -4,6 +4,7 @@ use crate::mission::TaskState;
 
 /// Verbatim Cairn-generated zero-unsafe module covering all `spec/intent/*.ca` units.
 #[allow(missing_docs)]
+#[rustfmt::skip]
 pub mod cairn_verified;
 /// Re-exports for the verified A/B PR gate policy kernel (`unit spawn.gate_policy`).
 pub mod gate_policy;

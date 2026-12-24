@@ -3,37 +3,59 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const PROOF_REL: &str = "spec/intent/cairn.proof.json";
 const ARTIFACTS: [(&str, &str); 3] = [
     ("spec/intent/cairn.h", "header_sha256"),
     ("spec/intent/cairn.release.ll", "release_llvm_ir_sha256"),
-    ("crates/spawn-core/src/verified/cairn_verified.rs", "rust_sha256"),
+    (
+        "crates/spawn-core/src/verified/cairn_verified.rs",
+        "rust_sha256",
+    ),
 ];
 
 pub(super) fn summary() -> Value {
-    resolve_root().map_or_else(|| fail("proof_root_not_found"), |root| summarize_root(&root))
+    resolve_root().map_or_else(
+        || fail("proof_root_not_found"),
+        |root| summarize_root(&root),
+    )
 }
 
 /// Verify the manifest under `root` and build the summary.
 pub(super) fn summarize_root(root: &Path) -> Value {
-    let Ok(bytes) = std::fs::read(root.join(PROOF_REL)) else { return fail("proof_missing") };
-    let Ok(proof) = serde_json::from_slice::<Value>(&bytes) else { return fail("proof_unparseable") };
-    let ir = proof.get("canonical_ir_sha256").and_then(Value::as_str).unwrap_or("");
-    let mut ok = proof.get("schema").and_then(Value::as_str) == Some("cairn.proof.v1") && is_hex64(ir);
+    let Ok(bytes) = std::fs::read(root.join(PROOF_REL)) else {
+        return fail("proof_missing");
+    };
+    let Ok(proof) = serde_json::from_slice::<Value>(&bytes) else {
+        return fail("proof_unparseable");
+    };
+    let ir = proof
+        .get("canonical_ir_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut ok =
+        proof.get("schema").and_then(Value::as_str) == Some("cairn.proof.v1") && is_hex64(ir);
     let (mut units, mut ops, mut sources_ok) = (Vec::new(), 0usize, 0usize);
     let sources = proof.get("sources").and_then(Value::as_array);
-    if sources.is_none() { ok = false; }
+    if sources.is_none() {
+        ok = false;
+    }
     let intent = root.join("spec/intent");
     if let Some(sources) = sources {
         for src in sources {
-            let (Some(rel), Some(want)) = (src.get("path").and_then(Value::as_str), src.get("sha256").and_then(Value::as_str)) else {
+            let (Some(rel), Some(want)) = (
+                src.get("path").and_then(Value::as_str),
+                src.get("sha256").and_then(Value::as_str),
+            ) else {
                 ok = false;
                 continue;
             };
-            if !is_plain_rel(rel) { ok = false; continue; }
+            if !is_plain_rel(rel) {
+                ok = false;
+                continue;
+            }
             let path = intent.join(rel);
             let matched = hash_file(&path).as_deref() == Some(want);
             ok &= matched;
@@ -64,7 +86,10 @@ fn fail(reason: &str) -> Value {
 fn count_decls(text: &str, units: &mut Vec<String>, ops: &mut usize) {
     for line in text.lines() {
         let t = line.trim();
-        if let Some(name) = t.strip_prefix("unit ").and_then(|r| r.split_whitespace().next()) {
+        if let Some(name) = t
+            .strip_prefix("unit ")
+            .and_then(|r| r.split_whitespace().next())
+        {
             units.push(name.to_owned());
         } else if t.starts_with("op ") {
             *ops += 1;
@@ -74,15 +99,24 @@ fn count_decls(text: &str, units: &mut Vec<String>, ops: &mut usize) {
 
 /// `SPAWN_FEATURE_ROOT`, a cwd ancestor with the proof, then `CARGO_MANIFEST_DIR/../..`.
 fn resolve_root() -> Option<PathBuf> {
-    if let Some(root) = crate::config::env_value("SPAWN_FEATURE_ROOT").as_deref().map(str::trim)
-        .filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| p.join(PROOF_REL).is_file()) {
+    if let Some(root) = crate::config::env_value("SPAWN_FEATURE_ROOT")
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.join(PROOF_REL).is_file())
+    {
         return Some(root);
     }
     let cwd = std::env::current_dir().ok()?;
     if let Some(dir) = cwd.ancestors().find(|d| d.join(PROOF_REL).is_file()) {
         return Some(dir.to_path_buf());
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().ok().filter(|p| p.join(PROOF_REL).is_file())
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .ok()
+        .filter(|p| p.join(PROOF_REL).is_file())
 }
 
 fn hash_file(path: &Path) -> Option<String> {
