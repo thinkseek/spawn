@@ -141,15 +141,35 @@ fn update_with(
     let dir = live.join("controllers");
     let _lock = FileLock::acquire(&dir.join(format!(".{name}.lock")), true)?;
     let cur_d = dir.join(name);
-    if cur_d.is_dir() {
-        if nm.is_none() && cur_d.join("web/node_modules").is_dir() {
-            nm = Some(cur_d.join("web/node_modules"));
+    let prev_d = dir.join(format!("{name}.prev"));
+    for cand in [&cur_d, &prev_d] {
+        if !cand.is_dir() {
+            continue;
+        }
+        if nm.is_none() && cand.join("web/node_modules").is_dir() {
+            nm = Some(cand.join("web/node_modules"));
         }
         for &(lb, rel, _) in &SLOTS {
-            if !slots.contains_key(lb) && is_exec(&cur_d.join(rel)) {
-                slots.insert(lb, cur_d.join(rel));
+            if !slots.contains_key(lb) && is_exec(&cand.join(rel)) {
+                slots.insert(lb, cand.join(rel));
             }
         }
+    }
+    let needs_gate = Command::new("git")
+        .arg(format!("--git-dir={}", gd.display()))
+        .args([
+            "cat-file",
+            "-e",
+            &format!("{commit}:deploy/gate/pin-manifest.json"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if needs_gate && slots.is_empty() {
+        return Err(format!(
+            "refusing to publish controller {name}-{commit} without an executable bin/spawn-gate*"
+        ));
     }
     let mut target = dir.join(format!("{name}-{commit}"));
     if exists(&target) {
@@ -313,12 +333,20 @@ pub(crate) fn verify_controller(live: &Path, name: &str) -> Result<String, Strin
     let commit = raw.trim();
     ensure!(is_hex40(commit), "{target}: bad .controller");
     let mut sum = format!("verify {name} -> {target} commit={commit}");
+    let mut found_slots = 0usize;
     for &(_, rel, key) in &SLOTS {
         let path = gdir.join(rel);
         if exists(&path) {
             ensure!(is_exec(&path), "{target}: {rel} not regular exec");
+            found_slots += 1;
             let _ = write!(&mut sum, " {key}={}", sha256_file(&path)?);
         }
+    }
+    if gdir.join("deploy/gate/pin-manifest.json").is_file() {
+        ensure!(
+            found_slots > 0,
+            "{target}: carries no executable bin/spawn-gate* slot"
+        );
     }
     Ok(sum)
 }

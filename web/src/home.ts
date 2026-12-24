@@ -210,6 +210,8 @@ const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
   frontier_planner_stuck: ["A mission's frontier planner is stuck", "任务线前沿规划器受阻"],
   code_bloat: ["Code bloat semantic audit flagged", "代码肥语义巡检发现问题"],
   graft_unhealthy: ["Graft sync is unhealthy", "Graft 同步异常"],
+  graft_watchdog_stale: ["Graft watchdog reporting is stale", "Graft 巡检上报中断"],
+  graft_host_alert: ["Graft host watchdog raised an alert", "Graft 节点巡检告警"],
   unverified_landings: ["Landed objectives awaiting verification", "已落地目标待验证"],
   postgres_crash: ["Database crash recorded in log", "数据库日志出现崩溃记录"],
   model_auth: ["Model authentication requires renewal", "模型认证需要重新授权"],

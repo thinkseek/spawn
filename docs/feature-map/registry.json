@@ -5436,6 +5436,7 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
+        ".graft/policy.json",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
         "crates/spawn-cli/src/coord_cli/dag_cmd.rs",
         "crates/spawn-cli/src/coord_cli/export_chain.rs",

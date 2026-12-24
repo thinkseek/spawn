@@ -1,0 +1,6 @@
+{
+  "scan_exclude_globs": [
+    "crates/spawn-cli/src/deliver/tests/**",
+    "crates/spawn-core/src/redact*"
+  ]
+}

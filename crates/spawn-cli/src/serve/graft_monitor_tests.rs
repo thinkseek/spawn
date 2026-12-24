@@ -129,3 +129,53 @@ fn graft_monitor_redaction_byte_cap_and_token_file() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn graft_monitor_desired_alerts_and_staged_fields() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-gm-alerts-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let now = 1_798_100_000_000_i64;
+
+    // 1. Fresh healthy host with >24 extra fields (obs_checked, pr_verify_ok, dp_repos_mib) survives ingest.
+    let mut s_ok = sample("n252", now - 60_000, 32.0);
+    s_ok.extra.insert("obs_checked".into(), json!(9));
+    s_ok.extra.insert("obs_drift_count".into(), json!(0));
+    s_ok.extra.insert("pr_verify_ok".into(), json!(true));
+    s_ok.extra.insert("dp_repos_mib".into(), json!(412.5));
+    ingest_sample_into(&dir, s_ok, now).unwrap();
+
+    // 2. Stale host + host with active watchdog alerts (`graft_obs_drift`, `graft_pr_verify_unhealthy`).
+    let mut s_bad = sample("desktop", now - 1_200_000, 48.0);
+    s_bad.alerts = vec!["graft_obs_drift".into(), "graft_pr_verify_unhealthy".into()];
+    ingest_sample_into(&dir, s_bad, now).unwrap();
+
+    let expected = vec![
+        "n252".to_string(),
+        "desktop".to_string(),
+        "mac24".to_string(),
+    ];
+    let desired = desired_monitor_alerts(&dir, now, &expected);
+    let keys: Vec<&str> = desired.iter().map(|(k, _, _, _)| k.as_str()).collect();
+    assert!(keys.contains(&"graft_watchdog_stale:desktop"), "{keys:?}");
+    assert!(keys.contains(&"graft_host_alert:desktop"), "{keys:?}");
+    assert!(keys.contains(&"graft_watchdog_stale:mac24"), "{keys:?}");
+    assert!(!keys.iter().any(|k| k.ends_with(":n252")), "{keys:?}");
+
+    // 3. map_live_repo surfaces staged_oid and staged_at alongside last_synced_oid.
+    let mapped = map_live_repo(&json!({
+        "repo": "thinkseek/spawn", "mode": "primary", "open_changes": 1,
+        "peer": {
+            "state": {"kind": "pending_push"}, "relation": {"kind": "local_ahead"},
+            "consecutive_failures": 0, "last_synced_oid": "aaaa1111",
+            "staged_oid": "bbbb2222", "staged_at": "2026-12-24T01:00:00Z", "last_error": "",
+        }
+    }));
+    assert_eq!(mapped["staged_oid"], "bbbb2222");
+    assert_eq!(mapped["staged_at"], "2026-12-24T01:00:00Z");
+
+    let _ = fs::remove_dir_all(&dir);
+}

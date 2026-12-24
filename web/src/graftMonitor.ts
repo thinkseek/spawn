@@ -16,6 +16,8 @@ export interface GraftHostCard {
     metrics_ms: number; repos: number; unhealthy_peers: string[]; l1_actions: string[]; alerts: string[];
     shadow_ms: number | null; public_ok: boolean | null; public_ms: number | null; public_304: boolean | null;
     guardian_live: boolean | null; guardian_cwd_deleted: boolean | null;
+    dp_repos_mib: number | null; obs_checked: number | null; obs_drift_count: number | null;
+    pr_verify_ok: boolean | null; pr_verify_age_s: number | null; pr_verify_outbox: number | null;
   };
   stats: { samples: number; rss_min_mib: number; rss_avg_mib: number; rss_max_mib: number; metrics_avg_ms: number; metrics_max_ms: number; alert_ticks: number; l1_heal_ticks: number };
   series: GraftSeriesPoint[];
@@ -27,7 +29,8 @@ export interface GraftMonitorResponse {
   thresholds: { rss_warn_mib: number; rss_heal_mib: number; cp_state_warn_mib: number; metrics_ms_warn: number; shadow_ms_warn: number };
   live_primary: {
     configured: boolean; healthy: boolean; commit: string; version: string; uptime_secs: number; error: string | null; unhealthy_peers: string[];
-    repos: Array<{ repo: string; mode: string; open_changes: number; peer_state: string; relation: string; failures: number; last_synced_oid: string; last_error: string }>;
+    staged_peers: Array<{ repo: string; branch: string; staged_oid: string; staged_at: string; staged_age_secs: number }>;
+    repos: Array<{ repo: string; mode: string; open_changes: number; peer_state: string; relation: string; failures: number; last_synced_oid: string; staged_oid: string; staged_at: string; last_error: string }>;
   };
   hosts: GraftHostCard[];
   guardians: Array<{ node: string; node_status: string; enabled: boolean; state: string; engine: string; model: string; terminal: string; restarts: number; activity: string; error: string }>;
@@ -66,9 +69,13 @@ export function normalizeGraftMonitor(raw: unknown): GraftMonitorResponse {
       configured: lp?.configured === true, healthy: lp?.healthy === true,
       commit: txt(lp?.commit) ?? "", version: txt(lp?.version) ?? "", uptime_secs: readNonNeg(lp?.uptime_secs),
       error: txt(lp?.error), unhealthy_peers: strArr(lp?.unhealthy_peers),
+      staged_peers: arr(lp?.staged_peers, (it) => {
+        const s = obj(it), repo = txt(s?.repo);
+        return s && repo ? { repo, branch: txt(s.branch) ?? "", staged_oid: txt(s.staged_oid) ?? "", staged_at: txt(s.staged_at) ?? "", staged_age_secs: readNonNeg(s.staged_age_secs) } : null;
+      }),
       repos: arr(lp?.repos, (it) => {
         const r = obj(it), repo = txt(r?.repo);
-        return r && repo ? { repo, mode: txt(r.mode) ?? "", open_changes: readNonNeg(r.open_changes), peer_state: txt(r.peer_state) ?? "", relation: txt(r.relation) ?? "", failures: readNonNeg(r.failures), last_synced_oid: txt(r.last_synced_oid) ?? "", last_error: txt(r.last_error) ?? "" } : null;
+        return r && repo ? { repo, mode: txt(r.mode) ?? "", open_changes: readNonNeg(r.open_changes), peer_state: txt(r.peer_state) ?? "", relation: txt(r.relation) ?? "", failures: readNonNeg(r.failures), last_synced_oid: txt(r.last_synced_oid) ?? "", staged_oid: txt(r.staged_oid) ?? "", staged_at: txt(r.staged_at) ?? "", last_error: txt(r.last_error) ?? "" } : null;
       }),
     },
     hosts: arr(root.hosts, (it) => {
@@ -84,6 +91,8 @@ export function normalizeGraftMonitor(raw: unknown): GraftMonitorResponse {
           unhealthy_peers: strArr(lat.unhealthy_peers), l1_actions: strArr(lat.l1_actions), alerts: strArr(lat.alerts),
           shadow_ms: num(lat.shadow_ms), public_ok: optBool(lat.public_ok), public_ms: num(lat.public_ms),
           public_304: optBool(lat.public_304), guardian_live: optBool(lat.guardian_live), guardian_cwd_deleted: optBool(lat.guardian_cwd_deleted),
+          dp_repos_mib: num(lat.dp_repos_mib), obs_checked: num(lat.obs_checked), obs_drift_count: num(lat.obs_drift_count),
+          pr_verify_ok: optBool(lat.pr_verify_ok), pr_verify_age_s: num(lat.pr_verify_age_s), pr_verify_outbox: num(lat.pr_verify_outbox),
         },
         stats: { samples: readNonNeg(stc.samples), rss_min_mib: readNonNeg(stc.rss_min_mib), rss_avg_mib: readNonNeg(stc.rss_avg_mib), rss_max_mib: readNonNeg(stc.rss_max_mib), metrics_avg_ms: readNonNeg(stc.metrics_avg_ms), metrics_max_ms: readNonNeg(stc.metrics_max_ms), alert_ticks: readNonNeg(stc.alert_ticks), l1_heal_ticks: readNonNeg(stc.l1_heal_ticks) },
         series: arr(c.series, (pt) => { const p = obj(pt); return p ? { at_ms: readNonNeg(p.at_ms), ts: txt(p.ts) ?? "", rss_mib: readNonNeg(p.rss_mib), metrics_ms: readNonNeg(p.metrics_ms), cp_state_mib: readNonNeg(p.cp_state_mib), alerts: strArr(p.alerts), l1_actions: strArr(p.l1_actions) } : null; }),

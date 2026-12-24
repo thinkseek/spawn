@@ -211,6 +211,16 @@ export function GraftMonitorView() {
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-body font-semibold text-foreground">{h.host}</span>
                           <Badge tone={tone}>{tone === "ok" ? "active" : h.stale ? "stale" : "degraded"}</Badge>
+                          {l.obs_checked !== null && l.obs_checked > 0 && (
+                            <Badge tone={(l.obs_drift_count ?? 0) > 0 ? "bad" : "ok"}>
+                              {(l.obs_drift_count ?? 0) > 0 ? `obs drift ${l.obs_drift_count}` : `obs ${l.obs_checked}/${l.obs_checked}`}
+                            </Badge>
+                          )}
+                          {l.pr_verify_ok !== null && (
+                            <Badge tone={l.pr_verify_ok ? "ok" : "bad"}>
+                              {l.pr_verify_ok ? "pr-verify ok" : "pr-verify err"}
+                            </Badge>
+                          )}
                           {l.commit && <span className="font-mono text-micro text-muted-foreground">{l.commit.slice(0, 12)}</span>}
                         </div>
                         <span className="text-micro text-muted-foreground">{fmtAge(h.age_ms, zh)} · {h.stats.samples} pts</span>
@@ -259,17 +269,28 @@ export function GraftMonitorView() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/40 font-mono">
-                    {lp.repos.map((r) => (
+                    {lp.repos.map((r) => {
+                      const peerTone: BadgeTone = r.peer_state === "synced"
+                        ? "ok"
+                        : r.peer_state === "pending_push" && r.failures === 0
+                          ? "warn"
+                          : "bad";
+                      return (
                       <tr key={r.repo}>
                         <td className="px-3 py-1.5 text-foreground">{r.repo}</td>
                         <td className="px-3 py-1.5 text-muted-foreground">{r.mode}</td>
-                        <td className="px-3 py-1.5"><Badge tone={r.peer_state === "synced" ? "ok" : "bad"}>{r.peer_state || "—"}</Badge></td>
+                        <td className="px-3 py-1.5"><Badge tone={peerTone}>{r.peer_state || "—"}</Badge></td>
                         <td className="px-3 py-1.5 text-muted-foreground">{r.relation || "—"}</td>
                         <td className="px-3 py-1.5">{r.open_changes}</td>
                         <td className={cx("px-3 py-1.5", r.failures > 0 && "text-destructive")}>{r.failures}</td>
-                        <td className="px-3 py-1.5 text-muted-foreground" title={r.last_error || undefined}>{r.last_synced_oid ? r.last_synced_oid.slice(0, 10) : "—"}{r.last_error ? ` · ${r.last_error.slice(0, 48)}` : ""}</td>
+                        <td className="px-3 py-1.5 text-muted-foreground" title={r.last_error || undefined}>
+                          {r.last_synced_oid ? r.last_synced_oid.slice(0, 10) : "—"}
+                          {r.staged_oid ? ` · staged ${r.staged_oid.slice(0, 10)}` : ""}
+                          {r.last_error ? ` · ${r.last_error.slice(0, 160)}` : ""}
+                        </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

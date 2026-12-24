@@ -263,6 +263,12 @@ pub(super) fn apply(store: &PostgresStore, request: &Request) -> Result<Outcome,
                 Err(error) => return refuse(error),
             }
         };
+        if let Err(error) =
+            super::upstream::push_owner_to_graft(source, source, &branch, &main, &new)
+        {
+            failed = format!("push owner landing to graft: {error}");
+            continue;
+        }
         let why = format!("spawn: the owner's landing (request {})", request.id);
         match git_in(source, &["update-ref", "-m", &why, &branch, &new, &main]) {
             Ok(_) => return moved_with(store, request, &main, &new, &json!({})),
@@ -1400,6 +1406,15 @@ impl super::Judge {
             Ok(None) => {}
             Ok(Some(why)) => return Judged::Ended(why),
             Err(error) => return Judged::NoVerdict(error),
+        }
+        if let Err(error) = super::upstream::push_owner_to_graft(
+            &mirror_path,
+            source,
+            ctx.branch,
+            ctx.main,
+            ctx.candidate,
+        ) {
+            return Judged::Again(format!("push owner landing to graft for {source}: {error}"));
         }
         let pushed = push_lease(&mirror_path, source, ctx.branch, ctx.main, ctx.candidate);
         let now = match source_head(source) {

@@ -640,6 +640,7 @@ export function diagnosticHref(kind: string): string {
   if (kind === "unverified_landings") return "#/features";
   if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
     return "#/missions";
+  if (["graft_watchdog_stale", "graft_host_alert"].includes(kind)) return "#/graft";
   if (["disk_low", "memory_low", "tmpfs_high", "load_high", "node_lost", "archive_failed", "backup_stale",
        "backup_budget", "drill_failed", "graft_unhealthy", "database_size", "gate_degradation",
        "gate_toolchain_unhealthy"].includes(kind)) return "#/hardware";

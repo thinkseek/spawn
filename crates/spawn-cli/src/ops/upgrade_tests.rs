@@ -638,3 +638,69 @@ fn upgrade_control_plane_auto_rollback_and_db_blind_guard() {
     ]);
     assert_eq!(run_upgrade(&args), 2);
 }
+
+#[test]
+fn controller_refuses_missing_gate_binary_when_pinned_and_rescues_from_prev() {
+    let tmp = TestScratch::new("ops", "controller_gate_pin");
+    let work = tmp.0.join("work");
+    let bare = tmp.0.join("missions/spawn.git");
+    let live = tmp.0.join("live");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&work, &["init", "-b", "main"]);
+    fs::create_dir_all(work.join("deploy/gate")).unwrap();
+    fs::write(work.join("deploy/gate/pin-manifest.json"), "{}").unwrap();
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-m", "c1"]);
+    let c1 = run(&work, &["rev-parse", "HEAD"]);
+    fs::write(work.join("CHANGELOG"), "c2\n").unwrap();
+    run(&work, &["add", "."]);
+    run(&work, &["commit", "-m", "c2"]);
+    let c2 = run(&work, &["rev-parse", "HEAD"]);
+    run(
+        &tmp.0,
+        &[
+            "clone",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Publishing a pinned controller with 0 gate binaries must fail closed.
+    let err = update_controller(&live, "spawn", &bare, &c1).unwrap_err();
+    assert!(
+        err.contains("without an executable bin/spawn-gate*"),
+        "expected fail-closed gate binary error, got: {err}"
+    );
+
+    // 2. If spawn.prev carries bin/spawn-gate-linux-x86_64, update_controller rescues it and passes verify.
+    let prev_dir = live.join("controllers/spawn-prev");
+    write_exec(
+        &prev_dir.join("bin/spawn-gate-linux-x86_64"),
+        "#!/bin/sh\necho ok\n",
+    );
+    symlink("spawn-prev", live.join("controllers/spawn.prev")).unwrap();
+    let out_dir = update_controller(&live, "spawn", &bare, &c2).unwrap();
+    assert!(out_dir.join("bin/spawn-gate-linux-x86_64").is_file());
+    let verified = verify_controller(&live, "spawn").unwrap();
+    assert!(verified.contains(&c2), "verify output: {verified}");
+    let _ = remove_tree(&live);
+}
