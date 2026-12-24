@@ -2737,6 +2737,7 @@ fn handle_captured(guarded: GuardedRequest, shared: &Arc<Shared>) -> Result<(), 
     if elapsed_ms >= 500
         && clean_path.starts_with("/api/")
         && !clean_path.starts_with("/api/events")
+        && !clean_path.starts_with("/api/stream")
         && !clean_path.contains("/attach")
     {
         eprintln!("serve: slow {method} {clean_path} ({elapsed_ms}ms)");

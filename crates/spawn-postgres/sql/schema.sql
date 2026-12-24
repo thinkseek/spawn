@@ -96,6 +96,8 @@ create unique index if not exists spawn_events_source_key on spawn_events (sessi
     where source_event_id is not null;
 create index if not exists spawn_events_session_name on spawn_events (session_id, event_name, id);
 create index if not exists spawn_events_session_name_seq on spawn_events (session_id, event_name, session_seq, id);
+create statistics if not exists spawn_events_session_name_stats (dependencies, ndistinct, mcv)
+    on session_id, event_name from spawn_events;
 
 -- One outcome of each kind per judging (gate v2, design-gate-survives- restart.md D4).
 create unique index if not exists spawn_events_control_judging_outcome on spawn_events ((kind #>> '{detail,record,judging}'),
@@ -11858,6 +11860,9 @@ create index if not exists spawn_events_control_record_row_id
     on spawn_events (spawn_experience_int(coalesce(kind -> 'detail' -> 'record' -> 'id',
                                                    kind -> 'detail' -> 'record' -> 'row' -> 'id')), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
+create index if not exists spawn_events_control_recorded_seq
+    on spawn_events (session_seq, id)
+    where session_id = 'session_control' and event_name = 'control.recorded';
 
 -- The control records, in stream order.
 create or replace view spawn_experience_records as
@@ -13874,7 +13879,8 @@ begin
         'spawn_watched(text, text)', 'spawn_task_may_reassign(bigint)', 'spawn_task_stages(bigint)',
         'spawn_task_remote_job(bigint)', 'spawn_task_is_remote_delivery(bigint)',
         'spawn_coord_held_digests(bigint, integer)', 'spawn_coord_valid_digests(bigint, integer, text, jsonb)',
-        'spawn_coord_shared_extension(jsonb, jsonb)', 'spawn_verify_device_token(text)'] loop
+        'spawn_coord_shared_extension(jsonb, jsonb)', 'spawn_coord_task_open(bigint)',
+        'spawn_record_id(text)', 'spawn_verify_device_token(text)'] loop
         execute format('grant execute on function %s to %I', v_fn, v_reader);
     end loop;
     foreach v_fn in array array[

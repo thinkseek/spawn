@@ -685,7 +685,7 @@ const HUMAN_FUNCTIONS: [&str; 12] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 18] = [
+const READER_FUNCTIONS: [&str; 20] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -695,12 +695,17 @@ const READER_FUNCTIONS: [&str; 18] = [
     // are needed over an empty legacy row.
     "spawn_coord_held_digests(bigint,integer) EXECUTE",
     "spawn_coord_shared_extension(jsonb,jsonb) EXECUTE",
+    // `/api/home` and `/api/attention` run `dispatch::read_plan` ->
+    // `pending_drifts()` as `spawn_reader`, which filters by open tasks.
+    "spawn_coord_task_open(bigint) EXECUTE",
     "spawn_coord_valid_digests(bigint,integer,text,jsonb) EXECUTE",
     // Pure model-mismatch helper and task-conflict predicate (#733).
     "spawn_cost_model_mismatch(text,text,text) EXECUTE",
     "spawn_cost_task_conflict(bigint) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
+    // Pure decimal parser used by `pending_drifts()` (`dispatch::read_plan`).
+    "spawn_record_id(text) EXECUTE",
     // The board tells a delivery to a node from a local one, which the
     // chain reader cannot answer: it is fail-closed, so a chain it
     // cannot trust reads as no job at all.
@@ -1535,8 +1540,9 @@ fn the_supervisor_fold_bundle_can_call_coord_task_open() {
         })
         .expect("the supervisor folds BUNDLE_HEAD and HANDOFF_PAGE");
 
-    // The grant is the supervisor's alone among the restricted logins;
-    // PUBLIC remains revoked (least privilege is unchanged).
+    // PUBLIC remains revoked while both supervisor (`BUNDLE_HEAD`) and reader
+    // (`dispatch::read_plan` -> `pending_drifts` on `/api/home` and `/api/attention`)
+    // can evaluate the pure read-only open-task predicate.
     let mut owner = admin(&schema);
     let supervisor_role = common::login(&schema, "spawn_supervisor");
     assert_catalog_function_matrix(
@@ -1565,10 +1571,25 @@ fn the_supervisor_fold_bundle_can_call_coord_task_open() {
         .expect("the reader's privilege")
         .get(0);
     assert!(
-        !reader_execute,
-        "the reader does not run BUNDLE_HEAD and must not gain this grant"
+        reader_execute,
+        "the reader runs dispatch::read_plan -> pending_drifts and requires EXECUTE"
+    );
+    let reader_store = common::login_store(&schema, "spawn_reader");
+    assert!(
+        reader_store
+            .pending_drifts()
+            .expect("spawn_reader reads pending_drifts without 42501")
+            .is_empty()
+    );
+    assert_eq!(
+        reader_store
+            .drift_targets(None, None)
+            .expect("spawn_reader reads drift_targets without 42501")
+            .len(),
+        1
     );
 
+    drop(reader_store);
     drop(supervisor_store);
     drop(owner);
     drop(store);
