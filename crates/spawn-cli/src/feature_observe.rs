@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_probes_and_refuses_invalid_inputs() {
+    fn parses_valid_probes() {
         let sha = "a".repeat(40);
         let r = parse_args(
             &args(&[
@@ -198,7 +198,11 @@ mod tests {
             (f.target_kind, f.target.as_str()),
             ("file", "crates/a/lib.rs")
         );
+    }
 
+    #[test]
+    fn refuses_invalid_probe_inputs() {
+        let sha = "a".repeat(40);
         for case in [
             vec![
                 "--mission",
