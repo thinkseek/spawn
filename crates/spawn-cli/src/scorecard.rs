@@ -23,7 +23,7 @@ use spawn_postgres::PostgresStore;
 pub(crate) use ab::extract_feature_from_goal;
 use ab::fold_ab_trail;
 use history::{Facts, History};
-use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction};
+use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction, trust};
 use time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
 
 const DEFAULT_SPAN_MS: i64 = 7 * DAY_MS;
@@ -209,15 +209,69 @@ fn measure_archive(
     }
     history.clip(prev_since, win.until);
     let mut out = card(&history, win, mission)?;
+    attach_pg_cost(store, &mut out, win, prev_since);
     settle(
         &mut out,
         spawn_core::transcripts::settling(&progress, win.until),
     );
     reach_tokens(&mut out, reach, win.since, prev_since);
+    if fleet_has_pg_cost(&out)
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("tokens_short".into(), Value::Null);
+        obj.insert("tokens_from_ms".into(), Value::Null);
+    }
     if let Some(obj) = out.as_object_mut() {
         obj.insert("owner_runs_from_ms".into(), json!(facts.owner_runs_from_ms));
     }
     Ok(out)
+}
+
+fn attach_pg_cost(store: &PostgresStore, card: &mut Value, win: Window, prev_since: i64) {
+    for scope in card["scopes"].as_array_mut().into_iter().flatten() {
+        let mid = scope["mission"].as_i64();
+        let Ok(cur) = store.cost_summary_for_mission(win.since, win.until, mid) else {
+            continue;
+        };
+        let usd_total = cur["total"]["usd"].as_f64().unwrap_or(0.0);
+        let t = &cur["total"]["tokens"];
+        let pg_tokens: i64 = ["input", "output", "cache_write", "cache_read"]
+            .iter()
+            .filter_map(|k| t[*k].as_i64())
+            .sum();
+        let unpriced_tokens = cur["total"]["unpriced_tokens"].as_i64().unwrap_or(0);
+        if usd_total <= 0.0 && pg_tokens == 0 && unpriced_tokens == 0 {
+            continue;
+        }
+        let landed = scope["dimensions"]["cost"]["n"].as_i64().unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        let usd_per_landing = cur["usd_per_landing"]
+            .as_f64()
+            .or_else(|| (landed > 0 && usd_total > 0.0).then(|| usd_total / landed as f64));
+        let prev_usd = store
+            .cost_summary_for_mission(prev_since, win.since, mid)
+            .ok()
+            .and_then(|p| p["usd_per_landing"].as_f64());
+        if let Some(cost) = scope
+            .pointer_mut("/dimensions/cost")
+            .and_then(Value::as_object_mut)
+        {
+            cost.insert("usd_total".into(), json!(usd_total));
+            cost.insert("usd_per_landing".into(), json!(usd_per_landing));
+            cost.insert("previous_usd_per_landing".into(), json!(prev_usd));
+            cost.insert("pg_tokens".into(), json!(pg_tokens));
+            cost.insert("unpriced_tokens".into(), json!(unpriced_tokens));
+        }
+    }
+}
+
+fn fleet_has_pg_cost(card: &Value) -> bool {
+    card["scopes"].as_array().into_iter().flatten().any(|s| {
+        s["dimensions"]["cost"]["pg_tokens"].as_i64().unwrap_or(0) > 0
+            || s["dimensions"]["cost"]["usd_total"]
+                .as_f64()
+                .is_some_and(|u| u > 0.0)
+    })
 }
 
 fn reach_tokens(card: &mut Value, reach: transcripts::Reach, since: i64, prev_since: i64) {
@@ -272,7 +326,12 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
             let days: Vec<Value> = time::days(win.since, win.until)
                 .into_iter()
                 .map(|(day, since, until)| {
-                    json!({"day": day, "dimensions": dimensions(&counts(history, scope, Window { since, until }), None)})
+                    let dc = counts(history, scope, Window { since, until });
+                    json!({
+                        "day": day,
+                        "trust": trust(&dc, None),
+                        "dimensions": dimensions(&dc, None),
+                    })
                 })
                 .collect();
             let (kind, id) = match scope {
@@ -280,10 +339,12 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
                 Scope::Mission(id) => ("mission", Some(id)),
             };
             let now = counts(history, scope, win);
+            let before = counts(history, scope, prev);
             json!({
                 "scope": kind,
                 "mission": id,
-                "dimensions": dimensions(&now, Some(&counts(history, scope, prev))),
+                "trust": trust(&now, Some(&before)),
+                "dimensions": dimensions(&now, Some(&before)),
                 "system_friction": system_friction(&now),
                 "ab_gains": summarize_ab_gains(&now.ab_gains),
                 "ab_experiments": fold_ab_trail(&now.ab_experiments),
@@ -611,6 +672,13 @@ pub(crate) fn text(card: &Value) -> String {
             .as_i64()
             .map_or_else(|| "fleet".to_string(), |id| format!("mission {id}"));
         let _ = write!(out, "\n{title}\n");
+        if let Some(t) = scope.get("trust") {
+            let val = t["value"].as_f64().map_or_else(
+                || format!("not enough data (n {})", show(&t["n"])),
+                |v| format!("{:.1}% (n {})", v * 100.0, show(&t["n"])),
+            );
+            let _ = writeln!(out, "  trust        {val}");
+        }
         for name in measure::NAMES {
             if let Some(dim) = scope.pointer(&format!("/dimensions/{name}")) {
                 out.push_str(&line(name, dim, min_n));

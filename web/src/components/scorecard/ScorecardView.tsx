@@ -1,8 +1,9 @@
-import { Gauge, Info, OctagonAlert, Target } from "lucide-react";
+import { Gauge, Info, OctagonAlert, ShieldCheck, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { buildFeatureLookup, normalizeFeatureRefs } from "../../abExperiments";
 import { peekApi, readApi } from "../../api";
+import { formatUsd } from "../../cost";
 import { useStorePoll, useStoreResetCount } from "../../storePoll";
 import type { FleetHealth } from "../../fleet";
 import { decisionsFromApi, decisionsFromHealth } from "../../fleetDecisions";
@@ -32,6 +33,7 @@ import {
   type ScorecardDay,
   type ScorecardScope,
   type TrendTone,
+  type TrustScore,
   type WindowPreset,
 } from "../../scorecard";
 import { hasSystemFriction } from "../../systemFriction";
@@ -255,20 +257,6 @@ export function ScorecardView({
               </NoticeBanner>
             )}
             <WindowNotes card={data} />
-            {primaryScope && (
-              <AbAutomationWorkbench
-                scopeTitle={scopeLabel(primaryScope, locale)}
-                missionId={mission}
-                gains={primaryScope.abGains}
-                experiments={primaryScope.abExperiments}
-                featureLookup={featureLookup}
-                initialFeatureId={initialFeatureId}
-                onClearFeatureParam={() =>
-                  onNavigateHash?.(mission === null ? "#/scorecard" : `#/scorecard?mission=${mission}`)
-                }
-                onNavigateHash={onNavigateHash}
-              />
-            )}
             {scopes.length === 0 ? (
               <Card>
                 <EmptyState
@@ -293,6 +281,20 @@ export function ScorecardView({
                   ))}
                 <QuietScopes scopes={scopes.filter(isQuietScope)} window={since} titles={titles} />
               </>
+            )}
+            {primaryScope && (
+              <AbAutomationWorkbench
+                scopeTitle={scopeLabel(primaryScope, locale)}
+                missionId={mission}
+                gains={primaryScope.abGains}
+                experiments={primaryScope.abExperiments}
+                featureLookup={featureLookup}
+                initialFeatureId={initialFeatureId}
+                onClearFeatureParam={() =>
+                  onNavigateHash?.(mission === null ? "#/scorecard" : `#/scorecard?mission=${mission}`)
+                }
+                onNavigateHash={onNavigateHash}
+              />
             )}
             <FleetDecisions decisions={decisions} mission={mission} />
             {mission === null && <CoreLinesSection />}
@@ -412,6 +414,7 @@ function ScopeCard(p: {
           </>
         }
       />
+      <TrustHero trust={scope.trust} minN={minN} />
       <div data-sc-kpi-grid className="grid grid-cols-2 gap-3 p-4 sm:gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         {DIMENSION_KEYS.map((key) => (
           <DimensionTile
@@ -441,6 +444,77 @@ function ScopeCard(p: {
   );
 }
 
+function trustTone(v: number | null): { text: string; bar: string } {
+  if (v === null) return { text: "text-muted-foreground", bar: "bg-muted-foreground/40" };
+  if (v >= 0.8) return { text: "text-success", bar: "bg-success" };
+  if (v >= 0.6) return { text: "text-warning", bar: "bg-warning" };
+  return { text: "text-destructive", bar: "bg-destructive" };
+}
+
+function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
+  const { locale, t } = useLocale();
+  const mark = trendMark(trust.trend, "higher", locale);
+  const tone = trustTone(trust.value);
+  const pct = (v: number | null) => (v === null ? "—" : `${(v * 100).toFixed(1)}%`);
+  const { completion, clean_first_pass, hands_off, verification } = trust.pillars;
+  const pillars = [
+    { key: "completion", label: t("交付成活率", "Completion"), w: completion.weight, v: completion.value, sub: `${completion.passed}/${completion.total}` },
+    { key: "clean_first_pass", label: t("无摩擦首通率", "Clean 1st-pass"), w: clean_first_pass.weight, v: clean_first_pass.value, sub: `${clean_first_pass.passed}/${clean_first_pass.total}` },
+    { key: "hands_off", label: t("零打扰自治率", "Hands-off"), w: hands_off.weight, v: hands_off.value, sub: t(`${hands_off.interventions} 次介入`, `${hands_off.interventions} intv`) },
+    ...(verification.total > 0
+      ? [{ key: "verification", label: t("验真恢复真实率", "Verify truth"), w: verification.weight, v: verification.value, sub: `${verification.passed}/${verification.total}${verification.rolling_7d ? " (7d)" : ""}` }]
+      : []),
+  ];
+  return (
+    <section aria-label={t("信赖度", "Trustworthiness")} className="border-b border-surface-border bg-inset/30 px-4 py-3.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ShieldCheck size={16} aria-hidden="true" className={tone.text} />
+          <span className="text-label font-semibold text-foreground">{t("信赖度", "Trustworthiness")}</span>
+          <span className="text-micro text-faint-foreground">
+            {t("不烂尾 · 无摩擦 · 零打扰 · 验真可靠", "Completion · friction-free · hands-off · verified")}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {trust.enough && trust.value !== null ? (
+            <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trust.value)}</span>
+          ) : (
+            <span className="text-caption text-muted-foreground">{t(`数据不足（n ${trust.n}，至少 ${minN}）`, `n ${trust.n}, min ${minN}`)}</span>
+          )}
+          {mark && (
+            <span className={cx("inline-flex h-5 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset", TONE_STYLE[mark.tone])}>
+              <span aria-hidden="true">{mark.arrow}</span>
+              <span>{mark.label}</span>
+            </span>
+          )}
+          <span className="tnum text-micro text-faint-foreground">
+            n {trust.n}{trust.previous !== null ? ` · ${t("上期", "prev")} ${pct(trust.previous)}` : ""}
+          </span>
+        </div>
+      </div>
+      {trust.value !== null && (
+        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-border">
+          <div className={cx("h-full transition-all", tone.bar)} style={{ width: `${Math.min(100, Math.max(0, trust.value * 100))}%` }} />
+        </div>
+      )}
+      <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4 [&>*]:min-w-0">
+        {pillars.map((p) => (
+          <div key={p.key} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
+            <div className="flex items-center justify-between gap-1 text-micro text-muted-foreground">
+              <span className="truncate">{p.label}</span>
+              <span className="tnum shrink-0 text-faint-foreground">{p.w}%</span>
+            </div>
+            <div className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className={cx("tnum font-mono text-body font-semibold", trustTone(p.v).text)}>{pct(p.v)}</span>
+              <span className="tnum truncate text-micro text-faint-foreground">{p.sub}</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function DimensionTile(p: {
   dimKey: DimensionKey;
   dimensions: Dimensions;
@@ -452,9 +526,20 @@ function DimensionTile(p: {
   const dimension = dimensions[dimKey];
   const info = DIMENSION_INFO[dimKey];
   const label = say(locale, info.label);
-  const shown = showValue(dimKey, dimension, minN, locale);
+  const pgUsd = dimKey === "cost" ? dimensions.cost.usd_per_landing : null;
+  const pgPrevUsd = dimKey === "cost" ? dimensions.cost.previous_usd_per_landing : null;
+  const shown =
+    pgUsd !== null && dimension.enough
+      ? { text: formatUsd(pgUsd), title: `$${pgUsd.toFixed(4)} / landing`, enough: true }
+      : showValue(dimKey, dimension, minN, locale);
+  const unitText =
+    pgUsd !== null
+      ? t("每次落地成本（USD）", "USD per landing")
+      : say(locale, info.unit);
   const mark = trendMark(dimension.trend, dimension.better, locale);
-  const previous = formatValue(dimKey, dimension.previous);
+  const previous =
+    pgPrevUsd !== null ? formatUsd(pgPrevUsd) : formatValue(dimKey, dimension.previous);
+  const hasPrev = pgPrevUsd !== null || dimension.previous !== null;
   const groups = dimensionParts(dimKey, dimensions, locale);
   const note = tileNote(dimKey, dimension as GateSpending, locale);
 
@@ -491,8 +576,8 @@ function DimensionTile(p: {
       ) : (
         <div className="text-caption font-medium text-muted-foreground">{shown.text}</div>
       )}
-      <div className="truncate text-micro text-faint-foreground" title={say(locale, info.unit)}>
-        {say(locale, info.unit)}
+      <div className="truncate text-micro text-faint-foreground" title={unitText}>
+        {unitText}
       </div>
       {note && (
         <div className="truncate text-micro text-muted-foreground" title={note}>
@@ -503,7 +588,7 @@ function DimensionTile(p: {
         <span className="tnum" title={`${dimension.n} ${nUnit(dimKey, dimension.n, locale)}`}>
           n {dimension.n}
         </span>
-        {dimension.previous !== null && (
+        {hasPrev && (
           <span className="tnum min-w-0 truncate">
             {t("上一窗口", "prev")}{" "}
             <span
@@ -563,6 +648,9 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
               <th scope="col" className={cx(TH_CLS, "text-left")}>
                 {t("日期", "Day")}
               </th>
+              <th scope="col" className={cx(TH_CLS, "text-right whitespace-nowrap")}>
+                {t("信赖度", "Trust")}
+              </th>
               {DIMENSION_KEYS.map((key) => (
                 <th
                   key={key}
@@ -584,6 +672,18 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
                 >
                   {day.day || "—"}
                 </th>
+                <td
+                  title={`n ${day.trust.n}`}
+                  className={cx(
+                    TD_CLS,
+                    "text-right font-medium whitespace-nowrap",
+                    day.trust.enough ? trustTone(day.trust.value).text : "text-faint-foreground",
+                  )}
+                >
+                  {day.trust.enough && day.trust.value !== null
+                    ? `${(day.trust.value * 100).toFixed(1)}%`
+                    : "—"}
+                </td>
                 {DIMENSION_KEYS.map((key) => {
                   const cell = showCell(key, day.dimensions[key], minN, locale);
                   return (

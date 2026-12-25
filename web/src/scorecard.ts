@@ -1,6 +1,7 @@
 // Read model and formatting helpers for `/api/scorecard`.
 import { normalizeAbExperiments, normalizeAbGains } from "./abExperiments.ts";
-import { readApi } from "./api";
+import { readApi } from "./api.ts";
+import { formatUsd } from "./cost.ts";
 import { compactCount } from "./format.ts";
 import { tr, type Locale } from "./i18n.ts";
 import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
@@ -155,6 +156,11 @@ export function normalizeDimensions(value: unknown) {
       by_model: byModel,
       gate_ms: number(cost.gate_ms),
       gate_ms_per_landed: perLanding("cost", cost.gate_ms_per_landed),
+      usd_total: optionalNumber(cost.usd_total),
+      usd_per_landing: optionalNumber(cost.usd_per_landing),
+      previous_usd_per_landing: optionalNumber(cost.previous_usd_per_landing),
+      pg_tokens: number(cost.pg_tokens),
+      unpriced_tokens: number(cost.unpriced_tokens),
     },
     gate_time: {
       ...base("gate_time"),
@@ -167,6 +173,30 @@ export function normalizeDimensions(value: unknown) {
     },
   };
 }
+
+export function normalizeTrust(value: unknown) {
+  const raw = object(value);
+  const enough = raw.enough === true;
+  const trend: Trend | null =
+    raw.trend === "better" || raw.trend === "worse" || raw.trend === "same" ? raw.trend : null;
+  const p = object(raw.pillars);
+  const [comp, cfp, ho, ver] = [object(p.completion), object(p.clean_first_pass), object(p.hands_off), object(p.verification)];
+  return {
+    value: enough ? optionalNumber(raw.value) : null,
+    n: number(raw.n),
+    enough,
+    better: "higher" as Better,
+    previous: optionalNumber(raw.previous),
+    trend,
+    pillars: {
+      completion: { weight: number(comp.weight), value: optionalNumber(comp.value), passed: number(comp.passed), total: number(comp.total) },
+      clean_first_pass: { weight: number(cfp.weight), value: optionalNumber(cfp.value), passed: number(cfp.passed), total: number(cfp.total) },
+      hands_off: { weight: number(ho.weight), value: optionalNumber(ho.value), interventions: number(ho.interventions), landed: number(ho.landed) },
+      verification: { weight: number(ver.weight), value: optionalNumber(ver.value), passed: number(ver.passed), total: number(ver.total), rolling_7d: ver.rolling_7d === true },
+    },
+  };
+}
+export type TrustScore = ReturnType<typeof normalizeTrust>;
 
 export function normalizeScorecard(value: unknown) {
   const raw = object(value);
@@ -185,13 +215,18 @@ export function normalizeScorecard(value: unknown) {
       return {
         scope,
         mission: optionalNumber(s.mission),
+        trust: normalizeTrust(s.trust),
         dimensions: normalizeDimensions(s.dimensions),
         systemFriction: normalizeSystemFriction(s.system_friction),
         abGains: normalizeAbGains(s.ab_gains),
         abExperiments: normalizeAbExperiments(s.ab_experiments),
         days: list(s.days).map((d) => {
           const rd = object(d);
-          return { day: text(rd.day), dimensions: normalizeDimensions(rd.dimensions) };
+          return {
+            day: text(rd.day),
+            trust: normalizeTrust(rd.trust),
+            dimensions: normalizeDimensions(rd.dimensions),
+          };
         }),
       };
     }),
@@ -231,8 +266,8 @@ export const DIMENSION_INFO: Record<DimensionKey, DimensionInfo> = {
   first_pass: dim("一次通过率", "First pass", "落地中一次通过", "of landings, first pass"),
   rework: dim("返工", "Rework", "每次落地退回次数", "send-backs per landing"),
   autonomy: dim("自治度", "Autonomy", "每次落地人工干预", "interventions per landing"),
-  reliability: dim("可靠性", "Reliability", "每次落地故障事件", "events per landing"),
-  cost: dim("成本", "Cost", "每次落地 token", "tokens per landing"),
+  reliability: dim("故障率", "Fault rate", "每次落地故障事件（越低越好）", "fault events per landing (lower is better)"),
+  cost: dim("成本", "Cost", "每次落地成本", "cost per landing"),
   gate_time: dim("门禁耗时", "Gate time", "每次门禁运行", "per gate run"),
 };
 
@@ -429,25 +464,24 @@ export function dimensionParts(key: DimensionKey, dimensions: Dimensions, locale
       ];
     case "cost": {
       const d = dimensions.cost;
-      return [
-        grp([
-          { label: "Token", value: compactCount(d.tokens), title: `${dec(d.tokens)} tokens` },
-          { label: L("门禁耗时", "gate time"), value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
-          {
-            label: L("单次落地门禁耗时", "gate time per landing"),
-            value: formatSpan(d.gate_ms_per_landed),
-            title: msTitle(d.gate_ms_per_landed),
-          },
-        ]),
-        grp(
-          Object.entries(d.by_model).map(([model, e]) => ({
-            label: model,
-            value: modelCostText(e.tokens, e.per_landed),
-            title: modelCostTitle(model, e.tokens, e.per_landed),
-          })),
-          L("按模型", "by model"),
-        ),
-      ];
+      const hasPg = d.usd_per_landing !== null || d.pg_tokens > 0 || (d.usd_total ?? 0) > 0;
+      const baseParts: Part[] = hasPg
+        ? [
+            ...(d.usd_total !== null ? [{ label: L("窗口总花费", "window spend"), value: formatUsd(d.usd_total) }] : []),
+            ...(d.pg_tokens > 0 ? [{ label: L("PG Token", "PG tokens"), value: compactCount(d.pg_tokens), title: `${dec(d.pg_tokens)} tokens` }] : []),
+            ...(d.unpriced_tokens > 0 ? [{ label: L("未定价 Token", "unpriced tokens"), value: compactCount(d.unpriced_tokens) }] : []),
+          ]
+        : [{ label: "Token", value: compactCount(d.tokens), title: `${dec(d.tokens)} tokens` }];
+      baseParts.push(
+        { label: L("门禁耗时", "gate time"), value: formatSpan(d.gate_ms), title: msTitle(d.gate_ms) },
+        { label: L("单次落地门禁耗时", "gate time per landing"), value: formatSpan(d.gate_ms_per_landed), title: msTitle(d.gate_ms_per_landed) },
+      );
+      const modelParts = Object.entries(d.by_model).map(([model, e]) => ({
+        label: model,
+        value: modelCostText(e.tokens, e.per_landed),
+        title: modelCostTitle(model, e.tokens, e.per_landed),
+      }));
+      return modelParts.length > 0 ? [grp(baseParts), grp(modelParts, L("按模型", "by model"))] : [grp(baseParts)];
     }
     case "gate_time": {
       const d = dimensions.gate_time;

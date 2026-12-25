@@ -930,3 +930,143 @@ fn verify_l1_handoff_seal_and_contract_lock(
             .contains("send it back first")
     );
 }
+
+#[test]
+fn exact_repeated_projections_and_component_budgets_are_reported() {
+    let s = Scratch::new("projection-stats");
+    let cas = cas_store(&s);
+    let h = stored(&cas, 901, "projection-stats");
+    let pack = ContextPack::contracted(901, &h, &cas, None).unwrap();
+    let stats = pack.projection_stats();
+    assert!(stats.exact_repeated_projections >= 1);
+    assert!(stats.components[CONTRACT].bytes > 0);
+    assert_eq!(
+        stats.components[CONTRACT].tokens,
+        stats.components[CONTRACT].bytes
+    );
+    assert!(stats.components["records"].projections >= 1);
+    let entries = pack.entries();
+    let manifest: serde_json::Value = serde_json::from_slice(&entries[MANIFEST]).unwrap();
+    assert_eq!(
+        manifest["projections"]["exact_repeated_projections"],
+        serde_json::json!(stats.exact_repeated_projections)
+    );
+    let with_brief = crate::deliver::pack_archive_with_brief(&pack, "do the task").unwrap();
+    let brief_entries = unpack(&with_brief).unwrap();
+    let brief_manifest: serde_json::Value =
+        serde_json::from_slice(&brief_entries[MANIFEST]).unwrap();
+    assert_eq!(
+        brief_manifest["projections"]["exact_repeated_projections"],
+        serde_json::json!(stats.exact_repeated_projections)
+    );
+}
+
+#[test]
+fn scoped_memory_is_path_bound_read_only_global_and_absent_from_proofs() {
+    use spawn_core::coord::{
+        BaseRef, ChainAttestation, ProofInputs, ResultMerge, compute_proof_digest,
+    };
+
+    use super::super::scoped_memory::{
+        MemoryNote, MemoryPhase, MemoryScope, Owner, SCOPED_MEMORY, ScopedMemory, write_note,
+    };
+
+    let s = Scratch::new("scoped-memory");
+    let root = s.0.join("server-memory");
+    let task = MemoryScope::new(Owner::Task, 901).unwrap();
+    let mission = MemoryScope::new(Owner::Mission, 9).unwrap();
+    assert!(MemoryScope::new(Owner::Task, 0).is_err());
+    assert!(MemoryNote::parse("../../etc/passwd").is_err());
+
+    let (handoff_digest, handoff) = packet(901);
+    let handoff_bytes = handoff.encode().unwrap();
+    let result = BaseRef {
+        commit: handoff.commit.clone(),
+        snapshot: Sha256::of(b"snapshot"),
+    };
+    let producer = Text::new("agent_worker_901").unwrap();
+    let attestation = ChainAttestation::Unverified {};
+    let result_merge = ResultMerge::Direct {};
+    let proof_inputs = || ProofInputs {
+        contract: &handoff_digest,
+        handoff: &handoff_digest,
+        result: &result,
+        result_merge: &result_merge,
+        producer: &producer,
+        attestation: &attestation,
+        merkle_changes: &[],
+        sources: &[],
+    };
+    let proof_before = compute_proof_digest(&proof_inputs()).unwrap();
+    let folded_before = ResidentMemory::fold(
+        "agent_worker_901",
+        "session_worker_901",
+        &[(handoff_digest, handoff.clone())],
+        MEMORY_TOKENS,
+    )
+    .unwrap();
+
+    write_note(
+        &root,
+        task,
+        MemoryPhase::Active,
+        MemoryNote::parse("pitfalls").unwrap(),
+        "never repeat this task-specific mistake",
+    )
+    .unwrap();
+    write_note(
+        &root,
+        mission,
+        MemoryPhase::Active,
+        MemoryNote::parse("constraints").unwrap(),
+        "mission-local constraint",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("task/901/pitfalls.md")).unwrap(),
+        "never repeat this task-specific mistake"
+    );
+    assert!(!root.join("global").exists());
+    let denied = write_note(
+        &root,
+        task,
+        MemoryPhase::Terminal,
+        MemoryNote::parse("constraints").unwrap(),
+        "revoked",
+    )
+    .unwrap_err();
+    assert!(denied.contains("write access is revoked"));
+
+    let loaded = ScopedMemory::load(&root, 901, Some(9)).unwrap();
+    let record = loaded.record().unwrap().unwrap();
+    let view: serde_json::Value = serde_json::from_slice(&record.bytes).unwrap();
+    assert_eq!(
+        view["task"]["pitfalls"],
+        "never repeat this task-specific mistake"
+    );
+    assert_eq!(view["mission"]["constraints"], "mission-local constraint");
+    assert_eq!(
+        view["promotion_candidates"][0]["global_rule"],
+        serde_json::Value::Null
+    );
+    assert!(
+        view["global_experience"]
+            .as_str()
+            .unwrap()
+            .contains("read-only")
+    );
+    let pack = ContextPack::default().with_scoped_memory(Some(record));
+    assert!(pack.entries().contains_key(SCOPED_MEMORY));
+
+    let folded_after = ResidentMemory::fold(
+        "agent_worker_901",
+        "session_worker_901",
+        &[(handoff_digest, handoff.clone())],
+        MEMORY_TOKENS,
+    )
+    .unwrap();
+    assert_eq!(folded_before, folded_after);
+    assert_eq!(handoff.encode().unwrap(), handoff_bytes);
+    assert_eq!(handoff.digest().unwrap(), handoff_digest);
+    assert_eq!(compute_proof_digest(&proof_inputs()).unwrap(), proof_before);
+}

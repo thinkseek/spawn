@@ -8,7 +8,7 @@ use spawn_core::stage_progress::AbGainRecord;
 
 use super::ab::AbExperimentEntry;
 use super::history::{History, Kind};
-use super::time::HOUR_MS;
+use super::time::{DAY_MS, HOUR_MS};
 
 pub(crate) const MIN_N: usize = 3;
 
@@ -53,9 +53,17 @@ impl Window {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VerificationTally {
+    pub(crate) ok: usize,
+    pub(crate) total: usize,
+    pub(crate) rolling_7d: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Counts {
     pub(crate) landed: usize,
+    pub(crate) unlanded_closed: usize,
     pub(crate) open_ms: i64,
     pub(crate) lead_ms: Vec<i64>,
     pub(crate) report_to_live_ms: Vec<i64>,
@@ -64,6 +72,8 @@ pub(crate) struct Counts {
     pub(crate) live_measured_from: Option<i64>,
     pub(crate) live_covered: bool,
     pub(crate) first_pass: usize,
+    pub(crate) clean_first_pass: usize,
+    pub(crate) verifications: VerificationTally,
     pub(crate) marks: BTreeMap<Kind, usize>,
     pub(crate) tokens: i64,
     pub(crate) by_model: BTreeMap<String, i64>,
@@ -108,6 +118,41 @@ pub(crate) fn union_ms(intervals: &[(i64, Option<i64>)], window: Window) -> i64 
     total + cur.map_or(0, |(o, c)| c - o)
 }
 
+fn tally_verifications(history: &History, window: Window) -> VerificationTally {
+    let tally = |w: Window| {
+        history
+            .verifications
+            .iter()
+            .filter(|v| w.holds(v.at))
+            .fold((0usize, 0usize), |(ok, tot), v| {
+                (ok + usize::from(v.ok), tot + 1)
+            })
+    };
+    let (ok, tot) = tally(window);
+    let use_rolling = tot < MIN_N && window.until.saturating_sub(window.since) < 7 * DAY_MS;
+    let (rok, rtot) = if use_rolling {
+        tally(Window {
+            since: window.until.saturating_sub(7 * DAY_MS),
+            until: window.until,
+        })
+    } else {
+        (0, 0)
+    };
+    if rtot > tot {
+        VerificationTally {
+            ok: rok,
+            total: rtot,
+            rolling_7d: true,
+        }
+    } else {
+        VerificationTally {
+            ok,
+            total: tot,
+            rolling_7d: false,
+        }
+    }
+}
+
 pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts {
     let mut c = Counts {
         open_ms: union_ms(&history.open_intervals(scope.mission()), window),
@@ -122,7 +167,8 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
         if scope.holds(Some(l.mission)) && window.holds(l.at) {
             c.landed += 1;
             c.lead_ms.push(l.lead_ms);
-            c.first_pass += usize::from(l.first_pass);
+            c.first_pass += usize::from(l.quality.is_first_pass());
+            c.clean_first_pass += usize::from(l.quality.is_clean_first_pass());
             match (l.report_to_live_ms, l.reported_at) {
                 _ if !seen(l.at) => {}
                 (Some(ms), _) => {
@@ -133,6 +179,17 @@ pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts 
                 (None, None) => {}
             }
         }
+    }
+    for t in history.tasks.values() {
+        if !t.landed
+            && scope.holds(Some(t.mission))
+            && t.cancelled_at.is_some_and(|at| window.holds(at))
+        {
+            c.unlanded_closed += 1;
+        }
+    }
+    if matches!(scope, Scope::Fleet) {
+        c.verifications = tally_verifications(history, window);
     }
     c.lead_ms.sort_unstable();
     c.report_to_live_ms.sort_unstable();
@@ -496,4 +553,72 @@ pub(crate) fn dimensions(counts: &Counts, previous: Option<&Counts>) -> Value {
         out.insert((*name).to_string(), Value::Object(obj));
     }
     Value::Object(out)
+}
+
+const TRUST_WEIGHTS: (i64, i64, i64, i64) = (35, 25, 20, 20);
+
+fn interventions_total(c: &Counts) -> usize {
+    let table = if c.queue {
+        &WITH_QUEUE[..]
+    } else {
+        &WITH_QUEUE[..4]
+    };
+    table.iter().map(|(k, _)| c.count(*k)).sum()
+}
+
+fn rate_milli(num: usize, den: usize) -> Option<i64> {
+    ratio_milli(
+        i128::try_from(num).unwrap_or(0),
+        i128::try_from(den).unwrap_or(0),
+    )
+}
+
+fn trust_parts(c: &Counts) -> (Option<Number>, usize, Value) {
+    let closed = c.landed + c.unlanded_closed;
+    let interventions = interventions_total(c);
+    let completion = rate_milli(c.landed, closed);
+    let clean_first_pass = if c.landed > 0 {
+        rate_milli(c.clean_first_pass, c.landed)
+    } else {
+        (closed > 0).then_some(0)
+    };
+    let hands_off = if c.landed > 0 {
+        rate_milli(c.landed, c.landed + interventions)
+    } else {
+        (closed > 0).then_some(0)
+    };
+    let verification = rate_milli(c.verifications.ok, c.verifications.total);
+    let (w1, w2, w3, w4) = TRUST_WEIGHTS;
+    let (weighted, w_sum) = [
+        (completion, w1),
+        (clean_first_pass, w2),
+        (hands_off, w3),
+        (verification, w4),
+    ]
+    .into_iter()
+    .fold((0i128, 0i128), |(acc, ws), (v, w)| match v {
+        Some(m) => (acc + i128::from(m) * i128::from(w), ws + i128::from(w)),
+        None => (acc, ws),
+    });
+    let value = (closed >= MIN_N && w_sum > 0)
+        .then(|| i64::try_from((weighted * 2 + w_sum) / (2 * w_sum)).ok())
+        .flatten()
+        .map(Number::Milli);
+    let pillars = json!({
+        "completion": {"weight": w1, "value": number(completion.map(Number::Milli)), "passed": c.landed, "total": closed},
+        "clean_first_pass": {"weight": w2, "value": number(clean_first_pass.map(Number::Milli)), "passed": c.clean_first_pass, "total": c.landed},
+        "hands_off": {"weight": w3, "value": number(hands_off.map(Number::Milli)), "interventions": interventions, "landed": c.landed},
+        "verification": {"weight": w4, "value": number(verification.map(Number::Milli)), "passed": c.verifications.ok, "total": c.verifications.total, "rolling_7d": c.verifications.rolling_7d},
+    });
+    (value, closed, pillars)
+}
+
+pub(crate) fn trust(counts: &Counts, previous: Option<&Counts>) -> Value {
+    let (value, n, pillars) = trust_parts(counts);
+    let prev = previous.and_then(|p| trust_parts(p).0);
+    json!({
+        "value": number(value), "n": n, "enough": n >= MIN_N,
+        "better": Better::Higher.word(), "previous": number(prev),
+        "trend": trend(value, prev, Better::Higher), "pillars": pillars,
+    })
 }

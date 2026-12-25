@@ -11,42 +11,30 @@ use super::fleet::question_words;
 use super::missions::{is_active_mission, mission_name};
 use super::{int, items, str_opt, str_or, text};
 
+use crate::dispatch::digest::AlertCategory;
+
 pub(in crate::serve) const HOLD_SOON_MS: i64 = 30 * 60_000;
 pub(in crate::serve) const SUPERVISOR_ESCALATION_WINDOW_MS: i64 = 4 * 60 * 60_000;
 pub(in crate::serve) const SUPERVISOR_HOST_FAULT_STREAK_CAP: i64 = 10;
 const TERMINAL_TASK_STATES: [&str; 3] = ["cancelled", "accepted", "landed"];
 
-pub(super) const OUTAGE_ALERT_KINDS: [&str; 5] = [
-    "deploy_failed",
-    "integrator_down",
-    "judge_down",
-    "postgres_crash",
-    "rewrite_refused",
-];
-const INFO_ONLY_ALERT_KINDS: [&str; 3] = ["mission_idle", "admission_wait", "unverified_landings"];
-const AUTO_HANDLED_EXTRA_OPS_KINDS: [&str; 7] = [
-    "disk_low",
-    "source_away",
-    "backup_stale",
-    "message_not_taken",
-    "guardrail_out_of_range",
-    "core_lines_stale",
-    "agy_version_untested",
-];
-const OPS_RESIDENT_ALERT_KINDS: [&str; 12] = [
-    "graft_unhealthy",
-    "disk_low",
-    "memory_low",
-    "tmpfs_high",
-    "load_high",
-    "backup_stale",
-    "archive_failed",
-    "drill_failed",
-    "database_size",
-    "gate_toolchain_unhealthy",
-    "node_lost",
-    "agy_version_untested",
-];
+fn is_ops_resident_scope(kind: &str) -> bool {
+    kind.starts_with("graft_")
+        || matches!(
+            kind,
+            "disk_low"
+                | "memory_low"
+                | "tmpfs_high"
+                | "load_high"
+                | "backup_stale"
+                | "archive_failed"
+                | "drill_failed"
+                | "database_size"
+                | "gate_toolchain_unhealthy"
+                | "node_lost"
+                | "agy_version_untested"
+        )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -770,15 +758,13 @@ fn task_recoveries(sources: &Sources) -> (Vec<HomeActionItem>, BTreeSet<i64>) {
     (out, covered_tasks)
 }
 
-fn is_auto_ops_kind(kind: &str) -> bool {
-    crate::dispatch::digest::SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind)
-        || AUTO_HANDLED_EXTRA_OPS_KINDS.contains(&kind)
-}
-
 fn session_healthy_for_ops(rows: &[Value], session_id: &str) -> bool {
     row_of(rows, session_id).is_some_and(|row| {
         row["live"] == true
-            && !matches!(text(&row["status"], "kind"), Some("ended" | "unreachable"))
+            && !matches!(
+                text(&row["status"], "kind"),
+                Some("ended" | "unreachable" | "needs_owner")
+            )
     })
 }
 
@@ -788,7 +774,7 @@ fn automation_can_handle_alert(
     escalated_ids: &BTreeSet<i64>,
 ) -> Option<OpsHandler> {
     let kind = text(alert, "kind")?;
-    if !is_auto_ops_kind(kind) {
+    if AlertCategory::of(kind) != (AlertCategory::Operational {}) {
         return None;
     }
     if int(alert, "fired_event_id").is_some_and(|id| escalated_ids.contains(&id)) {
@@ -812,7 +798,7 @@ fn automation_can_handle_alert(
             return None;
         }
     }
-    let handler = if OPS_RESIDENT_ALERT_KINDS.contains(&kind)
+    let handler = if is_ops_resident_scope(kind)
         && session_healthy_for_ops(sources.rows, "session_resident_ops")
     {
         OpsHandler::OpsResident
@@ -830,16 +816,15 @@ pub(super) fn classify_alert(
     let Some(kind) = text(alert, "kind") else {
         return AlertDisposition::EscalateToHealth {};
     };
-    if INFO_ONLY_ALERT_KINDS.contains(&kind) {
-        return AlertDisposition::Ignore {};
+    match AlertCategory::of(kind) {
+        AlertCategory::InfoOnly {} => AlertDisposition::Ignore {},
+        AlertCategory::Outage {} => AlertDisposition::Outage {},
+        AlertCategory::OwnerBoundary {} => AlertDisposition::EscalateToHealth {},
+        AlertCategory::Operational {} => automation_can_handle_alert(alert, sources, escalated_ids)
+            .map_or(AlertDisposition::EscalateToHealth {}, |handler| {
+                AlertDisposition::AutoHandling { handler }
+            }),
     }
-    if OUTAGE_ALERT_KINDS.contains(&kind) {
-        return AlertDisposition::Outage {};
-    }
-    if let Some(handler) = automation_can_handle_alert(alert, sources, escalated_ids) {
-        return AlertDisposition::AutoHandling { handler };
-    }
-    AlertDisposition::EscalateToHealth {}
 }
 
 // A session named by an alert is the affected resource, never authority to ask

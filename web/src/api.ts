@@ -214,6 +214,7 @@ export interface Alert {
 
 export interface SessionDetail {
   session_id: string;
+  supervisor_reply: string | null;
   agent_id: string;
   state: SessionState;
   session_seq: number;
@@ -231,6 +232,7 @@ export function normalizeSession(value: unknown): SessionDetail {
   const obs = readObservation(stObj.observation);
   return {
     session_id: text(r.session_id),
+    supervisor_reply: optText(r.supervisor_reply),
     agent_id: text(r.agent_id, text(stObj.agent_id)),
     state: toState(typeof r.state === "string" ? r.state : obs?.state),
     session_seq: num(r.session_seq ?? stObj.session_seq),
@@ -606,7 +608,7 @@ export const fetchAlertHistory = (signal: AbortSignal, since = "24h"): Promise<A
 const keyHeader = (body: Record<string, unknown>): Record<string, string> =>
   typeof body.key === "string" ? { "Idempotency-Key": body.key } : {};
 
-async function postJson(
+export async function postJson(
   url: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,

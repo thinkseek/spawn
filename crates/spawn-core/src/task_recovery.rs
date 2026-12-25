@@ -25,6 +25,15 @@ pub const DEFAULT_QUOTA_COOLDOWN_MS: i64 = 1_800_000;
 /// Upper bound on any single persisted cooldown or retry delay (24 hours).
 pub const MAX_COOLDOWN_MS: i64 = 86_400_000;
 
+/// Default AIMD ceiling for one quota pool's admitted recovery concurrency.
+pub const DEFAULT_POOL_ADMISSION_CAP: u32 = 3;
+
+/// Largest accepted configured pool admission ceiling.
+pub const MAX_POOL_ADMISSION_CAP: u32 = 64;
+
+/// Minimum spacing between two recovery dispatches from the same pool.
+pub const POOL_ADMISSION_SPACING_MS: i64 = 10_000;
+
 /// Event-kind tag for persisted task recovery events in `spawn_events`.
 pub const TASK_RECOVERY_EVENT_KIND: &str = "task_recovery.event";
 
@@ -386,19 +395,47 @@ pub enum PoolAuthState {
 impl_default_variant!(PoolAuthState => Authorized);
 
 /// Folded runtime state of one quota pool.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaPoolState {
     /// Pool identifier (redacted account/pool key, never plaintext secrets).
     pub pool_id: String,
     /// Pool cooldown expiration in epoch ms; skips every preset in this pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_until_ms: Option<i64>,
+    /// Current AIMD concurrency ceiling. A 429 halves it; success ramps it by one.
+    #[serde(default = "default_pool_admission_cap")]
+    pub admitted: u32,
+    /// Configured upper bound for `admitted`.
+    #[serde(default = "default_pool_admission_cap")]
+    pub cap: u32,
+    /// Earliest next recovery dispatch allowed by admission spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_admit_at_ms: Option<i64>,
     /// Consecutive HTTP 401 failures observed since last success or re-auth.
     pub consecutive_401: u32,
     /// Authentication standing (`Authorized` or `ReauthRequired`).
     pub auth_state: PoolAuthState,
     /// Count of times re-auth was triggered across the pool's history (for audit/tests).
     pub reauth_triggers: u32,
+}
+
+fn default_pool_admission_cap() -> u32 {
+    DEFAULT_POOL_ADMISSION_CAP
+}
+
+impl Default for QuotaPoolState {
+    fn default() -> Self {
+        Self {
+            pool_id: String::new(),
+            cooling_until_ms: None,
+            admitted: DEFAULT_POOL_ADMISSION_CAP,
+            cap: DEFAULT_POOL_ADMISSION_CAP,
+            next_admit_at_ms: None,
+            consecutive_401: 0,
+            auth_state: PoolAuthState::Authorized {},
+            reauth_triggers: 0,
+        }
+    }
 }
 
 impl QuotaPoolState {
@@ -413,6 +450,48 @@ impl QuotaPoolState {
     }
 }
 
+/// Why one pool cannot admit another recovery dispatch right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PoolWaitReason {
+    /// The pool-level 429/quota cooldown has not expired.
+    Cooling {},
+    /// `active` jobs already occupy this pool's current AIMD ceiling.
+    Concurrency {},
+    /// The previous recovery admission is inside the spacing window.
+    Spacing {},
+}
+
+impl PoolWaitReason {
+    /// Stable human-readable label for recovery log lines.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cooling {} => "cooling",
+            Self::Concurrency {} => "concurrency",
+            Self::Spacing {} => "spacing",
+        }
+    }
+}
+
+/// Closed admission decision for one pool at one instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolAdmission {
+    /// A recovery dispatch may start now.
+    Admit {
+        /// Current AIMD concurrency ceiling.
+        admitted: u32,
+        /// Configured ceiling cap.
+        cap: u32,
+    },
+    /// The dispatch must wait and leave its wake unconsumed.
+    Wait {
+        /// Earliest useful recheck time; `None` when waiting for a job slot.
+        until_ms: Option<i64>,
+        /// Closed wait cause.
+        reason: PoolWaitReason,
+    },
+}
+
 /// Durable quota-pool event persisted to `spawn_events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -425,6 +504,15 @@ pub enum QuotaPoolEvent {
         cooling_until_ms: i64,
         /// Reason (`rate_limited`, `quota_exhausted`).
         reason: String,
+    },
+    /// A recovery dispatch was admitted from this pool; establishes spacing.
+    Admitted {
+        /// Pool identifier.
+        pool_id: String,
+        /// New remote job identifier.
+        job_id: String,
+        /// Admission timestamp in ms.
+        at_ms: i64,
     },
     /// Record an authentication failure (revoked or HTTP 401) on `pool_id`.
     AuthFailed {
@@ -466,15 +554,45 @@ pub enum PoolEventOutcome {
 }
 
 /// In-memory fold of durable [`QuotaPoolEvent`] records across all pools.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolTracker {
     pools: BTreeMap<String, QuotaPoolState>,
+    cap: u32,
+}
+
+impl Default for PoolTracker {
+    fn default() -> Self {
+        Self {
+            pools: BTreeMap::new(),
+            cap: DEFAULT_POOL_ADMISSION_CAP,
+        }
+    }
 }
 
 impl PoolTracker {
+    /// Create a tracker with a specific AIMD ceiling cap.
+    pub fn with_cap(cap: u32) -> Self {
+        Self {
+            cap: cap.clamp(1, MAX_POOL_ADMISSION_CAP),
+            ..Self::default()
+        }
+    }
+
     /// Fold a sequence of durable events in order.
     pub fn fold<'a>(events: impl IntoIterator<Item = &'a QuotaPoolEvent>) -> Self {
         let mut tracker = Self::default();
+        for event in events {
+            let _ = tracker.apply(event);
+        }
+        tracker
+    }
+
+    /// Fold events with an explicit configured ceiling cap.
+    pub fn fold_with_cap<'a>(
+        events: impl IntoIterator<Item = &'a QuotaPoolEvent>,
+        cap: u32,
+    ) -> Self {
+        let mut tracker = Self::with_cap(cap);
         for event in events {
             let _ = tracker.apply(event);
         }
@@ -495,6 +613,15 @@ impl PoolTracker {
                         .cooling_until_ms
                         .map_or(*cooling_until_ms, |prev| prev.max(*cooling_until_ms)),
                 );
+                entry.admitted = (entry.admitted / 2).max(1).min(entry.cap);
+                entry.next_admit_at_ms = None;
+                PoolEventOutcome::Updated {}
+            }
+            QuotaPoolEvent::Admitted { pool_id, at_ms, .. } => {
+                let entry = self.entry(pool_id);
+                let next = at_ms.saturating_add(POOL_ADMISSION_SPACING_MS);
+                entry.next_admit_at_ms =
+                    Some(entry.next_admit_at_ms.map_or(next, |prev| prev.max(next)));
                 PoolEventOutcome::Updated {}
             }
             QuotaPoolEvent::AuthFailed {
@@ -531,6 +658,7 @@ impl PoolTracker {
             QuotaPoolEvent::Succeeded { pool_id } => {
                 let entry = self.entry(pool_id);
                 entry.consecutive_401 = 0;
+                entry.admitted = entry.admitted.saturating_add(1).min(entry.cap);
                 PoolEventOutcome::Updated {}
             }
             QuotaPoolEvent::ReauthCompleted { pool_id, .. } => {
@@ -543,16 +671,60 @@ impl PoolTracker {
         }
     }
 
+    /// Decide whether one more recovery dispatch may enter `pool_id`.
+    ///
+    /// `active_jobs` is the number of currently queued/leased/running agent
+    /// jobs whose presets share this pool. Unknown pools start fully admitted.
+    pub fn admission(&self, pool_id: &str, now_ms: i64, active_jobs: u32) -> PoolAdmission {
+        let Some(pool) = self.pools.get(pool_id) else {
+            if active_jobs >= self.cap {
+                return PoolAdmission::Wait {
+                    until_ms: None,
+                    reason: PoolWaitReason::Concurrency {},
+                };
+            }
+            return PoolAdmission::Admit {
+                admitted: self.cap,
+                cap: self.cap,
+            };
+        };
+        if let Some(until_ms) = pool.cooling_until_ms.filter(|until| *until > now_ms) {
+            return PoolAdmission::Wait {
+                until_ms: Some(until_ms),
+                reason: PoolWaitReason::Cooling {},
+            };
+        }
+        if active_jobs >= pool.admitted {
+            return PoolAdmission::Wait {
+                until_ms: None,
+                reason: PoolWaitReason::Concurrency {},
+            };
+        }
+        if let Some(until_ms) = pool.next_admit_at_ms.filter(|until| *until > now_ms) {
+            return PoolAdmission::Wait {
+                until_ms: Some(until_ms),
+                reason: PoolWaitReason::Spacing {},
+            };
+        }
+        PoolAdmission::Admit {
+            admitted: pool.admitted,
+            cap: pool.cap,
+        }
+    }
+
     /// Look up one pool's folded state.
     pub fn get(&self, pool_id: &str) -> Option<&QuotaPoolState> {
         self.pools.get(pool_id)
     }
 
     fn entry(&mut self, pool_id: &str) -> &mut QuotaPoolState {
+        let cap = self.cap;
         self.pools
             .entry(pool_id.to_string())
             .or_insert_with(|| QuotaPoolState {
                 pool_id: pool_id.to_string(),
+                admitted: cap,
+                cap,
                 ..QuotaPoolState::default()
             })
     }

@@ -16,7 +16,8 @@ export type NavView =
   | "grading"
   | "sessions"
   | "terminal"
-  | "show";
+  | "show"
+  | "push";
 
 export type PrimaryEntryId = "home" | "projects" | "chat" | "automation" | "settings";
 
@@ -105,7 +106,7 @@ export interface Route {
   detail: string | null;
 }
 
-const PLAIN_VIEWS = ["graft", "missions", "automation", "cost", "grading", "show"] as const;
+const PLAIN_VIEWS = ["graft", "missions", "automation", "cost", "grading", "show", "push"] as const;
 export const FEATURE_TABS = ["coverage"] as const;
 
 function decoded(part: string): string | null {
@@ -259,6 +260,8 @@ export function hashFor(route: Route, current = ""): string {
   switch (route.view) {
     case "show":
       return current.startsWith("#/show") ? current : "#/show";
+    case "push":
+      return current.startsWith("#/push") ? current : "#/push";
     case "hardware":
       base =
         route.detail === null

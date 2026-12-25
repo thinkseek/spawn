@@ -515,7 +515,11 @@ pub(crate) fn news_items(work: &Work, rows: &[Facts]) -> Vec<Escalation> {
         session_id,
         id,
         why,
-        line,
+        line: if matches!(&why, Why::Mission | Why::Human | Why::Approved) {
+            line
+        } else {
+            crate::dispatch::digest::wrap_untrusted_worker_output(&line)
+        },
         since_ms: None,
     };
     let mut items = Vec::new();

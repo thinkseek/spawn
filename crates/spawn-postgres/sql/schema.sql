@@ -8684,6 +8684,7 @@ declare
     v_pending jsonb;
     v_keep text[];
     v_lost_jobs text[] := '{}';
+    v_dropped_jobs text[] := '{}';
     c_max_grant_lost_per_node constant integer := 3;
     v_renewed jsonb;
     v_fenced jsonb;
@@ -8766,16 +8767,18 @@ begin
      where j.node_id = p_node_id and j.state in ('leased', 'result_pending')
        and exists (select 1 from jsonb_array_elements(v_pending) r
                     where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text);
-    -- Gateway-restart reconciliation (Stream A4 Scenario 6).
+    -- Gateway-restart reconciliation (Stream A4 Scenario 6): never resurrect a lease whose grace already expired.
     update spawn_remote_jobs j set state = 'leased', lease_expires_ms = v_now + v_ttl_ms, grace_until_ms = null
      where j.node_id = p_node_id and j.boot_id = p_boot_id and j.state = 'result_pending'
+       and (j.grace_until_ms is null or j.grace_until_ms >= v_now)
        and exists (select 1 from jsonb_array_elements(v_held) r
                     where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text);
     if v_new_boot then
         -- The process that held them is gone: fenced at once, no TTL wait.
         v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], null, null, 'boot_id_changed', false);
     else
-        -- A lease granted by an earlier answer that this (later) beat does not hold, at its epoch: the answer never arrived.
+        -- Split unheld leased jobs into: (1) unconfirmed grants (grant_seq is not null -> grant_lost, refund attempt),
+        -- and (2) previously confirmed leases later dropped/self-fenced (grant_seq is null -> lease_dropped, no refund).
         select coalesce(array_agg(j.job_id), '{}') into v_keep
           from spawn_remote_jobs j
          where j.node_id = p_node_id and j.state = 'leased' and exists (select 1 from jsonb_array_elements(v_held) r
@@ -8785,7 +8788,12 @@ begin
            and (j.grant_seq is not null or j.grant_lost_counts ? p_node_id);
         select coalesce(array_agg(j.job_id), '{}') into v_lost_jobs
           from spawn_remote_jobs j
-         where j.node_id = p_node_id and j.state = 'leased' and not (j.job_id = any(v_keep));
+         where j.node_id = p_node_id and j.state = 'leased' and j.grant_seq is not null
+           and not (j.job_id = any(v_keep));
+        select coalesce(array_agg(j.job_id), '{}') into v_dropped_jobs
+          from spawn_remote_jobs j
+         where j.node_id = p_node_id and j.state = 'leased' and j.grant_seq is null
+           and not (j.job_id = any(v_keep));
         if cardinality(v_lost_jobs) > 0 then
             -- A missing grant answer is refunded, never a host fault.
             update spawn_remote_jobs j set grant_lost_counts = jsonb_set(j.grant_lost_counts, array[p_node_id],
@@ -8794,7 +8802,10 @@ begin
                             and not (p_node_id = any(j.excluded_nodes)) then array_append(j.excluded_nodes, p_node_id)
                        else j.excluded_nodes end
              where j.job_id = any(v_lost_jobs);
-            v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], v_keep, null, 'grant_lost', true);
+            v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], v_keep, v_lost_jobs, 'grant_lost', true);
+        end if;
+        if cardinality(v_dropped_jobs) > 0 then
+            v_facts := v_facts || spawn_node_fence(p_node_id, v_n.name, array['leased'], v_keep, v_dropped_jobs, 'lease_dropped', false);
         end if;
     end if;
     with renewed as (
@@ -8805,12 +8816,22 @@ begin
     select coalesce(jsonb_agg(jsonb_build_object('job_id', job_id, 'lease_epoch', lease_epoch) order by job_id), '[]'::jsonb)
       into v_renewed from renewed;
     -- What the node holds and the ledger does not: it must stop and drop it.
-    select coalesce(jsonb_agg(jsonb_build_object('job_id', r ->> 'job_id', 'lease_epoch', r -> 'lease_epoch',
+    -- Held leases must still be 'leased' (so completed or past-grace leases are fenced immediately);
+    -- pending results stay unfenced while 'leased', 'result_pending', or 'completed' (answered via v_acked).
+    select coalesce(jsonb_agg(jsonb_build_object('job_id', u.r ->> 'job_id', 'lease_epoch', u.r -> 'lease_epoch',
                                                  'reason', 'not_held')), '[]'::jsonb) into v_fenced
-      from jsonb_array_elements(v_held || v_pending) r
-     where not exists (select 1 from spawn_remote_jobs j
-                        where j.job_id = r ->> 'job_id' and j.node_id = p_node_id and j.lease_epoch::text = r ->> 'lease_epoch'
-                          and j.state in ('leased', 'result_pending', 'completed'));
+      from (
+          select r from jsonb_array_elements(v_held) r
+           where not exists (select 1 from spawn_remote_jobs j
+                              where j.job_id = r ->> 'job_id' and j.node_id = p_node_id
+                                and j.lease_epoch::text = r ->> 'lease_epoch' and j.state = 'leased')
+          union all
+          select r from jsonb_array_elements(v_pending) r
+           where not exists (select 1 from spawn_remote_jobs j
+                              where j.job_id = r ->> 'job_id' and j.node_id = p_node_id
+                                and j.lease_epoch::text = r ->> 'lease_epoch'
+                                and j.state in ('leased', 'result_pending', 'completed'))
+      ) u;
     select coalesce(jsonb_agg(jsonb_build_object('job_id', r ->> 'job_id', 'lease_epoch', r -> 'lease_epoch')), '[]'::jsonb)
       into v_acked
       from jsonb_array_elements(v_pending) r
@@ -8824,7 +8845,8 @@ begin
         for v_job in
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id and exists (select 1 from spawn_remote_queue q
-                            where q.job_id = j.job_id and q.cancelled_reason is null) and not (j.job_id = any(v_lost_jobs))
+                            where q.job_id = j.job_id and q.cancelled_reason is null)
+               and not (j.job_id = any(v_lost_jobs || v_dropped_jobs))
                and not (p_node_id = any(j.excluded_nodes))
                -- PR #400 recovery/pin dispatch.
                and (j.spec ->> 'target_node_id' is null or j.spec ->> 'target_node_id' = p_node_id)

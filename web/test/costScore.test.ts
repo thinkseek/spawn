@@ -4,6 +4,7 @@ import { test } from "node:test";
 import * as R from "../src/resources.ts";
 import * as G from "../src/grading.ts";
 import * as S from "../src/scorecardFormat.ts";
+import * as SC from "../src/scorecard.ts";
 import * as C from "../src/cost.ts";
 import * as M from "../src/master.ts";
 
@@ -15,6 +16,21 @@ test("scorecard decimal/cost/title formatting", () => {
   assert.match(S.modelCostTitle("m", 1_463_163_060, 209_023_294), /1,463,163,060/);
   assert.match(S.modelCostText(1_000_000, 500_000), /1/);
   assert.equal(S.tileNote("unknown_key", {} as never, "en"), null);
+  const tr = SC.normalizeTrust({
+    value: 0.729,
+    n: 4,
+    enough: true,
+    trend: "better",
+    previous: 0.6,
+    pillars: {
+      completion: { weight: 35, value: 0.75, passed: 3, total: 4 },
+      clean_first_pass: { weight: 25, value: 0.667, passed: 2, total: 3 },
+      hands_off: { weight: 20, value: 0.75, interventions: 1, landed: 3 },
+      verification: { weight: 20, value: 0.75, passed: 3, total: 4, rolling_7d: true },
+    },
+  });
+  assert.equal(tr.value, 0.729);
+  assert.equal(tr.pillars.verification.rolling_7d, true);
 });
 
 test("cost usd/token/row formatting", () => {

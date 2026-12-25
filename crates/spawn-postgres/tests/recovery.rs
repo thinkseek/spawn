@@ -1,14 +1,18 @@
 //! Consolidated recovery, durable task-recovery, follow-ups, legacy follow-up read contract,
 //! and objective-retirement matrix (objectives 028/210/223, #417, #735).
 
+use std::collections::BTreeMap;
+
 use postgres::error::SqlState;
 use serde_json::{Value, json};
 use spawn_core::follow_up::{KeyError, Refusal, Request};
 use spawn_core::id::{CommandId, SessionId};
 use spawn_core::task_recovery::{
-    AttemptOutcome, RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
+    AttemptOutcome, PoolAdmission, PoolTracker, PoolWaitReason, QuotaPoolEvent,
+    RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
 };
 use spawn_core::time::Timestamp;
+use spawn_postgres::{RemoteJobKind, RemoteJobSpec};
 mod common;
 use common::{admin, as_login, login_store, store};
 
@@ -103,6 +107,117 @@ fn task_recovery_durability_idempotent_wake_and_reader_visibility() {
     let due = owner.scheduled_recovery_tasks().unwrap();
     assert_eq!((due.len(), due[0].task_id), (1, t));
     assert!(!reader.task_recovery_views().unwrap().is_empty());
+}
+
+fn pool_agent_job(job_id: &str, mission: i64, task: i64) -> RemoteJobSpec {
+    let base = "d".repeat(40);
+    RemoteJobSpec {
+        job_id: job_id.into(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400, "inputs": {"engine": "claude", "terminal": job_id,
+            "workspace": {"repo": "spawn", "base": base}, "prompt_mode": "oneshot"}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(base),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    }
+}
+
+#[test]
+fn pool_admission_reads_active_dispatch_jobs_and_durable_aimd_state() {
+    let (owner, schema) = store("pool_aimd_dispatch");
+    let mut db = admin(&schema);
+    let mission = owner.mission_add("POOL-AIMD", &json!([]), "human").unwrap();
+    let t1 = owner
+        .task_assign(mission, "ephemeral", "w1", "one", "default")
+        .unwrap();
+    let t2 = owner
+        .task_assign(mission, "ephemeral", "w2", "two", "default")
+        .unwrap();
+    for task in [t1, t2] {
+        db.execute(
+            "update mission_tasks set preset_id = 'p-aimd' where id = $1",
+            &[&task],
+        )
+        .unwrap();
+    }
+    owner
+        .remote_job_enqueue(&pool_agent_job("agent-aimd-01", mission, t1))
+        .unwrap();
+    owner
+        .remote_job_enqueue(&pool_agent_job("agent-aimd-02", mission, t2))
+        .unwrap();
+    let active = owner.active_agent_jobs_by_preset().unwrap();
+    assert_eq!(active.get("p-aimd"), Some(&2));
+
+    let now = 1_800_000_100_000_i64;
+    let until = now + 30_000;
+    let cooled = QuotaPoolEvent::Cooled {
+        pool_id: "pool-a".into(),
+        cooling_until_ms: until,
+        reason: "rate_limited".into(),
+    };
+    assert!(
+        owner
+            .append_quota_pool_event("aimd-cool-1", &cooled)
+            .unwrap()
+    );
+    let events = owner.quota_pool_events().unwrap();
+    let tracker = PoolTracker::fold_with_cap(&events, 4);
+    assert_eq!(tracker.get("pool-a").expect("pool").admitted, 2);
+    assert!(matches!(
+        tracker.admission("pool-a", until, 2),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Concurrency {},
+            ..
+        }
+    ));
+
+    db.execute(
+        "update spawn_remote_jobs set state = 'cancelled', finished_at_ms = $1 \
+         where job_id in ('agent-aimd-01', 'agent-aimd-02')",
+        &[&now],
+    )
+    .unwrap();
+    assert!(owner.active_agent_jobs_by_preset().unwrap().is_empty());
+    assert!(matches!(
+        tracker.admission("pool-a", until, 0),
+        PoolAdmission::Admit {
+            admitted: 2,
+            cap: 4
+        }
+    ));
+
+    let admitted = QuotaPoolEvent::Admitted {
+        pool_id: "pool-a".into(),
+        job_id: "agent-aimd-03".into(),
+        at_ms: until,
+    };
+    assert!(
+        owner
+            .append_quota_pool_event("aimd-admit-1", &admitted)
+            .unwrap()
+    );
+    let events = owner.quota_pool_events().unwrap();
+    let tracker = PoolTracker::fold_with_cap(&events, 4);
+    assert!(matches!(
+        tracker.admission("pool-a", until + 1, 0),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Spacing {},
+            until_ms: Some(next)
+        } if next == until + 10_000
+    ));
 }
 
 #[test]
@@ -209,4 +324,95 @@ fn objective_retire_records_validates_and_filters_reads() {
             .iter()
             .any(|r| r["objective"] == 42)
     );
+}
+
+#[test]
+fn task_trace_aggregates_jobs_sessions_cost_recovery_and_gate_edges() {
+    let (owner, schema) = store("task_trace_causal");
+    let mut db = admin(&schema);
+    let reader = login_store(&schema, "spawn_reader");
+    let mission = owner.mission_add("TRACE", &json!([]), "human").unwrap();
+    let task = owner
+        .task_assign(mission, "ephemeral", "worker-trace", "trace me", "default")
+        .unwrap();
+
+    for sql in [
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms, leased_at_ms, finished_at_ms, exit_code) values \
+             ('agent-trace-01', 'agent', 'dead_letter', {mission}, {task}, \
+             '{{\"inputs\":{{\"engine\":\"claude\",\"model\":\"model-a\"}}}}', 1000, 2000, 5000, 1)"
+        ),
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms, leased_at_ms, finished_at_ms, exit_code) values \
+             ('gate-trace-01', 'gate', 'completed', {mission}, {task}, '{{}}', 2000, 3000, 7000, 0)"
+        ),
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms) values \
+             ('agent-trace-02', 'agent', 'queued', {mission}, {task}, '{{}}', 8000)"
+        ),
+    ] {
+        db.execute(&sql, &[]).unwrap();
+    }
+    db.execute(
+        "insert into spawn_cost_messages (message_id, execution_id, agent_id, session_id, \
+         task_id, mission_id, model, at_ms, input_tokens, output_tokens, cache_write_tokens, \
+         cache_read_tokens, usd, event_id, event_at_ms, recorded_at_ms) values \
+         ('m-trace-1', 'exec_agent-trace-01', 'worker-trace', 'session-trace-cost', null, $1, \
+         'model-a', 4000, 100, 20, 0, 0, null, 1, 4000, 4000)",
+        &[&mission],
+    )
+    .unwrap();
+    owner
+        .append_task_recovery_event(
+            "trace-wake-1",
+            &TaskRecoveryEvent::WakeConsumed {
+                task_id: task,
+                wake_seq: 1,
+                new_job_id: "agent-trace-01".into(),
+                at_ms: 4500,
+                preset_id: Some("p-a".into()),
+                quota_pool: Some("pool-a".into()),
+            },
+        )
+        .unwrap();
+    db.execute(
+        "insert into mission_task_stage_facts \
+         (task_id, session_seq, event_type, recorded_at_ms, verdict) values \
+         ($1, 990001, 'task.gated', 6000, 'fail'), \
+         ($1, 990002, 'task.reviewed', 7000, 'rejected')",
+        &[&task],
+    )
+    .unwrap();
+
+    let trace = reader.task_trace(task).unwrap().expect("trace");
+    assert_eq!(trace["task"]["id"], task);
+    assert_eq!(trace["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(trace["time"]["model_ms"], 3000);
+    assert_eq!(trace["time"]["gate_ms"], 4000);
+    assert_eq!(trace["time"]["queue_ms"], 2000);
+    assert!(trace["cost"]["usd"].is_null());
+    assert_eq!(trace["cost"]["unpriced_tokens"], 120);
+    assert_eq!(trace["cost"]["messages"], 1);
+    assert_eq!(trace["cost"]["unpriced_messages"], 1);
+    assert_eq!(trace["missing"]["jobs_without_lease"], 1);
+    assert_eq!(trace["missing"]["terminal_jobs_without_finish"], 0);
+    assert_eq!(trace["missing"]["jobs_without_usage"], 1);
+    assert_eq!(trace["missing"]["cost_rows_linked_by_execution"], 1);
+    assert_eq!(trace["missing"]["recovery_events_unparsed"], 0);
+    assert!(
+        trace["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == "session-trace-cost")
+    );
+    assert_eq!(trace["recovery"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["recovery"][0]["kind"], "wake_consumed");
+    let stages = trace["stages"].as_array().unwrap();
+    assert!(stages.iter().any(|s| s["stage"] == "gated"));
+    assert!(stages.iter().any(|s| s["stage"] == "reviewed"));
+    assert!(owner.task_trace(task + 999_999).unwrap().is_none());
 }

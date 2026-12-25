@@ -139,6 +139,7 @@ const LOADERS = {
   terminal: () => import("./components/agents/StandaloneTerminalView"),
 };
 const loadSettingsPolicies = () => import("./components/settings/SettingsView");
+const loadPushCard = () => import("./components/PushCardView");
 
 const DOMAIN_WARMERS = {
   agents: warmGlobalAgents,
@@ -190,6 +191,7 @@ const MissionsView = lazyOf(LOADERS.missions, (m) => m.MissionsView);
 const ScorecardView = lazyOf(LOADERS.scorecard, (m) => m.ScorecardView);
 const SessionsView = lazyOf(LOADERS.sessions, (m) => m.SessionsView);
 const SettingsView = lazyOf(loadSettingsPolicies, (m) => m.SettingsView);
+const PushCardView = lazyOf(loadPushCard, (m) => m.PushCardView);
 const SubscriptionsView = lazyOf(LOADERS.settings, (m) => m.SubscriptionsView);
 const ShowView = lazyOf(LOADERS.show, (m) => m.ShowView);
 const StandaloneTerminalView = lazyOf(LOADERS.terminal, (m) => m.StandaloneTerminalView);
@@ -1054,6 +1056,12 @@ function DashboardShellBody(p: {
   const detail = session.data?.session_id === selectedId ? session.data : null;
   const summary = overview.data?.sessions.find((e) => e.session_id === selectedId) ?? null;
   const sessionId = detail?.session_id ?? selectedId;
+
+  if (view === "push") return (
+    <div className="h-dvh w-full overflow-auto bg-page-canvas text-foreground">
+      <RouteErrorBoundary resetKey="push"><Suspense fallback={null}><PushCardView /></Suspense></RouteErrorBoundary>
+    </div>
+  );
 
   if (view === "show" && presenting()) {
     return (

@@ -29,6 +29,9 @@ mod input_cache;
 mod ipc;
 mod labels;
 mod prov;
+mod push;
+mod push_events;
+mod push_transport;
 mod pwa;
 mod raw_sessions;
 mod reload;
@@ -334,7 +337,10 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
     hardware::start_sampler(warm_pools.as_ref().map(|p| Arc::clone(&p.reader)));
     warm_boards(warm_pools.clone());
-    warm_core_lines(warm_pools);
+    warm_core_lines(warm_pools.clone());
+    push::provision_background(warm_pools.clone());
+    push_events::start_enqueue_loop(warm_pools.clone());
+    push_transport::start_sender_loop(warm_pools);
     let _stall_watchdog = stall::StallWatchdog::start();
     let drain = on_signals(&settings, &streams, limits, &bound)?;
     serve_until_drained(server, &settings, &listen, &streams, &drain, &bound)
@@ -2181,6 +2187,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/deliverables"),
     ("GET", "/api/deliverables/media/<sha256>"),
     ("GET", "/api/auth/sso-bounce"),
+    ("GET", "/api/push/config"),
     ("POST", "/api/sessions/<id>/input"),
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
@@ -2192,10 +2199,15 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
     ("POST", "/api/tasks/<n>/checkpoints/action"),
+    ("POST", "/api/tasks/<n>/memory"),
+    ("POST", "/api/missions/<id>/memory"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
     ("POST", "/api/automations/act"),
     ("POST", "/api/nodes/<name>/guardian/ensure"),
+    ("POST", "/api/push/settings"),
+    ("POST", "/api/push/subscriptions"),
+    ("POST", "/api/push/subscriptions/unregister"),
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -2599,6 +2611,12 @@ fn dispatch_pattern_route(
         "/api/tasks/<n>/checkpoints/action" => {
             finish(guarded, |r| checkpoints::respond(r, id, access, shared))
         }
+        "/api/tasks/<n>/memory" => human_post!("a scoped memory note", |body, _, _| {
+            crate::deliver::write_scoped_memory(body, crate::deliver::MemoryOwner::Task, id)
+        }),
+        "/api/missions/<id>/memory" => human_post!("a scoped memory note", |body, _, _| {
+            crate::deliver::write_scoped_memory(body, crate::deliver::MemoryOwner::Mission, id)
+        }),
         "/api/features/scan" => finish(guarded, |r| feature_scan_post(r, query, access, shared)),
         "/api/features/associate" => finish(guarded, |r| {
             feature_associate_post(r, query, access, shared)
@@ -2606,6 +2624,17 @@ fn dispatch_pattern_route(
         "/api/nodes/<name>/guardian/ensure" => finish(guarded, |r| {
             node_guardian_ensure_post(r, id, access, shared)
         }),
+        "/api/push/settings" => human_post!("a push setting", |b, _k, p| {
+            push::set_enabled(b, &access.identity_tag(), p)
+        }),
+        "/api/push/subscriptions" => human_post!("a push subscription", |b, _k, p| {
+            push::subscribe(b, &access.identity_tag(), p)
+        }),
+        "/api/push/subscriptions/unregister" => {
+            human_post!("a push unregister", |b, _k, p| {
+                push::unsubscribe(b, &access.identity_tag(), p)
+            })
+        }
         _ => Ok(Some(guarded)),
     }
 }
@@ -2650,6 +2679,10 @@ fn handle_api_request(
     }
     if !access.can_mutate() && !is_read_method(guarded.request()) {
         return finish(guarded, refuse_readonly_mutation);
+    }
+    if path == "/api/push/config" {
+        let owner = access.identity_tag();
+        return respond_get_answer(guarded, shared, move || push::config_answer(&owner));
     }
     if path == "/api/features/truth" || path == "/api/episodes" {
         if !matches!(guarded.request().method(), Method::Get | Method::Head) {
@@ -6661,8 +6694,14 @@ fn session(id: &str, query: &str) -> Result<Value, String> {
             })
         })
         .collect();
+    let supervisor_reply = if session.as_str() == crate::supervise::SUPERVISOR_SESSION {
+        attention::supervisor_reply(&store)
+    } else {
+        None
+    };
     Ok(json!({
         "session_id": session.as_str(),
+        "supervisor_reply": supervisor_reply,
         "state": state.map(|s| json!({
             "agent_id": s.agent_id.as_str(), "observation": s.observation,
             "session_seq": s.session_seq.0, "recorded_at_ms": s.recorded_at.0,

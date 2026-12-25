@@ -25,7 +25,7 @@ export interface MasterDrawerProps {
 interface FeedItem {
   key: string;
   at: number;
-  kind: "message" | "activity";
+  kind: "message" | "reply" | "activity";
   text: string;
   detail: string | null;
   failed: boolean;
@@ -73,6 +73,12 @@ function commandItem(record: CommandRecord, locale: Locale): FeedItem | null {
   };
 }
 
+function supervisorReplyItem(text: string | null, at: number): FeedItem | null {
+  const reply = text?.trim();
+  if (!reply) return null;
+  return { key: "reply:latest", at, kind: "reply", text: reply, detail: null, failed: false };
+}
+
 export function MasterDrawer(p: MasterDrawerProps) {
   const { onClose, context, onClearContext, authSession = null } = p;
   const { locale, t } = useLocale();
@@ -94,7 +100,11 @@ export function MasterDrawer(p: MasterDrawerProps) {
     const activities = (tail.data?.timeline ?? [])
       .map((event) => eventItem(event, locale))
       .filter((item): item is FeedItem => item !== null);
-    return [...messages, ...activities]
+    const reply = supervisorReplyItem(
+      tail.data?.supervisor_reply ?? null,
+      tail.data?.freshness?.last_event_at_ms ?? 0,
+    );
+    return [...messages, ...activities, ...(reply ? [reply] : [])]
       .sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
       .slice(-FEED_ITEMS);
   }, [commands.data, tail.data, locale]);
@@ -184,6 +194,21 @@ export function MasterDrawer(p: MasterDrawerProps) {
                         <span className={item.failed ? "text-destructive" : "text-muted-foreground"}>
                           {item.detail}
                         </span>
+                      </>
+                    )}
+                  </p>
+                </li>
+              ) : item.kind === "reply" ? (
+                <li key={item.key} className="flex max-w-[88%] flex-col items-start gap-1">
+                  <div className="w-full rounded-card bg-surface-selected px-3 py-2 text-label leading-5 text-foreground shadow-card ring-1 ring-inset ring-line">
+                    <p className="whitespace-pre-wrap break-words">{item.text}</p>
+                  </div>
+                  <p className="flex flex-wrap items-center gap-1.5 text-micro text-faint-foreground">
+                    <span>{t("主控回复", "Master reply")}</span>
+                    {item.at > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span title={new Date(item.at).toISOString()}>{relativeTime(item.at, locale)}</span>
                       </>
                     )}
                   </p>

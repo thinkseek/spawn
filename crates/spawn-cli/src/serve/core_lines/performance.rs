@@ -15,12 +15,16 @@ type Kept = Option<(i64, Value, Value)>;
 static PERFORMANCE: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
 
 pub(super) fn performance(scorecard: &Value, cost: &Value) -> Value {
-    let fleet = scorecard["scopes"]
+    let fleet_scope = scorecard["scopes"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|scope| scope["scope"] == "fleet")
-        .map_or(Value::Null, |scope| scope["dimensions"].clone());
+        .find(|scope| scope["scope"] == "fleet");
+    let fleet = fleet_scope.map_or(Value::Null, |scope| scope["dimensions"].clone());
+    let drill_pass_rate = fleet_scope
+        .and_then(|s| s.pointer("/trust/pillars/verification/value"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let gate = &fleet["gate_time"];
     let decided_nothing = match (gate["undecided_ms"].as_f64(), gate["total_ms"].as_f64()) {
         (Some(undecided), Some(total)) if total > 0.0 => json!(undecided / total),
@@ -33,6 +37,7 @@ pub(super) fn performance(scorecard: &Value, cost: &Value) -> Value {
         "decided_nothing": decided_nothing,
         "first_pass": fleet["first_pass"]["value"],
         "usd_per_landing": cost["usd_per_landing"],
+        "drill_pass_rate": drill_pass_rate,
     });
     let by_mission = by_mission(scorecard);
     if !by_mission.is_empty() {
@@ -120,7 +125,7 @@ pub(super) fn performance_now(
     parts.performance = Some("measured");
     let root = crate::env_value("SPAWN_WORKSPACE_ROOT");
     let scorecard = super::timed(&mut parts.archive, || {
-        crate::scorecard::measure(
+        crate::scorecard::measure_api(
             store,
             root.as_deref().map(std::path::Path::new),
             &crate::scorecard::Query::default(),

@@ -14,6 +14,7 @@ use spawn_core::node_proto::grant::CONTEXT_PACK_MAX_BYTES;
 use spawn_postgres::{ContextRecord, HeldContract, PostgresStore};
 
 use super::reports::{context_store, referenced};
+use super::scoped_memory::{SCOPED_MEMORY, ScopedMemory};
 use crate::coord_store::cas::ContextCas;
 
 pub(crate) const MEMORY_TOKENS: usize = 4096;
@@ -100,6 +101,53 @@ impl Record {
             digest: Sha256::of(&bytes),
             bytes,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ComponentStats {
+    pub(crate) projections: usize,
+    pub(crate) bytes: usize,
+    pub(crate) tokens: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ProjectionStats {
+    pub(crate) components: BTreeMap<String, ComponentStats>,
+    pub(crate) exact_repeated_projections: usize,
+}
+
+fn projection_stats<'a>(entries: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> ProjectionStats {
+    let mut components = BTreeMap::<String, ComponentStats>::new();
+    let mut seen = BTreeMap::<Sha256, usize>::new();
+    let mut repeated = 0;
+    for (name, bytes) in entries {
+        let component = if name.starts_with("records/") {
+            "records"
+        } else {
+            name
+        };
+        let stats = components
+            .entry(component.to_string())
+            .or_insert(ComponentStats {
+                projections: 0,
+                bytes: 0,
+                tokens: 0,
+            });
+        stats.projections += 1;
+        stats.bytes += bytes.len();
+        // Conservative upper bound, matching ResidentMemory's token accounting.
+        stats.tokens += bytes.len();
+        let digest = Sha256::of(bytes);
+        let occurrences = seen.entry(digest).or_insert(0);
+        if *occurrences > 0 {
+            repeated += 1;
+        }
+        *occurrences += 1;
+    }
+    ProjectionStats {
+        components,
+        exact_repeated_projections: repeated,
     }
 }
 
@@ -212,6 +260,7 @@ pub(crate) struct ContextPack {
     contract: Option<Record>,
     bundle: Option<Record>,
     memory: Option<Record>,
+    scoped_memory: Option<Record>,
     feature_slice: Option<Record>,
     records: BTreeMap<Sha256, Vec<u8>>,
     restored: Vec<Sha256>,
@@ -291,6 +340,7 @@ impl ContextPack {
                 bytes: b.clone(),
             }),
             memory: None,
+            scoped_memory: None,
             feature_slice: None,
             records,
             restored: from_log,
@@ -299,6 +349,11 @@ impl ContextPack {
 
     pub(crate) fn with_memory(mut self, memory: Option<Record>) -> Self {
         self.memory = memory;
+        self
+    }
+
+    pub(crate) fn with_scoped_memory(mut self, memory: Option<Record>) -> Self {
+        self.scoped_memory = memory;
         self
     }
 
@@ -343,6 +398,18 @@ impl ContextPack {
         self.memory.as_ref()
     }
 
+    pub(crate) const fn scoped_memory(&self) -> Option<&Record> {
+        self.scoped_memory.as_ref()
+    }
+
+    pub(crate) fn projection_stats(&self) -> ProjectionStats {
+        projection_stats(
+            self.projection_entries()
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_ref())),
+        )
+    }
+
     pub(crate) const fn records(&self) -> &BTreeMap<Sha256, Vec<u8>> {
         &self.records
     }
@@ -354,12 +421,13 @@ impl ContextPack {
             .collect()
     }
 
-    fn laid_out(&self) -> BTreeMap<String, Cow<'_, [u8]>> {
+    fn projection_entries(&self) -> BTreeMap<String, Cow<'_, [u8]>> {
         let mut entries: BTreeMap<String, Cow<'_, [u8]>> = BTreeMap::new();
         for (name, part) in [
             (CONTRACT, &self.contract),
             (BUNDLE, &self.bundle),
             (MEMORY, &self.memory),
+            (SCOPED_MEMORY, &self.scoped_memory),
             (FEATURE_SLICE, &self.feature_slice),
         ] {
             if let Some(r) = part {
@@ -369,6 +437,12 @@ impl ContextPack {
         for (digest, bytes) in &self.records {
             entries.insert(record_entry(digest), Cow::Borrowed(bytes));
         }
+        entries
+    }
+
+    fn laid_out(&self) -> BTreeMap<String, Cow<'_, [u8]>> {
+        let mut entries = self.projection_entries();
+        let stats = self.projection_stats();
         let digests: BTreeMap<&str, String> = entries
             .iter()
             .map(|(k, v)| (k.as_str(), Sha256::of(v).to_string()))
@@ -376,9 +450,11 @@ impl ContextPack {
         entries.insert(
             MANIFEST.to_string(),
             Cow::Owned(
-                serde_json::json!({"version": PACK_VERSION, "digests": digests})
-                    .to_string()
-                    .into_bytes(),
+                serde_json::json!({
+                    "version": PACK_VERSION, "digests": digests, "projections": stats,
+                })
+                .to_string()
+                .into_bytes(),
             ),
         );
         entries
@@ -406,15 +482,22 @@ impl ContextPack {
 }
 
 fn archive_with_manifest(mut entries: BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    let stats = projection_stats(
+        entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    );
     let digests: BTreeMap<&str, String> = entries
         .iter()
         .map(|(k, v)| (k.as_str(), Sha256::of(v.as_slice()).to_string()))
         .collect();
     entries.insert(
         MANIFEST.to_string(),
-        serde_json::json!({"version": PACK_VERSION, "digests": digests})
-            .to_string()
-            .into_bytes(),
+        serde_json::json!({
+            "version": PACK_VERSION, "digests": digests, "projections": stats,
+        })
+        .to_string()
+        .into_bytes(),
     );
     let borrowed: BTreeMap<String, Cow<'_, [u8]>> = entries
         .iter()
@@ -660,7 +743,18 @@ pub(crate) fn remote_context(
         .map_err(|e| format!("agent {agent}'s sealed handoffs: {e}"))?;
     let memory_seq = sealed.latest_seq;
     let folded = ResidentMemory::fold(agent, session, &sealed.records, MEMORY_TOKENS)?;
-    if held.is_none() && folded.is_none() {
+    let mission = match held {
+        Some(held) => Some(held.contract.mission),
+        None => store
+            .task_mission(task)
+            .map_err(|e| format!("task {task}'s mission: {e}"))?,
+    };
+    let scoped = match super::scoped_memory::default_root() {
+        Some(root) => ScopedMemory::load(&root, task, mission)?,
+        None => ScopedMemory::default(),
+    };
+    let scoped_record = scoped.record()?;
+    if held.is_none() && folded.is_none() && scoped_record.is_none() {
         return Ok(RemoteContext {
             pack: None,
             memory_seq,
@@ -677,27 +771,30 @@ pub(crate) fn remote_context(
         )?,
         None => ContextPack::default(),
     }
-    .with_memory(folded);
+    .with_memory(folded)
+    .with_scoped_memory(scoped_record);
     pack.within_pack_cap()?;
     pack.keep_restored(task, cas.as_ref().map_err(String::clone))?;
-    match (&cas, pack.memory()) {
-        (Ok(cas), Some(memory)) => {
-            let mut pinned = Vec::with_capacity(1 + pack.records().len());
-            let kept = cas.put_bytes(&memory.bytes).and_then(|d| {
-                pinned.push(d);
+    match &cas {
+        Ok(cas) if pack.memory().is_some() || pack.scoped_memory().is_some() => {
+            let mut pinned = Vec::with_capacity(2 + pack.records().len());
+            let kept = (|| -> Result<(), String> {
+                for memory in [pack.memory(), pack.scoped_memory()].into_iter().flatten() {
+                    pinned.push(cas.put_bytes(&memory.bytes)?);
+                }
                 for bytes in pack.records().values() {
                     pinned.push(cas.put_bytes(bytes)?);
                 }
                 cas.pin_task(task, &pinned)
-            });
+            })();
             if let Err(e) = kept {
-                eprintln!("integrate: task {task}: its resident's memory is not kept: {e}");
+                eprintln!("integrate: task {task}: its resident memory is not kept: {e}");
             }
         }
-        (Err(e), Some(_)) => {
-            eprintln!("integrate: task {task}: its resident's memory is not kept: {e}");
+        Err(e) if pack.memory().is_some() || pack.scoped_memory().is_some() => {
+            eprintln!("integrate: task {task}: its resident memory is not kept: {e}");
         }
-        (_, None) => {}
+        _ => {}
     }
     Ok(RemoteContext {
         pack: Some(pack),

@@ -17,7 +17,7 @@ test("Markdown renders GFM tables, safe deliverable images, and blocks unsafe UR
     "",
     "![Live UI screenshot](/api/deliverables/media/" + "a".repeat(64) + ")",
     "![Blocked](javascript:alert(1))",
-    "See [report](https://example.com/r) and [bad](javascript:void(0)).",
+    "See [report](https://example.com/r), `inline_id`, and [bad](javascript:void(0)).",
   ].join("\n");
   const html = renderToStaticMarkup(createElement(Markdown, { source: md }));
   assert.match(html, /<table/);
@@ -26,6 +26,10 @@ test("Markdown renders GFM tables, safe deliverable images, and blocks unsafe UR
   assert.match(html, /<img[^>]+src="\/api\/deliverables\/media\/a{64}"/);
   assert.doesNotMatch(html, /(?:href|src)="javascript:/);
   assert.match(html, /href="https:\/\/example\.com\/r"/);
+  assert.match(html, /cjk:leading-\[1\.72\]/);
+  assert.match(html, /max-w-\[65ch\]/);
+  assert.match(html, /text-balance/);
+  assert.match(html, /text-\[0\.875em\]/);
 });
 
 test("DeliverableShowcase renders screenshot gallery and rich non-screenshot outcome cards", async () => {

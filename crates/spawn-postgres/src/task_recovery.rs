@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use spawn_core::event::{EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, SessionId};
 use spawn_core::port::{EventLog, StoreError};
@@ -46,6 +46,112 @@ pub struct ScheduledRecoveryTask {
     /// Folded durable recovery state.
     pub state: TaskRecoveryState,
 }
+
+const TASK_TRACE_SQL: &str = r"
+with task as materialized (
+  select k.id, k.mission_id, k.state, k.revisions, k.quality_rejections,
+ k.preset_id, k.first_preset_id, k.engine, k.model_label, k.model,
+ k.session_id, k.created_at_ms, k.updated_at_ms,
+ (m.gate is not null) as gated
+    from mission_tasks k join mission_missions m on m.id = k.mission_id
+   where k.id = $1
+), jobs as materialized (
+  select j.job_id, j.kind, j.state, j.node_id, j.attempts, j.exit_code,
+ j.enqueued_at_ms, j.leased_at_ms, j.finished_at_ms,
+ nullif(j.spec #>> '{inputs,engine}', '') as engine,
+ nullif(j.spec #>> '{inputs,model}', '') as model,
+ case when j.leased_at_ms is not null and j.enqueued_at_ms is not null
+      then greatest(0, j.leased_at_ms - j.enqueued_at_ms) end as queue_ms,
+ case when j.finished_at_ms is not null and j.leased_at_ms is not null
+      then greatest(0, j.finished_at_ms - j.leased_at_ms) end as run_ms
+    from spawn_remote_jobs j where j.task_id = $1
+), cost as materialized (
+  select c.execution_id, c.session_id, c.model,
+ count(*)::bigint as messages,
+ count(*) filter (where c.usd is not null)::bigint as priced_messages,
+ count(*) filter (where c.usd is null)::bigint as unpriced_messages,
+ sum(c.usd) as usd,
+ coalesce(sum(c.input_tokens), 0)::bigint as input_tokens,
+ coalesce(sum(c.output_tokens), 0)::bigint as output_tokens,
+ coalesce(sum(c.cache_write_tokens), 0)::bigint as cache_write_tokens,
+ coalesce(sum(c.cache_read_tokens), 0)::bigint as cache_read_tokens,
+ coalesce(sum((c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens)::numeric)
+          filter (where c.usd is null), 0)::bigint as unpriced_tokens,
+ min(c.at_ms) as first_at_ms, max(c.at_ms) as last_at_ms
+    from spawn_cost_messages c
+   where c.task_id = $1
+      or c.execution_id in (select 'exec_' || j.job_id from jobs j)
+   group by c.execution_id, c.session_id, c.model
+), session_edges as (
+  select e.session_id, e.execution_id, e.recorded_at_ms as at_ms
+    from spawn_events e
+   where e.execution_id in (select 'exec_' || j.job_id from jobs j)
+     and e.session_id <> 'session_control'
+  union all
+  select c.session_id, c.execution_id, c.first_at_ms from cost c
+  union all
+  select k.session_id, null, k.created_at_ms from task k
+), sessions as (
+  select s.session_id,
+ array_agg(distinct s.execution_id) filter (where s.execution_id is not null) as executions,
+ min(s.at_ms) as first_at_ms, max(s.at_ms) as last_at_ms,
+ count(*)::bigint as observations
+    from session_edges s group by s.session_id
+), time as (
+  select coalesce(sum(j.queue_ms), 0)::bigint as queue_ms,
+ coalesce(sum(j.run_ms) filter (where j.kind = 'agent'), 0)::bigint as model_ms,
+ coalesce(sum(j.run_ms) filter (where j.kind in ('gate', 'gate_shadow')), 0)::bigint as gate_ms,
+ count(*) filter (where j.leased_at_ms is null)::bigint as jobs_without_lease,
+ count(*) filter (where j.finished_at_ms is null
+   and j.state in ('completed', 'fallback_local', 'dead_letter', 'cancelled'))::bigint as terminal_jobs_without_finish,
+ count(*) filter (where j.kind = 'agent'
+   and not exists (select 1 from cost c where c.execution_id = 'exec_' || j.job_id)
+   and not exists (select 1 from spawn_events e where e.execution_id = 'exec_' || j.job_id))::bigint as jobs_without_usage
+    from jobs j
+)
+select jsonb_build_object(
+  'schema_version', 1,
+  'task', (select jsonb_build_object(
+      'id', id, 'mission_id', mission_id, 'state', state, 'revisions', revisions,
+      'quality_rejections', quality_rejections, 'preset_id', preset_id,
+      'first_preset_id', first_preset_id, 'engine', engine, 'model_label', model_label,
+      'model', model, 'session_id', session_id, 'gated', gated,
+      'created_at_ms', created_at_ms, 'updated_at_ms', updated_at_ms) from task),
+  'jobs', coalesce((select jsonb_agg(jsonb_build_object(
+      'job_id', job_id, 'kind', kind, 'state', state, 'node_id', node_id,
+      'attempts', attempts, 'exit_code', exit_code, 'engine', engine, 'model', model,
+      'enqueued_at_ms', enqueued_at_ms, 'leased_at_ms', leased_at_ms,
+      'finished_at_ms', finished_at_ms, 'queue_ms', queue_ms, 'run_ms', run_ms)
+      order by enqueued_at_ms, job_id) from jobs), '[]'::jsonb),
+  'sessions', coalesce((select jsonb_agg(jsonb_build_object(
+      'session_id', session_id, 'executions', coalesce(executions, '{}'),
+      'first_at_ms', first_at_ms, 'last_at_ms', last_at_ms, 'observations', observations)
+      order by first_at_ms, session_id) from sessions), '[]'::jsonb),
+  'stages', coalesce((select jsonb_agg(jsonb_build_object(
+      'stage', substr(f.event_type, 6), 'verdict', f.verdict, 'at_ms', f.recorded_at_ms)
+      order by f.session_seq)
+      from mission_task_stage_facts f where f.task_id = $1), '[]'::jsonb),
+  'cost', jsonb_build_object(
+      'usd', (select sum(c.usd) from cost c),
+      'messages', coalesce((select sum(c.messages) from cost c), 0),
+      'priced_messages', coalesce((select sum(c.priced_messages) from cost c), 0),
+      'unpriced_messages', coalesce((select sum(c.unpriced_messages) from cost c), 0),
+      'unpriced_tokens', coalesce((select sum(c.unpriced_tokens) from cost c), 0),
+      'tokens', jsonb_build_object(
+'input', coalesce((select sum(c.input_tokens) from cost c), 0),
+'output', coalesce((select sum(c.output_tokens) from cost c), 0),
+'cache_write', coalesce((select sum(c.cache_write_tokens) from cost c), 0),
+'cache_read', coalesce((select sum(c.cache_read_tokens) from cost c), 0))),
+  'time', (select jsonb_build_object('queue_ms', queue_ms, 'model_ms', model_ms,
+      'gate_ms', gate_ms) from time),
+  'missing', (select jsonb_build_object(
+      'jobs_without_lease', jobs_without_lease,
+      'terminal_jobs_without_finish', terminal_jobs_without_finish,
+      'jobs_without_usage', jobs_without_usage,
+      'cost_rows_linked_by_execution', (select count(*)::bigint from spawn_cost_messages c
+ where c.task_id is null and c.execution_id in (select 'exec_' || j.job_id from jobs j)))
+      from time)
+)";
 
 impl PostgresStore {
     fn append_control_observed(
@@ -125,6 +231,7 @@ impl PostgresStore {
     ) -> Result<bool, StoreError> {
         let pool_id = match event {
             QuotaPoolEvent::Cooled { pool_id, .. }
+            | QuotaPoolEvent::Admitted { pool_id, .. }
             | QuotaPoolEvent::AuthFailed { pool_id, .. }
             | QuotaPoolEvent::Succeeded { pool_id }
             | QuotaPoolEvent::ReauthCompleted { pool_id, .. } => pool_id.as_str(),
@@ -248,6 +355,41 @@ impl PostgresStore {
         )
     }
 
+    /// Read one task's read-only causal trace: jobs, sessions, cost, stage
+    /// edges, recovery events, coarse time buckets, and missing-data counts.
+    pub fn task_trace(&self, task_id: i64) -> Result<Option<Value>, StoreError> {
+        let mut report = self.query_json(TASK_TRACE_SQL, &[&task_id])?;
+        if report["task"].is_null() {
+            return Ok(None);
+        }
+        let term = format!("task:{task_id}");
+        let rows = self.query(
+            "select e.recorded_at_ms, kind -> 'detail' -> 'metadata' as meta \
+               from spawn_events e \
+              where e.session_id = 'session_control' and e.event_name = 'agent.observed' \
+                and kind -> 'detail' ->> 'event_kind' = $1 \
+                and kind -> 'detail' ->> 'terminal_address' = $2 \
+              order by e.id asc",
+            &[&TASK_RECOVERY_EVENT_KIND, &term],
+        )?;
+        let (mut recovery, mut unparsed) = (Vec::new(), 0_i64);
+        for row in rows {
+            let meta: Value = row.get("meta");
+            let Ok(_) = serde_json::from_value::<TaskRecoveryEvent>(meta.clone()) else {
+                unparsed += 1;
+                continue;
+            };
+            let mut edge = crate::missions::masked_strings(&meta);
+            if let Some(object) = edge.as_object_mut() {
+                object.insert("recorded_at_ms".into(), json!(row.get::<_, i64>(0)));
+            }
+            recovery.push(edge);
+        }
+        report["recovery"] = json!(recovery);
+        report["missing"]["recovery_events_unparsed"] = json!(unparsed);
+        Ok(Some(report))
+    }
+
     /// Build the unified [`TaskRecoveryView`] map for `/api/missions`, `/api/home`, and Task Detail.
     pub fn task_recovery_views(&self) -> Result<BTreeMap<i64, TaskRecoveryView>, StoreError> {
         let states = self.task_recovery_states()?;
@@ -327,6 +469,27 @@ impl PostgresStore {
             }
         }
         Ok(result)
+    }
+
+    /// Count queued/leased/running agent jobs by their task's current preset.
+    pub fn active_agent_jobs_by_preset(&self) -> Result<BTreeMap<String, u32>, StoreError> {
+        let rows = self.query(
+            "select k.preset_id, count(*)::bigint as active \
+               from spawn_remote_jobs j join mission_tasks k on k.id = j.task_id \
+              where j.kind = 'agent' and j.task_id is not null \
+                and j.state in ('queued', 'leased', 'result_pending') \
+                and k.preset_id is not null \
+              group by k.preset_id",
+            &[],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let preset: Option<String> = row.get("preset_id");
+                let active: i64 = row.get("active");
+                Some((preset?, u32::try_from(active).ok()?))
+            })
+            .collect())
     }
 
     /// Read the latest structured `usage_report` fault for `job_id`, if any.

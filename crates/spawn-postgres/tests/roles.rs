@@ -669,7 +669,7 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 12] = [
+const HUMAN_FUNCTIONS: [&str; 14] = [
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
     "spawn_human_attention_triage(jsonb) EXECUTE",
@@ -679,13 +679,15 @@ const HUMAN_FUNCTIONS: [&str; 12] = [
     "spawn_human_key(text,text,text) EXECUTE",
     "spawn_human_master_message(text,text,text) EXECUTE",
     "spawn_human_pause(bigint,text,text) EXECUTE",
+    "spawn_human_push(text,jsonb) EXECUTE",
+    "spawn_human_push_events(text,jsonb) EXECUTE",
     "spawn_human_resume(bigint,bigint,text) EXECUTE",
     "spawn_human_task(text,text,text,text) EXECUTE",
     "spawn_human_task_checkpoint_action(bigint,jsonb) EXECUTE",
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 20] = [
+const READER_FUNCTIONS: [&str; 21] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -704,6 +706,7 @@ const READER_FUNCTIONS: [&str; 20] = [
     "spawn_cost_task_conflict(bigint) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
+    "spawn_push_status(text) EXECUTE",
     // Pure decimal parser used by `pending_drifts()` (`dispatch::read_plan`).
     "spawn_record_id(text) EXECUTE",
     // The board tells a delivery to a node from a local one, which the
@@ -731,10 +734,14 @@ const READER_FUNCTIONS: [&str; 20] = [
 /// `spawn_session_fold_snapshots` (#379 Goal 3) is the Bridge owner's
 /// per-session fold cache; the reader already reads the `spawn_events`
 /// ledger the fold is compacted from.
-const READER_HIDDEN: [&str; 3] = [
+const READER_HIDDEN: [&str; 7] = [
     "spawn_device_tokens",
     "spawn_remote_return_locks",
     "spawn_session_fold_snapshots",
+    "spawn_push_subscriptions",
+    "spawn_push_settings",
+    "spawn_push_vapid",
+    "spawn_push_deliveries",
 ];
 
 /// Every relation of the schema but [`READER_HIDDEN`], each one of them.

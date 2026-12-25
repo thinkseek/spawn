@@ -77,7 +77,7 @@ mod verify;
 
 pub(crate) use config::{Flags, env_or, env_value, open_store};
 
-use commands::{engine, inspect, loops, queue};
+use commands::{engine, inspect, loops, queue, swe_dataset};
 
 const USAGE: &str = "usage: spawn <init-db|submit|tick|loop|mission|task|resident|integrate|serve|fleet|tail|run|version>";
 
@@ -150,6 +150,8 @@ const MORE_USAGE: &str = concat!(
      spawn config docker-plan [--config <path>] [--data-dir <dir>] [--image <image>] [--json]\n       \
      spawn doctor [--config <path>] [--root <dir>] [--json]\n       \
      spawn status [--json] [--all]\n       \
+     spawn trace --task <id> [--json]\n       \
+     spawn dataset export --out <dir>   (private redacted SWE trajectory JSONL + summary; spawn dataset export --help for flags)\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
      spawn auth list [--config <path>] [--json]\n       \
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
@@ -295,6 +297,10 @@ const COMMANDS: &[Command] = &[
     cmd("tail", &[inspect::TAIL_USAGE], |r| {
         inspect::tail(&Flags::parse(r)?)
     }),
+    cmd("trace", &[inspect::TRACE_USAGE], |r| {
+        inspect::trace(&Flags::parse_with_switches(r, &["json"])?)
+    }),
+    cmd("dataset", &[swe_dataset::USAGE], swe_dataset::command),
     cmd("run", &[engine::USAGE], engine::run),
     cmd("config", &[config_file::CONFIG_USAGE], |r| {
         config_file::config_command(None, r, &config::process_env_for_config)
@@ -784,7 +790,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 50));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 52));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);

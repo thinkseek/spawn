@@ -1,0 +1,152 @@
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey as EcdsaPublicKey};
+use serde_json::{Value, json};
+
+use super::{PushRequest, b64url_decode, encrypt, vapid_jwt};
+use crate::serve::push::{VapidKey, b64url};
+
+struct HkdfLen(usize);
+
+impl KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+#[test]
+fn vapid_jwt_has_valid_es256_signature_and_claims() {
+    let (public_b64, private_b64) = VapidKey::generate().expect("generate VAPID key");
+    let key = VapidKey::load(&public_b64, &private_b64).expect("load VAPID key");
+    let audience = "https://push.example";
+    let jwt = vapid_jwt(&key, audience).expect("sign JWT");
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3, "JWT has header, claims and signature");
+
+    let header: Value = serde_json::from_slice(&b64url_decode(parts[0]).expect("decode header"))
+        .expect("header JSON");
+    assert_eq!(header["alg"], "ES256");
+    assert_eq!(header["typ"], "JWT");
+
+    let claims: Value = serde_json::from_slice(&b64url_decode(parts[1]).expect("decode claims"))
+        .expect("claims JSON");
+    assert_eq!(claims["aud"], audience);
+    assert_eq!(claims["sub"], "mailto:spawn-vapid@localhost");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs();
+    let exp = claims["exp"].as_u64().expect("numeric exp");
+    assert!(exp >= now + 12 * 3600 - 5);
+    assert!(exp <= now + 12 * 3600 + 5);
+
+    let public = b64url_decode(&key.public_b64).expect("decode public key");
+    let verifier = EcdsaPublicKey::new(&ECDSA_P256_SHA256_FIXED, &public);
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let signature = b64url_decode(parts[2]).expect("decode signature");
+    verifier
+        .verify(signing_input.as_bytes(), &signature)
+        .expect("VAPID signature verifies with the matching public key");
+
+    let mut tampered = signature;
+    tampered[0] ^= 1;
+    assert!(
+        verifier
+            .verify(signing_input.as_bytes(), &tampered)
+            .is_err(),
+        "one changed signature byte must fail verification"
+    );
+}
+
+#[test]
+fn aes128gcm_round_trips_with_independent_rfc8291_receiver() {
+    let rng = SystemRandom::new();
+    let receiver = EphemeralPrivateKey::generate(&ECDH_P256, &rng).expect("receiver key");
+    let receiver_public = receiver
+        .compute_public_key()
+        .expect("receiver public key")
+        .as_ref()
+        .to_vec();
+    let mut auth = [0u8; 16];
+    rng.fill(&mut auth).expect("random auth secret");
+
+    let payload = json!({
+        "title": "Decision required",
+        "body": "rfc8291-plaintext-marker must never be visible in the wire body",
+        "task_id": 42,
+    });
+    let request = PushRequest {
+        endpoint: "https://push.example/subscription".to_owned(),
+        p256dh: b64url(&receiver_public),
+        auth: b64url(&auth),
+        payload: payload.clone(),
+    };
+    let encrypted = encrypt(&request).expect("RFC 8291 encryption");
+
+    assert!(encrypted.len() > 86 + 16, "ciphertext includes a GCM tag");
+    let salt = &encrypted[..16];
+    assert_eq!(
+        u32::from_be_bytes(encrypted[16..20].try_into().expect("rs bytes")),
+        4096
+    );
+    assert_eq!(encrypted[20], 65, "idlen is the P-256 public key size");
+    let sender_public = &encrypted[21..86];
+    assert_eq!(sender_public[0], 0x04, "uncompressed P-256 point");
+
+    let marker = b"rfc8291-plaintext-marker";
+    assert!(
+        !encrypted
+            .windows(marker.len())
+            .any(|window| window == marker),
+        "the wire body must not contain plaintext"
+    );
+
+    let shared = agree_ephemeral(
+        receiver,
+        &UnparsedPublicKey::new(&ECDH_P256, sender_public),
+        <[u8]>::to_vec,
+    )
+    .expect("receiver ECDH");
+
+    // RFC 8291 section 3.4: auth-secret extraction, Web Push info, then a
+    // second extraction with the salt from the 86-byte aes128gcm header.
+    let prk_key = Salt::new(HKDF_SHA256, &auth).extract(&shared);
+    let mut ikm = [0u8; 32];
+    prk_key
+        .expand(
+            &[&b"WebPush: info\0"[..], &receiver_public, sender_public],
+            HkdfLen(32),
+        )
+        .expect("Web Push IKM expansion")
+        .fill(&mut ikm)
+        .expect("32-byte IKM");
+    let prk = Salt::new(HKDF_SHA256, salt).extract(&ikm);
+
+    let mut cek = [0u8; 16];
+    prk.expand(&[&b"Content-Encoding: aes128gcm\0"[..]], HkdfLen(16))
+        .expect("CEK info")
+        .fill(&mut cek)
+        .expect("16-byte CEK");
+    let mut nonce = [0u8; 12];
+    prk.expand(&[&b"Content-Encoding: nonce\0"[..]], HkdfLen(12))
+        .expect("nonce info")
+        .fill(&mut nonce)
+        .expect("12-byte nonce");
+
+    let mut ciphertext = encrypted[86..].to_vec();
+    let opening =
+        LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek).expect("receiver AES-128-GCM key"));
+    let plaintext = opening
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut ciphertext,
+        )
+        .expect("receiver decrypts and authenticates the payload");
+    assert_eq!(plaintext.last(), Some(&0x02), "final record delimiter");
+    let decoded: Value =
+        serde_json::from_slice(&plaintext[..plaintext.len() - 1]).expect("plaintext JSON");
+    assert_eq!(decoded, payload);
+}

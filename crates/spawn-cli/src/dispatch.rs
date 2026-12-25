@@ -3,6 +3,8 @@
 mod charter;
 mod context_view;
 pub(crate) mod digest;
+#[cfg(test)]
+mod digest_tests;
 mod drift;
 mod jobs;
 #[cfg(test)]
@@ -410,7 +412,7 @@ impl Escalation {
             session_id: session_id.into(),
             id,
             why,
-            line,
+            line: digest::wrap_untrusted_worker_output(line),
             since_ms,
         }
     }
@@ -734,10 +736,8 @@ fn record_items(
     store: &PostgresStore,
 ) -> Result<(Vec<Escalation>, Result<stall::Stalls, String>), String> {
     let (bundle, notices, operational, stalls) = if let Ok([bundle, notices, operational, stalls]) =
-        store.dispatch_alert_inputs(
-            &digest::MAIN_NOTICE_KINDS,
-            &digest::SUPERVISOR_FIRST_ALERT_KINDS,
-        ) {
+        store.dispatch_alert_inputs(&digest::MAIN_NOTICE_KINDS)
+    {
         (
             bundle,
             serde_json::from_value(notices).map_err(|e| format!("alert rows: {e}"))?,
@@ -758,10 +758,15 @@ fn record_items(
             store.alert_rows_of(&digest::MAIN_NOTICE_KINDS),
             "alert rows",
         )?;
-        let operational = read_alerts(
-            store.open_alert_rows_of(&digest::SUPERVISOR_FIRST_ALERT_KINDS),
-            "open operational alert rows",
-        )?;
+        let operational = match store.open_alert_rows() {
+            Ok(mut v) => serde_json::from_value(
+                v.get_mut("rows")
+                    .map_or_else(|| Value::Array(Vec::new()), Value::take),
+            )
+            .map_err(|e| format!("open operational alert rows: {e}"))?,
+            Err(StoreError::Rejected(_)) => Vec::new(),
+            Err(e) => return Err(format!("open operational alert rows: {e}")),
+        };
         (bundle, notices, operational, store.stall_facts())
     };
     let extractors: [RecordExtractor; 12] = [

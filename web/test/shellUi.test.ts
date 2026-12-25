@@ -1,5 +1,6 @@
 // Shell, navigation, composer, input, i18n, show, and route-guard contracts.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import * as NAV from "../src/navigation.ts";
 import * as CE from "../src/composerErgonomics.ts";
@@ -103,4 +104,25 @@ test("route prefetch and error boundary state transitions", () => {
   const retried = REB.retryRouteErrorState({ ...initial, hasError: true, message: "boom" });
   assert.equal(retried.hasError, false);
   assert.equal(retried.retryNonce, 1);
+});
+
+test("typography contract pins self-hosted Inter Variable, metric fallback, OpenType features, and tracking scale", () => {
+  const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const indexCss = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+  const baseCss = readFileSync(new URL("../src/styles/base.css", import.meta.url), "utf8");
+  const tokensCss = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf8");
+
+  assert.ok(existsSync(new URL("../src/assets/fonts/inter-latin-wght-normal.woff2", import.meta.url)));
+  assert.ok(existsSync(new URL("../src/assets/fonts/inter-latin-wght-italic.woff2", import.meta.url)));
+  assert.match(indexHtml, /rel="preload"[\s\S]*inter-latin-wght-normal\.woff2[\s\S]*as="font"/);
+  assert.match(indexCss, /font-family:\s*"Inter Variable"/);
+  assert.match(indexCss, /font-family:\s*"Inter Fallback"/);
+  assert.match(indexCss, /size-adjust:\s*107%/);
+  assert.match(baseCss, /font-optical-sizing:\s*auto/);
+  assert.match(baseCss, /"cv05"\s*1/);
+  assert.match(baseCss, /text-wrap:\s*balance/);
+  assert.match(baseCss, /text-wrap:\s*pretty/);
+  for (const step of ["micro", "caption", "label", "body", "body-lg", "title-sm", "title", "title-lg", "display-sm", "display"]) {
+    assert.match(tokensCss, new RegExp(`--text-${step}--letter-spacing:`));
+  }
 });

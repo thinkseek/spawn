@@ -447,6 +447,12 @@ html[data-sidebar-resizing="true"] {
      * Native CSS text-autospace (Chrome 119+, Electron recent versions).
      * Progressive enhancement: browsers that don't support it simply ignore the rule. */
     text-autospace: ideograph-alpha ideograph-numeric;
+    /* Inter optical sizing + disambiguated UI glyphs: cv05 adds a tail to
+     * lowercase `l` so I/l/1 stay distinct in compact labels and IDs;
+     * cv02/cv03/cv04 open 3/4/6/9; cv11 uses single-story `a`.
+     * Monospace overrides this with `"liga" 0, "calt" 0` in spawn.css. */
+    font-optical-sizing: auto;
+    font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv05" 1, "cv11" 1;
     /* `style` keyword = allow style synthesis, forbid weight synthesis.
      *
      * Weight OFF: every face we load has real weights — Inter, Source Serif 4
@@ -465,6 +471,20 @@ html[data-sidebar-resizing="true"] {
      * visual carrier. Forbidding it would silently flatten every Chinese <em>,
      * every editor italic mark, and every hljs comment to upright. */
     font-synthesis: style;
+  }
+
+  /* Even out multi-line headings and avoid single-word paragraph runts. */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 
   @supports (-webkit-touch-callout: none) {

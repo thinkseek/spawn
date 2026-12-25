@@ -749,13 +749,26 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
         },
         {
           title: t("切换任务反事实估计", "Switched (counterfactual)"),
-          badge: t("反事实估计", "Counterfactual"),
+          badge:
+            cf.prior_backed_switched_count > 0 && cf.empirical_switched_first_pass_bps === null
+              ? t("未标定先验", "Uncalibrated prior")
+              : t("反事实估计", "Counterfactual"),
           tone: "warning" as const,
           warn: true,
           lines: [
-            `${t("切换", "Switched")}: ${cf.switched_count} (${formatBpsPercent(
-              cf.counterfactual_share_bps,
-            )}) · ${formatBpsPercent(cf.estimated_switched_first_pass_bps)}`,
+            cf.prior_backed_switched_count > 0
+              ? `${t("切换", "Switched")}: ${cf.switched_count} (${formatBpsPercent(
+                  cf.counterfactual_share_bps,
+                )}) · ${
+                  cf.empirical_switched_first_pass_bps !== null
+                    ? `${t("实证", "Empirical")} ${formatBpsPercent(cf.empirical_switched_first_pass_bps)}`
+                    : t("无实证样本", "no empirical samples")
+                } (${t("先验", "prior")} ${cf.prior_backed_switched_count}/${cf.switched_count}: ${formatBpsPercent(
+                  cf.estimated_switched_first_pass_bps,
+                )})`
+              : `${t("切换", "Switched")}: ${cf.switched_count} (${formatBpsPercent(
+                  cf.counterfactual_share_bps,
+                )}) · ${formatBpsPercent(cf.estimated_switched_first_pass_bps)}`,
             formatQuantiles(cf.estimated_switched_delivery_quantiles),
             `${t("估现金/机会", "Est. cash / opp")}: ${formatMicroUsd(
               cf.estimated_switched_incremental_cash_micro_usd,

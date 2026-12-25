@@ -57,7 +57,8 @@ macro_rules! facts_sql {
             "e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms < $1 \
                    and x.r ->> 'type' in ('mission.added', 'mission.configured', 'mission.resumed', 'task.assigned', \
                      'task.contracted', 'task.delivered', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
-                     'task.over_budget', 'legacy.imported', 'source.moved', 'source.push_refused', 'task.reported', 'deploy.finished') \
+                     'task.over_budget', 'legacy.imported', 'source.moved', 'source.push_refused', 'task.reported', 'deploy.finished', \
+                     'backup.verified', 'backup.drilled.transcripts', 'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync') \
                 offset 0) q), \
               'commands', (select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object( \
                          'id', c.id, 'principal', c.principal, 'key', c.idempotency_key, 'session_id', c.session_id, \
