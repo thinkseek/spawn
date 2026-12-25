@@ -43,33 +43,45 @@ const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
 const EXTERNAL_MAIN_POLL_MAX_SECS: i64 = 3600;
 const EXTERNAL_MAIN_POLL_ENV: &str = "SPAWN_EXTERNAL_MAIN_POLL_SECS";
 
-pub(crate) const SUPERVISOR_FIRST_ALERT_KINDS: [&str; 25] = [
-    "source_main_red",
-    "host_fault_streak",
-    "node_gate_host_fault",
-    "task_undelivered",
-    "task_parked",
-    "controller_behind",
-    "remote_agent_dead_letter",
-    "remote_agent_unreported",
-    "remote_queue_admission_blocked",
-    "server_error",
-    "graft_unhealthy",
-    "gate_degradation",
-    "gate_toolchain_unhealthy",
-    "archive_failed",
-    "drill_failed",
-    "validator_defect",
-    "feature_map_sync_stuck",
-    "frontier_planner_stuck",
-    "command_failed",
-    "node_lost",
-    "load_high",
-    "tmpfs_high",
-    "memory_low",
-    "database_size",
-    "code_bloat",
-];
+/// Universal authority-boundary classification for every alert kind.
+///
+/// Operational autonomy is the universal default: any alert kind outside the
+/// explicit informational, catastrophic-outage, or owner-authority boundaries
+/// (including newly added host/service/graft alerts) is automatically routed
+/// to autonomous ops handling instead of requiring a per-alert allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlertCategory {
+    InfoOnly {},
+    Outage {},
+    OwnerBoundary {},
+    Operational {},
+}
+
+impl AlertCategory {
+    pub(crate) fn of(kind: &str) -> Self {
+        match kind {
+            "mission_idle"
+            | "admission_wait"
+            | "unverified_landings"
+            | SOURCE_MAIN_SYNCED_KIND
+            | SOURCE_MAIN_ADVANCED_KIND
+            | "agent_stuck"
+            | "task_stalled"
+            | "task_revise_stalled"
+            | "task_gate_wait_stalled"
+            | "mission_halted" => Self::InfoOnly {},
+            "deploy_failed" | "integrator_down" | "judge_down" | "postgres_crash"
+            | "rewrite_refused" => Self::Outage {},
+            ""
+            | "unknown"
+            | "credential_health"
+            | "model_auth"
+            | "cost_budget"
+            | "owner_request_waiting" => Self::OwnerBoundary {},
+            _ => Self::Operational {},
+        }
+    }
+}
 
 fn host_esc(id: String, why: Why, line: String, since_ms: Option<i64>) -> Escalation {
     Escalation::new(HOST_SESSION, id, why, line, since_ms)
@@ -1856,7 +1868,7 @@ pub(crate) fn supervisor_operational_alerts(
         .filter(|r| r["state"].as_str() == Some("open"))
         .filter_map(|row| {
             let kind = row["kind"].as_str()?;
-            if !SUPERVISOR_FIRST_ALERT_KINDS.contains(&kind) {
+            if AlertCategory::of(kind) != (AlertCategory::Operational {}) {
                 return None;
             }
             let key = row["key"].as_str().filter(|k| !k.is_empty())?;
@@ -1957,5 +1969,21 @@ mod tests {
                 "{disabled}"
             );
         }
+
+        let alerts = [
+            json!({"state": "open", "kind": "graft_host_alert", "key": "graft_host_alert:desktop", "subject": "desktop", "fired_event_id": 101, "fired_at_ms": 1000, "text": "graft unhealthy peers"}),
+            json!({"state": "open", "kind": "future_service_probe_alert", "key": "future:1", "subject": "svc", "fired_event_id": 102, "fired_at_ms": 1000, "text": "new alert kind"}),
+            json!({"state": "open", "kind": "credential_health", "key": "cred:1", "subject": "auth", "fired_event_id": 103, "fired_at_ms": 1000, "text": "expired"}),
+            json!({"state": "open", "kind": "postgres_crash", "key": "pg:1", "subject": "pg", "fired_event_id": 104, "fired_at_ms": 1000, "text": "crash"}),
+            json!({"state": "open", "kind": "mission_idle", "key": "mi:1", "subject": "m1", "fired_event_id": 105, "fired_at_ms": 1000, "text": "idle"}),
+        ];
+        let routed = supervisor_operational_alerts(&alerts, &[]);
+        assert_eq!(routed.len(), 2);
+        assert!(routed[0].line.contains("[ops:101] [graft_host_alert]"));
+        assert!(
+            routed[1]
+                .line
+                .contains("[ops:102] [future_service_probe_alert]")
+        );
     }
 }
