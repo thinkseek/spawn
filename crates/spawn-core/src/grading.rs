@@ -30,7 +30,7 @@ pub const RESTORE_AT_PERCENT: u32 = 90;
 /// Default per-preset in-flight concurrency soft cap before automatic routing
 /// spills overflow assignments to the next-cheapest eligible preset in the
 /// same grade (`SPAWN_PRESET_SOFT_CAP`, `0` disables spreading).
-pub const DEFAULT_PRESET_SOFT_CAP: usize = 3;
+pub const DEFAULT_PRESET_SOFT_CAP: usize = 8;
 
 const PRESET_ID_MAX: usize = 64;
 

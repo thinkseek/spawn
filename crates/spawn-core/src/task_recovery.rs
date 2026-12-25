@@ -26,7 +26,7 @@ pub const DEFAULT_QUOTA_COOLDOWN_MS: i64 = 1_800_000;
 pub const MAX_COOLDOWN_MS: i64 = 86_400_000;
 
 /// Default AIMD ceiling for one quota pool's admitted recovery concurrency.
-pub const DEFAULT_POOL_ADMISSION_CAP: u32 = 3;
+pub const DEFAULT_POOL_ADMISSION_CAP: u32 = 12;
 
 /// Largest accepted configured pool admission ceiling.
 pub const MAX_POOL_ADMISSION_CAP: u32 = 64;
