@@ -687,44 +687,103 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 fn md5_file(path: &Path) -> Result<String, String> {
-    fs::read(path)
-        .map(|b| md5_hex(&b))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut md5 = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        md5.update(&buf[..n]);
+    }
+    Ok(md5.finalize_hex())
 }
 
-#[allow(clippy::unreadable_literal, clippy::many_single_char_names)]
-pub(crate) fn md5_hex(bytes: &[u8]) -> String {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut msg = bytes.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// Streaming MD5 (RFC 1321) so large files are hashed in fixed chunks
+/// rather than read whole into memory.
+struct Md5 {
+    state: [u32; 4],
+    buffer: [u8; 64],
+    buffered: usize,
+    length: u64,
+}
+
+impl Md5 {
+    fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            buffer: [0; 64],
+            buffered: 0,
+            length: 0,
+        }
     }
-    msg.extend_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_le_bytes());
-    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
-        (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for chunk in msg.chunks(64) {
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        let mut data = bytes;
+        if self.buffered > 0 {
+            let take = data.len().min(64 - self.buffered);
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 64 {
+                self.compress();
+                self.buffered = 0;
+            }
+        }
+        while data.len() >= 64 {
+            self.buffer.copy_from_slice(&data[..64]);
+            self.compress();
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_length = self.length.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffered != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bit_length.to_le_bytes());
+        let mut out = [0u8; 16];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        hex(&out)
+    }
+
+    #[allow(clippy::unreadable_literal, clippy::many_single_char_names)]
+    fn compress(&mut self) {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+            5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+            0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+            0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+            0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+            0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+            0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+            0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+            0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+            0xeb86d391,
+        ];
         let mut m = [0u32; 16];
-        for (i, w) in chunk.chunks_exact(4).enumerate() {
+        for (i, w) in self.buffer.chunks_exact(4).enumerate() {
             m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        let (mut a, mut b, mut c, mut d) =
+            (self.state[0], self.state[1], self.state[2], self.state[3]);
         for i in 0..64 {
             let (f, g) = match i / 16 {
                 0 => ((b & c) | (!b & d), i),
@@ -740,18 +799,18 @@ pub(crate) fn md5_hex(bytes: &[u8]) -> String {
             );
             (a, b, c, d) = (d, next_b, b, c);
         }
-        (a0, b0, c0, d0) = (
-            a0.wrapping_add(a),
-            b0.wrapping_add(b),
-            c0.wrapping_add(c),
-            d0.wrapping_add(d),
-        );
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
     }
-    let mut out = [0u8; 16];
-    for (i, w) in [a0, b0, c0, d0].into_iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    hex(&out)
+}
+
+#[cfg(test)]
+pub(crate) fn md5_hex(bytes: &[u8]) -> String {
+    let mut md5 = Md5::new();
+    md5.update(bytes);
+    md5.finalize_hex()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2851,7 +2910,48 @@ fn get_object_with(
     pause: fn(u32) -> u64,
 ) -> Result<Option<(Vec<u8>, String)>, String> {
     let scratch = Scratch::new("get")?;
-    let (body, headers_file) = (scratch.join("body"), scratch.join("headers"));
+    let body = scratch.join("body");
+    let headers_file = scratch.join("headers");
+    let Some(headers) = download_object(settings, key, pause, &body, &headers_file)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&body).map_err(|e| format!("{}: {e}", body.display()))?;
+    Ok(Some((bytes, headers)))
+}
+
+/// Download an object directly into `dest` and return its final response
+/// headers. The resumable scratch files are created next to `dest` so the
+/// completed body is a same-filesystem rename: callers that only decrypt the
+/// file afterwards never hold the whole object in the process heap.
+pub(super) fn get_object_to_file(
+    settings: &Settings,
+    key: &str,
+    dest: &Path,
+) -> Result<Option<String>, String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("{}: has no parent directory", dest.display()))?;
+    let scratch = Scratch::new_in(parent, "get")?;
+    let body = scratch.join("body");
+    let headers_file = scratch.join("headers");
+    let Some(headers) = download_object(settings, key, get_pause_secs, &body, &headers_file)?
+    else {
+        return Ok(None);
+    };
+    fs::rename(&body, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(Some(headers))
+}
+
+/// Run the resumable GET loop into `body` and `headers_file`, verify the
+/// content length and any plain-MD5 ETag, and return the final headers.
+/// `Ok(None)` means the bucket answered 404.
+fn download_object(
+    settings: &Settings,
+    key: &str,
+    pause: fn(u32) -> u64,
+    body: &Path,
+    headers_file: &Path,
+) -> Result<Option<String>, String> {
     let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
     let (mut total, mut headers, mut errors, mut joined) =
         (None::<u64>, String::new(), Vec::new(), false);
@@ -2859,7 +2959,7 @@ fn get_object_with(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_secs(pause(attempt)));
         }
-        let have = size(&body);
+        let have = size(body);
         if total == Some(have) {
             break;
         }
@@ -2867,14 +2967,14 @@ fn get_object_with(
         let options = get_options(have, total.map(|t| t.saturating_sub(have)));
         let etag = header_value(&headers, "etag").filter(|_| have > 0);
         let if_match: Vec<(&str, &str)> = etag.iter().map(|e| ("If-Match", e.as_str())).collect();
-        let _ = fs::remove_file(&headers_file);
+        let _ = fs::remove_file(headers_file);
         let get = Req {
             headers: &if_match,
             options: &options,
             ..Req::new("GET", key)
         };
-        let result = run_curl(settings, &get, &body, &headers_file);
-        let these = fs::read_to_string(&headers_file).unwrap_or_default();
+        let result = run_curl(settings, &get, body, headers_file);
+        let these = fs::read_to_string(headers_file).unwrap_or_default();
         let status = result
             .as_ref()
             .ok()
@@ -2906,16 +3006,16 @@ fn get_object_with(
             Ok(s) => return Err(format!("GET {key} answered {s}")),
             Err(e) => {
                 if e.contains("exit 33:") {
-                    let _ = fs::remove_file(&body);
+                    let _ = fs::remove_file(body);
                 }
                 errors.push(format!("attempt {}: {e}", attempt + 1));
             }
         }
-        if total == Some(size(&body)) {
+        if total == Some(size(body)) {
             break;
         }
     }
-    let have = size(&body);
+    let have = size(body);
     let Some(total) = total.filter(|&t| t == have) else {
         return Err(format!(
             "GET {key}: {have} of {} bytes after {GET_ATTEMPTS} attempts ({})",
@@ -2928,17 +3028,14 @@ fn get_object_with(
         .trim_matches('"')
         .to_ascii_lowercase();
     if joined && is_plain_md5(&etag) {
-        let found = md5_file(&body)?;
+        let found = md5_file(body)?;
         if found != etag {
             return Err(format!(
                 "GET {key}: the {total} bytes have MD5 {found}, not the ETag {etag}"
             ));
         }
     }
-    Ok(Some((
-        fs::read(&body).map_err(|e| format!("{}: {e}", body.display()))?,
-        headers,
-    )))
+    Ok(Some(headers))
 }
 
 pub(crate) fn get_options(have: u64, remaining: Option<u64>) -> String {
@@ -3260,10 +3357,11 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
         R2, Settings, Stamp, Tier, bundle_compression, bundle_stamps, copy_events, full_bundle,
-        get_options, get_pause_secs, is_plain_md5, md5_hex, not_locked_forever, object_length,
-        parse_env_file, parse_listing, parse_listing_tagged, parse_pg_url, psql, put_object,
-        read_bundle_records, read_dump_records, restore_script_path, server_major, suspect,
-        tiers_for, transcript_offset, window_files, within_limit, without_transaction_timeout,
+        get_object_to_file, get_options, get_pause_secs, is_plain_md5, md5_hex, not_locked_forever,
+        object_length, parse_env_file, parse_listing, parse_listing_tagged, parse_pg_url, psql,
+        put_object, random_hex, read_bundle_records, read_dump_records, restore_script_path,
+        server_major, suspect, tiers_for, transcript_offset, window_files, within_limit,
+        without_transaction_timeout,
     };
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -4175,6 +4273,51 @@ mod tests {
         );
         let (ep, log) = serve_object(body, "x".into(), |_, _| Answer::NotFound);
         assert!(run_get(ep).unwrap().is_none() && log.lock().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn get_object_to_file_writes_dest_and_removes_scratch() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let etag = md5_hex(&body);
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-get-to-file-{}-{}",
+            std::process::id(),
+            random_hex(6).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("bundle.gpg");
+        let (ep, log) = serve_object(body.clone(), etag, |_, _| Answer::Whole);
+        let mut settings = made_up_r2_settings(None);
+        settings.r2.endpoint = ep;
+        let headers = get_object_to_file(&settings, "bundles/made-up.tar.zst.gpg", &dest)
+            .unwrap()
+            .expect("object present");
+        assert_eq!(fs::read(&dest).unwrap(), body);
+        assert!(headers.to_ascii_lowercase().contains("x-amz-meta-sha256"));
+        assert_eq!(log.lock().unwrap().as_slice(), ["-"]);
+        let entries = || {
+            let mut names: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // The resumable scratch directory lives next to the destination and
+        // must be gone after the same-filesystem rename.
+        assert_eq!(entries(), vec!["bundle.gpg".to_string()]);
+
+        let missing = dir.join("missing.gpg");
+        let (ep, _log) = serve_object(body, "x".into(), |_, _| Answer::NotFound);
+        settings.r2.endpoint = ep;
+        assert!(
+            get_object_to_file(&settings, "bundles/absent.gpg", &missing)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!missing.exists());
+        assert_eq!(entries(), vec!["bundle.gpg".to_string()]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

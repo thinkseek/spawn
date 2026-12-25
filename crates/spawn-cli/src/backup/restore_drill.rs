@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     BundleRecord, Key, Settings, bundle_compression, bundle_records, decompress_bundle,
-    decrypt_with, elapsed_ms, get_object_bytes, header_value, heads_of, hex, object_key,
+    decrypt_with, elapsed_ms, get_object_to_file, header_value, heads_of, hex, object_key,
     random_hex, reading_key, record_key, run_ok, same_key, sha256_file,
 };
 use crate::Flags;
@@ -1079,7 +1079,12 @@ fn fetch_ciphertext(
 ) -> Result<PathBuf, String> {
     let key = record.record["keys"][0].as_str().unwrap_or_default();
     let expected = record.record["sha256"].as_str().unwrap_or_default();
-    let Some((bytes, headers)) = get_object_bytes(settings, key)? else {
+    // The object is downloaded straight to disk (resumable curl into a
+    // scratch dir next to `here`, then renamed): the archive can be larger
+    // than the cgroup's memory headroom, so it is never buffered as a whole
+    // `Vec` here. Decryption and sha256 verification stay streaming.
+    let encrypted = here.join("bundle.gpg");
+    let Some(headers) = get_object_to_file(settings, key, &encrypted)? else {
         return Err(format!("the bucket does not hold {key}"));
     };
     if let Some(meta) = header_value(&headers, "x-amz-meta-sha256")
@@ -1090,8 +1095,6 @@ fn fetch_ciphertext(
         ));
     }
     same_key(&seal.name, &object_key(key, &headers)?)?;
-    let encrypted = here.join("bundle.gpg");
-    fs::write(&encrypted, &bytes).map_err(|e| format!("{}: {e}", encrypted.display()))?;
     Ok(encrypted)
 }
 
@@ -1729,10 +1732,77 @@ const GIT_HARDENING: &[(&str, &str)] = &[
     ("pack.writeReverseIndex", "false"),
 ];
 
-fn harden_git(command: &mut Command) {
-    for (key, value) in GIT_HARDENING {
+/// Memory bounds for the clone/fetch pack path. A bundle clone/fetch runs
+/// `git index-pack`, which honors `pack.threads`: without it the default
+/// auto thread count multiplies each thread's delta-window buffers on
+/// many-core hosts. `pack.windowMemory` caps that window for
+/// `git pack-objects` (not spawned by the bundle transport today, but kept as
+/// a bound in case git repacks); git 2.52 accepts both keys.
+const GIT_PACK_MEMORY: &[(&str, &str)] = &[("pack.threads", "1"), ("pack.windowMemory", "64m")];
+
+/// Memory bounds for read-only pack traversal (`git fsck --full`). On 64-bit
+/// git 2.52 `core.packedGitWindowSize` defaults to 1 GiB and
+/// `core.packedGitLimit` is effectively unlimited, so fsck can map a whole
+/// multi-GiB pack set at once; the 256 MiB simultaneous-map limit and 32 MiB
+/// windows bound that, and `core.deltaBaseCacheLimit` caps cached
+/// decompressed bases. Measured on the gate's git 2.52.0 with a 1 GiB pack:
+/// peak RSS ~1006 MiB with the defaults vs ~258 MiB with these settings.
+/// `core.bigFileThreshold` is deliberately left alone: it only affects
+/// delta compression during packing, which this restore never performs.
+const GIT_READ_MEMORY: &[(&str, &str)] = &[
+    ("core.packedGitLimit", "256m"),
+    ("core.packedGitWindowSize", "32m"),
+    ("core.deltaBaseCacheLimit", "32m"),
+];
+
+fn apply_git_config(command: &mut Command, config: &[(&str, &str)]) {
+    for (key, value) in config {
         command.arg("-c").arg(format!("{key}={value}"));
     }
+}
+
+fn harden_git(command: &mut Command) {
+    apply_git_config(command, GIT_HARDENING);
+    apply_git_config(command, GIT_PACK_MEMORY);
+}
+
+/// Harden a read-only command that walks packs (`fsck`): everything clone/
+/// fetch gets, plus the mmap/base-cache bounds.
+fn harden_read_git(command: &mut Command) {
+    harden_git(command);
+    apply_git_config(command, GIT_READ_MEMORY);
+}
+
+fn clone_command(bundle: &Path, mirror: &Path) -> Command {
+    let mut command = git();
+    harden_git(&mut command);
+    command
+        .args(["clone", "-q", "--mirror"])
+        .arg(bundle)
+        .arg(mirror);
+    command
+}
+
+fn fetch_command(mirror: &Path, bundle: &Path) -> Command {
+    let mut command = git();
+    harden_git(&mut command);
+    command
+        .arg("--git-dir")
+        .arg(mirror)
+        .args(["fetch", "-q"])
+        .arg(bundle)
+        .arg("+refs/*:refs/*");
+    command
+}
+
+fn fsck_command(mirror: &Path) -> Command {
+    let mut command = git();
+    harden_read_git(&mut command);
+    command
+        .arg("--git-dir")
+        .arg(mirror)
+        .args(["fsck", "--full", "--no-dangling", "--no-progress"]);
+    command
 }
 
 fn restore_repo(
@@ -1775,22 +1845,10 @@ fn restore_repo_with_note(
     let Some((first, rest)) = bundles.split_first() else {
         return Err("no bundle of the chain holds it".to_string());
     };
-    let mut clone = git();
-    harden_git(&mut clone);
-    clone
-        .args(["clone", "-q", "--mirror"])
-        .arg(first)
-        .arg(mirror);
+    let clone = clone_command(first, mirror);
     run_git(clone, "git clone --mirror")?;
     for bundle in rest {
-        let mut fetch = git();
-        harden_git(&mut fetch);
-        fetch
-            .arg("--git-dir")
-            .arg(mirror)
-            .args(["fetch", "-q"])
-            .arg(bundle)
-            .arg("+refs/*:refs/*");
+        let fetch = fetch_command(mirror, bundle);
         run_git(fetch, "git fetch (an increment's bundle)")?;
     }
     let listed = git_dir_run(
@@ -1809,11 +1867,7 @@ fn restore_repo_with_note(
 }
 
 fn run_fsck(mirror: &Path) -> Result<(), String> {
-    let mut fsck = git();
-    harden_git(&mut fsck);
-    fsck.arg("--git-dir")
-        .arg(mirror)
-        .args(["fsck", "--full", "--no-dangling", "--no-progress"]);
+    let fsck = fsck_command(mirror);
     run_git(fsck, "git fsck --full")
         .map(|_| ())
         .map_err(|e| cap_chars(&e, 2000))
@@ -2214,11 +2268,11 @@ fn why(now: CommitNow, commit: &str) -> String {
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
-        Chain, ChainKey, DrillDir, GIT_HARDENING, Only, Outcome, chain_key, chain_of, compare_refs,
-        compare_transcripts, drill_parent, floor_refusal, fsck_restored_mirror,
-        is_pack_rev_index_error, judge_by_record, memory_diagnostics, missions_members, only_of,
-        outcome, pack_hashes, restore_repo, run_fsck, sha256_prefix, transcripts_bytes,
-        transcripts_members,
+        Chain, ChainKey, DrillDir, GIT_HARDENING, GIT_PACK_MEMORY, GIT_READ_MEMORY, Only, Outcome,
+        chain_key, chain_of, clone_command, compare_refs, compare_transcripts, drill_parent,
+        fetch_command, floor_refusal, fsck_command, fsck_restored_mirror, is_pack_rev_index_error,
+        judge_by_record, memory_diagnostics, missions_members, only_of, outcome, pack_hashes,
+        restore_repo, run_fsck, sha256_prefix, transcripts_bytes, transcripts_members,
     };
     use crate::backup::BundleRecord;
     use crate::commit_now::CommitNow;
@@ -2881,6 +2935,81 @@ mod tests {
                 "expected `-c {key}={value}` in clone/fetch hardening"
             );
         }
+    }
+
+    fn command_args(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| {
+                arg.to_str()
+                    .expect("git args are UTF-8 paths/values")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn assert_git_config(args: &[String], key: &str, value: &str) {
+        let assignment = format!("{key}={value}");
+        let at = args
+            .windows(2)
+            .position(|w| w == ["-c", assignment.as_str()])
+            .unwrap_or_else(|| panic!("expected `-c {assignment}` in {args:?}"));
+        // Every `-c` pair must precede the subcommand it configures.
+        let subcommand = args
+            .iter()
+            .position(|a| matches!(a.as_str(), "clone" | "fetch" | "fsck"))
+            .expect("a git subcommand");
+        assert!(
+            at + 1 < subcommand,
+            "`-c {assignment}` must precede the subcommand in {args:?}"
+        );
+    }
+
+    #[test]
+    fn drill_git_memory_bounds_are_wired_into_clone_fetch_and_fsck() {
+        let own = Own::new("mem-flags");
+        let bundle = own.0.join("oge.git.bundle");
+        let mirror = own.0.join("repo-0.git");
+        let clone = command_args(&clone_command(&bundle, &mirror));
+        let fetch = command_args(&fetch_command(&mirror, &bundle));
+        let fsck = command_args(&fsck_command(&mirror));
+
+        // index-pack/repack thread and window bounds on the write path.
+        for args in [&clone, &fetch, &fsck] {
+            assert_git_config(args, "pack.threads", "1");
+            assert_git_config(args, "pack.windowMemory", "64m");
+        }
+        // Read-only pack mmap and delta-cache bounds for fsck.
+        assert_git_config(&fsck, "core.packedGitLimit", "256m");
+        assert_git_config(&fsck, "core.packedGitWindowSize", "32m");
+        assert_git_config(&fsck, "core.deltaBaseCacheLimit", "32m");
+        // The #1802 hardening stays on every builder, unchanged.
+        for args in [&clone, &fetch, &fsck] {
+            for (key, value) in GIT_HARDENING {
+                assert_git_config(args, key, value);
+            }
+        }
+        // The constants the builders iterate must carry exactly these pairs.
+        assert_eq!(
+            GIT_PACK_MEMORY,
+            &[("pack.threads", "1"), ("pack.windowMemory", "64m")]
+        );
+        assert_eq!(
+            GIT_READ_MEMORY,
+            &[
+                ("core.packedGitLimit", "256m"),
+                ("core.packedGitWindowSize", "32m"),
+                ("core.deltaBaseCacheLimit", "32m"),
+            ]
+        );
+        // The actual subcommands and flags are still the ones the contract
+        // tests exercise.
+        assert!(clone.windows(2).any(|w| w == ["clone", "-q"]));
+        assert!(clone.contains(&"--mirror".to_string()));
+        assert!(fetch.windows(2).any(|w| w == ["fetch", "-q"]));
+        assert!(fetch.contains(&"+refs/*:refs/*".to_string()));
+        assert!(fsck.windows(2).any(|w| w == ["fsck", "--full"]));
+        assert!(fsck.contains(&"--no-dangling".to_string()));
     }
 
     #[test]
