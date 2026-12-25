@@ -27,7 +27,8 @@ op effective_self_fence_grace_ns(ttl_ns: i64) -> i64
   budget mem <= 0B, steps <= 16
   trace  forbid io
   rule   when ttl_ns <= 0i64 => out == 0i64
-  rule   when ttl_ns > 0i64 => out >= 0i64 && out <= 5000000000i64 && out * 2i64 <= ttl_ns / 3i64
+  rule   when ttl_ns > 0i64 && ttl_ns < 30000000000i64 => out == (ttl_ns / 3i64) / 2i64 && out * 2i64 <= ttl_ns / 3i64
+  rule   when ttl_ns >= 30000000000i64 => out == 5000000000i64
 {
   return effective_self_fence_margin_ns(ttl_ns) / 2i64;
 }

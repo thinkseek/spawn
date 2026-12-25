@@ -3,9 +3,9 @@
   "backend": "clang-llvm",
   "compiler": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
   "sources": [
-    {"path": "lease_fence.ca", "sha256": "701d80fb3df0836b34084b668b9696f75acfa7f4e769958db61b557add3ce392"}
+    {"path": "lease_fence.ca", "sha256": "5ba69af9b27d1aabf33da6acb656737210b4aef5bb5db2f6fcdd4689c511c8e7"}
   ],
-  "canonical_ir_sha256": "ebf766d09b9b9c0764488440b952e13ecf65a7bc0ef4ceb9ef56f406a12bcf23",
+  "canonical_ir_sha256": "0318ba37802fbde9be4559be7aae26e2bff423ec2f013b9d7fe21e74d8ddca00",
   "verify_llvm_ir_sha256": "106367757fdde12b7b07e1a45e7825b9e5ac269e897263f34252d4b757b376bf",
   "release_llvm_ir_sha256": "39774154d56e2c20750f52b5dbe02b5b0bcf902014a626b8c899a8ba2bcc5a2d",
   "header_sha256": "628cd5ebd46b0ced67cf2e3b73836dc767408eb6a66fc7fa0ad5e59d9d814371",
@@ -13,7 +13,7 @@
   "go_package": "leases",
   "go_sha256": "86540ca3809d11be99064bc4d3decba8416400e4773023aee8b6bccb686e5c50",
   "native_archive_sha256": "71f94cacac28f2c9a92e27c7ca9bd2bd05739d06a2c12da7123eb4cf87afae81",
-  "verified_cases": 5549,
+  "verified_cases": 5552,
   "extern_policy": "require_real",
   "extern_stubbed": [],
   "extern_bindings": []
