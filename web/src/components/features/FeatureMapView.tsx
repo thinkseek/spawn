@@ -1182,7 +1182,7 @@ function MissionHead({
     const sharedClass = cx(
       "tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-px transition-colors",
       baseClass,
-      interactive && "cursor-pointer hover:opacity-90",
+      interactive && "cursor-pointer hover:opacity-90 pointer-coarse:min-h-9 pointer-coarse:px-2.5",
       active && "ring-2 ring-ring font-semibold",
       interactive && FOCUS_RING,
     );

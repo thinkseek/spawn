@@ -506,8 +506,9 @@ export function MissionTimeline(p: {
                       : t("线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
                   }
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover",
+                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-10",
                     folding === "on" ? "text-foreground" : "text-muted-foreground",
+                    FOCUS_RING,
                   )}
                 >
                   <FoldHorizontal size={13} />
@@ -841,7 +842,7 @@ function TreeFoldRow(p: {
         aria-label={p.ariaLabel}
         title={p.title}
         onClick={p.onToggle}
-        className={cx("pointer-events-auto bg-page-canvas", p.buttonClass, FOCUS_RING)}
+        className={cx("pointer-events-auto bg-page-canvas pointer-coarse:min-h-full", p.buttonClass, FOCUS_RING)}
         style={p.buttonStyle}
       >
         <ChevronRight
