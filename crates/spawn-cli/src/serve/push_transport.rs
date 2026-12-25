@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
-use ring::hkdf::{HKDF_SHA256, Salt};
+use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use serde_json::{Value, json};
@@ -16,6 +16,14 @@ use super::push::{VapidKey, b64url, ensure_vapid};
 
 const TTL_SECS: u64 = 2_419_200;
 const VAPID_SUB: &str = "mailto:spawn-vapid@localhost";
+
+struct HkdfLen(usize);
+
+impl KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
 
 /// One push request handed to a transport.
 #[derive(Debug, Clone)]
@@ -37,6 +45,20 @@ pub(crate) enum SendStatus {
 /// Closed sink seam: a later IM channel is another implementation/variant.
 pub(crate) trait PushTransport: Send + Sync {
     fn send(&self, request: &PushRequest) -> Result<SendStatus, String>;
+}
+
+/// Closed outbound sink ADT. Only zero-credential standard Web Push ships; a
+/// later IM sink is a new variant here, not a rewrite of the pipeline.
+pub(crate) enum PushSink {
+    WebPush(CurlTransport),
+}
+
+impl PushTransport for PushSink {
+    fn send(&self, request: &PushRequest) -> Result<SendStatus, String> {
+        match self {
+            Self::WebPush(transport) => transport.send(request),
+        }
+    }
 }
 
 fn vapid_jwt(key: &VapidKey, aud: &str) -> Result<String, String> {
@@ -85,15 +107,27 @@ fn encrypt(request: &PushRequest) -> Result<Vec<u8>, String> {
     let shared = agree_ephemeral(ephemeral, &peer_key, |secret: &[u8]| secret.to_vec())
         .map_err(|e| format!("ECDH: {e}"))?;
 
-    let prk = Salt::new(HKDF_SHA256, &auth).extract(&shared);
+    let mut salt = [0u8; 16];
+    rng.fill(&mut salt).map_err(|e| format!("salt rng: {e}"))?;
+    let prk_key = Salt::new(HKDF_SHA256, &auth).extract(&shared);
+    let mut ikm = [0u8; 32];
+    prk_key
+        .expand(
+            &[b"WebPush: info\0", peer.as_slice(), public.as_ref()],
+            HkdfLen(32),
+        )
+        .map_err(|e| format!("HKDF webpush info: {e}"))?
+        .fill(&mut ikm)
+        .map_err(|e| format!("HKDF ikm fill: {e}"))?;
+    let prk = Salt::new(HKDF_SHA256, &salt).extract(&ikm);
     let cek = prk
-        .expand(&[b"Content-Encoding: aes128gcm\0"], HKDF_SHA256)
+        .expand(&[b"Content-Encoding: aes128gcm\0"], HkdfLen(16))
         .map_err(|e| format!("HKDF cek: {e}"))?;
     let mut key = [0u8; 16];
     cek.fill(&mut key)
         .map_err(|e| format!("HKDF cek fill: {e}"))?;
     let nonce_okm = prk
-        .expand(&[b"Content-Encoding: nonce\0"], HKDF_SHA256)
+        .expand(&[b"Content-Encoding: nonce\0"], HkdfLen(12))
         .map_err(|e| format!("HKDF nonce: {e}"))?;
     let mut nonce = [0u8; 12];
     nonce_okm
@@ -112,8 +146,6 @@ fn encrypt(request: &PushRequest) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| format!("encrypt: {e}"))?;
 
-    let mut salt = [0u8; 16];
-    rng.fill(&mut salt).map_err(|e| format!("salt rng: {e}"))?;
     let key_id_len =
         u8::try_from(public.as_ref().len()).map_err(|_| "ephemeral key id too long".to_owned())?;
     let mut header = Vec::with_capacity(86);
@@ -254,7 +286,7 @@ pub(crate) fn start_sender_loop(pools: Option<std::sync::Arc<super::ipc::ServePo
                     return;
                 }
             };
-            let transport = CurlTransport::new(vapid);
+            let transport = PushSink::WebPush(CurlTransport::new(vapid));
             loop {
                 if let Ok(conn) = human.checkout_verified() {
                     deliver_pending(&conn, &transport);
@@ -264,3 +296,7 @@ pub(crate) fn start_sender_loop(pools: Option<std::sync::Arc<super::ipc::ServePo
         })
         .ok();
 }
+
+#[cfg(test)]
+#[path = "push_transport_tests.rs"]
+mod tests;
