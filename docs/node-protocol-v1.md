@@ -21,7 +21,7 @@ the stripped target.
 | `GET` | `/node/v1/registry-manifest` | empty | 0 |
 
 Gateway uses restricted PG login `spawn_node_gateway_<db>` (`SPAWN_NODE_GATEWAY_DATABASE_URL`; callable only on `spawn_node_gw_{enroll,beat,spec,result,result_preflight,agent_events}`, zero table
-access, `statement_timeout=5s`, `lock_timeout=2s`, `idle_in_transaction_session_timeout=5s`).
+access, `statement_timeout=5s`, `lock_timeout=4s`, `idle_in_transaction_session_timeout=5s`).
 
 ### 2.2 Request envelope
 
@@ -68,6 +68,8 @@ The body is `{"v":1,"error":"<error>","server_time_ms":N}`, signed (`refusals.js
 | 503 | `busy` | PostgreSQL unreachable or failing; a `registry-manifest.json` that is not a manifest | backoff |
 
 Outside the table, a missing artifact or manifest is a signed `404 {"v":1,"error":"not_found",...}`. An artifact range that starts past the end is a `416` with `Content-Range: bytes */<len>` and an empty body. Like every artifact answer it is **unsigned**: it says nothing a node acts on beyond "fetch the whole file".
+
+Every `503 busy` refusal additionally carries the diagnostic `X-Spawn-Unavailable-Reason` header with one of `pool_busy` (checked-out saturation after the busy retries), `connect_settle` (cold-connect settle cap), `connector_error` (connector establishment failure after its retries), `query_timeout` (heartbeat statement/lock timeout after retries), `query_error` (other ledger/query failure), `upgrade_admission_busy` (terminal-bridge upgrade replay table saturated), or `unavailable` (other gateway-local storage/spool failure). The signed JSON body stays `{"v":1,"error":"busy","server_time_ms":N}` for every code, so signature verification and the server-error fingerprint are unchanged; the header is diagnostic only and is not part of the signed body.
 
 #### Order of checks
 
@@ -122,7 +124,7 @@ Owner-only `spawn node toolchain set --manifest <path>` / `off` arms or disarms 
 
 ### 3.2 Backoff and timeouts
 
-Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both return `busy`). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 6,
+Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; every `503` also carries `X-Spawn-Unavailable-Reason`, see §2.4). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 6,
 backlog 64):
 
 | Wait | Bound |
@@ -132,7 +134,7 @@ backlog 64):
 | a request body | 10 s + its length at 256 KiB/s (a full 32 MiB result: about 138 s); no single read waits over 15 s |
 | a refused body still arriving | after the signed refusal is written and the write side shut, at most 4 MiB or 2 s more is read and discarded, then the connection closes. A client still writing (Go's `net/http`) reads the refusal instead of `broken pipe` |
 | a client not reading its answer | 60 s per write |
-| one ledger call | the login's `statement_timeout` 5 s, `lock_timeout` 2 s; after taking/binding its listener and before serving, the gateway concurrently warms up to `SPAWN_NODE_GATEWAY_DB_POOL` (default 6) connections under a fixed 20 s budget — zero established exits 1 (systemd `Restart=always` retries), partial warm-up logs `<established>/<capacity> connection(s) ready before serving` and continues with the remaining slots connected lazily; a request that finds the pool full while slots are still connecting waits for the connectors to settle for at most 15 s (above libpq's 5 s `connect_timeout`) without spending the acquire budget, and settle expiry is the non-busy `connect: database pool connector did not settle…` error (not busy-retried); only genuine checked-out saturation consumes the per-attempt `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` (default 5000 ms) budget and returns the retryable `busy: database pool acquire timed out…` error, mapped to the `503 busy` refusal after the two busy retries (connector/settle failures are non-busy errors but still answer the unavailable `503` refusal at the HTTP boundary) |
+| one ledger call | the login's `statement_timeout` 5 s, `lock_timeout` 4 s; after taking/binding its listener and before serving, the gateway concurrently warms up to `SPAWN_NODE_GATEWAY_DB_POOL` (default 6) connections under a fixed 20 s budget — zero established exits 1 (systemd `Restart=always` retries), partial warm-up logs `<established>/<capacity> connection(s) ready before serving` and continues with the remaining slots connected lazily; a request that finds the pool full while slots are still connecting waits for the connectors to settle for at most 15 s (above libpq's 5 s `connect_timeout`) without spending the acquire budget, and settle expiry is the non-busy `connect: database pool connector did not settle…` error (`connect_settle`, not retried); genuine checked-out saturation consumes the per-attempt `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` (default 5000 ms) wait and, after up to two busy retries with jittered backoff, returns the retryable `busy: database pool acquire timed out…` error (`pool_busy`); connector establishment failures (refused, connect timeout, startup failure) receive up to two further attempts with jittered backoff (`connector_error` if exhausted); busy and connector retries share a fixed 15 s recovery budget — the budget bounds retry scheduling and caps each saturation wait to the remaining time, but does not interrupt an in-flight connector (libpq's 5 s `connect_timeout`) or cold-connect settle wait (up to 15 s), either of which can overrun the budget by its own cap; the heartbeat ledger call additionally retries only timeout-class cancellations (SQLSTATE `57014` `statement_timeout` / `55P03` `lock_timeout`) up to twice on the same checked-out connection within the same 15 s deadline, holding the per-node auth stripe across the retry without re-acquiring the pool, and ends as `query_timeout`; any other ledger/query error ends as `query_error`; every failure still answers the signed `503 busy` refusal at the HTTP boundary, tagged `X-Spawn-Unavailable-Reason` with the code in §2.4 |
 
 ### 3.3 Spec
 
