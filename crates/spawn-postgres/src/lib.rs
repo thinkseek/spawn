@@ -1161,9 +1161,7 @@ fn retry_lost_race<T>(
 /// Re-run an idempotent read (`query`/`query_one`/`query_opt`) after a
 /// deadlock or serialization failure. Write paths and explicit transactions
 /// never pass through this helper, so non-idempotent work is not retried.
-fn retry_read<T>(
-    run: impl FnMut() -> Result<T, postgres::Error>,
-) -> Result<T, postgres::Error> {
+fn retry_read<T>(run: impl FnMut() -> Result<T, postgres::Error>) -> Result<T, postgres::Error> {
     retry_with(
         READ_RETRIES,
         read_concurrency_failure,
@@ -1571,22 +1569,16 @@ impl PostgresStore {
     }
 
     fn query(&self, sql: &str, params: &Params<'_>) -> Result<Vec<Row>, StoreError> {
-        retry_read(|| {
-            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query(s, params))
-        })
-        .map_err(|error| backend(&error))
+        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query(s, params)))
+            .map_err(|error| backend(&error))
     }
     fn query_opt(&self, sql: &str, params: &Params<'_>) -> Result<Option<Row>, StoreError> {
-        retry_read(|| {
-            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_opt(s, params))
-        })
-        .map_err(|error| backend(&error))
+        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_opt(s, params)))
+            .map_err(|error| backend(&error))
     }
     fn query_one(&self, sql: &str, params: &Params<'_>) -> Result<Row, StoreError> {
-        retry_read(|| {
-            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params))
-        })
-        .map_err(|error| backend(&error))
+        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params)))
+            .map_err(|error| backend(&error))
     }
     fn query_scalar<T: for<'a> postgres::types::FromSql<'a>>(
         &self,
@@ -2077,11 +2069,7 @@ mod tests {
             |attempt| pauses.push(attempt),
             || {
                 calls += 1;
-                if calls < 3 {
-                    Err(Transient)
-                } else {
-                    Ok(calls)
-                }
+                if calls < 3 { Err(Transient) } else { Ok(calls) }
             },
         );
         assert_eq!(result, Ok(3));
@@ -2133,9 +2121,7 @@ mod tests {
 
     #[test]
     fn read_retry_backoff_total_stays_well_under_a_second() {
-        let total: Duration = (1..=super::READ_RETRIES)
-            .map(super::read_retry_pause)
-            .sum();
+        let total: Duration = (1..=super::READ_RETRIES).map(super::read_retry_pause).sum();
         assert!(
             total < Duration::from_millis(500),
             "read retry backoff too long: {total:?}"
@@ -2151,12 +2137,7 @@ mod tests {
     /// Install `probe` which advances a sequence and raises `code` while the
     /// counter is below `fail_below`, then returns the counter. Sequence
     /// advances are not rolled back, so its value counts store attempts.
-    fn install_raising_read_probe(
-        admin: &mut Client,
-        name: &str,
-        code: &str,
-        fail_below: i64,
-    ) {
+    fn install_raising_read_probe(admin: &mut Client, name: &str, code: &str, fail_below: i64) {
         admin
             .batch_execute(&format!(
                 "create sequence if not exists {name}_seq; \
@@ -2175,10 +2156,7 @@ mod tests {
 
     fn probe_calls(admin: &mut Client, name: &str) -> i64 {
         admin
-            .query_one(
-                &format!("select last_value from {name}_seq"),
-                &[],
-            )
+            .query_one(&format!("select last_value from {name}_seq"), &[])
             .expect("sequence value")
             .get(0)
     }
