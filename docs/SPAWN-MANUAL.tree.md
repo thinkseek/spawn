@@ -68,7 +68,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── L0_Facts               ──> `spawn_events`, `spawn_commands` (原子事实)
 │   │   ├── L1_Session_Fold        ──> `agent_state`, `agent_status` (读每会话一行投影表 `spawn_session_state`, 仅在 `spawn_append` 内步进/异常 `spawn_session_fold` 重折)
 │   │   ├── L2_Details             ──> `agent_timeline` (排除 observer), `agent_judgements`, `agent_executions`, `agent_artifacts`, `agent_open_tools`, `agent_open_jobs`
-│   │   ├── L3_Structure           ──> `agent_tasks`, `agent_task_events`, `agent_lineage`, `agent_relations`
+│   │   ├── L3_Structure           ──> `agent_tasks`, `agent_task_events`, `agent_lineage`, `agent_relations`; CLI `spawn trace --task <id>` 只读聚合任务会话/作业/重试/故障转移/门禁返工边、model/gate/queue 耗时与 tokens/USD 缺失计数
 │   │   ├── L4_Freshness           ──> `agent_freshness` (`max(session_seq)`, `max(id)`, `last_event_at_ms`)
 │   │   └── Grant_Filtered_Readers ──> 非 owner/reader 经 `security definer` 函数按 `spawn_grants` 过滤: `spawn_read_{state,status,tasks,freshness}()`, `spawn_read_{timeline,judgements}(session_id)`
 │   ├── PG_Role_Isolation          ──> `spawn-kdf` (PBKDF2-HMAC-SHA256) 按库派生最小权限登录:

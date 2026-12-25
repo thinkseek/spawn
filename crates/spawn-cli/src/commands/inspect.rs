@@ -22,6 +22,11 @@ pub(crate) const TAIL_USAGE: &str = "usage: spawn tail --session <session id> [-
                                      (one session's latest judgement, newest events, judgements and\n       \
                                      commands, as JSON; --events: 1 to 200, default 20)";
 
+pub(crate) const TRACE_USAGE: &str = "usage: spawn trace --task <id> [--json]\n      \
+                                      (read-only task causal trace: sessions, remote jobs, retries,\n       \
+                                      failovers, gate/rework stages, model/gate/queue time, and\n       \
+                                      tokens/USD with explicit unpriced and missing-data counts)";
+
 const MAX_TASK_TITLE_CHARS: usize = 120;
 const MAX_ALERT_TEXT_CHARS: usize = 200;
 
@@ -72,6 +77,27 @@ pub(crate) fn tail(flags: &Flags) -> Result<i32, String> {
         .tail_json(&session, events)
         .map_err(|e| e.to_string())?;
     print_pretty(&tail, "{}");
+    Ok(0)
+}
+
+pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
+    if let Some(unknown) = flags.names().next() {
+        return Err(format!("unknown flag --{unknown}\n{TRACE_USAGE}"));
+    }
+    let task_id = flags
+        .required("task")?
+        .parse::<i64>()
+        .map_err(|_| format!("--task must be a positive integer\n{TRACE_USAGE}"))?;
+    let store = open_store()?;
+    let report = store
+        .task_trace(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task {task_id} not found"))?;
+    if flags.switch("json") {
+        print_pretty(&report, "{}");
+    } else {
+        print!("{}", format_trace_table(&report));
+    }
     Ok(0)
 }
 
@@ -319,11 +345,215 @@ pub(crate) fn format_status_table(report: &Value) -> String {
     out
 }
 
+fn format_duration_ms(ms: i64) -> String {
+    fn scaled(ms: i64, unit: i64, suffix: &str) -> String {
+        let tenths = ms.saturating_mul(10) / unit;
+        format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
+    }
+    if ms >= 60_000 {
+        scaled(ms, 60_000, "m")
+    } else if ms >= 1_000 {
+        scaled(ms, 1_000, "s")
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn trace_time(report: &Value, key: &str) -> String {
+    report["time"][key]
+        .as_i64()
+        .map_or_else(|| "-".to_string(), format_duration_ms)
+}
+
+fn trace_cost(cost: &Value) -> String {
+    let unpriced = cost["unpriced_tokens"].as_u64().unwrap_or(0);
+    let messages = cost["messages"].as_u64().unwrap_or(0);
+    let usd = cost["usd"].as_f64();
+    match (usd, unpriced, messages) {
+        (None, 0, 0) => "no usage".to_string(),
+        (None, tokens, _) if tokens > 0 => format!("unpriced ({tokens} tokens)"),
+        (None, _, _) => "USD unavailable".to_string(),
+        (Some(usd), 0, _) => format!("${usd:.4}"),
+        (Some(usd), tokens, _) => format!("${usd:.4} known + {tokens} unpriced tokens"),
+    }
+}
+
+fn trace_recovery_summary(event: &Value) -> String {
+    let kind = event["kind"].as_str().unwrap_or("unknown");
+    let job = event["new_job_id"]
+        .as_str()
+        .or_else(|| event["fallback_job_id"].as_str())
+        .or_else(|| event["record"]["job_id"].as_str())
+        .unwrap_or("-");
+    match kind {
+        "retry_scheduled" => format!(
+            "retry #{} job {} next={} fault={}",
+            event["record"]["attempt"].as_u64().unwrap_or(0),
+            job,
+            event["next_retry_at_ms"].as_i64().unwrap_or(0),
+            event["fault"]["kind"].as_str().unwrap_or("-")
+        ),
+        "wake_consumed" => format!("wake #{} -> {job}", event["wake_seq"].as_u64().unwrap_or(0)),
+        _ => format!("{kind} job {job}"),
+    }
+}
+
+fn write_trace_summary(out: &mut String, report: &Value) {
+    let task = &report["task"];
+    let _ = writeln!(
+        out,
+        "SPAWN TRACE T{} M{} {}  preset={} model={} revisions={} rejections={} gated={}",
+        task["id"].as_i64().unwrap_or(0),
+        task["mission_id"].as_i64().unwrap_or(0),
+        task["state"].as_str().unwrap_or("-"),
+        task["preset_id"].as_str().unwrap_or("-"),
+        task["model_label"]
+            .as_str()
+            .or_else(|| task["model"].as_str())
+            .unwrap_or("-"),
+        task["revisions"].as_i64().unwrap_or(0),
+        task["quality_rejections"].as_i64().unwrap_or(0),
+        task["gated"].as_bool().unwrap_or(false),
+    );
+    let _ = writeln!(
+        out,
+        "TIME model {}  gate {}  queue {}",
+        trace_time(report, "model_ms"),
+        trace_time(report, "gate_ms"),
+        trace_time(report, "queue_ms"),
+    );
+    let cost = &report["cost"];
+    let _ = writeln!(
+        out,
+        "COST {}  messages={} priced={} unpriced={}",
+        trace_cost(cost),
+        cost["messages"].as_u64().unwrap_or(0),
+        cost["priced_messages"].as_u64().unwrap_or(0),
+        cost["unpriced_messages"].as_u64().unwrap_or(0),
+    );
+    let missing = &report["missing"];
+    let keys = [
+        "jobs_without_lease",
+        "terminal_jobs_without_finish",
+        "jobs_without_usage",
+        "cost_rows_linked_by_execution",
+        "recovery_events_unparsed",
+    ];
+    let counts = keys
+        .map(|key| format!("{key}={}", missing[key].as_u64().unwrap_or(0)))
+        .join(" ");
+    let _ = writeln!(out, "MISSING {counts}");
+}
+
+pub(crate) fn format_trace_table(report: &Value) -> String {
+    let created = report["task"]["created_at_ms"].as_i64().unwrap_or(0);
+    let mut out = String::new();
+    write_trace_summary(&mut out, report);
+
+    let slice = |key: &str| report[key].as_array().map_or(&[][..], Vec::as_slice);
+    render_section(
+        &mut out,
+        "SESSIONS",
+        "  {:<28} {:<10} {:<10} EXECUTIONS",
+        slice("sessions"),
+        |o, s| {
+            let executions = s["executions"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                o,
+                "  {:<28} {:<10} {:<10} {}",
+                s["session_id"].as_str().unwrap_or("-"),
+                s["first_at_ms"].as_i64().map_or_else(
+                    || "-".to_string(),
+                    |at| format_duration_ms(at.saturating_sub(created))
+                ),
+                s["observations"].as_u64().unwrap_or(0),
+                executions
+            );
+        },
+    );
+    render_section(
+        &mut out,
+        "JOBS",
+        "  {:<20} {:<6} {:<12} {:<16} {:<10} QUEUE/RUN",
+        slice("jobs"),
+        |o, j| {
+            let _ = writeln!(
+                o,
+                "  {:<20} {:<6} {:<12} {:<16} {:<10} {}/{}",
+                j["job_id"].as_str().unwrap_or("-"),
+                j["kind"].as_str().unwrap_or("-"),
+                j["state"].as_str().unwrap_or("-"),
+                j["model"].as_str().unwrap_or("-"),
+                j["node_id"].as_str().unwrap_or("-"),
+                j["queue_ms"]
+                    .as_i64()
+                    .map_or_else(|| "-".to_string(), format_duration_ms),
+                j["run_ms"]
+                    .as_i64()
+                    .map_or_else(|| "-".to_string(), format_duration_ms),
+            );
+        },
+    );
+    render_section(
+        &mut out,
+        "RECOVERY / RETRY / FAILOVER EDGES",
+        "  {:<10} EVENT",
+        slice("recovery"),
+        |o, e| {
+            let at = e["recorded_at_ms"].as_i64().map_or_else(
+                || "-".to_string(),
+                |at| format_duration_ms(at.saturating_sub(created)),
+            );
+            let _ = writeln!(o, "  {:<10} {}", at, trace_recovery_summary(e));
+        },
+    );
+    let gate_edges: Vec<Value> = slice("stages")
+        .iter()
+        .filter(|stage| {
+            matches!(
+                stage["stage"].as_str(),
+                Some("gated" | "reviewed" | "restarted" | "reassigned" | "reissued")
+            )
+        })
+        .cloned()
+        .collect();
+    render_section(
+        &mut out,
+        "GATE / REWORK EDGES",
+        "  {:<10} {:<14} {:<10}",
+        &gate_edges,
+        |o, s| {
+            let at = s["at_ms"].as_i64().map_or_else(
+                || "-".to_string(),
+                |at| format_duration_ms(at.saturating_sub(created)),
+            );
+            let _ = writeln!(
+                o,
+                "  {:<10} {:<14} {:<10}",
+                at,
+                s["stage"].as_str().unwrap_or("-"),
+                s["verdict"].as_str().unwrap_or("-"),
+            );
+        },
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Flags, build_status_report, format_status_table, status};
+    use super::{
+        Flags, build_status_report, format_status_table, format_trace_table, status, trace,
+    };
 
     #[test]
     fn status_rejects_unknown_flag_before_opening_store() {
@@ -499,6 +729,73 @@ mod tests {
         assert!(
             Flags::parse_with_switches(&["--all".into(), "stray".into()], &["json", "all"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn trace_rejects_unknown_flag_before_opening_store() {
+        let flags = Flags::parse_with_switches(&["--bogus".into(), "1".into()], &["json"])
+            .expect("valid flag syntax");
+        let err = trace(&flags).expect_err("unknown flag must fail");
+        assert!(
+            err.contains("--bogus") && err.contains("spawn trace --task <id>"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn trace_table_never_prints_zero_usd_for_unpriced_tokens() {
+        let report = json!({
+            "schema_version": 1,
+            "task": {"id": 12, "mission_id": 3, "state": "delivered",
+                     "preset_id": "p-a", "model_label": "model-a", "revisions": 1,
+                     "quality_rejections": 1, "gated": true, "created_at_ms": 1_000},
+            "time": {"model_ms": 3_000, "gate_ms": 4_000, "queue_ms": 2_000},
+            "cost": {"usd": null, "messages": 2, "priced_messages": 0,
+                     "unpriced_messages": 2, "unpriced_tokens": 123,
+                     "tokens": {"input": 100, "output": 23}},
+            "missing": {"jobs_without_lease": 1, "terminal_jobs_without_finish": 2,
+                        "jobs_without_usage": 3, "cost_rows_linked_by_execution": 4,
+                        "recovery_events_unparsed": 5},
+            "sessions": [{"session_id": "session-a", "executions": ["exec_agent-00000001"],
+                          "first_at_ms": 2_000, "observations": 7}],
+            "jobs": [{"job_id": "agent-00000001", "kind": "agent", "state": "dead_letter",
+                      "model": "model-a", "node_id": "n1", "queue_ms": 1_000, "run_ms": 3_000}],
+            "recovery": [{"kind": "retry_scheduled", "recorded_at_ms": 5_000,
+                          "next_retry_at_ms": 9_000, "fault": {"kind": "rate_limited"},
+                          "record": {"attempt": 1, "job_id": "agent-00000001"}}],
+            "stages": [{"stage": "gated", "verdict": "fail", "at_ms": 6_000},
+                       {"stage": "reviewed", "verdict": "rejected", "at_ms": 7_000}]
+        });
+        let table = format_trace_table(&report);
+        assert!(table.contains("unpriced (123 tokens)"), "{table}");
+        assert!(!table.contains("$0.00"), "{table}");
+        for want in [
+            "model 3.0s",
+            "gate 4.0s",
+            "queue 2.0s",
+            "session-a",
+            "agent-00000001",
+            "retry #1",
+            "gated",
+            "rejected",
+            "jobs_without_lease=1",
+            "recovery_events_unparsed=5",
+        ] {
+            assert!(table.contains(want), "{want} in {table}");
+        }
+    }
+
+    #[test]
+    fn trace_table_distinguishes_known_usd_from_unpriced_rows() {
+        let cost = json!({"usd": 0.25, "unpriced_tokens": 90});
+        assert_eq!(
+            super::trace_cost(&cost),
+            "$0.2500 known + 90 unpriced tokens"
+        );
+        assert_eq!(
+            super::trace_cost(&json!({"usd": null, "unpriced_tokens": 0, "messages": 0})),
+            "no usage"
         );
     }
 }
