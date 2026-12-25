@@ -318,5 +318,10 @@ EOF
 check_case "T44 undocumented BridgeRpcCommand fails parity" 1 "missing BridgeRpcCommand method" "guardian.ensure"
 FIX=$(new_ssot_fixture); py_edit "$FIX/docs/SPAWN-MANUAL.tree.md" "s = ''.join(l for l in s.splitlines(True) if 'guardian.ensure' not in l)"
 check_case "T45 missing guardian.ensure in SPAWN-MANUAL fails" 1 "missing \`guardian.ensure\` RPC" "docs/SPAWN-MANUAL.tree.md"
+FIX=$(new_ssot_fixture); py_edit "$FIX/AGENTS.md" "s += 'x' * (4096 - len(s.encode()))"
+check_case "T46 AGENTS.md exactly 4096 bytes passes" 0 "check-docs: OK"
+FIX=$(new_ssot_fixture); py_edit "$FIX/AGENTS.md" "s += 'é' * 2049"
+agents_bytes=$(wc -c <"$FIX/AGENTS.md")
+check_case "T47 AGENTS.md over 4096 bytes reports actual size" 1 "AGENTS.md is ${agents_bytes} bytes" "4096-byte hard limit"
 
 finish_suite "check-docs-test"

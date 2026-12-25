@@ -2003,6 +2003,7 @@
         "crates/spawn-cli/src/deliver/orders.rs",
         "crates/spawn-cli/src/deliver/prompts.rs",
         "crates/spawn-cli/src/deliver/reports.rs",
+        "crates/spawn-cli/src/deliver/scoped_memory.rs",
         "crates/spawn-cli/src/deliver/seal.rs",
         "crates/spawn-cli/src/deliver/seal_git.rs",
         "crates/spawn-cli/src/deliver/tests/mod.rs",
