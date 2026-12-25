@@ -50,13 +50,17 @@ On first `spawn loop` start, the managed dir (`0700`) performs a one-time noclob
 | `SPAWN_SERVE_NODE_POOL` | `6` | `spawn serve --ipc` | `spawn_node_gateway` / CAS IPC calls |
 | `SPAWN_SERVE_EVENTS_POOL` | `2` | `spawn serve` (TCP & `--ipc`) | Bounded shared event-hub `LISTEN spawn_events` pool (isolated from `READS_POOL`; releases connections when idle) |
 | `SPAWN_SERVE_POOL_WAIT_MS` | `10000` | `spawn serve` (TCP & `--ipc`) | Max milliseconds a request waits for a free pooled connection before the bounded pool answers `503 busy`; whole number `1..=600000` (issue #553) |
-| `SPAWN_NODE_GATEWAY_WORKERS` | `6` | `spawn-node-gateway` | Synchronous worker threads (one warm DB connection per worker) |
+| `SPAWN_NODE_GATEWAY_WORKERS` | `64` | `spawn-node-gateway` | Synchronous HTTP worker threads sharing the bounded `SPAWN_NODE_GATEWAY_DB_POOL` connections |
+| `SPAWN_NODE_GATEWAY_DB_POOL` | `6` | `spawn-node-gateway` | Maximum live connections in the shared gateway pool (HTTP workers and the loopback admin bridge); pre-connected before serving — see note below |
+| `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` | `5000` | `spawn-node-gateway` | Per-attempt wait in milliseconds for a free connection under checked-out saturation before the retryable `busy` timeout (up to 2 busy retries); cold-connect waits are capped separately at 15 s — see note below; positive whole number |
 
-Pool sizes must be integers `>= 1` (`SPAWN_SERVE_POOL_WAIT_MS` in `1..=600000`); invalid values fail closed before binding sockets.
+Pool sizes must be integers `>= 1` (`SPAWN_SERVE_POOL_WAIT_MS` in `1..=600000`; `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` a whole number of milliseconds `>= 1`); invalid values fail closed before binding sockets.
+
+**Gateway pool warm-up and cold-connect wait.** After taking/binding its listener and before accepting requests, `spawn-node-gateway` concurrently pre-connects up to `SPAWN_NODE_GATEWAY_DB_POOL` slots within a fixed **20 s** budget (the connector's own libpq `connect_timeout` is 5 s). If zero connections establish, it exits `1` so systemd (`Restart=always`) retries; a partial warm-up logs `spawn-node-gateway: db pool warm-up: <established>/<capacity> connection(s) ready before serving` and continues, connecting the remaining slots lazily. When the pool is full and connectors are still in flight, overflow requests wait for those connectors to settle for at most **15 s** without spending the `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` budget; that cap expiry is a non-busy `connect: database pool connector did not settle…` error (not busy-retried). The per-attempt `SPAWN_NODE_GATEWAY_DB_ACQUIRE_MS` (default **5000 ms**) budget applies only once every slot is checked out.
 
 #### PostgreSQL sizing for high-concurrency dashboards (issue #553)
 
-- `max_connections`: sum of `READS + WRITES + NODE + EVENTS` per `spawn serve` replica + `GATEWAY_WORKERS` per gateway + ~20 headroom (defaults: ~16 serve conns; `reads=16` needs ~26).
+- `max_connections`: sum of `READS + WRITES + NODE + EVENTS` per `spawn serve` replica + `SPAWN_NODE_GATEWAY_DB_POOL` per gateway + ~20 headroom (defaults: 16 serve + 6 gateway = 22 conns; `reads=16` needs ~26 serve conns).
 - `shared_buffers`: ~25% of dedicated DB RAM (e.g. `512MB` on 2 GiB, `2–4 GB` on 16 GiB).
 - Hot SQL runs `<= 3 ms`; single-flight `answers::ANSWERS` (1 s window, ETag/gzip) + `TtlCache` absorb herds (500-client N252 runs: 0 errors, p99 ≈ 0.58 s at `reads=6`). Raise `READS_POOL` only when `503 busy` or `pg_stat_activity` queueing appears.
 
