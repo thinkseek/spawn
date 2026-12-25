@@ -5,7 +5,8 @@ use spawn_core::event::ModelProfile;
 use spawn_core::grading::{ExecutionProfile, GradedPreset, PresetState};
 use spawn_core::node_proto::result::{AUTH_FAILURE, AUTH_REVOKED, QUOTA_EXHAUSTED, RATE_LIMITED};
 use spawn_core::task_recovery::{
-    DEFAULT_MAX_AUTO_RETRIES, FaultHints, RemoteFaultKind, classify_remote_fault,
+    DEFAULT_MAX_AUTO_RETRIES, FaultHints, PoolAdmission, PoolTracker, PoolWaitReason,
+    QuotaPoolEvent, RemoteFaultKind, classify_remote_fault,
 };
 
 use super::{JOB, sample_meta};
@@ -149,4 +150,87 @@ fn post_run_handback_and_zero_work_exits_never_strike_nodes() {
     }
 
     assert!(super::HANDOFF_FOOTER.contains("afresh for each delivery"));
+}
+
+fn cooled(pool: &str, until_ms: i64) -> QuotaPoolEvent {
+    QuotaPoolEvent::Cooled {
+        pool_id: pool.to_string(),
+        cooling_until_ms: until_ms,
+        reason: "rate_limited".to_string(),
+    }
+}
+
+#[test]
+fn pool_aimd_halves_to_floor_one_on_repeated_429s() {
+    let mut tracker = PoolTracker::with_cap(8);
+    for expected in [4, 2, 1, 1] {
+        tracker.apply(&cooled("pool-a", 1_000));
+        assert_eq!(tracker.get("pool-a").expect("pool").admitted, expected);
+    }
+    assert_eq!(tracker.get("pool-a").expect("pool").cap, 8);
+}
+
+#[test]
+fn pool_recovery_admission_waits_for_cooldown_concurrency_and_spacing() {
+    let mut tracker = PoolTracker::with_cap(4);
+    tracker.apply(&cooled("pool-a", 10_000));
+    match tracker.admission("pool-a", 9_999, 0) {
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Cooling {},
+            until_ms: Some(10_000),
+        } => {}
+        other => panic!("expected cooling wait, got {other:?}"),
+    }
+    assert!(matches!(
+        tracker.admission("pool-a", 10_000, 2),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Concurrency {},
+            until_ms: None
+        }
+    ));
+    assert!(matches!(
+        tracker.admission("pool-a", 10_000, 0),
+        PoolAdmission::Admit {
+            admitted: 2,
+            cap: 4
+        }
+    ));
+    tracker.apply(&QuotaPoolEvent::Admitted {
+        pool_id: "pool-a".into(),
+        job_id: "agent-00000001".into(),
+        at_ms: 10_000,
+    });
+    assert!(matches!(
+        tracker.admission("pool-a", 10_001, 0),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Spacing {},
+            until_ms: Some(20_000)
+        }
+    ));
+    assert!(matches!(
+        tracker.admission("pool-a", 20_000, 0),
+        PoolAdmission::Admit { .. }
+    ));
+}
+
+#[test]
+fn pool_success_ramps_one_per_result_up_to_configured_cap() {
+    let mut tracker = PoolTracker::with_cap(3);
+    tracker.apply(&cooled("pool-a", 1));
+    assert_eq!(tracker.get("pool-a").expect("pool").admitted, 1);
+    for expected in [2, 3, 3] {
+        tracker.apply(&QuotaPoolEvent::Succeeded {
+            pool_id: "pool-a".into(),
+        });
+        assert_eq!(tracker.get("pool-a").expect("pool").admitted, expected);
+    }
+    assert_eq!(recovery::pool_admission_cap_from(&|_| Some("9".into())), 9);
+    assert_eq!(
+        recovery::pool_admission_cap_from(&|_| Some("0".into())),
+        spawn_core::task_recovery::DEFAULT_POOL_ADMISSION_CAP
+    );
+    assert_eq!(
+        recovery::pool_admission_cap_from(&|_| Some("999".into())),
+        spawn_core::task_recovery::MAX_POOL_ADMISSION_CAP
+    );
 }

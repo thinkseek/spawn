@@ -125,6 +125,7 @@ impl PostgresStore {
     ) -> Result<bool, StoreError> {
         let pool_id = match event {
             QuotaPoolEvent::Cooled { pool_id, .. }
+            | QuotaPoolEvent::Admitted { pool_id, .. }
             | QuotaPoolEvent::AuthFailed { pool_id, .. }
             | QuotaPoolEvent::Succeeded { pool_id }
             | QuotaPoolEvent::ReauthCompleted { pool_id, .. } => pool_id.as_str(),
@@ -327,6 +328,27 @@ impl PostgresStore {
             }
         }
         Ok(result)
+    }
+
+    /// Count queued/leased/running agent jobs by their task's current preset.
+    pub fn active_agent_jobs_by_preset(&self) -> Result<BTreeMap<String, u32>, StoreError> {
+        let rows = self.query(
+            "select k.preset_id, count(*)::bigint as active \
+               from spawn_remote_jobs j join mission_tasks k on k.id = j.task_id \
+              where j.kind = 'agent' and j.task_id is not null \
+                and j.state in ('queued', 'leased', 'result_pending') \
+                and k.preset_id is not null \
+              group by k.preset_id",
+            &[],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let preset: Option<String> = row.get("preset_id");
+                let active: i64 = row.get("active");
+                Some((preset?, u32::try_from(active).ok()?))
+            })
+            .collect())
     }
 
     /// Read the latest structured `usage_report` fault for `job_id`, if any.

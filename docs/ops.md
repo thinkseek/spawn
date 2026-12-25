@@ -116,6 +116,7 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_UPSTREAM_AUTO_MERGE` | `1` | `spawn integrate` | Enables best-effort `gh pr merge --auto --squash --delete-branch` when opening an upstream landing PR (`0` switches to `PullRequestManual`) |
 | `SPAWN_UPSTREAM_SYNC_INTERVAL_SECS` | `30` | `spawn integrate` | Minimum per-source read-sync and per-PR poll interval (seconds) for GitHub `origin/main` SSOT synchronization |
 | `SPAWN_PRESET_SOFT_CAP` | `3` | `spawn task assign` / `integrate` | Per-preset in-flight concurrency soft cap (`assigned`/`revise`/`delivered`) before automatic grading routing spills overflow tasks to the next-cheapest eligible preset of the same grade (`0` disables spreading) |
+| `SPAWN_POOL_MAX_CONCURRENCY` | `3` | `spawn integrate` | AIMD ceiling for one quota pool's automatic recovery dispatches (`1..=64`). A 429/quota cooldown halves the current admitted ceiling (floor `1`), admissions from the pool are spaced 10 s apart, and each successful result restores one slot until this cap; invalid or `0` values keep the default |
 
 ### 7. Gemini CLI driver (issue #383)
 

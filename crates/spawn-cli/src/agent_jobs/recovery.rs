@@ -1,5 +1,6 @@
 //! Durable automatic recovery, quota-pool failover, scheduled wake, and unknown-side-effect guard.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -9,9 +10,10 @@ use spawn_core::node_proto::result::{
 };
 use spawn_core::task_recovery::{
     AttemptOutcome, AuthFailureCause, CandidateAuth, CandidateRequirements,
-    DEFAULT_MAX_AUTO_RETRIES, FailoverCandidate, FailoverSelection, FaultHints, PoolEventOutcome,
-    PoolTracker, QuotaPoolEvent, RecoveryAttemptRecord, RecoveryPhase, RecoveryStopReason,
-    RemoteFaultKind, SideEffectState, TaskRecoveryEvent, TaskRecoveryState, bounded_retry_delay_ms,
+    DEFAULT_MAX_AUTO_RETRIES, DEFAULT_POOL_ADMISSION_CAP, FailoverCandidate, FailoverSelection,
+    FaultHints, MAX_POOL_ADMISSION_CAP, PoolAdmission, PoolEventOutcome, PoolTracker,
+    QuotaPoolEvent, RecoveryAttemptRecord, RecoveryPhase, RecoveryStopReason, RemoteFaultKind,
+    SideEffectState, TaskRecoveryEvent, TaskRecoveryState, bounded_retry_delay_ms,
     classify_remote_fault, cooldown_until_ms, select_failover_candidate,
 };
 use spawn_postgres::{FaultNext, PostgresStore, RemoteAgentCompleted, RoutedTask};
@@ -23,11 +25,25 @@ use super::{
 use crate::integrate::AgentResults;
 
 pub(crate) const MAX_RECOVERY_RETRIES_ENV: &str = "SPAWN_REMOTE_RECOVERY_MAX_RETRIES";
+pub(crate) const POOL_MAX_CONCURRENCY_ENV: &str = "SPAWN_POOL_MAX_CONCURRENCY";
 
 pub(crate) fn max_auto_recovery_retries_from(lookup: &dyn Fn(&str) -> Option<String>) -> u32 {
     lookup(MAX_RECOVERY_RETRIES_ENV)
         .and_then(|raw| raw.trim().parse().ok())
         .unwrap_or(DEFAULT_MAX_AUTO_RETRIES)
+}
+
+pub(crate) fn pool_admission_cap_from(lookup: &dyn Fn(&str) -> Option<String>) -> u32 {
+    lookup(POOL_MAX_CONCURRENCY_ENV)
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|cap| *cap > 0)
+        .unwrap_or(DEFAULT_POOL_ADMISSION_CAP)
+        .min(MAX_POOL_ADMISSION_CAP)
+}
+
+fn pool_tracker(store: &PostgresStore, lookup: &dyn Fn(&str) -> Option<String>) -> PoolTracker {
+    let events = store.quota_pool_events().unwrap_or_default();
+    PoolTracker::fold_with_cap(&events, pool_admission_cap_from(lookup))
 }
 
 pub(crate) fn preset_quota_pool(preset: &GradedPreset, pool_override: Option<&str>) -> String {
@@ -307,7 +323,7 @@ fn handle_auth_failure(
         Ok(i) => i,
         Err(c) => return c,
     };
-    let mut tracker = ctx.store.quota_pool_tracker().unwrap_or_default();
+    let mut tracker = pool_tracker(ctx.store, ctx.dest.lookup);
     let pool_evt = QuotaPoolEvent::AuthFailed {
         pool_id: inp.pool_id.clone(),
         cause: auth_cause,
@@ -440,7 +456,7 @@ fn handle_quota_or_rate_limit(
         Ok(n) => n,
         Err(e) => return Collected::Later(e),
     };
-    let tracker = ctx.store.quota_pool_tracker().unwrap_or_default();
+    let tracker = pool_tracker(ctx.store, ctx.dest.lookup);
     let state = load_task_state(ctx.store, ctx.task);
     if matches!(state.phase, RecoveryPhase::StoppedByControl { .. }) {
         return Collected::Faulted { failure, next };
@@ -787,10 +803,16 @@ pub(crate) fn record_attempt_succeeded(
         .flatten()
         .and_then(|r| r.preset_id);
     let catalog = store.grading_catalog().ok().unwrap_or_default();
-    let pool_id = preset_id
+    let derived_pool = preset_id
         .as_deref()
         .and_then(|id| catalog.iter().find(|p| p.preset_id == id))
         .map(|p| preset_quota_pool(p, None));
+    let pool_id = derived_pool.or_else(|| {
+        state
+            .attempts
+            .last()
+            .and_then(|attempt| attempt.quota_pool.clone())
+    });
     if let Some(pool) = &pool_id {
         let _ = store.append_quota_pool_event(
             &format!("quota-pool:ok:{pool}:{}:{}", job.job_id, job.lease_epoch),
@@ -900,10 +922,117 @@ pub(crate) fn wake_due_recoveries(
         Ok(rows) => rows,
         Err(e) => return vec![format!("recovery-wake: read scheduled tasks: {e}")],
     };
+    let catalog = store.grading_catalog().unwrap_or_default();
+    let mut tracker = pool_tracker(store, lookup);
+    let mut active_by_pool = active_jobs_by_pool(store, &catalog);
     scheduled
         .iter()
-        .filter_map(|t| wake_one_recovery(store, root, lookup, t, now_ms))
+        .filter_map(|t| {
+            wake_one_recovery(
+                store,
+                root,
+                lookup,
+                t,
+                now_ms,
+                &mut tracker,
+                &mut active_by_pool,
+            )
+        })
         .collect()
+}
+
+fn recovery_pool_id(task: &spawn_postgres::ScheduledRecoveryTask) -> Option<String> {
+    task.state
+        .attempts
+        .last()
+        .and_then(|attempt| attempt.quota_pool.clone())
+}
+
+fn active_jobs_by_pool(store: &PostgresStore, catalog: &[GradedPreset]) -> BTreeMap<String, u32> {
+    let mut by_pool = BTreeMap::new();
+    let Ok(active) = store.active_agent_jobs_by_preset() else {
+        return by_pool;
+    };
+    for (preset_id, count) in active {
+        let Some(preset) = catalog.iter().find(|p| p.preset_id == preset_id) else {
+            continue;
+        };
+        let pool = preset_quota_pool(preset, None);
+        let slot = by_pool.entry(pool).or_insert(0);
+        *slot = slot.saturating_add(count);
+    }
+    by_pool
+}
+
+fn pool_wait_line(
+    task_id: i64,
+    wake_seq: u64,
+    pool: &str,
+    now_ms: i64,
+    tracker: &PoolTracker,
+    active_by_pool: &BTreeMap<String, u32>,
+) -> Option<String> {
+    let active = active_by_pool.get(pool).copied().unwrap_or(0);
+    let PoolAdmission::Wait { until_ms, reason } = tracker.admission(pool, now_ms, active) else {
+        return None;
+    };
+    let recheck = until_ms.map_or_else(
+        || "until a running job frees a slot".to_string(),
+        |until| format!("at {until} ms"),
+    );
+    Some(format!(
+        "recovery-wake: task {task_id} deferred: pool {pool} {} ({recheck}); wake #{wake_seq} left pending",
+        reason.as_str()
+    ))
+}
+
+fn record_pool_admission(
+    store: &PostgresStore,
+    pool: &str,
+    job_id: &str,
+    now_ms: i64,
+    tracker: &mut PoolTracker,
+    active_by_pool: &mut BTreeMap<String, u32>,
+) {
+    let admitted = QuotaPoolEvent::Admitted {
+        pool_id: pool.to_string(),
+        job_id: job_id.to_string(),
+        at_ms: now_ms,
+    };
+    let key = format!("quota-pool:admit:{pool}:{job_id}");
+    let _ = store.append_quota_pool_event(&key, &admitted);
+    tracker.apply(&admitted);
+    let active = active_by_pool.entry(pool.to_string()).or_insert(0);
+    *active = active.saturating_add(1);
+}
+
+fn uncertain_wake_blocked(
+    store: &PostgresStore,
+    task: &spawn_postgres::ScheduledRecoveryTask,
+    now_ms: i64,
+) -> bool {
+    if !store
+        .task_has_uncertain_return_lock(task.task_id)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    append_verification_required(
+        store,
+        task.task_id,
+        &task.state,
+        &format!(
+            "task-recovery:uncertain-wake:{}:{}",
+            task.task_id, task.state.last_wake_seq
+        ),
+        (
+            task.remote_job.as_deref().unwrap_or("unknown"),
+            now_ms,
+            task.preset_id.as_deref(),
+            "uncertain return publication blocks automatic wake; verify before replay",
+        ),
+    );
+    true
 }
 
 fn wake_one_recovery(
@@ -912,6 +1041,8 @@ fn wake_one_recovery(
     lookup: &dyn Fn(&str) -> Option<String>,
     task: &spawn_postgres::ScheduledRecoveryTask,
     now_ms: i64,
+    tracker: &mut PoolTracker,
+    active_by_pool: &mut BTreeMap<String, u32>,
 ) -> Option<String> {
     if matches!(
         task.task_state.as_str(),
@@ -932,30 +1063,25 @@ fn wake_one_recovery(
         );
         return None;
     }
-    if store
-        .task_has_uncertain_return_lock(task.task_id)
-        .unwrap_or(false)
-    {
-        append_verification_required(
-            store,
-            task.task_id,
-            &task.state,
-            &format!(
-                "task-recovery:uncertain-wake:{}:{}",
-                task.task_id, task.state.last_wake_seq
-            ),
-            (
-                task.remote_job.as_deref().unwrap_or("unknown"),
-                now_ms,
-                task.preset_id.as_deref(),
-                "uncertain return publication blocks automatic wake; verify before replay",
-            ),
-        );
+    if uncertain_wake_blocked(store, task, now_ms) {
         return None;
     }
     let wake_seq =
         task.state
             .due_wake_seq(&task.task_state, task.mission_active_unpaused, now_ms)?;
+    let pool_id = recovery_pool_id(task);
+    if let Some(pool) = pool_id.as_deref()
+        && let Some(line) = pool_wait_line(
+            task.task_id,
+            wake_seq,
+            pool,
+            now_ms,
+            tracker,
+            active_by_pool,
+        )
+    {
+        return Some(line);
+    }
     if task.task_state == "delivered"
         && let Err(error) = store.task_restart(task.task_id, Some("auto-recovery scheduled wake"))
     {
@@ -986,6 +1112,9 @@ fn wake_one_recovery(
             ));
         }
     };
+    if let Some(pool) = pool_id.as_deref() {
+        record_pool_admission(store, pool, &new_job, now_ms, tracker, active_by_pool);
+    }
     let wake_key = format!("task-recovery:wake:{}:{wake_seq}", task.task_id);
     if let Err(error) = store.append_task_recovery_event(
         &wake_key,
@@ -995,7 +1124,7 @@ fn wake_one_recovery(
             new_job_id: new_job.clone(),
             at_ms: now_ms,
             preset_id: task.preset_id.clone(),
-            quota_pool: None,
+            quota_pool: pool_id,
         },
     ) {
         return Some(format!(

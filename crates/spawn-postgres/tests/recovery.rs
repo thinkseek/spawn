@@ -1,14 +1,18 @@
 //! Consolidated recovery, durable task-recovery, follow-ups, legacy follow-up read contract,
 //! and objective-retirement matrix (objectives 028/210/223, #417, #735).
 
+use std::collections::BTreeMap;
+
 use postgres::error::SqlState;
 use serde_json::{Value, json};
 use spawn_core::follow_up::{KeyError, Refusal, Request};
 use spawn_core::id::{CommandId, SessionId};
 use spawn_core::task_recovery::{
-    AttemptOutcome, RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
+    AttemptOutcome, PoolAdmission, PoolTracker, PoolWaitReason, QuotaPoolEvent,
+    RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
 };
 use spawn_core::time::Timestamp;
+use spawn_postgres::{RemoteJobKind, RemoteJobSpec};
 mod common;
 use common::{admin, as_login, login_store, store};
 
@@ -103,6 +107,117 @@ fn task_recovery_durability_idempotent_wake_and_reader_visibility() {
     let due = owner.scheduled_recovery_tasks().unwrap();
     assert_eq!((due.len(), due[0].task_id), (1, t));
     assert!(!reader.task_recovery_views().unwrap().is_empty());
+}
+
+fn pool_agent_job(job_id: &str, mission: i64, task: i64) -> RemoteJobSpec {
+    let base = "d".repeat(40);
+    RemoteJobSpec {
+        job_id: job_id.into(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(mission),
+        task_id: Some(task),
+        spec: json!({"timeout_s": 14_400, "inputs": {"engine": "claude", "terminal": job_id,
+            "workspace": {"repo": "spawn", "base": base}, "prompt_mode": "oneshot"}}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([
+            ("agent_claude".to_string(), 1),
+            ("tmpfs_mb".to_string(), 32_768),
+        ]),
+        base_commit: Some(base),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    }
+}
+
+#[test]
+fn pool_admission_reads_active_dispatch_jobs_and_durable_aimd_state() {
+    let (owner, schema) = store("pool_aimd_dispatch");
+    let mut db = admin(&schema);
+    let mission = owner.mission_add("POOL-AIMD", &json!([]), "human").unwrap();
+    let t1 = owner
+        .task_assign(mission, "ephemeral", "w1", "one", "default")
+        .unwrap();
+    let t2 = owner
+        .task_assign(mission, "ephemeral", "w2", "two", "default")
+        .unwrap();
+    for task in [t1, t2] {
+        db.execute(
+            "update mission_tasks set preset_id = 'p-aimd' where id = $1",
+            &[&task],
+        )
+        .unwrap();
+    }
+    owner
+        .remote_job_enqueue(&pool_agent_job("agent-aimd-01", mission, t1))
+        .unwrap();
+    owner
+        .remote_job_enqueue(&pool_agent_job("agent-aimd-02", mission, t2))
+        .unwrap();
+    let active = owner.active_agent_jobs_by_preset().unwrap();
+    assert_eq!(active.get("p-aimd"), Some(&2));
+
+    let now = 1_800_000_100_000_i64;
+    let until = now + 30_000;
+    let cooled = QuotaPoolEvent::Cooled {
+        pool_id: "pool-a".into(),
+        cooling_until_ms: until,
+        reason: "rate_limited".into(),
+    };
+    assert!(
+        owner
+            .append_quota_pool_event("aimd-cool-1", &cooled)
+            .unwrap()
+    );
+    let events = owner.quota_pool_events().unwrap();
+    let tracker = PoolTracker::fold_with_cap(&events, 4);
+    assert_eq!(tracker.get("pool-a").expect("pool").admitted, 2);
+    assert!(matches!(
+        tracker.admission("pool-a", until, 2),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Concurrency {},
+            ..
+        }
+    ));
+
+    db.execute(
+        "update spawn_remote_jobs set state = 'cancelled', finished_at_ms = $1 \
+         where job_id in ('agent-aimd-01', 'agent-aimd-02')",
+        &[&now],
+    )
+    .unwrap();
+    assert!(owner.active_agent_jobs_by_preset().unwrap().is_empty());
+    assert!(matches!(
+        tracker.admission("pool-a", until, 0),
+        PoolAdmission::Admit {
+            admitted: 2,
+            cap: 4
+        }
+    ));
+
+    let admitted = QuotaPoolEvent::Admitted {
+        pool_id: "pool-a".into(),
+        job_id: "agent-aimd-03".into(),
+        at_ms: until,
+    };
+    assert!(
+        owner
+            .append_quota_pool_event("aimd-admit-1", &admitted)
+            .unwrap()
+    );
+    let events = owner.quota_pool_events().unwrap();
+    let tracker = PoolTracker::fold_with_cap(&events, 4);
+    assert!(matches!(
+        tracker.admission("pool-a", until + 1, 0),
+        PoolAdmission::Wait {
+            reason: PoolWaitReason::Spacing {},
+            until_ms: Some(next)
+        } if next == until + 10_000
+    ));
 }
 
 #[test]
