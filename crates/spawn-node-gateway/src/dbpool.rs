@@ -6,7 +6,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use spawn_postgres::PostgresStore;
@@ -27,10 +29,21 @@ pub const RETRY_BACKOFF_CAP: Duration = Duration::from_millis(250);
 /// Prefix of the pool-busy acquire error. Only errors carrying this prefix are
 /// retried; connector/setup and query errors are never retried here.
 pub const BUSY_TIMEOUT_PREFIX: &str = "busy: database pool acquire timed out";
+/// Upper bound on how long an acquire waits for in-flight cold-pool connectors
+/// to settle. The production connector bounds its own attempt with a 5 s
+/// `connect_timeout`; this pool-level cap additionally covers a connector that
+/// ignores that bound, so a restart stampede waits instead of returning `busy`
+/// while slots are merely connecting, yet can never hang a worker forever.
+pub const DEFAULT_CONNECT_WAIT: Duration = Duration::from_secs(15);
 
 struct PoolInner<S> {
     idle: VecDeque<S>,
+    /// Total occupied slots: idle connections, connectors currently in flight,
+    /// and stores checked out by callers.
     live: usize,
+    /// Slots whose connector call is currently running. In-flight connectors
+    /// are not saturated checkouts: waiters block on these instead of busy.
+    connecting: usize,
 }
 
 /// Snapshot of pool occupancy and busy-timeout counters for status surfaces.
@@ -58,7 +71,7 @@ pub(crate) struct PgPool<S = PostgresStore> {
     busy_retries: AtomicU64,
 }
 
-impl<S: Send> PgPool<S> {
+impl<S: Send + 'static> PgPool<S> {
     /// Creates a pool with an explicit per-attempt acquire timeout.
     ///
     /// Production wires [`DEFAULT_DB_ACQUIRE_MS`] (or the
@@ -75,6 +88,7 @@ impl<S: Send> PgPool<S> {
             inner: Mutex::new(PoolInner {
                 idle: VecDeque::new(),
                 live: 0,
+                connecting: 0,
             }),
             available: Condvar::new(),
             acquire_timeouts: AtomicU64::new(0),
@@ -100,10 +114,21 @@ impl<S: Send> PgPool<S> {
     }
 
     /// Acquires a connection, waiting at most `timeout`.
+    ///
+    /// `timeout` bounds the wait for a connection under genuine saturation
+    /// (every slot checked out by a caller); that expiry returns the retryable
+    /// busy error. While the pool is cold and capacity slots are still being
+    /// established by connectors, waiters instead wait for those connectors to
+    /// settle, bounded by [`DEFAULT_CONNECT_WAIT`], and never classify the
+    /// in-flight connectors as saturated checkouts.
     pub(crate) fn acquire_wait(&self, timeout: Duration) -> Result<PooledStore<'_, S>, String> {
         let started = Instant::now();
-        let deadline = started + timeout;
+        let connect_deadline = started + DEFAULT_CONNECT_WAIT;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // The saturation budget starts only once no connector is in flight, so
+        // time spent waiting for a slow cold connect does not eat into the wait
+        // for the connections those connectors produce.
+        let mut saturation_deadline: Option<Instant> = None;
         loop {
             if let Some(store) = inner.idle.pop_front() {
                 return Ok(PooledStore {
@@ -114,9 +139,16 @@ impl<S: Send> PgPool<S> {
             }
             if inner.live < self.capacity {
                 inner.live += 1;
+                inner.connecting += 1;
                 drop(inner);
                 match (self.connector)() {
                     Ok(store) => {
+                        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        inner.connecting = inner.connecting.saturating_sub(1);
+                        // Wake waiters so they re-evaluate the checkout state
+                        // (the new store itself stays owned by this caller until
+                        // it is dropped back to `idle`).
+                        self.available.notify_all();
                         return Ok(PooledStore {
                             pool: self,
                             store: Some(store),
@@ -126,6 +158,7 @@ impl<S: Send> PgPool<S> {
                     Err(error) => {
                         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                         inner.live = inner.live.saturating_sub(1);
+                        inner.connecting = inner.connecting.saturating_sub(1);
                         self.available.notify_all();
                         // Connector failures are not pool-busy: never retried by
                         // `acquire_with_busy_retry`.
@@ -133,6 +166,22 @@ impl<S: Send> PgPool<S> {
                     }
                 }
             }
+            // The pool is full and `idle` is empty. `connecting` is the number of
+            // slots whose connector is still in flight; the rest are checked out.
+            let connecting = inner.connecting;
+            if connecting > 0 {
+                let remaining = connect_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(self.connect_settle_timeout_error(&inner, started.elapsed()));
+                }
+                let (guard, _wait_res) = self
+                    .available
+                    .wait_timeout(inner, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                inner = guard;
+                continue;
+            }
+            let deadline = *saturation_deadline.get_or_insert_with(|| Instant::now() + timeout);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(self.busy_timeout_error(&inner, started.elapsed()));
@@ -142,7 +191,11 @@ impl<S: Send> PgPool<S> {
                 .wait_timeout(inner, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
             inner = guard;
-            if wait_res.timed_out() && inner.idle.is_empty() && inner.live >= self.capacity {
+            if wait_res.timed_out()
+                && inner.idle.is_empty()
+                && inner.connecting == 0
+                && inner.live >= self.capacity
+            {
                 return Err(self.busy_timeout_error(&inner, started.elapsed()));
             }
         }
@@ -175,6 +228,74 @@ impl<S: Send> PgPool<S> {
         }
     }
 
+    /// Pre-connects idle connections before the gateway accepts traffic.
+    ///
+    /// Up to the configured capacity (minus connections already occupied)
+    /// connector attempts run concurrently, so a cold start waits for roughly
+    /// one connector timeout rather than the sum of all of them. The total
+    /// wait is bounded by `timeout`: attempts still in flight when it elapses
+    /// are detached (their stores are dropped when the connector finally
+    /// returns, since the result channel is closed) and the connections that
+    /// did open are parked idle.
+    ///
+    /// Returns the number of connections newly parked idle. If **no**
+    /// connection opens within `timeout` (the database is unreachable or too
+    /// slow), returns an error so the entrypoint can fail closed and let
+    /// systemd restart the process instead of serving a cold, stampeding pool.
+    pub(crate) fn warm_up(&self, timeout: Duration) -> Result<usize, String> {
+        let target = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.capacity.saturating_sub(inner.live)
+        };
+        if target == 0 {
+            return Ok(0);
+        }
+        let (tx, rx) = mpsc::channel::<Result<S, String>>();
+        for _ in 0..target {
+            let connector = Arc::clone(&self.connector);
+            let tx = tx.clone();
+            // Detached on purpose: `recv_timeout` bounds the wait, and a
+            // connector that outlives the deadline must not block startup.
+            thread::spawn(move || {
+                let _ = tx.send(connector());
+            });
+        }
+        drop(tx);
+        let started = Instant::now();
+        let mut received = 0usize;
+        let mut established = 0usize;
+        let mut first_error: Option<String> = None;
+        while received < target {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(store)) => {
+                    let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    inner.live += 1;
+                    inner.idle.push_back(store);
+                    established += 1;
+                    self.available.notify_all();
+                }
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+            received += 1;
+        }
+        if established == 0 {
+            let detail = first_error.unwrap_or_else(|| {
+                format!("no connection established within {}ms", timeout.as_millis())
+            });
+            return Err(format!("database pool warm-up failed: {detail}"));
+        }
+        Ok(established)
+    }
+
     /// Builds the canonical busy error, records the timeout counter, and emits
     /// a pool-specific log line that distinguishes saturation from query
     /// failure. The returned string keeps the historical exact prefix so callers
@@ -182,13 +303,32 @@ impl<S: Send> PgPool<S> {
     fn busy_timeout_error(&self, inner: &PoolInner<S>, waited: Duration) -> String {
         self.acquire_timeouts.fetch_add(1, Ordering::Relaxed);
         eprintln!(
-            "spawn-node-gateway: db pool acquire timeout after {}ms (pool live={}/{} idle={})",
+            "spawn-node-gateway: db pool acquire timeout after {}ms (pool live={}/{} idle={} connecting={})",
             waited.as_millis(),
             inner.live,
             self.capacity,
-            inner.idle.len()
+            inner.idle.len(),
+            inner.connecting
         );
         BUSY_TIMEOUT_PREFIX.to_string()
+    }
+
+    /// Error for the bounded cold-connect wait cap. It deliberately does not
+    /// carry the busy prefix: a connector that never settles is a setup failure,
+    /// not pool saturation, and is therefore not retried as `busy`.
+    fn connect_settle_timeout_error(&self, inner: &PoolInner<S>, waited: Duration) -> String {
+        eprintln!(
+            "spawn-node-gateway: db pool connector did not settle after {}ms (pool live={}/{} idle={} connecting={})",
+            waited.as_millis(),
+            inner.live,
+            self.capacity,
+            inner.idle.len(),
+            inner.connecting
+        );
+        format!(
+            "connect: database pool connector did not settle within {}ms",
+            waited.as_millis()
+        )
     }
 }
 
@@ -296,6 +436,19 @@ mod tests {
         PgPool::with_acquire_timeout(fake_connector(calls), capacity, timeout)
     }
 
+    /// Connector that blocks for `delay` before succeeding, modelling a slow
+    /// PostgreSQL handshake while the database is finishing a dump/migration.
+    fn slow_connector(
+        calls: Arc<AtomicUsize>,
+        delay: Duration,
+    ) -> Arc<dyn Fn() -> Result<FakeStore, String> + Send + Sync> {
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(delay);
+            Ok(FakeStore { id: 7 })
+        })
+    }
+
     #[test]
     fn saturated_pool_returns_busy_after_timeout() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -401,5 +554,141 @@ mod tests {
         // A discarded connection is replaced by a fresh connector call.
         let _again = pool.acquire().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cold_pool_waiters_wait_for_connecting_slots_instead_of_busy() {
+        // Regression for the restart stampede: the first `capacity` callers are
+        // blocked inside a slow connector; overflow callers must wait for those
+        // slots rather than count in-flight connectors as saturated checkouts.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(PgPool::with_acquire_timeout(
+            slow_connector(Arc::clone(&calls), Duration::from_millis(200)),
+            2,
+            // Deliberately shorter than the connector latency: the old state
+            // machine would time out here and emit `busy`.
+            Duration::from_millis(40),
+        ));
+        let callers = 8;
+        let barrier = Arc::new(Barrier::new(callers));
+        let mut handles = Vec::with_capacity(callers);
+        for _ in 0..callers {
+            let pool = Arc::clone(&pool);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let store = pool.acquire_with_busy_retry(2, Duration::from_millis(1))?;
+                drop(store);
+                Ok::<(), String>(())
+            }));
+        }
+
+        let mut busy = 0usize;
+        for handle in handles {
+            match handle.join().expect("caller thread") {
+                Ok(()) => {}
+                Err(error) => {
+                    if is_busy_timeout(&error) {
+                        busy += 1;
+                    } else {
+                        panic!("unexpected non-busy acquire error: {error:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(busy, 0, "cold connectors must not produce busy refusals");
+        let stats = pool.stats();
+        assert_eq!(
+            stats.acquire_timeouts, 0,
+            "no saturation timeout while connecting"
+        );
+        assert_eq!(stats.busy_retries, 0);
+        // Only the capacity slots are ever connected; waiters reuse the idle
+        // stores the first callers drop.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn warm_up_connects_at_most_capacity_and_parks_idle() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = PgPool::with_acquire_timeout(
+            fake_connector(Arc::clone(&calls)),
+            3,
+            Duration::from_millis(50),
+        );
+
+        let started = Instant::now();
+        let warmed = pool.warm_up(Duration::from_secs(2)).unwrap();
+        assert_eq!(warmed, 3);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "one attempt per capacity slot"
+        );
+        let stats = pool.stats();
+        assert_eq!(stats.capacity, 3);
+        assert_eq!(stats.idle, 3);
+        assert_eq!(stats.live, 3);
+
+        // A second warm-up must not open connections beyond capacity.
+        let again = pool.warm_up(Duration::from_secs(1)).unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn warm_up_is_bounded_when_connector_hangs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = PgPool::with_acquire_timeout(
+            slow_connector(Arc::clone(&calls), Duration::from_secs(5)),
+            2,
+            Duration::from_millis(50),
+        );
+
+        let started = Instant::now();
+        let error = pool.warm_up(Duration::from_millis(80)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "warm-up must return within its timeout, waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "at most capacity attempts");
+        assert!(
+            error.contains("warm-up"),
+            "expected a warm-up failure, got {error:?}"
+        );
+        // A failed warm-up parks no connections and leaves the pool usable.
+        assert_eq!(pool.stats().idle, 0);
+        assert_eq!(pool.stats().live, 0);
+    }
+
+    #[test]
+    fn checked_out_saturation_still_returns_busy_after_budget() {
+        // Contrast with the cold-connect case: once every slot is checked out,
+        // the bounded retry budget still exhausts to the canonical busy error.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(test_pool(2, Duration::from_millis(20), Arc::clone(&calls)));
+        let first = pool.acquire().unwrap();
+        let second = pool.acquire().unwrap();
+
+        let error = pool
+            .acquire_with_busy_retry(2, Duration::from_millis(1))
+            .unwrap_err();
+        assert!(is_busy_timeout(&error));
+        let stats = pool.stats();
+        assert_eq!(
+            stats.acquire_timeouts, 3,
+            "initial attempt plus two retries"
+        );
+        assert_eq!(stats.busy_retries, 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "no extra connector under saturation"
+        );
+
+        drop(first);
+        drop(second);
     }
 }

@@ -26,6 +26,10 @@ use spawn_postgres::{ConnectOptions, PostgresStore};
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
+/// Bounded startup pool warm-up: the concurrent connector attempts share this
+/// budget (the connector's own connect timeout is 5 s), so a busy/restarting
+/// database delays readiness by at most this long before fail-closed exit.
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn main() -> ExitCode {
     spawn_core::server_error::register_compiled_build_sha(option_env!("SPAWN_BUILD_SHA"));
@@ -142,6 +146,18 @@ fn run() -> Result<(), ConfigError> {
         .transpose()?;
     let gateway = build_gateway(&config, s3_offload.clone())?;
     let listener = take_or_bind(&mut sockets, config.listen)?;
+    // Warm the pool before the accept loop starts: right after a self-upgrade
+    // the node daemons reconnect and heartbeat at once, and a cold pool would
+    // make the overflow requests wait out `db_acquire_ms` and answer 503 busy.
+    // A total failure exits 1 so systemd (`Restart=always`) retries after the
+    // database recovers; the inherited socket keeps queuing node connections.
+    let warmed = gateway
+        .warm_up(WARM_UP_TIMEOUT)
+        .map_err(|error| cfg_err(1, format!("database pool warm-up: {error}")))?;
+    let capacity = gateway.db_pool_stats().capacity;
+    eprintln!(
+        "spawn-node-gateway: db pool warm-up: {warmed}/{capacity} connection(s) ready before serving"
+    );
     let server =
         spawn(listener, &gateway, config.workers).map_err(|e| cfg_err(1, e.to_string()))?;
     let (admin_server, _scratch_lock) = match (&config.admin, admin_token) {

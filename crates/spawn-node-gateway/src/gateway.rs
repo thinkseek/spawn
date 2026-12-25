@@ -386,6 +386,18 @@ impl Gateway {
         self.db_pool.stats()
     }
 
+    /// Pre-connects idle database connections up to the pool capacity before
+    /// the HTTP listener accepts traffic.
+    ///
+    /// `timeout` bounds the startup wait; the number of connections established
+    /// is returned. If no connection can be established within `timeout`, the
+    /// error is returned so the entrypoint fails closed and lets the supervisor
+    /// restart the process rather than serving a cold pool. Must be called
+    /// before [`spawn`] starts accepting requests.
+    pub fn warm_up(&self, timeout: std::time::Duration) -> Result<usize, String> {
+        self.db_pool.warm_up(timeout)
+    }
+
     /// Shared in-flight result tracker for the admin bridge.
     pub fn in_flight(&self) -> Arc<InFlight> {
         Arc::clone(&self.in_flight)
@@ -1770,5 +1782,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_s3_offload_grant_rewrites();
+    }
+
+    #[test]
+    fn warm_up_fails_closed_when_the_connector_cannot_connect() {
+        let (dir, gw) = test_gateway("warm-up-fail", None);
+        let error = gw
+            .warm_up(std::time::Duration::from_secs(2))
+            .expect_err("an unreachable database must fail startup warm-up");
+        assert!(
+            error.contains("unused mock"),
+            "connector failure must surface from warm-up, got {error:?}"
+        );
+        assert_eq!(gw.db_pool_stats().idle, 0);
+        assert_eq!(gw.db_pool_stats().live, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
