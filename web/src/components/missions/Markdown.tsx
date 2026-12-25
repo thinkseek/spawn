@@ -179,7 +179,7 @@ function inline(text: string): ReactNode[] {
       out.push(
         <code
           key={key++}
-          className="rounded bg-muted px-1 py-px font-mono text-[0.92em] text-foreground"
+          className="rounded bg-muted px-1 py-px font-mono text-[0.875em] text-foreground"
         >
           {token.slice(1, -1)}
         </code>,
@@ -215,9 +215,9 @@ function inline(text: string): ReactNode[] {
 }
 
 const HEADING_CLASS: Record<number, string> = {
-  1: "text-body font-semibold",
-  2: "text-label font-semibold",
-  3: "text-label font-medium",
+  1: "mt-5 mb-1.5 first:mt-0 text-title-sm font-semibold",
+  2: "mt-4 mb-1 first:mt-0 text-body font-semibold",
+  3: "mt-3 mb-1 first:mt-0 text-label font-semibold",
 };
 
 export function Markdown({
@@ -246,7 +246,12 @@ export function Markdown({
   if (!source) return null;
   const blocks = parse(source);
   return (
-    <div className={cx("min-w-0 space-y-2 break-words text-caption text-foreground", className)}>
+    <div
+      className={cx(
+        "min-w-0 space-y-2.5 break-words text-label leading-[1.6] cjk:leading-[1.72] text-foreground",
+        className,
+      )}
+    >
       {blocks.map((block, index) => {
         switch (block.kind) {
           case "heading":
@@ -255,7 +260,10 @@ export function Markdown({
                 key={index}
                 role="heading"
                 aria-level={block.level}
-                className={cx("pt-1 text-foreground", HEADING_CLASS[block.level] ?? "text-caption font-medium")}
+                className={cx(
+                  "max-w-[65ch] text-balance text-foreground",
+                  HEADING_CLASS[block.level] ?? "mt-2.5 mb-1 first:mt-0 text-caption font-semibold",
+                )}
               >
                 {inline(block.text)}
               </div>
@@ -327,7 +335,7 @@ export function Markdown({
               <ListTag
                 key={index}
                 className={cx(
-                  "space-y-0.5 pl-5",
+                  "max-w-[65ch] space-y-1 pl-5",
                   block.ordered ? "list-decimal" : "list-disc",
                   "marker:text-faint-foreground",
                 )}
@@ -342,7 +350,7 @@ export function Markdown({
             return (
               <blockquote
                 key={index}
-                className="border-l-2 border-border-strong pl-3 text-muted-foreground"
+                className="max-w-[65ch] border-l-2 border-border-strong pl-3 text-muted-foreground"
               >
                 {inline(block.text)}
               </blockquote>
@@ -351,7 +359,7 @@ export function Markdown({
             return <hr key={index} className="border-surface-border" />;
           case "paragraph":
             return (
-              <p key={index} className="whitespace-pre-wrap">
+              <p key={index} className="max-w-[65ch] whitespace-pre-wrap">
                 {inline(block.text)}
               </p>
             );

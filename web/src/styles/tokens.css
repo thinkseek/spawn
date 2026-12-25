@@ -95,36 +95,46 @@
     /* counters, badges, timestamps, overline labels */
     --text-micro: 11px;
     --text-micro--line-height: 15px;
+    --text-micro--letter-spacing: 0.005em;
     /* chips, shortcut hints, tooltips, helper text under a field, issue
        identifiers — was text-xs. Not for text people read in place:
        that is label. */
     --text-caption: 12px;
     --text-caption--line-height: 16px;
+    --text-caption--letter-spacing: 0em;
     /* text read in place beside body copy: activity entries, comment
        timestamps, property panel rows, table headers, metadata rows */
     --text-label: 13px;
     --text-label--line-height: 18px;
+    --text-label--letter-spacing: -0.004em;
     /* UI body, the workhorse — was text-sm */
     --text-body: 14px;
     --text-body--line-height: 20px;
+    --text-body--letter-spacing: -0.006em;
     /* roomier body: dialog copy, onboarding prose */
     --text-body-lg: 15px;
     --text-body-lg--line-height: 22px;
+    --text-body-lg--letter-spacing: -0.008em;
     /* small headings — was text-base */
     --text-title-sm: 16px;
     --text-title-sm--line-height: 24px;
+    --text-title-sm--letter-spacing: -0.011em;
     /* section headings — was text-lg */
     --text-title: 18px;
     --text-title--line-height: 28px;
+    --text-title--letter-spacing: -0.015em;
     /* card and dialog titles — was text-xl */
     --text-title-lg: 20px;
     --text-title-lg--line-height: 28px;
+    --text-title-lg--letter-spacing: -0.018em;
     /* page titles — was text-2xl */
     --text-display-sm: 24px;
     --text-display-sm--line-height: 32px;
+    --text-display-sm--letter-spacing: -0.022em;
     /* hero numbers and empty-state headlines — was text-3xl (30px) */
     --text-display: 36px;
     --text-display--line-height: 40px;
+    --text-display--letter-spacing: -0.028em;
 }
 
 :root {
