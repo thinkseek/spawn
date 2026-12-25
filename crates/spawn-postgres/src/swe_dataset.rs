@@ -13,10 +13,20 @@ where ($1::bigint is null or t.updated_at_ms >= $1) and ($2::bigint is null or t
 order by t.id limit $4";
 const STEP_SQL: &str = r"select jsonb_build_object('session_id', session_id, 'steps', jsonb_agg(jsonb_build_object('event_id', id, 'seq', session_seq, 'at_ms', recorded_at_ms, 'name', event_name, 'detail', kind->'detail') order by id))
 from spawn_events where session_id = any($1::text[]) and event_name = any($2::text[]) group by session_id";
-const STATE_SQL: &str = r"select jsonb_build_object('current_user', current_user, 'total', coalesce(sum(n),0), 'by_state', coalesce(jsonb_object_agg(state,n),'{}'::jsonb), 'remote_jobs_total', (select count(*) from spawn_remote_jobs))
+const STATE_SQL: &str = r"select jsonb_build_object('current_user', current_user, 'transaction_read_only', current_setting('transaction_read_only') = 'on', 'total', coalesce(sum(n),0), 'by_state', coalesce(jsonb_object_agg(state,n),'{}'::jsonb), 'remote_jobs_total', (select count(*) from spawn_remote_jobs))
 from (select state, count(*) n from mission_tasks where ($1::bigint is null or updated_at_ms >= $1) and ($2::bigint is null or updated_at_ms <= $2) group by state) x";
 impl PostgresStore {
-    /// Task rows with cost, jobs and control records (read-only).
+    fn ro_json_rows(
+        &self,
+        sql: &str,
+        params: &crate::Params<'_>,
+    ) -> Result<Vec<Value>, StoreError> {
+        self.in_ro_tx(|tx| {
+            let rows = tx.query(sql, params).map_err(|e| crate::backend(&e))?;
+            Ok(rows.iter().map(|r| r.get::<_, Value>(0)).collect())
+        })
+    }
+    /// Task rows with cost, jobs and control records (enforced read-only tx).
     pub fn swe_dataset_tasks(
         &self,
         since: Option<i64>,
@@ -24,13 +34,9 @@ impl PostgresStore {
         open: bool,
         limit: Option<i64>,
     ) -> Result<Vec<Value>, StoreError> {
-        Ok(self
-            .query(TASK_SQL, &[&since, &until, &open, &limit])?
-            .iter()
-            .map(|r| r.get::<_, Value>(0))
-            .collect())
+        self.ro_json_rows(TASK_SQL, &[&since, &until, &open, &limit])
     }
-    /// Ordered projected step events grouped by session (read-only).
+    /// Ordered projected step events grouped by session (enforced read-only tx).
     pub fn swe_dataset_steps(
         &self,
         sessions: &[String],
@@ -39,20 +45,16 @@ impl PostgresStore {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .query(STEP_SQL, &[&sessions, &names])?
-            .iter()
-            .map(|r| r.get::<_, Value>(0))
-            .collect())
+        self.ro_json_rows(STEP_SQL, &[&sessions, &names])
     }
-    /// Windowed task-state totals for honest exclusion counts (read-only).
+    /// Windowed task-state totals for honest exclusion counts (enforced read-only tx).
     pub fn swe_dataset_state_counts(
         &self,
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Value, StoreError> {
-        self.query_one(STATE_SQL, &[&since, &until])
-            .map(|r| r.get::<_, Value>(0))
+        let rows = self.ro_json_rows(STATE_SQL, &[&since, &until])?;
+        Ok(rows.into_iter().next().unwrap_or(Value::Null))
     }
 }
 fn num(v: &Value, key: &str) -> i64 {
@@ -83,24 +85,19 @@ pub fn cost_totals(records: &[Value]) -> (Value, Value) {
         .map(|r| &r["cost"])
         .filter(|c| num(c, "message_count") > 0)
         .collect();
-    let priced = costs.iter().map(|c| num(c, "priced_messages")).sum::<i64>();
-    let unpriced = costs
-        .iter()
-        .map(|c| num(c, "message_count") - num(c, "priced_messages"))
-        .sum::<i64>();
-    let utokens = costs.iter().map(|c| num(c, "unpriced_tokens")).sum::<i64>();
-    let sum = costs
-        .iter()
-        .filter_map(|c| c["usd_total"].as_f64())
-        .sum::<f64>();
+    let sum_of = |f: fn(&Value) -> i64| costs.iter().map(|c| f(c)).sum::<i64>();
+    let priced = sum_of(|c| num(c, "priced_messages"));
+    let unpriced = sum_of(|c| num(c, "message_count") - num(c, "priced_messages"));
+    let utokens = sum_of(|c| num(c, "unpriced_tokens"));
+    let sum: f64 = costs.iter().filter_map(|c| c["usd_total"].as_f64()).sum();
     let all = costs.iter().all(|c| c["usd_total"].as_f64().is_some());
-    let models = costs
+    let models: BTreeSet<String> = costs
         .iter()
         .filter_map(|c| c["models"].as_array())
-        .flat_map(|a| a.iter())
+        .flatten()
         .filter_map(Value::as_str)
         .map(str::to_string)
-        .collect::<BTreeSet<_>>();
+        .collect();
     let usd = if all && priced > 0 {
         json!(sum)
     } else {
