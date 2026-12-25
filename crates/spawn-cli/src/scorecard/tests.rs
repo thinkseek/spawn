@@ -1133,3 +1133,68 @@ fn query_and_command_flag_validation_precedence() {
         assert!(!err.contains("SPAWN_WORKSPACE_ROOT is not set"), "{err}");
     }
 }
+
+#[test]
+fn trustworthiness_four_pillars_cancellation_and_rolling_verification() {
+    let mut s = Story::default();
+    s.mission(1, true);
+    // 2 clean landings, 1 landed with host_fault friction, 1 cancelled (completion = 3/4 = 75%)
+    for id in 1..=4 {
+        s.assign(at(1), id, 1, None, "auto");
+    }
+    s.task(1, "task.landed", at(2))
+        .task(2, "task.landed", at(3))
+        .gated(at(3), 3, "host_fault", Some(10_000))
+        .task(3, "task.landed", at(4))
+        .cancelled(at(5), 4, Some("human"))
+        .cmd("human", "k1", "session_1", at(1) + 1000, (Some(true), None), &[])
+        // 4 verifications in prior 6d (rolling 7d fallback for 24h window: 3/4 = 75%)
+        .rec(at(-48), json!({"type": "backup.verified", "ok": true}))
+        .rec(at(-36), json!({"type": "backup.drilled.missions", "ok": true}))
+        .rec(at(-24), json!({"type": "backup.drilled.sync", "ok": false}))
+        .rec(at(-12), json!({"type": "backup.drilled.transcripts", "ok": true}));
+
+    let h = History::from_record(
+        &Facts {
+            control: s.control,
+            commands: s.commands,
+            ..Facts::default()
+        },
+        &[],
+    );
+    let c = counts(&h, Scope::Fleet, win(0, 24));
+    let t = super::measure::trust(&c, None);
+    assert_eq!(t["enough"], json!(true));
+    assert_eq!(t["n"], json!(4));
+    assert_eq!(t["pillars"]["completion"]["value"], json!(0.75));
+    assert_eq!(t["pillars"]["clean_first_pass"]["value"], json!(0.667));
+    assert_eq!(t["pillars"]["hands_off"]["value"], json!(0.75));
+    assert_eq!(t["pillars"]["verification"]["value"], json!(0.75));
+    assert_eq!(t["pillars"]["verification"]["rolling_7d"], json!(true));
+    // 0.75*0.35 + 0.667*0.25 + 0.75*0.20 + 0.75*0.20 = 0.72925 -> 0.729
+    assert_eq!(t["value"], json!(0.729));
+
+    // Mission scope omits fleet backup verification and renormalizes weights (35:25:20)
+    let cm = counts(&h, Scope::Mission(1), win(0, 24));
+    let tm = super::measure::trust(&cm, None);
+    assert_eq!(tm["pillars"]["verification"]["total"], json!(0));
+    assert_eq!(tm["value"], json!(0.724));
+
+    // All cancelled (0 landed, 3 cancelled) must report 0% trust, never hide as null
+    let mut s0 = Story::default();
+    s0.mission(2, true);
+    for id in 10..=12 {
+        s0.assign(at(1), id, 2, None, "auto")
+            .cancelled(at(2), id, Some("human"));
+    }
+    let h0 = History::from_record(
+        &Facts {
+            control: s0.control,
+            ..Facts::default()
+        },
+        &[],
+    );
+    let t0 = super::measure::trust(&counts(&h0, Scope::Fleet, win(0, 24)), None);
+    assert_eq!(t0["enough"], json!(true));
+    assert_eq!(t0["value"], json!(0.0));
+}

@@ -38,16 +38,42 @@ pub(crate) struct Mark {
     pub(crate) kind: Kind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LandingQuality {
+    CleanFirstPass {},
+    FirstPassWithFriction {},
+    Reworked {},
+}
+
+impl LandingQuality {
+    pub(crate) fn is_first_pass(self) -> bool {
+        matches!(
+            self,
+            Self::CleanFirstPass {} | Self::FirstPassWithFriction {}
+        )
+    }
+
+    pub(crate) fn is_clean_first_pass(self) -> bool {
+        matches!(self, Self::CleanFirstPass {})
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Landing {
     pub(crate) at: i64,
     pub(crate) mission: i64,
     pub(crate) task: i64,
     pub(crate) lead_ms: i64,
-    pub(crate) first_pass: bool,
+    pub(crate) quality: LandingQuality,
     pub(crate) report_to_live_ms: Option<i64>,
     pub(crate) reported_at: Option<i64>,
     pub(crate) live_when_landed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verification {
+    pub(crate) at: i64,
+    pub(crate) ok: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +146,7 @@ pub(crate) struct History {
     pub(crate) gate_runs: Vec<GateRun>,
     pub(crate) tokens: Vec<Tokens>,
     pub(crate) deploys: Vec<i64>,
+    pub(crate) verifications: Vec<Verification>,
     pub(crate) live_from: Option<i64>,
     pub(crate) queue: bool,
     /// Cumulative A/B gain records from accepted gate events as
@@ -326,6 +353,17 @@ impl Fold {
                     self.history.deploys.push(record.at);
                 }
             }
+            "backup.verified"
+            | "backup.drilled.transcripts"
+            | "backup.drilled.missions"
+            | "backup.drilled.controllers"
+            | "backup.drilled.sync" => {
+                if let Some(ok) = boolean(&record.ok) {
+                    self.history
+                        .verifications
+                        .push(Verification { at: record.at, ok });
+                }
+            }
             "task.delivered" => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
                     t.delivered_at.get_or_insert(record.at);
@@ -510,12 +548,17 @@ impl Fold {
         if t.closed_at.is_some() {
             return;
         }
+        let quality = match (!t.sent_back, t.frictions.is_empty()) {
+            (true, true) => LandingQuality::CleanFirstPass {},
+            (true, false) => LandingQuality::FirstPassWithFriction {},
+            (false, _) => LandingQuality::Reworked {},
+        };
         let landing = Landing {
             at,
             mission: t.mission,
             task: id,
             lead_ms: at - self.lead_start(t),
-            first_pass: !t.sent_back,
+            quality,
             report_to_live_ms: None,
             reported_at: t.reported_at,
             live_when_landed: false,
@@ -739,6 +782,9 @@ impl History {
         self.tokens.retain(|t| inside(t.at));
         self.ab_gains.retain(|(at, _, _)| inside(*at));
         self.ab_experiments.retain(|e| inside(e.at_ms));
+        let v_since = since.min(until.saturating_sub(7 * super::time::DAY_MS));
+        self.verifications
+            .retain(|v| v_since <= v.at && v.at < until);
         self.tasks
             .retain(|_, t| t.assigned_at < until && t.closed_at.is_none_or(|c| c > since));
     }

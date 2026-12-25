@@ -246,7 +246,19 @@ pub(super) fn lines(
                 "count",
                 restores_passed,
             ),
-            guardrails: recoverability,
+            guardrails: {
+                let mut g = recoverability;
+                g.push(Figure {
+                    window: Some("7d"),
+                    ..Figure::new(
+                        "recoverability.drill_pass_rate",
+                        "Backup & restore drill pass rate",
+                        "share",
+                        performance["drill_pass_rate"].clone(),
+                    )
+                });
+                g
+            },
         },
     ];
     count_not_measured(&mut lines);
@@ -392,14 +404,14 @@ fn adopted_lines(find: &dyn Fn(&str) -> Option<Figure>) -> Vec<Line> {
             ),
             guardrails: vec![
                 card(
+                    "recoverability.drill_pass_rate",
+                    "Backup & restore drill pass rate",
+                    "share",
+                ),
+                card(
                     "recoverability.restores_passed",
                     "Critical resources with a restore passed in 7 days",
                     "count",
-                ),
-                card(
-                    "observability.needs_you_right",
-                    "Needs you is right",
-                    "share",
                 ),
                 card("observability.unpriced_share", "Use with no price", "share"),
                 card(
