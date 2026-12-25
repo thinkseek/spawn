@@ -7,6 +7,7 @@ use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -102,8 +103,22 @@ const HEADER_UNAVAILABLE_REASON: &str = "X-Spawn-Unavailable-Reason";
 const REASON_UNAVAILABLE: &str = "unavailable";
 /// Reason for a ledger query failure (statement/lock timeout, SQLSTATE error).
 const REASON_QUERY_ERROR: &str = "query_error";
+/// Reason for a heartbeat ledger call that exhausted bounded timeout retries
+/// (statement/lock cancellation). Distinct from the generic [`REASON_QUERY_ERROR`]
+/// so dump-window timeout episodes stay identifiable in logs and headers.
+const REASON_QUERY_TIMEOUT: &str = "query_timeout";
 /// Reason for `UpgradeAdmission::Busy` (replay-entry table saturated).
 const REASON_UPGRADE_BUSY: &str = "upgrade_admission_busy";
+/// Total wall-clock budget for one heartbeat's database waits: pool
+/// acquisition (saturation and connector retries) and ledger timeout retries
+/// share this deadline. Each connect/statement attempt keeps its own timeout
+/// (5 s connect/statement, 4 s lock), so the deadline bounds retry
+/// scheduling and backoffs rather than interrupting an in-flight attempt.
+const HEARTBEAT_WAIT_BUDGET: Duration = Duration::from_secs(15);
+/// Additional heartbeat ledger attempts after a statement/lock-timeout
+/// cancellation. The beat runs in one transaction and is seq-guarded, so the
+/// aborted statement left no committed write and re-running is safe.
+const HEARTBEAT_LEDGER_RETRIES: u32 = 2;
 
 /// Shared node gateway state accessed by HTTP workers.
 pub struct Gateway {
@@ -734,19 +749,36 @@ impl Gateway {
         Self::run_ledger(&mut pooled, call)
     }
 
-    /// Checks out a pool connection with bounded busy retry and counts the
-    /// ledger call. Callers that additionally take a per-node auth stripe must
-    /// acquire the connection **before** that lock so a saturation wait (which
-    /// can run for seconds) never blocks other nodes sharing the stripe or
-    /// enroll's epoch write.
+    /// Checks out a pool connection with bounded busy/connector retries and
+    /// counts the ledger call. Callers that additionally take a per-node auth
+    /// stripe must acquire the connection **before** that lock so a
+    /// saturation wait (which can run for seconds) never blocks other nodes
+    /// sharing the stripe or enroll's epoch write.
     pub(crate) fn acquire_ledger(&self) -> Result<PooledStore<'_>, Answer> {
+        self.acquire_ledger_until(Instant::now() + crate::dbpool::DEFAULT_ACQUIRE_BUDGET)
+    }
+
+    /// Checks out a pool connection, stopping the retry phase at `deadline`.
+    /// The heartbeat shares one total budget between acquisition and its
+    /// ledger timeout retries.
+    pub(crate) fn acquire_ledger_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<PooledStore<'_>, Answer> {
         self.db_calls.fetch_add(1, Ordering::SeqCst);
-        // Retry only pool-busy timeouts (bounded jittered backoff); connector
-        // errors and query failures still surface immediately.
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        // Retry pool-busy timeouts and connector establishment failures with
+        // bounded jittered backoff; the classes stay distinguishable through
+        // the stable reason code. Cold-connect settle and unknown setup errors
+        // still surface immediately.
         self.db_pool
-            .acquire_with_busy_retry(
+            .acquire_with_recovery(
                 crate::dbpool::DEFAULT_ACQUIRE_RETRIES,
+                crate::dbpool::DEFAULT_CONNECTOR_RETRIES,
                 crate::dbpool::RETRY_BACKOFF_BASE,
+                budget,
             )
             .map_err(|err| {
                 let reason = crate::dbpool::acquire_failure_reason(&err);
@@ -774,6 +806,75 @@ impl Gateway {
             pooled.discard();
             Answer::Busy(REASON_QUERY_ERROR)
         })
+    }
+
+    /// Runs the heartbeat ledger call, retrying bounded statement/lock-timeout
+    /// cancellations within `deadline`.
+    ///
+    /// A `57014`/`55P03` cancellation aborts only the call's transaction (the
+    /// `postgres` client rolls it back when the transaction guard drops), and
+    /// `spawn_node_gw_beat` writes under a monotonic `(node, boot, seq)`
+    /// guard, so the same call is safe to re-run on the same connection; the
+    /// auth stripe is held across the retry, so the pool is never re-acquired
+    /// under the stripe (preserving pool-before-auth lock order). Any other
+    /// error, and a timeout after the retry budget/deadline, discards the
+    /// connection and maps to `503 busy` with a stable reason code; the signed
+    /// body stays `{"error":"busy"}`.
+    pub(crate) fn run_beat_ledger<S, T, E>(
+        pooled: &mut PooledStore<'_, S>,
+        deadline: Instant,
+        max_retries: u32,
+        base_backoff: Duration,
+        mut call: impl FnMut(&S) -> Result<T, E>,
+    ) -> Result<T, Answer>
+    where
+        S: Send + 'static,
+        E: std::fmt::Display,
+    {
+        let mut retry = 0u32;
+        loop {
+            match call(pooled.get()) {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let text = error.to_string();
+                    let timeout_class = spawn_postgres::query_timeout_failure_text(&text);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let can_retry =
+                        timeout_class && retry < max_retries && remaining > Duration::ZERO;
+                    if can_retry {
+                        let wait =
+                            crate::dbpool::jittered_backoff(base_backoff, retry).min(remaining);
+                        let stats = pooled.stats();
+                        eprintln!(
+                            "spawn-node-gateway: ledger timeout reason={REASON_QUERY_TIMEOUT} attempt={}/{} (pool live={}/{} idle={} connecting={}): {text}; retrying",
+                            retry + 1,
+                            max_retries + 1,
+                            stats.live,
+                            stats.capacity,
+                            stats.idle,
+                            stats.connecting
+                        );
+                        if wait > Duration::ZERO {
+                            std::thread::sleep(wait);
+                        }
+                        retry += 1;
+                        continue;
+                    }
+                    let reason = if timeout_class {
+                        REASON_QUERY_TIMEOUT
+                    } else {
+                        REASON_QUERY_ERROR
+                    };
+                    let stats = pooled.stats();
+                    eprintln!(
+                        "spawn-node-gateway: unavailable reason={reason} (pool live={}/{} idle={} connecting={}): {text}",
+                        stats.live, stats.capacity, stats.idle, stats.connecting
+                    );
+                    pooled.discard();
+                    return Err(Answer::Busy(reason));
+                }
+            }
+        }
     }
 
     /// Runs a verify-then-commit node ledger call under the per-node auth stripe,
@@ -920,31 +1021,41 @@ impl Gateway {
         let value: Value = serde_json::from_slice(checked.signed_body).map_err(|_| BAD)?;
         let envelope = &checked.envelope;
         let seq = i64::try_from(envelope.seq).map_err(|_| BAD)?;
-        // Check out the pool connection (including the bounded busy retry)
-        // BEFORE taking the per-node auth stripe. A saturated-pool wait can
-        // last several seconds; holding the stripe (and the global epoch read
-        // guard) across it would stall every other node hashed to this stripe
-        // and block enroll's epoch write. The beat is exactly one ledger
-        // roundtrip (`node_gw_beat`), so moving the wait out loses no batching.
-        let mut pooled = self.acquire_ledger()?;
+        // Check out the pool connection (including the bounded busy and
+        // connector retries) BEFORE taking the per-node auth stripe. A
+        // saturation wait can last several seconds; holding the stripe (and
+        // the global epoch read guard) across it would stall every other node
+        // hashed to this stripe and block enroll's epoch write. The beat is
+        // normally one ledger roundtrip (`node_gw_beat`); the only retries
+        // happen after a statement/lock-timeout cancellation, on the same
+        // checked-out connection, still inside the stripe. The shared deadline
+        // covers acquisition and those timeout retries.
+        let wait_deadline = Instant::now() + HEARTBEAT_WAIT_BUDGET;
+        let mut pooled = self.acquire_ledger_until(wait_deadline)?;
         let answer = {
             let _auth = self.lock_node_auth(&envelope.node_id);
             let mut verified = None;
-            let called = Self::run_ledger(&mut pooled, |ledger| {
-                ledger.node_gw_beat(
-                    &envelope.node_id,
-                    &envelope.boot_id,
-                    seq,
-                    &value,
-                    |answer| {
-                        let Some(key) = verify_with_cached(checked, cached_key, answer) else {
-                            return false;
-                        };
-                        verified = Some(key);
-                        answer["ok"] == true
-                    },
-                )
-            })?;
+            let called = Self::run_beat_ledger(
+                &mut pooled,
+                wait_deadline,
+                HEARTBEAT_LEDGER_RETRIES,
+                crate::dbpool::RETRY_BACKOFF_BASE,
+                |ledger| {
+                    ledger.node_gw_beat(
+                        &envelope.node_id,
+                        &envelope.boot_id,
+                        seq,
+                        &value,
+                        |answer| {
+                            let Some(key) = verify_with_cached(checked, cached_key, answer) else {
+                                return false;
+                            };
+                            verified = Some(key);
+                            answer["ok"] == true
+                        },
+                    )
+                },
+            )?;
             // The beat function has committed; release the connection before
             // in-memory refusal classification and key-cache publication.
             drop(pooled);
@@ -1863,5 +1974,136 @@ mod tests {
         assert_eq!(gw.db_pool_stats().idle, 0);
         assert_eq!(gw.db_pool_stats().live, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Heartbeat ledger timeout retry (RSI cycle 3) ---
+
+    use crate::dbpool::PgPool;
+
+    #[derive(Debug)]
+    struct FakeBeatStore;
+
+    fn fake_beat_pool(calls: Arc<std::sync::atomic::AtomicUsize>) -> Arc<PgPool<FakeBeatStore>> {
+        Arc::new(PgPool::with_acquire_timeout(
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(FakeBeatStore)
+            }),
+            1,
+            Duration::from_secs(1),
+        ))
+    }
+
+    fn timeout_error(code: &str) -> String {
+        format!("storage backend failure: canceling statement due to statement timeout ({code})")
+    }
+
+    #[test]
+    fn beat_ledger_retries_timeout_then_succeeds_on_same_connection() {
+        for code in ["57014", "55P03"] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pool = fake_beat_pool(Arc::clone(&calls));
+            let mut pooled = pool.acquire().unwrap();
+            let mut attempts = 0u32;
+            let result = Gateway::run_beat_ledger(
+                &mut pooled,
+                Instant::now() + Duration::from_secs(2),
+                HEARTBEAT_LEDGER_RETRIES,
+                Duration::from_millis(1),
+                |_store| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(timeout_error(code))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_ok(), "code {code} should retry to success");
+            assert_eq!(attempts, 2, "code {code}");
+            // The retry reuses the checked-out connection; no new connector.
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            drop(pooled);
+            let stats = pool.stats();
+            assert_eq!((stats.live, stats.idle), (1, 1));
+        }
+    }
+
+    #[test]
+    fn beat_ledger_timeout_exhaustion_discards_and_labels_timeout() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pool = fake_beat_pool(Arc::clone(&calls));
+        let mut pooled = pool.acquire().unwrap();
+        let mut attempts = 0u32;
+        let err = Gateway::run_beat_ledger(
+            &mut pooled,
+            Instant::now() + Duration::from_secs(2),
+            HEARTBEAT_LEDGER_RETRIES,
+            Duration::from_millis(1),
+            |_store| -> Result<(), String> {
+                attempts += 1;
+                Err(timeout_error("57014"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts, HEARTBEAT_LEDGER_RETRIES + 1);
+        assert!(
+            matches!(err, Answer::Busy(REASON_QUERY_TIMEOUT)),
+            "expected query_timeout reason, got {err:?}"
+        );
+        // Final failure discards the suspect connection.
+        drop(pooled);
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle), (0, 0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn beat_ledger_non_timeout_error_is_not_retried() {
+        let pool = fake_beat_pool(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let mut pooled = pool.acquire().unwrap();
+        let mut attempts = 0u32;
+        let err = Gateway::run_beat_ledger(
+            &mut pooled,
+            Instant::now() + Duration::from_secs(2),
+            HEARTBEAT_LEDGER_RETRIES,
+            Duration::from_millis(1),
+            |_store| -> Result<(), String> {
+                attempts += 1;
+                Err("storage backend failure: relation missing (42P01)".to_string())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(err, Answer::Busy(REASON_QUERY_ERROR)),
+            "expected query_error reason, got {err:?}"
+        );
+        drop(pooled);
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle), (0, 0));
+    }
+
+    #[test]
+    fn beat_ledger_timeout_after_deadline_is_not_retried() {
+        let pool = fake_beat_pool(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let mut pooled = pool.acquire().unwrap();
+        let mut attempts = 0u32;
+        let deadline = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant subtraction");
+        let err = Gateway::run_beat_ledger(
+            &mut pooled,
+            deadline,
+            HEARTBEAT_LEDGER_RETRIES,
+            Duration::from_millis(1),
+            |_store| -> Result<(), String> {
+                attempts += 1;
+                Err(timeout_error("55P03"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1, "deadline must prevent another retry");
+        assert!(matches!(err, Answer::Busy(REASON_QUERY_TIMEOUT)));
     }
 }

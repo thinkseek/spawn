@@ -1161,6 +1161,20 @@ fn concurrency_error_text(message: &str) -> bool {
     message.contains("(40P01)") || message.contains("(40001)")
 }
 
+/// Text-level classifier for statement/lock timeout cancellations:
+/// `57014` (`QUERY_CANCELED`, the login `statement_timeout`) and `55P03`
+/// (`LOCK_NOT_AVAILABLE`, the login `lock_timeout`). The backend mapper always
+/// appends the SQLSTATE as `(code)`, so callers holding only the rendered
+/// [`StoreError`] (or its `Display`) can classify without a live connection.
+///
+/// Such a cancellation aborts only the current transaction; callers that run
+/// each attempt in its own transaction and guard writes with a monotonic
+/// sequence (the node gateway heartbeat) may safely re-run the statement on a
+/// fresh transaction after a bounded backoff.
+pub fn query_timeout_failure_text(message: &str) -> bool {
+    message.contains("(57014)") || message.contains("(55P03)")
+}
+
 /// Run `run` with a bounded retry policy.
 ///
 /// `retries` is the number of additional attempts after the first; `pause` is
@@ -2243,6 +2257,27 @@ mod tests {
         // The CLI classifier works on the rendered Display string.
         assert!(super::concurrency_failure_text(&format!("{deadlock}")));
         assert!(!super::concurrency_failure_text("connection refused"));
+    }
+
+    #[test]
+    fn query_timeout_classifier_matches_statement_and_lock_codes() {
+        let statement_timeout =
+            StoreError::Backend("canceling statement due to statement timeout (57014)".to_string());
+        let lock_timeout =
+            StoreError::Backend("canceling statement due to lock timeout (55P03)".to_string());
+        assert!(super::query_timeout_failure_text(
+            &statement_timeout.to_string()
+        ));
+        assert!(super::query_timeout_failure_text(&lock_timeout.to_string()));
+        // A code in a detail message without the parenthesized SQLSTATE token
+        // is not classified, and unrelated errors are not timeouts.
+        assert!(!super::query_timeout_failure_text(
+            "timeout occurred while waiting for 57014 lock"
+        ));
+        assert!(!super::query_timeout_failure_text(
+            "relation \"spawn_node_state\" does not exist (42P01)"
+        ));
+        assert!(!super::query_timeout_failure_text("connection refused"));
     }
 
     /// Install `probe` which advances a sequence and raises `code` while the

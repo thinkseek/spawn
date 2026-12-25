@@ -21,6 +21,20 @@ pub const DEFAULT_DB_ACQUIRE_MS: u64 = 5_000;
 /// Extra acquire attempts after the first busy timeout (so a heartbeat is not
 /// refused the instant the pool is saturated by a slow dump window).
 pub const DEFAULT_ACQUIRE_RETRIES: u32 = 2;
+/// Extra connector-establishment attempts after the first failure.
+///
+/// A blackholed/slow connect inside the dump+restart window fails at the
+/// connector's own 5 s `connect_timeout`; the failure is not busy-prefixed, so
+/// it used to answer `503 connector_error` immediately at +5 s. One bounded
+/// retry after a jittered backoff lets the same heartbeat succeed once the
+/// database accepts connections again.
+pub const DEFAULT_CONNECTOR_RETRIES: u32 = 2;
+/// Default total wall-clock budget for one request's bounded acquisition:
+/// saturation waits, connector attempts, and jittered backoffs share this
+/// deadline. Each underlying wait keeps its own timeout (5 s acquire/connect,
+/// 15 s cold-connect settle); the budget bounds retry scheduling rather than
+/// interrupting an in-flight attempt.
+pub const DEFAULT_ACQUIRE_BUDGET: Duration = Duration::from_secs(15);
 /// Base delay for the first busy-retry backoff; each subsequent retry doubles
 /// the span up to [`RETRY_BACKOFF_CAP`], with jitter applied inside the span.
 pub const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(50);
@@ -73,6 +87,8 @@ pub struct PoolStats {
     pub acquire_timeouts: u64,
     /// Number of busy retries actually scheduled after a timeout.
     pub busy_retries: u64,
+    /// Number of connector-failure retries actually scheduled.
+    pub connector_retries: u64,
 }
 
 pub(crate) struct PgPool<S = PostgresStore> {
@@ -84,6 +100,7 @@ pub(crate) struct PgPool<S = PostgresStore> {
     available: Condvar,
     acquire_timeouts: AtomicU64,
     busy_retries: AtomicU64,
+    connector_retries: AtomicU64,
 }
 
 impl<S: Send + 'static> PgPool<S> {
@@ -109,6 +126,7 @@ impl<S: Send + 'static> PgPool<S> {
             available: Condvar::new(),
             acquire_timeouts: AtomicU64::new(0),
             busy_retries: AtomicU64::new(0),
+            connector_retries: AtomicU64::new(0),
         }
     }
 
@@ -130,6 +148,7 @@ impl<S: Send + 'static> PgPool<S> {
             connecting: inner.connecting,
             acquire_timeouts: self.acquire_timeouts.load(Ordering::Relaxed),
             busy_retries: self.busy_retries.load(Ordering::Relaxed),
+            connector_retries: self.connector_retries.load(Ordering::Relaxed),
         }
     }
 
@@ -226,31 +245,97 @@ impl<S: Send + 'static> PgPool<S> {
         }
     }
 
-    /// Acquires a connection, retrying only busy pool-timeout errors.
+    /// Acquires a connection with bounded retries for both pool saturation and
+    /// connector establishment failures.
     ///
-    /// `max_retries` is the number of *additional* attempts after the first
-    /// failure (so `2` means at most three acquire attempts). Backoff is
-    /// exponential with jitter and capped at [`RETRY_BACKOFF_CAP`]; the total
-    /// wait is therefore bounded by `(max_retries + 1) * acquire_timeout` plus
-    /// the capped backoffs. Any non-busy connector error is returned
-    /// immediately and is never retried.
+    /// `busy_retries` and `connector_retries` count *additional* attempts after
+    /// the first failure for each class. The two classes are classified via
+    /// [`acquire_failure_reason`] and kept distinct in the structured retry
+    /// log lines and the final reason code. `connect_settle` errors are not
+    /// retried: waiting for other in-flight connectors is already bounded by
+    /// [`DEFAULT_CONNECT_WAIT`], and re-entering the pool cannot speed up a
+    /// connector that is still running.
+    ///
+    /// `budget` bounds the retry phase of this acquire: the saturation wait of
+    /// each attempt is capped to the remaining budget, and no backoff sleep
+    /// is scheduled once the deadline has passed. A connector call itself
+    /// keeps the production connector's own 5 s `connect_timeout`, so one
+    /// in-flight attempt may overrun the budget by that cap. The total number
+    /// of attempts is additionally bounded by the two retry counts.
+    pub(crate) fn acquire_with_recovery(
+        &self,
+        busy_retries: u32,
+        connector_retries: u32,
+        base_backoff: Duration,
+        budget: Duration,
+    ) -> Result<PooledStore<'_, S>, String> {
+        let deadline = Instant::now() + budget.max(Duration::from_millis(1));
+        let mut busy_done = 0u32;
+        let mut connector_done = 0u32;
+        loop {
+            // Never hand a zero/negative saturation wait to the state machine;
+            // the deadline check below prevents further attempts after expiry.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = self
+                .acquire_timeout
+                .min(remaining.max(Duration::from_millis(1)));
+            match self.acquire_wait(wait) {
+                Ok(store) => return Ok(store),
+                Err(error) => {
+                    let reason = acquire_failure_reason(&error);
+                    let retry_index = match reason {
+                        REASON_POOL_BUSY if busy_done < busy_retries => {
+                            let index = busy_done;
+                            busy_done += 1;
+                            self.busy_retries.fetch_add(1, Ordering::Relaxed);
+                            Some(index)
+                        }
+                        REASON_CONNECTOR_ERROR if connector_done < connector_retries => {
+                            let index = connector_done;
+                            connector_done += 1;
+                            self.connector_retries.fetch_add(1, Ordering::Relaxed);
+                            Some(index)
+                        }
+                        _ => None,
+                    };
+                    let Some(retry_index) = retry_index else {
+                        return Err(error);
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    let backoff = jittered_backoff(base_backoff, retry_index).min(remaining);
+                    if reason == REASON_CONNECTOR_ERROR {
+                        let stats = self.stats();
+                        eprintln!(
+                            "spawn-node-gateway: db pool connector failed reason={REASON_CONNECTOR_ERROR} next_attempt={}/{} (pool live={}/{} idle={} connecting={}): {error}; retrying",
+                            connector_done + 1,
+                            connector_retries + 1,
+                            stats.live,
+                            stats.capacity,
+                            stats.idle,
+                            stats.connecting,
+                        );
+                    }
+                    if !backoff.is_zero() {
+                        std::thread::sleep(backoff);
+                    }
+                }
+            }
+        }
+    }
+
+    /// #1801 busy-only policy retained for the original retry tests: no
+    /// connector retries and a generous total budget so the historical
+    /// `(retries + 1) * acquire_timeout` sequence is preserved exactly.
+    #[cfg(test)]
     pub(crate) fn acquire_with_busy_retry(
         &self,
         max_retries: u32,
         base_backoff: Duration,
     ) -> Result<PooledStore<'_, S>, String> {
-        let mut retry = 0u32;
-        loop {
-            match self.acquire() {
-                Ok(store) => return Ok(store),
-                Err(error) if is_busy_timeout(&error) && retry < max_retries => {
-                    self.busy_retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(jittered_backoff(base_backoff, retry));
-                    retry += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.acquire_with_recovery(max_retries, 0, base_backoff, Duration::from_mins(1))
     }
 
     /// Pre-connects idle connections before the gateway accepts traffic.
@@ -408,7 +493,7 @@ static BACKOFF_SALT: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 /// Exponential backoff with deterministic-per-call jitter in `[0, span]`.
 /// The atomic salt spreads sleeps across concurrent retryers without pulling in
 /// a randomness dependency.
-fn jittered_backoff(base: Duration, retry: u32) -> Duration {
+pub(crate) fn jittered_backoff(base: Duration, retry: u32) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
     }
@@ -506,6 +591,19 @@ mod tests {
 
     fn test_pool(capacity: usize, timeout: Duration, calls: Arc<AtomicUsize>) -> PgPool<FakeStore> {
         PgPool::with_acquire_timeout(fake_connector(calls), capacity, timeout)
+    }
+
+    /// Gateway-shaped policy: bounded connector retries under a total budget.
+    fn gateway_recovery(
+        pool: &PgPool<FakeStore>,
+        budget: Duration,
+    ) -> Result<PooledStore<'_, FakeStore>, String> {
+        pool.acquire_with_recovery(
+            DEFAULT_ACQUIRE_RETRIES,
+            DEFAULT_CONNECTOR_RETRIES,
+            Duration::from_millis(1),
+            budget,
+        )
     }
 
     /// Connector that blocks for `delay` before succeeding, modelling a slow
@@ -610,6 +708,157 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(pool.stats().busy_retries, 0);
         assert_eq!(pool.stats().acquire_timeouts, 0);
+    }
+
+    /// Connector that fails the first `failures` calls with a non-busy
+    /// establishment error, then succeeds. Models a database that is briefly
+    /// unreachable during the dump/restart window.
+    fn flaky_connector(
+        failures: usize,
+        calls: Arc<AtomicUsize>,
+    ) -> Arc<dyn Fn() -> Result<FakeStore, String> + Send + Sync> {
+        Arc::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= failures {
+                Err(format!("connect: connection refused (attempt {n})"))
+            } else {
+                Ok(FakeStore { id: n as u64 })
+            }
+        })
+    }
+
+    #[test]
+    fn connector_failure_then_success_within_budget_returns_connection() {
+        // Regression for the +5 s `connector_error` 503: a failed establishment
+        // followed by recovery inside the budget must be retried, not answered.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = PgPool::with_acquire_timeout(
+            flaky_connector(1, Arc::clone(&calls)),
+            2,
+            Duration::from_millis(50),
+        );
+
+        let store = gateway_recovery(&pool, Duration::from_secs(2))
+            .expect("connector failure followed by success must retry");
+        assert_eq!(store.get(), &FakeStore { id: 2 });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let stats = pool.stats();
+        assert_eq!(stats.connector_retries, 1);
+        assert_eq!(stats.busy_retries, 0);
+        assert_eq!(stats.acquire_timeouts, 0);
+    }
+
+    #[test]
+    fn connector_failures_exhausting_retries_stay_non_busy() {
+        // Beyond the retry count the request is unavailable, but the reason
+        // class must remain connector_error (never pool_busy) so logs/alerts
+        // distinguish establishment failure from saturation.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = PgPool::with_acquire_timeout(
+            flaky_connector(usize::MAX, Arc::clone(&calls)),
+            2,
+            Duration::from_millis(50),
+        );
+
+        let err = gateway_recovery(&pool, Duration::from_secs(2)).unwrap_err();
+        assert!(
+            err.starts_with("connect: connection refused"),
+            "unexpected error: {err:?}"
+        );
+        assert!(!is_busy_timeout(&err));
+        assert_eq!(acquire_failure_reason(&err), REASON_CONNECTOR_ERROR);
+        // Initial attempt plus DEFAULT_CONNECTOR_RETRIES additional attempts.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let stats = pool.stats();
+        assert_eq!(stats.connector_retries, 2);
+        assert_eq!(stats.busy_retries, 0);
+        assert_eq!(stats.acquire_timeouts, 0);
+    }
+
+    #[test]
+    fn connector_failures_beyond_budget_return_non_busy_promptly() {
+        // A tight total budget stops the retry phase even with a large retry
+        // count; the connector class is preserved and the call is bounded.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = PgPool::with_acquire_timeout(
+            flaky_connector(usize::MAX, Arc::clone(&calls)),
+            2,
+            Duration::from_millis(50),
+        );
+
+        let started = Instant::now();
+        let err = pool
+            .acquire_with_recovery(0, 100, Duration::from_millis(1), Duration::from_millis(40))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "budget must bound connector retries, waited {:?}",
+            started.elapsed()
+        );
+        assert!(!is_busy_timeout(&err));
+        assert_eq!(acquire_failure_reason(&err), REASON_CONNECTOR_ERROR);
+        let attempts = calls.load(Ordering::SeqCst);
+        assert!((2..=101).contains(&attempts), "attempts={attempts}");
+    }
+
+    #[test]
+    fn saturated_pool_with_gateway_policy_still_returns_busy_after_retries() {
+        // Requirement (d): genuine saturation keeps the #1801 bounded busy
+        // retry sequence and the canonical busy error; connector attempts are
+        // not made while every slot is checked out.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(test_pool(1, Duration::from_millis(20), Arc::clone(&calls)));
+        let held = pool.acquire().unwrap();
+
+        let err = gateway_recovery(&pool, Duration::from_secs(5)).unwrap_err();
+        assert!(is_busy_timeout(&err), "expected busy error, got {err:?}");
+        assert_eq!(err, BUSY_TIMEOUT_PREFIX);
+        let stats = pool.stats();
+        assert_eq!(stats.acquire_timeouts, 3);
+        assert_eq!(stats.busy_retries, 2);
+        assert_eq!(stats.connector_retries, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no connector under saturation"
+        );
+
+        drop(held);
+    }
+
+    #[test]
+    fn settle_error_is_not_retried_by_gateway_policy() {
+        // The cold-connect settle cap stays a non-retryable setup class even
+        // when connector retries are enabled for ordinary establishment errors.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(
+            PgPool::with_acquire_timeout(
+                slow_connector(Arc::clone(&calls), Duration::from_millis(300)),
+                1,
+                Duration::from_millis(50),
+            )
+            .with_connect_wait(Duration::from_millis(80)),
+        );
+        let holder = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.acquire().map(|_| ()))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let error = gateway_recovery(&pool, Duration::from_secs(2)).unwrap_err();
+        assert!(
+            error.starts_with(CONNECT_SETTLE_PREFIX),
+            "expected settle error, got {error:?}"
+        );
+        assert_eq!(acquire_failure_reason(&error), REASON_CONNECT_SETTLE);
+        assert!(!is_busy_timeout(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.stats().connector_retries, 0);
+        holder.join().unwrap().unwrap();
     }
 
     #[test]
