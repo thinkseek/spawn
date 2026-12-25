@@ -558,6 +558,13 @@ mod tests {
     }
 
     #[test]
+    fn default_constants_are_pinned_to_documented_values() {
+        assert_eq!(DEFAULT_WORKERS, 64);
+        assert_eq!(DEFAULT_DB_POOL, 6);
+        assert_eq!(DEFAULT_DB_ACQUIRE_MS, 5_000);
+    }
+
+    #[test]
     fn db_acquire_ms_parses_trimmed_positive_value() {
         let config = parse(&[(ENV_DB_ACQUIRE_MS, "  1234 ")]).unwrap();
         assert_eq!(config.db_acquire_ms, 1_234);

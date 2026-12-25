@@ -1134,3 +1134,23 @@ pub fn spawn_with(
 pub fn is_internal(target: &str) -> bool {
     target.starts_with(PREFIX) || target == PREFIX.trim_end_matches('/')
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_timeouts_match_documented_loopback_limits() {
+        assert_eq!(ADMIN_TIMEOUTS.idle, Duration::from_secs(65));
+        assert_eq!(ADMIN_TIMEOUTS.head, Duration::from_secs(10));
+        assert_eq!(ADMIN_TIMEOUTS.body_base, Duration::from_mins(1));
+        assert_eq!(ADMIN_TIMEOUTS.body_min_rate, 32 * 1024);
+        assert_eq!(ADMIN_TIMEOUTS.drain_bytes, 4 * 1024 * 1024);
+        assert_eq!(ADMIN_TIMEOUTS.drain_time, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn admin_worker_count_is_pinned() {
+        assert_eq!(WORKERS, 16);
+    }
+}

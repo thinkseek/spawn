@@ -418,6 +418,16 @@ pub fn spawn<H: Handler + 'static, F: Fn() -> H>(
     spawn_cutting_early(listener, workers, timeouts, Duration::ZERO, make)
 }
 
+/// Capacity of the shared accept channel for `workers` worker threads: one
+/// [`BACKLOG_PER_WORKER`] slot per worker, clamped to at least one worker and
+/// floored at [`MIN_BACKLOG`].
+fn accept_capacity(workers: usize) -> usize {
+    workers
+        .max(1)
+        .saturating_mul(BACKLOG_PER_WORKER)
+        .max(MIN_BACKLOG)
+}
+
 /// Like [`spawn`], reserving `headroom` before the drain deadline to cut off streaming reads.
 pub fn spawn_cutting_early<H: Handler + 'static, F: Fn() -> H>(
     listener: TcpListener,
@@ -426,8 +436,8 @@ pub fn spawn_cutting_early<H: Handler + 'static, F: Fn() -> H>(
     headroom: Duration,
     make: F,
 ) -> io::Result<Server> {
+    let capacity = accept_capacity(workers);
     let workers = workers.max(1);
-    let capacity = workers.saturating_mul(BACKLOG_PER_WORKER).max(MIN_BACKLOG);
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(Stop::cutting_early(headroom));
@@ -912,4 +922,34 @@ fn write_response(
         let _ = stream.shutdown(std::net::Shutdown::Write);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_timeouts_match_documented_gateway_limits() {
+        let timeouts = Timeouts::default();
+        assert_eq!(timeouts.idle, Duration::from_secs(65));
+        assert_eq!(timeouts.head, Duration::from_secs(10));
+        assert_eq!(timeouts.body_base, Duration::from_secs(10));
+        assert_eq!(timeouts.body_min_rate, 256 * 1024);
+        assert_eq!(timeouts.drain_bytes, 4 * 1024 * 1024);
+        assert_eq!(timeouts.drain_time, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn accept_capacity_scales_with_workers_and_floors_at_minimum() {
+        // 64 gateway workers: 64 * 256 = 16384.
+        assert_eq!(accept_capacity(64), 16_384);
+        // 16 admin workers: 16 * 256 = 4096.
+        assert_eq!(accept_capacity(16), 4_096);
+        // Zero workers are clamped to one, but the global floor wins.
+        assert_eq!(accept_capacity(0), MIN_BACKLOG);
+        assert_eq!(accept_capacity(0), 1024);
+        // Two workers would yield 512 slots, below the 1024 floor.
+        assert_eq!(accept_capacity(2), MIN_BACKLOG);
+        assert_eq!(accept_capacity(2), 1024);
+    }
 }
