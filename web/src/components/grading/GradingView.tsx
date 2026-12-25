@@ -925,12 +925,14 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                       : "rounded-md border border-surface-border p-2.5 text-caption"
                   }
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-foreground">{card.title}</span>
-                    <Badge tone={card.tone}>{card.badge}</Badge>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <span className="min-w-0 break-words font-semibold text-foreground">{card.title}</span>
+                    <span className="shrink-0">
+                      <Badge tone={card.tone}>{card.badge}</Badge>
+                    </span>
                   </div>
                   {card.lines.map((line, i) => (
-                    <p key={i} className={i === 0 ? "tnum mt-1 text-micro text-muted-foreground" : "tnum text-micro text-muted-foreground"}>
+                    <p key={i} className={i === 0 ? "tnum mt-1 break-words text-micro text-muted-foreground" : "tnum break-words text-micro text-muted-foreground"}>
                       {line}
                     </p>
                   ))}

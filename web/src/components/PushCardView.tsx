@@ -7,7 +7,7 @@ import { actVerdict } from "../approvals.ts";
 import { apiHeaders, postApprovalAct, sameOriginFetch } from "../api.ts";
 import { newKey } from "../input.ts";
 import { cardFromHash, formatCost, type PushCard } from "../push.ts";
-import { useLocale } from "./ui.tsx";
+import { FOCUS_RING, cx, useLocale } from "./ui.tsx";
 
 interface Choice {
   id: string;
@@ -78,25 +78,31 @@ export function PushCardView() {
 
   return (
     <div className="flex min-h-screen items-start justify-center bg-background p-4 pt-10 sm:items-center">
-      <div className="w-full max-w-md rounded-card bg-surface shadow-card">
-        <header className="flex items-center justify-between gap-3 border-b border-surface-border px-4 py-3">
+      <div className="w-full max-w-md overflow-hidden rounded-card bg-surface shadow-card">
+        <header className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border px-4 py-3">
           <span className={status.className}>
             {status[locale]}
           </span>
-          <a href={card.link} className="text-caption font-medium text-primary underline-offset-2 hover:underline">
+          <a
+            href={card.link}
+            className={cx("shrink-0 rounded text-caption font-medium text-accent-ink underline-offset-2 hover:underline", FOCUS_RING)}
+          >
             {t("证据链接", "Evidence")}
           </a>
         </header>
         <div className="space-y-3 px-4 py-4">
-          <h1 className="text-body font-semibold text-foreground">{card.title}</h1>
-          <p className="text-caption text-muted-foreground">{formatCost(card.cost_micro_usd, locale)}</p>
+          <h1 className="break-words text-body font-semibold text-foreground">{card.title}</h1>
+          <p className="tnum text-caption text-muted-foreground">{formatCost(card.cost_micro_usd, locale)}</p>
           {card.status === "needs_decision" && allow && deny ? (
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
                 disabled={busy !== null}
                 onClick={() => answer(allow, "allow")}
-                className="pointer-coarse:h-11 h-9 flex-1 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground disabled:opacity-50"
+                className={cx(
+                  "pointer-coarse:h-11 h-9 flex-1 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50",
+                  FOCUS_RING,
+                )}
               >
                 {t("批准", "Approve")}
               </button>
@@ -104,7 +110,10 @@ export function PushCardView() {
                 type="button"
                 disabled={busy !== null}
                 onClick={() => answer(deny, "deny")}
-                className="pointer-coarse:h-11 h-9 flex-1 rounded-control border border-destructive/40 px-3 text-caption font-semibold text-destructive disabled:opacity-50"
+                className={cx(
+                  "pointer-coarse:h-11 h-9 flex-1 rounded-control border border-destructive/40 px-3 text-caption font-semibold text-destructive transition-colors hover:bg-fail-tint disabled:opacity-50",
+                  FOCUS_RING,
+                )}
               >
                 {t("拒绝", "Reject")}
               </button>
@@ -112,7 +121,10 @@ export function PushCardView() {
           ) : card.status === "needs_decision" ? (
             <a
               href={card.link}
-              className="block rounded-control bg-surface-hover px-3 py-2.5 text-center text-caption font-medium text-foreground"
+              className={cx(
+                "block rounded-control bg-surface-hover px-3 py-2.5 text-center text-caption font-medium text-foreground transition-colors hover:bg-surface-selected",
+                FOCUS_RING,
+              )}
             >
               {t("在收件箱中处理决定", "Review the decision in Inbox")}
             </a>
