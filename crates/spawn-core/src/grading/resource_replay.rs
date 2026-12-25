@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::FrictionBucket;
 use super::resource_router::{
-    ResourceCandidate, ResourceRoutingRequest, RoutingPolicy, SharedQuotaPool, rounded_bps,
-    rounded_div, select_resource,
+    CandidateEvidenceSource, ResourceCandidate, ResourceRoutingRequest, RoutingPolicy,
+    SharedQuotaPool, rounded_bps, rounded_div, select_resource,
 };
 
 /// Observed terminal verdict on one sanitized historical task record.
@@ -152,6 +152,12 @@ pub struct CounterfactualEstimateSection {
     /// Counterfactual estimated first-pass rate on switched tasks, in basis points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_switched_first_pass_bps: Option<u32>,
+    /// Count of switched tasks whose target estimate used an uncalibrated cold-start prior.
+    #[serde(default)]
+    pub prior_backed_switched_count: u64,
+    /// Empirical-only estimated first-pass rate over switched tasks backed by peer evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empirical_switched_first_pass_bps: Option<u32>,
     /// Counterfactual estimated delivery time quantiles on switched tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_switched_delivery_quantiles: Option<TimeQuantiles>,
@@ -193,6 +199,9 @@ struct ReplayAccum {
     incremental_spend_measured: u64,
     cf_fp_sum_bps: u64,
     cf_fp_count: u64,
+    cf_prior_count: u64,
+    cf_emp_fp_sum_bps: u64,
+    cf_emp_fp_count: u64,
     cf_durations: Vec<u64>,
     cf_cash_sum: u64,
     cf_opp_sum: u64,
@@ -230,6 +239,11 @@ pub fn evaluate_replay(
             baseline_on_switched_observed: summarize_observed(&acc.switched_baseline_obs),
             estimated_switched_first_pass_bps: (acc.cf_fp_count > 0).then(|| {
                 u32::try_from(rounded_div(acc.cf_fp_sum_bps, acc.cf_fp_count).min(10_000))
+                    .unwrap_or(10_000)
+            }),
+            prior_backed_switched_count: acc.cf_prior_count,
+            empirical_switched_first_pass_bps: (acc.cf_emp_fp_count > 0).then(|| {
+                u32::try_from(rounded_div(acc.cf_emp_fp_sum_bps, acc.cf_emp_fp_count).min(10_000))
                     .unwrap_or(10_000)
             }),
             estimated_switched_delivery_quantiles: compute_time_quantiles(&acc.cf_durations),
@@ -291,6 +305,17 @@ fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: Ro
             .cf_fp_sum_bps
             .saturating_add(u64::from(selected.summary.estimate.first_pass_bps));
         acc.cf_fp_count = acc.cf_fp_count.saturating_add(1);
+        match selected.summary.estimate.evidence {
+            CandidateEvidenceSource::PeerEmpirical { .. } => {
+                acc.cf_emp_fp_sum_bps = acc
+                    .cf_emp_fp_sum_bps
+                    .saturating_add(u64::from(selected.summary.estimate.first_pass_bps));
+                acc.cf_emp_fp_count = acc.cf_emp_fp_count.saturating_add(1);
+            }
+            CandidateEvidenceSource::TrustedGradingPrior { .. } => {
+                acc.cf_prior_count = acc.cf_prior_count.saturating_add(1);
+            }
+        }
         acc.cf_durations
             .push(selected.summary.estimate.time.total_expected_secs);
         acc.cf_cash_sum = acc

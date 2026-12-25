@@ -173,6 +173,8 @@ const readCounterfactual = wObj({
   disclaimer: (v) => optionalText(v) ?? "",
   switched_count: "i+",
   estimated_switched_first_pass_bps: "n?",
+  prior_backed_switched_count: "i+",
+  empirical_switched_first_pass_bps: "n?",
   estimated_switched_delivery_quantiles: normalizeQuantiles,
   estimated_switched_incremental_cash_micro_usd: "i+",
   estimated_switched_opportunity_micro_usd: "i+",
