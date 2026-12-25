@@ -126,12 +126,11 @@ Owner-only `spawn node toolchain set --manifest <path>` / `off` arms or disarms 
 
 ### 3.2 Backoff and timeouts
 
-Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; the signed `503 busy` protocol refusals carry `X-Spawn-Unavailable-Reason`, see §2.4 — unsigned gateway `503` surfaces do not, see the note there). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 64,
-backlog 64):
+Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; the signed `503 busy` protocol refusals carry `X-Spawn-Unavailable-Reason`, see §2.4 — unsigned gateway `503` surfaces do not, see the note there). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 64); the accept-channel capacity is `max(1024, workers × 256)` (`16384` at 64 workers), and a full channel is answered by the unsigned `503` worker-backlog overload described in §2.4:
 
 | Wait | Bound |
 | --- | --- |
-| a kept-alive connection idle between requests (or before the first) | 5 s, then closed |
+| a kept-alive connection idle between requests (or before the first) | 65 s, then closed |
 | a request head, from its first byte | 10 s in all (and at most 16 KiB, 64 headers), then closed |
 | a request body | 10 s + its length at 256 KiB/s (a full 32 MiB result: about 138 s); no single read waits over 15 s |
 | a refused body still arriving | after the signed refusal is written and the write side shut, at most 4 MiB or 2 s more is read and discarded, then the connection closes. A client still writing (Go's `net/http`) reads the refusal instead of `broken pipe` |

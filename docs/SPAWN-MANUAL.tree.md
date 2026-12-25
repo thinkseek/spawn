@@ -144,6 +144,6 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 | `spawn-kdf` | 受限 PG 登录口令 PBKDF2-HMAC-SHA256 派生 (dev 构建独立 `opt-level=3`) | `sha2`, `hmac` |
 | `spawn-codegraph` | Rust / JS-TS / Python 生产依赖代码图静态抽取 | `spawn-core`, `syn`, `proc-macro2` |
 | `spawn-node-proto` | `spawn-node` v1 签名线协议、心跳/`GuardianBeat`、`terminal_bridge` (`BridgeRpcCommand`)、`spawn-e2e-v2`、唯一纯 Rust S3 `SigV4` (`sigv4`, 网关 offload 与 `spawn backup` 共用, curl 只收普通 header) 与跨语言 golden fixtures | `ring`, `sha2`, `base64`, `serde` |
-| `spawn-node-gateway` | `spawn-node-gateway` 二进制: 同步节点网关 (6 worker + 16 回环管理桥线程), 唯一节点账本入口与持久化终端桥 | `spawn-node-proto`, `spawn-postgres`, `ring`, `zeroize` |
+| `spawn-node-gateway` | `spawn-node-gateway` 二进制: 同步节点网关 (64 worker + 16 回环管理桥线程), 唯一节点账本入口与持久化终端桥 | `spawn-node-proto`, `spawn-postgres`, `ring`, `zeroize` |
 | `ghostty-vt` | 供 `herdr-core` `[patch]` 使用的纯 Rust VT100/xterm/OSC-7501 仿真层 | 零 Zig / 零 C FFI / 零 `build.rs` |
 | `spawn-hc` | 独立配套 `spawn-hc` 二进制 (`spawn-hc.service`), 进程外隔离 `herdr-core` 与其 async 运行时 | `herdr-core` + patched `ghostty-vt` |
