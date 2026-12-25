@@ -30,6 +30,7 @@ mod ipc;
 mod labels;
 mod prov;
 mod push;
+mod push_events;
 mod pwa;
 mod raw_sessions;
 mod reload;
@@ -336,7 +337,8 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     hardware::start_sampler(warm_pools.as_ref().map(|p| Arc::clone(&p.reader)));
     warm_boards(warm_pools.clone());
     warm_core_lines(warm_pools.clone());
-    push::provision_background(warm_pools);
+    push::provision_background(warm_pools.clone());
+    push_events::start_enqueue_loop(warm_pools);
     let _stall_watchdog = stall::StallWatchdog::start();
     let drain = on_signals(&settings, &streams, limits, &bound)?;
     serve_until_drained(server, &settings, &listen, &streams, &drain, &bound)
