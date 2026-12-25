@@ -35,6 +35,7 @@ ROOT_FEATURE_KINDS = frozenset({"domain", "initiative", "research-initiative"})
 REL_REGISTRY = "docs/feature-map/registry.json"
 REL_MANUAL = "docs/SPAWN-MANUAL.tree.md"
 REL_AGENTS = "AGENTS.md"
+MAX_AGENTS_BYTES = 4096
 REL_API_DOC = "docs/api.md"
 REL_NODE_PROTO_DOC = "docs/node-protocol-v1.md"
 REL_SERVE_RS = "crates/spawn-cli/src/serve.rs"
@@ -670,6 +671,14 @@ def check_manual_and_manifest(root: Path, report: Report) -> str | None:
         return None
     if not agents_path.is_file():
         report.fail(REL_AGENTS, 1, "AGENTS.md is missing (required coding-agent SSOT entrypoint)")
+    else:
+        agents_bytes = agents_path.stat().st_size
+        if agents_bytes > MAX_AGENTS_BYTES:
+            report.fail(
+                REL_AGENTS,
+                1,
+                f"AGENTS.md is {agents_bytes} bytes, over the {MAX_AGENTS_BYTES}-byte hard limit",
+            )
     if not manual_path.is_file():
         report.fail(REL_MANUAL, 1, f"{REL_MANUAL} is missing (required sole design SSOT)")
         return None

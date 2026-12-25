@@ -2192,6 +2192,8 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
     ("POST", "/api/tasks/<n>/checkpoints/action"),
+    ("POST", "/api/tasks/<n>/memory"),
+    ("POST", "/api/missions/<id>/memory"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
     ("POST", "/api/automations/act"),
@@ -2599,6 +2601,12 @@ fn dispatch_pattern_route(
         "/api/tasks/<n>/checkpoints/action" => {
             finish(guarded, |r| checkpoints::respond(r, id, access, shared))
         }
+        "/api/tasks/<n>/memory" => human_post!("a scoped memory note", |body, _, _| {
+            crate::deliver::write_scoped_memory(body, crate::deliver::MemoryOwner::Task, id)
+        }),
+        "/api/missions/<id>/memory" => human_post!("a scoped memory note", |body, _, _| {
+            crate::deliver::write_scoped_memory(body, crate::deliver::MemoryOwner::Mission, id)
+        }),
         "/api/features/scan" => finish(guarded, |r| feature_scan_post(r, query, access, shared)),
         "/api/features/associate" => finish(guarded, |r| {
             feature_associate_post(r, query, access, shared)
