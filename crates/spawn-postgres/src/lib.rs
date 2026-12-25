@@ -152,6 +152,7 @@ mod nodes;
 mod passfile;
 pub mod provenance;
 mod push;
+mod push_events;
 mod raw_sessions;
 mod recovery;
 mod remote_jobs;
@@ -236,6 +237,7 @@ pub use provenance::{
     ProvEntryInput, ProvEntryRecord, ProvLink,
 };
 pub use push::PushStatus;
+pub use push_events::{PushClaim, PushEvent};
 pub use raw_sessions::{
     RawSessionBucketCount, RawSessionFilter, RawSessionSegmentRow, RawSessionSummaryFilter,
     RawSessionSummaryRow, RawSessionTotals,
@@ -281,6 +283,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/feature_ttl.sql"),
     "\n",
     include_str!("../sql/push.sql"),
+    "\n",
+    include_str!("../sql/push_events.sql"),
 );
 
 const ADMISSION_SCHEMA: &str = include_str!("../sql/admission.sql");

@@ -1113,7 +1113,10 @@
         "crates/spawn-cli/tests/common/pg_schema.rs",
         "crates/spawn-cli/tests/common/serve_proc.rs",
         "crates/spawn-postgres/sql/push.sql",
-        "crates/spawn-postgres/src/push.rs"
+        "crates/spawn-postgres/src/push.rs",
+        "crates/spawn-postgres/sql/push_events.sql",
+        "crates/spawn-postgres/src/push_events.rs",
+        "crates/spawn-postgres/tests/push_events.rs"
       ],
       "relations": [
         {
