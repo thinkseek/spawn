@@ -1117,7 +1117,7 @@ export function MissionCompletionCard(p: {
                     onClick={openProject}
                     title={t("在项目中查看", "Open in Projects")}
                     className={cx(
-                      "min-w-0 truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline",
+                      "inline-flex min-w-0 items-center truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-10",
                       FOCUS_RING,
                     )}
                   >
@@ -1141,7 +1141,7 @@ export function MissionCompletionCard(p: {
                         type="button"
                         onClick={() => onOpenNewTask(row.id)}
                         className={cx(
-                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10 pointer-coarse:px-3",
                           FOCUS_RING,
                         )}
                       >

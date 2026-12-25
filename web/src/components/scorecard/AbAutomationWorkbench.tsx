@@ -142,7 +142,7 @@ export function AbAutomationWorkbench(p: {
                               setSelectedSeq(exp.seq);
                             }}
                             aria-pressed={selected?.seq === exp.seq}
-                            className={cx("block w-full truncate rounded-sm text-left font-medium text-foreground", FOCUS_RING)}
+                            className={cx("block w-full truncate rounded-sm text-left font-medium text-foreground pointer-coarse:py-1.5", FOCUS_RING)}
                             title={exp.title || exp.stage_id || ""}
                           >
                             {exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`)}
@@ -161,10 +161,10 @@ export function AbAutomationWorkbench(p: {
                         <td className={TD_CLS} onClick={(e) => e.stopPropagation()}>
                           {fid ? (
                             <div className="inline-flex items-center gap-1">
-                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[130px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover", FOCUS_RING)} title={p.featureLookup.byId.get(fid)?.title ?? fid}>
+                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[130px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover pointer-coarse:min-h-9 pointer-coarse:px-2.5", FOCUS_RING)} title={p.featureLookup.byId.get(fid)?.title ?? fid}>
                                 <Network size={10} className="shrink-0 text-info" /><span className="truncate">{fid}</span>
                               </button>
-                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className="text-faint-foreground hover:text-info" aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
+                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className={cx("inline-flex items-center justify-center rounded text-faint-foreground hover:text-info pointer-coarse:size-9", FOCUS_RING)} aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
                             </div>
                           ) : <span className="text-micro text-faint-foreground">—</span>}
                         </td>

@@ -402,7 +402,7 @@ export function FeatureMapView({
       data-mindmap-details="true"
       onClick={() => setMapInfoOpen(true)}
       className={cx(
-        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover",
+        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-10",
         intentFilter.kind === "clause"
           ? "bg-info-tint text-info"
           : "bg-surface text-muted-foreground shadow-hairline hover:text-foreground",
@@ -1182,7 +1182,7 @@ function MissionHead({
     const sharedClass = cx(
       "tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-px transition-colors",
       baseClass,
-      interactive && "cursor-pointer hover:opacity-90",
+      interactive && "cursor-pointer hover:opacity-90 pointer-coarse:min-h-9 pointer-coarse:px-2.5",
       active && "ring-2 ring-ring font-semibold",
       interactive && FOCUS_RING,
     );
