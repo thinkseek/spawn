@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Write as _};
 use std::fs;
-use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -13,6 +12,9 @@ use std::process::{Command, Stdio};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use spawn_core::node_proto::lease_fence_verified::{
+    SpawnLeaseFenceFailoverPolicyStatus, spawn_lease_fence_validate_failover_policy,
+};
 use zeroize::Zeroize as _;
 
 use super::toml_parser;
@@ -485,18 +487,6 @@ fn check_no_ws(val: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_range(val: Option<u64>, field: &str, r: RangeInclusive<u64>) -> Result<(), String> {
-    if let Some(v) = val {
-        ensure!(
-            r.contains(&v),
-            "{field} ({v}) must be within {}..={}",
-            r.start(),
-            r.end()
-        );
-    }
-    Ok(())
-}
-
 impl SpawnConfig {
     pub fn from_toml_str_with(
         input: &str,
@@ -793,24 +783,35 @@ impl SpawnConfig {
             self.advanced.loop_interval_ms != Some(0),
             "[advanced].loop_interval_ms must be > 0"
         );
-        for (val, field, range) in [
-            (
-                self.advanced.node_v1_lost_secs,
-                "[advanced].node_v1_lost_secs",
-                10..=300,
-            ),
-            (
-                self.advanced.node_lease_ttl_secs,
-                "[advanced].node_lease_ttl_secs",
-                15..=300,
-            ),
-            (
-                self.advanced.node_lease_grace_secs,
-                "[advanced].node_lease_grace_secs",
-                5..=300,
-            ),
-        ] {
-            check_range(val, field, range)?;
+        let to_ms = |opt: Option<u64>, def: i64| {
+            opt.map_or(def, |s| {
+                i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(1_000)
+            })
+        };
+        match spawn_lease_fence_validate_failover_policy(
+            to_ms(self.advanced.node_v1_lost_secs, 30_000),
+            to_ms(self.advanced.node_lease_ttl_secs, 30_000),
+            to_ms(self.advanced.node_lease_grace_secs, 30_000),
+        ) {
+            SpawnLeaseFenceFailoverPolicyStatus::Valid => {}
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidLostMs => {
+                return Err(format!(
+                    "[advanced].node_v1_lost_secs ({}) must be within 10..=300",
+                    self.advanced.node_v1_lost_secs.unwrap_or(0)
+                ));
+            }
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidLeaseTtlMs => {
+                return Err(format!(
+                    "[advanced].node_lease_ttl_secs ({}) must be within 15..=300",
+                    self.advanced.node_lease_ttl_secs.unwrap_or(0)
+                ));
+            }
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidGraceMs => {
+                return Err(format!(
+                    "[advanced].node_lease_grace_secs ({}) must be within 5..=300",
+                    self.advanced.node_lease_grace_secs.unwrap_or(0)
+                ));
+            }
         }
         Ok(())
     }

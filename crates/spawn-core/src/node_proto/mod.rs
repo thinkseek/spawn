@@ -8,6 +8,11 @@ pub mod codec;
 pub mod grant;
 pub mod handoff;
 pub mod json;
+/// Cairn-verified zero-unsafe lease failover & self-fence grace kernel
+/// (`spec/cairn/lease_fence.ca`, `spec/cairn/lease_fence.proof.json`).
+#[allow(missing_docs, clippy::manual_range_contains)]
+#[rustfmt::skip]
+pub mod lease_fence_verified;
 pub mod raw_archive;
 pub mod recovery;
 pub mod refusal;

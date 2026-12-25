@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spawn_core::node_proto::lease_fence_verified::{
+    SpawnLeaseFenceFailoverPolicyStatus, spawn_lease_fence_validate_failover_policy,
+};
 use spawn_core::port::StoreError;
 
 use crate::{PostgresStore, backend};
@@ -2093,14 +2096,21 @@ impl PostgresStore {
         lease_ttl_ms: i64,
         grace_ms: i64,
     ) -> Result<NodeFailoverPolicy, StoreError> {
-        for (name, val, min) in [
-            ("lost_ms", lost_ms, MIN_NODE_LOST_MS),
-            ("lease_ttl_ms", lease_ttl_ms, MIN_NODE_LEASE_TTL_MS),
-            ("grace_ms", grace_ms, MIN_NODE_GRACE_MS),
-        ] {
-            if !(min..=MAX_NODE_FAILOVER_MS).contains(&val) {
+        match spawn_lease_fence_validate_failover_policy(lost_ms, lease_ttl_ms, grace_ms) {
+            SpawnLeaseFenceFailoverPolicyStatus::Valid => {}
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidLostMs => {
                 return Err(StoreError::Backend(format!(
-                    "{name} ({val}) must be within {min}..={MAX_NODE_FAILOVER_MS}"
+                    "lost_ms ({lost_ms}) must be within {MIN_NODE_LOST_MS}..={MAX_NODE_FAILOVER_MS}"
+                )));
+            }
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidLeaseTtlMs => {
+                return Err(StoreError::Backend(format!(
+                    "lease_ttl_ms ({lease_ttl_ms}) must be within {MIN_NODE_LEASE_TTL_MS}..={MAX_NODE_FAILOVER_MS}"
+                )));
+            }
+            SpawnLeaseFenceFailoverPolicyStatus::InvalidGraceMs => {
+                return Err(StoreError::Backend(format!(
+                    "grace_ms ({grace_ms}) must be within {MIN_NODE_GRACE_MS}..={MAX_NODE_FAILOVER_MS}"
                 )));
             }
         }
