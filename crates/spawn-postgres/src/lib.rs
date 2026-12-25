@@ -658,6 +658,7 @@ impl PostgresStore {
         }
         retry_lost_race(|| {
             let mut transaction = client.transaction()?;
+            transaction.batch_execute(&migration_lock_timeout_sql())?;
             transaction.batch_execute(SCHEMA)?;
             transaction.batch_execute(ADMISSION_SCHEMA)?;
             Self::isolated_indexes(&mut transaction)?;
@@ -700,6 +701,11 @@ impl PostgresStore {
 
     fn migrate_once(&self, client: &mut Client) -> Result<(), postgres::Error> {
         let mut transaction = client.transaction()?;
+        // Fail a DDL lock wait fast (55P03) so `retry_lost_race` can back off
+        // and retry instead of deadlocking against a fleet reader. `SET LOCAL`
+        // is rolled back with the transaction, so it never leaks onto the
+        // store's shared session.
+        transaction.batch_execute(&migration_lock_timeout_sql())?;
         transaction.batch_execute(SCHEMA)?;
         transaction.batch_execute(ADMISSION_SCHEMA)?;
         if self.password.is_empty() {
@@ -1066,6 +1072,27 @@ fn no_login(base: &str) -> StoreError {
 
 const MIGRATE_ATTEMPTS: u32 = 12;
 
+/// Extra attempts for an idempotent read after a deadlock (`40P01`) or
+/// serialization failure (`40001`). Reads run in autocommit, so a statement
+/// that loses a lock race is rolled back before the error reaches us; a short
+/// jittered pause lets the concurrent migration DDL finish and release its
+/// locks. Four retries (five attempts total) keep worst-case sleep around
+/// 0.2 s, well inside a serve request budget.
+const READ_RETRIES: u32 = 4;
+
+/// Maximum wait for a migration DDL statement to acquire its locks. The
+/// migration transaction is retried via [`retry_lost_race`] after a `55P03`
+/// lock timeout, so a schema change blocked on a long reader fails fast
+/// instead of waiting for the deadlock detector.
+const MIGRATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn migration_lock_timeout_sql() -> String {
+    format!(
+        "set local lock_timeout = '{}s'",
+        MIGRATION_LOCK_TIMEOUT.as_secs()
+    )
+}
+
 fn concurrent_catalog_update(error: &postgres::Error) -> bool {
     use postgres::error::SqlState;
     let Some(database) = error.as_db_error() else {
@@ -1074,6 +1101,7 @@ fn concurrent_catalog_update(error: &postgres::Error) -> bool {
     let code = database.code();
     *code == SqlState::T_R_SERIALIZATION_FAILURE
         || *code == SqlState::T_R_DEADLOCK_DETECTED
+        || *code == SqlState::LOCK_NOT_AVAILABLE
         || (*code == SqlState::INTERNAL_ERROR && database.message().contains("tuple concurrently"))
         || (*code == SqlState::UNIQUE_VIOLATION
             && database
@@ -1081,19 +1109,67 @@ fn concurrent_catalog_update(error: &postgres::Error) -> bool {
                 .is_some_and(|name| name.starts_with("pg_")))
 }
 
-fn retry_lost_race<T>(
-    mut run: impl FnMut() -> Result<T, postgres::Error>,
-) -> Result<T, postgres::Error> {
+/// Whether a read statement can be re-run after the server aborted it for a
+/// lock/serialization race. Only the two transaction-concurrency SQLSTATEs are
+/// retried: missing relations, permission failures, connection loss and other
+/// backend errors must surface immediately.
+fn read_concurrency_failure(error: &postgres::Error) -> bool {
+    use postgres::error::SqlState;
+    error.as_db_error().is_some_and(|database| {
+        matches!(
+            *database.code(),
+            SqlState::T_R_DEADLOCK_DETECTED | SqlState::T_R_SERIALIZATION_FAILURE
+        )
+    })
+}
+
+/// Run `run` with a bounded retry policy.
+///
+/// `retries` is the number of additional attempts after the first; `pause` is
+/// invoked with the 1-based attempt number before each retry. The loop is
+/// generic over the error type so policy tests run offline with injected
+/// errors and a recording pause.
+fn retry_with<T, E>(
+    retries: u32,
+    is_retryable: impl Fn(&E) -> bool,
+    mut pause: impl FnMut(u32),
+    mut run: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
     let mut attempt: u32 = 0;
     loop {
         match run() {
-            Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
+            Err(error) if attempt < retries && is_retryable(&error) => {
                 attempt += 1;
-                std::thread::sleep(retry_pause(attempt));
+                pause(attempt);
             }
             result => return result,
         }
     }
+}
+
+fn retry_lost_race<T>(
+    run: impl FnMut() -> Result<T, postgres::Error>,
+) -> Result<T, postgres::Error> {
+    retry_with(
+        MIGRATE_ATTEMPTS,
+        concurrent_catalog_update,
+        |attempt| std::thread::sleep(retry_pause(attempt)),
+        run,
+    )
+}
+
+/// Re-run an idempotent read (`query`/`query_one`/`query_opt`) after a
+/// deadlock or serialization failure. Write paths and explicit transactions
+/// never pass through this helper, so non-idempotent work is not retried.
+fn retry_read<T>(
+    run: impl FnMut() -> Result<T, postgres::Error>,
+) -> Result<T, postgres::Error> {
+    retry_with(
+        READ_RETRIES,
+        read_concurrency_failure,
+        |attempt| std::thread::sleep(read_retry_pause(attempt)),
+        run,
+    )
 }
 
 fn retry_pause(attempt: u32) -> std::time::Duration {
@@ -1102,6 +1178,16 @@ fn retry_pause(attempt: u32) -> std::time::Duration {
         .map_or(0, |elapsed| elapsed.subsec_nanos() ^ std::process::id())
         % 50;
     std::time::Duration::from_millis(u64::from(20 * attempt + jitter))
+}
+
+/// Short backoff for read retries: 5 ms per attempt plus 0–19 ms jitter.
+/// Worst case across [`READ_RETRIES`] is roughly 180 ms.
+fn read_retry_pause(attempt: u32) -> std::time::Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos() ^ std::process::id())
+        % 20;
+    std::time::Duration::from_millis(u64::from(5 * attempt + jitter))
 }
 
 #[cfg(test)]
@@ -1436,6 +1522,19 @@ impl PostgresStore {
         sql: &str,
         run: impl Fn(&mut Client, &postgres::Statement) -> Result<T, postgres::Error>,
     ) -> Result<T, StoreError> {
+        self.with_statement_raw(client, sql, run)
+            .map_err(|error| backend(&error))
+    }
+
+    /// Like [`Self::with_statement`] but keeps the raw [`postgres::Error`] so
+    /// read paths can classify a deadlock/serialization failure before the
+    /// error is flattened into [`StoreError`].
+    fn with_statement_raw<T>(
+        &self,
+        client: &mut Client,
+        sql: &str,
+        run: impl Fn(&mut Client, &postgres::Statement) -> Result<T, postgres::Error>,
+    ) -> Result<T, postgres::Error> {
         let statement = self.statement(client, sql)?;
         match run(client, &statement) {
             Err(error) if stale_statement(&error) => {
@@ -1445,13 +1544,17 @@ impl PostgresStore {
                     .0
                     .remove(sql);
                 let statement = self.statement(client, sql)?;
-                run(client, &statement).map_err(|error| backend(&error))
+                run(client, &statement)
             }
-            result => result.map_err(|error| backend(&error)),
+            result => result,
         }
     }
 
-    fn statement(&self, client: &mut Client, sql: &str) -> Result<postgres::Statement, StoreError> {
+    fn statement(
+        &self,
+        client: &mut Client,
+        sql: &str,
+    ) -> Result<postgres::Statement, postgres::Error> {
         let mut statements = self
             .statements
             .lock()
@@ -1459,7 +1562,7 @@ impl PostgresStore {
         if let Some(statement) = statements.0.get(sql) {
             return Ok(statement.clone());
         }
-        let statement = client.prepare(sql).map_err(|error| backend(&error))?;
+        let statement = client.prepare(sql)?;
         if statements.0.len() >= Statements::BOUND {
             statements.0.clear();
         }
@@ -1468,13 +1571,22 @@ impl PostgresStore {
     }
 
     fn query(&self, sql: &str, params: &Params<'_>) -> Result<Vec<Row>, StoreError> {
-        self.with_statement(&mut self.lock(), sql, |c, s| c.query(s, params))
+        retry_read(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_opt(&self, sql: &str, params: &Params<'_>) -> Result<Option<Row>, StoreError> {
-        self.with_statement(&mut self.lock(), sql, |c, s| c.query_opt(s, params))
+        retry_read(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_opt(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_one(&self, sql: &str, params: &Params<'_>) -> Result<Row, StoreError> {
-        self.with_statement(&mut self.lock(), sql, |c, s| c.query_one(s, params))
+        retry_read(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_scalar<T: for<'a> postgres::types::FromSql<'a>>(
         &self,
@@ -1951,6 +2063,190 @@ mod tests {
             Some(&postgres::error::SqlState::UNDEFINED_TABLE)
         );
         assert_eq!(calls, 1, "never run again");
+    }
+
+    #[test]
+    fn read_retry_policy_retries_then_succeeds_with_attempt_pauses() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Transient;
+        let mut calls: u32 = 0;
+        let mut pauses = Vec::new();
+        let result = super::retry_with(
+            super::READ_RETRIES,
+            |_error: &Transient| true,
+            |attempt| pauses.push(attempt),
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(Transient)
+                } else {
+                    Ok(calls)
+                }
+            },
+        );
+        assert_eq!(result, Ok(3));
+        assert_eq!(calls, 3);
+        assert_eq!(pauses, vec![1, 2]);
+    }
+
+    #[test]
+    fn read_retry_policy_propagates_unclassified_errors_without_pause() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Fatal;
+        let mut calls: u32 = 0;
+        let mut pauses = Vec::new();
+        let result: Result<u32, Fatal> = super::retry_with(
+            super::READ_RETRIES,
+            |_error: &Fatal| false,
+            |attempt| pauses.push(attempt),
+            || {
+                calls += 1;
+                Err(Fatal)
+            },
+        );
+        assert_eq!(result, Err(Fatal));
+        assert_eq!(calls, 1, "a genuine error is not retried");
+        assert!(pauses.is_empty());
+    }
+
+    #[test]
+    fn read_retry_policy_is_bounded_to_the_configured_retries() {
+        let mut calls: u32 = 0;
+        let mut pauses = Vec::new();
+        let result: Result<u32, ()> = super::retry_with(
+            super::READ_RETRIES,
+            |_error: &()| true,
+            |attempt| pauses.push(attempt),
+            || {
+                calls += 1;
+                Err(())
+            },
+        );
+        assert_eq!(result, Err(()));
+        assert_eq!(calls, super::READ_RETRIES + 1, "first attempt plus retries");
+        assert_eq!(
+            pauses,
+            (1..=super::READ_RETRIES).collect::<Vec<_>>(),
+            "pause before every retry"
+        );
+    }
+
+    #[test]
+    fn read_retry_backoff_total_stays_well_under_a_second() {
+        let total: Duration = (1..=super::READ_RETRIES)
+            .map(super::read_retry_pause)
+            .sum();
+        assert!(
+            total < Duration::from_millis(500),
+            "read retry backoff too long: {total:?}"
+        );
+        for attempt in 1..=super::READ_RETRIES {
+            assert!(
+                super::read_retry_pause(attempt) <= Duration::from_millis(40),
+                "attempt {attempt} pause too long"
+            );
+        }
+    }
+
+    /// Install `probe` which advances a sequence and raises `code` while the
+    /// counter is below `fail_below`, then returns the counter. Sequence
+    /// advances are not rolled back, so its value counts store attempts.
+    fn install_raising_read_probe(
+        admin: &mut Client,
+        name: &str,
+        code: &str,
+        fail_below: i64,
+    ) {
+        admin
+            .batch_execute(&format!(
+                "create sequence if not exists {name}_seq; \
+                 create or replace function {name}() returns bigint language plpgsql as $$ \
+                 declare n bigint; \
+                 begin \
+                   select nextval('{name}_seq') into n; \
+                   if n < {fail_below} then \
+                     raise exception using errcode = '{code}', message = 'simulated {code}'; \
+                   end if; \
+                   return n; \
+                 end $$;"
+            ))
+            .expect("install the read probe");
+    }
+
+    fn probe_calls(admin: &mut Client, name: &str) -> i64 {
+        admin
+            .query_one(
+                &format!("select last_value from {name}_seq"),
+                &[],
+            )
+            .expect("sequence value")
+            .get(0)
+    }
+
+    #[test]
+    fn a_store_read_retries_past_deadlock_and_succeeds() {
+        let schema = crate::testing::TestSchema::new("read_deadlock");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_read_probe(&mut admin, "deadlock_read_probe", "40P01", 3);
+        let value: i64 = store
+            .query_one("select deadlock_read_probe()", &[])
+            .expect("the read succeeded after retry")
+            .get(0);
+        assert_eq!(value, 3);
+        assert_eq!(probe_calls(&mut admin, "deadlock_read_probe"), 3);
+    }
+
+    #[test]
+    fn a_store_read_retries_past_serialization_failure() {
+        let schema = crate::testing::TestSchema::new("read_serialization");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_read_probe(&mut admin, "serial_read_probe", "40001", 2);
+        let value: i64 = store
+            .query("select serial_read_probe()", &[])
+            .expect("the read succeeded after retry")
+            .first()
+            .expect("one row")
+            .get(0);
+        assert_eq!(value, 2);
+        assert_eq!(probe_calls(&mut admin, "serial_read_probe"), 2);
+    }
+
+    #[test]
+    fn a_store_read_does_not_retry_a_non_deadlock_error() {
+        let schema = crate::testing::TestSchema::new("read_undefined_table");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_read_probe(&mut admin, "missing_table_probe", "42P01", i64::MAX);
+        let error = store
+            .query_one("select missing_table_probe()", &[])
+            .expect_err("undefined table propagates");
+        assert!(
+            error.to_string().contains("42P01"),
+            "the original backend error must be preserved: {error}"
+        );
+        assert_eq!(probe_calls(&mut admin, "missing_table_probe"), 1);
+    }
+
+    #[test]
+    fn a_persistent_read_deadlock_is_bounded_and_still_fails() {
+        let schema = crate::testing::TestSchema::new("read_deadlock_bound");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_read_probe(&mut admin, "persistent_deadlock_probe", "40P01", i64::MAX);
+        let error = store
+            .query_opt("select persistent_deadlock_probe()", &[])
+            .expect_err("the bounded retries give up");
+        assert!(
+            error.to_string().contains("40P01"),
+            "the last deadlock error must be returned: {error}"
+        );
+        assert_eq!(
+            probe_calls(&mut admin, "persistent_deadlock_probe"),
+            i64::from(super::READ_RETRIES + 1),
+            "the read retry bound is enforced"
+        );
     }
 
     #[test]
