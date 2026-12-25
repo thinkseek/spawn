@@ -1745,3 +1745,85 @@ fn gate_cap_mb_prevents_silent_l0_truncation_and_degradation_summary_counts() {
         ("spawn", 0, 1)
     );
 }
+
+#[test]
+fn beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_dropped() {
+    let (store, _schema, mut client) = rj_fixture("rj_beat_fencing_edges");
+    let node = enroll(&store, "n-edge", 81, &json!({}));
+    let b1 = boot(1);
+    let send = |s, h: &[(String, i64)], p: &[(String, i64)]| {
+        beat_once(&store, &node, &b1, s, &beat(h, p, 4, 50_000))
+    };
+
+    // 1. Completed job in `leases` (v_held) must be fenced; in `pending` -> acked.
+    store.remote_job_enqueue(&gate_job("job-done")).unwrap();
+    let g_done = idle_grants(&store, &node, 1);
+    complete(&store, &node, "job-done", 1);
+    let h_done = send(2, &g_done, &[]);
+    assert_eq!(h_done["renewed"], json!([]));
+    assert_eq!(
+        h_done["fenced"],
+        json!([{"job_id": "job-done", "lease_epoch": 1, "reason": "not_held"}])
+    );
+    let p_done = send(3, &[], &g_done);
+    assert_eq!(p_done["fenced"], json!([]));
+    assert_eq!(
+        p_done["acked_results"],
+        json!([{"job_id": "job-done", "lease_epoch": 1}])
+    );
+
+    // 2. Reconciliation restores in-grace `result_pending -> leased`, fences past-grace leases.
+    for id in ["job-live", "job-dead"] {
+        store.remote_job_enqueue(&gate_job(id)).unwrap();
+    }
+    let g_grace = gate_grants(&store, &node, 4, &[], 4);
+    for (id, d) in [("job-live", 30_000_i64), ("job-dead", -1_000_i64)] {
+        client.execute("update spawn_remote_jobs set state='result_pending', grace_until_ms=spawn_now_ms()+$1 where job_id=$2", &[&d, &id]).unwrap();
+    }
+    let rec = send(5, &g_grace, &[]);
+    assert_state(&store, "job-live", RemoteJobState::Leased);
+    assert_state(&store, "job-dead", RemoteJobState::ResultPending);
+    assert_eq!(
+        rec["renewed"],
+        json!([{"job_id": "job-live", "lease_epoch": 1}])
+    );
+    assert_eq!(
+        rec["fenced"],
+        json!([{"job_id": "job-dead", "lease_epoch": 1, "reason": "not_held"}])
+    );
+    complete(&store, &node, "job-live", 1);
+    client.execute("update spawn_remote_jobs set state='cancelled', node_id=null, boot_id=null where job_id='job-dead'", &[]).unwrap();
+
+    // 3. Unconfirmed grant omitted -> `grant_lost` (refunded); confirmed lease dropped -> `lease_dropped`.
+    store.remote_job_enqueue(&gate_job("job-drop")).unwrap();
+    assert_eq!(idle_grants(&store, &node, 6), [("job-drop".into(), 1)]);
+    assert!(grants(&send(7, &[], &[])).is_empty());
+    let fetch = |c: &mut Client| -> (String, i32, i32, String) {
+        let r = c
+            .query_one(
+                "select j.state, j.attempts, coalesce((j.grant_lost_counts ->> $1)::int, 0), \
+             (select e.kind #>> '{detail,record,reason}' from spawn_events e \
+               where e.event_name = 'node.recorded' \
+                 and e.kind #>> '{detail,record,type}'='remote_job.lease_fenced' \
+                 and e.kind #>> '{detail,record,job_id}'='job-drop' order by e.id desc limit 1) \
+             from spawn_remote_jobs j where j.job_id='job-drop'",
+                &[&node],
+            )
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2), r.get(3))
+    };
+    assert_eq!(
+        fetch(&mut client),
+        ("queued".into(), 0, 1, "grant_lost".into())
+    );
+    let g_conf = idle_grants(&store, &node, 8);
+    assert_eq!(
+        send(9, &g_conf, &[])["renewed"],
+        json!([{"job_id": "job-drop", "lease_epoch": 3}])
+    );
+    assert!(grants(&send(10, &[], &[])).is_empty());
+    assert_eq!(
+        fetch(&mut client),
+        ("queued".into(), 1, 0, "lease_dropped".into())
+    );
+}
