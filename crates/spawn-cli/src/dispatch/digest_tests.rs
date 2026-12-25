@@ -40,6 +40,7 @@ fn operational_alert_copy_is_inside_the_untrusted_boundary() {
     assert!(items[0].line.starts_with("<untrusted_worker_output>"));
     assert_eq!(items[0].line.matches("</").count(), 1);
     assert!(items[0].line.contains("archive the mission"));
+    assert!(!items[0].line.contains('\n'));
 }
 
 #[test]

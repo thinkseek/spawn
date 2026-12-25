@@ -125,7 +125,11 @@ fn short_sha(sha: &str) -> &str {
 pub(crate) fn wrap_untrusted_worker_output(text: impl Into<String>) -> String {
     let text = text.into();
     let escaped = text.replace('<', "&lt;");
-    format!("<untrusted_worker_output>\n{escaped}\n</untrusted_worker_output>")
+    if escaped.contains('\n') {
+        format!("<untrusted_worker_output>\n{escaped}\n</untrusted_worker_output>")
+    } else {
+        format!("<untrusted_worker_output>{escaped}</untrusted_worker_output>")
+    }
 }
 
 fn one_line(text: &str, limit: usize) -> String {
