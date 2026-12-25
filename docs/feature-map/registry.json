@@ -3771,8 +3771,11 @@
         "crates/spawn-cli/src/serve/stall.rs",
         "crates/spawn-cli/src/serve/push.rs",
         "crates/spawn-cli/src/serve/push_events.rs",
+        "crates/spawn-cli/src/serve/push_transport.rs",
+        "crates/spawn-cli/src/serve/push_transport_tests.rs",
         "crates/spawn-cli/src/serve/tests/push_enqueue.rs",
-        "crates/spawn-cli/src/serve/tests/push_unit.rs"
+        "crates/spawn-cli/src/serve/tests/push_unit.rs",
+        "crates/spawn-cli/src/serve/tests/push_delivery.rs"
       ],
       "relations": [
         {
