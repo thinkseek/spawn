@@ -891,6 +891,7 @@
         "crates/spawn-cli/src/agent_cmd.rs",
         "crates/spawn-cli/src/auth.rs",
         "crates/spawn-cli/src/commands/inspect.rs",
+        "crates/spawn-cli/src/commands/inspect_tests.rs",
         "crates/spawn-cli/src/commands/loops.rs",
         "crates/spawn-cli/src/commands/mod.rs",
         "crates/spawn-cli/src/commands/queue.rs",
