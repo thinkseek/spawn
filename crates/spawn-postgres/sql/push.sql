@@ -151,6 +151,5 @@ begin
     execute format('alter function spawn_push_status(text) set search_path = %I, pg_temp', v_schema);
     execute format('grant execute on function spawn_human_push(text, jsonb) to %I', v_human);
     execute format('grant execute on function spawn_push_status(text) to %I', v_reader);
-    execute format('revoke all on spawn_push_subscriptions, spawn_push_settings, '
-        || 'spawn_push_vapid from %I', v_reader);
+    execute format('revoke all on spawn_push_subscriptions, spawn_push_settings, spawn_push_vapid from %I', v_reader);
 end $$;
