@@ -74,7 +74,7 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     missing["remote_jobs_in_ledger"] = json!(stats["remote_jobs_total"].as_u64().unwrap_or(0));
     let summary = json!({
         "schema_version": 1, "generated_at_ms": now,
-        "source": {"current_user": stats["current_user"], "read_only": true,
+        "source": {"current_user": stats["current_user"], "read_only": stats["transaction_read_only"].as_bool().unwrap_or(false),
             "tables": ["mission_tasks","spawn_events","spawn_cost_messages","spawn_remote_jobs"],
             "finished_states": FINISHED, "include_open": o.open, "limit": o.limit,
             "window": {"since_ms": o.since, "until_ms": o.until}, "sessions": sessions.len()},
