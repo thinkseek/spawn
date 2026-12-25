@@ -468,14 +468,14 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
   return (
     <section aria-label={t("信赖度", "Trustworthiness")} className="border-b border-surface-border bg-inset/30 px-4 py-3.5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <ShieldCheck size={16} aria-hidden="true" className={tone.text} />
-          <span className="text-label font-semibold text-foreground">{t("信赖度", "Trustworthiness")}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <ShieldCheck size={16} aria-hidden="true" className={cx("shrink-0", tone.text)} />
+          <span className="shrink-0 text-label font-semibold text-foreground">{t("信赖度", "Trustworthiness")}</span>
           <span className="text-micro text-faint-foreground">
             {t("不烂尾 · 无摩擦 · 零打扰 · 验真可靠", "Completion · friction-free · hands-off · verified")}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {trust.enough && trust.value !== null ? (
             <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trust.value)}</span>
           ) : (
@@ -497,7 +497,12 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           <div className={cx("h-full transition-all", tone.bar)} style={{ width: `${Math.min(100, Math.max(0, trust.value * 100))}%` }} />
         </div>
       )}
-      <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4 [&>*]:min-w-0">
+      <div
+        className={cx(
+          "mt-3 grid gap-2 [&>*]:min-w-0",
+          pillars.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2 lg:grid-cols-4",
+        )}
+      >
         {pillars.map((p) => (
           <div key={p.key} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
             <div className="flex items-center justify-between gap-1 text-micro text-muted-foreground">

@@ -528,6 +528,7 @@ function extraAnswer(url, now) {
         gate_verdicts: 1, warnings: 0 },
     }),
     "/api/objectives": () => ({ generated_at_ms: now, halt_after: 3, missions: [] }),
+    "/api/push/config": () => ({ enabled: false, vapid_public_key: null }),
     "/api/subscriptions": () => ({
       generated_at_ms: now, read_only: true,
       keep: {

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
+import "./harness/tsxLoader.ts";
 import { cardFromHash, formatCost, normalizeCard } from "../src/push.ts";
 
 test("normalizeCard accepts only safe terminal payloads", () => {
@@ -35,4 +38,14 @@ test("card payload round-trips through the hash parser", () => {
 test("formatCost renders micro-USD", () => {
   assert.equal(formatCost(1_000_000, "en"), "cost $1.0000");
   assert.equal(formatCost(null, "zh"), "成本未知");
+});
+
+test("PushSection renders Spawn Card with accessible switch and centered track", async () => {
+  const { PushSection } = await import("../src/components/settings/PushSection.tsx");
+  const html = renderToStaticMarkup(createElement(PushSection, { readOnly: false }));
+  assert.match(html, /rounded-card/);
+  assert.doesNotMatch(html, /ui-crdc/);
+  assert.match(html, /role="switch"/);
+  assert.match(html, /aria-label="[^"]+"/);
+  assert.match(html, /h-6 w-11 items-center rounded-full/);
 });
