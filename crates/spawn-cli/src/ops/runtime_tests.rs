@@ -1,7 +1,9 @@
 //! Unit tests for `spawn ops maintenance|patrol|credential-health|relay`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 
 use crate::test_scratch::TestScratch;
 
@@ -14,9 +16,11 @@ use super::maintenance::{
 };
 use super::patrol::{
     GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
-    classify_gate_degradation, decide_wake, evaluate_graft_alert_transition,
-    evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake,
-    is_patrol_wake_alert, read_host_load, sync_graft_alerts,
+    build_graft_peer_alert, classify_gate_degradation, decide_wake,
+    enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
+    evaluate_pending_wake, format_friction_rsi_wake, is_patrol_wake_alert,
+    parse_peer_reconcile_errors, read_graft_log_tail, read_host_load, resolve_graft_log_path,
+    sync_graft_alerts, sync_graft_alerts_with_log, unhealthy_peer_names,
 };
 use super::relay::RelayKind;
 
@@ -711,4 +715,246 @@ fn patrol_graft_alert_dedupes_against_open_monitor_peers_alert_and_clears() {
     );
     clear_patrol();
     assert!(patrol_keys().is_empty());
+}
+
+#[test]
+fn patrol_graft_peer_names_parse_current_and_legacy_reason_wording() {
+    assert_eq!(
+        unhealthy_peer_names("unhealthy graft peers: thinkseek/spawn, thinkseek/pa"),
+        vec!["thinkseek/spawn".to_string(), "thinkseek/pa".to_string()]
+    );
+    assert_eq!(
+        unhealthy_peer_names("graft peer sync unhealthy: [thinkseek/spawn]"),
+        vec!["thinkseek/spawn".to_string()]
+    );
+    assert!(unhealthy_peer_names("graft health check failed: HTTP 503").is_empty());
+    assert!(unhealthy_peer_names("").is_empty());
+}
+
+#[test]
+fn patrol_graft_peer_reconcile_log_parses_last_line_and_bounds_reason() {
+    let peers = vec!["thinkseek/spawn".to_string()];
+    let incident = "2026-12-25T01:29:15Z peer reconcile thinkseek/spawn ok: \
+                    state=failed relation=local_ahead local=32959f68baf1 \
+                    peer=c937fed887a7 failures=11 \
+                    err=staged refs/heads/graft-sync/main required check failed: \
+                    n252/verify=failure (FAIL: fmt)\n";
+    let errors = parse_peer_reconcile_errors(incident, &peers);
+    assert_eq!(
+        errors.get("thinkseek/spawn").map(String::as_str),
+        Some(
+            "failed: staged refs/heads/graft-sync/main required check failed: \
+              n252/verify=failure (FAIL: fmt)"
+        )
+    );
+
+    // Last matching error line wins.
+    let last_wins = "ts peer reconcile a/b ok: state=failed err=first failure\n\
+                     ts peer reconcile a/b ok: state=failed err=second failure\n";
+    let errors = parse_peer_reconcile_errors(last_wins, &["a/b".to_string()]);
+    assert_eq!(
+        errors.get("a/b").map(String::as_str),
+        Some("failed: second failure")
+    );
+
+    // Non-requested peers are ignored; a later healthy ok-only line clears.
+    let mixed = "ts peer reconcile c/d ok: state=failed err=other peer\n\
+                 ts peer reconcile a/b ok: state=ok\n";
+    assert!(parse_peer_reconcile_errors(mixed, &["a/b".to_string()]).is_empty());
+
+    // state without err is still summarized.
+    let state_only = "ts peer reconcile a/b ok: state=failed relation=diverged\n";
+    let errors = parse_peer_reconcile_errors(state_only, &["a/b".to_string()]);
+    assert_eq!(errors.get("a/b").map(String::as_str), Some("state=failed"));
+
+    // Empty log text yields no entries.
+    assert!(parse_peer_reconcile_errors("", &peers).is_empty());
+
+    // Long messages are bounded and single-line, and credentials are redacted.
+    let long_err = "x".repeat(500);
+    let long_line = format!("ts peer reconcile a/b ok: state=failed err={long_err}");
+    let errors = parse_peer_reconcile_errors(&long_line, &["a/b".to_string()]);
+    let bounded = errors.get("a/b").expect("long reason");
+    assert!(bounded.chars().count() <= 400);
+    assert!(bounded.ends_with('…'));
+    assert!(!bounded.contains('\n'));
+
+    let secret_line = "ts peer reconcile a/b ok: state=failed \
+                       err=push failed Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456";
+    let errors = parse_peer_reconcile_errors(secret_line, &["a/b".to_string()]);
+    let redacted = errors.get("a/b").expect("redacted reason");
+    assert!(redacted.contains("[redacted]"));
+    assert!(!redacted.contains("abcdefghijklmnopqrstuvwxyz"));
+}
+
+#[test]
+fn patrol_graft_peer_alert_assembly_with_and_without_errors() {
+    use serde_json::json;
+
+    let reason = "unhealthy graft peers: thinkseek/spawn, thinkseek/pa";
+
+    // No parsed reasons: exact historical text/evidence shape.
+    let empty = BTreeMap::new();
+    let (text, evidence) = build_graft_peer_alert(reason, &empty);
+    assert_eq!(text, reason);
+    assert_eq!(evidence, json!({"source": "ops_patrol"}));
+
+    // One peer: the incident wording from the 2026-12-25 01:28 UTC alert.
+    let mut errors = BTreeMap::new();
+    errors.insert(
+        "thinkseek/spawn".to_string(),
+        "failed: staged refs/heads/graft-sync/main required check failed: \
+         n252/verify=failure (FAIL: fmt)"
+            .to_string(),
+    );
+    let (text, evidence) =
+        build_graft_peer_alert("unhealthy graft peers: thinkseek/spawn", &errors);
+    assert_eq!(
+        text,
+        "unhealthy graft peers: thinkseek/spawn (peer reconcile failed: \
+         staged refs/heads/graft-sync/main required check failed: \
+         n252/verify=failure (FAIL: fmt))"
+    );
+    assert_eq!(evidence["source"], "ops_patrol");
+    assert_eq!(
+        evidence["peer_errors"]["thinkseek/spawn"],
+        "failed: staged refs/heads/graft-sync/main required check failed: \
+         n252/verify=failure (FAIL: fmt)"
+    );
+
+    // Multiple peers follow the reason's metric order; evidence keeps all.
+    let mut errors = BTreeMap::new();
+    errors.insert("thinkseek/pa".to_string(), "failed: second".to_string());
+    errors.insert("thinkseek/spawn".to_string(), "failed: first".to_string());
+    let (text, evidence) = build_graft_peer_alert(reason, &errors);
+    assert_eq!(
+        text,
+        "unhealthy graft peers: thinkseek/spawn, thinkseek/pa \
+         (peer reconcile errors: thinkseek/spawn: failed: first; \
+         thinkseek/pa: failed: second)"
+    );
+    assert_eq!(evidence["peer_errors"]["thinkseek/spawn"], "failed: first");
+    assert_eq!(evidence["peer_errors"]["thinkseek/pa"], "failed: second");
+
+    // The pure log entry point gates on the peers condition and preserves the
+    // old shape for health/metrics failures and empty logs.
+    let incident = "ts peer reconcile thinkseek/spawn ok: state=failed err=boom\n";
+    let (text, evidence) = enrich_graft_peer_alert_with_log(reason, incident);
+    assert!(text.contains("peer reconcile failed: boom"));
+    assert_eq!(evidence["peer_errors"]["thinkseek/spawn"], "failed: boom");
+
+    let (text, evidence) =
+        enrich_graft_peer_alert_with_log("graft health check failed: HTTP 503 down", incident);
+    assert_eq!(text, "graft health check failed: HTTP 503 down");
+    assert!(evidence.get("peer_errors").is_none());
+
+    let (text, evidence) =
+        enrich_graft_peer_alert_with_log("unhealthy graft peers: thinkseek/spawn", "");
+    assert_eq!(text, "unhealthy graft peers: thinkseek/spawn");
+    assert_eq!(evidence, json!({"source": "ops_patrol"}));
+}
+
+#[test]
+fn patrol_graft_log_tail_is_bounded_and_tolerates_missing_or_directory_paths() {
+    let sc = TestScratch::new("ops", "graftlog");
+    let missing = sc.0.join("does-not-exist.log");
+    assert_eq!(read_graft_log_tail(&missing), "");
+
+    let small = sc.0.join("small.log");
+    fs::write(&small, "first line\nsecond line\n").unwrap();
+    assert_eq!(read_graft_log_tail(&small), "first line\nsecond line\n");
+
+    // A huge file: only the last 256 KiB is read and the partial first line
+    // after the seek boundary is dropped.
+    let huge = sc.0.join("huge.log");
+    let giant_line = "A".repeat(300_000);
+    let tail_line = "last complete reconcile line\n";
+    fs::write(&huge, format!("{giant_line}\n{tail_line}")).unwrap();
+    let tail = read_graft_log_tail(&huge);
+    assert!(tail.contains("last complete reconcile line"));
+    assert!(!tail.contains('A'), "partial giant line must be dropped");
+    assert!(tail.chars().count() <= 256 * 1024 + tail_line.len());
+
+    // Reading a directory fails at read time and degrades to empty.
+    assert_eq!(read_graft_log_tail(&sc.0), "");
+}
+
+#[test]
+fn patrol_graft_log_path_resolves_env_override_then_default() {
+    assert_eq!(
+        resolve_graft_log_path(None, None),
+        PathBuf::from("/data/graft/logs/graftd.log")
+    );
+    assert_eq!(
+        resolve_graft_log_path(Some("  /custom/graftd.log  ".to_string()), None),
+        PathBuf::from("/custom/graftd.log")
+    );
+    assert_eq!(
+        resolve_graft_log_path(None, Some("/fallback/graftd.log".to_string())),
+        PathBuf::from("/fallback/graftd.log")
+    );
+    assert_eq!(
+        resolve_graft_log_path(Some("   ".to_string()), Some(String::new())),
+        PathBuf::from("/data/graft/logs/graftd.log")
+    );
+}
+
+#[test]
+fn patrol_graft_peer_alert_persists_reconcile_error_evidence() {
+    use serde_json::json;
+    use spawn_postgres::testing::TestSchema;
+
+    let schema = TestSchema::new("patrol_graft_peer_evidence");
+    let store = schema.store();
+    let reason = "unhealthy graft peers: thinkseek/spawn";
+    let incident_log = "2026-12-25T01:29:15Z peer reconcile thinkseek/spawn ok: \
+                        state=failed relation=local_ahead failures=11 \
+                        err=staged refs/heads/graft-sync/main required check failed: \
+                        n252/verify=failure (FAIL: fmt)\n";
+
+    let open_peers_alerts = || store.open_alert_rows_of(&["graft_unhealthy"]).unwrap();
+
+    sync_graft_alerts_with_log(
+        &store,
+        &GraftAlertAction::Fire {
+            reason: reason.to_string(),
+        },
+        1_798_162_112_000,
+        incident_log,
+    );
+    let rows = open_peers_alerts();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["key"], json!("graft_unhealthy:graftd:1798162112000"));
+    assert_eq!(row["kind"], "graft_unhealthy");
+    assert_eq!(row["subject"], "graftd");
+    assert_eq!(
+        row["text"],
+        "unhealthy graft peers: thinkseek/spawn (peer reconcile failed: \
+         staged refs/heads/graft-sync/main required check failed: \
+         n252/verify=failure (FAIL: fmt))"
+    );
+    assert_eq!(row["evidence"]["source"], "ops_patrol");
+    assert_eq!(
+        row["evidence"]["peer_errors"]["thinkseek/spawn"],
+        "failed: staged refs/heads/graft-sync/main required check failed: \
+         n252/verify=failure (FAIL: fmt)"
+    );
+
+    // Recovery clears the episode; a later fire without a log line keeps the
+    // historical text/evidence shape.
+    sync_graft_alerts_with_log(&store, &GraftAlertAction::Clear {}, 0, "");
+    assert!(open_peers_alerts().is_empty());
+    sync_graft_alerts_with_log(
+        &store,
+        &GraftAlertAction::Fire {
+            reason: reason.to_string(),
+        },
+        1_798_162_202_000,
+        "",
+    );
+    let rows = open_peers_alerts();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], reason);
+    assert_eq!(rows[0]["evidence"], json!({"source": "ops_patrol"}));
 }

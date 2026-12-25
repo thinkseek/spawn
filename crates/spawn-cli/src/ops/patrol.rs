@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -190,6 +191,16 @@ const GRAFT_ALERT_KIND: &str = "graft_unhealthy";
 const GRAFT_ALERT_SUBJECT: &str = "graftd";
 const GRAFT_ALERT_PREFIX: &str = "graft_unhealthy:graftd:";
 const GRAFT_UNHEALTHY_MIN_STREAK: u64 = 2;
+/// Optional override for the graftd reconcile log used to enrich peer alerts.
+const GRAFT_LOG_ENV: &str = "SPAWN_GRAFT_LOG";
+const GRAFT_LOG_FALLBACK_ENV: &str = "GRAFT_LOG";
+const GRAFT_LOG_DEFAULT_PATH: &str = "/data/graft/logs/graftd.log";
+/// Only the last tail of an (possibly huge) graftd log is read.
+const GRAFT_LOG_TAIL_BYTES: u64 = 256 * 1024;
+/// Per-peer reconcile reason cap in characters (the truncation ellipsis included).
+const GRAFT_PEER_REASON_MAX_CHARS: usize = 400;
+/// Per-peer details rendered inline in alert text; evidence keeps every peer.
+const GRAFT_PEER_TEXT_DETAIL_MAX: usize = 8;
 const GATE_DEG_ALERT_KIND: &str = "gate_degradation";
 const GATE_DEG_ALERT_PREFIX: &str = "gate_degradation:";
 const GATE_DEG_WINDOW_MS: i64 = 3_600_000;
@@ -381,8 +392,244 @@ fn graft_peers_duplicate_open(store: &PostgresStore, reason: &str) -> bool {
     crate::alerts::open_graft_host_peers_alert(store)
 }
 
+/// Peer names named by the unhealthy-peers reason. The classifier emits the
+/// current wording `unhealthy graft peers: a, b`; the older fixture phrasing
+/// `graft peer sync unhealthy: [a, b]` is accepted as well.
+pub(super) fn unhealthy_peer_names(reason: &str) -> Vec<String> {
+    let rest = reason
+        .strip_prefix("unhealthy graft peers:")
+        .or_else(|| reason.strip_prefix("graft peer sync unhealthy:"))
+        .unwrap_or("")
+        .trim();
+    let rest = rest
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(rest);
+    rest.split([',', ';'])
+        .map(str::trim)
+        .filter(|peer| !peer.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn graft_log_path() -> PathBuf {
+    resolve_graft_log_path(env_value(GRAFT_LOG_ENV), env_value(GRAFT_LOG_FALLBACK_ENV))
+}
+
+pub(super) fn resolve_graft_log_path(primary: Option<String>, fallback: Option<String>) -> PathBuf {
+    let configured = primary
+        .or(fallback)
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
+    configured.map_or_else(|| PathBuf::from(GRAFT_LOG_DEFAULT_PATH), PathBuf::from)
+}
+
+/// Read at most the last [`GRAFT_LOG_TAIL_BYTES`] of `path`. Missing,
+/// unreadable or unseekable files yield an empty string so the probe never
+/// fails because of the optional log enrichment. The partial first line left
+/// by seeking into the middle of the file is discarded.
+pub(super) fn read_graft_log_tail(path: &Path) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(GRAFT_LOG_TAIL_BYTES);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(GRAFT_LOG_TAIL_BYTES).unwrap_or_default());
+    if file
+        .take(GRAFT_LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    if start == 0 {
+        return text.into_owned();
+    }
+    match text.find('\n') {
+        Some(idx) => text[idx + 1..].to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Value of a whitespace-boundary `key=...` field. For a final free-text field
+/// such as `err=<message with spaces>`, the value runs to end of line.
+fn reconcile_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let mut from = 0usize;
+    loop {
+        let at = from + text[from..].find(&needle)?;
+        let boundary_ok = at == 0
+            || text
+                .as_bytes()
+                .get(at - 1)
+                .is_some_and(u8::is_ascii_whitespace);
+        if boundary_ok {
+            return Some(text[at + needle.len()..].trim());
+        }
+        from = at + needle.len();
+    }
+}
+
+/// Summarize one `peer reconcile <peer> ... state=... err=...` record, preferring
+/// the error text and prefixing a non-ok state (e.g. `failed: ...`).
+fn reconcile_reason(rest: &str) -> Option<String> {
+    let state = reconcile_field(rest, "state")
+        .and_then(|value| value.split_whitespace().next())
+        .filter(|value| !value.is_empty());
+    let err = reconcile_field(rest, "err").filter(|value| !value.is_empty());
+    let raw = match (state, err) {
+        (Some(state), Some(err)) if state != "ok" => format!("{state}: {err}"),
+        (Some(_) | None, Some(err)) => err.to_owned(),
+        (Some(state), None) if state != "ok" => format!("state={state}"),
+        _ => return None,
+    };
+    let redacted = redact(&raw);
+    Some(crate::text_util::one_line(
+        &redacted,
+        GRAFT_PEER_REASON_MAX_CHARS.saturating_sub(1),
+    ))
+}
+
+/// Parse the latest reconcile summary for each requested peer from a graftd
+/// log tail. Lines for other peers are ignored; the last line per peer wins,
+/// and a later line without an error/non-ok state clears that peer's summary.
+pub(super) fn parse_peer_reconcile_errors(
+    log_text: &str,
+    peers: &[String],
+) -> BTreeMap<String, String> {
+    let wanted: BTreeSet<&str> = peers.iter().map(String::as_str).collect();
+    let mut errors = BTreeMap::new();
+    for line in log_text.lines() {
+        let Some(pos) = line.find("peer reconcile ") else {
+            continue;
+        };
+        let rest = &line[pos + "peer reconcile ".len()..];
+        let Some(peer) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if !wanted.contains(peer) {
+            continue;
+        }
+        // The last line per peer wins; a later line without an error/non-ok
+        // state clears any earlier summary.
+        match reconcile_reason(rest) {
+            Some(reason) => {
+                errors.insert(peer.to_owned(), reason);
+            }
+            None => {
+                errors.remove(peer);
+            }
+        }
+    }
+    errors
+}
+
+/// Assemble the alert `text` and `evidence` for an unhealthy-peers reason,
+/// appending the latest per-peer reconcile errors when available. Without
+/// errors the text and evidence are byte-for-byte the historical shape.
+pub(super) fn build_graft_peer_alert(
+    reason: &str,
+    peer_errors: &BTreeMap<String, String>,
+) -> (String, Value) {
+    let mut evidence = Map::new();
+    evidence.insert("source".to_owned(), Value::String("ops_patrol".to_owned()));
+    if peer_errors.is_empty() {
+        return (reason.to_owned(), Value::Object(evidence));
+    }
+    let mut order = unhealthy_peer_names(reason);
+    for peer in peer_errors.keys() {
+        if !order.contains(peer) {
+            order.push(peer.clone());
+        }
+    }
+    let details: Vec<(&String, &String)> = order
+        .iter()
+        .filter_map(|peer| peer_errors.get(peer).map(|err| (peer, err)))
+        .collect();
+    if details.is_empty() {
+        return (reason.to_owned(), Value::Object(evidence));
+    }
+    let error_fields: Map<String, Value> = details
+        .iter()
+        .map(|(peer, err)| {
+            (
+                peer.as_str().to_owned(),
+                Value::String(err.as_str().to_owned()),
+            )
+        })
+        .collect();
+    evidence.insert("peer_errors".to_owned(), Value::Object(error_fields));
+
+    let text = if details.len() == 1 {
+        format!("{reason} (peer reconcile {})", details[0].1)
+    } else {
+        let shown: Vec<String> = details
+            .iter()
+            .take(GRAFT_PEER_TEXT_DETAIL_MAX)
+            .map(|(peer, err)| format!("{peer}: {err}"))
+            .collect();
+        let mut suffix = shown.join("; ");
+        let omitted = details.len().saturating_sub(GRAFT_PEER_TEXT_DETAIL_MAX);
+        if omitted > 0 {
+            let _ = write!(suffix, "; +{omitted} more");
+        }
+        format!("{reason} (peer reconcile errors: {suffix})")
+    };
+    (text, Value::Object(evidence))
+}
+
+/// Enrich an unhealthy-peers alert with the tail of the configured graftd log.
+/// Non-peers reasons and unreadable/missing logs degrade to the old shape.
+fn enrich_graft_peer_alert(reason: &str) -> (String, Value) {
+    if !crate::alerts::graft_reason_reports_unhealthy_peers(reason) {
+        return (reason.to_owned(), json!({"source": "ops_patrol"}));
+    }
+    let tail = read_graft_log_tail(&graft_log_path());
+    enrich_graft_peer_alert_with_log(reason, &tail)
+}
+
+/// Same enrichment as [`enrich_graft_peer_alert`] with an explicit log tail,
+/// kept pure for tests.
+pub(super) fn enrich_graft_peer_alert_with_log(reason: &str, log_text: &str) -> (String, Value) {
+    if !crate::alerts::graft_reason_reports_unhealthy_peers(reason) {
+        return (reason.to_owned(), json!({"source": "ops_patrol"}));
+    }
+    let peers = unhealthy_peer_names(reason);
+    if peers.is_empty() {
+        return (reason.to_owned(), json!({"source": "ops_patrol"}));
+    }
+    let errors = parse_peer_reconcile_errors(log_text, &peers);
+    build_graft_peer_alert(reason, &errors)
+}
+
 /// Fire/clear the idempotent `graft_unhealthy:graftd:` alert set.
 pub(super) fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction, now: i64) {
+    sync_graft_alerts_inner(store, action, now, None);
+}
+
+/// Test seam: persist alerts using an explicit graftd log tail.
+#[cfg(test)]
+pub(super) fn sync_graft_alerts_with_log(
+    store: &PostgresStore,
+    action: &GraftAlertAction,
+    now: i64,
+    log_text: &str,
+) {
+    sync_graft_alerts_inner(store, action, now, Some(log_text));
+}
+
+fn sync_graft_alerts_inner(
+    store: &PostgresStore,
+    action: &GraftAlertAction,
+    now: i64,
+    log_text: Option<&str>,
+) {
     let open = store
         .open_alert_rows_of(&[GRAFT_ALERT_KIND])
         .unwrap_or_default();
@@ -394,10 +641,14 @@ pub(super) fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction
     match action {
         GraftAlertAction::Fire { reason } => {
             if keys.is_empty() && !graft_peers_duplicate_open(store, reason) {
+                let (text, evidence) = match log_text {
+                    Some(tail) => enrich_graft_peer_alert_with_log(reason, tail),
+                    None => enrich_graft_peer_alert(reason),
+                };
                 let rec = json!({"type": "alert.fired",
                     "key": format!("{GRAFT_ALERT_PREFIX}{now}"),
                     "kind": GRAFT_ALERT_KIND, "subject": GRAFT_ALERT_SUBJECT,
-                    "evidence": {"source": "ops_patrol"}, "text": reason, "notice": false});
+                    "evidence": evidence, "text": text, "notice": false});
                 let _ = store.alert_record(&rec);
             }
         }
