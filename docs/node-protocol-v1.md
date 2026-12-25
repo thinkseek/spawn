@@ -124,7 +124,7 @@ Owner-only `spawn node toolchain set --manifest <path>` / `off` arms or disarms 
 
 ### 3.2 Backoff and timeouts
 
-Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; every `503` also carries `X-Spawn-Unavailable-Reason`, see §2.4). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 6,
+Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; every `503` also carries `X-Spawn-Unavailable-Reason`, see §2.4). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 64,
 backlog 64):
 
 | Wait | Bound |

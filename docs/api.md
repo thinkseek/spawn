@@ -807,7 +807,7 @@ HTTP/1.1 over UNIX domain stream socket (`AF_UNIX`, `SOCK_STREAM`) at `$XDG_RUNT
 | `node` | **`6`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway` for the 6 ledger bridges; `none` for `/ipc/v1/node/cas`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
 
-`SPAWN_SERVE_{READS,WRITES,NODE,EVENTS}_POOL` override defaults (`>= 1`, fail closed). With 6 `SPAWN_NODE_GATEWAY_WORKERS`, total PG connections stay `<= 22` ([ops.md](./ops.md)).
+`SPAWN_SERVE_{READS,WRITES,NODE,EVENTS}_POOL` override defaults (`>= 1`, fail closed). With `SPAWN_NODE_GATEWAY_DB_POOL` at its default `6`, the gateway's workers share that bounded pool and total PG connections stay `<= 22` ([ops.md](./ops.md)).
 
 ### 3. Canonical IPC Endpoints
 
