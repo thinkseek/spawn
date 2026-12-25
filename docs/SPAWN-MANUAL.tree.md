@@ -90,7 +90,8 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── Chat (`chat`)          ──> `#/agents` (下方严格双屏 Swarm 控台) + `#/sessions` (事件时间线与调用链) + `#/terminal` (`#/terminal/<addr>` 纯全屏终端直达)
 │   │   ├── Automation (`automation`) ──> `#/automation` (运行中任务线、常驻循环、授权定时与事件触发记录)
 │   │   ├── Settings (`settings`)  ──> `#/settings` (默认 `#/settings/subscriptions` 只读 Keep 实时凭据与配额池 + `#/settings/policies` 访问角色/设备/项目策略与移动终态 Web Push 自选开关（默认关；`/api/push/*` 经同一 human 授权，VAPID 密钥服务端生成存 PG）) + `#/cost` (费用与预算账本) + `#/hardware` (节点 CPU/内存/磁盘/压力遥测) + `#/grading` (三级预设、系统摩擦账本与 episode 回放) + `#/scorecard` (自治评分卡)
-│   │   └── Presentation           ──> `#/show` (`?present` 全屏无壳大屏看板)
+│   │   ├── Presentation           ──> `#/show` (`?present` 全屏无壳大屏看板)
+│   │   └── MobilePushCard         ──> `#/push`（Web Push 通知点击后的紧凑终态卡片 `?p=<payload>`，批准/拒绝复用 `/api/approvals/<session>/act` 同一授权路径）
 │   ├── Agents_Two_Screen_Constitution (不可妥协 · 由 `App.tsx::isPureTerminal` 强约束)
 │   │   ├── Screen_1_Swarm_Overview──> `#/agents` **纯粹实时语义状态墙 (`AgentsConsoleView` + `SwarmOverview` + `ProjectResidentsBand` + `AgentPresenceScene` + `agentPresence.ts`)**: **严禁**出现任何原始终端文本墙或黑色终端小窗 (`screen_preview` 仅作前端静默语义推断输入, 清洗 CLI/URL/ops 协议噪音, 隐藏原始内部 pane ID, 原始 PTY 终端严格独占 Screen 2); 顶部 Pulse Bar + 顶排 `节点守护` 浅色语义微场景卡片 (9 态封闭 ADT `AgentPresenceKind` 视觉场景 + 动作动词/目标芯片/产品化摘要、在线一键打开终端 / 未上岗一键唤醒 `guardian/ensure`) + 中排 `项目常驻代理` (`ProjectResidentsBand`, 展示每个活跃 Mission 绑定的专属常驻代理、连续 `session_id`、跨节点可恢复节点数与一键进入会话/项目) + 次排去重 `协作代理` (排除已展示的守护终端，零重复行，按 `attention > working > queued > idle > error` 排序); 自适应密度 (`<= 12` 语义卡片 / `> 12` 单行紧凑语义条, `SWARM_COMPACT_THRESHOLD = 12`, 支持 `自动/卡片/紧凑` 三档切换 `auto|cards|compact`); 其他会话与历史记录默认折叠隐藏
 │   │   └── Screen_2_Pure_Terminal ──> `#/agents?terminal=<node>/<local>` (及 `#/terminal/<addr>`) **100% 独立满屏 `xterm.js` PTY 终端 (`StandaloneTerminalView`)**: 仅保留极简单行顶栏 (`← 返回`、身份标识、在线状态徽章、重连); **严禁**与终端混排任何侧边栏、Swarm 轨、Activity 事件流、Composer 输入面板或 Inspector 抽屉

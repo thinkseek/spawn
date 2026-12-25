@@ -608,7 +608,7 @@ export const fetchAlertHistory = (signal: AbortSignal, since = "24h"): Promise<A
 const keyHeader = (body: Record<string, unknown>): Record<string, string> =>
   typeof body.key === "string" ? { "Idempotency-Key": body.key } : {};
 
-async function postJson(
+export async function postJson(
   url: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,

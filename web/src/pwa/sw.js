@@ -92,6 +92,49 @@ async function cacheFirst(request, key, event) {
   return res;
 }
 
+self.addEventListener("push", (event) => {
+  if (!event.data) return;
+  let card;
+  try {
+    card = event.data.json();
+  } catch {
+    return;
+  }
+  if (!card || typeof card.title !== "string") return;
+  const statusText =
+    card.status === "failed" ? "Failed" : card.status === "needs_decision" ? "Needs decision" : "Delivered";
+  const cost =
+    typeof card.cost_micro_usd === "number"
+      ? ` · $${(card.cost_micro_usd / 1_000_000).toFixed(2)}`
+      : "";
+  const href = `/#/push?p=${encodeURIComponent(JSON.stringify(card))}`;
+  event.waitUntil(
+    self.registration.showNotification(card.title, {
+      body: `${statusText}${cost}`,
+      tag: `spawn-push:${card.status}:${card.link}`,
+      data: { href },
+      icon: "/icon.svg",
+      badge: "/icon.svg",
+    }),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const href = event.notification.data?.href || "/#/missions";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      const sameOrigin = clients.find((client) => new URL(client.url).origin === self.location.origin);
+      if (sameOrigin) {
+        sameOrigin.focus();
+        sameOrigin.navigate(href);
+        return;
+      }
+      return self.clients.openWindow(href);
+    }),
+  );
+});
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
