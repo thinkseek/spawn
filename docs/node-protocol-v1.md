@@ -69,7 +69,9 @@ The body is `{"v":1,"error":"<error>","server_time_ms":N}`, signed (`refusals.js
 
 Outside the table, a missing artifact or manifest is a signed `404 {"v":1,"error":"not_found",...}`. An artifact range that starts past the end is a `416` with `Content-Range: bytes */<len>` and an empty body. Like every artifact answer it is **unsigned**: it says nothing a node acts on beyond "fetch the whole file".
 
-Every `503 busy` refusal additionally carries the diagnostic `X-Spawn-Unavailable-Reason` header with one of `pool_busy` (checked-out saturation after the busy retries), `connect_settle` (cold-connect settle cap), `connector_error` (connector establishment failure after its retries), `query_timeout` (heartbeat statement/lock timeout after retries), `query_error` (other ledger/query failure), `upgrade_admission_busy` (terminal-bridge upgrade replay table saturated), or `unavailable` (other gateway-local storage/spool failure). The signed JSON body stays `{"v":1,"error":"busy","server_time_ms":N}` for every code, so signature verification and the server-error fingerprint are unchanged; the header is diagnostic only and is not part of the signed body.
+Every signed `503 busy` protocol refusal additionally carries the diagnostic `X-Spawn-Unavailable-Reason` header with one of `pool_busy` (checked-out saturation after the busy retries), `connect_settle` (cold-connect settle cap), `connector_error` (connector establishment failure after its retries), `query_timeout` (heartbeat statement/lock timeout after retries), `query_error` (other ledger/query failure), `upgrade_admission_busy` (terminal-bridge upgrade replay table saturated), or `unavailable` (other gateway-local storage/spool failure). The signed JSON body stays `{"v":1,"error":"busy","server_time_ms":N}` for every code, so signature verification and the server-error fingerprint are unchanged; the header is diagnostic only and is not part of the signed body.
+
+That header is scoped to the signed protocol refusals above. Other gateway `503` answers are unsigned and do not carry it: the HTTP worker-backlog overload in `crates/spawn-node-gateway/src/http.rs::write_overload_503` answers `{"error":"service unavailable"}` with `Connection: close` (the shared accept backlog also serves the loopback admin listener); the loopback admin terminal routes (`/internal/v1/terminals*`) answer `{"error":"terminal_busy"}`, `{"error":"terminal_bridge_unavailable"}`, or `{"error":"io"}`; and terminal-bridge RPC errors relayed by those routes use `{"error":"<message>","kind":"<kind>"}`, with `kind` `busy` for `bridge request waiter capacity exceeded` and `max concurrent streams exceeded`, `unavailable` for `node {node_name} bridge session closed`, `node bridge is draining`, and `node {node_name} is not connected to terminal bridge`, and `runtime_unavailable` for `runtime ledger unavailable`.
 
 #### Order of checks
 
@@ -124,7 +126,7 @@ Owner-only `spawn node toolchain set --manifest <path>` / `off` arms or disarms 
 
 ### 3.2 Backoff and timeouts
 
-Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; every `503` also carries `X-Spawn-Unavailable-Reason`, see §2.4). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 64,
+Backoff refusals (§2.4) and transport/sig failures use **Full Jitter** `[0, min(cap, base * 2^n))` (`429`/`503` both keep the signed body `error:"busy"`; the signed `503 busy` protocol refusals carry `X-Spawn-Unavailable-Reason`, see §2.4 — unsigned gateway `503` surfaces do not, see the note there). Gateway worker timeouts (`SPAWN_NODE_GATEWAY_WORKERS`, default 64,
 backlog 64):
 
 | Wait | Bound |
