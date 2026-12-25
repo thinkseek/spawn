@@ -183,6 +183,13 @@ const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
         pinned_search_path: true,
     },
     FunctionContract {
+        name: "spawn_human_push_events",
+        identity_args: "p_op text, p_payload jsonb",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
+    FunctionContract {
         name: "spawn_human_replay",
         identity_args: "p_id bigint, p_key text, p_session text, p_action jsonb",
         result_type: "bigint",
