@@ -7870,6 +7870,9 @@ alter table spawn_node_state add column if not exists last_auto_undegrade_ms big
 -- Split gate strikes from host (agent/other) strikes so an unrelated successful job cannot reset them.
 alter table spawn_node_state add column if not exists gate_fault_strikes integer not null default 0
     check (gate_fault_strikes >= 0);
+-- Timestamp each kind's last fault strike so sub-degraded strikes decay after fault-free health instead of starving peers.
+alter table spawn_node_state add column if not exists host_fault_strike_at_ms bigint;
+alter table spawn_node_state add column if not exists gate_fault_strike_at_ms bigint;
 
 -- AR-5C: an `agent` job (a remote agent session).
 do $$ begin
@@ -8093,7 +8096,8 @@ begin
            enroll_token_sha256 = null, enroll_expires_ms = null, enrolled_at_ms = v_now,
            boot_id = p_boot_id, boot_seen_ms = v_now, beat_seq = 0, seq_hi = 0, seq_window = 0,
            last_beat_ms = v_now, beat = null, warm_bases = '{}', lost_recorded = false,
-           degraded = false, host_fault_strikes = 0, gate_fault_strikes = 0,
+           degraded = false, host_fault_strikes = 0, host_fault_strike_at_ms = null,
+           gate_fault_strikes = 0, gate_fault_strike_at_ms = null,
            degraded_at_ms = null, degraded_build_sha = null, degraded_spec_sha256 = null,
            spec_sha256 = p_spec_sha256, spec = p_spec, spec_at_ms = v_now
      where name = v_n.name;
@@ -8698,6 +8702,9 @@ declare
     v_load1 bigint;
     c_defer_ms constant bigint := 10000;
     c_fresh_ms constant bigint := 15000;
+    -- Sub-degraded fault strikes decay by 1 per 30 min of healthy ready heartbeats so a stale strike never starves a node.
+    c_strike_decay_ms constant bigint := 1800000;
+    v_strike_dirty boolean := false;
     -- R2: an offer reservation (and an `upgrading` beat) stays authoritative for this long.
     c_offer_ttl_ms constant bigint := 180000;
     -- Issue #467: the per-node unacknowledged-offer COOLDOWN is deliberately longer than the 180 s reservation TTL (15 min).
@@ -8841,6 +8848,34 @@ begin
     v_need_spec := v_n.spec_sha256 is distinct from (p_beat ->> 'spec_sha256');
     -- Grants: at most two an answer, each within what the node says is free (L0, or spilled to L1), to a ready node.
     if not v_n.drained and not v_n.degraded and not v_need_spec and spawn_node_ready(p_beat) then
+        if v_n.host_fault_strikes > 0 then
+            if v_n.host_fault_strike_at_ms is null then
+                v_n.host_fault_strike_at_ms := v_now;
+                v_strike_dirty := true;
+            elsif v_now - v_n.host_fault_strike_at_ms >= c_strike_decay_ms then
+                v_n.host_fault_strikes := v_n.host_fault_strikes - 1;
+                v_n.host_fault_strike_at_ms := case when v_n.host_fault_strikes > 0 then v_now else null end;
+                v_strike_dirty := true;
+            end if;
+        end if;
+        if v_n.gate_fault_strikes > 0 then
+            if v_n.gate_fault_strike_at_ms is null then
+                v_n.gate_fault_strike_at_ms := v_now;
+                v_strike_dirty := true;
+            elsif v_now - v_n.gate_fault_strike_at_ms >= c_strike_decay_ms then
+                v_n.gate_fault_strikes := v_n.gate_fault_strikes - 1;
+                v_n.gate_fault_strike_at_ms := case when v_n.gate_fault_strikes > 0 then v_now else null end;
+                v_strike_dirty := true;
+            end if;
+        end if;
+        if v_strike_dirty then
+            update spawn_node_state
+               set host_fault_strikes = v_n.host_fault_strikes,
+                   host_fault_strike_at_ms = v_n.host_fault_strike_at_ms,
+                   gate_fault_strikes = v_n.gate_fault_strikes,
+                   gate_fault_strike_at_ms = v_n.gate_fault_strike_at_ms
+             where name = v_n.name;
+        end if;
         v_avail := spawn_node_avail(p_beat);
         for v_job in
             select j.* from spawn_remote_jobs j
@@ -10146,8 +10181,9 @@ begin
         update spawn_node_state set drained = true where name = p_name;
     elsif p_action = 'undrain' then
         if not v_n.drained and not v_n.degraded then return false; end if;
-        update spawn_node_state set drained = false, degraded = false, host_fault_strikes = 0,
-                                    gate_fault_strikes = 0,
+        update spawn_node_state set drained = false, degraded = false,
+                                    host_fault_strikes = 0, host_fault_strike_at_ms = null,
+                                    gate_fault_strikes = 0, gate_fault_strike_at_ms = null,
                                     degraded_at_ms = null, degraded_build_sha = null, degraded_spec_sha256 = null
          where name = p_name;
     else
@@ -10219,7 +10255,10 @@ begin
             end if;
         end if;
         continue when v_reason is null;
-        update spawn_node_state set degraded = false, host_fault_strikes = 0, gate_fault_strikes = 0, degraded_at_ms = null, degraded_build_sha = null,
+        update spawn_node_state set degraded = false,
+               host_fault_strikes = 0, host_fault_strike_at_ms = null,
+               gate_fault_strikes = 0, gate_fault_strike_at_ms = null,
+               degraded_at_ms = null, degraded_build_sha = null,
                degraded_spec_sha256 = null, auto_undegrade_count = auto_undegrade_count + 1, last_auto_undegrade_ms = v_now
          where name = v_rec.name;
         v_facts := v_facts || jsonb_build_object('name', v_rec.name, 'type', 'node.auto_undegraded',
@@ -10549,8 +10588,12 @@ begin
         update spawn_node_state n set
                gate_fault_strikes = case when v_j.kind in ('gate', 'gate_shadow')
                                          then greatest(n.gate_fault_strikes - 1, 0) else n.gate_fault_strikes end,
+               gate_fault_strike_at_ms = case when v_j.kind in ('gate', 'gate_shadow') and n.gate_fault_strikes <= 1
+                                              then null else n.gate_fault_strike_at_ms end,
                host_fault_strikes = case when v_j.kind not in ('gate', 'gate_shadow')
-                                         then greatest(n.host_fault_strikes - 1, 0) else n.host_fault_strikes end
+                                         then greatest(n.host_fault_strikes - 1, 0) else n.host_fault_strikes end,
+               host_fault_strike_at_ms = case when v_j.kind not in ('gate', 'gate_shadow') and n.host_fault_strikes <= 1
+                                              then null else n.host_fault_strike_at_ms end
          where n.node_id = any(v_j.fault_nodes) and n.node_id <> v_j.node_id;
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
@@ -10560,7 +10603,9 @@ begin
                           then v_n.gate_fault_strikes + 1 else v_n.host_fault_strikes + 1 end;
         update spawn_node_state set
                gate_fault_strikes = case when v_j.kind in ('gate', 'gate_shadow') then v_strikes else gate_fault_strikes end,
+               gate_fault_strike_at_ms = case when v_j.kind in ('gate', 'gate_shadow') then v_now else gate_fault_strike_at_ms end,
                host_fault_strikes = case when v_j.kind not in ('gate', 'gate_shadow') then v_strikes else host_fault_strikes end,
+               host_fault_strike_at_ms = case when v_j.kind not in ('gate', 'gate_shadow') then v_now else host_fault_strike_at_ms end,
                degraded = degraded or v_strikes >= 3,
                -- Snapshot the degradation episode only on the false -> true flip, so auto-undegrade can tell a changed build/spec from a.
                degraded_at_ms = case when not degraded and v_strikes >= 3 then v_now else degraded_at_ms end,
@@ -10680,9 +10725,9 @@ begin
     if v_n.name is not null then
         -- A successful job clears only its own kind's streak: agent successes must not wipe gate strikes.
         if v_j.kind in ('gate', 'gate_shadow') then
-            update spawn_node_state set gate_fault_strikes = 0 where name = v_n.name;
+            update spawn_node_state set gate_fault_strikes = 0, gate_fault_strike_at_ms = null where name = v_n.name;
         else
-            update spawn_node_state set host_fault_strikes = 0 where name = v_n.name;
+            update spawn_node_state set host_fault_strikes = 0, host_fault_strike_at_ms = null where name = v_n.name;
         end if;
     end if;
     return jsonb_build_object('ok', true,
