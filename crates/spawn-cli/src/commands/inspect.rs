@@ -80,14 +80,20 @@ pub(crate) fn tail(flags: &Flags) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
-    if let Some(unknown) = flags.names().next() {
+fn parse_trace_task_id(flags: &Flags) -> Result<i64, String> {
+    if let Some(unknown) = flags.names().find(|name| *name != "task") {
         return Err(format!("unknown flag --{unknown}\n{TRACE_USAGE}"));
     }
-    let task_id = flags
+    flags
         .required("task")?
         .parse::<i64>()
-        .map_err(|_| format!("--task must be a positive integer\n{TRACE_USAGE}"))?;
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| format!("--task must be a positive integer\n{TRACE_USAGE}"))
+}
+
+pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
+    let task_id = parse_trace_task_id(flags)?;
     let store = open_store()?;
     let report = store
         .task_trace(task_id)
@@ -741,6 +747,30 @@ mod tests {
             err.contains("--bogus") && err.contains("spawn trace --task <id>"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn trace_parses_valid_task_flag_and_rejects_non_positive_or_extra_flags() {
+        let ok =
+            Flags::parse_with_switches(&["--task".into(), "42".into(), "--json".into()], &["json"])
+                .expect("valid flags");
+        assert_eq!(super::parse_trace_task_id(&ok), Ok(42));
+        assert!(ok.switch("json"));
+
+        for bad in ["0", "-5", "abc"] {
+            let flags = Flags::parse_with_switches(&["--task".into(), bad.into()], &["json"])
+                .expect("syntax");
+            let err = trace(&flags).expect_err("non-positive task must fail");
+            assert!(err.contains("positive integer"), "{bad}: {err}");
+        }
+
+        let extra = Flags::parse_with_switches(
+            &["--task".into(), "7".into(), "--extra".into(), "1".into()],
+            &["json"],
+        )
+        .expect("syntax");
+        let err = trace(&extra).expect_err("extra flag must fail");
+        assert!(err.contains("--extra"), "{err}");
     }
 
     #[test]
