@@ -4000,7 +4000,11 @@
         "web/test/runtime.test.ts",
         "web/test/terminalFit.test.ts",
         "web/test/triage.test.ts",
-        "web/test/validated.test.ts"
+        "web/test/validated.test.ts",
+        "web/src/push.ts",
+        "web/src/components/PushCardView.tsx",
+        "web/src/components/settings/PushSection.tsx",
+        "web/test/push.test.ts"
       ],
       "relations": [
         {

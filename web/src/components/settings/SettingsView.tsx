@@ -3,6 +3,7 @@ import { KeyRound, Lock, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import type { AuthSessionInfo } from "../../api";
 import type { Missions } from "../../missions";
 import { handleHashLinkClick, withRouteContext } from "../../navigation";
+import { PushSection } from "./PushSection";
 import { missionName } from "../../ordering";
 import { acceptPolicyLabel, deriveProjectPolicy } from "../../projectPolicy";
 import type { PollResult } from "../../storePoll";
@@ -81,6 +82,8 @@ export function SettingsView(p: {
             </button>
           </div>
         </Card>
+
+        <PushSection readOnly={readOnly} />
 
         <Card>
           <CardHeader
