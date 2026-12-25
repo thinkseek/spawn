@@ -895,6 +895,8 @@
         "crates/spawn-cli/src/commands/loops.rs",
         "crates/spawn-cli/src/commands/mod.rs",
         "crates/spawn-cli/src/commands/queue.rs",
+        "crates/spawn-cli/src/commands/swe_dataset.rs",
+        "crates/spawn-cli/tests/swe_dataset.rs",
         "crates/spawn-cli/src/config.rs",
         "crates/spawn-cli/src/config_file.rs",
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",

@@ -10,3 +10,4 @@ pub(crate) mod engine;
 pub(crate) mod inspect;
 pub(crate) mod loops;
 pub(crate) mod queue;
+pub(crate) mod swe_dataset;
