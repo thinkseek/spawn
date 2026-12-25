@@ -95,7 +95,7 @@ Request (`<= 4096 B`; drops `phase`/`elapsed_s` then `disks`/`root_disk_misuse`/
 
 Signed `200`: `v`, `server_time_ms`, `next_beat_ms`, `lease_ttl_s`, `need_spec`, `need_sync`, `renewed`, `fenced`, `acked_results`, `grants` (`<= 2`), `drain`, optional `release`
 ([§3.1.1](#node-auto-upgrade-offer-and-progress-issue-350)), optional `features` (e.g. `features["usage-report"] = 1`, [§3.7](#37-remote-agent-observations-post-nodev1agent-events)), and optional `gate_toolchain` ([§3.1.2](#gate-toolchain-auto-push-and-failure-recovery)).
-New boot fences old boot leases; missing granted leases return as `grant_lost`.
+New boot fences old boot leases; unconfirmed missing granted leases return as `grant_lost` (refunded), while previously confirmed missing leases fence as `lease_dropped` (not refunded); held leases whose grace already expired or whose job is already `completed` are returned in `fenced`.
 
 #### Grants
 
