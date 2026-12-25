@@ -169,6 +169,13 @@ fn fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8() {
         (no_db_rep.status, no_db_rep.json()["error"].as_str()),
         (503, Some("busy"))
     );
+    // The body/fingerprint stay `busy`; the header carries the precise class so
+    // ops can tell a connector failure from pool saturation without a body
+    // change that would move the alert fingerprint.
+    assert_eq!(
+        no_db_rep.header("X-Spawn-Unavailable-Reason"),
+        Some("connector_error")
+    );
     no_db_rep.verify(&node_id(), &boot_id(), 2);
 
     assert_prefix_and_pkcs8_contract(&h, &beat);

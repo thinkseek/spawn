@@ -91,6 +91,20 @@ pub struct Settings {
 
 const NODE_AUTH_LOCK_STRIPES: usize = 256;
 
+/// Response header carrying the stable reason code for a `503 busy` refusal.
+/// The signed body keeps `error: "busy"`, so the server-error fingerprint and
+/// alert matching are unchanged while on-wire/log evidence distinguishes the
+/// cause (pool saturation, cold-connect settle/connector failure, query error,
+/// upgrade admission).
+const HEADER_UNAVAILABLE_REASON: &str = "X-Spawn-Unavailable-Reason";
+/// Reason for a non-pool gateway-local `503 busy` path without a more specific
+/// classifier (spool, manifest, framing-adjacent storage failures).
+const REASON_UNAVAILABLE: &str = "unavailable";
+/// Reason for a ledger query failure (statement/lock timeout, SQLSTATE error).
+const REASON_QUERY_ERROR: &str = "query_error";
+/// Reason for `UpgradeAdmission::Busy` (replay-entry table saturated).
+const REASON_UPGRADE_BUSY: &str = "upgrade_admission_busy";
+
 /// Shared node gateway state accessed by HTTP workers.
 pub struct Gateway {
     primary: SigningKey,
@@ -166,6 +180,11 @@ impl Rid {
 pub(crate) enum Answer {
     Refuse(Refusal),
     NotFound,
+    /// A `503 busy` refusal whose precise failure class is carried as a stable
+    /// reason code (see [`dbpool::REASON_POOL_BUSY`] and friends). The body
+    /// `error` stays `busy` so the alert fingerprint `97741f3ff4db386a` is
+    /// unchanged; the code is emitted in logs and the diagnostic response header.
+    Busy(&'static str),
 }
 
 impl From<Refusal> for Answer {
@@ -395,7 +414,7 @@ impl Gateway {
     /// restart the process rather than serving a cold pool. Must be called
     /// before [`spawn`] starts accepting requests.
     pub fn warm_up(&self, timeout: std::time::Duration) -> Result<usize, String> {
-        self.db_pool.warm_up(timeout)
+        Arc::clone(&self.db_pool).warm_up(timeout)
     }
 
     /// Shared in-flight result tracker for the admin bridge.
@@ -436,12 +455,27 @@ impl Gateway {
 
     /// Builds a signed protocol refusal response.
     pub fn refusal(&self, refusal: Refusal, rid: &Rid, now: u64) -> Response {
-        self.signed(
+        let mut response = self.signed(
             refusal.status(),
             rid,
             now,
             RefusalBody::new(refusal, now).to_bytes(),
-        )
+        );
+        if refusal == Refusal::Unavailable {
+            response = response.header(HEADER_UNAVAILABLE_REASON, REASON_UNAVAILABLE);
+        }
+        response
+    }
+
+    /// Builds a signed `503 busy` response tagged with a specific reason code.
+    fn unavailable(&self, reason: &'static str, rid: &Rid, now: u64) -> Response {
+        let response = self.signed(
+            Refusal::Unavailable.status(),
+            rid,
+            now,
+            RefusalBody::new(Refusal::Unavailable, now).to_bytes(),
+        );
+        response.header(HEADER_UNAVAILABLE_REASON, reason)
     }
 
     fn not_found(&self, rid: &Rid, now: u64) -> Response {
@@ -470,6 +504,9 @@ impl Gateway {
             Ok(outcome) => outcome,
             Err(Answer::Refuse(refusal)) => {
                 HandleOutcome::Response(self.refusal(refusal, &rid, now))
+            }
+            Err(Answer::Busy(reason)) => {
+                HandleOutcome::Response(self.unavailable(reason, &rid, now))
             }
             Err(Answer::NotFound) => HandleOutcome::Response(self.not_found(&rid, now)),
         }
@@ -624,7 +661,13 @@ impl Gateway {
             UpgradeAdmission::Admitted(a) => a,
             UpgradeAdmission::BeatFirst => return Err(Refusal::BeatFirst.into()),
             UpgradeAdmission::Replay => return Err(Refusal::Replay.into()),
-            UpgradeAdmission::Busy => return Err(Refusal::Unavailable.into()),
+            UpgradeAdmission::Busy => {
+                eprintln!(
+                    "spawn-node-gateway: unavailable reason={REASON_UPGRADE_BUSY} node={} boot={} seq={} (upgrade replay table saturated)",
+                    checked.envelope.node_id, checked.envelope.boot_id, checked.envelope.seq
+                );
+                return Err(Answer::Busy(REASON_UPGRADE_BUSY));
+            }
         };
         let sig = sign_response(&self.primary, 101, rid.id(), now, &[]);
         let (node_id, boot_id) = (
@@ -706,8 +749,13 @@ impl Gateway {
                 crate::dbpool::RETRY_BACKOFF_BASE,
             )
             .map_err(|err| {
-                eprintln!("spawn-node-gateway: database: {err}");
-                Answer::Refuse(Refusal::Unavailable)
+                let reason = crate::dbpool::acquire_failure_reason(&err);
+                let stats = self.db_pool.stats();
+                eprintln!(
+                    "spawn-node-gateway: unavailable reason={reason} (pool live={}/{} idle={} connecting={}): {err}",
+                    stats.live, stats.capacity, stats.idle, stats.connecting
+                );
+                Answer::Busy(reason)
             })
     }
 
@@ -718,9 +766,13 @@ impl Gateway {
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
     ) -> Result<T, Answer> {
         call(pooled.get()).map_err(|err| {
-            eprintln!("spawn-node-gateway: database: {err}");
+            let stats = pooled.stats();
+            eprintln!(
+                "spawn-node-gateway: unavailable reason={REASON_QUERY_ERROR} (pool live={}/{} idle={} connecting={}): {err}",
+                stats.live, stats.capacity, stats.idle, stats.connecting
+            );
             pooled.discard();
-            Answer::Refuse(Refusal::Unavailable)
+            Answer::Busy(REASON_QUERY_ERROR)
         })
     }
 
@@ -1782,6 +1834,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_s3_offload_grant_rewrites();
+    }
+
+    #[test]
+    fn unavailable_fingerprint_and_body_stay_busy() {
+        // The recurring alert key is bound to this exact fingerprint. The
+        // diagnostic reason header/log codes must never change the body
+        // `error` (which is what `capture_gateway_response` fingerprints).
+        assert_eq!(
+            spawn_core::server_error::fingerprint("/node/v1/heartbeat", 503, "busy"),
+            "97741f3ff4db386a"
+        );
+        let body = RefusalBody::new(Refusal::Unavailable, 1).to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"], "busy");
     }
 
     #[test]

@@ -29,6 +29,18 @@ pub const RETRY_BACKOFF_CAP: Duration = Duration::from_millis(250);
 /// Prefix of the pool-busy acquire error. Only errors carrying this prefix are
 /// retried; connector/setup and query errors are never retried here.
 pub const BUSY_TIMEOUT_PREFIX: &str = "busy: database pool acquire timed out";
+/// Prefix of the bounded cold-connect settle error. It is deliberately not
+/// busy-prefixed, so it is never retried as pool saturation.
+pub const CONNECT_SETTLE_PREFIX: &str = "connect: database pool connector did not settle";
+/// Stable reason code logged (and carried in the
+/// `X-Spawn-Unavailable-Reason` response header) for a saturation timeout after
+/// the bounded busy retries were exhausted.
+pub const REASON_POOL_BUSY: &str = "pool_busy";
+/// Stable reason code for the bounded cold-connect settle cap.
+pub const REASON_CONNECT_SETTLE: &str = "connect_settle";
+/// Stable reason code for a connector that failed to establish a slot
+/// (refused, connect timeout, startup failure, ...).
+pub const REASON_CONNECTOR_ERROR: &str = "connector_error";
 /// Upper bound on how long an acquire waits for in-flight cold-pool connectors
 /// to settle. The production connector bounds its own attempt with a 5 s
 /// `connect_timeout`; this pool-level cap additionally covers a connector that
@@ -55,6 +67,8 @@ pub struct PoolStats {
     pub live: usize,
     /// Live connections idle and ready to hand out.
     pub idle: usize,
+    /// Slots whose connector call is currently in flight.
+    pub connecting: usize,
     /// Acquire attempts that ended in a busy timeout (including retried ones).
     pub acquire_timeouts: u64,
     /// Number of busy retries actually scheduled after a timeout.
@@ -65,6 +79,7 @@ pub(crate) struct PgPool<S = PostgresStore> {
     connector: Arc<dyn Fn() -> Result<S, String> + Send + Sync>,
     capacity: usize,
     acquire_timeout: Duration,
+    connect_wait: Duration,
     inner: Mutex<PoolInner<S>>,
     available: Condvar,
     acquire_timeouts: AtomicU64,
@@ -85,6 +100,7 @@ impl<S: Send + 'static> PgPool<S> {
             connector,
             capacity: capacity.max(1),
             acquire_timeout,
+            connect_wait: DEFAULT_CONNECT_WAIT,
             inner: Mutex::new(PoolInner {
                 idle: VecDeque::new(),
                 live: 0,
@@ -96,6 +112,14 @@ impl<S: Send + 'static> PgPool<S> {
         }
     }
 
+    /// Overrides the cold-connect settle cap in tests (production keeps
+    /// [`DEFAULT_CONNECT_WAIT`]).
+    #[cfg(test)]
+    pub(crate) fn with_connect_wait(mut self, wait: Duration) -> Self {
+        self.connect_wait = wait.max(Duration::from_millis(1));
+        self
+    }
+
     /// Current occupancy and timeout counters.
     pub(crate) fn stats(&self) -> PoolStats {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -103,6 +127,7 @@ impl<S: Send + 'static> PgPool<S> {
             capacity: self.capacity,
             live: inner.live,
             idle: inner.idle.len(),
+            connecting: inner.connecting,
             acquire_timeouts: self.acquire_timeouts.load(Ordering::Relaxed),
             busy_retries: self.busy_retries.load(Ordering::Relaxed),
         }
@@ -123,7 +148,7 @@ impl<S: Send + 'static> PgPool<S> {
     /// in-flight connectors as saturated checkouts.
     pub(crate) fn acquire_wait(&self, timeout: Duration) -> Result<PooledStore<'_, S>, String> {
         let started = Instant::now();
-        let connect_deadline = started + DEFAULT_CONNECT_WAIT;
+        let connect_deadline = started + self.connect_wait;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         // The saturation budget starts only once no connector is in flight, so
         // time spent waiting for a slow cold connect does not eat into the wait
@@ -234,15 +259,16 @@ impl<S: Send + 'static> PgPool<S> {
     /// connector attempts run concurrently, so a cold start waits for roughly
     /// one connector timeout rather than the sum of all of them. The total
     /// wait is bounded by `timeout`: attempts still in flight when it elapses
-    /// are detached (their stores are dropped when the connector finally
-    /// returns, since the result channel is closed) and the connections that
-    /// did open are parked idle.
+    /// are detached, but a background settler keeps draining their results —
+    /// a late successful connection is parked idle (unless the pool is already
+    /// full) and a late error is ignored, so no connection is leaked and no
+    /// slot counter is incremented twice.
     ///
-    /// Returns the number of connections newly parked idle. If **no**
-    /// connection opens within `timeout` (the database is unreachable or too
-    /// slow), returns an error so the entrypoint can fail closed and let
+    /// Returns the number of connections newly parked idle before the deadline.
+    /// If **no** connection opens within `timeout` (the database is unreachable or
+    /// too slow), returns an error so the entrypoint can fail closed and let
     /// systemd restart the process instead of serving a cold, stampeding pool.
-    pub(crate) fn warm_up(&self, timeout: Duration) -> Result<usize, String> {
+    pub(crate) fn warm_up(self: &Arc<Self>, timeout: Duration) -> Result<usize, String> {
         let target = {
             let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             self.capacity.saturating_sub(inner.live)
@@ -287,6 +313,13 @@ impl<S: Send + 'static> PgPool<S> {
             }
             received += 1;
         }
+        // Connectors still in flight when the deadline expired keep their
+        // result channel open. Drain it off-thread so a late success is not
+        // silently dropped (which would waste a connection and force a
+        // duplicate connect during the reconnect stampede).
+        if received < target {
+            Self::spawn_late_connector_settler(Arc::clone(self), rx);
+        }
         if established == 0 {
             let detail = first_error.unwrap_or_else(|| {
                 format!("no connection established within {}ms", timeout.as_millis())
@@ -294,6 +327,29 @@ impl<S: Send + 'static> PgPool<S> {
             return Err(format!("database pool warm-up failed: {detail}"));
         }
         Ok(established)
+    }
+
+    /// Drains detached warm-up connector results after the warm-up deadline.
+    ///
+    /// Late successes are parked idle only while the pool has room; failures
+    /// were never counted and are ignored. Every parking step wakes waiters so
+    /// a request arriving during serving can immediately use the connection.
+    fn spawn_late_connector_settler(pool: Arc<Self>, rx: mpsc::Receiver<Result<S, String>>) {
+        thread::spawn(move || {
+            while let Ok(result) = rx.recv() {
+                let Ok(store) = result else {
+                    continue;
+                };
+                let mut inner = pool.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if inner.live < pool.capacity {
+                    inner.live += 1;
+                    inner.idle.push_back(store);
+                    pool.available.notify_all();
+                }
+                // Otherwise the pool is already full: dropping the late store
+                // closes that extra connection without touching counters.
+            }
+        });
     }
 
     /// Builds the canonical busy error, records the timeout counter, and emits
@@ -325,10 +381,19 @@ impl<S: Send + 'static> PgPool<S> {
             inner.idle.len(),
             inner.connecting
         );
-        format!(
-            "connect: database pool connector did not settle within {}ms",
-            waited.as_millis()
-        )
+        format!("{CONNECT_SETTLE_PREFIX} within {}ms", waited.as_millis())
+    }
+}
+
+/// Returns the stable reason code for an acquire error, so callers can log and
+/// label the 503 without matching free-text messages.
+pub(crate) fn acquire_failure_reason(error: &str) -> &'static str {
+    if is_busy_timeout(error) {
+        REASON_POOL_BUSY
+    } else if error.starts_with(CONNECT_SETTLE_PREFIX) {
+        REASON_CONNECT_SETTLE
+    } else {
+        REASON_CONNECTOR_ERROR
     }
 }
 
@@ -388,6 +453,13 @@ impl<S> PooledStore<'_, S> {
 
     pub(crate) fn discard(&mut self) {
         self.discard = true;
+    }
+}
+
+impl<S: Send + 'static> PooledStore<'_, S> {
+    /// Occupancy snapshot of the pool this checkout belongs to.
+    pub(crate) fn stats(&self) -> PoolStats {
+        self.pool.stats()
     }
 }
 
@@ -611,11 +683,11 @@ mod tests {
     #[test]
     fn warm_up_connects_at_most_capacity_and_parks_idle() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let pool = PgPool::with_acquire_timeout(
+        let pool = Arc::new(PgPool::with_acquire_timeout(
             fake_connector(Arc::clone(&calls)),
             3,
             Duration::from_millis(50),
-        );
+        ));
 
         let started = Instant::now();
         let warmed = pool.warm_up(Duration::from_secs(2)).unwrap();
@@ -640,11 +712,11 @@ mod tests {
     #[test]
     fn warm_up_is_bounded_when_connector_hangs() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let pool = PgPool::with_acquire_timeout(
+        let pool = Arc::new(PgPool::with_acquire_timeout(
             slow_connector(Arc::clone(&calls), Duration::from_secs(5)),
             2,
             Duration::from_millis(50),
-        );
+        ));
 
         let started = Instant::now();
         let error = pool.warm_up(Duration::from_millis(80)).unwrap_err();
@@ -690,5 +762,161 @@ mod tests {
 
         drop(first);
         drop(second);
+    }
+
+    #[test]
+    fn warm_up_salvages_late_connectors_after_partial_deadline() {
+        // Regression for the restart stampede: a connector still in flight when
+        // the warm-up deadline elapses used to have its late store dropped and
+        // its slot silently missing, forcing duplicate connects as soon as
+        // serving began. The detached settler must park the late connection
+        // idle, keep the live/idle counters consistent, and reuse it without
+        // opening extra slots.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_conn = Arc::clone(&calls);
+        let connector: Arc<dyn Fn() -> Result<FakeStore, String> + Send + Sync> =
+            Arc::new(move || {
+                let n = calls_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Ok(FakeStore { id: 1 });
+                }
+                thread::sleep(Duration::from_millis(150));
+                Ok(FakeStore { id: 7 })
+            });
+        let pool = Arc::new(PgPool::with_acquire_timeout(
+            connector,
+            3,
+            Duration::from_millis(50),
+        ));
+
+        let warmed = Arc::clone(&pool)
+            .warm_up(Duration::from_millis(40))
+            .expect("one early connection is enough for partial warm-up");
+        assert_eq!(warmed, 1);
+        // Before the late connectors settle, only the parked store is counted;
+        // warm-up never reserved the detached slots, so there is no leak.
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle, stats.connecting), (1, 1, 0));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.stats().idle < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "late connectors must be parked by the settler"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "no duplicate attempts");
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle), (3, 3));
+
+        // Serving reuses the salvaged stores: no new connector beyond capacity.
+        let first = pool.acquire().unwrap();
+        let second = pool.acquire().unwrap();
+        let third = pool.acquire().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        drop((first, second, third));
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle), (3, 3));
+    }
+
+    #[test]
+    fn warm_up_late_connector_is_dropped_when_pool_is_full() {
+        // If serving already filled every tracked slot while a warm-up
+        // connector was still in flight, its late store is an extra physical
+        // connection: close it without exceeding capacity or corrupting counters.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_conn = Arc::clone(&calls);
+        let connector: Arc<dyn Fn() -> Result<FakeStore, String> + Send + Sync> =
+            Arc::new(move || {
+                let n = calls_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    Ok(FakeStore { id: 1 })
+                } else {
+                    thread::sleep(Duration::from_millis(120));
+                    Ok(FakeStore { id: 7 })
+                }
+            });
+        let pool = Arc::new(PgPool::with_acquire_timeout(
+            connector,
+            2,
+            Duration::from_millis(50),
+        ));
+        Arc::clone(&pool)
+            .warm_up(Duration::from_millis(30))
+            .unwrap();
+        // Check out the parked store and fill the second slot lazily. The
+        // second acquire blocks on a connector, giving the detached warm-up
+        // connector time to settle while the pool is full.
+        let first = pool.acquire().unwrap();
+        let second = pool.acquire().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let stats = pool.stats();
+        assert_eq!(stats.live, 2, "capacity never exceeded");
+        assert_eq!(stats.idle, 0);
+        drop((first, second));
+        let stats = pool.stats();
+        assert_eq!((stats.live, stats.idle), (2, 2));
+    }
+
+    #[test]
+    fn connect_settle_timeout_is_non_busy_and_not_retried() {
+        // The bounded cold-connect cap error must stay non-busy: the busy retry
+        // policy must not turn a setup/settle failure into extra 15 s waits.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(
+            PgPool::with_acquire_timeout(
+                slow_connector(Arc::clone(&calls), Duration::from_millis(300)),
+                1,
+                Duration::from_millis(50),
+            )
+            .with_connect_wait(Duration::from_millis(80)),
+        );
+        let holder = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || {
+                pool.acquire_with_busy_retry(2, Duration::from_millis(1))
+                    .map(|_| ())
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let error = pool
+            .acquire_with_busy_retry(2, Duration::from_millis(1))
+            .unwrap_err();
+        assert!(
+            error.starts_with(CONNECT_SETTLE_PREFIX),
+            "expected settle error, got {error:?}"
+        );
+        assert!(!is_busy_timeout(&error));
+        assert_eq!(acquire_failure_reason(&error), REASON_CONNECT_SETTLE);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "settle errors are not retried"
+        );
+        assert_eq!(pool.stats().busy_retries, 0);
+        assert_eq!(pool.stats().acquire_timeouts, 0);
+        holder.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn acquire_failure_reason_distinguishes_classes() {
+        assert_eq!(
+            acquire_failure_reason(BUSY_TIMEOUT_PREFIX),
+            REASON_POOL_BUSY
+        );
+        assert_eq!(
+            acquire_failure_reason(&format!("{CONNECT_SETTLE_PREFIX} within 15000ms")),
+            REASON_CONNECT_SETTLE
+        );
+        assert_eq!(
+            acquire_failure_reason("connect: connection refused"),
+            REASON_CONNECTOR_ERROR
+        );
     }
 }
