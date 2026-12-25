@@ -150,6 +150,7 @@ const MORE_USAGE: &str = concat!(
      spawn config docker-plan [--config <path>] [--data-dir <dir>] [--image <image>] [--json]\n       \
      spawn doctor [--config <path>] [--root <dir>] [--json]\n       \
      spawn status [--json] [--all]\n       \
+     spawn trace --task <id> [--json]\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
      spawn auth list [--config <path>] [--json]\n       \
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
@@ -294,6 +295,9 @@ const COMMANDS: &[Command] = &[
     cmd("scratch", &[scratch_owner::USAGE], scratch_owner::command),
     cmd("tail", &[inspect::TAIL_USAGE], |r| {
         inspect::tail(&Flags::parse(r)?)
+    }),
+    cmd("trace", &[inspect::TRACE_USAGE], |r| {
+        inspect::trace(&Flags::parse_with_switches(r, &["json"])?)
     }),
     cmd("run", &[engine::USAGE], engine::run),
     cmd("config", &[config_file::CONFIG_USAGE], |r| {
@@ -784,7 +788,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 50));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 51));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);

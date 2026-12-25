@@ -22,6 +22,11 @@ pub(crate) const TAIL_USAGE: &str = "usage: spawn tail --session <session id> [-
                                      (one session's latest judgement, newest events, judgements and\n       \
                                      commands, as JSON; --events: 1 to 200, default 20)";
 
+pub(crate) const TRACE_USAGE: &str = "usage: spawn trace --task <id> [--json]\n      \
+                                      (read-only task causal trace: sessions, remote jobs, retries,\n       \
+                                      failovers, gate/rework stages, model/gate/queue time, and\n       \
+                                      tokens/USD with explicit unpriced and missing-data counts)";
+
 const MAX_TASK_TITLE_CHARS: usize = 120;
 const MAX_ALERT_TEXT_CHARS: usize = 200;
 
@@ -72,6 +77,33 @@ pub(crate) fn tail(flags: &Flags) -> Result<i32, String> {
         .tail_json(&session, events)
         .map_err(|e| e.to_string())?;
     print_pretty(&tail, "{}");
+    Ok(0)
+}
+
+fn parse_trace_task_id(flags: &Flags) -> Result<i64, String> {
+    if let Some(unknown) = flags.names().find(|name| *name != "task") {
+        return Err(format!("unknown flag --{unknown}\n{TRACE_USAGE}"));
+    }
+    flags
+        .required("task")?
+        .parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| format!("--task must be a positive integer\n{TRACE_USAGE}"))
+}
+
+pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
+    let task_id = parse_trace_task_id(flags)?;
+    let store = open_store()?;
+    let report = store
+        .task_trace(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("task {task_id} not found"))?;
+    if flags.switch("json") {
+        print_pretty(&report, "{}");
+    } else {
+        print!("{}", format_trace_table(&report));
+    }
     Ok(0)
 }
 
@@ -319,6 +351,198 @@ pub(crate) fn format_status_table(report: &Value) -> String {
     out
 }
 
+fn format_duration_ms(ms: i64) -> String {
+    fn scaled(ms: i64, unit: i64, suffix: &str) -> String {
+        let tenths = ms.saturating_mul(10) / unit;
+        format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
+    }
+    if ms >= 60_000 {
+        scaled(ms, 60_000, "m")
+    } else if ms >= 1_000 {
+        scaled(ms, 1_000, "s")
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn opt_dur(v: &Value, base: Option<i64>) -> String {
+    v.as_i64().map_or_else(
+        || "-".to_string(),
+        |ms| format_duration_ms(base.map_or(ms, |b| ms.saturating_sub(b))),
+    )
+}
+
+fn str_or<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("-")
+}
+
+fn trace_cost(cost: &Value) -> String {
+    let unpriced = cost["unpriced_tokens"].as_u64().unwrap_or(0);
+    let messages = cost["messages"].as_u64().unwrap_or(0);
+    match (cost["usd"].as_f64(), unpriced, messages) {
+        (None, 0, 0) => "no usage".to_string(),
+        (None, tokens, _) if tokens > 0 => format!("unpriced ({tokens} tokens)"),
+        (None, _, _) => "USD unavailable".to_string(),
+        (Some(usd), 0, _) => format!("${usd:.4}"),
+        (Some(usd), tokens, _) => format!("${usd:.4} known + {tokens} unpriced tokens"),
+    }
+}
+
+fn trace_recovery_summary(event: &Value) -> String {
+    let kind = event["kind"].as_str().unwrap_or("unknown");
+    let job = event["new_job_id"]
+        .as_str()
+        .or_else(|| event["fallback_job_id"].as_str())
+        .or_else(|| event["record"]["job_id"].as_str())
+        .unwrap_or("-");
+    match kind {
+        "retry_scheduled" => format!(
+            "retry #{} job {} next={} fault={}",
+            event["record"]["attempt"].as_u64().unwrap_or(0),
+            job,
+            event["next_retry_at_ms"].as_i64().unwrap_or(0),
+            str_or(&event["fault"], "kind")
+        ),
+        "wake_consumed" => format!("wake #{} -> {job}", event["wake_seq"].as_u64().unwrap_or(0)),
+        _ => format!("{kind} job {job}"),
+    }
+}
+
+fn write_trace_summary(out: &mut String, report: &Value) {
+    let (task, cost, missing) = (&report["task"], &report["cost"], &report["missing"]);
+    let model = task["model_label"]
+        .as_str()
+        .or_else(|| task["model"].as_str())
+        .unwrap_or("-");
+    let _ = writeln!(
+        out,
+        "SPAWN TRACE T{} M{} {}  preset={} model={model} revisions={} rejections={} gated={}",
+        task["id"].as_i64().unwrap_or(0),
+        task["mission_id"].as_i64().unwrap_or(0),
+        str_or(task, "state"),
+        str_or(task, "preset_id"),
+        task["revisions"].as_i64().unwrap_or(0),
+        task["quality_rejections"].as_i64().unwrap_or(0),
+        task["gated"].as_bool().unwrap_or(false),
+    );
+    let _ = writeln!(
+        out,
+        "TIME model {}  gate {}  queue {}",
+        opt_dur(&report["time"]["model_ms"], None),
+        opt_dur(&report["time"]["gate_ms"], None),
+        opt_dur(&report["time"]["queue_ms"], None),
+    );
+    let _ = writeln!(
+        out,
+        "COST {}  messages={} priced={} unpriced={}",
+        trace_cost(cost),
+        cost["messages"].as_u64().unwrap_or(0),
+        cost["priced_messages"].as_u64().unwrap_or(0),
+        cost["unpriced_messages"].as_u64().unwrap_or(0),
+    );
+    let counts = [
+        "jobs_without_lease",
+        "terminal_jobs_without_finish",
+        "jobs_without_usage",
+        "cost_rows_linked_by_execution",
+        "recovery_events_unparsed",
+    ]
+    .map(|k| format!("{k}={}", missing[k].as_u64().unwrap_or(0)))
+    .join(" ");
+    let _ = writeln!(out, "MISSING {counts}");
+}
+
+pub(crate) fn format_trace_table(report: &Value) -> String {
+    let created = Some(report["task"]["created_at_ms"].as_i64().unwrap_or(0));
+    let mut out = String::new();
+    write_trace_summary(&mut out, report);
+    let slice = |key: &str| report[key].as_array().map_or(&[][..], Vec::as_slice);
+
+    render_section(
+        &mut out,
+        "SESSIONS",
+        "  SESSION                      OFFSET     OBS        EXECUTIONS",
+        slice("sessions"),
+        |o, s| {
+            let execs = s["executions"]
+                .as_array()
+                .map(|r| {
+                    r.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                o,
+                "  {:<28} {:<10} {:<10} {execs}",
+                str_or(s, "session_id"),
+                opt_dur(&s["first_at_ms"], created),
+                s["observations"].as_u64().unwrap_or(0),
+            );
+        },
+    );
+    render_section(
+        &mut out,
+        "JOBS",
+        "  JOB                  KIND   STATE        MODEL            NODE       QUEUE/RUN",
+        slice("jobs"),
+        |o, j| {
+            let _ = writeln!(
+                o,
+                "  {:<20} {:<6} {:<12} {:<16} {:<10} {}/{}",
+                str_or(j, "job_id"),
+                str_or(j, "kind"),
+                str_or(j, "state"),
+                str_or(j, "model"),
+                str_or(j, "node_id"),
+                opt_dur(&j["queue_ms"], None),
+                opt_dur(&j["run_ms"], None),
+            );
+        },
+    );
+    render_section(
+        &mut out,
+        "RECOVERY / RETRY / FAILOVER EDGES",
+        "  OFFSET     EVENT",
+        slice("recovery"),
+        |o, e| {
+            let _ = writeln!(
+                o,
+                "  {:<10} {}",
+                opt_dur(&e["recorded_at_ms"], created),
+                trace_recovery_summary(e),
+            );
+        },
+    );
+    let gate_edges: Vec<Value> = slice("stages")
+        .iter()
+        .filter(|s| {
+            matches!(
+                s["stage"].as_str(),
+                Some("gated" | "reviewed" | "restarted" | "reassigned" | "reissued")
+            )
+        })
+        .cloned()
+        .collect();
+    render_section(
+        &mut out,
+        "GATE / REWORK EDGES",
+        "  OFFSET     STAGE          VERDICT",
+        &gate_edges,
+        |o, s| {
+            let _ = writeln!(
+                o,
+                "  {:<10} {:<14} {:<10}",
+                opt_dur(&s["at_ms"], created),
+                str_or(s, "stage"),
+                str_or(s, "verdict"),
+            );
+        },
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -502,3 +726,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "inspect_tests.rs"]
+mod trace_tests;

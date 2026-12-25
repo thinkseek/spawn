@@ -325,3 +325,94 @@ fn objective_retire_records_validates_and_filters_reads() {
             .any(|r| r["objective"] == 42)
     );
 }
+
+#[test]
+fn task_trace_aggregates_jobs_sessions_cost_recovery_and_gate_edges() {
+    let (owner, schema) = store("task_trace_causal");
+    let mut db = admin(&schema);
+    let reader = login_store(&schema, "spawn_reader");
+    let mission = owner.mission_add("TRACE", &json!([]), "human").unwrap();
+    let task = owner
+        .task_assign(mission, "ephemeral", "worker-trace", "trace me", "default")
+        .unwrap();
+
+    for sql in [
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms, leased_at_ms, finished_at_ms, exit_code) values \
+             ('agent-trace-01', 'agent', 'dead_letter', {mission}, {task}, \
+             '{{\"inputs\":{{\"engine\":\"claude\",\"model\":\"model-a\"}}}}', 1000, 2000, 5000, 1)"
+        ),
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms, leased_at_ms, finished_at_ms, exit_code) values \
+             ('gate-trace-01', 'gate', 'completed', {mission}, {task}, '{{}}', 2000, 3000, 7000, 0)"
+        ),
+        format!(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, \
+             enqueued_at_ms) values \
+             ('agent-trace-02', 'agent', 'queued', {mission}, {task}, '{{}}', 8000)"
+        ),
+    ] {
+        db.execute(&sql, &[]).unwrap();
+    }
+    db.execute(
+        "insert into spawn_cost_messages (message_id, execution_id, agent_id, session_id, \
+         task_id, mission_id, model, at_ms, input_tokens, output_tokens, cache_write_tokens, \
+         cache_read_tokens, usd, event_id, event_at_ms, recorded_at_ms) values \
+         ('m-trace-1', 'exec_agent-trace-01', 'worker-trace', 'session-trace-cost', null, $1, \
+         'model-a', 4000, 100, 20, 0, 0, null, 1, 4000, 4000)",
+        &[&mission],
+    )
+    .unwrap();
+    owner
+        .append_task_recovery_event(
+            "trace-wake-1",
+            &TaskRecoveryEvent::WakeConsumed {
+                task_id: task,
+                wake_seq: 1,
+                new_job_id: "agent-trace-01".into(),
+                at_ms: 4500,
+                preset_id: Some("p-a".into()),
+                quota_pool: Some("pool-a".into()),
+            },
+        )
+        .unwrap();
+    db.execute(
+        "insert into mission_task_stage_facts \
+         (task_id, session_seq, event_type, recorded_at_ms, verdict) values \
+         ($1, 990001, 'task.gated', 6000, 'fail'), \
+         ($1, 990002, 'task.reviewed', 7000, 'rejected')",
+        &[&task],
+    )
+    .unwrap();
+
+    let trace = reader.task_trace(task).unwrap().expect("trace");
+    assert_eq!(trace["task"]["id"], task);
+    assert_eq!(trace["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(trace["time"]["model_ms"], 3000);
+    assert_eq!(trace["time"]["gate_ms"], 4000);
+    assert_eq!(trace["time"]["queue_ms"], 2000);
+    assert!(trace["cost"]["usd"].is_null());
+    assert_eq!(trace["cost"]["unpriced_tokens"], 120);
+    assert_eq!(trace["cost"]["messages"], 1);
+    assert_eq!(trace["cost"]["unpriced_messages"], 1);
+    assert_eq!(trace["missing"]["jobs_without_lease"], 1);
+    assert_eq!(trace["missing"]["terminal_jobs_without_finish"], 0);
+    assert_eq!(trace["missing"]["jobs_without_usage"], 1);
+    assert_eq!(trace["missing"]["cost_rows_linked_by_execution"], 1);
+    assert_eq!(trace["missing"]["recovery_events_unparsed"], 0);
+    assert!(
+        trace["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["session_id"] == "session-trace-cost")
+    );
+    assert_eq!(trace["recovery"].as_array().unwrap().len(), 1);
+    assert_eq!(trace["recovery"][0]["kind"], "wake_consumed");
+    let stages = trace["stages"].as_array().unwrap();
+    assert!(stages.iter().any(|s| s["stage"] == "gated"));
+    assert!(stages.iter().any(|s| s["stage"] == "reviewed"));
+    assert!(owner.task_trace(task + 999_999).unwrap().is_none());
+}
