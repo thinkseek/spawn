@@ -1799,12 +1799,17 @@ fn beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_
     assert_eq!(idle_grants(&store, &node, 6), [("job-drop".into(), 1)]);
     assert!(grants(&send(7, &[], &[])).is_empty());
     let fetch = |c: &mut Client| -> (String, i32, i32, String) {
-        let r = c.query_one(
-            "select j.state, j.attempts, coalesce((j.grant_lost_counts ->> $1)::int, 0), \
-             (select e.kind #>> '{detail,record,fields,reason}' from spawn_events e \
-               where e.kind #>> '{detail,record,type}'='remote_job.lease_fenced' \
-                 and e.kind #>> '{detail,record,fields,job_id}'='job-drop' order by e.id desc limit 1) \
-             from spawn_remote_jobs j where j.job_id='job-drop'", &[&node]).unwrap();
+        let r = c
+            .query_one(
+                "select j.state, j.attempts, coalesce((j.grant_lost_counts ->> $1)::int, 0), \
+             (select e.kind #>> '{detail,record,reason}' from spawn_events e \
+               where e.event_name = 'node.recorded' \
+                 and e.kind #>> '{detail,record,type}'='remote_job.lease_fenced' \
+                 and e.kind #>> '{detail,record,job_id}'='job-drop' order by e.id desc limit 1) \
+             from spawn_remote_jobs j where j.job_id='job-drop'",
+                &[&node],
+            )
+            .unwrap();
         (r.get(0), r.get(1), r.get(2), r.get(3))
     };
     assert_eq!(
