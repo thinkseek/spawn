@@ -402,7 +402,7 @@ export function FeatureMapView({
       data-mindmap-details="true"
       onClick={() => setMapInfoOpen(true)}
       className={cx(
-        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-10",
+        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover",
         intentFilter.kind === "clause"
           ? "bg-info-tint text-info"
           : "bg-surface text-muted-foreground shadow-hairline hover:text-foreground",
