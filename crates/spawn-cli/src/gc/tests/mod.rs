@@ -6,8 +6,10 @@ mod host_guards;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use spawn_postgres::{ActiveRemoteJobRefs, NodeRelease};
@@ -45,6 +47,94 @@ impl TempDir {
 }
 fn temp_dir(label: &str) -> TempDir {
     TempDir::new(label)
+}
+
+const LOCK_HOLDER_ENV: &str = "SPAWN_GC_LOCK_HOLDER";
+const LOCK_HOLDER_READY: &str = "SPAWN_GC_LOCK_READY";
+const LOCK_HOLDER_TEST: &str = "gc::tests::gc_self_upgrade_lock_holder";
+
+/// Owns the `self-upgrade.lock` flock in a dedicated child test process so that
+/// parallel test forks in this process cannot inherit the lock open file
+/// description. See [`gc_options_and_release_fail_closed_contract`].
+struct SelfUpgradeLockHolder {
+    child: Option<std::process::Child>,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+impl SelfUpgradeLockHolder {
+    fn spawn(lock_path: &Path) -> Self {
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args(["--exact", LOCK_HOLDER_TEST, "--nocapture"])
+            .env(LOCK_HOLDER_ENV, lock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("spawn self-upgrade lock holder");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let status = match child.wait() {
+                        Ok(status) => status.to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    panic!("lock holder exited before reporting ready: {status}");
+                }
+                Ok(_) if line.trim() == LOCK_HOLDER_READY => break,
+                Ok(_) => {}
+                Err(error) => panic!("read lock holder readiness: {error}"),
+            }
+        }
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+        }
+    }
+
+    /// Releases the lock and waits for the helper to exit.
+    fn release(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for SelfUpgradeLockHolder {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn gc_self_upgrade_lock_holder() {
+    let Ok(lock_path) = std::env::var(LOCK_HOLDER_ENV) else {
+        return;
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open self-upgrade.lock");
+    file.lock().expect("hold self-upgrade.lock");
+    println!("{LOCK_HOLDER_READY}");
+    let _ = std::io::stdout().flush();
+    // Hold the lock until the parent closes our stdin.
+    let mut byte = [0u8; 1];
+    let _ = std::io::stdin().read_exact(&mut byte);
+    drop(file);
 }
 
 fn age(p: &Path, secs: u64) {
@@ -187,17 +277,17 @@ fn gc_options_and_release_fail_closed_contract() {
     for tag in ["v1", "v2", "v3"] {
         mk_rel(&tmp.0, tag, true, 40);
     }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(tmp.0.join("self-upgrade.lock"))
-        .unwrap();
-    lock.lock().unwrap();
+    // Hold the upgrade lock in a separate process. A lock fd owned by this test
+    // process is inherited by every fork made by parallel tests while it is
+    // open; the inherited open file description keeps the advisory lock alive
+    // briefly after this thread drops its fd, which would make the next sweep
+    // report `upgrade_in_progress`. The helper owns the lock, and reaping it is
+    // a deterministic release barrier with no fd in this process to inherit.
+    let lock_path = tmp.0.join("self-upgrade.lock");
+    let mut upgrade_lock = SelfUpgradeLockHolder::spawn(&lock_path);
     let res = sweep_releases(&tmp.0, 2, true, now, &mut warns).unwrap();
     assert_eq!(res.skipped_reason.as_deref(), Some("upgrade_in_progress"));
-    drop(lock);
+    upgrade_lock.release();
 
     write_file(&tmp.0.join("upgrade-state.json"), b"{bad", None);
     let res = sweep_releases(&tmp.0, 2, true, now, &mut warns).unwrap();
