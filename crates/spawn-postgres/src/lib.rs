@@ -151,6 +151,7 @@ mod model_prices;
 mod nodes;
 mod passfile;
 pub mod provenance;
+mod push;
 mod raw_sessions;
 mod recovery;
 mod remote_jobs;
@@ -234,6 +235,7 @@ pub use provenance::{
     ProvChangeRecord, ProvDirection, ProvEdgeInput, ProvEdgeKind, ProvEdgeRecord, ProvEntryClass,
     ProvEntryInput, ProvEntryRecord, ProvLink,
 };
+pub use push::PushStatus;
 pub use raw_sessions::{
     RawSessionBucketCount, RawSessionFilter, RawSessionSegmentRow, RawSessionSummaryFilter,
     RawSessionSummaryRow, RawSessionTotals,
@@ -277,6 +279,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/cost_reconcile.sql"),
     "\n",
     include_str!("../sql/feature_ttl.sql"),
+    "\n",
+    include_str!("../sql/push.sql"),
 );
 
 const ADMISSION_SCHEMA: &str = include_str!("../sql/admission.sql");
