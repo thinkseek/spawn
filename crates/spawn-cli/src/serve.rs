@@ -6661,8 +6661,14 @@ fn session(id: &str, query: &str) -> Result<Value, String> {
             })
         })
         .collect();
+    let supervisor_reply = if session.as_str() == crate::supervise::SUPERVISOR_SESSION {
+        attention::supervisor_reply(&store)
+    } else {
+        None
+    };
     Ok(json!({
         "session_id": session.as_str(),
+        "supervisor_reply": supervisor_reply,
         "state": state.map(|s| json!({
             "agent_id": s.agent_id.as_str(), "observation": s.observation,
             "session_seq": s.session_seq.0, "recorded_at_ms": s.recorded_at.0,

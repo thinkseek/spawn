@@ -2011,6 +2011,7 @@
         "crates/spawn-cli/src/dispatch/charter.rs",
         "crates/spawn-cli/src/dispatch/context_view.rs",
         "crates/spawn-cli/src/dispatch/digest.rs",
+        "crates/spawn-cli/src/dispatch/digest_tests.rs",
         "crates/spawn-cli/src/dispatch/drift.rs",
         "crates/spawn-cli/src/dispatch/drift/tests.rs",
         "crates/spawn-cli/src/dispatch/jobs.rs",

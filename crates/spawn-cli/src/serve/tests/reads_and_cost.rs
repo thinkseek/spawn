@@ -60,3 +60,13 @@ fn cost_and_read_routes_query_test_schema_cleanly() {
         assert!(cost_val.is_object());
     });
 }
+
+#[test]
+fn master_reply_redacts_secrets_before_it_reaches_the_drawer() {
+    let secret = "sk-ant-api03-1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    let reply = crate::serve::attention::master_reply(&format!(
+        "Decided: ready. token={secret}"
+    ));
+    assert!(reply.contains("Decided: ready."));
+    assert!(!reply.contains(secret));
+}

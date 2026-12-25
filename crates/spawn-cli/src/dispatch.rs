@@ -3,6 +3,8 @@
 mod charter;
 mod context_view;
 pub(crate) mod digest;
+#[cfg(test)]
+mod digest_tests;
 mod drift;
 mod jobs;
 #[cfg(test)]
@@ -410,7 +412,7 @@ impl Escalation {
             session_id: session_id.into(),
             id,
             why,
-            line,
+            line: digest::wrap_untrusted_worker_output(line),
             since_ms,
         }
     }
