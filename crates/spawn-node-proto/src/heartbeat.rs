@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use spawn_core::node_proto::tier_watermarks_verified::{
+    SpawnTierWatermarksMemoryFieldsState, spawn_tier_watermarks_validate_beat_memory,
+    spawn_tier_watermarks_validate_scratch_budget,
+};
 
 use crate::codec::{is_build_sha, is_lower_hex, is_node_version};
 use crate::envelope::is_job_id;
@@ -796,19 +800,45 @@ impl Beat {
             self.cpu_pct_tenths.is_none_or(|t| t <= MAX_CPU_PCT_TENTHS),
             "cpu_pct_tenths",
         )?;
-        let mem_ok = matches!(
-            (
-                self.mem_total_bytes,
-                self.mem_avail_bytes,
-                self.ephemeral_ram_budget_bytes,
+        let mem_ok = match (
+            self.mem_total_bytes,
+            self.mem_avail_bytes,
+            self.ephemeral_ram_budget_bytes,
+        ) {
+            (None, None, None) => spawn_tier_watermarks_validate_beat_memory(
+                SpawnTierWatermarksMemoryFieldsState::AllAbsent,
+                0,
+                0,
+                0,
             ),
-            (None, None, None) | (Some(_), Some(_), Some(_))
-        ) && self.ephemeral_ram_budget_bytes <= self.mem_avail_bytes
-            && self.mem_avail_bytes <= self.mem_total_bytes;
+            (Some(t), Some(a), Some(b)) => {
+                match (i64::try_from(t), i64::try_from(a), i64::try_from(b)) {
+                    (Ok(ti), Ok(ai), Ok(bi)) => spawn_tier_watermarks_validate_beat_memory(
+                        SpawnTierWatermarksMemoryFieldsState::AllPresent,
+                        ti,
+                        ai,
+                        bi,
+                    ),
+                    _ => false,
+                }
+            }
+            _ => spawn_tier_watermarks_validate_beat_memory(
+                SpawnTierWatermarksMemoryFieldsState::Partial,
+                0,
+                0,
+                0,
+            ),
+        };
         crate::ensure_body(mem_ok, "memory")?;
         crate::ensure_body(
-            self.scratch_budget_mb
-                .is_none_or(|s| s.free <= s.total && s.total <= MAX_SCRATCH_BUDGET_MB),
+            self.scratch_budget_mb.is_none_or(|s| {
+                match (i64::try_from(s.free), i64::try_from(s.total)) {
+                    (Ok(free), Ok(total)) => {
+                        spawn_tier_watermarks_validate_scratch_budget(free, total)
+                    }
+                    _ => false,
+                }
+            }),
             "scratch_budget_mb",
         )?;
         crate::ensure_body(

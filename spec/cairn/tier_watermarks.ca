@@ -1,0 +1,143 @@
+// Formally verified cross-repo storage-tier watermarks, hysteresis latch, tier free clamping,
+// and heartbeat memory/scratch-budget bounds shared by `thinkseek/spawn` (Rust) and `thinkseek/spawn-node` (Go).
+// Mirrors AR-5C §1.2–§1.3 & node-protocol-v1 §3.1.
+
+unit spawn.tier_watermarks v1
+
+// Closed presence classification for the 3-tuple (mem_total, mem_avail, ephemeral_ram_budget).
+type MemoryFieldsState = AllAbsent | AllPresent | Partial
+
+// W2 memory-low floor (bytes): max(4 GiB, total / 16).
+op mem_low_floor_bytes(total_bytes: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when total_bytes <= 0i64 => out == 4294967296i64
+  rule   when total_bytes > 0i64 => out >= 4294967296i64 && out >= total_bytes / 16i64
+{
+  if total_bytes <= 0i64 { return 4294967296i64; }
+  let q: i64 = total_bytes / 16i64;
+  if q > 4294967296i64 { return q; }
+  return 4294967296i64;
+}
+
+// W2 clear / pressure level (bytes): saturating 2 * floor.
+op double_floor_bytes(floor_bytes: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when floor_bytes <= 0i64 => out == 0i64
+  rule   when floor_bytes > 0i64 && floor_bytes < 4611686018427387903i64 => out == floor_bytes * 2i64 && out >= floor_bytes
+  rule   when floor_bytes >= 4611686018427387903i64 => out == 9223372036854775807i64
+{
+  if floor_bytes <= 0i64 { return 0i64; }
+  if floor_bytes >= 4611686018427387903i64 { return 9223372036854775807i64; }
+  return floor_bytes * 2i64;
+}
+
+// Disk recovery threshold (bytes): saturating floor + floor / 4 (5/4 of floor).
+op disk_recovery_bytes(floor_bytes: i64) -> i64
+  budget mem <= 0B, steps <= 14
+  trace  forbid io
+  rule   when floor_bytes <= 0i64 => out == 0i64
+  rule   when floor_bytes > 0i64 && floor_bytes <= 7378697629483820645i64 => out == floor_bytes + floor_bytes / 4i64 && out >= floor_bytes
+  rule   when floor_bytes > 7378697629483820645i64 => out == 9223372036854775807i64
+{
+  if floor_bytes <= 0i64 { return 0i64; }
+  if floor_bytes > 7378697629483820645i64 { return 9223372036854775807i64; }
+  return floor_bytes + floor_bytes / 4i64;
+}
+
+// W3 pre-OOM floor (bytes): max(2 GiB, total / 32).
+op pre_oom_floor_bytes(total_bytes: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when total_bytes <= 0i64 => out == 2147483648i64
+  rule   when total_bytes > 0i64 => out >= 2147483648i64 && out >= total_bytes / 32i64
+{
+  if total_bytes <= 0i64 { return 2147483648i64; }
+  let q: i64 = total_bytes / 32i64;
+  if q > 2147483648i64 { return q; }
+  return 2147483648i64;
+}
+
+// W3 pre-OOM trigger: avail < PreOOMFloor(total).
+op is_pre_oom(total_bytes: i64, avail_bytes: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when avail_bytes < 2147483648i64 => out == true
+  rule   when total_bytes > 0i64 && avail_bytes < total_bytes / 32i64 => out == true
+{
+  return avail_bytes < pre_oom_floor_bytes(total_bytes);
+}
+
+// D2 L1-root kill trigger: avail < floor_l1 / 2.
+op is_l1_kill(avail_bytes: i64, floor_l1_bytes: i64) -> bool
+  budget mem <= 0B, steps <= 10
+  trace  forbid io
+  rule   when floor_l1_bytes <= 0i64 && avail_bytes >= 0i64 => out == false
+  rule   when floor_l1_bytes > 0i64 => out == (avail_bytes < floor_l1_bytes / 2i64)
+{
+  if floor_l1_bytes <= 0i64 { return avail_bytes < 0i64; }
+  return avail_bytes < floor_l1_bytes / 2i64;
+}
+
+// Readiness hysteresis latch: enter low below floor, clear at/above clear, hold inside deadband [floor, clear).
+op next_hysteresis_low(was_low: bool, avail_bytes: i64, floor_bytes: i64, clear_bytes: i64) -> bool
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when !was_low && avail_bytes < floor_bytes => out == true
+  rule   when was_low && avail_bytes >= clear_bytes => out == false
+  rule   when avail_bytes >= floor_bytes && avail_bytes < clear_bytes => out == was_low
+{
+  if !was_low && avail_bytes < floor_bytes { return true; }
+  if was_low && avail_bytes >= clear_bytes { return false; }
+  return was_low;
+}
+
+// Tier free capacity clamp (MiB): max(0, min(cap - held, min(room, 2^53-1) - held)).
+op clamp_tier_free_mb(cap_mb: i64, held_mb: i64, room_mb: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when cap_mb <= 0i64 || room_mb <= 0i64 => out == 0i64
+  rule   when cap_mb > 0i64 && held_mb >= 0i64 && cap_mb <= held_mb => out == 0i64
+  rule   when room_mb > 0i64 && held_mb >= 0i64 && room_mb <= held_mb => out == 0i64
+  rule   when cap_mb >= 0i64 && held_mb >= 0i64 && room_mb >= 0i64 => out >= 0i64 && out <= cap_mb && out <= room_mb && out <= 9007199254740991i64
+{
+  if cap_mb <= 0i64 || room_mb <= 0i64 { return 0i64; }
+  let held: i64 = held_mb;
+  if held < 0i64 { held = 0i64; }
+  let r: i64 = room_mb;
+  if r > 9007199254740991i64 { r = 9007199254740991i64; }
+  if cap_mb <= held || r <= held { return 0i64; }
+  let by_cap: i64 = cap_mb - held;
+  let by_room: i64 = r - held;
+  if by_room < by_cap { return by_room; }
+  return by_cap;
+}
+
+// Heartbeat §3.1 memory telemetry invariant: all-absent or all-present with 0 <= budget <= avail <= total.
+op validate_beat_memory(state: MemoryFieldsState, total_bytes: i64, avail_bytes: i64, budget_bytes: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when state == MemoryFieldsState.AllAbsent => out == true
+  rule   when state == MemoryFieldsState.Partial => out == false
+  rule   when state == MemoryFieldsState.AllPresent => out == (budget_bytes >= 0i64 && budget_bytes <= avail_bytes && avail_bytes <= total_bytes)
+{
+  match state {
+    MemoryFieldsState.AllAbsent => { return true; }
+    MemoryFieldsState.Partial => { return false; }
+    MemoryFieldsState.AllPresent => {
+      return budget_bytes >= 0i64 && budget_bytes <= avail_bytes && avail_bytes <= total_bytes;
+    }
+  }
+}
+
+// Heartbeat §3.1 scratch_budget_mb invariant: 0 <= free <= total <= 2^43 - 1 (MAX_SCRATCH_BUDGET_MB).
+op validate_scratch_budget(free_mb: i64, total_mb: i64) -> bool
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when free_mb < 0i64 || total_mb < 0i64 => out == false
+  rule   when free_mb > total_mb || total_mb > 8796093022207i64 => out == false
+  rule   when free_mb >= 0i64 && free_mb <= total_mb && total_mb <= 8796093022207i64 => out == true
+{
+  return free_mb >= 0i64 && free_mb <= total_mb && total_mb <= 8796093022207i64;
+}

@@ -774,6 +774,7 @@
         "crates/spawn-core/src/node_proto/result_outcome_verified.rs",
         "crates/spawn-core/src/node_proto/spec.rs",
         "crates/spawn-core/src/node_proto/target.rs",
+        "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs",
         "crates/spawn-core/src/node_proto/usage_report.rs",
         "crates/spawn-core/src/observation.rs",
         "crates/spawn-core/src/path_role.rs",
@@ -809,6 +810,7 @@
         "crates/spawn-core/tests/lease_fence.rs",
         "crates/spawn-core/tests/result_outcome.rs",
         "crates/spawn-core/tests/spawn_ipc_v1.rs",
+        "crates/spawn-core/tests/tier_watermarks.rs",
         "deploy/systemd/spawn-loop-bridge.service",
         "deploy/systemd/spawn-loop-control-plane.service",
         "deploy/systemd/spawn-loop.service",
@@ -829,7 +831,9 @@
         "spec/cairn/lease_fence.ca",
         "spec/cairn/lease_fence.proof.json",
         "spec/cairn/result_outcome.ca",
-        "spec/cairn/result_outcome.proof.json"
+        "spec/cairn/result_outcome.proof.json",
+        "spec/cairn/tier_watermarks.ca",
+        "spec/cairn/tier_watermarks.proof.json"
       ],
       "relations": [],
       "provenance": {

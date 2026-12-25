@@ -24,6 +24,11 @@ pub mod result;
 pub mod result_outcome_verified;
 pub mod spec;
 pub mod target;
+/// Cairn-verified zero-unsafe storage-tier watermarks, hysteresis & beat bounds kernel
+/// (`spec/cairn/tier_watermarks.ca`, `spec/cairn/tier_watermarks.proof.json`).
+#[allow(missing_docs, clippy::manual_range_contains)]
+#[rustfmt::skip]
+pub mod tier_watermarks_verified;
 pub mod usage_report;
 
 pub use refusal::{Reaction, Refusal};
