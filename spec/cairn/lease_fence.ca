@@ -1,0 +1,72 @@
+// Formally verified cross-repo lease failover bounds & self-fence grace kernel
+// shared by `thinkseek/spawn` (Rust control plane) and `thinkseek/spawn-node` (Go node daemon).
+// Mirrors node-protocol-v1 §1 self-fence safety invariant: node SIGKILL lands strictly before primary expiry.
+
+unit spawn.lease_fence v1
+
+type KillReason = SelfFenced | Fenced | Revoked | DrainTimeout | Unknown
+type FailoverPolicyStatus = Valid | InvalidLostMs | InvalidLeaseTtlMs | InvalidGraceMs
+
+// Adaptive self-fence safety margin (ns): 0 when ttl <= 0, else min(10s, ttl/3).
+op effective_self_fence_margin_ns(ttl_ns: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when ttl_ns <= 0i64 => out == 0i64
+  rule   when ttl_ns > 0i64 => out >= 0i64 && out <= 10000000000i64 && out <= ttl_ns / 3i64
+  rule   when ttl_ns >= 30000000000i64 => out == 10000000000i64
+  rule   when ttl_ns >= 15000000000i64 && ttl_ns < 30000000000i64 => out >= 5000000000i64 && out < 10000000000i64
+{
+  if ttl_ns <= 0i64 { return 0i64; }
+  let m: i64 = ttl_ns / 3i64;
+  if m > 10000000000i64 { return 10000000000i64; }
+  return m;
+}
+
+// Adaptive SIGTERM->SIGKILL grace (ns) inside the self-fence margin: margin / 2.
+op effective_self_fence_grace_ns(ttl_ns: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when ttl_ns <= 0i64 => out == 0i64
+  rule   when ttl_ns > 0i64 => out >= 0i64 && out <= 5000000000i64 && out * 2i64 <= ttl_ns / 3i64
+{
+  return effective_self_fence_margin_ns(ttl_ns) / 2i64;
+}
+
+// Exhaustive kill-grace cap (ns) over all KillReason variants (zero wildcard fallback).
+op kill_grace_ns(reason: KillReason, configured_ns: i64, ttl_ns: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when reason == KillReason.SelfFenced && ttl_ns > 0i64 => out <= 5000000000i64 && out <= (ttl_ns / 3i64) / 2i64 && out <= configured_ns
+  rule   when reason == KillReason.SelfFenced && ttl_ns <= 0i64 => out <= 5000000000i64 && out <= configured_ns
+  rule   when reason == KillReason.DrainTimeout => out <= 5000000000i64 && out <= configured_ns
+  rule   when reason == KillReason.Fenced || reason == KillReason.Revoked || reason == KillReason.Unknown => out == configured_ns
+{
+  match reason {
+    KillReason.SelfFenced => {
+      let cap: i64 = 5000000000i64;
+      if ttl_ns > 0i64 { cap = effective_self_fence_grace_ns(ttl_ns); }
+      if configured_ns > cap { return cap; }
+      return configured_ns;
+    }
+    KillReason.DrainTimeout => {
+      if configured_ns > 5000000000i64 { return 5000000000i64; }
+      return configured_ns;
+    }
+    KillReason.Fenced | KillReason.Revoked | KillReason.Unknown => { return configured_ns; }
+  }
+}
+
+// Primary failover timer bounds (ms): lost [10s..300s], lease_ttl [15s..300s], grace [5s..300s].
+op validate_failover_policy(lost_ms: i64, lease_ttl_ms: i64, grace_ms: i64) -> FailoverPolicyStatus
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when lost_ms < 10000i64 || lost_ms > 300000i64 => out == FailoverPolicyStatus.InvalidLostMs
+  rule   when lost_ms >= 10000i64 && lost_ms <= 300000i64 && (lease_ttl_ms < 15000i64 || lease_ttl_ms > 300000i64) => out == FailoverPolicyStatus.InvalidLeaseTtlMs
+  rule   when lost_ms >= 10000i64 && lost_ms <= 300000i64 && lease_ttl_ms >= 15000i64 && lease_ttl_ms <= 300000i64 && (grace_ms < 5000i64 || grace_ms > 300000i64) => out == FailoverPolicyStatus.InvalidGraceMs
+  rule   when lost_ms >= 10000i64 && lost_ms <= 300000i64 && lease_ttl_ms >= 15000i64 && lease_ttl_ms <= 300000i64 && grace_ms >= 5000i64 && grace_ms <= 300000i64 => out == FailoverPolicyStatus.Valid
+{
+  if lost_ms < 10000i64 || lost_ms > 300000i64 { return FailoverPolicyStatus.InvalidLostMs; }
+  if lease_ttl_ms < 15000i64 || lease_ttl_ms > 300000i64 { return FailoverPolicyStatus.InvalidLeaseTtlMs; }
+  if grace_ms < 5000i64 || grace_ms > 300000i64 { return FailoverPolicyStatus.InvalidGraceMs; }
+  return FailoverPolicyStatus.Valid;
+}
