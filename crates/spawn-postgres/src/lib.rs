@@ -158,6 +158,8 @@ mod replay_cache;
 mod row;
 mod scorecard;
 mod sessions;
+pub mod swe_dataset;
+pub mod swe_redact;
 mod task_recovery;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
