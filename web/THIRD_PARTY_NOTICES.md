@@ -136,3 +136,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Inter Variable (https://rsms.me/inter/ via @fontsource-variable/inter)
+----------------------------------------------------------------------
+Self-hosted Latin variable webfonts (`src/assets/fonts/inter-latin-wght-normal.woff2`,
+sha256 `7607354f1c7c3affaa83d5efbc70b35528d5f4a9d2976f5537c21a5ffc9caa90`, and
+`src/assets/fonts/inter-latin-wght-italic.woff2`,
+sha256 `94073473b0d3759d87f0e7553950f69e296c6def2164c83967e3bce5ea404ade`) are
+copyright (c) The Inter Project Authors (Rasmus Andersson) and licensed under
+the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).
