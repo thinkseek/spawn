@@ -213,13 +213,7 @@ fn question(facts: &Facts, observation: &Observation, turn: &Value, said: Option
         .as_i64()
         .or(facts.observation_at_ms);
     let (text, source, human) = if let Some(said) = said.filter(|s| s.reply.is_some()) {
-        let reply = said.reply.as_deref().map(|text| {
-            let redacted = spawn_core::redact::redact(text);
-            spawn_core::observe::reply::tail_chars(
-                &redacted,
-                spawn_core::observe::reply::REPLY_CHARS,
-            )
-        });
+        let reply = said.reply.as_deref().map(master_reply);
         let human = said
             .human
             .as_ref()
@@ -563,7 +557,14 @@ fn screen_said(facts: &Facts, turn: Option<&Value>) -> Option<Said> {
     })
 }
 
-pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> Vec<String> {
+pub(crate) fn master_reply(text: &str) -> String {
+    spawn_core::observe::reply::tail_chars(
+        &spawn_core::redact::redact(text),
+        spawn_core::observe::reply::REPLY_CHARS,
+    )
+}
+
+fn supervisor_turn_and_facts(store: &spawn_postgres::PostgresStore) -> (Value, Option<Facts>) {
     let supervisor = store
         .dispatch_facts()
         .ok()
@@ -573,7 +574,22 @@ pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> V
                 .find(|f| f.session_id == SUPERVISOR_SESSION)
         });
     let turn = store.latest_turn(SUPERVISOR_SESSION).unwrap_or(Value::Null);
+    (turn, supervisor)
+}
+
+pub(crate) fn supervisor_owner_lines(store: &spawn_postgres::PostgresStore) -> Vec<String> {
+    let (turn, supervisor) = supervisor_turn_and_facts(store);
     supervisor_owner_lines_from(&turn, supervisor.as_ref())
+}
+
+pub(crate) fn supervisor_reply(store: &spawn_postgres::PostgresStore) -> Option<String> {
+    let (turn, supervisor) = supervisor_turn_and_facts(store);
+    select_supervisor_said(
+        transcript_tail(&turn).map(|bytes| said(&bytes)),
+        &turn,
+        supervisor.as_ref(),
+    )?
+    .reply
 }
 
 fn supervisor_owner_lines_from(turn: &Value, supervisor: Option<&Facts>) -> Vec<String> {
@@ -595,6 +611,9 @@ fn select_supervisor_said(
     let mut selected =
         transcript_said.or_else(|| supervisor.and_then(|f| screen_said(f, Some(turn))));
     if let Some(said) = selected.as_mut() {
+        if let Some(reply) = said.reply.as_mut() {
+            *reply = master_reply(reply);
+        }
         for (words, _) in &mut said.for_owner {
             *words = spawn_core::redact::redact(words);
         }
