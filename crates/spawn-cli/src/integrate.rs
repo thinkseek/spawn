@@ -1852,6 +1852,15 @@ fn take_lock_at_start(
     }
 }
 
+/// Whether a pass error is a deadlock/serialization race that the store layer
+/// already retried for idempotent reads and autocommit statements. The pass is
+/// re-runnable from its first step, so this only changes how the failure is
+/// logged: it must never set the integrator's stopped state or be treated as a
+/// drain failure — drain waits for a later successful pass.
+fn pass_error_is_transient(error: &str) -> bool {
+    spawn_postgres::concurrency_failure_text(error)
+}
+
 fn run_passes(
     integrator: &Integrator,
     drain_asked: &std::sync::atomic::AtomicBool,
@@ -1877,7 +1886,14 @@ fn run_passes(
             return Err(stopped);
         }
         if let Err(e) = &pass {
-            eprintln!("integrate: {e}");
+            if pass_error_is_transient(e) {
+                eprintln!(
+                    "integrate: transient database lock race in this pass; \
+                     the next pass retries it from the start: {e}"
+                );
+            } else {
+                eprintln!("integrate: {e}");
+            }
         }
         if integrator.draining()
             && integrator.drained(integrator.own_store().as_deref(), pass.is_ok())

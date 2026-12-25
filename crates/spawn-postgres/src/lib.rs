@@ -1109,18 +1109,46 @@ fn concurrent_catalog_update(error: &postgres::Error) -> bool {
                 .is_some_and(|name| name.starts_with("pg_")))
 }
 
-/// Whether a read statement can be re-run after the server aborted it for a
-/// lock/serialization race. Only the two transaction-concurrency SQLSTATEs are
-/// retried: missing relations, permission failures, connection loss and other
-/// backend errors must surface immediately.
+/// Whether an autocommit statement can be re-run after the server aborted it
+/// for a lock/serialization race. Only the two transaction-concurrency
+/// SQLSTATEs are retried: missing relations, permission failures, connection
+/// loss and other backend errors must surface immediately.
 fn read_concurrency_failure(error: &postgres::Error) -> bool {
-    use postgres::error::SqlState;
-    error.as_db_error().is_some_and(|database| {
-        matches!(
-            *database.code(),
-            SqlState::T_R_DEADLOCK_DETECTED | SqlState::T_R_SERIALIZATION_FAILURE
-        )
-    })
+    error
+        .as_db_error()
+        .is_some_and(|database| concurrency_sqlstate(database.code().code()))
+}
+
+/// SQLSTATEs that abort a transaction or statement for a lock/serialization
+/// race and are therefore safe to re-run when the work is idempotent or
+/// read-only.
+fn concurrency_sqlstate(code: &str) -> bool {
+    matches!(code, "40P01" | "40001")
+}
+
+/// Whether a flattened [`StoreError`] is a deadlock or serialization failure.
+///
+/// Transaction closures return [`StoreError`] (the raw [`postgres::Error`] has
+/// already been flattened by [`backend`]), so the SQLSTATE is read back from
+/// the rendered backend message, which always carries it as `(40P01)` /
+/// `(40001)`. Matching the parenthesized token avoids matching the same digits
+/// inside a detail message.
+pub(crate) fn store_concurrency_failure(error: &StoreError) -> bool {
+    let StoreError::Backend(message) = error else {
+        return false;
+    };
+    concurrency_error_text(message)
+}
+
+/// Text-level form of [`store_concurrency_failure`], for callers that only
+/// have the [`StoreError`] rendered through its [`std::fmt::Display`] (the CLI
+/// converts store errors to `String`).
+pub fn concurrency_failure_text(message: &str) -> bool {
+    concurrency_error_text(message)
+}
+
+fn concurrency_error_text(message: &str) -> bool {
+    message.contains("(40P01)") || message.contains("(40001)")
 }
 
 /// Run `run` with a bounded retry policy.
@@ -1158,10 +1186,17 @@ fn retry_lost_race<T>(
     )
 }
 
-/// Re-run an idempotent read (`query`/`query_one`/`query_opt`) after a
-/// deadlock or serialization failure. Write paths and explicit transactions
-/// never pass through this helper, so non-idempotent work is not retried.
-fn retry_read<T>(run: impl FnMut() -> Result<T, postgres::Error>) -> Result<T, postgres::Error> {
+/// Re-run an idempotent statement after a deadlock or serialization failure.
+///
+/// Used for autocommit reads (`query`/`query_one`/`query_opt`) and for
+/// autocommit statements in [`PostgresStore::execute`]: a statement killed by
+/// `40P01`/`40001` is rolled back as its own transaction, so the write has not
+/// applied. Multi-statement explicit transactions never pass through this
+/// helper; [`PostgresStore::in_tx`] is not retried because its closure is
+/// `FnOnce` and may not be safe to re-invoke.
+fn retry_concurrency<T>(
+    run: impl FnMut() -> Result<T, postgres::Error>,
+) -> Result<T, postgres::Error> {
     retry_with(
         READ_RETRIES,
         read_concurrency_failure,
@@ -1569,16 +1604,22 @@ impl PostgresStore {
     }
 
     fn query(&self, sql: &str, params: &Params<'_>) -> Result<Vec<Row>, StoreError> {
-        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query(s, params)))
-            .map_err(|error| backend(&error))
+        retry_concurrency(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_opt(&self, sql: &str, params: &Params<'_>) -> Result<Option<Row>, StoreError> {
-        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_opt(s, params)))
-            .map_err(|error| backend(&error))
+        retry_concurrency(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_opt(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_one(&self, sql: &str, params: &Params<'_>) -> Result<Row, StoreError> {
-        retry_read(|| self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params)))
-            .map_err(|error| backend(&error))
+        retry_concurrency(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn query_scalar<T: for<'a> postgres::types::FromSql<'a>>(
         &self,
@@ -1645,8 +1686,20 @@ impl PostgresStore {
     ) -> Result<Vec<T>, StoreError> {
         Ok(self.query(sql, params)?.iter().map(&mut map).collect())
     }
+    /// Execute one statement in autocommit, retrying a deadlock/serialization
+    /// race with the same bounded policy as reads.
+    ///
+    /// An autocommit statement is its own transaction: when the server aborts
+    /// it for `40P01`/`40001`, the whole statement (including any `select
+    /// spawn_*()` function it calls) is rolled back, so re-running it applies
+    /// the write exactly once. Multi-statement work inside an explicit
+    /// transaction must go through [`Self::in_tx`] and is deliberately not
+    /// retried here.
     fn execute(&self, sql: &str, params: &Params<'_>) -> Result<u64, StoreError> {
-        self.with_statement(&mut self.lock(), sql, |c, s| c.execute(s, params))
+        retry_concurrency(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.execute(s, params))
+        })
+        .map_err(|error| backend(&error))
     }
     fn exec_void(&self, sql: &str, params: &Params<'_>) -> Result<(), StoreError> {
         self.execute(sql, params).map(|_| ())
@@ -1661,20 +1714,34 @@ impl PostgresStore {
         tx.commit().map_err(|error| backend(&error))?;
         Ok(result)
     }
+    /// Run a read-only repeatable-read transaction, re-running the whole
+    /// transaction after a deadlock/serialization race.
+    ///
+    /// The closure only reads, so re-invoking it is safe; the server rolls the
+    /// aborted transaction back before the error returns. The closure must be
+    /// [`FnMut`] because the previous attempt's transaction is dropped and a
+    /// fresh one is started.
     fn in_ro_tx<T>(
         &self,
-        run: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
+        mut run: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut client = self.lock();
-        let mut tx = client
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(|error| backend(&error))?;
-        let result = run(&mut tx)?;
-        tx.commit().map_err(|error| backend(&error))?;
-        Ok(result)
+        retry_with(
+            READ_RETRIES,
+            store_concurrency_failure,
+            |attempt| std::thread::sleep(read_retry_pause(attempt)),
+            || {
+                let mut client = self.lock();
+                let mut tx = client
+                    .build_transaction()
+                    .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()
+                    .map_err(|error| backend(&error))?;
+                let result = run(&mut tx)?;
+                tx.commit().map_err(|error| backend(&error))?;
+                Ok(result)
+            },
+        )
     }
     pub(crate) fn query_one_watermark(
         &self,
@@ -2134,6 +2201,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn concurrency_classifier_matches_flattened_backend_codes_only() {
+        // The backend mapper renders `message (SQLSTATE) detail`; the Display
+        // impl prefixes `storage backend failure:`.
+        let deadlock = StoreError::Backend(
+            "deadlock detected (40P01) Process 1234 waits for ShareLock; blocked by 5678"
+                .to_string(),
+        );
+        assert!(super::store_concurrency_failure(&deadlock));
+        assert!(super::concurrency_failure_text(&deadlock.to_string()));
+
+        let serialization = StoreError::Backend(
+            "could not serialize access due to concurrent update (40001)".to_string(),
+        );
+        assert!(super::store_concurrency_failure(&serialization));
+        assert!(super::concurrency_failure_text(&serialization.to_string()));
+
+        let undefined =
+            StoreError::Backend("relation \"coord_contracts\" does not exist (42P01)".to_string());
+        assert!(!super::store_concurrency_failure(&undefined));
+        assert!(!super::concurrency_failure_text(&undefined.to_string()));
+
+        // Only Backend carries the SQLSTATE; other variants must not match.
+        assert!(!super::store_concurrency_failure(&StoreError::Rejected(
+            "deadlock detected (40P01)".to_string()
+        )));
+        assert!(!super::store_concurrency_failure(&StoreError::Unreachable(
+            "deadlock detected (40P01)".to_string()
+        )));
+        // The CLI classifier works on the rendered Display string.
+        assert!(super::concurrency_failure_text(&format!("{deadlock}")));
+        assert!(!super::concurrency_failure_text("connection refused"));
+    }
+
     /// Install `probe` which advances a sequence and raises `code` while the
     /// counter is below `fail_below`, then returns the counter. Sequence
     /// advances are not rolled back, so its value counts store attempts.
@@ -2224,6 +2325,173 @@ mod tests {
             probe_calls(&mut admin, "persistent_deadlock_probe"),
             i64::from(super::READ_RETRIES + 1),
             "the read retry bound is enforced"
+        );
+    }
+
+    /// Like [`install_raising_read_probe`], but each attempt inserts a row
+    /// before raising. The insert must roll back with the aborted statement,
+    /// proving a retried autocommit write does not double-apply.
+    fn install_raising_write_probe(admin: &mut Client, name: &str, code: &str, fail_below: i64) {
+        admin
+            .batch_execute(&format!(
+                "create table if not exists {name}_log (n bigint); \
+                 create sequence if not exists {name}_seq; \
+                 create or replace function {name}() returns bigint language plpgsql as $$ \
+                 declare n bigint; begin \
+                   select nextval('{name}_seq') into n; \
+                   insert into {name}_log(n) values (n); \
+                   if n < {fail_below} then \
+                     raise exception using errcode = '{code}', message = 'simulated {code}'; \
+                   end if; \
+                   return n; \
+                 end $$;"
+            ))
+            .expect("install the write probe");
+    }
+
+    #[test]
+    fn an_autocommit_write_retries_past_a_deadlock_without_a_partial_write() {
+        let schema = crate::testing::TestSchema::new("write_deadlock");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_write_probe(&mut admin, "write_deadlock_probe", "40P01", 3);
+
+        store
+            .exec_void("select write_deadlock_probe()", &[])
+            .expect("the statement is retried past the deadlock");
+
+        assert_eq!(
+            probe_calls(&mut admin, "write_deadlock_probe"),
+            3,
+            "the sequence counts every attempt"
+        );
+        let rows: i64 = admin
+            .query_one("select count(*) from write_deadlock_probe_log", &[])
+            .expect("count the persisted writes")
+            .get(0);
+        assert_eq!(
+            rows, 1,
+            "aborted attempts roll their inserts back; only the committed attempt persists"
+        );
+    }
+
+    /// Read-only-safe probe: raises `code` while the passed `attempt` is below
+    /// `fail_below`. Unlike the sequence probe it performs no writes, so it
+    /// works inside a `READ ONLY` transaction. The Rust counter records how
+    /// many times the transaction closure ran.
+    fn install_raising_attempt_probe(admin: &mut Client, name: &str, code: &str) {
+        admin
+            .batch_execute(&format!(
+                "create or replace function {name}(attempt bigint, fail_below bigint) \
+                 returns bigint language plpgsql as $$ begin \
+                   if attempt < fail_below then \
+                     raise exception using errcode = '{code}', \
+                       message = 'simulated {code}'; \
+                   end if; \
+                   return attempt; \
+                 end $$;"
+            ))
+            .expect("install the attempt probe");
+    }
+
+    #[test]
+    fn a_read_only_transaction_retries_the_whole_tx_past_deadlock() {
+        let schema = crate::testing::TestSchema::new("ro_tx_deadlock");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_attempt_probe(&mut admin, "ro_tx_deadlock_probe", "40P01");
+        let mut calls: i64 = 0;
+
+        let value: i64 = store
+            .in_ro_tx(|tx| {
+                calls += 1;
+                let row = tx
+                    .query_one("select ro_tx_deadlock_probe($1, $2)", &[&calls, &3_i64])
+                    .map_err(|e| super::backend(&e))?;
+                Ok(row.get(0))
+            })
+            .expect("the read-only transaction is retried");
+
+        assert_eq!(value, 3);
+        assert_eq!(calls, 3, "the whole transaction closure runs again");
+    }
+
+    #[test]
+    fn a_read_only_transaction_retries_past_serialization_failure() {
+        let schema = crate::testing::TestSchema::new("ro_tx_serialization");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_attempt_probe(&mut admin, "ro_tx_serial_probe", "40001");
+        let mut calls: i64 = 0;
+
+        let value: i64 = store
+            .in_ro_tx(|tx| {
+                calls += 1;
+                let row = tx
+                    .query_one("select ro_tx_serial_probe($1, $2)", &[&calls, &2_i64])
+                    .map_err(|e| super::backend(&e))?;
+                Ok(row.get(0))
+            })
+            .expect("the read-only transaction is retried");
+
+        assert_eq!(value, 2);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_read_only_transaction_does_not_retry_a_non_concurrency_error() {
+        let schema = crate::testing::TestSchema::new("ro_tx_undefined");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_attempt_probe(&mut admin, "ro_tx_missing_probe", "42P01");
+        let mut calls: i64 = 0;
+
+        let error = store
+            .in_ro_tx(|tx| {
+                calls += 1;
+                let row = tx
+                    .query_one("select ro_tx_missing_probe($1, $2)", &[&calls, &i64::MAX])
+                    .map_err(|e| super::backend(&e))?;
+                Ok::<i64, StoreError>(row.get(0))
+            })
+            .expect_err("undefined table propagates");
+
+        assert!(
+            error.to_string().contains("42P01"),
+            "the original backend error must be preserved: {error}"
+        );
+        assert_eq!(calls, 1, "a non-concurrency error is not retried");
+    }
+
+    #[test]
+    fn a_persistent_read_only_transaction_deadlock_is_bounded() {
+        let schema = crate::testing::TestSchema::new("ro_tx_deadlock_bound");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        install_raising_attempt_probe(&mut admin, "ro_tx_persistent_probe", "40P01");
+        let mut calls: i64 = 0;
+
+        let error = store
+            .in_ro_tx(|tx| {
+                calls += 1;
+                let row = tx
+                    .query_one(
+                        "select ro_tx_persistent_probe($1, $2)",
+                        &[&calls, &i64::MAX],
+                    )
+                    .map_err(|e| super::backend(&e))?;
+                Ok::<i64, StoreError>(row.get(0))
+            })
+            .expect_err("the bounded retries give up");
+
+        assert!(
+            error.to_string().contains("40P01"),
+            "the last deadlock error must be returned: {error}"
+        );
+        assert_eq!(
+            calls,
+            i64::from(super::READ_RETRIES + 1),
+            "the transaction retry bound is enforced"
         );
     }
 

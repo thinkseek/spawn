@@ -544,11 +544,14 @@ impl PostgresStore {
             return Ok((Vec::new(), Vec::new()));
         }
         let link_set: BTreeSet<Sha256> = link_contract_digests.iter().copied().collect();
-        let mut queue: VecDeque<Sha256> = link_set.iter().copied().collect();
-        let mut visited = BTreeSet::new();
-        let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
-        let mut collected_splits = BTreeMap::new();
-        self.in_ro_tx(|tx| {
+        // All traversal state lives inside the transaction closure so a
+        // deadlock retry starts from a clean queue instead of resuming a
+        // partially visited graph.
+        let (collected_contracts, collected_splits) = self.in_ro_tx(|tx| {
+            let mut queue: VecDeque<Sha256> = link_set.iter().copied().collect();
+            let mut visited = BTreeSet::new();
+            let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
+            let mut collected_splits = BTreeMap::new();
             while let Some(digest) = queue.pop_front() {
                 if !visited.insert(digest) {
                     continue;
@@ -584,7 +587,7 @@ impl PostgresStore {
                 }
                 collected_splits.insert(parent_digest, edge);
             }
-            Ok(())
+            Ok((collected_contracts, collected_splits))
         })?;
         let mut splits: Vec<SplitEdge> = collected_splits.into_values().collect();
         splits.sort_by(|l, r| {

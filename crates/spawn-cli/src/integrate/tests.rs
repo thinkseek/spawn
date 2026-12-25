@@ -147,6 +147,31 @@ fn drain_gate_slots_merge_tree_and_backoff_contracts() {
 }
 
 #[test]
+fn deadlock_and_serialization_pass_errors_are_classified_transient() {
+    use super::pass_error_is_transient;
+
+    // Exact rendering of a flattened `StoreError::Backend` from the
+    // `spawn-postgres` backend mapper (see `backend`).
+    assert!(pass_error_is_transient(
+        "storage backend failure: deadlock detected (40P01) Process 1234 waits for \
+         ShareLock on transaction 51287; blocked by process 5678."
+    ));
+    assert!(pass_error_is_transient(
+        "storage backend failure: could not serialize access due to read/write \
+         dependencies among transactions (40001) Detail: ..."
+    ));
+    // Other backend failures and integrator control errors are not lock races.
+    assert!(!pass_error_is_transient(
+        "storage backend failure: relation \"coord_contracts\" does not exist (42P01)"
+    ));
+    assert!(!pass_error_is_transient(
+        "integrate: this integrator's connection to the database ended and another \
+         integrator holds the lock now"
+    ));
+    assert!(!pass_error_is_transient("integrate: gate script missing"));
+}
+
+#[test]
 fn pinned_gate_override_refusal_and_start_record_contracts() {
     use std::os::unix::fs::PermissionsExt;
 
