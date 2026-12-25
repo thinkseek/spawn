@@ -4510,8 +4510,19 @@ create or replace function spawn_coord_task_repo(p_task bigint) returns text lan
 $$;
 revoke execute on function spawn_coord_task_repo(bigint) from public;
 
--- Record a task's contract (`task.contracted`).
+-- Record a task's contract (`task.contracted`). The wrapper enforces the
+-- caller; `spawn_task_contract_as` is the same write for an owner-security
+-- function already handling a trusted action (task reassign carries the
+-- predecessor's contract onto the successor in one transaction).
 create or replace function spawn_task_contract(p_contract text) returns bigint language plpgsql security definer as $$
+begin
+    if spawn_mission_caller() is null then
+        raise exception '% may not write contracts', session_user using errcode = '42501';
+    end if;
+    return spawn_task_contract_as(p_contract);
+end $$;
+
+create or replace function spawn_task_contract_as(p_contract text) returns bigint language plpgsql security definer as $$
 declare
     v_contract jsonb;
     v_digest text;
@@ -4528,9 +4539,6 @@ declare
     v_state text;
 begin
     perform spawn_lock_migrate_shared();
-    if spawn_mission_caller() is null then
-        raise exception '% may not write contracts', session_user using errcode = '42501';
-    end if;
     v_contract := spawn_coord_record_json(p_contract, 'contract');
     if spawn_coord_canonical_contract(v_contract) collate "C" <> p_contract collate "C" then
         raise exception 'a contract is its canonical spawn-context-v1 text: fields in order, sets sorted, no whitespace'
@@ -5429,6 +5437,9 @@ declare
     v_agent text;
     v_session text;
     v_label text;
+    v_contract jsonb;
+    v_contract_event bigint;
+    v_contract_digest text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -5465,7 +5476,33 @@ begin
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end, 'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
         'quality_rejections', nullif(v_old.quality_rejections, 0), 'placement', v_old.placement)));
-    return jsonb_build_object('task', v_id, 'session_id', v_session, 'agent_id', v_agent);
+    -- Carry the predecessor's sealed contract onto the successor as its own
+    -- revision-1 record (RSI task #1823): a reassigned task continues the same
+    -- acceptance, leases, base, invariants and goal. The cancellation fold just
+    -- released the predecessor's leases, so the copied leases cannot collide.
+    -- The write shares this transaction: if the contract cannot be copied (a
+    -- missing source mount, a conflict, a corrupt record), the reassign rolls
+    -- back rather than leaving a contract-less successor that can accept an
+    -- empty delivery. `split_from` describes a fission edge, not a reassign.
+    select c.contract into v_contract
+      from coord_contracts c
+     where c.task = p_task
+     order by c.revision desc
+     limit 1;
+    if found then
+        v_contract := jsonb_set(v_contract, '{task}', to_jsonb(v_id));
+        v_contract := jsonb_set(v_contract, '{revision}', to_jsonb(1));
+        v_contract := v_contract - 'split_from';
+        -- jsonb text keeps storage key order; the contract write requires the
+        -- canonical spawn-context-v1 text, so canonicalize before recording.
+        v_contract_event := spawn_task_contract_as(spawn_coord_canonical_contract(v_contract));
+        select digest into v_contract_digest
+          from coord_contracts
+         where event = v_contract_event;
+    end if;
+    return jsonb_strip_nulls(jsonb_build_object('task', v_id, 'session_id', v_session,
+        'agent_id', v_agent, 'contract_event', v_contract_event,
+        'contract_digest', v_contract_digest));
 end $$;
 
 -- The checked restart and reassign of the owner (the CLI) and the supervisor's login: `by` as spawn_task_cancel_by names the caller.
@@ -13825,6 +13862,7 @@ begin
         'spawn_task_remote_return_settled(bigint, text, bigint, text)', 'spawn_task_remote_return_reservation(bigint)',
         'spawn_task_report_record(bigint, text, text, jsonb, text, text)', 'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)', 'spawn_task_contract(text)',
+        'spawn_task_contract_as(text)',
         'spawn_decision_record(text)', 'spawn_task_drifted(jsonb)',
         'spawn_task_report_unfinished(bigint, text, jsonb, text, bigint)',
         'spawn_task_report_unfinished_recorded(bigint, text)', 'spawn_task_fork_failed(bigint, bigint, text, text)',

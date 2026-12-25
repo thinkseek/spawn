@@ -2480,13 +2480,26 @@ mod tests {
             assert!(wake["text"].as_str().unwrap().contains("cancelled"));
             let mut events = owner.listen().unwrap();
             ack(&mut socket, &wake["msg_id"], "queued");
-            assert!(events.wait(Duration::from_secs(2)).unwrap() > 0);
-            assert_eq!(
-                db.query_one("select count(*) from spawn_commands where succeeded", &[])
+            // `LISTEN spawn_events` is database-wide, and check-tests shares one
+            // database across isolated schemas. A notification from another shard
+            // can therefore wake this listener before this command's asynchronous
+            // finish commits. Wait for the authoritative command state instead.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let succeeded = loop {
+                let count = db
+                    .query_one("select count(*) from spawn_commands where succeeded", &[])
                     .unwrap()
-                    .get::<_, i64>(0),
-                3
-            );
+                    .get::<_, i64>(0);
+                if count == 3 {
+                    break count;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for the final queued command to finish: {count} succeeded"
+                );
+                let _ = events.wait(Duration::from_millis(50)).unwrap();
+            };
+            assert_eq!(succeeded, 3);
             assert_eq!(
                 call(&mut socket, "spawn_wait", &json!({"task_id":2}))["result"]["status"],
                 "notified"

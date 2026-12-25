@@ -52,7 +52,7 @@ pub(crate) const USAGE: &str = "usage:
   spawn task abort-landing --id N [--reason <text>]
   spawn task release --id N --reason <text> [--by <name>]
   spawn task restart --id N [--reason <text>]
-  spawn task reassign --id N [--reason <text|-> | --reason-file <path>]
+  spawn task reassign --id N [--reason <text|-> | --reason-file <path>] [--cas-dir <dir>]
   spawn task steal --id N --to <resident> [--reason <text>]
   spawn task remote --id N [--engine claude] [--model M] [--attended-on <node>] [--timeout-s 14400] [--root <dir>]
   spawn task stages --id N
@@ -2257,6 +2257,88 @@ fn task_restart(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     }
 }
 
+/// `spawn task reassign`: the successor is created with the predecessor's
+/// contract atomically, and the answer carries its contract view.
+fn task_reassign_cmd(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let reason = resolve_optional_text_or_file(flags, "reason", "reason-file", &mut lock)?;
+    let mut answer = store.task_reassign(task, reason.as_deref()).se()?;
+    let Some(new_task) = answer.get("task").and_then(Value::as_i64) else {
+        return Ok(answer);
+    };
+    // The contract is committed in the same transaction as the reassign. A
+    // failure while rendering its view must not turn that successful commit
+    // into a command error that invites a duplicate reassign.
+    match reassign_contract_view(store, flags, new_task) {
+        Ok(Some(mut contract)) => {
+            if let Some(event) = answer
+                .as_object_mut()
+                .and_then(|map| map.remove("contract_event"))
+            {
+                contract["event"] = event;
+            }
+            if let Some(digest) = answer
+                .as_object_mut()
+                .and_then(|map| map.remove("contract_digest"))
+            {
+                contract["digest"] = digest;
+            }
+            answer["contract"] = contract;
+        }
+        Ok(None) => {
+            if let Some(map) = answer.as_object_mut() {
+                map.remove("contract_event");
+                map.remove("contract_digest");
+            }
+        }
+        Err(why) => {
+            answer["contract_view_error"] = json!(why);
+        }
+    }
+    Ok(answer)
+}
+
+/// Read the contract the atomic reassign recorded for successor `task` and
+/// put/pin its context bytes in the local store for dispatch. The database
+/// record is the source of truth; a CAS problem only warns because the
+/// reassign is already committed and dispatch fails closed on a missing
+/// bundle.
+fn reassign_contract_view(
+    store: &PostgresStore,
+    flags: &Flags,
+    task: i64,
+) -> Result<Option<Value>, String> {
+    let Some(held) = store
+        .task_contract_held(task)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut view = json!({
+        "revision": held.revision,
+        "digest": held.digest.to_string(),
+        "bundle": held.contract.context.bundle.to_string(),
+        "base": held.contract.base.commit.as_str(),
+    });
+    let pinned = crate::coord_cli::revision::open_cas(flags).and_then(|cas| {
+        let mut digests = vec![cas.put(&held.contract)?, held.contract.context.bundle];
+        for invariant in &held.contract.invariants {
+            if let spawn_core::coord::Invariant::ProtectedPathsUntouched { list } = invariant {
+                digests.push(*list);
+            }
+        }
+        cas.pin_task(task, &digests)
+    });
+    if let Err(why) = pinned {
+        view["context_store"] = json!(format!(
+            "not kept ({why}); run `spawn task contract {task}` to put and pin it again"
+        ));
+    }
+    Ok(Some(view))
+}
+
 pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
     if let Some((verb, tail)) = rest.split_first() {
         match verb.as_str() {
@@ -2312,13 +2394,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             );
         }
         "restart" => print(&task_restart(&store, &flags)?),
-        "reassign" => {
-            let task = id(&flags, "id")?;
-            let stdin = std::io::stdin();
-            let mut lock = stdin.lock();
-            let reason = resolve_optional_text_or_file(&flags, "reason", "reason-file", &mut lock)?;
-            print(&store.task_reassign(task, reason.as_deref()).se()?);
-        }
+        "reassign" => print(&task_reassign_cmd(&store, &flags)?),
         "steal" => {
             let task = id(&flags, "id")?;
             let moved = store
@@ -4815,5 +4891,223 @@ mod database_tests {
             .find(|r| matches!(r.kind, spawn_postgres::RefKind::Main))
             .expect("main present")
             .snapshot
+    }
+
+    // --- RSI task #1823: reassign carries the predecessor's contract ---
+
+    const REASSIGN_SOURCE: &str = "/srv/spawn-reassign-contract";
+
+    /// Mission, assigned task and (when `contracted`) its revision-1 contract,
+    /// then a `delivered` predecessor ready to reassign.
+    fn reassign_fixture(
+        store: &spawn_postgres::PostgresStore,
+        contracted: bool,
+    ) -> (i64, i64, Option<spawn_core::coord::TaskContract>) {
+        let mission = store
+            .mission_add(
+                "Reassign continues the work",
+                &json!([REASSIGN_SOURCE]),
+                "human",
+            )
+            .expect("mission");
+        let task = store
+            .task_assign(mission, "ephemeral", "worker", "brief", "default")
+            .expect("task");
+        let contract = if contracted {
+            use spawn_core::coord::{Acceptance, BaseRef, LeaseMode, NonEmpty, Text};
+            use spawn_postgres::testing::coord;
+            let mut contract = coord::contract(
+                task,
+                mission,
+                REASSIGN_SOURCE,
+                1,
+                &[
+                    coord::lease("docs/feature-map/registry.json", LeaseMode::Shared),
+                    coord::lease("scripts/check.sh", LeaseMode::Exclusive),
+                ],
+            );
+            contract.acceptance = NonEmpty::new(vec![Acceptance::Scenario {
+                name: Text::new("check-media").expect("scenario name"),
+            }])
+            .expect("one acceptance scenario");
+            contract.goal =
+                Text::new("Deliver check-media under the carried contract").expect("goal");
+            contract.base = BaseRef {
+                commit: spawn_core::id::CommitId::new("41699a5acc02ca24e993bb28d4217a1cc493f22c")
+                    .expect("base commit"),
+                snapshot: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse()
+                    .expect("base snapshot"),
+            };
+            store.task_contract(&contract).expect("contract recorded");
+            Some(contract)
+        } else {
+            None
+        };
+        store.task_delivered(task, 1).expect("task delivered");
+        (mission, task, contract)
+    }
+
+    fn admin_client(schema: &TestSchema) -> postgres::Client {
+        let mut client =
+            postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin connection");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("select test schema");
+        client
+    }
+
+    #[test]
+    fn reassign_carries_contract_with_own_event_digest_and_leases() {
+        use spawn_core::coord::Canonical;
+
+        let schema = TestSchema::new("reassign_carry_contract");
+        let store = schema.store();
+        let (mission, old, original) = reassign_fixture(&store, true);
+        let original = original.expect("the predecessor is contracted");
+
+        let answer = super::task_reassign_cmd(&store, &flags(&["--id", &old.to_string()]))
+            .expect("reassign command");
+        let successor = answer["task"].as_i64().expect("successor task id");
+        assert_ne!(successor, old);
+
+        // The CLI answer nests the successor's own contract record.
+        let view = answer.get("contract").expect("contract view");
+        assert_eq!(view["revision"], json!(1));
+        let view_event = view["event"].as_i64().expect("event id");
+        assert!(view_event > 0);
+        assert!(
+            view["digest"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("sha256:"))
+        );
+        assert_eq!(
+            view["base"],
+            json!("41699a5acc02ca24e993bb28d4217a1cc493f22c")
+        );
+
+        // The successor holds a fresh revision-1 copy of the predecessor's
+        // acceptance, leases, base, invariants, goal and context.
+        let held = store
+            .task_contract_held(successor)
+            .expect("read contract")
+            .expect("successor has a contract");
+        assert_eq!(held.revision, 1);
+        assert_eq!(held.contract.task, successor);
+        assert_eq!(held.contract.revision, 1);
+        assert_eq!(held.contract.mission, mission);
+        assert_eq!(held.contract.source.as_str(), REASSIGN_SOURCE);
+        assert_eq!(held.contract.acceptance, original.acceptance);
+        assert_eq!(held.contract.leases, original.leases);
+        assert_eq!(held.contract.base, original.base);
+        assert_eq!(held.contract.goal, original.goal);
+        assert_eq!(held.contract.invariants, original.invariants);
+        assert_eq!(held.contract.context, original.context);
+        assert_eq!(held.contract.split_from, None);
+        assert_eq!(held.contract.digest().expect("rebuilt digest"), held.digest);
+        assert_eq!(
+            held.digest.to_string(),
+            view["digest"].as_str().expect("digest")
+        );
+
+        // Its own task.contracted event and coord_contracts row, and the
+        // leases moved off the cancelled predecessor.
+        let mut admin = admin_client(&schema);
+        let contract_row = admin
+            .query_one(
+                "select event, digest, revision from coord_contracts where task = $1",
+                &[&successor],
+            )
+            .expect("successor contract row");
+        let event_id: i64 = contract_row.get(0);
+        let digest: String = contract_row.get(1);
+        let revision: i32 = contract_row.get(2);
+        assert_eq!(revision, 1);
+        assert_eq!(digest, held.digest.to_string());
+        assert_eq!(event_id, view["event"].as_i64().expect("event id"));
+        let contracted_events: i64 = admin
+            .query_one(
+                "select count(*) from spawn_events e
+                  where e.event_name = 'control.recorded'
+                    and e.kind->'detail'->'record'->>'type' = 'task.contracted'
+                    and (e.kind->'detail'->'record'->>'id')::bigint = $1",
+                &[&successor],
+            )
+            .expect("event count")
+            .get(0);
+        assert_eq!(contracted_events, 1);
+
+        let successor_row = admin
+            .query_one(
+                "select state, reassign_of from mission_tasks where id = $1",
+                &[&successor],
+            )
+            .expect("successor row");
+        let state: String = successor_row.get(0);
+        let reassign_of: Option<i64> = successor_row.get(1);
+        assert_eq!(state, "assigned");
+        assert_eq!(reassign_of, Some(old));
+        let old_state: String = admin
+            .query_one("select state from mission_tasks where id = $1", &[&old])
+            .expect("predecessor row")
+            .get(0);
+        assert_eq!(old_state, "cancelled");
+
+        let successor_leases: i64 = admin
+            .query_one(
+                "select count(*) from coord_leases where task = $1",
+                &[&successor],
+            )
+            .expect("successor leases")
+            .get(0);
+        assert_eq!(successor_leases, 2);
+        let old_leases: i64 = admin
+            .query_one("select count(*) from coord_leases where task = $1", &[&old])
+            .expect("predecessor leases")
+            .get(0);
+        assert_eq!(old_leases, 0);
+    }
+
+    #[test]
+    fn reassign_without_contract_stays_contractless() {
+        let schema = TestSchema::new("reassign_without_contract");
+        let store = schema.store();
+        let (_mission, old, _) = reassign_fixture(&store, false);
+
+        let answer = super::task_reassign_cmd(&store, &flags(&["--id", &old.to_string()]))
+            .expect("reassign");
+        let successor = answer["task"].as_i64().expect("successor id");
+        assert!(answer.get("contract").is_none());
+        assert!(store.task_contract_held(successor).expect("read").is_none());
+        assert!(store.task_contract_held(old).expect("read old").is_none());
+    }
+
+    #[test]
+    fn reassigned_contracted_task_refuses_empty_prose_report() {
+        let schema = TestSchema::new("reassign_empty_report");
+        let store = schema.store();
+        let (_mission, old, _) = reassign_fixture(&store, true);
+
+        let answer = store.task_reassign(old, None).expect("reassign");
+        let successor = answer["task"].as_i64().expect("successor id");
+        store
+            .task_delivered(successor, 2)
+            .expect("successor delivered");
+        let mut admin = admin_client(&schema);
+        let state: String = admin
+            .query_one(
+                "select state from mission_tasks where id = $1",
+                &[&successor],
+            )
+            .expect("successor state")
+            .get(0);
+        assert_eq!(state, "delivered");
+
+        let error = store
+            .task_reported(successor, "")
+            .expect_err("an empty report is prose and must be refused");
+        let message = error.to_string();
+        assert!(message.contains("has contract"), "{message}");
+        assert!(message.contains("never prose"), "{message}");
     }
 }
