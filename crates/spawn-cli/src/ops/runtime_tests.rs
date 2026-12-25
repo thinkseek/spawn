@@ -16,7 +16,7 @@ use super::patrol::{
     GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
     classify_gate_degradation, decide_wake, evaluate_graft_alert_transition,
     evaluate_graft_responses, evaluate_pending_wake, format_friction_rsi_wake,
-    is_patrol_wake_alert, read_host_load,
+    is_patrol_wake_alert, read_host_load, sync_graft_alerts,
 };
 use super::relay::RelayKind;
 
@@ -537,4 +537,178 @@ fn patrol_filters_non_ops_alerts_and_debounces_single_probe_graft_flap() {
         evaluate_graft_alert_transition(&GraftHealth::Unconfigured {}, 2, 2),
         (0, GraftAlertAction::Noop {})
     );
+}
+
+#[test]
+fn graft_peers_correlation_predicates_match_only_the_peers_condition() {
+    use crate::alerts::{
+        graft_host_row_reports_unhealthy_peers, graft_patrol_row_reports_unhealthy_peers,
+        graft_reason_reports_unhealthy_peers,
+    };
+    use serde_json::json;
+
+    assert!(graft_reason_reports_unhealthy_peers(
+        "unhealthy graft peers: thinkseek/spawn"
+    ));
+    assert!(graft_reason_reports_unhealthy_peers(
+        "graft peer sync unhealthy: [thinkseek/spawn]"
+    ));
+    assert!(!graft_reason_reports_unhealthy_peers(
+        "graft health check failed: connection refused"
+    ));
+    assert!(!graft_reason_reports_unhealthy_peers(
+        "graft metrics failed: HTTP 500"
+    ));
+
+    let host_peers = json!({
+        "kind": "graft_host_alert",
+        "text": "graft host alert: graft_unhealthy_peers",
+        "evidence": {"source": "graft_monitor"},
+    });
+    assert!(graft_host_row_reports_unhealthy_peers(&host_peers));
+    let host_mixed = json!({
+        "kind": "graft_host_alert",
+        "text": "graft host alert: graft_rss_warn,graft_unhealthy_peers",
+        "evidence": {"source": "graft_monitor"},
+    });
+    assert!(graft_host_row_reports_unhealthy_peers(&host_mixed));
+    let host_rss = json!({
+        "kind": "graft_host_alert",
+        "text": "graft host alert: graft_rss_warn",
+        "evidence": {"source": "graft_monitor"},
+    });
+    assert!(!graft_host_row_reports_unhealthy_peers(&host_rss));
+    let watchdog = json!({
+        "kind": "graft_watchdog_stale",
+        "text": "graft watchdog on desktop stale for 20m",
+        "evidence": {"source": "graft_monitor"},
+    });
+    assert!(!graft_host_row_reports_unhealthy_peers(&watchdog));
+
+    let patrol_peers = json!({
+        "kind": "graft_unhealthy",
+        "text": "unhealthy graft peers: thinkseek/spawn",
+        "evidence": {"source": "ops_patrol"},
+    });
+    assert!(graft_patrol_row_reports_unhealthy_peers(&patrol_peers));
+    let patrol_health = json!({
+        "kind": "graft_unhealthy",
+        "text": "graft health check failed: HTTP 503",
+        "evidence": {"source": "ops_patrol"},
+    });
+    assert!(!graft_patrol_row_reports_unhealthy_peers(&patrol_health));
+}
+
+#[test]
+fn patrol_graft_alert_dedupes_against_open_monitor_peers_alert_and_clears() {
+    use serde_json::json;
+    use spawn_postgres::testing::TestSchema;
+
+    let schema = TestSchema::new("patrol_graft_dedup");
+    let store = schema.store();
+    let peers_reason = "unhealthy graft peers: thinkseek/spawn";
+
+    let patrol_keys = || {
+        store
+            .open_alert_rows_of(&["graft_unhealthy"])
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["key"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let fire_patrol = |reason: &str, at: i64| {
+        sync_graft_alerts(
+            &store,
+            &GraftAlertAction::Fire {
+                reason: reason.to_string(),
+            },
+            at,
+        );
+    };
+    let clear_patrol = || {
+        sync_graft_alerts(&store, &GraftAlertAction::Clear {}, 0);
+    };
+    let fire_host = |key: &str, text: &str| {
+        store
+            .alert_record(&json!({
+                "type": "alert.fired", "key": key, "kind": "graft_host_alert",
+                "subject": "desktop", "evidence": {"source": "graft_monitor"},
+                "text": text, "notice": false,
+            }))
+            .unwrap();
+    };
+    let clear_host = |key: &str| {
+        store
+            .alert_record(&json!({
+                "type": "alert.cleared", "key": key, "kind": "graft_host_alert",
+                "subject": "desktop", "evidence": {"source": "graft_monitor"},
+            }))
+            .unwrap();
+    };
+
+    // Only the patrol source reports the peers condition: it fires and clears
+    // on recovery (the monitor producer is absent).
+    fire_patrol(peers_reason, 1_798_162_112_000);
+    assert_eq!(
+        patrol_keys(),
+        vec!["graft_unhealthy:graftd:1798162112000".to_string()]
+    );
+    clear_patrol();
+    assert!(
+        patrol_keys().is_empty(),
+        "healthy probe must clear the patrol alert"
+    );
+
+    // An open monitor host alert already reporting peers suppresses the
+    // duplicate patrol fire; the host row remains owned by the monitor.
+    fire_host(
+        "graft_host_alert:desktop:1798161838779",
+        "graft host alert: graft_unhealthy_peers",
+    );
+    fire_patrol(peers_reason, 1_798_162_112_000);
+    assert!(
+        patrol_keys().is_empty(),
+        "patrol peers alert must be suppressed while the monitor alert is open"
+    );
+
+    // Once the monitor row clears, the patrol source can own a new episode.
+    clear_host("graft_host_alert:desktop:1798161838779");
+    fire_patrol(peers_reason, 1_798_162_142_000);
+    assert_eq!(
+        patrol_keys(),
+        vec!["graft_unhealthy:graftd:1798162142000".to_string()]
+    );
+    clear_patrol();
+
+    // A different host problem (rss) must not suppress the patrol peers alert.
+    fire_host(
+        "graft_host_alert:desktop:rss",
+        "graft host alert: graft_rss_warn",
+    );
+    fire_patrol(peers_reason, 1_798_162_172_000);
+    assert_eq!(
+        patrol_keys(),
+        vec!["graft_unhealthy:graftd:1798162172000".to_string()],
+        "rss host alert is a different condition and must not correlate"
+    );
+    clear_patrol();
+    clear_host("graft_host_alert:desktop:rss");
+
+    // A patrol health-check failure is likewise a distinct condition even when
+    // a monitor peers alert is open.
+    fire_host(
+        "graft_host_alert:desktop:peers2",
+        "graft host alert: graft_unhealthy_peers",
+    );
+    fire_patrol(
+        "graft health check failed: connection refused",
+        1_798_162_202_000,
+    );
+    assert_eq!(
+        patrol_keys(),
+        vec!["graft_unhealthy:graftd:1798162202000".to_string()],
+        "health-check failures are not the peers condition"
+    );
+    clear_patrol();
+    assert!(patrol_keys().is_empty());
 }

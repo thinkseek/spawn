@@ -453,6 +453,12 @@ impl Monitor {
 
 const WATCHDOG_STALE_MS: i64 = 900_000;
 const GRAFT_MONITOR_ALERT_KINDS: &[&str] = &["graft_watchdog_stale", "graft_host_alert"];
+const GRAFT_HOST_ALERT_KIND: &str = "graft_host_alert";
+const GRAFT_PATROL_ALERT_KIND: &str = "graft_unhealthy";
+/// Watchdog alert code for unhealthy graftd peers; the one condition shared
+/// between the monitor host alerts and the ops patrol probe.
+pub(crate) const GRAFT_UNHEALTHY_PEERS_CODE: &str = "graft_unhealthy_peers";
+const GRAFT_HOST_ALERT_TEXT_PREFIX: &str = "graft host alert: ";
 
 fn env_nonempty(k: &str) -> Option<String> {
     crate::config::env_value(k).filter(|v| !v.trim().is_empty())
@@ -478,6 +484,90 @@ fn expected_graft_monitor_hosts() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extract the comma-separated watchdog codes from a `graft host alert: ...` text.
+fn graft_host_alert_codes(text: &str) -> Vec<&str> {
+    // Older/hand-written rows may carry only the code list without the prefix.
+    let codes = text
+        .strip_prefix(GRAFT_HOST_ALERT_TEXT_PREFIX)
+        .unwrap_or(text);
+    codes
+        .split(',')
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .collect()
+}
+
+/// Whether alert `evidence` structurally names the peers code or a non-empty
+/// unhealthy-peer list (future-proofing; current rows carry the code in text).
+fn evidence_reports_unhealthy_peers(evidence: &Value) -> bool {
+    let code_list = ["codes", "alerts"].iter().any(|key| {
+        evidence
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|code| code == GRAFT_UNHEALTHY_PEERS_CODE)
+            })
+    });
+    let peer_list = evidence
+        .get("unhealthy_peers")
+        .and_then(Value::as_array)
+        .is_some_and(|peers| {
+            peers
+                .iter()
+                .any(|peer| peer.as_str().is_some_and(|name| !name.is_empty()))
+        });
+    code_list || peer_list
+}
+
+/// Whether an open `graft_host_alert` row reports the unhealthy-peers condition.
+pub(crate) fn graft_host_row_reports_unhealthy_peers(row: &Value) -> bool {
+    if row["kind"].as_str() != Some(GRAFT_HOST_ALERT_KIND) {
+        return false;
+    }
+    let text = row["text"].as_str().unwrap_or("");
+    graft_host_alert_codes(text).contains(&GRAFT_UNHEALTHY_PEERS_CODE)
+        || evidence_reports_unhealthy_peers(&row["evidence"])
+}
+
+/// Classify a patrol probe reason as the unhealthy-peers condition. The current
+/// wording is `unhealthy graft peers: ...`; the older unit-test fixture phrasing
+/// `graft peer sync unhealthy: ...` is accepted as well.
+pub(crate) fn graft_reason_reports_unhealthy_peers(reason: &str) -> bool {
+    reason.contains("unhealthy graft peers") || reason.contains("graft peer sync unhealthy")
+}
+
+/// Whether an open ops-patrol `graft_unhealthy` row is the unhealthy-peers failure
+/// rather than a health-check/metrics/config failure.
+pub(crate) fn graft_patrol_row_reports_unhealthy_peers(row: &Value) -> bool {
+    if row["kind"].as_str() != Some(GRAFT_PATROL_ALERT_KIND) {
+        return false;
+    }
+    let text = row["text"].as_str().unwrap_or("");
+    graft_reason_reports_unhealthy_peers(text)
+        || row["evidence"].get("condition").and_then(Value::as_str) == Some("unhealthy_peers")
+        || evidence_reports_unhealthy_peers(&row["evidence"])
+}
+
+/// Any open graft-monitor host alert reporting unhealthy peers.
+pub(crate) fn open_graft_host_peers_alert(store: &spawn_postgres::PostgresStore) -> bool {
+    store
+        .open_alert_rows_of(&[GRAFT_HOST_ALERT_KIND])
+        .unwrap_or_default()
+        .iter()
+        .any(graft_host_row_reports_unhealthy_peers)
+}
+
+/// Any open ops-patrol unhealthy-peers alert.
+pub(crate) fn open_graft_patrol_peers_alert(store: &spawn_postgres::PostgresStore) -> bool {
+    store
+        .open_alert_rows_of(&[GRAFT_PATROL_ALERT_KIND])
+        .unwrap_or_default()
+        .iter()
+        .any(graft_patrol_row_reports_unhealthy_peers)
 }
 
 /// Evaluate disk-persisted `graft-monitor/*.jsonl` samples into desired open
@@ -547,7 +637,7 @@ pub(crate) fn desired_graft_monitor_alerts(
                 format!("graft_host_alert:{host}"),
                 "graft_host_alert",
                 host,
-                format!("graft host alert: {codes}"),
+                format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{codes}"),
             ));
         }
     }
@@ -589,17 +679,40 @@ pub(crate) fn sync_graft_monitor_alerts_in(
                 .push(key.to_string());
         }
     }
+    // The ops patrol probes the same local graftd and owns the `graft_unhealthy`
+    // alert family. When its unhealthy-peers alert is already open, do not emit
+    // a second host alert for that same condition; the peers code is dropped
+    // from a mixed host sample so co-reported codes (e.g. `graft_rss_warn`)
+    // still alert independently.
+    let patrol_peers_open = open_graft_patrol_peers_alert(store);
     let stamp = at_ms.max(0);
     let mut want_scopes = std::collections::BTreeSet::new();
     for (prefix, kind, subject, text) in desired {
         let scope = (kind.to_string(), subject.clone());
+        let effective_text = if kind == GRAFT_HOST_ALERT_KIND
+            && patrol_peers_open
+            && graft_host_alert_codes(&text).contains(&GRAFT_UNHEALTHY_PEERS_CODE)
+        {
+            let remaining: Vec<&str> = graft_host_alert_codes(&text)
+                .into_iter()
+                .filter(|code| *code != GRAFT_UNHEALTHY_PEERS_CODE)
+                .collect();
+            if remaining.is_empty() {
+                // The peers condition is owned by the open patrol alert; leave
+                // the scope undesired so any stale host row is cleared below.
+                continue;
+            }
+            format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{}", remaining.join(","))
+        } else {
+            text
+        };
         want_scopes.insert(scope.clone());
         if !open_by_scope.contains_key(&scope) {
             let key = format!("{prefix}:{stamp}");
             let rec = json!({
                 "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
                 "evidence": {"source": "graft_monitor"},
-                "text": spawn_core::redact::redact(&text), "notice": false,
+                "text": spawn_core::redact::redact(&effective_text), "notice": false,
             });
             if let Err(error) = store.alert_record(&rec) {
                 eprintln!("spawn alerts: graft_monitor rejected alert.fired {key}: {error}");

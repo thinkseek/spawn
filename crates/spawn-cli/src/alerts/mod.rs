@@ -23,7 +23,9 @@ mod tasks;
 mod util;
 
 pub(crate) use cli::{JUDGE_USAGE, USAGE, active_window, alert, command, window};
-pub(crate) use operations::graft_monitor_dir;
+pub(crate) use operations::{
+    graft_monitor_dir, graft_reason_reports_unhealthy_peers, open_graft_host_peers_alert,
+};
 pub(crate) use settings::test_database_urls;
 pub(crate) use state::{Event, Monitor};
 pub(crate) use util::{scrub, time_text};
@@ -32,7 +34,10 @@ pub(crate) use util::{scrub, time_text};
 #[cfg(test)]
 pub(crate) use host::{TMPFS_MAGIC, fs_type};
 #[cfg(test)]
-pub(crate) use operations::{desired_graft_monitor_alerts, sync_graft_monitor_alerts_in};
+pub(crate) use operations::{
+    desired_graft_monitor_alerts, graft_host_row_reports_unhealthy_peers,
+    graft_patrol_row_reports_unhealthy_peers, sync_graft_monitor_alerts_in,
+};
 #[cfg(test)]
 pub(crate) use settings::Settings;
 

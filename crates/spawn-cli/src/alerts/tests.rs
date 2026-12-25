@@ -871,6 +871,40 @@ fn write_healthy_graft_sample(dir: &std::path::Path, host: &str, at_ms: i64) {
     .unwrap();
 }
 
+fn write_graft_sample(
+    dir: &std::path::Path,
+    host: &str,
+    at_ms: i64,
+    alerts: &[&str],
+    health_ok: bool,
+    active: bool,
+) {
+    let sample = json!({
+        "host": host,
+        "ts": "2026-12-25T01:23:58Z",
+        "at_ms": at_ms,
+        "active": active,
+        "health_ok": health_ok,
+        "alerts": alerts,
+    });
+    std::fs::write(
+        dir.join(format!("{host}.jsonl")),
+        format!("{}\n", serde_json::to_string(&sample).unwrap()),
+    )
+    .unwrap();
+}
+
+fn fire_patrol_graft_alert(store: &PostgresStore, key: &str, text: &str) {
+    store
+        .alert_record(&json!({
+            "type": "alert.fired", "key": key, "kind": "graft_unhealthy",
+            "subject": "graftd",
+            "evidence": {"source": "ops_patrol"},
+            "text": text, "notice": false,
+        }))
+        .unwrap();
+}
+
 fn fire_graft_monitor_alert(
     store: &PostgresStore,
     key: &str,
@@ -1048,6 +1082,145 @@ fn graft_monitor_healthy_sync_records_subject_bearing_clears_contract() {
                 .open_alert_rows_of(&["graft_host_alert", "graft_watchdog_stale"])
                 .unwrap()
                 .is_empty()
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graft_monitor_peers_alert_suppressed_when_patrol_alert_already_open() {
+    // Regression (2026-12-25 01:23-02:00 UTC): one unhealthy-peers incident
+    // fired both `graft_host_alert:desktop:<ts>` and
+    // `graft_unhealthy:graftd:<ts>` and doubled the ops wakes. When the patrol
+    // alert already owns the peers condition, the monitor sync must not emit a
+    // duplicate host row; co-reported non-peers codes still alert independently.
+    let at_ms = 1_798_162_112_000_i64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("spawn-gm-dedup-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = ["desktop".to_string()];
+
+    in_schema("graft_dup_patrol_open", |store, _client| {
+        fire_patrol_graft_alert(
+            store,
+            &format!("graft_unhealthy:graftd:{at_ms}"),
+            "unhealthy graft peers: thinkseek/spawn",
+        );
+
+        // Peers-only sample: no host alert, patrol row untouched.
+        write_graft_sample(
+            &dir,
+            "desktop",
+            at_ms,
+            &["graft_unhealthy_peers"],
+            false,
+            true,
+        );
+        super::sync_graft_monitor_alerts_in(store, &dir, at_ms, &hosts);
+        assert!(
+            store
+                .open_alert_rows_of(&["graft_host_alert"])
+                .unwrap()
+                .is_empty(),
+            "peers-only host alert must be suppressed by the open patrol alert"
+        );
+        let patrol = store.open_alert_rows_of(&["graft_unhealthy"]).unwrap();
+        assert_eq!(patrol.len(), 1);
+        assert_eq!(patrol[0]["key"], format!("graft_unhealthy:graftd:{at_ms}"));
+
+        // Mixed sample: rss_warn is an independent problem and still fires,
+        // while the peers code is not duplicated into the host row.
+        let t2 = at_ms + 60_000;
+        write_graft_sample(
+            &dir,
+            "desktop",
+            t2,
+            &["graft_unhealthy_peers", "graft_rss_warn"],
+            false,
+            true,
+        );
+        super::sync_graft_monitor_alerts_in(store, &dir, t2, &hosts);
+        let host = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+        assert_eq!(
+            host.len(),
+            1,
+            "rss_warn must still raise a host alert: {host:?}"
+        );
+        let text = host[0]["text"].as_str().unwrap();
+        assert!(text.contains("graft_rss_warn"), "{text}");
+        assert!(
+            !text.contains("graft_unhealthy_peers"),
+            "peers code already owned by patrol, text={text}"
+        );
+
+        // Recovery (healthy sample) clears the independent rss host row; the
+        // patrol row is owned and cleared by the patrol producer itself.
+        let t3 = t2 + 60_000;
+        write_healthy_graft_sample(&dir, "desktop", t3);
+        super::sync_graft_monitor_alerts_in(store, &dir, t3, &hosts);
+        assert!(
+            store
+                .open_alert_rows_of(&["graft_host_alert"])
+                .unwrap()
+                .is_empty(),
+            "healthy sample must clear the host alert"
+        );
+        assert_eq!(
+            store
+                .open_alert_rows_of(&["graft_unhealthy"])
+                .unwrap()
+                .len(),
+            1,
+            "monitor sync must not clear patrol-owned alerts"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graft_monitor_peers_alert_fires_and_clears_without_patrol_alert() {
+    let at_ms = 1_798_161_838_779_i64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("spawn-gm-only-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = ["desktop".to_string()];
+
+    in_schema("graft_only_monitor", |store, _client| {
+        // Only the monitor source reports the condition: it fires normally.
+        write_graft_sample(
+            &dir,
+            "desktop",
+            at_ms,
+            &["graft_unhealthy_peers"],
+            false,
+            true,
+        );
+        super::sync_graft_monitor_alerts_in(store, &dir, at_ms, &hosts);
+        let open = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+        assert_eq!(
+            open.len(),
+            1,
+            "monitor-only peers failure must alert: {open:?}"
+        );
+        assert_eq!(open[0]["key"], format!("graft_host_alert:desktop:{at_ms}"));
+        assert_eq!(open[0]["text"], "graft host alert: graft_unhealthy_peers");
+
+        // Recovery clears the monitor-owned row.
+        let t2 = at_ms + 60_000;
+        write_healthy_graft_sample(&dir, "desktop", t2);
+        super::sync_graft_monitor_alerts_in(store, &dir, t2, &hosts);
+        assert!(
+            store
+                .open_alert_rows_of(&["graft_host_alert"])
+                .unwrap()
+                .is_empty(),
+            "healthy sample must clear the monitor alert"
         );
     });
 

@@ -367,8 +367,22 @@ fn probe_graft(cfg_path: &str) -> GraftHealth {
     )
 }
 
+/// Whether an open graft-monitor host alert already owns the unhealthy-peers
+/// incident. The monitor samples fire immediately on the watchdog cadence,
+/// while this patrol probe is debounced and runs every 5m, so the monitor row
+/// is the canonical alert for the shared peers condition. Other host codes
+/// (e.g. `graft_rss_warn`, `graft_watchdog_stale`) do not match and the patrol
+/// alert still fires for them; health/metrics/config failures are distinct
+/// conditions and are not correlated either.
+fn graft_peers_duplicate_open(store: &PostgresStore, reason: &str) -> bool {
+    if !crate::alerts::graft_reason_reports_unhealthy_peers(reason) {
+        return false;
+    }
+    crate::alerts::open_graft_host_peers_alert(store)
+}
+
 /// Fire/clear the idempotent `graft_unhealthy:graftd:` alert set.
-fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction, now: i64) {
+pub(super) fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction, now: i64) {
     let open = store
         .open_alert_rows_of(&[GRAFT_ALERT_KIND])
         .unwrap_or_default();
@@ -379,7 +393,7 @@ fn sync_graft_alerts(store: &PostgresStore, action: &GraftAlertAction, now: i64)
         .collect();
     match action {
         GraftAlertAction::Fire { reason } => {
-            if keys.is_empty() {
+            if keys.is_empty() && !graft_peers_duplicate_open(store, reason) {
                 let rec = json!({"type": "alert.fired",
                     "key": format!("{GRAFT_ALERT_PREFIX}{now}"),
                     "kind": GRAFT_ALERT_KIND, "subject": GRAFT_ALERT_SUBJECT,
