@@ -22,21 +22,36 @@ impl TestScratch {
     pub(crate) fn short(prefix: &str) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = if Path::new("/tmp").is_dir() {
-            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
-        } else {
-            std::env::temp_dir()
-        };
-        for _ in 0..32 {
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = root.join(format!("{prefix}-{}-{n}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create scratch {}: {e}", dir.display()),
+        // Prefer /tmp for short Unix-socket paths (SUN_LEN); fall back to
+        // TMPDIR when /tmp exists but is read-only in restricted sandboxes.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if Path::new("/tmp").is_dir() {
+            roots.push(PathBuf::from("/tmp"));
+        }
+        let temp = std::env::temp_dir();
+        if !roots.contains(&temp) {
+            roots.push(temp);
+        }
+        for root in roots {
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            for _ in 0..32 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = root.join(format!("{prefix}-{}-{n}", std::process::id()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(30) // EROFS
+                        =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("create scratch {}: {e}", dir.display()),
+                }
             }
         }
-        panic!("could not allocate short scratch under {}", root.display())
+        panic!("could not allocate short scratch under any temporary root")
     }
 
     pub(crate) fn path(&self) -> &Path {

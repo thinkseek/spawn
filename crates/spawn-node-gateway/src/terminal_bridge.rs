@@ -1,7 +1,7 @@
 //! Outbound WebSocket bridge manager (`GET /node/v1/terminal-bridge`) and
 //! loopback admin stream relay (`/internal/v1/terminals*`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -452,6 +452,11 @@ struct BridgeRegistry {
     sessions_by_name: HashMap<String, Arc<NodeSession>>,
     name_by_node_id: HashMap<String, String>,
     inventories: HashMap<String, InventoryEntry>,
+    /// Canonical node names admitted by this gateway (authenticated bridge
+    /// upgrades or heartbeat-published names). Retained after sessions end so
+    /// a known-but-disconnected node still yields 503 while a never-seen name
+    /// yields 404.
+    known_names: HashSet<String>,
 }
 
 impl BridgeRegistry {
@@ -494,6 +499,16 @@ impl BridgeAuth {
             }
         }
     }
+
+    /// Whether the admission backend currently knows `node_name` (e.g. a
+    /// recent authenticated heartbeat in the shared key cache). Callback and
+    /// no-auth modes rely on the bridge's own retained name set.
+    fn knows_node_name(&self, node_name: &str) -> bool {
+        match self {
+            Self::None | Self::Callback(_) => false,
+            Self::KeyCache(keys) => keys.has_node_name(node_name),
+        }
+    }
 }
 
 struct BridgeInner {
@@ -529,6 +544,16 @@ impl BridgeInner {
             return None;
         }
         Some(sess)
+    }
+
+    /// Whether `node_name` is a node this gateway has admitted (an active or
+    /// previously attached bridge session, a heartbeat-published canonical
+    /// name, or an unexpired entry in the admission key cache).
+    fn is_known_node_name(&self, node_name: &str) -> bool {
+        if lock(&self.registry).known_names.contains(node_name) {
+            return true;
+        }
+        self.auth.knows_node_name(node_name)
     }
 
     fn fail_waiter(&self, session_id: u64, id: &str, err: BridgeRpcError) {
@@ -722,6 +747,7 @@ impl TerminalBridge {
                 if self.inner.draining.load(Ordering::Acquire) {
                     return None;
                 }
+                reg.known_names.insert(node_name.to_string());
                 let old_name = reg
                     .name_by_node_id
                     .insert(node_id.to_string(), node_name.to_string());
@@ -819,6 +845,20 @@ impl TerminalBridge {
                 );
                 self.inner.cleanup_session(node_id, node_name, session_id);
             }
+        }
+    }
+
+    /// Records a canonical node name learned from an authenticated heartbeat
+    /// or enrollment answer, even before the node opens a terminal bridge.
+    ///
+    /// Names are retained for the gateway process lifetime so an enrolled
+    /// node that is temporarily disconnected from the bridge keeps receiving
+    /// 503 (retryable) while names never admitted by this gateway receive 404.
+    pub fn remember_node_name(&self, node_name: &str) {
+        if is_safe_node_name(node_name) {
+            lock(&self.inner.registry)
+                .known_names
+                .insert(node_name.to_string());
         }
     }
 
@@ -968,13 +1008,26 @@ impl TerminalBridge {
     }
 
     fn require_session(&self, node_name: &str) -> Result<Arc<NodeSession>, BridgeRpcError> {
-        self.inner.current_session(node_name).ok_or_else(|| {
-            rpc_err(
+        if let Some(session) = self.inner.current_session(node_name) {
+            return Ok(session);
+        }
+        // A name the gateway has admitted but whose bridge session is gone is
+        // a transient node-side outage: keep 503 so callers retry. A name the
+        // gateway has never admitted (including literal unset segments such
+        // as `None`/`null` rendered by a client) is a client error: 404 so it
+        // is not counted as a server_error.
+        if self.inner.is_known_node_name(node_name) {
+            return Err(rpc_err(
                 503,
                 "unavailable",
                 format!("node {node_name} is not connected to terminal bridge"),
-            )
-        })
+            ));
+        }
+        Err(rpc_err(
+            404,
+            "not_found",
+            format!("node {node_name} is not a known node"),
+        ))
     }
 
     fn dispatch_request(
@@ -2497,8 +2550,10 @@ mod tests {
                 Duration::from_secs(1),
             ))
             .err()
-            .expect("observe without node must be 503");
-        assert_eq!(err.status, 503);
+            .expect("observe without a known node must be refused");
+        assert_eq!(err.status, 404);
+        assert_eq!(err.kind, "not_found");
+        assert!(err.message.contains("orb"));
 
         let keys = Arc::new(crate::cache::KeyCache::default());
         let auth_keys = Arc::clone(&keys);
@@ -2538,6 +2593,111 @@ mod tests {
         ] {
             check(&capped, id, &new_boot, seq, want);
         }
+    }
+
+    #[test]
+    fn unknown_node_maps_to_404_known_disconnected_to_503() {
+        let bridge = TerminalBridge::new();
+
+        // Literal unset node/terminal segments rendered by a client (the
+        // 2026-12-24 09:46 UTC /api/agents/None/None/snapshot incident) and
+        // any name the gateway has never admitted are client errors, not 5xx.
+        for name in ["None", "null", "undefined", "n999-not-enrolled"] {
+            let err = bridge
+                .snapshot(
+                    name,
+                    "t1",
+                    BridgeScope::SpawnManagedOnly,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert_eq!(err.status, 404, "name {name} should map to 404");
+            assert_eq!(err.kind, "not_found");
+            assert_eq!(err.message, format!("node {name} is not a known node"));
+        }
+
+        // Malformed node segments stay 400 (before the known-node lookup).
+        let err = bridge
+            .snapshot(
+                "bad name",
+                "t1",
+                BridgeScope::SpawnManagedOnly,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+
+        // A name learned from an authenticated heartbeat (publish_verified_key)
+        // is known even without a live bridge session: keep 503 retry semantics.
+        bridge.remember_node_name("beat-node");
+        let err = bridge
+            .snapshot(
+                "beat-node",
+                "t1",
+                BridgeScope::SpawnManagedOnly,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.kind, "unavailable");
+        assert!(err.message.contains("beat-node"));
+
+        // The shared admission key cache is an independent known-name source.
+        let keys = Arc::new(crate::cache::KeyCache::default());
+        let pk = spawn_node_proto::SigningKey::from_seed(&[7u8; 32])
+            .unwrap()
+            .public_key();
+        keys.insert_with_name(
+            &"d".repeat(64),
+            pk,
+            &"e".repeat(32),
+            Some("cached-node".into()),
+        );
+        let keyed = TerminalBridge::with_key_cache(keys);
+        let err = keyed
+            .snapshot(
+                "cached-node",
+                "t1",
+                BridgeScope::All,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.kind, "unavailable");
+        let err = keyed
+            .snapshot("stranger", "t1", BridgeScope::All, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+
+        // A node that attached and then disconnected remains known: 503.
+        let attached = TerminalBridge::new();
+        let node_sock = attach_timed(&attached, "f", "g", "orb");
+        drop(node_sock);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if !lock(&attached.inner.registry)
+                .sessions_by_name
+                .contains_key("orb")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "orb bridge session did not clean up after disconnect"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let err = attached
+            .snapshot(
+                "orb",
+                "t1",
+                BridgeScope::SpawnManagedOnly,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.kind, "unavailable");
+        assert!(err.message.contains("orb"));
     }
 
     fn spawn_snapshot_and_observe_responder(

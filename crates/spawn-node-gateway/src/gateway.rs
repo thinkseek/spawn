@@ -355,6 +355,7 @@ impl Gateway {
             self.terminal_bridge.evict_node(&old_id);
         }
         if let Some(name) = node_name {
+            self.terminal_bridge.remember_node_name(name);
             self.terminal_bridge.evict_node_name_if_other(name, node_id);
         }
     }
@@ -1434,16 +1435,21 @@ mod tests {
     }
 
     fn test_gateway(case: &str, s3: Option<Arc<S3Offload>>) -> (PathBuf, Arc<Gateway>) {
-        let base = if std::env::temp_dir().as_os_str().len() > 64 {
+        let preferred = if std::env::temp_dir().as_os_str().len() > 64 {
             PathBuf::from("/tmp")
         } else {
             std::env::temp_dir()
         };
-        let dir = base.join(format!("sngw-{case}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = [preferred, std::env::temp_dir()]
+            .into_iter()
+            .map(|base| base.join(format!("sngw-{case}-{}", std::process::id())))
+            .find(|dir| {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::create_dir_all(dir.join("artifacts")).is_ok()
+                    && std::fs::create_dir_all(dir.join("results")).is_ok()
+            })
+            .expect("writable scratch directory for gateway test");
         let (art, res) = (dir.join("artifacts"), dir.join("results"));
-        std::fs::create_dir_all(&art).unwrap();
-        std::fs::create_dir_all(&res).unwrap();
         let gw = Arc::new(
             Gateway::new(Settings {
                 primary: SigningKey::from_seed(&[9u8; 32]).unwrap(),

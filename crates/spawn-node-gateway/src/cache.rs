@@ -110,6 +110,17 @@ impl KeyCache {
         None
     }
 
+    /// Returns `true` iff an unexpired entry records the canonical `node_name`.
+    ///
+    /// Used by the terminal bridge to distinguish a node the gateway has
+    /// admitted (recent authenticated heartbeat) from a name it has never
+    /// seen, so callers get a client error instead of a 503 for unknown names.
+    pub fn has_node_name(&self, node_name: &str) -> bool {
+        self.read().values().any(|entry| {
+            entry.at.elapsed() < self.ttl && entry.cached.node_name.as_deref() == Some(node_name)
+        })
+    }
+
     /// Runs `op` under a shared read lock iff `node_id` holds an unexpired entry matching `boot_id`.
     pub fn while_authorized(&self, node_id: &str, boot_id: &str, op: impl FnOnce()) -> bool {
         let expired = {

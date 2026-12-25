@@ -177,3 +177,210 @@ fn agent_http_rbac_snapshot_action_and_error_status_matrix() {
     stop_mock_agent_uds(&sock);
     let _ = mock_h.join();
 }
+
+/// Minimal loopback mock of the node-gateway admin bridge: records the raw
+/// request and answers every connection with a fixed HTTP status/body.
+fn spawn_mock_gateway_admin_bridge(
+    status: u16,
+    reason: &'static str,
+    body: &'static str,
+) -> (u16, Arc<std::sync::Mutex<String>>, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write as _};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway admin bridge");
+    let port = listener.local_addr().expect("addr").port();
+    let request_seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen = Arc::clone(&request_seen);
+    let handle = std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut raw = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        *seen.lock().expect("lock") = String::from_utf8_lossy(&raw).into_owned();
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(body.as_bytes());
+        let _ = sock.flush();
+    });
+    (port, request_seen, handle)
+}
+
+/// Uninstalls the test server_error spool sink when the test ends, including
+/// on an assertion panic.
+struct BridgeSnapshotSinkGuard;
+
+impl Drop for BridgeSnapshotSinkGuard {
+    fn drop(&mut self) {
+        spawn_core::server_error::uninstall();
+    }
+}
+
+struct BridgePhase {
+    answer: Answer,
+    request: String,
+    server: LiveQueuedServer,
+    bridge: std::thread::JoinHandle<()>,
+}
+
+impl BridgePhase {
+    fn finish(self) {
+        drop(self.server);
+        let _ = self.bridge.join();
+    }
+}
+
+fn run_bridge_snapshot_phase(
+    master: &str,
+    sock: &std::path::Path,
+    status: u16,
+    reason: &'static str,
+    body: &'static str,
+) -> BridgePhase {
+    let (bridge_port, seen, bridge) =
+        spawn_mock_gateway_admin_bridge(status, reason, body);
+    let client = super::attach::GatewayBridgeClient::from_config(
+        crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://127.0.0.1:{bridge_port}"),
+            token: crate::config::SecretString::new("serve-bridge-test-token"),
+        },
+    )
+    .expect("bridge client");
+    let server = LiveQueuedServer::start(|shared| {
+        shared.token = Some(master.to_owned());
+        shared.agent_socket = Some(sock.to_path_buf());
+        shared.gateway_bridge = Some(client);
+    });
+    let headers = format!("Authorization: Bearer {master}\r\n");
+    let answer = raw_method(
+        server.port,
+        "GET",
+        "/api/agents/None/None/snapshot",
+        &headers,
+        "",
+    );
+    let request = seen.lock().expect("lock").clone();
+    BridgePhase {
+        answer,
+        request,
+        server,
+        bridge,
+    }
+}
+
+fn read_server_error_records(
+    spool: &spawn_core::server_error::Spool,
+) -> Vec<spawn_core::server_error::ServerErrorRecord> {
+    match spool.read_records() {
+        Ok(records) => records,
+        // The spool file is created lazily on the first captured record;
+        // its absence after a 404 is the expected no-record outcome.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read server_error spool: {e}"),
+    }
+}
+
+#[test]
+fn unknown_node_snapshot_bridge_404_propagates_as_client_error() {
+    let dir = short_uds_sock_dir("agent-bridge-unknown");
+    let sock = dir.join("hc.sock");
+    let (mock_h, _state) = spawn_mock_agent_uds(&sock);
+
+    let spool = spawn_core::server_error::Spool::new(dir.join("server-errors.jsonl"));
+    spawn_core::server_error::install(spool.clone());
+    let _sink_guard = BridgeSnapshotSinkGuard;
+
+    // Phase 1: gateway reports a node the gateway has never admitted -> 404.
+    let not_found_body =
+        r#"{"error":"node None is not a known node","kind":"not_found"}"#;
+    let phase1 = run_bridge_snapshot_phase(
+        "agent-bridge-unknown-master",
+        &sock,
+        404,
+        "Not Found",
+        not_found_body,
+    );
+    assert_eq!(
+        phase1.answer.status, 404,
+        "unknown node must surface as 404, not 503/500"
+    );
+    assert_eq!(phase1.answer.body["error"], "node None is not a known node");
+    assert!(
+        phase1
+            .request
+            .starts_with("GET /internal/v1/terminals/None/None/snapshot?"),
+        "unexpected bridge request: {}",
+        phase1.request
+    );
+    assert!(
+        phase1
+            .request
+            .contains("Authorization: Bearer serve-bridge-test-token"),
+        "bridge token missing: {}",
+        phase1.request
+    );
+    spawn_core::server_error::flush_sink();
+    let records = read_server_error_records(&spool);
+    assert!(
+        records.iter().all(|record| record.status >= 500),
+        "404 snapshot must not create a server_error record: {records:?}"
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.summary.contains("not a known node")),
+        "client-error summary leaked into the server_error spool: {records:?}"
+    );
+    phase1.finish();
+
+    // Phase 2: a known but disconnected node keeps the existing 503 behavior,
+    // and 5xx responses are still captured (positive control for the sink).
+    let unavailable_body =
+        r#"{"error":"node None is not connected to terminal bridge","kind":"unavailable"}"#;
+    let phase2 = run_bridge_snapshot_phase(
+        "agent-bridge-unknown-master",
+        &sock,
+        503,
+        "Service Unavailable",
+        unavailable_body,
+    );
+    assert_eq!(
+        phase2.answer.status, 503,
+        "known-disconnected must remain 503"
+    );
+    assert_eq!(
+        phase2.answer.body["error"],
+        "node None is not connected to terminal bridge"
+    );
+    assert!(phase2.request.contains("/snapshot?"));
+    spawn_core::server_error::flush_sink();
+    let records = read_server_error_records(&spool);
+    assert!(
+        records.iter().any(|record| {
+            record.status == 503
+                && record.route == "/api/agents/None/None/snapshot"
+                && record
+                    .summary
+                    .contains("not connected to terminal bridge")
+        }),
+        "503 snapshot must still be recorded as a server_error: {records:?}"
+    );
+    phase2.finish();
+
+    stop_mock_agent_uds(&sock);
+    let _ = mock_h.join();
+}
