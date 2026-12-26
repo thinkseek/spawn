@@ -1,0 +1,56 @@
+// Reference solution for evals/practical/l2-cairn-fence.
+unit eval.fence_guard v1
+
+type LeaseState = Active | Expiring | Fenced | Revoked
+type TokenVerdict = Accept | RejectStale | RejectFenced | RejectRevoked
+
+op evaluate_fencing(state: LeaseState, current_epoch: i32, req_epoch: i32) -> TokenVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when state == Revoked => out == RejectRevoked
+  rule   when state == Fenced => out == RejectFenced
+  rule   when (state == Active || state == Expiring) && req_epoch < current_epoch => out == RejectStale
+  rule   when (state == Active || state == Expiring) && req_epoch >= current_epoch => out == Accept
+{
+  if state == Revoked {
+    return RejectRevoked;
+  }
+  if state == Fenced {
+    return RejectFenced;
+  }
+  if req_epoch < current_epoch {
+    return RejectStale;
+  }
+  return Accept;
+}
+
+op next_epoch(current_epoch: i32, req_epoch: i32) -> i32
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when req_epoch > current_epoch => out == req_epoch && out > current_epoch
+  rule   when req_epoch <= current_epoch => out == current_epoch && out >= req_epoch
+{
+  if req_epoch > current_epoch {
+    return req_epoch;
+  }
+  return current_epoch;
+}
+
+op safe_grace_ms(ttl_ms: i32, configured_ms: i32) -> i32
+  budget mem <= 0B, steps <= 20
+  trace  forbid io
+  rule   when ttl_ms <= 0 || configured_ms <= 0 => out == 0
+  rule   when ttl_ms > 0 && configured_ms > 0 => out >= 0 && out <= configured_ms && out <= ttl_ms / 4 && out <= 15000
+{
+  if ttl_ms <= 0 || configured_ms <= 0 {
+    return 0;
+  }
+  let cap: i32 = ttl_ms / 4;
+  if cap > 15000 {
+    cap = 15000;
+  }
+  if configured_ms < cap {
+    return configured_ms;
+  }
+  return cap;
+}
