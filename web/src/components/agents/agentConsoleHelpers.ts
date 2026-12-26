@@ -426,14 +426,17 @@ export function terminalControlBadge(
     };
   }
   if (terminal.state.state === "live") {
+    const isT3 = terminal.labels?.["spawn.carrier"] === "t3_code";
     return {
-      label: tr(locale, "可交互", "Interactive"),
+      label: isT3 ? "T3 Code" : tr(locale, "可交互", "Interactive"),
       tone: "success",
-      hint: tr(
-        locale,
-        "实时 Herdr 终端：打开后可直接键盘输入。",
-        "Live Herdr terminal: open it to type directly.",
-      ),
+      hint: isT3
+        ? tr(locale, "T3 Code 线程：可直接发送消息或中断运行。", "T3 Code thread: send messages or interrupt directly.")
+        : tr(
+            locale,
+            "实时 Herdr 终端：打开后可直接键盘输入。",
+            "Live Herdr terminal: open it to type directly.",
+          ),
     };
   }
   return {
@@ -465,9 +468,11 @@ export function terminalCarrierLabel(
   const carrier = agent?.labels?.["spawn.carrier"];
   return !carrier
     ? null
-    : carrier === "process"
-      ? tr(locale, "进程", "process")
-      : tr(locale, "外部终端", "external-pty");
+    : carrier === "t3_code"
+      ? "T3 Code"
+      : carrier === "process"
+        ? tr(locale, "进程", "process")
+        : tr(locale, "外部终端", "external-pty");
 }
 
 export interface TerminalSidebarRowMeta {

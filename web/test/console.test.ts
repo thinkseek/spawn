@@ -23,6 +23,8 @@ const {
   utf8ByteLength,
   matchesSearch,
   isObserveOnlyTerminal,
+  terminalCarrierLabel,
+  terminalControlBadge,
   formatEngineLabel,
   SNAPSHOT_POLL_MS,
   SNAPSHOT_POLL_LIVE_MS,
@@ -1012,4 +1014,66 @@ test("host agents share status, search and node filters without counting shells 
   }
   const archive = "#/sessions?tab=archive&node=n252&source=t3_code";
   assert.equal(hashFor(routeFromHash(archive), archive), archive);
+});
+
+test("t3_code carrier reports interactive T3 Code badge and is not forced observe-only", () => {
+  const t3Term = {
+    address: "n252/proc-abc123def4567890abcd",
+    machine: "n252",
+    name: "proc-abc123def4567890abcd",
+    title: "T3 · Integrate WS",
+    origin: { kind: "external" },
+    state: { state: "live", pid: 42 },
+    agent: "codex",
+    agent_status: "idle",
+    labels: {
+      "spawn.control": "interactive",
+      "spawn.source": "t3_code",
+      "spawn.carrier": "t3_code",
+    },
+    cwd: "/work/spawn",
+    argv: [],
+    current_activity: "",
+    cols: 120,
+    rows: 40,
+    turn: 0,
+    keep: false,
+  };
+  assert.equal(isObserveOnlyTerminal(t3Term as never), false);
+  assert.equal(terminalCarrierLabel(t3Term as never, "zh"), "T3 Code");
+  assert.equal(terminalCarrierLabel(t3Term as never, "en"), "T3 Code");
+  const badge = terminalControlBadge(t3Term as never, "zh");
+  assert.equal(badge.label, "T3 Code");
+  assert.equal(badge.tone, "success");
+});
+
+test("postAgentSendText and postAgentInterrupt post canonical TuiAction payloads", async () => {
+  const { postAgentSendText, postAgentInterrupt } = await import("../src/globalAgents.ts");
+  const origFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+    });
+    return new Response(JSON.stringify({ ok: true, outcome: "stopped" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    const r1 = await postAgentSendText("n252/proc-abc123", "继续推进");
+    assert.equal(r1.ok, true);
+    const r2 = await postAgentInterrupt("n252/proc-abc123");
+    assert.equal(r2.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, "/api/agents/n252%2Fproc-abc123/action");
+    assert.equal(calls[0].method, "POST");
+    assert.deepEqual(calls[0].body, { action: "send_text", text: "继续推进" });
+    assert.equal(calls[1].url, "/api/agents/n252%2Fproc-abc123/action");
+    assert.deepEqual(calls[1].body, { action: "interrupt" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
