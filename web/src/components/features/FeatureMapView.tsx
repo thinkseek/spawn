@@ -395,6 +395,45 @@ export function FeatureMapView({
     : tr(locale, "连接中", "Connecting");
   const liveTotal = mission ? mission.features.length : 0;
   const liveReady = mission ? mission.graph.single_truth_counts.live : 0;
+  const verifiedReady = mission ? mission.graph.single_truth_counts.verified : 0;
+  const truthBadge = (() => {
+    if (coverage || truthRead?.kind !== "loaded") return null;
+    const t = truthRead.truth;
+    const verdict = truthVerdict(t);
+    if (verdict.kind === "unchecked") return null;
+    const issues = t.counts.enforced_violations + t.purity.counts.error + t.projection.unowned;
+    const clean = verdict.kind === "match" && t.purity.clean && t.projection.unowned === 0;
+    return (
+      <button
+        type="button"
+        data-testid="wiring-truth-badge"
+        onClick={onOpenCoverage}
+        title={
+          clean
+            ? tr(
+                locale,
+                `全量扫描已通过：${t.graph.files} 个代码文件 / ${t.graph.edges} 条依赖边 · 0 未归属 · 0 违规 · 纯度干净（点击查看覆盖与依赖真值）`,
+                `Full scan clean: ${t.graph.files} code files / ${t.graph.edges} edges · 0 unowned · 0 violations · purity clean (open Coverage)`,
+              )
+            : tr(
+                locale,
+                `代码接线存在 ${issues} 项问题（违规 ${t.counts.enforced_violations} / 纯度 ${t.purity.counts.error} / 未归属 ${t.projection.unowned}），点击排查`,
+                `${issues} wiring issue(s) (violations ${t.counts.enforced_violations} / purity ${t.purity.counts.error} / unowned ${t.projection.unowned})`,
+              )
+        }
+        className={cx(
+          "tnum hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition-opacity hover:opacity-85 xl:inline-flex",
+          clean ? TONE_CHIP.ok : TONE_CHIP.warn,
+          FOCUS_RING,
+        )}
+      >
+        {clean ? <ShieldCheck size={12} aria-hidden="true" /> : <OctagonAlert size={12} aria-hidden="true" />}
+        {clean
+          ? tr(locale, `接线已验 · ${t.graph.files} 文件`, `Wired · ${t.graph.files} files`)
+          : tr(locale, `接线异常 ${issues}`, `${issues} link issues`)}
+      </button>
+    );
+  })();
   const detailsButton = mission ? (
     <button
       type="button"
@@ -416,8 +455,23 @@ export function FeatureMapView({
           : tr(locale, "详情", "Details")}
       </span>
       {liveTotal > 0 && (
-        <span className="hidden rounded-chip bg-ok-tint px-1.5 py-px text-micro font-medium text-success sm:inline">
-          {tr(locale, `已上线 ${liveReady}/${liveTotal}`, `${liveReady}/${liveTotal} live`)}
+        <span
+          className={cx(
+            "hidden rounded-chip px-1.5 py-px text-micro font-medium sm:inline",
+            liveReady > 0
+              ? "bg-ok-tint text-success"
+              : verifiedReady > 0
+                ? "bg-info-tint text-info"
+                : "bg-muted text-muted-foreground",
+          )}
+        >
+          {liveReady > 0
+            ? verifiedReady > 0
+              ? tr(locale, `已上线 ${liveReady} · 已验 ${verifiedReady}/${liveTotal}`, `${liveReady} live · ${verifiedReady}/${liveTotal} verified`)
+              : tr(locale, `已上线 ${liveReady}/${liveTotal}`, `${liveReady}/${liveTotal} live`)
+            : verifiedReady > 0
+              ? tr(locale, `已验证 ${verifiedReady}/${liveTotal}`, `${verifiedReady}/${liveTotal} verified`)
+              : tr(locale, `待证明 ${liveTotal}`, `0/${liveTotal} proven`)}
         </span>
       )}
       {mission.unmapped.length > 0 && (
@@ -557,6 +611,7 @@ export function FeatureMapView({
             {tr(locale, `Cairn 已验证 · ${cairnProof.units} 单元`, `Cairn verified · ${cairnProof.units} units`)}
           </span>
         )}
+        {truthBadge}
         {!coverage && detailsButton}
         {!coverage &&
           (poll.error ? (
