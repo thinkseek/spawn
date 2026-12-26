@@ -9,6 +9,7 @@ gate_pg_pid=""
 gate_pg_id=""
 gate_pg_kind=""
 gate_pg_prefix=""
+gate_pg_ld_path=""
 gate_pg_kept=""
 
 gate_pg_rmtree() {
@@ -34,7 +35,7 @@ gate_pg_bwrap() {
     shift 5
     pg_ld_path=""
     if [ "$pg_root" = - ]; then
-        case "$gate_pg_prefix/" in /usr/*) ;; *) pg_ld_path=$(gate_pg_ld_library_path "$gate_pg_prefix") ;; esac
+        pg_ld_path=$gate_pg_ld_path
     fi
     [ -z "$pg_ld_path" ] || set -- --setenv LD_LIBRARY_PATH "$pg_ld_path" "$@"
     set -- --ro-bind "$pg_files/passwd" /etc/passwd --ro-bind "$pg_files/group" /etc/group \
@@ -89,7 +90,18 @@ gate_pg_identify() {
         gate_pg_prefix=$(dirname "$gate_pg_bin")
         gate_pg_lang=${LANG:-C.UTF-8}
         gate_pg_ld_path=""
-        case "$gate_pg_prefix/" in /usr/*) ;; *) gate_pg_ld_path=$(gate_pg_ld_library_path "$gate_pg_prefix") ;; esac
+        case "$gate_pg_prefix/" in
+        /usr/*) ;;
+        *)
+            # Self-contained PG bundles embed RUNPATH ($ORIGIN/../lib). Only set LD_LIBRARY_PATH
+            # when postgres/initdb actually fail without it; forcing <pg_prefix>/lib into
+            # LD_LIBRARY_PATH hijacks initdb's child /bin/sh on Arch Linux (bash -> libreadline).
+            if ! env -u LD_LIBRARY_PATH "$gate_pg_bin/postgres" --version >/dev/null 2>&1 ||
+                ! env -u LD_LIBRARY_PATH "$gate_pg_bin/initdb" --version >/dev/null 2>&1; then
+                gate_pg_ld_path=$(gate_pg_ld_library_path "$gate_pg_prefix")
+            fi
+            ;;
+        esac
         gate_pg_kind=programs
         gate_pg_id=$({
             if [ -n "$gate_pg_ld_path" ]; then

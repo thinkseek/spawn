@@ -53,7 +53,7 @@ export function SystemFrictionPanel({ friction }: { friction: SystemFriction }) 
                   )}
                   aria-label={t("问主控", "Ask Master")}
                   className={cx(
-                    "grid size-6 shrink-0 place-items-center rounded-chip text-faint-foreground hover:bg-surface-hover hover:text-foreground",
+                    "grid size-6 pointer-coarse:size-9 shrink-0 place-items-center rounded-chip text-faint-foreground hover:bg-surface-hover hover:text-foreground",
                     FOCUS_RING,
                   )}
                 >

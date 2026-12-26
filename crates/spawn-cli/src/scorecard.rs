@@ -261,8 +261,34 @@ fn attach_pg_cost(store: &PostgresStore, card: &mut Value, win: Window, prev_sin
             cost.insert("previous_usd_per_landing".into(), json!(prev_usd));
             cost.insert("pg_tokens".into(), json!(pg_tokens));
             cost.insert("unpriced_tokens".into(), json!(unpriced_tokens));
+            if usd_per_landing.is_some() {
+                let enough = cost.get("enough").and_then(Value::as_bool).unwrap_or(false);
+                cost.insert(
+                    "trend".into(),
+                    json!(usd_cost_trend(usd_per_landing, prev_usd, enough)),
+                );
+            }
         }
     }
+}
+
+pub(super) fn usd_cost_trend(
+    cur: Option<f64>,
+    prev: Option<f64>,
+    enough: bool,
+) -> Option<&'static str> {
+    const EPS: f64 = 1e-4;
+    let (cur, prev) = (enough.then_some(cur).flatten()?, prev?);
+    if !cur.is_finite() || !prev.is_finite() {
+        return None;
+    }
+    Some(if cur + EPS < prev {
+        "better"
+    } else if cur > prev + EPS {
+        "worse"
+    } else {
+        "same"
+    })
 }
 
 fn fleet_has_pg_cost(card: &Value) -> bool {

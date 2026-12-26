@@ -559,7 +559,7 @@ function DimensionTile(p: {
         </div>
         {mark && (
           <span
-            title={`${mark.label}${dimension.previous === null ? "" : ` (${t("上一窗口", "previous")} ${previous})`}`}
+            title={`${mark.label}${!hasPrev ? "" : ` (${t("上一窗口", "previous")} ${previous})`}`}
             className={cx(
               "inline-flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
               TONE_STYLE[mark.tone],

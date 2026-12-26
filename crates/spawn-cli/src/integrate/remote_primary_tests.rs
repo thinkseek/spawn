@@ -1253,3 +1253,81 @@ fn base_host_fault_and_exit_3_retry_peer_and_poison_refunds_strikes() {
     );
     assert!(u.log.contains("056.sh base harness fault"), "{}", u.log);
 }
+
+#[test]
+fn cargo_lock_change_invalidates_cached_registry_manifest() {
+    let dir = Scratch::new("primary-lock-invalidation");
+    let (repo, base, candidate) = fixtures::repository(&dir.0);
+    let controller = fixtures::controller(&dir.0);
+    fixtures::plant_synthetic_gate_slot(&controller);
+    std::fs::create_dir_all(controller.join("src")).unwrap();
+    std::fs::write(controller.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        controller.join("Cargo.toml"),
+        "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        controller.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"dummy\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let cargo_home = dir.0.join("cargo");
+    std::fs::create_dir_all(cargo_home.join("registry/index/x")).unwrap();
+    std::fs::write(cargo_home.join("registry/index/x/crate"), "v1\n").unwrap();
+    let settings = PrimarySettings {
+        fallback: remote::Fallback::FallbackLocal,
+        believe_reject: false,
+        spool: remote::Spool::Shared {
+            artifacts: dir.0.join("artifacts"),
+            results: dir.0.join("results"),
+        },
+        cargo_home: cargo_home.clone(),
+        queue_wait: Duration::from_secs(5),
+        every: Duration::from_millis(20),
+        limit: Duration::from_mins(2),
+    };
+    let primary = Primary::new(settings, dir.0.join("work"));
+    let scenarios = controller.join("rsi/scenarios");
+    let req = PrimaryRequest {
+        task: Some(7),
+        whose: "task 7".to_string(),
+        priority: None,
+        prefix: "gate",
+        judging_id: Some("0123456789ab0123456789abcdef".to_string()),
+        repo: &repo,
+        base: &base,
+        candidate: &candidate,
+        scenarios: &scenarios,
+        scenario: None,
+        gate_env: &[],
+        test_database: false,
+        d6_border: None,
+        required_labels: &[],
+    };
+
+    let first = primary.publish(&req, &|| false).expect("first publish");
+    let first_reg = first.requires["registry"].clone();
+    assert_eq!(first_reg, remote::registry_sha256(&cargo_home).unwrap());
+
+    // Mutate registry without changing Cargo.lock: 1h cache still serves first_reg.
+    std::fs::write(cargo_home.join("registry/index/x/crate"), "v2\n").unwrap();
+    let cached = primary.publish(&req, &|| false).expect("cached publish");
+    assert_eq!(cached.requires["registry"], first_reg);
+
+    // Updating Cargo.lock invalidates the registry cache immediately.
+    std::fs::write(
+        controller.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"dummy\"\nversion = \"0.1.1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        controller.join("Cargo.toml"),
+        "[package]\nname = \"dummy\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let refreshed = primary.publish(&req, &|| false).expect("refreshed publish");
+    let expected_v2 = remote::registry_sha256(&cargo_home).unwrap();
+    assert_ne!(first_reg, expected_v2);
+    assert_eq!(refreshed.requires["registry"], expected_v2);
+}
