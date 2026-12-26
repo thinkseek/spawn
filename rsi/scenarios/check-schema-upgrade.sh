@@ -49,14 +49,32 @@ psql -X -d postgres -tA -c "create database $db" >/dev/null 2>"$work/create.err"
 made=1
 
 apply() {
-    (
-        cat "$1/$schema"
-        for part in "$1/crates/spawn-postgres/sql/"*.sql; do
-            [ -f "$part" ] && [ "$part" != "$1/$schema" ] || continue
-            printf '\n'
-            cat "$part"
+    tree=$1
+    target=${2:-$db}
+    lib="$tree/crates/spawn-postgres/src/lib.rs"
+    ordered=""
+    if [ -f "$lib" ]; then
+        ordered=$(sed -n '/^#\[cfg(test)\]/q; /^[[:space:]]*\/\//d; s/.*include_str!("\.\.\/sql\/\([^"]*\.sql\)").*/\1/p' "$lib")
+    fi
+    : >"$work/apply.sql"
+    if [ -n "$ordered" ]; then
+        printf '%s\n' "$ordered" >"$work/order.list"
+        while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            part="$tree/crates/spawn-postgres/sql/$name"
+            [ -f "$part" ] || harness "lib.rs includes missing SQL file: $name"
+            cat "$part" >>"$work/apply.sql"
+            printf '\n' >>"$work/apply.sql"
+        done <"$work/order.list"
+    else
+        cat "$tree/$schema" >>"$work/apply.sql"
+        for part in "$tree/crates/spawn-postgres/sql/"*.sql; do
+            [ -f "$part" ] && [ "$part" != "$tree/$schema" ] || continue
+            printf '\n' >>"$work/apply.sql"
+            cat "$part" >>"$work/apply.sql"
         done
-    ) | psql -X -q -d "${2:-$db}" -1 -v ON_ERROR_STOP=1 >"$work/apply.out" 2>&1
+    fi
+    psql -X -q -d "$target" -1 -v ON_ERROR_STOP=1 -f "$work/apply.sql" >"$work/apply.out" 2>&1
 }
 columns() {
     psql -X -d "$1" -tA -c "select format('%s #%s %s %s %s', c.table_name,
