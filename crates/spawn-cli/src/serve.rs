@@ -4937,7 +4937,7 @@ fn grading() -> Result<Value, String> {
             &catalog, &nodes, &episodes, &prices, now,
         );
         payload["evaluation"] = crate::grading::evaluator_report::api_evaluation(
-            &catalog, &nodes, &episodes, &prices, now,
+            &catalog, &nodes, &episodes, &prices, &friction, now,
         );
     }
     Ok(payload)
