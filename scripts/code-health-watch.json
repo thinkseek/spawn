@@ -21,7 +21,7 @@
     "crates/spawn-cli/src/integrate.rs": 7775,
     "crates/spawn-cli/src/integrate/database_tests.rs": 1247,
     "crates/spawn-cli/src/integrate/owner.rs": 1786,
-    "crates/spawn-cli/src/integrate/remote.rs": 5966,
+    "crates/spawn-cli/src/integrate/remote.rs": 5566,
     "crates/spawn-cli/src/integrate/remote_primary_tests.rs": 1044,
     "crates/spawn-cli/src/integrate/tests.rs": 902,
     "crates/spawn-cli/src/main_merge.rs": 1679,
