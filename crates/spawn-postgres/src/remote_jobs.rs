@@ -1031,6 +1031,14 @@ pub struct NodeLocalQuota {
     pub disabled: bool,
     /// Earliest reset timestamp in Unix epoch ms.
     pub reset_at_ms: Option<i64>,
+    /// Five-hour window reset timestamp in Unix epoch ms.
+    pub five_hour_reset_at_ms: Option<i64>,
+    /// Weekly window reset timestamp in Unix epoch ms.
+    pub weekly_reset_at_ms: Option<i64>,
+    /// Optional 16-hex cross-machine deduplication fingerprint.
+    pub account_fp: Option<String>,
+    /// Optional pre-masked short account label (no `@domain`).
+    pub account_label: Option<String>,
     /// Probe timestamp in Unix epoch ms.
     pub probed_at_ms: i64,
 }
@@ -1192,7 +1200,11 @@ const NODE_V1_BEAT_FIELDS: &str = concat!(
         'remaining_pct', case when (e.elem ->> 'remaining_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'remaining_pct')::int <= 100 then e.elem -> 'remaining_pct' end,
         'five_hour_pct', case when (e.elem ->> 'five_hour_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'five_hour_pct')::int <= 100 then e.elem -> 'five_hour_pct' end,
         'weekly_pct', case when (e.elem ->> 'weekly_pct') ~ '^[0-9]{1,3}$' and (e.elem ->> 'weekly_pct')::int <= 100 then e.elem -> 'weekly_pct' end,
-        'disabled', coalesce((e.elem ->> 'disabled') = 'true', false), 'reset_at_ms', case when (e.elem ->> 'reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'reset_at_ms' end) order by e.ord)
+        'disabled', coalesce((e.elem ->> 'disabled') = 'true', false), 'reset_at_ms', case when (e.elem ->> 'reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'reset_at_ms' end,
+        'five_hour_reset_at_ms', case when (e.elem ->> 'five_hour_reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'five_hour_reset_at_ms' end,
+        'weekly_reset_at_ms', case when (e.elem ->> 'weekly_reset_at_ms') ~ '^[0-9]{1,18}$' then e.elem -> 'weekly_reset_at_ms' end,
+        'account_fp', case when (e.elem ->> 'account_fp') ~ '^[0-9a-f]{16}$' then e.elem -> 'account_fp' end,
+        'account_label', case when (e.elem ->> 'account_label') ~ '^[A-Za-z0-9_.*-]{1,32}$' then e.elem -> 'account_label' end) order by e.ord)
         from jsonb_array_elements(n.beat -> 'local_quotas') with ordinality as e(elem, ord) where e.ord <= 8 and jsonb_typeof(e.elem) = 'object' and (e.elem ->> 'engine') in ('agy', 'codex') and (e.elem ->> 'profile') ~ '^[A-Za-z0-9_-]{1,64}$' and (e.elem ->> 'family') in ('gemini', 'claude_gpt', 'codex') and (e.elem ->> 'probed_at_ms') ~ '^[0-9]{1,18}$'), '[]'::jsonb) else '[]'::jsonb end)"
 );
 

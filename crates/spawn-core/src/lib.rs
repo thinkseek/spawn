@@ -144,6 +144,7 @@ pub mod observation;
 pub mod observe;
 pub mod path_role;
 pub mod port;
+pub mod quota_view;
 pub mod redact;
 pub mod screen;
 pub mod server_error;
