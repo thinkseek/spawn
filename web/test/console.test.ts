@@ -1185,3 +1185,53 @@ test("parseT3Projection, postAgentRespondRequest, and T3ThreadPanel SSR contract
     assert.equal(s2.snapshot.t3_json, nextSnap.t3_json);
   }
 });
+
+test("Markdown upgrades: code toolbar, diff coloring, alerts, nested/task lists, pipe-safe tables, inline chips & XSS", async () => {
+  const { Markdown } = await import("../src/components/missions/Markdown.tsx");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const md = [
+    "> [!WARNING]",
+    "> Watch **carefully** at `web/src/components/agents/T3ThreadPanel.tsx:42`",
+    "",
+    "> Nested quote",
+    "> - quoted item",
+    "",
+    "- [x] Done task",
+    "  - Nested child",
+    "- [ ] Open task with ~~strike~~ and ``code with `tick` ``",
+    "",
+    "Paragraph before rule",
+    "---",
+    "",
+    "| Expr | Escaped |",
+    "| --- | --- |",
+    "| `a | b` | left \\| right |",
+    "",
+    "```diff",
+    "@@ -1,2 +1,2 @@",
+    "-old line",
+    "+new line",
+    "```",
+    "",
+    "[evil](javascript:alert(1)) ![bad](data:text/html,<script>)",
+  ].join("\n");
+
+  const html = renderToStaticMarkup(createElement(Markdown, { source: md, wide: true }));
+  assert.ok(!html.includes("max-w-[65ch]"), "wide=true removes 65ch cap");
+  assert.ok(html.includes('data-md-alert="WARNING"'));
+  assert.ok(html.includes("border-l-warning"));
+  assert.ok(html.includes("web/src/components/agents/T3ThreadPanel.tsx:42"));
+  assert.ok(html.includes("<del"));
+  assert.ok(html.includes("code with `tick`"));
+  assert.ok(html.includes("Done task") && html.includes("Nested child") && html.includes("Open task"));
+  assert.ok(html.includes("<hr"));
+  assert.ok(html.includes("a | b") && html.includes("left | right"));
+  assert.ok(html.includes("bg-ok-tint/30") && html.includes("bg-fail-tint/30") && html.includes("text-info"));
+  assert.ok(html.includes(">diff<"));
+  assert.doesNotMatch(html, /(?:href|src)="(?:javascript|data):/);
+
+  const narrowHtml = renderToStaticMarkup(createElement(Markdown, { source: "Plain paragraph" }));
+  assert.ok(narrowHtml.includes("max-w-[65ch]"), "default wide=false keeps 65ch cap");
+});

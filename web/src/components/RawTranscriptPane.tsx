@@ -2,6 +2,7 @@ import { ChevronDown, ChevronRight, Code2, MessageSquareText, Search } from "luc
 import { useMemo, useState } from "react";
 
 import { parseRawTranscript, type TranscriptItem, type TranscriptRole } from "../rawTranscript";
+import { Markdown } from "./missions/Markdown";
 import { FIELD_INPUT, FOCUS_RING, ToneChip, cx, useLocale, type Tone } from "./ui";
 
 const ROLE_TONE: Record<TranscriptRole, Tone> = {
@@ -49,9 +50,13 @@ function TurnCard({ item }: { item: TranscriptItem }) {
         />
       )}
       {open && item.text && (
-        <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-micro leading-relaxed text-foreground">
-          {item.text}
-        </pre>
+        item.role === "assistant" || item.role === "user" ? (
+          <Markdown source={item.text} wide className="mt-2" />
+        ) : (
+          <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-micro leading-relaxed text-foreground">
+            {item.text}
+          </pre>
+        )
       )}
     </article>
   );

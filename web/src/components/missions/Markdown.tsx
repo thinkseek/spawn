@@ -1,30 +1,55 @@
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  Copy,
+  Info,
+  Lightbulb,
+  OctagonAlert,
+  WrapText,
+} from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { copyText } from "../../clipboard.ts";
 import { CloseBtn, FOCUS_RING, cx, useLocale } from "../ui";
 
-// A markdown renderer for task briefs and reports: headings, GFM tables,
-// safe images (with click-to-zoom lightbox), lists, fenced code, blockquotes,
-// horizontal rules, paragraphs, inline `code`, **bold**, *italic* and safe links.
-// Everything becomes React elements; no raw HTML is ever injected.
+// Zero-dep, zero-XSS markdown renderer for briefs, reports, and rich T3 chat:
+// headings, GFM tables (pipe-safe), safe images (zoom lightbox), nested & task
+// lists, fenced code (header toolbar + diff coloring), GitHub Alerts & recursive
+// blockquotes, horizontal rules, paragraphs, inline code (single/double backtick
+// + file path chips), **bold**, *italic*, ~~strike~~, and safe links.
+
+type AlertKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
+
+interface ListItem {
+  text: string;
+  checked?: boolean;
+  children?: Block[];
+}
 
 type Block =
   | { kind: "heading"; level: number; text: string }
   | { kind: "code"; lang: string; text: string }
   | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "image"; alt: string; src: string }
-  | { kind: "list"; ordered: boolean; items: string[] }
-  | { kind: "quote"; text: string }
+  | { kind: "list"; ordered: boolean; items: ListItem[] }
+  | { kind: "quote"; blocks: Block[] }
+  | { kind: "alert"; alert: AlertKind; blocks: Block[] }
   | { kind: "rule" }
   | { kind: "paragraph"; text: string };
 
 const HEADING = /^(#{1,6})\s+(.*)$/;
-const FENCE = /^\s*(```|~~~)\s*([\w+-]*)\s*$/;
+const FENCE = /^\s*(```|~~~)\s*([\w.+-]*)\s*$/;
 const IMAGE_LINE = /^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-const BULLET = /^\s*[-*+]\s+(.*)$/;
-const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
+const BULLET = /^(\s*)[-*+]\s+(.*)$/;
+const NUMBERED = /^(\s*)\d+[.)]\s+(.*)$/;
+const TASK_PREFIX = /^\[([ xX])\]\s+(.*)$/;
 const QUOTE = /^\s*>\s?(.*)$/;
+const ALERT_TAG = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const FILE_PATH_CHIP =
+  /^(?:[\w.@/-]+\/[\w.-]+|[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|sh|md|json|yaml|yml|toml|css|html|sql|go|txt):\d+)(?::\d+)?(?::\d+)?$/;
 
 function isSafeMediaUrl(url: string): boolean {
   const u = url.trim();
@@ -42,11 +67,42 @@ function isSafeLinkUrl(url: string): boolean {
 }
 
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((cell) => cell.trim());
+  const trimmed = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  const cells: string[] = [];
+  let cur = "";
+  let inBacktick = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && !inBacktick && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inBacktick = !inBacktick;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inBacktick) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
-function parse(source: string): Block[] {
+const indentOf = (line: string): number => line.length - line.trimStart().length;
+
+function parseListItemText(raw: string): { text: string; checked?: boolean } {
+  const task = TASK_PREFIX.exec(raw);
+  if (!task) return { text: raw };
+  return { text: task[2], checked: task[1].toLowerCase() === "x" };
+}
+
+function parse(source: string, depth = 0): Block[] {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
   let index = 0;
@@ -112,18 +168,40 @@ function parse(source: string): Block[] {
     if (BULLET.test(line) || NUMBERED.test(line)) {
       const ordered = !BULLET.test(line);
       const pattern = ordered ? NUMBERED : BULLET;
-      const items: string[] = [];
+      const baseIndent = indentOf(line);
+      const items: ListItem[] = [];
+
       while (index < lines.length) {
         const current = lines[index];
-        const item = pattern.exec(current);
-        if (item) {
-          items.push(item[1]);
-        } else if (current.trim() !== "" && /^\s{2,}/.test(current) && items.length > 0) {
-          items[items.length - 1] += ` ${current.trim()}`;
-        } else {
-          break;
+        if (current.trim() === "") break;
+        const curIndent = indentOf(current);
+        const sameLevelMatch = curIndent <= baseIndent ? pattern.exec(current) : null;
+        if (sameLevelMatch && curIndent === baseIndent) {
+          items.push(parseListItemText(sameLevelMatch[2]));
+          index += 1;
+          continue;
         }
-        index += 1;
+        if (curIndent > baseIndent && items.length > 0) {
+          if (depth < 6 && (BULLET.test(current) || NUMBERED.test(current))) {
+            const subLines: string[] = [];
+            const childIndent = curIndent;
+            while (index < lines.length) {
+              const sub = lines[index];
+              if (sub.trim() === "") break;
+              if (indentOf(sub) <= baseIndent) break;
+              subLines.push(sub.slice(Math.min(childIndent, indentOf(sub))));
+              index += 1;
+            }
+            const parsedChildren = parse(subLines.join("\n"), depth + 1);
+            const lastItem = items[items.length - 1];
+            lastItem.children = [...(lastItem.children ?? []), ...parsedChildren];
+            continue;
+          }
+          items[items.length - 1].text += ` ${current.trim()}`;
+          index += 1;
+          continue;
+        }
+        break;
       }
       blocks.push({ kind: "list", ordered, items });
       continue;
@@ -137,7 +215,15 @@ function parse(source: string): Block[] {
         body.push(quoted[1]);
         index += 1;
       }
-      blocks.push({ kind: "quote", text: body.join(" ") });
+      const alertMatch = body.length > 0 ? ALERT_TAG.exec(body[0].trim()) : null;
+      if (alertMatch && depth < 6) {
+        const alert = alertMatch[1].toUpperCase() as AlertKind;
+        const rest = [alertMatch[2], ...body.slice(1)].filter((l, i) => i > 0 || l.length > 0);
+        blocks.push({ kind: "alert", alert, blocks: parse(rest.join("\n"), depth + 1) });
+      } else {
+        const inner = depth < 6 ? parse(body.join("\n"), depth + 1) : [{ kind: "paragraph" as const, text: body.join("\n") }];
+        blocks.push({ kind: "quote", blocks: inner });
+      }
       continue;
     }
 
@@ -149,6 +235,7 @@ function parse(source: string): Block[] {
         FENCE.test(current) ||
         IMAGE_LINE.test(current) ||
         HEADING.test(current) ||
+        RULE.test(current) ||
         BULLET.test(current) ||
         NUMBERED.test(current) ||
         QUOTE.test(current) ||
@@ -165,7 +252,8 @@ function parse(source: string): Block[] {
   return blocks;
 }
 
-const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+const INLINE =
+  /(``(?:[^`\n]|`(?!`))+``)|(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))/g;
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -175,34 +263,47 @@ function inline(text: string): ReactNode[] {
     const start = match.index ?? 0;
     if (start > last) out.push(text.slice(last, start));
     const token = match[0];
-    if (match[1]) {
+    if (match[1] || match[2]) {
+      const codeText = match[1] ? token.slice(2, -2).trim() : token.slice(1, -1);
+      const isFileChip = FILE_PATH_CHIP.test(codeText);
       out.push(
         <code
           key={key++}
-          className="rounded bg-muted px-1 py-px font-mono text-[0.875em] text-foreground"
+          className={cx(
+            "rounded font-mono text-[0.875em]",
+            isFileChip
+              ? "border border-surface-border bg-inset px-1.5 py-px text-info"
+              : "bg-muted px-1 py-px text-foreground",
+          )}
         >
-          {token.slice(1, -1)}
+          {codeText}
         </code>,
       );
-    } else if (match[2] || match[3]) {
+    } else if (match[3] || match[4]) {
       out.push(
         <strong key={key++} className="font-semibold text-foreground">
           {token.slice(2, -2)}
         </strong>,
       );
-    } else if (match[4]) {
+    } else if (match[5]) {
+      out.push(
+        <del key={key++} className="text-muted-foreground line-through">
+          {token.slice(2, -2)}
+        </del>,
+      );
+    } else if (match[6]) {
       out.push(<em key={key++}>{token.slice(1, -1)}</em>);
-    } else if (match[5] && match[6] && match[7] && isSafeLinkUrl(match[7])) {
-      const external = match[7].startsWith("http");
+    } else if (match[7] && match[8] && match[9] && isSafeLinkUrl(match[9])) {
+      const external = match[9].startsWith("http");
       out.push(
         <a
           key={key++}
-          href={match[7]}
+          href={match[9]}
           target={external ? "_blank" : undefined}
           rel={external ? "noopener noreferrer" : undefined}
           className="text-info underline decoration-info/40 underline-offset-2 hover:decoration-info"
         >
-          {match[6]}
+          {match[8]}
         </a>,
       );
     } else {
@@ -242,38 +343,115 @@ const HEADING_CLASS: Record<number, string> = {
   3: "mt-3 mb-1 first:mt-0 text-label font-semibold",
 };
 
-export function Markdown({
-  source,
-  className,
+const ALERT_STYLES: Record<
+  AlertKind,
+  { border: string; title: string; Icon: typeof Info; labelZh: string; labelEn: string }
+> = {
+  NOTE: { border: "border-l-info", title: "text-info", Icon: Info, labelZh: "说明", labelEn: "Note" },
+  TIP: { border: "border-l-success", title: "text-success", Icon: Lightbulb, labelZh: "提示", labelEn: "Tip" },
+  IMPORTANT: { border: "border-l-jev", title: "text-jev", Icon: AlertCircle, labelZh: "重要", labelEn: "Important" },
+  WARNING: { border: "border-l-warning", title: "text-warning", Icon: AlertTriangle, labelZh: "注意", labelEn: "Warning" },
+  CAUTION: { border: "border-l-destructive", title: "text-destructive", Icon: OctagonAlert, labelZh: "警示", labelEn: "Caution" },
+};
+
+function CodeBlock({ lang, text }: { lang: string; text: string }) {
+  const { t } = useLocale();
+  const [wrapped, setWrapped] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+  const normLang = lang.trim().toLowerCase();
+  const isDiff = normLang === "diff" || normLang === "patch";
+  const onCopy = () => {
+    void copyText(text).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1200);
+    });
+  };
+
+  return (
+    <div className="min-w-0 overflow-hidden rounded-md border border-surface-border bg-muted/60">
+      <div className="flex items-center justify-between gap-2 border-b border-surface-border bg-inset/80 px-2.5 py-1 text-micro text-muted-foreground">
+        <span className="truncate font-mono text-[11px]">{lang.trim() || "text"}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-pressed={wrapped}
+            onClick={() => setWrapped((v) => !v)}
+            title={wrapped ? t("取消自动换行", "Disable line wrap") : t("切换自动换行", "Toggle line wrap")}
+            className={cx(
+              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-micro transition-colors hover:bg-surface-hover hover:text-foreground",
+              wrapped && "bg-surface text-foreground shadow-hairline",
+              FOCUS_RING,
+            )}
+          >
+            <WrapText size={11} aria-hidden="true" />
+            <span className="hidden sm:inline">{t("换行", "Wrap")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onCopy}
+            title={t("复制代码", "Copy code")}
+            className={cx(
+              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-micro transition-colors hover:bg-surface-hover hover:text-foreground",
+              copied && "text-success",
+              FOCUS_RING,
+            )}
+          >
+            {copied ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+            <span>{copied ? t("已复制", "Copied") : t("复制", "Copy")}</span>
+          </button>
+        </div>
+      </div>
+      <pre
+        className={cx(
+          "overflow-x-auto px-3 py-2 font-mono text-micro leading-relaxed text-foreground",
+          wrapped ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+        )}
+      >
+        {isDiff ? (
+          <code>
+            {text.split("\n").map((line, i) => {
+              const cls = line.startsWith("@@")
+                ? "text-info"
+                : line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
+                  ? "font-medium text-muted-foreground"
+                  : line.startsWith("+")
+                    ? "bg-ok-tint/30 text-success"
+                    : line.startsWith("-")
+                      ? "bg-fail-tint/30 text-destructive"
+                      : undefined;
+              return (
+                <span key={i} className={cx("block px-1", cls)}>
+                  {line || " "}
+                </span>
+              );
+            })}
+          </code>
+        ) : (
+          <code>{text}</code>
+        )}
+      </pre>
+    </div>
+  );
+}
+
+function MarkdownBlocks({
+  blocks,
+  wide,
+  onZoom,
 }: {
-  source: string | null | undefined;
-  className?: string;
+  blocks: Block[];
+  wide: boolean;
+  onZoom: (img: { src: string; alt: string }) => void;
 }) {
   const { t } = useLocale();
-  const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!zoom) return;
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialogRef.current?.focus({ preventScroll: true });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setZoom(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      prev?.focus?.({ preventScroll: true });
-    };
-  }, [zoom]);
-  if (!source) return null;
-  const blocks = parse(source);
+  const proseMax = wide ? undefined : "max-w-[65ch]";
   return (
-    <div
-      className={cx(
-        "min-w-0 space-y-2.5 break-words text-label leading-[1.6] cjk:leading-[1.72] text-foreground",
-        className,
-      )}
-    >
+    <>
       {blocks.map((block, index) => {
         switch (block.kind) {
           case "heading":
@@ -283,7 +461,8 @@ export function Markdown({
                 role="heading"
                 aria-level={block.level}
                 className={cx(
-                  "max-w-[65ch] text-balance text-foreground",
+                  proseMax,
+                  "text-balance text-foreground",
                   HEADING_CLASS[block.level] ?? "mt-2.5 mb-1 first:mt-0 text-caption font-semibold",
                 )}
               >
@@ -298,7 +477,8 @@ export function Markdown({
                 <div
                   key={index}
                   className={cx(
-                    "prose-poetry max-w-[65ch] rounded-md border border-surface-border/70 bg-inset/60 px-4 py-3 text-body-lg text-foreground",
+                    proseMax,
+                    "prose-poetry rounded-md border border-surface-border/70 bg-inset/60 px-4 py-3 text-body-lg text-foreground",
                     vertical && "prose-poetry-vertical max-h-72 overflow-x-auto",
                   )}
                 >
@@ -306,14 +486,7 @@ export function Markdown({
                 </div>
               );
             }
-            return (
-              <pre
-                key={index}
-                className="overflow-x-auto rounded-md border border-surface-border bg-muted/60 px-3 py-2 font-mono text-micro leading-relaxed text-foreground"
-              >
-                <code>{block.text}</code>
-              </pre>
-            );
+            return <CodeBlock key={index} lang={block.lang} text={block.text} />;
           }
           case "table":
             return (
@@ -350,7 +523,7 @@ export function Markdown({
               >
                 <button
                   type="button"
-                  onClick={() => setZoom({ src: block.src, alt: block.alt })}
+                  onClick={() => onZoom({ src: block.src, alt: block.alt })}
                   className={cx("block w-full cursor-zoom-in rounded-card text-left", FOCUS_RING)}
                 >
                   <img
@@ -368,41 +541,137 @@ export function Markdown({
               </figure>
             );
           case "list": {
+            const hasTasks = block.items.some((it) => it.checked !== undefined);
             const ListTag = block.ordered ? "ol" : "ul";
             return (
               <ListTag
                 key={index}
                 className={cx(
-                  "max-w-[65ch] space-y-1 pl-5",
-                  block.ordered ? "list-decimal" : "list-disc",
-                  "marker:text-faint-foreground",
+                  proseMax,
+                  "space-y-1",
+                  hasTasks
+                    ? "list-none pl-1"
+                    : cx("pl-5 marker:text-faint-foreground", block.ordered ? "list-decimal" : "list-disc"),
                 )}
               >
                 {block.items.map((item, itemIndex) => (
-                  <li key={itemIndex}>{inline(item)}</li>
+                  <li key={itemIndex} className="space-y-1">
+                    {item.checked !== undefined ? (
+                      <div className="flex items-start gap-2">
+                        <span
+                          aria-label={item.checked ? t("已完成", "Completed") : t("未完成", "Incomplete")}
+                          className={cx(
+                            "mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border text-[10px]",
+                            item.checked
+                              ? "border-success/60 bg-ok-tint text-success"
+                              : "border-border-strong bg-surface text-transparent",
+                          )}
+                        >
+                          <Check size={10} strokeWidth={2.5} aria-hidden="true" />
+                        </span>
+                        <span className={cx("min-w-0 flex-1", item.checked && "text-muted-foreground line-through")}>
+                          {inline(item.text)}
+                        </span>
+                      </div>
+                    ) : (
+                      <span>{inline(item.text)}</span>
+                    )}
+                    {item.children && item.children.length > 0 && (
+                      <div className="mt-1 space-y-1">
+                        <MarkdownBlocks blocks={item.children} wide={wide} onZoom={onZoom} />
+                      </div>
+                    )}
+                  </li>
                 ))}
               </ListTag>
+            );
+          }
+          case "alert": {
+            const spec = ALERT_STYLES[block.alert];
+            const Icon = spec.Icon;
+            return (
+              <aside
+                key={index}
+                data-md-alert={block.alert}
+                className={cx(
+                  proseMax,
+                  "space-y-1.5 rounded-md border border-surface-border border-l-4 bg-inset/60 px-3 py-2",
+                  spec.border,
+                )}
+              >
+                <div className={cx("flex items-center gap-1.5 text-caption font-semibold", spec.title)}>
+                  <Icon size={13} aria-hidden="true" />
+                  <span>{t(spec.labelZh, spec.labelEn)}</span>
+                </div>
+                {block.blocks.length > 0 && (
+                  <div className="space-y-1.5 text-foreground">
+                    <MarkdownBlocks blocks={block.blocks} wide={wide} onZoom={onZoom} />
+                  </div>
+                )}
+              </aside>
             );
           }
           case "quote":
             return (
               <blockquote
                 key={index}
-                className="max-w-[65ch] border-l-2 border-border-strong pl-3 font-serif leading-[1.72] cjk:leading-[1.85] text-muted-foreground"
+                className={cx(
+                  proseMax,
+                  "space-y-1.5 border-l-2 border-border-strong pl-3 font-serif leading-[1.72] cjk:leading-[1.85] text-muted-foreground",
+                )}
               >
-                {inline(block.text)}
+                <MarkdownBlocks blocks={block.blocks} wide={wide} onZoom={onZoom} />
               </blockquote>
             );
           case "rule":
             return <hr key={index} className="border-surface-border" />;
           case "paragraph":
             return (
-              <p key={index} className="max-w-[65ch] whitespace-pre-wrap">
+              <p key={index} className={cx(proseMax, "whitespace-pre-wrap")}>
                 {inline(block.text)}
               </p>
             );
         }
       })}
+    </>
+  );
+}
+
+export function Markdown({
+  source,
+  className,
+  wide = false,
+}: {
+  source: string | null | undefined;
+  className?: string;
+  wide?: boolean;
+}) {
+  const { t } = useLocale();
+  const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!zoom) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoom(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      prev?.focus?.({ preventScroll: true });
+    };
+  }, [zoom]);
+  if (!source) return null;
+  const blocks = parse(source);
+  return (
+    <div
+      className={cx(
+        "min-w-0 space-y-2.5 break-words text-label leading-[1.6] cjk:leading-[1.72] text-foreground",
+        className,
+      )}
+    >
+      <MarkdownBlocks blocks={blocks} wide={wide} onZoom={setZoom} />
       {zoom && (
         <div
           ref={dialogRef}
