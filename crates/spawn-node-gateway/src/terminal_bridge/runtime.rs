@@ -264,6 +264,14 @@ fn runtime_ledger_unavailable_err() -> BridgeRpcError {
     rpc_err(503, "runtime_unavailable", "runtime ledger unavailable")
 }
 
+fn runtime_refused_err() -> BridgeRpcError {
+    rpc_err(
+        403,
+        "runtime_refused",
+        "invalid runtime operation or stale lease",
+    )
+}
+
 impl BridgeInner {
     fn ledger(&self, node: &NodeSession, frame: &Value) -> Result<Value, BridgeRpcError> {
         let mut db = self
@@ -276,11 +284,7 @@ impl BridgeInner {
             .node_gw_runtime(&node.node_id, &node.boot_id, frame)
             .map_err(|_| {
                 db.discard();
-                rpc_err(
-                    403,
-                    "runtime_refused",
-                    "invalid runtime operation or stale lease",
-                )
+                runtime_refused_err()
             })
     }
 
@@ -658,6 +662,10 @@ impl NodeLoopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use spawn_node_proto::terminal_bridge::McpToolName;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn runtime_ledger_unavailable_triple_is_pinned() {
@@ -665,5 +673,199 @@ mod tests {
         assert_eq!(err.status, 503);
         assert_eq!(err.kind, "runtime_unavailable");
         assert_eq!(err.message, "runtime ledger unavailable");
+    }
+
+    #[test]
+    fn runtime_refused_triple_is_pinned() {
+        // Produced by the `ledger()` SQL-failure arm; extracted into a helper
+        // mirroring `runtime_ledger_unavailable_err()` so the triple is
+        // observable without a live PostgreSQL pool.
+        let err = runtime_refused_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.kind, "runtime_refused");
+        assert_eq!(err.message, "invalid runtime operation or stale lease");
+    }
+
+    #[test]
+    fn runtime_mcp_failure_frame_serializes_as_plain_response() {
+        for message in ["runtime worker queue busy", "runtime ledger unavailable"] {
+            let frame = RuntimeFrame::Response {
+                session_id: "session-1".into(),
+                call_id: "call-1".into(),
+                ok: false,
+                result: None,
+                error: Some(message.into()),
+            };
+            let bytes = encode_bridge_frame(&BridgeFrame::Runtime(frame)).unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["type"], "mcp.response");
+            assert_eq!(value["session_id"], "session-1");
+            assert_eq!(value["call_id"], "call-1");
+            assert_eq!(value["ok"], false);
+            assert!(value["result"].is_null());
+            assert_eq!(value["error"], message);
+            // The `Runtime` bridge variant is untagged: no outer `kind` tag.
+            assert!(value.get("kind").is_none());
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                format!(
+                    r#"{{"type":"mcp.response","session_id":"session-1","call_id":"call-1","ok":false,"result":null,"error":"{message}"}}"#
+                )
+            );
+        }
+    }
+
+    fn test_node_session() -> Arc<NodeSession> {
+        let (wake_tx, _wake_rx) = UnixStream::pair().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        Arc::new(NodeSession {
+            session_id: 7,
+            node_id: "a".repeat(64),
+            boot_id: "b".repeat(32),
+            node_name: "node1".into(),
+            cmd_tx,
+            wake_tx: Mutex::new(wake_tx),
+            write_mu: Mutex::new(()),
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    fn test_loop_state(inner: Arc<BridgeInner>, session: Arc<NodeSession>) -> NodeLoopState {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        NodeLoopState {
+            inner,
+            session,
+            ws_sock: Box::new(socket),
+            ws_rx: super::super::WsDecoder::new(Vec::new()),
+            ws_out: super::super::WsOutbox::new(),
+            streams: std::collections::HashMap::new(),
+            pending_streams: std::collections::HashMap::new(),
+            dirty_tx_streams: Vec::new(),
+            last_rx: Instant::now(),
+            last_ping: Instant::now(),
+        }
+    }
+
+    fn request_job(session: &Arc<NodeSession>) -> ShardJob {
+        ShardJob::Request {
+            session: Arc::clone(session),
+            session_id: "session-1".into(),
+            call_id: "fill".into(),
+            data: json!({"type": "mcp.request"}),
+        }
+    }
+
+    /// A pool whose shard channels have receivers but no worker threads, so
+    /// `try_send` deterministically reports `Full` once the cap is reached.
+    /// The receivers are returned to keep the channels connected for the test.
+    fn parked_runtime_pool() -> (RuntimePool, Vec<mpsc::Receiver<ShardJob>>) {
+        let mut shards = Vec::with_capacity(SHARD_WORKERS);
+        let mut receivers = Vec::with_capacity(SHARD_WORKERS);
+        for _ in 0..SHARD_WORKERS {
+            let (tx, rx) = mpsc::sync_channel::<ShardJob>(SHARD_QUEUE_CAP);
+            shards.push(tx);
+            receivers.push(rx);
+        }
+        let (dispatch, _dispatch_rx) = mpsc::sync_channel::<DispatchJob>(DISPATCH_QUEUE_CAP);
+        let retries = Arc::new((
+            Mutex::new(RetryQueue {
+                items: BinaryHeap::new(),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        (
+            RuntimePool {
+                shards,
+                dispatch,
+                retries,
+            },
+            receivers,
+        )
+    }
+
+    fn decode_first_text_frame(state: &NodeLoopState) -> Value {
+        let frame = state
+            .ws_out
+            .frames
+            .front()
+            .expect("one queued websocket frame");
+        assert_eq!(frame[0] & 0x0f, 1, "server frame must be text opcode");
+        assert_eq!(frame[1] & 0x80, 0, "server frames are unmasked");
+        let (length, offset) = match frame[1] & 0x7f {
+            n @ 0..=125 => (n as usize, 2),
+            126 => (u16::from_be_bytes([frame[2], frame[3]]) as usize, 4),
+            127 => {
+                let mut wide = [0u8; 8];
+                wide.copy_from_slice(&frame[2..10]);
+                (usize::try_from(u64::from_be_bytes(wide)).unwrap(), 10)
+            }
+            n => panic!("unexpected websocket length encoding {n}"),
+        };
+        serde_json::from_slice(&frame[offset..offset + length]).unwrap()
+    }
+
+    fn assert_mcp_failure(value: &Value, session_id: &str, call_id: &str, error: &str) {
+        assert_eq!(value["type"], "mcp.response");
+        assert_eq!(value["session_id"], session_id);
+        assert_eq!(value["call_id"], call_id);
+        assert_eq!(value["ok"], false);
+        assert!(value["result"].is_null());
+        assert_eq!(value["error"], error);
+        assert!(
+            value.get("kind").is_none(),
+            "runtime response frames carry no outer kind tag: {value}"
+        );
+    }
+
+    #[test]
+    fn runtime_frame_shard_send_failures_emit_the_documented_error_strings() {
+        // Disconnected: no runtime pool wired, so `enqueue_shard` returns
+        // `TrySendError::Disconnected`.
+        let bridge = TerminalBridge::new();
+        let inner = Arc::clone(&bridge.inner);
+        let session = test_node_session();
+        let mut state = test_loop_state(Arc::clone(&inner), Arc::clone(&session));
+        assert!(state.runtime_frame(RuntimeFrame::Request {
+            session_id: "session-1".into(),
+            call_id: "call-disconnected".into(),
+            tool: McpToolName::SpawnReadThread,
+            arguments: serde_json::Map::new(),
+        }));
+        let value = decode_first_text_frame(&state);
+        assert_mcp_failure(
+            &value,
+            "session-1",
+            "call-disconnected",
+            "runtime ledger unavailable",
+        );
+
+        // Full: fill the shard selected by the session id (7 % 4) to capacity;
+        // the next request must take the `Full` arm.
+        let bridge = TerminalBridge::new();
+        let inner = Arc::clone(&bridge.inner);
+        let (pool, _shard_receivers) = parked_runtime_pool();
+        *lock(&inner.runtime_pool) = Some(pool);
+        let session = test_node_session();
+        let mut queued = 0;
+        while let Ok(()) = inner.enqueue_shard(session.session_id, request_job(&session)) {
+            queued += 1;
+        }
+        assert_eq!(queued, SHARD_QUEUE_CAP);
+
+        let mut state = test_loop_state(Arc::clone(&inner), Arc::clone(&session));
+        assert!(state.runtime_frame(RuntimeFrame::Request {
+            session_id: "session-2".into(),
+            call_id: "call-busy".into(),
+            tool: McpToolName::SpawnReport,
+            arguments: serde_json::Map::new(),
+        }));
+        let value = decode_first_text_frame(&state);
+        assert_mcp_failure(
+            &value,
+            "session-2",
+            "call-busy",
+            "runtime worker queue busy",
+        );
     }
 }

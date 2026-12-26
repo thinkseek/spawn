@@ -1223,4 +1223,347 @@ mod tests {
             assert_eq!(response.status, status, "status {status} must pass through");
         }
     }
+
+    #[test]
+    fn runtime_refused_triple_bridges_as_403_envelope() {
+        // The runtime ledger SQL-failure arm returns the documented
+        // (403, "runtime_refused", ...) triple; `bridge_error_response` wraps
+        // it in the unsigned `{error, kind}` envelope.
+        let response = bridge_error_response(&bridge_error(
+            403,
+            "runtime_refused",
+            "invalid runtime operation or stale lease",
+        ));
+        assert_eq!(response.status, 403);
+        assert_eq!(
+            response.header_value("Content-Type"),
+            Some("application/json")
+        );
+        let Body::Bytes(bytes) = &response.body else {
+            panic!("bridge error response must be an in-memory body");
+        };
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            r#"{"error":"invalid runtime operation or stale lease","kind":"runtime_refused"}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "error": "invalid runtime operation or stale lease",
+                "kind": "runtime_refused",
+            })
+        );
+        assert!(
+            response
+                .header_value("X-Spawn-Unavailable-Reason")
+                .is_none()
+        );
+        assert_eq!(response.headers.len(), 1);
+    }
+
+    fn assert_unsigned_json_503(response: &Response, word: &str) {
+        assert_eq!(response.status, 503, "status for {word}");
+        assert_eq!(
+            response.header_value("Content-Type"),
+            Some("application/json"),
+            "content type for {word}"
+        );
+        let Body::Bytes(bytes) = &response.body else {
+            panic!("{word}: error response must be an in-memory body");
+        };
+        assert_eq!(
+            bytes,
+            format!(r#"{{"error":"{word}"}}"#).as_bytes(),
+            "exact compact body bytes for {word}"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(parsed, serde_json::json!({ "error": word }));
+
+        // The plain admin listener errors carry neither the diagnostic
+        // unavailable-reason header nor node signature headers.
+        assert!(
+            response
+                .header_value("X-Spawn-Unavailable-Reason")
+                .is_none(),
+            "{word} must not carry X-Spawn-Unavailable-Reason"
+        );
+        assert!(response.header_value("Spawn-Primary-Key").is_none());
+        assert!(response.header_value("Spawn-Primary-Sig").is_none());
+        assert!(
+            !response.headers.iter().any(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("spawn-") || lower.starts_with("x-spawn-")
+            }),
+            "{word} must not carry any Spawn-* header: {:?}",
+            response.headers
+        );
+        // `error()` -> `json()` attaches exactly the Content-Type header.
+        assert_eq!(
+            response.headers.len(),
+            1,
+            "{word} headers: {:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn plain_admin_503_error_bodies_are_unsigned_json() {
+        for word in ["terminal_busy", "terminal_bridge_unavailable", "io"] {
+            assert_unsigned_json_503(&error(503, word), word);
+        }
+    }
+
+    fn admin_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-node-gateway-admin-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_admin(tag: &str) -> (PathBuf, Admin) {
+        let dir = admin_test_dir(tag);
+        let token = AdminToken::new("test-admin-token-0123456789").unwrap();
+        let admin = Admin::new(
+            dir.clone(),
+            dir.join("results"),
+            token,
+            Arc::new(InFlight::default()),
+        );
+        (dir, admin)
+    }
+
+    #[test]
+    fn terminal_slot_exhaustion_emits_terminal_busy() {
+        // Drives the shared `terminal_slot()` call site used by snapshot,
+        // attach, and the first RPC acquisition.
+        let (dir, admin) = test_admin("slot-busy");
+        let mut held = Vec::new();
+        while let Some(permit) =
+            SlotPermit::try_acquire(&admin.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
+        {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), MAX_CONCURRENT_TERMINAL_CALLS);
+
+        let response = match admin.terminal_slot() {
+            Err(response) => response,
+            Ok(_permit) => panic!("exhausted terminal slots must refuse"),
+        };
+        assert_unsigned_json_503(&response, "terminal_busy");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_emits_io_503_without_diagnostic_headers() {
+        // Drives the real `Admin::fault` arm used by artifact/result fs faults.
+        let (dir, admin) = test_admin("fault-io");
+        let response = admin.fault("delete", &io::Error::other("simulated fs failure"));
+        assert_unsigned_json_503(&response, "io");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn admin_request(method: &str, target: &str, token: &str, body: Option<&[u8]>) -> Vec<u8> {
+        let mut request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+        );
+        if let Some(body) = body {
+            use std::fmt::Write as _;
+            write!(&mut request, "Content-Length: {}\r\n", body.len()).unwrap();
+        }
+        request.push_str("\r\n");
+        let mut bytes = request.into_bytes();
+        if let Some(body) = body {
+            bytes.extend_from_slice(body);
+        }
+        bytes
+    }
+
+    fn http_exchange(
+        addr: std::net::SocketAddr,
+        request: &[u8],
+    ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        use std::io::BufRead;
+        use std::net::TcpStream;
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request).unwrap();
+
+        let mut reader = std::io::BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status line")
+            .parse()
+            .unwrap();
+
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("header line");
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+
+        let length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).unwrap();
+        (status, headers, body)
+    }
+
+    fn wire_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn assert_no_spawn_wire_headers(headers: &[(String, String)]) {
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.starts_with("spawn-") || name.starts_with("x-spawn-")),
+            "admin 503 must not carry Spawn-* headers: {headers:?}"
+        );
+    }
+
+    fn spawn_test_admin(admin: &Arc<Admin>) -> (std::net::SocketAddr, http::Server) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = spawn(listener, admin).unwrap();
+        (addr, server)
+    }
+
+    #[test]
+    fn terminal_routes_return_the_unsigned_503_bodies_over_http() {
+        const TOKEN: &str = "test-admin-token-0123456789";
+
+        // Bridge not wired: the bridge-presence guard answers before slots.
+        {
+            let dir = admin_test_dir("http-no-bridge");
+            let admin = Arc::new(Admin::new(
+                dir.clone(),
+                dir.join("results"),
+                AdminToken::new(TOKEN).unwrap(),
+                Arc::new(InFlight::default()),
+            ));
+            let (addr, server) = spawn_test_admin(&admin);
+            let request = admin_request("GET", "/internal/v1/terminals?scope=all", TOKEN, None);
+            let (status, headers, body) = http_exchange(addr, &request);
+            assert_eq!(status, 503);
+            assert_eq!(body, br#"{"error":"terminal_bridge_unavailable"}"#);
+            assert_eq!(
+                wire_header(&headers, "content-type"),
+                Some("application/json")
+            );
+            assert!(wire_header(&headers, "x-spawn-unavailable-reason").is_none());
+            assert_no_spawn_wire_headers(&headers);
+            let _ = server.drain(Duration::from_secs(2));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Snapshot route with every terminal slot held: the shared
+        // `terminal_slot()` refusal at the snapshot call site.
+        {
+            let dir = admin_test_dir("http-snapshot-busy");
+            let bridge = Arc::new(TerminalBridge::new());
+            let admin = Arc::new(Admin::with_bridge(
+                dir.clone(),
+                dir.join("results"),
+                AdminToken::new(TOKEN).unwrap(),
+                Arc::new(InFlight::default()),
+                bridge,
+            ));
+            let mut held = Vec::new();
+            while let Some(permit) =
+                SlotPermit::try_acquire(&admin.terminal_inflight, MAX_CONCURRENT_TERMINAL_CALLS)
+            {
+                held.push(permit);
+            }
+            assert_eq!(held.len(), MAX_CONCURRENT_TERMINAL_CALLS);
+
+            let (addr, server) = spawn_test_admin(&admin);
+            let request = admin_request(
+                "GET",
+                "/internal/v1/terminals/node1/t1/snapshot",
+                TOKEN,
+                None,
+            );
+            let (status, headers, body) = http_exchange(addr, &request);
+            assert_eq!(status, 503);
+            assert_eq!(body, br#"{"error":"terminal_busy"}"#);
+            assert_eq!(
+                wire_header(&headers, "content-type"),
+                Some("application/json")
+            );
+            assert!(wire_header(&headers, "x-spawn-unavailable-reason").is_none());
+            assert_no_spawn_wire_headers(&headers);
+
+            drop(held);
+            let _ = server.drain(Duration::from_secs(2));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // RPC long-wait cap exhausted: the second `terminal_busy` call site
+        // in `handle_terminal_rpc`, reached only after a valid long-wait body.
+        {
+            let dir = admin_test_dir("http-rpc-long-wait-busy");
+            let bridge = Arc::new(TerminalBridge::new());
+            let admin = Arc::new(Admin::with_bridge(
+                dir.clone(),
+                dir.join("results"),
+                AdminToken::new(TOKEN).unwrap(),
+                Arc::new(InFlight::default()),
+                bridge,
+            ));
+            let mut held_long = Vec::new();
+            while let Some(permit) = SlotPermit::try_acquire(
+                &admin.terminal_long_waits,
+                MAX_CONCURRENT_LONG_TERMINAL_WAITS,
+            ) {
+                held_long.push(permit);
+            }
+            assert_eq!(held_long.len(), MAX_CONCURRENT_LONG_TERMINAL_WAITS);
+
+            let rpc_body = br#"{"scope":"all","command":{"method":"terminal.wait","after_turn":1,"timeout_ms":20000}}"#;
+            let (addr, server) = spawn_test_admin(&admin);
+            let request = admin_request(
+                "POST",
+                "/internal/v1/terminals/node1/t1/rpc",
+                TOKEN,
+                Some(rpc_body),
+            );
+            let (status, headers, body) = http_exchange(addr, &request);
+            assert_eq!(status, 503);
+            assert_eq!(body, br#"{"error":"terminal_busy"}"#);
+            assert_eq!(
+                wire_header(&headers, "content-type"),
+                Some("application/json")
+            );
+            assert!(wire_header(&headers, "x-spawn-unavailable-reason").is_none());
+            assert_no_spawn_wire_headers(&headers);
+
+            drop(held_long);
+            let _ = server.drain(Duration::from_secs(2));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
