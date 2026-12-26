@@ -1,0 +1,9 @@
+{
+  "schema": "spawn.holdout-baseline.v1",
+  "max_holdout_regression_bps": 0,
+  "splits": {
+    "train": {"passed": 9, "total": 9},
+    "val": {"passed": 9, "total": 9},
+    "holdout": {"passed": 9, "total": 9}
+  }
+}
