@@ -13,7 +13,8 @@ use spawn_core::feature_deps::is_test_only_path;
 use spawn_postgres::SourceMovedEdge;
 
 use crate::coord_cli::TaskChainVerifyError;
-use crate::serve::{lock, trimmed};
+use crate::serve::lock::lock;
+use crate::serve::trimmed;
 
 use super::model::Spec;
 pub(super) use super::runtime_obs::{

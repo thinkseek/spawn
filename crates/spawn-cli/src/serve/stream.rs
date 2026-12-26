@@ -13,9 +13,10 @@ use spawn_postgres::PostgresStore;
 use tiny_http::{Method, Request};
 
 use super::auth_token::{AuthPrincipal, Clocks, StreamDeadline, StreamWindow, stream_window};
+use super::lock::lock;
 use super::stall::RecentStall;
 use super::transport::TransportAbort;
-use super::{AccessDenied, BAD_REQUEST, lock, not_allowed, parameter, refuse, respond_error};
+use super::{AccessDenied, BAD_REQUEST, not_allowed, parameter, refuse, respond_error};
 
 pub(super) const SSE_SLOTS: usize = 64;
 pub(super) const REPLAY_MAX: usize = 500;

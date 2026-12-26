@@ -6,8 +6,9 @@ use spawn_core::id::{IdempotencyKey, SessionId, TerminalName, WorkspaceId};
 use spawn_core::port::TerminalHost;
 use tiny_http::Request;
 
+use super::lock::lock;
 use super::{
-    BAD_REQUEST, Shared, auth_token::AuthPrincipal, err, idempotency, lock, now_ms, respond_post,
+    BAD_REQUEST, Shared, auth_token::AuthPrincipal, err, idempotency, now_ms, respond_post,
     session_id, typed_text, write_body,
 };
 

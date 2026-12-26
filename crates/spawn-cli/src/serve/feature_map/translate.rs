@@ -20,8 +20,9 @@ use crate::config::{
     FeatureTranslateLlmConfig, FeatureTranslateProtocol, feature_translate_cache_path,
     feature_translate_llm_config,
 };
+use crate::serve::lock::lock;
 use crate::serve::small_model::{llm_text, post_via_curl, redact_credentials};
-use crate::serve::{lock, now_ms, trimmed};
+use crate::serve::{now_ms, trimmed};
 
 use super::answer::first_line;
 

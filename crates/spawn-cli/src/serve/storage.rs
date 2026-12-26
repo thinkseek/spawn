@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use super::{err, lock};
+use super::err;
+use super::lock::lock;
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;

@@ -18,8 +18,9 @@ use crate::nodes::rollout::{rollout_for, rollout_json};
 use super::answers;
 use super::host_pressure::{PressureEntry, PressureEpisodes, PressureReading};
 use super::ipc::RoleConnPool;
+use super::lock::lock;
 use super::{
-    BAD_REQUEST, lock, now_ms, open_optional_store, parameter, percent_decoded,
+    BAD_REQUEST, now_ms, open_optional_store, parameter, percent_decoded,
     run_with_reader_pool_status,
 };
 
