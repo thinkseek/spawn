@@ -122,6 +122,38 @@ Read once at startup; bad bounds/whitespace/booleans, mixed shard totals (`All` 
 | `SPAWN_PRESET_SOFT_CAP` | `3` | `spawn task assign` / `integrate` | Per-preset in-flight concurrency soft cap (`assigned`/`revise`/`delivered`) before automatic grading routing spills overflow tasks to the next-cheapest eligible preset of the same grade (`0` disables spreading) |
 | `SPAWN_POOL_MAX_CONCURRENCY` | `3` | `spawn integrate` | AIMD ceiling for one quota pool's automatic recovery dispatches (`1..=64`). A 429/quota cooldown halves the current admitted ceiling (floor `1`), admissions from the pool are spaced 10 s apart, and each successful result restores one slot until this cap; invalid or `0` values keep the default |
 
+### 远程任务故障恢复验证
+
+[故障脚本](../scripts/fault-e2e-test.py) 用真实签名的 `gate` 任务验证恢复。每例限时 90 秒，必须收到 ACK，且 PG 只有一条对应的 `remote_job.completed`，任务行、节点与网关的元数据和日志摘要一致。允许重新执行，唯一生效的范围是 Spawn 账本中的结果。脚本只执行确定性 shell，不启动模型。
+
+在非 root 的 Linux amd64 算力机运行。需要可嵌套的用户命名空间、`bwrap`、系统 Python 3.7+ 与 Git，PATH 中有 PG17、Go 1.26 和仓库 Rust 工具链。将干净的 `thinkseek/spawn-node` 检出放在下列目录，或用 `--node-src` 指定已有源码。
+
+```sh
+export CARGO_TARGET_DIR=/data01/r5-fault-target TMPDIR=/data01/tmp
+mkdir -p /data01/r5-fault "$TMPDIR"
+git -C /data01/t3-repos/spawn-node fetch origin main
+git -C /data01/t3-repos/spawn-node worktree add --detach /data01/r5-fault/spawn-node origin/main
+cargo build --locked --bin spawn --bin spawn-node-gateway
+python3 -I scripts/fault-e2e-test.py --fault stale --repeat 1
+python3 -I scripts/fault-e2e-test.py --repeat 30 --jobs 16 > /data01/r5-fault/matrix.json
+```
+
+| `--fault` | 注入与必须看到的证据 |
+| --- | --- |
+| `node` | 从节点磁盘确认脚本已运行，SIGKILL 节点后重启，新 epoch 完成 |
+| `pending` | 截住已落盘的首次 POST 后杀节点，新 boot 重传原字节 |
+| `ack` | 首次 POST 返回 200 后断开并暂阻心跳代确认，重传成功且 PG 行版本不变 |
+| `stale` | SIGSTOP 跨过 15 秒租约和 5 秒宽限期，SIGCONT 后在清扫前后各回放一次旧签名结果，均须 409 且无旧结果落盘到网关 |
+| `duplicate` | 重放已成功的签名 POST，仍返回 200，PG 行版本不变 |
+| `gateway` | SIGKILL 控制面的 `spawn-node-gateway`，确认上报断连，再启用原密钥恢复 |
+| `pg` | PG 停机期间上报收到 503，重启后确认结果，再以 immediate 停库检验 WAL 恢复 |
+| `partition` | 回环 TCP 代理阻断请求，首次上报失败后再隔离 2 秒，恢复后结果一致 |
+| `upgrade` | 本地发布不同构建标识的真实节点，在试用版首次心跳前连续杀进程三次。第 4 次启动恢复旧二进制，移走本机回滚标记再重启，PG 仍停发，另一台同平台节点也收不到该 seq |
+
+每例独占 `bwrap --unshare-all` 的网络、PID、挂载和 IPC 空间，仅挂入工具和新建的私有工作目录。PG 数据与专用 Unix socket 位于私有 `/dev/shm`，节点使用 `namespace` 执行器，Herdr 与 Keep 显式指向不存在的路径。宿主机的生产 socket、HOME 和 PG 配置不会传入。脚本直接调用 PG 入队和清扫函数，覆盖节点网关链路，未运行 Web、完整 Integrator 循环或付费引擎。
+
+`--fault` 可重复，省略时跑全部，默认每种 1 次，`--jobs` 默认 4。标准输出为单个 JSON，`passed` 按故障计数，`seconds` 为总墙钟时间，`runs` 记录每次耗时、epoch、节点上报次数、结果摘要或失败原因。任一用例失败退出码为 1。每次改动 Rust 或 SQL 后先重建两个控制面二进制。
+
 ### 7. Gemini CLI driver (issue #383)
 
 <a id="gemini-cli-driver-issue-383"></a>

@@ -8835,13 +8835,14 @@ begin
                    else '[]'::jsonb end;
     v_pending := case when jsonb_typeof(p_beat -> 'lease_results_pending') = 'array'
                       then p_beat -> 'lease_results_pending' else '[]'::jsonb end;
-    -- A finished job whose result waits here: no longer fenced by its lease.
+    -- A pending upload can extend live grace, never reopen it between sweeps.
     update spawn_remote_jobs j set state = 'result_pending', grace_until_ms = case
                when j.state = 'leased' then v_now + v_grace_ms
                else greatest(coalesce(j.grace_until_ms, v_now + v_grace_ms), least(v_now + v_grace_ms,
                        coalesce(j.lease_expires_ms, v_now) + greatest(v_grace_ms, 180000)))
            end
      where j.node_id = p_node_id and j.state in ('leased', 'result_pending')
+       and (j.grace_until_ms is null or j.grace_until_ms >= v_now)
        and exists (select 1 from jsonb_array_elements(v_pending) r
                     where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text);
     -- Gateway-restart reconciliation (Stream A4 Scenario 6): never resurrect a lease whose grace already expired.
@@ -8894,7 +8895,7 @@ begin
       into v_renewed from renewed;
     -- What the node holds and the ledger does not: it must stop and drop it.
     -- Held leases must still be 'leased' (so completed or past-grace leases are fenced immediately);
-    -- pending results stay unfenced while 'leased', 'result_pending', or 'completed' (answered via v_acked).
+    -- Pending results have the same deadline. Already committed results are answered via v_acked.
     select coalesce(jsonb_agg(jsonb_build_object('job_id', u.r ->> 'job_id', 'lease_epoch', u.r -> 'lease_epoch',
                                                  'reason', 'not_held')), '[]'::jsonb) into v_fenced
       from (
@@ -8907,7 +8908,8 @@ begin
            where not exists (select 1 from spawn_remote_jobs j
                               where j.job_id = r ->> 'job_id' and j.node_id = p_node_id
                                 and j.lease_epoch::text = r ->> 'lease_epoch'
-                                and j.state in ('leased', 'result_pending', 'completed'))
+                                and j.state in ('leased', 'result_pending', 'completed')
+                                and (j.grace_until_ms is null or j.grace_until_ms >= v_now))
       ) u;
     select coalesce(jsonb_agg(jsonb_build_object('job_id', r ->> 'job_id', 'lease_epoch', r -> 'lease_epoch')), '[]'::jsonb)
       into v_acked
@@ -9343,6 +9345,8 @@ begin
            runtime_phase = case when runtime_phase is not null then 'done' else null end,
            lease_expires_ms = null, grace_until_ms = null
      where job_id = p_job_id and lease_epoch = p_lease_epoch and state in ('leased', 'result_pending') and node_id = p_node_id
+       -- The upload may outlast grace even after a successful preflight.
+       and (grace_until_ms is null or grace_until_ms >= spawn_now_ms())
        -- Active leases require the current boot incarnation.
        and (state <> 'leased' or boot_id = v_boot) and (not (p_result ? 'boot_id') or p_result ->> 'boot_id' = v_boot
             or (state = 'result_pending' and p_result ->> 'boot_id' = boot_id))
@@ -9376,7 +9380,8 @@ create or replace function spawn_node_gw_result_preflight(
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id and j.lease_epoch = p_lease_epoch and j.node_id = p_node_id
                              and (j.state <> 'leased' or j.boot_id = (select n.boot_id from spawn_node_state n
-                                                   where n.node_id = p_node_id)) and j.state in ('leased', 'result_pending'))
+                                                   where n.node_id = p_node_id)) and j.state in ('leased', 'result_pending')
+                             and (j.grace_until_ms is null or j.grace_until_ms >= spawn_now_ms()))
                then 'accept'
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id and coalesce(j.result ->> 'lease_epoch', j.lease_epoch::text)
@@ -9530,6 +9535,7 @@ begin
     v_n := v_auth.out_node; v_pub := v_auth.out_pub;
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
     if not found or v_j.node_id is distinct from p_node_id or v_j.boot_id is distinct from p_boot_id
+       or v_j.grace_until_ms < spawn_now_ms()
        or v_j.lease_epoch is distinct from p_lease_epoch or v_j.state not in ('leased', 'result_pending') then
         return spawn_node_gw_err('lease_fenced', v_now, v_pub);
     end if;
@@ -9659,6 +9665,7 @@ begin
     end if;
     select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
     if not found or v_j.node_id is distinct from p_node_id or v_j.boot_id is distinct from p_boot_id
+       or v_j.grace_until_ms < spawn_now_ms()
        or v_j.lease_epoch is distinct from p_lease_epoch or v_j.state not in ('leased', 'result_pending') then
         return spawn_node_gw_err('lease_fenced', v_now, v_pub);
     end if;

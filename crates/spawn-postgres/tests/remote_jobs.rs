@@ -193,12 +193,7 @@ fn gw_result(store: &PostgresStore, node: &str, job: &str, epoch: i64, body: &Va
 }
 
 fn complete(store: &PostgresStore, node: &str, job_id: &str, epoch: i64) {
-    assert!(
-        store
-            .node_gw_result(node, job_id, epoch, &result(6, 'd'), |_| true)
-            .unwrap()
-            .answer
-    );
+    assert!(gw_result(store, node, job_id, epoch, &result(6, 'd')));
 }
 
 fn assert_state(store: &PostgresStore, job_id: &str, want: RemoteJobState) {
@@ -716,7 +711,7 @@ fn sweep_cancels_invalid_work_once_and_preserves_the_admission_window() {
     assert_state(&store, "gate-shadow-001", RemoteJobState::Queued);
 }
 
-fn assert_stale_remote_fencing(store: &PostgresStore, node: &str, job_id: &str) {
+fn assert_fenced_result(store: &PostgresStore, node: &str, job_id: &str) {
     assert_eq!(
         store
             .node_gw_result_preflight(node, job_id, 1, &"d".repeat(64))
@@ -724,6 +719,10 @@ fn assert_stale_remote_fencing(store: &PostgresStore, node: &str, job_id: &str) 
         ResultPreflight::Fenced
     );
     assert!(!gw_result(store, node, job_id, 1, &result(0, 'd')));
+}
+
+fn assert_stale_remote_fencing(store: &PostgresStore, node: &str, job_id: &str) {
+    assert_fenced_result(store, node, job_id);
     let mut stale_boot_res = result(0, 'd');
     stale_boot_res["boot_id"] = json!(boot(1));
     assert!(!gw_result(store, node, job_id, 3, &stale_boot_res));
@@ -1792,12 +1791,20 @@ fn beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_
         json!([{"job_id": "job-dead", "lease_epoch": 1, "reason": "not_held"}])
     );
     complete(&store, &node, "job-live", 1);
+    // Before the next sweep, a pending beat must not reopen the expired upload window.
+    let late = send(6, &[], &[("job-dead".into(), 1)]);
+    assert_eq!(late["fenced"], rec["fenced"]);
+    assert_fenced_result(&store, &node, "job-dead");
+    let cas = store
+        .node_gw_cas_auth(&node, &b1, "job-dead", 1, true, |_| true)
+        .unwrap();
+    assert_eq!(cas.answer["error"], "lease_fenced");
     client.execute("update spawn_remote_jobs set state='cancelled', node_id=null, boot_id=null where job_id='job-dead'", &[]).unwrap();
 
     // 3. Unconfirmed grant omitted -> `grant_lost` (refunded); confirmed lease dropped -> `lease_dropped`.
     store.remote_job_enqueue(&gate_job("job-drop")).unwrap();
-    assert_eq!(idle_grants(&store, &node, 6), [("job-drop".into(), 1)]);
-    assert!(grants(&send(7, &[], &[])).is_empty());
+    assert_eq!(idle_grants(&store, &node, 7), [("job-drop".into(), 1)]);
+    assert!(grants(&send(8, &[], &[])).is_empty());
     let fetch = |c: &mut Client| -> (String, i32, i32, String) {
         let r = c
             .query_one(
@@ -1816,12 +1823,12 @@ fn beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_
         fetch(&mut client),
         ("queued".into(), 0, 1, "grant_lost".into())
     );
-    let g_conf = idle_grants(&store, &node, 8);
+    let g_conf = idle_grants(&store, &node, 9);
     assert_eq!(
-        send(9, &g_conf, &[])["renewed"],
+        send(10, &g_conf, &[])["renewed"],
         json!([{"job_id": "job-drop", "lease_epoch": 3}])
     );
-    assert!(grants(&send(10, &[], &[])).is_empty());
+    assert!(grants(&send(11, &[], &[])).is_empty());
     assert_eq!(
         fetch(&mut client),
         ("queued".into(), 1, 0, "lease_dropped".into())
