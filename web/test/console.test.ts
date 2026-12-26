@@ -1284,3 +1284,32 @@ test("parseT3Projection V2/V1 compat, T3TimelineView rich SSR, and localized T3P
   const enReq = renderToStaticMarkup(createElement(T3PendingRequestsBar, { requests: [v2.pending_requests[0]], locale: "en", onRespond: async () => null }));
   assert.ok(enReq.includes("Allow once") && enReq.includes("Decline"));
 });
+
+test("sanitizeAgentsListForCache preserves only T3 carrier/source labels and isT3CodeTerminal detects them", async () => {
+  const { isT3CodeTerminal } = await import("../src/components/agents/agentConsoleHelpers.ts");
+  const { sanitizeAgentsListForCache } = await import("../src/globalAgents.ts");
+  const cached = sanitizeAgentsListForCache({
+    count: 2,
+    agents: [
+      {
+        address: "n252/t3-1", machine: "n252", name: "t3-1", origin: { kind: "external" },
+        state: { state: "live", pid: 1 }, cwd: "/secret", title: "Secret", argv: ["t3"],
+        labels: { "spawn.carrier": "t3_code", "spawn.source": "t3_code", secret_key: "drop" },
+        cols: 120, rows: 40, agent: "codex", agent_status: "idle", turn: 1, keep: false,
+      },
+      {
+        address: "n252/pty-1", machine: "n252", name: "pty-1", origin: { kind: "external" },
+        state: { state: "live", pid: 2 }, cwd: "/w", title: "Shell", argv: ["bash"],
+        labels: { "spawn.carrier": "pty", secret_key: "drop" },
+        cols: 120, rows: 40, agent: "claude", agent_status: "idle", turn: 1, keep: false,
+      },
+    ],
+  });
+  assert.equal(isT3CodeTerminal(cached.agents[0]), true);
+  assert.deepEqual(cached.agents[0].labels, { "spawn.carrier": "t3_code", "spawn.source": "t3_code" });
+  assert.equal(cached.agents[0].title, "");
+  assert.equal(cached.agents[0].cwd, "");
+  assert.equal(isT3CodeTerminal(cached.agents[1]), false);
+  assert.equal(isT3CodeTerminal({ labels: { "spawn.source": "t3_code" } }), true);
+  assert.equal(isT3CodeTerminal(null), false);
+});
