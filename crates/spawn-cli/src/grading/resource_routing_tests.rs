@@ -188,3 +188,47 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
     assert_eq!(matrix.len(), 6);
     assert_eq!(report["system_score"]["pool_readiness_score"], 100);
 }
+
+#[test]
+fn calibrate_preset_demotes_on_timeouts_and_p80_tail_breach() {
+    use spawn_core::grading::{
+        AgentTaskVerdict, CalibrationDecision, TaskOutcomeSample, calibrate_preset,
+    };
+
+    let mut p = test_preset("slow-l2", "claude", "slow-model", SkillGrade::L2);
+    p.locked_grade = None;
+    let timeout_samples: Vec<TaskOutcomeSample> = (1..=5)
+        .map(|id| TaskOutcomeSample {
+            task_id: id,
+            verdict: AgentTaskVerdict::FirstPass {},
+            timed_out: id <= 3,
+            exec_secs: Some(300),
+        })
+        .collect();
+    assert!(matches!(
+        calibrate_preset(&p, &timeout_samples),
+        CalibrationDecision::Demote {
+            from_grade: SkillGrade::L2,
+            to_grade: SkillGrade::L1,
+            first_pass: 2,
+            total: 5,
+        }
+    ));
+
+    let slow_tail: Vec<TaskOutcomeSample> = (1..=5)
+        .map(|id| TaskOutcomeSample {
+            task_id: id,
+            verdict: AgentTaskVerdict::FirstPass {},
+            timed_out: false,
+            exec_secs: Some(600),
+        })
+        .collect();
+    assert!(matches!(
+        calibrate_preset(&p, &slow_tail),
+        CalibrationDecision::Demote {
+            from_grade: SkillGrade::L2,
+            to_grade: SkillGrade::L1,
+            ..
+        }
+    ));
+}

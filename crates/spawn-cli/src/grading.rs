@@ -563,9 +563,24 @@ fn state_change(preset: &GradedPreset, enable: bool) -> Result<Value, String> {
 
 fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
     let catalog = store.grading_catalog().map_err(err_str)?;
+    let ep_meta: std::collections::BTreeMap<i64, (bool, Option<u64>)> = store
+        .replay_episodes_in_memory(None, false, &GRADING_REPLAY_CACHE)
+        .map(|(eps, _)| {
+            eps.into_iter()
+                .map(|e| {
+                    let timed_out = e.outcome == spawn_core::control::EpisodeOutcome::OverBudget;
+                    let start = e.delivered_at_ms.unwrap_or(e.assigned_at_ms);
+                    let secs = e
+                        .closed_at_ms
+                        .map(|c| u64::try_from(c.saturating_sub(start).max(0)).unwrap_or(0) / 1000);
+                    (e.task_id, (timed_out, secs))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let (mut decided, mut recorded) = (Vec::new(), Vec::new());
     for preset in &catalog {
-        let outcomes = match preset.calibrated_grade {
+        let mut outcomes = match preset.calibrated_grade {
             Some(grade) if preset.locked_grade.is_none() && preset.state.is_routable() => store
                 .grading_outcomes(
                     &preset.preset_id,
@@ -575,6 +590,12 @@ fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
                 .map_err(err_str)?,
             _ => Vec::new(),
         };
+        for sample in &mut outcomes {
+            if let Some(&(timed_out, exec_secs)) = ep_meta.get(&sample.task_id) {
+                sample.timed_out = timed_out;
+                sample.exec_secs = exec_secs;
+            }
+        }
         let decision = calibrate_preset(preset, &outcomes);
         let event =
             match (&decision, apply) {

@@ -1028,6 +1028,12 @@ pub struct TaskOutcomeSample {
     pub task_id: i64,
     /// The task's verdict on its work: a system friction it met on the way
     pub verdict: AgentTaskVerdict,
+    /// Whether the task timed out / hit budget before clean exit.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Observed execution duration in seconds, if closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_secs: Option<u64>,
 }
 
 /// What calibration decides for one preset ([`calibrate_preset`]).
@@ -1114,24 +1120,36 @@ pub fn calibrate_preset(
         .take(CALIBRATION_WINDOW)
         .collect();
     let total = u32::try_from(window.len()).unwrap_or(u32::MAX);
-    let first_pass = u32::try_from(
+    let clean_pass = u32::try_from(
         window
             .iter()
-            .filter(|sample| sample.verdict.first_pass())
+            .filter(|sample| sample.verdict.first_pass() && !sample.timed_out)
             .count(),
     )
     .unwrap_or(u32::MAX);
-    if total >= DEMOTE_MIN_TOTAL && first_pass * 100 < total * DEMOTE_BELOW_PERCENT {
+    let timeout_count = window.iter().filter(|sample| sample.timed_out).count();
+    let mut execs: Vec<u64> = window.iter().filter_map(|s| s.exec_secs).collect();
+    execs.sort_unstable();
+    let p80_exec = (!execs.is_empty()).then(|| execs[(execs.len() * 4) / 5]);
+    let tier_sla = match calibrated {
+        SkillGrade::L1 => 360,
+        SkillGrade::L2 => 540,
+        SkillGrade::L3 => 780,
+    };
+    let tail_breach = execs.len() >= usize::try_from(DEMOTE_MIN_TOTAL).unwrap_or(usize::MAX)
+        && p80_exec.is_some_and(|s| s > tier_sla);
+    if total >= DEMOTE_MIN_TOTAL && (clean_pass * 100 < total * DEMOTE_BELOW_PERCENT || tail_breach)
+    {
         return match calibrated.demote() {
             Some(to_grade) => CalibrationDecision::Demote {
                 from_grade: calibrated,
                 to_grade,
-                first_pass,
+                first_pass: clean_pass,
                 total,
             },
             None => CalibrationDecision::Disable {
                 from_grade: calibrated,
-                first_pass,
+                first_pass: clean_pass,
                 total,
             },
         };
@@ -1139,13 +1157,14 @@ pub fn calibrate_preset(
     if let Some(onboarded) = preset.onboarded_grade
         && calibrated < onboarded
         && total >= RESTORE_MIN_TOTAL
-        && first_pass * 100 >= total * RESTORE_AT_PERCENT
+        && timeout_count == 0
+        && clean_pass * 100 >= total * RESTORE_AT_PERCENT
         && let Some(to_grade) = calibrated.promote()
     {
         return CalibrationDecision::Restore {
             from_grade: calibrated,
             to_grade,
-            first_pass,
+            first_pass: clean_pass,
             total,
         };
     }
