@@ -297,7 +297,16 @@ function normalizeEvaluation(value: unknown) {
     evidence_coverage_score: readNum(sc.evidence_coverage_score),
     pool_readiness_score: readNum(sc.pool_readiness_score),
   };
-  const model_harness_leaderboard = readMapped(value.model_harness_leaderboard, (r) => {
+  const loss_attribution = isObject(value.loss_attribution)
+    ? {
+        router_misclassification: readNum(value.loss_attribution.router_misclassification),
+        model_capability_or_speed: readNum(value.loss_attribution.model_capability_or_speed),
+        harness_compat: readNum(value.loss_attribution.harness_compat),
+        system_friction: readNum(value.loss_attribution.system_friction),
+        primary_bottleneck: optionalText(value.loss_attribution.primary_bottleneck) ?? "none",
+      }
+    : null;
+  const parseBoardRow = (r: unknown) => {
     if (!isObject(r)) return null;
     const preset_id = optionalText(r.preset_id);
     if (!preset_id) return null;
@@ -315,6 +324,46 @@ function normalizeEvaluation(value: unknown) {
       p80_exec_secs: optNum(r.p80_exec_secs),
       evidence_sufficient: r.evidence_sufficient === true,
       recommended_fit: (VALID_FITS.includes(fit as RecommendedFit) ? fit : "needs_evidence") as RecommendedFit,
+    };
+  };
+  const model_harness_leaderboard = readMapped(value.model_harness_leaderboard, parseBoardRow);
+  const model_harness_matrix = readMapped(value.model_harness_matrix, (m) => {
+    if (!isObject(m)) return null;
+    const model = optionalText(m.model);
+    if (!model) return null;
+    const harnesses = readMapped(m.harnesses, parseBoardRow);
+    return {
+      model,
+      best_harness: optionalText(m.best_harness) ?? "",
+      best_preset_id: optionalText(m.best_preset_id) ?? "",
+      harness_count: readNum(m.harness_count, harnesses.length),
+      clean_pass_gap_bps: optNum(m.clean_pass_gap_bps),
+      p80_gap_secs: optNum(m.p80_gap_secs),
+      comparison_note: optionalText(m.comparison_note) ?? "",
+      harnesses,
+    };
+  });
+  const drift_alerts = readMapped(value.drift_alerts, (d) => {
+    if (!isObject(d)) return null;
+    const preset_id = optionalText(d.preset_id);
+    if (!preset_id) return null;
+    const ds = optionalText(d.drift_status);
+    return {
+      preset_id,
+      harness: optionalText(d.harness) ?? "",
+      model: optionalText(d.model) ?? "",
+      drift_status: (ds === "degraded" || ds === "stable" ? ds : "insufficient_data") as "degraded" | "stable" | "insufficient_data",
+      recent_samples: readNum(d.recent_samples),
+      baseline_samples: readNum(d.baseline_samples),
+      recent_clean_pass_bps: readNum(d.recent_clean_pass_bps),
+      baseline_clean_pass_bps: readNum(d.baseline_clean_pass_bps),
+      clean_pass_drop_bps: readNum(d.clean_pass_drop_bps),
+      recent_p80_secs: readNum(d.recent_p80_secs),
+      baseline_p80_secs: readNum(d.baseline_p80_secs),
+      p80_ratio_bps: readNum(d.p80_ratio_bps, 10_000),
+      mix_shifted: d.mix_shifted === true,
+      quality_drift: d.quality_drift === true,
+      latency_drift: d.latency_drift === true,
     };
   });
   const scenario_matrix = readMapped(value.scenario_matrix, (c) => {
@@ -346,7 +395,9 @@ function normalizeEvaluation(value: unknown) {
       id,
       severity: (sev === "high" || sev === "medium" ? sev : "info") as "high" | "medium" | "info",
       category: optionalText(d.category) ?? "general",
+      blame_bucket: optionalText(d.blame_bucket),
       target: optionalText(d.target) ?? "",
+      expected_score_gain: optNum(d.expected_score_gain),
       finding: optionalText(d.finding) ?? "",
       recommended_action: optionalText(d.recommended_action) ?? "",
       rsi_command: optionalText(d.rsi_command) ?? "",
@@ -355,7 +406,10 @@ function normalizeEvaluation(value: unknown) {
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,
+    loss_attribution,
     model_harness_leaderboard,
+    model_harness_matrix,
+    drift_alerts,
     scenario_matrix,
     rsi_diagnostics,
   };

@@ -116,6 +116,40 @@ test("grading vocab/normalizers/money/tier grouping", () => {
   assert.equal(evCat.evaluation?.system_score.overall_score, 88);
   assert.equal(evCat.evaluation?.model_harness_leaderboard[0]?.recommended_fit, "interactive_fast");
   assert.equal(evCat.evaluation?.scenario_matrix[0]?.urgency, "interactive");
+  assert.equal(evCat.evaluation?.loss_attribution, null);
+  assert.equal(evCat.evaluation?.model_harness_matrix.length, 0);
+  assert.equal(evCat.evaluation?.drift_alerts.length, 0);
+
+  const richEv = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: { overall_score: 72, grade: "degraded", clean_pass_score: 78, interactive_sla_score: 67, evidence_coverage_score: 60, pool_readiness_score: 100 },
+      loss_attribution: { router_misclassification: 3, model_capability_or_speed: 1, harness_compat: 0, system_friction: 2, primary_bottleneck: "router_misclassification" },
+      model_harness_leaderboard: [],
+      model_harness_matrix: [{
+        model: "ds-shared", best_harness: "claude", best_preset_id: "fast-cc", harness_count: 2,
+        clean_pass_gap_bps: 3000, p80_gap_secs: 140, comparison_note: "claude +30.0pp CleanPass, -140s p80 vs pi",
+        harnesses: [{ preset_id: "fast-cc", harness: "claude", state: "active", routing_grade: "l2", judged_samples: 8, clean_pass_bps: 9500, timeout_samples: 0, rework_samples: 0, p80_exec_secs: 60, evidence_sufficient: true, recommended_fit: "interactive_fast" }],
+      }],
+      drift_alerts: [{
+        preset_id: "drifted-cc", harness: "claude", model: "m-x", drift_status: "degraded",
+        recent_samples: 5, baseline_samples: 6, recent_clean_pass_bps: 4000, baseline_clean_pass_bps: 10000,
+        clean_pass_drop_bps: 6000, recent_p80_secs: 400, baseline_p80_secs: 60, p80_ratio_bps: 66666,
+        mix_shifted: false, quality_drift: true, latency_drift: true,
+      }],
+      scenario_matrix: [],
+      rsi_diagnostics: [{
+        id: "router:misclassification", severity: "high", category: "router_misclassification",
+        blame_bucket: "router_misclassification", target: "SemanticAxisClassifier", expected_score_gain: 10,
+        finding: "3 step-up reworks", recommended_action: "Enable llm-two-axis", rsi_command: "spawn grade route --llm-classify",
+      }],
+    },
+  });
+  assert.equal(richEv.evaluation?.loss_attribution?.primary_bottleneck, "router_misclassification");
+  assert.equal(richEv.evaluation?.model_harness_matrix[0]?.best_harness, "claude");
+  assert.equal(richEv.evaluation?.drift_alerts[0]?.drift_status, "degraded");
+  assert.equal(richEv.evaluation?.rsi_diagnostics[0]?.blame_bucket, "router_misclassification");
+  assert.equal(richEv.evaluation?.rsi_diagnostics[0]?.expected_score_gain, 10);
   assert.equal(SC.DIMENSION_INFO.autonomy.label.zh, "人工介入率");
 });
 
