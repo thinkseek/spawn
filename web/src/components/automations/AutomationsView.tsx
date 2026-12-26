@@ -116,6 +116,19 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
 
   const data = board.data;
   const hasSchedules = Boolean(data && (data.automations.length > 0 || data.timeline.length > 0 || data.summary.decisions_needed.length > 0));
+  if (!data && !board.error && !actError) {
+    return (
+      <section aria-label={t("自动化与定时运行", "Automations & Schedules")}>
+        <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-caption text-muted-foreground">
+          <span className="flex items-center gap-2">
+            <CalendarClock size={14} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+            {t("计划、事件与长期任务：正在同步触发器状态…", "Schedules & event triggers: syncing…")}
+          </span>
+          <span className="tnum text-micro text-faint-foreground">—</span>
+        </Card>
+      </section>
+    );
+  }
   if (data && !hasSchedules && !actError && !board.error) {
     return (
       <section aria-label={t("自动化与定时运行", "Automations & Schedules")}>

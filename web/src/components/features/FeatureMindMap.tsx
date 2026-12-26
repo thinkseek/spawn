@@ -1526,8 +1526,9 @@ function MindMapNodeCard({
       onMouseEnter={() => onHoverChange(true)}
       onMouseLeave={() => onHoverChange(false)}
       style={{
-        left: positioned.x,
-        top: positioned.y,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${positioned.x}px, ${positioned.y}px, 0)`,
         width: positioned.width,
         height: positioned.height,
       }}
