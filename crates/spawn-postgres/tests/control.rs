@@ -433,8 +433,15 @@ fn landing_late_gated_without_l1_cannot_escape_or_enable_cancel() {
         json!({"type": "task.gated", "id": t, "revision": 99, "verdict": "rejected", "base": "b1", "reason": "wrong rev"}),
     ] {
         let returned = store.integrator_record(&late).unwrap();
-        assert_eq!(returned, acc_ev, "late gated without L1 must idempotently return accepted event: {late}");
-        assert_eq!(task_state(&mut client, t), "landing", "task must stay landing after {late}");
+        assert_eq!(
+            returned, acc_ev,
+            "late gated without L1 must idempotently return accepted event: {late}"
+        );
+        assert_eq!(
+            task_state(&mut client, t),
+            "landing",
+            "task must stay landing after {late}"
+        );
     }
     // Even with L1, a stale-revision verdict on a landing task is idempotently ignored.
     let wrong_rev = lander
@@ -444,10 +451,19 @@ fn landing_late_gated_without_l1_cannot_escape_or_enable_cancel() {
         }))
         .unwrap();
     assert_eq!(wrong_rev, acc_ev);
-    assert_eq!((task_state(&mut client, t).as_str(), gated_count(&mut client)), ("landing", 1));
+    assert_eq!(
+        (
+            task_state(&mut client, t).as_str(),
+            gated_count(&mut client)
+        ),
+        ("landing", 1)
+    );
 
     // Step 5: normal cancel and L1-blocked abort-landing both fail while lander holds L1.
-    assert!(store.task_cancel(t).is_err(), "normal cancel must not cancel a landing task");
+    assert!(
+        store.task_cancel(t).is_err(),
+        "normal cancel must not cancel a landing task"
+    );
     assert!(
         store.task_abort_landing(t, Some("op")).is_err(),
         "abort-landing must fail with 55P03 while lander holds L1"
