@@ -79,12 +79,17 @@ pub(crate) fn api_evaluation(
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
     let attribution = build_loss_attribution(episodes, friction);
-    let diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction);
+    let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
+    let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
+    let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction);
+    super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
     json!({
         "router_name": "EffectFirstRouter",
         "system_score": score,
         "loss_attribution": attribution,
         "model_harness_leaderboard": board,
+        "model_harness_matrix": mh_matrix,
+        "drift_alerts": drift,
         "scenario_matrix": matrix,
         "rsi_diagnostics": diags,
     })
@@ -126,7 +131,7 @@ fn build_leaderboard(
             };
             let row = json!({
                 "preset_id": p.preset_id,
-                "harness": p.driver_id().driver,
+                "harness": if p.engine_label.is_empty() { p.driver_id().driver } else { p.engine_label.as_str() },
                 "model": p.model_label,
                 "state": p.state,
                 "routing_grade": p.routing_grade(),
@@ -255,7 +260,7 @@ fn build_loss_attribution(episodes: &[TaskEpisode], friction: &FrictionSummary) 
     json!({"router_misclassification": rm, "model_capability_or_speed": mc, "harness_compat": hc, "system_friction": friction.incidents, "primary_bottleneck": primary})
 }
 
-fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, c: &str) {
+pub(super) fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, c: &str) {
     let act = match m[2] {
         "router_misclassification" => "Enable llm-two-axis or refresh active pool evidence",
         "system_friction" => "Repair top system friction bucket in next RSI cycle",

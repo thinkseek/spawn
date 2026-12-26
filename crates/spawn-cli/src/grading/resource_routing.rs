@@ -264,8 +264,17 @@ pub(crate) fn build_live_candidates(
     difficulty: TaskDifficulty,
     now_ms: i64,
 ) -> (Vec<ResourceCandidate>, Vec<SharedQuotaPool>) {
+    let (_, drifted) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
+    let recent_floor =
+        now_ms.saturating_sub(super::drift_matrix::RECENT_DAYS * super::drift_matrix::DAY_MS);
     let observations: Vec<_> = episodes
         .iter()
+        .filter(|ep| {
+            ep.first_preset_id
+                .as_deref()
+                .is_none_or(|id| !drifted.contains(id))
+                || ep.closed_at_ms.unwrap_or(ep.updated_at_ms) >= recent_floor
+        })
         .filter_map(observation_from_episode)
         .collect();
     let peer_map = aggregate_peer_evidence(&observations);

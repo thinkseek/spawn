@@ -216,6 +216,122 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
     assert_eq!(report["system_score"]["pool_readiness_score"], 100);
 }
 
+fn timed_episode(
+    id: i64,
+    p: &str,
+    diff: &str,
+    outcome: &str,
+    secs: i64,
+    closed: i64,
+) -> spawn_core::control::TaskEpisode {
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": diff, "preset_id": p, "first_preset_id": p,
+        "pinned": false, "state": "landed", "outcome": outcome,
+        "rework": 0, "quality_rejections": 0, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": closed - secs * 1_000,
+        "delivered_at_ms": closed - secs * 1_000,
+        "closed_at_ms": closed, "updated_at_ms": closed, "stages": []
+    }))
+    .expect("valid test episode")
+}
+
+#[test]
+fn drift_guard_disjoint_windows_mix_shift_live_downweight_and_harness_matrix() {
+    use super::super::drift_matrix::{
+        DAY_MS, append_drift_and_harness_diagnostics, build_model_harness_matrix,
+        detect_preset_drift,
+    };
+    use super::super::evaluator_report::api_evaluation;
+    use spawn_core::grading::FrictionSummary;
+
+    let now = 40 * DAY_MS;
+    let catalog = vec![
+        test_preset("drifted-cc", "claude", "model-x", SkillGrade::L2),
+        test_preset("steady-cc", "claude", "model-shared", SkillGrade::L2),
+        test_preset("slow-pi", "pi", "model-shared", SkillGrade::L2),
+        test_preset("tiny-cc", "claude", "model-tiny", SkillGrade::L2),
+        test_preset("mix-cc", "claude", "model-mix", SkillGrade::L2),
+    ];
+    let mut eps = Vec::new();
+    let mut id = 1;
+    let mut add = |p: &str, diff: &str, out: &str, secs: i64, days: std::ops::Range<i64>| {
+        for d in days {
+            eps.push(timed_episode(id, p, diff, out, secs, now - d * DAY_MS));
+            id += 1;
+        }
+    };
+    add("drifted-cc", "l2", "landed", 60, 10..15);
+    add("drifted-cc", "l2", "over_budget", 400, 1..4);
+    add("drifted-cc", "l2", "landed", 90, 4..6);
+    add("steady-cc", "l2", "landed", 60, 10..15);
+    add("steady-cc", "l2", "landed", 65, 1..6);
+    add("slow-pi", "l2", "landed", 200, 1..6);
+    add("tiny-cc", "l2", "landed", 60, 10..15);
+    add("tiny-cc", "l2", "over_budget", 500, 1..3);
+    add("mix-cc", "l1", "landed", 100, 10..15);
+    add("mix-cc", "l3", "landed", 150, 1..6);
+
+    let (drift, drifted_ids) = detect_preset_drift(&catalog, &eps, now);
+    assert!(drifted_ids.contains("drifted-cc"));
+    assert!(!drifted_ids.contains("steady-cc"));
+    assert!(!drifted_ids.contains("tiny-cc"));
+    assert!(!drifted_ids.contains("mix-cc"));
+    let find = |pid: &str| drift.iter().find(|r| r["preset_id"] == pid).unwrap();
+    assert_eq!(find("drifted-cc")["drift_status"], "degraded");
+    assert_eq!(find("tiny-cc")["drift_status"], "insufficient_data");
+    assert_eq!(find("mix-cc")["drift_status"], "stable");
+    assert_eq!(find("mix-cc")["mix_shifted"], true);
+
+    // Live routing sheds drifted-cc's stale pre-drift baseline so its CleanPass drops to 40%.
+    let (cands, _) = build_live_candidates(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        TaskDifficulty::L2,
+        now,
+    );
+    let drifted_cand = cands
+        .iter()
+        .find(|c| c.preset.preset_id == "drifted-cc")
+        .unwrap();
+    assert_eq!(drifted_cand.peer_evidence.judged_samples, 5);
+    assert_eq!(drifted_cand.peer_evidence.clean_pass_bps(), Some(4_000));
+
+    // Model x Harness 2D matrix groups model-shared across claude vs pi and emits harness-gap.
+    let report = api_evaluation(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &FrictionSummary::default(),
+        now,
+    );
+    let mh = build_model_harness_matrix(report["model_harness_leaderboard"].as_array().unwrap());
+    let shared = mh.iter().find(|m| m["model"] == "model-shared").unwrap();
+    assert_eq!(shared["best_harness"], "claude");
+    assert_eq!(shared["harness_count"], 2);
+    assert!(
+        shared["comparison_note"]
+            .as_str()
+            .unwrap()
+            .contains("vs pi")
+    );
+
+    let mut diags = Vec::new();
+    append_drift_and_harness_diagnostics(&mut diags, &drift, &mh);
+    assert!(diags.iter().any(|d| d["id"] == "model-drift:drifted-cc"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["id"] == "harness-gap:model-shared" && d["target"] == "slow-pi")
+    );
+}
+
 #[test]
 fn calibrate_preset_demotes_on_timeouts_and_p80_tail_breach() {
     use spawn_core::grading::{
