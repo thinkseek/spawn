@@ -9127,7 +9127,8 @@ begin
                             if v_now - v_tc_syncing_since < c_tc_sync_ttl_ms then
                                 v_tc_skip_offer := true;
                             end if;
-                        elsif v_tc_beat is not null and (v_tc_beat ->> 'state') = 'failed' then
+                        elsif v_tc_beat is not null and (v_tc_beat ->> 'state') = 'failed'
+                           and v_tc_beat_seq = v_tc.seq then
                             v_tc_prev_fseq := case when (v_tc_entry ->> 'last_failed_seq') ~ '^[0-9]{1,16}$'
                                                    then (v_tc_entry ->> 'last_failed_seq')::bigint end;
                             v_tc_prev_fatt := case when (v_tc_entry ->> 'last_failed_attempts') ~ '^[0-9]{1,10}$'
