@@ -756,6 +756,102 @@ fn sync_gate_degradation_alerts(store: &PostgresStore, degraded: &[(String, Stri
     }
 }
 
+pub(super) fn load_cross_repo_registry(
+    mission: &Value,
+    baseline: &str,
+) -> Option<spawn_core::feature_coverage::FeatureRegistry> {
+    if let Some(p) = mission["features_file"].as_str().map(Path::new)
+        && p.is_absolute()
+        && p.is_file()
+    {
+        return crate::feature_inventory::load_registry(p).ok();
+    }
+    let sources = mission["sources"].as_array()?;
+    let spec = format!("{baseline}:docs/feature-map/registry.json");
+    for src in sources.iter().filter_map(Value::as_str) {
+        let dir = Path::new(src);
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["-C", src, "show", &spec])
+            .output()
+            && out.status.success()
+            && let Ok(reg) = serde_json::from_slice(&out.stdout)
+        {
+            return Some(reg);
+        }
+        let reg_file = dir.join("docs/feature-map/registry.json");
+        if reg_file.is_file() {
+            return crate::feature_inventory::load_registry(&reg_file).ok();
+        }
+    }
+    None
+}
+
+pub(super) fn is_spawn_control_repo(mission: &Value) -> bool {
+    mission["sources"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.ends_with("/spawn.git") || s.ends_with("/spawn"))
+    })
+}
+
+/// Probe declared `effect_probe` nodes across active cross-repo missions and
+/// record fresh runtime observations in `mission_feature_runtime_probes`.
+fn step_effect_probes(st: Option<&PostgresStore>, snap_only: bool) -> String {
+    if snap_only {
+        return "skipped".into();
+    }
+    let Some(store) = st else {
+        return "no-db".into();
+    };
+    let Ok(raw) = store.objective_missions() else {
+        return "query error".into();
+    };
+    let Some(missions) = raw.as_array() else {
+        return "none".into();
+    };
+    let host = crate::feature_observe::local_host_name();
+    let source = format!("ops-patrol:{host}");
+    let (mut scanned, mut healthy, mut red, mut recorded) = (0usize, 0usize, 0usize, 0usize);
+    for m in missions {
+        if m["state"].as_str() != Some("active")
+            || !m["halted"].is_null()
+            || is_spawn_control_repo(m)
+        {
+            continue;
+        }
+        let Some(mid) = m["id"].as_i64() else {
+            continue;
+        };
+        let Some(baseline) = m["baseline"]
+            .as_str()
+            .filter(|s| spawn_core::coord::is_commit_sha(s))
+        else {
+            continue;
+        };
+        let Some(reg) = load_cross_repo_registry(m, baseline) else {
+            continue;
+        };
+        let target = crate::feature_observe::ProbeRecordTarget {
+            store,
+            mission_id: mid,
+            commit: baseline,
+            source: &source,
+            ttl_secs: 900,
+        };
+        if let Ok((counts, _)) = crate::feature_observe::probe_registry(&reg, &host, Some(&target))
+        {
+            scanned += 1;
+            healthy += counts.healthy;
+            red += counts.red;
+            recorded += counts.recorded;
+        }
+    }
+    format!("missions={scanned} healthy={healthy} red={red} recorded={recorded}")
+}
+
 /// Scan recent remote gate spills / fallbacks and sync `gate_degradation` alerts.
 fn step_gate_degradation(st: Option<&PostgresStore>, snap_only: bool) -> String {
     let Some(store) = st else {
@@ -1107,6 +1203,7 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     // to the alert listing and wake fingerprint on this same tick.
     let graft_txt = step_graft(store.as_ref(), &mut state, snap_only, now);
     let gate_deg_txt = step_gate_degradation(store.as_ref(), snap_only);
+    let effect_txt = step_effect_probes(store.as_ref(), snap_only);
     let (db_txt, open_k, res) = match store.as_ref() {
         Some(st) => db_summary(st, &ops_s, now.saturating_mul(1_000)),
         None => (String::new(), vec![], ResidentState::Offline),
@@ -1121,7 +1218,7 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

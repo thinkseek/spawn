@@ -421,6 +421,79 @@ fn run_service_probe(unit: &str) -> String {
     "inactive".to_string()
 }
 
+pub(crate) struct ProbeRecordTarget<'a> {
+    pub(crate) store: &'a spawn_postgres::PostgresStore,
+    pub(crate) mission_id: i64,
+    pub(crate) commit: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) ttl_secs: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeCounts {
+    pub(crate) healthy: usize,
+    pub(crate) red: usize,
+    pub(crate) skipped_remote: usize,
+    pub(crate) parked: usize,
+    pub(crate) declarative: usize,
+    pub(crate) recorded: usize,
+}
+
+pub(crate) fn local_host_name() -> String {
+    local_host_id()
+}
+
+pub(crate) fn probe_registry(
+    reg: &spawn_core::feature_coverage::FeatureRegistry,
+    host: &str,
+    record: Option<&ProbeRecordTarget<'_>>,
+) -> Result<(ProbeCounts, Vec<serde_json::Value>), String> {
+    let now_ms = crate::serve::now_ms();
+    let mut counts = ProbeCounts::default();
+    let mut rows = Vec::new();
+    for feat in &reg.features {
+        let Some(probe) = feat.effect_probe() else {
+            continue;
+        };
+        let outcome = evaluate_effect_probe(probe, host, &run_http_probe, &run_service_probe);
+        match &outcome {
+            ProbeOutcome::Healthy { .. } => counts.healthy += 1,
+            ProbeOutcome::Red { .. } => counts.red += 1,
+            ProbeOutcome::SkippedRemote { .. } => counts.skipped_remote += 1,
+            ProbeOutcome::Parked { .. } => counts.parked += 1,
+            ProbeOutcome::Declarative { .. } => counts.declarative += 1,
+        }
+        let target_file = feat.files.first().map(|f| f.trim_start_matches("./"));
+        if let (Some(rec), Some(file)) = (record, target_file)
+            && let Some((status, detail)) = match &outcome {
+                ProbeOutcome::Healthy { detail } => Some(("healthy", detail.as_str())),
+                ProbeOutcome::Red { detail } => Some(("red", detail.as_str())),
+                _ => None,
+            }
+        {
+            let expires_at_ms = now_ms.saturating_add(rec.ttl_secs.saturating_mul(1_000));
+            counts.recorded += usize::from(
+                rec.store
+                    .feature_runtime_probe_upsert(&FeatureRuntimeProbe {
+                        mission_id: rec.mission_id,
+                        target_kind: "file",
+                        target: file,
+                        commit: rec.commit,
+                        status,
+                        source: rec.source,
+                        detail: Some(detail),
+                        observed_at_ms: now_ms,
+                        expires_at_ms,
+                    })
+                    .map_err(|e| e.to_string())?
+                    > 0,
+            );
+        }
+        rows.push(json!({"id": feat.id, "target_file": target_file, "result": outcome}));
+    }
+    Ok((counts, rows))
+}
+
 pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
     let p = parse_probe_args(args, &local_host_id())?;
     let reg = crate::feature_inventory::load_registry(&p.registry)?;
@@ -437,56 +510,23 @@ pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
     } else {
         None
     };
-    let now_ms = crate::serve::now_ms();
-    let expires_at_ms = now_ms.saturating_add(p.ttl_secs.saturating_mul(1_000));
-    let (mut healthy, mut red, mut skipped_remote, mut parked, mut declarative, mut recorded) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-    let mut rows = Vec::new();
-    for feat in &reg.features {
-        let Some(probe) = feat.effect_probe() else {
-            continue;
-        };
-        let outcome = evaluate_effect_probe(probe, &p.host, &run_http_probe, &run_service_probe);
-        match &outcome {
-            ProbeOutcome::Healthy { .. } => healthy += 1,
-            ProbeOutcome::Red { .. } => red += 1,
-            ProbeOutcome::SkippedRemote { .. } => skipped_remote += 1,
-            ProbeOutcome::Parked { .. } => parked += 1,
-            ProbeOutcome::Declarative { .. } => declarative += 1,
-        }
-        let target_file = feat.files.first().map(|f| f.trim_start_matches("./"));
-        if let (Some(st), Some(mid), Some(sha), Some(file)) =
-            (store.as_ref(), p.mission_id, head.as_deref(), target_file)
-            && let Some((status, detail)) = match &outcome {
-                ProbeOutcome::Healthy { detail } => Some(("healthy", detail.as_str())),
-                ProbeOutcome::Red { detail } => Some(("red", detail.as_str())),
-                _ => None,
-            }
-        {
-            recorded += usize::from(
-                st.feature_runtime_probe_upsert(&FeatureRuntimeProbe {
-                    mission_id: mid,
-                    target_kind: "file",
-                    target: file,
-                    commit: sha,
-                    status,
-                    source: &p.source,
-                    detail: Some(detail),
-                    observed_at_ms: now_ms,
-                    expires_at_ms,
-                })
-                .map_err(|e| e.to_string())?
-                    > 0,
-            );
-        }
-        rows.push(json!({"id": feat.id, "target_file": target_file, "result": outcome}));
-    }
+    let rec = match (store.as_ref(), p.mission_id, head.as_deref()) {
+        (Some(st), Some(mid), Some(sha)) => Some(ProbeRecordTarget {
+            store: st,
+            mission_id: mid,
+            commit: sha,
+            source: &p.source,
+            ttl_secs: p.ttl_secs,
+        }),
+        _ => None,
+    };
+    let (counts, rows) = probe_registry(&reg, &p.host, rec.as_ref())?;
     if p.json {
         println!(
             "{}",
             json!({
-                "head": head, "host": p.host, "recorded": recorded,
-                "counts": {"healthy": healthy, "red": red, "skipped_remote": skipped_remote, "parked": parked, "declarative": declarative},
+                "head": head, "host": p.host, "recorded": counts.recorded,
+                "counts": {"healthy": counts.healthy, "red": counts.red, "skipped_remote": counts.skipped_remote, "parked": counts.parked, "declarative": counts.declarative},
                 "probes": rows,
             })
         );
@@ -495,15 +535,15 @@ pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
             "effect-probe host={} head={} healthy={} red={} remote={} parked={} declarative={} recorded={}",
             p.host,
             head.as_deref().unwrap_or("none"),
-            healthy,
-            red,
-            skipped_remote,
-            parked,
-            declarative,
-            recorded
+            counts.healthy,
+            counts.red,
+            counts.skipped_remote,
+            counts.parked,
+            counts.declarative,
+            counts.recorded
         );
     }
-    Ok(i32::from(red > 0))
+    Ok(i32::from(counts.red > 0))
 }
 
 #[cfg(test)]
