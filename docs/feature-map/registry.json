@@ -3541,6 +3541,7 @@
         "rsi/scenarios/check-sync-units.sh",
         "rsi/scenarios/nightly/matrix-backup-restore.sh",
         "rsi/scenarios/nightly/238.sh",
+        "scripts/check-cairn-wiring.py",
         "scripts/check-docs.py",
         "scripts/fleet-build-manifest.sh",
         "scripts/fleet-rollout.sh",

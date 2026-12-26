@@ -905,3 +905,87 @@ fn migrate_avoids_hot_table_exclusive_locks_and_admits_checks_gate_and_pg() {
         "linux node with gate_sandbox>0 and matching pg must admit gate job"
     );
 }
+
+#[test]
+fn node_release_rollback_persists_across_restarted_node_beat_and_pinned_job_never_defers() {
+    let (store, schema) = store("nr_rollback_and_pin_defer");
+    let mut db = admin(&schema);
+    let zero = "0".repeat(40);
+
+    // 1. Persistent rollback circuit-breaker (Cairn v2.0 5-step counterexample):
+    // Node A claims seq 1, reports rolled_back, then restarts and sends a clean beat
+    // overwriting spawn_node_state.beat. Node B must STILL receive no offer for seq 1.
+    let rel1 = store
+        .set_node_release("v0.9.0", TARGET_SHA, &assets())
+        .unwrap();
+    let n1 = enroll(&store, "rb-a", 41, &["os:linux", "arch:x86_64"]);
+    let n2 = enroll(&store, "rb-b", 42, &["os:linux", "arch:x86_64"]);
+    assert_eq!(
+        beat_ans(&store, &n1, 1, Some(&zero), None)["release"]["seq"],
+        json!(rel1.seq)
+    );
+    let rb = json!({"state": "rolled_back", "seq": rel1.seq, "build_sha": TARGET_SHA, "reason": "verify_failed"});
+    assert!(
+        beat_ans(&store, &n1, 2, Some(&zero), Some(rb))
+            .get("release")
+            .is_none()
+    );
+    // Node A restarts / loses local rollback file and sends a plain normal beat.
+    assert!(
+        beat_ans(&store, &n1, 3, Some(&zero), None)
+            .get("release")
+            .is_none()
+    );
+    // Node B must NOT receive seq 1 even though no node's latest beat carries rolled_back.
+    assert!(
+        beat_ans(&store, &n2, 1, Some(&zero), None)
+            .get("release")
+            .is_none()
+    );
+    // Arming a new release seq clears the rollback halt.
+    let rel2 = store
+        .set_node_release("v0.9.1", NEW_SHA, &assets())
+        .unwrap();
+    assert_eq!(
+        beat_ans(&store, &n2, 2, Some(&zero), None)["release"]["seq"],
+        json!(rel2.seq)
+    );
+
+    // 2. Pinned job (`target_node_id = n_slow`) must never be deferred for 10s by a
+    // strictly healthier unpinned peer (`n_fast`) that cannot legally receive the job.
+    let n_slow = enroll(&store, "pin-slow", 43, &["os:linux", "arch:x86_64"]);
+    let n_fast = enroll(&store, "pin-fast", 44, &["os:linux", "arch:x86_64"]);
+    db.execute(
+        "update spawn_node_state set gate_fault_strikes = 2 where node_id = $1",
+        &[&n_slow],
+    )
+    .unwrap();
+    // Seed fresh beat on healthier peer n_fast so defer subquery sees it as strictly better.
+    let _ = beat_ans(&store, &n_fast, 1, Some(&zero), None);
+    let pinned = RemoteJobSpec {
+        job_id: "gate-pinned-no-defer-1".into(),
+        kind: RemoteJobKind::Gate,
+        cell_id: Some("c0".into()),
+        priority: Some(10),
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"timeout_s": 60, "target_node_id": n_slow}),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([("gate_sandbox".into(), 1_i64)]),
+        base_commit: None,
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: None,
+        required_labels: Vec::new(),
+    };
+    store.remote_job_enqueue(&pinned).unwrap();
+    let ans = beat_ans(&store, &n_slow, 1, Some(&zero), None);
+    let grants = ans["grants"].as_array().expect("grants array");
+    assert_eq!(
+        grants.len(),
+        1,
+        "pinned job must grant immediately to target_node_id instead of deferring: {ans}"
+    );
+    assert_eq!(grants[0]["job_id"], json!("gate-pinned-no-defer-1"));
+}

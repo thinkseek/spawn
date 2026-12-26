@@ -8171,6 +8171,8 @@ create table if not exists spawn_node_release (
     -- Issue #350 R3 P1#1: release-scoped per-node unacked-offer cooldown map: `node_id -> cooldown_expiry_ms`.
     offer_cooldowns jsonb not null default '{}'::jsonb
         check (jsonb_typeof(offer_cooldowns) = 'object'),
+    -- Persistent per-seq rollback circuit-breaker (survives node restart / beat overwrite).
+    rolled_back boolean not null default false,
     constraint spawn_node_release_offer_triplet_chk check (
         (offer_node_id is null and offer_seq is null and offer_at_ms is null)
         or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
@@ -8194,6 +8196,13 @@ end $$;
 
 -- R3 idempotent migration: the per-node offer cooldown map and the tightened tag grammar.
 alter table spawn_node_release add column if not exists offer_cooldowns jsonb not null default '{}'::jsonb;
+do $$
+begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_node_release'::regclass and attname = 'rolled_back' and not attisdropped) then
+        alter table spawn_node_release add column rolled_back boolean not null default false;
+    end if;
+end $$;
 do $$
 begin
     if not exists (select 1 from pg_constraint
@@ -8249,8 +8258,8 @@ begin
     values (1, v_seq, p_tag, p_build_sha, p_assets, v_now)
     on conflict (id) do update set seq = excluded.seq, tag = excluded.tag, build_sha = excluded.build_sha,
            assets = excluded.assets, updated_at_ms = excluded.updated_at_ms,
-           -- A new release invalidates every outstanding offer slot and every per-node cooldown.
-           offer_node_id = null, offer_seq = null, offer_at_ms = null, offer_cooldowns = '{}'::jsonb;
+           -- A new release invalidates every outstanding offer slot, per-node cooldown, and prior rollback halt.
+           offer_node_id = null, offer_seq = null, offer_at_ms = null, offer_cooldowns = '{}'::jsonb, rolled_back = false;
     return jsonb_build_object('seq', v_seq, 'tag', p_tag, 'build_sha', p_build_sha, 'assets', p_assets, 'updated_at_ms', v_now);
 end $$;
 
@@ -8719,6 +8728,7 @@ declare
     v_rel spawn_node_release;
     -- R3 P1#1: progress-gated offer liveness and the release-scoped per-node cooldown map (node_id -> expiry_ms).
     v_progress boolean := false;
+    v_rolled_back boolean := false;
     v_holder_progress boolean := false;
     v_cooldowns jsonb := '{}'::jsonb;
     -- Control-plane gate toolchain auto-push & failure recovery.
@@ -8909,6 +8919,7 @@ begin
                       and not o.drained and not o.degraded and o.last_beat_ms >= v_now - c_fresh_ms
                       and o.spec_sha256 is not distinct from (o.beat ->> 'spec_sha256')
                       and spawn_node_ready(o.beat) and not (o.node_id = any(v_job.excluded_nodes))
+                      and (v_job.spec ->> 'target_node_id' is null or v_job.spec ->> 'target_node_id' = o.node_id)
                       and q.o_rank is not null
                       and (array[case when v_job.kind in ('gate', 'gate_shadow') then o.gate_fault_strikes::bigint
                                       else o.host_fault_strikes::bigint end] || q.o_rank)
@@ -8953,22 +8964,38 @@ begin
            beat_seq = p_seq, seq_hi = greatest(seq_hi, p_seq), last_beat_ms = v_now, beat = p_beat, lost_recorded = false,
            warm_bases = v_warm
      where name = v_n.name;
-    -- Issue #350 R2/R3 offer rule with an ATOMIC fleet slot.
+    -- Issue #350 R2/R3 offer rule with an ATOMIC fleet slot + persistent rollback circuit-breaker.
     v_progress := coalesce(jsonb_typeof(p_beat -> 'upgrade') = 'object' and (p_beat -> 'upgrade' ->> 'state') = 'upgrading'
+        and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$', false);
+    v_rolled_back := coalesce(jsonb_typeof(p_beat -> 'upgrade') = 'object' and (p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
         and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$', false);
     select * into v_rel from spawn_node_release r where r.id = 1;
     if found and (v_rel.offer_node_id is distinct from p_node_id
             and not (case when v_progress then (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq else false end)
+            and not (case when v_rolled_back then (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq else false end)
             and spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha) and (v_rel.offer_node_id is null
                  or v_rel.offer_seq is distinct from v_rel.seq or v_rel.offer_at_ms is null
                  or v_now - v_rel.offer_at_ms < c_offer_ttl_ms)) is not true then
         select * into v_rel from spawn_node_release r where r.id = 1 for update;
         if found then
+        -- Persist any matching `rolled_back` report on the singleton release row so a subsequent
+        -- restart / beat overwrite on the failing node can never re-enable rollout of the bad seq.
+        if v_rolled_back and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq then
+            update spawn_node_release r set rolled_back = true,
+                   offer_node_id = case when r.offer_node_id = p_node_id and r.offer_seq = r.seq then null else r.offer_node_id end,
+                   offer_seq = case when r.offer_node_id = p_node_id and r.offer_seq = r.seq then null else r.offer_seq end,
+                   offer_at_ms = case when r.offer_node_id = p_node_id and r.offer_seq = r.seq then null else r.offer_at_ms end
+             where r.id = 1;
+            v_rel.rolled_back := true;
+            if v_rel.offer_node_id = p_node_id and v_rel.offer_seq = v_rel.seq then
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+            end if;
+        end if;
         -- Reconcile a slot held by THIS node against the progress its just-persisted beat reports.
         if v_rel.offer_node_id = p_node_id and v_rel.offer_seq = v_rel.seq then
-            if spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha) or (jsonb_typeof(p_beat -> 'upgrade') = 'object'
-                   and (p_beat -> 'upgrade' ->> 'state') = 'rolled_back' and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
-                   and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq) then
+            if spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha) then
                 update spawn_node_release r set offer_node_id = null, offer_seq = null, offer_at_ms = null
                  where r.id = 1;
                 v_rel.offer_node_id := null;
@@ -9020,7 +9047,8 @@ begin
         select jsonb_build_object('seq', v_rel.seq, 'tag', v_rel.tag, 'build_sha', v_rel.build_sha, 'assets', v_rel.assets)
           into v_release
           from (select 1) as guard
-         where v_rel.assets ? spawn_node_platform(v_n.spec -> 'labels')
+         where not v_rel.rolled_back
+           and v_rel.assets ? spawn_node_platform(v_n.spec -> 'labels')
            and not spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
            and not exists (select 1 from spawn_node_state o
                             where o.beat -> 'upgrade' ->> 'state' = 'upgrading' and o.status = 'active' and not o.lost_recorded

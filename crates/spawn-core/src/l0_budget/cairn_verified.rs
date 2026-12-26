@@ -39,11 +39,7 @@ pub fn spawn_l0_budget_floor_over_cap(floor_gb: i32, cap_mb: i32) -> bool {
     floor_gb > cairn_i32_div(cap_mb, 1024i32)
 }
 
-pub fn spawn_l0_budget_fitted_min_free_gb(
-    grant_mb: i32,
-    headroom_mb: i32,
-    default_floor_gb: i32,
-) -> i32 {
+pub fn spawn_l0_budget_fitted_min_free_gb(grant_mb: i32, headroom_mb: i32, default_floor_gb: i32) -> i32 {
     let usable: i32 = spawn_l0_budget_usable_tmpfs_mb(grant_mb, headroom_mb);
     let half_gb: i32 = cairn_i32_div(usable, 2048i32);
     let mut cap_floor: i32 = half_gb;
@@ -73,11 +69,7 @@ pub fn spawn_l0_budget_clamp_peak_headroom(h: i32) -> i32 {
     h
 }
 
-pub fn spawn_l0_budget_adaptive_gate_grant_mb(
-    max_peak_mb: i32,
-    max_overflow_req_mb: i32,
-    headroom_mb: i32,
-) -> i32 {
+pub fn spawn_l0_budget_adaptive_gate_grant_mb(max_peak_mb: i32, max_overflow_req_mb: i32, headroom_mb: i32) -> i32 {
     if max_peak_mb <= 0i32 && max_overflow_req_mb <= 0i32 {
         return 81920i32;
     }
@@ -121,28 +113,18 @@ pub fn spawn_l0_budget_adaptive_gate_grant_mb(
     raw.wrapping_add(4096i32.wrapping_sub(rem))
 }
 
-pub fn spawn_l0_budget_resolve_l0_budget(
-    has_cost: bool,
-    cost_mb: i32,
-    cap_mb: i32,
-) -> SpawnL0BudgetL0BudgetOut {
+pub fn spawn_l0_budget_resolve_l0_budget(has_cost: bool, cost_mb: i32, cap_mb: i32) -> SpawnL0BudgetL0BudgetOut {
     if has_cost && cost_mb > 0i32 {
         let usable: i32 = spawn_l0_budget_usable_tmpfs_mb(cost_mb, 4096i32);
         let mut mount: i32 = usable;
         if cap_mb < mount {
             mount = cap_mb;
         }
-        return SpawnL0BudgetL0BudgetOut {
-            charge_mb: cost_mb,
-            mount_mb: mount,
-        };
+        return SpawnL0BudgetL0BudgetOut { charge_mb: cost_mb, mount_mb: mount };
     }
     let mut charge: i32 = 2_147_483_647_i32;
     if cap_mb <= 2_147_483_647_i32.wrapping_sub(4096i32) {
         charge = cap_mb.wrapping_add(4096i32);
     }
-    SpawnL0BudgetL0BudgetOut {
-        charge_mb: charge,
-        mount_mb: cap_mb,
-    }
+    SpawnL0BudgetL0BudgetOut { charge_mb: charge, mount_mb: cap_mb }
 }
