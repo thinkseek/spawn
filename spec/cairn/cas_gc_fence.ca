@@ -1,0 +1,325 @@
+// Formally verified D6 persistent CAS GC 2-round + grace deletion fence kernel
+// (`crates/spawn-cas/src/gc_fence.rs`, `docs/storage.md` §3).
+//
+// Models both:
+//   1. Production decision ops (`step_unreach`, `decide_gc_action`) compiled to
+//      zero-FFI, zero-unsafe Rust (`crates/spawn-cas/src/cas_gc_fence_verified.rs`).
+//   2. Cairn v2.0 stateful protocol `CasGcFenceProtocol` (`bound: 8`, 1-step inductive)
+//      proving over unbounded sweeps that reachable/pinned/index-protected objects
+//      are never deleted, objects under 2 consecutive unreachable rounds or under
+//      `grace_ms` age on either state clock or mtime clock are never deleted, and
+//      mtime advancement always resets the consecutive-unreachable round counter to 1.
+
+unit spawn.cas_gc_fence v1
+
+type GcAction = Keep | Defer | Delete
+type ObjectProtection = Unprotected | Reachable | Pinned | IndexProtected
+type TrackingState = Untracked | Tracked
+type StepDisposition = Reset | ContinuedDeferred | Eligible
+type Lifecycle = Live | Deleted
+type SafetyViolation = None
+  | DeletedProtected
+  | DeletedUnderTwoRounds
+  | DeletedBeforeStateGrace
+  | DeletedBeforeMtimeGrace
+  | MtimeAdvanceMissedReset
+
+type UnreachStepInput = {
+  tracking: TrackingState,
+  prev_first_ms: i64,
+  prev_rounds: i32,
+  mtime_ms: i64,
+  mtime_ns_advanced: bool,
+  now_ms: i64,
+  grace_ms: i64
+}
+
+type UnreachStepOut = {
+  first_unreachable_ms: i64,
+  consecutive_rounds: i32,
+  disposition: StepDisposition
+}
+
+type CasGcProtoState = {
+  lifecycle: Lifecycle,
+  protection: ObjectProtection,
+  tracking: TrackingState,
+  first_unreachable_ms: i64,
+  consecutive_rounds: i32,
+  now_ms: i64,
+  mtime_ms: i64,
+  violation: SafetyViolation
+}
+
+// Advance one unreachable sweep round for a persistent CAS object or chunk index.
+// Resets to round 1 whenever untracked, prior record invalid, or mtime advanced
+// past `first_unreachable` (ms or ns tiebreak). Only returns `Eligible` when
+// `consecutive_rounds >= 2` and both state clock and mtime clock satisfy `>= grace_ms`.
+op step_unreach(req: UnreachStepInput) -> UnreachStepOut
+  budget mem <= 64B, steps <= 48
+  trace  forbid io
+  rule   when req.tracking == TrackingState.Untracked
+           => out.disposition == StepDisposition.Reset
+              && out.consecutive_rounds == 1
+              && out.first_unreachable_ms == req.now_ms
+  rule   when req.tracking == TrackingState.Tracked
+              && (req.prev_first_ms < 0i64 || req.prev_rounds < 1 || req.mtime_ms < 0i64 || req.mtime_ms > req.prev_first_ms || req.mtime_ns_advanced)
+           => out.disposition == StepDisposition.Reset
+              && out.consecutive_rounds == 1
+              && out.first_unreachable_ms == req.now_ms
+  rule   when req.tracking == TrackingState.Tracked
+              && req.prev_first_ms >= 0i64 && req.prev_rounds >= 1
+              && req.mtime_ms >= 0i64 && req.mtime_ms <= req.prev_first_ms && !req.mtime_ns_advanced
+              && (req.now_ms < 0i64 || req.grace_ms < 0i64 || req.now_ms < req.prev_first_ms || (req.now_ms - req.prev_first_ms) < req.grace_ms || req.now_ms < req.mtime_ms || (req.now_ms - req.mtime_ms) < req.grace_ms)
+           => out.disposition == StepDisposition.ContinuedDeferred
+              && out.first_unreachable_ms == req.prev_first_ms
+              && out.consecutive_rounds >= 2
+  rule   when req.tracking == TrackingState.Tracked
+              && req.prev_first_ms >= 0i64 && req.prev_rounds >= 1
+              && req.mtime_ms >= 0i64 && req.mtime_ms <= req.prev_first_ms && !req.mtime_ns_advanced
+              && req.now_ms >= 0i64 && req.grace_ms >= 0i64
+              && req.now_ms >= req.prev_first_ms && (req.now_ms - req.prev_first_ms) >= req.grace_ms
+              && req.now_ms >= req.mtime_ms && (req.now_ms - req.mtime_ms) >= req.grace_ms
+           => out.disposition == StepDisposition.Eligible
+              && out.first_unreachable_ms == req.prev_first_ms
+              && out.consecutive_rounds >= 2
+{
+  if req.tracking == TrackingState.Untracked
+    || req.prev_first_ms < 0i64
+    || req.prev_rounds < 1
+    || req.mtime_ms < 0i64
+    || req.mtime_ms > req.prev_first_ms
+    || req.mtime_ns_advanced
+  {
+    return UnreachStepOut {
+      first_unreachable_ms: req.now_ms,
+      consecutive_rounds: 1,
+      disposition: StepDisposition.Reset
+    };
+  }
+  let rounds: i32 = 2147483647;
+  if req.prev_rounds < 2147483647 {
+    rounds = req.prev_rounds + 1;
+  }
+  let clocks_ok: bool = req.now_ms >= 0i64 && req.grace_ms >= 0i64;
+  let state_ok: bool = clocks_ok && req.now_ms >= req.prev_first_ms && (req.now_ms - req.prev_first_ms) >= req.grace_ms;
+  let mtime_ok: bool = clocks_ok && req.now_ms >= req.mtime_ms && (req.now_ms - req.mtime_ms) >= req.grace_ms;
+  if state_ok && mtime_ok {
+    return UnreachStepOut {
+      first_unreachable_ms: req.prev_first_ms,
+      consecutive_rounds: rounds,
+      disposition: StepDisposition.Eligible
+    };
+  }
+  return UnreachStepOut {
+    first_unreachable_ms: req.prev_first_ms,
+    consecutive_rounds: rounds,
+    disposition: StepDisposition.ContinuedDeferred
+  };
+}
+
+// Exhaustive deletion decision over protection class, unreach step disposition,
+// and exact sub-millisecond mtime grace check.
+op decide_gc_action(
+  protection: ObjectProtection,
+  disposition: StepDisposition,
+  mtime_exact_grace_ok: bool
+) -> GcAction
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when protection == ObjectProtection.Reachable || protection == ObjectProtection.Pinned => out == GcAction.Keep
+  rule   when protection == ObjectProtection.IndexProtected => out == GcAction.Defer
+  rule   when protection == ObjectProtection.Unprotected && (disposition != StepDisposition.Eligible || !mtime_exact_grace_ok) => out == GcAction.Defer
+  rule   when protection == ObjectProtection.Unprotected && disposition == StepDisposition.Eligible && mtime_exact_grace_ok => out == GcAction.Delete
+{
+  match protection {
+    ObjectProtection.Reachable | ObjectProtection.Pinned => { return GcAction.Keep; }
+    ObjectProtection.IndexProtected => { return GcAction.Defer; }
+    ObjectProtection.Unprotected => {
+      if disposition == StepDisposition.Eligible && mtime_exact_grace_ok {
+        return GcAction.Delete;
+      }
+      return GcAction.Defer;
+    }
+  }
+}
+
+// --- Cairn v2.0 Stateful Protocol Model (`CasGcFenceProtocol`) ---
+
+op proto_init() -> CasGcProtoState
+  budget mem <= 64B, steps <= 16
+  trace  forbid io
+{
+  return CasGcProtoState {
+    lifecycle: Lifecycle.Live,
+    protection: ObjectProtection.Reachable,
+    tracking: TrackingState.Untracked,
+    first_unreachable_ms: 0i64,
+    consecutive_rounds: 0,
+    now_ms: 0i64,
+    mtime_ms: 0i64,
+    violation: SafetyViolation.None
+  };
+}
+
+// Advance wall-clock time monotonically without modifying the object.
+op proto_tick_clock(s: CasGcProtoState, delta_ms: i64) -> CasGcProtoState
+  budget mem <= 64B, steps <= 24
+  trace  forbid io
+{
+  if s.lifecycle == Lifecycle.Deleted
+    || delta_ms <= 0i64
+    || s.now_ms > 4611686018427387903i64
+    || delta_ms > 4611686018427387903i64
+  {
+    return s;
+  }
+  return CasGcProtoState {
+    now_ms: s.now_ms + delta_ms,
+    ..s
+  };
+}
+
+// Concurrent write/re-touch advances the object's mtime to the current wall clock.
+op proto_touch_object(s: CasGcProtoState, delta_ms: i64) -> CasGcProtoState
+  budget mem <= 64B, steps <= 24
+  trace  forbid io
+{
+  if s.lifecycle == Lifecycle.Deleted
+    || delta_ms <= 0i64
+    || s.now_ms > 4611686018427387903i64
+    || delta_ms > 4611686018427387903i64
+  {
+    return s;
+  }
+  let next_now: i64 = s.now_ms + delta_ms;
+  return CasGcProtoState {
+    now_ms: next_now,
+    mtime_ms: next_now,
+    ..s
+  };
+}
+
+// Reachability, pin, or retained-chunk-index protection changes between sweeps.
+op proto_update_protection(s: CasGcProtoState, protection: ObjectProtection) -> CasGcProtoState
+  budget mem <= 64B, steps <= 16
+  trace  forbid io
+{
+  if s.lifecycle == Lifecycle.Deleted {
+    return s;
+  }
+  return CasGcProtoState {
+    protection: protection,
+    ..s
+  };
+}
+
+// Execute one persistent GC sweep using the exact production decision kernels.
+op proto_sweep(
+  s: CasGcProtoState,
+  grace_ms: i64,
+  mtime_ns_advanced: bool,
+  mtime_exact_grace_ok: bool
+) -> CasGcProtoState
+  budget mem <= 256B, steps <= 160
+  trace  forbid io
+{
+  if s.lifecycle == Lifecycle.Deleted {
+    return s;
+  }
+  let step: UnreachStepOut = step_unreach(UnreachStepInput {
+    tracking: s.tracking,
+    prev_first_ms: s.first_unreachable_ms,
+    prev_rounds: s.consecutive_rounds,
+    mtime_ms: s.mtime_ms,
+    mtime_ns_advanced: mtime_ns_advanced,
+    now_ms: s.now_ms,
+    grace_ms: grace_ms
+  });
+  let action: GcAction = decide_gc_action(
+    s.protection,
+    step.disposition,
+    mtime_exact_grace_ok
+  );
+  let mtime_advanced: bool = s.tracking == TrackingState.Tracked
+    && (s.mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
+  let next_violation: SafetyViolation = s.violation;
+  if next_violation == SafetyViolation.None
+    && mtime_advanced
+    && (step.disposition != StepDisposition.Reset || step.consecutive_rounds != 1)
+  {
+    next_violation = SafetyViolation.MtimeAdvanceMissedReset;
+  }
+  match action {
+    GcAction.Keep => {
+      return CasGcProtoState {
+        lifecycle: Lifecycle.Live,
+        protection: s.protection,
+        tracking: TrackingState.Untracked,
+        first_unreachable_ms: 0i64,
+        consecutive_rounds: 0,
+        now_ms: s.now_ms,
+        mtime_ms: s.mtime_ms,
+        violation: next_violation
+      };
+    }
+    GcAction.Defer => {
+      return CasGcProtoState {
+        lifecycle: Lifecycle.Live,
+        protection: s.protection,
+        tracking: TrackingState.Tracked,
+        first_unreachable_ms: step.first_unreachable_ms,
+        consecutive_rounds: step.consecutive_rounds,
+        now_ms: s.now_ms,
+        mtime_ms: s.mtime_ms,
+        violation: next_violation
+      };
+    }
+    GcAction.Delete => {
+      if next_violation == SafetyViolation.None && s.protection != ObjectProtection.Unprotected {
+        next_violation = SafetyViolation.DeletedProtected;
+      }
+      if next_violation == SafetyViolation.None && step.consecutive_rounds < 2 {
+        next_violation = SafetyViolation.DeletedUnderTwoRounds;
+      }
+      if next_violation == SafetyViolation.None
+        && (grace_ms < 0i64 || s.now_ms < step.first_unreachable_ms || (s.now_ms - step.first_unreachable_ms) < grace_ms)
+      {
+        next_violation = SafetyViolation.DeletedBeforeStateGrace;
+      }
+      if next_violation == SafetyViolation.None
+        && (grace_ms < 0i64 || s.now_ms < s.mtime_ms || (s.now_ms - s.mtime_ms) < grace_ms || !mtime_exact_grace_ok)
+      {
+        next_violation = SafetyViolation.DeletedBeforeMtimeGrace;
+      }
+      return CasGcProtoState {
+        lifecycle: Lifecycle.Deleted,
+        protection: s.protection,
+        tracking: TrackingState.Untracked,
+        first_unreachable_ms: 0i64,
+        consecutive_rounds: 0,
+        now_ms: s.now_ms,
+        mtime_ms: s.mtime_ms,
+        violation: next_violation
+      };
+    }
+  }
+}
+
+protocol CasGcFenceProtocol {
+  state: CasGcProtoState
+  init: proto_init
+  bound: 8
+  step: proto_tick_clock
+  step: proto_touch_object
+  step: proto_update_protection
+  step: proto_sweep
+  invariant never_delete_protected: state.violation != SafetyViolation.DeletedProtected
+  invariant never_delete_under_two_rounds: state.violation != SafetyViolation.DeletedUnderTwoRounds
+  invariant never_delete_before_state_grace: state.violation != SafetyViolation.DeletedBeforeStateGrace
+  invariant never_delete_before_mtime_grace: state.violation != SafetyViolation.DeletedBeforeMtimeGrace
+  invariant mtime_advance_resets_round: state.violation != SafetyViolation.MtimeAdvanceMissedReset
+  invariant deleted_is_unprotected: !(state.lifecycle == Lifecycle.Deleted && state.protection != ObjectProtection.Unprotected)
+  invariant clocks_non_negative: state.now_ms >= 0i64 && state.mtime_ms >= 0i64 && state.first_unreachable_ms >= 0i64
+  invariant rounds_consistent: (state.tracking == TrackingState.Untracked && state.consecutive_rounds == 0) || (state.tracking == TrackingState.Tracked && state.consecutive_rounds >= 1)
+}

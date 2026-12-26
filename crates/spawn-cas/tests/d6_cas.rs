@@ -374,3 +374,92 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
     );
     assert!(store.read(&kept_b).is_ok() && store.read(&orphan.digest).is_err());
 }
+
+#[test]
+fn cairn_cas_gc_fence_proof_and_protocol_invariants_hold() {
+    use spawn_cas::cas_gc_fence_verified::{
+        SpawnCasGcFenceGcAction as GcAction, SpawnCasGcFenceLifecycle as Lifecycle,
+        SpawnCasGcFenceObjectProtection as ObjectProtection,
+        SpawnCasGcFenceSafetyViolation as SafetyViolation,
+        SpawnCasGcFenceStepDisposition as StepDisposition,
+        SpawnCasGcFenceTrackingState as TrackingState,
+        SpawnCasGcFenceUnreachStepInput as UnreachStepInput, spawn_cas_gc_fence_decide_gc_action,
+        spawn_cas_gc_fence_proto_init, spawn_cas_gc_fence_proto_sweep,
+        spawn_cas_gc_fence_proto_tick_clock, spawn_cas_gc_fence_proto_touch_object,
+        spawn_cas_gc_fence_proto_update_protection, spawn_cas_gc_fence_step_unreach,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let proof: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join("spec/cairn/cas_gc_fence.proof.json")).expect("proof"),
+    )
+    .expect("valid proof json");
+
+    let ca_hash = sha256_of(&fs::read(root.join("spec/cairn/cas_gc_fence.ca")).expect("read .ca"));
+    let ca_hex = ca_hash.to_string();
+    let ca_hex = ca_hex.strip_prefix("sha256:").expect("sha256 prefix");
+    let sources = proof["sources"].as_array().expect("sources array");
+    assert!(
+        sources.iter().any(|s| s["sha256"].as_str() == Some(ca_hex)),
+        "spec/cairn/cas_gc_fence.ca drifted from cas_gc_fence.proof.json"
+    );
+
+    let rs_hash = sha256_of(
+        &fs::read(root.join("crates/spawn-cas/src/cas_gc_fence_verified.rs")).expect("read .rs"),
+    );
+    let rs_hex = rs_hash.to_string();
+    let rs_hex = rs_hex.strip_prefix("sha256:").expect("sha256 prefix");
+    assert_eq!(
+        proof["rust_sha256"].as_str(),
+        Some(rs_hex),
+        "cas_gc_fence_verified.rs drifted from cas_gc_fence.proof.json"
+    );
+
+    let protocols = proof["protocols"].as_array().expect("protocols array");
+    assert_eq!(protocols.len(), 1);
+    assert_eq!(protocols[0]["name"].as_str(), Some("CasGcFenceProtocol"));
+    assert_eq!(protocols[0]["bound"].as_u64(), Some(8));
+    assert_eq!(protocols[0]["inductive"].as_bool(), Some(true));
+
+    // Sub-ms ns advancement tiebreak resets consecutive_rounds to 1 and defers deletion.
+    let reset = spawn_cas_gc_fence_step_unreach(UnreachStepInput {
+        tracking: TrackingState::Tracked,
+        prev_first_ms: 1000,
+        prev_rounds: 3,
+        mtime_ms: 1000,
+        mtime_ns_advanced: true,
+        now_ms: 100_000,
+        grace_ms: 1000,
+    });
+    assert_eq!(reset.disposition, StepDisposition::Reset);
+    assert_eq!(reset.consecutive_rounds, 1);
+    assert_eq!(
+        spawn_cas_gc_fence_decide_gc_action(ObjectProtection::Unprotected, reset.disposition, true),
+        GcAction::Defer
+    );
+
+    // Multi-step protocol trace: reachable -> unprotected -> sweep 1 -> touch (resets) -> sweep 2 -> tick grace -> sweep 3 (deletes).
+    let grace_ms = 86_400_000i64;
+    let s = spawn_cas_gc_fence_proto_init();
+    let s = spawn_cas_gc_fence_proto_update_protection(s, ObjectProtection::Unprotected);
+    let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
+    assert_eq!(
+        (s.lifecycle, s.consecutive_rounds, s.violation),
+        (Lifecycle::Live, 1, SafetyViolation::None)
+    );
+    let s = spawn_cas_gc_fence_proto_touch_object(s, 10_000);
+    let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
+    assert_eq!(
+        (s.lifecycle, s.consecutive_rounds, s.violation),
+        (Lifecycle::Live, 1, SafetyViolation::None)
+    );
+    let s = spawn_cas_gc_fence_proto_tick_clock(s, grace_ms);
+    let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
+    assert_eq!(
+        (s.lifecycle, s.violation),
+        (Lifecycle::Deleted, SafetyViolation::None)
+    );
+}

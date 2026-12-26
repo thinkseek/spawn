@@ -1,0 +1,19 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "cas_gc_fence.ca", "sha256": "ac8bdefa52a38070e1b42c727ca2e5361f7220a10759593889f1b4b16343ad2b"}
+  ],
+  "canonical_ir_sha256": "463301e37f42ec15972e0d6f783a5b747b2482e573cb2342de67a0c3762aa9c7",
+  "verify_llvm_ir_sha256": "2bbbf6a5e6af2167ab2405cbc293def0ff8ba822c5221f3f92be1506d0291aa7",
+  "release_llvm_ir_sha256": "9f3576f0693d8d5ece505e9f9e7f58cae093cb663fc87689b6eae10511998316",
+  "header_sha256": "e4fd547e8e00753305e19613512e6f79391fb2a2cb496d09fd216932904df127",
+  "rust_sha256": "ad87c61b0011d7a2e9386a99a70ef6ece216979c4026bb5646ded4697aff0077",
+  "native_archive_sha256": "3e8b707c2250af77194d390ccd797d6f876f013bd681c3c40096258861899f22",
+  "verified_cases": 318969,
+  "protocols": [{"bound":8,"inductive":true,"invariants":[{"bmc":"unsat","inductive":"unsat","name":"never_delete_protected"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_under_two_rounds"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_before_state_grace"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_before_mtime_grace"},{"bmc":"unsat","inductive":"unsat","name":"mtime_advance_resets_round"},{"bmc":"unsat","inductive":"unsat","name":"deleted_is_unprotected"},{"bmc":"unsat","inductive":"unsat","name":"clocks_non_negative"},{"bmc":"unsat","inductive":"unsat","name":"rounds_consistent"}],"logic":"QF_LIA","name":"CasGcFenceProtocol","solver":"z3","unit":"spawn.cas_gc_fence"}],
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}

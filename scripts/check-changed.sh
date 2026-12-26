@@ -60,7 +60,7 @@ NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0 NEED_CAIRN_WIRING=0
 CRATES=() SH_FILES=() RSI_SH_FILES=()
 for f in "${CHANGED[@]}"; do
   case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml|gate.toml) NEED_HEALTH=1 ;; esac
-  case "$f" in spec/cairn/*|crates/spawn-core/src/l0_budget/*|crates/spawn-core/src/node_proto/*verified*|crates/spawn-postgres/sql/schema.sql|scripts/check-cairn-wiring.py) NEED_CAIRN_WIRING=1 ;; esac
+  case "$f" in spec/cairn/*|crates/spawn-core/src/l0_budget/*|crates/spawn-core/src/node_proto/*verified*|crates/spawn-cas/src/*verified*|crates/spawn-postgres/sql/schema.sql|scripts/check-cairn-wiring.py) NEED_CAIRN_WIRING=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
   case "$f" in docs/feature-map/*|gate.toml) NEED_FEATURES_MANIFEST=1 ;; esac
   case "$f" in docs/*|AGENTS.md|README*.md|gate.toml|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac

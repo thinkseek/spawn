@@ -1687,6 +1687,7 @@
       "summary": "Content-addressed storage in the unified spawn-cas crate (objects/<algo>/<2 hex>/<hex>, chunk-index/<algo>/<2 hex>/<hex>, blob pins covering chunk indexes and their chunks, per-namespace LRU GC + persistent tree/blob namespaces, FastCDC v1 chunking, canonical spawn-tree-v1 / spawn-snapshot-v1 / spawn-commit-v2 Merkle store, deterministic 40-hex Git OID projection, SHA-256 only) powering the pure-Rust D6Workspace (D6 Layer 0 materialization with descriptor-safe clone_or_copy reflink/copy fallback, merkle_merge, git_border).",
       "files": [
         "crates/spawn-cas/Cargo.toml",
+        "crates/spawn-cas/src/cas_gc_fence_verified.rs",
         "crates/spawn-cas/src/chunker.rs",
         "crates/spawn-cas/src/commit.rs",
         "crates/spawn-cas/src/digest.rs",
@@ -1721,7 +1722,9 @@
         "crates/spawn-host/src/workspace.rs",
         "crates/spawn-host/tests/d6_border.rs",
         "crates/spawn-host/tests/d6_workspace.rs",
-        "docs/storage.md"
+        "docs/storage.md",
+        "spec/cairn/cas_gc_fence.ca",
+        "spec/cairn/cas_gc_fence.proof.json"
       ],
       "relations": [
         {
