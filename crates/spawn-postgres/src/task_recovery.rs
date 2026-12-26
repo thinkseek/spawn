@@ -153,6 +153,58 @@ select jsonb_build_object(
       from time)
 )";
 
+const TASK_FAILURE_EVENTS_SQL: &str = r"
+select jsonb_build_object(
+  'task_id', rec.task_id,
+  'mission_task_id', t.id,
+  'mission_id', t.mission_id,
+  'state', t.state,
+  'updated_at_ms', t.updated_at_ms,
+  'event', jsonb_build_object(
+    'id', e.id,
+    'at_ms', e.recorded_at_ms,
+    'type', rec.r ->> 'type',
+    'verdict', rec.r ->> 'verdict',
+    'class', rec.r ->> 'class',
+    'reason', coalesce(rec.r ->> 'reason', rec.r ->> 'note'),
+    'by', rec.r ->> 'by',
+    'yielded', rec.r -> 'yielded',
+    'reissued_as', rec.r -> 'reissued_as',
+    'reassigned_as', rec.r -> 'reassigned_as'
+  )
+)
+  from spawn_events e
+ cross join lateral (
+   select e.kind -> 'detail' -> 'record' as r,
+          case when e.kind -> 'detail' -> 'record' ->> 'id' ~ '^[0-9]{1,18}$'
+               then (e.kind -> 'detail' -> 'record' ->> 'id')::bigint end as task_id
+ ) rec
+  left join mission_tasks t on t.id = rec.task_id
+ where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+   and e.recorded_at_ms >= $1 and e.recorded_at_ms < $2
+   and (
+     rec.r ->> 'type' in ('task.aborted', 'task.cancelled', 'task.over_budget')
+     or (rec.r ->> 'type' = 'task.gated' and rec.r ->> 'verdict' in
+         ('rejected', 'conflict', 'incompatible', 'aborted', 'stale', 'no_room', 'host_fault'))
+   )
+ order by e.id asc
+";
+
+const CANCELLED_TASKS_IN_WINDOW_SQL: &str = r"
+select jsonb_build_object(
+  'task_id', k.id,
+  'mission_task_id', k.id,
+  'mission_id', k.mission_id,
+  'state', k.state,
+  'updated_at_ms', k.updated_at_ms,
+  'event', null
+)
+  from mission_tasks k
+ where k.state = 'cancelled'
+   and k.updated_at_ms >= $1 and k.updated_at_ms < $2
+ order by k.id asc
+";
+
 impl PostgresStore {
     fn append_control_observed(
         &self,
@@ -388,6 +440,29 @@ impl PostgresStore {
         report["recovery"] = json!(recovery);
         report["missing"]["recovery_events_unparsed"] = json!(unparsed);
         Ok(Some(report))
+    }
+
+    /// Read failure/cancellation records and cancelled task rows in one
+    /// repeatable-read transaction for CLI root-cause aggregation.
+    pub fn task_failure_evidence(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
+        self.in_ro_tx(|tx| {
+            let event_rows = tx
+                .query(TASK_FAILURE_EVENTS_SQL, &[&since_ms, &until_ms])
+                .map_err(|error| crate::backend(&error))?;
+            let events: Vec<Value> = event_rows
+                .iter()
+                .map(|row| row.get::<_, Value>(0))
+                .collect();
+            let task_rows = tx
+                .query(CANCELLED_TASKS_IN_WINDOW_SQL, &[&since_ms, &until_ms])
+                .map_err(|error| crate::backend(&error))?;
+            let cancelled_tasks: Vec<Value> =
+                task_rows.iter().map(|row| row.get::<_, Value>(0)).collect();
+            Ok(json!({
+                "events": events,
+                "cancelled_tasks": cancelled_tasks,
+            }))
+        })
     }
 
     /// Build the unified [`TaskRecoveryView`] map for `/api/missions`, `/api/home`, and Task Detail.

@@ -28,7 +28,7 @@ pub(crate) use operations::{
 };
 pub(crate) use settings::test_database_urls;
 pub(crate) use state::{Event, Monitor};
-pub(crate) use util::{scrub, time_text};
+pub(crate) use util::{parse_span, scrub, time_text};
 
 // Named outside the alerts by tests only.
 #[cfg(test)]

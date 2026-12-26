@@ -1,6 +1,160 @@
 use serde_json::json;
 
-use super::{Flags, format_trace_table, parse_trace_task_id, trace, trace_cost};
+use super::{
+    Flags, build_failure_summary, format_failure_summary, format_trace_table, parse_trace_task_id,
+    trace, trace_cost,
+};
+
+fn failure_event(
+    task_id: i64,
+    event_id: i64,
+    kind: &str,
+    verdict: Option<&str>,
+    reason: Option<&str>,
+    by: Option<&str>,
+) -> serde_json::Value {
+    json!({
+        "task_id": task_id,
+        "mission_task_id": task_id,
+        "mission_id": 3,
+        "state": "cancelled",
+        "updated_at_ms": 2_000,
+        "event": {
+            "id": event_id,
+            "at_ms": 2_000,
+            "type": kind,
+            "verdict": verdict,
+            "class": null,
+            "reason": reason,
+            "by": by,
+            "yielded": false,
+            "reissued_as": null,
+            "reassigned_as": null,
+        }
+    })
+}
+
+#[test]
+fn failure_summary_buckets_and_missing_counts_are_explicit() {
+    let mut events = vec![
+        failure_event(
+            1,
+            10,
+            "task.gated",
+            Some("rejected"),
+            Some("check failed"),
+            None,
+        ),
+        failure_event(2, 11, "task.gated", Some("host_fault"), None, None),
+        failure_event(
+            3,
+            12,
+            "task.gated",
+            Some("aborted"),
+            Some("command timed out"),
+            None,
+        ),
+        failure_event(
+            4,
+            13,
+            "task.gated",
+            Some("stale"),
+            Some("behind main"),
+            None,
+        ),
+        failure_event(5, 14, "task.cancelled", None, None, Some("operator")),
+        failure_event(6, 15, "task.aborted", None, None, None),
+    ];
+    let mut orphan = failure_event(8, 16, "task.gated", Some("host_fault"), None, None);
+    orphan["mission_task_id"] = json!(null);
+    events.push(orphan);
+    let mut missing_id = failure_event(0, 17, "task.aborted", None, None, None);
+    missing_id["task_id"] = json!(null);
+    events.push(missing_id);
+    let cancelled = json!({
+        "task_id": 7,
+        "mission_task_id": 7,
+        "mission_id": 3,
+        "state": "cancelled",
+        "updated_at_ms": 2_000,
+        "event": null,
+    });
+    let evidence = json!({"events": events, "cancelled_tasks": [cancelled]});
+    let report = build_failure_summary(&evidence, 1_000, 3_000);
+    assert_eq!(report["totals"]["tasks"], 8);
+    assert_eq!(report["totals"]["matching_events"], 8);
+    assert_eq!(report["buckets"]["gate_rejected"], 1);
+    assert_eq!(report["buckets"]["host_fault"], 2);
+    assert_eq!(report["buckets"]["timeout"], 1);
+    assert_eq!(report["buckets"]["superseded"], 1);
+    assert_eq!(report["buckets"]["manual_cancel"], 1);
+    assert_eq!(report["buckets"]["unknown"], 2);
+    assert_eq!(report["missing"]["events_without_task_id"], 1);
+    assert_eq!(report["missing"]["events_without_mission_task"], 1);
+    assert_eq!(report["missing"]["cancelled_tasks_without_event"], 1);
+    assert_eq!(report["missing"]["tasks_without_cause_detail"], 2);
+    assert_eq!(report["missing"]["unclassified_tasks"], 2);
+    let table = format_failure_summary(&report);
+    assert!(table.contains("SPAWN TRACE SUMMARY"));
+    assert!(table.contains("gate_rejected"));
+    assert!(table.contains("cancelled_tasks_without_event=1"));
+    assert!(table.contains("T7"));
+}
+
+#[test]
+fn failure_summary_uses_latest_event_per_task_not_input_order() {
+    let stale = failure_event(1, 20, "task.gated", Some("stale"), None, None);
+    let rejected = failure_event(1, 19, "task.gated", Some("rejected"), None, None);
+    let evidence = json!({"events": [stale, rejected], "cancelled_tasks": []});
+    let report = build_failure_summary(&evidence, 0, 100);
+    assert_eq!(report["totals"]["tasks"], 1);
+    assert_eq!(report["buckets"]["superseded"], 1);
+    assert_eq!(report["buckets"]["gate_rejected"], 0);
+    assert_eq!(report["tasks"][0]["event_id"], 20);
+}
+
+#[test]
+fn trace_summary_validates_flag_combinations_before_opening_store() {
+    let bad_since = Flags::parse_with_switches(
+        &["--summary".into(), "--since".into(), "soon".into()],
+        &["json", "summary"],
+    )
+    .expect("flag syntax");
+    assert!(
+        trace(&bad_since)
+            .expect_err("bad span")
+            .contains("positive span")
+    );
+
+    let zero_since = Flags::parse_with_switches(
+        &["--summary".into(), "--since".into(), "0s".into()],
+        &["json", "summary"],
+    )
+    .expect("flag syntax");
+    assert!(trace(&zero_since).is_err());
+
+    let both = Flags::parse_with_switches(
+        &["--summary".into(), "--task".into(), "4".into()],
+        &["json", "summary"],
+    )
+    .expect("flag syntax");
+    assert!(
+        trace(&both)
+            .expect_err("mutually exclusive")
+            .contains("mutually exclusive")
+    );
+
+    let since_with_task = Flags::parse_with_switches(
+        &["--task".into(), "4".into(), "--since".into(), "1h".into()],
+        &["json", "summary"],
+    )
+    .expect("flag syntax");
+    assert!(
+        trace(&since_with_task)
+            .expect_err("since requires summary")
+            .contains("requires --summary")
+    );
+}
 
 #[test]
 fn trace_rejects_unknown_flag_before_opening_store() {

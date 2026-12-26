@@ -1,5 +1,6 @@
 //! `status`, `fleet`, and `tail`: read-only views of the fleet log and tasks.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
@@ -22,10 +23,7 @@ pub(crate) const TAIL_USAGE: &str = "usage: spawn tail --session <session id> [-
                                      (one session's latest judgement, newest events, judgements and\n       \
                                      commands, as JSON; --events: 1 to 200, default 20)";
 
-pub(crate) const TRACE_USAGE: &str = "usage: spawn trace --task <id> [--json]\n      \
-                                      (read-only task causal trace: sessions, remote jobs, retries,\n       \
-                                      failovers, gate/rework stages, model/gate/queue time, and\n       \
-                                      tokens/USD with explicit unpriced and missing-data counts)";
+pub(crate) const TRACE_USAGE: &str = "usage: spawn trace --task <id> [--json]\n       spawn trace --summary [--since <90s|30m|2h|1d|ms>] [--json]\n      (read-only task causal trace: sessions, remote jobs, retries,\n       failovers, gate/rework stages, model/gate/queue time, and\n       tokens/USD with explicit unpriced and missing-data counts; --summary\n       aggregates the latest failure/cancellation record per task into\n       gate_rejected, host_fault, timeout, superseded, manual_cancel, and\n       unknown causes, with explicit missing-evidence counts; default --since: 24h)";
 
 const MAX_TASK_TITLE_CHARS: usize = 120;
 const MAX_ALERT_TEXT_CHARS: usize = 200;
@@ -93,6 +91,38 @@ fn parse_trace_task_id(flags: &Flags) -> Result<i64, String> {
 }
 
 pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
+    if flags.switch("summary") {
+        if flags.get("task").is_some() {
+            return Err(format!(
+                "--task and --summary are mutually exclusive\n{TRACE_USAGE}"
+            ));
+        }
+        if let Some(unknown) = flags.names().find(|name| *name != "since") {
+            return Err(format!("unknown flag --{unknown}\n{TRACE_USAGE}"));
+        }
+        let since_text = flags.get("since").unwrap_or_else(|| "24h".to_string());
+        let span_ms = crate::alerts::parse_span(&since_text)
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| {
+                format!("--since must be a positive span (90s, 30m, 2h, 1d) or ms\n{TRACE_USAGE}")
+            })?;
+        let store = open_store()?;
+        let until_ms = store.now_ms().map_err(|e| e.to_string())?;
+        let since_ms = until_ms.saturating_sub(span_ms);
+        let evidence = store
+            .task_failure_evidence(since_ms, until_ms)
+            .map_err(|e| e.to_string())?;
+        let report = build_failure_summary(&evidence, since_ms, until_ms);
+        if flags.switch("json") {
+            print_pretty(&report, "{}");
+        } else {
+            print!("{}", format_failure_summary(&report));
+        }
+        return Ok(0);
+    }
+    if flags.get("since").is_some() {
+        return Err(format!("--since requires --summary\n{TRACE_USAGE}"));
+    }
     let task_id = parse_trace_task_id(flags)?;
     let store = open_store()?;
     let report = store
@@ -105,6 +135,232 @@ pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
         print!("{}", format_trace_table(&report));
     }
     Ok(0)
+}
+
+const ROOT_CAUSES: [&str; 6] = [
+    "gate_rejected",
+    "host_fault",
+    "timeout",
+    "superseded",
+    "manual_cancel",
+    "unknown",
+];
+
+fn nonempty_text(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn is_timeout_reason(reason: &str) -> bool {
+    ["timeout", "timed out", "deadline exceeded"]
+        .iter()
+        .any(|needle| reason.contains(needle))
+}
+
+fn failure_bucket(event: &Value) -> &'static str {
+    let kind = event["type"].as_str().unwrap_or("");
+    let verdict = event["verdict"].as_str().unwrap_or("");
+    let class = event["class"].as_str().unwrap_or("");
+    let reason = event["reason"].as_str().unwrap_or("").to_ascii_lowercase();
+    let successor = !event["reissued_as"].is_null() || !event["reassigned_as"].is_null();
+    let superseded_reason = [
+        "superseded",
+        "newer main",
+        "newer task",
+        "reissued as",
+        "reassigned as",
+    ]
+    .iter()
+    .any(|needle| reason.contains(needle));
+    if verdict == "stale" || class == "superseded" || successor || superseded_reason {
+        return "superseded";
+    }
+    if matches!(verdict, "rejected" | "conflict" | "incompatible") {
+        return "gate_rejected";
+    }
+    if matches!(verdict, "host_fault" | "no_room" | "aborted") || class == "infrastructure" {
+        return if is_timeout_reason(&reason) {
+            "timeout"
+        } else {
+            "host_fault"
+        };
+    }
+    if matches!(kind, "task.aborted" | "task.cancelled" | "task.over_budget") {
+        if is_timeout_reason(&reason) {
+            return "timeout";
+        }
+        if reason.contains("host fault")
+            || reason.contains("host_fault")
+            || reason.contains("infrastructure failure")
+            || reason.contains("runner failed")
+        {
+            return "host_fault";
+        }
+        let yielded = event["yielded"].as_bool().unwrap_or(false);
+        let manual_reason = reason.contains("manual")
+            || reason.contains("owner requested")
+            || reason.contains("user requested");
+        if kind == "task.cancelled"
+            && !yielded
+            && (nonempty_text(&event["by"]).is_some() || manual_reason)
+        {
+            return "manual_cancel";
+        }
+    }
+    "unknown"
+}
+
+fn upsert_failure_task(tasks: &mut BTreeMap<i64, Value>, row: &Value) {
+    let Some(task_id) = row["task_id"].as_i64() else {
+        return;
+    };
+    let entry = tasks.entry(task_id).or_insert_with(|| {
+        json!({
+            "task_id": task_id,
+            "mission_id": Value::Null,
+            "state": Value::Null,
+            "updated_at_ms": Value::Null,
+            "latest_event": Value::Null,
+        })
+    });
+    for field in ["mission_id", "state", "updated_at_ms"] {
+        if !row[field].is_null() {
+            entry[field] = row[field].clone();
+        }
+    }
+    let Some(event_id) = row["event"]["id"].as_i64() else {
+        return;
+    };
+    let replace = entry["latest_event"]["id"]
+        .as_i64()
+        .is_none_or(|previous| event_id >= previous);
+    if replace {
+        entry["latest_event"] = row["event"].clone();
+    }
+}
+
+fn build_failure_summary(evidence: &Value, since_ms: i64, until_ms: i64) -> Value {
+    let events = evidence["events"].as_array();
+    let cancelled = evidence["cancelled_tasks"].as_array();
+    let empty = Vec::new();
+    let events = events.unwrap_or(&empty);
+    let cancelled = cancelled.unwrap_or(&empty);
+    let mut tasks = BTreeMap::new();
+    let mut missing_task_id = 0_u64;
+    let mut missing_mission_task = 0_u64;
+    for row in events {
+        if row["task_id"].as_i64().is_none() {
+            missing_task_id += 1;
+            continue;
+        }
+        if row["mission_task_id"].is_null() {
+            missing_mission_task += 1;
+        }
+        upsert_failure_task(&mut tasks, row);
+    }
+    for row in cancelled {
+        upsert_failure_task(&mut tasks, row);
+    }
+
+    let mut buckets: BTreeMap<String, u64> = ROOT_CAUSES
+        .iter()
+        .map(|bucket| ((*bucket).to_string(), 0))
+        .collect();
+    let mut cancelled_without_event = 0_u64;
+    let mut without_cause_detail = 0_u64;
+    let mut unclassified = 0_u64;
+    let mut rows = Vec::with_capacity(tasks.len());
+    for (task_id, task) in tasks {
+        let event = &task["latest_event"];
+        let bucket = if event.is_null() {
+            cancelled_without_event += 1;
+            without_cause_detail += 1;
+            "unknown"
+        } else {
+            let has_detail = ["verdict", "reason", "by"]
+                .iter()
+                .any(|field| nonempty_text(&event[field]).is_some());
+            if !has_detail {
+                without_cause_detail += 1;
+            }
+            failure_bucket(event)
+        };
+        *buckets.entry(bucket.to_string()).or_insert(0) += 1;
+        if bucket == "unknown" {
+            unclassified += 1;
+        }
+        rows.push(json!({
+            "task_id": task_id,
+            "mission_id": task["mission_id"],
+            "state": task["state"],
+            "updated_at_ms": task["updated_at_ms"],
+            "bucket": bucket,
+            "event_id": event["id"],
+            "event_at_ms": event["at_ms"],
+            "event_type": event["type"],
+            "verdict": event["verdict"],
+            "reason": event["reason"],
+            "by": event["by"],
+        }));
+    }
+    json!({
+        "schema_version": 1,
+        "window": {"since_ms": since_ms, "until_ms": until_ms},
+        "basis": "latest_matching_failure_or_cancellation_event_per_task",
+        "totals": {
+            "tasks": rows.len(),
+            "matching_events": events.len(),
+            "cancelled_task_rows": cancelled.len(),
+        },
+        "buckets": buckets,
+        "missing": {
+            "events_without_task_id": missing_task_id,
+            "events_without_mission_task": missing_mission_task,
+            "cancelled_tasks_without_event": cancelled_without_event,
+            "tasks_without_cause_detail": without_cause_detail,
+            "unclassified_tasks": unclassified,
+        },
+        "tasks": rows,
+    })
+}
+
+fn format_failure_summary(report: &Value) -> String {
+    let mut out = String::new();
+    let window = &report["window"];
+    let totals = &report["totals"];
+    let _ = writeln!(
+        out,
+        "SPAWN TRACE SUMMARY since={} until={} tasks={} events={}",
+        window["since_ms"], window["until_ms"], totals["tasks"], totals["matching_events"]
+    );
+    for bucket in ROOT_CAUSES {
+        let _ = writeln!(out, "  {bucket:<14} {}", report["buckets"][bucket]);
+    }
+    let missing = &report["missing"];
+    let _ = writeln!(
+        out,
+        "MISSING events_without_task_id={} events_without_mission_task={} \
+         cancelled_tasks_without_event={} tasks_without_cause_detail={} unclassified={}",
+        missing["events_without_task_id"],
+        missing["events_without_mission_task"],
+        missing["cancelled_tasks_without_event"],
+        missing["tasks_without_cause_detail"],
+        missing["unclassified_tasks"]
+    );
+    for task in report["tasks"].as_array().into_iter().flatten() {
+        let reason = task["reason"]
+            .as_str()
+            .map(|text| format!(" reason={}", collapse_single_line(text, 160)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  T{} mission={} state={} {} event={}{reason}",
+            task["task_id"], task["mission_id"], task["state"], task["bucket"], task["event_id"]
+        );
+    }
+    out
 }
 
 fn is_open_task_state(state: &str, mission_has_gate: bool) -> bool {

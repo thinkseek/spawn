@@ -9,9 +9,11 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 32] = [
+const BUILT_IN: [(&str, [f64; 4]); 40] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
+    ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
+    ("claude-sonnet-5-6", [2.0, 10.0, 2.5, 0.1]),
     ("claude-sonnet-5-5", [2.0, 10.0, 2.5, 0.1]),
     ("claude-opus-4-8", [5.0, 25.0, 6.25, 0.5]),
     ("claude-opus-4-7", [5.0, 25.0, 6.25, 0.5]),
@@ -20,6 +22,8 @@ const BUILT_IN: [(&str, [f64; 4]); 32] = [
     ("claude-sonnet-4-5", [3.0, 15.0, 3.75, 0.3]),
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
     ("claude-opus-5", [4.0, 20.0, 5.0, 0.2]),
+    ("deepseek-ai/DeepSeek-V4.1-Flash", [0.27, 1.10, 0.27, 0.07]),
+    ("deepseek-v4.1-flash", [0.27, 1.10, 0.27, 0.07]),
     ("deepseek-v4-1-flash", [0.27, 1.10, 0.27, 0.07]),
     ("deepseek-v4p1-flash", [0.27, 1.10, 0.27, 0.07]),
     ("deepseek-v4p1-flash-1214", [0.27, 1.10, 0.27, 0.07]),
@@ -42,6 +46,10 @@ const BUILT_IN: [(&str, [f64; 4]); 32] = [
     ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.184]),
     ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
+    ("model_api/seed-lite", [0.0, 0.0, 0.0, 0.0]),
+    ("model_api/experimental_0812_256k", [0.0, 0.0, 0.0, 0.0]),
+    ("auto_model/alwaysday1_max", [0.0, 0.0, 0.0, 0.0]),
+    ("ark/kuka-t", [0.0, 0.0, 0.0, 0.0]),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +222,10 @@ pub(crate) fn declaration(flags: &crate::Flags) -> Result<ModelPrice, String> {
     };
     Ok(ModelPrice::Rates(rates))
 }
+
+#[cfg(test)]
+#[path = "model_prices_tests.rs"]
+mod model_prices_tests;
 
 #[cfg(test)]
 mod tests {

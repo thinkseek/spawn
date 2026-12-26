@@ -150,7 +150,7 @@ const MORE_USAGE: &str = concat!(
      spawn config docker-plan [--config <path>] [--data-dir <dir>] [--image <image>] [--json]\n       \
      spawn doctor [--config <path>] [--root <dir>] [--json]\n       \
      spawn status [--json] [--all]\n       \
-     spawn trace --task <id> [--json]\n       \
+     spawn trace --task <id> [--json]\n       spawn trace --summary [--since <90s|30m|2h|1d|ms>] [--json]\n       \
      spawn dataset export --out <dir>   (private redacted SWE trajectory JSONL + summary; spawn dataset export --help for flags)\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
      spawn auth list [--config <path>] [--json]\n       \
@@ -298,7 +298,7 @@ const COMMANDS: &[Command] = &[
         inspect::tail(&Flags::parse(r)?)
     }),
     cmd("trace", &[inspect::TRACE_USAGE], |r| {
-        inspect::trace(&Flags::parse_with_switches(r, &["json"])?)
+        inspect::trace(&Flags::parse_with_switches(r, &["json", "summary"])?)
     }),
     cmd("dataset", &[swe_dataset::USAGE], swe_dataset::command),
     cmd("run", &[engine::USAGE], engine::run),
