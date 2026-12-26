@@ -18,9 +18,10 @@ use tiny_http::{Header, Method, Request, Response};
 use super::auth_token::{
     AuthPrincipal, hash_device_token, is_device_token_format, mint_device_token,
 };
+use super::lock::lock;
 use super::{
     AccessDenied, BAD_REQUEST, Shared, authorize_mutation_request, checkout_human, err, header,
-    is_json, json_response, lock, not_allowed, presented_token, query_param, read_body,
+    is_json, json_response, not_allowed, presented_token, query_param, read_body,
     refuse_readonly_mutation, set_field,
 };
 

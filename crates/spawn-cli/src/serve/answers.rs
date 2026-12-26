@@ -12,7 +12,7 @@ use tiny_http::{Request, Response};
 
 use super::gzip;
 use super::input_cache::Flight;
-use super::lock;
+use super::lock::lock;
 
 pub(super) const SHARE_FOR: Duration = Duration::from_secs(1);
 const SWEEP_PAST: usize = 64;

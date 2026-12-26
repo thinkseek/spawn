@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use spawn_core::control::{ControlRecord, ControllersDrillOutcome, DrillOutcome};
 
 use super::Figure;
-use crate::serve::lock;
+use crate::serve::lock::lock;
 
 pub(super) const UNIT_LIMIT: Duration = Duration::from_secs(3);
 const UNIT_KEPT_MS: i64 = 60_000;

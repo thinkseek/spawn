@@ -18,7 +18,8 @@ use rustix::net::sockopt;
 use tiny_http::{Request, Server};
 
 pub(super) use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
-use super::{err, lock};
+use super::err;
+use super::lock::lock;
 
 const SCRATCH: usize = 64 * 1024;
 const ACCEPT_BATCH: usize = 64;

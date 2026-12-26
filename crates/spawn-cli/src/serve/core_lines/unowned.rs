@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::schemas::{self, UrlFile};
 use super::scratch::{self, Bound, Claimed, Unowned};
-use crate::serve::lock;
+use crate::serve::lock::lock;
 
 pub(super) const READ_EVERY_MS: i64 = 600_000;
 pub(super) const FIRST_WAIT: Duration = Duration::from_secs(10);

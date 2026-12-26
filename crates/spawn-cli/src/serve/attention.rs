@@ -253,14 +253,14 @@ fn transcript_said_cached(turn: &Value) -> Option<Said> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos());
-    if let Some((_, (_, _, cached))) = super::lock(&CACHE)
+    if let Some((_, (_, _, cached))) = super::lock::lock(&CACHE)
         .iter()
         .find(|(p, (c_len, c_mtime, _))| p == path && *c_len == len && *c_mtime == mtime)
     {
         return Some(cached.clone());
     }
     let parsed = transcript_tail(turn).map(|bytes| said(&bytes))?;
-    let mut guard = super::lock(&CACHE);
+    let mut guard = super::lock::lock(&CACHE);
     guard.retain(|(p, _)| p != path);
     if guard.len() >= CAP {
         guard.remove(0);

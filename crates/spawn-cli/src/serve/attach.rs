@@ -53,10 +53,11 @@ pub(crate) struct EnsureGuardianOutcome {
     pub(crate) fallback: bool,
     pub(crate) fallback_reason: Option<String>,
 }
+use super::lock::lock;
 use super::transport::{UpgradeOutcome, UpgradeRefused};
 use super::{
-    AccessDenied, Shared, dec_count, err, give_back_reader, json_response, lock, not_allowed,
-    now_ms, open_store, request_connection_upgrade, request_has_lazy_body, respond_terminal_json,
+    AccessDenied, Shared, dec_count, err, give_back_reader, json_response, not_allowed, now_ms,
+    open_store, request_connection_upgrade, request_has_lazy_body, respond_terminal_json,
     respond_terminal_raw, session_id, static_header,
 };
 
