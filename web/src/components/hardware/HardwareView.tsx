@@ -656,9 +656,11 @@ export function HardwareView({
     "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-caption transition-colors hover:bg-surface-hover",
     FOCUS_RING,
   );
-  const scopeOptions: Array<{ name: string | null; label: string }> = data
-    ? [{ name: null, label: t("全部节点", "All nodes") }, ...data.nodes.map((n) => ({ name: n.name, label: n.name }))]
-    : [];
+  const scopeNodes = data ? data.nodes : homeBootstrapNodes;
+  const scopeOptions: Array<{ name: string | null; label: string }> =
+    scopeNodes.length > 0
+      ? [{ name: null, label: t("全部节点", "All nodes") }, ...scopeNodes.map((n) => ({ name: n.name, label: n.name }))]
+      : [];
 
   return (
     <PageShell

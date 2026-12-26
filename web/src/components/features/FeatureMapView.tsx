@@ -606,7 +606,7 @@ export function FeatureMapView({
         {!coverage && cairnProof?.verified_ok && (
           <span data-testid="cairn-proof-badge"
             title={tr(locale, `Cairn 证明离线校验通过：${cairnProof.units} 单元 / ${cairnProof.ops_count} 操作`, `Cairn proof verified offline: ${cairnProof.units} units / ${cairnProof.ops_count} ops`)}
-            className={cx("inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium", TONE_CHIP.ok, FOCUS_RING)}>
+            className={cx("hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium sm:inline-flex", TONE_CHIP.ok, FOCUS_RING)}>
             <ShieldCheck size={12} aria-hidden="true" />
             {tr(locale, `Cairn 已验证 · ${cairnProof.units} 单元`, `Cairn verified · ${cairnProof.units} units`)}
           </span>
