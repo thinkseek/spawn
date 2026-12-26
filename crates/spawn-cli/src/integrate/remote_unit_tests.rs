@@ -1,4 +1,6 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt as _;
