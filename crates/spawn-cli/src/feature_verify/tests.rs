@@ -224,6 +224,7 @@ fn scenario_env_and_selection_contract() {
         for k in SCENARIO_ENV_STRIP {
             assert_eq!(set.get(OsStr::new(k)), Some(&None), "must strip {k}");
         }
+        assert_eq!(set.get(OsStr::new("SPAWN_DATABASE_URL")), Some(&None));
         assert_eq!(set.get(OsStr::new("SPAWN_BIN")), Some(&Some(real.clone())));
     }
     assert_eq!(
