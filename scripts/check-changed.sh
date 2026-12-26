@@ -56,10 +56,11 @@ done < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
 STAGED=$(git diff --cached --name-only)
 
 NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES_MANIFEST=0 NEED_AD_FEATURES=0
-NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0
+NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0 NEED_CAIRN_WIRING=0
 CRATES=() SH_FILES=() RSI_SH_FILES=()
 for f in "${CHANGED[@]}"; do
   case "$f" in crates/*|scripts/*|deploy/*|web/src/*|Cargo.toml|gate.toml) NEED_HEALTH=1 ;; esac
+  case "$f" in spec/cairn/*|crates/spawn-core/src/l0_budget/*|crates/spawn-core/src/node_proto/*verified*|crates/spawn-postgres/sql/schema.sql|scripts/check-cairn-wiring.py) NEED_CAIRN_WIRING=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
   case "$f" in docs/feature-map/*|gate.toml) NEED_FEATURES_MANIFEST=1 ;; esac
   case "$f" in docs/*|AGENTS.md|README*.md|gate.toml|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
@@ -164,6 +165,7 @@ if [ "${#CRATES[@]}" -gt 0 ]; then
 fi
 [ "${#SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck "${SH_FILES[@]}"
 [ "${#RSI_SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck -S error "${RSI_SH_FILES[@]}"
+[ "$NEED_CAIRN_WIRING" -eq 0 ] || run_cmd python3 -I scripts/check-cairn-wiring.py
 if [ -n "$GATE_BIN" ]; then
   if [ "$NEED_AD_FEATURES" -eq 1 ] && [ "$NEED_FEATURES_MANIFEST" -eq 0 ]; then
     run_cmd cargo run --bin spawn --locked -- features check --purity enforce --deps enforce

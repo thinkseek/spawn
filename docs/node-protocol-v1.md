@@ -107,7 +107,7 @@ node-owned env (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TE
 
 Owner-only `spawn node release <tag>|off` writes singleton `spawn_node_release` (`seq` monotonic, `tag` `^v?[A-Za-z0-9._-]{1,64}$`, `build_sha`, `assets` `<= 16` platform digests staged in
 `SPAWN_NODE_ARTIFACTS` and GC-protected). `spawn_node_gw_beat` emits optional `release` (omitted when none) only if: (1) active release has node's `spawn_node_platform` (`linux/amd64`, `linux/arm64`,
-`darwin/arm64`), (2) `build_sha` differs under `spawn_build_sha_same` prefix match, (3) zero nodes report `upgrade.state = "upgrading"`, (4) zero nodes report `rolled_back` for this `seq`.
+`darwin/arm64`), (2) `build_sha` differs under `spawn_build_sha_same` prefix match, (3) zero nodes report `upgrade.state = "upgrading"`, (4) `rolled_back = false` on `spawn_node_release` (persisted on any matching `rolled_back` beat so a node restart cannot clear the halt) and zero nodes report `rolled_back` for this `seq`.
 
 Optional beat `upgrade`: `{"seq": 1..2^53-1, "state": "upgrading"|"rolled_back", "build_sha": "<7-64 hex>", "reason"?: "fetch_failed"|"verify_failed"|"crash_loop"|"no_beat"}` (`reason` required on
 `rolled_back`; malformed blocks dropped). Rollout verdict wording: `current`, `upgrading to <tag>`, `rolled back from <tag>: <reason>`, `behind` (stale seqs do not override active release).

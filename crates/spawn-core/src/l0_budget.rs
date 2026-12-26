@@ -1,6 +1,7 @@
 //! Formally verified L0 `tmpfs` gate budget kernel shared with `spawn-node`.
 //! Source of truth: `spec/cairn/l0_budget.ca` (`spec/cairn/l0_budget.proof.json`).
 
+#[rustfmt::skip]
 mod cairn_verified;
 
 /// Resolved scheduler L0 charge and outer `tmpfs` mount size (MiB).
