@@ -1078,6 +1078,7 @@ pub struct TuiSnapshot {
     rule: Option<String>,
     blocker_visible: bool,
     choices: Vec<TuiChoice>,
+    t3_json: Option<String>,
     snapshot_hash: u64,
 }
 
@@ -1112,8 +1113,21 @@ impl TuiSnapshot {
             rule: obs.rule,
             blocker_visible: obs.blocker_visible,
             choices,
+            t3_json: None,
             snapshot_hash,
         }
+    }
+
+    /// Attaches optional structured T3 Code projection JSON to this snapshot.
+    #[must_use]
+    pub fn with_t3_json(mut self, t3_json: Option<String>) -> Self {
+        self.t3_json = t3_json.filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Optional structured T3 Code projection JSON carried alongside plain lines.
+    pub fn t3_json(&self) -> Option<&str> {
+        self.t3_json.as_deref()
     }
 
     /// Builds a [`TuiSnapshot`] from framed `terminal.attach(observe: true)` VT output
@@ -1428,6 +1442,8 @@ struct TuiSnapshotWire<'a> {
     rule: Option<Cow<'a, str>>,
     blocker_visible: bool,
     choices: Cow<'a, [TuiChoice]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t3_json: Option<Cow<'a, str>>,
     guard: ScreenGuard,
     snapshot_hash: u64,
 }
@@ -1447,6 +1463,7 @@ impl Serialize for TuiSnapshot {
             rule: self.rule.as_deref().map(Cow::Borrowed),
             blocker_visible: self.blocker_visible,
             choices: Cow::Borrowed(&self.choices),
+            t3_json: self.t3_json.as_deref().map(Cow::Borrowed),
             guard: self.guard(),
             snapshot_hash: self.snapshot_hash,
         };
@@ -1485,6 +1502,7 @@ impl<'de> Deserialize<'de> for TuiSnapshot {
             rule: wire.rule.map(Cow::into_owned),
             blocker_visible: wire.blocker_visible,
             choices: wire.choices.into_owned(),
+            t3_json: wire.t3_json.map(Cow::into_owned),
             snapshot_hash: wire.snapshot_hash,
         })
     }
@@ -2244,6 +2262,20 @@ pub enum TuiAction {
         /// Wait timeout in milliseconds.
         timeout_ms: u64,
     },
+    /// Answer a pending T3 Code runtime request (approval or user input question).
+    RespondRequest {
+        /// Pending runtime request identifier.
+        request_id: String,
+        /// Optional approval decision (`accept`, `acceptForSession`, `acceptAlways`, `decline`, `cancel`, `dismiss`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        /// Optional feedback accompanying a decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+        /// Answers keyed by question identifier for `user_input` requests.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, String>,
+    },
 }
 
 /// Typed outcome returned by `HerdrGlobalClient::execute`.
@@ -2270,6 +2302,13 @@ pub enum TuiActionOutcome {
     Interrupted(InterruptReport),
     /// Event-driven wait result.
     Waited(WaitOutcome),
+    /// Runtime request response report (`terminal.respond`).
+    RequestResponded {
+        /// Runtime request identifier answered.
+        request_id: String,
+        /// Outcome word (`"responded"`, `"dismissed"`).
+        outcome: String,
+    },
 }
 
 /// Result classification returned by `herdr-core` `terminal.interrupt`.

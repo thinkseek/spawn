@@ -413,6 +413,9 @@ pub struct RemoteRawSnapshot {
     /// Monotonic turn counter.
     #[serde(default)]
     pub turn: u64,
+    /// Optional structured T3 Code projection JSON (`messages` + `pending_requests`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_json: Option<String>,
 }
 
 impl RemoteRawSnapshot {
@@ -425,6 +428,7 @@ impl RemoteRawSnapshot {
                     self.how.as_deref(),
                     self.why.as_deref(),
                     self.agent.as_deref(),
+                    self.t3_json.as_deref(),
                 ])
                 && self
                     .raw_vt
@@ -433,7 +437,8 @@ impl RemoteRawSnapshot {
                 && self
                     .raw_text
                     .as_ref()
-                    .is_none_or(|t| t.len() <= MAX_SNAPSHOT_VT_BYTES),
+                    .is_none_or(|t| t.len() <= MAX_SNAPSHOT_VT_BYTES)
+                && self.t3_json.as_ref().is_none_or(|j| j.len() <= 128 * 1024),
             "invalid remote snapshot field",
         )?;
         self.osc_status
@@ -489,6 +494,21 @@ pub enum BridgeRpcCommand {
     /// On-demand summon/ensure of the node's guardian terminal via `guardian.ensure`.
     #[serde(rename = "guardian.ensure")]
     EnsureGuardian {},
+    /// Respond to a pending T3 Code runtime request (approval or user input) via `terminal.respond`.
+    #[serde(rename = "terminal.respond")]
+    RespondRequest {
+        /// Pending runtime request identifier.
+        request_id: String,
+        /// Approval decision (`accept`, `acceptForSession`, `acceptAlways`, `decline`, `cancel`, `dismiss`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        /// Optional feedback accompanying a decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+        /// Answers keyed by question identifier for `user_input` requests.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, String>,
+    },
 }
 
 impl BridgeRpcCommand {
@@ -512,6 +532,28 @@ impl BridgeRpcCommand {
                 output_contains, ..
             } if output_contains.as_deref().is_some_and(has_nul) => {
                 Err(Error::Body("invalid terminal.wait command"))
+            }
+            Self::RespondRequest {
+                request_id,
+                decision,
+                feedback,
+                answers,
+            } if request_id.is_empty()
+                || request_id.len() > 256
+                || has_nul(request_id)
+                || (decision.is_none() && answers.is_empty())
+                || decision
+                    .as_deref()
+                    .is_some_and(|d| d.is_empty() || d.len() > 64 || has_nul(d))
+                || feedback
+                    .as_deref()
+                    .is_some_and(|f| f.len() > 8192 || has_nul(f))
+                || answers.len() > 32
+                || answers.iter().any(|(k, v)| {
+                    k.is_empty() || k.len() > 128 || has_nul(k) || v.len() > 4096 || has_nul(v)
+                }) =>
+            {
+                Err(Error::Body("invalid terminal.respond command"))
             }
             _ => Ok(()),
         }
@@ -635,6 +677,14 @@ pub enum BridgeRpcResult {
         /// Guardian readiness status (`"running"`, `"started"`, ...).
         status: String,
     },
+    /// Outcome of `terminal.respond`.
+    #[serde(rename = "terminal.respond")]
+    RespondRequest {
+        /// Runtime request identifier answered.
+        request_id: String,
+        /// Outcome word (`"responded"`, `"dismissed"`).
+        outcome: String,
+    },
 }
 
 impl BridgeRpcResult {
@@ -662,6 +712,16 @@ impl BridgeRpcResult {
                     || status.is_empty()
                     || status.len() > 64
                     || any_opt_nul(&[Some(terminal), Some(status)])
+            }
+            Self::RespondRequest {
+                request_id,
+                outcome,
+            } => {
+                request_id.is_empty()
+                    || request_id.len() > 256
+                    || outcome.is_empty()
+                    || outcome.len() > 64
+                    || any_opt_nul(&[Some(request_id), Some(outcome)])
             }
         };
         if bad {

@@ -3030,6 +3030,29 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
             Ok(())
         }
         TuiAction::WaitSettled { timeout_ms, .. } => check_agent_wait_ms(*timeout_ms, "timeout_ms"),
+        TuiAction::RespondRequest {
+            request_id,
+            decision,
+            feedback,
+            answers,
+        } => {
+            if request_id.trim().is_empty() || request_id.len() > 256 {
+                return Err((400, format!("{BAD_REQUEST}invalid request_id")));
+            }
+            if decision.is_none() && answers.is_empty() {
+                return Err((
+                    400,
+                    format!("{BAD_REQUEST}respond_request requires decision or answers"),
+                ));
+            }
+            if feedback.as_deref().is_some_and(|f| f.len() > 8192) || answers.len() > 32 {
+                return Err((
+                    400,
+                    format!("{BAD_REQUEST}respond_request payload too large"),
+                ));
+            }
+            Ok(())
+        }
     }
 }
 

@@ -1190,3 +1190,47 @@ fn structured_runtime_and_legacy_golden_frames() {
         assert!(parse_bridge_frame(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 }
+
+#[test]
+fn t3_respond_request_and_snapshot_t3_json_contracts() {
+    use std::collections::BTreeMap;
+    let req = BridgeFrame::RpcReq(BridgeRpcRequest {
+        id: "r1".into(),
+        local: "proc-abc123".into(),
+        scope: BridgeScope::All,
+        command: BridgeRpcCommand::RespondRequest {
+            request_id: "req-42".into(),
+            decision: Some("accept".into()),
+            feedback: Some("ok".into()),
+            answers: BTreeMap::new(),
+        },
+    });
+    let enc = encode_bridge_frame(&req).unwrap();
+    assert_eq!(parse_bridge_frame(&enc).unwrap(), req);
+    assert!(String::from_utf8_lossy(&enc).contains(r#""method":"terminal.respond""#));
+
+    // Reject empty decision+answers or empty request_id.
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_req","id":"r2","local":"proc-abc123","scope":"all","command":{"method":"terminal.respond","request_id":"req-42"}}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_req","id":"r3","local":"proc-abc123","scope":"all","command":{"method":"terminal.respond","request_id":"","decision":"accept"}}"#
+        )
+        .is_err()
+    );
+
+    let resp = BridgeFrame::RpcResp(BridgeRpcResponse {
+        id: "r1".into(),
+        result: Some(BridgeRpcResult::RespondRequest {
+            request_id: "req-42".into(),
+            outcome: "responded".into(),
+        }),
+        error: None,
+    });
+    let enc_resp = encode_bridge_frame(&resp).unwrap();
+    assert_eq!(parse_bridge_frame(&enc_resp).unwrap(), resp);
+}
