@@ -958,3 +958,48 @@ fn patrol_graft_peer_alert_persists_reconcile_error_evidence() {
     assert_eq!(rows[0]["text"], reason);
     assert_eq!(rows[0]["evidence"], json!({"source": "ops_patrol"}));
 }
+
+#[test]
+fn patrol_cross_repo_effect_probe_filter_and_registry_loader() {
+    use serde_json::json;
+
+    assert!(super::patrol::is_spawn_control_repo(&json!({
+        "sources": ["/home/ckl/.local/share/spawn-rsi/missions/spawn.git"]
+    })));
+    assert!(!super::patrol::is_spawn_control_repo(&json!({
+        "sources": ["/home/ckl/.local/share/spawn-rsi/missions/pa.git"]
+    })));
+
+    let sc = TestScratch::new("ops", "effprobe");
+    let reg_dir = sc.0.join("docs/feature-map");
+    fs::create_dir_all(&reg_dir).unwrap();
+    fs::write(
+        reg_dir.join("registry.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "initiative_id": "test-patrol-probe",
+            "boundary": {
+                "project_name": "demo",
+                "description": "demo",
+                "included_categories": ["code"],
+                "exclusions": []
+            },
+            "features": [{
+                "id": "cap-probe-demo",
+                "title": "Demo",
+                "summary": "Demo summary",
+                "kind": "capability",
+                "files": ["src/main.rs"],
+                "effect_probe": { "kind": "http_health", "url": "http://127.0.0.1:8796/health", "expect_status": 200 }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let baseline = "a".repeat(40);
+    let mission = json!({ "sources": [sc.0.to_str().unwrap()] });
+    let reg = super::patrol::load_cross_repo_registry(&mission, &baseline)
+        .expect("must load registry from mission source");
+    assert_eq!(reg.features.len(), 1);
+    assert!(reg.features[0].effect_probe().is_some());
+}
