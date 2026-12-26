@@ -701,26 +701,26 @@ impl PostgresStore {
         .map_err(|error| backend(&error))
     }
 
-    /// Detect an isolated schema carried by the connection's `search_path`
-    /// startup option (the test/e2e `options=-csearch_path=<schema>` seam).
-    /// A single explicit plain identifier other than `public` is isolated;
-    /// the default `"$user", public` path and anything else stay on the
-    /// cluster-wide migration path.
+    /// Detect an ephemeral `spawn_test_*` schema carried by the connection's
+    /// `search_path` startup option (the test/e2e `options=-csearch_path=<schema>`
+    /// seam). Production schemas (whether `public` or a custom non-`public`
+    /// schema) and anything ambiguous stay on `migrate_locked()`.
     fn detect_search_path_schema(&self) -> Result<Option<ValidatedSchemaName>, StoreError> {
         let mut client = self.lock();
         let setting: String = client
             .query_one("show search_path", &[])
             .map(|row| row.get(0))
             .map_err(|error| backend(&error))?;
-        Ok(isolated_schema_from_search_path(&setting))
+        Ok(test_schema_from_search_path(&setting))
     }
 
-    /// Migrate a schema-scoped URL (search_path option). Once the database
-    /// logins are provisioned, schema DDL runs on the lock-free isolated path
-    /// so many schemas migrate concurrently. The first migrator bootstraps
-    /// the cluster-wide roles under both locks; waiters re-check readiness
-    /// after acquiring the server lock and then release it before their own
-    /// schema apply.
+    /// Migrate an ephemeral `spawn_test_*` schema URL (search_path option).
+    /// Once the database logins are provisioned, schema DDL runs on the
+    /// lock-free isolated path so parallel test schemas migrate concurrently.
+    /// Production and custom non-test schemas never enter this path. The first
+    /// migrator bootstraps the cluster-wide roles under both locks; waiters
+    /// re-check readiness after acquiring the server lock and then release it
+    /// before their own schema apply.
     fn migrate_search_path_schema(
         &self,
         schema: &ValidatedSchemaName,
@@ -771,10 +771,11 @@ impl PostgresStore {
     }
 
     pub(crate) fn migrate_in(&self, maintenance_db: &str) -> Result<(), StoreError> {
-        // A default-scope store may still be positioned in one explicit
-        // schema via the URL's search_path option. Those migrations are
-        // isolated-schema migrations and take the concurrent fast path once
-        // the database logins exist.
+        // Only ephemeral `spawn_test_*` schemas supplied via the URL's
+        // `search_path` option take the concurrent fast path once database
+        // logins exist. All production/custom schemas stay on
+        // `migrate_locked()` so password rotation and concurrent index builds
+        // are never skipped outside tests.
         if matches!(self.schema, SchemaScope::Default)
             && let Some(schema) = self.detect_search_path_schema()?
         {
@@ -1673,24 +1674,37 @@ fn enter_schema(client: &mut Client, schema: &ValidatedSchemaName) -> Result<(),
         .map_err(|error| backend(&error))
 }
 
-/// Parse the `search_path` session setting into an isolated schema name.
-/// Only a single explicit plain identifier other than `public` qualifies;
-/// the default `"$user", public` path, `$user`, and quoted/invalid or
-/// multi-schema paths stay on the cluster-wide migration path.
-fn isolated_schema_from_search_path(setting: &str) -> Option<ValidatedSchemaName> {
-    let mut parts = setting
-        .split(',')
-        .map(|part| part.trim().trim_matches('"').trim())
-        .filter(|part| !part.is_empty());
-    let (Some(only), None) = (parts.next(), parts.next()) else {
-        return None;
-    };
-    if only == "public" || only.starts_with('$') {
+/// Parse a single `search_path` entry into an isolated `spawn_test_*` test
+/// schema name. Only Spawn's ephemeral test schemas qualify: production
+/// schemas (whether `public` or a custom non-`public` schema), multi-schema
+/// paths, trailing commas, and quoted non-canonical names stay on the
+/// cluster-wide locked migration path so password rotation and concurrent
+/// index builds are never skipped outside tests.
+fn test_schema_from_search_path(setting: &str) -> Option<ValidatedSchemaName> {
+    if setting.contains(',') {
         return None;
     }
-    ValidatedSchemaName::parse(only)
-        .ok()
-        .filter(|schema| schema.as_str() != "public")
+    let raw = setting.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let ident = if raw.starts_with('"') || raw.ends_with('"') {
+        if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
+            return None;
+        }
+        let inner = &raw[1..raw.len() - 1];
+        if inner.contains('"') {
+            return None;
+        }
+        inner.to_owned()
+    } else {
+        // PostgreSQL folds unquoted identifiers in `search_path` to ASCII lowercase.
+        raw.to_ascii_lowercase()
+    };
+    if !ident.starts_with("spawn_test_") {
+        return None;
+    }
+    ValidatedSchemaName::parse(&ident).ok()
 }
 
 impl PostgresStore {
@@ -2142,24 +2156,38 @@ mod tests {
     #[test]
     fn search_path_parsing_distinguishes_isolated_schema_from_defaults() {
         let schema = |setting: &str| {
-            super::isolated_schema_from_search_path(setting).map(|s| s.as_str().to_owned())
+            super::test_schema_from_search_path(setting).map(|s| s.as_str().to_owned())
         };
         assert_eq!(
             schema("spawn_test_1_burst_0"),
             Some("spawn_test_1_burst_0".into())
         );
         assert_eq!(
-            schema("\"spawn_test_upper\""),
-            Some("spawn_test_upper".into())
+            schema("  spawn_test_1_burst_0  "),
+            Some("spawn_test_1_burst_0".into())
         );
-        // The cluster default and multi-schema paths keep the locked migration.
+        assert_eq!(
+            schema("\"spawn_test_quoted\""),
+            Some("spawn_test_quoted".into())
+        );
+        // Unquoted identifiers are folded to ASCII lowercase by PostgreSQL.
+        assert_eq!(schema("SPAWN_TEST_UPPER"), Some("spawn_test_upper".into()));
+        // Quoted uppercase, padded/malformed quotes, commas, and multi-schema paths fall back.
+        assert_eq!(schema("\"SPAWN_TEST_UPPER\""), None);
+        assert_eq!(schema("\" spawn_test_x \""), None);
+        assert_eq!(schema("\"\"spawn_test_x\"\""), None);
+        assert_eq!(schema("\"spawn_test_x"), None);
+        assert_eq!(schema("spawn_test_1, "), None);
+        assert_eq!(schema("public, spawn_test_x"), None);
+        // Cluster defaults and all production/custom non-test schemas stay locked.
         assert_eq!(schema("\"$user\", public"), None);
         assert_eq!(schema("$user"), None);
         assert_eq!(schema("public"), None);
-        assert_eq!(schema("public, spawn_test_x"), None);
+        assert_eq!(schema("PUBLIC"), None);
+        assert_eq!(schema("\"PUBLIC\""), None);
+        assert_eq!(schema("my_prod_schema"), None);
+        assert_eq!(schema("MySchema"), None);
         assert_eq!(schema(""), None);
-        // A quoted identifier is unquoted before validation; anything that
-        // remains invalid (keywords with punctuation etc.) falls back.
         assert_eq!(schema("a-b"), None);
     }
 

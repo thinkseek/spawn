@@ -15,15 +15,16 @@ use crate::sources::test_git as git;
 
 struct Db {
     store: Arc<PostgresStore>,
-    // Kept for its `Drop` cleanup (drops the test schema); the cached admin
-    // connection below already has that schema in its search_path.
-    _schema: spawn_postgres::testing::TestSchema,
     // One owner connection reused by every raw-SQL assertion and fixture
     // write in this test: opening and authenticating a fresh connection per
     // event cost ~9 ms each, and callers that insert hundreds of events pay
     // that hundreds of times. The schema `SET` is session-scoped, so it
-    // applies to the cached connection for the test's lifetime.
+    // applies to the cached connection for the test's lifetime. Declared
+    // before `_schema` so the idle client drops before `TestSchema::drop`.
     admin: std::sync::Mutex<postgres::Client>,
+    // Kept for its `Drop` cleanup (drops the test schema); the cached admin
+    // connection above already has that schema in its search_path.
+    _schema: spawn_postgres::testing::TestSchema,
 }
 
 impl Db {
@@ -37,8 +38,8 @@ impl Db {
             .expect("schema");
         Self {
             store: Arc::new(store),
-            _schema: schema,
             admin: std::sync::Mutex::new(admin),
+            _schema: schema,
         }
     }
 
