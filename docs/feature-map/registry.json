@@ -4017,19 +4017,7 @@
         },
         {
           "kind": "relates_to",
-          "target": "cap-node-registry"
-        },
-        {
-          "kind": "relates_to",
           "target": "cap-herdr-runner"
-        },
-        {
-          "kind": "relates_to",
-          "target": "cap-web-fleet-board"
-        },
-        {
-          "kind": "relates_to",
-          "target": "cap-web-shell-design-system"
         },
         {
           "kind": "depends_on",
@@ -4887,6 +4875,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-session-trace-views"
+        },
+        {
+          "kind": "relates_to",
+          "target": "cap-serve-http-api"
         }
       ],
       "provenance": {
