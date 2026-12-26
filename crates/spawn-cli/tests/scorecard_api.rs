@@ -102,4 +102,38 @@ fn scorecard_cli_strict_root_error_vs_api_200_degraded_window_matrix() {
             "{label}"
         );
     }
+
+    // 3. `spawn scorecard delivery` works read-only WITHOUT `--root` and matches `/api/scorecard/delivery`.
+    let del_cli = Command::new(BIN)
+        .args(["scorecard", "delivery", "--since", "7d", "--json"])
+        .current_dir(&cli_sc.0)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("SPAWN_DATABASE_URL", &url)
+        .output()
+        .unwrap();
+    assert!(
+        del_cli.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&del_cli.stderr)
+    );
+    let del_json: serde_json::Value = serde_json::from_slice(&del_cli.stdout).unwrap();
+    assert_eq!(del_json["coverage"]["window_tasks"].as_u64(), Some(0));
+    assert_eq!(del_json["overall"]["closed_tasks"].as_u64(), Some(0));
+
+    let del_sub = scratch("delivery-http");
+    let mut del_srv = start_serve(&url, None, &del_sub.0);
+    let (status, body) = del_srv.get(
+        "/api/scorecard/delivery?since=7d",
+        "Accept: application/json\r\n",
+    );
+    assert_eq!(status, 200, "{body}");
+    let api_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(api_json["coverage"]["window_tasks"].as_u64(), Some(0));
+    let (bad_status, _) = del_srv.get(
+        "/api/scorecard/delivery?mission=abc",
+        "Accept: application/json\r\n",
+    );
+    assert_eq!(bad_status, 400);
 }

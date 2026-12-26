@@ -2707,8 +2707,8 @@ fn handle_api_request(
             answers::respond(r, &answer, if_none_match.as_deref())
         });
     }
-    if path == "/api/hardware" {
-        return respond_get_answer(guarded, shared, || hardware::hardware_answer(query));
+    if path == "/api/hardware" || path == "/api/scorecard/delivery" {
+        return respond_get_answer(guarded, shared, || hardware_or_delivery_answer(path, query));
     }
     if path == "/api/graft/monitor" {
         if guarded.request().method() == &Method::Post {
@@ -6848,6 +6848,29 @@ fn run_windowed_scorecard<W, S>(
         None => open_store()?,
     };
     measure(&store, name, span).map_err(map_scorecard_failure)
+}
+
+fn hardware_or_delivery_answer(path: &str, query: &str) -> answers::Answer {
+    if path == "/api/hardware" {
+        return hardware::hardware_answer(query);
+    }
+    delivery_outcome_answer(query)
+}
+
+pub(in crate::serve) fn delivery_outcome_answer(query: &str) -> answers::Answer {
+    let q = crate::scorecard::Query {
+        mission: parameter(query, "mission").map(str::to_string),
+        since: parameter(query, "since").map(str::to_string),
+        until: parameter(query, "until").map(str::to_string),
+    };
+    let read = crate::scorecard::validate_query(&q)
+        .map_err(map_scorecard_failure)
+        .and_then(|()| {
+            let store = open_store()?;
+            crate::scorecard::delivery::measure_json(&store, &q, false)
+                .map_err(map_scorecard_failure)
+        });
+    answers::answer("/api/scorecard/delivery", read, BAD_REQUEST)
 }
 
 fn scorecard(query: &str) -> Result<Value, String> {

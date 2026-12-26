@@ -89,7 +89,7 @@ spawn/SPAWN-MANUAL [ROOT RULE · SSOT: 唯一设计权威 · 零重叠封闭 ADT
 │   │   ├── Projects (`projects`)  ──> `#/missions` (项目任务板、检查点与落地状态) + `#/features` (能力导图默认首屏 `viewMode="mindmap"` 全画布 `FeatureMindMap`, 含 `spine`/`architecture`/`columns` 与 `#/features/coverage`; 能力优先着陆面, UI 永不自算状态)
 │   │   ├── Chat (`chat`)          ──> `#/agents` (下方严格双屏 Swarm 控台) + `#/sessions` (事件时间线与调用链) + `#/terminal` (`#/terminal/<addr>` 纯全屏终端直达)
 │   │   ├── Automation (`automation`) ──> `#/automation` (运行中任务线、常驻循环、授权定时与事件触发记录)
-│   │   ├── Settings (`settings`)  ──> `#/settings` (默认 `#/settings/subscriptions` 只读 Keep 实时凭据与配额池 + `#/settings/policies` 访问角色/设备/项目策略与移动终态 Web Push 自选开关（默认关；`/api/push/*` 经同一 human 授权，VAPID 密钥服务端生成存 PG）) + `#/cost` (费用与预算账本) + `#/hardware` (节点 CPU/内存/磁盘/压力遥测) + `#/grading` (三级预设、系统摩擦账本与 episode 回放) + `#/scorecard` (自治评分卡)
+│   │   ├── Settings (`settings`)  ──> `#/settings` (默认 `#/settings/subscriptions` 只读 Keep 实时凭据与配额池 + `#/settings/policies` 访问角色/设备/项目策略与移动终态 Web Push 自选开关（默认关；`/api/push/*` 经同一 human 授权，VAPID 密钥服务端生成存 PG）) + `#/cost` (费用与预算账本) + `#/hardware` (节点 CPU/内存/磁盘/压力遥测) + `#/grading` (三级预设、系统摩擦账本与 episode 回放) + `#/scorecard` (自治评分卡; 另提供只读交付结果报告 `spawn scorecard delivery` / `GET /api/scorecard/delivery`)
 │   │   ├── Presentation           ──> `#/show` (`?present` 全屏无壳大屏看板)
 │   │   └── MobilePushCard         ──> `#/push`（Web Push 通知点击后的紧凑终态卡片 `?p=<payload>`，批准/拒绝复用 `/api/approvals/<session>/act` 同一授权路径）
 │   ├── Agents_Two_Screen_Constitution (不可妥协 · 由 `App.tsx::isPureTerminal` 强约束)

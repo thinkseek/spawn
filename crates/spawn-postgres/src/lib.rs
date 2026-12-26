@@ -135,6 +135,7 @@ mod coord_view;
 mod cost;
 pub mod d6_refs;
 mod deliverables;
+mod delivery_outcome;
 mod device_tokens;
 mod event_log;
 mod experience;
@@ -206,6 +207,9 @@ pub use d6_refs::{
 };
 pub use deliverables::{
     DeliverableMediaBlob, DeliverableMediaInput, DeliverableMediaMeta, MAX_DELIVERABLE_MEDIA_BYTES,
+};
+pub use delivery_outcome::{
+    DELIVERY_COVERAGE_TARGET, SIGNAL_LIMITATIONS, summarize_delivery_outcomes,
 };
 pub use device_tokens::{
     CreateDeviceTokenParams, DeviceTokenError, DeviceTokenRecord, DeviceTokenRole,

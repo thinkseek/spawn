@@ -83,6 +83,7 @@ const USAGE: &str = "usage: spawn <init-db|submit|tick|loop|mission|task|residen
 
 const MORE_USAGE: &str = concat!(
     "       spawn scorecard [--mission N] [--since <time>] [--until <time>] [--json] [--root <dir>]\n       \
+     spawn scorecard delivery [--mission N] [--since <time>] [--until <time>] [--json] [--tasks]\n       \
      spawn node list [--json]\n       \
      spawn node drain|undrain|remove <name>\n       \
      spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]\n       \

@@ -1,6 +1,7 @@
 //! `spawn scorecard` and `/api/scorecard` across fleet, missions, and UTC days.
 
 mod ab;
+pub(crate) mod delivery;
 pub(crate) mod fleet;
 mod history;
 pub(crate) mod interventions;
@@ -29,7 +30,7 @@ use time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
 const DEFAULT_SPAN_MS: i64 = 7 * DAY_MS;
 const MAX_WINDOW_DAYS: i64 = 400;
 
-pub(crate) const USAGE: &str = "usage: spawn scorecard [--mission N] [--since <time>] [--until <time>] [--json] [--root <dir>]";
+pub(crate) const USAGE: &str = "usage: spawn scorecard [--mission N] [--since <time>] [--until <time>] [--json] [--root <dir>]\n       spawn scorecard delivery [--mission N] [--since <time>] [--until <time>] [--json] [--tasks]";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Query {
@@ -53,7 +54,7 @@ impl std::fmt::Display for Failure {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum When {
+pub(super) enum When {
     At(i64),
     Ago(i64),
 }
@@ -98,7 +99,11 @@ fn when(flag: &str, text: &str) -> Result<When, Failure> {
     })
 }
 
-fn window(since: Option<When>, until: Option<When>, now: i64) -> Result<Window, Failure> {
+pub(super) fn window(
+    since: Option<When>,
+    until: Option<When>,
+    now: i64,
+) -> Result<Window, Failure> {
     let until = match until {
         None => now,
         Some(When::At(at)) => at,
@@ -126,7 +131,7 @@ fn window(since: Option<When>, until: Option<When>, now: i64) -> Result<Window, 
 
 type ParsedQuery = (Option<i64>, Option<When>, Option<When>);
 
-fn parse_query(q: &Query) -> Result<ParsedQuery, Failure> {
+pub(super) fn parse_query(q: &Query) -> Result<ParsedQuery, Failure> {
     let mission = q
         .mission
         .as_deref()
@@ -388,6 +393,11 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
 }
 
 pub(crate) fn command(arguments: &[String]) -> Result<i32, String> {
+    if let Some((first, rest)) = arguments.split_first()
+        && first == "delivery"
+    {
+        return delivery::command(rest);
+    }
     let (mut query, mut json, mut root) = (Query::default(), false, None);
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
