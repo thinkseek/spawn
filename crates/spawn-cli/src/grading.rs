@@ -88,7 +88,10 @@ pub(crate) const USAGE: &str = "usage:
   spawn grade replay [--policy auto|subscription-first|quality-first|speed-first] [--input <sanitized.json>] [--json]
       (compare resource routing against baseline over sanitized historical episodes, reporting
        first-pass rate, delivery time quantiles, incremental spend, sample coverage, and isolated
-       counterfactual estimates)";
+       counterfactual estimates)
+  spawn grade diagnose [--json]
+      (semantic Model x Harness leaderboard, 4-bucket loss attribution, 6-cell scenario matrix,
+       0-100 system score, and machine-readable RSI upgrade diagnostics)";
 
 /// The one in-process episode replay behind `/api/grading`, `/api/episodes` and routing.
 pub(crate) static GRADING_REPLAY_CACHE: spawn_postgres::MemoryReplayCache =
@@ -180,6 +183,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         }
         "route" => resource_routing::route_command(rest)?,
         "replay" => resource_routing::replay_command(rest)?,
+        "diagnose" => evaluator_report::diagnose_command(rest)?,
         "exam" => {
             let flags = Flags::parse(rest)?;
             only(&flags, &["workspaces", "suite"])?;

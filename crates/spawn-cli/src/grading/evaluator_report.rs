@@ -4,16 +4,21 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use spawn_core::control::TaskEpisode;
+use spawn_core::control::{EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::resource_router::{
     EvidenceMode, PeerTaskObservation, PeerTaskStats, ResourceRoutingRequest, RoutingPolicy,
     aggregate_peer_evidence, select_resource,
 };
-use spawn_core::grading::{GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency};
+use spawn_core::grading::{
+    FrictionSummary, GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency,
+};
 use spawn_postgres::NodeV1;
 
-use super::resource_routing::{build_live_candidates, observation_from_episode};
+use super::resource_routing::{
+    build_live_candidates, load_live_routing_inputs, observation_from_episode,
+};
 use crate::model_prices::Prices;
+use crate::{Flags, open_store};
 
 const SLA_SECS: [(TaskDifficulty, u64); 3] = [
     (TaskDifficulty::L1, 300),
@@ -21,11 +26,48 @@ const SLA_SECS: [(TaskDifficulty, u64); 3] = [
     (TaskDifficulty::L3, 600),
 ];
 
+pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
+    let flags = Flags::parse_with_switches(rest, &["json"])?;
+    super::only(&flags, &[])?;
+    let store = open_store()?;
+    let lv = load_live_routing_inputs(&store, false)?;
+    let fr = super::system_friction(&store, &lv.catalog)?;
+    let r = api_evaluation(
+        &lv.catalog,
+        &lv.nodes,
+        &lv.episodes,
+        &lv.prices,
+        &fr,
+        super::now_ms(),
+    );
+    if flags.switch("json") {
+        super::print(&r);
+        return Ok(());
+    }
+    let sc = &r["system_score"];
+    println!(
+        "EffectFirstRouter {}/100 ({}) | bottleneck={} | SLA {}% | Evidence {}%",
+        sc["overall_score"],
+        sc["grade"],
+        r["loss_attribution"]["primary_bottleneck"],
+        sc["interactive_sla_score"],
+        sc["evidence_coverage_score"]
+    );
+    for d in r["rsi_diagnostics"].as_array().into_iter().flatten() {
+        println!(
+            "  [{}|{}] {}: {} -> {}",
+            d["severity"], d["blame_bucket"], d["target"], d["finding"], d["rsi_command"]
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn api_evaluation(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     episodes: &[TaskEpisode],
     prices: &Prices,
+    friction: &FrictionSummary,
     now_ms: i64,
 ) -> Value {
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
@@ -36,11 +78,15 @@ pub(crate) fn api_evaluation(
     let board = build_leaderboard(catalog, &by_preset);
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
+    let attribution = build_loss_attribution(episodes, friction);
+    let diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction);
     json!({
         "router_name": "EffectFirstRouter",
         "system_score": score,
+        "loss_attribution": attribution,
         "model_harness_leaderboard": board,
         "scenario_matrix": matrix,
+        "rsi_diagnostics": diags,
     })
 }
 
@@ -176,4 +222,153 @@ fn build_system_score(rows: &[Value], cells: &[Value]) -> Value {
         "overall_score": overall, "grade": grade, "clean_pass_score": clean,
         "interactive_sla_score": sla, "evidence_coverage_score": cov, "pool_readiness_score": pool,
     })
+}
+
+fn build_loss_attribution(episodes: &[TaskEpisode], friction: &FrictionSummary) -> Value {
+    let (mut rm, mut mc, mut hc) = (0u64, 0u64, 0u64);
+    for ep in episodes {
+        if ep.outcome == EpisodeOutcome::InFlight {
+            continue;
+        }
+        let stepped = ep.first_preset_id != ep.preset_id
+            && ep.first_preset_id.is_some()
+            && ep.preset_id.is_some()
+            && (ep.rework > 0 || ep.reroutes > 0);
+        if stepped {
+            rm += 1;
+        } else if ep.outcome == EpisodeOutcome::Aborted && ep.reports == 0 {
+            hc += 1;
+        } else if ep.outcome == EpisodeOutcome::OverBudget || ep.quality_rejections > 0 {
+            mc += 1;
+        }
+    }
+    let primary = [
+        ("router_misclassification", rm),
+        ("model_capability_or_speed", mc),
+        ("harness_compat", hc),
+        ("system_friction", friction.incidents),
+    ]
+    .into_iter()
+    .max_by_key(|(_, n)| *n)
+    .filter(|(_, n)| *n > 0)
+    .map_or("none", |(k, _)| k);
+    json!({"router_misclassification": rm, "model_capability_or_speed": mc, "harness_compat": hc, "system_friction": friction.incidents, "primary_bottleneck": primary})
+}
+
+fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, c: &str) {
+    let act = match m[2] {
+        "router_misclassification" => "Enable llm-two-axis or refresh active pool evidence",
+        "system_friction" => "Repair top system friction bucket in next RSI cycle",
+        "harness_compat" => "Check harness protocol compatibility or switch harness",
+        _ => "Restrict to async-only, switch harness, or disable preset",
+    };
+    out.push(json!({"id":m[0],"severity":m[1],"category":m[2],"blame_bucket":m[2],"target":m[3],"expected_score_gain":gain,"finding":f,"recommended_action":act,"rsi_command":c}));
+}
+
+fn build_rsi_diagnostics(
+    rows: &[Value],
+    cells: &[Value],
+    score: &Value,
+    attr: &Value,
+    friction: &FrictionSummary,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for r in rows
+        .iter()
+        .filter(|r| r["state"] == "active" && r["evidence_sufficient"] == true)
+    {
+        let id = r["preset_id"].as_str().unwrap_or("");
+        let (clean, to) = (
+            r["clean_pass_bps"].as_u64().unwrap_or(10_000),
+            r["timeout_samples"].as_u64().unwrap_or(0),
+        );
+        if clean < 7_500 || to >= 2 {
+            let f = format!(
+                "{id} CleanPass {}.{}%, timeouts {to}",
+                clean / 100,
+                (clean % 100) / 10
+            );
+            push_diag(
+                &mut out,
+                [
+                    &format!("model-health:{id}"),
+                    "high",
+                    "model_capability_or_speed",
+                    id,
+                ],
+                12,
+                &f,
+                &format!("spawn grade disable {id}"),
+            );
+        }
+    }
+    let rm = attr["router_misclassification"].as_u64().unwrap_or(0);
+    if rm >= 2 {
+        push_diag(
+            &mut out,
+            [
+                "router:misclassification",
+                "high",
+                "router_misclassification",
+                "SemanticAxisClassifier",
+            ],
+            10,
+            &format!("{rm} step-up rework(s) from under-tiered routing"),
+            "spawn grade route --llm-classify --brief <text> --json",
+        );
+    }
+    for c in cells
+        .iter()
+        .filter(|c| c["urgency"] == "interactive" && c["within_sla"] == false)
+    {
+        let d = c["difficulty"].as_str().unwrap_or("l2");
+        let f = format!(
+            "{d} interactive -> {} ({}s > {}s)",
+            c["selected_preset_id"].as_str().unwrap_or("none"),
+            c["expected_secs"].as_u64().unwrap_or(0),
+            c["sla_secs"].as_u64().unwrap_or(0)
+        );
+        push_diag(
+            &mut out,
+            [
+                &format!("sla-breach:{d}:interactive"),
+                "high",
+                "model_capability_or_speed",
+                &format!("{d}/interactive"),
+            ],
+            8,
+            &f,
+            &format!("spawn grade route --difficulty {d} --urgency interactive --json"),
+        );
+    }
+    let cov = score["evidence_coverage_score"].as_u64().unwrap_or(0);
+    if cov < 50 {
+        push_diag(
+            &mut out,
+            [
+                "cold-start:evidence-coverage",
+                "medium",
+                "router_misclassification",
+                "active_pool",
+            ],
+            6,
+            &format!("Empirical coverage only {cov}% of active presets"),
+            "spawn grade upkeep --apply --json",
+        );
+    }
+    if let Some(top) = friction.top.first().filter(|t| t.incidents >= 3) {
+        let b = top.bucket.as_str();
+        let f = format!(
+            "{b}: {} incidents ({}s wasted)",
+            top.incidents, top.wasted_secs
+        );
+        push_diag(
+            &mut out,
+            [&format!("friction:{b}"), "medium", "system_friction", b],
+            7,
+            &f,
+            "spawn scorecard --json",
+        );
+    }
+    out
 }

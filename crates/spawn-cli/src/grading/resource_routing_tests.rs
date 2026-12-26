@@ -124,6 +124,7 @@ fn semantic_axis_classifier_parses_json_and_falls_back_to_rules() {
 fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
     use super::super::evaluator_report::api_evaluation;
     use spawn_core::control::TaskEpisode;
+    use spawn_core::grading::FrictionSummary;
 
     let catalog = vec![
         test_preset(
@@ -145,14 +146,20 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
             SkillGrade::L3,
         ),
     ];
-    let mk_ep = |id: i64, preset: &str, outcome: &str, secs: i64| -> TaskEpisode {
+    let mk_ep = |id: i64,
+                 first: &str,
+                 final_p: &str,
+                 outcome: &str,
+                 rework: u32,
+                 secs: i64|
+     -> TaskEpisode {
         serde_json::from_value(json!({
             "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
             "session_id": format!("s{id}"), "brief": "task", "model": "default",
-            "difficulty": "l2", "preset_id": preset, "first_preset_id": preset,
+            "difficulty": "l2", "preset_id": final_p, "first_preset_id": first,
             "pinned": false, "state": "landed", "outcome": outcome,
-            "rework": 0, "quality_rejections": 0, "reroutes": 0, "restarts": 0,
-            "steals": 0, "deliveries": 1, "reports": 1,
+            "rework": rework, "quality_rejections": 0, "reroutes": u32::from(first != final_p),
+            "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
             "review_sync_points": [], "gate_verdicts": [],
             "assigned_seq": id, "assigned_at_ms": 1_000, "delivered_at_ms": 1_000,
             "closed_at_ms": 1_000 + secs * 1_000, "updated_at_ms": 1_000 + secs * 1_000,
@@ -161,18 +168,28 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
         .expect("valid test episode")
     };
     let episodes = vec![
-        mk_ep(1, "fast-cc", "landed", 60),
-        mk_ep(2, "fast-cc", "landed", 70),
-        mk_ep(3, "fast-cc", "landed", 80),
-        mk_ep(4, "fast-cc", "landed", 75),
-        mk_ep(5, "fast-cc", "landed", 65),
-        mk_ep(6, "slow-pi", "over_budget", 500),
-        mk_ep(7, "slow-pi", "over_budget", 520),
-        mk_ep(8, "slow-pi", "over_budget", 510),
-        mk_ep(9, "slow-pi", "landed", 400),
-        mk_ep(10, "slow-pi", "landed", 410),
+        mk_ep(1, "fast-cc", "fast-cc", "landed", 0, 60),
+        mk_ep(2, "fast-cc", "fast-cc", "landed", 0, 70),
+        mk_ep(3, "fast-cc", "fast-cc", "landed", 0, 80),
+        mk_ep(4, "fast-cc", "fast-cc", "landed", 0, 75),
+        mk_ep(5, "fast-cc", "fast-cc", "landed", 0, 65),
+        mk_ep(6, "slow-pi", "slow-pi", "over_budget", 0, 500),
+        mk_ep(7, "slow-pi", "slow-pi", "over_budget", 0, 520),
+        mk_ep(8, "slow-pi", "slow-pi", "over_budget", 0, 510),
+        mk_ep(9, "slow-pi", "slow-pi", "landed", 0, 400),
+        mk_ep(10, "slow-pi", "slow-pi", "landed", 0, 410),
+        // Two step-up reroutes caused by router misclassification (not model blame)
+        mk_ep(11, "fast-cc", "l3-agy", "landed", 1, 140),
+        mk_ep(12, "fast-cc", "l3-agy", "landed", 1, 150),
     ];
-    let report = api_evaluation(&catalog, &[], &episodes, &Prices::built_in(), 10_000);
+    let report = api_evaluation(
+        &catalog,
+        &[],
+        &episodes,
+        &Prices::built_in(),
+        &FrictionSummary::default(),
+        10_000,
+    );
     let board = report["model_harness_leaderboard"].as_array().unwrap();
     assert_eq!(board[0]["preset_id"], "fast-cc");
     assert_eq!(board[0]["harness"], "claude");
@@ -184,8 +201,18 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
     assert_eq!(slow["clean_pass_bps"], 4_000);
     assert_eq!(slow["recommended_fit"], "degraded_review");
 
-    let matrix = report["scenario_matrix"].as_array().unwrap();
-    assert_eq!(matrix.len(), 6);
+    let attr = &report["loss_attribution"];
+    assert_eq!(attr["router_misclassification"], 2);
+    assert_eq!(attr["model_capability_or_speed"], 3);
+    assert_eq!(attr["primary_bottleneck"], "model_capability_or_speed");
+
+    let diags = report["rsi_diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|d| d["id"] == "model-health:slow-pi"
+        && d["blame_bucket"] == "model_capability_or_speed"
+        && d["expected_score_gain"] == 12));
+    assert!(diags.iter().any(|d| d["id"] == "router:misclassification"
+        && d["blame_bucket"] == "router_misclassification"));
+    assert_eq!(report["scenario_matrix"].as_array().unwrap().len(), 6);
     assert_eq!(report["system_score"]["pool_readiness_score"], 100);
 }
 
