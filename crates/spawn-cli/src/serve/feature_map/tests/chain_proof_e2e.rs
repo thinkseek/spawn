@@ -1377,6 +1377,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
         passed: true,
         tests: 1,
         output_digest: Sha256::of(id.as_bytes()),
+        input_digest: None,
     };
     let statement = BaselineAttestationStatement {
         commit: CommitId::new(&m0).expect("m0"),
@@ -1465,6 +1466,7 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
                 passed: true,
                 tests: 1,
                 output_digest: Sha256::of(id.as_bytes()),
+                input_digest: None,
             })
             .collect();
         let stmt = BaselineAttestationStatement {

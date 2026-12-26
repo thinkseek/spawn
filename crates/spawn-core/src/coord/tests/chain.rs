@@ -2169,3 +2169,57 @@ fn blocked_handoff_without_gate_attestation_still_refuses_link_not_done() {
         "expected LinkNotDone, got {errs:?}"
     );
 }
+
+#[test]
+fn baseline_input_digest_round_trips_and_is_signature_bound() {
+    use crate::coord::baseline::{
+        BaselineAttestationStatement, BaselineCheckResult, baseline_check_digest,
+    };
+    let mk = |input_digest| BaselineAttestationStatement {
+        commit: CommitId::new("a".repeat(40)).expect("commit"),
+        registry_digest: Sha256::of(b"reg"),
+        verifier_digest: Sha256::of(b"ver"),
+        signer: Text::new("gate-a").expect("signer"),
+        issued_at_ms: Some(1_700_000_000_000),
+        results: vec![BaselineCheckResult {
+            id: "cap-a".into(),
+            check_digest: baseline_check_digest("test", "cargo test -p a"),
+            exit: 0,
+            passed: true,
+            tests: 1,
+            output_digest: Sha256::of(b"ok"),
+            input_digest,
+        }],
+    };
+    let legacy = mk(None);
+    let legacy_bytes = legacy.encode().expect("encode legacy");
+    assert!(
+        !std::str::from_utf8(&legacy_bytes)
+            .expect("utf8")
+            .contains("input_digest")
+    );
+    assert_eq!(
+        BaselineAttestationStatement::decode(&legacy_bytes),
+        Ok(legacy)
+    );
+    let d1 = Sha256::of(b"closure-1");
+    let d2 = Sha256::of(b"closure-2");
+    let modern = mk(Some(d1));
+    let modern_bytes = modern.encode().expect("encode modern");
+    assert!(
+        std::str::from_utf8(&modern_bytes)
+            .expect("utf8")
+            .contains("\"input_digest\":")
+    );
+    assert_eq!(
+        BaselineAttestationStatement::decode(&modern_bytes),
+        Ok(modern.clone())
+    );
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("gate-a", [1u8; 32]);
+    trust.insert_gate_verifier_digest("gate-a", Sha256::of(b"ver"));
+    let sig = "A".repeat(86);
+    let verify = |k: &[u8; 32], m: &[u8], _s: &[u8]| k == &[1u8; 32] && m == modern_bytes;
+    assert!(modern.verify_trusted(&sig, &trust, verify));
+    assert!(!mk(Some(d2)).verify_trusted(&sig, &trust, verify));
+}

@@ -379,6 +379,7 @@ fn run_checks(
             passed,
             tests,
             output_digest: Sha256::of(&output),
+            input_digest: None,
         });
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));

@@ -94,6 +94,7 @@ fn result(id: &str, passed: bool) -> BaselineCheckResult {
         passed,
         tests: 1,
         output_digest: Sha256::of(b"out"),
+        input_digest: None,
     }
 }
 

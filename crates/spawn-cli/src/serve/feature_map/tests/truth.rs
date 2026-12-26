@@ -23,7 +23,7 @@ fn truth_target_and_cache_compute_serve_and_hit_matrix() {
     let reg = json!({
         "schema_version": 1, "initiative_id": "fx",
         "boundary": {"project_name": "fx", "description": "t", "included_categories": ["tracked-source"], "exclusions": []},
-        "features": [{"id": "cap-a", "title": "A", "kind": "capability", "summary": "A", "files": ["Cargo.toml", "src/lib.rs"], "relations": [], "provenance": {}}]
+        "features": [{"id": "cap-a", "title": "A", "kind": "capability", "summary": "A", "files": ["Cargo.toml", "src/lib.rs"], "relations": [], "provenance": {}, "verification": {"check": {"kind": "test", "command": "cargo test -p fx"}}}]
     });
     std::fs::write(&reg_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
 
@@ -43,6 +43,15 @@ fn truth_target_and_cache_compute_serve_and_hit_matrix() {
                     compute_or_get_truth_answer(&dir, &reg_path, "2026-12-14", &mut cache);
                 assert_eq!(a1.status, 200);
                 assert_eq!(a1.etag, a2.etag);
+                let payload: serde_json::Value = serde_json::from_str(&a1.body).unwrap();
+                let digest = payload["feature_input_digests"]["cap-a"].as_str().unwrap();
+                assert_eq!(digest.len(), 71);
+                assert!(digest.starts_with("sha256:"));
+                assert!(
+                    digest[7..]
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                );
             });
         },
     );

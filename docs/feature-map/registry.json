@@ -4199,6 +4199,8 @@
       "parent": "domain-dashboard-web",
       "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks. `spawn features priority` ranks capabilities by chain tier, verification metadata, Git churn and fan-in (PR #931).",
       "files": [
+        "crates/spawn-cli/src/feature_closure.rs",
+        "crates/spawn-cli/src/feature_closure/tests.rs",
         "crates/spawn-cli/src/feature_inventory.rs",
         "crates/spawn-cli/src/feature_landings.rs",
         "crates/spawn-cli/src/feature_observe.rs",

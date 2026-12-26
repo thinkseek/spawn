@@ -46,6 +46,7 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
             passed: true,
             tests: 5,
             output_digest: Sha256::of(b"leaf-a"),
+            input_digest: None,
         }],
     };
     let bytes = stmt.encode().unwrap();
@@ -122,6 +123,7 @@ fn check_result(id: &str, passed: bool) -> BaselineCheckResult {
         passed,
         tests: 3,
         output_digest: Sha256::of(id.as_bytes()),
+        input_digest: None,
     }
 }
 
