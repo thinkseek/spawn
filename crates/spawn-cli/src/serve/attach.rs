@@ -1216,7 +1216,10 @@ impl GatewayBridgeClient {
         Self::decode_rpc_result(node, res)
     }
 
-    pub(crate) fn ensure_guardian(&self, node: &str) -> Result<EnsureGuardianOutcome, (u16, String)> {
+    pub(crate) fn ensure_guardian(
+        &self,
+        node: &str,
+    ) -> Result<EnsureGuardianOutcome, (u16, String)> {
         if !is_safe_node_name(node) {
             return Err((400, format!("invalid node name: {node}")));
         }

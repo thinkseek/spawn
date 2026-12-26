@@ -261,6 +261,7 @@ function guardianStatusOf(
   rawState: string | null,
 ): GuardianCardStatus {
   const s = (rawState ?? "").toLowerCase();
+  if (!nodeOnline && !livePane) return "offline";
   if (s === "degraded" || s === "restarting") return "recovering";
   if (livePane) {
     if (livePane.agent_status === "working") return "running";

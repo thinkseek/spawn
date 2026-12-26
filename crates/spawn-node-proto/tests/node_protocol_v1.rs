@@ -33,9 +33,8 @@ use spawn_node_proto::grant::{
 };
 use spawn_node_proto::heartbeat::{
     Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, GuardianFallbackReason, MAX_BATTERY_PCT,
-    MAX_CPU_PCT_TENTHS,
-    MAX_RELEASE_ASSETS, MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade,
-    UpgradeState,
+    MAX_CPU_PCT_TENTHS, MAX_RELEASE_ASSETS, MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry,
+    Release, Upgrade, UpgradeState,
 };
 use spawn_node_proto::json::OrderedMap;
 use spawn_node_proto::response::{RefusalBody, RequestId, sign_response, verify_response};
@@ -952,6 +951,10 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
     assert!(overlong.validate().is_ok());
 
     // Beat optional guardian block round-trip + validation.
+    guardian_failover_beat_adversarial_contracts();
+}
+
+fn guardian_failover_beat_adversarial_contracts() {
     let mut beat = Beat::parse(&read_td("node-protocol-v1", "heartbeat.req.json")).unwrap();
     beat.guardian = Some(GuardianBeat {
         enabled: true,
@@ -969,7 +972,10 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
         switches: Some(1),
         pool_size: Some(3),
         healthy_candidates: Some(2),
-        candidates: vec!["claude/claude-sonnet-4".into(), "agy/gemini-helium-low".into()],
+        candidates: vec![
+            "claude/claude-sonnet-4".into(),
+            "agy/gemini-helium-low".into(),
+        ],
         pid: Some(4242),
         restarts: 1,
         last_error: None,
@@ -994,7 +1000,10 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
     let mut bad_pool = base_g.clone();
     bad_pool.terminal_local = Some("guardian-n252".into());
     bad_pool.healthy_candidates = Some(4);
-    assert_eq!(bad_pool.validate().unwrap_err(), Error::Body("guardian.pool"));
+    assert_eq!(
+        bad_pool.validate().unwrap_err(),
+        Error::Body("guardian.pool")
+    );
     let mut bad_cand = base_g;
     bad_cand.terminal_local = Some("guardian-n252".into());
     bad_cand.candidates = vec!["bad\ncand".into()];

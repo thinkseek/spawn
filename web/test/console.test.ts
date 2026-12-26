@@ -1385,4 +1385,12 @@ test("guardianOf and deriveNodeGuardians preserve standby, degraded live pane, a
   assert.equal(card?.modelHint, "gpt-5.4-label");
   assert.equal(card?.poolSize, 3);
   assert.equal(card?.healthyCandidates, 1);
+
+  const lostAfterDegraded = deriveNodeGuardians(
+    [{ name: "n199", state: "lost", cores: 16, sampled_ms: 1000, guardian: degraded }] as never,
+    null,
+    [],
+    "zh",
+  );
+  assert.equal(lostAfterDegraded.find((c) => c.nodeName === "n199")?.status, "offline");
 });

@@ -1466,6 +1466,33 @@ fn orb_resident_ops_guardian(
     }))
 }
 
+fn guardian_runtime_meta(
+    pane: Option<&spawn_core::tui::DiscoveredTerminal>,
+    beat_g: Option<&Value>,
+) -> (Option<String>, Option<String>, bool, Option<String>) {
+    let label = |k: &str| {
+        pane.and_then(|p| p.labels.get(k))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let beat_str = |k: &str| beat_g.and_then(|g| text(g, k)).filter(|s| !s.is_empty());
+    let engine = label("spawn_engine")
+        .or_else(|| beat_str("engine"))
+        .or_else(|| pane.and_then(|p| p.agent.as_deref()))
+        .map(str::to_string);
+    let model = label("spawn_model")
+        .or_else(|| beat_str("model"))
+        .map(str::to_string);
+    let fallback = label("spawn_guardian_fallback").map_or_else(
+        || beat_g.is_some_and(|g| g["fallback"] == true),
+        |v| v == "true",
+    );
+    let reason = label("spawn_guardian_reason")
+        .or_else(|| beat_str("fallback_reason"))
+        .map(str::to_string);
+    (engine, model, fallback, reason)
+}
+
 fn merged_guardian_json(
     node_name: &str,
     node: &Value,
@@ -1475,8 +1502,10 @@ fn merged_guardian_json(
     use spawn_core::port::AgentStatus as WireAgentStatus;
     let node_lost = node["lost"] == true || text(node, "state") == Some("lost");
     let beat_state = beat_g.and_then(|g| text(g, "state"));
-    let state = if beat_state == Some("degraded") {
-        "degraded"
+    let state = if node_lost && pane.is_none() {
+        "offline"
+    } else if let Some(s @ ("degraded" | "restarting")) = beat_state {
+        s
     } else if let Some(p) = pane {
         match p.agent_status {
             WireAgentStatus::Working => "working",
@@ -1510,29 +1539,7 @@ fn merged_guardian_json(
         .and_then(pane_session_id)
         .or_else(|| beat_g.and_then(|g| text(g, "session_id")))
         .map_or_else(|| format!("session_guardian_{node_name}"), str::to_string);
-    let engine = pane
-        .and_then(|p| p.labels.get("spawn_engine").map(String::as_str))
-        .filter(|s| !s.is_empty())
-        .or_else(|| beat_g.and_then(|g| text(g, "engine")))
-        .or_else(|| pane.and_then(|p| p.agent.as_deref()));
-    let model = pane
-        .and_then(|p| p.labels.get("spawn_model").map(String::as_str))
-        .filter(|s| !s.is_empty())
-        .or_else(|| beat_g.and_then(|g| text(g, "model")));
-    let fallback = pane
-        .and_then(|p| p.labels.get("spawn_guardian_fallback").map(String::as_str))
-        .map_or_else(
-            || beat_g.is_some_and(|g| g["fallback"] == true),
-            |v| v == "true",
-        );
-    let fallback_reason = pane
-        .and_then(|p| p.labels.get("spawn_guardian_reason").map(String::as_str))
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            beat_g
-                .and_then(|g| text(g, "fallback_reason"))
-                .filter(|s| !s.is_empty())
-        });
+    let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(pane, beat_g);
     let pid = pane
         .and_then(spawn_core::tui::DiscoveredTerminal::pid)
         .map(i64::from)
@@ -1542,7 +1549,7 @@ fn merged_guardian_json(
             .and_then(|g| text(g, "activity"))
             .and_then(super::super::agent_status::sanitize_activity_line)
     });
-    let live = state != "degraded"
+    let live = !matches!(state, "degraded" | "restarting")
         && (pane.is_some()
             || (!node_lost && matches!(state, "live" | "running" | "working" | "idle" | "ready")));
     let enabled = pane.is_some() || beat_g.is_some_and(|g| g["enabled"] == true);
@@ -1580,7 +1587,10 @@ fn guardian_roster_status(
     updated_at_ms: Option<i64>,
 ) -> Value {
     use spawn_core::port::AgentStatus as WireAgentStatus;
-    if beat_g.and_then(|g| text(g, "state")) == Some("degraded") {
+    if matches!(
+        beat_g.and_then(|g| text(g, "state")),
+        Some("degraded" | "restarting")
+    ) {
         return json!({
             "kind": "needs_owner",
             "since_ms": updated_at_ms,
@@ -1634,29 +1644,7 @@ fn surface_live_guardians_in_roster(
                 .and_then(|g| text(g, "activity"))
                 .and_then(super::super::agent_status::sanitize_activity_line)
         });
-        let engine = pane
-            .labels
-            .get("spawn_engine")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "engine")))
-            .or_else(|| pane.agent.clone());
-        let model = pane
-            .labels
-            .get("spawn_model")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "model")));
-        let fallback = pane
-            .labels
-            .get("spawn_guardian_fallback")
-            .map_or_else(|| beat_g.is_some_and(|g| g["fallback"] == true), |v| v == "true");
-        let fallback_reason = pane
-            .labels
-            .get("spawn_guardian_reason")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "fallback_reason")));
+        let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(Some(pane), beat_g);
         let preview = pane_screen_preview(pane);
 
         if let Some(existing) = rows.iter_mut().find(|r| {
