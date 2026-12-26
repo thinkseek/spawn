@@ -73,7 +73,7 @@
     "crates/spawn-node-gateway/src/gateway.rs": 1603,
     "crates/spawn-node-gateway/src/terminal_bridge.rs": 2347,
     "crates/spawn-node-gateway/tests/cas_sync.rs": 654,
-    "crates/spawn-postgres/sql/schema.sql": 13307,
+    "crates/spawn-postgres/sql/schema.sql": 12850,
     "crates/spawn-postgres/src/lib.rs": 2524,
     "crates/spawn-postgres/src/missions.rs": 3493,
     "crates/spawn-postgres/src/remote_jobs.rs": 2759,
