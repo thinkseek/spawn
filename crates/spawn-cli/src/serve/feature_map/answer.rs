@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::EffectProbe;
 use spawn_core::feature_priority::{
-    CapabilityInput, CapabilityPriority, ChainTier, GitChurn, LiveSignals, PriorityBand,
-    score_capabilities,
+    CapabilityInput, CapabilityPriority, ChainTier, EffectProbeState, GitChurn, LiveSignals,
+    PriorityBand, score_capabilities,
 };
 use spawn_postgres::{SourceMovedEdge, TaskFriction};
 
@@ -18,8 +19,9 @@ use crate::serve::{
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
-    SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth, merge_single_truth_into_graph,
-    mission_release_evidence, trust_policy_digest, verify_mission_tasks_crypto,
+    LivePromotionPolicy, SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth,
+    merge_single_truth_into_graph, mission_release_evidence, trust_policy_digest,
+    verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
 use super::model::{Native, Spec};
@@ -155,7 +157,9 @@ pub(crate) fn read_map(
         .filter_map(|m| {
             let id = m["id"].as_i64()?;
             let stream = shared_stream(m, &siblings, &moves);
-            let anchor = anchor_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref());
+            let anchor = live_policy_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref())
+                .anchor()
+                .copied();
             Some((
                 id,
                 verify_mission_tasks_crypto(store, m, stream, anchor, &verify_env),
@@ -213,12 +217,16 @@ pub(super) fn shared_stream<'a, 'm>(
     ))
 }
 
-fn anchor_for<'a>(
+fn live_policy_for<'a>(
     mission: &Value,
     anchor: Option<&'a Value>,
     canonical: Option<&Path>,
-) -> Option<&'a Value> {
-    anchor.filter(|_| super::is_spawn_repo_mission_with(mission, canonical))
+) -> LivePromotionPolicy<&'a Value> {
+    if super::is_spawn_repo_mission_with(mission, canonical) {
+        LivePromotionPolicy::SpawnDeployAnchor { anchor }
+    } else {
+        LivePromotionPolicy::CrossRepoRuntimeProbe {}
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +282,7 @@ fn build_map(
             mission_row(
                 m,
                 deployments,
-                anchor_for(m, anchor, opts.canonical),
+                live_policy_for(m, anchor, opts.canonical),
                 blockers,
                 frictions,
                 opts.fallback,
@@ -580,6 +588,7 @@ fn spec_row(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Value {
         "objectives": spec.objectives, "objective_rows": objective_rows(spec, index),
         "sources": sources_json(spec, mission, index),
         "verification": spec.verification, "derives_from": spec.derives_from,
+        "effect_probe": spec.effect_probe,
     })
 }
 
@@ -643,6 +652,11 @@ fn attach_priority(
             domain: s.parent.as_deref().unwrap_or("unknown"),
             chain_tier: s.chain_tier.unwrap_or(ChainTier::Support),
             has_verification_spec: s.verification.is_some(),
+            effect_state: match &s.effect_probe {
+                None => EffectProbeState::NotDeclared {},
+                Some(EffectProbe::ParkedUntilConsumer { .. }) => EffectProbeState::Parked {},
+                Some(_) => EffectProbeState::Active {},
+            },
             files: &s.files,
             tags: &s.tags,
             fan_in: fan_in.get(s.id.as_str()).copied().unwrap_or(0),
@@ -695,12 +709,13 @@ fn attach_priority(
 fn mission_row(
     mission: &Value,
     deployments: &[Value],
-    anchor: Option<&Value>,
+    live_policy: LivePromotionPolicy<&Value>,
     blockers: &[Value],
     frictions: &[TaskFriction],
     fallback: Option<ControlPlaneFallback<'_>>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
+    let anchor = live_policy.anchor().copied();
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, intent, mapping) = specs_for_with_fallback(mission, fallback);
     let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
@@ -711,7 +726,7 @@ fn mission_row(
         .collect();
     let default_ctx = SingleTruthContext::default();
     let truth_ctx = single_truth_by_mission.get(&id).unwrap_or(&default_ctx);
-    let single_truth_summary = attach_single_truth(&specs, anchor, truth_ctx, &mut features);
+    let single_truth_summary = attach_single_truth(&specs, live_policy, truth_ctx, &mut features);
     let priority_summary = attach_priority(mission, &specs, frictions, &mut features);
     features.sort_by_cached_key(|item| {
         (

@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{BaselineAttestationStatement, Sha256, TrustPolicy, baseline_check_digest};
+use spawn_core::feature_coverage::EffectProbe;
 use spawn_core::feature_deps::is_test_only_path;
 use spawn_postgres::SourceMovedEdge;
 
@@ -1550,28 +1551,71 @@ fn live_closure<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LivePromotionPolicy<A> {
+    SpawnDeployAnchor { anchor: Option<A> },
+    CrossRepoRuntimeProbe {},
+}
+
+impl<A> LivePromotionPolicy<A> {
+    pub(super) fn anchor(&self) -> Option<&A> {
+        match self {
+            Self::SpawnDeployAnchor { anchor } => anchor.as_ref(),
+            Self::CrossRepoRuntimeProbe {} => None,
+        }
+    }
+    fn parse(
+        self,
+        f: impl FnOnce(Option<A>) -> Option<LiveAnchor>,
+    ) -> LivePromotionPolicy<LiveAnchor> {
+        match self {
+            Self::SpawnDeployAnchor { anchor } => {
+                LivePromotionPolicy::SpawnDeployAnchor { anchor: f(anchor) }
+            }
+            Self::CrossRepoRuntimeProbe {} => LivePromotionPolicy::CrossRepoRuntimeProbe {},
+        }
+    }
+}
+
 fn reconcile_with_live_anchor(
     spec: &Spec,
     base_truth: FeatureTruth,
     ctx: &SingleTruthContext,
-    anchor_info: Option<&LiveAnchor>,
+    policy: &LivePromotionPolicy<LiveAnchor>,
     live: &BTreeSet<&str>,
+    runtime: &super::runtime_obs::FeatureRuntimeVerdict,
 ) -> FeatureTruth {
+    let parked = matches!(
+        spec.effect_probe,
+        Some(EffectProbe::ParkedUntilConsumer { .. })
+    );
     match base_truth {
-        FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some(anchor) if live.contains(spec.id.as_str()) => FeatureTruth::Live {
-                commit,
-                proof_hash,
-                deploy_event: anchor.event,
-            },
+        FeatureTruth::Verified { commit, proof_hash } => match policy {
+            _ if parked => FeatureTruth::Verified { commit, proof_hash },
+            LivePromotionPolicy::SpawnDeployAnchor { anchor: Some(a) }
+                if live.contains(spec.id.as_str()) =>
+            {
+                FeatureTruth::Live {
+                    commit,
+                    proof_hash,
+                    deploy_event: a.event,
+                }
+            }
+            LivePromotionPolicy::CrossRepoRuntimeProbe {} if matches!(runtime, super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: c, .. } if c == &commit) => {
+                FeatureTruth::Live {
+                    commit,
+                    proof_hash,
+                    deploy_event: 0,
+                }
+            }
             _ => FeatureTruth::Verified { commit, proof_hash },
         },
         other => {
-            if let Some(anchor) = anchor_info
-                && let Some(reason) = unverified_live_drift_reason(spec, ctx, &anchor.head)
+            if let LivePromotionPolicy::SpawnDeployAnchor { anchor: Some(a) } = policy
+                && let Some(reason) = unverified_live_drift_reason(spec, ctx, &a.head)
             {
                 return FeatureTruth::UnverifiedLiveDrift {
-                    deploy_event: anchor.event,
+                    deploy_event: a.event,
                     reason,
                 };
             }
@@ -1582,14 +1626,15 @@ fn reconcile_with_live_anchor(
 
 pub(super) fn attach_single_truth(
     specs: &[Spec],
-    live_anchor: Option<&Value>,
+    live_policy: LivePromotionPolicy<&Value>,
     ctx: &SingleTruthContext,
     features: &mut [Value],
 ) -> SingleTruthSummary {
     let graph = build_single_truth_graph(specs);
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
-    let anchor_info = parse_live_anchor(live_anchor);
-    let anchor_head = anchor_info.as_ref().map(|a| a.head.as_str());
+    let resolved_policy = live_policy.parse(parse_live_anchor);
+    let anchor_info = resolved_policy.anchor();
+    let anchor_head = anchor_info.map(|a| a.head.as_str());
     let eval_now_ms = if ctx.evaluated_at_ms > 0 {
         ctx.evaluated_at_ms
     } else {
@@ -1599,7 +1644,7 @@ pub(super) fn attach_single_truth(
         specs,
         &graph.children_by_parent,
         ctx,
-        anchor_info.as_ref(),
+        anchor_info,
         eval_now_ms,
     );
     let direct = ctx.baseline.as_ref().is_some_and(|b| {
@@ -1628,7 +1673,7 @@ pub(super) fn attach_single_truth(
         })
         .collect();
     let proven = solve_least_fixed_point(specs, &graph, &own_verified);
-    let live = live_closure(&graph, &proven, ctx, anchor_info.as_ref());
+    let live = live_closure(&graph, &proven, ctx, anchor_info);
     let mut summary = SingleTruthSummary {
         runtime: summarize_runtime(specs, &runtime_verdicts),
         ..SingleTruthSummary::default()
@@ -1636,10 +1681,11 @@ pub(super) fn attach_single_truth(
     let mut verified_hashes = Vec::new();
     let fallback_unknown = super::runtime_obs::FeatureRuntimeVerdict::Unknown { expired: None };
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
+        let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
         let final_truth =
-            reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref(), &live);
+            reconcile_with_live_anchor(spec, base_truth, ctx, &resolved_policy, &live, runtime);
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,
@@ -1653,13 +1699,12 @@ pub(super) fn attach_single_truth(
             }
             FeatureTruth::UnverifiedLiveDrift { .. } => summary.unverified_live_drift += 1,
         }
-        let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         if let Some(fields) = row.as_object_mut() {
             fields.insert(
                 "release_evidence".to_string(),
                 feature_release_evidence(
                     ctx,
-                    anchor_info.as_ref(),
+                    anchor_info,
                     own_verified.get(&spec.id),
                     &final_truth,
                     runtime,

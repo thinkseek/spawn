@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
-use spawn_core::feature_coverage::{FeatureKind, FeatureVerificationSpec, IntentClause};
+use spawn_core::feature_coverage::{
+    EffectProbe, FeatureKind, FeatureVerificationSpec, IntentClause,
+};
 use spawn_core::feature_priority::ChainTier;
 
 use super::fields::{
@@ -42,6 +44,7 @@ const REGISTRY_FEATURE_FIELDS: &[&str] = &[
     "verification",
     "derives_from",
     "chain_tier",
+    "effect_probe",
 ];
 
 fn parse_feature_kind(object: &Map<String, Value>, at: &str) -> Result<String, String> {
@@ -220,7 +223,7 @@ pub(super) fn parse_mapping_parts_declared(
         if let Some(parent_id) = &parent {
             validate_feature_id(parent_id, &format!("{at}.parent"))?;
         }
-        let (verification, derives_from, chain_tier) = if registry {
+        let (verification, derives_from, chain_tier, effect_probe) = if registry {
             optional_text(object, "status_note", &at)?;
             (
                 parse_optional_json::<FeatureVerificationSpec>(
@@ -234,9 +237,14 @@ pub(super) fn parse_mapping_parts_declared(
                     "chain_tier",
                     &format!("{at}.chain_tier"),
                 )?,
+                parse_optional_json::<EffectProbe>(
+                    object,
+                    "effect_probe",
+                    &format!("{at}.effect_probe"),
+                )?,
             )
         } else {
-            (None, Vec::new(), None)
+            (None, Vec::new(), None, None)
         };
         let mut sources = if let Some(binding) = objective_binding {
             provenance_of(object, &at, binding)?
@@ -258,6 +266,7 @@ pub(super) fn parse_mapping_parts_declared(
             verification,
             derives_from,
             chain_tier,
+            effect_probe,
         });
     }
     validate_graph(&specs, &ids)?;

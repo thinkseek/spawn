@@ -355,6 +355,7 @@ pub(super) fn fallback_specs(mission: &Value) -> Vec<Spec> {
                 verification: None,
                 derives_from: Vec::new(),
                 chain_tier: None,
+                effect_probe: None,
             })
         })
         .collect()

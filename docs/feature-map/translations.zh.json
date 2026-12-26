@@ -109,7 +109,7 @@
       "summary_zh": "为每次智能体执行与门禁验证分配独立用户级资源配额，隔离内存超限与宿主故障。",
       "source": "seed"
     },
-    "ad2bedab535156cb": {
+    "c4e5a702db3c7227": {
       "id": "cap-cow-cas-workspaces",
       "title_zh": "内容寻址 Merkle 存储与写时复制工作区",
       "summary_zh": "基于分块去重存储与 Merkle 快照树驱动隔离工作区与高效写时复制合并。",
@@ -151,7 +151,7 @@
       "summary_zh": "基于三级能力考核与 28 天统计窗口，按难度安全分配执行档位并在失败时只升不降。",
       "source": "seed"
     },
-    "6e0b8808a9343f9b": {
+    "26cb30bf56b7e739": {
       "id": "cap-node-registry",
       "title_zh": "多机节点注册、签名网关与优雅排空",
       "summary_zh": "通过签名节点网关管理多机注册、心跳探活、低电量软排空及远端沙箱智能体与门禁派发。",

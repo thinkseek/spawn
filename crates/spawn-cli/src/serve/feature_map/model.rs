@@ -1,6 +1,6 @@
 //! Core feature map records: [`Spec`], [`Relation`], [`Source`], and [`Native`].
 
-use spawn_core::feature_coverage::FeatureVerificationSpec;
+use spawn_core::feature_coverage::{EffectProbe, FeatureVerificationSpec};
 use spawn_core::feature_priority::ChainTier;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub(super) struct Spec {
     pub(super) verification: Option<FeatureVerificationSpec>,
     pub(super) derives_from: Vec<String>,
     pub(super) chain_tier: Option<ChainTier>,
+    pub(super) effect_probe: Option<EffectProbe>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

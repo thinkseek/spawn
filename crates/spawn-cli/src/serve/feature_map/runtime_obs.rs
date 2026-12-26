@@ -1084,6 +1084,7 @@ mod tests {
             }),
             derives_from: Vec::new(),
             chain_tier: None,
+            effect_probe: None,
         }
     }
 
