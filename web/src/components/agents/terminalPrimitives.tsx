@@ -46,8 +46,9 @@ export const INITIAL_CONNECTING_STATE: AttachConnectionState = {
   maxAttempts: ATTACH_MAX_ATTEMPTS,
 };
 
-export function useXtermPreload(): void {
+export function useXtermPreload(enabled = true): void {
   useEffect(() => {
+    if (!enabled) return;
     if (
       typeof window !== "undefined" &&
       typeof WebSocket !== "undefined" &&
@@ -55,7 +56,7 @@ export function useXtermPreload(): void {
     ) {
       void loadXterm().catch(() => undefined);
     }
-  }, []);
+  }, [enabled]);
 }
 
 export function useLiveReconnect(onReconnect: () => void): void {

@@ -1,5 +1,14 @@
-import { ArrowLeft, MessageSquareText, RefreshCw, Send, Square, SquareTerminal } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  GitBranch,
+  MessageSquare,
+  MessageSquareText,
+  RefreshCw,
+  Square,
+  SquareTerminal,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   diagnoseAttachFailure,
   terminalMachine,
@@ -39,6 +48,7 @@ import {
   fitScreenFontSize,
   formatEngineLabel,
   isObserveOnlyTerminal,
+  isT3CodeTerminal,
   shouldUseInteractiveAttach,
   stripTerminalMachine,
   terminalSidebarRow,
@@ -68,6 +78,12 @@ const STREAM_LABELS: Record<AttachConnectionState["kind"], [string, string]> = {
   fallback: ["已断开", "Disconnected"],
 };
 
+const CHAT_BTN = cx(
+  "inline-flex h-7 items-center gap-1.5 rounded-md border border-surface-border bg-surface px-2",
+  "text-caption leading-none whitespace-nowrap text-foreground transition-colors hover:bg-surface-hover pointer-coarse:h-10",
+  FOCUS_RING,
+);
+
 export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const { address, role, onBackToConsole } = p;
   const { locale, t } = useLocale();
@@ -80,6 +96,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [attachmentId, setAttachmentId] = useState(0);
   const [attachState, setAttachState] = useState<AttachConnectionState>(INITIAL_CONNECTING_STATE);
+  const [composerText, setComposerText] = useState("");
+  const [composerBusy, setComposerBusy] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
+  const [showRawT3, setShowRawT3] = useState(false);
 
   const activeAddress = useMemo(
     () => (address && validateTerminalAddress(address) ? address : null),
@@ -88,9 +109,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const selectionEpochRef = useRef(0);
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const attachControllerRef = useRef<TerminalInputWriter | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const containerWidthPx = useElementWidth(viewportContainerRef, 28);
-
-  useXtermPreload();
 
   const snap = useTerminalSnapshot({
     address: activeAddress,
@@ -111,6 +131,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     resetAttach();
     snap.resetAll();
     setTerminals([]);
+    setOptimisticMessage(null);
   });
 
   const prevAddressRef = useRef(activeAddress);
@@ -119,6 +140,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     selectionEpochRef.current += 1;
     resetAttach();
     snap.selectAddress(activeAddress);
+    setOptimisticMessage(null);
+    setComposerError(null);
   }
 
   useVisiblePoll(
@@ -165,28 +188,56 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     return stripTerminalMachine(activeAddress, machine);
   }, [activeAddress, selectedSummary, machine, locale, t]);
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  const isT3Carrier =
-    selectedSummary?.labels?.["spawn.carrier"] === "t3_code" || Boolean(snapshot?.t3_json);
+  const isT3Carrier = isT3CodeTerminal(selectedSummary) || Boolean(snapshot?.t3_json);
   const observeOnlyCarrier =
     isObserveOnlyTerminal(selectedSummary) ||
     (!isT3Carrier && /(^|\/)proc-/.test(activeAddress ?? ""));
   const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
-  const liveStreamAllowed = activeAddress !== null && !observeOnlyCarrier && !capabilities.terminalExited;
-  const interactiveLive =
-    interactiveCapable &&
-    liveStreamAllowed &&
-    attachState.kind === "live" &&
-    attachState.mode !== "observe";
-  const [composerText, setComposerText] = useState("");
-  const [composerBusy, setComposerBusy] = useState(false);
-  const [composerError, setComposerError] = useState<string | null>(null);
-  const [showRawT3, setShowRawT3] = useState(false);
   const t3Projection = useMemo(
     () => (isT3Carrier ? parseT3Projection(snapshot?.t3_json) : null),
     [isT3Carrier, snapshot?.t3_json],
   );
   const showStructuredT3 = isT3Carrier && t3Projection !== null && !showRawT3;
-  const effectiveTitle = !selectedSummary && t3Projection?.title ? t3Projection.title : titleLabel;
+  const t3ChatMode =
+    isT3Carrier &&
+    !showRawT3 &&
+    (!observeOnlyCarrier || t3Projection !== null) &&
+    (snapshot === null || t3Projection !== null);
+
+  useXtermPreload(!t3ChatMode);
+
+  useEffect(() => {
+    if (!optimisticMessage || !t3Projection) return;
+    const target = optimisticMessage.trim();
+    if (t3Projection.messages.some((m) => m.role === "user" && m.text.trim() === target)) {
+      setOptimisticMessage(null);
+    }
+  }, [optimisticMessage, t3Projection]);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [composerText]);
+
+  const liveStreamAllowed =
+    activeAddress !== null &&
+    !observeOnlyCarrier &&
+    !capabilities.terminalExited &&
+    (!isT3Carrier || showRawT3);
+  const interactiveLive =
+    interactiveCapable &&
+    liveStreamAllowed &&
+    attachState.kind === "live" &&
+    attachState.mode !== "observe";
+  const effectiveTitle = t3Projection?.title || titleLabel;
+  const t3Running =
+    t3Projection?.status === "working" ||
+    t3Projection?.status === "running" ||
+    Boolean(t3Projection?.messages.some((m) => m.streaming)) ||
+    selectedSummary?.agent_status === "working";
+  const showStopButton = t3Running && !composerText.trim();
   const handleT3Respond = useCallback(
     async (payload: {
       request_id: string;
@@ -210,16 +261,19 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     if (!activeAddress || !text || composerBusy) return;
     setComposerBusy(true);
     setComposerError(null);
+    setOptimisticMessage(text);
+    setComposerText("");
     const res = await postAgentSendText(activeAddress, text).catch((err) => ({
       ok: false as const,
       error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
     }));
     setComposerBusy(false);
     if (!res.ok) {
+      setOptimisticMessage(null);
+      setComposerText(text);
       setComposerError(res.error.message);
       return;
     }
-    setComposerText("");
     setRefreshSeq((s) => s + 1);
   }, [activeAddress, composerBusy, composerText]);
   const handleT3Interrupt = useCallback(async () => {
@@ -243,21 +297,25 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       : 12;
 
   const diagnostic =
-    liveStreamAllowed && attachState.kind === "fallback"
+    !t3ChatMode && liveStreamAllowed && attachState.kind === "fallback"
       ? diagnoseAttachFailure(attachState, activeAddress, locale)
       : null;
   const snapshotBannerError =
     snap.snapshotState.kind === "error" && snap.snapshotState.address === activeAddress
       ? t(
-          "终端快照读取失败，请检查控制面与节点连通性",
-          "Snapshot fetch failed; check control-plane & node connectivity",
+          t3ChatMode
+            ? "对话状态读取失败，请检查控制面与节点连通性"
+            : "终端快照读取失败，请检查控制面与节点连通性",
+          t3ChatMode
+            ? "Thread fetch failed; check control-plane & node connectivity"
+            : "Snapshot fetch failed; check control-plane & node connectivity",
         )
       : null;
   const [streamZh, streamEn] = capabilities.terminalExited
     ? ["已退出", "Exited"]
     : observeOnlyCarrier
       ? ["只读快照", "Snapshot"]
-      : showStructuredT3
+      : showStructuredT3 || t3ChatMode
         ? ["实时对话", "Live Chat"]
         : STREAM_LABELS[attachState.kind];
   const canRetryFallback =
@@ -267,19 +325,23 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     attachState.kind !== "connecting" &&
     (attachState.kind !== "fallback" || attachState.canRetry);
 
-  return (
-    <main
-      data-testid="standalone-terminal-screen"
-      data-theme="dark"
-      className="flex h-dvh w-full flex-col overflow-hidden bg-terminal text-terminal-foreground"
-    >
-      <header className="flex h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-black/25 px-3 sm:px-4">
+  const headerBtnClass = t3ChatMode ? CHAT_BTN : DARK_BTN;
+  const modeChip = t3Projection?.interaction_mode || t3Projection?.runtime_mode;
+
+  const content = (
+    <>
+      <header
+        className={cx(
+          "flex h-11 shrink-0 items-center gap-2 border-b px-3 sm:px-4",
+          t3ChatMode ? "border-surface-border bg-surface/90" : "border-white/10 bg-black/25",
+        )}
+      >
         <button
           type="button"
           data-back-to-swarm=""
           data-mobile-back=""
           onClick={onBackToConsole}
-          className={cx(DARK_BTN, "shrink-0")}
+          className={cx(headerBtnClass, "shrink-0")}
         >
           <ArrowLeft size={13} aria-hidden="true" />
           <span>{t("返回", "Back")}</span>
@@ -290,13 +352,35 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             className="flex min-w-0 flex-1 items-center gap-1.5 text-caption"
             title={activeAddress}
           >
-            <SquareTerminal size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+            {t3ChatMode ? (
+              <MessageSquare size={14} aria-hidden="true" className="shrink-0 text-info" />
+            ) : (
+              <SquareTerminal size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+            )}
             <span className="shrink-0 font-semibold text-info">{machine}</span>
             <span className="shrink-0 text-faint-foreground">·</span>
             <span className="min-w-0 truncate font-medium text-foreground">{effectiveTitle}</span>
-            {engineLabel && engineLabel.toLowerCase() !== effectiveTitle.toLowerCase() && (
-              <span className="hidden shrink-0 rounded bg-white/[0.08] px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-white/10 sm:inline">
-                {engineLabel}
+            {(t3Projection?.model || (engineLabel && engineLabel.toLowerCase() !== effectiveTitle.toLowerCase())) && (
+              <span
+                className={cx(
+                  "hidden shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-medium sm:inline",
+                  t3ChatMode
+                    ? "border border-surface-border bg-inset text-muted-foreground"
+                    : "bg-white/[0.08] text-muted-foreground ring-1 ring-inset ring-white/10",
+                )}
+              >
+                {t3Projection?.model || engineLabel}
+              </span>
+            )}
+            {t3ChatMode && t3Projection?.branch && (
+              <span className="hidden shrink-0 items-center gap-1 rounded border border-surface-border bg-inset px-1.5 py-px font-mono text-[10px] text-muted-foreground md:inline-flex">
+                <GitBranch size={10} aria-hidden="true" />
+                <span className="max-w-28 truncate">{t3Projection.branch}</span>
+              </span>
+            )}
+            {t3ChatMode && modeChip && (
+              <span className="hidden shrink-0 rounded border border-surface-border bg-inset px-1.5 py-px text-[10px] text-muted-foreground lg:inline">
+                {modeChip}
               </span>
             )}
           </div>
@@ -307,34 +391,50 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {activeAddress && (
-            <span
-              className="agent-observe-badge"
-              data-attach-state={
-                capabilities.terminalExited
-                  ? "exited"
-                  : observeOnlyCarrier
-                    ? "snapshot"
-                    : showStructuredT3
-                      ? "live"
-                      : attachState.kind
-              }
-              title={activeAddress}
-            >
+          {activeAddress &&
+            (t3ChatMode ? (
               <span
-                className="agent-observe-dot"
-                data-attach-dot={
+                data-attach-state={capabilities.terminalExited ? "exited" : "live"}
+                title={activeAddress}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-surface-border bg-inset px-2 text-micro text-muted-foreground"
+              >
+                <span
+                  className={cx(
+                    "size-2 rounded-full",
+                    capabilities.terminalExited ? "bg-destructive" : "bg-success",
+                  )}
+                  aria-hidden="true"
+                />
+                <span>{t(streamZh, streamEn)}</span>
+              </span>
+            ) : (
+              <span
+                className="agent-observe-badge"
+                data-attach-state={
                   capabilities.terminalExited
-                    ? "fallback"
-                    : showStructuredT3
-                      ? "live"
-                      : attachState.kind
+                    ? "exited"
+                    : observeOnlyCarrier
+                      ? "snapshot"
+                      : showStructuredT3
+                        ? "live"
+                        : attachState.kind
                 }
-                aria-hidden="true"
-              />
-              <span>{t(streamZh, streamEn)}</span>
-            </span>
-          )}
+                title={activeAddress}
+              >
+                <span
+                  className="agent-observe-dot"
+                  data-attach-dot={
+                    capabilities.terminalExited
+                      ? "fallback"
+                      : showStructuredT3
+                        ? "live"
+                        : attachState.kind
+                  }
+                  aria-hidden="true"
+                />
+                <span>{t(streamZh, streamEn)}</span>
+              </span>
+            ))}
           {statusPill && !capabilities.terminalExited && statusPill.label !== t("未知", "Unknown") && (
             <span className="hidden sm:inline-flex">
               <Badge tone={statusPill.tone} dot live={statusPill.live} size="sm">
@@ -354,14 +454,22 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
               type="button"
               data-testid="t3-view-toggle"
               onClick={() => setShowRawT3((v) => !v)}
-              title={showRawT3 ? t("切换到结构化对话视图", "Switch to conversation view") : t("切换到原始终端视图", "Switch to raw terminal view")}
-              className={DARK_BTN}
+              title={
+                showRawT3
+                  ? t("切换到对话视图", "Switch to conversation view")
+                  : t("切换到原始视图", "Switch to raw view")
+              }
+              className={headerBtnClass}
             >
-              {showRawT3 ? <MessageSquareText size={12} aria-hidden="true" /> : <SquareTerminal size={12} aria-hidden="true" />}
-              <span className="hidden sm:inline">{showRawT3 ? t("对话", "Chat") : t("终端", "Raw")}</span>
+              {showRawT3 ? (
+                <MessageSquareText size={12} aria-hidden="true" />
+              ) : (
+                <SquareTerminal size={12} aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">{showRawT3 ? t("对话", "Chat") : t("原始视图", "Raw")}</span>
             </button>
           )}
-          {canReconnect && !showStructuredT3 && (
+          {canReconnect && !showStructuredT3 && !t3ChatMode && (
             <button
               type="button"
               data-attach-retry=""
@@ -391,7 +499,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             }
             hint={t("返回总览选择任意节点或代理打开终端。", "Return to overview to open a terminal.")}
           />
-          <button type="button" onClick={onBackToConsole} className={DARK_BTN}>
+          <button type="button" onClick={onBackToConsole} className={headerBtnClass}>
             <ArrowLeft size={12} aria-hidden="true" />
             {t("返回总览", "Back to Overview")}
           </button>
@@ -436,7 +544,22 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
 
           <div ref={viewportContainerRef} className="relative min-h-0 min-w-0 w-full flex-1 overflow-hidden">
             {showStructuredT3 && t3Projection ? (
-              <T3TimelineView projection={t3Projection} locale={locale} />
+              <T3TimelineView
+                projection={t3Projection}
+                locale={locale}
+                optimisticMessage={optimisticMessage}
+              />
+            ) : t3ChatMode && snapshot === null ? (
+              <div className="absolute inset-0 overflow-y-auto px-3 py-6 sm:px-6">
+                <div className="mx-auto max-w-3xl">
+                  <Loading label={t("正在加载对话…", "Loading conversation…")} className="space-y-3 py-2">
+                    <Skeleton width="42%" height={36} radius={16} className="ml-auto" />
+                    <Skeleton width="88%" height={16} radius={6} />
+                    <Skeleton width="76%" height={16} radius={6} />
+                    <Skeleton width="64%" height={16} radius={6} />
+                  </Loading>
+                </div>
+              </div>
             ) : (
               <>
                 <div
@@ -489,60 +612,65 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 e.preventDefault();
                 void handleT3Send();
               }}
-              className="shrink-0 border-t border-white/10 bg-black/35 px-3 py-2 sm:px-4"
+              className="shrink-0 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6"
             >
-              {composerError && (
-                <p className="mb-1.5 text-micro text-destructive">{composerError}</p>
-              )}
-              <div className="flex items-end gap-2">
-                <textarea
-                  value={composerText}
-                  onChange={(e) => setComposerText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleT3Send();
-                    }
-                  }}
-                  rows={1}
-                  disabled={composerBusy}
-                  placeholder={t(
-                    "向 T3 Code 线程发送指令或回复…（Enter 发送，Shift+Enter 换行）",
-                    "Send a message or reply to this T3 Code thread… (Enter to send)",
+              <div className="mx-auto w-full max-w-3xl">
+                {composerError && (
+                  <p className="mb-1.5 px-1 text-micro text-destructive">{composerError}</p>
+                )}
+                <div className="flex items-end gap-2 rounded-2xl border border-surface-border bg-surface px-3 py-2 shadow-card">
+                  <textarea
+                    ref={composerRef}
+                    value={composerText}
+                    onChange={(e) => setComposerText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleT3Send();
+                      }
+                    }}
+                    rows={1}
+                    disabled={composerBusy}
+                    placeholder={t(
+                      "向 T3 Code 发送消息…（Enter 发送，Shift+Enter 换行）",
+                      "Message T3 Code… (Enter to send, Shift+Enter for newline)",
+                    )}
+                    aria-label={t("发送给 T3 Code 线程", "Message T3 Code thread")}
+                    className={cx(
+                      "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1 text-label text-foreground placeholder:text-faint-foreground focus:outline-none",
+                    )}
+                  />
+                  {showStopButton ? (
+                    <button
+                      type="button"
+                      data-testid="t3-interrupt"
+                      disabled={composerBusy}
+                      onClick={() => void handleT3Interrupt()}
+                      title={t("停止当前运行", "Stop running turn")}
+                      aria-label={t("停止", "Stop")}
+                      className={cx(
+                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-destructive/40 bg-fail-tint text-destructive transition-opacity hover:opacity-90 disabled:opacity-40 pointer-coarse:size-10",
+                        FOCUS_RING,
+                      )}
+                    >
+                      <Square size={12} fill="currentColor" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      data-testid="t3-send"
+                      disabled={composerBusy || !composerText.trim()}
+                      title={t("发送消息", "Send message")}
+                      aria-label={t("发送", "Send")}
+                      className={cx(
+                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35 pointer-coarse:size-10",
+                        FOCUS_RING,
+                      )}
+                    >
+                      <ArrowUp size={15} strokeWidth={2.25} aria-hidden="true" />
+                    </button>
                   )}
-                  aria-label={t("发送给 T3 Code 线程", "Message T3 Code thread")}
-                  className={cx(
-                    "min-h-10 max-h-32 min-w-0 flex-1 resize-y rounded-md border border-white/15 bg-black/40 px-3 py-2 text-caption text-foreground placeholder:text-faint-foreground",
-                    FOCUS_RING,
-                  )}
-                />
-                <button
-                  type="button"
-                  data-testid="t3-interrupt"
-                  disabled={composerBusy}
-                  onClick={() => void handleT3Interrupt()}
-                  title={t("中断当前运行", "Stop running turn")}
-                  aria-label={t("停止", "Stop")}
-                  className={cx(
-                    "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/15 px-3 text-caption font-medium text-destructive hover:bg-destructive/25 disabled:opacity-40",
-                    FOCUS_RING,
-                  )}
-                >
-                  <Square size={12} aria-hidden="true" />
-                  <span className="hidden sm:inline">{t("停止", "Stop")}</span>
-                </button>
-                <button
-                  type="submit"
-                  data-testid="t3-send"
-                  disabled={composerBusy || !composerText.trim()}
-                  className={cx(
-                    "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md bg-primary px-3.5 text-caption font-medium text-primary-foreground hover:opacity-90 disabled:opacity-40",
-                    FOCUS_RING,
-                  )}
-                >
-                  <Send size={13} aria-hidden="true" />
-                  <span>{t("发送", "Send")}</span>
-                </button>
+                </div>
               </div>
             </form>
           ) : (
@@ -557,6 +685,27 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
           )}
         </div>
       )}
+    </>
+  );
+
+  if (t3ChatMode) {
+    return (
+      <main
+        data-testid="standalone-terminal-screen"
+        className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground"
+      >
+        {content}
+      </main>
+    );
+  }
+
+  return (
+    <main
+      data-testid="standalone-terminal-screen"
+      data-theme="dark"
+      className="flex h-dvh w-full flex-col overflow-hidden bg-terminal text-terminal-foreground"
+    >
+      {content}
     </main>
   );
 }

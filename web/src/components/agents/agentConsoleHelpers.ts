@@ -410,6 +410,12 @@ export const isObserveOnlyTerminal = (
   agent: Pick<DiscoveredTerminal, "labels"> | null | undefined,
 ): boolean => agent?.labels?.["spawn.control"] === "observe_only";
 
+export const isT3CodeTerminal = (
+  agent: Pick<DiscoveredTerminal, "labels"> | null | undefined,
+): boolean =>
+  agent?.labels?.["spawn.carrier"] === "t3_code" ||
+  agent?.labels?.["spawn.source"] === "t3_code";
+
 export function terminalControlBadge(
   terminal: Pick<DiscoveredTerminal, "state" | "labels">,
   locale: Locale,

@@ -4,6 +4,7 @@ import {
   History,
   LayoutGrid,
   Loader2,
+  MessageSquare,
   Rows3,
   Search,
   Server,
@@ -41,6 +42,7 @@ import { Badge, type BadgeTone } from "../ui/badge";
 import {
   formatEngineLabel,
   isObserveOnlyTerminal,
+  isT3CodeTerminal,
   matchesSearch,
   stripTerminalMachine,
   terminalSidebarRow,
@@ -101,6 +103,7 @@ export interface SwarmAgentItem {
   terminalAddress: string | null;
   sessionId: string | null;
   interactive: boolean;
+  isT3?: boolean;
   searchHaystack: string;
 }
 
@@ -576,6 +579,7 @@ export function deriveActiveSwarm(
       terminalAddress,
       sessionId: agent.session_id,
       interactive,
+      isT3: isT3CodeTerminal(terminal),
       searchHaystack: [
         displayName,
         agent.agent_id,
@@ -636,6 +640,7 @@ export function deriveActiveSwarm(
       terminalAddress: t.address,
       sessionId: ownerSession || null,
       interactive: !isObserveOnlyTerminal(t),
+      isT3: isT3CodeTerminal(t),
       searchHaystack: [displayName, row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent, engine, t.cwd, source, source?.replaceAll("_", " "), t.session?.native_session_id]
         .join(" ")
         .toLowerCase(),
@@ -1299,7 +1304,20 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     </span>
                   )}
                   <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                    {item.terminalAddress ? !item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : t("打开终端 ↗", "Open Terminal ↗") : t("查看 ↗", "Inspect ↗")}
+                    {item.terminalAddress ? (
+                      !item.interactive || isReadOnly ? (
+                        t("只读查看 ↗", "View only ↗")
+                      ) : item.isT3 ? (
+                        <span className="inline-flex items-center gap-1">
+                          <MessageSquare size={11} aria-hidden="true" />
+                          <span>{t("打开对话 ↗", "Open Chat ↗")}</span>
+                        </span>
+                      ) : (
+                        t("打开终端 ↗", "Open Terminal ↗")
+                      )
+                    ) : (
+                      t("查看 ↗", "Inspect ↗")
+                    )}
                   </span>
                 </button>
               );
@@ -1375,7 +1393,20 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       )}
                     </div>
                     <span className="shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                      {item.terminalAddress ? !item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : t("打开终端 ↗", "Open Terminal ↗") : t("查看详情 ↗", "Inspect ↗")}
+                      {item.terminalAddress ? (
+                        !item.interactive || isReadOnly ? (
+                          t("只读查看 ↗", "View only ↗")
+                        ) : item.isT3 ? (
+                          <span className="inline-flex items-center gap-1">
+                            <MessageSquare size={11} aria-hidden="true" />
+                            <span>{t("打开对话 ↗", "Open Chat ↗")}</span>
+                          </span>
+                        ) : (
+                          t("打开终端 ↗", "Open Terminal ↗")
+                        )
+                      ) : (
+                        t("查看详情 ↗", "Inspect ↗")
+                      )}
                     </span>
                   </div>
                 </button>
