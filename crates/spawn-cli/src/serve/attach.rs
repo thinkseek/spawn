@@ -939,7 +939,8 @@ impl GatewayBridgeClient {
                         raw.agent_status,
                     )
                 },
-            );
+            )
+            .with_t3_json(raw.t3_json);
         }
         let plain_text = raw.raw_text.as_deref().unwrap_or("");
         let obs = resolve_remote_snapshot_observation(
@@ -963,6 +964,7 @@ impl GatewayBridgeClient {
             rule: obs.rule.as_deref(),
             blocker_visible: obs.blocker_visible,
         })
+        .with_t3_json(raw.t3_json)
     }
 
     pub(crate) fn snapshot(
@@ -1294,6 +1296,20 @@ impl GatewayBridgeClient {
                 },
                 budget(*timeout_ms),
             )),
+            TuiAction::RespondRequest {
+                request_id,
+                decision,
+                feedback,
+                answers,
+            } => Ok((
+                BridgeRpcCommand::RespondRequest {
+                    request_id: request_id.clone(),
+                    decision: decision.clone(),
+                    feedback: feedback.clone(),
+                    answers: answers.clone(),
+                },
+                ADMIN_BRIDGE_DEFAULT_TIMEOUT,
+            )),
         }
     }
 
@@ -1348,6 +1364,13 @@ impl GatewayBridgeClient {
                 502,
                 "unexpected guardian.ensure result for terminal action".to_string(),
             )),
+            BridgeRpcResult::RespondRequest {
+                request_id,
+                outcome,
+            } => Ok(TuiActionOutcome::RequestResponded {
+                request_id,
+                outcome,
+            }),
         }
     }
 
@@ -4868,6 +4891,7 @@ mod tests {
                         agent: None,
                         agent_status: spawn_core::port::AgentStatus::Unknown,
                         turn: 1,
+                        t3_json: None,
                     };
                     write_mock_admin_json(&mut sock, &serde_json::to_vec(&snap).unwrap());
                 } else {

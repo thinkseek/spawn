@@ -865,6 +865,9 @@ impl HerdrGlobalClient {
                     Duration::from_millis(*timeout_ms),
                 )
                 .map(TuiActionOutcome::Waited),
+            TuiAction::RespondRequest { .. } => Err(GlobalHerdrError::invalid(
+                "respond_request is only supported on remote T3 Code threads",
+            )),
         }
     }
 

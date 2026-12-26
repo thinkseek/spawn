@@ -2254,6 +2254,7 @@ mod tests {
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
             turn,
+            t3_json: None,
         }
     }
 

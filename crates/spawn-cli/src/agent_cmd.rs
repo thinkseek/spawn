@@ -1630,6 +1630,10 @@ fn format_outcome_human(addr: &str, outcome: &TuiActionOutcome) -> String {
                 w.turn
             )
         }
+        TuiActionOutcome::RequestResponded {
+            request_id,
+            outcome,
+        } => format!("respond {addr}: request_id={request_id} outcome={outcome}"),
     }
 }
 
