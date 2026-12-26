@@ -68,10 +68,12 @@ const readCostBreakdown = wObj({
   incremental_cash_micro_usd: "i+",
   subscription_opportunity_micro_usd: "i+",
   auto_objective_micro_usd: "i+",
+  effect_loss: "i+",
 });
 
 const readEstimate = wObj({
   first_pass_bps: "i+",
+  clean_pass_bps: "i+",
   expected_passes_bps: (v) => readNum(v, 10_000),
   time: readTimeBreakdown,
   cost: readCostBreakdown,
@@ -272,11 +274,101 @@ function normalizePreset(value: unknown) {
 }
 export type GradingPreset = NonNullable<ReturnType<typeof normalizePreset>>;
 
+export type RecommendedFit =
+  | "interactive_fast" | "mainline_reliable" | "async_batch_only"
+  | "l3_frontier" | "degraded_review" | "needs_evidence" | "inactive";
+
+const optNum = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? v : null;
+const VALID_FITS: readonly RecommendedFit[] = [
+  "interactive_fast", "mainline_reliable", "async_batch_only",
+  "l3_frontier", "degraded_review", "needs_evidence", "inactive",
+];
+
+function normalizeEvaluation(value: unknown) {
+  if (!isObject(value) || !isObject(value.system_score)) return undefined;
+  const sc = value.system_score;
+  const rawGrade = optionalText(sc.grade);
+  const system_score = {
+    overall_score: readNum(sc.overall_score),
+    grade: (rawGrade === "healthy" || rawGrade === "degraded" ? rawGrade : "cold_start") as "healthy" | "degraded" | "cold_start",
+    clean_pass_score: optNum(sc.clean_pass_score),
+    interactive_sla_score: readNum(sc.interactive_sla_score),
+    evidence_coverage_score: readNum(sc.evidence_coverage_score),
+    pool_readiness_score: readNum(sc.pool_readiness_score),
+  };
+  const model_harness_leaderboard = readMapped(value.model_harness_leaderboard, (r) => {
+    if (!isObject(r)) return null;
+    const preset_id = optionalText(r.preset_id);
+    if (!preset_id) return null;
+    const fit = optionalText(r.recommended_fit);
+    return {
+      preset_id,
+      harness: optionalText(r.harness) ?? "claude",
+      model: optionalText(r.model) ?? preset_id,
+      state: normalizeState(r.state),
+      routing_grade: normalizeSkillGrade(r.routing_grade),
+      judged_samples: readNum(r.judged_samples),
+      clean_pass_bps: optNum(r.clean_pass_bps),
+      timeout_samples: readNum(r.timeout_samples),
+      rework_samples: readNum(r.rework_samples),
+      p80_exec_secs: optNum(r.p80_exec_secs),
+      evidence_sufficient: r.evidence_sufficient === true,
+      recommended_fit: (VALID_FITS.includes(fit as RecommendedFit) ? fit : "needs_evidence") as RecommendedFit,
+    };
+  });
+  const scenario_matrix = readMapped(value.scenario_matrix, (c) => {
+    if (!isObject(c)) return null;
+    const difficulty = normalizeSkillGrade(c.difficulty);
+    if (!difficulty) return null;
+    const em = optionalText(c.evidence_mode);
+    return {
+      difficulty,
+      urgency: (optionalText(c.urgency) === "async" ? "async" : "interactive") as "interactive" | "async",
+      selected_preset_id: optionalText(c.selected_preset_id),
+      harness: optionalText(c.harness),
+      model: optionalText(c.model),
+      clean_pass_bps: optNum(c.clean_pass_bps),
+      expected_secs: optNum(c.expected_secs),
+      sla_secs: optNum(c.sla_secs),
+      within_sla: c.within_sla === true,
+      effect_loss: optNum(c.effect_loss),
+      evidence_mode: (em === "empirical" || em === "cold_start" ? em : "none") as "empirical" | "cold_start" | "none",
+      why: optionalText(c.why) ?? "",
+    };
+  });
+  const rsi_diagnostics = readMapped(value.rsi_diagnostics, (d) => {
+    if (!isObject(d)) return null;
+    const id = optionalText(d.id);
+    if (!id) return null;
+    const sev = optionalText(d.severity);
+    return {
+      id,
+      severity: (sev === "high" || sev === "medium" ? sev : "info") as "high" | "medium" | "info",
+      category: optionalText(d.category) ?? "general",
+      target: optionalText(d.target) ?? "",
+      finding: optionalText(d.finding) ?? "",
+      recommended_action: optionalText(d.recommended_action) ?? "",
+      rsi_command: optionalText(d.rsi_command) ?? "",
+    };
+  });
+  return {
+    router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
+    system_score,
+    model_harness_leaderboard,
+    scenario_matrix,
+    rsi_diagnostics,
+  };
+}
+export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;
+export type RsiDiagnosticItem = EvaluationReport["rsi_diagnostics"][number];
+
 export interface GradingCatalog {
   presets: GradingPreset[];
   profiles: string[];
   systemFriction: SystemFriction;
   resourceRouting?: ResourceRoutingCatalog;
+  evaluation?: EvaluationReport;
 }
 
 export function normalizeGrading(raw: unknown): GradingCatalog {
@@ -292,9 +384,15 @@ export function normalizeGrading(raw: unknown): GradingCatalog {
     "system_friction" in obj ? normalizeSystemFriction(obj.system_friction) : emptySystemFriction();
   const resourceRouting =
     "resource_routing" in obj ? normalizeResourceRouting(obj.resource_routing) : undefined;
-  return resourceRouting
-    ? { presets, profiles, systemFriction, resourceRouting }
-    : { presets, profiles, systemFriction };
+  const evaluation =
+    "evaluation" in obj ? normalizeEvaluation(obj.evaluation) : undefined;
+  return {
+    presets,
+    profiles,
+    systemFriction,
+    ...(resourceRouting ? { resourceRouting } : {}),
+    ...(evaluation ? { evaluation } : {}),
+  };
 }
 
 export const presetEngineModelLabel = (

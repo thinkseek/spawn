@@ -51,6 +51,7 @@ import {
 } from "../ui";
 import { SystemFrictionPanel } from "../scorecard/SystemFriction";
 import { hasSystemFriction } from "../../systemFriction.ts";
+import { EvaluatorOverview } from "./EvaluatorOverview";
 
 const POLL_MS = 10_000;
 const EPISODE_PREVIEW = 5;
@@ -98,7 +99,7 @@ const PRESET_STATE_LABELS: Record<GradingPreset["state"], [string, string]> = {
   unknown: ["未知", "unknown"],
 };
 const POLICY_LABELS: Record<RoutingPolicyId, [string, string]> = {
-  auto: ["自动", "Auto"],
+  auto: ["自动 · EffectFirstRouter", "Auto · EffectFirstRouter"],
   "subscription-first": ["订阅优先", "Subscription-first"],
   "quality-first": ["质量优先", "Quality-first"],
   "speed-first": ["速度优先", "Speed-first"],
@@ -157,7 +158,7 @@ export function GradingView({
 
   return (
     <PageShell
-      title={t("评级", "Agent grading")}
+      title={t("模型评估与路由", "Model × Harness Evaluator & Router")}
       actions={
         <LiveStatus
           error={grading.error}
@@ -181,6 +182,7 @@ export function GradingView({
         </p>
       ) : (
         <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
+          <EvaluatorOverview catalog={data} />
           {hasSystemFriction(data.systemFriction) && (
             <Card>
               <div className="px-4 py-3">
@@ -697,22 +699,19 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
       : null;
   const selectedMetrics = selected
     ? [
-        [t("首过率估计", "First-pass est."), formatBpsPercent(selected.estimate.first_pass_bps)],
         [
-          t("预计交付时间", "Est. delivery"),
-          <>
-            {selected.estimate.time.total_expected_secs}s
-            <span className="ml-1 text-micro font-normal text-faint-foreground">
-              (q{selected.estimate.time.queue_secs}+e{selected.estimate.time.exec_secs}+rw
-              {selected.estimate.time.expected_rework_secs})
-            </span>
-          </>,
+          t("净通过率 (CleanPass)", "CleanPass est."),
+          formatBpsPercent(selected.estimate.clean_pass_bps || selected.estimate.first_pass_bps),
+        ],
+        [
+          t("预计交付耗时", "Est. delivery"),
+          `${selected.estimate.time.total_expected_secs}s`,
+        ],
+        [
+          t("全局效果损失 (越低越优)", "Effect loss (lower=better)"),
+          String(selected.estimate.cost.effect_loss),
         ],
         [t("新增现金支出", "Incremental cash"), formatMicroUsd(selected.estimate.cost.incremental_cash_micro_usd)],
-        [
-          t("订阅机会成本", "Sub. opportunity"),
-          formatMicroUsd(selected.estimate.cost.subscription_opportunity_micro_usd),
-        ],
       ] as const
     : [];
 

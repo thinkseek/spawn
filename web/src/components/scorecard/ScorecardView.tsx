@@ -1,4 +1,4 @@
-import { Gauge, Info, OctagonAlert, ShieldCheck, Target } from "lucide-react";
+import { ArrowUpRight, Gauge, Info, OctagonAlert, ShieldCheck, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { buildFeatureLookup, normalizeFeatureRefs } from "../../abExperiments";
@@ -210,7 +210,7 @@ export function ScorecardView({
       repeatsNav
       title={
         <h1 className="truncate text-body font-semibold text-foreground">
-          {t("评分卡", "Scorecard")}
+          {t("系统评分卡", "System Scorecard")}
         </h1>
       }
       actions={
@@ -470,10 +470,19 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
           <ShieldCheck size={16} aria-hidden="true" className={cx("shrink-0", tone.text)} />
-          <span className="shrink-0 text-label font-semibold text-foreground">{t("信赖度", "Trustworthiness")}</span>
-          <span className="text-micro text-faint-foreground">
-            {t("不烂尾 · 无摩擦 · 零打扰 · 验真可靠", "Completion · friction-free · hands-off · verified")}
+          <span className="shrink-0 text-label font-semibold text-foreground">
+            {t("系统交付综合分", "System Delivery Score")}
           </span>
+          <span className="text-micro text-faint-foreground">
+            {t("衡量系统整体可靠性：交付成活 · 首轮无摩擦 · 零打扰自治 · 验真可靠", "Overall system reliability: completion · friction-free · hands-off · verified")}
+          </span>
+          <a
+            href="#/grading"
+            className={cx("inline-flex items-center gap-0.5 text-micro text-info hover:underline", FOCUS_RING)}
+          >
+            <span>{t("看 Model × Harness 评估与 RSI 诊断", "Model × Harness Evaluator & RSI")}</span>
+            <ArrowUpRight size={11} />
+          </a>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {trust.enough && trust.value !== null ? (

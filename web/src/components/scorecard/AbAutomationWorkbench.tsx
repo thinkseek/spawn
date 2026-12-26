@@ -70,15 +70,15 @@ export function AbAutomationWorkbench(p: {
     <Card className="overflow-hidden">
       <CardHeader
         icon={<FlaskConical size={15} className="text-success" />}
-        title={t(`A/B 自动化实验台 · ${p.scopeTitle}`, `A/B Automation Ledger · ${p.scopeTitle}`)}
-        meta={t(`${p.experiments.length} 条来时轨迹 · ${p.gains.samples} 次配对基准`, `${p.experiments.length} trail runs · ${p.gains.samples} paired`)}
+        title={t(`A/B 自动化实验台 · ${p.scopeTitle}`, `A/B Evolution Ledger · ${p.scopeTitle}`)}
+        meta={t(`${p.experiments.length} 条进化记录 · ${p.gains.samples} 次配对基准`, `${p.experiments.length} evolution runs · ${p.gains.samples} paired`)}
       />
       <div className="flex min-w-0 flex-col gap-3 p-4">
         <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4 [&>*]:min-w-0">
           {showSpeedupCols || p.gains.samples > 0 ? (
             <>
-              <KpiTile label={t("累积 Amdahl E2E", "Chained Amdahl E2E")} value={formatSpeedup(latestChained)} sub={t(`提升 ${p.gains.improved} · 持平 ${p.gains.neutral_plateau} · 回退 ${p.gains.regressed}`, `${p.gains.improved} up · ${p.gains.neutral_plateau} flat · ${p.gains.regressed} reg`)} accent={latestChained !== null && latestChained > 1.01 ? "text-success" : undefined} />
-              <KpiTile label={t("裸锚实测 · 折算 η", "Bare Anchor · η")} value={formatSpeedup(p.gains.latest_anchor_e2e_speedup)} sub={p.gains.eta_conversion !== null ? t(`折算率 η = ${(p.gains.eta_conversion * 100).toFixed(1)}%`, `conversion η = ${(p.gains.eta_conversion * 100).toFixed(1)}%`) : t("等待裸锚对账样本", "awaiting bare anchor")} />
+              <KpiTile label={t("端到端累积提速 (Amdahl E2E)", "Chained E2E Speedup")} value={formatSpeedup(latestChained)} sub={t(`提升 ${p.gains.improved} · 持平 ${p.gains.neutral_plateau} · 回退 ${p.gains.regressed}`, `${p.gains.improved} up · ${p.gains.neutral_plateau} flat · ${p.gains.regressed} reg`)} accent={latestChained !== null && latestChained > 1.01 ? "text-success" : undefined} />
+              <KpiTile label={t("实测对账提速 · 折算率 η", "Bare Anchor · η")} value={formatSpeedup(p.gains.latest_anchor_e2e_speedup)} sub={p.gains.eta_conversion !== null ? t(`真实提速折算率 η = ${(p.gains.eta_conversion * 100).toFixed(1)}%`, `conversion η = ${(p.gains.eta_conversion * 100).toFixed(1)}%`) : t("等待端到端对账样本", "awaiting bare anchor")} />
             </>
           ) : (
             <>

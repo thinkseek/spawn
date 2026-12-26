@@ -260,15 +260,15 @@ const dim = (lzh: string, len: string, uzh: string, uen: string): DimensionInfo 
 });
 
 export const DIMENSION_INFO: Record<DimensionKey, DimensionInfo> = {
-  throughput: dim("吞吐", "Throughput", "每开放小时落地数", "landings per open hour"),
-  lead_time: dim("交付周期", "Lead time", "每次落地", "per landing"),
-  report_to_live: dim("报告到上线", "Report to live", "每次落地", "per landing"),
-  first_pass: dim("一次通过率", "First pass", "落地中一次通过", "of landings, first pass"),
-  rework: dim("返工", "Rework", "每次落地退回次数", "send-backs per landing"),
-  autonomy: dim("自治度", "Autonomy", "每次落地人工干预", "interventions per landing"),
-  reliability: dim("故障率", "Fault rate", "每次落地故障事件（越低越好）", "fault events per landing (lower is better)"),
-  cost: dim("成本", "Cost", "每次落地成本", "cost per landing"),
-  gate_time: dim("门禁耗时", "Gate time", "每次门禁运行", "per gate run"),
+  throughput: dim("交付吞吐", "Throughput", "每开放小时落地数（↑ 越高越好）", "landings per open hour (↑ higher is better)"),
+  lead_time: dim("端到端周期", "Lead time", "从派发到落地耗时（↓ 越低越好）", "dispatch to landing time (↓ lower is better)"),
+  report_to_live: dim("报告到上线", "Report to live", "提交报告到线上生效耗时（↓ 越低越好）", "report to live deploy time (↓ lower is better)"),
+  first_pass: dim("首轮一次通过率", "First-pass rate", "无需返工一次通过的占比（↑ 越高越好）", "share landed on first attempt (↑ higher is better)"),
+  rework: dim("返工退回率", "Rework rate", "每次落地平均退回修改次数（↓ 越低越好）", "send-backs per landing (↓ lower is better)"),
+  autonomy: dim("人工介入率", "Human intervention", "每次落地需人工介入次数（↓ 越低越自治）", "human interventions per landing (↓ lower = more autonomous)"),
+  reliability: dim("系统故障率", "Fault rate", "每次落地触发基础设施故障次数（↓ 越低越好）", "infra fault events per landing (↓ lower is better)"),
+  cost: dim("单次落地成本", "Cost per landing", "平均每次交付消耗的费用/Token（↓ 越低越好）", "spend per landing (↓ lower is better)"),
+  gate_time: dim("门禁验证耗时", "Gate time", "单次自动化门禁校验耗时（↓ 越低越好）", "per automated gate run (↓ lower is better)"),
 };
 
 export const say = (locale: Locale, words: Words): string => tr(locale, words.zh, words.en);
