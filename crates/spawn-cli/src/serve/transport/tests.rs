@@ -341,7 +341,12 @@ fn abort_deadlines_cap_and_closing_verdict_matrix() {
         .unwrap();
     let req = server.recv().unwrap();
     let real_abort = server.peers().client(&req).unwrap().abort;
-    real_abort.test_unresponsive_with_bridge(42).abort();
+    // `test_unresponsive_with_bridge` uses an inert `Door`/`Gate` whose
+    // severity wait is expected to time out. Bound the wait to 500 ms so this
+    // exercises the same timeout path without spending ASK_WAIT (5 s).
+    real_abort
+        .test_unresponsive_with_bridge(42)
+        .abort_within(Duration::from_millis(500));
     let _gated = TransportAbort::test_with_gate(43, Arc::new(Gate::new()));
     let _ = req.respond(Response::from_string("ok"));
 }

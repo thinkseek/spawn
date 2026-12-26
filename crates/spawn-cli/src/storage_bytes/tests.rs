@@ -813,7 +813,11 @@ fn script_leftover_and_real_extents_script_contracts() {
             pid_file.display().to_string()
         ),
     );
-    let input = json!({"bound_secs": 5, "sources": []});
+    // The held-open pipe is detected against the limit the harness is given;
+    // production uses SCRIPT_LIMIT (1 h), so the test only needs a short
+    // limit to observe the same deadline and cleanup path.
+    let limit = Duration::from_secs(2);
+    let input = json!({"bound_secs": 2, "sources": []});
     let end_leftover = || {
         if let Some(pid) = std::fs::read_to_string(&pid_file)
             .ok()
@@ -826,10 +830,13 @@ fn script_leftover_and_real_extents_script_contracts() {
     let go = AtomicBool::new(false);
     let t0 = Instant::now();
     assert_eq!(
-        run_script(&leaves, &input, Duration::from_secs(5), &go),
-        Err("output stayed open past its limit of 5 s".into())
+        run_script(&leaves, &input, limit, &go),
+        Err(format!(
+            "output stayed open past its limit of {} s",
+            limit.as_secs()
+        ))
     );
-    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert!(t0.elapsed() < Duration::from_secs(8));
     end_leftover();
 
     let stop = Arc::new(AtomicBool::new(false));
