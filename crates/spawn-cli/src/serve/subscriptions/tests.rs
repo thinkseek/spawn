@@ -313,6 +313,7 @@ fn fleet_keep_digest_and_node_local_pools_project_without_secrets_or_standby() {
         digest: Some(&digest),
         nodes: &nodes,
         lost_after_ms: 120_000,
+        ..FleetSources::default()
     };
     let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
     let pools = answer["pools"].as_array().expect("pools");
@@ -382,6 +383,7 @@ fn local_node_quotas_project_and_gate_exhausted_node_pools() {
         digest: None,
         nodes: &[n252],
         lost_after_ms: 120_000,
+        ..FleetSources::default()
     };
     let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
     let quotas = answer["local_quotas"].as_array().expect("local_quotas");
@@ -398,4 +400,82 @@ fn local_node_quotas_project_and_gate_exhausted_node_pools() {
     assert_eq!(pool["available"], false);
     assert_eq!(pool["unavailable_reason"], "local quota exhausted");
     assert_eq!(pool["cooldown_until_ms"], now + 600_000);
+}
+
+#[test]
+fn extra_quota_loader_refuses_symlinks_invalid_emails_and_marks_stale() {
+    let dir = std::env::temp_dir().join(format!("spawn-quota-extra-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = 1_800_000_000_000i64;
+    let fresh_json = format!(
+        r#"{{"schema_version":1,"source":"vultr-astergate","generated_at_ms":{},"accounts":[{{"provider":"codex","family":"codex","account_fp":"0123456789abcdef","account_label":"q1***","group":"frontier_core","billing_tier":"fixed_subscription","state":"active","active_schedulable":true,"windows":[{{"kind":"weekly","remaining_pct":17,"reset_at_ms":{}}}]}}]}}"#,
+        now - 30_000,
+        now + 86_400_000
+    );
+    std::fs::write(dir.join("astergate.json"), &fresh_json).unwrap();
+    let stale_json = format!(
+        r#"{{"schema_version":1,"source":"old-gw","generated_at_ms":{},"accounts":[]}}"#,
+        now - crate::serve::quota_extra::QUOTA_EXTRA_STALE_MS - 5_000
+    );
+    std::fs::write(dir.join("stale.json"), &stale_json).unwrap();
+    #[cfg(unix)]
+    {
+        let target = dir.join(".hidden-target");
+        std::fs::write(&target, &fresh_json).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.json")).unwrap();
+    }
+    let read = crate::serve::quota_extra::read_extra_quotas_dir(&dir, now);
+    assert_eq!(read.fresh.len(), 1);
+    assert_eq!(read.fresh[0].source, "vultr-astergate");
+    assert_eq!(read.stale_sources, vec!["old-gw".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extra_quotas_and_split_reset_fields_surface_on_subscriptions_view() {
+    let now = 1_800_000_000_000i64;
+    let keep = keep_state(Some(now), Vec::new());
+    let n252 = serde_json::from_value::<NodeV1>(json!({
+        "name": "n252", "node_id": "id-n252", "cell_id": "c0",
+        "status": "active", "drained": false, "degraded": false,
+        "lost_recorded": false, "host_fault_strikes": 0, "beat_seq": 3,
+        "warm_bases": [], "last_beat_ms": now - 2_000,
+        "local_quotas": [{
+            "engine": "agy", "profile": "default", "family": "gemini",
+            "remaining_pct": 30, "five_hour_pct": 95, "weekly_pct": 30,
+            "disabled": false, "reset_at_ms": now + 3_600_000,
+            "five_hour_reset_at_ms": now + 3_600_000,
+            "weekly_reset_at_ms": now + 86_400_000,
+            "account_fp": "0123456789abcdef", "account_label": "q1***",
+            "probed_at_ms": now - 5_000
+        }]
+    }))
+    .expect("node");
+    let extra: QuotaExtraSnapshot = serde_json::from_str(&format!(
+        r#"{{"schema_version":1,"source":"vultr-astergate","generated_at_ms":{},"accounts":[]}}"#,
+        now - 1_000
+    ))
+    .expect("extra");
+    let stale = vec!["old-gw".to_string()];
+    let fleet = FleetSources {
+        nodes: &[n252],
+        lost_after_ms: 120_000,
+        extra_quotas: &[extra],
+        stale_extra_sources: &stale,
+        ..FleetSources::default()
+    };
+    let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
+    assert_eq!(answer["local_quotas"][0]["account_fp"], "0123456789abcdef");
+    assert_eq!(answer["local_quotas"][0]["account_label"], "q1***");
+    assert_eq!(
+        answer["local_quotas"][0]["five_hour_reset_at_ms"],
+        now + 3_600_000
+    );
+    assert_eq!(
+        answer["local_quotas"][0]["weekly_reset_at_ms"],
+        now + 86_400_000
+    );
+    assert_eq!(answer["extra_quotas"][0]["source"], "vultr-astergate");
+    assert_eq!(answer["stale_extra_sources"], json!(["old-gw"]));
 }

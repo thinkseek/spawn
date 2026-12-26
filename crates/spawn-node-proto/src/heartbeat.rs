@@ -94,6 +94,18 @@ pub struct LocalQuotaBeat {
     /// Earliest known reset timestamp in Unix epoch ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at_ms: Option<i64>,
+    /// Five-hour window reset timestamp in Unix epoch ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_reset_at_ms: Option<i64>,
+    /// Weekly window reset timestamp in Unix epoch ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_at_ms: Option<i64>,
+    /// Optional 16-hex cross-machine deduplication fingerprint (never raw email/token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_fp: Option<String>,
+    /// Optional pre-masked short account label without `@domain` (e.g. `"q1***"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     /// Probe timestamp in Unix epoch ms.
     pub probed_at_ms: i64,
 }
@@ -111,7 +123,27 @@ impl LocalQuotaBeat {
             && [self.remaining_pct, self.five_hour_pct, self.weekly_pct]
                 .iter()
                 .all(|p| p.is_none_or(|v| v <= 100))
-            && self.reset_at_ms.is_none_or(|ms| ms >= 0)
+            && [
+                self.reset_at_ms,
+                self.five_hour_reset_at_ms,
+                self.weekly_reset_at_ms,
+            ]
+            .iter()
+            .all(|ms| ms.is_none_or(|v| v >= 0))
+            && self.account_fp.as_deref().is_none_or(|fp| {
+                fp.len() == 16
+                    && fp
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            && self.account_label.as_deref().is_none_or(|lbl| {
+                !lbl.is_empty()
+                    && lbl.len() <= 32
+                    && !lbl.contains('@')
+                    && lbl.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'_' | b'.')
+                    })
+            })
             && self.probed_at_ms > 0;
         crate::ensure_body(ok, "local_quotas")
     }

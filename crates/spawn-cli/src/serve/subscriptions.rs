@@ -9,7 +9,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::grading::GradedPreset;
+use spawn_core::quota_view::QuotaExtraSnapshot;
 use spawn_postgres::{BudgetAccountSummary, NodeLocalQuota, NodeStatus, NodeV1};
+
+use super::quota_extra::read_extra_quotas_from_env;
 
 use crate::scorecard::time::parse_rfc3339 as parse_rfc3339_ms;
 
@@ -107,6 +110,8 @@ struct FleetSources<'a> {
     digest: Option<&'a KeepFleetDigest>,
     nodes: &'a [NodeV1],
     lost_after_ms: i64,
+    extra_quotas: &'a [QuotaExtraSnapshot],
+    stale_extra_sources: &'a [String],
 }
 
 fn read_keep_fleet_digest() -> Option<KeepFleetDigest> {
@@ -732,7 +737,9 @@ fn build_local_quotas(fleet: &FleetSources<'_>, now: i64) -> Vec<Value> {
             "node": node.name, "engine": q.engine, "profile": q.profile, "family": q.family,
             "remaining_pct": q.remaining_pct, "five_hour_pct": q.five_hour_pct, "weekly_pct": q.weekly_pct,
             "disabled": q.disabled, "available": !q.disabled && q.remaining_pct.is_none_or(|p| p > 0),
-            "reset_at_ms": q.reset_at_ms, "probed_at_ms": q.probed_at_ms,
+            "reset_at_ms": q.reset_at_ms, "five_hour_reset_at_ms": q.five_hour_reset_at_ms,
+            "weekly_reset_at_ms": q.weekly_reset_at_ms, "account_fp": q.account_fp,
+            "account_label": q.account_label, "probed_at_ms": q.probed_at_ms,
         })))
         .collect()
 }
@@ -763,6 +770,7 @@ fn view_with_fleet(
         "generated_at_ms": now, "read_only": true,
         "keep": keep_source(keep, now, &observed),
         "accounts": account_views, "pools": pools, "local_quotas": local_quotas, "presets": preset_views,
+        "extra_quotas": fleet.extra_quotas, "stale_extra_sources": fleet.stale_extra_sources,
         "counts": {
             "accounts": account_views.len(), "pools": pools.len(),
             "available_pools": available_pools, "leases_in_use": leases_in_use,
@@ -775,6 +783,7 @@ pub(super) fn read() -> Value {
     let now = super::now_ms();
     let keep = keep_state();
     let digest = read_keep_fleet_digest();
+    let extra = read_extra_quotas_from_env(now);
     let (accounts, presets, nodes, lost_after_ms) = super::open_store().map_or_else(
         |_| {
             (
@@ -799,6 +808,8 @@ pub(super) fn read() -> Value {
         digest: digest.as_ref(),
         nodes: &nodes,
         lost_after_ms,
+        extra_quotas: &extra.fresh,
+        stale_extra_sources: &extra.stale_sources,
     };
     view_with_fleet(&keep, &accounts, &presets, &fleet, now)
 }

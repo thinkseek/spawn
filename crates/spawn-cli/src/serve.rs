@@ -33,6 +33,7 @@ mod push;
 mod push_events;
 mod push_transport;
 mod pwa;
+mod quota_extra;
 mod raw_sessions;
 mod reload;
 mod side_chat;
