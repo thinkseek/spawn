@@ -1,9 +1,15 @@
-//! `spawn features observe`: record one online runtime probe observation in `mission_feature_runtime_probes`.
+//! `spawn features observe|probe`: record or execute online runtime `EffectProbe` checks in `mission_feature_runtime_probes`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::json;
 use spawn_core::coord::is_commit_sha;
+use spawn_core::feature_coverage::EffectProbe;
 use spawn_postgres::FeatureRuntimeProbe;
 
 const USAGE: &str = "usage: spawn features observe --mission <id> --commit <40-hex> (--scenario <name> | --file <path> | --route <path>) --status <healthy|red> --source <name> [--detail <text>] [--ttl-secs <secs>] [--observed-at-ms <ms>]";
@@ -142,9 +148,371 @@ pub(crate) fn cmd_observe(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+const PROBE_USAGE: &str = "usage: spawn features probe [--root <dir>] [--registry <file>] [--host <name>] [--mission <id>] [--record] [--source <name>] [--ttl-secs <secs>] [--json]";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum ProbeOutcome {
+    Healthy { detail: String },
+    Red { detail: String },
+    SkippedRemote { expected_host: String },
+    Parked { consumer: String },
+    Declarative { probe_kind: &'static str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeArgs {
+    root: PathBuf,
+    registry: PathBuf,
+    host: String,
+    mission_id: Option<i64>,
+    record: bool,
+    source: String,
+    ttl_secs: i64,
+    json: bool,
+}
+
+fn local_host_id() -> String {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| crate::config::env_value("HOSTNAME"))
+        .unwrap_or_else(|| "local".to_string());
+    raw.trim()
+        .split('.')
+        .next()
+        .unwrap_or("local")
+        .to_ascii_lowercase()
+}
+
+fn validate_probe_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.len() > 512 || !url.bytes().all(|b| b > b' ' && b < 0x7f) {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (addr, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("refused unsafe probe URL {url:?}"))?;
+        let port = match tail {
+            "" => None,
+            t => Some(
+                t.strip_prefix(':')
+                    .ok_or_else(|| format!("refused unsafe probe URL {url:?}"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
+    {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    if host.is_empty()
+        || (!is_https && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    Ok(())
+}
+
+fn validate_systemd_unit(unit: &str) -> Result<(), String> {
+    if unit.is_empty()
+        || unit.len() > 128
+        || unit.starts_with('-')
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+    {
+        return Err(format!("refused invalid systemd unit {unit:?}"));
+    }
+    Ok(())
+}
+
+fn parse_probe_args(args: &[String], default_host: &str) -> Result<ProbeArgs, String> {
+    let (mut root, mut reg, mut host, mut source) = (None, None, None, None);
+    let (mut mission_id, mut record, mut ttl_secs, mut json) =
+        (None, false, DEFAULT_TTL_SECS, false);
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--record" => record = true,
+            "--json" => json = true,
+            "--root" => root = Some(PathBuf::from(rest.next().ok_or(PROBE_USAGE)?)),
+            "--registry" => reg = Some(PathBuf::from(rest.next().ok_or(PROBE_USAGE)?)),
+            "--host" => host = Some(rest.next().ok_or(PROBE_USAGE)?.trim().to_ascii_lowercase()),
+            "--source" => source = Some(rest.next().ok_or(PROBE_USAGE)?.trim().to_string()),
+            "--mission" => {
+                mission_id = Some(
+                    rest.next()
+                        .ok_or(PROBE_USAGE)?
+                        .parse::<i64>()
+                        .map_err(|_| format!("invalid --mission\n{PROBE_USAGE}"))?,
+                );
+            }
+            "--ttl-secs" => {
+                ttl_secs = rest
+                    .next()
+                    .ok_or(PROBE_USAGE)?
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --ttl-secs\n{PROBE_USAGE}"))?;
+            }
+            _ => return Err(PROBE_USAGE.to_string()),
+        }
+    }
+    if !(1..=MAX_TTL_SECS).contains(&ttl_secs) {
+        return Err(format!("--ttl-secs must be within 1..={MAX_TTL_SECS}"));
+    }
+    if record && mission_id.is_none() {
+        return Err(format!("--record requires --mission <id>\n{PROBE_USAGE}"));
+    }
+    let root = root.unwrap_or_else(|| PathBuf::from("."));
+    let registry = reg.unwrap_or_else(|| root.join("docs/feature-map/registry.json"));
+    let host = host
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| default_host.to_string());
+    let source = source
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("effect-probe:{host}"));
+    Ok(ProbeArgs {
+        root,
+        registry,
+        host,
+        mission_id,
+        record,
+        source,
+        ttl_secs,
+        json,
+    })
+}
+
+fn evaluate_effect_probe(
+    probe: &EffectProbe,
+    local_host: &str,
+    http_check: &impl Fn(&str) -> Result<u16, String>,
+    service_check: &impl Fn(&str) -> String,
+) -> ProbeOutcome {
+    match probe {
+        EffectProbe::HttpHealth { url, expect_status } => {
+            if let Err(err) = validate_probe_url(url) {
+                return ProbeOutcome::Red { detail: err };
+            }
+            match http_check(url) {
+                Ok(code) if code == *expect_status => ProbeOutcome::Healthy {
+                    detail: format!("HTTP {code} {url}"),
+                },
+                Ok(code) => ProbeOutcome::Red {
+                    detail: format!("HTTP {code} (expected {expect_status}) {url}"),
+                },
+                Err(err) => ProbeOutcome::Red { detail: err },
+            }
+        }
+        EffectProbe::ServiceActive { host, unit } => {
+            if !host.eq_ignore_ascii_case(local_host) {
+                return ProbeOutcome::SkippedRemote {
+                    expected_host: host.clone(),
+                };
+            }
+            if let Err(err) = validate_systemd_unit(unit) {
+                return ProbeOutcome::Red { detail: err };
+            }
+            let state = service_check(unit);
+            if state == "active" {
+                ProbeOutcome::Healthy {
+                    detail: format!("{host}:{unit} active"),
+                }
+            } else {
+                ProbeOutcome::Red {
+                    detail: format!("{host}:{unit} {state}"),
+                }
+            }
+        }
+        EffectProbe::ParkedUntilConsumer { consumer, .. } => ProbeOutcome::Parked {
+            consumer: consumer.clone(),
+        },
+        EffectProbe::CrossRepoConsumer { .. } => ProbeOutcome::Declarative {
+            probe_kind: "cross_repo_consumer",
+        },
+        EffectProbe::ExternalOutcome { .. } => ProbeOutcome::Declarative {
+            probe_kind: "external_outcome",
+        },
+    }
+}
+
+fn run_http_probe(url: &str) -> Result<u16, String> {
+    let out = Command::new("curl")
+        .args([
+            "-sS",
+            "-m",
+            "8",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-A",
+            "spawn-effect-probe/1.0",
+            "--",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("curl exec failed: {e}"))?;
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    raw.parse::<u16>()
+        .map_err(|_| format!("curl status {raw:?} (exit {:?})", out.status.code()))
+}
+
+fn run_command_stdout_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return Some(buf.trim().to_string());
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some("timeout".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_service_probe(unit: &str) -> String {
+    let timeout = Duration::from_secs(8);
+    for args in [&["--user", "is-active", unit][..], &["is-active", unit][..]] {
+        if let Some(state) = run_command_stdout_bounded("systemctl", args, timeout)
+            && (state == "active"
+                || state == "timeout"
+                || (!state.is_empty() && args[0] == "--user"))
+        {
+            return state;
+        }
+    }
+    "inactive".to_string()
+}
+
+pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
+    let p = parse_probe_args(args, &local_host_id())?;
+    let reg = crate::feature_inventory::load_registry(&p.registry)?;
+    let head =
+        crate::feature_inventory::snapshot_head_for_root(&p.root)?.filter(|h| is_commit_sha(h));
+    if p.record && head.is_none() {
+        return Err(format!(
+            "--record requires git HEAD in {}",
+            p.root.display()
+        ));
+    }
+    let store = if p.record {
+        Some(crate::config::open_store()?)
+    } else {
+        None
+    };
+    let now_ms = crate::serve::now_ms();
+    let expires_at_ms = now_ms.saturating_add(p.ttl_secs.saturating_mul(1_000));
+    let (mut healthy, mut red, mut skipped_remote, mut parked, mut declarative, mut recorded) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut rows = Vec::new();
+    for feat in &reg.features {
+        let Some(probe) = feat.effect_probe() else {
+            continue;
+        };
+        let outcome = evaluate_effect_probe(probe, &p.host, &run_http_probe, &run_service_probe);
+        match &outcome {
+            ProbeOutcome::Healthy { .. } => healthy += 1,
+            ProbeOutcome::Red { .. } => red += 1,
+            ProbeOutcome::SkippedRemote { .. } => skipped_remote += 1,
+            ProbeOutcome::Parked { .. } => parked += 1,
+            ProbeOutcome::Declarative { .. } => declarative += 1,
+        }
+        let target_file = feat.files.first().map(|f| f.trim_start_matches("./"));
+        if let (Some(st), Some(mid), Some(sha), Some(file)) =
+            (store.as_ref(), p.mission_id, head.as_deref(), target_file)
+            && let Some((status, detail)) = match &outcome {
+                ProbeOutcome::Healthy { detail } => Some(("healthy", detail.as_str())),
+                ProbeOutcome::Red { detail } => Some(("red", detail.as_str())),
+                _ => None,
+            }
+        {
+            recorded += usize::from(
+                st.feature_runtime_probe_upsert(&FeatureRuntimeProbe {
+                    mission_id: mid,
+                    target_kind: "file",
+                    target: file,
+                    commit: sha,
+                    status,
+                    source: &p.source,
+                    detail: Some(detail),
+                    observed_at_ms: now_ms,
+                    expires_at_ms,
+                })
+                .map_err(|e| e.to_string())?
+                    > 0,
+            );
+        }
+        rows.push(json!({"id": feat.id, "target_file": target_file, "result": outcome}));
+    }
+    if p.json {
+        println!(
+            "{}",
+            json!({
+                "head": head, "host": p.host, "recorded": recorded,
+                "counts": {"healthy": healthy, "red": red, "skipped_remote": skipped_remote, "parked": parked, "declarative": declarative},
+                "probes": rows,
+            })
+        );
+    } else {
+        println!(
+            "effect-probe host={} head={} healthy={} red={} remote={} parked={} declarative={} recorded={}",
+            p.host,
+            head.as_deref().unwrap_or("none"),
+            healthy,
+            red,
+            skipped_remote,
+            parked,
+            declarative,
+            recorded
+        );
+    }
+    Ok(i32::from(red > 0))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_args;
+    use super::{
+        ProbeOutcome, evaluate_effect_probe, parse_args, parse_probe_args, validate_probe_url,
+        validate_systemd_unit,
+    };
+    use spawn_core::feature_coverage::EffectProbe;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -271,5 +639,86 @@ mod tests {
         ] {
             assert!(parse_args(&args(&case), 1_000).is_err(), "{case:?}");
         }
+    }
+
+    #[test]
+    fn effect_probe_validation_and_evaluation_contract() {
+        assert!(validate_probe_url("https://creator.chenllm.com/healthz").is_ok());
+        assert!(validate_probe_url("http://127.0.0.1:8796/health").is_ok());
+        assert!(validate_probe_url("http://localhost:8790/").is_ok());
+        assert!(validate_probe_url("http://[::1]:8796/health").is_ok());
+        for bad_url in [
+            "http://example.com/x",
+            "http://localhost.evil.com/pwn",
+            "http://127.0.0.1.evil.com/pwn",
+            "http://localhost@127.0.0.1:8796/health",
+            "https://user@creator.chenllm.com/healthz",
+            "http://127.0.0.1:99999/health",
+            "https://a.com/\r\nX",
+            "https://a.com/café",
+        ] {
+            assert!(
+                validate_probe_url(bad_url).is_err(),
+                "must reject {bad_url}"
+            );
+        }
+        assert!(validate_systemd_unit("mobile-sandbox.service").is_ok());
+        assert!(validate_systemd_unit("-evil").is_err());
+        assert!(validate_systemd_unit("a;rm").is_err());
+
+        let ok_http = |_u: &str| Ok(200u16);
+        let ok_svc = |_u: &str| "active".to_string();
+        let bad_svc = |_u: &str| "failed".to_string();
+
+        let h = evaluate_effect_probe(
+            &EffectProbe::HttpHealth {
+                url: "https://creator.chenllm.com/healthz".into(),
+                expect_status: 200,
+            },
+            "n252",
+            &ok_http,
+            &ok_svc,
+        );
+        assert!(matches!(h, ProbeOutcome::Healthy { .. }));
+
+        let r = evaluate_effect_probe(
+            &EffectProbe::ServiceActive {
+                host: "desktop".into(),
+                unit: "graftd.service".into(),
+            },
+            "n252",
+            &ok_http,
+            &ok_svc,
+        );
+        assert!(matches!(r, ProbeOutcome::SkippedRemote { .. }));
+
+        let f = evaluate_effect_probe(
+            &EffectProbe::ServiceActive {
+                host: "n252".into(),
+                unit: "creator-studio.service".into(),
+            },
+            "n252",
+            &ok_http,
+            &bad_svc,
+        );
+        assert!(matches!(f, ProbeOutcome::Red { .. }));
+
+        let p = evaluate_effect_probe(
+            &EffectProbe::ParkedUntilConsumer {
+                consumer: "ummInfer".into(),
+                reason: "waiting".into(),
+            },
+            "n252",
+            &ok_http,
+            &ok_svc,
+        );
+        assert!(matches!(p, ProbeOutcome::Parked { .. }));
+
+        assert!(parse_probe_args(&args(&["--record"]), "n252").is_err());
+        let parsed = parse_probe_args(&args(&["--root", "/tmp", "--json"]), "n252").unwrap();
+        assert_eq!(
+            (parsed.host.as_str(), parsed.json, parsed.record),
+            ("n252", true, false)
+        );
     }
 }
