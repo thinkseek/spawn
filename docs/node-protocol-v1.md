@@ -62,7 +62,7 @@ The body is `{"v":1,"error":"<error>","server_time_ms":N}`, signed (`refusals.js
 | 409 | `replay` | heartbeat `seq ≤` the stored one | `seq = max(seq, local) + 1`; retry |
 | 409 | `stale_boot` | a higher boot counter was seen for this key | exit non-zero (another process owns the identity) |
 | 409 | `beat_first` | the gateway holds no key (or not this boot) for the node; the ledger has another boot | heartbeat now, then retry |
-| 409 | `lease_fenced` | a result for an epoch that moved, or another result already stored for that epoch | keep `results/<job>.<epoch>/` until GC; stop advertising it |
+| 409 | `lease_fenced` | a result past grace, an epoch that moved, or another result already stored for that epoch | keep `results/<job>.<epoch>/` until GC and stop advertising it |
 | 413 | `too_large` | result metadata over 256 KiB or log over 32 MiB | truncate per section 3.5 and resend |
 | 429 | `busy` | pacing (section 2.6); a second upload of the same result at once | backoff |
 | 503 | `busy` | PostgreSQL unreachable or failing; a `registry-manifest.json` that is not a manifest | backoff |
@@ -89,6 +89,8 @@ and returns signed `200 {"v":1,"server_time_ms":N,"primary_pubkey":"<b64u>"}`. P
 Token buckets per source IP (last `X-Forwarded-For` behind loopback proxy) and `node_id`: 20 req/10s API, 200 req/10s artifacts/manifest (`429 busy`). `next_beat_ms = 5000` (coalesce < 500ms).
 Failover policy (`spawn_node_failover_policy` row 1; defaults `30s` lost / `30s` `lease_ttl_s` / `30s` grace → ~60s MTTR) renews active `leases` and extends `lease_results_pending` `grace_until_ms`
 up to `max(grace_ms, 180_000)` ms past `lease_expires_ms`. Outages `> lease_ttl_s` cause `self_fenced`.
+
+对 `result_pending`，PG 时钟超过 `grace_until_ms` 后，即使清扫尚未推进 epoch，待传心跳也返回 `fenced`，不能再延长宽限期。结果预检、最终提交、CAS 授权和 checkpoint 同时失效。此前已提交的相同结果仍可幂等重试。
 
 ## 3. The verbs
 
@@ -155,7 +157,7 @@ order, capacity/tmpfs fit (L0 gate placement also enforces mounted usable `tmpfs
 1. Read line (`413`/`400`), verify cached boot key (`409 beat_first`, `401`), check `job_id`, `log_bytes <= 32 MiB`, and reject `\u0000` (`400`).
 2. Under in-flight claim, `spawn_node_gw_result_preflight` returns `acked` (`200`) or `fenced` (`409`) using zero spool, verifies body on `conflict` (`400`/`409`), or continues on `accept`.
 3. Stream log to `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part` (hash+count; `400` on mismatch), sync & rename `log` then `meta.json` before ledger call.
-4. `spawn_node_gw_result` commits `result_sha256` at exact `lease_epoch` (`200` on match/idempotent replay; `409 lease_fenced` + cleanup if moved).
+4. `spawn_node_gw_result` rechecks the deadline and commits `result_sha256` at exact `lease_epoch` (`200` on match/idempotent replay, `409 lease_fenced` + cleanup if moved or past grace).
 
 ### 3.6 Artifacts and the registry manifest
 

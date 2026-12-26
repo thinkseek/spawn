@@ -2825,6 +2825,7 @@
         "deploy/systemd/spawn-node-gateway.service",
         "deploy/systemd/spawn-node-gateway.socket",
         "docs/node-protocol-v1.md",
+        "scripts/fault-e2e-test.py",
         "web/src/e2e.ts",
         "web/src/nodes.ts",
         "web/test/e2e.test.ts",
