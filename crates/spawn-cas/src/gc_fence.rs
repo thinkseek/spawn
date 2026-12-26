@@ -8,6 +8,13 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cas_gc_fence_verified::{
+    SpawnCasGcFenceGcAction as GcAction, SpawnCasGcFenceObjectProtection as ObjectProtection,
+    SpawnCasGcFenceStepDisposition as StepDisposition,
+    SpawnCasGcFenceTrackingState as TrackingState,
+    SpawnCasGcFenceUnreachStepInput as UnreachStepInput, spawn_cas_gc_fence_decide_gc_action,
+    spawn_cas_gc_fence_step_unreach,
+};
 use crate::gc::{is_persistent_namespace, read_dir_or_empty, visit_access_dir};
 use crate::store::{open_plain_file, remove_missing_ok, scan_sharded_files, sync_parent_dir};
 use crate::{
@@ -116,6 +123,10 @@ struct UnreachClock {
     grace_ms: u64,
 }
 
+fn ms_to_cairn(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(-1)
+}
+
 impl UnreachClock {
     fn new(now: SystemTime, grace: Duration) -> Self {
         let (now_millis, now_nanos) = unix_ms_ns(now);
@@ -128,31 +139,52 @@ impl UnreachClock {
         }
     }
 
-    fn step(self, prev: Option<&UnreachEntry>, mtime: SystemTime) -> (UnreachEntry, bool) {
+    fn step(
+        self,
+        prev: Option<&UnreachEntry>,
+        mtime: SystemTime,
+        protection: ObjectProtection,
+    ) -> (UnreachEntry, GcAction) {
         let (mtime_millis, mtime_nanos) = unix_ms_ns(mtime);
-        let entry = match prev {
-            Some(p)
-                if mtime_millis <= p.first_unreachable_ms
-                    && (p.first_unreachable_ns == 0 || mtime_nanos <= p.first_unreachable_ns) =>
-            {
-                UnreachEntry {
-                    consecutive_rounds: p.consecutive_rounds.saturating_add(1),
-                    ..*p
-                }
-            }
-            _ => UnreachEntry {
+        let (tracking, prev_first_ms, prev_rounds, mtime_ns_advanced) = match prev {
+            Some(p) => (
+                TrackingState::Tracked,
+                ms_to_cairn(p.first_unreachable_ms),
+                i32::try_from(p.consecutive_rounds).unwrap_or(i32::MAX),
+                p.first_unreachable_ns != 0 && mtime_nanos > p.first_unreachable_ns,
+            ),
+            None => (TrackingState::Untracked, 0, 0, false),
+        };
+        let step = spawn_cas_gc_fence_step_unreach(UnreachStepInput {
+            tracking,
+            prev_first_ms,
+            prev_rounds,
+            mtime_ms: ms_to_cairn(mtime_millis),
+            mtime_ns_advanced,
+            now_ms: ms_to_cairn(self.now_ms),
+            grace_ms: ms_to_cairn(self.grace_ms),
+        });
+        let entry = match (step.disposition, prev) {
+            (StepDisposition::Reset, _) | (_, None) => UnreachEntry {
                 first_unreachable_ms: self.now_ms,
                 first_unreachable_ns: self.now_ns,
-                consecutive_rounds: 1,
+                consecutive_rounds: u32::try_from(step.consecutive_rounds).unwrap_or(1),
             },
+            (StepDisposition::ContinuedDeferred | StepDisposition::Eligible, Some(p)) => {
+                UnreachEntry {
+                    first_unreachable_ms: p.first_unreachable_ms,
+                    first_unreachable_ns: p.first_unreachable_ns,
+                    consecutive_rounds: u32::try_from(step.consecutive_rounds).unwrap_or(2),
+                }
+            }
         };
-        let state_ok = self.now_ms.saturating_sub(entry.first_unreachable_ms) >= self.grace_ms;
-        let mtime_ok = self
+        let mtime_exact_grace_ok = self
             .now
             .duration_since(mtime)
             .is_ok_and(|age| age >= self.grace);
-        let eligible = entry.consecutive_rounds >= 2 && state_ok && mtime_ok;
-        (entry, eligible)
+        let action =
+            spawn_cas_gc_fence_decide_gc_action(protection, step.disposition, mtime_exact_grace_ok);
+        (entry, action)
     }
 }
 
@@ -411,38 +443,29 @@ impl Store {
             ..PersistentGcReport::default()
         };
 
-        let mut protected_by_retained_index = BTreeSet::new();
-        for idx in scan_sharded_files(&self.root().join("chunk-index"), Algo::Sha256, true)? {
-            if closure.chunk_indices.contains(&idx.digest) {
-                continue;
-            }
-            let decoded = ChunkIndex::decode(&Self::read_plain_bytes_bounded(
-                &idx.path,
-                CHUNK_MAX as u64,
-            )?)?;
-            let chunks = decoded.chunks.into_iter().map(|c| c.id);
-            if pinned.contains(&idx.digest) {
-                protected_by_retained_index.extend(chunks);
-                continue;
-            }
-            let (entry, eligible) = clock.step(
-                prev_state.chunk_indices.get(&idx.digest),
-                idx.meta.modified()?,
-            );
-            if eligible {
-                if remove_missing_ok(&idx.path)? {
-                    report.freed_bytes += idx.meta.len();
-                    report.deleted_chunk_indices.push(idx.digest);
-                }
-            } else {
-                protected_by_retained_index.extend(chunks);
-                next_state.chunk_indices.insert(idx.digest, entry);
-                report.deferred_chunk_indices += 1;
-            }
-        }
+        let protected_by_retained_index = self.sweep_chunk_indices(
+            &closure,
+            &pinned,
+            &prev_state,
+            &mut next_state,
+            clock,
+            &mut report,
+        )?;
 
         for digest in self.persistent_digests()? {
-            if closure.objects.contains(&digest) || pinned.contains(&digest) {
+            let protection = if closure.objects.contains(&digest) {
+                ObjectProtection::Reachable
+            } else if pinned.contains(&digest) {
+                ObjectProtection::Pinned
+            } else if protected_by_retained_index.contains(&digest) {
+                ObjectProtection::IndexProtected
+            } else {
+                ObjectProtection::Unprotected
+            };
+            if matches!(
+                spawn_cas_gc_fence_decide_gc_action(protection, StepDisposition::Reset, false),
+                GcAction::Keep
+            ) {
                 continue;
             }
             let obj_path = self.object_path(&digest);
@@ -455,20 +478,27 @@ impl Store {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let (entry, grace_ok) =
-                clock.step(prev_state.objects.get(&digest), obj_meta.modified()?);
-            if grace_ok && !protected_by_retained_index.contains(&digest) {
-                self.remove_persistent_access(&digest)?;
-                if !ephemeral.contains(&digest) {
-                    let _repair_lock = self.lock_object_repair()?;
-                    if remove_missing_ok(&obj_path)? {
-                        report.freed_bytes += obj_meta.len();
+            let (entry, action) = clock.step(
+                prev_state.objects.get(&digest),
+                obj_meta.modified()?,
+                protection,
+            );
+            match action {
+                GcAction::Delete => {
+                    self.remove_persistent_access(&digest)?;
+                    if !ephemeral.contains(&digest) {
+                        let _repair_lock = self.lock_object_repair()?;
+                        if remove_missing_ok(&obj_path)? {
+                            report.freed_bytes += obj_meta.len();
+                        }
                     }
+                    report.deleted_objects.push(digest);
                 }
-                report.deleted_objects.push(digest);
-            } else {
-                next_state.objects.insert(digest, entry);
-                report.deferred_objects += 1;
+                GcAction::Defer => {
+                    next_state.objects.insert(digest, entry);
+                    report.deferred_objects += 1;
+                }
+                GcAction::Keep => {}
             }
         }
 
@@ -476,6 +506,60 @@ impl Store {
             .map_err(|_| CasError::BadFormat("failed to serialize persistent GC state"))?;
         write_atomic_0600(self, "gc-state", &state_path, &encoded)?;
         Ok(report)
+    }
+
+    fn sweep_chunk_indices(
+        &self,
+        closure: &ReachableClosure,
+        pinned: &BTreeSet<Digest>,
+        prev_state: &UnreachState,
+        next_state: &mut UnreachState,
+        clock: UnreachClock,
+        report: &mut PersistentGcReport,
+    ) -> Result<BTreeSet<Digest>, CasError> {
+        let mut protected_by_retained_index = BTreeSet::new();
+        for idx in scan_sharded_files(&self.root().join("chunk-index"), Algo::Sha256, true)? {
+            if closure.chunk_indices.contains(&idx.digest) {
+                continue;
+            }
+            let decoded = ChunkIndex::decode(&Self::read_plain_bytes_bounded(
+                &idx.path,
+                CHUNK_MAX as u64,
+            )?)?;
+            let chunks = decoded.chunks.into_iter().map(|c| c.id);
+            let protection = if pinned.contains(&idx.digest) {
+                ObjectProtection::Pinned
+            } else {
+                ObjectProtection::Unprotected
+            };
+            if matches!(
+                spawn_cas_gc_fence_decide_gc_action(protection, StepDisposition::Reset, false),
+                GcAction::Keep
+            ) {
+                protected_by_retained_index.extend(chunks);
+                continue;
+            }
+            let (entry, action) = clock.step(
+                prev_state.chunk_indices.get(&idx.digest),
+                idx.meta.modified()?,
+                protection,
+            );
+            match action {
+                GcAction::Delete => {
+                    if remove_missing_ok(&idx.path)? {
+                        report.freed_bytes += idx.meta.len();
+                        report.deleted_chunk_indices.push(idx.digest);
+                    }
+                }
+                GcAction::Defer => {
+                    protected_by_retained_index.extend(chunks);
+                    next_state.chunk_indices.insert(idx.digest, entry);
+                    report.deferred_chunk_indices += 1;
+                }
+                GcAction::Keep => protected_by_retained_index.extend(chunks),
+            }
+        }
+        Ok(protected_by_retained_index)
     }
 
     fn remove_persistent_access(&self, digest: &Digest) -> Result<(), CasError> {

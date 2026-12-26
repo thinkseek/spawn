@@ -20,6 +20,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 KERNELS: dict[str, dict[str, str]] = {
+    "cas_gc_fence": {
+        "rust": "crates/spawn-cas/src/cas_gc_fence_verified.rs",
+        "caller_token": "cas_gc_fence_verified",
+    },
     "l0_budget": {
         "rust": "crates/spawn-core/src/l0_budget/cairn_verified.rs",
         "caller_token": "spawn_l0_budget_",
@@ -113,15 +117,17 @@ def main() -> int:
         if not callers:
             errors.append(f"{stem}: zero non-test production callers found for `{token}` (proved-but-unwired)")
 
-        go_path = sibling_node / meta["go_sibling"]
+        go_sibling = meta.get("go_sibling")
         want_go = proof.get("go_sha256")
-        if go_path.is_file() and isinstance(want_go, str):
-            go_hash = sha256_file(go_path)
-            go_checked += 1
-            if go_hash != want_go:
-                errors.append(
-                    f"{stem}: sibling ../spawn-node/{meta['go_sibling']} sha256 {go_hash[:12]} != proof go_sha256 {want_go[:12]}"
-                )
+        if go_sibling and isinstance(want_go, str):
+            go_path = sibling_node / go_sibling
+            if go_path.is_file():
+                go_hash = sha256_file(go_path)
+                go_checked += 1
+                if go_hash != want_go:
+                    errors.append(
+                        f"{stem}: sibling ../spawn-node/{go_sibling} sha256 {go_hash[:12]} != proof go_sha256 {want_go[:12]}"
+                    )
 
     # SQL ghost-constant anchor ratchet: keep schema.sql defaults aligned with Cairn SSOT.
     schema = (ROOT / "crates/spawn-postgres/sql/schema.sql").read_text(encoding="utf-8")

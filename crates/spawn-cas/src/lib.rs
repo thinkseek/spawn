@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Cairn-verified zero-unsafe D6 persistent CAS GC 2-round + grace deletion fence kernel
+/// (`spec/cairn/cas_gc_fence.ca`, `spec/cairn/cas_gc_fence.proof.json`).
+#[allow(missing_docs, clippy::redundant_field_names)]
+#[rustfmt::skip]
+pub mod cas_gc_fence_verified;
 mod chunker;
 mod commit;
 mod digest;
