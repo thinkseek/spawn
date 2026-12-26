@@ -214,6 +214,28 @@ function inline(text: string): ReactNode[] {
   return out;
 }
 
+const POETRY_LANGS = new Set(["poetry", "poem", "verse", "poetry-vertical"]);
+
+function renderPoetryLines(text: string): ReactNode[] {
+  const lines = text.split("\n").filter((l) => l.trim().length > 0);
+  return lines.map((line, lineIdx) => {
+    const parts = line.split(/([，。！？；、])/);
+    return (
+      <span key={lineIdx} className="block">
+        {parts.map((part, i) =>
+          /^[，。！？；、]$/.test(part) ? (
+            <span key={i} className="opacity-45">
+              {part}
+            </span>
+          ) : (
+            part
+          ),
+        )}
+      </span>
+    );
+  });
+}
+
 const HEADING_CLASS: Record<number, string> = {
   1: "mt-5 mb-1.5 first:mt-0 text-title-sm font-semibold",
   2: "mt-4 mb-1 first:mt-0 text-body font-semibold",
@@ -268,7 +290,22 @@ export function Markdown({
                 {inline(block.text)}
               </div>
             );
-          case "code":
+          case "code": {
+            const lang = block.lang.trim().toLowerCase();
+            if (POETRY_LANGS.has(lang)) {
+              const vertical = lang === "poetry-vertical";
+              return (
+                <div
+                  key={index}
+                  className={cx(
+                    "prose-poetry max-w-[65ch] rounded-md border border-surface-border/70 bg-inset/60 px-4 py-3 text-body-lg text-foreground",
+                    vertical && "prose-poetry-vertical max-h-72 overflow-x-auto",
+                  )}
+                >
+                  {renderPoetryLines(block.text)}
+                </div>
+              );
+            }
             return (
               <pre
                 key={index}
@@ -277,6 +314,7 @@ export function Markdown({
                 <code>{block.text}</code>
               </pre>
             );
+          }
           case "table":
             return (
               <div key={index} className="overflow-x-auto rounded-md border border-surface-border">
