@@ -1,8 +1,10 @@
 //! `spawn features observe|probe`: record or execute online runtime `EffectProbe` checks in `mission_feature_runtime_probes`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -183,12 +185,44 @@ fn local_host_id() -> String {
 }
 
 fn validate_probe_url(url: &str) -> Result<(), String> {
-    if url.is_empty()
-        || url.len() > 512
-        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
-        || !(url.starts_with("https://")
-            || url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost"))
+    if url.is_empty() || url.len() > 512 || !url.bytes().all(|b| b > b' ' && b < 0x7f) {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (addr, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("refused unsafe probe URL {url:?}"))?;
+        let port = match tail {
+            "" => None,
+            t => Some(
+                t.strip_prefix(':')
+                    .ok_or_else(|| format!("refused unsafe probe URL {url:?}"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
+    {
+        return Err(format!("refused unsafe probe URL {url:?}"));
+    }
+    if host.is_empty()
+        || (!is_https && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
     {
         return Err(format!("refused unsafe probe URL {url:?}"));
     }
@@ -340,13 +374,48 @@ fn run_http_probe(url: &str) -> Result<u16, String> {
         .map_err(|_| format!("curl status {raw:?} (exit {:?})", out.status.code()))
 }
 
-fn run_service_probe(unit: &str) -> String {
-    for args in [&["--user", "is-active", unit][..], &["is-active", unit][..]] {
-        if let Ok(out) = Command::new("systemctl").args(args).output() {
-            let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if state == "active" || (!state.is_empty() && args[0] == "--user") {
-                return state;
+fn run_command_stdout_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return Some(buf.trim().to_string());
             }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some("timeout".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_service_probe(unit: &str) -> String {
+    let timeout = Duration::from_secs(8);
+    for args in [&["--user", "is-active", unit][..], &["is-active", unit][..]] {
+        if let Some(state) = run_command_stdout_bounded("systemctl", args, timeout)
+            && (state == "active"
+                || state == "timeout"
+                || (!state.is_empty() && args[0] == "--user"))
+        {
+            return state;
         }
     }
     "inactive".to_string()
@@ -576,8 +645,23 @@ mod tests {
     fn effect_probe_validation_and_evaluation_contract() {
         assert!(validate_probe_url("https://creator.chenllm.com/healthz").is_ok());
         assert!(validate_probe_url("http://127.0.0.1:8796/health").is_ok());
-        assert!(validate_probe_url("http://example.com/x").is_err());
-        assert!(validate_probe_url("https://a.com/\r\nX").is_err());
+        assert!(validate_probe_url("http://localhost:8790/").is_ok());
+        assert!(validate_probe_url("http://[::1]:8796/health").is_ok());
+        for bad_url in [
+            "http://example.com/x",
+            "http://localhost.evil.com/pwn",
+            "http://127.0.0.1.evil.com/pwn",
+            "http://localhost@127.0.0.1:8796/health",
+            "https://user@creator.chenllm.com/healthz",
+            "http://127.0.0.1:99999/health",
+            "https://a.com/\r\nX",
+            "https://a.com/café",
+        ] {
+            assert!(
+                validate_probe_url(bad_url).is_err(),
+                "must reject {bad_url}"
+            );
+        }
         assert!(validate_systemd_unit("mobile-sandbox.service").is_ok());
         assert!(validate_systemd_unit("-evil").is_err());
         assert!(validate_systemd_unit("a;rm").is_err());
