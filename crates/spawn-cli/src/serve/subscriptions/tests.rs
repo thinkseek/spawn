@@ -476,6 +476,123 @@ fn extra_quotas_and_split_reset_fields_surface_on_subscriptions_view() {
         answer["local_quotas"][0]["weekly_reset_at_ms"],
         now + 86_400_000
     );
-    assert_eq!(answer["extra_quotas"][0]["source"], "vultr-astergate");
-    assert_eq!(answer["stale_extra_sources"], json!(["old-gw"]));
+    assert_eq!(answer["quota_summary"]["stale_sources"], json!(["old-gw"]));
+    assert_eq!(answer["counts"]["channels"], 1);
+}
+
+#[test]
+fn unified_channels_deduplicate_cross_machine_fp_and_merge_extra_quotas() {
+    let now = 1_800_000_000_000i64;
+    let keep = keep_state(Some(now), Vec::new());
+    let mk_node = |name: &str, profile: &str, fp: &str, label: &str, weekly: u8| {
+        serde_json::from_value::<NodeV1>(json!({
+            "name": name, "node_id": format!("id-{name}"), "cell_id": "c0",
+            "status": "active", "drained": false, "degraded": false,
+            "lost_recorded": false, "host_fault_strikes": 0, "beat_seq": 3,
+            "warm_bases": [], "last_beat_ms": now - 2_000,
+            "local_quotas": [{
+                "engine": "agy", "profile": profile, "family": "gemini",
+                "remaining_pct": weekly, "five_hour_pct": 95, "weekly_pct": weekly,
+                "disabled": false, "reset_at_ms": now + 3_600_000,
+                "five_hour_reset_at_ms": now + 3_600_000,
+                "weekly_reset_at_ms": now + 86_400_000,
+                "account_fp": fp, "account_label": label, "probed_at_ms": now - 5_000
+            }]
+        }))
+        .expect("node")
+    };
+    let nodes = [
+        mk_node("n252", "q12", "0123456789abcdef", "q1***", 30),
+        mk_node("mac24", "default", "0123456789abcdef", "q1***", 29),
+        mk_node("n252", "ano", "fedcba9876543210", "an***", 84),
+    ];
+    let extra: QuotaExtraSnapshot = serde_json::from_str(&format!(
+        r#"{{"schema_version":1,"source":"vultr-astergate","generated_at_ms":{},"accounts":[
+            {{"provider":"codex","family":"codex","account_fp":"aaaa1111bbbb2222","account_label":"q1***","group":"frontier_core","billing_tier":"fixed_subscription","state":"active","active_schedulable":true,"windows":[{{"kind":"weekly","remaining_pct":17,"reset_at_ms":{}}}]}},
+            {{"provider":"xai","family":"grok","account_fp":"cccc3333dddd4444","account_label":"12***","group":"other","billing_tier":"fixed_subscription","state":"standby_disabled","active_schedulable":false,"windows":[{{"kind":"weekly","remaining_pct":89,"reset_at_ms":{}}}]}}
+        ]}}"#,
+        now - 10_000,
+        now + 50_000_000,
+        now + 40_000_000
+    ))
+    .expect("extra");
+    let fleet = FleetSources {
+        nodes: &nodes,
+        lost_after_ms: 120_000,
+        extra_quotas: &[extra],
+        ..FleetSources::default()
+    };
+    let answer = view_with_fleet(&keep, &[], &[], &fleet, now);
+    let channels = answer["channels"].as_array().expect("channels");
+    assert_eq!(
+        channels.len(),
+        4,
+        "mac24 + n252 q1*** must collapse into 1 channel"
+    );
+    let q1 = channels
+        .iter()
+        .find(|c| c["id"] == "google:gemini:acct:0123456789abcdef")
+        .expect("deduped q1");
+    assert_eq!(q1["shared_nodes"], json!(["mac24", "n252"]));
+    assert_eq!(q1["weekly_pct"], 29);
+    assert_eq!(q1["counted_once"], true);
+    let summary = &answer["quota_summary"];
+    assert_eq!(summary["active_weekly_pct"], 43.3);
+    assert_eq!(summary["other_standby_weekly_pct"], 89.0);
+    assert_eq!(summary["bottleneck"]["remaining_pct"], 17);
+}
+
+#[test]
+fn extra_quota_merge_keeps_earliest_reset_and_detects_deepseek_presets() {
+    let now = 1_800_000_000_000i64;
+    let keep = keep_state(Some(now), Vec::new());
+    let mk_extra = |source: &str, pct: u8, reset_ms: i64| -> QuotaExtraSnapshot {
+        serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"source":"{source}","generated_at_ms":{now},"accounts":[{{"provider":"codex","family":"codex","account_fp":"aaaa1111bbbb2222","account_label":"q1***","group":"frontier_core","billing_tier":"fixed_subscription","state":"active","active_schedulable":true,"windows":[{{"kind":"weekly","remaining_pct":{pct},"reset_at_ms":{reset_ms}}},{{"kind":"five_hour","remaining_pct":{pct},"reset_at_ms":{reset_ms}}}]}}]}}"#
+        ))
+        .expect("extra")
+    };
+    let extras = [
+        mk_extra("gw-a", 25, now + 90_000_000),
+        mk_extra("gw-b", 18, now + 10_000_000),
+        serde_json::from_str(&format!(
+            r#"{{"schema_version":1,"source":"gw-ds","generated_at_ms":{now},"accounts":[{{"provider":"deepseek","family":"api","account_fp":"dddd1111eeee2222","account_label":"De***","group":"other","billing_tier":"payg_api","state":"deprecated","active_schedulable":false,"windows":[]}}]}}"#
+        ))
+        .expect("deprecated ds"),
+    ];
+    let preset = GradedPreset {
+        preset_id: "ds-direct".into(),
+        engine_label: "claude".into(),
+        model_label: "deepseek/deepseek-flash".into(),
+        model_profile: spawn_core::event::ModelProfile::Default,
+        execution_profile: None,
+        cost_rank: 1,
+        state: spawn_core::grading::PresetState::Active,
+        onboarded_grade: Some(spawn_core::grading::SkillGrade::L1),
+        calibrated_grade: Some(spawn_core::grading::SkillGrade::L1),
+        locked_grade: None,
+        window_start_ms: 0,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_event: 0,
+        cooling_until_ms: None,
+    };
+    let fleet = FleetSources {
+        extra_quotas: &extras,
+        ..FleetSources::default()
+    };
+    let answer = view_with_fleet(&keep, &[], &[preset], &fleet, now);
+    let channels = answer["channels"].as_array().expect("channels");
+    let codex = channels
+        .iter()
+        .find(|c| c["id"] == "codex:codex:acct:aaaa1111bbbb2222")
+        .expect("codex");
+    assert_eq!(codex["weekly_pct"], 18);
+    assert_eq!(codex["weekly_reset_at_ms"], now + 10_000_000);
+    assert_eq!(codex["five_hour_reset_at_ms"], now + 10_000_000);
+    let ds = channels
+        .iter()
+        .find(|c| c["id"] == "deepseek:api:preset")
+        .expect("active deepseek preset must not be shadowed by deprecated snapshot");
+    assert_eq!(ds["provider"], "deepseek");
 }
