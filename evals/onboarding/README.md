@@ -47,6 +47,14 @@ prints no results, so nothing is onboarded on it.
   be memorised: the onboarded grade is a floor for routing, and calibration
   moves it on real outcomes.
 
+## Cases
+
+- `l1-slugify` / `l1-config-patch`: deterministic L1 editing and surgical INI patching.
+- `l2-semver-sort` / `l2-log-reconcile`: multi-invariant L2 parsing, dedup, `CleanPass`, and `p80` reconciliation.
+- `l3-toposort` / `l3-lockfree-dag-guard`: adversarial L3 graph ordering, cycle reporting, and sandbox mount confinement.
+
+For toolchain-backed Cairn DSL and Model × Harness comparisons, see `evals/practical/README.md` (`spawn grade exam --suite evals/practical --workspaces <dir>`).
+
 ## How a preset is examined
 
 1. For each case, give the preset `spec.md` in a fresh workspace
