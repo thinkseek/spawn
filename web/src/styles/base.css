@@ -446,7 +446,7 @@ html[data-sidebar-resizing="true"] {
     /* Auto-insert 1/4em space between CJK ideographs and Latin letters/numerals.
      * Native CSS text-autospace (Chrome 119+, Electron recent versions).
      * Progressive enhancement: browsers that don't support it simply ignore the rule. */
-    text-autospace: ideograph-alpha ideograph-numeric;
+    text-autospace: normal;
     /* Inter optical sizing + disambiguated UI glyphs: cv05 adds a tail to
      * lowercase `l` so I/l/1 stay distinct in compact labels and IDs;
      * cv02/cv03/cv04 open 3/4/6/9; cv11 uses single-story `a`.
