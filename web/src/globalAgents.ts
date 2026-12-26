@@ -339,3 +339,85 @@ export async function postNodeGuardianEnsure(
     },
   };
 }
+
+interface AgentActionResponse {
+  ok: boolean;
+  status?: string;
+  outcome?: string;
+}
+
+async function postAgentAction(
+  address: string,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentActionResponse>> {
+  const trimmed = address.trim();
+  if (!trimmed) {
+    return { ok: false, error: { kind: "bad_request", message: "empty terminal address" } };
+  }
+  const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), signal);
+  if (!isCurrent()) throw abortError();
+  const headers = { ...apiHeaders(), "Content-Type": "application/json" };
+  let res: Awaited<ReturnType<typeof browserFetch>>;
+  try {
+    res = await browserFetch(`/api/agents/${encodeURIComponent(trimmed)}/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (cause) {
+    if (isAbortError(cause)) throw cause;
+    return {
+      ok: false,
+      error: { kind: "network", message: cause instanceof Error ? cause.message : String(cause) },
+    };
+  }
+  if (!isCurrent()) throw abortError();
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    body = null;
+  }
+  const errMsg =
+    body && typeof body === "object" && typeof (body as { error?: unknown }).error === "string"
+      ? String((body as { error: string }).error)
+      : `HTTP ${res.status}`;
+  if (!res.ok) {
+    if (res.status === 401) {
+      onUnauthorized();
+      return { ok: false, error: { kind: "unauthorized", message: errMsg } };
+    }
+    if (res.status === 403) return { ok: false, error: { kind: "forbidden_readonly", message: errMsg } };
+    if (res.status === 400) return { ok: false, error: { kind: "bad_request", message: errMsg } };
+    if (res.status === 404) return { ok: false, error: { kind: "not_found", message: errMsg } };
+    if (res.status === 409) return { ok: false, error: { kind: "state_conflict", message: errMsg } };
+    return { ok: false, error: { kind: "unavailable", message: errMsg } };
+  }
+  const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  warmAgentsFreshUntilMs = 0;
+  return {
+    ok: true,
+    data: {
+      ok: true,
+      status: typeof rec.status === "string" ? rec.status : undefined,
+      outcome: typeof rec.outcome === "string" ? rec.outcome : undefined,
+    },
+  };
+}
+
+export function postAgentSendText(
+  address: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentActionResponse>> {
+  return postAgentAction(address, { action: "send_text", text }, signal);
+}
+
+export function postAgentInterrupt(
+  address: string,
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentActionResponse>> {
+  return postAgentAction(address, { action: "interrupt" }, signal);
+}

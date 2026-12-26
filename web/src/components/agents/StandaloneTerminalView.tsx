@@ -1,4 +1,4 @@
-import { ArrowLeft, RefreshCw, SquareTerminal } from "lucide-react";
+import { ArrowLeft, RefreshCw, Send, Square, SquareTerminal } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
   diagnoseAttachFailure,
@@ -10,7 +10,12 @@ import {
   visibleAgentsForRole,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
-import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents";
+import {
+  fetchGlobalAgents,
+  peekGlobalAgents,
+  postAgentInterrupt,
+  postAgentSendText,
+} from "../../globalAgents";
 import {
   useAuthReset,
   useElementWidth,
@@ -157,8 +162,10 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     return stripTerminalMachine(activeAddress, machine);
   }, [activeAddress, selectedSummary, machine, locale, t]);
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  const observeOnlyCarrier = isObserveOnlyTerminal(selectedSummary) ||
-    /(^|\/)proc-/.test(activeAddress ?? "");
+  const isT3Carrier = selectedSummary?.labels?.["spawn.carrier"] === "t3_code";
+  const observeOnlyCarrier =
+    isObserveOnlyTerminal(selectedSummary) ||
+    (!isT3Carrier && /(^|\/)proc-/.test(activeAddress ?? ""));
   const interactiveCapable = shouldUseInteractiveAttach(!isReadOnly, observeOnlyCarrier);
   const liveStreamAllowed = activeAddress !== null && !observeOnlyCarrier && !capabilities.terminalExited;
   const interactiveLive =
@@ -166,6 +173,41 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     liveStreamAllowed &&
     attachState.kind === "live" &&
     attachState.mode !== "observe";
+  const [composerText, setComposerText] = useState("");
+  const [composerBusy, setComposerBusy] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const handleT3Send = useCallback(async () => {
+    const text = composerText.trim();
+    if (!activeAddress || !text || composerBusy) return;
+    setComposerBusy(true);
+    setComposerError(null);
+    const res = await postAgentSendText(activeAddress, text).catch((err) => ({
+      ok: false as const,
+      error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
+    }));
+    setComposerBusy(false);
+    if (!res.ok) {
+      setComposerError(res.error.message);
+      return;
+    }
+    setComposerText("");
+    setRefreshSeq((s) => s + 1);
+  }, [activeAddress, composerBusy, composerText]);
+  const handleT3Interrupt = useCallback(async () => {
+    if (!activeAddress || composerBusy) return;
+    setComposerBusy(true);
+    setComposerError(null);
+    const res = await postAgentInterrupt(activeAddress).catch((err) => ({
+      ok: false as const,
+      error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
+    }));
+    setComposerBusy(false);
+    if (!res.ok) {
+      setComposerError(res.error.message);
+      return;
+    }
+    setRefreshSeq((s) => s + 1);
+  }, [activeAddress, composerBusy]);
   const fitFontSize =
     containerWidthPx > 0 && snapshot
       ? fitScreenFontSize(containerWidthPx, snapshot.cols, MONO_CHAR_ADVANCE_RATIO)
@@ -367,13 +409,78 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             )}
           </div>
 
-          {interactiveCapable && liveStreamAllowed && attachState.kind !== "fallback" && (
-            <QuickKeyBar
-              locale={locale}
-              live={interactiveLive}
-              controllerRef={attachControllerRef}
-              className="hidden pointer-coarse:flex"
-            />
+          {isT3Carrier && interactiveCapable && activeAddress && !capabilities.terminalExited ? (
+            <form
+              data-testid="t3-composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleT3Send();
+              }}
+              className="shrink-0 border-t border-white/10 bg-black/35 px-3 py-2 sm:px-4"
+            >
+              {composerError && (
+                <p className="mb-1.5 text-micro text-destructive">{composerError}</p>
+              )}
+              <div className="flex items-end gap-2">
+                <textarea
+                  value={composerText}
+                  onChange={(e) => setComposerText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleT3Send();
+                    }
+                  }}
+                  rows={1}
+                  disabled={composerBusy}
+                  placeholder={t(
+                    "向 T3 Code 线程发送指令或回复…（Enter 发送，Shift+Enter 换行）",
+                    "Send a message or reply to this T3 Code thread… (Enter to send)",
+                  )}
+                  aria-label={t("发送给 T3 Code 线程", "Message T3 Code thread")}
+                  className={cx(
+                    "min-h-10 max-h-32 min-w-0 flex-1 resize-y rounded-md border border-white/15 bg-black/40 px-3 py-2 text-caption text-foreground placeholder:text-faint-foreground",
+                    FOCUS_RING,
+                  )}
+                />
+                <button
+                  type="button"
+                  data-testid="t3-interrupt"
+                  disabled={composerBusy}
+                  onClick={() => void handleT3Interrupt()}
+                  title={t("中断当前运行", "Stop running turn")}
+                  aria-label={t("停止", "Stop")}
+                  className={cx(
+                    "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/15 px-3 text-caption font-medium text-destructive hover:bg-destructive/25 disabled:opacity-40",
+                    FOCUS_RING,
+                  )}
+                >
+                  <Square size={12} aria-hidden="true" />
+                  <span className="hidden sm:inline">{t("停止", "Stop")}</span>
+                </button>
+                <button
+                  type="submit"
+                  data-testid="t3-send"
+                  disabled={composerBusy || !composerText.trim()}
+                  className={cx(
+                    "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md bg-primary px-3.5 text-caption font-medium text-primary-foreground hover:opacity-90 disabled:opacity-40",
+                    FOCUS_RING,
+                  )}
+                >
+                  <Send size={13} aria-hidden="true" />
+                  <span>{t("发送", "Send")}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            interactiveCapable && liveStreamAllowed && attachState.kind !== "fallback" && (
+              <QuickKeyBar
+                locale={locale}
+                live={interactiveLive}
+                controllerRef={attachControllerRef}
+                className="hidden pointer-coarse:flex"
+              />
+            )
           )}
         </div>
       )}
