@@ -738,4 +738,25 @@ expect "pg_url_export decodes password" \
 refuse "pg_url_export clears stale PGPASSWORD" \
     "$(PGPASSWORD=stale; export PGPASSWORD; pg_url_export 'postgres://u@h/x'; printf '%s' "${PGPASSWORD-unset}")" 'stale'
 
+# scripts/rsi/gate-pg.sh LD_LIBRARY_PATH probing (avoid hijacking /bin/sh on self-contained PG bundles)
+pg_probe=$work/pg-probe
+mkdir -p "$pg_probe/rpath/bin" "$pg_probe/rpath/lib" "$pg_probe/needs-ld/bin" "$pg_probe/needs-ld/lib"
+for pbin in postgres initdb; do
+    cat >"$pg_probe/rpath/bin/$pbin" <<'EOF'
+#!/bin/sh
+echo "postgres (PostgreSQL) 16.16"
+EOF
+    cat >"$pg_probe/needs-ld/bin/$pbin" <<'EOF'
+#!/bin/sh
+[ -n "${LD_LIBRARY_PATH-}" ] || exit 127
+echo "postgres (PostgreSQL) 16.16"
+EOF
+    chmod +x "$pg_probe/rpath/bin/$pbin" "$pg_probe/needs-ld/bin/$pbin"
+done
+# shellcheck source=scripts/rsi/gate-pg.sh
+rpath_ld=$(SPAWN_GATE_PG_IMAGE="" SPAWN_GATE_PG_BIN="$pg_probe/rpath/bin" sh -c '. "$1"; gate_pg_identify && printf "id=%s ld=%s" "${gate_pg_id:+ok}" "${gate_pg_ld_path:-empty}"' _ "$(dirname "$gate")/gate-pg.sh")
+expect "gate-pg skips LD_LIBRARY_PATH for self-contained PG" "$rpath_ld" 'id=ok ld=empty'
+needs_ld=$(SPAWN_GATE_PG_IMAGE="" SPAWN_GATE_PG_BIN="$pg_probe/needs-ld/bin" sh -c '. "$1"; gate_pg_identify && printf "id=%s ld=%s" "${gate_pg_id:+ok}" "$gate_pg_ld_path"' _ "$(dirname "$gate")/gate-pg.sh")
+expect "gate-pg keeps LD_LIBRARY_PATH fallback when PG needs it" "$needs_ld" "id=ok ld=$pg_probe/needs-ld/lib"
+
 echo "gate: all cases pass"

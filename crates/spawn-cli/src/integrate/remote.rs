@@ -4155,8 +4155,68 @@ pub(super) struct Primary {
     pub(super) settings: PrimarySettings,
     artifacts: Artifacts,
     work: PathBuf,
-    registry: std::sync::Mutex<Option<(Instant, RegistryManifest)>>,
+    registry: std::sync::Mutex<Option<(Option<String>, Instant, RegistryManifest)>>,
     pack_cache: std::sync::Mutex<Option<PackCache>>,
+}
+
+fn cargo_lock_sha256(controller: &Path) -> Option<String> {
+    if !controller.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let lock = controller.join("Cargo.lock");
+    lock.is_file()
+        .then(|| hash_file(&lock).ok().map(|(d, _)| d))
+        .flatten()
+}
+
+fn ensure_cargo_registry_fresh(
+    controller: &Path,
+    cargo_home: &Path,
+    stopped: Stopped<'_>,
+) -> Result<(), String> {
+    let manifest = controller.join("Cargo.toml");
+    let offline = Command::new("cargo")
+        .args(["fetch", "--locked", "--offline", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_HOME", cargo_home)
+        .stdin(Stdio::null())
+        .output();
+    match offline {
+        Ok(out) if out.status.success() => return Ok(()),
+        Err(_) => return Ok(()),
+        Ok(_) => {}
+    }
+    if stopped() {
+        return Err(STOPPED.to_string());
+    }
+    match Command::new("cargo")
+        .args(["fetch", "--locked", "--manifest-path"])
+        .arg(&manifest)
+        .env("CARGO_HOME", cargo_home)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            eprintln!(
+                "integrate: refreshed cargo registry {} for updated Cargo.lock",
+                cargo_home.display()
+            );
+        }
+        Ok(out) => {
+            let err = bounded_diagnostic(&String::from_utf8_lossy(&out.stderr), 200);
+            eprintln!(
+                "integrate: cargo fetch --locked for {} failed (using existing cache): {err}",
+                cargo_home.display()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "integrate: cargo fetch --locked for {} could not start (using existing cache): {e}",
+                cargo_home.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The last controller pack, keyed by a metadata fingerprint so repeated gates skip the
@@ -4222,17 +4282,26 @@ impl Primary {
         }
     }
 
-    fn registry(&self, stopped: Stopped<'_>) -> Result<RegistryManifest, String> {
+    fn registry(
+        &self,
+        controller: &Path,
+        stopped: Stopped<'_>,
+    ) -> Result<RegistryManifest, String> {
+        let lock_sha = cargo_lock_sha256(controller);
         let mut cached = lock_unpoison(&self.registry);
-        if let Some((read, manifest)) = cached.as_ref()
+        if let Some((cached_lock, read, manifest)) = cached.as_ref()
+            && *cached_lock == lock_sha
             && read.elapsed() < PRIMARY_REGISTRY_EVERY
         {
             return Ok(manifest.clone());
         }
+        if lock_sha.is_some() {
+            ensure_cargo_registry_fresh(controller, &self.settings.cargo_home, stopped)?;
+        }
         let manifest = self
             .artifacts
             .registry_manifest(&self.settings.cargo_home, stopped)?;
-        *cached = Some((Instant::now(), manifest.clone()));
+        *cached = Some((lock_sha, Instant::now(), manifest.clone()));
         Ok(manifest)
     }
 
@@ -4524,7 +4593,7 @@ impl Primary {
             .strip_prefix(&controller)
             .map_err(|_| format!("{} is not inside its controller", scenarios.display()))?
             .to_path_buf();
-        let registry = self.registry(stopped)?;
+        let registry = self.registry(&controller, stopped)?;
         let (pack, scenarios_sha256) = self.gate_pack(
             request,
             &controller,

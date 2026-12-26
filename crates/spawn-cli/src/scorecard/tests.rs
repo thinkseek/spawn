@@ -1198,3 +1198,25 @@ fn trustworthiness_four_pillars_cancellation_and_rolling_verification() {
     assert_eq!(t0["enough"], json!(true));
     assert_eq!(t0["value"], json!(0.0));
 }
+
+#[test]
+fn usd_cost_trend_reflects_pg_usd_per_landing_direction() {
+    assert_eq!(
+        super::usd_cost_trend(Some(1.9129), Some(8.9747), true),
+        Some("better")
+    );
+    assert_eq!(
+        super::usd_cost_trend(Some(8.9747), Some(1.9129), true),
+        Some("worse")
+    );
+    assert_eq!(
+        super::usd_cost_trend(Some(1.9129), Some(1.9129), true),
+        Some("same")
+    );
+    assert_eq!(super::usd_cost_trend(Some(1.9129), None, true), None);
+    assert_eq!(
+        super::usd_cost_trend(Some(1.9129), Some(8.9747), false),
+        None
+    );
+    assert_eq!(super::usd_cost_trend(Some(f64::NAN), Some(1.0), true), None);
+}
