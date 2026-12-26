@@ -493,7 +493,9 @@ pub fn compute_priority(
             let fan = fan_in.get(id).copied().unwrap_or(0);
             let effect_state = match f.get("effect_probe").and_then(Value::as_object) {
                 None => EffectProbeState::NotDeclared {},
-                Some(obj) if obj.get("kind").and_then(Value::as_str) == Some("parked_until_consumer") => {
+                Some(obj)
+                    if obj.get("kind").and_then(Value::as_str) == Some("parked_until_consumer") =>
+                {
                     EffectProbeState::Parked {}
                 }
                 Some(_) => EffectProbeState::Active {},

@@ -28,7 +28,7 @@ A capability takes the lowest stage supported by **every named objective** (ladd
 | **live** | Either (a) Spawn's own deploy (`deploy.finished` after newest landing for `/missions/spawn.git`), **or** (b) for any cross-repo mission, a fresh `mission_feature_runtime_probes` (`Healthy`) observation matching the verified commit (unless `effect_probe` is `parked_until_consumer`) | a landing without runtime proof; a failed or expired probe; a `parked_until_consumer` node |
 
 Key rules:
-- **Unshipped missions are never `live`**: missions not shipped by Spawn deploy stop at `verified`/`implemented` with gap `live_not_observable` (distinct from scorecard objective 159 latency).
+- **Undeployed Spawn vs cross-repo missions**: Spawn's own repo (`/missions/spawn.git`) always requires a `deploy.finished` anchor and stops at `verified`/`implemented` when undeployed; cross-repo missions promote `verified` to `live` only when a fresh `mission_feature_runtime_probes` (`Healthy`) observation matches the verified commit (otherwise stopping with gap `live_not_observable`, and `parked_until_consumer` nodes always stay `verified`).
 - **Multi-objective minimum**: every named objective must land/verify; lagging objectives appear in `gaps`.
 - **Files-only capabilities** (no objectives): code/config/scripts win over docs; land via gated `spawn mission push` or first-parent main commits in `feature-landings.json` (§5); never `verified`.
 - **Domain rollup**: takes the lowest state among direct deliverable children (excluding research initiatives/sub-domains) plus own objectives (`rollup`).
@@ -96,7 +96,7 @@ The map names concrete missing evidence instead of percentages:
 | `verification_failed` | the newest verification after the landing is a fail |
 | `not_deployed` | landed after the newest successful deploy |
 | `no_deploy_record` | the mission is shipped by a deploy and none has been recorded |
-| `live_not_observable` | no deploy ships this mission's source |
+| `live_not_observable` | no Spawn deploy ships this repo and no fresh matching `Healthy` runtime probe has promoted it |
 | `no_task` | planned, no task has ever been assigned, and the provenance names none |
 | `accepted_without_landing` | an accepted task of a mission with no gate: it never lands |
 | `objective_missing` | the mapping names an objective the backlog does not hold |

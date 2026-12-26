@@ -1551,11 +1551,43 @@ fn live_closure<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LivePromotionPolicy<'a> {
+    /// Spawn control-plane repo (`/missions/spawn.git`): requires an actual
+    /// `deploy.finished` anchor; undeployed (`anchor: None`) never promotes via runtime probes.
+    SpawnDeployAnchor { anchor: Option<&'a Value> },
+    /// Any cross-repo mission (non-`spawn.git`): promotes `Verified -> Live { deploy_event: 0 }`
+    /// when a fresh matching `Healthy` runtime probe exists (unless `parked_until_consumer`).
+    CrossRepoRuntimeProbe {},
+}
+
+impl<'a> LivePromotionPolicy<'a> {
+    pub(super) fn anchor(self) -> Option<&'a Value> {
+        match self {
+            Self::SpawnDeployAnchor { anchor } => anchor,
+            Self::CrossRepoRuntimeProbe {} => None,
+        }
+    }
+
+    fn resolve(self, anchor: Option<&LiveAnchor>) -> ResolvedLivePolicy<'_> {
+        match self {
+            Self::SpawnDeployAnchor { .. } => ResolvedLivePolicy::SpawnDeployAnchor { anchor },
+            Self::CrossRepoRuntimeProbe {} => ResolvedLivePolicy::CrossRepoRuntimeProbe {},
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedLivePolicy<'a> {
+    SpawnDeployAnchor { anchor: Option<&'a LiveAnchor> },
+    CrossRepoRuntimeProbe {},
+}
+
 fn reconcile_with_live_anchor(
     spec: &Spec,
     base_truth: FeatureTruth,
     ctx: &SingleTruthContext,
-    anchor_info: Option<&LiveAnchor>,
+    policy: ResolvedLivePolicy<'_>,
     live: &BTreeSet<&str>,
     runtime: &super::runtime_obs::FeatureRuntimeVerdict,
 ) -> FeatureTruth {
@@ -1568,17 +1600,20 @@ fn reconcile_with_live_anchor(
             if parked {
                 return FeatureTruth::Verified { commit, proof_hash };
             }
-            match anchor_info {
-                Some(anchor) if live.contains(spec.id.as_str()) => FeatureTruth::Live {
+            match policy {
+                ResolvedLivePolicy::SpawnDeployAnchor {
+                    anchor: Some(anchor),
+                } if live.contains(spec.id.as_str()) => FeatureTruth::Live {
                     commit,
                     proof_hash,
                     deploy_event: anchor.event,
                 },
-                None if matches!(
-                    runtime,
-                    super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: obs_commit, .. }
-                        if obs_commit == &commit
-                ) =>
+                ResolvedLivePolicy::CrossRepoRuntimeProbe {}
+                    if matches!(
+                        runtime,
+                        super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: obs_commit, .. }
+                            if obs_commit == &commit
+                    ) =>
                 {
                     FeatureTruth::Live {
                         commit,
@@ -1590,7 +1625,9 @@ fn reconcile_with_live_anchor(
             }
         }
         other => {
-            if let Some(anchor) = anchor_info
+            if let ResolvedLivePolicy::SpawnDeployAnchor {
+                anchor: Some(anchor),
+            } = policy
                 && let Some(reason) = unverified_live_drift_reason(spec, ctx, &anchor.head)
             {
                 return FeatureTruth::UnverifiedLiveDrift {
@@ -1605,13 +1642,14 @@ fn reconcile_with_live_anchor(
 
 pub(super) fn attach_single_truth(
     specs: &[Spec],
-    live_anchor: Option<&Value>,
+    live_policy: LivePromotionPolicy<'_>,
     ctx: &SingleTruthContext,
     features: &mut [Value],
 ) -> SingleTruthSummary {
     let graph = build_single_truth_graph(specs);
     let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
-    let anchor_info = parse_live_anchor(live_anchor);
+    let anchor_info = parse_live_anchor(live_policy.anchor());
+    let resolved_policy = live_policy.resolve(anchor_info.as_ref());
     let anchor_head = anchor_info.as_ref().map(|a| a.head.as_str());
     let eval_now_ms = if ctx.evaluated_at_ms > 0 {
         ctx.evaluated_at_ms
@@ -1662,14 +1700,8 @@ pub(super) fn attach_single_truth(
         let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let final_truth = reconcile_with_live_anchor(
-            spec,
-            base_truth,
-            ctx,
-            anchor_info.as_ref(),
-            &live,
-            runtime,
-        );
+        let final_truth =
+            reconcile_with_live_anchor(spec, base_truth, ctx, resolved_policy, &live, runtime);
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,

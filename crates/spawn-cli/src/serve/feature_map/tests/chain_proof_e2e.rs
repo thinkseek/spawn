@@ -21,11 +21,11 @@ use spawn_postgres::{
 };
 
 use super::super::chain_proof::{
-    CachedTaskOutcome, FeatureTruth, PROOF_CACHE_CAP, ProofCacheKey, RejectedTaskProof,
-    SingleTruthContext, UnverifiedLandedTask, VerifiedTaskProof, VerifyClock, VerifyEnv,
-    attach_single_truth, build_proof_cache_key, merge_single_truth_into_graph,
-    mission_release_evidence, trust_policy_digest, verify_mission_tasks_crypto,
-    verify_task_with_cache,
+    CachedTaskOutcome, FeatureTruth, LivePromotionPolicy, PROOF_CACHE_CAP, ProofCacheKey,
+    RejectedTaskProof, SingleTruthContext, SingleTruthSummary, UnverifiedLandedTask,
+    VerifiedTaskProof, VerifyClock, VerifyEnv, attach_single_truth, build_proof_cache_key,
+    merge_single_truth_into_graph, mission_release_evidence, trust_policy_digest,
+    verify_mission_tasks_crypto, verify_task_with_cache,
 };
 use super::super::model::{Relation, Spec};
 use super::read_map;
@@ -366,7 +366,7 @@ fn single_truth_drift_deploy_evidence_and_rollback_contract() {
         }],
         ..Default::default()
     };
-    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+    let summary = attach_spawn(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!(rows[3]["single_truth"], json!({"kind": "undefined"}));
     assert_eq!(
         (
@@ -397,13 +397,27 @@ fn single_truth_drift_deploy_evidence_and_rollback_contract() {
     assert!(summary.root_proof_hash.is_none());
 }
 
+fn attach_spawn(
+    specs: &[Spec],
+    anchor: Option<&Value>,
+    ctx: &SingleTruthContext,
+    rows: &mut [Value],
+) -> SingleTruthSummary {
+    attach_single_truth(
+        specs,
+        LivePromotionPolicy::SpawnDeployAnchor { anchor },
+        ctx,
+        rows,
+    )
+}
+
 #[test]
 fn single_truth_deploy_evidence_and_rollback_contract() {
     // Deploy event alone never promotes to live; deploy / verification / runtime stay distinct.
     let (specs, mut dep_rows) = sample_single_truth_specs();
     let dep_anchor = json!({"event": 7, "ok": true, "head": "aaaa1111", "at_ms": 500});
     let empty = SingleTruthContext::default();
-    let dep_sum = attach_single_truth(&specs, Some(&dep_anchor), &empty, &mut dep_rows);
+    let dep_sum = attach_spawn(&specs, Some(&dep_anchor), &empty, &mut dep_rows);
     assert_eq!(dep_sum.live, 0);
     assert!(
         dep_rows
@@ -469,7 +483,7 @@ fn single_truth_deploy_evidence_and_rollback_contract() {
         ..Default::default()
     };
     assert_eq!(
-        attach_single_truth(&specs, Some(&rolled_back), &rb_ctx, &mut rb_rows).live,
+        attach_spawn(&specs, Some(&rolled_back), &rb_ctx, &mut rb_rows).live,
         0
     );
     assert_eq!(
@@ -482,7 +496,7 @@ fn single_truth_deploy_evidence_and_rollback_contract() {
     );
     let (_, mut live_rows) = sample_single_truth_specs();
     let at_newer = json!({"event": 13, "ok": true, "head": newer, "at_ms": 1_000});
-    attach_single_truth(&specs, Some(&at_newer), &rb_ctx, &mut live_rows);
+    attach_spawn(&specs, Some(&at_newer), &rb_ctx, &mut live_rows);
     assert_eq!(
         (
             &live_rows[1]["single_truth"]["kind"],
@@ -501,7 +515,7 @@ fn single_truth_rollup_cycles_and_strict_adt_contract() {
         verified_tasks: vec![proof_b.clone()],
         ..Default::default()
     };
-    let s_partial = attach_single_truth(&specs, Some(&anchor), &ctx_partial, &mut rows_partial);
+    let s_partial = attach_spawn(&specs, Some(&anchor), &ctx_partial, &mut rows_partial);
     assert_eq!(
         (
             &rows_partial[2]["single_truth"]["kind"],
@@ -519,7 +533,7 @@ fn single_truth_rollup_cycles_and_strict_adt_contract() {
         ],
         ..Default::default()
     };
-    let s_mixed = attach_single_truth(&specs, Some(&anchor), &ctx_all, &mut rows_mixed);
+    let s_mixed = attach_spawn(&specs, Some(&anchor), &ctx_all, &mut rows_mixed);
     assert_eq!(
         (
             &rows_mixed[1]["single_truth"]["kind"],
@@ -542,7 +556,7 @@ fn single_truth_rollup_cycles_and_strict_adt_contract() {
 
     let clean_specs = specs[..3].to_vec();
     let mut clean_rows = rows_for(&["domain-root", "leaf-a", "leaf-b"]);
-    let s_clean = attach_single_truth(&clean_specs, Some(&anchor), &ctx_all, &mut clean_rows);
+    let s_clean = attach_spawn(&clean_specs, Some(&anchor), &ctx_all, &mut clean_rows);
     assert!(
         s_clean
             .root_proof_hash
@@ -573,7 +587,7 @@ fn single_truth_rollup_cycles_and_strict_adt_contract() {
         ],
         ..Default::default()
     };
-    let s_cyc = attach_single_truth(&cycle_specs, Some(&anchor), &cyc_ctx, &mut cycle_rows);
+    let s_cyc = attach_spawn(&cycle_specs, Some(&anchor), &cyc_ctx, &mut cycle_rows);
     assert!(
         cycle_rows
             .iter()
@@ -1138,7 +1152,7 @@ fn eval_truth_kinds(
     let ctx =
         verify_mission_tasks_crypto(&fix.store, mission, None, None, &fix.verify_env(cas_dir));
     let mut rows = rows_for(&["leaf-a", "leaf-b"]);
-    attach_single_truth(&fix.specs, None, &ctx, &mut rows);
+    attach_spawn(&fix.specs, None, &ctx, &mut rows);
     let kinds = rows
         .iter()
         .map(|r| {
@@ -1393,7 +1407,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
             &fix.verify_env(Some(&fix.cas_dir)),
         );
         let mut rows = rows_for(&["leaf-a", "leaf-b", "leaf-c"]);
-        attach_single_truth(&specs, None, &ctx, &mut rows);
+        attach_spawn(&specs, None, &ctx, &mut rows);
         let truths = rows
             .iter()
             .map(|r| {
@@ -1501,7 +1515,7 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
     assert!(ctx.rejected_tasks.is_empty(), "{ctx:?}");
     assert!(ctx.unverified_landed_tasks.is_empty(), "{ctx:?}");
     let mut rows = rows_for(&["domain-contains", "leaf-a", "leaf-b", "leaf-c"]);
-    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+    let summary = attach_spawn(&specs, Some(&anchor), &ctx, &mut rows);
     assert_eq!((summary.live, summary.unverified_live_drift), (4, 0));
     assert!(summary.root_proof_hash.is_some());
 
@@ -1525,7 +1539,7 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
         Some(m2.as_str())
     );
     let mut rows2 = rows_for(&["domain-contains", "leaf-a", "leaf-b", "leaf-c"]);
-    let summary2 = attach_single_truth(&specs, Some(&anchor), &ctx2, &mut rows2);
+    let summary2 = attach_spawn(&specs, Some(&anchor), &ctx2, &mut rows2);
     let kinds: Vec<&str> = rows2
         .iter()
         .map(|r| r["single_truth"]["kind"].as_str().unwrap_or_default())
@@ -1574,7 +1588,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let specs = vec![dom, child_a, dep_spec];
     let anchor = json!({"event": 91, "ok": true, "head": c2_head, "at_ms": crate::serve::now_ms()});
     let mut rows = rows_for(&["domain-all", "leaf-a", "leaf-b"]);
-    let summary = attach_single_truth(&specs, Some(&anchor), &bridged, &mut rows);
+    let summary = attach_spawn(&specs, Some(&anchor), &bridged, &mut rows);
     assert_eq!((summary.live, summary.verified), (0, 3), "{rows:?}");
 
     // 2. Missing trust config with zero tasks reports verification_unavailable (not missing_signature).
@@ -1590,7 +1604,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
     let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);
     let mut nt_rows = rows_for(&["leaf-a"]);
-    attach_single_truth(&fix.specs[..1], None, &ctx_nt, &mut nt_rows);
+    attach_spawn(&fix.specs[..1], None, &ctx_nt, &mut nt_rows);
     assert_eq!(
         nt_rows[0]["single_truth"]["cause"],
         "verification_unavailable"
@@ -1613,7 +1627,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
         &fix.verify_env(Some(&fix.cas_dir)),
     );
     let mut sq_rows = rows_for(&["leaf-a"]);
-    let sq_sum = attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &ctx_sq, &mut sq_rows);
+    let sq_sum = attach_spawn(&fix.specs[..1], Some(&sq_anchor), &ctx_sq, &mut sq_rows);
     assert_eq!(sq_sum.unverified_live_drift, 1, "{sq_rows:?}");
     let reason = sq_rows[0]["single_truth"]["reason"].as_str().unwrap_or("");
     assert!(
@@ -1622,7 +1636,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     );
 
     let mut ver_rows = rows_for(&["leaf-a"]);
-    attach_single_truth(&fix.specs[..1], Some(&sq_anchor), &bridged, &mut ver_rows);
+    attach_spawn(&fix.specs[..1], Some(&sq_anchor), &bridged, &mut ver_rows);
     assert_eq!(ver_rows[0]["single_truth"]["kind"], "verified");
 }
 
@@ -1702,15 +1716,12 @@ fn read_map_surfaces_task_evidence_gate_gap_and_squash_commit_from_pg() {
     assert_eq!(gap["gate_gap"]["missing"], missing);
 }
 
-#[test]
-fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
-    use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof, attach_single_truth};
+fn runtime_probe_fixture(head: &str, now: i64) -> (Vec<Spec>, SingleTruthContext) {
     use super::super::runtime_obs::{
         RuntimeProbeObservation, RuntimeProbeStatus, RuntimeProbeTarget,
     };
     use spawn_core::feature_coverage::EffectProbe;
 
-    let head = "a".repeat(40);
     let mut active = cap("cap-active", None, "src/live.rs", &[], true);
     active.effect_probe = Some(EffectProbe::HttpHealth {
         url: "https://creator.chenllm.com/healthz".into(),
@@ -1721,26 +1732,22 @@ fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
         consumer: "ummInfer".into(),
         reason: "awaiting consumer".into(),
     });
-    let specs = vec![active, parked];
-    let mut features = vec![json!({"id": "cap-active"}), json!({"id": "cap-parked"})];
-
-    let now = 1_700_000_000_000i64;
     let ctx = SingleTruthContext {
-        mission_baseline: Some(head.clone()),
+        mission_baseline: Some(head.to_string()),
         evaluated_at_ms: now,
         verified_tasks: vec![
             VerifiedTaskProof {
                 task_id: 1,
                 objective: None,
                 changed_files_set: ["src/live.rs".to_string()].into_iter().collect(),
-                commit: head.clone(),
+                commit: head.to_string(),
                 proof_hash: "p1".repeat(32),
             },
             VerifiedTaskProof {
                 task_id: 2,
                 objective: None,
                 changed_files_set: ["src/parked.rs".to_string()].into_iter().collect(),
-                commit: head.clone(),
+                commit: head.to_string(),
                 proof_hash: "p2".repeat(32),
             },
         ],
@@ -1750,7 +1757,7 @@ fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
                     path: "src/live.rs".into(),
                 },
                 status: RuntimeProbeStatus::Healthy,
-                commit: head.clone(),
+                commit: head.to_string(),
                 source: "n252-probe".into(),
                 detail: Some("200 OK".into()),
                 observed_at_ms: now - 1_000,
@@ -1761,7 +1768,7 @@ fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
                     path: "src/parked.rs".into(),
                 },
                 status: RuntimeProbeStatus::Healthy,
-                commit: head,
+                commit: head.to_string(),
                 source: "n252-probe".into(),
                 detail: None,
                 observed_at_ms: now - 1_000,
@@ -1770,12 +1777,109 @@ fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
         ],
         ..SingleTruthContext::default()
     };
+    (vec![active, parked], ctx)
+}
 
-    // Non-spawn mission => live_anchor is None, yet fresh Healthy runtime probe promotes active to live!
-    let summary = attach_single_truth(&specs, None, &ctx, &mut features);
+#[test]
+fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
+    let head = "a".repeat(40);
+    let now = 1_700_000_000_000i64;
+    let (specs, ctx) = runtime_probe_fixture(&head, now);
+
+    // 1. Cross-repo policy: fresh Healthy runtime probe promotes active to Live, parked stays Verified.
+    let mut features = vec![json!({"id": "cap-active"}), json!({"id": "cap-parked"})];
+    let summary = attach_single_truth(
+        &specs,
+        LivePromotionPolicy::CrossRepoRuntimeProbe {},
+        &ctx,
+        &mut features,
+    );
     assert_eq!(features[0]["single_truth"]["kind"], "live");
     assert_eq!(features[0]["single_truth"]["deploy_event"], 0);
     assert_eq!(features[1]["single_truth"]["kind"], "verified");
-    assert_eq!(summary.live, 1);
-    assert_eq!(summary.verified, 1);
+    assert_eq!((summary.live, summary.verified), (1, 1));
+
+    // 2. Undeployed spawn.git policy (`anchor: None`): MUST NOT promote via runtime probe alone.
+    let mut spawn_features = vec![json!({"id": "cap-active"}), json!({"id": "cap-parked"})];
+    let spawn_summary = attach_spawn(&specs, None, &ctx, &mut spawn_features);
+    assert_eq!(spawn_features[0]["single_truth"]["kind"], "verified");
+    assert_eq!(spawn_features[1]["single_truth"]["kind"], "verified");
+    assert_eq!((spawn_summary.live, spawn_summary.verified), (0, 2));
+}
+
+#[test]
+fn build_map_enforces_spawn_deploy_vs_cross_repo_live_policy() {
+    use super::super::answer::{MapOptions, build_with_fallback};
+    use std::collections::BTreeMap;
+
+    let head = "a".repeat(40);
+    let now = 1_700_000_000_000i64;
+    let (_, ctx) = runtime_probe_fixture(&head, now);
+
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-cross-repo-live-{}-{}",
+        std::process::id(),
+        now
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reg_path = dir.join("registry.json");
+    std::fs::write(
+        &reg_path,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "initiative_id": "test-cross-repo",
+            "features": [
+                {
+                    "id": "cap-active", "title": "Active", "summary": "Live endpoint",
+                    "kind": "capability", "files": ["src/live.rs"],
+                    "verification": { "check": { "kind": "test", "command": "cargo test" } },
+                    "effect_probe": { "kind": "http_health", "url": "https://creator.chenllm.com/healthz", "expect_status": 200 }
+                },
+                {
+                    "id": "cap-parked", "title": "Parked", "summary": "Waiting for consumer",
+                    "kind": "capability", "files": ["src/parked.rs"],
+                    "verification": { "check": { "kind": "test", "command": "cargo test" } },
+                    "effect_probe": { "kind": "parked_until_consumer", "consumer": "ummInfer", "reason": "waiting" }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reg_str = reg_path.to_str().unwrap();
+    let missions = vec![
+        json!({
+            "id": 1, "text": "Spawn Mission", "state": "active", "baseline": head,
+            "sources": ["/m/missions/spawn.git"], "features_file": reg_str, "tasks": [], "objectives": []
+        }),
+        json!({
+            "id": 2, "text": "Creator Mission", "state": "active", "baseline": head,
+            "sources": ["/m/missions/creator.git"], "features_file": reg_str, "tasks": [], "objectives": []
+        }),
+    ];
+    let mut single_truth = BTreeMap::new();
+    single_truth.insert(1, ctx.clone());
+    single_truth.insert(2, ctx);
+    let map = build_with_fallback(
+        &missions,
+        &json!([]),
+        &Value::Null,
+        &json!([]),
+        MapOptions {
+            release_head: None,
+            fallback: None,
+            canonical: Some(Path::new("/m/missions/spawn.git")),
+            single_truth: &single_truth,
+            now,
+        },
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let m_spawn = &map["missions"][0];
+    let m_creator = &map["missions"][1];
+    assert_eq!(m_spawn["mapping"]["error"], Value::Null, "{m_spawn:?}");
+    assert_eq!(m_creator["mapping"]["error"], Value::Null, "{m_creator:?}");
+    assert_eq!(m_spawn["graph"]["single_truth_counts"]["live"], 0);
+    assert_eq!(m_spawn["graph"]["single_truth_counts"]["verified"], 2);
+    assert_eq!(m_creator["graph"]["single_truth_counts"]["live"], 1);
+    assert_eq!(m_creator["graph"]["single_truth_counts"]["verified"], 1);
 }

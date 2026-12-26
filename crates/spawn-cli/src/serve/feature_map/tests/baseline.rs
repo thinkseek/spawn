@@ -10,7 +10,7 @@ use spawn_node_proto::SigningKey;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
-    VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
+    LivePromotionPolicy, VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
 };
 use super::chain_proof_e2e::test_spec;
 
@@ -74,7 +74,14 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
         json!({"id": "leaf-a", "status": "planned", "sources": []}),
         json!({"id": "leaf-b", "status": "planned", "sources": []}),
     ];
-    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+    let summary = attach_single_truth(
+        &specs,
+        LivePromotionPolicy::SpawnDeployAnchor {
+            anchor: Some(&anchor),
+        },
+        &ctx,
+        &mut rows,
+    );
     assert_eq!((summary.live, summary.unproven), (1, 1));
     assert_eq!(
         rows[1]["single_truth"]["cause"], "missing_signature",
@@ -89,7 +96,14 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
         json!({"id": "leaf-a", "status": "planned", "sources": []}),
         json!({"id": "leaf-b", "status": "planned", "sources": []}),
     ];
-    let bad_sum = attach_single_truth(&specs, Some(&anchor), &ctx_bad, &mut bad_rows);
+    let bad_sum = attach_single_truth(
+        &specs,
+        LivePromotionPolicy::SpawnDeployAnchor {
+            anchor: Some(&anchor),
+        },
+        &ctx_bad,
+        &mut bad_rows,
+    );
     assert_eq!(bad_sum.verified, 0);
     assert_eq!(bad_rows[0]["single_truth"]["cause"], "untrusted_signature");
     assert!(
@@ -161,7 +175,14 @@ fn eval_two_leaves(
         json!({"id": "leaf-a", "status": "planned", "sources": []}),
         json!({"id": "leaf-b", "status": "planned", "sources": []}),
     ];
-    let summary = attach_single_truth(&specs, Some(&anchor), &ctx, &mut rows);
+    let summary = attach_single_truth(
+        &specs,
+        LivePromotionPolicy::SpawnDeployAnchor {
+            anchor: Some(&anchor),
+        },
+        &ctx,
+        &mut rows,
+    );
     (ctx, rows, summary)
 }
 
