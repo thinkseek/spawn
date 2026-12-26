@@ -1,0 +1,704 @@
+//! Task assignment, catalog routing, acceptance, rejection, and rework rerouting.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use spawn_core::grading::{
+    DifficultyClassification, RoutingDecision, RoutingError, TaskDifficulty, classify_difficulty,
+    route_preset_at, route_preset_balanced_at, route_with_reprobe_balanced,
+};
+use spawn_core::port::StoreError;
+use spawn_postgres::{Assignment, PostgresStore};
+
+use crate::Flags;
+use crate::sources::StrErr as _;
+
+use super::configure::preset_holds;
+use super::{
+    USAGE, direct_engine, direct_model_label, id, model, resolve_text_or_file, revision, text,
+};
+
+pub(super) enum Placement {
+    Model {
+        fallback: Option<String>,
+    },
+    Routed(
+        RoutingDecision,
+        Option<DifficultyClassification>,
+        Option<Box<spawn_core::grading::resource_router::ResourceSelectionDecision>>,
+    ),
+}
+
+pub(crate) fn assign(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    assign_with_reader(store, flags, &mut lock)
+}
+
+pub(crate) fn assign_placing(
+    store: &PostgresStore,
+    flags: &Flags,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
+) -> Result<Value, String> {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    assign_placed(
+        store,
+        flags,
+        &mut lock,
+        crate::grading::reprobe_interval_ms(),
+        place,
+    )
+}
+
+pub(crate) fn assign_with_reader(
+    store: &PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+) -> Result<Value, String> {
+    assign_with_options(store, flags, reader, crate::grading::reprobe_interval_ms())
+}
+
+pub(crate) fn assign_with_options(
+    store: &PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+) -> Result<Value, String> {
+    assign_placed(
+        store,
+        flags,
+        reader,
+        reprobe_interval_ms,
+        &mut |assignment| store.task_assign_as(assignment),
+    )
+}
+
+pub(super) fn assign_placed(
+    store: &PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
+) -> Result<Value, String> {
+    let placement = flags.get("placement");
+    let mut answer = assign_routed(
+        store,
+        flags,
+        reader,
+        reprobe_interval_ms,
+        &mut |assignment| {
+            place(&Assignment {
+                placement: placement.as_deref(),
+                ..*assignment
+            })
+        },
+    )?;
+    if let Some(placement) = placement {
+        answer["placement"] = json!(placement);
+    }
+    Ok(answer)
+}
+
+pub(super) fn assign_routed(
+    store: &PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, StoreError>,
+) -> Result<Value, String> {
+    let brief = resolve_text_or_file(flags, "brief", "brief-file", reader)?;
+    let target = || -> Result<(i64, String, String), String> {
+        Ok((
+            id(flags, "mission")?,
+            text(flags, "kind")?,
+            flags.get("worker").unwrap_or_default(),
+        ))
+    };
+    let direct_engine = direct_engine(flags)?;
+    let direct_label = direct_model_label(flags, direct_engine.as_deref())?;
+    if direct_engine.is_some() || direct_label.is_some() {
+        if ["difficulty", "preset", "policy"]
+            .into_iter()
+            .any(|k| flags.get(k).is_some())
+        {
+            return Err(
+                "--engine / --model-label bypasses the grading catalog: do not combine with \
+                 --difficulty, --preset or --policy"
+                    .to_string(),
+            );
+        }
+        let model = model(flags)?;
+        let (mission, kind, worker) = target()?;
+        let task = place(&Assignment {
+            again: flags.switch("again"),
+            pin: flags.switch("pin"),
+            engine: direct_engine.as_deref(),
+            model_label: direct_label.as_deref(),
+            ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
+        })
+        .se()?;
+        let mut answer = json!({ "task": task, "model": model.as_str() });
+        if let Some(engine) = direct_engine {
+            answer["engine"] = json!(engine);
+        }
+        if let Some(label) = direct_label {
+            answer["model_label"] = json!(label);
+        }
+        return Ok(answer);
+    }
+    let (decision, classified, explanation) =
+        match placement(store, flags, &brief, reprobe_interval_ms)? {
+            Placement::Routed(d, c, e) => (d, c, e),
+            Placement::Model { fallback } => {
+                let model = model(flags)?;
+                let (mission, kind, worker) = target()?;
+                let task = place(&Assignment {
+                    again: flags.switch("again"),
+                    pin: flags.switch("pin"),
+                    ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
+                })
+                .se()?;
+                let mut answer = json!({ "task": task, "model": model.as_str() });
+                if let Some(why) = fallback {
+                    eprintln!("spawn: agent grading: task {task}: {why}");
+                    answer["routing_fallback"] = json!(why);
+                }
+                return Ok(answer);
+            }
+        };
+    let classification = classified
+        .as_ref()
+        .map(|c| crate::grading::classification_record(c, &decision));
+    let (mission, kind, worker) = target()?;
+    let task = place(&Assignment {
+        again: flags.switch("again"),
+        pin: flags.switch("pin"),
+        difficulty: i32::from(decision.difficulty.rank()),
+        preset: Some(&decision.preset_id),
+        classification: classification.as_ref(),
+        ..Assignment::new(
+            mission,
+            &kind,
+            &worker,
+            &brief,
+            decision.model_profile.as_str(),
+        )
+    })
+    .se()?;
+    let answer = routed_assign_answer(
+        task,
+        &decision,
+        classified.as_ref(),
+        classification,
+        explanation,
+    );
+    for note in route_notes(&format!("task {task}"), &decision, classified.as_ref()) {
+        eprintln!("spawn: agent grading: {note}");
+    }
+    Ok(answer)
+}
+
+pub(super) fn routed_assign_answer(
+    task: i64,
+    decision: &RoutingDecision,
+    classified: Option<&DifficultyClassification>,
+    classification: Option<Value>,
+    explanation: Option<Box<spawn_core::grading::resource_router::ResourceSelectionDecision>>,
+) -> Value {
+    let mut answer = json!({
+        "task": task,
+        "model": decision.model_profile.as_str(),
+        "difficulty": decision.difficulty,
+        "preset_id": decision.preset_id,
+        "preset_grade": decision.preset_grade
+    });
+    if let Some(val) = &decision.engine_label {
+        answer["engine_label"] = json!(val);
+    }
+    if let Some(val) = &decision.model_label {
+        answer["model_label"] = json!(val);
+    }
+    if let Some(val) = &decision.execution_profile {
+        answer["execution_profile"] = json!(val);
+    }
+    if let (Some(c), Some(record)) = (classified, classification)
+        && c.has_signal()
+    {
+        answer["classification"] = record;
+    }
+    if decision.reprobe {
+        answer["reprobe"] = json!(true);
+    }
+    if let Some(explanation) = explanation {
+        answer["routing_policy"] = json!(explanation.policy);
+        answer["routing_explanation"] = json!(explanation);
+    }
+    answer
+}
+
+pub(super) fn placement(
+    store: &PostgresStore,
+    flags: &Flags,
+    brief: &str,
+    reprobe_interval_ms: i64,
+) -> Result<Placement, String> {
+    let difficulty = flags
+        .get("difficulty")
+        .map(|text| {
+            TaskDifficulty::parse(&text)
+                .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {text}\n{USAGE}"))
+        })
+        .transpose()?;
+    let preset = flags.get("preset");
+    let policy = flags
+        .get("policy")
+        .map(|text| {
+            spawn_core::grading::resource_router::RoutingPolicy::parse(&text).ok_or_else(|| {
+                format!(
+                    "--policy is auto, subscription-first, quality-first or speed-first, not {text}\n{USAGE}"
+                )
+            })
+        })
+        .transpose()?;
+    if flags.get("model").is_some() {
+        if difficulty.is_some() || preset.is_some() || policy.is_some() {
+            return Err(
+                "--model keeps the grading catalog out: give it, or --difficulty/--preset/--policy, \
+                 not both"
+                    .to_string(),
+            );
+        }
+        return Ok(Placement::Model { fallback: None });
+    }
+    if let Some(policy) = policy {
+        let (target_difficulty, classified) = if let Some(d) = difficulty {
+            (d, None)
+        } else {
+            let c = classify_difficulty(brief);
+            (c.difficulty, Some(c))
+        };
+        let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
+            store,
+            target_difficulty,
+            policy,
+            preset.as_deref(),
+            crate::grading::now_ms(),
+        )?;
+        return Ok(Placement::Routed(
+            decision,
+            classified,
+            Some(Box::new(explanation)),
+        ));
+    }
+    let explicit = difficulty.is_some() || preset.is_some();
+    if !explicit && flags.get("kind").as_deref() == Some("resident") {
+        return Ok(Placement::Model { fallback: None });
+    }
+    if explicit {
+        let now_ms = crate::grading::now_ms();
+        let raw_catalog = store.grading_catalog().se()?;
+        let catalog = if preset.is_none() {
+            let nodes = store.nodes_v1().unwrap_or_default();
+            crate::grading::resource_routing::filter_catalog_by_live_nodes(
+                raw_catalog,
+                &nodes,
+                now_ms,
+            )
+        } else {
+            raw_catalog
+        };
+        let in_flight = store.grading_in_flight().unwrap_or_default();
+        return route_preset_balanced_at(
+            difficulty.unwrap_or_default(),
+            0,
+            preset.as_deref(),
+            &catalog,
+            (&in_flight, crate::grading::preset_soft_cap()),
+            now_ms,
+        )
+        .map(|decision| Placement::Routed(decision, None, None))
+        .map_err(|e| format!("agent grading: {e}"));
+    }
+    Ok(
+        match route_unflagged_with_reprobe(store, brief, "--model default", reprobe_interval_ms)? {
+            CatalogRoute::Routed(d, c) => Placement::Routed(d, Some(c), None),
+            CatalogRoute::Unrouted { fallback } => Placement::Model { fallback },
+        },
+    )
+}
+
+pub(crate) enum CatalogRoute {
+    Routed(RoutingDecision, DifficultyClassification),
+    Unrouted { fallback: Option<String> },
+}
+
+pub(crate) fn route_unflagged(
+    store: &PostgresStore,
+    text: &str,
+    unrouted_as: &str,
+) -> Result<CatalogRoute, String> {
+    route_unflagged_with_reprobe(
+        store,
+        text,
+        unrouted_as,
+        crate::grading::reprobe_interval_ms(),
+    )
+}
+
+pub(super) fn route_unflagged_with_reprobe(
+    store: &PostgresStore,
+    text: &str,
+    unrouted_as: &str,
+    reprobe_interval_ms: i64,
+) -> Result<CatalogRoute, String> {
+    let now_ms = crate::grading::now_ms();
+    let raw_catalog = store.grading_catalog().se()?;
+    if raw_catalog.is_empty() {
+        return Ok(CatalogRoute::Unrouted { fallback: None });
+    }
+    let nodes = store.nodes_v1().unwrap_or_default();
+    let catalog =
+        crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms);
+    let classified = classify_difficulty(text);
+    let Some(target) =
+        spawn_core::grading::resolve_routing_difficulty(&catalog, classified.difficulty)
+    else {
+        let reason = if classified.difficulty == TaskDifficulty::L3 {
+            format!(
+                "no routable preset in the grading catalog is graded l3 (refusing to downgrade l3 to l2): \
+                 assigned on {unrouted_as}, as without the catalog"
+            )
+        } else {
+            format!(
+                "no routable preset in the grading catalog is graded {} or above: \
+                 assigned on {unrouted_as}, as without the catalog",
+                classified
+                    .difficulty
+                    .max(TaskDifficulty::default())
+                    .required_grade()
+            )
+        };
+        return Ok(CatalogRoute::Unrouted {
+            fallback: Some(reason),
+        });
+    };
+    let activity = store.grading_activity().se()?;
+    let in_flight = store.grading_in_flight().unwrap_or_default();
+    route_with_reprobe_balanced(
+        target,
+        &catalog,
+        &activity,
+        (&in_flight, crate::grading::preset_soft_cap()),
+        now_ms,
+        reprobe_interval_ms,
+    )
+    .map(|decision| CatalogRoute::Routed(decision, classified))
+    .map_err(|e| format!("agent grading: {e}"))
+}
+
+pub(crate) fn route_notes(
+    subject: &str,
+    decision: &RoutingDecision,
+    classified: Option<&DifficultyClassification>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(classified) = classified.filter(|c| c.has_signal()) {
+        notes.push(format!("{subject}: classified {}", classified.rationale()));
+    }
+    if decision.reprobe {
+        notes.push(format!(
+            "{subject}: a re-probe of preset {}, which had no {} task for the re-probe interval",
+            decision.preset_id, decision.difficulty
+        ));
+    }
+    notes
+}
+
+pub(super) fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let rev = revision(flags)?;
+    let opt_env = |flag: &str, env: &str| {
+        flags
+            .get(flag)
+            .or_else(|| crate::config::env_value(env))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let by = opt_env("by", "USER");
+    if let Some(key_path) = opt_env("signing-key", "SPAWN_REVIEW_SIGNING_KEY_FILE") {
+        let reviewer = by.ok_or("--by NAME is required when USER is unset")?;
+        return accept_signed(
+            store,
+            task,
+            rev,
+            &reviewer,
+            Path::new(&key_path),
+            flags.get("cas-dir").as_deref(),
+        );
+    }
+    if store.task_contract_held(task).se()?.is_some() {
+        return Err(format!(
+            "contracted task {task} requires --signing-key or SPAWN_REVIEW_SIGNING_KEY_FILE"
+        ));
+    }
+    match by {
+        Some(reviewer) => {
+            let handoff_digest = store
+                .task_signing_context(task)
+                .ok()
+                .flatten()
+                .map(|ctx| ctx.handoff_digest.to_string());
+            store
+                .task_review_attributed(
+                    task,
+                    true,
+                    "",
+                    rev,
+                    spawn_postgres::ReviewAttribution {
+                        by: &reviewer,
+                        handoff_digest: handoff_digest.as_deref(),
+                        attestation_signature: None,
+                    },
+                )
+                .se()?;
+        }
+        None => store.task_review(task, true, "", rev).se()?,
+    }
+    Ok(json!({ "task": task, "accepted": true }))
+}
+
+pub(super) fn sign_review_attestation(
+    ctx: &spawn_postgres::TaskSigningContext,
+    task: i64,
+    reviewer: &str,
+    key: &spawn_node_proto::SigningKey,
+    cas_dir: Option<&str>,
+) -> Result<(String, String), String> {
+    use spawn_core::coord::{
+        Acceptance, AttestationKind, AttestationStatement, BaseRef, ResultMerge,
+        ReviewAttestationStatement, Text, attestation_statement_bytes, merkle_changes_digest,
+        review_attestation_statement_bytes,
+    };
+
+    if reviewer.trim().eq_ignore_ascii_case(ctx.producer.trim()) {
+        return Err(format!(
+            "self-review refused: reviewer {reviewer:?} matches task {task} producer {:?}",
+            ctx.producer
+        ));
+    }
+    let acceptance = &ctx.held.contract.acceptance;
+    if !acceptance
+        .iter()
+        .any(|i| matches!(i, Acceptance::Review {}))
+    {
+        return Err(format!(
+            "task {task} contract has no Review acceptance criterion"
+        ));
+    }
+    let use_dual = ctx.has_mission_gate
+        || acceptance
+            .iter()
+            .any(|i| !matches!(i, Acceptance::Review {}));
+    let cas_root = crate::coord_store::cas::ContextCas::locate(cas_dir)?;
+    let cas = crate::coord_store::keys::open_existing_d6_cas(&cas_root)?;
+    let merkle_changes = crate::coord_store::keys::compute_d6_merkle_changes(
+        &cas,
+        &ctx.handoff_base_tree,
+        &ctx.handoff_tree,
+    )?;
+    let merkle_paths: BTreeSet<_> = merkle_changes.iter().map(|c| c.path().clone()).collect();
+    if merkle_paths != ctx.handoff.touched {
+        return Err(format!(
+            "task {task} D6 Merkle diff paths do not match sealed handoff.touched"
+        ));
+    }
+    let handoff_str = ctx.handoff_digest.to_string();
+    let pre_sig = json!({
+        "type": "task.reviewed", "id": task, "accepted": true, "note": "",
+        "revision": ctx.revisions, "by": reviewer, "handoff_digest": handoff_str,
+    });
+    let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig).se()?;
+    let producer = Text::new(&ctx.producer)
+        .map_err(|e| format!("producer identity {:?}: {e}", ctx.producer))?;
+    let reviewer_text =
+        Text::new(reviewer).map_err(|e| format!("reviewer identity {reviewer:?}: {e}"))?;
+    let handoff_ref = BaseRef {
+        commit: ctx.handoff.commit.clone(),
+        snapshot: ctx.handoff_snapshot,
+    };
+    let msg = if use_dual {
+        review_attestation_statement_bytes(&ReviewAttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            handoff_ref,
+            acceptance: acceptance.clone(),
+            reviewer: reviewer_text,
+            evidence_digest,
+        })
+    } else {
+        let result_merge = if ctx.handoff_base == ctx.held.contract.base {
+            ResultMerge::Direct {}
+        } else {
+            ResultMerge::Rebased {
+                judged_base: ctx.handoff_base.clone(),
+            }
+        };
+        attestation_statement_bytes(&AttestationStatement {
+            contract: ctx.held.digest,
+            handoff: ctx.handoff_digest,
+            producer,
+            result: handoff_ref,
+            result_merge,
+            acceptance: acceptance.clone(),
+            merkle_changes_digest: merkle_changes_digest(&merkle_changes),
+            signer: reviewer_text,
+            kind: AttestationKind::Review { evidence_digest },
+        })
+    }
+    .se()?;
+    Ok((handoff_str, key.sign_b64u(&msg)))
+}
+
+pub(super) fn accept_signed(
+    store: &PostgresStore,
+    task: i64,
+    rev: Option<i32>,
+    reviewer: &str,
+    key_path: &Path,
+    cas_dir: Option<&str>,
+) -> Result<Value, String> {
+    if reviewer.trim().is_empty() {
+        return Err("reviewer identity cannot be empty".to_string());
+    }
+    let key = crate::coord_store::keys::load_signing_key(key_path)?;
+    let ctx = store
+        .task_signing_context(task)
+        .se()?
+        .ok_or_else(|| format!("task {task} has no contract or sealed handoff to sign"))?;
+    if rev.is_some_and(|given| given != ctx.revisions) {
+        return Err(format!(
+            "task {task} is at revision {}, not {}: read its report again",
+            ctx.revisions,
+            rev.unwrap_or_default()
+        ));
+    }
+    let (handoff_str, sig) = sign_review_attestation(&ctx, task, reviewer, &key, cas_dir)?;
+    store
+        .task_review_attributed(
+            task,
+            true,
+            "",
+            Some(ctx.revisions),
+            spawn_postgres::ReviewAttribution {
+                by: reviewer,
+                handoff_digest: Some(&handoff_str),
+                attestation_signature: Some(&sig),
+            },
+        )
+        .se()?;
+    Ok(json!({ "task": task, "accepted": true, "by": reviewer }))
+}
+
+pub(crate) fn reject(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    let task = id(flags, "id")?;
+    let note = text(flags, "note")?;
+    let rev = revision(flags)?;
+    let reroute = quality_reroute(store, task, &["reported"])?;
+    if let Some(ReworkReroute {
+        route: Ok(decision),
+        revision: next,
+        model,
+    }) = &reroute
+    {
+        let rerouted = store
+            .task_reject_rerouted(
+                task,
+                &note,
+                rev,
+                &decision.preset_id,
+                *next,
+                decision.routed_difficulty,
+            )
+            .se()?;
+        let mut answer = json!({ "task": task, "sent_back": true, "rerouted": rerouted });
+        if decision.model_profile.as_str() == model {
+            eprintln!(
+                "spawn: agent grading: task {task} rerouted to preset {} on the same model \
+                 profile ({model}): its worker runs as before",
+                decision.preset_id
+            );
+            answer["same_model_profile"] = json!(true);
+        }
+        return Ok(answer);
+    }
+    store.task_review(task, false, &note, rev).se()?;
+    let mut answer = json!({ "task": task, "sent_back": true });
+    if let Some(ReworkReroute {
+        route: Err(error), ..
+    }) = reroute
+    {
+        answer["reroute_error"] = json!(error.to_string());
+    }
+    Ok(answer)
+}
+
+pub(crate) struct ReworkReroute {
+    pub(crate) route: Result<RoutingDecision, RoutingError>,
+    pub(crate) revision: i32,
+    pub(crate) model: String,
+}
+
+pub(crate) fn quality_reroute(
+    store: &PostgresStore,
+    task: i64,
+    states: &[&str],
+) -> Result<Option<ReworkReroute>, String> {
+    let Some(routed) = store.routed_task(task).se()? else {
+        return Ok(None);
+    };
+    let Some(current) = routed.preset_id.as_deref() else {
+        return Ok(None);
+    };
+    if !states.contains(&routed.state.as_str()) {
+        return Ok(None);
+    }
+    let rejections = u32::try_from(routed.quality_rejections.saturating_add(1)).unwrap_or(1);
+    let catalog = store.grading_catalog().se()?;
+    let now_ms = crate::grading::now_ms();
+    if preset_holds(current, routed.difficulty, rejections, &catalog, now_ms) {
+        return Ok(None);
+    }
+    Ok(Some(ReworkReroute {
+        route: route_preset_at(routed.difficulty, rejections, None, &catalog, now_ms),
+        revision: routed.revisions.saturating_add(1),
+        model: routed.model,
+    }))
+}
+
+pub(crate) fn continuation_route(
+    store: &PostgresStore,
+    task: i64,
+) -> Result<Option<Result<RoutingDecision, RoutingError>>, String> {
+    let Some(routed) = store.routed_task(task).se()? else {
+        return Ok(None);
+    };
+    let Some(current) = routed.preset_id.as_deref() else {
+        return Ok(None);
+    };
+    let rejections = u32::try_from(routed.quality_rejections).unwrap_or(0);
+    let catalog = store.grading_catalog().se()?;
+    let now_ms = crate::grading::now_ms();
+    Ok(Some(
+        route_preset_at(
+            routed.difficulty,
+            rejections,
+            Some(current),
+            &catalog,
+            now_ms,
+        )
+        .or_else(|_| route_preset_at(routed.difficulty, rejections, None, &catalog, now_ms)),
+    ))
+}
