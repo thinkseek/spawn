@@ -17,6 +17,9 @@ import {
 } from "./wire.ts";
 
 export type PoolAvailability = "available" | "unavailable";
+export type ChannelGroup = "frontier_core" | "other";
+export type BillingTier = "fixed_subscription" | "internal_free" | "payg_api" | "external_key";
+export type ChannelState = "active" | "standby_disabled" | "deprecated";
 export const SUBSCRIPTIONS_URL = "/api/subscriptions";
 export const SUBSCRIPTION_TRAFFIC_URL = "/api/cost?window=24h";
 
@@ -115,10 +118,69 @@ export type QuotaPool = NonNullable<ReturnType<typeof poolOf>>;
 const readLocalQuota = wObj({
   node: "s", engine: "s", profile: "s", family: "s",
   remaining_pct: "n?", five_hour_pct: "n?", weekly_pct: "n?",
-  disabled: "b", available: "b", reset_at_ms: "n?", probed_at_ms: "n",
+  disabled: "b", available: "b", reset_at_ms: "n?",
+  five_hour_reset_at_ms: "n?", weekly_reset_at_ms: "n?",
+  account_fp: "s?", account_label: "s?", probed_at_ms: "n",
 });
 const localQuotaOf = (raw: unknown) =>
   isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null ? readLocalQuota(raw) : null;
+
+const readChannelFields = wObj({
+  id: "s",
+  provider: "s",
+  family: "s",
+  label: "s",
+  account_fp: "s?",
+  shared_nodes: "s[]",
+  counted_once: wBool(true),
+  active_schedulable: "b",
+  weekly_pct: "n?",
+  five_hour_pct: "n?",
+  weekly_reset_at_ms: "n?",
+  five_hour_reset_at_ms: "n?",
+  last_probed_ms: "n",
+  note: "s?",
+});
+const channelOf = (raw: unknown) => {
+  if (!isRecord(raw) || readOptionalText(raw.id) === null) return null;
+  const f = readChannelFields(raw);
+  const group: ChannelGroup = raw.group === "frontier_core" ? "frontier_core" : "other";
+  const billing_tier: BillingTier =
+    raw.billing_tier === "fixed_subscription" ||
+    raw.billing_tier === "internal_free" ||
+    raw.billing_tier === "payg_api" ||
+    raw.billing_tier === "external_key"
+      ? raw.billing_tier
+      : "fixed_subscription";
+  const state: ChannelState =
+    raw.state === "active" || raw.state === "standby_disabled" || raw.state === "deprecated"
+      ? raw.state
+      : "active";
+  return { ...f, label: safeAccountId(f.label), group, billing_tier, state };
+};
+export type UnifiedChannel = NonNullable<ReturnType<typeof channelOf>>;
+
+const readBottleneck = wObj({ id: "s", label: "s", remaining_pct: "n", reset_at_ms: "n?" });
+const readSummaryFields = wObj({
+  active_weekly_pct: "n?",
+  all_weekly_pct: "n?",
+  frontier_active_weekly_pct: "n?",
+  frontier_all_weekly_pct: "n?",
+  other_standby_weekly_pct: "n?",
+  other_active_non_pct_count: "i+",
+  stale_sources: "s[]",
+});
+const quotaSummaryOf = (raw: unknown) => {
+  if (!isRecord(raw)) return null;
+  const bn =
+    isRecord(raw.bottleneck) && readOptionalText(raw.bottleneck.id) !== null
+      ? (() => {
+          const b = readBottleneck(raw.bottleneck);
+          return { ...b, label: safeAccountId(b.label) };
+        })()
+      : null;
+  return { ...readSummaryFields(raw), bottleneck: bn };
+};
 
 const readPreset = wObj({
   preset_id: "s",
@@ -142,6 +204,7 @@ export interface SubscriptionCounts {
   leases_in_use: number;
   presets: number;
   routable_presets: number;
+  channels: number;
 }
 
 export function normalizeSubscriptions(raw: unknown) {
@@ -152,6 +215,8 @@ export function normalizeSubscriptions(raw: unknown) {
   const pools = readMapped(raw.pools, poolOf);
   const local_quotas = readMapped(raw.local_quotas, localQuotaOf);
   const presets = readMapped(raw.presets, presetOf);
+  const channels = readMapped(raw.channels, channelOf);
+  const quota_summary = quotaSummaryOf(raw.quota_summary);
   const keep = keepOf(raw.keep);
   const c = readObject(raw.counts);
   return {
@@ -162,6 +227,8 @@ export function normalizeSubscriptions(raw: unknown) {
     pools,
     local_quotas,
     presets,
+    channels,
+    quota_summary,
     counts: {
       accounts: nonNegInt(c.accounts, accounts.length),
       pools: nonNegInt(c.pools, pools.length),
@@ -169,9 +236,29 @@ export function normalizeSubscriptions(raw: unknown) {
       leases_in_use: nonNegInt(c.leases_in_use, keep.leases.length),
       presets: nonNegInt(c.presets, presets.length),
       routable_presets: nonNegInt(c.routable_presets, presets.filter((p) => p.routable).length),
+      channels: nonNegInt(c.channels, channels.length),
     } satisfies SubscriptionCounts,
   };
 }
+
+export const formatQuotaPct = (pct: number | null): string =>
+  pct === null || !Number.isFinite(pct) ? "—" : `${Math.round(pct * 10) / 10}%`;
+
+export const billingTierLabel = (tier: BillingTier, locale: Locale): string =>
+  tier === "fixed_subscription"
+    ? tr(locale, "固定订阅", "Subscription")
+    : tier === "internal_free"
+      ? tr(locale, "内部免费", "Internal free")
+      : tier === "payg_api"
+        ? tr(locale, "按量 API", "PAYG API")
+        : tr(locale, "外部 Key", "External key");
+
+export const channelStateLabel = (state: ChannelState, locale: Locale): string =>
+  state === "active"
+    ? tr(locale, "活跃", "Active")
+    : state === "standby_disabled"
+      ? tr(locale, "备用停派", "Standby")
+      : tr(locale, "已停用", "Deprecated");
 export type Subscriptions = ReturnType<typeof normalizeSubscriptions>;
 
 export const fetchSubscriptions = (signal: AbortSignal): Promise<Subscriptions> =>

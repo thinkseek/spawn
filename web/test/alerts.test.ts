@@ -77,15 +77,64 @@ test("subscriptions masking, normalization and formatting", () => {
         disabled: false,
         available: true,
         reset_at_ms: 1798327001000,
+        five_hour_reset_at_ms: 1798327001000,
+        weekly_reset_at_ms: 1798413401000,
+        account_fp: "0123456789abcdef",
+        account_label: "q1***",
         probed_at_ms: 1797868800000,
       },
     ],
+    channels: [
+      {
+        id: "google:gemini:acct:0123456789abcdef",
+        group: "frontier_core",
+        billing_tier: "fixed_subscription",
+        state: "active",
+        provider: "google",
+        family: "gemini",
+        label: "Google Gemini · q1***",
+        account_fp: "0123456789abcdef",
+        shared_nodes: ["mac24", "n252"],
+        counted_once: true,
+        active_schedulable: true,
+        weekly_pct: 84,
+        five_hour_pct: 91,
+        weekly_reset_at_ms: 1798413401000,
+        five_hour_reset_at_ms: 1798327001000,
+        last_probed_ms: 1797868800000,
+      },
+    ],
+    quota_summary: {
+      active_weekly_pct: 84,
+      all_weekly_pct: 84,
+      frontier_active_weekly_pct: 84,
+      frontier_all_weekly_pct: 84,
+      other_standby_weekly_pct: null,
+      other_active_non_pct_count: 1,
+      bottleneck: {
+        id: "google:gemini:acct:0123456789abcdef",
+        label: "Google Gemini · q1***",
+        remaining_pct: 84,
+        reset_at_ms: 1798413401000,
+      },
+      stale_sources: [],
+    },
   });
   assert.deepEqual(norm.pools[0]?.active_nodes, ["n252"]);
   assert.deepEqual(norm.pools[0]?.authorized_nodes, ["n199", "n252"]);
   assert.equal(norm.pools[0]?.max_concurrency, 32);
   assert.equal(norm.local_quotas.length, 1);
   assert.equal(norm.local_quotas[0]?.remaining_pct, 84);
+  assert.equal(norm.local_quotas[0]?.weekly_reset_at_ms, 1798413401000);
+  assert.equal(norm.channels.length, 1);
+  assert.deepEqual(norm.channels[0]?.shared_nodes, ["mac24", "n252"]);
+  assert.equal(norm.quota_summary?.active_weekly_pct, 84);
+  assert.equal(norm.quota_summary?.bottleneck?.remaining_pct, 84);
+  assert.equal(norm.counts.channels, 1);
+  assert.equal(SUB.formatQuotaPct(43.67), "43.7%");
+  assert.equal(SUB.formatQuotaPct(null), "—");
+  assert.equal(SUB.billingTierLabel("payg_api", "en"), "PAYG API");
+  assert.equal(SUB.channelStateLabel("standby_disabled", "zh"), "备用停派");
   const traffic = SUB.normalizeSubscriptionTraffic({
     window: "24h",
     total: { usd: 1.25, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 },

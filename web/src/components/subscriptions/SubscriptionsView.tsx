@@ -1,11 +1,14 @@
-import { Activity, ArrowRight, KeyRound, Layers, Lock, Network, Server, Wallet } from "lucide-react";
+import { Activity, ArrowRight, ChevronDown, KeyRound, Layers, Lock, Network, Server, TriangleAlert, Wallet } from "lucide-react";
 
 import {
   availabilityText,
   availabilityTone,
+  billingTierLabel,
+  channelStateLabel,
   fetchSubscriptions,
   fetchSubscriptionTraffic,
   formatMicroUsd,
+  formatQuotaPct,
   formatTokenVolume,
   peekSubscriptions,
   peekSubscriptionTraffic,
@@ -13,10 +16,11 @@ import {
   type QuotaPool,
   type Subscriptions,
   type SubscriptionTraffic,
+  type UnifiedChannel,
 } from "../../subscriptions";
 import { useStorePoll } from "../../storePoll";
 import {
-  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, PageShell, StatTile, cx, tr, useLocale, type Locale,
+  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, NoticeBanner, PageShell, StatTile, cx, tr, useLocale, type Locale,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
 
@@ -207,6 +211,112 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
   );
 }
 
+function ChannelGrid(p: {
+  title: string;
+  subtitle: string;
+  channels: readonly UnifiedChannel[];
+  testId: string;
+}) {
+  const { locale, t } = useLocale();
+  return (
+    <Card data-testid={p.testId}>
+      <CardHeader
+        icon={<Layers size={14} />}
+        title={p.title}
+        meta={<span className="tnum text-micro text-muted-foreground">{p.subtitle}</span>}
+      />
+      {p.channels.length === 0 ? (
+        <p className="px-4 py-3 text-caption text-faint-foreground">
+          {t("当前分组暂无渠道记录。", "No channels in this category yet.")}
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
+          {p.channels.map((ch) => {
+            const pct = ch.weekly_pct ?? ch.five_hour_pct;
+            const low = pct !== null && pct <= 15;
+            const tone =
+              ch.state === "deprecated" || (ch.state === "active" && low)
+                ? "text-warning"
+                : ch.state === "standby_disabled"
+                  ? "text-muted-foreground"
+                  : "text-success";
+            const barTone =
+              ch.state === "deprecated" || (ch.state === "active" && low)
+                ? "bg-warning"
+                : ch.state === "standby_disabled"
+                  ? "bg-muted-foreground/50"
+                  : "bg-success";
+            return (
+              <div
+                key={ch.id}
+                data-channel-card={ch.id}
+                className="flex min-w-0 flex-col gap-2 rounded-control border border-surface-border bg-surface p-3"
+              >
+                <div className="flex min-w-0 items-baseline justify-between gap-2 text-caption">
+                  <span className="truncate font-mono font-medium text-foreground" title={ch.label}>
+                    {ch.label}
+                  </span>
+                  <span className={cx("tnum shrink-0 text-micro font-medium", tone)}>
+                    {pct !== null ? `${pct}%` : channelStateLabel(ch.state, locale)}
+                  </span>
+                </div>
+                {pct !== null && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
+                    <div
+                      className={cx("h-full rounded-full", barTone)}
+                      style={{ width: `${Math.max(pct > 0 ? 4 : 0, Math.min(100, pct))}%` }}
+                    />
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-1.5 text-micro">
+                  <span className={TAG_CLS}>{billingTierLabel(ch.billing_tier, locale)}</span>
+                  <span className={cx("rounded px-1.5 py-0.5 text-micro", ch.state === "active" ? "bg-success/15 text-success" : "bg-inset text-muted-foreground")}>
+                    {channelStateLabel(ch.state, locale)}
+                  </span>
+                  {ch.counted_once && ch.shared_nodes.length > 1 && (
+                    <span className="rounded bg-info-tint px-1.5 py-0.5 text-micro text-info">
+                      {t("跨机去重", "counted once")}
+                    </span>
+                  )}
+                </div>
+                <div className="tnum flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-faint-foreground">
+                  {ch.five_hour_pct !== null && (
+                    <span>
+                      5h {ch.five_hour_pct}%
+                      {ch.five_hour_reset_at_ms !== null && (
+                        <> ({t("重置 ", "resets ")}<Ago ms={ch.five_hour_reset_at_ms} />)</>
+                      )}
+                    </span>
+                  )}
+                  {ch.weekly_pct !== null && (
+                    <span>
+                      {t("周 ", "wk ")}{ch.weekly_pct}%
+                      {ch.weekly_reset_at_ms !== null && (
+                        <> ({t("重置 ", "resets ")}<Ago ms={ch.weekly_reset_at_ms} />)</>
+                      )}
+                    </span>
+                  )}
+                  {pct === null && ch.note && <span className="truncate font-mono">{ch.note}</span>}
+                </div>
+                <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-micro text-faint-foreground">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {ch.shared_nodes.map((n) => (
+                      <span key={n} className="rounded bg-inset px-1.5 py-0.5 font-mono text-micro text-muted-foreground">
+                        {n}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="tnum shrink-0"><Ago ms={ch.last_probed_ms} /></span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function SubscriptionsView() {
   const { locale, t } = useLocale();
   const poll = useStorePoll<Subscriptions>("subscriptions", fetchSubscriptions, 15_000, {
@@ -258,33 +368,187 @@ export function SubscriptionsView() {
             </Loading>
           </Card>
         ) : (
-          <>
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-              {(
-                [
-                  [
-                    t("活跃额度池", "Active quota pools"),
-                    `${data.counts.available_pools} / ${data.counts.pools}`,
-                    t("共享池按份去重计数", "Shared pools counted once"),
-                  ],
-                  [
-                    t("Keep 在途租约", "Live Keep leases"),
-                    data.counts.leases_in_use,
-                    keep?.available
-                      ? t(`节点 ${keep.node ?? "本机"} 已连接`, `Node ${keep.node ?? "local"} connected`)
-                      : t("Keep 守护进程未连接", "Keep daemon unavailable"),
-                  ],
-                  [t("预算账号", "Budget accounts"), data.counts.accounts, t("来自 PostgreSQL 账本", "From PostgreSQL ledger")],
-                  [
-                    t("可路由预设", "Routable presets"),
-                    `${data.counts.routable_presets} / ${data.counts.presets}`,
-                    t("同步自评级目录", "Synced from grading catalog"),
-                  ],
-                ] as const
-              ).map(([label, value, sub]) => (
-                <StatTile key={label} label={label} value={value} sub={sub} />
-              ))}
-            </div>
+          (() => {
+            const qs = data.quota_summary;
+            const frontier = data.channels.filter((c) => c.group === "frontier_core");
+            const other = data.channels.filter((c) => c.group !== "frontier_core");
+            return (
+              <>
+                {qs && qs.stale_sources.length > 0 && (
+                  <div data-testid="subscriptions-stale-warning">
+                    <NoticeBanner tone="warn" icon={<TriangleAlert size={14} aria-hidden="true" />}>
+                      {t(
+                        `以下配额数据源已过期（>10 分钟未更新）：${qs.stale_sources.join(", ")}`,
+                        `Stale quota sources (>10m since last update): ${qs.stale_sources.join(", ")}`,
+                      )}
+                    </NoticeBanner>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="subscriptions-top-strip">
+                  {(qs
+                    ? ([
+                        [
+                          t("主力周余量均值", "Active weekly avg"),
+                          formatQuotaPct(qs.active_weekly_pct),
+                          t(
+                            `全部订阅均值 ${formatQuotaPct(qs.all_weekly_pct)}`,
+                            `All subscriptions ${formatQuotaPct(qs.all_weekly_pct)}`,
+                          ),
+                        ],
+                        [
+                          t("最紧订阅瓶颈", "Tightest bottleneck"),
+                          qs.bottleneck ? `${qs.bottleneck.remaining_pct}%` : "—",
+                          qs.bottleneck
+                            ? qs.bottleneck.label
+                            : t("无活跃百分比受限池", "No active percentage bottleneck"),
+                        ],
+                        [
+                          t("核心模型余量", "Frontier core avg"),
+                          formatQuotaPct(qs.frontier_active_weekly_pct),
+                          t(
+                            `${frontier.length} 个去重渠道（含备用均值 ${formatQuotaPct(qs.frontier_all_weekly_pct)}）`,
+                            `${frontier.length} deduplicated channels (all ${formatQuotaPct(qs.frontier_all_weekly_pct)})`,
+                          ),
+                        ],
+                        [
+                          t("其他 / 按量与备用", "Other / standby & PAYG"),
+                          `${other.length}`,
+                          t(
+                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 活跃非百分比 ${qs.other_active_non_pct_count}`,
+                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · active non-pct ${qs.other_active_non_pct_count}`,
+                          ),
+                        ],
+                      ] as const)
+                    : ([
+                        [
+                          t("活跃额度池", "Active quota pools"),
+                          `${data.counts.available_pools} / ${data.counts.pools}`,
+                          t("共享池按份去重计数", "Shared pools counted once"),
+                        ],
+                        [
+                          t("Keep 在途租约", "Live Keep leases"),
+                          data.counts.leases_in_use,
+                          keep?.available
+                            ? t(`节点 ${keep.node ?? "本机"} 已连接`, `Node ${keep.node ?? "local"} connected`)
+                            : t("Keep 守护进程未连接", "Keep daemon unavailable"),
+                        ],
+                        [t("预算账号", "Budget accounts"), data.counts.accounts, t("来自 PostgreSQL 账本", "From PostgreSQL ledger")],
+                        [
+                          t("可路由预设", "Routable presets"),
+                          `${data.counts.routable_presets} / ${data.counts.presets}`,
+                          t("同步自评级目录", "Synced from grading catalog"),
+                        ],
+                      ] as const)
+                  ).map(([label, value, sub]) => (
+                    <StatTile key={label} label={label} value={value} sub={sub} />
+                  ))}
+                </div>
+
+                {data.channels.length > 0 && (
+                  <>
+                    <ChannelGrid
+                      testId="subscriptions-frontier-grid"
+                      title={t("核心前沿订阅（Claude · Codex · Google AGY）", "Frontier core subscriptions (Claude · Codex · Google AGY)")}
+                      subtitle={t(`${frontier.length} 个去重账号`, `${frontier.length} deduplicated`)}
+                      channels={frontier}
+                    />
+                    <ChannelGrid
+                      testId="subscriptions-other-grid"
+                      title={t("其他渠道（备用池 · 内部免费 · 按量 API · 已停用）", "Other channels (standby · internal free · PAYG API · deprecated)")}
+                      subtitle={t(`${other.length} 个渠道`, `${other.length} channels`)}
+                      channels={other}
+                    />
+                  </>
+                )}
+
+                <Card>
+                  <CardHeader
+                    icon={<Activity size={14} />}
+                    title={t("24h Token 流量概览", "24h token traffic")}
+                    meta={
+                      <a
+                        href="#/cost"
+                        className={cx(
+                          "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                          FOCUS_RING,
+                        )}
+                      >
+                        {t("完整费用与流量账本", "Full cost & traffic ledger")}
+                        <ArrowRight size={11} aria-hidden="true" />
+                      </a>
+                    }
+                  />
+                  {traffic === null ? (
+                    <p className="px-4 py-3 text-caption text-faint-foreground">
+                      {t("正在汇总最近 24 小时 Token 流量…", "Aggregating 24h token traffic…")}
+                    </p>
+                  ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 ? (
+                    <p className="px-4 py-3 text-caption text-faint-foreground">
+                      {t("最近 24 小时暂无已记录的模型 Token 流量。", "No model token traffic recorded in the last 24h.")}
+                    </p>
+                  ) : (
+                    <div className="space-y-3 px-4 py-3">
+                      <dl className="grid grid-cols-2 gap-3 text-caption sm:grid-cols-4">
+                        <Field label={t("24h 总 Token", "24h total tokens")} value={formatTokenVolume(traffic.total_tokens)} />
+                        <Field
+                          label={t("输入 / 输出", "Input / Output")}
+                          value={`${formatTokenVolume(traffic.input_tokens)} / ${formatTokenVolume(traffic.output_tokens)}`}
+                        />
+                        <Field label={t("缓存读写", "Cache tokens")} value={formatTokenVolume(traffic.cache_tokens)} />
+                        <Field
+                          label={t("本地会话流量", "Local sessions")}
+                          value={formatTokenVolume(traffic.sessions_tokens)}
+                        />
+                      </dl>
+                      {traffic.models.length > 0 && (
+                        <ul className="space-y-2">
+                          {traffic.models.map((row) => {
+                            const maxTok = traffic.models[0]?.total_tokens || 1;
+                            const pct = Math.max(4, Math.round((row.total_tokens / maxTok) * 100));
+                            return (
+                              <li key={row.model} className="space-y-1">
+                                <div className="flex items-baseline justify-between gap-2 text-micro">
+                                  <span className="truncate font-mono text-foreground">{row.model}</span>
+                                  <span className="tnum shrink-0 text-muted-foreground">
+                                    {formatTokenVolume(row.total_tokens)}
+                                    {" · "}
+                                    {t("入 ", "in ")}
+                                    {formatTokenVolume(row.input)}
+                                    {" / "}
+                                    {t("出 ", "out ")}
+                                    {formatTokenVolume(row.output)}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
+                                  <div className="h-full rounded-full bg-info" style={{ width: `${pct}%` }} />
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </Card>
+
+                <details
+                  data-testid="subscriptions-ops-details"
+                  className="group rounded-card border border-surface-border bg-surface"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-caption font-medium text-foreground select-none hover:bg-surface-hover">
+                    <span className="flex items-center gap-2">
+                      <ChevronDown size={14} className="text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
+                      {t("运维明细（Keep 拓扑 · 原始节点探针 · 额度池 · 预算账本 · 预设）", "Operational diagnostics (Keep topology · raw node probes · pools · budgets · presets)")}
+                    </span>
+                    <span className="tnum text-micro text-muted-foreground">
+                      {t(
+                        `${data.counts.pools} 池 · ${data.local_quotas.length} 探针 · ${data.counts.routable_presets}/${data.counts.presets} 预设`,
+                        `${data.counts.pools} pools · ${data.local_quotas.length} probes · ${data.counts.routable_presets}/${data.counts.presets} presets`,
+                      )}
+                    </span>
+                  </summary>
+                  <div className="flex flex-col gap-4 border-t border-surface-border p-4">
 
             <Card>
               <CardHeader
@@ -406,76 +670,6 @@ export function SubscriptionsView() {
                       </div>
                     );
                   })}
-                </div>
-              )}
-            </Card>
-
-            <Card>
-              <CardHeader
-                icon={<Activity size={14} />}
-                title={t("24h Token 流量概览", "24h token traffic")}
-                meta={
-                  <a
-                    href="#/cost"
-                    className={cx(
-                      "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                      FOCUS_RING,
-                    )}
-                  >
-                    {t("完整费用与流量账本", "Full cost & traffic ledger")}
-                    <ArrowRight size={11} aria-hidden="true" />
-                  </a>
-                }
-              />
-              {traffic === null ? (
-                <p className="px-4 py-3 text-caption text-faint-foreground">
-                  {t("正在汇总最近 24 小时 Token 流量…", "Aggregating 24h token traffic…")}
-                </p>
-              ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 ? (
-                <p className="px-4 py-3 text-caption text-faint-foreground">
-                  {t("最近 24 小时暂无已记录的模型 Token 流量。", "No model token traffic recorded in the last 24h.")}
-                </p>
-              ) : (
-                <div className="space-y-3 px-4 py-3">
-                  <dl className="grid grid-cols-2 gap-3 text-caption sm:grid-cols-4">
-                    <Field label={t("24h 总 Token", "24h total tokens")} value={formatTokenVolume(traffic.total_tokens)} />
-                    <Field
-                      label={t("输入 / 输出", "Input / Output")}
-                      value={`${formatTokenVolume(traffic.input_tokens)} / ${formatTokenVolume(traffic.output_tokens)}`}
-                    />
-                    <Field label={t("缓存读写", "Cache tokens")} value={formatTokenVolume(traffic.cache_tokens)} />
-                    <Field
-                      label={t("本地会话流量", "Local sessions")}
-                      value={formatTokenVolume(traffic.sessions_tokens)}
-                    />
-                  </dl>
-                  {traffic.models.length > 0 && (
-                    <ul className="space-y-2">
-                      {traffic.models.map((row) => {
-                        const maxTok = traffic.models[0]?.total_tokens || 1;
-                        const pct = Math.max(4, Math.round((row.total_tokens / maxTok) * 100));
-                        return (
-                          <li key={row.model} className="space-y-1">
-                            <div className="flex items-baseline justify-between gap-2 text-micro">
-                              <span className="truncate font-mono text-foreground">{row.model}</span>
-                              <span className="tnum shrink-0 text-muted-foreground">
-                                {formatTokenVolume(row.total_tokens)}
-                                {" · "}
-                                {t("入 ", "in ")}
-                                {formatTokenVolume(row.input)}
-                                {" / "}
-                                {t("出 ", "out ")}
-                                {formatTokenVolume(row.output)}
-                              </span>
-                            </div>
-                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
-                              <div className="h-full rounded-full bg-info" style={{ width: `${pct}%` }} />
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
                 </div>
               )}
             </Card>
@@ -711,13 +905,18 @@ export function SubscriptionsView() {
               )}
             </Card>
 
-            <p className="px-1 pb-2 text-micro text-faint-foreground">
-              {t(
-                "本页为纯只读实时视图：直接展示 Keep 守护进程在途租约、PostgreSQL 预算账号与评级目录中的真实预设，绝不读取或暴露任何凭据值。",
-                "Strictly read-only live view: reads real Keep leases, PostgreSQL budget accounts, and graded model presets without reading or exposing credentials.",
-              )}
-            </p>
-          </>
+                  </div>
+                </details>
+
+                <p className="px-1 pb-2 text-micro text-faint-foreground">
+                  {t(
+                    "本页为纯只读实时视图：直接展示去重订阅余量、Keep 守护进程在途租约、PostgreSQL 预算账号与评级目录中的真实预设，绝不读取或暴露任何凭据值。",
+                    "Strictly read-only live view: shows deduplicated subscription quotas, live Keep leases, PostgreSQL budget accounts, and graded presets without reading or exposing credentials.",
+                  )}
+                </p>
+              </>
+            );
+          })()
         )}
       </div>
     </PageShell>
