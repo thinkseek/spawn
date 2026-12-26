@@ -273,6 +273,8 @@ impl PostgresStore {
             |row| TaskOutcomeSample {
                 task_id: row.get(0),
                 verdict: agent_verdict(row.get(1), row.get(2)),
+                timed_out: false,
+                exec_secs: None,
             },
         )
     }

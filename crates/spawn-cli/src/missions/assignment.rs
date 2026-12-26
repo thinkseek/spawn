@@ -5,8 +5,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use spawn_core::grading::{
-    DifficultyClassification, RoutingDecision, RoutingError, TaskDifficulty, classify_difficulty,
-    route_preset_at, route_preset_balanced_at, route_with_reprobe_balanced,
+    DifficultyClassification, RoutingDecision, RoutingError, TaskDifficulty, TaskUrgency,
+    classify_difficulty, reprobe_plan, route_preset_at, route_preset_balanced_at,
+    route_with_reprobe_balanced,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
@@ -273,15 +274,26 @@ pub(super) fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if let Some(policy) = policy {
+        let axis = crate::grading::semantic_classifier::classify_for_dispatch(brief);
+        let urgency = flags
+            .get("urgency")
+            .map(|u| {
+                TaskUrgency::parse(&u)
+                    .ok_or_else(|| format!("--urgency is interactive or async, not {u}\n{USAGE}"))
+            })
+            .transpose()?
+            .unwrap_or(axis.urgency);
         let (target_difficulty, classified) = if let Some(d) = difficulty {
             (d, None)
         } else {
-            let c = classify_difficulty(brief);
-            (c.difficulty, Some(c))
+            let mut c = classify_difficulty(brief);
+            c.difficulty = axis.difficulty;
+            (axis.difficulty, Some(c))
         };
         let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
             store,
             target_difficulty,
+            urgency,
             policy,
             preset.as_deref(),
             crate::grading::now_ms(),
@@ -361,7 +373,9 @@ pub(super) fn route_unflagged_with_reprobe(
     let nodes = store.nodes_v1().unwrap_or_default();
     let catalog =
         crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms);
-    let classified = classify_difficulty(text);
+    let axis = crate::grading::semantic_classifier::classify_for_dispatch(text);
+    let mut classified = classify_difficulty(text);
+    classified.difficulty = axis.difficulty;
     let Some(target) =
         spawn_core::grading::resolve_routing_difficulty(&catalog, classified.difficulty)
     else {
@@ -385,6 +399,24 @@ pub(super) fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
+    let due_ids = reprobe_plan(&catalog, &activity, now_ms, reprobe_interval_ms);
+    let has_reprobe = catalog.iter().any(|p| {
+        due_ids.contains(&p.preset_id) && p.calibrated_grade == Some(target.required_grade())
+    });
+    let legacy = crate::config::env_value("SPAWN_ROUTING_MODE").as_deref() == Some("legacy");
+    if !has_reprobe
+        && !legacy
+        && let Ok((decision, _)) = crate::grading::resource_routing::route_for_assignment(
+            store,
+            target,
+            axis.urgency,
+            spawn_core::grading::resource_router::RoutingPolicy::Auto,
+            None,
+            now_ms,
+        )
+    {
+        return Ok(CatalogRoute::Routed(decision, classified));
+    }
     let in_flight = store.grading_in_flight().unwrap_or_default();
     route_with_reprobe_balanced(
         target,

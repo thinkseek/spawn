@@ -167,6 +167,24 @@ fn call_llm_classifier(ep: &EndpointConfig, brief: &str) -> Option<(TaskDifficul
     parse_axis_json(&text)
 }
 
+/// Classify a task brief for live dispatch, honoring `SPAWN_AXIS_CLASSIFIER_MODE`
+/// (`rules` = instant local fallback; `llm` = prefer unlimited `SSD` with 6s fail-open;
+/// unset = use `llm-two-axis` when configured, else deterministic `rule-two-axis`).
+pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
+    match env_value("SPAWN_AXIS_CLASSIFIER_MODE")
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("rules") => AxisClassification {
+            difficulty: classify_difficulty(brief).difficulty,
+            urgency: classify_urgency(brief),
+            source: ClassifierSource::RuleTwoAxis {},
+        },
+        Some("llm") => classify_task_axes(brief, true),
+        _ => classify_task_axes(brief, false),
+    }
+}
+
 /// Classify a task brief into `(difficulty, urgency)` via `llm-two-axis` with deterministic
 /// fail-open fallback to `rule-two-axis`.
 pub(crate) fn classify_task_axes(brief: &str, force_llm: bool) -> AxisClassification {

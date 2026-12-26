@@ -164,6 +164,7 @@ pub(crate) fn evaluate_live_route(
 pub(crate) fn route_for_assignment(
     store: &PostgresStore,
     difficulty: TaskDifficulty,
+    urgency: TaskUrgency,
     policy: RoutingPolicy,
     explicit_preset: Option<&str>,
     now_ms: i64,
@@ -171,6 +172,7 @@ pub(crate) fn route_for_assignment(
     let live = load_live_routing_inputs(store, false)?;
     let request = ResourceRoutingRequest {
         difficulty,
+        urgency,
         policy,
         lock: explicit_preset.map(|p| ResourceLock::Preset {
             preset_id: p.to_string(),
