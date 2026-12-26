@@ -30,6 +30,18 @@ const STATUS_HINTS: [&str; 3] = [
 
 const SPEAKERS: [&str; 4] = ["you:", "claude:", "tool:", "tool error:"];
 
+/// Claude Code renders dim placeholder hints inside an empty input box (e.g.
+/// after an upstream 429/API error). They are not user drafts and must still
+/// classify as `ScreenState::Ready` so input delivery does not stall forever.
+const CLAUDE_PROMPT_PLACEHOLDERS: [&str; 1] = ["Send a message to try again"];
+
+fn is_claude_prompt_placeholder(body: &str) -> bool {
+    let trimmed = body.trim();
+    CLAUDE_PROMPT_PLACEHOLDERS
+        .iter()
+        .any(|hint| trimmed.eq_ignore_ascii_case(hint))
+}
+
 /// What the pane shows right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -516,7 +528,7 @@ pub fn read_claude_screen(pane: &str) -> ScreenReading {
     }
 
     match prompt_body(prompt) {
-        Some("") => {
+        Some(body) if body.is_empty() || is_claude_prompt_placeholder(body) => {
             match finished_line(&tail, index).filter(|line| shows_background_shells(line)) {
                 Some(line) => ScreenReading::new(ScreenState::Ready, line),
                 None => ScreenReading::new(ScreenState::Ready, prompt),
@@ -1124,6 +1136,28 @@ mod tests {
         assert_eq!(
             read_claude_screen(&format!("{CLAUDE_STATUS}\n{CLAUDE_MODE}\n$\u{a0}")).state,
             ScreenState::Ready
+        );
+
+        // Claude Code renders a dim placeholder prompt after an upstream 429 error;
+        // it must classify as Ready (accepting input), never Drafted.
+        let retry_placeholder_pane = "\
+            ────────────────────────────────────────────────────────────────────────────\n\
+            ❯ Send a message to try again\n\
+            ────────────────────────────────────────────────────────────────────────────\n\
+              ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        let reading = read_claude_screen(retry_placeholder_pane);
+        assert_eq!(reading.state, ScreenState::Ready);
+        assert!(reading.state.accepts_input());
+
+        // Real user drafts that merely share a prefix remain Drafted.
+        let extended_draft = "\
+            ────────────────────────────────────────────────────────────────────────────\n\
+            ❯ Send a message to try again tomorrow\n\
+            ────────────────────────────────────────────────────────────────────────────\n\
+              ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert_eq!(
+            read_claude_screen(extended_draft).state,
+            ScreenState::Drafted
         );
     }
 
