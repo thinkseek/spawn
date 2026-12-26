@@ -3,8 +3,9 @@
 
 Enforces three empirical invariants surfaced by multi-agent audits:
 1. Every `spec/cairn/*.ca` kernel matches its sealed `.proof.json` (`sources` + `rust_sha256`).
-2. Every `spec/cairn/*.ca` kernel has >= 1 non-test production Rust caller under `crates/`
-   (prevents proved-but-unwired mirages).
+2. Every required function of every `spec/cairn/*.ca` kernel has >= 1 real non-test production
+   Rust call site under `crates/` (after stripping comments, string literals, `#[cfg(test)]`,
+   `mod` declarations, and `use` statements; prevents proved-but-unwired mirages).
 3. Shared SQL boundary constants in `crates/spawn-postgres/sql/schema.sql` (and emitted Go
    artifacts when a sibling `../spawn-node` checkout exists) stay locked to the `.ca` SSOT.
 """
@@ -16,35 +17,79 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parent.parent
 
-KERNELS: dict[str, dict[str, str]] = {
+
+class KernelSpec(TypedDict, total=False):
+    rust: str
+    module: str
+    required_fns: tuple[str, ...]
+    go_sibling: str
+
+
+KERNELS: dict[str, KernelSpec] = {
     "cas_gc_fence": {
         "rust": "crates/spawn-cas/src/cas_gc_fence_verified.rs",
-        "caller_token": "cas_gc_fence_verified",
+        "module": "cas_gc_fence_verified",
+        "required_fns": (
+            "spawn_cas_gc_fence_step_unreach",
+            "spawn_cas_gc_fence_decide_gc_action",
+        ),
     },
     "l0_budget": {
         "rust": "crates/spawn-core/src/l0_budget/cairn_verified.rs",
-        "caller_token": "spawn_l0_budget_",
+        "module": "cairn_verified",
+        "required_fns": (
+            "spawn_l0_budget_usable_tmpfs_mb",
+            "spawn_l0_budget_grant_for_usable_mb",
+            "spawn_l0_budget_floor_over_cap",
+            "spawn_l0_budget_fitted_min_free_gb",
+            "spawn_l0_budget_auto_gate_cap_mb",
+            "spawn_l0_budget_adaptive_gate_grant_mb",
+            "spawn_l0_budget_resolve_l0_budget",
+        ),
         "go_sibling": "executor/l0_budget_verified.go",
     },
     "lease_fence": {
         "rust": "crates/spawn-core/src/node_proto/lease_fence_verified.rs",
-        "caller_token": "lease_fence_verified",
+        "module": "lease_fence_verified",
+        "required_fns": (
+            "spawn_lease_fence_validate_failover_policy",
+        ),
         "go_sibling": "leases/lease_fence_verified.go",
     },
     "result_outcome": {
         "rust": "crates/spawn-core/src/node_proto/result_outcome_verified.rs",
-        "caller_token": "result_outcome_verified",
+        "module": "result_outcome_verified",
+        "required_fns": (
+            "spawn_result_outcome_classify_wire_outcome",
+            "spawn_result_outcome_classify_wrapper_disposition",
+            "spawn_result_outcome_is_post_run_handback_failure",
+        ),
         "go_sibling": "result/result_outcome_verified.go",
     },
     "tier_watermarks": {
         "rust": "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs",
-        "caller_token": "tier_watermarks_verified",
+        "module": "tier_watermarks_verified",
+        "required_fns": (
+            "spawn_tier_watermarks_validate_beat_memory",
+            "spawn_tier_watermarks_validate_scratch_budget",
+        ),
         "go_sibling": "tiers/tier_watermarks_verified.go",
     },
 }
+
+CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'"
+)
+MOD_DECL_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;"
+)
+USE_DECL_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?use\s+[^;]*;"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -63,9 +108,105 @@ def is_prod_rs(rel: Path, exclude: Path) -> bool:
     return True
 
 
+def strip_rust_comments_and_strings(src: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        prev = src[i - 1] if i > 0 else ""
+        ident_prev = prev.isalnum() or prev == "_"
+        if not ident_prev and (
+            (ch == "r" and nxt in ('"', "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"))
+        ):
+            j = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                close = '"' + ("#" * hashes)
+                end = src.find(close, j + 1)
+                if end >= 0:
+                    out.append('""')
+                    out.extend("\n" for c in src[j + 1 : end] if c == "\n")
+                    i = end + len(close)
+                    continue
+        if ch == '"' or (not ident_prev and ch == "b" and nxt == '"'):
+            i += 2 if ch == "b" else 1
+            out.append('""')
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                i += 1
+                if c == '"':
+                    break
+            continue
+        if ch == "'" and (not ident_prev or prev == "b"):
+            m = CHAR_LITERAL_RE.match(src, i)
+            if m:
+                out.append("''")
+                i = m.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def strip_cfg_test(src: str) -> str:
     idx = src.find("#[cfg(test)]")
     return src if idx < 0 else src[:idx]
+
+
+def strip_decls(src: str) -> str:
+    return USE_DECL_RE.sub(" ", MOD_DECL_RE.sub(" ", src))
+
+
+def prod_code_body(src: str) -> str:
+    return strip_decls(strip_cfg_test(strip_rust_comments_and_strings(src)))
+
+
+def has_real_call(body: str, module: str, fn_name: str) -> bool:
+    escaped_mod = re.escape(module)
+    escaped_fn = re.escape(fn_name)
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_.])(?:{escaped_mod}::(?={escaped_fn}\s*\()|(?<!:)){escaped_fn}\s*\("
+    )
+    for match in pattern.finditer(body):
+        prefix = body[max(0, match.start() - 16) : match.start()].rstrip()
+        if re.search(r"\bfn$", prefix):
+            continue
+        return True
+    return False
 
 
 def main() -> int:
@@ -76,11 +217,25 @@ def main() -> int:
         if stem not in KERNELS:
             errors.append(f"unregistered spec/cairn/{stem}.ca: add wiring entry to scripts/check-cairn-wiring.py")
 
+    all_required_fns = tuple(
+        fn_name for meta in KERNELS.values() for fn_name in meta["required_fns"]
+    )
     prod_rs_files = [
         p.relative_to(ROOT)
         for p in (ROOT / "crates").rglob("*.rs")
     ]
+    prod_bodies: dict[Path, str] = {}
+    for rel in prod_rs_files:
+        if not is_prod_rs(rel, Path("__none__")):
+            continue
+        raw = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+        if any(fn_name in raw for fn_name in all_required_fns):
+            prod_bodies[rel] = prod_code_body(raw)
+
     sibling_node = ROOT.parent / "spawn-node"
+    has_sibling_node = sibling_node.is_dir()
+    if not has_sibling_node:
+        print(f"check-cairn-wiring: SKIP: sibling repo ../spawn-node not found at {sibling_node}; skipping Go parity check")
     go_checked = 0
 
     for stem, meta in sorted(KERNELS.items()):
@@ -106,22 +261,30 @@ def main() -> int:
         if want_rust != rust_hash:
             errors.append(f"{stem}: {rust_rel} sha256 {rust_hash[:12]} != proof rust_sha256 {str(want_rust)[:12]}")
 
-        token = meta["caller_token"]
-        callers = []
-        for rel in prod_rs_files:
-            if not is_prod_rs(rel, rust_rel):
-                continue
-            body = strip_cfg_test((ROOT / rel).read_text(encoding="utf-8", errors="ignore"))
-            if token in body:
-                callers.append(str(rel))
-        if not callers:
-            errors.append(f"{stem}: zero non-test production callers found for `{token}` (proved-but-unwired)")
+        module = meta["module"]
+        required_fns = meta["required_fns"]
+        if not required_fns:
+            errors.append(f"{stem}: no required_fns configured in scripts/check-cairn-wiring.py")
+        for fn_name in required_fns:
+            callers = [
+                str(rel)
+                for rel, body in prod_bodies.items()
+                if rel != rust_rel and has_real_call(body, module, fn_name)
+            ]
+            if not callers:
+                errors.append(
+                    f"{stem}: zero non-test production calls found for `{module}::{fn_name}(...)` / `{fn_name}(...)` (proved-but-unwired)"
+                )
 
         go_sibling = meta.get("go_sibling")
         want_go = proof.get("go_sha256")
-        if go_sibling and isinstance(want_go, str):
+        if has_sibling_node and go_sibling and isinstance(want_go, str):
             go_path = sibling_node / go_sibling
-            if go_path.is_file():
+            if not go_path.is_file():
+                errors.append(
+                    f"{stem}: sibling ../spawn-node/{go_sibling} missing (sibling repo exists at {sibling_node})"
+                )
+            else:
                 go_hash = sha256_file(go_path)
                 go_checked += 1
                 if go_hash != want_go:
