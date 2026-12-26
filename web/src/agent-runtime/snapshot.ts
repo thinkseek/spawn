@@ -94,6 +94,7 @@ function snapshotsEquivalent(a: TuiSnapshot, b: TuiSnapshot): boolean {
     a.title !== b.title ||
     a.blocker_visible !== b.blocker_visible ||
     a.choices.length !== b.choices.length ||
+    a.t3_json !== b.t3_json ||
     a.fidelity.fidelity !== b.fidelity.fidelity ||
     !sameStrings(a.plain_lines, b.plain_lines)
   )
