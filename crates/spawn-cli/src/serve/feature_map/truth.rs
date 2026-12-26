@@ -229,13 +229,12 @@ fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
 }
 
 fn parse_feature_input_digests(payload: &Value) -> Option<BTreeMap<String, Sha256>> {
-    let map = payload.get("feature_input_digests")?.as_object()?;
-    let mut out = BTreeMap::new();
-    for (id, value) in map {
-        let digest = value.as_str()?.parse::<Sha256>().ok()?;
-        out.insert(id.clone(), digest);
-    }
-    Some(out)
+    payload
+        .get("feature_input_digests")?
+        .as_object()?
+        .iter()
+        .map(|(id, v)| Some((id.clone(), v.as_str()?.parse().ok()?)))
+        .collect()
 }
 
 /// Load fail-closed `feature_input_digests` for `target_head` from `source`.
@@ -243,26 +242,24 @@ pub(super) fn load_feature_input_digests(
     source: &FeatureCoverageSource,
     target_head: &str,
 ) -> Option<BTreeMap<String, Sha256>> {
-    match source {
+    let (payload, head_key) = match source {
         FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } => {
-            let truth = load_snapshot_truth(snapshot_path).ok()?;
-            (truth.get("snapshot_head").and_then(Value::as_str) == Some(target_head))
-                .then(|| parse_feature_input_digests(&truth))
-                .flatten()
+            (load_snapshot_truth(snapshot_path).ok()?, "snapshot_head")
         }
         FeatureCoverageSource::LiveRepo { root, registry } => {
-            let canon = std::fs::canonicalize(root).ok()?;
-            if git_head_sha(&canon).as_deref() != Some(target_head) {
+            if git_head_sha(&std::fs::canonicalize(root).ok()?).as_deref() != Some(target_head) {
                 return None;
             }
             let ans = live_truth_answer(root, registry);
             if ans.status != 200 {
                 return None;
             }
-            let payload: Value = serde_json::from_str(&ans.body).ok()?;
-            parse_feature_input_digests(&payload)
+            (serde_json::from_str(&ans.body).ok()?, "git_head")
         }
-    }
+    };
+    (payload.get(head_key).and_then(Value::as_str) == Some(target_head))
+        .then(|| parse_feature_input_digests(&payload))
+        .flatten()
 }
 
 fn truth_utc_today() -> String {

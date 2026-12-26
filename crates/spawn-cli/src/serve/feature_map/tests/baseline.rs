@@ -322,28 +322,61 @@ fn ca_res(id: &str, cd: Sha256, input_digest: Option<Sha256>, passed: bool) -> B
     }
 }
 
-#[test]
-fn content_addressed_carry_forward_is_immutable_and_fail_closed() {
-    use super::super::runtime_obs::{
-        BaselineTtlPolicy, resolve_content_addressed_proofs_from_rows,
-    };
-    use std::collections::BTreeMap;
+fn resolve_ca(
+    rows: &[serde_json::Value],
+    digests: &std::collections::BTreeMap<String, Sha256>,
+    trust: &TrustPolicy,
+    clock: VerifyClock,
+) -> std::collections::BTreeMap<(String, Sha256), super::super::runtime_obs::ContentAddressedProof>
+{
+    super::super::runtime_obs::resolve_ca_proofs(
+        rows,
+        digests,
+        trust,
+        None,
+        clock
+            .now_ms
+            .saturating_add(clock.ttl_policy.max_future_skew),
+    )
+}
 
-    let key = SigningKey::from_seed(&[31; 32]).unwrap();
+fn ca_setup(seed: u8) -> (SigningKey, Sha256, TrustPolicy, Sha256, Sha256, VerifyClock) {
+    use super::super::runtime_obs::BaselineTtlPolicy;
+    let key = SigningKey::from_seed(&[seed; 32]).unwrap();
     let verifier = Sha256::of(b"ver-1");
     let mut trust = TrustPolicy::default();
     trust.insert_gate_key(SIGNER, key.public_key().0);
     trust.insert_gate_verifier_digest(SIGNER, verifier);
-    let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
-    let now = 30 * 86_400_000 + 10_000_000;
-    let old_ts = 10_000_000; // 30 days ago (far past 7d TTL)
     let cd = baseline_check_digest("test", "cargo test -p a");
-    let (d1, d2) = (Sha256::of(b"d1"), Sha256::of(b"d2"));
+    let d1 = Sha256::of(b"d1");
     let clock = VerifyClock {
-        now_ms: now,
+        now_ms: 30 * 86_400_000 + 10_000_000,
         ttl_policy: BaselineTtlPolicy::default(),
         runtime_probe_max_ttl_ms: 60_000,
     };
+    (key, verifier, trust, cd, d1, clock)
+}
+
+fn ca_cap(id: &str) -> super::super::model::Spec {
+    use spawn_core::feature_coverage::{FeatureCheck, FeatureVerificationSpec};
+    let mut s = test_spec(id, "capability", None, None, &[], true);
+    s.files = vec!["crates/a/lib.rs".into()];
+    s.verification = Some(FeatureVerificationSpec {
+        check: FeatureCheck::Test {
+            command: "cargo test -p a".into(),
+        },
+        invariants: Vec::new(),
+    });
+    s
+}
+
+#[test]
+fn content_addressed_carry_forward_is_immutable_and_fail_closed() {
+    use std::collections::BTreeMap;
+
+    let (key, verifier, trust, cd, d1, clock) = ca_setup(31);
+    let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
+    let (now, old_ts, d2) = (clock.now_ms, 10_000_000, Sha256::of(b"d2"));
     let digests = BTreeMap::from([("cap-a".to_string(), d1)]);
     let rows = vec![ca_row(
         &key,
@@ -354,91 +387,92 @@ fn content_addressed_carry_forward_is_immutable_and_fail_closed() {
         old_ts,
         vec![ca_res("cap-a", cd, Some(d1), true)],
     )];
-    let resolved = resolve_content_addressed_proofs_from_rows(&rows, &digests, &trust, clock);
+    let resolved = resolve_ca(&rows, &digests, &trust, clock);
     let proof = resolved.get(&("cap-a".into(), cd)).expect("30d valid");
-    assert!(proof.passed && proof.attested_commit == commit_a);
+    assert!(proof.result.passed && proof.attested_commit == commit_a);
 
-    // Fail-closed: changed input digest, revoked key, removed verifier_digest, legacy None,
-    // missing/future issued_at_ms, and spoofed row commit all yield empty map.
     let changed = BTreeMap::from([("cap-a".to_string(), d2)]);
-    assert!(resolve_content_addressed_proofs_from_rows(&rows, &changed, &trust, clock).is_empty());
+    assert!(resolve_ca(&rows, &changed, &trust, clock).is_empty());
     let mut no_key = TrustPolicy::default();
     no_key.insert_gate_verifier_digest(SIGNER, verifier);
-    assert!(resolve_content_addressed_proofs_from_rows(&rows, &digests, &no_key, clock).is_empty());
+    assert!(resolve_ca(&rows, &digests, &no_key, clock).is_empty());
     let mut no_ver = TrustPolicy::default();
     no_ver.insert_gate_key(SIGNER, key.public_key().0);
-    assert!(resolve_content_addressed_proofs_from_rows(&rows, &digests, &no_ver, clock).is_empty());
-    for bad_row in [
-        ca_row(
+    assert!(resolve_ca(&rows, &digests, &no_ver, clock).is_empty());
+    for (rc, issued, at_ms, inp) in [
+        (&commit_a, Some(old_ts), old_ts, None),
+        (&commit_a, None, old_ts, Some(d1)),
+        (&commit_a, Some(now + 400_000), now, Some(d1)),
+        (&commit_b, Some(old_ts), old_ts, Some(d1)),
+    ] {
+        let bad = ca_row(
             &key,
-            &commit_a,
+            rc,
             &commit_a,
             verifier,
-            Some(old_ts),
-            old_ts,
-            vec![ca_res("cap-a", cd, None, true)],
+            issued,
+            at_ms,
+            vec![ca_res("cap-a", cd, inp, true)],
+        );
+        assert!(resolve_ca(&[bad], &digests, &trust, clock).is_empty());
+    }
+}
+
+#[test]
+fn content_addressed_dominance_matrix_prefers_failure_unless_strictly_newer() {
+    use std::collections::BTreeMap;
+
+    let (key, verifier, trust, cd, d1, clock) = ca_setup(33);
+    let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
+    let digests = BTreeMap::from([("cap-a".to_string(), d1)]);
+    let mk = |c: &str, issued: i64, at_ms: i64, ok: bool| {
+        ca_row(
+            &key,
+            c,
+            c,
+            verifier,
+            Some(issued),
+            at_ms,
+            vec![ca_res("cap-a", cd, Some(d1), ok)],
+        )
+    };
+    for (r1, r2, expect_pass) in [
+        (
+            mk(&commit_a, 100, 101, false),
+            mk(&commit_b, 100, 102, true),
+            false,
         ),
-        ca_row(
-            &key,
-            &commit_a,
-            &commit_a,
-            verifier,
-            None,
-            old_ts,
-            vec![ca_res("cap-a", cd, Some(d1), true)],
+        (
+            mk(&commit_a, 150, 150, true),
+            mk(&commit_b, 100, 200, false),
+            false,
         ),
-        ca_row(
-            &key,
-            &commit_a,
-            &commit_a,
-            verifier,
-            Some(now + 400_000),
-            now,
-            vec![ca_res("cap-a", cd, Some(d1), true)],
+        (
+            mk(&commit_a, 100, 999, true),
+            mk(&commit_b, 200, 200, false),
+            false,
         ),
-        ca_row(
-            &key,
-            &commit_b,
-            &commit_a,
-            verifier,
-            Some(old_ts),
-            old_ts,
-            vec![ca_res("cap-a", cd, Some(d1), true)],
+        (
+            mk(&commit_a, 100, 100, false),
+            mk(&commit_b, 200, 200, true),
+            true,
         ),
     ] {
-        assert!(
-            resolve_content_addressed_proofs_from_rows(&[bad_row], &digests, &trust, clock)
-                .is_empty()
-        );
+        let map = resolve_ca(&[r1, r2], &digests, &trust, clock);
+        assert_eq!(map[&("cap-a".into(), cd)].result.passed, expect_pass);
     }
 }
 
 #[test]
 fn content_addressed_proof_promotes_live_and_blocks_fallback_on_failure() {
     use super::super::chain_proof::SingleTruthContext;
-    use super::super::runtime_obs::{
-        BaselineTtlPolicy, resolve_content_addressed_proofs_from_rows,
-    };
-    use spawn_core::feature_coverage::{FeatureCheck, FeatureVerificationSpec};
     use std::collections::BTreeMap;
 
-    let key = SigningKey::from_seed(&[32; 32]).unwrap();
-    let verifier = Sha256::of(b"ver-1");
-    let mut trust = TrustPolicy::default();
-    trust.insert_gate_key(SIGNER, key.public_key().0);
-    trust.insert_gate_verifier_digest(SIGNER, verifier);
+    let (key, verifier, trust, cd, d1, clock) = ca_setup(32);
     let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
-    let now = 30 * 86_400_000 + 10_000_000;
-    let old_ts = 10_000_000;
-    let cd = baseline_check_digest("test", "cargo test -p a");
-    let d1 = Sha256::of(b"d1");
-    let clock = VerifyClock {
-        now_ms: now,
-        ttl_policy: BaselineTtlPolicy::default(),
-        runtime_probe_max_ttl_ms: 60_000,
-    };
+    let (now, old_ts) = (clock.now_ms, 10_000_000);
     let digests = BTreeMap::from([("cap-a".to_string(), d1)]);
-    let pass_rows = vec![ca_row(
+    let pass_row = ca_row(
         &key,
         &commit_a,
         &commit_a,
@@ -446,42 +480,36 @@ fn content_addressed_proof_promotes_live_and_blocks_fallback_on_failure() {
         Some(old_ts),
         old_ts,
         vec![ca_res("cap-a", cd, Some(d1), true)],
-    )];
-    let resolved = resolve_content_addressed_proofs_from_rows(&pass_rows, &digests, &trust, clock);
-    let fail_rows = vec![
-        pass_rows[0].clone(),
-        ca_row(
-            &key,
-            &commit_b,
-            &commit_b,
-            verifier,
-            Some(old_ts),
-            old_ts,
-            vec![ca_res("cap-a", cd, Some(d1), false)],
-        ),
-    ];
-    let fail_map = resolve_content_addressed_proofs_from_rows(&fail_rows, &digests, &trust, clock);
-    assert!(!fail_map[&("cap-a".into(), cd)].passed);
-    let mut cap = test_spec("cap-a", "capability", None, None, &[], true);
-    cap.files = vec!["crates/a/lib.rs".into()];
-    cap.verification = Some(FeatureVerificationSpec {
-        check: FeatureCheck::Test {
-            command: "cargo test -p a".into(),
-        },
-        invariants: Vec::new(),
-    });
+    );
+    let fail_row = ca_row(
+        &key,
+        &commit_b,
+        &commit_b,
+        verifier,
+        Some(old_ts),
+        old_ts,
+        vec![ca_res("cap-a", cd, Some(d1), false)],
+    );
+    let resolved = resolve_ca(std::slice::from_ref(&pass_row), &digests, &trust, clock);
+    let fail_map = resolve_ca(&[pass_row, fail_row], &digests, &trust, clock);
+    assert!(!fail_map[&("cap-a".into(), cd)].result.passed);
+    let cap = ca_cap("cap-a");
     let anchor_v = json!({"event": 12, "ok": true, "head": commit_b, "at_ms": now});
     let policy = LivePromotionPolicy::SpawnDeployAnchor {
         anchor: Some(&anchor_v),
     };
-    let ctx_ok = SingleTruthContext {
-        content_addressed_proofs: resolved,
-        content_addressed_target: Some(commit_b.clone()),
-        evaluated_at_ms: now,
-        ..SingleTruthContext::default()
-    };
     let mut out_ok = vec![json!({"id": "cap-a"})];
-    let sum_ok = attach_single_truth(std::slice::from_ref(&cap), policy, &ctx_ok, &mut out_ok);
+    let sum_ok = attach_single_truth(
+        std::slice::from_ref(&cap),
+        policy,
+        &SingleTruthContext {
+            content_addressed_proofs: resolved,
+            content_addressed_target: Some(commit_b.clone()),
+            evaluated_at_ms: now,
+            ..SingleTruthContext::default()
+        },
+        &mut out_ok,
+    );
     assert_eq!(sum_ok.live, 1);
     assert!(sum_ok.root_proof_hash.is_some());
     assert_eq!(
@@ -489,14 +517,158 @@ fn content_addressed_proof_promotes_live_and_blocks_fallback_on_failure() {
         "content_addressed_baseline"
     );
     assert_eq!(out_ok[0]["release_evidence"]["baseline"]["signed"], true);
-    let ctx_fail = SingleTruthContext {
-        content_addressed_proofs: fail_map,
-        content_addressed_target: Some(commit_b),
-        evaluated_at_ms: now,
-        ..SingleTruthContext::default()
-    };
     let mut out_fail = vec![json!({"id": "cap-a"})];
-    let sum_fail = attach_single_truth(&[cap], policy, &ctx_fail, &mut out_fail);
+    let sum_fail = attach_single_truth(
+        &[cap],
+        policy,
+        &SingleTruthContext {
+            content_addressed_proofs: fail_map,
+            content_addressed_target: Some(commit_b),
+            evaluated_at_ms: now,
+            ..SingleTruthContext::default()
+        },
+        &mut out_fail,
+    );
     assert_eq!(sum_fail.live, 0);
     assert_eq!(out_fail[0]["single_truth"]["cause"], "verification_failed");
+}
+
+#[test]
+fn content_addressed_fallback_not_direct_blocks_old_baseline() {
+    use super::super::chain_proof::{SingleTruthContext, VerifiedBaseline};
+    use super::super::runtime_obs::BaselineTtlState;
+    use std::collections::BTreeMap;
+
+    let (key, verifier, trust, cd, d1, clock) = ca_setup(34);
+    let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
+    let (now, old_ts) = (clock.now_ms, 10_000_000);
+    let digests = BTreeMap::from([("cap-a".to_string(), d1)]);
+    let pass_row = ca_row(
+        &key,
+        &commit_a,
+        &commit_a,
+        verifier,
+        Some(old_ts),
+        old_ts,
+        vec![ca_res("cap-a", cd, Some(d1), true)],
+    );
+    let fail_row = ca_row(
+        &key,
+        &commit_b,
+        &commit_b,
+        verifier,
+        Some(old_ts),
+        old_ts,
+        vec![ca_res("cap-a", cd, Some(d1), false)],
+    );
+    let resolved = resolve_ca(std::slice::from_ref(&pass_row), &digests, &trust, clock);
+    let fail_map = resolve_ca(&[pass_row, fail_row], &digests, &trust, clock);
+    let cap_a = ca_cap("cap-a");
+    let anchor_v = json!({"event": 12, "ok": true, "head": commit_b, "at_ms": now});
+    let policy = LivePromotionPolicy::SpawnDeployAnchor {
+        anchor: Some(&anchor_v),
+    };
+    let fallback_bl = VerifiedBaseline {
+        statement: BaselineAttestationStatement {
+            commit: CommitId::new(&commit_a).unwrap(),
+            registry_digest: Sha256::of(b"reg"),
+            verifier_digest: verifier,
+            signer: Text::new(SIGNER).unwrap(),
+            issued_at_ms: Some(now - 1_000),
+            results: vec![ca_res("cap-a", cd, None, true)],
+        },
+        digest: Sha256::of(b"fb"),
+        at_ms: Some(now - 1_000),
+        ttl_state: BaselineTtlState::Fresh,
+        expires_at_ms: now + 60_000,
+    };
+    let eval_fb = |proofs, err| {
+        let mut out = vec![json!({"id": "cap-a"})];
+        let sum = attach_single_truth(
+            std::slice::from_ref(&cap_a),
+            policy,
+            &SingleTruthContext {
+                mission_baseline: Some(commit_a.clone()),
+                baseline: Some(fallback_bl.clone()),
+                content_addressed_proofs: proofs,
+                content_addressed_target: Some(commit_b.clone()),
+                content_addressed_error: err,
+                evaluated_at_ms: now,
+                ..SingleTruthContext::default()
+            },
+            &mut out,
+        );
+        (sum, out)
+    };
+    let (fb_ok_sum, fb_ok_out) = eval_fb(resolved, None);
+    assert_eq!(fb_ok_sum.live, 1);
+    assert_eq!(
+        fb_ok_out[0]["release_evidence"]["verification"]["source"],
+        "content_addressed_baseline"
+    );
+    let (fb_fail_sum, fb_fail_out) = eval_fb(fail_map, None);
+    assert_eq!((fb_fail_sum.live, fb_fail_sum.verified), (0, 0));
+    assert_eq!(
+        fb_fail_out[0]["single_truth"]["cause"],
+        "verification_failed"
+    );
+    let (_, fb_err_out) = eval_fb(BTreeMap::new(), Some("db down".into()));
+    assert_eq!(
+        fb_err_out[0]["single_truth"]["cause"],
+        "verification_unavailable"
+    );
+}
+
+#[test]
+fn content_addressed_mixed_stale_evidence() {
+    use super::super::chain_proof::SingleTruthContext;
+    use super::super::runtime_obs::{BaselineTtlState, StaleBaseline};
+    use std::collections::BTreeMap;
+
+    let (key, verifier, trust, cd, d1, clock) = ca_setup(35);
+    let (commit_a, commit_b) = ("a".repeat(40), "b".repeat(40));
+    let (now, old_ts) = (clock.now_ms, 10_000_000);
+    let digests = BTreeMap::from([("cap-a".to_string(), d1), ("cap-b".to_string(), d1)]);
+    let row = ca_row(
+        &key,
+        &commit_a,
+        &commit_a,
+        verifier,
+        Some(old_ts),
+        old_ts,
+        vec![
+            ca_res("cap-a", cd, Some(d1), true),
+            ca_res("cap-b", cd, Some(d1), false),
+        ],
+    );
+    let resolved = resolve_ca(&[row], &digests, &trust, clock);
+    let anchor_v = json!({"event": 12, "ok": true, "head": commit_b, "at_ms": now});
+    let policy = LivePromotionPolicy::SpawnDeployAnchor {
+        anchor: Some(&anchor_v),
+    };
+    let mut mixed_out = vec![json!({"id": "cap-a"}), json!({"id": "cap-b"})];
+    attach_single_truth(
+        &[ca_cap("cap-a"), ca_cap("cap-b")],
+        policy,
+        &SingleTruthContext {
+            content_addressed_proofs: resolved,
+            content_addressed_target: Some(commit_b),
+            baseline_stale: Some(StaleBaseline {
+                commit: commit_a,
+                issued_at_ms: Some(old_ts),
+                expires_at_ms: Some(old_ts + 1_000),
+                at_ms: Some(old_ts),
+                ttl_state: BaselineTtlState::Expired,
+                reason: "legacy baseline expired".into(),
+            }),
+            evaluated_at_ms: now,
+            ..SingleTruthContext::default()
+        },
+        &mut mixed_out,
+    );
+    assert_eq!(mixed_out[0]["release_evidence"]["baseline"]["signed"], true);
+    assert_eq!(
+        mixed_out[1]["release_evidence"]["baseline"]["stale_reason"],
+        "legacy baseline expired"
+    );
 }

@@ -22,7 +22,7 @@ mod truth_target;
 mod tests;
 
 pub(crate) use answer::{feature_map, read_map};
-pub(crate) use runtime_obs::MAX_FUTURE_CLOCK_SKEW_MS;
+pub(crate) use runtime_obs::{MAX_FUTURE_CLOCK_SKEW_MS, resolve_ca_proofs};
 pub(super) use spawn_repo::is_spawn_repo_mission_with;
 pub(super) use specs::resolve;
 pub(crate) use specs::validate_file;

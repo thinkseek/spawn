@@ -567,11 +567,12 @@ fn external_gate_supplies_web_node_modules_for_cmd_verify() {
     );
 }
 
-fn inc_row(
+fn inc_row_at(
     key: &SigningKey,
     commit: &str,
     ver: Sha256,
-    ts: i64,
+    issued_ts: i64,
+    at_ms: i64,
     results: Vec<BaselineCheckResult>,
 ) -> serde_json::Value {
     let st = BaselineAttestationStatement {
@@ -579,12 +580,22 @@ fn inc_row(
         registry_digest: Sha256::of(b"reg"),
         verifier_digest: ver,
         signer: Text::new("orb-gate").unwrap(),
-        issued_at_ms: Some(ts),
+        issued_at_ms: Some(issued_ts),
         results,
     };
     let bytes = st.encode().unwrap();
     let sig = key.sign_b64u(&bytes);
-    json!({"commit": commit, "statement": String::from_utf8(bytes).unwrap(), "signature": sig, "at_ms": ts})
+    json!({"commit": commit, "statement": String::from_utf8(bytes).unwrap(), "signature": sig, "at_ms": at_ms})
+}
+
+fn inc_row(
+    key: &SigningKey,
+    commit: &str,
+    ver: Sha256,
+    ts: i64,
+    results: Vec<BaselineCheckResult>,
+) -> serde_json::Value {
+    inc_row_at(key, commit, ver, ts, ts, results)
 }
 
 fn inc_res(
@@ -693,6 +704,60 @@ fn incremental_partition_reuses_immutable_matches_and_fails_closed() {
     );
     let err = cmd_verify(&verify_args(&tmp.path, &commit_b, &["--incremental"])).unwrap_err();
     assert!(err.contains("--mission"), "{err}");
+}
+
+#[test]
+fn incremental_dominance_matrix_prefers_failure_unless_strictly_newer() {
+    use super::partition_incremental;
+    use spawn_core::coord::{TrustPolicy, baseline_check_digest};
+
+    let key = SigningKey::from_seed(&[52; 32]).unwrap();
+    let ver_1 = Sha256::of(b"ver-1");
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("orb-gate", key.public_key().0);
+    trust.insert_gate_verifier_digest("orb-gate", ver_1);
+    let (commit_a, commit_b) = ("1".repeat(40), "2".repeat(40));
+    let cd_a = baseline_check_digest("test", "echo a");
+    let d1 = Sha256::of(b"in-a");
+    let now = 30 * 86_400_000 + 1_000_000;
+    let digests = std::collections::BTreeMap::from([("cap-reuse".into(), d1)]);
+    let one = vec![("cap-reuse".into(), "test", "echo a".into())];
+    let mk = |c: &str, issued: i64, at_ms: i64, ok: bool| {
+        inc_row_at(
+            &key,
+            c,
+            ver_1,
+            issued,
+            at_ms,
+            vec![inc_res("cap-reuse", cd_a, Some(d1), ok)],
+        )
+    };
+    for (r1, r2, expect_reuse) in [
+        (
+            mk(&commit_a, 100, 101, false),
+            mk(&commit_b, 100, 102, true),
+            false,
+        ),
+        (
+            mk(&commit_a, 150, 150, true),
+            mk(&commit_b, 100, 200, false),
+            false,
+        ),
+        (
+            mk(&commit_a, 100, 999, true),
+            mk(&commit_b, 200, 200, false),
+            false,
+        ),
+        (
+            mk(&commit_a, 100, 200, false),
+            mk(&commit_b, 300, 300, true),
+            true,
+        ),
+    ] {
+        let (reused_case, _) =
+            partition_incremental(&[r1, r2], one.clone(), &digests, &trust, ver_1, now);
+        assert_eq!(!reused_case.is_empty(), expect_reuse);
+    }
 }
 
 #[test]

@@ -161,19 +161,16 @@ impl PostgresStore {
                 &missions
             )
         }
-        /// Recent signed baselines across `missions`, newest first (clamped to `1..=256`).
-        pub fn feature_attestations_for_missions(&self, missions: &[i64], limit: i64) -> Result<Vec<Value>, StoreError> {
+        /// Content-addressed signed baselines across `missions`, newest first.
+        pub fn feature_attestations_for_missions(&self, missions: &[i64]) -> Result<Vec<Value>, StoreError> {
             query_decoded(
                 "select coalesce(jsonb_agg( \
-                    jsonb_build_object('mission_id', mission_id, 'commit', commit, 'statement', statement, \
+                    jsonb_build_object('commit', commit, 'statement', statement, \
                         'signature', signature, 'at_ms', at_ms, 'signer', signer) \
-                    order by at_ms desc, commit desc, signer asc), '[]'::jsonb) \
-                   from (select mission_id, commit, statement, signature, at_ms, signer \
-                           from mission_feature_attestations \
-                          where mission_id = any($1) \
-                          order by at_ms desc, commit desc, signer asc \
-                          limit $2) t",
-                &missions, &limit.clamp(1, 256)
+                    order by at_ms desc, commit desc, signer asc, mission_id desc), '[]'::jsonb) \
+                   from mission_feature_attestations \
+                  where mission_id = any($1) and strpos(statement, '\"input_digest\"') > 0",
+                &missions
             )
         }
         /// Upsert one online runtime probe observation.

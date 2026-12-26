@@ -314,25 +314,6 @@ fn compute_input_digests(
     crate::feature_closure::compute_feature_input_digests(tree, &parsed, &graph)
 }
 
-fn build_incremental_trust(
-    signer: Option<&str>,
-    key: Option<&SigningKey>,
-    verifier: Sha256,
-) -> Result<TrustPolicy, String> {
-    let mut trust = crate::coord_cli::configured_trust_policy()?.unwrap_or_default();
-    if let (Some(s), Some(k)) = (signer, key) {
-        trust.insert_gate_key(s, k.public_key().0);
-        trust.insert_gate_verifier_digest(s, verifier);
-    }
-    if trust.gate_keys.is_empty() {
-        return Err(
-            "incremental verification requires configured trust anchors or --signer/--key".into(),
-        );
-    }
-    Ok(trust)
-}
-
-type IncBest = BTreeMap<(String, Sha256, Sha256), ((i64, i64, bool), String, BaselineCheckResult)>;
 type VerifyFlags<'a> = (BTreeMap<&'a str, Vec<String>>, bool, bool);
 
 fn partition_incremental(
@@ -344,49 +325,22 @@ fn partition_incremental(
     now_ms: i64,
 ) -> (Vec<BaselineCheckResult>, Selected) {
     let max_issued = now_ms.saturating_add(crate::serve::feature_map::MAX_FUTURE_CLOCK_SKEW_MS);
-    let mut best: IncBest = BTreeMap::new();
-    for row in rows {
-        let (Some(text), Some(sig), Some(row_commit)) = (
-            row.get("statement").and_then(Value::as_str),
-            row.get("signature").and_then(Value::as_str),
-            row.get("commit").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let Ok(st) = Statement::decode(text.as_bytes()) else {
-            continue;
-        };
-        if st.commit.as_str() != row_commit
-            || st.verifier_digest != verifier
-            || !st.verify_trusted(sig, trust, verify_ed25519_raw)
-        {
-            continue;
-        }
-        let Some(issued_at_ms) = st.issued_at_ms.filter(|&ts| ts <= max_issued) else {
-            continue;
-        };
-        let at_ms = row["at_ms"].as_i64().unwrap_or(i64::MIN);
-        for res in st.results {
-            let Some(got_in) = res.input_digest else {
-                continue;
-            };
-            let key = (res.id.clone(), res.check_digest, got_in);
-            let rank = (issued_at_ms, at_ms, !res.passed);
-            if best.get(&key).is_none_or(|(prev, ..)| rank > *prev) {
-                best.insert(key, (rank, st.commit.as_str().to_string(), res));
-            }
-        }
-    }
+    let best = crate::serve::feature_map::resolve_ca_proofs(
+        rows,
+        input_digests,
+        trust,
+        Some(verifier),
+        max_issued,
+    );
     let (mut reused, mut to_run) = (Vec::new(), Vec::new());
     for (id, kind, check) in selected {
         let cd = baseline_check_digest(kind, &check);
-        if let Some(d) = input_digests.get(&id).copied()
-            && let Some((_, commit, res)) = best.get(&(id.clone(), cd, d))
-            && res.passed
+        if let Some(p) = best.get(&(id.clone(), cd)).filter(|p| p.result.passed)
+            && let Some(d) = p.result.input_digest
         {
-            let short = commit.get(..12).unwrap_or(commit);
+            let short = p.attested_commit.get(..12).unwrap_or(&p.attested_commit);
             eprintln!("{id}: reused input_digest={d} from {short}");
-            reused.push(res.clone());
+            reused.push(p.result.clone());
         } else {
             to_run.push((id, kind, check));
         }
@@ -531,13 +485,20 @@ fn resolve_incremental_runs(
     verifier: Sha256,
     now_ms: i64,
 ) -> Result<(Vec<BaselineCheckResult>, Selected), String> {
-    let mid = mission.ok_or(USAGE)?;
     let rows = store
         .ok_or(USAGE)?
-        .feature_attestations_for_missions(&[mid], 128)
+        .feature_attestations_for_missions(&[mission.ok_or(USAGE)?])
         .map_err(err)?;
-    let (signer, key) = auth.map_or((None, None), |(s, k)| (Some(s), Some(k)));
-    let trust = build_incremental_trust(signer, key, verifier)?;
+    let mut trust = crate::coord_cli::configured_trust_policy()?.unwrap_or_default();
+    if let Some((s, k)) = auth {
+        trust.insert_gate_key(s, k.public_key().0);
+        trust.insert_gate_verifier_digest(s, verifier);
+    }
+    if trust.gate_keys.is_empty() {
+        return Err(
+            "incremental verification requires configured trust anchors or --signer/--key".into(),
+        );
+    }
     let (reused, to_run) =
         partition_incremental(&rows, selected, input_digests, &trust, verifier, now_ms);
     eprintln!(
@@ -546,6 +507,22 @@ fn resolve_incremental_runs(
         to_run.len()
     );
     Ok((reused, to_run))
+}
+
+fn resolve_verify_auth(
+    dry_run: bool,
+    incremental: bool,
+    mission: Option<i64>,
+    signer: Option<&str>,
+    key_path: Option<&str>,
+) -> Result<(Option<i64>, Option<SigningKey>), String> {
+    let load = |k: &str| load_signing_key(Path::new(k));
+    match (dry_run, incremental, mission, signer, key_path) {
+        (true, true, _, Some(_), Some(k)) => Ok((None, Some(load(k)?))),
+        (true, ..) => Ok((None, None)),
+        (false, _, Some(m), Some(_), Some(k)) => Ok((Some(m), Some(load(k)?))),
+        _ => Err(format!("--mission, --signer and --key sign\n{USAGE}")),
+    }
 }
 
 pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
@@ -562,11 +539,13 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let commit = git(&repo, &["rev-parse", "--verify", &wanted]).ok_or(wanted)?;
     let signer = flag("--signer").or_else(|| env("SPAWN_GATE_VERIFIER"));
     let key = flag("--key").or_else(|| env("SPAWN_GATE_SIGNING_KEY_FILE"));
-    let signing = match (dry_run, mission, &signer, key) {
-        (true, ..) => None,
-        (false, Some(m), Some(_), Some(k)) => Some((m, load_signing_key(Path::new(&k))?)),
-        _ => return Err(format!("--mission, --signer and --key sign\n{USAGE}")),
-    };
+    let (sign_mission, sign_key) = resolve_verify_auth(
+        dry_run,
+        incremental,
+        mission,
+        signer.as_deref(),
+        key.as_deref(),
+    )?;
     let store = match (mission, dry_run, incremental) {
         (Some(_), false, _) | (Some(_), _, true) => Some(crate::config::open_store()?),
         (Some(_), true, false) => crate::config::open_store().ok(),
@@ -587,7 +566,7 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let selected = select(&registry, &only)?;
     let now_ms = crate::serve::now_ms();
     let (mut reused, to_run) = if incremental {
-        let auth = signer.as_deref().zip(signing.as_ref().map(|(_, k)| k));
+        let auth = signer.as_deref().zip(sign_key.as_ref());
         resolve_incremental_runs(
             store.as_ref(),
             mission,
@@ -620,7 +599,7 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
         results: reused,
     };
     let code = i32::from(statement.results.iter().any(|r| !r.passed));
-    let Some((mission, key)) = signing else {
+    let Some((mission, key)) = sign_mission.zip(sign_key) else {
         println!("{}", serde_json::to_string(&statement).map_err(err)?);
         return Ok(code);
     };

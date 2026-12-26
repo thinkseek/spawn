@@ -149,6 +149,7 @@ pub(super) struct SingleTruthContext {
     pub(super) baseline_rejected: Option<String>,
     pub(super) content_addressed_proofs: BTreeMap<(String, Sha256), ContentAddressedProof>,
     pub(super) content_addressed_target: Option<String>,
+    pub(super) content_addressed_error: Option<String>,
     pub(super) runtime_probes: Vec<RuntimeProbeObservation>,
     pub(super) source_reds: Vec<SourceRedEpisode>,
     pub(super) runtime_probe_max_ttl_ms: i64,
@@ -171,6 +172,7 @@ impl Default for SingleTruthContext {
             baseline_rejected: None,
             content_addressed_proofs: BTreeMap::new(),
             content_addressed_target: None,
+            content_addressed_error: None,
             runtime_probes: Vec::new(),
             source_reds: Vec::new(),
             runtime_probe_max_ttl_ms: crate::config::DEFAULT_FEATURE_RUNTIME_PROBE_TTL_SECS
@@ -988,14 +990,17 @@ pub(super) fn verify_mission_tasks_crypto(
     ctx.baseline_stale = loaded.stale;
     ctx.baseline_rejected = loaded.rejected;
     ctx.content_addressed_target.clone_from(&target);
-    ctx.content_addressed_proofs = load_content_addressed_proofs(
+    match load_content_addressed_proofs(
         store,
         &missions,
         target.as_deref(),
         env.current_input_digests,
         trust,
         clock,
-    );
+    ) {
+        Ok(proofs) => ctx.content_addressed_proofs = proofs,
+        Err(error) => ctx.content_addressed_error = Some(error),
+    }
     let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
     let attested = match trust {
         Some(_) => store
@@ -1118,16 +1123,17 @@ fn content_addressed_result(
     let cd = baseline_check_digest(kind, check);
     let proof = ctx.content_addressed_proofs.get(&(spec.id.clone(), cd))?;
     let target = ctx.content_addressed_target.as_deref()?;
-    if !proof.passed {
+    let input_digest = proof.result.input_digest?;
+    if !proof.result.passed {
         return Some(Err(format!(
             "content-addressed baseline check failed at {} (exit {})",
             short_commit(&proof.attested_commit),
-            proof.exit
+            proof.result.exit
         )));
     }
     let leaf = format!(
-        "spawn-single-truth-ca-baseline-leaf-v1\n{target}\n{}\n{}\n{}\n{}",
-        proof.attested_commit, proof.statement_digest, spec.id, proof.input_digest
+        "spawn-single-truth-ca-baseline-leaf-v1\n{target}\n{}\n{}\n{}\n{input_digest}",
+        proof.attested_commit, proof.statement_digest, spec.id
     );
     Some(Ok(OwnProof {
         commit: target.to_string(),
@@ -1449,13 +1455,14 @@ fn derive_node_base_truth(
     let rejected = ctx
         .verification_error
         .clone()
+        .or_else(|| ctx.content_addressed_error.clone())
         .or_else(|| task_rejection.clone())
         .or_else(|| ctx.baseline_rejected.clone());
     let cause = if baseline_failure.is_some() {
         EvidenceGap::VerificationFailed
     } else if own {
         EvidenceGap::DependencyUnverified
-    } else if ctx.verification_error.is_some() {
+    } else if ctx.verification_error.is_some() || ctx.content_addressed_error.is_some() {
         EvidenceGap::VerificationUnavailable
     } else if task_rejection.is_some() {
         EvidenceGap::ChainBroken
@@ -1692,10 +1699,11 @@ pub(super) fn attach_single_truth(
         anchor_info,
         eval_now_ms,
     );
-    let direct = ctx.baseline.as_ref().is_some_and(|b| {
-        let at = Some(b.statement.commit.as_str());
-        anchor_head == at || ctx.mission_baseline.as_deref() == at
-    });
+    let target_head = anchor_head.or(ctx.mission_baseline.as_deref());
+    let direct = ctx
+        .baseline
+        .as_ref()
+        .is_some_and(|b| target_head == Some(b.statement.commit.as_str()));
     let own_verified: BTreeMap<String, OwnProof> = specs
         .iter()
         .filter_map(|spec| {
@@ -1715,7 +1723,8 @@ pub(super) fn attach_single_truth(
                 (true, None) => task().or_else(|| ca.and_then(Result::ok)),
                 (false, result) => task().or_else(|| match ca {
                     Some(res) => res.ok(),
-                    None => result.and_then(Result::ok),
+                    None if ctx.content_addressed_error.is_none() => result.and_then(Result::ok),
+                    None => None,
                 }),
             }?;
             Some((spec.id.clone(), own))
