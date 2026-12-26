@@ -5,12 +5,13 @@ import {
   CircleAlert,
   ExternalLink,
   History,
+  MessageSquare,
   RefreshCw,
   Send,
   Sparkles,
   SquareTerminal,
 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { getServeToken, postKey, postTaskMove, type SessionDetail } from "../../api";
 import { useSessionContextPoll } from "../../sessionContext";
@@ -18,14 +19,20 @@ import { useStorePoll } from "../../storePoll";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
 import type { TerminalInputWriter } from "../../terminalInput";
 import { matchAgentTerminal } from "../../agentRoster";
-import { peekGlobalAgents } from "../../globalAgents";
+import { parseT3Projection } from "../../agent-runtime/validators.ts";
+import { peekGlobalAgents, postAgentRespondRequest } from "../../globalAgents";
 import { useToggleSet } from "../../hooks/useCommon";
 import { hashFor } from "../../navigation";
 import { classifyTokenRole } from "../../token";
 import * as consoleHelpers from "../agents/agentConsoleHelpers";
 import type { TerminalInputMode } from "../agents/agentConsoleHelpers";
 import { QuickKeyBar } from "../agents/QuickKeyBar";
-import { AgentObserveViewportLayer, useGlobalAgentsPoll } from "../agents/terminalPrimitives";
+import { T3PendingRequestsBar, T3TimelineView } from "../agents/T3ThreadPanel";
+import {
+  AgentObserveViewportLayer,
+  useGlobalAgentsPoll,
+  useTerminalSnapshot,
+} from "../agents/terminalPrimitives";
 import { keepsKey, moveAnswer, newKey, sendAnswer } from "../../input";
 import * as fleet from "../../fleet";
 import type { CommandRecord, DeliveredTask, FleetAgent, Judgement, JudgementRecord } from "../../fleet";
@@ -96,6 +103,7 @@ export function AgentDetail(p: AgentDetailProps) {
   const cachedAgents = peekGlobalAgents()?.agents ?? null;
   const cachedMatched = cachedAgents ? matchAgentTerminal(cachedAgents, agent) : null;
   const cachedLiveAddress = cachedMatched?.state.state === "live" ? cachedMatched.address : null;
+  const cachedIsT3 = consoleHelpers.isT3CodeTerminal(cachedMatched);
 
   const waitingLine = (cls?: string) => (
     <div className={cx("flex min-w-0 items-start gap-2", cls)}>
@@ -117,11 +125,11 @@ export function AgentDetail(p: AgentDetailProps) {
           {cachedLiveAddress && (
             <a
               href={hashFor({ view: "terminal", detail: cachedLiveAddress })}
-              title={t("独立全屏打开终端", "Open standalone terminal")}
+              title={cachedIsT3 ? t("独立全屏打开对话", "Open standalone chat") : t("独立全屏打开终端", "Open standalone terminal")}
               className={cx(BTN_SUBTLE, FOCUS_RING)}
             >
-              <ExternalLink size={12} />
-              <span className="hidden sm:inline">{t("独立终端", "Terminal")}</span>
+              {cachedIsT3 ? <MessageSquare size={12} /> : <ExternalLink size={12} />}
+              <span className="hidden sm:inline">{cachedIsT3 ? t("打开对话 ↗", "Open Chat ↗") : t("独立终端", "Terminal")}</span>
             </a>
           )}
           <Button
@@ -876,14 +884,50 @@ function AgentScreen(p: {
       })
     : null;
   const liveAddress = matchedTerminal?.state.state === "live" ? matchedTerminal.address : null;
-  const operatorCanMutate = classifyTokenRole(getServeToken()).kind !== "viewer";
+  const isT3Terminal = consoleHelpers.isT3CodeTerminal(matchedTerminal);
+  const tokenRole = classifyTokenRole(getServeToken());
+  const operatorCanMutate = tokenRole.kind !== "viewer";
   const interactiveAttach =
     liveAddress !== null &&
     matchedTerminal !== null &&
+    !isT3Terminal &&
     consoleHelpers.shouldUseInteractiveAttach(
       operatorCanMutate,
       consoleHelpers.isObserveOnlyTerminal(matchedTerminal),
     );
+
+  const t3SelectionEpochRef = useRef(0);
+  const [t3RefreshSeq, setT3RefreshSeq] = useState(0);
+  const t3Snap = useTerminalSnapshot({
+    address: view === "live" && isT3Terminal ? liveAddress : null,
+    role: tokenRole,
+    serverReadOnlyRefused: false,
+    pollMs: consoleHelpers.SNAPSHOT_POLL_MS,
+    refreshSeq: t3RefreshSeq,
+    selectionEpochRef: t3SelectionEpochRef,
+  });
+  const t3Projection = useMemo(
+    () => (isT3Terminal ? parseT3Projection(t3Snap.activeSnapshot?.t3_json) : null),
+    [isT3Terminal, t3Snap.activeSnapshot?.t3_json],
+  );
+  const handleT3Respond = useCallback(
+    async (payload: {
+      request_id: string;
+      decision?: string;
+      feedback?: string;
+      answers?: Record<string, string>;
+    }): Promise<string | null> => {
+      if (!liveAddress) return t("无效终端地址", "Invalid terminal address");
+      const res = await postAgentRespondRequest(liveAddress, payload).catch((err) => ({
+        ok: false as const,
+        error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
+      }));
+      if (!res.ok) return res.error.message;
+      setT3RefreshSeq((s) => s + 1);
+      return null;
+    },
+    [liveAddress, t],
+  );
 
   const scopeKey = `${sessionId}\0${liveAddress ?? ""}`;
   const [streamView, setStreamView] = useState<StreamScopeState>(() => makeInitialStreamScope(scopeKey));
@@ -907,7 +951,7 @@ function AgentScreen(p: {
   const observedAvailable = live && data?.source === "observed" && data.text.trim().length > 0;
   const showingObserved = observedAvailable && !rawPtyPreferred;
   const mountObserveLayer =
-    live && liveAddress !== null && attachState.kind !== "fallback" && !showingObserved;
+    live && liveAddress !== null && attachState.kind !== "fallback" && !showingObserved && !isT3Terminal;
   const streamLive = mountObserveLayer && attachState.kind === "live";
 
   const inputMode = consoleHelpers.terminalInputMode({
@@ -996,6 +1040,68 @@ function AgentScreen(p: {
     ) : (
       base
     );
+
+  if (live && isT3Terminal && liveAddress !== null && t3Projection !== null) {
+    return (
+      <Card className="flex h-[30rem] flex-col overflow-hidden">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-3 py-2">
+          <div
+            role="tablist"
+            aria-label={t("屏幕", "Screen")}
+            onKeyDown={onTabKey}
+            className="inline-flex h-7 items-center rounded-md border border-surface-border bg-inset p-0.5 text-caption"
+          >
+            <button
+              type="button"
+              role="tab"
+              id={tabId("live")}
+              aria-selected={true}
+              aria-controls={panelId}
+              tabIndex={0}
+              onClick={() => onView("live")}
+              className={cx("inline-flex h-full items-center rounded-[5px] bg-surface px-2 font-medium text-foreground shadow-hairline", FOCUS_RING)}
+            >
+              {t("当前对话", "Conversation")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id={tabId("judged")}
+              aria-selected={false}
+              aria-controls={panelId}
+              tabIndex={-1}
+              onClick={() => onView("judged")}
+              className={cx("inline-flex h-full items-center rounded-[5px] px-2 text-muted-foreground hover:text-foreground", FOCUS_RING)}
+            >
+              {t("判断时", "As judged")}
+            </button>
+          </div>
+          <a
+            href={hashFor({ view: "terminal", detail: liveAddress })}
+            title={t("在独立全屏对话中打开", "Open full-screen chat")}
+            className={cx(
+              BTN_PRIMARY,
+              "ml-auto inline-flex h-7 items-center gap-1 rounded-md px-2 text-caption whitespace-nowrap pointer-coarse:min-h-8",
+              FOCUS_RING,
+            )}
+          >
+            <MessageSquare size={12} aria-hidden="true" />
+            <span>{t("打开对话 ↗", "Open Chat ↗")}</span>
+          </a>
+        </div>
+        <div id={panelId} role="tabpanel" aria-labelledby={tabId("live")} className="relative min-h-0 flex-1 overflow-hidden bg-background">
+          <T3TimelineView projection={t3Projection} locale={locale} />
+        </div>
+        {operatorCanMutate && t3Projection.pending_requests.length > 0 && (
+          <T3PendingRequestsBar
+            requests={t3Projection.pending_requests}
+            locale={locale}
+            onRespond={handleT3Respond}
+          />
+        )}
+      </Card>
+    );
+  }
 
   return (
     <TerminalPanel

@@ -34,31 +34,36 @@ let cacheGeneration = 0;
 
 /** Strip sensitive fields before persisting `/api/agents` in browser storage. */
 export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsListResponse {
-  const agents = data.agents.map((item) => ({
-    address: item.address,
-    machine: item.machine,
-    name: item.name,
-    origin:
-      item.origin.kind === "spawn_managed"
-        ? {
-            kind: "spawn_managed" as const,
-            owner_session: item.origin.owner_session,
-            terminal_name: item.origin.terminal_name,
-            workspace: null,
-          }
-        : { kind: "external" as const },
-    state: item.state,
-    cwd: "",
-    title: "",
-    argv: [],
-    labels: {},
-    cols: item.cols,
-    rows: item.rows,
-    agent: item.agent,
-    agent_status: item.agent_status,
-    turn: item.turn,
-    keep: item.keep,
-  }));
+  const agents = data.agents.map((item) => {
+    const labels: Record<string, string> = {};
+    if (item.labels["spawn.carrier"]) labels["spawn.carrier"] = item.labels["spawn.carrier"];
+    if (item.labels["spawn.source"]) labels["spawn.source"] = item.labels["spawn.source"];
+    return {
+      address: item.address,
+      machine: item.machine,
+      name: item.name,
+      origin:
+        item.origin.kind === "spawn_managed"
+          ? {
+              kind: "spawn_managed" as const,
+              owner_session: item.origin.owner_session,
+              terminal_name: item.origin.terminal_name,
+              workspace: null,
+            }
+          : { kind: "external" as const },
+      state: item.state,
+      cwd: "",
+      title: "",
+      argv: [],
+      labels,
+      cols: item.cols,
+      rows: item.rows,
+      agent: item.agent,
+      agent_status: item.agent_status,
+      turn: item.turn,
+      keep: item.keep,
+    };
+  });
   return { agents, count: agents.length };
 }
 

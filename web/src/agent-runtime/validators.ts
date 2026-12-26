@@ -232,13 +232,139 @@ export interface T3PendingRequest {
   id: string; kind: string; prompt?: string; reason?: string;
   options: T3ApprovalOption[]; questions: T3UserInputQuestion[];
 }
-interface T3ProjectionMessage { id?: string; role: "user" | "assistant" | "system"; text: string; streaming?: boolean; updated_at?: string }
+interface T3Attachment { name: string; kind?: string; mime_type?: string }
+export interface T3ProjectionMessage {
+  id?: string; run_id?: string; role: "user" | "assistant" | "system"; text: string;
+  streaming?: boolean; created_at?: string; updated_at?: string; attachments?: T3Attachment[];
+}
+export interface T3WorkItem {
+  id: string; run_id?: string; type: string; status?: string; title?: string;
+  tool_name?: string; command?: string; file_path?: string;
+  additions?: number; deletions?: number; exit_code?: number; detail?: string;
+  started_at?: string; completed_at?: string;
+}
+interface T3PlanStep { id?: string; text: string; status: string }
+export interface T3Plan {
+  id: string; run_id?: string; kind: "proposed_plan" | "todo_list";
+  status?: string; title?: string; markdown?: string; steps?: T3PlanStep[];
+}
+interface T3TurnDiffFile { path: string; additions?: number; deletions?: number }
+export interface T3TurnDiff {
+  run_id: string; files_count: number; additions: number; deletions: number;
+  files?: T3TurnDiffFile[];
+}
 export interface T3ThreadProjection {
+  schema_version?: number;
   title?: string; status?: string; model?: string; error?: string;
+  branch?: string; worktree_path?: string; runtime_mode?: string; interaction_mode?: string;
+  live_activity?: string; active_run_started_at?: string; omitted_messages?: number;
   messages: T3ProjectionMessage[]; pending_requests: T3PendingRequest[];
+  work_items?: T3WorkItem[]; plans?: T3Plan[]; turn_diffs?: T3TurnDiff[];
 }
 
 const optNonEmpty = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+const optNum = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
+function parseT3Attachments(raw: unknown): T3Attachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list = raw
+    .filter((a): a is JsonObj => isRecord(a) && typeof a.name === "string" && a.name.length > 0)
+    .map((a) => ({
+      name: String(a.name),
+      kind: optNonEmpty(a.kind),
+      mime_type: optNonEmpty(a.mime_type),
+    }));
+  return list.length > 0 ? list : undefined;
+}
+
+function parseT3WorkItems(raw: unknown): T3WorkItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: T3WorkItem[] = raw
+    .filter(
+      (w): w is JsonObj =>
+        isRecord(w) &&
+        typeof w.id === "string" &&
+        w.id.length > 0 &&
+        typeof w.type === "string" &&
+        w.type.length > 0,
+    )
+    .map((w) => ({
+      id: String(w.id),
+      run_id: optNonEmpty(w.run_id),
+      type: String(w.type),
+      status: optNonEmpty(w.status),
+      title: optNonEmpty(w.title),
+      tool_name: optNonEmpty(w.tool_name),
+      command: optNonEmpty(w.command),
+      file_path: optNonEmpty(w.file_path),
+      additions: optNum(w.additions),
+      deletions: optNum(w.deletions),
+      exit_code: optNum(w.exit_code),
+      detail: optNonEmpty(w.detail),
+      started_at: optNonEmpty(w.started_at),
+      completed_at: optNonEmpty(w.completed_at),
+    }));
+  return items.length > 0 ? items : undefined;
+}
+
+function parseT3Plans(raw: unknown): T3Plan[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const plans: T3Plan[] = raw
+    .filter(
+      (pl): pl is JsonObj =>
+        isRecord(pl) &&
+        typeof pl.id === "string" &&
+        pl.id.length > 0 &&
+        (pl.kind === "proposed_plan" || pl.kind === "todo_list"),
+    )
+    .map((pl) => {
+      const steps: T3PlanStep[] | undefined = Array.isArray(pl.steps)
+        ? pl.steps
+            .filter((s): s is JsonObj => isRecord(s) && typeof s.text === "string" && s.text.length > 0)
+            .map((s) => ({
+              id: optNonEmpty(s.id),
+              text: String(s.text),
+              status: optNonEmpty(s.status) ?? "pending",
+            }))
+        : undefined;
+      return {
+        id: String(pl.id),
+        run_id: optNonEmpty(pl.run_id),
+        kind: pl.kind as "proposed_plan" | "todo_list",
+        status: optNonEmpty(pl.status),
+        title: optNonEmpty(pl.title),
+        markdown: optNonEmpty(pl.markdown),
+        steps: steps && steps.length > 0 ? steps : undefined,
+      };
+    });
+  return plans.length > 0 ? plans : undefined;
+}
+
+function parseT3TurnDiffs(raw: unknown): T3TurnDiff[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const diffs: T3TurnDiff[] = raw
+    .filter((d): d is JsonObj => isRecord(d) && typeof d.run_id === "string" && d.run_id.length > 0)
+    .map((d) => {
+      const files: T3TurnDiffFile[] | undefined = Array.isArray(d.files)
+        ? d.files
+            .filter((f): f is JsonObj => isRecord(f) && typeof f.path === "string" && f.path.length > 0)
+            .map((f) => ({
+              path: String(f.path),
+              additions: optNum(f.additions),
+              deletions: optNum(f.deletions),
+            }))
+        : undefined;
+      return {
+        run_id: String(d.run_id),
+        files_count: optNum(d.files_count) ?? files?.length ?? 0,
+        additions: optNum(d.additions) ?? 0,
+        deletions: optNum(d.deletions) ?? 0,
+        files: files && files.length > 0 ? files : undefined,
+      };
+    });
+  return diffs.length > 0 ? diffs : undefined;
+}
 
 export function parseT3Projection(raw: string | null | undefined): T3ThreadProjection | null {
   if (!raw) return null;
@@ -247,13 +373,19 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
   if (!isRecord(p)) return null;
   const messages: T3ProjectionMessage[] = (Array.isArray(p.messages) ? p.messages : [])
     .filter((m): m is JsonObj => isRecord(m) && typeof m.text === "string" && m.text.trim().length > 0)
-    .map((m) => ({
-      id: optNonEmpty(m.id),
-      role: m.role === "user" || m.role === "system" ? m.role : "assistant",
-      text: String(m.text),
-      streaming: m.streaming === true || undefined,
-      updated_at: optNonEmpty(m.updated_at),
-    }));
+    .map((m) => {
+      const attachments = parseT3Attachments(m.attachments);
+      return {
+        id: optNonEmpty(m.id),
+        run_id: optNonEmpty(m.run_id),
+        role: m.role === "user" || m.role === "system" ? m.role : "assistant",
+        text: String(m.text),
+        streaming: m.streaming === true || undefined,
+        created_at: optNonEmpty(m.created_at),
+        updated_at: optNonEmpty(m.updated_at),
+        ...(attachments ? { attachments } : {}),
+      };
+    });
   const pending_requests: T3PendingRequest[] = (Array.isArray(p.pending_requests) ? p.pending_requests : [])
     .filter((r): r is JsonObj => isRecord(r) && typeof r.id === "string" && r.id.length > 0)
     .map((r) => ({
@@ -275,9 +407,27 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
             .map((o) => ({ label: String(o.label), description: optNonEmpty(o.description), value: optNonEmpty(o.value) })),
         })),
     }));
+  const work_items = parseT3WorkItems(p.work_items);
+  const plans = parseT3Plans(p.plans);
+  const turn_diffs = parseT3TurnDiffs(p.turn_diffs);
   return {
-    title: optNonEmpty(p.title), status: optNonEmpty(p.status), model: optNonEmpty(p.model), error: optNonEmpty(p.error),
-    messages, pending_requests,
+    schema_version: optNum(p.schema_version),
+    title: optNonEmpty(p.title),
+    status: optNonEmpty(p.status),
+    model: optNonEmpty(p.model),
+    error: optNonEmpty(p.error),
+    branch: optNonEmpty(p.branch),
+    worktree_path: optNonEmpty(p.worktree_path),
+    runtime_mode: optNonEmpty(p.runtime_mode),
+    interaction_mode: optNonEmpty(p.interaction_mode),
+    live_activity: optNonEmpty(p.live_activity),
+    active_run_started_at: optNonEmpty(p.active_run_started_at),
+    omitted_messages: optNum(p.omitted_messages),
+    messages,
+    pending_requests,
+    ...(work_items ? { work_items } : {}),
+    ...(plans ? { plans } : {}),
+    ...(turn_diffs ? { turn_diffs } : {}),
   };
 }
 

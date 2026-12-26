@@ -1185,3 +1185,183 @@ test("parseT3Projection, postAgentRespondRequest, and T3ThreadPanel SSR contract
     assert.equal(s2.snapshot.t3_json, nextSnap.t3_json);
   }
 });
+
+test("Markdown upgrades: code toolbar, diff coloring, alerts, nested/task lists, pipe-safe tables, inline chips & XSS", async () => {
+  const { Markdown } = await import("../src/components/missions/Markdown.tsx");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const md = [
+    "> [!WARNING]",
+    "> Watch **carefully** at `web/src/components/agents/T3ThreadPanel.tsx:42`",
+    "",
+    "> Nested quote",
+    "> - quoted item",
+    "",
+    "- [x] Done task",
+    "  - Nested child",
+    "- [ ] Open task with ~~strike~~ and ``code with `tick` ``",
+    "",
+    "Paragraph before rule",
+    "---",
+    "",
+    "| Expr | Escaped |",
+    "| --- | --- |",
+    "| `a | b` | left \\| right |",
+    "",
+    "```diff",
+    "@@ -1,2 +1,2 @@",
+    "-old line",
+    "+new line",
+    "```",
+    "",
+    "[evil](javascript:alert(1)) ![bad](data:text/html,<script>)",
+  ].join("\n");
+
+  const html = renderToStaticMarkup(createElement(Markdown, { source: md, wide: true }));
+  assert.ok(!html.includes("max-w-[65ch]"), "wide=true removes 65ch cap");
+  assert.ok(html.includes('data-md-alert="WARNING"'));
+  assert.ok(html.includes("border-l-warning"));
+  assert.ok(html.includes("web/src/components/agents/T3ThreadPanel.tsx:42"));
+  assert.ok(html.includes("<del"));
+  assert.ok(html.includes("code with `tick`"));
+  assert.ok(html.includes("Done task") && html.includes("Nested child") && html.includes("Open task"));
+  assert.ok(html.includes("<hr"));
+  assert.ok(html.includes("a | b") && html.includes("left | right"));
+  assert.ok(html.includes("bg-ok-tint/30") && html.includes("bg-fail-tint/30") && html.includes("text-info"));
+  assert.ok(html.includes(">diff<"));
+  assert.doesNotMatch(html, /(?:href|src)="(?:javascript|data):/);
+
+  const narrowHtml = renderToStaticMarkup(createElement(Markdown, { source: "Plain paragraph" }));
+  assert.ok(narrowHtml.includes("max-w-[65ch]"), "default wide=false keeps 65ch cap");
+});
+
+test("parseT3Projection V2 fields, T3TimelineView rich SSR, localized approvals, and cache carrier preservation", async () => {
+  const { parseT3Projection } = await import("../src/agent-runtime/validators.ts");
+  const { T3TimelineView, T3PendingRequestsBar } = await import("../src/components/agents/T3ThreadPanel.tsx");
+  const { isT3CodeTerminal } = await import("../src/components/agents/agentConsoleHelpers.ts");
+  const { sanitizeAgentsListForCache } = await import("../src/globalAgents.ts");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const v2 = parseT3Projection(JSON.stringify({
+    schema_version: 2,
+    title: "Upgrade T3 Chat",
+    status: "working",
+    model: "claude-opus-4-6",
+    branch: "feat/web-t3-rich-chat",
+    worktree_path: "/data01/wt",
+    runtime_mode: "full-access",
+    interaction_mode: "plan",
+    live_activity: "Running vitest",
+    active_run_started_at: "2026-12-26T16:00:00Z",
+    omitted_messages: 4,
+    messages: [
+      {
+        id: "u1",
+        run_id: "r1",
+        role: "user",
+        text: "Upgrade the chat view",
+        created_at: "2026-12-26T16:00:00Z",
+        attachments: [{ name: "spec.md", kind: "file", mime_type: "text/markdown" }],
+      },
+      {
+        id: "a1",
+        run_id: "r1",
+        role: "assistant",
+        text: "## Summary\nUpdated `T3ThreadPanel.tsx:10`.",
+        updated_at: "2026-12-26T16:01:00Z",
+      },
+    ],
+    work_items: [
+      { id: "w1", run_id: "r1", type: "file_change", status: "completed", file_path: "a.tsx", additions: 20, deletions: 4 },
+      { id: "w2", run_id: "r1", type: "command_execution", status: "completed", command: "npm test", exit_code: 0, detail: "ok" },
+      { id: "w3", run_id: "r2", type: "command_execution", status: "running", title: "Running checks" },
+    ],
+    plans: [
+      { id: "p1", run_id: "r1", kind: "proposed_plan", status: "ready", title: "Rollout Plan", markdown: "1. Build\n2. Ship" },
+      {
+        id: "p2",
+        run_id: "r1",
+        kind: "todo_list",
+        title: "Checklist",
+        steps: [
+          { id: "s1", text: "Parse V2", status: "completed" },
+          { id: "s2", text: "Run E2E", status: "in_progress" },
+        ],
+      },
+    ],
+    turn_diffs: [
+      { run_id: "r1", files_count: 2, additions: 42, deletions: 7, files: [{ path: "Markdown.tsx", additions: 30, deletions: 5 }] },
+    ],
+    pending_requests: [
+      { id: "req-default", kind: "command", prompt: "Run `git status`?" },
+      {
+        id: "req-multi",
+        kind: "user_input",
+        questions: [{
+          id: "q-multi",
+          question: "Select targets",
+          multi_select: true,
+          allow_custom_answer: true,
+          options: [{ label: "Web" }, { label: "CLI" }],
+        }],
+      },
+    ],
+  }));
+
+  assert.ok(v2);
+  assert.equal(v2.schema_version, 2);
+  assert.equal(v2.branch, "feat/web-t3-rich-chat");
+  assert.equal(v2.omitted_messages, 4);
+  assert.equal(v2.work_items?.length, 3);
+  assert.equal(v2.plans?.length, 2);
+  assert.equal(v2.turn_diffs?.length, 1);
+
+  const html = renderToStaticMarkup(createElement(T3TimelineView, {
+    projection: v2,
+    locale: "zh",
+    optimisticMessage: "Follow-up prompt",
+  }));
+  assert.ok(html.includes("t3-thread-timeline"));
+  assert.ok(html.includes("已省略较早的 4 条消息"));
+  assert.ok(html.includes("feat/web-t3-rich-chat"));
+  assert.ok(html.includes("spec.md"));
+  assert.ok(html.includes("已完成 2 步 · 展开过程"));
+  assert.ok(html.includes("Running checks"));
+  assert.ok(html.includes("Rollout Plan"));
+  assert.ok(html.includes("1/2"));
+  assert.ok(html.includes("+42") && html.includes("-7"));
+  assert.ok(html.includes("Follow-up prompt") && html.includes("发送中…"));
+
+  const zhReqHtml = renderToStaticMarkup(createElement(T3PendingRequestsBar, {
+    requests: v2.pending_requests,
+    locale: "zh",
+    onRespond: async () => null,
+  }));
+  assert.ok(zhReqHtml.includes("允许一次"));
+  assert.ok(!zhReqHtml.includes("允许一次 / Allow"), "default approval labels must be localized without slash strings");
+  assert.ok(zhReqHtml.includes("<code>git status</code>") || zhReqHtml.includes("git status"));
+  assert.ok(zhReqHtml.includes("Select targets"));
+
+  const enReqHtml = renderToStaticMarkup(createElement(T3PendingRequestsBar, {
+    requests: [v2.pending_requests[0]],
+    locale: "en",
+    onRespond: async () => null,
+  }));
+  assert.ok(enReqHtml.includes("Allow once") && enReqHtml.includes("Decline"));
+
+  const cached = sanitizeAgentsListForCache({
+    count: 1,
+    agents: [{
+      address: "n252/t3-1", machine: "n252", name: "t3-1", origin: { kind: "external" },
+      state: { state: "live", pid: 1 }, cwd: "/secret", title: "Secret Title", argv: ["t3"],
+      labels: { "spawn.carrier": "t3_code", "spawn.source": "t3_code", secret_key: "drop-me" },
+      cols: 120, rows: 40, agent: "codex", agent_status: "idle", turn: 1, keep: false,
+    }],
+  });
+  assert.equal(isT3CodeTerminal(cached.agents[0]), true);
+  assert.deepEqual(cached.agents[0].labels, { "spawn.carrier": "t3_code", "spawn.source": "t3_code" });
+  assert.equal(cached.agents[0].title, "");
+  assert.equal(cached.agents[0].cwd, "");
+});
