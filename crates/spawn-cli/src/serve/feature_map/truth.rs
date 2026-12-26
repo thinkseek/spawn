@@ -1,6 +1,7 @@
 //! `GET /api/features/truth` ([`feature_truth_answer`]): live cached truth or
 //! fail-closed verified precomputed release snapshot (`feature-truth.json`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -432,6 +433,11 @@ pub(crate) fn build_truth_payload(
     ] {
         counts[code] = json!(by_code.get(code).copied().unwrap_or(0));
     }
+    let feature_input_digests: BTreeMap<String, String> =
+        crate::feature_closure::compute_feature_input_digests(root, &registry, &code_graph)?
+            .into_iter()
+            .map(|(id, digest)| (id, digest.to_string()))
+            .collect();
     Ok(json!({
         "schema_version": spawn_core::feature_deps::TRUTH_SCHEMA_VERSION,
         "project": registry.boundary.project_name,
@@ -456,5 +462,6 @@ pub(crate) fn build_truth_payload(
             "diagnostics": code_graph.diagnostics.len(),
         },
         "production_tree": production_tree,
+        "feature_input_digests": feature_input_digests,
     }))
 }

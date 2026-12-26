@@ -39,6 +39,10 @@ pub struct BaselineCheckResult {
     pub tests: u32,
     /// Digest of the combined stdout and stderr.
     pub output_digest: Sha256,
+    /// Content-addressed Merkle digest of the feature's verification input
+    /// closure (`spawn-feature-input-closure-v3`) when this check ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<Sha256>,
 }
 
 /// What a gate verifier signs over a commit's baseline run.
