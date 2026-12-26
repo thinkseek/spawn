@@ -230,6 +230,7 @@ fn run(tree: &Path, argv: &[String], base: Option<&Path>) -> Result<(i32, Vec<u8
 }
 
 pub(super) const SCENARIO_ENV_STRIP: &[&str] = &[
+    "SPAWN_DATABASE_URL",
     "SPAWN_BASELINE_TREE",
     "SPAWN_SERVE_LOCAL_OPEN",
     "SPAWN_SERVE_OPEN_NETWORKS",
