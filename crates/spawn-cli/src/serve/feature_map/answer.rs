@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
+use spawn_core::coord::Sha256;
 use spawn_core::feature_coverage::EffectProbe;
 use spawn_core::feature_priority::{
     CapabilityInput, CapabilityPriority, ChainTier, EffectProbeState, GitChurn, LiveSignals,
@@ -92,6 +93,22 @@ pub(crate) fn feature_map(query: &str) -> Result<Value, String> {
     Ok(answer)
 }
 
+fn mission_input_digests<'a>(
+    cache: &'a mut BTreeMap<String, Option<BTreeMap<String, Sha256>>>,
+    source: &crate::config::FeatureCoverageSource,
+    mission: &Value,
+    anchor: Option<&Value>,
+) -> Option<&'a BTreeMap<String, Sha256>> {
+    let head = anchor
+        .and_then(|a| super::chain_proof::parse_live_anchor(Some(a)))
+        .map(|a| a.head)
+        .or_else(|| trimmed(&mission["baseline"]).map(str::to_string))?;
+    cache
+        .entry(head.clone())
+        .or_insert_with(|| super::truth::load_feature_input_digests(source, &head))
+        .as_ref()
+}
+
 pub(crate) fn read_map(
     store: &spawn_postgres::PostgresStore,
     mission: Option<i64>,
@@ -117,7 +134,8 @@ pub(crate) fn read_map(
     let moves = store.source_moved_transitions(&sources).map_err(err)?;
     let fallback_registry = crate::config::feature_registry_override();
     let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
-    let release_head = release_build_head(&crate::serve::default_feature_coverage_source());
+    let coverage_source = crate::serve::default_feature_coverage_source();
+    let release_head = release_build_head(&coverage_source);
     let fallback = fallback_registry
         .as_deref()
         .map(|registry| ControlPlaneFallback {
@@ -151,7 +169,9 @@ pub(crate) fn read_map(
         clock: VerifyClock::from_env(now),
         prefetched_probes: prefetched_probes.as_array().map(Vec::as_slice),
         prefetched_source_reds: Some(&prefetched_source_reds),
+        current_input_digests: None,
     };
+    let mut digest_cache: BTreeMap<String, Option<BTreeMap<String, Sha256>>> = BTreeMap::new();
     let single_truth: BTreeMap<i64, SingleTruthContext> = missions
         .iter()
         .filter_map(|m| {
@@ -160,9 +180,18 @@ pub(crate) fn read_map(
             let anchor = live_policy_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref())
                 .anchor()
                 .copied();
+            let mission_env = VerifyEnv {
+                current_input_digests: mission_input_digests(
+                    &mut digest_cache,
+                    &coverage_source,
+                    m,
+                    anchor,
+                ),
+                ..verify_env
+            };
             Some((
                 id,
-                verify_mission_tasks_crypto(store, m, stream, anchor, &verify_env),
+                verify_mission_tasks_crypto(store, m, stream, anchor, &mission_env),
             ))
         })
         .collect();

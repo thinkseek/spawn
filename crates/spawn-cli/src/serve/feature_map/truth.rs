@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rustix::fd::OwnedFd;
 use serde_json::{Value, json};
+use spawn_core::coord::Sha256;
 
 use crate::config::FeatureCoverageSource;
 use crate::serve::{BAD_REQUEST, answers, now_ms};
@@ -225,6 +226,40 @@ fn load_snapshot_truth(snapshot_path: &Path) -> Result<Value, String> {
         truth_registry_sha,
     )?;
     Ok(truth)
+}
+
+fn parse_feature_input_digests(payload: &Value) -> Option<BTreeMap<String, Sha256>> {
+    payload
+        .get("feature_input_digests")?
+        .as_object()?
+        .iter()
+        .map(|(id, v)| Some((id.clone(), v.as_str()?.parse().ok()?)))
+        .collect()
+}
+
+/// Load fail-closed `feature_input_digests` for `target_head` from `source`.
+pub(super) fn load_feature_input_digests(
+    source: &FeatureCoverageSource,
+    target_head: &str,
+) -> Option<BTreeMap<String, Sha256>> {
+    let (payload, head_key) = match source {
+        FeatureCoverageSource::PrecomputedSnapshot { snapshot_path } => {
+            (load_snapshot_truth(snapshot_path).ok()?, "snapshot_head")
+        }
+        FeatureCoverageSource::LiveRepo { root, registry } => {
+            if git_head_sha(&std::fs::canonicalize(root).ok()?).as_deref() != Some(target_head) {
+                return None;
+            }
+            let ans = live_truth_answer(root, registry);
+            if ans.status != 200 {
+                return None;
+            }
+            (serde_json::from_str(&ans.body).ok()?, "git_head")
+        }
+    };
+    (payload.get(head_key).and_then(Value::as_str) == Some(target_head))
+        .then(|| parse_feature_input_digests(&payload))
+        .flatten()
 }
 
 fn truth_utc_today() -> String {

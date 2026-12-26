@@ -834,6 +834,7 @@ impl WarmSplitFixture {
             clock: VerifyClock::from_env(crate::serve::now_ms()),
             prefetched_probes: None,
             prefetched_source_reds: None,
+            current_input_digests: None,
         }
     }
 }
@@ -1602,6 +1603,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
         clock: VerifyClock::from_env(crate::serve::now_ms()),
         prefetched_probes: None,
         prefetched_source_reds: None,
+        current_input_digests: None,
     };
     let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
     let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);

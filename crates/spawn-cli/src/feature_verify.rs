@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
-use spawn_core::coord::{BaselineAttestationStatement as Statement, BaselineCheckResult, Sha256};
+use spawn_core::coord::{
+    BaselineAttestationStatement as Statement, BaselineCheckResult, Sha256, TrustPolicy,
+    baseline_check_digest,
+};
 use spawn_core::feature_coverage::FeatureCheck;
+use spawn_node_proto::SigningKey;
 
 use crate::coord_store::keys::{load_signing_key, verify_ed25519_raw};
 use crate::missions::TempDirGuard;
 
-const USAGE: &str = "usage: spawn features verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--gate <scenarios-dir>] [--dry-run]";
+const USAGE: &str = "usage: spawn features verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--gate <scenarios-dir>] [--incremental] [--dry-run]";
 const FLAGS: &str = "--commit --repo --mission --only --signer --key --gate";
 const SCHEMA_UPGRADE: &str = "check-schema-upgrade";
 const NEEDS: &str = "# needs: controller:";
@@ -296,13 +300,65 @@ fn merge(row: &Value, fresh: Statement, pubkey: &[u8; 32]) -> Result<Statement, 
     })
 }
 
+fn compute_input_digests(
+    tree: &Path,
+    incremental: bool,
+) -> Result<BTreeMap<String, Sha256>, String> {
+    let reg_path = tree.join("docs/feature-map/registry.json");
+    let parsed = match crate::feature_inventory::load_registry(&reg_path) {
+        Ok(reg) => reg,
+        Err(e) if incremental => return Err(e),
+        Err(_) => return Ok(BTreeMap::new()),
+    };
+    let (graph, _) = crate::feature_inventory::build_code_graph(tree, &parsed.boundary)?;
+    crate::feature_closure::compute_feature_input_digests(tree, &parsed, &graph)
+}
+
+type VerifyFlags<'a> = (BTreeMap<&'a str, Vec<String>>, bool, bool);
+
+fn partition_incremental(
+    rows: &[Value],
+    selected: Selected,
+    input_digests: &BTreeMap<String, Sha256>,
+    trust: &TrustPolicy,
+    verifier: Sha256,
+    now_ms: i64,
+) -> (Vec<BaselineCheckResult>, Selected) {
+    let max_issued = now_ms.saturating_add(crate::serve::feature_map::MAX_FUTURE_CLOCK_SKEW_MS);
+    let best = crate::serve::feature_map::resolve_ca_proofs(
+        rows,
+        input_digests,
+        trust,
+        Some(verifier),
+        max_issued,
+    );
+    let (mut reused, mut to_run) = (Vec::new(), Vec::new());
+    for (id, kind, check) in selected {
+        let cd = baseline_check_digest(kind, &check);
+        if let Some(p) = best.get(&(id.clone(), cd)).filter(|p| p.result.passed)
+            && let Some(d) = p.result.input_digest
+        {
+            let short = p.attested_commit.get(..12).unwrap_or(&p.attested_commit);
+            eprintln!("{id}: reused input_digest={d} from {short}");
+            reused.push(p.result.clone());
+        } else {
+            to_run.push((id, kind, check));
+        }
+    }
+    (reused, to_run)
+}
+
 fn run_checks(
     repo: &Path,
     commit: &str,
     work: &Path,
     gate: Option<&Path>,
-    all: &Selected,
+    all: &[(String, &'static str, String)],
+    input_digests: &BTreeMap<String, Sha256>,
 ) -> Results {
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
     let (tree, base, ctl) = (work.join("tree"), work.join("base"), work.join("ctl"));
     let abs = repo.canonicalize().map_err(err)?;
     if gate.is_none() {
@@ -374,12 +430,12 @@ fn run_checks(
         eprintln!("{id}: passed={passed} exit={exit} tests={tests}");
         results.push(BaselineCheckResult {
             id: id.clone(),
-            check_digest: spawn_core::coord::baseline_check_digest(kind, check),
+            check_digest: baseline_check_digest(kind, check),
             exit,
             passed,
             tests,
             output_digest: Sha256::of(&output),
-            input_digest: None,
+            input_digest: input_digests.get(id).copied(),
         });
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));
@@ -400,37 +456,100 @@ fn resolve_gate(
     }
 }
 
-pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
-    let (mut flags, mut dry_run) = (BTreeMap::<&str, Vec<String>>::new(), false);
+fn parse_verify_flags(args: &[String]) -> Result<VerifyFlags<'_>, String> {
+    let (mut flags, mut dry_run, mut incremental) =
+        (BTreeMap::<&str, Vec<String>>::new(), false, false);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
-        dry_run |= flag == "--dry-run";
-        if flag != "--dry-run" {
-            let value = rest.next().filter(|_| FLAGS.split(' ').any(|f| f == flag));
-            flags
-                .entry(flag.as_str())
-                .or_default()
-                .push(value.ok_or(USAGE)?.clone());
+        match flag.as_str() {
+            "--dry-run" => dry_run = true,
+            "--incremental" => incremental = true,
+            other => {
+                let value = rest.next().filter(|_| FLAGS.split(' ').any(|f| f == other));
+                flags
+                    .entry(other)
+                    .or_default()
+                    .push(value.ok_or(USAGE)?.clone());
+            }
         }
     }
+    Ok((flags, dry_run, incremental))
+}
+
+fn resolve_incremental_runs(
+    store: Option<&spawn_postgres::PostgresStore>,
+    mission: Option<i64>,
+    auth: Option<(&str, &SigningKey)>,
+    selected: Selected,
+    input_digests: &BTreeMap<String, Sha256>,
+    verifier: Sha256,
+    now_ms: i64,
+) -> Result<(Vec<BaselineCheckResult>, Selected), String> {
+    let rows = store
+        .ok_or(USAGE)?
+        .feature_attestations_for_missions(&[mission.ok_or(USAGE)?])
+        .map_err(err)?;
+    let mut trust = crate::coord_cli::configured_trust_policy()?.unwrap_or_default();
+    if let Some((s, k)) = auth {
+        trust.insert_gate_key(s, k.public_key().0);
+        trust.insert_gate_verifier_digest(s, verifier);
+    }
+    if trust.gate_keys.is_empty() {
+        return Err(
+            "incremental verification requires configured trust anchors or --signer/--key".into(),
+        );
+    }
+    let (reused, to_run) =
+        partition_incremental(&rows, selected, input_digests, &trust, verifier, now_ms);
+    eprintln!(
+        "incremental: reused={} executed={}",
+        reused.len(),
+        to_run.len()
+    );
+    Ok((reused, to_run))
+}
+
+fn resolve_verify_auth(
+    dry_run: bool,
+    incremental: bool,
+    mission: Option<i64>,
+    signer: Option<&str>,
+    key_path: Option<&str>,
+) -> Result<(Option<i64>, Option<SigningKey>), String> {
+    let load = |k: &str| load_signing_key(Path::new(k));
+    match (dry_run, incremental, mission, signer, key_path) {
+        (true, true, _, Some(_), Some(k)) => Ok((None, Some(load(k)?))),
+        (true, ..) => Ok((None, None)),
+        (false, _, Some(m), Some(_), Some(k)) => Ok((Some(m), Some(load(k)?))),
+        _ => Err(format!("--mission, --signer and --key sign\n{USAGE}")),
+    }
+}
+
+pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
+    let (mut flags, dry_run, incremental) = parse_verify_flags(args)?;
     let only = flags.remove("--only").unwrap_or_default();
     let flag = |name: &str| flags.get(name).and_then(|v| v.last().cloned());
     let env = crate::config::env_value;
+    let mission = flag("--mission").and_then(|m| m.parse::<i64>().ok());
+    if incremental && mission.is_none() {
+        return Err(format!("--incremental requires --mission\n{USAGE}"));
+    }
     let repo = PathBuf::from(flag("--repo").unwrap_or_else(|| ".".into()));
     let wanted = format!("{}^{{commit}}", flag("--commit").ok_or(USAGE)?);
     let commit = git(&repo, &["rev-parse", "--verify", &wanted]).ok_or(wanted)?;
     let signer = flag("--signer").or_else(|| env("SPAWN_GATE_VERIFIER"));
     let key = flag("--key").or_else(|| env("SPAWN_GATE_SIGNING_KEY_FILE"));
-    let mission = flag("--mission").and_then(|m| m.parse::<i64>().ok());
-    let signing = match (dry_run, mission, &signer, key) {
-        (true, ..) => None,
-        (false, Some(m), Some(_), Some(k)) => Some((m, load_signing_key(Path::new(&k))?)),
-        _ => return Err(format!("--mission, --signer and --key sign\n{USAGE}")),
-    };
-    let store = match (mission, dry_run) {
-        (Some(_), false) => Some(crate::config::open_store()?),
-        (Some(_), true) => crate::config::open_store().ok(),
-        (None, _) => None,
+    let (sign_mission, sign_key) = resolve_verify_auth(
+        dry_run,
+        incremental,
+        mission,
+        signer.as_deref(),
+        key.as_deref(),
+    )?;
+    let store = match (mission, dry_run, incremental) {
+        (Some(_), false, _) | (Some(_), _, true) => Some(crate::config::open_store()?),
+        (Some(_), true, false) => crate::config::open_store().ok(),
+        (None, ..) => None,
     };
     let mission_gate = || {
         let row = store.as_ref()?.mission_by_id(mission?).ok()??;
@@ -442,23 +561,45 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let gate = resolve_gate(flag("--gate"), &tree, mission_gate)?;
     let scenarios = gate.clone().unwrap_or_else(|| tree.join("rsi/scenarios"));
     let registry = std::fs::read(tree.join("docs/feature-map/registry.json")).map_err(err)?;
+    let v_digest = verifier_digest(&tree, &scenarios)?;
+    let input_digests = compute_input_digests(&tree, incremental)?;
+    let selected = select(&registry, &only)?;
+    let now_ms = crate::serve::now_ms();
+    let (mut reused, to_run) = if incremental {
+        let auth = signer.as_deref().zip(sign_key.as_ref());
+        resolve_incremental_runs(
+            store.as_ref(),
+            mission,
+            auth,
+            selected,
+            &input_digests,
+            v_digest,
+            now_ms,
+        )?
+    } else {
+        (Vec::new(), selected)
+    };
+    let fresh = run_checks(
+        &repo,
+        &commit,
+        &work.path,
+        gate.as_deref(),
+        &to_run,
+        &input_digests,
+    )?;
+    reused.extend(fresh);
+    reused.sort_by(|a, b| a.id.cmp(&b.id));
     let statement = Statement {
         commit: spawn_core::id::CommitId::new(commit.clone()).map_err(err)?,
         registry_digest: Sha256::of(&registry),
-        verifier_digest: verifier_digest(&tree, &scenarios)?,
+        verifier_digest: v_digest,
         signer: spawn_core::coord::Text::new(signer.unwrap_or_else(|| "dry-run".into()))
             .map_err(err)?,
-        issued_at_ms: Some(crate::serve::now_ms()),
-        results: run_checks(
-            &repo,
-            &commit,
-            &work.path,
-            gate.as_deref(),
-            &select(&registry, &only)?,
-        )?,
+        issued_at_ms: Some(now_ms),
+        results: reused,
     };
     let code = i32::from(statement.results.iter().any(|r| !r.passed));
-    let Some((mission, key)) = signing else {
+    let Some((mission, key)) = sign_mission.zip(sign_key) else {
         println!("{}", serde_json::to_string(&statement).map_err(err)?);
         return Ok(code);
     };

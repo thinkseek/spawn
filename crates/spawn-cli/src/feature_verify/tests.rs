@@ -566,3 +566,244 @@ fn external_gate_supplies_web_node_modules_for_cmd_verify() {
         0
     );
 }
+
+fn inc_row_at(
+    key: &SigningKey,
+    commit: &str,
+    ver: Sha256,
+    issued_ts: i64,
+    at_ms: i64,
+    results: Vec<BaselineCheckResult>,
+) -> serde_json::Value {
+    let st = BaselineAttestationStatement {
+        commit: CommitId::new(commit).unwrap(),
+        registry_digest: Sha256::of(b"reg"),
+        verifier_digest: ver,
+        signer: Text::new("orb-gate").unwrap(),
+        issued_at_ms: Some(issued_ts),
+        results,
+    };
+    let bytes = st.encode().unwrap();
+    let sig = key.sign_b64u(&bytes);
+    json!({"commit": commit, "statement": String::from_utf8(bytes).unwrap(), "signature": sig, "at_ms": at_ms})
+}
+
+fn inc_row(
+    key: &SigningKey,
+    commit: &str,
+    ver: Sha256,
+    ts: i64,
+    results: Vec<BaselineCheckResult>,
+) -> serde_json::Value {
+    inc_row_at(key, commit, ver, ts, ts, results)
+}
+
+fn inc_res(
+    id: &str,
+    check_digest: Sha256,
+    input_digest: Option<Sha256>,
+    passed: bool,
+) -> BaselineCheckResult {
+    BaselineCheckResult {
+        id: id.into(),
+        check_digest,
+        exit: i32::from(!passed),
+        passed,
+        tests: 1,
+        output_digest: Sha256::of(b"out"),
+        input_digest,
+    }
+}
+
+#[test]
+fn incremental_partition_reuses_immutable_matches_and_fails_closed() {
+    use super::{partition_incremental, run_checks};
+    use spawn_core::coord::{TrustPolicy, baseline_check_digest};
+
+    let key = SigningKey::from_seed(&[51; 32]).unwrap();
+    let (ver_1, ver_2) = (Sha256::of(b"ver-1"), Sha256::of(b"ver-2"));
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("orb-gate", key.public_key().0);
+    trust.insert_gate_verifier_digest("orb-gate", ver_1);
+
+    let (commit_a, commit_b) = ("1".repeat(40), "2".repeat(40));
+    let old_ts = 1_000_000;
+    let now = old_ts + 30 * 86_400_000;
+    let cd_a = baseline_check_digest("test", "echo a");
+    let (d1, d2) = (Sha256::of(b"in-a"), Sha256::of(b"in-b"));
+
+    let rows = vec![inc_row(
+        &key,
+        &commit_a,
+        ver_1,
+        old_ts,
+        vec![
+            inc_res("cap-fail", cd_a, Some(d1), false),
+            inc_res("cap-legacy", cd_a, None, true),
+            inc_res("cap-reuse", cd_a, Some(d1), true),
+        ],
+    )];
+    let selected = vec![
+        ("cap-reuse".into(), "test", "echo a".into()),
+        ("cap-changed".into(), "test", "echo a".into()),
+        ("cap-check".into(), "test", "echo b".into()),
+        ("cap-legacy".into(), "test", "echo a".into()),
+        ("cap-fail".into(), "test", "echo a".into()),
+    ];
+    let digests = std::collections::BTreeMap::from([
+        ("cap-reuse".into(), d1),
+        ("cap-changed".into(), d2),
+        ("cap-check".into(), d1),
+        ("cap-legacy".into(), d1),
+        ("cap-fail".into(), d1),
+    ]);
+    let (reused, to_run) =
+        partition_incremental(&rows, selected.clone(), &digests, &trust, ver_1, now);
+    assert_eq!(reused.len(), 1);
+    assert_eq!(reused[0].id, "cap-reuse");
+    assert_eq!(to_run.len(), 4);
+
+    let (r_ver, t_ver) =
+        partition_incremental(&rows, selected.clone(), &digests, &trust, ver_2, now);
+    assert!(r_ver.is_empty() && t_ver.len() == 5);
+    let (r_untrusted, _) = partition_incremental(
+        &rows,
+        selected,
+        &digests,
+        &TrustPolicy::default(),
+        ver_1,
+        now,
+    );
+    assert!(r_untrusted.is_empty());
+
+    let override_rows = vec![
+        rows[0].clone(),
+        inc_row(
+            &key,
+            &commit_b,
+            ver_1,
+            old_ts + 1000,
+            vec![inc_res("cap-reuse", cd_a, Some(d1), false)],
+        ),
+    ];
+    let (r_ovr, _) = partition_incremental(
+        &override_rows,
+        vec![("cap-reuse".into(), "test", "echo a".into())],
+        &digests,
+        &trust,
+        ver_1,
+        now,
+    );
+    assert!(r_ovr.is_empty());
+
+    let tmp = scratch("inc-empty");
+    assert!(
+        run_checks(&tmp.path, &commit_b, &tmp.path, None, &[], &digests)
+            .unwrap()
+            .is_empty()
+    );
+    let err = cmd_verify(&verify_args(&tmp.path, &commit_b, &["--incremental"])).unwrap_err();
+    assert!(err.contains("--mission"), "{err}");
+}
+
+#[test]
+fn incremental_dominance_matrix_prefers_failure_unless_strictly_newer() {
+    use super::partition_incremental;
+    use spawn_core::coord::{TrustPolicy, baseline_check_digest};
+
+    let key = SigningKey::from_seed(&[52; 32]).unwrap();
+    let ver_1 = Sha256::of(b"ver-1");
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("orb-gate", key.public_key().0);
+    trust.insert_gate_verifier_digest("orb-gate", ver_1);
+    let (commit_a, commit_b) = ("1".repeat(40), "2".repeat(40));
+    let cd_a = baseline_check_digest("test", "echo a");
+    let d1 = Sha256::of(b"in-a");
+    let now = 30 * 86_400_000 + 1_000_000;
+    let digests = std::collections::BTreeMap::from([("cap-reuse".into(), d1)]);
+    let one = vec![("cap-reuse".into(), "test", "echo a".into())];
+    let mk = |c: &str, issued: i64, at_ms: i64, ok: bool| {
+        inc_row_at(
+            &key,
+            c,
+            ver_1,
+            issued,
+            at_ms,
+            vec![inc_res("cap-reuse", cd_a, Some(d1), ok)],
+        )
+    };
+    for (r1, r2, expect_reuse) in [
+        (
+            mk(&commit_a, 100, 101, false),
+            mk(&commit_b, 100, 102, true),
+            false,
+        ),
+        (
+            mk(&commit_a, 150, 150, true),
+            mk(&commit_b, 100, 200, false),
+            false,
+        ),
+        (
+            mk(&commit_a, 100, 999, true),
+            mk(&commit_b, 200, 200, false),
+            false,
+        ),
+        (
+            mk(&commit_a, 100, 200, false),
+            mk(&commit_b, 300, 300, true),
+            true,
+        ),
+    ] {
+        let (reused_case, _) =
+            partition_incremental(&[r1, r2], one.clone(), &digests, &trust, ver_1, now);
+        assert_eq!(!reused_case.is_empty(), expect_reuse);
+    }
+}
+
+#[test]
+fn cmd_verify_full_registry_emits_input_digest() {
+    let dir = scratch("inc-emit");
+    let reg = json!({
+        "schema_version": spawn_core::feature_coverage::SCHEMA_VERSION,
+        "initiative_id": "fv",
+        "boundary": {
+            "project_name": "fv",
+            "description": "t",
+            "included_categories": ["tracked-source"],
+            "exclusions": []
+        },
+        "features": [{
+            "id": "cap-a",
+            "title": "A",
+            "kind": "capability",
+            "summary": "A",
+            "files": ["docs/feature-map/registry.json"],
+            "relations": [],
+            "provenance": {},
+            "verification": {"check": {"kind": "test", "command": "echo '# pass 1'"}}
+        }]
+    })
+    .to_string();
+    let repo = init_repo(
+        &dir.path,
+        &[
+            ("docs/feature-map/registry.json", &reg),
+            ("scripts/rsi/gate.sh", "#!/bin/sh\n"),
+            ("rsi/scenarios/check-noop.sh", "echo ok\n"),
+        ],
+    );
+    let tree = dir.path.join("tree");
+    super::export_tree(&repo, "HEAD", &tree).unwrap();
+    let digests = super::compute_input_digests(&tree, true).unwrap();
+    assert!(digests.contains_key("cap-a"));
+    let res = super::run_checks(
+        &repo,
+        "HEAD",
+        &dir.path,
+        None,
+        &[("cap-a".into(), "test", "echo '# pass 1'".into())],
+        &digests,
+    )
+    .unwrap();
+    assert_eq!(res[0].input_digest, Some(digests["cap-a"]));
+}
