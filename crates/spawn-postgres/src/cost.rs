@@ -342,6 +342,80 @@ const SESSIONS: &str = concat!(
        'counted_since_ms', (select min(at_ms) from spawn_cost_session_messages))"
 );
 
+const NODE_USAGE: &str = r#"
+with rows as materialized (
+    select node, source, model, messages, input_tokens, output_tokens,
+           cache_write_tokens, cache_read_tokens, usd, recorded_at_ms,
+           (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric) as total
+      from spawn_node_usage_buckets
+     where bucket_ms >= ($1::bigint - ($1::bigint % 3600000))
+       and bucket_ms < $2::bigint
+),
+node_agg as (
+    select node,
+           sum(messages) as messages,
+           coalesce(sum(usd), 0) as usd,
+           jsonb_build_object(
+               'input', coalesce(sum(input_tokens), 0),
+               'output', coalesce(sum(output_tokens), 0),
+               'cache_write', coalesce(sum(cache_write_tokens), 0),
+               'cache_read', coalesce(sum(cache_read_tokens), 0)
+           ) as tokens,
+           max(recorded_at_ms) as last_recorded_at_ms,
+           coalesce(jsonb_agg(distinct source order by source), '[]'::jsonb) as sources
+      from rows group by node
+),
+latest_seen as (
+    select node, max(recorded_at_ms) as last_recorded_at_ms
+      from spawn_node_usage_buckets group by node
+),
+active_nodes as (
+    select name, last_beat_ms, lost_recorded
+      from spawn_node_state where status = 'active'
+)
+select jsonb_build_object(
+    'total', jsonb_build_object(
+        'usd', (select coalesce(sum(usd), 0) from rows),
+        'messages', (select coalesce(sum(messages), 0) from rows),
+        'tokens', (select jsonb_build_object(
+            'input', coalesce(sum(input_tokens), 0),
+            'output', coalesce(sum(output_tokens), 0),
+            'cache_write', coalesce(sum(cache_write_tokens), 0),
+            'cache_read', coalesce(sum(cache_read_tokens), 0)) from rows),
+        'unpriced_tokens', (select coalesce(sum(total) filter (where usd is null), 0) from rows)),
+    'by_node', coalesce((
+        select jsonb_agg(jsonb_build_object(
+            'node', n.name,
+            'status', case
+                when ls.last_recorded_at_ms >= $3::bigint - 900000 then 'reported'
+                when ls.last_recorded_at_ms is not null then 'stale'
+                when not n.lost_recorded and n.last_beat_ms >= $3::bigint - 120000 then 'no_collector'
+                else 'unreachable'
+            end,
+            'last_recorded_at_ms', ls.last_recorded_at_ms,
+            'messages', coalesce(a.messages, 0),
+            'tokens', coalesce(a.tokens, '{"input":0,"output":0,"cache_write":0,"cache_read":0}'::jsonb),
+            'usd', coalesce(a.usd, 0),
+            'sources', coalesce(a.sources, '[]'::jsonb)) order by n.name)
+          from active_nodes n
+          left join node_agg a on a.node = n.name
+          left join latest_seen ls on ls.node = n.name), '[]'::jsonb),
+    'by_model', coalesce((
+        select jsonb_agg(jsonb_build_object(
+            'model', model, 'source', source, 'messages', messages, 'tokens', tokens,
+            'usd', usd, 'unpriced_tokens', unpriced_tokens)
+            order by usd desc nulls last, model, source)
+          from (
+              select model, source, sum(messages) as messages, sum(usd) as usd,
+                     jsonb_build_object(
+                         'input', coalesce(sum(input_tokens), 0),
+                         'output', coalesce(sum(output_tokens), 0),
+                         'cache_write', coalesce(sum(cache_write_tokens), 0),
+                         'cache_read', coalesce(sum(cache_read_tokens), 0)
+                     ) as tokens,
+                     coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens
+                from rows group by model, source) g), '[]'::jsonb))"#;
+
 const BUDGETS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
          'mission', m.id, 'budget_usd', m.budget -> 'daily_usd',
@@ -652,6 +726,10 @@ impl PostgresStore {
         /// External Claude Code session cost in `[since_ms, until_ms)`.
         pub fn cost_sessions(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
             query_json(SESSIONS, &since_ms, &until_ms)
+        }
+        /// Hourly node-side local token usage buckets and fleet ingest status for `[since_ms, until_ms)`.
+        pub fn cost_node_usage(&self, since_ms: i64, until_ms: i64, now_ms: i64) -> Result<Value, StoreError> {
+            query_json(NODE_USAGE, &since_ms, &until_ms, &now_ms)
         }
     }
 
