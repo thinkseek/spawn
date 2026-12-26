@@ -165,7 +165,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     return stripTerminalMachine(activeAddress, machine);
   }, [activeAddress, selectedSummary, machine, locale, t]);
   const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  const isT3Carrier = selectedSummary?.labels?.["spawn.carrier"] === "t3_code";
+  const isT3Carrier =
+    selectedSummary?.labels?.["spawn.carrier"] === "t3_code" || Boolean(snapshot?.t3_json);
   const observeOnlyCarrier =
     isObserveOnlyTerminal(selectedSummary) ||
     (!isT3Carrier && /(^|\/)proc-/.test(activeAddress ?? ""));
@@ -185,6 +186,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     [isT3Carrier, snapshot?.t3_json],
   );
   const showStructuredT3 = isT3Carrier && t3Projection !== null && !showRawT3;
+  const effectiveTitle = !selectedSummary && t3Projection?.title ? t3Projection.title : titleLabel;
   const handleT3Respond = useCallback(
     async (payload: {
       request_id: string;
@@ -253,7 +255,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       : null;
   const [streamZh, streamEn] = capabilities.terminalExited
     ? ["已退出", "Exited"]
-    : observeOnlyCarrier ? ["只读快照", "Snapshot"] : STREAM_LABELS[attachState.kind];
+    : observeOnlyCarrier
+      ? ["只读快照", "Snapshot"]
+      : showStructuredT3
+        ? ["实时对话", "Live Chat"]
+        : STREAM_LABELS[attachState.kind];
   const canRetryFallback =
     liveStreamAllowed && attachState.kind === "fallback" && attachState.canRetry;
   const canReconnect =
@@ -287,8 +293,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             <SquareTerminal size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
             <span className="shrink-0 font-semibold text-info">{machine}</span>
             <span className="shrink-0 text-faint-foreground">·</span>
-            <span className="min-w-0 truncate font-medium text-foreground">{titleLabel}</span>
-            {engineLabel && engineLabel.toLowerCase() !== titleLabel.toLowerCase() && (
+            <span className="min-w-0 truncate font-medium text-foreground">{effectiveTitle}</span>
+            {engineLabel && engineLabel.toLowerCase() !== effectiveTitle.toLowerCase() && (
               <span className="hidden shrink-0 rounded bg-white/[0.08] px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-white/10 sm:inline">
                 {engineLabel}
               </span>
@@ -304,12 +310,26 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
           {activeAddress && (
             <span
               className="agent-observe-badge"
-              data-attach-state={capabilities.terminalExited ? "exited" : observeOnlyCarrier ? "snapshot" : attachState.kind}
+              data-attach-state={
+                capabilities.terminalExited
+                  ? "exited"
+                  : observeOnlyCarrier
+                    ? "snapshot"
+                    : showStructuredT3
+                      ? "live"
+                      : attachState.kind
+              }
               title={activeAddress}
             >
               <span
                 className="agent-observe-dot"
-                data-attach-dot={capabilities.terminalExited ? "fallback" : attachState.kind}
+                data-attach-dot={
+                  capabilities.terminalExited
+                    ? "fallback"
+                    : showStructuredT3
+                      ? "live"
+                      : attachState.kind
+                }
                 aria-hidden="true"
               />
               <span>{t(streamZh, streamEn)}</span>
