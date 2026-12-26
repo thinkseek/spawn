@@ -119,3 +119,72 @@ fn semantic_axis_classifier_parses_json_and_falls_back_to_rules() {
     assert_eq!(cls.urgency, TaskUrgency::Async);
     assert_eq!(cls.source, ClassifierSource::RuleTwoAxis {});
 }
+
+#[test]
+fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
+    use super::super::evaluator_report::api_evaluation;
+    use spawn_core::control::TaskEpisode;
+
+    let catalog = vec![
+        test_preset(
+            "fast-cc",
+            "claude",
+            "passthrough/deepseek-v4-1-flash-261214",
+            SkillGrade::L2,
+        ),
+        test_preset(
+            "slow-pi",
+            "pi",
+            "passthrough/deepseek-v4-1-flash-261214",
+            SkillGrade::L2,
+        ),
+        test_preset(
+            "l3-agy",
+            "agy",
+            "gemini-pro-orchestrator-neon",
+            SkillGrade::L3,
+        ),
+    ];
+    let mk_ep = |id: i64, preset: &str, outcome: &str, secs: i64| -> TaskEpisode {
+        serde_json::from_value(json!({
+            "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+            "session_id": format!("s{id}"), "brief": "task", "model": "default",
+            "difficulty": "l2", "preset_id": preset, "first_preset_id": preset,
+            "pinned": false, "state": "landed", "outcome": outcome,
+            "rework": 0, "quality_rejections": 0, "reroutes": 0, "restarts": 0,
+            "steals": 0, "deliveries": 1, "reports": 1,
+            "review_sync_points": [], "gate_verdicts": [],
+            "assigned_seq": id, "assigned_at_ms": 1_000, "delivered_at_ms": 1_000,
+            "closed_at_ms": 1_000 + secs * 1_000, "updated_at_ms": 1_000 + secs * 1_000,
+            "stages": []
+        }))
+        .expect("valid test episode")
+    };
+    let episodes = vec![
+        mk_ep(1, "fast-cc", "landed", 60),
+        mk_ep(2, "fast-cc", "landed", 70),
+        mk_ep(3, "fast-cc", "landed", 80),
+        mk_ep(4, "fast-cc", "landed", 75),
+        mk_ep(5, "fast-cc", "landed", 65),
+        mk_ep(6, "slow-pi", "over_budget", 500),
+        mk_ep(7, "slow-pi", "over_budget", 520),
+        mk_ep(8, "slow-pi", "over_budget", 510),
+        mk_ep(9, "slow-pi", "landed", 400),
+        mk_ep(10, "slow-pi", "landed", 410),
+    ];
+    let report = api_evaluation(&catalog, &[], &episodes, &Prices::built_in(), 10_000);
+    let board = report["model_harness_leaderboard"].as_array().unwrap();
+    assert_eq!(board[0]["preset_id"], "fast-cc");
+    assert_eq!(board[0]["harness"], "claude");
+    assert_eq!(board[0]["clean_pass_bps"], 10_000);
+    assert_eq!(board[0]["recommended_fit"], "interactive_fast");
+
+    let slow = board.iter().find(|r| r["preset_id"] == "slow-pi").unwrap();
+    assert_eq!(slow["timeout_samples"], 3);
+    assert_eq!(slow["clean_pass_bps"], 4_000);
+    assert_eq!(slow["recommended_fit"], "degraded_review");
+
+    let matrix = report["scenario_matrix"].as_array().unwrap();
+    assert_eq!(matrix.len(), 6);
+    assert_eq!(report["system_score"]["pool_readiness_score"], 100);
+}

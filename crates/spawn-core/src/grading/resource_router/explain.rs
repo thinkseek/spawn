@@ -109,6 +109,14 @@ pub(super) fn explain_winner(
             "cold-start fallback to trusted grading (observed {max_observed_samples}/{min_samples} judged peer samples): grade {}, state {}, cost_rank {}",
             winner.grade, winner.candidate.preset.state, winner.candidate.preset.cost_rank
         )),
+        EvidenceMode::EmpiricalPeerEvidence {} if policy == RoutingPolicy::Auto => {
+            let p80 = winner.candidate.peer_evidence.p80_exec_secs.max(winner.estimate.time.exec_secs);
+            reasons.push(format!(
+                "EffectFirstRouter (auto): clean-pass {}, expected {}s (p80 {}s), effect_loss {}",
+                format_bps(winner.estimate.clean_pass_bps),
+                winner.estimate.time.total_expected_secs, p80, winner.estimate.cost.effect_loss,
+            ));
+        }
         EvidenceMode::EmpiricalPeerEvidence {} => reasons.push(format!(
             "policy {policy}: expected delivery {}s (queue {}s + prep {}s + exec {}s + verify {}s + rework {}s), first-pass {}",
             winner.estimate.time.total_expected_secs,

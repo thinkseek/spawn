@@ -4936,6 +4936,9 @@ fn grading() -> Result<Value, String> {
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
             &catalog, &nodes, &episodes, &prices, now,
         );
+        payload["evaluation"] = crate::grading::evaluator_report::api_evaluation(
+            &catalog, &nodes, &episodes, &prices, now,
+        );
     }
     Ok(payload)
 }
