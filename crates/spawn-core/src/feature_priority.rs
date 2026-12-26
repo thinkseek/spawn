@@ -420,10 +420,9 @@ pub fn score_capabilities(
                     .min(100);
                 let raw_priority =
                     ((55 * fatality_score + 30 * heat_score + 15 * blast_score) / 100).min(100);
-                let priority_score = if matches!(cap.effect_state, EffectProbeState::Parked {}) {
-                    raw_priority.min(25)
-                } else {
-                    raw_priority
+                let priority_score = match cap.effect_state {
+                    EffectProbeState::Parked {} => raw_priority.min(25),
+                    _ => raw_priority,
                 };
                 CapabilityPriority {
                     id: cap.id.into(),
@@ -491,13 +490,13 @@ pub fn compute_priority(
                 .and_then(ChainTier::parse)
                 .unwrap_or(ChainTier::Support);
             let fan = fan_in.get(id).copied().unwrap_or(0);
-            let effect_state = match f.get("effect_probe").and_then(Value::as_object) {
+            let effect_state = match f
+                .get("effect_probe")
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+            {
                 None => EffectProbeState::NotDeclared {},
-                Some(obj)
-                    if obj.get("kind").and_then(Value::as_str) == Some("parked_until_consumer") =>
-                {
-                    EffectProbeState::Parked {}
-                }
+                Some("parked_until_consumer") => EffectProbeState::Parked {},
                 Some(_) => EffectProbeState::Active {},
             };
             Some((

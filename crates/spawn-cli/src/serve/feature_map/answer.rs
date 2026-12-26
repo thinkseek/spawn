@@ -157,8 +157,9 @@ pub(crate) fn read_map(
         .filter_map(|m| {
             let id = m["id"].as_i64()?;
             let stream = shared_stream(m, &siblings, &moves);
-            let anchor =
-                live_policy_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref()).anchor();
+            let anchor = live_policy_for(m, Some(&live_anchor), canonical_spawn_repo.as_deref())
+                .anchor()
+                .copied();
             Some((
                 id,
                 verify_mission_tasks_crypto(store, m, stream, anchor, &verify_env),
@@ -220,7 +221,7 @@ fn live_policy_for<'a>(
     mission: &Value,
     anchor: Option<&'a Value>,
     canonical: Option<&Path>,
-) -> LivePromotionPolicy<'a> {
+) -> LivePromotionPolicy<&'a Value> {
     if super::is_spawn_repo_mission_with(mission, canonical) {
         LivePromotionPolicy::SpawnDeployAnchor { anchor }
     } else {
@@ -708,13 +709,13 @@ fn attach_priority(
 fn mission_row(
     mission: &Value,
     deployments: &[Value],
-    live_policy: LivePromotionPolicy<'_>,
+    live_policy: LivePromotionPolicy<&Value>,
     blockers: &[Value],
     frictions: &[TaskFriction],
     fallback: Option<ControlPlaneFallback<'_>>,
     single_truth_by_mission: &BTreeMap<i64, SingleTruthContext>,
 ) -> Value {
-    let anchor = live_policy.anchor();
+    let anchor = live_policy.anchor().copied();
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, intent, mapping) = specs_for_with_fallback(mission, fallback);
     let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
