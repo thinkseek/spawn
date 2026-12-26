@@ -407,18 +407,32 @@ fn run_command_stdout_bounded(program: &str, args: &[&str], timeout: Duration) -
     }
 }
 
+fn choose_service_probe_state(user: Option<String>, system: Option<String>) -> String {
+    let is_terminal = |s: &str| s == "active" || s == "timeout";
+    if let Some(ref s) = user
+        && is_terminal(s)
+    {
+        return s.clone();
+    }
+    if let Some(ref s) = system
+        && is_terminal(s)
+    {
+        return s.clone();
+    }
+    system
+        .filter(|s| !s.is_empty())
+        .or_else(|| user.filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "inactive".to_string())
+}
+
 fn run_service_probe(unit: &str) -> String {
     let timeout = Duration::from_secs(8);
-    for args in [&["--user", "is-active", unit][..], &["is-active", unit][..]] {
-        if let Some(state) = run_command_stdout_bounded("systemctl", args, timeout)
-            && (state == "active"
-                || state == "timeout"
-                || (!state.is_empty() && args[0] == "--user"))
-        {
-            return state;
-        }
+    let user = run_command_stdout_bounded("systemctl", &["--user", "is-active", unit], timeout);
+    if matches!(user.as_deref(), Some("active" | "timeout")) {
+        return user.unwrap_or_else(|| "inactive".to_string());
     }
-    "inactive".to_string()
+    let system = run_command_stdout_bounded("systemctl", &["is-active", unit], timeout);
+    choose_service_probe_state(user, system)
 }
 
 pub(crate) struct ProbeRecordTarget<'a> {
@@ -549,8 +563,8 @@ pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProbeOutcome, evaluate_effect_probe, parse_args, parse_probe_args, validate_probe_url,
-        validate_systemd_unit,
+        ProbeOutcome, choose_service_probe_state, evaluate_effect_probe, parse_args,
+        parse_probe_args, validate_probe_url, validate_systemd_unit,
     };
     use spawn_core::feature_coverage::EffectProbe;
 
@@ -760,5 +774,20 @@ mod tests {
             (parsed.host.as_str(), parsed.json, parsed.record),
             ("n252", true, false)
         );
+
+        // System-level unit must not be shadowed when `--user is-active` prints "inactive".
+        assert_eq!(
+            choose_service_probe_state(Some("inactive".into()), Some("active".into())),
+            "active"
+        );
+        assert_eq!(
+            choose_service_probe_state(Some("active".into()), Some("inactive".into())),
+            "active"
+        );
+        assert_eq!(
+            choose_service_probe_state(Some("inactive".into()), Some("failed".into())),
+            "failed"
+        );
+        assert_eq!(choose_service_probe_state(None, None), "inactive");
     }
 }
