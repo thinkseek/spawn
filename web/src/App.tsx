@@ -1164,8 +1164,8 @@ function DashboardShellBody(p: {
                 makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies"),
                 makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
                 makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware"),
-                makeTab("grading", "评级", "Grading", { view: "grading", detail: null }, view === "grading"),
-                makeTab("scorecard", "评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard"),
+                makeTab("grading", "评估与路由", "Evaluator", { view: "grading", detail: null }, view === "grading"),
+                makeTab("scorecard", "系统评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard"),
               ],
             }
           : null;

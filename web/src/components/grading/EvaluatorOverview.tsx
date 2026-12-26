@@ -1,0 +1,269 @@
+import { ArrowUpRight, Compass, Gauge, MessageSquareText, Sparkles, Trophy } from "lucide-react";
+
+import {
+  formatBpsPercent,
+  gradeTone,
+  type GradingCatalog,
+  type RecommendedFit,
+  type RsiDiagnosticItem,
+} from "../../grading.ts";
+import { openMasterWithContext } from "../../masterContext.ts";
+import { Badge } from "../ui/badge";
+import { Card, CardHeader, FOCUS_RING, TD_CLS, TH_CLS, cx, trKey, useLocale } from "../ui";
+
+const FIT_LABELS: Record<RecommendedFit, [string, string, "success" | "info" | "warning" | "danger" | "purple" | "neutral"]> = {
+  interactive_fast: ["交互极速主力", "Interactive fast", "success"],
+  mainline_reliable: ["主线稳健主力", "Mainline reliable", "info"],
+  async_batch_only: ["仅限后台/批量", "Async / batch only", "warning"],
+  l3_frontier: ["L3 顶层攻坚", "L3 frontier", "purple"],
+  degraded_review: ["偏弱 · 建议降级", "Degraded · review", "danger"],
+  needs_evidence: ["缺实证样本", "Needs evidence", "neutral"],
+  inactive: ["未启用", "Inactive", "neutral"],
+};
+
+const GRADE_COPY = {
+  healthy: ["系统健康", "Healthy", "success", "text-success"],
+  degraded: ["存在短板 · 建议 RSI 升级", "Degraded · RSI advised", "warning", "text-warning"],
+  cold_start: ["冷启动积累中", "Cold-start", "info", "text-info"],
+} as const;
+
+function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
+  const ev = catalog.evaluation;
+  if (!ev) return [];
+  if (ev.rsi_diagnostics.length > 0) return ev.rsi_diagnostics;
+  const out: RsiDiagnosticItem[] = [];
+  for (const r of ev.model_harness_leaderboard) {
+    if (r.state === "active" && r.evidence_sufficient && ((r.clean_pass_bps ?? 10_000) < 7_500 || r.timeout_samples >= 2)) {
+      out.push({
+        id: `model-health:${r.preset_id}`, severity: "high",
+        category: r.timeout_samples >= 2 ? "model_harness_timeout" : "low_clean_pass", target: r.preset_id,
+        finding: `${r.preset_id} (${r.harness}/${r.model}) CleanPass ${formatBpsPercent(r.clean_pass_bps)}, timeouts ${r.timeout_samples}`,
+        recommended_action: "Restrict to async-only, switch harness, or disable preset",
+        rsi_command: `spawn grade disable ${r.preset_id}`,
+      });
+    }
+  }
+  for (const c of ev.scenario_matrix) {
+    if (c.urgency === "interactive" && !c.within_sla) {
+      out.push({
+        id: `sla-breach:${c.difficulty}:interactive`, severity: "high", category: "scenario_sla_risk",
+        target: `${c.difficulty.toUpperCase()} 交互`,
+        finding: `${c.difficulty.toUpperCase()} interactive -> ${c.selected_preset_id ?? "none"} (${c.expected_secs ?? "—"}s > SLA ${c.sla_secs ?? "—"}s)`,
+        recommended_action: "Add a faster interactive model × harness or relieve queue",
+        rsi_command: `spawn grade route --difficulty ${c.difficulty} --urgency interactive --json`,
+      });
+    }
+  }
+  if (ev.system_score.evidence_coverage_score < 50) {
+    out.push({
+      id: "cold-start:evidence-coverage", severity: "medium", category: "cold_start_gap", target: "active_pool",
+      finding: `Empirical evidence covers ${ev.system_score.evidence_coverage_score}% of active presets`,
+      recommended_action: "Run upkeep/reprobe to collect real CleanPass & p80 samples",
+      rsi_command: "spawn grade upkeep --apply --json",
+    });
+  }
+  const top = catalog.systemFriction.top[0];
+  if (top && top.incidents >= 3) {
+    out.push({
+      id: `friction:${top.bucket}`, severity: "medium", category: "system_friction", target: top.bucket,
+      finding: `${top.bucket}: ${top.incidents} incidents (${top.wasted_secs}s wasted)`,
+      recommended_action: "Fix this friction bucket in the next RSI repair cycle",
+      rsi_command: "spawn scorecard --json",
+    });
+  }
+  return out;
+}
+
+export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
+  const { locale, t } = useLocale();
+  const ev = catalog.evaluation;
+  if (!ev) return null;
+
+  const sc = ev.system_score;
+  const [zhGrade, enGrade, badgeTone, scoreCls] = GRADE_COPY[sc.grade];
+  const diagnostics = deriveDiagnostics(catalog);
+  const subScores = [
+    [t("模型净通过率 (CleanPass)", "Model CleanPass"), sc.clean_pass_score === null ? "—" : `${sc.clean_pass_score}%`, t("首轮无超时通过率加权", "Weighted first-pass excl. timeouts")],
+    [t("交互时延达标率 (SLA)", "Interactive SLA"), `${sc.interactive_sla_score}%`, "L1≤300s · L2≤420s · L3≤600s"],
+    [t("实证样本覆盖率", "Evidence coverage"), `${sc.evidence_coverage_score}%`, t("活跃池中样本≥5的占比", "Active presets with ≥5 samples")],
+    [t("场景池就绪率", "Scenario readiness"), `${sc.pool_readiness_score}%`, t("6 个场景中可路由的占比", "Routable cells out of 6")],
+  ] as const;
+
+  return (
+    <div className="flex flex-col gap-5">
+      <Card>
+        <CardHeader
+          icon={<Gauge size={14} />}
+          title={<span>{t("系统评估总分 · EffectFirstRouter", "System Evaluation Score · EffectFirstRouter")}</span>}
+          meta={
+            <a href="#/scorecard" className={cx("inline-flex items-center gap-1 text-caption text-info hover:underline", FOCUS_RING)}>
+              <span>{t("查看系统交付评分卡", "Open System Scorecard")}</span>
+              <ArrowUpRight size={12} />
+            </a>
+          }
+        />
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <span className={cx("tnum font-mono text-title-lg font-bold", scoreCls)}>
+                  {sc.overall_score}<span className="text-caption font-normal text-faint-foreground"> / 100</span>
+                </span>
+                <Badge tone={badgeTone}>{t(zhGrade, enGrade)}</Badge>
+              </div>
+              <p className="text-caption text-muted-foreground">
+                {t("三步决策：两轴分类 (SemanticAxisClassifier) → 净通过画像 (CleanPassEstimator) → 全局效果打分 (GlobalEffectScorer)。",
+                   "3-stage pipeline: SemanticAxisClassifier → CleanPassEstimator → GlobalEffectScorer.")}
+              </p>
+            </div>
+            <Badge tone={diagnostics.some((d) => d.severity === "high") ? "danger" : "info"}>
+              {t(`${diagnostics.length} 条 RSI 升级信号`, `${diagnostics.length} RSI upgrade signal(s)`)}
+            </Badge>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            {subScores.map(([label, value, hint]) => (
+              <div key={label} className="rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+                <div className="truncate text-micro text-muted-foreground">{label}</div>
+                <div className="tnum font-mono text-title font-semibold text-foreground">{value}</div>
+                <div className="truncate text-micro text-faint-foreground">{hint}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader
+          icon={<Trophy size={14} />}
+          title={<span>{t("Model × Harness 实测排行榜", "Model × Harness Leaderboard")}</span>}
+          meta={<span className="text-caption text-muted-foreground">{t("按净通过率 (CleanPass) 与 p80 耗时横向对比，识别最佳组合", "Ranked by CleanPass and p80 latency across model + harness pairs")}</span>}
+        />
+        <div className="overflow-x-auto">
+          <table className="tnum w-full min-w-[740px] border-collapse text-left text-caption">
+            <thead>
+              <tr className="border-b border-surface-border bg-inset/30">
+                <th className={TH_CLS}>{t("组合 (Model × Harness)", "Model × Harness")}</th>
+                <th className={TH_CLS}>{t("分层", "Tier")}</th>
+                <th className={cx(TH_CLS, "text-right")}>{t("净通过率", "CleanPass")}</th>
+                <th className={cx(TH_CLS, "text-right")}>{t("p80 耗时", "p80 exec")}</th>
+                <th className={cx(TH_CLS, "text-right")}>{t("超时 / 返工", "Timeout / Rework")}</th>
+                <th className={cx(TH_CLS, "text-right")}>{t("样本", "Samples")}</th>
+                <th className={TH_CLS}>{t("推荐定位", "Recommended fit")}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-surface-border">
+              {ev.model_harness_leaderboard.map((row) => {
+                const [fitZh, fitEn, fitTone] = FIT_LABELS[row.recommended_fit];
+                return (
+                  <tr key={row.preset_id} className="hover:bg-surface-hover/40">
+                    <td className={TD_CLS}>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-foreground">{row.preset_id}</span>
+                        <Badge tone="neutral">{row.harness}</Badge>
+                      </div>
+                      <div className="truncate font-mono text-micro text-muted-foreground">{row.model}</div>
+                    </td>
+                    <td className={TD_CLS}>
+                      {row.routing_grade ? <Badge tone={gradeTone(row.routing_grade)}>{row.routing_grade.toUpperCase()}</Badge> : <span className="text-faint-foreground">—</span>}
+                    </td>
+                    <td className={cx(TD_CLS, "text-right font-mono font-semibold")}>{formatBpsPercent(row.clean_pass_bps)}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>{row.p80_exec_secs !== null ? `${row.p80_exec_secs}s` : "—"}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>
+                      <span className={row.timeout_samples > 0 ? "font-semibold text-destructive" : "text-muted-foreground"}>{row.timeout_samples}</span>
+                      {" / "}
+                      <span className={row.rework_samples > 0 ? "text-warning" : "text-muted-foreground"}>{row.rework_samples}</span>
+                    </td>
+                    <td className={cx(TD_CLS, "text-right font-mono text-muted-foreground")}>{row.judged_samples}</td>
+                    <td className={TD_CLS}><Badge tone={fitTone}>{t(fitZh, fitEn)}</Badge></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader
+          icon={<Compass size={14} />}
+          title={<span>{t("场景路由速查矩阵 (难度 × 急迫度)", "Scenario Routing Matrix (Difficulty × Urgency)")}</span>}
+          meta={<span className="text-caption text-muted-foreground">{t("一眼看清 6 类场景下 EffectFirstRouter 当前自动选用哪个模型", "Live EffectFirstRouter (Auto) selection across all 6 scenarios")}</span>}
+        />
+        <div className="grid grid-cols-1 gap-2.5 p-4 md:grid-cols-2 lg:grid-cols-3">
+          {ev.scenario_matrix.map((cell) => (
+            <div
+              key={`${cell.difficulty}-${cell.urgency}`}
+              className={cx("flex min-w-0 flex-col gap-1.5 rounded-md border p-3", cell.within_sla ? "border-surface-border bg-inset/40" : "border-warning/50 bg-warning/5")}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Badge tone={gradeTone(cell.difficulty)}>{cell.difficulty.toUpperCase()}</Badge>
+                  <span className="text-label font-semibold text-foreground">
+                    {cell.urgency === "interactive" ? t("交互实时", "Interactive") : t("后台异步", "Async / Batch")}
+                  </span>
+                </div>
+                <Badge tone={cell.evidence_mode === "empirical" ? "success" : cell.evidence_mode === "cold_start" ? "info" : "danger"}>
+                  {cell.evidence_mode === "empirical" ? t("实证排序", "Empirical") : cell.evidence_mode === "cold_start" ? t("冷启动先验", "Cold-start") : t("无可用", "None")}
+                </Badge>
+              </div>
+              {cell.selected_preset_id ? (
+                <>
+                  <div className="truncate font-mono text-body font-semibold text-foreground">{cell.selected_preset_id}</div>
+                  <div className="truncate font-mono text-micro text-muted-foreground">{cell.harness}/{cell.model}</div>
+                  <div className="tnum flex flex-wrap gap-x-2 text-micro text-muted-foreground">
+                    <span>{t("净通过", "CleanPass")} {formatBpsPercent(cell.clean_pass_bps)}</span>
+                    <span>·</span>
+                    <span>{cell.expected_secs ?? "—"}s{cell.sla_secs !== null ? ` (SLA ≤${cell.sla_secs}s)` : ""}</span>
+                  </div>
+                </>
+              ) : (
+                <p className="text-caption text-destructive">{cell.why || t("无可用候选", "No eligible candidate")}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card>
+        <CardHeader
+          icon={<Sparkles size={14} className="text-warning" />}
+          title={<span>{t("RSI 自进化诊断清单", "RSI Upgrade Signals")}</span>}
+          meta={<span className="text-caption text-muted-foreground">{t("把评估发现的短板直接转化为可执行的系统升级动作", "Actionable findings ready for RSI upgrade cycles")}</span>}
+        />
+        <div className="p-4">
+          {diagnostics.length === 0 ? (
+            <p className="text-caption text-success">{t("当前模型池、交互 SLA 与系统摩擦均健康，暂无高优 RSI 修复项。", "Pool, interactive SLA, and friction are healthy.")}</p>
+          ) : (
+            <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
+              {diagnostics.map((d) => (
+                <li key={d.id} className="flex flex-wrap items-start justify-between gap-3 px-3 py-2.5">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone={d.severity === "high" ? "danger" : d.severity === "medium" ? "warning" : "info"}>
+                        {trKey(locale, { high: ["高优", "High"], medium: ["中优", "Medium"], info: ["提示", "Info"] }, d.severity)}
+                      </Badge>
+                      <span className="font-mono text-label font-semibold text-foreground">{d.target}</span>
+                      <span className="text-micro text-faint-foreground">{d.category}</span>
+                    </div>
+                    <p className="text-caption text-foreground/90">{d.finding}</p>
+                    <p className="text-micro text-muted-foreground">
+                      {t("建议动作：", "Action: ")}{d.recommended_action} · <code className="font-mono text-foreground/85 select-all">{d.rsi_command}</code>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openMasterWithContext({ kind: "alert", id: d.id, severity: `${d.severity} · ${d.finding} -> ${d.rsi_command}` })}
+                    className={cx("inline-flex shrink-0 items-center gap-1 rounded-md border border-surface-border bg-surface px-2.5 py-1.5 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}
+                  >
+                    <MessageSquareText size={12} />
+                    <span>{t("交给主控 RSI 升级", "Send to Master RSI")}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}

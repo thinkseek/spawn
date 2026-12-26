@@ -66,6 +66,57 @@ test("grading vocab/normalizers/money/tier grouping", () => {
   assert.equal(G.presetStateTone("demoted"), "warning");
   assert.ok(Array.isArray(G.groupByTopDownTier([])));
   assert.equal(G.taskGradingSummary({} as never), null);
+  const evCat = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      router_name: "EffectFirstRouter",
+      system_score: {
+        overall_score: 88,
+        grade: "healthy",
+        clean_pass_score: 92,
+        interactive_sla_score: 100,
+        evidence_coverage_score: 75,
+        pool_readiness_score: 100,
+      },
+      model_harness_leaderboard: [
+        {
+          preset_id: "fast-cc",
+          harness: "claude",
+          model: "ds-ufast",
+          state: "active",
+          routing_grade: "l2",
+          judged_samples: 10,
+          clean_pass_bps: 9600,
+          timeout_samples: 0,
+          rework_samples: 0,
+          p80_exec_secs: 65,
+          evidence_sufficient: true,
+          recommended_fit: "interactive_fast",
+        },
+      ],
+      scenario_matrix: [
+        {
+          difficulty: "l2",
+          urgency: "interactive",
+          selected_preset_id: "fast-cc",
+          harness: "claude",
+          model: "ds-ufast",
+          clean_pass_bps: 9600,
+          expected_secs: 90,
+          sla_secs: 420,
+          within_sla: true,
+          effect_loss: 88500,
+          evidence_mode: "empirical",
+          why: "EffectFirstRouter (auto)",
+        },
+      ],
+      rsi_diagnostics: [],
+    },
+  });
+  assert.equal(evCat.evaluation?.system_score.overall_score, 88);
+  assert.equal(evCat.evaluation?.model_harness_leaderboard[0]?.recommended_fit, "interactive_fast");
+  assert.equal(evCat.evaluation?.scenario_matrix[0]?.urgency, "interactive");
+  assert.equal(SC.DIMENSION_INFO.autonomy.label.zh, "人工介入率");
 });
 
 test("resources memory and storage formatting", () => {
