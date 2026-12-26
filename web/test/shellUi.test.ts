@@ -118,7 +118,13 @@ test("typography contract pins self-hosted Inter Variable, metric fallback, Open
   assert.match(indexCss, /font-family:\s*"Inter Variable"/);
   assert.match(indexCss, /font-family:\s*"Inter Fallback"/);
   assert.match(indexCss, /size-adjust:\s*107%/);
+  assert.match(indexCss, /--font-serif:[\s\S]*Noto Serif SC/);
+  assert.match(indexCss, /--font-literary:[\s\S]*LXGW WenKai/);
+  assert.match(indexCss, /--font-mono:[\s\S]*PingFang SC/);
   assert.match(baseCss, /font-optical-sizing:\s*auto/);
+  assert.match(baseCss, /font-kerning:\s*normal/);
+  assert.match(baseCss, /line-break:\s*strict/);
+  assert.match(baseCss, /\.prose-poetry/);
   assert.match(baseCss, /"cv05"\s*1/);
   assert.match(baseCss, /text-wrap:\s*balance/);
   assert.match(baseCss, /text-wrap:\s*pretty/);

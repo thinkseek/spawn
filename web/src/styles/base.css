@@ -452,6 +452,8 @@ html[data-sidebar-resizing="true"] {
      * cv02/cv03/cv04 open 3/4/6/9; cv11 uses single-story `a`.
      * Monospace overrides this with `"liga" 0, "calt" 0` in spawn.css. */
     font-optical-sizing: auto;
+    font-kerning: normal;
+    line-break: strict;
     font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv05" 1, "cv11" 1;
     /* `style` keyword = allow style synthesis, forbid weight synthesis.
      *
@@ -485,6 +487,22 @@ html[data-sidebar-resizing="true"] {
 
   p {
     text-wrap: pretty;
+  }
+
+  /* Classical poetry & literary excerpts: generous breathing room, regular weight,
+   * softened punctuation optical hang, and optional vertical-rl layout. */
+  .prose-poetry {
+    font-family: var(--font-literary);
+    font-weight: 400;
+    letter-spacing: 0.1em;
+    line-height: 2.15;
+    hanging-punctuation: allow-end;
+    font-feature-settings: "halt" 1;
+  }
+
+  .prose-poetry-vertical {
+    writing-mode: vertical-rl;
+    text-orientation: upright;
   }
 
   @supports (-webkit-touch-callout: none) {

@@ -45,10 +45,14 @@
     system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC",
     "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI",
     Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+  --font-serif: "Source Serif 4", "Newsreader", Georgia, "Noto Serif SC",
+    "Source Han Serif SC", "Songti SC", "Hiragino Mincho ProN", Cambria,
+    ui-serif, serif;
+  --font-literary: "LXGW WenKai", "Kaiti SC", "STKaiti", "Noto Serif SC",
+    "Source Han Serif SC", Georgia, serif;
   --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", "JetBrains Mono",
     "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono",
-    monospace;
+    "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", monospace;
 }
 
 html,
