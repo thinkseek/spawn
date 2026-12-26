@@ -1364,4 +1364,15 @@ test("parseT3Projection V2 fields, T3TimelineView rich SSR, localized approvals,
   assert.deepEqual(cached.agents[0].labels, { "spawn.carrier": "t3_code", "spawn.source": "t3_code" });
   assert.equal(cached.agents[0].title, "");
   assert.equal(cached.agents[0].cwd, "");
+
+  const attachOnly = parseT3Projection(JSON.stringify({
+    schema_version: 2,
+    messages: [
+      { id: "m-att", role: "user", text: "", attachments: [{ name: "only-file.md", kind: "file" }] },
+      { id: "m-empty", role: "user", text: "   " },
+    ],
+  }));
+  assert.ok(attachOnly);
+  assert.equal(attachOnly.messages.length, 1);
+  assert.equal(attachOnly.messages[0]?.attachments?.[0]?.name, "only-file.md");
 });

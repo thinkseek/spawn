@@ -371,21 +371,23 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
   let p: unknown;
   try { p = JSON.parse(raw); } catch { return null; }
   if (!isRecord(p)) return null;
-  const messages: T3ProjectionMessage[] = (Array.isArray(p.messages) ? p.messages : [])
-    .filter((m): m is JsonObj => isRecord(m) && typeof m.text === "string" && m.text.trim().length > 0)
-    .map((m) => {
-      const attachments = parseT3Attachments(m.attachments);
-      return {
-        id: optNonEmpty(m.id),
-        run_id: optNonEmpty(m.run_id),
-        role: m.role === "user" || m.role === "system" ? m.role : "assistant",
-        text: String(m.text),
-        streaming: m.streaming === true || undefined,
-        created_at: optNonEmpty(m.created_at),
-        updated_at: optNonEmpty(m.updated_at),
-        ...(attachments ? { attachments } : {}),
-      };
+  const messages: T3ProjectionMessage[] = [];
+  for (const m of Array.isArray(p.messages) ? p.messages : []) {
+    if (!isRecord(m)) continue;
+    const text = typeof m.text === "string" ? m.text : "";
+    const attachments = parseT3Attachments(m.attachments);
+    if (text.trim().length === 0 && !attachments) continue;
+    messages.push({
+      id: optNonEmpty(m.id),
+      run_id: optNonEmpty(m.run_id),
+      role: m.role === "user" || m.role === "system" ? m.role : "assistant",
+      text,
+      streaming: m.streaming === true || undefined,
+      created_at: optNonEmpty(m.created_at),
+      updated_at: optNonEmpty(m.updated_at),
+      ...(attachments ? { attachments } : {}),
     });
+  }
   const pending_requests: T3PendingRequest[] = (Array.isArray(p.pending_requests) ? p.pending_requests : [])
     .filter((r): r is JsonObj => isRecord(r) && typeof r.id === "string" && r.id.length > 0)
     .map((r) => ({

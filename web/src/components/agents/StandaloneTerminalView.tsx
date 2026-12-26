@@ -225,7 +225,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     activeAddress !== null &&
     !observeOnlyCarrier &&
     !capabilities.terminalExited &&
-    !isT3Carrier;
+    (!isT3Carrier || showRawT3);
   const interactiveLive =
     interactiveCapable &&
     liveStreamAllowed &&
