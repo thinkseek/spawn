@@ -1159,4 +1159,29 @@ test("parseT3Projection, postAgentRespondRequest, and T3ThreadPanel SSR contract
   } finally {
     globalThis.fetch = origFetch;
   }
+
+  // Regression: reduceSnapshot must update state when only t3_json changes (same guard/plain_lines).
+  const { reduceSnapshot } = await import("../src/agent-runtime/snapshot.ts");
+  const baseSnap = {
+    address: "n252/proc-abc123",
+    cols: 120,
+    rows: 40,
+    live_state: { state: "live" as const, pid: 1 },
+    title: "T3",
+    fidelity: { fidelity: "plain_text_only" as const, read_mode: { mode: "other" as const, detail: "t3_code" }, complete: true },
+    plain_lines: ["line1"],
+    agent: "agy",
+    agent_status: "blocked" as const,
+    blocker_visible: true,
+    choices: [],
+    t3_json: JSON.stringify({ messages: [], pending_requests: [{ id: "req-1", kind: "command" }] }),
+    guard: "0x0123456789abcdef",
+  };
+  const s1 = reduceSnapshot({ kind: "idle" }, { type: "fetch_succeeded", address: baseSnap.address, snapshot: baseSnap as never, nowMs: 1000 });
+  const nextSnap = { ...baseSnap, t3_json: JSON.stringify({ messages: [], pending_requests: [] }) };
+  const s2 = reduceSnapshot(s1, { type: "fetch_succeeded", address: baseSnap.address, snapshot: nextSnap as never, nowMs: 1500 });
+  assert.equal(s2.kind, "ready");
+  if (s2.kind === "ready") {
+    assert.equal(s2.snapshot.t3_json, nextSnap.t3_json);
+  }
 });
