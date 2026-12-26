@@ -1235,3 +1235,52 @@ test("Markdown upgrades: code toolbar, diff coloring, alerts, nested/task lists,
   const narrowHtml = renderToStaticMarkup(createElement(Markdown, { source: "Plain paragraph" }));
   assert.ok(narrowHtml.includes("max-w-[65ch]"), "default wide=false keeps 65ch cap");
 });
+
+test("parseT3Projection V2/V1 compat, T3TimelineView rich SSR, and localized T3PendingRequestsBar", async () => {
+  const { parseT3Projection } = await import("../src/agent-runtime/validators.ts");
+  const { T3TimelineView, T3PendingRequestsBar } = await import("../src/components/agents/T3ThreadPanel.tsx");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  const v1 = parseT3Projection(JSON.stringify({ title: "V1", messages: [{ role: "user", text: "hi" }] }));
+  assert.ok(v1 && v1.messages.length === 1 && v1.work_items === undefined && v1.plans === undefined);
+  const attachOnly = parseT3Projection(JSON.stringify({
+    schema_version: 2,
+    messages: [{ id: "m-att", role: "user", text: "", attachments: [{ name: "only.md", kind: "file" }] }, { role: "user", text: "  " }],
+  }));
+  assert.equal(attachOnly?.messages.length, 1);
+  assert.equal(attachOnly?.messages[0]?.attachments?.[0]?.name, "only.md");
+
+  const v2 = parseT3Projection(JSON.stringify({
+    schema_version: 2, status: "working", model: "claude-opus-4-6", branch: "feat/t3-panel",
+    worktree_path: "/data01/wt", runtime_mode: "full-access", interaction_mode: "plan",
+    live_activity: "Running checks", active_run_started_at: "2026-12-26T16:00:00Z", omitted_messages: 4,
+    messages: [
+      { id: "u1", run_id: "r1", role: "user", text: "Upgrade chat", created_at: "2026-12-26T16:00:00Z", attachments: [{ name: "spec.md" }] },
+      { id: "a1", run_id: "r1", role: "assistant", text: "## Summary\nUpdated `T3ThreadPanel.tsx:10`.", updated_at: "2026-12-26T16:01:00Z" },
+    ],
+    work_items: [
+      { id: "w1", run_id: "r1", type: "file_change", status: "completed", file_path: "a.tsx", additions: 20, deletions: 4 },
+      { id: "w2", run_id: "r1", type: "command_execution", status: "completed", command: "npm test", exit_code: 0, detail: "ok" },
+      { id: "w3", run_id: "r2", type: "command_execution", status: "running", title: "Running checks" },
+    ],
+    plans: [
+      { id: "p1", run_id: "r1", kind: "proposed_plan", status: "ready", title: "Rollout Plan", markdown: "1. Build\n2. Ship" },
+      { id: "p2", run_id: "r1", kind: "todo_list", title: "Checklist", steps: [{ id: "s1", text: "Parse V2", status: "completed" }, { id: "s2", text: "Ship", status: "in_progress" }] },
+    ],
+    turn_diffs: [{ run_id: "r1", files_count: 2, additions: 42, deletions: 7, files: [{ path: "Markdown.tsx", additions: 30, deletions: 5 }] }],
+    pending_requests: [
+      { id: "req-default", kind: "command", prompt: "Run `git status`?" },
+      { id: "req-multi", kind: "user_input", questions: [{ id: "q1", question: "Select targets", multi_select: true, allow_custom_answer: true, options: [{ label: "Web" }, { label: "CLI" }] }] },
+    ],
+  }));
+  assert.ok(v2 && v2.schema_version === 2 && v2.branch === "feat/t3-panel" && v2.work_items?.length === 3 && v2.plans?.length === 2 && v2.turn_diffs?.length === 1);
+  const html = renderToStaticMarkup(createElement(T3TimelineView, { projection: v2, locale: "zh", optimisticMessage: "Follow-up" }));
+  for (const s of ["t3-thread-timeline", "已省略较早的 4 条消息", "feat/t3-panel", "spec.md", "已完成 2 步 · 展开过程", "Running checks", "Rollout Plan", "1/2", "+42", "-7", "Follow-up", "发送中…"]) {
+    assert.ok(html.includes(s), `missing timeline token: ${s}`);
+  }
+  const zhReq = renderToStaticMarkup(createElement(T3PendingRequestsBar, { requests: v2.pending_requests, locale: "zh", onRespond: async () => null }));
+  assert.ok(zhReq.includes("允许一次") && !zhReq.includes("允许一次 / Allow") && zhReq.includes("git status") && zhReq.includes("Select targets") && zhReq.includes("t3-request-submit"));
+  const enReq = renderToStaticMarkup(createElement(T3PendingRequestsBar, { requests: [v2.pending_requests[0]], locale: "en", onRespond: async () => null }));
+  assert.ok(enReq.includes("Allow once") && enReq.includes("Decline"));
+});

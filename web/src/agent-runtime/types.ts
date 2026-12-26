@@ -24,7 +24,8 @@ export type TuiAction =
   | { action: "send_text"; text: string; policy: SendPolicy; wait_timeout_ms?: number }
   | { action: "send_keys"; keys: string[]; expected_guard?: string }
   | { action: "interrupt"; timeout_ms?: number }
-  | { action: "wait_settled"; after_turn?: number; output_contains?: string; timeout_ms: number };
+  | { action: "wait_settled"; after_turn?: number; output_contains?: string; timeout_ms: number }
+  | { action: "respond_request"; request_id: string; decision?: string; feedback?: string; answers?: Record<string, string> };
 
 export type AgentHttpError =
   | { kind: "unauthorized"; message: string }
