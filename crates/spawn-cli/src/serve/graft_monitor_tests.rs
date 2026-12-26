@@ -95,8 +95,9 @@ fn graft_monitor_redaction_byte_cap_and_token_file() {
         true,
         Some(&json!({
             "state": "degraded", "engine": "codex", "model": "gpt-6.3", "terminal_local": "t9", "restarts": 1,
+            "fallback": true, "fallback_reason": "rate_limited",
             "activity": "Authorization: Bearer super_secret_token_999",
-            "error": "https://user:pass12345@example.com/hook failed",
+            "last_error": "https://user:pass12345@example.com/hook failed",
         })),
     );
     assert!(
@@ -106,6 +107,8 @@ fn graft_monitor_redaction_byte_cap_and_token_file() {
             .contains("super_secret_token_999")
     );
     assert!(!g["error"].as_str().unwrap().contains("pass12345"));
+    assert_eq!(g["fallback"], true);
+    assert_eq!(g["fallback_reason"], "rate_limited");
 
     let mut lines = vec!["a".repeat(50), "b".repeat(50), "c".repeat(50)];
     trim_history_lines(&mut lines, 10, 110);

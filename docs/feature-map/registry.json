@@ -3738,6 +3738,7 @@
         "crates/spawn-cli/src/serve/home.rs",
         "crates/spawn-cli/src/serve/home/actions.rs",
         "crates/spawn-cli/src/serve/home/fleet.rs",
+        "crates/spawn-cli/src/serve/home/fleet_tests.rs",
         "crates/spawn-cli/src/serve/home/missions.rs",
         "crates/spawn-cli/src/serve/home/recovery_tests.rs",
         "crates/spawn-cli/src/serve/home/test_fixtures.rs",

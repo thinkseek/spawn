@@ -82,6 +82,12 @@ export interface NodeGuardianCardModel {
   screenPreview: readonly string[] | null;
   coresHint: string | null;
   engineHint: string | null;
+  modelHint: string | null;
+  primaryModel: string | null;
+  fallback: boolean;
+  fallbackReason: string | null;
+  poolSize: number | null;
+  healthyCandidates: number | null;
   restarts: number;
   lastError: string | null;
   updatedAtMs: number | null;
@@ -254,6 +260,8 @@ function guardianStatusOf(
   livePane: DiscoveredTerminal | null,
   rawState: string | null,
 ): GuardianCardStatus {
+  const s = (rawState ?? "").toLowerCase();
+  if (s === "degraded" || s === "restarting") return "recovering";
   if (livePane) {
     if (livePane.agent_status === "working") return "running";
     if (livePane.agent_status === "blocked") return "recovering";
@@ -261,7 +269,6 @@ function guardianStatusOf(
     // A live carrier alone does not prove a running turn.
   }
   if (!nodeOnline) return "offline";
-  const s = (rawState ?? "").toLowerCase();
   if (s === "working" || s === "running") return "running";
   if (s === "starting" || s === "recovering" || s === "blocked") return "recovering";
   if (s === "error" || s === "offline") return "offline";
@@ -358,6 +365,12 @@ export function deriveNodeGuardians(
       screenPreview,
       coresHint,
       engineHint,
+      modelHint: pane?.labels?.["spawn_model"] ?? g?.model ?? null,
+      primaryModel: g?.primary_model ?? null,
+      fallback: pane?.labels?.["spawn_guardian_fallback"] === "true" || g?.fallback === true,
+      fallbackReason: pane?.labels?.["spawn_guardian_reason"] ?? g?.fallback_reason ?? null,
+      poolSize: g?.pool_size ?? null,
+      healthyCandidates: g?.healthy_candidates ?? null,
       restarts: g?.restarts ?? 0,
       lastError: g?.last_error ?? null,
       updatedAtMs: g?.updated_at_ms ?? node.sampled_ms,
@@ -383,6 +396,12 @@ export function deriveNodeGuardians(
       screenPreview: pickPreviewLines(pane.screen_preview),
       coresHint: null,
       engineHint: pane.agent ?? null,
+      modelHint: pane.labels?.["spawn_model"] ?? null,
+      primaryModel: null,
+      fallback: pane.labels?.["spawn_guardian_fallback"] === "true",
+      fallbackReason: pane.labels?.["spawn_guardian_reason"] ?? null,
+      poolSize: null,
+      healthyCandidates: null,
       restarts: 0,
       lastError: null,
       updatedAtMs: null,
@@ -416,6 +435,12 @@ export function deriveNodeGuardians(
         screenPreview: pickPreviewLines(ops.terminal?.screen_preview, ops.agent.screen_preview),
         coresHint: null,
         engineHint: ops.terminal?.agent ?? ops.agent.engine ?? null,
+        modelHint: ops.terminal?.labels?.["spawn_model"] ?? null,
+        primaryModel: null,
+        fallback: false,
+        fallbackReason: null,
+        poolSize: null,
+        healthyCandidates: null,
         restarts: 0,
         lastError: null,
         updatedAtMs: ops.agent.activity.last_event_at_ms,
@@ -1134,17 +1159,35 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 : card.nodeOnline
                   ? t("按需", "On-demand")
                   : t("离线", "Offline");
-              const footerMeta = [coresLabel, stateCue].filter(Boolean).join(" · ");
+              const poolMeta =
+                card.poolSize !== null && (card.poolSize > 1 || card.fallback || card.status === "recovering")
+                  ? `${card.healthyCandidates ?? 0}/${card.poolSize}`
+                  : null;
+              const shortModel = card.modelHint ? card.modelHint.split("/").pop() ?? card.modelHint : null;
+              const footerMeta = [coresLabel, stateCue, poolMeta].filter(Boolean).join(" · ");
+              const cardTitle = [
+                card.liveAddress ? `${card.nodeName} (${card.liveAddress})` : card.nodeName,
+                card.modelHint
+                  ? card.fallback && card.primaryModel
+                    ? `${card.primaryModel} → ${card.modelHint}`
+                    : card.modelHint
+                  : null,
+                card.fallbackReason ? card.fallbackReason : null,
+                poolMeta ? `pool ${poolMeta}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
               return (
                 <button
                   key={card.nodeName}
                   type="button"
                   data-guardian-card={card.nodeName}
                   data-guardian-status={card.status}
+                  data-guardian-fallback={card.fallback ? "true" : undefined}
                   data-presence-kind={presence.kind}
                   data-presence-tone={presence.kind}
                   data-agent-row-address={card.liveAddress ?? undefined}
-                  title={card.liveAddress ? `${card.nodeName} (${card.liveAddress})` : card.nodeName}
+                  title={cardTitle}
                   disabled={disabled}
                   onClick={() => {
                     if (card.liveAddress) p.onSelectTerminal(card.liveAddress);
@@ -1167,9 +1210,19 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                           {engineLabel}
                         </span>
                       )}
+                      {card.fallback && (
+                        <span className="shrink-0 rounded bg-warning-muted px-1 py-px text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/25">
+                          {t("兜底", "Fallback")}
+                        </span>
+                      )}
                     </div>
                     <PresenceStatusPill presence={presence} locale={locale} />
                   </div>
+                  {shortModel && (
+                    <div className="truncate px-0.5 font-mono text-[10px] text-faint-foreground">
+                      {shortModel}
+                    </div>
+                  )}
 
                   {/* Body: Semantic Presence Stage (Zero Raw Terminal Boxes) */}
                   <PresenceStage presence={presence} locale={locale} />

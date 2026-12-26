@@ -32,7 +32,8 @@ use spawn_node_proto::grant::{
     JobKind, NODE_OWNED_ENV, SignedGrant, grant_signing_input,
 };
 use spawn_node_proto::heartbeat::{
-    Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, MAX_BATTERY_PCT, MAX_CPU_PCT_TENTHS,
+    Ack, Beat, FEATURE_USAGE_REPORT, GuardianBeat, GuardianFallbackReason, MAX_BATTERY_PCT,
+    MAX_CPU_PCT_TENTHS,
     MAX_RELEASE_ASSETS, MAX_REMAINING_MINS, NEXT_BEAT_IDLE_MS, PowerTelemetry, Release, Upgrade,
     UpgradeState,
 };
@@ -905,12 +906,23 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
         id: "g1".into(),
         result: Some(BridgeRpcResult::EnsureGuardian {
             terminal: "guardian-n252".into(),
-            status: "running".into(),
+            status: "live".into(),
+            engine: Some("agy".into()),
+            model: Some("gemini-helium-low".into()),
+            fallback: true,
+            fallback_reason: Some(GuardianFallbackReason::RateLimited),
         }),
         error: None,
     });
     let encoded_resp = encode_bridge_frame(&ensure_resp).unwrap();
     assert_eq!(parse_bridge_frame(&encoded_resp).unwrap(), ensure_resp);
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"rpc_resp","id":"g1","result":{"method":"guardian.ensure","terminal":"guardian-n252","status":"live","fallback_reason":"rate_limited"}}"#
+        )
+        .is_err(),
+        "fallback_reason requires fallback=true or status=degraded"
+    );
     assert!(
         parse_bridge_frame(
             br#"{"kind":"rpc_resp","id":"g1","result":{"method":"guardian.ensure","terminal":"guardian-n252","status":"running","unknown":true}}"#
@@ -943,12 +955,21 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
     let mut beat = Beat::parse(&read_td("node-protocol-v1", "heartbeat.req.json")).unwrap();
     beat.guardian = Some(GuardianBeat {
         enabled: true,
-        state: "running".into(),
+        state: "live".into(),
+        mode: Some("resident".into()),
         agent_id: Some("agent_guardian_n252".into()),
         session_id: Some("session_guardian_n252".into()),
         terminal_local: Some("guardian-n252".into()),
-        engine: Some("claude".into()),
-        model: Some("claude-sonnet-4".into()),
+        engine: Some("agy".into()),
+        model: Some("gemini-helium-low".into()),
+        primary_engine: Some("claude".into()),
+        primary_model: Some("claude-sonnet-4".into()),
+        fallback: true,
+        fallback_reason: Some(GuardianFallbackReason::RateLimited),
+        switches: Some(1),
+        pool_size: Some(3),
+        healthy_candidates: Some(2),
+        candidates: vec!["claude/claude-sonnet-4".into(), "agy/gemini-helium-low".into()],
         pid: Some(4242),
         restarts: 1,
         last_error: None,
@@ -960,6 +981,26 @@ fn guardian_wire_protocol_and_activity_adversarial_contracts() {
     assert_eq!(
         beat.validate().unwrap_err(),
         Error::Body("guardian.terminal_local")
+    );
+    let base_g = beat.guardian.clone().unwrap();
+    let mut bad = base_g.clone();
+    bad.terminal_local = Some("guardian-n252".into());
+    bad.fallback = false;
+    bad.state = "live".into();
+    assert_eq!(
+        bad.validate().unwrap_err(),
+        Error::Body("guardian.fallback_reason")
+    );
+    let mut bad_pool = base_g.clone();
+    bad_pool.terminal_local = Some("guardian-n252".into());
+    bad_pool.healthy_candidates = Some(4);
+    assert_eq!(bad_pool.validate().unwrap_err(), Error::Body("guardian.pool"));
+    let mut bad_cand = base_g;
+    bad_cand.terminal_local = Some("guardian-n252".into());
+    bad_cand.candidates = vec!["bad\ncand".into()];
+    assert_eq!(
+        bad_cand.validate().unwrap_err(),
+        Error::Body("guardian.candidates")
     );
 }
 
