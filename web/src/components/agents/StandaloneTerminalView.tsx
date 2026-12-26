@@ -1,10 +1,11 @@
-import { ArrowLeft, RefreshCw, Send, Square, SquareTerminal } from "lucide-react";
+import { ArrowLeft, MessageSquareText, RefreshCw, Send, Square, SquareTerminal } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
   diagnoseAttachFailure,
   terminalMachine,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
+import { parseT3Projection } from "../../agent-runtime/validators.ts";
 import {
   validateTerminalAddress,
   visibleAgentsForRole,
@@ -14,6 +15,7 @@ import {
   fetchGlobalAgents,
   peekGlobalAgents,
   postAgentInterrupt,
+  postAgentRespondRequest,
   postAgentSendText,
 } from "../../globalAgents";
 import {
@@ -43,6 +45,7 @@ import {
   terminalStatusPill,
 } from "./agentConsoleHelpers";
 import { QuickKeyBar } from "./QuickKeyBar";
+import { T3PendingRequestsBar, T3TimelineView } from "./T3ThreadPanel";
 import {
   AgentObserveViewportLayer,
   INITIAL_CONNECTING_STATE,
@@ -176,6 +179,30 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const [composerText, setComposerText] = useState("");
   const [composerBusy, setComposerBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
+  const [showRawT3, setShowRawT3] = useState(false);
+  const t3Projection = useMemo(
+    () => (isT3Carrier ? parseT3Projection(snapshot?.t3_json) : null),
+    [isT3Carrier, snapshot?.t3_json],
+  );
+  const showStructuredT3 = isT3Carrier && t3Projection !== null && !showRawT3;
+  const handleT3Respond = useCallback(
+    async (payload: {
+      request_id: string;
+      decision?: string;
+      feedback?: string;
+      answers?: Record<string, string>;
+    }): Promise<string | null> => {
+      if (!activeAddress) return t("无效终端地址", "Invalid terminal address");
+      const res = await postAgentRespondRequest(activeAddress, payload).catch((err) => ({
+        ok: false as const,
+        error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
+      }));
+      if (!res.ok) return res.error.message;
+      setRefreshSeq((s) => s + 1);
+      return null;
+    },
+    [activeAddress, t],
+  );
   const handleT3Send = useCallback(async () => {
     const text = composerText.trim();
     if (!activeAddress || !text || composerBusy) return;
@@ -302,7 +329,19 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
               </Badge>
             </span>
           )}
-          {canReconnect && (
+          {isT3Carrier && t3Projection && (
+            <button
+              type="button"
+              data-testid="t3-view-toggle"
+              onClick={() => setShowRawT3((v) => !v)}
+              title={showRawT3 ? t("切换到结构化对话视图", "Switch to conversation view") : t("切换到原始终端视图", "Switch to raw terminal view")}
+              className={DARK_BTN}
+            >
+              {showRawT3 ? <MessageSquareText size={12} aria-hidden="true" /> : <SquareTerminal size={12} aria-hidden="true" />}
+              <span className="hidden sm:inline">{showRawT3 ? t("对话", "Chat") : t("终端", "Raw")}</span>
+            </button>
+          )}
+          {canReconnect && !showStructuredT3 && (
             <button
               type="button"
               data-attach-retry=""
@@ -376,38 +415,52 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
           )}
 
           <div ref={viewportContainerRef} className="relative min-h-0 min-w-0 w-full flex-1 overflow-hidden">
-            <div
-              data-screen-snapshot=""
-              className="absolute inset-0 min-w-0 w-full overflow-auto scroll-smooth px-2.5 py-2.5 sm:px-4 sm:py-3 font-mono text-[11px] sm:text-[12px] leading-5 text-terminal-foreground"
-            >
-              {snapshot === null ? (
-                <Loading label={t("正在连接终端…", "Connecting terminal…")} className="space-y-2 py-2">
-                  {Array.from({ length: 12 }, (_, idx) => (
-                    <Skeleton key={idx} width={`${60 + ((idx * 17) % 38)}%`} height={14} radius={4} />
-                  ))}
-                </Loading>
-              ) : (
-                <SnapshotScreenPre
-                  snapshot={snapshot}
-                  styledLines={styledLines}
-                  fontSize={fitFontSize}
-                  locale={locale}
-                />
-              )}
-            </div>
-            {liveStreamAllowed && (
-              <AgentObserveViewportLayer
-                attachKey={`${activeAddress}:${attachmentId}`}
-                address={activeAddress}
-                attachState={attachState}
-                interactive={interactiveCapable}
-                controllerRef={attachControllerRef}
-                onStateChange={setAttachState}
-                onTerminalExited={() => setRefreshSeq((s) => s + 1)}
-                paneSize={snapshot ? { cols: snapshot.cols, rows: snapshot.rows } : null}
-              />
+            {showStructuredT3 && t3Projection ? (
+              <T3TimelineView projection={t3Projection} locale={locale} />
+            ) : (
+              <>
+                <div
+                  data-screen-snapshot=""
+                  className="absolute inset-0 min-w-0 w-full overflow-auto scroll-smooth px-2.5 py-2.5 sm:px-4 sm:py-3 font-mono text-[11px] sm:text-[12px] leading-5 text-terminal-foreground"
+                >
+                  {snapshot === null ? (
+                    <Loading label={t("正在连接终端…", "Connecting terminal…")} className="space-y-2 py-2">
+                      {Array.from({ length: 12 }, (_, idx) => (
+                        <Skeleton key={idx} width={`${60 + ((idx * 17) % 38)}%`} height={14} radius={4} />
+                      ))}
+                    </Loading>
+                  ) : (
+                    <SnapshotScreenPre
+                      snapshot={snapshot}
+                      styledLines={styledLines}
+                      fontSize={fitFontSize}
+                      locale={locale}
+                    />
+                  )}
+                </div>
+                {liveStreamAllowed && (
+                  <AgentObserveViewportLayer
+                    attachKey={`${activeAddress}:${attachmentId}`}
+                    address={activeAddress}
+                    attachState={attachState}
+                    interactive={interactiveCapable}
+                    controllerRef={attachControllerRef}
+                    onStateChange={setAttachState}
+                    onTerminalExited={() => setRefreshSeq((s) => s + 1)}
+                    paneSize={snapshot ? { cols: snapshot.cols, rows: snapshot.rows } : null}
+                  />
+                )}
+              </>
             )}
           </div>
+
+          {isT3Carrier && interactiveCapable && activeAddress && !capabilities.terminalExited && t3Projection && t3Projection.pending_requests.length > 0 && (
+            <T3PendingRequestsBar
+              requests={t3Projection.pending_requests}
+              locale={locale}
+              onRespond={handleT3Respond}
+            />
+          )}
 
           {isT3Carrier && interactiveCapable && activeAddress && !capabilities.terminalExited ? (
             <form

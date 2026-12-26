@@ -1077,3 +1077,86 @@ test("postAgentSendText and postAgentInterrupt post canonical TuiAction payloads
     globalThis.fetch = origFetch;
   }
 });
+
+test("parseT3Projection, postAgentRespondRequest, and T3ThreadPanel SSR contracts", async () => {
+  const { parseT3Projection } = await import("../src/agent-runtime/validators.ts");
+  const { postAgentRespondRequest } = await import("../src/globalAgents.ts");
+  const { T3TimelineView, T3PendingRequestsBar } = await import("../src/components/agents/T3ThreadPanel.tsx");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  assert.equal(parseT3Projection(null), null);
+  assert.equal(parseT3Projection("not-json"), null);
+
+  const proj = parseT3Projection(JSON.stringify({
+    title: "T3 Phase 2",
+    status: "waiting",
+    model: "ano/gemini-4-neon",
+    messages: [
+      { id: "m1", role: "user", text: "请审批并继续" },
+      { id: "m2", role: "assistant", text: "等待确认权限", streaming: true },
+    ],
+    pending_requests: [
+      {
+        id: "req-1",
+        kind: "command",
+        prompt: "Allow git push?",
+        reason: "Push PR",
+        options: [{ decision: "accept", label: "Allow once" }, { decision: "decline", label: "Deny" }],
+      },
+      {
+        id: "req-2",
+        kind: "user_input",
+        questions: [{
+          id: "q1",
+          header: "Deploy",
+          question: "Roll out now?",
+          options: [{ label: "Yes", description: "Immediate" }],
+          allow_custom_answer: true,
+        }],
+      },
+    ],
+  }));
+  assert.ok(proj);
+  assert.equal(proj.messages.length, 2);
+  assert.equal(proj.pending_requests.length, 2);
+
+  const timelineHtml = renderToStaticMarkup(createElement(T3TimelineView, { projection: proj, locale: "zh" }));
+  assert.ok(timelineHtml.includes("t3-thread-timeline"));
+  assert.ok(timelineHtml.includes("请审批并继续"));
+  assert.ok(timelineHtml.includes("输出中"));
+
+  const reqHtml = renderToStaticMarkup(createElement(T3PendingRequestsBar, {
+    requests: proj.pending_requests,
+    locale: "zh",
+    onRespond: async () => null,
+  }));
+  assert.ok(reqHtml.includes("Allow git push?"));
+  assert.ok(reqHtml.includes("Roll out now?"));
+  assert.ok(reqHtml.includes("t3-decision-accept"));
+  assert.ok(reqHtml.includes("t3-request-submit"));
+
+  const origFetch = globalThis.fetch;
+  const calls: Array<{ url: string; body?: unknown }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), body: typeof init?.body === "string" ? JSON.parse(init.body) : null });
+    return new Response(JSON.stringify({ ok: true, outcome: "responded" }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const r = await postAgentRespondRequest("n252/proc-abc123", {
+      request_id: "req-1",
+      decision: "accept",
+      feedback: "ok",
+    });
+    assert.equal(r.ok, true);
+    assert.equal(calls[0].url, "/api/agents/n252%2Fproc-abc123/action");
+    assert.deepEqual(calls[0].body, {
+      action: "respond_request",
+      request_id: "req-1",
+      decision: "accept",
+      feedback: "ok",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

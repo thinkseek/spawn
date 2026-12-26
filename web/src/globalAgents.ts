@@ -421,3 +421,23 @@ export function postAgentInterrupt(
 ): Promise<AgentResult<AgentActionResponse>> {
   return postAgentAction(address, { action: "interrupt" }, signal);
 }
+
+export function postAgentRespondRequest(
+  address: string,
+  req: {
+    request_id: string;
+    decision?: string;
+    feedback?: string;
+    answers?: Record<string, string>;
+  },
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentActionResponse>> {
+  const payload: Record<string, unknown> = {
+    action: "respond_request",
+    request_id: req.request_id,
+  };
+  if (req.decision) payload.decision = req.decision;
+  if (req.feedback) payload.feedback = req.feedback;
+  if (req.answers && Object.keys(req.answers).length > 0) payload.answers = req.answers;
+  return postAgentAction(address, payload, signal);
+}
