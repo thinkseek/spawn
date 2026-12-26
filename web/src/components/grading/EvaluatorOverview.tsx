@@ -1,4 +1,4 @@
-import { ArrowUpRight, Compass, Gauge, MessageSquareText, Sparkles, Trophy } from "lucide-react";
+import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, MessageSquareText, Sparkles, Trophy } from "lucide-react";
 
 import {
   formatBpsPercent,
@@ -27,6 +27,14 @@ const GRADE_COPY = {
   cold_start: ["冷启动积累中", "Cold-start", "info", "text-info"],
 } as const;
 
+const BLAME_LABELS: Record<string, [string, string]> = {
+  router_misclassification: ["路由误判", "Router misclass"],
+  model_capability_or_speed: ["模型能力/慢速", "Model / speed"],
+  harness_compat: ["Harness 兼容", "Harness compat"],
+  system_friction: ["基建摩擦", "System friction"],
+  none: ["无明显短板", "None"],
+};
+
 function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
   const ev = catalog.evaluation;
   if (!ev) return [];
@@ -36,7 +44,8 @@ function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
     if (r.state === "active" && r.evidence_sufficient && ((r.clean_pass_bps ?? 10_000) < 7_500 || r.timeout_samples >= 2)) {
       out.push({
         id: `model-health:${r.preset_id}`, severity: "high",
-        category: r.timeout_samples >= 2 ? "model_harness_timeout" : "low_clean_pass", target: r.preset_id,
+        category: r.timeout_samples >= 2 ? "model_harness_timeout" : "low_clean_pass",
+        blame_bucket: "model_capability_or_speed", target: r.preset_id, expected_score_gain: 12,
         finding: `${r.preset_id} (${r.harness}/${r.model}) CleanPass ${formatBpsPercent(r.clean_pass_bps)}, timeouts ${r.timeout_samples}`,
         recommended_action: "Restrict to async-only, switch harness, or disable preset",
         rsi_command: `spawn grade disable ${r.preset_id}`,
@@ -47,7 +56,7 @@ function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
     if (c.urgency === "interactive" && !c.within_sla) {
       out.push({
         id: `sla-breach:${c.difficulty}:interactive`, severity: "high", category: "scenario_sla_risk",
-        target: `${c.difficulty.toUpperCase()} 交互`,
+        blame_bucket: "model_capability_or_speed", target: `${c.difficulty.toUpperCase()} 交互`, expected_score_gain: 8,
         finding: `${c.difficulty.toUpperCase()} interactive -> ${c.selected_preset_id ?? "none"} (${c.expected_secs ?? "—"}s > SLA ${c.sla_secs ?? "—"}s)`,
         recommended_action: "Add a faster interactive model × harness or relieve queue",
         rsi_command: `spawn grade route --difficulty ${c.difficulty} --urgency interactive --json`,
@@ -56,7 +65,8 @@ function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
   }
   if (ev.system_score.evidence_coverage_score < 50) {
     out.push({
-      id: "cold-start:evidence-coverage", severity: "medium", category: "cold_start_gap", target: "active_pool",
+      id: "cold-start:evidence-coverage", severity: "medium", category: "cold_start_gap",
+      blame_bucket: "router_misclassification", target: "active_pool", expected_score_gain: 6,
       finding: `Empirical evidence covers ${ev.system_score.evidence_coverage_score}% of active presets`,
       recommended_action: "Run upkeep/reprobe to collect real CleanPass & p80 samples",
       rsi_command: "spawn grade upkeep --apply --json",
@@ -65,7 +75,8 @@ function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
   const top = catalog.systemFriction.top[0];
   if (top && top.incidents >= 3) {
     out.push({
-      id: `friction:${top.bucket}`, severity: "medium", category: "system_friction", target: top.bucket,
+      id: `friction:${top.bucket}`, severity: "medium", category: "system_friction",
+      blame_bucket: "system_friction", target: top.bucket, expected_score_gain: 7,
       finding: `${top.bucket}: ${top.incidents} incidents (${top.wasted_secs}s wasted)`,
       recommended_action: "Fix this friction bucket in the next RSI repair cycle",
       rsi_command: "spawn scorecard --json",
@@ -129,6 +140,54 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
               </div>
             ))}
           </div>
+          {ev.loss_attribution && (
+            <div className="grid grid-cols-2 gap-2 border-t border-surface-border pt-3 lg:grid-cols-4">
+              {([
+                ["router_misclassification", ev.loss_attribution.router_misclassification],
+                ["model_capability_or_speed", ev.loss_attribution.model_capability_or_speed],
+                ["harness_compat", ev.loss_attribution.harness_compat],
+                ["system_friction", ev.loss_attribution.system_friction],
+              ] as const).map(([key, count]) => {
+                const isPrimary = ev.loss_attribution?.primary_bottleneck === key;
+                const [zh, en] = BLAME_LABELS[key];
+                return (
+                  <div
+                    key={key}
+                    className={cx(
+                      "flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro",
+                      isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50",
+                    )}
+                  >
+                    <span className="truncate text-muted-foreground">{t(zh, en)}</span>
+                    <span className="flex items-center gap-1.5 font-mono font-semibold text-foreground">
+                      <span className="tnum">{count}</span>
+                      {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {ev.drift_alerts.length > 0 && (() => {
+            const degraded = ev.drift_alerts.filter((d) => d.drift_status === "degraded");
+            return (
+              <div className="flex flex-wrap items-center gap-2 border-t border-surface-border pt-2.5 text-micro">
+                <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+                  <Activity size={12} />
+                  {t("7d/30d 漂移哨兵", "7d/30d Drift Guard")}
+                </span>
+                {degraded.length === 0 ? (
+                  <Badge tone="success">{t(`正常（监测 ${ev.drift_alerts.length} 个组合）`, `Stable (${ev.drift_alerts.length} monitored)`)}</Badge>
+                ) : (
+                  degraded.map((d) => (
+                    <Badge key={d.preset_id} tone="danger">
+                      {`${d.preset_id}: -${Math.floor(d.clean_pass_drop_bps / 100)}pp · p80 ${Math.floor(d.p80_ratio_bps / 100)}%${d.mix_shifted ? " (mix)" : ""}`}
+                    </Badge>
+                  ))
+                )}
+              </div>
+            );
+          })()}
         </div>
       </Card>
 
@@ -182,6 +241,47 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           </table>
         </div>
       </Card>
+
+      {ev.model_harness_matrix.some((m) => m.harness_count >= 2) && (
+        <Card>
+          <CardHeader
+            icon={<GitCompare size={14} />}
+            title={<span>{t("同模型 × 多 Harness 横向对比", "Model × Harness 2D Matrix")}</span>}
+            meta={<span className="text-caption text-muted-foreground">{t("同一模型在不同 Harness 下的实测净通过率与 p80 差距", "Compare the same model across harnesses side-by-side")}</span>}
+          />
+          <div className="grid grid-cols-1 gap-3 p-4 lg:grid-cols-2">
+            {ev.model_harness_matrix.filter((m) => m.harness_count >= 2).map((m) => (
+              <div key={m.model} className="space-y-2 rounded-md border border-surface-border bg-inset/30 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="truncate font-mono text-label font-semibold text-foreground">{m.model}</span>
+                  <Badge tone="success">{t(`最佳：${m.best_harness}`, `Best: ${m.best_harness}`)}</Badge>
+                </div>
+                {m.comparison_note && <p className="text-micro text-muted-foreground">{m.comparison_note}</p>}
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {m.harnesses.map((h) => (
+                    <div
+                      key={h.preset_id}
+                      className={cx(
+                        "rounded border px-2.5 py-1.5 text-micro",
+                        h.preset_id === m.best_preset_id ? "border-success/50 bg-success/5" : "border-surface-border bg-surface/60",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1 font-mono font-semibold text-foreground">
+                        <span>{h.harness}</span>
+                        <span>{formatBpsPercent(h.clean_pass_bps)}</span>
+                      </div>
+                      <div className="tnum flex justify-between text-faint-foreground">
+                        <span className="truncate">{h.preset_id}</span>
+                        <span>{h.p80_exec_secs !== null ? `${h.p80_exec_secs}s` : "—"}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <Card>
         <CardHeader
@@ -242,12 +342,19 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       <Badge tone={d.severity === "high" ? "danger" : d.severity === "medium" ? "warning" : "info"}>
                         {trKey(locale, { high: ["高优", "High"], medium: ["中优", "Medium"], info: ["提示", "Info"] }, d.severity)}
                       </Badge>
+                      {d.blame_bucket && BLAME_LABELS[d.blame_bucket] && (
+                        <Badge tone="neutral">{t(BLAME_LABELS[d.blame_bucket][0], BLAME_LABELS[d.blame_bucket][1])}</Badge>
+                      )}
+                      {d.expected_score_gain !== null && d.expected_score_gain > 0 && (
+                        <Badge tone="info">{`+${d.expected_score_gain} ${t("分", "pts")}`}</Badge>
+                      )}
                       <span className="font-mono text-label font-semibold text-foreground">{d.target}</span>
                       <span className="text-micro text-faint-foreground">{d.category}</span>
                     </div>
                     <p className="text-caption text-foreground/90">{d.finding}</p>
                     <p className="text-micro text-muted-foreground">
-                      {t("建议动作：", "Action: ")}{d.recommended_action} · <code className="font-mono text-foreground/85 select-all">{d.rsi_command}</code>
+                      {d.recommended_action ? `${t("建议动作：", "Action: ")}${d.recommended_action} · ` : ""}
+                      <code className="font-mono text-foreground/85 select-all">{d.rsi_command}</code>
                     </p>
                   </div>
                   <button
