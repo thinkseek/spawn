@@ -17,8 +17,9 @@ use crate::serve::{lock, trimmed};
 
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
-    BaselineTtlPolicy, BaselineTtlState, RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode,
-    StaleBaseline, compute_runtime_verdicts, feature_release_evidence, load_mission_baseline,
+    BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof, RuntimeProbeObservation,
+    RuntimeSummary, SourceRedEpisode, StaleBaseline, compute_runtime_verdicts,
+    feature_release_evidence, load_content_addressed_proofs, load_mission_baseline,
     load_verified_baseline, mission_release_evidence, parse_runtime_probes, parse_source_reds,
     summarize_runtime,
 };
@@ -146,6 +147,8 @@ pub(super) struct SingleTruthContext {
     pub(super) baseline: Option<VerifiedBaseline>,
     pub(super) baseline_stale: Option<StaleBaseline>,
     pub(super) baseline_rejected: Option<String>,
+    pub(super) content_addressed_proofs: BTreeMap<(String, Sha256), ContentAddressedProof>,
+    pub(super) content_addressed_target: Option<String>,
     pub(super) runtime_probes: Vec<RuntimeProbeObservation>,
     pub(super) source_reds: Vec<SourceRedEpisode>,
     pub(super) runtime_probe_max_ttl_ms: i64,
@@ -166,6 +169,8 @@ impl Default for SingleTruthContext {
             baseline: None,
             baseline_stale: None,
             baseline_rejected: None,
+            content_addressed_proofs: BTreeMap::new(),
+            content_addressed_target: None,
             runtime_probes: Vec::new(),
             source_reds: Vec::new(),
             runtime_probe_max_ttl_ms: crate::config::DEFAULT_FEATURE_RUNTIME_PROBE_TTL_SECS
@@ -180,6 +185,7 @@ impl Default for SingleTruthContext {
 pub(super) enum ProofSource {
     VerifiedTaskChain,
     SignedBaseline,
+    ContentAddressedBaseline,
 }
 
 impl ProofSource {
@@ -187,6 +193,7 @@ impl ProofSource {
         match self {
             Self::VerifiedTaskChain => "verified_task_chain",
             Self::SignedBaseline => "signed_baseline",
+            Self::ContentAddressedBaseline => "content_addressed_baseline",
         }
     }
 }
@@ -863,6 +870,7 @@ fn partition_mission_tasks<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct VerifyEnv<'a> {
     pub(super) cas_dir: Option<&'a Path>,
     pub(super) trust: Option<&'a TrustPolicy>,
@@ -871,6 +879,7 @@ pub(super) struct VerifyEnv<'a> {
     pub(super) clock: VerifyClock,
     pub(super) prefetched_probes: Option<&'a [Value]>,
     pub(super) prefetched_source_reds: Option<&'a Value>,
+    pub(super) current_input_digests: Option<&'a BTreeMap<String, Sha256>>,
 }
 
 fn load_runtime_observations(
@@ -978,6 +987,15 @@ pub(super) fn verify_mission_tasks_crypto(
     ctx.baseline = loaded.valid;
     ctx.baseline_stale = loaded.stale;
     ctx.baseline_rejected = loaded.rejected;
+    ctx.content_addressed_target.clone_from(&target);
+    ctx.content_addressed_proofs = load_content_addressed_proofs(
+        store,
+        &missions,
+        target.as_deref(),
+        env.current_input_digests,
+        trust,
+        clock,
+    );
     let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
     let attested = match trust {
         Some(_) => store
@@ -1089,6 +1107,32 @@ fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<OwnPr
         commit: commit.to_string(),
         proof_hash: Sha256::of(leaf.as_bytes()).to_string(),
         source: ProofSource::SignedBaseline,
+    }))
+}
+
+fn content_addressed_result(
+    spec: &Spec,
+    ctx: &SingleTruthContext,
+) -> Option<Result<OwnProof, String>> {
+    let (kind, check) = spec.verification.as_ref()?.check.run_parts()?;
+    let cd = baseline_check_digest(kind, check);
+    let proof = ctx.content_addressed_proofs.get(&(spec.id.clone(), cd))?;
+    let target = ctx.content_addressed_target.as_deref()?;
+    if !proof.passed {
+        return Some(Err(format!(
+            "content-addressed baseline check failed at {} (exit {})",
+            short_commit(&proof.attested_commit),
+            proof.exit
+        )));
+    }
+    let leaf = format!(
+        "spawn-single-truth-ca-baseline-leaf-v1\n{target}\n{}\n{}\n{}\n{}",
+        proof.attested_commit, proof.statement_digest, spec.id, proof.input_digest
+    );
+    Some(Ok(OwnProof {
+        commit: target.to_string(),
+        proof_hash: Sha256::of(leaf.as_bytes()).to_string(),
+        source: ProofSource::ContentAddressedBaseline,
     }))
 }
 
@@ -1399,6 +1443,7 @@ fn derive_node_base_truth(
     let own = own_verified.contains_key(&spec.id);
     let baseline_failure = baseline_result(spec, ctx)
         .and_then(Result::err)
+        .or_else(|| content_addressed_result(spec, ctx).and_then(Result::err))
         .filter(|_| !own);
     let task_rejection = match_rejected_task_reason(spec, ctx);
     let rejected = ctx
@@ -1664,10 +1709,14 @@ pub(super) fn attach_single_truth(
                     source: ProofSource::VerifiedTaskChain,
                 })
             };
+            let ca = content_addressed_result(spec, ctx);
             let own = match (direct, baseline_result(spec, ctx)) {
                 (true, Some(result)) => result.ok(),
-                (true, None) => task(),
-                (false, result) => task().or_else(|| result.and_then(Result::ok)),
+                (true, None) => task().or_else(|| ca.and_then(Result::ok)),
+                (false, result) => task().or_else(|| match ca {
+                    Some(res) => res.ok(),
+                    None => result.and_then(Result::ok),
+                }),
             }?;
             Some((spec.id.clone(), own))
         })

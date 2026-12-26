@@ -16,7 +16,7 @@ use super::chain_proof::{
 };
 use super::model::Spec;
 
-pub(super) const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
 
 fn opt_trimmed<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
     item.get(key).and_then(trimmed)
@@ -385,6 +385,102 @@ pub(super) fn load_verified_baseline(
         stale,
         rejected,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ContentAddressedProof {
+    pub(super) attested_commit: String,
+    pub(super) statement_digest: Sha256,
+    pub(super) check_digest: Sha256,
+    pub(super) input_digest: Sha256,
+    pub(super) passed: bool,
+    pub(super) exit: i32,
+    pub(super) issued_at_ms: i64,
+    pub(super) at_ms: Option<i64>,
+}
+
+type CaBest = BTreeMap<(String, Sha256), ((i64, i64, bool), ContentAddressedProof)>;
+
+pub(super) fn resolve_content_addressed_proofs_from_rows(
+    rows: &[Value],
+    current_input_digests: &BTreeMap<String, Sha256>,
+    trust: &spawn_core::coord::TrustPolicy,
+    clock: VerifyClock,
+) -> BTreeMap<(String, Sha256), ContentAddressedProof> {
+    let max_issued = clock
+        .now_ms
+        .saturating_add(clock.ttl_policy.max_future_skew);
+    let mut best: CaBest = BTreeMap::new();
+    for row in rows {
+        let (Some(text), Some(sig), Some(row_commit)) = (
+            row.get("statement").and_then(Value::as_str),
+            row.get("signature").and_then(Value::as_str),
+            row.get("commit").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let Ok(statement) = BaselineAttestationStatement::decode(text.as_bytes()) else {
+            continue;
+        };
+        if statement.commit.as_str() != row_commit
+            || !statement.verify_trusted(sig, trust, crate::coord_store::keys::verify_ed25519_raw)
+        {
+            continue;
+        }
+        let Some(issued_at_ms) = statement.issued_at_ms.filter(|&ts| ts <= max_issued) else {
+            continue;
+        };
+        let (statement_digest, at_ms) = (Sha256::of(text.as_bytes()), row["at_ms"].as_i64());
+        for res in &statement.results {
+            let Some(got_input) = res.input_digest else {
+                continue;
+            };
+            if current_input_digests.get(&res.id) != Some(&got_input) {
+                continue;
+            }
+            let key = (res.id.clone(), res.check_digest);
+            let rank = (issued_at_ms, at_ms.unwrap_or(i64::MIN), !res.passed);
+            if best.get(&key).is_none_or(|(prev, _)| rank > *prev) {
+                best.insert(
+                    key,
+                    (
+                        rank,
+                        ContentAddressedProof {
+                            attested_commit: statement.commit.as_str().to_string(),
+                            statement_digest,
+                            check_digest: res.check_digest,
+                            input_digest: got_input,
+                            passed: res.passed,
+                            exit: res.exit,
+                            issued_at_ms,
+                            at_ms,
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    best.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+pub(super) fn load_content_addressed_proofs(
+    store: &spawn_postgres::PostgresStore,
+    missions: &[i64],
+    target: Option<&str>,
+    current_input_digests: Option<&BTreeMap<String, Sha256>>,
+    trust: Option<&spawn_core::coord::TrustPolicy>,
+    clock: VerifyClock,
+) -> BTreeMap<(String, Sha256), ContentAddressedProof> {
+    let (Some(_), Some(digests), Some(trust)) = (target, current_input_digests, trust) else {
+        return BTreeMap::new();
+    };
+    if missions.is_empty() {
+        return BTreeMap::new();
+    }
+    let rows = store
+        .feature_attestations_for_missions(missions, 128)
+        .unwrap_or_default();
+    resolve_content_addressed_proofs_from_rows(&rows, digests, trust, clock)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -925,6 +1021,27 @@ fn baseline_evidence_json(ctx: &SingleTruthContext, mission_baseline: Option<&st
             obj["rollback_grace_until_ms"] = json!(until);
         }
         return obj;
+    }
+    if ctx.content_addressed_proofs.values().any(|p| p.passed)
+        && let Some(commit) = ctx.content_addressed_target.as_deref().or(mission_baseline)
+    {
+        let min_issued = ctx
+            .content_addressed_proofs
+            .values()
+            .filter(|p| p.passed)
+            .map(|p| p.issued_at_ms)
+            .min();
+        let max_at = ctx
+            .content_addressed_proofs
+            .values()
+            .filter(|p| p.passed)
+            .filter_map(|p| p.at_ms)
+            .max();
+        return json!({
+            "commit": commit, "signed": true, "issued_at_ms": min_issued,
+            "expires_at_ms": Value::Null, "at_ms": max_at,
+            "ttl_state": Value::Null, "rejected": Value::Null,
+        });
     }
     if let Some(s) = ctx.baseline_stale.as_ref() {
         let mut obj = signed(
