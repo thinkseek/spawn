@@ -281,7 +281,8 @@ fn assert_close_landing_and_push(store: &PostgresStore, client: &mut Client) {
     accept_gated(store, t_done, 0, "c1", 1);
     store.mission_close(m_done, "done", "complete").unwrap();
     assert_eq!(task_state(client, t_done), "landing");
-    for _ in 0..3 {
+    for i in 0..3 {
+        let _hold = (i == 0).then(|| store.landing_hold(t_done).unwrap().expect("landing hold"));
         store.integrator_record(&json!({"type": "task.gated", "id": t_done, "revision": 0, "verdict": "stale", "base": "b1", "candidate": "c1", "reason": "moved"})).unwrap();
     }
     assert_eq!(task_state(client, t_done), "cancelled");
@@ -382,4 +383,121 @@ fn control_objective_workers_and_history_contract() {
         (&json!(t1), &json!("rejected"))
     );
     fold_stable(&mut client, "after objective workers");
+}
+
+#[test]
+fn landing_late_gated_without_l1_cannot_escape_or_enable_cancel() {
+    let (store, schema) = store("ctrl_land_race");
+    let mut client = admin(&schema);
+    let lander = PostgresStore::connect_in_schema_with_options(
+        &url(),
+        &schema,
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .unwrap();
+
+    let m = gate_mission(&store, "land_race", "/srv/land_race.git", "gate");
+    let t = deliver_and_report(&store, m, "w_land");
+    let acc_ev = store
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t, "revision": 0, "verdict": "accepted",
+            "base": "b1", "candidate": "c1", "scenarios": 1,
+        }))
+        .unwrap();
+    assert_eq!(task_state(&mut client, t), "landing");
+
+    // Step 3: lander acquires L1 (`spawn_landing_hold`) and pushes.
+    let hold = lander
+        .landing_hold(t)
+        .unwrap()
+        .expect("lander must acquire L1 for landing task");
+
+    let gated_count = |c: &mut Client| -> i64 {
+        c.query_one(
+            "select count(*) from spawn_events where session_id = 'session_control' \
+             and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' \
+             and kind -> 'detail' -> 'record' ->> 'id' = $1",
+            &[&t.to_string()],
+        )
+        .unwrap()
+        .get(0)
+    };
+    assert_eq!(gated_count(&mut client), 1);
+
+    // Step 4: late/duplicate `task.gated` without L1 must be idempotently ignored,
+    // never moving `landing -> revise` (or `reported`) behind the active lander.
+    for late in [
+        json!({"type": "task.gated", "id": t, "revision": 0, "verdict": "rejected", "base": "b1", "candidate": "c1", "reason": "late reject"}),
+        json!({"type": "task.gated", "id": t, "revision": 0, "verdict": "conflict", "base": "b1", "reason": "late conflict"}),
+        json!({"type": "task.gated", "id": t, "revision": 0, "verdict": "stale", "base": "b1", "candidate": "c1", "reason": "late stale"}),
+        json!({"type": "task.gated", "id": t, "revision": 99, "verdict": "rejected", "base": "b1", "reason": "wrong rev"}),
+    ] {
+        let returned = store.integrator_record(&late).unwrap();
+        assert_eq!(
+            returned, acc_ev,
+            "late gated without L1 must idempotently return accepted event: {late}"
+        );
+        assert_eq!(
+            task_state(&mut client, t),
+            "landing",
+            "task must stay landing after {late}"
+        );
+    }
+    // Even with L1, a stale-revision verdict on a landing task is idempotently ignored.
+    let wrong_rev = lander
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t, "revision": 99, "verdict": "stale",
+            "base": "b1", "candidate": "c1", "reason": "stale rev",
+        }))
+        .unwrap();
+    assert_eq!(wrong_rev, acc_ev);
+    assert_eq!(
+        (
+            task_state(&mut client, t).as_str(),
+            gated_count(&mut client)
+        ),
+        ("landing", 1)
+    );
+
+    // Step 5: normal cancel and L1-blocked abort-landing both fail while lander holds L1.
+    assert!(
+        store.task_cancel(t).is_err(),
+        "normal cancel must not cancel a landing task"
+    );
+    assert!(
+        store.task_abort_landing(t, Some("op")).is_err(),
+        "abort-landing must fail with 55P03 while lander holds L1"
+    );
+    assert_eq!(task_state(&mut client, t), "landing");
+
+    // Step 6: lander holding L1 CAN leave landing at current revision (stale -> reported,
+    // or upstream/Graft rejected -> revise), and abort-landing succeeds once L1 is released.
+    lander
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t, "revision": 0, "verdict": "stale",
+            "base": "b1", "candidate": "c1", "reason": "main moved",
+        }))
+        .unwrap();
+    assert_eq!(task_state(&mut client, t), "reported");
+    drop(hold);
+
+    accept_gated(&store, t, 0, "c2", 1);
+    assert_eq!(task_state(&mut client, t), "landing");
+    let hold2 = lander.landing_hold(t).unwrap().expect("re-acquire L1");
+    lander
+        .integrator_record(&json!({
+            "type": "task.gated", "id": t, "revision": 0, "verdict": "rejected",
+            "base": "b1", "candidate": "c2", "reason": "upstream PR checks failed", "note": "ci red",
+        }))
+        .unwrap();
+    assert_eq!(task_state(&mut client, t), "revise");
+    drop(hold2);
+
+    store.task_delivered(t, 2).unwrap();
+    assert!(store.task_reported(t, "rev1").unwrap());
+    accept_gated(&store, t, 1, "c3", 1);
+    assert_eq!(task_state(&mut client, t), "landing");
+    store.task_abort_landing(t, Some("op")).unwrap();
+    assert_eq!(task_state(&mut client, t), "cancelled");
+    fold_stable(&mut client, "after landing late gated race");
 }

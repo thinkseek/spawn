@@ -756,6 +756,13 @@ pub(super) fn land(
     source: &str,
     task: &Task,
 ) -> Result<Landing, LandError> {
+    let Some(_lock) = store.landing_hold(task.id).se()? else {
+        println!(
+            "integrate: task {} is no longer landing (its mission was dropped)",
+            task.id
+        );
+        return Ok(Landing::Gone);
+    };
     let (Some(base), Some(candidate)) = (task.base.as_deref(), task.candidate.as_deref()) else {
         let mut stale = json!({
             "type": "task.gated", "id": task.id, "verdict": "stale", "revision": task.revisions,
@@ -767,13 +774,6 @@ pub(super) fn land(
         return record(store, &stale)
             .map(|()| Landing::Stale)
             .map_err(LandError::from);
-    };
-    let Some(_lock) = store.landing_hold(task.id).se()? else {
-        println!(
-            "integrate: task {} is no longer landing (its mission was dropped)",
-            task.id
-        );
-        return Ok(Landing::Gone);
     };
     if let Some(hold) = store.active_hold(source).se()? {
         return land_held(store, root, mirror, source, task, (base, candidate), hold);

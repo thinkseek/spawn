@@ -3799,14 +3799,16 @@ impl Integrator {
                         "integrate: mission {}: task {} permanent verify_chain refusal: {reason}; rejecting out of landing",
                         mission.id, task.id
                     );
-                    record_gated(
-                        store,
-                        &json!({
-                            "type": "task.gated", "id": task.id, "verdict": "rejected",
-                            "revision": task.revisions, "base": task.base, "candidate": task.candidate,
-                            "note": reason, "reason": reason, "log": "",
-                        }),
-                    )?;
+                    if let Some(_hold) = store.landing_hold(task.id).se()? {
+                        record_gated(
+                            store,
+                            &json!({
+                                "type": "task.gated", "id": task.id, "verdict": "rejected",
+                                "revision": task.revisions, "base": task.base, "candidate": task.candidate,
+                                "note": reason, "reason": reason, "log": "",
+                            }),
+                        )?;
+                    }
                     self.landing_error_cleared(task.id);
                     self.wait_over(task.id);
                     return Ok(SourceStep::Done(true));

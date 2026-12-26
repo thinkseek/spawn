@@ -4993,14 +4993,19 @@ begin
                state = p_record ->> 'to_state', window_start_ms = p_at, updated_at_ms = p_at, last_event = p_event
          where preset_id = v_id;
     when 'preset.state_changed' then
-        -- A preset enabled again starts its calibration window afresh, and a state change ends any cooldown: routing reads the new state.
-        update grading_presets set state = p_record ->> 'to_state', cooling_until_ms = null,
+        -- A preset enabled again starts its calibration window afresh; preserve any unexpired cooldown across state toggles.
+        update grading_presets set state = p_record ->> 'to_state',
+               cooling_until_ms = case when cooling_until_ms > p_at then cooling_until_ms end,
                window_start_ms = case when p_record ->> 'to_state' = 'disabled' then window_start_ms else p_at end,
                updated_at_ms = p_at, last_event = p_event
          where preset_id = v_id;
     when 'preset.cooling' then
-        -- A runtime cooldown (spawn_grading_cool): routing skips the preset until then; a null ends it.
-        update grading_presets set cooling_until_ms = (p_record ->> 'cooling_until_ms')::bigint,
+        -- A runtime cooldown (spawn_grading_cool): routing skips the preset until then; a null ends it,
+        -- and non-null writes are monotonic against any unexpired cooldown so a short backoff cannot truncate a longer one.
+        update grading_presets set cooling_until_ms = case
+                   when p_record ->> 'cooling_until_ms' is null then null
+                   else greatest(case when cooling_until_ms > p_at then cooling_until_ms end,
+                                 (p_record ->> 'cooling_until_ms')::bigint) end,
                updated_at_ms = p_at, last_event = p_event
          where preset_id = v_id;
     else
@@ -6931,6 +6936,30 @@ begin
            and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.held'
            and e.kind -> 'detail' -> 'record' ->> 'hold' = p_record ->> 'hold') then
         return null;
+    end if;
+    -- Leaving `landing` via `task.gated` requires holding L1 (`spawn_landing_hold`, 1399957337) and matching the task's
+    -- current revision; late or duplicate verdicts without L1 (or on another revision, or non-leaving verdicts) are
+    -- idempotently ignored so they cannot move `landing -> revise` behind an active lander and unlock normal cancel.
+    if p_record ->> 'type' = 'task.gated' and exists (
+        select 1 from mission_tasks where id = (p_record ->> 'id')::bigint and state = 'landing') then
+        if p_record ->> 'verdict' not in ('stale', 'rejected', 'conflict', 'incompatible')
+           or not exists (
+               select 1 from mission_tasks
+                where id = (p_record ->> 'id')::bigint and revisions::text = p_record ->> 'revision')
+           or not exists (
+               select 1 from pg_locks
+                where locktype = 'advisory' and pid = pg_backend_pid() and granted
+                  and classid = 0 and objid = 1399957337 and objsubid = 1) then
+            select e.id into v_recorded
+              from spawn_events e
+             where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+               and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+               and (e.kind -> 'detail' -> 'record' ->> 'id') = p_record ->> 'id'
+               and (e.kind -> 'detail' -> 'record' ->> 'verdict') = 'accepted'
+             order by e.session_seq desc
+             limit 1;
+            return v_recorded;
+        end if;
     end if;
     -- A verdict names the revision of the report it judged (the task's `revisions` when the gate began).
     if p_record ->> 'type' = 'task.gated' and not exists (
