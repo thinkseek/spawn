@@ -28,6 +28,7 @@ use spawn_node_proto::response::{
 };
 use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::spec::{Holds, NodeSpec, spec_sha256};
+use spawn_node_proto::usage_buckets::{NodeUsageAnswer, NodeUsagePush};
 use spawn_node_proto::{
     Checked, Envelope, Limit, Method, PublicKey, Refusal, SigningKey, VERSION, Verb, check_request,
 };
@@ -609,6 +610,7 @@ impl Gateway {
             Verb::Heartbeat => self.beat(&checked, now, rid),
             Verb::Spec => self.spec(&checked, now, rid),
             Verb::AgentEvents => self.agent_events(&checked, now, rid),
+            Verb::UsageBuckets => self.usage_buckets(&checked, now, rid),
             Verb::Result { job_id } => self.result(
                 request,
                 &Call {
@@ -1206,6 +1208,31 @@ impl Gateway {
             execution_id: a["execution_id"].as_str().map(str::to_string),
             usage_inserted,
             usage_dropped,
+        };
+        Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+    }
+
+    fn usage_buckets(&self, checked: &Checked<'_>, now: u64, rid: &Rid) -> Flow {
+        let push =
+            NodeUsagePush::parse(checked.signed_body).map_err(|e| Answer::Refuse(e.refusal()))?;
+        if !self.serves(&push.cell_id) {
+            return Err(BAD);
+        }
+        let cached_key = self.verify_cached(checked)?;
+        let rows = serde_json::to_value(&push.buckets).map_err(|_| BAD)?;
+        let prices = serde_json::json!({});
+        let env = &checked.envelope;
+        let (called, _) = self
+            .verified_ledger_call(checked, cached_key, false, |l, c| {
+                l.node_gw_usage(&env.node_id, &env.boot_id, &rows, &prices, c)
+            })
+            .map_err(|(_, err)| err)?;
+        let a = &called.answer;
+        let answer = NodeUsageAnswer {
+            v: VERSION,
+            server_time_ms: now,
+            accepted: a["accepted"].as_u64().unwrap_or(0),
+            skipped: a["skipped"].as_u64().unwrap_or(0),
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }

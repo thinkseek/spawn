@@ -800,7 +800,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 24] = [
 /// (schema.sql, "spawn-node v1 ledger"): its five verbs, the read-only
 /// check of a result already acknowledged, and the two cross-host CAS
 /// sync verbs, plus the authenticated structured runtime bridge.
-const GATEWAY_FUNCTIONS: [&str; 10] = [
+const GATEWAY_FUNCTIONS: [&str; 11] = [
     "spawn_node_gw_agent_events(text,text,text,jsonb) EXECUTE",
     "spawn_node_gw_beat(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_cas_auth(text,text,text,bigint,boolean) EXECUTE",
@@ -811,6 +811,7 @@ const GATEWAY_FUNCTIONS: [&str; 10] = [
     "spawn_node_gw_result_preflight(text,text,bigint,text) EXECUTE",
     "spawn_node_gw_runtime(text,text,jsonb) EXECUTE",
     "spawn_node_gw_spec(text,text,text,jsonb) EXECUTE",
+    "spawn_node_gw_usage(text,text,jsonb,jsonb) EXECUTE",
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.

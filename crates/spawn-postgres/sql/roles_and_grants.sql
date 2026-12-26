@@ -51,6 +51,7 @@ begin
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
         'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
         'spawn_node_gw_raw_session_segment(text, text, jsonb)',
+        'spawn_node_gw_usage(text, text, jsonb, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)', 'spawn_node_set_release(text, text, jsonb)',
         'spawn_node_clear_release()', 'spawn_node_set_gate_toolchain(text, jsonb)', 'spawn_node_clear_gate_toolchain()',
         'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)', 'spawn_node_sweep()',
@@ -172,7 +173,8 @@ begin
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
         'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
-        'spawn_node_gw_raw_session_segment(text, text, jsonb)'] loop
+        'spawn_node_gw_raw_session_segment(text, text, jsonb)',
+        'spawn_node_gw_usage(text, text, jsonb, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_fn, v_gw);
     end loop;
 
@@ -181,7 +183,8 @@ begin
         spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
     execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, '
                    'spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain, '
-                   'spawn_raw_session_segments, spawn_snapshots, spawn_refs, spawn_ref_log from %I', v_gw);
+                   'spawn_raw_session_segments, spawn_snapshots, spawn_refs, spawn_ref_log, '
+                   'spawn_node_usage_buckets from %I', v_gw);
     execute format('grant select on all tables in schema %I to %I', current_schema(), v_reader);
     foreach v_base in array v_logins loop
         execute format('revoke all on table spawn_remote_return_locks, spawn_device_tokens, '
