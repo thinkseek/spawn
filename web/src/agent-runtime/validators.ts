@@ -217,9 +217,69 @@ const parseSnapshotSchema = S.obj({
   rule: "s?",
   blocker_visible: "b",
   choices: S.arr(parseTuiChoice),
+  t3_json: "s?",
   guard: sGuard,
 });
 export const parseTuiSnapshot = (raw: unknown) => parseSnapshotSchema(raw, "TuiSnapshot");
+
+export interface T3ApprovalOption { decision: string; label: string; warning?: string }
+interface T3UserInputOption { label: string; description?: string; value?: string }
+export interface T3UserInputQuestion {
+  id: string; header?: string; question: string; options: T3UserInputOption[];
+  multi_select?: boolean; allow_custom_answer?: boolean;
+}
+export interface T3PendingRequest {
+  id: string; kind: string; prompt?: string; reason?: string;
+  options: T3ApprovalOption[]; questions: T3UserInputQuestion[];
+}
+interface T3ProjectionMessage { id?: string; role: "user" | "assistant" | "system"; text: string; streaming?: boolean; updated_at?: string }
+export interface T3ThreadProjection {
+  title?: string; status?: string; model?: string; error?: string;
+  messages: T3ProjectionMessage[]; pending_requests: T3PendingRequest[];
+}
+
+const optNonEmpty = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+
+export function parseT3Projection(raw: string | null | undefined): T3ThreadProjection | null {
+  if (!raw) return null;
+  let p: unknown;
+  try { p = JSON.parse(raw); } catch { return null; }
+  if (!isRecord(p)) return null;
+  const messages: T3ProjectionMessage[] = (Array.isArray(p.messages) ? p.messages : [])
+    .filter((m): m is JsonObj => isRecord(m) && typeof m.text === "string" && m.text.trim().length > 0)
+    .map((m) => ({
+      id: optNonEmpty(m.id),
+      role: m.role === "user" || m.role === "system" ? m.role : "assistant",
+      text: String(m.text),
+      streaming: m.streaming === true || undefined,
+      updated_at: optNonEmpty(m.updated_at),
+    }));
+  const pending_requests: T3PendingRequest[] = (Array.isArray(p.pending_requests) ? p.pending_requests : [])
+    .filter((r): r is JsonObj => isRecord(r) && typeof r.id === "string" && r.id.length > 0)
+    .map((r) => ({
+      id: String(r.id),
+      kind: optNonEmpty(r.kind) ?? "permission",
+      prompt: optNonEmpty(r.prompt),
+      reason: optNonEmpty(r.reason),
+      options: (Array.isArray(r.options) ? r.options : [])
+        .filter((o): o is JsonObj => isRecord(o) && typeof o.decision === "string" && o.decision.length > 0)
+        .map((o) => ({ decision: String(o.decision), label: optNonEmpty(o.label) ?? String(o.decision), warning: optNonEmpty(o.warning) })),
+      questions: (Array.isArray(r.questions) ? r.questions : [])
+        .filter((q): q is JsonObj => isRecord(q) && typeof q.id === "string" && q.id.length > 0 && typeof q.question === "string")
+        .map((q) => ({
+          id: String(q.id), header: optNonEmpty(q.header), question: String(q.question),
+          multi_select: q.multi_select === true || undefined,
+          allow_custom_answer: q.allow_custom_answer === true || undefined,
+          options: (Array.isArray(q.options) ? q.options : [])
+            .filter((o): o is JsonObj => isRecord(o) && typeof o.label === "string" && o.label.length > 0)
+            .map((o) => ({ label: String(o.label), description: optNonEmpty(o.description), value: optNonEmpty(o.value) })),
+        })),
+    }));
+  return {
+    title: optNonEmpty(p.title), status: optNonEmpty(p.status), model: optNonEmpty(p.model), error: optNonEmpty(p.error),
+    messages, pending_requests,
+  };
+}
 
 export const parseInterruptOutcome = (v: unknown, label: string) => {
   const r = R(v, label);
@@ -255,11 +315,13 @@ export const parseWaitReason = (v: unknown, label: string) => {
 
 export function parseTuiActionOutcome(raw: unknown) {
   const r = R(raw, "TuiActionOutcome");
-  const kind = r.oneOf("outcome_kind", ["text_sent", "keys_sent", "interrupted", "waited"] as const);
+  const kind = r.oneOf("outcome_kind", ["text_sent", "keys_sent", "interrupted", "waited", "request_responded"] as const);
   if (kind === "text_sent")
     return { outcome_kind: kind, ...r.fields({ status: "s?", turn: "n", started: "b?" }) };
   if (kind === "keys_sent")
     return { outcome_kind: kind, ...r.fields({ status: "s?", turn: "n" }) };
+  if (kind === "request_responded")
+    return { outcome_kind: kind, ...r.fields({ request_id: "s", outcome: "s" }) };
   if (kind === "interrupted") {
     return {
       outcome_kind: kind,

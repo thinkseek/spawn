@@ -3954,6 +3954,7 @@
         "web/src/components/agents/QuickKeyBar.tsx",
         "web/src/components/agents/StandaloneTerminalView.tsx",
         "web/src/components/agents/SwarmOverview.tsx",
+        "web/src/components/agents/T3ThreadPanel.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/agents/agentPresence.ts",
         "web/src/components/agents/terminalFit.ts",
@@ -5382,6 +5383,7 @@
         "web/src/agentAttach.ts",
         "web/src/agentRuntimeApi.ts",
         "web/src/components/agents/StandaloneTerminalView.tsx",
+        "web/src/components/agents/T3ThreadPanel.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/test/attach.test.ts",
         "web/src/components/agents/terminalPrimitives.tsx"
