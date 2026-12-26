@@ -1,4 +1,7 @@
-//! Global Effect-First (`R5d`) scoring kernel for [`super::RoutingPolicy::Auto`].
+//! `GlobalEffectScorer` — core scoring kernel of `EffectFirstRouter` ([`super::RoutingPolicy::Auto`]).
+//!
+//! Combines three named effect terms: `clean_failure_penalty`, `urgency_sla_penalty`,
+//! and `scarce_pool_shield` (preserving finite fast/L3 pools for interactive and L3 work).
 
 use super::super::{SkillGrade, TaskDifficulty, TaskUrgency};
 use super::{BPS_SCALE, EvaluatedCandidate, QuotaFreshness, ResourceRoutingRequest};

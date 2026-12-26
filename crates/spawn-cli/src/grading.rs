@@ -19,6 +19,7 @@ use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
 pub(crate) mod resource_routing;
+pub(crate) mod semantic_classifier;
 
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>
