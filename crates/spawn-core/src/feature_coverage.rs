@@ -360,6 +360,51 @@ pub enum FeatureCheck {
     Review {},
 }
 
+fn default_http_ok_status() -> u16 {
+    200
+}
+
+/// Closed production-effect probe specification attached to a feature node.
+/// Connects code verification (`verified`) to observable real-world effect (`live`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EffectProbe {
+    /// Live HTTP endpoint health/readiness assertion.
+    HttpHealth {
+        /// Probe URL (`https://...` or loopback `http://127.0.0.1:...`).
+        url: String,
+        /// Expected HTTP status code (defaults to `200`).
+        #[serde(default = "default_http_ok_status")]
+        expect_status: u16,
+    },
+    /// Resident service expected to stay active on a named host.
+    ServiceActive {
+        /// Target host identifier (e.g. `n252`, `desktop`, `gcp-edge`).
+        host: String,
+        /// Systemd or LaunchAgent unit name.
+        unit: String,
+    },
+    /// Library, compiler, or kernel proven by active downstream consumer repositories.
+    CrossRepoConsumer {
+        /// Consumer repositories/services linking or running this capability.
+        consumers: Vec<String>,
+    },
+    /// External real-world outcome metric (e.g. published works, human sessions).
+    ExternalOutcome {
+        /// Observable metric key.
+        metric: String,
+        /// Target criterion for real-world impact.
+        target: String,
+    },
+    /// Explicitly parked until a real upstream consumer is ready (prevents idle churn).
+    ParkedUntilConsumer {
+        /// Intended consumer repository or runtime.
+        consumer: String,
+        /// Honest rationale for keeping compute parked.
+        reason: String,
+    },
+}
+
 /// Atomic verification proposition attached to a feature node in the registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,6 +447,8 @@ pub struct FeatureProvenance {
     pub(crate) verification: Option<FeatureVerificationSpec>,
     #[serde(skip)]
     pub(crate) derives_from: Vec<String>,
+    #[serde(skip)]
+    pub(crate) effect_probe: Option<EffectProbe>,
 }
 
 /// One genuine feature node in the project feature map.
@@ -459,6 +506,23 @@ impl FeatureNode {
         self.provenance.derives_from = ids;
         self
     }
+
+    /// Optional production-effect probe declared on this feature node.
+    pub const fn effect_probe(&self) -> Option<&EffectProbe> {
+        self.provenance.effect_probe.as_ref()
+    }
+
+    /// Attach or replace this feature node's production-effect probe.
+    #[must_use]
+    pub fn with_effect_probe(mut self, probe: impl Into<Option<EffectProbe>>) -> Self {
+        self.provenance.effect_probe = probe.into();
+        self
+    }
+
+    /// Set or clear this feature node's production-effect probe.
+    pub fn set_effect_probe(&mut self, probe: Option<EffectProbe>) {
+        self.provenance.effect_probe = probe;
+    }
 }
 
 #[derive(Serialize)]
@@ -478,6 +542,8 @@ struct FeatureNodeRefWire<'a> {
     verification: Option<&'a FeatureVerificationSpec>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     derives_from: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect_probe: Option<&'a EffectProbe>,
 }
 
 #[derive(Deserialize)]
@@ -500,6 +566,8 @@ struct FeatureNodeOwnedWire {
     verification: Option<FeatureVerificationSpec>,
     #[serde(default)]
     derives_from: Vec<String>,
+    #[serde(default)]
+    effect_probe: Option<EffectProbe>,
 }
 
 impl Serialize for FeatureNode {
@@ -516,6 +584,7 @@ impl Serialize for FeatureNode {
             provenance: &self.provenance,
             verification: self.provenance.verification.as_ref(),
             derives_from: &self.provenance.derives_from,
+            effect_probe: self.provenance.effect_probe.as_ref(),
         }
         .serialize(serializer)
     }
@@ -526,6 +595,7 @@ impl<'de> Deserialize<'de> for FeatureNode {
         let mut wire = FeatureNodeOwnedWire::deserialize(deserializer)?;
         wire.provenance.verification = wire.verification;
         wire.provenance.derives_from = wire.derives_from;
+        wire.provenance.effect_probe = wire.effect_probe;
         Ok(Self {
             id: wire.id,
             title: wire.title,

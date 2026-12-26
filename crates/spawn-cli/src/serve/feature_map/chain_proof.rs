@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{BaselineAttestationStatement, Sha256, TrustPolicy, baseline_check_digest};
+use spawn_core::feature_coverage::EffectProbe;
 use spawn_core::feature_deps::is_test_only_path;
 use spawn_postgres::SourceMovedEdge;
 
@@ -1556,16 +1557,38 @@ fn reconcile_with_live_anchor(
     ctx: &SingleTruthContext,
     anchor_info: Option<&LiveAnchor>,
     live: &BTreeSet<&str>,
+    runtime: &super::runtime_obs::FeatureRuntimeVerdict,
 ) -> FeatureTruth {
+    let parked = matches!(
+        spec.effect_probe,
+        Some(EffectProbe::ParkedUntilConsumer { .. })
+    );
     match base_truth {
-        FeatureTruth::Verified { commit, proof_hash } => match anchor_info {
-            Some(anchor) if live.contains(spec.id.as_str()) => FeatureTruth::Live {
-                commit,
-                proof_hash,
-                deploy_event: anchor.event,
-            },
-            _ => FeatureTruth::Verified { commit, proof_hash },
-        },
+        FeatureTruth::Verified { commit, proof_hash } => {
+            if parked {
+                return FeatureTruth::Verified { commit, proof_hash };
+            }
+            match anchor_info {
+                Some(anchor) if live.contains(spec.id.as_str()) => FeatureTruth::Live {
+                    commit,
+                    proof_hash,
+                    deploy_event: anchor.event,
+                },
+                None if matches!(
+                    runtime,
+                    super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: obs_commit, .. }
+                        if obs_commit == &commit
+                ) =>
+                {
+                    FeatureTruth::Live {
+                        commit,
+                        proof_hash,
+                        deploy_event: 0,
+                    }
+                }
+                _ => FeatureTruth::Verified { commit, proof_hash },
+            }
+        }
         other => {
             if let Some(anchor) = anchor_info
                 && let Some(reason) = unverified_live_drift_reason(spec, ctx, &anchor.head)
@@ -1636,10 +1659,17 @@ pub(super) fn attach_single_truth(
     let mut verified_hashes = Vec::new();
     let fallback_unknown = super::runtime_obs::FeatureRuntimeVerdict::Unknown { expired: None };
     for (spec, row) in specs.iter().zip(features.iter_mut()) {
+        let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let final_truth =
-            reconcile_with_live_anchor(spec, base_truth, ctx, anchor_info.as_ref(), &live);
+        let final_truth = reconcile_with_live_anchor(
+            spec,
+            base_truth,
+            ctx,
+            anchor_info.as_ref(),
+            &live,
+            runtime,
+        );
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,
@@ -1653,7 +1683,6 @@ pub(super) fn attach_single_truth(
             }
             FeatureTruth::UnverifiedLiveDrift { .. } => summary.unverified_live_drift += 1,
         }
-        let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         if let Some(fields) = row.as_object_mut() {
             fields.insert(
                 "release_evidence".to_string(),

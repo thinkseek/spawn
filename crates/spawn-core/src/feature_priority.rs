@@ -142,6 +142,24 @@ pub fn wsjf_priority_key(score: u32, wait_ms: i64, est_effort_min: u32) -> (u8, 
     (eff_band.queue_rank(), u32::MAX - clamped)
 }
 
+/// Closed effect-probe declaration posture for priority scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EffectProbeState {
+    /// No effect probe declared (legacy default).
+    NotDeclared {},
+    /// Active production-effect probe declared; verified-but-not-live triggers effect-gap boost.
+    Active {},
+    /// Explicitly parked until an upstream consumer is ready (capped in `P2`, zero idle churn).
+    Parked {},
+}
+
+impl Default for EffectProbeState {
+    fn default() -> Self {
+        Self::NotDeclared {}
+    }
+}
+
 /// Capability record fed into [`score_capabilities`].
 pub struct CapabilityInput<'a> {
     /// Capability id.
@@ -152,6 +170,8 @@ pub struct CapabilityInput<'a> {
     pub chain_tier: ChainTier,
     /// Offline fallback when live single-truth is absent.
     pub has_verification_spec: bool,
+    /// Production effect-probe posture (`NotDeclared`, `Active`, `Parked`).
+    pub effect_state: EffectProbeState,
     /// Owned repo-relative paths.
     pub files: &'a [String],
     /// Declared tags.
@@ -227,6 +247,8 @@ pub struct CapabilityPriority {
     pub domain: String,
     /// Declared chain tier.
     pub chain: ChainTier,
+    /// Declared production effect-probe posture.
+    pub effect_state: EffectProbeState,
     /// True when no unproven penalty applied.
     pub verified: bool,
     /// True when owning cross-repo wire/protocol surfaces.
@@ -315,6 +337,18 @@ fn has_cross_repo_surface(files: &[String], tags: &[String]) -> bool {
     })
 }
 
+fn unproven_penalty_for(cap: &CapabilityInput<'_>, signals: &LiveSignals<'_>) -> u32 {
+    if matches!(cap.effect_state, EffectProbeState::Parked {}) {
+        return 0;
+    }
+    match signals.truth_kinds.get(cap.id).copied() {
+        Some("verified") if matches!(cap.effect_state, EffectProbeState::Active {}) => 10,
+        Some("live" | "verified") => 0,
+        Some(_) => 15,
+        None => u32::from(!cap.has_verification_spec) * 15,
+    }
+}
+
 /// Score capabilities from inputs, deduplicated code churn, and live signals.
 #[must_use]
 pub fn score_capabilities(
@@ -353,11 +387,7 @@ pub fn score_capabilities(
             let cross = has_cross_repo_surface(cap.files, cap.tags);
             let eff_fan = cap.fan_in + if cross { CROSS_REPO_FAN_BONUS } else { 0 };
             let friction = signals.friction_hits.get(cap.id).copied().unwrap_or(0);
-            let unproven = match signals.truth_kinds.get(cap.id).copied() {
-                Some("verified" | "live") => 0,
-                Some(_) => 15,
-                None => u32::from(!cap.has_verification_spec) * 15,
-            };
+            let unproven = unproven_penalty_for(cap, signals);
             (
                 idx,
                 credit.values().copied().sum::<u64>(),
@@ -388,12 +418,18 @@ pub fn score_capabilities(
                     + unproven_penalty
                     + u32::try_from(friction_hits.min(3)).unwrap_or(3) * 5)
                     .min(100);
-                let priority_score =
+                let raw_priority =
                     ((55 * fatality_score + 30 * heat_score + 15 * blast_score) / 100).min(100);
+                let priority_score = if matches!(cap.effect_state, EffectProbeState::Parked {}) {
+                    raw_priority.min(25)
+                } else {
+                    raw_priority
+                };
                 CapabilityPriority {
                     id: cap.id.into(),
                     domain: cap.domain.into(),
                     chain: cap.chain_tier,
+                    effect_state: cap.effect_state,
                     verified: unproven_penalty == 0,
                     cross_repo,
                     fan_in: cap.fan_in,
@@ -455,11 +491,19 @@ pub fn compute_priority(
                 .and_then(ChainTier::parse)
                 .unwrap_or(ChainTier::Support);
             let fan = fan_in.get(id).copied().unwrap_or(0);
+            let effect_state = match f.get("effect_probe").and_then(Value::as_object) {
+                None => EffectProbeState::NotDeclared {},
+                Some(obj) if obj.get("kind").and_then(Value::as_str) == Some("parked_until_consumer") => {
+                    EffectProbeState::Parked {}
+                }
+                Some(_) => EffectProbeState::Active {},
+            };
             Some((
                 id,
                 f["parent"].as_str().unwrap_or("unknown"),
                 tier,
                 f.get("verification").is_some_and(Value::is_object),
+                effect_state,
                 str_vec(&f["files"]),
                 str_vec(&f["tags"]),
                 fan,
@@ -469,11 +513,12 @@ pub fn compute_priority(
     let inputs: Vec<_> = owned
         .iter()
         .map(
-            |(id, domain, chain_tier, has_ver, files, tags, fan)| CapabilityInput {
+            |(id, domain, chain_tier, has_ver, effect_state, files, tags, fan)| CapabilityInput {
                 id,
                 domain,
                 chain_tier: *chain_tier,
                 has_verification_spec: *has_ver,
+                effect_state: *effect_state,
                 files,
                 tags,
                 fan_in: *fan,

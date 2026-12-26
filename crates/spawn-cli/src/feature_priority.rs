@@ -69,8 +69,13 @@ pub(crate) fn cmd_priority(args: &[String]) -> Result<i32, String> {
     println!("\nTop Capabilities (55% Fatality + 30% Heat + 15% Blast):");
     for c in report.capabilities.iter().take(15) {
         let xrepo = if c.cross_repo { " xrepo" } else { "" };
+        let eff = match c.effect_state {
+            spawn_core::feature_priority::EffectProbeState::Parked {} => " [parked]",
+            spawn_core::feature_priority::EffectProbeState::Active {} => " [effect]",
+            spawn_core::feature_priority::EffectProbeState::NotDeclared {} => "",
+        };
         println!(
-            "  [{}] {:>3}  {:<13} heat={:>3} (churn={:>3}) blast={:>3} (fan={:>2}{xrepo})  {}",
+            "  [{}] {:>3}  {:<13} heat={:>3} (churn={:>3}) blast={:>3} (fan={:>2}{xrepo})  {}{eff}",
             c.band.as_str(),
             c.priority_score,
             c.chain.chain_name(),

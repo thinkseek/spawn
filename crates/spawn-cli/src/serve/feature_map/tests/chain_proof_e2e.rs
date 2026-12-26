@@ -310,6 +310,7 @@ pub(super) fn test_spec(
         }),
         derives_from: Vec::new(),
         chain_tier: None,
+        effect_probe: None,
     }
 }
 
@@ -1699,4 +1700,82 @@ fn read_map_surfaces_task_evidence_gate_gap_and_squash_commit_from_pg() {
     );
     let gap = tasks.iter().find(|t| t["id"] == t_gap).unwrap();
     assert_eq!(gap["gate_gap"]["missing"], missing);
+}
+
+#[test]
+fn cross_repo_runtime_probe_promotes_verified_to_live_and_respects_parked() {
+    use super::super::chain_proof::{SingleTruthContext, VerifiedTaskProof, attach_single_truth};
+    use super::super::runtime_obs::{
+        RuntimeProbeObservation, RuntimeProbeStatus, RuntimeProbeTarget,
+    };
+    use spawn_core::feature_coverage::EffectProbe;
+
+    let head = "a".repeat(40);
+    let mut active = cap("cap-active", None, "src/live.rs", &[], true);
+    active.effect_probe = Some(EffectProbe::HttpHealth {
+        url: "https://creator.chenllm.com/healthz".into(),
+        expect_status: 200,
+    });
+    let mut parked = cap("cap-parked", None, "src/parked.rs", &[], true);
+    parked.effect_probe = Some(EffectProbe::ParkedUntilConsumer {
+        consumer: "ummInfer".into(),
+        reason: "awaiting consumer".into(),
+    });
+    let specs = vec![active, parked];
+    let mut features = vec![json!({"id": "cap-active"}), json!({"id": "cap-parked"})];
+
+    let now = 1_700_000_000_000i64;
+    let ctx = SingleTruthContext {
+        mission_baseline: Some(head.clone()),
+        evaluated_at_ms: now,
+        verified_tasks: vec![
+            VerifiedTaskProof {
+                task_id: 1,
+                objective: None,
+                changed_files_set: ["src/live.rs".to_string()].into_iter().collect(),
+                commit: head.clone(),
+                proof_hash: "p1".repeat(32),
+            },
+            VerifiedTaskProof {
+                task_id: 2,
+                objective: None,
+                changed_files_set: ["src/parked.rs".to_string()].into_iter().collect(),
+                commit: head.clone(),
+                proof_hash: "p2".repeat(32),
+            },
+        ],
+        runtime_probes: vec![
+            RuntimeProbeObservation {
+                target: RuntimeProbeTarget::File {
+                    path: "src/live.rs".into(),
+                },
+                status: RuntimeProbeStatus::Healthy,
+                commit: head.clone(),
+                source: "n252-probe".into(),
+                detail: Some("200 OK".into()),
+                observed_at_ms: now - 1_000,
+                expires_at_ms: now + 60_000,
+            },
+            RuntimeProbeObservation {
+                target: RuntimeProbeTarget::File {
+                    path: "src/parked.rs".into(),
+                },
+                status: RuntimeProbeStatus::Healthy,
+                commit: head,
+                source: "n252-probe".into(),
+                detail: None,
+                observed_at_ms: now - 1_000,
+                expires_at_ms: now + 60_000,
+            },
+        ],
+        ..SingleTruthContext::default()
+    };
+
+    // Non-spawn mission => live_anchor is None, yet fresh Healthy runtime probe promotes active to live!
+    let summary = attach_single_truth(&specs, None, &ctx, &mut features);
+    assert_eq!(features[0]["single_truth"]["kind"], "live");
+    assert_eq!(features[0]["single_truth"]["deploy_event"], 0);
+    assert_eq!(features[1]["single_truth"]["kind"], "verified");
+    assert_eq!(summary.live, 1);
+    assert_eq!(summary.verified, 1);
 }

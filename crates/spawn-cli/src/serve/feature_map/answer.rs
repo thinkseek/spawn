@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde_json::{Value, json};
+use spawn_core::feature_coverage::EffectProbe;
 use spawn_core::feature_priority::{
-    CapabilityInput, CapabilityPriority, ChainTier, GitChurn, LiveSignals, PriorityBand,
-    score_capabilities,
+    CapabilityInput, CapabilityPriority, ChainTier, EffectProbeState, GitChurn, LiveSignals,
+    PriorityBand, score_capabilities,
 };
 use spawn_postgres::{SourceMovedEdge, TaskFriction};
 
@@ -580,6 +581,7 @@ fn spec_row(spec: &Spec, mission: &Value, index: &MissionIndex<'_>) -> Value {
         "objectives": spec.objectives, "objective_rows": objective_rows(spec, index),
         "sources": sources_json(spec, mission, index),
         "verification": spec.verification, "derives_from": spec.derives_from,
+        "effect_probe": spec.effect_probe,
     })
 }
 
@@ -643,6 +645,11 @@ fn attach_priority(
             domain: s.parent.as_deref().unwrap_or("unknown"),
             chain_tier: s.chain_tier.unwrap_or(ChainTier::Support),
             has_verification_spec: s.verification.is_some(),
+            effect_state: match &s.effect_probe {
+                None => EffectProbeState::NotDeclared {},
+                Some(EffectProbe::ParkedUntilConsumer { .. }) => EffectProbeState::Parked {},
+                Some(_) => EffectProbeState::Active {},
+            },
             files: &s.files,
             tags: &s.tags,
             fan_in: fan_in.get(s.id.as_str()).copied().unwrap_or(0),

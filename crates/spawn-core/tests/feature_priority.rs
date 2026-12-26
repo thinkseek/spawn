@@ -138,3 +138,47 @@ fn a3_aging_and_wsjf_boundaries_prevent_starvation_without_preempting_repair() {
     let fresh_p1 = wsjf_priority_key(70, 0, 1);
     assert!(aged_p2 < fresh_p1, "60m-aged P2 should outrank fresh P1");
 }
+
+#[test]
+fn effect_probe_boosts_verified_not_live_and_parks_consumerless_assets() {
+    let reg = json!({"features": [
+        {"id": "cap-active-gap", "kind": "capability", "parent": "dom", "chain_tier": "core",
+         "files": ["crates/a.rs"],
+         "verification": {"check": {"kind": "check", "name": "t"}},
+         "effect_probe": {"kind": "service_active", "host": "n252", "unit": "mobile-sandbox.service"}},
+        {"id": "cap-active-live", "kind": "capability", "parent": "dom", "chain_tier": "core",
+         "files": ["crates/b.rs"],
+         "verification": {"check": {"kind": "check", "name": "t"}},
+         "effect_probe": {"kind": "http_health", "url": "https://creator.chenllm.com/healthz"}},
+        {"id": "cap-parked", "kind": "capability", "parent": "dom", "chain_tier": "main",
+         "files": ["crates/c.rs"],
+         "effect_probe": {"kind": "parked_until_consumer", "consumer": "ummInfer", "reason": "awaiting KV integration"}}
+    ]});
+    let mut signals = LiveSignals::default();
+    signals.truth_kinds.insert("cap-active-gap", "verified");
+    signals.truth_kinds.insert("cap-active-live", "live");
+    signals.truth_kinds.insert("cap-parked", "unproven");
+
+    let report = compute_priority(&reg, &GitChurn::default(), &signals);
+    let gap = report
+        .capabilities
+        .iter()
+        .find(|c| c.id == "cap-active-gap")
+        .unwrap();
+    let live = report
+        .capabilities
+        .iter()
+        .find(|c| c.id == "cap-active-live")
+        .unwrap();
+    let parked = report
+        .capabilities
+        .iter()
+        .find(|c| c.id == "cap-parked")
+        .unwrap();
+    assert_eq!(gap.unproven_penalty, 10);
+    assert_eq!(live.unproven_penalty, 0);
+    assert!(gap.priority_score > live.priority_score);
+    assert_eq!(parked.unproven_penalty, 0);
+    assert_eq!(parked.band, PriorityBand::P2);
+    assert!(parked.priority_score <= 25);
+}
