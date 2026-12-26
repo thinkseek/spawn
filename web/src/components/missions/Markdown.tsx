@@ -350,7 +350,7 @@ export function Markdown({
             return (
               <blockquote
                 key={index}
-                className="max-w-[65ch] border-l-2 border-border-strong pl-3 text-muted-foreground"
+                className="max-w-[65ch] border-l-2 border-border-strong pl-3 font-serif leading-[1.72] cjk:leading-[1.85] text-muted-foreground"
               >
                 {inline(block.text)}
               </blockquote>
