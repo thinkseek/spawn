@@ -529,6 +529,53 @@ fn grading_frictions_remote_agent_job_seconds_for_refused_review() {
         hit.incident.wasted_secs, 1765,
         "wasted seconds must come from finished_at_ms - leased_at_ms"
     );
+    assert_no_agent_waste_amplification(&store, &mut client, task);
+}
+
+fn assert_no_agent_waste_amplification(store: &PostgresStore, client: &mut Client, task: i64) {
+    let second_review = json!({
+        "type": "task.reviewed",
+        "id": task,
+        "verdict": "revise",
+        "quality": false,
+        "refusal_kind": "draft_only",
+        "reason": "second refusal on the same agent job",
+    });
+    let aborted_no_log = json!({
+        "type": "task.gated",
+        "id": task,
+        "verdict": "aborted",
+        "reason": "controller pack carries no gate binary",
+    });
+    let host_fault_with_log = json!({
+        "type": "task.gated",
+        "id": task,
+        "verdict": "host_fault",
+        "reason": "base red",
+        "log": "  | stage gate full 42000ms total\n",
+    });
+    for rec in [
+        &second_review,
+        &aborted_no_log,
+        &aborted_no_log,
+        &host_fault_with_log,
+    ] {
+        client
+            .query_one("select spawn_control_record($1)", &[rec])
+            .unwrap();
+    }
+    let wasted: Vec<u64> = store
+        .grading_frictions(0)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.task_id == task)
+        .map(|r| r.incident.wasted_secs)
+        .collect();
+    assert_eq!(
+        wasted,
+        vec![1765, 0, 0, 0, 42],
+        "same agent job is counted once; aborted retries without gate_ms/log contribute 0; host_fault log still reports 42s"
+    );
 }
 
 fn assert_cost_task_conflict_partial_index(client: &mut Client, m: i64) {

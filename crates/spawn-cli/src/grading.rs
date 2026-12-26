@@ -289,16 +289,19 @@ pub(crate) fn status(
     ))
 }
 
-pub(crate) fn system_friction(
-    store: &PostgresStore,
-    catalog: &[GradedPreset],
-) -> Result<FrictionSummary, String> {
-    let Some(since) = catalog
+pub(crate) fn friction_since_ms(catalog: &[GradedPreset]) -> Option<i64> {
+    catalog
         .iter()
         .filter(|p| p.is_routable())
         .map(|p| p.window_start_ms)
         .min()
-    else {
+}
+
+pub(crate) fn system_friction(
+    store: &PostgresStore,
+    catalog: &[GradedPreset],
+) -> Result<FrictionSummary, String> {
+    let Some(since) = friction_since_ms(catalog) else {
         return Ok(FrictionSummary::default());
     };
     let frictions = store.grading_frictions(since).map_err(err_str)?;
@@ -898,17 +901,17 @@ pub(crate) fn api_catalog_with_samples(
         "presets": presets,
         "profiles": profiles,
         "calibration_window": evaluate_pv5_window(catalog, samples, now_ms),
-        "system_friction": friction_json(friction),
+        "system_friction": friction_json(friction, friction_since_ms(catalog)),
     })
 }
 
-fn friction_json(f: &FrictionSummary) -> Value {
+fn friction_json(f: &FrictionSummary, since_ms: Option<i64>) -> Value {
     let top: Vec<_> = f
         .top
         .iter()
         .map(|t| json!({"bucket": t.bucket.as_str(), "incidents": t.incidents, "affected_tasks": t.affected_tasks, "wasted_secs": t.wasted_secs}))
         .collect();
-    json!({
+    let mut obj = json!({
         "incidents": f.incidents,
         "affected_tasks": f.affected_tasks,
         "judged_affected_tasks": f.judged_affected_tasks,
@@ -916,7 +919,11 @@ fn friction_json(f: &FrictionSummary) -> Value {
         "judged_tasks": f.judged_tasks,
         "tax": f.tax_milli().map_or(Value::Null, |m| json!(f64::from(i32::try_from(m).unwrap_or(0)) / 1000.0)),
         "top": top,
-    })
+    });
+    if let Some(since) = since_ms {
+        obj["since_ms"] = json!(since);
+    }
+    obj
 }
 
 fn friction_text(f: &Value) -> String {
@@ -1281,6 +1288,7 @@ mod tests {
                 &api["presets"][0]["profile"],
                 &api["presets"][1]["label_only"],
                 &api["system_friction"]["tax"],
+                &api["system_friction"]["since_ms"],
                 &api["calibration_window"]["ready_to_calibrate"]
             ),
             (
@@ -1288,6 +1296,7 @@ mod tests {
                 &json!("opus-max"),
                 &json!(true),
                 &json!(0.5),
+                &json!(l2.window_start_ms),
                 &json!(true)
             )
         );

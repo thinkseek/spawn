@@ -28,6 +28,7 @@ export interface SystemFriction {
   wasted_secs: number;
   judged_tasks: number;
   tax: number | null;
+  since_ms: number | null;
   top: FrictionBucketTotal[];
 }
 
@@ -38,6 +39,7 @@ export const emptySystemFriction = (): SystemFriction => ({
   wasted_secs: 0,
   judged_tasks: 0,
   tax: null,
+  since_ms: null,
   top: [],
 });
 
@@ -65,6 +67,11 @@ export function normalizeSystemFriction(value: unknown): SystemFriction {
             ];
       })
     : [];
+  const rawSince = raw.since_ms;
+  const since_ms =
+    typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince > 0
+      ? Math.trunc(rawSince)
+      : null;
   return {
     incidents: wholeCount(raw.incidents),
     affected_tasks: wholeCount(raw.affected_tasks),
@@ -75,6 +82,7 @@ export function normalizeSystemFriction(value: unknown): SystemFriction {
       typeof tax === "number" && Number.isFinite(tax) && judged > 0
         ? Math.min(Math.max(tax, 0), 1)
         : null,
+    since_ms,
     top,
   };
 }
@@ -85,7 +93,7 @@ export const hasSystemFriction = (s: SystemFriction): boolean =>
 const BUCKET_WORDS: Record<FrictionBucketId, { zh: string; en: string }> = {
   handoff_schema_reject: { zh: "交接格式拒收", en: "Handoff schema reject" },
   data_affinity_miss: { zh: "数据亲和未命中", en: "Data affinity miss" },
-  lease_or_patch_cap: { zh: "租约或补丁上限", en: "Lease or patch cap" },
+  lease_or_patch_cap: { zh: "合入冲突或补丁上限", en: "Merge conflict or patch cap" },
   prompt_safety_trip: { zh: "提示词安全检查", en: "Prompt safety trip" },
   controller_host_fault: { zh: "控制器主机故障", en: "Controller host fault" },
   infra_retry_jitter: { zh: "基础设施重试抖动", en: "Infra retry jitter" },
@@ -103,14 +111,27 @@ export function formatSeconds(total: number): string {
   return `${s}s`;
 }
 
+export function formatWindowSince(sinceMs: number | null, locale: Locale = "en"): string | null {
+  if (sinceMs === null) return null;
+  const d = new Date(sinceMs);
+  if (Number.isNaN(d.getTime())) return null;
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return locale === "zh" ? `自 ${mm}-${dd}` : `since ${mm}-${dd}`;
+}
+
 export function systemFrictionText(summary: SystemFriction, locale: Locale = "en"): string | null {
   if (summary.tax === null) return null;
   const pct = formatDecimal(summary.tax * 100, 1);
   const affected = formatDecimal(summary.affected_tasks, 0);
   const wasted = formatSeconds(summary.wasted_secs);
-  return locale === "zh"
-    ? `判定任务中 ${pct}% 遇到系统摩擦（${affected} 个受影响，浪费 ${wasted}）`
-    : `${pct}% of judged tasks met system friction (${affected} affected, ${wasted} wasted)`;
+  const since = formatWindowSince(summary.since_ms, locale);
+  if (locale === "zh") {
+    const prefix = since ? `${since} · ` : "";
+    return `${prefix}判定任务中 ${pct}% 遇到系统摩擦（${affected} 个受影响，浪费 ${wasted}）`;
+  }
+  const prefix = since ? `${since} · ` : "";
+  return `${prefix}${pct}% of judged tasks met system friction (${affected} affected, ${wasted} wasted)`;
 }
 
 export function frictionBucketText(total: FrictionBucketTotal, locale: Locale = "en"): string {
