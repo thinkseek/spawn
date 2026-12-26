@@ -94,6 +94,36 @@ export interface CostSessions {
   counted_since_ms: number | null;
 }
 
+export type NodeUsageStatus = "reported" | "stale" | "no_collector" | "unreachable";
+export interface CostNodeUsage {
+  total: CostEntry & { messages: number };
+  by_node: Array<{
+    node: string;
+    status: NodeUsageStatus;
+    last_recorded_at_ms: number | null;
+    messages: number;
+    tokens: CostTokens;
+    usd: number;
+    sources: string[];
+  }>;
+  by_model: Array<{
+    model: string;
+    source: string;
+    messages: number;
+    tokens: CostTokens;
+    usd: number | null;
+    unpriced_tokens: number;
+  }>;
+}
+
+export interface CostBillingTiers {
+  fixed_subscription: { tokens: CostTokens; messages: number; retail_equiv_usd: number };
+  internal_free: { tokens: CostTokens; messages: number; usd: number };
+  payg_api: { tokens: CostTokens; messages: number; estimated_usd: number };
+  external_key: { tokens: CostTokens; messages: number; retail_equiv_usd: number };
+  owner_cash_estimated_usd: number;
+}
+
 export interface CostAnswer extends CostLandings {
   window: string;
   mission?: number | null;
@@ -111,6 +141,8 @@ export interface CostAnswer extends CostLandings {
   trend_step_ms?: number;
   budgets?: CostBudget[];
   sessions?: CostSessions;
+  node_usage?: CostNodeUsage;
+  billing_tiers?: CostBillingTiers;
   coverage?: CostCoverage;
   reconciliation?: CostReconciliation;
 }
@@ -881,3 +913,56 @@ export function reconciliationView(
   };
 }
 export type ReconciliationView = NonNullable<ReturnType<typeof reconciliationView>>;
+
+const sumTok = (t: CostTokens) =>
+  finiteOr(t.input, 0) + finiteOr(t.output, 0) + finiteOr(t.cache_write, 0) + finiteOr(t.cache_read, 0);
+
+export function nodeUsageStatusLabel(status: NodeUsageStatus, locale: Locale): string {
+  switch (status) {
+    case "reported":
+      return tr(locale, "已上报", "Reported");
+    case "stale":
+      return tr(locale, "过期", "Stale");
+    case "no_collector":
+      return tr(locale, "未开启采集", "No collector");
+    case "unreachable":
+      return tr(locale, "不可达", "Unreachable");
+  }
+}
+
+export function billingTiersSummary(tiers: CostBillingTiers, locale: Locale) {
+  return [
+    {
+      id: "payg_api",
+      label: tr(locale, "按量 API 现金估算", "PAYG API cash estimate"),
+      amount: formatUsd(tiers.payg_api.estimated_usd),
+      tokens: formatTokens(sumTok(tiers.payg_api.tokens)),
+      note: tr(locale, "计入现金支出", "Included in cash total"),
+      tone: "text-foreground",
+    },
+    {
+      id: "fixed_subscription",
+      label: tr(locale, "固定订阅（零售等值）", "Subscription (retail equiv)"),
+      amount: formatUsd(tiers.fixed_subscription.retail_equiv_usd),
+      tokens: formatTokens(sumTok(tiers.fixed_subscription.tokens)),
+      note: tr(locale, "非现金支出，不计入 API 账单", "Non-cash equivalent"),
+      tone: "text-muted-foreground",
+    },
+    {
+      id: "internal_free",
+      label: tr(locale, "内部免费通道", "Internal free"),
+      amount: "$0.00",
+      tokens: formatTokens(sumTok(tiers.internal_free.tokens)),
+      note: tr(locale, "公司/内部配额", "Internal quota"),
+      tone: "text-success",
+    },
+    {
+      id: "external_key",
+      label: tr(locale, "外部 Key（隔离）", "External key (isolated)"),
+      amount: formatUsd(tiers.external_key.retail_equiv_usd),
+      tokens: formatTokens(sumTok(tiers.external_key.tokens)),
+      note: tr(locale, "不计入 Owner 总额", "Excluded from owner total"),
+      tone: "text-muted-foreground",
+    },
+  ] as const;
+}
