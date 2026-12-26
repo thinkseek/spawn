@@ -174,3 +174,26 @@ test("master modes, body and verdict ADT", () => {
   assert.equal(body.text, "hello");
   assert.equal(body.mode, "auto");
 });
+
+test("node usage status labels and 4-tier billing split summary", () => {
+  assert.equal(C.nodeUsageStatusLabel("reported", "zh"), "已上报");
+  assert.equal(C.nodeUsageStatusLabel("stale", "en"), "Stale");
+  assert.equal(C.nodeUsageStatusLabel("no_collector", "zh"), "未开启采集");
+  assert.equal(C.nodeUsageStatusLabel("unreachable", "en"), "Unreachable");
+  const z = { input: 100, output: 20, cache_write: 0, cache_read: 50 };
+  const rows = C.billingTiersSummary(
+    {
+      fixed_subscription: { tokens: z, messages: 2, retail_equiv_usd: 12.5 },
+      internal_free: { tokens: z, messages: 3, usd: 0 },
+      payg_api: { tokens: z, messages: 1, estimated_usd: 0.75 },
+      external_key: { tokens: z, messages: 4, retail_equiv_usd: 5.0 },
+      owner_cash_estimated_usd: 0.75,
+    },
+    "en",
+  );
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0]?.amount, "$0.75");
+  assert.equal(rows[1]?.amount, "$12.50");
+  assert.equal(rows[2]?.amount, "$0.00");
+  assert.equal(rows[3]?.amount, "$5.00");
+});

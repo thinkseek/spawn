@@ -3,7 +3,7 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  costRowHref, costView, coverageView, dashboard, fetchCost, formatUsd, peekCost, reconciliationView, rowLines,
+  billingTiersSummary, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines,
   unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type Row,
 } from "../../cost.ts";
 import {
@@ -248,6 +248,85 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
         <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
           <Notice figures={figures} />
           <CostDashboard view={dashboard(data, locale)} />
+          {data.billing_tiers && (
+            <Card className="min-w-0" data-testid="cost-billing-tiers">
+              <CardHeader
+                icon={<CircleDollarSign size={14} />}
+                title={t("四态分账（现金 vs 零售等值 vs 免费 vs 外部）", "4-tier billing split")}
+                meta={
+                  <span className="tnum text-caption text-muted-foreground">
+                    {t("Owner 现金估算 ", "Owner cash est ")}
+                    <strong className="text-foreground">{formatUsd(data.billing_tiers.owner_cash_estimated_usd)}</strong>
+                  </span>
+                }
+              />
+              <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
+                {billingTiersSummary(data.billing_tiers, locale).map((tier) => (
+                  <div key={tier.id} className="min-w-0 rounded-control border border-surface-border bg-surface p-3">
+                    <div className="truncate text-micro text-muted-foreground">{tier.label}</div>
+                    <div className={cx("tnum mt-1 text-body font-semibold", tier.tone)}>{tier.amount}</div>
+                    <div className="tnum mt-1 text-micro text-faint-foreground">
+                      {tier.tokens} tokens · {tier.note}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+          {data.node_usage && (
+            <Card className="min-w-0" data-testid="cost-node-usage">
+              <CardHeader
+                icon={<CircleDollarSign size={14} />}
+                title={`${t("节点本机用量覆盖", "Fleet node usage ingest")} · ${formatTokens(data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read)} tok`}
+                meta={
+                  <span className="tnum text-caption text-faint-foreground">
+                    {t(`${data.node_usage.by_node.length} 台活跃节点`, `${data.node_usage.by_node.length} active nodes`)}
+                  </span>
+                }
+              />
+              <div className="space-y-3 p-4">
+                {data.node_usage.by_node.length === 0 ? (
+                  <p className="text-caption text-faint-foreground">{t("暂无节点用量上报。", "No node usage rows yet.")}</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {data.node_usage.by_node.map((n) => (
+                      <span
+                        key={n.node}
+                        className={cx(
+                          "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
+                          n.status === "reported"
+                            ? "bg-success/10 text-success"
+                            : n.status === "no_collector"
+                              ? "bg-inset text-muted-foreground"
+                              : "bg-wait-tint text-warning",
+                        )}
+                      >
+                        <strong className="font-mono">{n.node}</strong>
+                        <span>{nodeUsageStatusLabel(n.status, locale)}</span>
+                        <span>· {formatTokens(n.tokens.input + n.tokens.output + n.tokens.cache_write + n.tokens.cache_read)}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {data.node_usage.by_model.length > 0 && (
+                  <ul className="divide-y divide-border/50 text-caption">
+                    {data.node_usage.by_model.slice(0, 8).map((m) => (
+                      <li key={`${m.source}:${m.model}`} className="flex min-w-0 items-baseline justify-between gap-2 py-1">
+                        <span className="min-w-0 truncate font-mono text-muted-foreground">
+                          {m.source} · {m.model}
+                        </span>
+                        <span className="tnum shrink-0 text-micro text-foreground">
+                          {formatTokens(m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read)} tok
+                          {" · "}
+                          {m.usd === null ? unpricedWord(locale) : formatUsd(m.usd)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </Card>
+          )}
           <CostCoverage view={coverageView(data, locale)} />
           {recon && <CostReconciliation view={recon} />}
           <Card className="min-w-0">
