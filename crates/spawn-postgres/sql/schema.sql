@@ -55,6 +55,37 @@ create or replace function spawn_login_role(p_base text) returns text language s
       from (select current_database()::text as d) x
 $$;
 
+-- Provision this database's four restricted logins before any tail subsystem
+-- part grants to them. The parts under sql/ may be applied in alphabetical glob
+-- order by external tooling (rsi/scenarios/check-schema-upgrade.sh), and every
+-- one of them can grant/revoke on these roles; provisioning here keeps that
+-- order-independent. Idempotent: re-applying schema.sql over itself is a no-op.
+do $$
+declare
+    v_base text;
+    v_role text;
+    v_logins text[] := array['spawn_supervisor', 'spawn_reader', 'spawn_human', 'spawn_node_gateway'];
+begin
+    foreach v_base in array v_logins loop
+        v_role := spawn_login_role(v_base);
+        if not exists (select 1 from pg_roles where rolname = v_role) then
+            execute format('create role %I nologin', v_role);
+        end if;
+        if coalesce(shobj_description((select oid from pg_roles where rolname = v_role), 'pg_authid'), '')
+           !~ '^spawn login salt [0-9a-f]{64}$' then
+            execute format('comment on role %I is %L', v_role,
+                'spawn login salt ' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''));
+        end if;
+        if not exists (select 1 from pg_database d cross join lateral aclexplode(d.datacl) a
+                        where d.datname = current_database() and a.privilege_type = 'CONNECT'
+                          and a.grantee = (select oid from pg_roles where rolname = v_role)) then
+            execute format('grant connect on database %I to %I', current_database(), v_role);
+        end if;
+        execute format('grant usage on schema %I to %I', current_schema(), v_role);
+    end loop;
+end
+$$;
+
 -- The principal the session's login acts as.
 create or replace function spawn_principal() returns text language sql stable as $$
     select case

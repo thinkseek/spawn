@@ -1,8 +1,11 @@
--- Consolidated role provisioning, `search_path` pinning, and least-privilege grants across `schema.sql`.
+-- `search_path` pinning and least-privilege grants across `schema.sql`.
+-- The four per-database logins (with salt comments, CONNECT and USAGE) are
+-- provisioned in `schema.sql` right after `spawn_login_role()` so that every
+-- subsystem part below can grant to them regardless of apply order.
 do $$
 declare
     v_base text;
-    v_role text;
+    v_tbl  text;
     v_fn   text;
     v_logins text[] := array['spawn_supervisor', 'spawn_reader', 'spawn_human', 'spawn_node_gateway'];
     v_reader text := spawn_login_role('spawn_reader');
@@ -10,31 +13,12 @@ declare
     v_human  text := spawn_login_role('spawn_human');
     v_gw     text := spawn_login_role('spawn_node_gateway');
 begin
-    -- 1. Provision this database's four restricted logins, salt comments, CONNECT and USAGE.
-    foreach v_base in array v_logins loop
-        v_role := spawn_login_role(v_base);
-        if not exists (select 1 from pg_roles where rolname = v_role) then
-            execute format('create role %I nologin', v_role);
-        end if;
-        if coalesce(shobj_description((select oid from pg_roles where rolname = v_role), 'pg_authid'), '')
-           !~ '^spawn login salt [0-9a-f]{64}$' then
-            execute format('comment on role %I is %L', v_role,
-                'spawn login salt ' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''));
-        end if;
-        if not exists (select 1 from pg_database d cross join lateral aclexplode(d.datacl) a
-                        where d.datname = current_database() and a.privilege_type = 'CONNECT'
-                          and a.grantee = (select oid from pg_roles where rolname = v_role)) then
-            execute format('grant connect on database %I to %I', current_database(), v_role);
-        end if;
-        execute format('grant usage on schema %I to %I', current_schema(), v_role);
-    end loop;
-
-    -- 2. Pin search_path on public-callable gateway functions (public keeps EXECUTE).
+    -- 1. Pin search_path on public-callable gateway functions (public keeps EXECUTE).
     foreach v_fn in array array['spawn_gateway_insert()', 'spawn_gateway_submit(text, text, text, jsonb)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());
     end loop;
 
-    -- 3. Pin search_path and revoke PUBLIC execute on all restricted/definer/private functions.
+    -- 2. Pin search_path and revoke PUBLIC execute on all restricted/definer/private functions.
     foreach v_fn in array array[
         'spawn_lock_migrate_shared()', 'spawn_claim_core(text, bigint, integer, integer, integer)',
         'spawn_claim_shard(text, bigint, integer, integer, integer)',
@@ -133,7 +117,7 @@ begin
     end loop;
     execute 'revoke execute on function spawn_commit_now(text), spawn_commit_now_rows(text) from public';
 
-    -- 4. Strip prior per-login function grants that earlier schema shapes may have left behind.
+    -- 3. Strip prior per-login function grants that earlier schema shapes may have left behind.
     foreach v_fn in array array[
         'spawn_append(text, text, text, text, text, jsonb)',
         'spawn_agent_queue_expire_leases(text, bigint, bigint)', 'spawn_gc_sweep(jsonb)',
@@ -145,7 +129,7 @@ begin
         end loop;
     end loop;
 
-    -- 5. Exact per-login EXECUTE allowlists.
+    -- 4. Exact per-login EXECUTE allowlists.
     foreach v_fn in array array[
         'spawn_human_input(text, text, text)', 'spawn_human_key(text, text, text)',
         'spawn_human_master_message(text, text, text)', 'spawn_human_task(text, text, text, text)',
@@ -192,7 +176,7 @@ begin
         execute format('grant execute on function %s to %I', v_fn, v_gw);
     end loop;
 
-    -- 6. Table grants & hidden-table revokes.
+    -- 5. Table grants & hidden-table revokes.
     revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints,
         spawn_node_failover_policy, spawn_node_release, spawn_node_gate_toolchain from public;
     execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, '
@@ -202,6 +186,18 @@ begin
     foreach v_base in array v_logins loop
         execute format('revoke all on table spawn_remote_return_locks, spawn_device_tokens, '
                        'spawn_follow_ups, spawn_session_fold_snapshots from %I', spawn_login_role(v_base));
+    end loop;
+    -- push.sql/push_events.sql create these tables and revoke reader access
+    -- themselves. They sort after this file in the Rust include order but before
+    -- it in alphabetical glob order, where the bulk grant above would run after
+    -- their revoke. Re-assert the deny for tables already present; absent tables
+    -- are handled by their own part later (a no-op on a fresh Rust-order apply).
+    foreach v_tbl in array array[
+        'spawn_push_subscriptions', 'spawn_push_settings', 'spawn_push_vapid',
+        'spawn_push_deliveries'] loop
+        if to_regclass(format('%I.%I', current_schema(), v_tbl)) is not null then
+            execute format('revoke all on table %I from %I', v_tbl, v_reader);
+        end if;
     end loop;
     execute format('grant select on spawn_follow_ups to %I', v_reader);
     execute format('grant select on mission_missions, mission_residents, mission_tasks, mission_task_stage_facts, '

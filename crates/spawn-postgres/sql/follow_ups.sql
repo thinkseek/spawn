@@ -177,15 +177,6 @@ create table if not exists spawn_session_fold_snapshots (
     updated_at_ms bigint not null);
 revoke all on table spawn_session_fold_snapshots from public;
 
--- #620: the owner's triage of Home's attention items (`/api/home` `action_required` keys), server-authoritative so every page and every.
-create table if not exists spawn_attention_triage (
-    target   text   primary key check (length(target) between 1 and 512),
-    state    text   not null check (state in ('settled', 'snoozed')),
-    at_ms    bigint not null,
-    until_ms bigint,
-    check ((state = 'snoozed') = (until_ms is not null)));
-revoke all on spawn_attention_triage from public;
-
 -- Visual deliverables (screenshots, images, diagrams, report cards) served via `/api/deliverables`.
 create table if not exists spawn_deliverable_media (
     sha256        text    primary key check (sha256 ~ '^[0-9a-f]{64}$'),

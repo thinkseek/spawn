@@ -1,3 +1,16 @@
+-- #620: the owner's triage of Home's attention items (`/api/home` `action_required` keys),
+-- server-authoritative so every page and every caller sees the same state.
+-- The table lives with the function that depends on its `%rowtype`, so the part
+-- applies in any order the sql/ files are concatenated (alphabetical glob order
+-- puts this file before follow_ups.sql).
+create table if not exists spawn_attention_triage (
+    target   text   primary key check (length(target) between 1 and 512),
+    state    text   not null check (state in ('settled', 'snoozed')),
+    at_ms    bigint not null,
+    until_ms bigint,
+    check ((state = 'snoozed') = (until_ms is not null)));
+revoke all on spawn_attention_triage from public;
+
 -- Apply one batch of `[{target, to: {kind: active|settled|snoozed, for_ms}}]`
 -- in one transaction and answer `{now_ms, undo}`: `undo` the batch that puts
 -- every target back as it was (a snooze by what was left of it), so an undo
