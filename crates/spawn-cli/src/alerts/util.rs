@@ -104,7 +104,7 @@ pub(crate) fn time_text(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
-pub(super) fn parse_span(text: &str) -> Option<i64> {
+pub(crate) fn parse_span(text: &str) -> Option<i64> {
     let text = text.trim();
     let split = text
         .find(|c: char| !c.is_ascii_digit())
