@@ -1015,6 +1015,10 @@
         {
           "kind": "depends_on",
           "target": "cap-resource-envelopes"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-feature-dependency-truth"
         }
       ],
       "provenance": {
@@ -2221,7 +2225,6 @@
         "rsi/scenarios/nightly/check-j07-recover-b.sh",
         "rsi/scenarios/nightly/check-j08-stuck.sh",
         "rsi/scenarios/nightly/check-j09-stall-cancel.sh",
-        "web/src/episodes.ts",
         "crates/spawn-cli/src/automations.rs",
         "crates/spawn-cli/src/automations/tests.rs",
         "crates/spawn-cli/src/automations_cli.rs",
@@ -2261,10 +2264,6 @@
         {
           "kind": "depends_on",
           "target": "cap-feature-dependency-truth"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-shell-design-system"
         },
         {
           "kind": "depends_on",
@@ -2668,10 +2667,6 @@
         "evals/practical/l2-cairn-fence/reference/fence.ca",
         "evals/practical/l2-cairn-fence/spec.md",
         "evals/routing/adversarial_60.json",
-        "web/src/components/grading/EvaluatorOverview.tsx",
-        "web/src/components/grading/GradingView.tsx",
-        "web/src/components/scorecard/SystemFriction.tsx",
-        "web/src/grading.ts",
         "crates/spawn-core/src/stage_progress.rs"
       ],
       "relations": [
@@ -2690,10 +2685,6 @@
         {
           "kind": "depends_on",
           "target": "cap-secrets-and-masking"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-shell-design-system"
         }
       ],
       "provenance": {
@@ -3687,7 +3678,6 @@
         "crates/spawn-cli/src/serve/attach.rs",
         "crates/spawn-cli/src/serve/attention.rs",
         "crates/spawn-cli/src/serve/attention_triage.rs",
-        "crates/spawn-cli/src/serve/deliverables.rs",
         "crates/spawn-cli/src/serve/auth_token.rs",
         "crates/spawn-cli/src/serve/automations.rs",
         "crates/spawn-cli/src/serve/capabilities.rs",
@@ -3705,7 +3695,10 @@
         "crates/spawn-cli/src/serve/core_lines/storage.rs",
         "crates/spawn-cli/src/serve/core_lines/trends.rs",
         "crates/spawn-cli/src/serve/core_lines/unowned.rs",
+        "crates/spawn-cli/src/serve/cost_reconcile_tests.rs",
+        "crates/spawn-cli/src/serve/deliverables.rs",
         "crates/spawn-cli/src/serve/device_auth.rs",
+        "crates/spawn-cli/src/serve/digest.rs",
         "crates/spawn-cli/src/serve/drain.rs",
         "crates/spawn-cli/src/serve/drain/tests.rs",
         "crates/spawn-cli/src/serve/feature_map/answer.rs",
@@ -3734,7 +3727,6 @@
         "crates/spawn-cli/src/serve/gzip.rs",
         "crates/spawn-cli/src/serve/hardware.rs",
         "crates/spawn-cli/src/serve/hardware_extra.rs",
-        "crates/spawn-cli/src/serve/quota_extra.rs",
         "crates/spawn-cli/src/serve/home.rs",
         "crates/spawn-cli/src/serve/home/actions.rs",
         "crates/spawn-cli/src/serve/home/fleet.rs",
@@ -3754,20 +3746,33 @@
         "crates/spawn-cli/src/serve/ipc/routes.rs",
         "crates/spawn-cli/src/serve/ipc/tests.rs",
         "crates/spawn-cli/src/serve/labels.rs",
+        "crates/spawn-cli/src/serve/lock.rs",
+        "crates/spawn-cli/src/serve/prov.rs",
+        "crates/spawn-cli/src/serve/push.rs",
+        "crates/spawn-cli/src/serve/push_events.rs",
+        "crates/spawn-cli/src/serve/push_transport.rs",
+        "crates/spawn-cli/src/serve/push_transport_tests.rs",
+        "crates/spawn-cli/src/serve/pwa.rs",
+        "crates/spawn-cli/src/serve/quota_extra.rs",
+        "crates/spawn-cli/src/serve/raw_sessions.rs",
+        "crates/spawn-cli/src/serve/raw_sessions_tests.rs",
         "crates/spawn-cli/src/serve/reload.rs",
         "crates/spawn-cli/src/serve/reload/tests.rs",
         "crates/spawn-cli/src/serve/side_chat.rs",
         "crates/spawn-cli/src/serve/small_model.rs",
+        "crates/spawn-cli/src/serve/stall.rs",
         "crates/spawn-cli/src/serve/storage.rs",
         "crates/spawn-cli/src/serve/stream.rs",
         "crates/spawn-cli/src/serve/subscriptions.rs",
         "crates/spawn-cli/src/serve/subscriptions/tests.rs",
-        "crates/spawn-cli/src/serve/cost_reconcile_tests.rs",
         "crates/spawn-cli/src/serve/support_tests.rs",
         "crates/spawn-cli/src/serve/tests/agent_http_and_queue.rs",
         "crates/spawn-cli/src/serve/tests/auth_and_writes.rs",
         "crates/spawn-cli/src/serve/tests/listener_and_static.rs",
         "crates/spawn-cli/src/serve/tests/mod.rs",
+        "crates/spawn-cli/src/serve/tests/push_delivery.rs",
+        "crates/spawn-cli/src/serve/tests/push_enqueue.rs",
+        "crates/spawn-cli/src/serve/tests/push_unit.rs",
         "crates/spawn-cli/src/serve/tests/reads_and_cost.rs",
         "crates/spawn-cli/src/serve/tests/routes_and_storage.rs",
         "crates/spawn-cli/src/serve/tests/shed_reaper.rs",
@@ -3826,26 +3831,12 @@
         "rsi/scenarios/040.sh",
         "rsi/scenarios/176.sh",
         "rsi/scenarios/check-j05-operator.sh",
-        "rsi/scenarios/nightly/matrix-serve-home-needs.sh",
+        "rsi/scenarios/nightly/check-j03-human.sh",
+        "rsi/scenarios/nightly/matrix-cost-scorecard.sh",
         "rsi/scenarios/nightly/matrix-dispatch-missions.sh",
         "rsi/scenarios/nightly/matrix-home-core-lines.sh",
-        "rsi/scenarios/nightly/matrix-storage-gc.sh",
-        "rsi/scenarios/nightly/matrix-cost-scorecard.sh",
-        "rsi/scenarios/nightly/check-j03-human.sh",
-        "web/test/canonicalRoutes.test.ts",
-        "crates/spawn-cli/src/serve/prov.rs",
-        "crates/spawn-cli/src/serve/digest.rs",
-        "crates/spawn-cli/src/serve/pwa.rs",
-        "crates/spawn-cli/src/serve/raw_sessions.rs",
-        "crates/spawn-cli/src/serve/raw_sessions_tests.rs",
-        "crates/spawn-cli/src/serve/stall.rs",
-        "crates/spawn-cli/src/serve/push.rs",
-        "crates/spawn-cli/src/serve/push_events.rs",
-        "crates/spawn-cli/src/serve/push_transport.rs",
-        "crates/spawn-cli/src/serve/push_transport_tests.rs",
-        "crates/spawn-cli/src/serve/tests/push_enqueue.rs",
-        "crates/spawn-cli/src/serve/tests/push_unit.rs",
-        "crates/spawn-cli/src/serve/tests/push_delivery.rs"
+        "rsi/scenarios/nightly/matrix-serve-home-needs.sh",
+        "rsi/scenarios/nightly/matrix-storage-gc.sh"
       ],
       "relations": [
         {
@@ -4140,7 +4131,7 @@
           "target": "cap-web-subscriptions"
         },
         {
-          "kind": "depends_on",
+          "kind": "relates_to",
           "target": "cap-agent-grading"
         },
         {
@@ -4305,6 +4296,10 @@
         {
           "kind": "depends_on",
           "target": "cap-verifiable-chain-kernel"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
         }
       ],
       "provenance": {
@@ -4400,9 +4395,9 @@
         "web/src/components/Sidebar.tsx",
         "web/src/components/TokenGate.tsx",
         "web/src/components/ViewToggle.tsx",
-        "web/src/components/missions/Markdown.tsx",
         "web/src/components/aui/HomeCard.tsx",
         "web/src/components/aui/kit.ts",
+        "web/src/components/missions/Markdown.tsx",
         "web/src/components/ui.tsx",
         "web/src/components/ui/affectui.sha256",
         "web/src/components/ui/badge.tsx",
@@ -4415,6 +4410,7 @@
         "web/src/composerTypingGuard.ts",
         "web/src/coreLines.ts",
         "web/src/deviceAuth.ts",
+        "web/src/episodes.ts",
         "web/src/format.ts",
         "web/src/framework/VirtualViewport.tsx",
         "web/src/framework/decoders.ts",
@@ -4458,6 +4454,7 @@
         "web/test/abExperiments.test.ts",
         "web/test/auth.test.ts",
         "web/test/buildHeadAutoReload.test.ts",
+        "web/test/canonicalRoutes.test.ts",
         "web/test/framework.test.ts",
         "web/test/frameworkBoundary.test.ts",
         "web/test/frameworkStore.test.ts",
@@ -4857,6 +4854,8 @@
         "web/src/components/cost/CostDashboard.tsx",
         "web/src/components/cost/CostReconciliation.tsx",
         "web/src/components/cost/CostView.tsx",
+        "web/src/components/grading/EvaluatorOverview.tsx",
+        "web/src/components/grading/GradingView.tsx",
         "web/src/components/scorecard/AbAutomationWorkbench.tsx",
         "web/src/components/scorecard/AbJourneyChart.tsx",
         "web/src/components/scorecard/FleetDecisions.tsx",
@@ -5866,8 +5865,7 @@
         "crates/spawn-cli/src/agent_jobs/native_resume.rs",
         "crates/spawn-cli/src/agent_jobs/resident_continuity.rs",
         "crates/spawn-cli/src/agent_jobs/recovery.rs",
-        "crates/spawn-cli/src/agent_jobs/tests.rs",
-        "web/src/components/agents/ProjectResidentsBand.tsx"
+        "crates/spawn-cli/src/agent_jobs/tests.rs"
       ],
       "relations": [
         {

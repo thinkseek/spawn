@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::lock;
+use super::lock::lock;
 
 pub(super) const KEPT_BYTES_MAX: usize = 1 << 20;
 const TARGETS_KEPT: usize = 8;

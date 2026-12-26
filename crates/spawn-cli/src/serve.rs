@@ -28,6 +28,7 @@ mod host_pressure;
 mod input_cache;
 mod ipc;
 mod labels;
+mod lock;
 mod prov;
 mod push;
 mod push_events;
@@ -61,7 +62,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response};
 
@@ -146,9 +147,7 @@ pub(in crate::serve) fn set_field(val: &mut Value, key: &str, field: Value) {
     }
 }
 
-pub(in crate::serve) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use lock::lock;
 
 pub(super) fn session_id(id: &str) -> Result<SessionId, String> {
     SessionId::new(id).map_err(|error| format!("{BAD_REQUEST}{error}"))
