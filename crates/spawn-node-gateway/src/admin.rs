@@ -1153,4 +1153,74 @@ mod tests {
     fn admin_worker_count_is_pinned() {
         assert_eq!(WORKERS, 16);
     }
+
+    fn bridge_error(status: u16, kind: &str, message: &str) -> BridgeRpcError {
+        BridgeRpcError {
+            status,
+            kind: kind.to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn bridge_error_response_pins_envelope_and_passthrough_status() {
+        // Stable (status, kind, message) triples documented in
+        // docs/node-protocol-v1.md §2.4 for the terminal-bridge relay routes.
+        let triples: [(u16, &str, &str); 6] = [
+            (503, "unavailable", "node demo bridge session closed"),
+            (503, "unavailable", "node bridge is draining"),
+            (
+                503,
+                "unavailable",
+                "node demo is not connected to terminal bridge",
+            ),
+            (503, "busy", "bridge request waiter capacity exceeded"),
+            (503, "busy", "max concurrent streams exceeded"),
+            (503, "runtime_unavailable", "runtime ledger unavailable"),
+        ];
+
+        for (status, kind, message) in triples {
+            let response = bridge_error_response(&bridge_error(status, kind, message));
+            assert_eq!(response.status, status, "status for {message}");
+            assert_eq!(
+                response.header_value("Content-Type"),
+                Some("application/json")
+            );
+            let Body::Bytes(bytes) = &response.body else {
+                panic!("bridge error response must be an in-memory body");
+            };
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(
+                parsed,
+                serde_json::json!({ "error": message, "kind": kind }),
+                "parsed envelope for {message}"
+            );
+            // Compact wire encoding, with `error` emitted before `kind`.
+            assert_eq!(
+                String::from_utf8(bytes.clone()).unwrap(),
+                format!("{{\"error\":\"{message}\",\"kind\":\"{kind}\"}}")
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_error_response_normalizes_out_of_range_status_to_502() {
+        for status in [0, 200, 399, 600, 700] {
+            let response = bridge_error_response(&bridge_error(
+                status,
+                "unavailable",
+                "node bridge is draining",
+            ));
+            assert_eq!(response.status, 502, "status {status} must map to 502");
+        }
+
+        for status in [400, 404, 409, 503, 599] {
+            let response = bridge_error_response(&bridge_error(
+                status,
+                "busy",
+                "bridge request waiter capacity exceeded",
+            ));
+            assert_eq!(response.status, status, "status {status} must pass through");
+        }
+    }
 }

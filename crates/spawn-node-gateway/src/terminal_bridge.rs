@@ -66,6 +66,26 @@ fn session_closed_err(node_name: &str) -> BridgeRpcError {
     )
 }
 
+fn draining_err() -> BridgeRpcError {
+    rpc_err(503, "unavailable", "node bridge is draining")
+}
+
+fn not_connected_err(node_name: &str) -> BridgeRpcError {
+    rpc_err(
+        503,
+        "unavailable",
+        format!("node {node_name} is not connected to terminal bridge"),
+    )
+}
+
+fn waiter_capacity_err() -> BridgeRpcError {
+    rpc_err(503, "busy", "bridge request waiter capacity exceeded")
+}
+
+fn max_concurrent_streams_err() -> BridgeRpcError {
+    rpc_err(503, "busy", "max concurrent streams exceeded")
+}
+
 fn forbidden_external_err(node_name: &str, local: &str) -> BridgeRpcError {
     rpc_err(
         403,
@@ -927,11 +947,7 @@ impl TerminalBridge {
             .map(|(_, tx)| tx)
             .collect();
         for tx in dropped {
-            let _ = tx.send(WaiterAnswer::Err(rpc_err(
-                503,
-                "unavailable",
-                "node bridge is draining",
-            )));
+            let _ = tx.send(WaiterAnswer::Err(draining_err()));
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -1017,11 +1033,7 @@ impl TerminalBridge {
         // as `None`/`null` rendered by a client) is a client error: 404 so it
         // is not counted as a server_error.
         if self.inner.is_known_node_name(node_name) {
-            return Err(rpc_err(
-                503,
-                "unavailable",
-                format!("node {node_name} is not connected to terminal bridge"),
-            ));
+            return Err(not_connected_err(node_name));
         }
         Err(rpc_err(
             404,
@@ -1056,11 +1068,7 @@ impl TerminalBridge {
         {
             let mut waiters = lock(&self.inner.waiters);
             if waiters.len() >= 1024 {
-                return Err(rpc_err(
-                    503,
-                    "busy",
-                    "bridge request waiter capacity exceeded",
-                ));
+                return Err(waiter_capacity_err());
             }
             if waiters.contains_key(&waiter_key) {
                 return Err(rpc_err(409, "busy", "request already pending"));
@@ -1761,7 +1769,7 @@ impl NodeLoopState {
                             self.inner.fail_waiter(
                                 self.session.session_id,
                                 &open.stream_id,
-                                rpc_err(503, "busy", "max concurrent streams exceeded"),
+                                max_concurrent_streams_err(),
                             );
                             continue;
                         }
@@ -2271,6 +2279,48 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn documented_gateway_synthesized_bridge_error_triples_are_pinned() {
+        // (status, kind, message) triples from docs/node-protocol-v1.md §2.4.
+        let expected = [
+            (
+                session_closed_err("node-a"),
+                503,
+                "unavailable",
+                "node node-a bridge session closed",
+            ),
+            (
+                draining_err(),
+                503,
+                "unavailable",
+                "node bridge is draining",
+            ),
+            (
+                not_connected_err("node-a"),
+                503,
+                "unavailable",
+                "node node-a is not connected to terminal bridge",
+            ),
+            (
+                waiter_capacity_err(),
+                503,
+                "busy",
+                "bridge request waiter capacity exceeded",
+            ),
+            (
+                max_concurrent_streams_err(),
+                503,
+                "busy",
+                "max concurrent streams exceeded",
+            ),
+        ];
+        for (err, status, kind, message) in expected {
+            assert_eq!(err.status, status, "status for {message}");
+            assert_eq!(err.kind, kind, "kind for {message}");
+            assert_eq!(err.message, message, "message for {message}");
+        }
+    }
+
     mod structured {
         use super::*;
         use serde_json::{Value, json};
@@ -2653,7 +2703,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.kind, "unavailable");
-        assert!(err.message.contains("beat-node"));
+        assert_eq!(
+            err.message,
+            "node beat-node is not connected to terminal bridge"
+        );
 
         // The shared admission key cache is an independent known-name source.
         let keys = Arc::new(crate::cache::KeyCache::default());
@@ -2710,7 +2763,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.kind, "unavailable");
-        assert!(err.message.contains("orb"));
+        assert_eq!(err.message, "node orb is not connected to terminal bridge");
     }
 
     fn spawn_snapshot_and_observe_responder(

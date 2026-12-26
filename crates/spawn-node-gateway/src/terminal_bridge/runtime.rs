@@ -260,15 +260,18 @@ fn ack_key(session: &str, msg: &str) -> String {
     format!("turn:{session}\0{msg}")
 }
 
+fn runtime_ledger_unavailable_err() -> BridgeRpcError {
+    rpc_err(503, "runtime_unavailable", "runtime ledger unavailable")
+}
+
 impl BridgeInner {
     fn ledger(&self, node: &NodeSession, frame: &Value) -> Result<Value, BridgeRpcError> {
-        let unavailable = || rpc_err(503, "runtime_unavailable", "runtime ledger unavailable");
         let mut db = self
             .runtime
             .as_ref()
-            .ok_or_else(unavailable)?
+            .ok_or_else(runtime_ledger_unavailable_err)?
             .acquire()
-            .map_err(|_| unavailable())?;
+            .map_err(|_| runtime_ledger_unavailable_err())?;
         db.get()
             .node_gw_runtime(&node.node_id, &node.boot_id, frame)
             .map_err(|_| {
@@ -649,5 +652,18 @@ impl NodeLoopState {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_ledger_unavailable_triple_is_pinned() {
+        let err = runtime_ledger_unavailable_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.kind, "runtime_unavailable");
+        assert_eq!(err.message, "runtime ledger unavailable");
     }
 }

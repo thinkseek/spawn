@@ -952,4 +952,60 @@ mod tests {
         assert_eq!(accept_capacity(2), MIN_BACKLOG);
         assert_eq!(accept_capacity(2), 1024);
     }
+
+    #[test]
+    fn overload_503_wire_shape_is_unsigned_and_closes_connection() {
+        // The accept-backlog overload path is deliberately unsigned and must
+        // stay distinct from the signed `503 busy` protocol refusal.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            write_overload_503(stream);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        server.join().unwrap();
+
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .expect("overload response must have a head/body separator");
+        let mut lines = head.split("\r\n");
+        assert_eq!(lines.next(), Some("HTTP/1.1 503 Service Unavailable"));
+
+        let mut headers: Vec<(String, String)> = Vec::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').expect("header line");
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+        let header_value = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+
+        assert_eq!(body, "{\"error\":\"service unavailable\"}");
+        assert_eq!(header_value("content-type"), Some("application/json"));
+        assert_eq!(
+            header_value("content-length"),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(header_value("connection"), Some("close"));
+
+        // No diagnostic unavailable-reason header and no node signature
+        // headers: this is the unsigned overload surface, not the signed
+        // `503 busy` refusal.
+        assert!(header_value("x-spawn-unavailable-reason").is_none());
+        assert!(header_value("spawn-primary-key").is_none());
+        assert!(header_value("spawn-primary-sig").is_none());
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.starts_with("spawn-") || name.starts_with("x-spawn-")),
+            "overload response must not carry any Spawn-* header: {headers:?}"
+        );
+    }
 }
