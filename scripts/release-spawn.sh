@@ -5,6 +5,8 @@
 #   [--mode fast|strict] [--targets <csv>] [--spawn-bin <path>] [--jobs <N>]
 #   [--offline] [--no-proxy] [--publish] [--repo <owner/name>] [--notes <text>]
 #   [--dry-run] [-h|--help]
+# Cache default: /data01/spawn-release-cache when /data01 is present and writable,
+# otherwise $HOME/.cache/spawn/release-cache; override with --cache-dir or SPAWN_RELEASE_CACHE_DIR.
 # Exit codes: 0 ok, 1 build/validation/publish failure, 2 usage error.
 set -euo pipefail
 
@@ -17,7 +19,18 @@ require_bash44 "$prog"
 source_repo=$(cd -- "$script_dir/.." && pwd -P)
 sha_arg="HEAD" tag="" out_dir="" mode="fast" targets_csv="" spawn_bin_override=""
 jobs="" offline=0 no_proxy=0 publish=0 gh_repo="" notes="" dry_run=0
-cache_dir="${SPAWN_RELEASE_CACHE_DIR:-$HOME/.cache/spawn/release-cache}"
+# Prefer the large data volume on hosts that have it; a forgotten --cache-dir
+# must not silently fill a small root filesystem under $HOME.
+default_cache_dir() {
+  if [ -n "${SPAWN_RELEASE_CACHE_DIR:-}" ]; then
+    printf '%s\n' "$SPAWN_RELEASE_CACHE_DIR"
+  elif [ -d /data01 ] && [ -w /data01 ]; then
+    printf '%s\n' /data01/spawn-release-cache
+  else
+    printf '%s\n' "$HOME/.cache/spawn/release-cache"
+  fi
+}
+cache_dir=$(default_cache_dir)
 
 declare -A val_flags=(
   [--sha]=sha_arg [--tag]=tag [--source-repo]=source_repo [--cache-dir]=cache_dir
