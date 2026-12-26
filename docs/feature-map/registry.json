@@ -2592,6 +2592,7 @@
         "crates/spawn-cli/src/deliver/state.rs",
         "crates/spawn-cli/src/friction_analyst.rs",
         "crates/spawn-cli/src/grading.rs",
+        "crates/spawn-cli/src/grading/drift_matrix.rs",
         "crates/spawn-cli/src/grading/evaluator_report.rs",
         "crates/spawn-cli/src/grading/resource_routing.rs",
         "crates/spawn-cli/src/grading/resource_routing_tests.rs",
