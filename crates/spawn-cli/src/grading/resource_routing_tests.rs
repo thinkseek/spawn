@@ -333,6 +333,107 @@ fn drift_guard_disjoint_windows_mix_shift_live_downweight_and_harness_matrix() {
 }
 
 #[test]
+fn eval_router_checks_adversarial_60_and_quarantines_cold_start_priors() {
+    use super::super::eval_router::{build_gate_report, eval_classifier_json};
+    use spawn_core::grading::resource_replay::{
+        ObservedTaskOutcome, ReplayVerdict, SanitizedReplayRecord,
+    };
+    use spawn_core::grading::resource_router::{
+        BillingSpec, DataScope, ModelCapabilities, NodeHealthState, NodeIsolation,
+        NodeResourceSnapshot, PeerOutcome, PeerTaskObservation, ResourceCandidate,
+        ResourceRoutingRequest, RoutingPolicy, WarmBaseState, aggregate_peer_evidence,
+    };
+
+    let cases = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../evals/routing/adversarial_60.json"
+    ))
+    .unwrap();
+    let cls = eval_classifier_json(&cases, false).unwrap();
+    assert_eq!(cls["total"], 60);
+    assert_eq!(cls["fatal_l3_to_l1_misses"], 0);
+    assert_eq!(
+        build_gate_report(&cls, None, RoutingPolicy::Auto, false)["verdict"],
+        "promote"
+    );
+
+    let mk_cand = |id: &str, model: &str, obs: Vec<PeerTaskObservation>| ResourceCandidate {
+        candidate_id: format!("{id}@n252"),
+        preset: test_preset(id, "claude", model, SkillGrade::L2),
+        permission: PermissionState::Authorized {},
+        capabilities: ModelCapabilities {
+            tags: vec!["tool_use".into()],
+            max_context_tokens: 200_000,
+        },
+        allowed_data_scopes: vec![DataScope::Public, DataScope::Internal],
+        billing: BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(50_000),
+        },
+        node: NodeResourceSnapshot {
+            node_id: "n252".into(),
+            node_name: "n252".into(),
+            health: NodeHealthState::Ready {},
+            isolation: NodeIsolation::Namespace {},
+            supported_engines: vec!["claude".into()],
+            engine_models: BTreeMap::new(),
+            labels: Vec::new(),
+            capacity_slots: 8,
+            free_slots: 8,
+            active_queue_depth: 0,
+            estimated_queue_wait_secs: 0,
+            load1_milli: 0,
+            mem_available_mb: 65_536,
+            warm_base: WarmBaseState::Warm {},
+        },
+        peer_evidence: aggregate_peer_evidence(&obs)
+            .into_values()
+            .next()
+            .unwrap_or_default(),
+    };
+    let good_obs: Vec<_> = (0..6)
+        .map(|_| PeerTaskObservation {
+            preset_id: "emp-good".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 0,
+            prep_secs: 10,
+            exec_secs: 60,
+            verify_secs: 20,
+        })
+        .collect();
+    let mk_rec = |alt: ResourceCandidate| SanitizedReplayRecord {
+        task_key: "t".into(),
+        dispatched_at_ms: 1_000,
+        baseline_preset_id: "base".into(),
+        baseline_node_name: Some("n252".into()),
+        observed: ObservedTaskOutcome {
+            verdict: ReplayVerdict::Timeout {},
+            delivery_secs: Some(480),
+            incremental_cash_micro_usd: Some(50_000),
+        },
+        request: ResourceRoutingRequest {
+            difficulty: TaskDifficulty::L2,
+            policy: RoutingPolicy::Auto,
+            ..Default::default()
+        },
+        candidates: vec![mk_cand("base", "m-base", Vec::new()), alt],
+        pools: Vec::new(),
+    };
+    let prior_recs = vec![mk_rec(mk_cand("cold", "m-cold", Vec::new()))];
+    assert_eq!(
+        build_gate_report(&cls, Some(&prior_recs), RoutingPolicy::Auto, false)["verdict"],
+        "hold_insufficient_empirical"
+    );
+    let emp_recs: Vec<_> = (0..5)
+        .map(|_| mk_rec(mk_cand("emp-good", "m-good", good_obs.clone())))
+        .collect();
+    assert_eq!(
+        build_gate_report(&cls, Some(&emp_recs), RoutingPolicy::Auto, false)["verdict"],
+        "promote"
+    );
+}
+
+#[test]
 fn calibrate_preset_demotes_on_timeouts_and_p80_tail_breach() {
     use spawn_core::grading::{
         AgentTaskVerdict, CalibrationDecision, TaskOutcomeSample, calibrate_preset,

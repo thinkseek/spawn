@@ -395,6 +395,7 @@ pub(crate) fn build_sanitized_replay(
             observed: observed_outcome_from_episode(ep, catalog, prices),
             request: ResourceRoutingRequest {
                 difficulty,
+                urgency: spawn_core::grading::classify_urgency(&ep.brief),
                 ..ResourceRoutingRequest::default()
             },
             candidates,
@@ -481,18 +482,15 @@ pub(super) fn observation_from_episode(ep: &TaskEpisode) -> Option<PeerTaskObser
     let preset_id = ep.first_preset_id.as_ref()?.clone();
     let difficulty = TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
     let (queue_secs, exec_secs, verify_secs, rework_secs) = phase_timings_secs(ep);
-    let outcome = if ep.outcome == EpisodeOutcome::OverBudget {
-        PeerOutcome::Timeout { exec_secs }
-    } else {
-        match classify_episode_verdict(ep) {
-            ReplayVerdict::FirstPass {} => PeerOutcome::FirstPass {},
-            ReplayVerdict::QualityRework { rework_rounds } => PeerOutcome::QualityRework {
-                rework_rounds,
-                rework_secs,
-            },
-            ReplayVerdict::InfraFault { bucket } => PeerOutcome::InfraFault { bucket },
-            ReplayVerdict::Unjudged {} => return None,
-        }
+    let outcome = match classify_episode_verdict(ep) {
+        ReplayVerdict::FirstPass {} => PeerOutcome::FirstPass {},
+        ReplayVerdict::QualityRework { rework_rounds } => PeerOutcome::QualityRework {
+            rework_rounds,
+            rework_secs,
+        },
+        ReplayVerdict::Timeout {} => PeerOutcome::Timeout { exec_secs },
+        ReplayVerdict::InfraFault { bucket } => PeerOutcome::InfraFault { bucket },
+        ReplayVerdict::Unjudged {} => return None,
     };
     Some(PeerTaskObservation {
         preset_id,
@@ -523,6 +521,7 @@ fn classify_episode_verdict(ep: &TaskEpisode) -> ReplayVerdict {
     }
     match ep.outcome {
         EpisodeOutcome::Landed | EpisodeOutcome::Accepted => ReplayVerdict::FirstPass {},
+        EpisodeOutcome::OverBudget => ReplayVerdict::Timeout {},
         EpisodeOutcome::Aborted => ReplayVerdict::InfraFault {
             bucket: FrictionBucket::ControllerHostFault {},
         },

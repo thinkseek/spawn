@@ -19,6 +19,8 @@ pub enum ReplayVerdict {
         /// Number of quality rework rounds recorded.
         rework_rounds: u32,
     },
+    /// Timed out or exceeded budget; counted as judged non-clean failure.
+    Timeout {},
     /// Failed/interrupted by infrastructure friction; excluded from model quality.
     InfraFault {
         /// Closed friction bucket.
@@ -158,6 +160,15 @@ pub struct CounterfactualEstimateSection {
     /// Empirical-only estimated first-pass rate over switched tasks backed by peer evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empirical_switched_first_pass_bps: Option<u32>,
+    /// Number of switched tasks backed by empirical peer evidence (cold-start priors excluded).
+    #[serde(default)]
+    pub empirical_switched_count: u64,
+    /// Baseline observed outcomes on the exact empirical-backed switched subset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_on_empirical_switched_observed: Option<ObservedMetrics>,
+    /// Empirical-only estimated delivery quantiles on switched tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empirical_switched_delivery_quantiles: Option<TimeQuantiles>,
     /// Counterfactual estimated delivery time quantiles on switched tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_switched_delivery_quantiles: Option<TimeQuantiles>,
@@ -202,6 +213,8 @@ struct ReplayAccum {
     cf_prior_count: u64,
     cf_emp_fp_sum_bps: u64,
     cf_emp_fp_count: u64,
+    emp_switched_base: Vec<ObservedTaskOutcome>,
+    emp_durations: Vec<u64>,
     cf_durations: Vec<u64>,
     cf_cash_sum: u64,
     cf_opp_sum: u64,
@@ -246,6 +259,10 @@ pub fn evaluate_replay(
                 u32::try_from(rounded_div(acc.cf_emp_fp_sum_bps, acc.cf_emp_fp_count).min(10_000))
                     .unwrap_or(10_000)
             }),
+            empirical_switched_count: acc.cf_emp_fp_count,
+            baseline_on_empirical_switched_observed: (!acc.emp_switched_base.is_empty())
+                .then(|| summarize_observed(&acc.emp_switched_base)),
+            empirical_switched_delivery_quantiles: compute_time_quantiles(&acc.emp_durations),
             estimated_switched_delivery_quantiles: compute_time_quantiles(&acc.cf_durations),
             estimated_switched_incremental_cash_micro_usd: acc.cf_cash_sum,
             estimated_switched_opportunity_micro_usd: acc.cf_opp_sum,
@@ -261,7 +278,9 @@ pub fn evaluate_replay(
 fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: RoutingPolicy) {
     acc.baseline_obs.push(record.observed);
     match record.observed.verdict {
-        ReplayVerdict::FirstPass {} | ReplayVerdict::QualityRework { .. } => {
+        ReplayVerdict::FirstPass {}
+        | ReplayVerdict::QualityRework { .. }
+        | ReplayVerdict::Timeout {} => {
             acc.judged_records = acc.judged_records.saturating_add(1);
         }
         ReplayVerdict::InfraFault { .. } => {
@@ -301,16 +320,20 @@ fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: Ro
     } else {
         acc.switched_choice_records = acc.switched_choice_records.saturating_add(1);
         acc.switched_baseline_obs.push(record.observed);
-        acc.cf_fp_sum_bps = acc
-            .cf_fp_sum_bps
-            .saturating_add(u64::from(selected.summary.estimate.first_pass_bps));
+        let est_bps = if selected.summary.estimate.clean_pass_bps > 0 {
+            selected.summary.estimate.clean_pass_bps
+        } else {
+            selected.summary.estimate.first_pass_bps
+        };
+        acc.cf_fp_sum_bps = acc.cf_fp_sum_bps.saturating_add(u64::from(est_bps));
         acc.cf_fp_count = acc.cf_fp_count.saturating_add(1);
         match selected.summary.estimate.evidence {
             CandidateEvidenceSource::PeerEmpirical { .. } => {
-                acc.cf_emp_fp_sum_bps = acc
-                    .cf_emp_fp_sum_bps
-                    .saturating_add(u64::from(selected.summary.estimate.first_pass_bps));
+                acc.cf_emp_fp_sum_bps = acc.cf_emp_fp_sum_bps.saturating_add(u64::from(est_bps));
                 acc.cf_emp_fp_count = acc.cf_emp_fp_count.saturating_add(1);
+                acc.emp_switched_base.push(record.observed);
+                acc.emp_durations
+                    .push(selected.summary.estimate.time.total_expected_secs);
             }
             CandidateEvidenceSource::TrustedGradingPrior { .. } => {
                 acc.cf_prior_count = acc.cf_prior_count.saturating_add(1);
@@ -344,7 +367,7 @@ fn summarize_observed(outcomes: &[ObservedTaskOutcome]) -> ObservedMetrics {
                 judged = judged.saturating_add(1);
                 first_pass = first_pass.saturating_add(1);
             }
-            ReplayVerdict::QualityRework { .. } => {
+            ReplayVerdict::QualityRework { .. } | ReplayVerdict::Timeout {} => {
                 judged = judged.saturating_add(1);
             }
             ReplayVerdict::InfraFault { .. } | ReplayVerdict::Unjudged {} => {}
