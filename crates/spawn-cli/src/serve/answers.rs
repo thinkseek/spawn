@@ -170,7 +170,7 @@ fn fits(pattern: &str, path: &str) -> bool {
     }
 }
 
-const CLOCKS: [(&str, &[&str]); 16] = [
+const CLOCKS: [(&str, &[&str]); 17] = [
     ("/api/overview", &["generated_at_ms"]),
     ("/api/home", &["generated_at_ms"]),
     ("/api/fleet", &["generated_at_ms"]),
@@ -189,6 +189,7 @@ const CLOCKS: [(&str, &[&str]); 16] = [
         &["since_ms", "until_ms", "previous_since_ms"],
     ),
     ("/api/scorecard/fleet", &["since_ms", "until_ms"]),
+    ("/api/scorecard/delivery", &["since_ms", "until_ms"]),
     ("/api/interventions", &["since_ms", "until_ms"]),
 ];
 

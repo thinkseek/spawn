@@ -249,6 +249,13 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
         return handle_api_get("/api/hardware", req, state);
     }
 
+    if req.path == "/api/scorecard/delivery" {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return ipc_not_allowed("GET");
+        }
+        return handle_api_get("/api/scorecard/delivery", req, state);
+    }
+
     if req.path == "/api/graft/monitor" {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             return ipc_not_allowed("GET");
@@ -627,6 +634,7 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
                 "/api/features/truth" => serve::feature_map::feature_truth_answer(&req.query),
                 "/api/episodes" => serve::episodes_answer(&req.query),
                 "/api/hardware" => serve::hardware::hardware_answer(&req.query),
+                "/api/scorecard/delivery" => serve::delivery_outcome_answer(&req.query),
                 "/api/graft/monitor" => serve::graft_monitor::monitor_answer(&req.query),
                 _ => {
                     let Some(read) =
