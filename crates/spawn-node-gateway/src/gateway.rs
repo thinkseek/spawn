@@ -1564,6 +1564,7 @@ pub fn spawn_with(
 mod tests {
     use super::*;
     use serde_json::json;
+    use spawn_node_proto::response::verify_response;
 
     const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
 
@@ -1959,6 +1960,170 @@ mod tests {
         let body = RefusalBody::new(Refusal::Unavailable, 1).to_bytes();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["error"], "busy");
+    }
+
+    /// Parses a buffered response body and verifies its primary-key signature
+    /// over `(status, rid, server_time_ms, body)`.
+    fn assert_response_signature(
+        gw: &Gateway,
+        response: &Response,
+        status: u16,
+        rid: &Rid,
+        now: u64,
+    ) -> Vec<u8> {
+        let crate::http::Body::Bytes(body) = &response.body else {
+            panic!("expected buffered body for status {status}");
+        };
+        let key_header = response
+            .header_value(HEADER_PRIMARY_KEY)
+            .expect("Spawn-Primary-Key header");
+        let sig_header = response
+            .header_value(HEADER_PRIMARY_SIG)
+            .expect("Spawn-Primary-Sig header");
+        assert_eq!(key_header, gw.primary_key().key_id());
+        let signed_at = verify_response(
+            &gw.primary_key(),
+            status,
+            rid.id(),
+            key_header,
+            sig_header,
+            body,
+        )
+        .unwrap_or_else(|error| panic!("status {status} signature must verify: {error}"));
+        assert_eq!(signed_at, now, "signed server_time_ms must match the body");
+        body.clone()
+    }
+
+    #[test]
+    fn signed_busy_responses_carry_every_stable_reason_code() {
+        // Every stable reason code emitted by the gateway rides on the signed
+        // 503 `busy` response: exact header value and canonical casing, the
+        // unchanged `error == "busy"` body, and a signature that verifies
+        // against the gateway primary key over the actual response bytes.
+        let (dir, gw) = test_gateway("busy-reason-codes", None);
+        let rid = Rid {
+            node_id: "a".repeat(64),
+            boot_id: "b".repeat(32),
+            seq: 7,
+        };
+        let now = 1_700_000_000_123;
+
+        // The six `Answer::Busy(reason)` classes share `Gateway::unavailable`;
+        // the generic `unavailable` class is produced by `refusal(Unavailable)`.
+        let mut cases: Vec<(&'static str, Response)> = Vec::new();
+        for code in [
+            crate::dbpool::REASON_POOL_BUSY,
+            crate::dbpool::REASON_CONNECT_SETTLE,
+            crate::dbpool::REASON_CONNECTOR_ERROR,
+            REASON_QUERY_TIMEOUT,
+            REASON_QUERY_ERROR,
+            REASON_UPGRADE_BUSY,
+        ] {
+            cases.push((code, gw.unavailable(code, &rid, now)));
+        }
+        cases.push((
+            REASON_UNAVAILABLE,
+            gw.refusal(Refusal::Unavailable, &rid, now),
+        ));
+        assert_eq!(cases.len(), 7);
+
+        for (code, response) in cases {
+            assert_eq!(response.status, 503, "reason {code}: status");
+
+            let reason_headers: Vec<&(String, String)> = response
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_UNAVAILABLE_REASON))
+                .collect();
+            assert_eq!(
+                reason_headers.len(),
+                1,
+                "reason {code}: exactly one {HEADER_UNAVAILABLE_REASON} header"
+            );
+            assert_eq!(
+                reason_headers[0].0, HEADER_UNAVAILABLE_REASON,
+                "reason {code}: canonical header name casing"
+            );
+            assert_eq!(reason_headers[0].1, code, "reason {code}: header value");
+
+            let body = assert_response_signature(&gw, &response, 503, &rid, now);
+            let value: Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|error| panic!("reason {code}: body is not JSON: {error}"));
+            assert_eq!(value["v"].as_u64(), Some(VERSION), "reason {code}: body v");
+            assert_eq!(value["error"], "busy", "reason {code}: body error");
+            assert_eq!(
+                value["server_time_ms"].as_u64(),
+                Some(now),
+                "reason {code}: body server_time_ms"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refusal_variants_other_than_unavailable_omit_reason_header() {
+        // Only the 503 `Unavailable` refusal attaches the diagnostic reason
+        // header. In particular `RateLimited` shares the wire error `busy`
+        // but is a 429 and must not carry the header; `NotFound` is built by
+        // the dedicated 404 builder (`Answer::NotFound`), not `refusal`.
+        let (dir, gw) = test_gateway("busy-reason-omission", None);
+        let rid = Rid {
+            node_id: "c".repeat(64),
+            boot_id: "d".repeat(32),
+            seq: 3,
+        };
+        let now = 1_700_000_000_000;
+
+        for refusal in Refusal::ALL {
+            if refusal == Refusal::Unavailable {
+                continue;
+            }
+            let response = gw.refusal(refusal, &rid, now);
+            assert_eq!(response.status, refusal.status(), "{refusal:?} status");
+            let reason_count = response
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_UNAVAILABLE_REASON))
+                .count();
+            assert_eq!(
+                reason_count, 0,
+                "{refusal:?} must not carry {HEADER_UNAVAILABLE_REASON}"
+            );
+
+            let body = assert_response_signature(&gw, &response, refusal.status(), &rid, now);
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"], refusal.error(), "{refusal:?} body error");
+        }
+
+        let not_found = gw.not_found(&rid, now);
+        assert_eq!(not_found.status, 404);
+        assert!(
+            not_found.header_value(HEADER_UNAVAILABLE_REASON).is_none(),
+            "404 not_found must not carry {HEADER_UNAVAILABLE_REASON}"
+        );
+        let body = assert_response_signature(&gw, &not_found, 404, &rid, now);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"], "not_found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_reason_wire_codes_are_stable() {
+        // The seven stable header codes, byte-for-byte. They are the values
+        // passed to `Gateway::unavailable` / `refusal(Unavailable)` by the
+        // `Answer::Busy(reason)` producers: dbpool acquisition classification
+        // (pool saturation, cold-connect settle, connector failure), ledger
+        // query timeout/error, and upgrade admission saturation.
+        assert_eq!(HEADER_UNAVAILABLE_REASON, "X-Spawn-Unavailable-Reason");
+        assert_eq!(HEADER_PRIMARY_KEY, "Spawn-Primary-Key");
+        assert_eq!(HEADER_PRIMARY_SIG, "Spawn-Primary-Sig");
+        assert_eq!(REASON_UNAVAILABLE, "unavailable");
+        assert_eq!(crate::dbpool::REASON_POOL_BUSY, "pool_busy");
+        assert_eq!(crate::dbpool::REASON_CONNECT_SETTLE, "connect_settle");
+        assert_eq!(crate::dbpool::REASON_CONNECTOR_ERROR, "connector_error");
+        assert_eq!(REASON_QUERY_TIMEOUT, "query_timeout");
+        assert_eq!(REASON_QUERY_ERROR, "query_error");
+        assert_eq!(REASON_UPGRADE_BUSY, "upgrade_admission_busy");
     }
 
     #[test]
