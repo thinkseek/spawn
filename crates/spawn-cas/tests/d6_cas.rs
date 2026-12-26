@@ -259,9 +259,7 @@ fn put_kept_graph(store: &Store) -> (Digest, Digest) {
     (kept_b.digest, kept_v2)
 }
 
-#[test]
-fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
-    let s = Scratch::new("jgc");
+fn gc_store(s: &Scratch) -> (Store, Arc<Mutex<SystemTime>>, GcFenceBinding) {
     let now = Arc::new(Mutex::new(
         SystemTime::UNIX_EPOCH + Duration::from_secs(10_000_000),
     ));
@@ -270,6 +268,36 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
         Arc::new(move || *now.lock().unwrap())
     };
     let store = Store::open(s.0.join("cas")).unwrap().with_clock(clk);
+    let live = GcFenceBinding {
+        db_system_id: "sys-1".into(),
+        db_oid: 16384,
+        schema_name: "public".into(),
+    };
+    (store, now, live)
+}
+
+#[test]
+fn gc_persistent_protects_chunks_of_pinned_chunked_blob() {
+    let s = Scratch::new("pinned-blob");
+    let (store, now, live) = gc_store(&s);
+    let payload = splitmix64_bytes(CHUNK_MAX + 1, 42);
+    let blob = store.put_blob(NS_BLOB, &mut payload.as_slice()).unwrap();
+    assert!(blob.chunked);
+    store
+        .pin("test", "pinned-blob", std::slice::from_ref(&blob.digest))
+        .unwrap();
+    bind_gc_fence(&store, &live).unwrap();
+
+    store.gc_persistent(&[], &live, 0, Duration::ZERO).unwrap();
+    *now.lock().unwrap() += Duration::from_secs(10);
+    store.gc_persistent(&[], &live, 0, Duration::ZERO).unwrap();
+    assert_eq!(store.read_blob(&blob.digest).unwrap(), payload);
+}
+
+#[test]
+fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
+    let s = Scratch::new("jgc");
+    let (store, now, live) = gc_store(&s);
 
     let e1 = JournalEntry {
         seq: 1,
@@ -304,11 +332,6 @@ fn d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc() {
         (1, 0)
     );
 
-    let live = GcFenceBinding {
-        db_system_id: "sys-1".into(),
-        db_oid: 16384,
-        schema_name: "public".into(),
-    };
     assert!(verify_gc_fence(&store, &live, 2, 2).is_err());
     bind_gc_fence(&store, &live).unwrap();
     verify_gc_fence(&store, &live, 2, 2).unwrap();

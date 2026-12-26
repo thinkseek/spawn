@@ -718,6 +718,49 @@ fn gate_toolchain_autopush_syncing_ttl_failure_backoff_and_ready_recovery() {
 }
 
 #[test]
+fn gate_toolchain_stale_seq_failure_does_not_backoff_newly_armed_target() {
+    let (store, schema) = store("gate_tc_stale");
+    let gate_node = enroll_gate_node(&store, "tc-gate", 11, &["os:linux", "arch:x86_64"], 2);
+    let seq1 = store
+        .set_node_gate_toolchain("v1-20261216", &tc_assets())
+        .unwrap()
+        .seq;
+    let syncing = json!({"state": "syncing", "seq": seq1, "attempts": 0});
+    let answer = beat_tc(&store, &gate_node, 1, "idle", &[], Some(syncing));
+    assert_eq!(answer["ok"], true);
+    assert!(answer.get("gate_toolchain").is_none());
+
+    let seq2 = store
+        .set_node_gate_toolchain("v1-20261220", &tc_assets())
+        .unwrap()
+        .seq;
+    let failed = json!({"state": "failed", "seq": seq1, "reason": "probe_failed", "attempts": 1});
+    let answer = beat_tc(
+        &store,
+        &gate_node,
+        2,
+        "draining",
+        &["gate_toolchain_unhealthy"],
+        Some(failed),
+    );
+    assert_eq!(answer["ok"], true);
+    assert_eq!(answer["gate_toolchain"]["seq"], seq2);
+    let target = store.get_node_gate_toolchain().unwrap().unwrap();
+    assert!(!target.backoff.contains_key(&gate_node));
+    let failures: i64 = admin(&schema)
+        .query_one(
+            "select count(*) from spawn_events
+              where event_name = 'node.recorded'
+                and kind #>> '{detail,record,type}' = 'node.gate_toolchain_failed'
+                and kind #>> '{detail,record,seq}' = $1::bigint::text",
+            &[&seq2],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(failures, 0);
+}
+
+#[test]
 fn agent_inputs_full_field_set_is_accepted_by_schema_contract() {
     use spawn_core::node_proto::grant::{
         AgentInputs, AgentWorkspace, NativeResumeSpec, PromptMode,

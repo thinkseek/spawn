@@ -413,13 +413,18 @@ impl Store {
 
         let mut protected_by_retained_index = BTreeSet::new();
         for idx in scan_sharded_files(&self.root().join("chunk-index"), Algo::Sha256, true)? {
-            if closure.chunk_indices.contains(&idx.digest) || pinned.contains(&idx.digest) {
+            if closure.chunk_indices.contains(&idx.digest) {
                 continue;
             }
             let decoded = ChunkIndex::decode(&Self::read_plain_bytes_bounded(
                 &idx.path,
                 CHUNK_MAX as u64,
             )?)?;
+            let chunks = decoded.chunks.into_iter().map(|c| c.id);
+            if pinned.contains(&idx.digest) {
+                protected_by_retained_index.extend(chunks);
+                continue;
+            }
             let (entry, eligible) = clock.step(
                 prev_state.chunk_indices.get(&idx.digest),
                 idx.meta.modified()?,
@@ -430,7 +435,7 @@ impl Store {
                     report.deleted_chunk_indices.push(idx.digest);
                 }
             } else {
-                protected_by_retained_index.extend(decoded.chunks.into_iter().map(|c| c.id));
+                protected_by_retained_index.extend(chunks);
                 next_state.chunk_indices.insert(idx.digest, entry);
                 report.deferred_chunk_indices += 1;
             }
