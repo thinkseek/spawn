@@ -963,13 +963,6 @@ fn patrol_graft_peer_alert_persists_reconcile_error_evidence() {
 fn patrol_cross_repo_effect_probe_filter_and_registry_loader() {
     use serde_json::json;
 
-    assert!(super::patrol::is_spawn_control_repo(&json!({
-        "sources": ["/home/ckl/.local/share/spawn-rsi/missions/spawn.git"]
-    })));
-    assert!(!super::patrol::is_spawn_control_repo(&json!({
-        "sources": ["/home/ckl/.local/share/spawn-rsi/missions/pa.git"]
-    })));
-
     let sc = TestScratch::new("ops", "effprobe");
     let reg_dir = sc.0.join("docs/feature-map");
     fs::create_dir_all(&reg_dir).unwrap();

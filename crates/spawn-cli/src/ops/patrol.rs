@@ -789,16 +789,9 @@ pub(super) fn load_cross_repo_registry(
     None
 }
 
-pub(super) fn is_spawn_control_repo(mission: &Value) -> bool {
-    mission["sources"].as_array().is_some_and(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .any(|s| s.ends_with("/spawn.git") || s.ends_with("/spawn"))
-    })
-}
-
-/// Probe declared `effect_probe` nodes across active cross-repo missions and
-/// record fresh runtime observations in `mission_feature_runtime_probes`.
+/// Probe declared `effect_probe` nodes across all active missions (control repo
+/// and cross-repo missions) and record fresh runtime observations in
+/// `mission_feature_runtime_probes`.
 fn step_effect_probes(st: Option<&PostgresStore>, snap_only: bool) -> String {
     if snap_only {
         return "skipped".into();
@@ -816,10 +809,7 @@ fn step_effect_probes(st: Option<&PostgresStore>, snap_only: bool) -> String {
     let source = format!("ops-patrol:{host}");
     let (mut scanned, mut healthy, mut red, mut recorded) = (0usize, 0usize, 0usize, 0usize);
     for m in missions {
-        if m["state"].as_str() != Some("active")
-            || !m["halted"].is_null()
-            || is_spawn_control_repo(m)
-        {
+        if m["state"].as_str() != Some("active") || !m["halted"].is_null() {
             continue;
         }
         let Some(mid) = m["id"].as_i64() else {
