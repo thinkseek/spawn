@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{FrictionBucket, GradedPreset, PresetState, SkillGrade, TaskDifficulty};
+use super::{FrictionBucket, GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency};
 
+mod effect_scoring;
 mod explain;
 
+use effect_scoring::apply_global_effect_loss;
 use explain::{compare_candidates, explain_not_chosen, explain_winner};
 
 /// Basis-point denominator (`100.00%`).
@@ -248,6 +250,9 @@ pub struct ResourceRoutingRequest {
     /// User-selected routing policy.
     #[serde(default)]
     pub policy: RoutingPolicy,
+    /// Waiting mode (`interactive` default vs `async` background/batch).
+    #[serde(default)]
+    pub urgency: TaskUrgency,
     /// Optional explicit resource lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<ResourceLock>,
@@ -296,6 +301,7 @@ impl Default for ResourceRoutingRequest {
             difficulty: TaskDifficulty::L2,
             quality_rejections: 0,
             policy: RoutingPolicy::Auto,
+            urgency: TaskUrgency::Interactive,
             lock: None,
             required_capabilities: Vec::new(),
             min_context_tokens: 0,
@@ -582,6 +588,11 @@ pub enum PeerOutcome {
         /// Total rework time spent in seconds.
         rework_secs: u64,
     },
+    /// Hit execution timeout (failed clean exit within SLA; counted against clean delivery).
+    Timeout {
+        /// Execution seconds elapsed before timeout.
+        exec_secs: u64,
+    },
     /// Failed or interrupted by infrastructure friction; NEVER penalized against model quality.
     InfraFault {
         /// Closed system friction bucket.
@@ -615,6 +626,9 @@ pub struct PeerTaskStats {
     pub judged_samples: u32,
     /// Judged peer tasks that passed on the first attempt.
     pub first_pass_samples: u32,
+    /// Judged peer tasks that timed out before clean exit.
+    #[serde(default)]
+    pub timeout_samples: u32,
     /// Infrastructure-fault observations excluded from model quality.
     pub infra_fault_samples: u32,
     /// Sum of quality rework rounds across judged tasks.
@@ -625,6 +639,9 @@ pub struct PeerTaskStats {
     pub avg_prep_secs: u64,
     /// Average single-pass execution time in seconds across judged tasks.
     pub avg_exec_secs: u64,
+    /// 80th-percentile execution time in seconds across judged tasks (`0` = not measured).
+    #[serde(default)]
+    pub p80_exec_secs: u64,
     /// Average verification/gate time in seconds across judged tasks.
     pub avg_verify_secs: u64,
     /// Average total rework time in seconds among reworked tasks.
@@ -638,6 +655,14 @@ impl PeerTaskStats {
             u64::from(self.first_pass_samples),
             u64::from(self.judged_samples),
         )
+    }
+
+    /// Empirical clean-exit pass rate (excluding timed-out runs) in basis points (`0..=10_000`).
+    pub fn clean_pass_bps(&self) -> Option<u32> {
+        let clean = self
+            .first_pass_samples
+            .min(self.judged_samples.saturating_sub(self.timeout_samples));
+        rounded_bps(u64::from(clean), u64::from(self.judged_samples))
     }
 
     /// True once enough judged samples exist to leave cold-start fallback.
@@ -654,12 +679,14 @@ pub fn aggregate_peer_evidence(
     struct Acc {
         judged: u32,
         first_pass: u32,
+        timeouts: u32,
         reworked: u64,
         infra: u32,
         rework_rounds: u64,
         queue_sum: u64,
         prep_sum: u64,
         exec_sum: u64,
+        exec_samples: Vec<u64>,
         verify_sum: u64,
         rework_secs_sum: u64,
     }
@@ -669,6 +696,7 @@ pub fn aggregate_peer_evidence(
         let entry = map
             .entry((obs.preset_id.clone(), obs.difficulty))
             .or_default();
+        let mut exec_obs = obs.exec_secs;
         match obs.outcome {
             PeerOutcome::InfraFault { .. } => {
                 entry.infra = entry.infra.saturating_add(1);
@@ -687,25 +715,45 @@ pub fn aggregate_peer_evidence(
                     .saturating_add(u64::from(rework_rounds.max(1)));
                 entry.rework_secs_sum = entry.rework_secs_sum.saturating_add(rework_secs);
             }
+            PeerOutcome::Timeout { exec_secs } => {
+                entry.timeouts = entry.timeouts.saturating_add(1);
+                entry.reworked = entry.reworked.saturating_add(1);
+                entry.rework_rounds = entry.rework_rounds.saturating_add(1);
+                exec_obs = exec_obs.max(exec_secs);
+                entry.rework_secs_sum = entry.rework_secs_sum.saturating_add(exec_obs);
+            }
         }
         entry.judged = entry.judged.saturating_add(1);
         entry.queue_sum = entry.queue_sum.saturating_add(obs.queue_secs);
         entry.prep_sum = entry.prep_sum.saturating_add(obs.prep_secs);
-        entry.exec_sum = entry.exec_sum.saturating_add(obs.exec_secs);
+        entry.exec_sum = entry.exec_sum.saturating_add(exec_obs);
+        entry.exec_samples.push(exec_obs);
         entry.verify_sum = entry.verify_sum.saturating_add(obs.verify_secs);
     }
 
     map.into_iter()
-        .map(|(key, acc)| {
+        .map(|(key, mut acc)| {
             let denom = u64::from(acc.judged);
+            acc.exec_samples.sort_unstable();
+            let p80_exec_secs = acc
+                .exec_samples
+                .get(
+                    (acc.exec_samples.len() * 80)
+                        .div_ceil(100)
+                        .saturating_sub(1),
+                )
+                .copied()
+                .unwrap_or(0);
             let stats = PeerTaskStats {
                 judged_samples: acc.judged,
                 first_pass_samples: acc.first_pass,
+                timeout_samples: acc.timeouts,
                 infra_fault_samples: acc.infra,
                 total_rework_rounds: acc.rework_rounds,
                 avg_queue_secs: rounded_div(acc.queue_sum, denom),
                 avg_prep_secs: rounded_div(acc.prep_sum, denom),
                 avg_exec_secs: rounded_div(acc.exec_sum, denom),
+                p80_exec_secs,
                 avg_verify_secs: rounded_div(acc.verify_sum, denom),
                 avg_rework_secs_when_reworked: rounded_div(acc.rework_secs_sum, acc.reworked),
             };
@@ -968,6 +1016,10 @@ pub struct DeliveryCostEstimate {
     pub subscription_opportunity_micro_usd: u64,
     /// Combined Auto-policy objective value (cash + opportunity + imputed time value) in micro-USD.
     pub auto_objective_micro_usd: u64,
+    /// Global Effect-First loss score used by [`RoutingPolicy::Auto`] (lower = better effect).
+    /// Dominated by clean-delivery failure risk, urgency-aware tail latency, and scarce-pool preservation.
+    #[serde(default)]
+    pub effect_loss: u64,
 }
 
 /// Source of quality/timing numbers for a candidate estimate.
@@ -995,6 +1047,9 @@ pub enum CandidateEvidenceSource {
 pub struct DeliveryEstimate {
     /// Expected first-pass success rate in basis points (`0..=10_000`).
     pub first_pass_bps: u32,
+    /// Expected clean-exit pass rate (excluding timeouts) in basis points (`0..=10_000`).
+    #[serde(default)]
+    pub clean_pass_bps: u32,
     /// Expected total execution passes including rework, in basis points (`10_000` = 1.00 pass).
     pub expected_passes_bps: u64,
     /// Phase-by-phase expected delivery time breakdown.
@@ -1218,6 +1273,7 @@ pub fn select_resource(
         }
     };
     let cold_start = matches!(evidence_mode, EvidenceMode::TrustedGradingFallback { .. });
+    apply_global_effect_loss(request, routed_difficulty, &mut eligible);
     eligible.sort_by(|a, b| compare_candidates(request.policy, cold_start, a, b));
 
     let winner = &eligible[0];
@@ -1662,14 +1718,14 @@ fn estimate_delivery(
 ) -> DeliveryEstimate {
     let stats = &candidate.peer_evidence;
     let sufficient = stats.is_sufficient();
-    let (first_pass_bps, expected_passes_bps, evidence) =
+    let (first_pass_bps, clean_pass_bps, expected_passes_bps, evidence) =
         estimate_quality(stats, grade, candidate.preset.state);
     let time = estimate_time(
         stats,
         sufficient,
         grade,
         &candidate.node,
-        first_pass_bps,
+        clean_pass_bps,
         expected_passes_bps,
     );
 
@@ -1688,6 +1744,7 @@ fn estimate_delivery(
 
     DeliveryEstimate {
         first_pass_bps,
+        clean_pass_bps,
         expected_passes_bps,
         time,
         cost: DeliveryCostEstimate {
@@ -1695,6 +1752,7 @@ fn estimate_delivery(
             incremental_cash_micro_usd,
             subscription_opportunity_micro_usd,
             auto_objective_micro_usd,
+            effect_loss: 0,
         },
         evidence,
     }
@@ -1704,15 +1762,17 @@ fn estimate_quality(
     peer: &PeerTaskStats,
     grade: SkillGrade,
     preset_state: PresetState,
-) -> (u32, u64, CandidateEvidenceSource) {
+) -> (u32, u32, u64, CandidateEvidenceSource) {
     if peer.is_sufficient() {
         let fp = peer.first_pass_bps().unwrap_or(8_500);
-        let fail_bps = BPS_SCALE.saturating_sub(u64::from(fp));
+        let clean_fp = peer.clean_pass_bps().unwrap_or(fp);
+        let fail_bps = BPS_SCALE.saturating_sub(u64::from(clean_fp));
         let obs_extra = peer.total_rework_rounds.saturating_mul(BPS_SCALE)
             / u64::from(peer.judged_samples.max(1));
         let extra = obs_extra.max(fail_bps).min(MAX_EXTRA_REWORK_BPS);
         return (
             fp,
+            clean_fp,
             BPS_SCALE.saturating_add(extra),
             CandidateEvidenceSource::PeerEmpirical {
                 judged_samples: peer.judged_samples,
@@ -1728,6 +1788,7 @@ fn estimate_quality(
     };
     let extra = BPS_SCALE.saturating_sub(u64::from(prior_fp));
     (
+        prior_fp,
         prior_fp,
         BPS_SCALE.saturating_add(extra),
         CandidateEvidenceSource::TrustedGradingPrior {

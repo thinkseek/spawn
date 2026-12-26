@@ -21,8 +21,8 @@ use spawn_core::grading::resource_router::{
     select_resource,
 };
 use spawn_core::grading::{
-    AttemptFailureKind, FrictionBucket, GradedPreset, RoutingDecision, TaskDifficulty,
-    classify_difficulty,
+    AttemptFailureKind, FrictionBucket, GradedPreset, RoutingDecision, TaskDifficulty, TaskUrgency,
+    classify_difficulty, classify_urgency,
 };
 use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeStatus, NodeV1, PostgresStore};
 
@@ -34,6 +34,7 @@ const ROUTE_FLAGS: &[&str] = &[
     "input",
     "policy",
     "difficulty",
+    "urgency",
     "brief",
     "rework",
     "lock-preset",
@@ -806,15 +807,48 @@ fn parse_int_flag<T: FromStr>(flags: &Flags, name: &str) -> Result<Option<T>, St
         .transpose()
 }
 
+fn parse_route_lock(flags: &Flags) -> Result<Option<ResourceLock>, String> {
+    let locks: Vec<ResourceLock> = [
+        flags
+            .get("lock-preset")
+            .map(|preset_id| ResourceLock::Preset { preset_id }),
+        flags
+            .get("lock-model")
+            .map(|model_label| ResourceLock::Model { model_label }),
+        flags
+            .get("lock-engine")
+            .map(|engine| ResourceLock::Engine { engine }),
+        flags
+            .get("lock-node")
+            .map(|node| ResourceLock::Node { node }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if locks.len() > 1 {
+        return Err(
+            "specify at most one of --lock-preset, --lock-model, --lock-engine, --lock-node".into(),
+        );
+    }
+    Ok(locks.into_iter().next())
+}
+
 fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> {
     let policy = parse_policy_flag(flags)?;
-    let difficulty = if let Some(raw) = flags.get("difficulty") {
-        TaskDifficulty::parse(&raw)
-            .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {raw}"))?
-    } else if let Some(brief) = flags.get("brief") {
-        classify_difficulty(&brief).difficulty
-    } else {
-        TaskDifficulty::L2
+    let brief = flags.get("brief");
+    let difficulty = match flags.get("difficulty") {
+        Some(raw) => TaskDifficulty::parse(&raw)
+            .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {raw}"))?,
+        None => brief
+            .as_deref()
+            .map_or(TaskDifficulty::L2, |b| classify_difficulty(b).difficulty),
+    };
+    let urgency = match flags.get("urgency") {
+        Some(raw) => TaskUrgency::parse(&raw)
+            .ok_or_else(|| format!("--urgency is interactive or async, not {raw}"))?,
+        None => brief
+            .as_deref()
+            .map_or(TaskUrgency::Interactive, classify_urgency),
     };
     let data_scope = match flags.get("data-scope") {
         None => DataScope::Internal,
@@ -846,28 +880,7 @@ fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> 
     } else {
         PaidMode::AllowPaidUnbounded {}
     };
-    let locks: Vec<ResourceLock> = [
-        flags
-            .get("lock-preset")
-            .map(|preset_id| ResourceLock::Preset { preset_id }),
-        flags
-            .get("lock-model")
-            .map(|model_label| ResourceLock::Model { model_label }),
-        flags
-            .get("lock-engine")
-            .map(|engine| ResourceLock::Engine { engine }),
-        flags
-            .get("lock-node")
-            .map(|node| ResourceLock::Node { node }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if locks.len() > 1 {
-        return Err(
-            "specify at most one of --lock-preset, --lock-model, --lock-engine, --lock-node".into(),
-        );
-    }
+    let lock = parse_route_lock(flags)?;
     let required_capabilities = flags
         .get("require-cap")
         .map(|s| {
@@ -882,7 +895,8 @@ fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> 
         difficulty,
         quality_rejections: parse_int_flag(flags, "rework")?.unwrap_or(0),
         policy,
-        lock: locks.into_iter().next(),
+        urgency,
+        lock,
         required_capabilities,
         min_context_tokens: parse_int_flag(flags, "min-context")?.unwrap_or(0),
         data_scope,
@@ -915,7 +929,7 @@ fn format_decision_text(decision: &ResourceSelectionDecision) -> String {
     )];
     if let Some(sel) = &decision.selected {
         out.push(format!(
-            "selected: {} ({}/{}, node={}, grade={}, cash={}, opp={}, time={}s, first_pass={})",
+            "selected: {} ({}/{}, node={}, grade={}, cash={}, opp={}, time={}s, first_pass={}, clean_pass={})",
             sel.summary.preset_id,
             sel.summary.engine,
             sel.summary.model_label,
@@ -924,7 +938,8 @@ fn format_decision_text(decision: &ResourceSelectionDecision) -> String {
             format_usd(sel.summary.estimate.cost.incremental_cash_micro_usd),
             format_usd(sel.summary.estimate.cost.subscription_opportunity_micro_usd),
             sel.summary.estimate.time.total_expected_secs,
-            format_bps(sel.summary.estimate.first_pass_bps)
+            format_bps(sel.summary.estimate.first_pass_bps),
+            format_bps(sel.summary.estimate.clean_pass_bps)
         ));
         out.extend(sel.reasons.iter().map(|r| format!("  why: {r}")));
     } else {

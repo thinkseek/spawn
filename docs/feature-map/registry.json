@@ -2596,6 +2596,7 @@
         "crates/spawn-core/src/grading/resource_replay.rs",
         "crates/spawn-core/src/grading/resource_router.rs",
         "crates/spawn-core/src/grading/resource_router_tests.rs",
+        "crates/spawn-core/src/grading/resource_router/effect_scoring.rs",
         "crates/spawn-core/src/grading/resource_router/explain.rs",
         "crates/spawn-postgres/sql/schema.sql",
         "crates/spawn-postgres/src/grading.rs",

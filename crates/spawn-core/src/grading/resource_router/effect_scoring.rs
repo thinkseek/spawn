@@ -1,0 +1,81 @@
+//! Global Effect-First (`R5d`) scoring kernel for [`super::RoutingPolicy::Auto`].
+
+use super::super::{SkillGrade, TaskDifficulty, TaskUrgency};
+use super::{BPS_SCALE, EvaluatedCandidate, QuotaFreshness, ResourceRoutingRequest};
+
+fn is_zero_cash(c: &EvaluatedCandidate<'_>) -> bool {
+    c.estimate.cost.incremental_cash_micro_usd == 0
+        && c.estimate.cost.subscription_opportunity_micro_usd == 0
+}
+
+fn latency_loss(urgency: TaskUrgency, tail_total: u64) -> u64 {
+    match urgency {
+        TaskUrgency::Interactive => {
+            let cliff = if tail_total > 420 {
+                600_000
+            } else if tail_total > 300 {
+                150_000
+            } else {
+                0
+            };
+            tail_total.saturating_mul(450).saturating_add(cliff)
+        }
+        TaskUrgency::Async => tail_total
+            .saturating_mul(20)
+            .saturating_add(if tail_total > 820 { 400_000 } else { 0 }),
+    }
+}
+
+pub(super) fn apply_global_effect_loss(
+    request: &ResourceRoutingRequest,
+    routed: TaskDifficulty,
+    eligible: &mut [EvaluatedCandidate<'_>],
+) {
+    let has_hq_unlim = eligible.iter().any(|c| {
+        is_zero_cash(c) && c.estimate.clean_pass_bps >= 8_500 && c.estimate.time.queue_secs <= 600
+    });
+    let has_ok = |g: SkillGrade, max_s: u64| {
+        eligible.iter().any(|c| {
+            c.grade == g
+                && c.estimate.clean_pass_bps >= 8_500
+                && c.estimate.time.total_expected_secs <= max_s
+        })
+    };
+    let (has_l1, has_l2) = (has_ok(SkillGrade::L1, 300), has_ok(SkillGrade::L2, 420));
+    for cand in eligible.iter_mut() {
+        let (stats, t) = (&cand.candidate.peer_evidence, &cand.estimate.time);
+        let tail_exec = if stats.is_sufficient() {
+            stats.p80_exec_secs.max(t.exec_secs)
+        } else {
+            t.exec_secs
+        };
+        let tail_total = t.total_expected_secs - t.exec_secs + tail_exec;
+        let fail_loss = BPS_SCALE
+            .saturating_sub(u64::from(cand.estimate.clean_pass_bps))
+            .saturating_mul(1_200);
+        let mut shield: u64 = 0;
+        if !is_zero_cash(cand) && routed != TaskDifficulty::L3 {
+            if request.urgency == TaskUrgency::Async && has_hq_unlim {
+                shield += 350_000;
+            }
+            if (routed == TaskDifficulty::L1 && cand.grade > SkillGrade::L1 && has_l1)
+                || (cand.grade == SkillGrade::L3 && has_l2)
+            {
+                shield += 180_000;
+            }
+            if let QuotaFreshness::Fresh {
+                remaining_units,
+                total_units,
+                ..
+            } = cand.quota
+                && remaining_units.saturating_mul(BPS_SCALE) / total_units.max(1) < 2_500
+            {
+                shield += 80_000;
+            }
+        }
+        cand.estimate.cost.effect_loss = fail_loss
+            .saturating_add(latency_loss(request.urgency, tail_total))
+            .saturating_add(shield)
+            .saturating_add(cand.estimate.cost.incremental_cash_micro_usd / 20_000);
+    }
+}

@@ -63,8 +63,8 @@ pub(super) fn compare_candidates<'a>(
     }
     match policy {
         RoutingPolicy::Auto => cmp_by!(|c: &EvaluatedCandidate<'a>| (
-            c.estimate.cost.auto_objective_micro_usd,
-            Reverse(c.estimate.first_pass_bps),
+            c.estimate.cost.effect_loss,
+            Reverse(c.estimate.clean_pass_bps),
             c.estimate.time.total_expected_secs,
             demoted(c),
             id(c),
@@ -73,11 +73,11 @@ pub(super) fn compare_candidates<'a>(
             c.estimate.cost.incremental_cash_micro_usd,
             c.estimate.cost.subscription_opportunity_micro_usd,
             c.estimate.time.total_expected_secs,
-            Reverse(c.estimate.first_pass_bps),
+            Reverse(c.estimate.clean_pass_bps),
             id(c),
         )),
         RoutingPolicy::QualityFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
-            Reverse(c.estimate.first_pass_bps),
+            Reverse(c.estimate.clean_pass_bps),
             Reverse(c.grade),
             demoted(c),
             c.estimate.time.total_expected_secs,
@@ -87,7 +87,7 @@ pub(super) fn compare_candidates<'a>(
         RoutingPolicy::SpeedFirst => cmp_by!(|c: &EvaluatedCandidate<'a>| (
             c.estimate.time.total_expected_secs,
             c.estimate.time.queue_secs,
-            Reverse(c.estimate.first_pass_bps),
+            Reverse(c.estimate.clean_pass_bps),
             c.estimate.cost.incremental_cash_micro_usd,
             id(c),
         )),
@@ -202,21 +202,17 @@ pub(super) fn explain_not_chosen(
     }
     match policy {
         RoutingPolicy::Auto => {
-            if alt.estimate.cost.auto_objective_micro_usd
-                > winner.estimate.cost.auto_objective_micro_usd
-            {
+            if alt.estimate.cost.effect_loss > winner.estimate.cost.effect_loss {
                 let diff = alt
                     .estimate
                     .cost
-                    .auto_objective_micro_usd
-                    .saturating_sub(winner.estimate.cost.auto_objective_micro_usd);
+                    .effect_loss
+                    .saturating_sub(winner.estimate.cost.effect_loss);
                 format!(
-                    "higher total delivery cost (+{}; cash {}, opp {}, {}s total, first-pass {})",
-                    format_usd(diff),
-                    format_usd(alt.estimate.cost.incremental_cash_micro_usd),
-                    format_usd(alt.estimate.cost.subscription_opportunity_micro_usd),
+                    "higher global effect loss (+{diff}: clean-pass {}, {}s total, cash {})",
+                    format_bps(alt.estimate.clean_pass_bps),
                     alt.estimate.time.total_expected_secs,
-                    format_bps(alt.estimate.first_pass_bps)
+                    format_usd(alt.estimate.cost.incremental_cash_micro_usd)
                 )
             } else {
                 format!("tie-break behind {}", winner.candidate.candidate_id)

@@ -96,3 +96,222 @@ fn engine_models_allowlist_routes_only_to_authorized_compute_nodes() {
         } if engine == "agy" && model == "gemini-helium-high"
     )));
 }
+
+fn stats_from_obs(
+    preset_id: &str,
+    diff: TaskDifficulty,
+    outcomes: &[(PeerOutcome, u64)],
+) -> PeerTaskStats {
+    let obs: Vec<PeerTaskObservation> = outcomes
+        .iter()
+        .map(|(outcome, exec_secs)| PeerTaskObservation {
+            preset_id: preset_id.into(),
+            difficulty: diff,
+            outcome: *outcome,
+            queue_secs: 0,
+            prep_secs: 10,
+            exec_secs: *exec_secs,
+            verify_secs: 20,
+        })
+        .collect();
+    aggregate_peer_evidence(&obs)
+        .remove(&(preset_id.into(), diff))
+        .unwrap_or_default()
+}
+
+fn with_evidence(
+    mut cand: ResourceCandidate,
+    billing: BillingSpec,
+    stats: PeerTaskStats,
+) -> ResourceCandidate {
+    cand.billing = billing;
+    cand.peer_evidence = stats;
+    cand
+}
+
+#[test]
+fn effect_first_auto_prefers_fast_high_clean_over_slow_free_on_interactive() {
+    let ds_fast = with_evidence(
+        sample_candidate(
+            sample_preset("fw-ds-1214-ufast", "claude", "ds-ufast", SkillGrade::L2),
+            "n252",
+            vec!["ds-ufast"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(700_000),
+        },
+        stats_from_obs(
+            "fw-ds-1214-ufast",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 55); 10],
+        ),
+    );
+    let ssd_free = with_evidence(
+        sample_candidate(
+            sample_preset("seed-serving-dev", "claude", "ssd", SkillGrade::L2),
+            "n252",
+            vec!["ssd"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(0),
+        },
+        stats_from_obs(
+            "seed-serving-dev",
+            TaskDifficulty::L2,
+            &[
+                (PeerOutcome::FirstPass {}, 260),
+                (PeerOutcome::FirstPass {}, 270),
+                (PeerOutcome::FirstPass {}, 280),
+                (PeerOutcome::FirstPass {}, 290),
+                (PeerOutcome::FirstPass {}, 310),
+                (PeerOutcome::FirstPass {}, 260),
+                (PeerOutcome::FirstPass {}, 270),
+                (PeerOutcome::FirstPass {}, 280),
+                (PeerOutcome::FirstPass {}, 290),
+                (
+                    PeerOutcome::QualityRework {
+                        rework_rounds: 1,
+                        rework_secs: 200,
+                    },
+                    330,
+                ),
+            ],
+        ),
+    );
+    let req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Interactive,
+        ..ResourceRoutingRequest::default()
+    };
+    let decision = select_resource(&req, &[ssd_free, ds_fast], &[], 1_000);
+    assert_eq!(
+        decision.selected.expect("selected").summary.preset_id,
+        "fw-ds-1214-ufast"
+    );
+}
+
+#[test]
+fn effect_first_auto_shields_scarce_fast_pool_on_async_using_hq_unlimited() {
+    let ds_fast = with_evidence(
+        sample_candidate(
+            sample_preset("fw-ds-1214-ufast", "claude", "ds-ufast", SkillGrade::L2),
+            "n252",
+            vec!["ds-ufast"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(700_000),
+        },
+        stats_from_obs(
+            "fw-ds-1214-ufast",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 55); 10],
+        ),
+    );
+    let ssd_free = with_evidence(
+        sample_candidate(
+            sample_preset("seed-serving-dev", "claude", "ssd", SkillGrade::L2),
+            "n252",
+            vec!["ssd"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(0),
+        },
+        stats_from_obs(
+            "seed-serving-dev",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 260); 10],
+        ),
+    );
+    let req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Async,
+        ..ResourceRoutingRequest::default()
+    };
+    let decision = select_resource(&req, &[ds_fast, ssd_free], &[], 1_000);
+    assert_eq!(
+        decision.selected.expect("selected").summary.preset_id,
+        "seed-serving-dev"
+    );
+}
+
+#[test]
+fn clean_pass_and_p80_penalize_timeout_heavy_models_like_coze_and_kuka() {
+    // 6 clean passes + 4 timeouts => 60% clean_pass_bps and 480s p80_exec_secs
+    let mut coze_obs = vec![(PeerOutcome::FirstPass {}, 220); 6];
+    coze_obs.extend(vec![(PeerOutcome::Timeout { exec_secs: 480 }, 480); 4]);
+    let coze_stats = stats_from_obs("coze-2.2-turbo", TaskDifficulty::L2, &coze_obs);
+    assert_eq!(coze_stats.timeout_samples, 4);
+    assert_eq!(coze_stats.p80_exec_secs, 480);
+    assert_eq!(coze_stats.clean_pass_bps(), Some(6_000));
+
+    let coze = with_evidence(
+        sample_candidate(
+            sample_preset("coze-2.2-turbo", "claude", "coze", SkillGrade::L2),
+            "n252",
+            vec!["coze"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(600_000),
+        },
+        coze_stats,
+    );
+    let ssd = with_evidence(
+        sample_candidate(
+            sample_preset("seed-serving-dev", "claude", "ssd", SkillGrade::L2),
+            "n252",
+            vec!["ssd"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(0),
+        },
+        stats_from_obs(
+            "seed-serving-dev",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 240); 10],
+        ),
+    );
+    let req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Interactive,
+        ..ResourceRoutingRequest::default()
+    };
+    let decision = select_resource(&req, &[coze, ssd], &[], 1_000);
+    let sel = decision.selected.expect("selected");
+    assert_eq!(sel.summary.preset_id, "seed-serving-dev");
+    assert_eq!(sel.summary.estimate.clean_pass_bps, 10_000);
+}
+
+#[test]
+fn l3_tasks_never_downgrade_to_save_cash_and_urgency_classifier_handles_bilingual_cues() {
+    use crate::grading::{classify_difficulty, classify_urgency};
+
+    assert_eq!(
+        classify_urgency("把全仓 25 个历史文档死链扫描一下，今晚跑完就行"),
+        TaskUrgency::Async
+    );
+    assert_eq!(
+        classify_urgency("Run overnight batch benchmark and post summary tomorrow"),
+        TaskUrgency::Async
+    );
+    assert_eq!(
+        classify_urgency("线上报警！立刻查一下昨晚批量任务为什么把配额打满了"),
+        TaskUrgency::Interactive
+    );
+    assert_eq!(
+        classify_difficulty("修复 bwrap 沙箱软链逃逸并补齐对抗安全测试").difficulty,
+        TaskDifficulty::L3
+    );
+    assert_eq!(
+        classify_difficulty("线上零停机升级线协议破坏性变更兼容修复").difficulty,
+        TaskDifficulty::L3
+    );
+
+    // Backwards-compatible serde deserialization without new optional fields
+    let legacy_req: ResourceRoutingRequest =
+        serde_json::from_str(r#"{"difficulty":"l2"}"#).expect("legacy request json");
+    assert_eq!(legacy_req.urgency, TaskUrgency::Interactive);
+    assert_eq!(legacy_req.policy, RoutingPolicy::Auto);
+}
