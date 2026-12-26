@@ -685,3 +685,92 @@ fn assert_task_gated_index_plans(client: &mut Client, task: i64) {
         "spawn_events_control_task_gated_id_verdict",
     );
 }
+
+#[test]
+fn quota_cooldown_is_monotonic_and_survives_state_toggle() {
+    let (store, schema) = store("grading_cool_mono");
+    let mut client = admin(&schema);
+    register(&store, "agy-l3", "agy", "gemini-pro", "default", 2);
+    onboard(&store, "agy-l3", "unexamined", "l3");
+    register(&store, "opus-l3", "claude", "claude-opus", "default", 5);
+    onboard(&store, "opus-l3", "unexamined", "l3");
+
+    let now_ms: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let thirty_min = now_ms + 1_800_000;
+    let thirty_sec = now_ms + 30_000;
+    let sixty_min = now_ms + 3_600_000;
+
+    // 30-minute quota cooldown must not be truncated by a shorter 30-second backoff.
+    store
+        .grading_cool("agy-l3", Some(thirty_min), "quota_exhausted")
+        .unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), Some(thirty_min));
+    store
+        .grading_cool("agy-l3", Some(thirty_sec), "rate_limited")
+        .unwrap();
+    assert_eq!(
+        preset_cooling(&store, "agy-l3"),
+        Some(thirty_min),
+        "short failure backoff must not shorten active 30m cooldown"
+    );
+
+    // Extending cooldown monotonically works, and a subsequent short backoff still cannot truncate it.
+    store
+        .grading_cool("agy-l3", Some(sixty_min), "quota_exhausted")
+        .unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), Some(sixty_min));
+    store
+        .grading_cool("agy-l3", Some(thirty_sec), "rate_limited")
+        .unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), Some(sixty_min));
+
+    // Toggling disabled -> active must preserve an unexpired cooldown and keep routing off agy-l3.
+    for (from_state, to_state) in [("active", "disabled"), ("disabled", "active")] {
+        store
+            .grading_record(&json!({
+                "type": "preset.state_changed",
+                "preset_id": "agy-l3",
+                "from_state": from_state,
+                "to_state": to_state,
+            }))
+            .unwrap();
+        assert_eq!(
+            preset_cooling(&store, "agy-l3"),
+            Some(sixty_min),
+            "state toggle {from_state} -> {to_state} must preserve unexpired cooldown"
+        );
+    }
+    let cat = store.grading_catalog().unwrap();
+    assert_eq!(
+        route_preset_at(TaskDifficulty::L3, 0, None, &cat, now_ms + 1_000)
+            .unwrap()
+            .preset_id,
+        "opus-l3"
+    );
+
+    // Refold replays the exact same monotonic cooldown.
+    store.grading_refold().unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), Some(sixty_min));
+
+    // Explicit clear (`None`) still ends cooldown; an expired cooldown is cleared on toggle.
+    store.grading_cool("agy-l3", None, "recovered").unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), None);
+    let expired = now_ms - 10_000;
+    store
+        .grading_cool("agy-l3", Some(expired), "old_quota")
+        .unwrap();
+    store
+        .grading_record(&json!({
+            "type": "preset.state_changed",
+            "preset_id": "agy-l3",
+            "from_state": "active",
+            "to_state": "disabled",
+        }))
+        .unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), None);
+    store.grading_refold().unwrap();
+    assert_eq!(preset_cooling(&store, "agy-l3"), None);
+}

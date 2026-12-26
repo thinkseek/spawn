@@ -35,6 +35,7 @@ paired_paths = [
 non_prod_globs = [
   "docs/**",
   "evals/**",
+  "spec/cairn/**",
   "**/tests/**",
   "**/*_tests.rs",
   "**/tests.rs",
