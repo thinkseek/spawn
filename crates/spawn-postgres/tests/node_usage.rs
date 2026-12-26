@@ -174,3 +174,84 @@ fn node_usage_gateway_role_has_zero_direct_table_access() {
     assert_eq!(ans["ok"], true, "ans={ans}");
     assert_eq!(ans["accepted"], 1);
 }
+
+#[test]
+fn cost_node_usage_reports_fleet_statuses_and_model_rollups() {
+    let (store, schema) = store("cost_node_usage_rollup");
+    let mut client = admin(&schema);
+    let node_rep = enroll_node(&store, "n252", 61);
+    let _node_nocoll = enroll_node(&store, "n199", 62);
+    let _node_lost = enroll_node(&store, "mac24", 63);
+    let node_stale = enroll_node(&store, "desktop", 64);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let stale_hour = hour - 2 * 86_400_000;
+    let stale_recorded = now - 1_200_000;
+    client
+        .execute(
+            "update spawn_node_state set last_beat_ms = $1, lost_recorded = false where name = 'n199'",
+            &[&(now - 10_000)],
+        )
+        .unwrap();
+    client
+        .execute(
+            "update spawn_node_state set last_beat_ms = $1, lost_recorded = true where name = 'mac24'",
+            &[&(now - 600_000)],
+        )
+        .unwrap();
+    let batch = json!([{
+        "source": "claude",
+        "model": "deepseek/deepseek-flash",
+        "bucket_ms": hour,
+        "messages": 5,
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 300,
+        "observed_at_ms": hour + 1000
+    }]);
+    let res = store
+        .node_gw_usage(&node_rep, BOOT_ID, &batch, &json!({}), |a| a["ok"] == true)
+        .unwrap();
+    assert_eq!(res.answer["accepted"], 1);
+    let stale_batch = json!([{
+        "source": "claude",
+        "model": "deepseek/deepseek-flash",
+        "bucket_ms": stale_hour,
+        "messages": 2,
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "observed_at_ms": stale_hour + 1000
+    }]);
+    let stale_res = store
+        .node_gw_usage(&node_stale, BOOT_ID, &stale_batch, &json!({}), |a| {
+            a["ok"] == true
+        })
+        .unwrap();
+    assert_eq!(stale_res.answer["accepted"], 1);
+    client
+        .execute(
+            "update spawn_node_usage_buckets set recorded_at_ms = $1 where node = 'desktop'",
+            &[&stale_recorded],
+        )
+        .unwrap();
+    let out = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    assert_eq!(out["total"]["messages"], 5);
+    let nodes = out["by_node"].as_array().unwrap();
+    let node_of = |name: &str| nodes.iter().find(|n| n["node"] == name).unwrap();
+    let status_of = |name: &str| node_of(name)["status"].as_str().unwrap();
+    assert_eq!(status_of("n252"), "reported");
+    assert_eq!(status_of("desktop"), "stale");
+    assert_eq!(node_of("desktop")["last_recorded_at_ms"], stale_recorded);
+    assert_eq!(status_of("n199"), "no_collector");
+    assert_eq!(status_of("mac24"), "unreachable");
+    assert_eq!(out["by_model"][0]["source"], "claude");
+    assert_eq!(out["by_model"][0]["messages"], 5);
+}

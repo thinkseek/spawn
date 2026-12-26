@@ -5,6 +5,7 @@ use spawn_core::cost_reconcile::{
     AllocationBasis, SignedProviderReceipt, parse_bill_csv, parse_bill_json,
     verify_provider_receipt,
 };
+use spawn_core::quota_view::{BillingTier, classify_billing_tier};
 use spawn_postgres::{ModelPrice, PostgresStore, ReconciliationQuery};
 
 pub(crate) use crate::model_prices::Prices;
@@ -260,6 +261,10 @@ pub(crate) fn window(
     let sessions = store
         .cost_sessions(since_ms, until_ms)
         .map_err(|e| e.to_string())?;
+    let node_usage = store
+        .cost_node_usage(since_ms, until_ms, until_ms)
+        .map_err(|e| e.to_string())?;
+    let billing_tiers = build_billing_tiers(&answer["models"], &node_usage["by_model"], mid);
     let coverage = store
         .cost_coverage_for_mission(since_ms, until_ms, mid)
         .map_err(|e| e.to_string())?;
@@ -282,10 +287,80 @@ pub(crate) fn window(
         map.insert("trend".into(), trend);
         map.insert("budgets".into(), budgets);
         map.insert("sessions".into(), sessions);
+        map.insert("node_usage".into(), node_usage);
+        map.insert("billing_tiers".into(), billing_tiers);
         map.insert("coverage".into(), coverage);
         map.insert("reconciliation".into(), reconciliation);
     }
     Ok(answer)
+}
+
+#[derive(Default)]
+struct TierAcc {
+    input: i64,
+    output: i64,
+    cache_write: i64,
+    cache_read: i64,
+    messages: i64,
+    usd: f64,
+}
+
+impl TierAcc {
+    fn add(&mut self, row: &Value, messages: i64) {
+        let t = &row["tokens"];
+        self.input += t["input"].as_i64().unwrap_or(0);
+        self.output += t["output"].as_i64().unwrap_or(0);
+        self.cache_write += t["cache_write"].as_i64().unwrap_or(0);
+        self.cache_read += t["cache_read"].as_i64().unwrap_or(0);
+        self.messages += messages;
+        self.usd += row["usd"].as_f64().unwrap_or(0.0);
+    }
+
+    fn tokens_json(&self) -> Value {
+        json!({
+            "input": self.input,
+            "output": self.output,
+            "cache_write": self.cache_write,
+            "cache_read": self.cache_read,
+        })
+    }
+}
+
+fn build_billing_tiers(models: &Value, node_by_model: &Value, mission_id: Option<i64>) -> Value {
+    let (mut fixed, mut free, mut payg, mut ext) = (
+        TierAcc::default(),
+        TierAcc::default(),
+        TierAcc::default(),
+        TierAcc::default(),
+    );
+    let mut fold = |row: &Value, provider: &str, messages: i64| {
+        let model = row["model"].as_str().unwrap_or("");
+        match classify_billing_tier(provider, model, false) {
+            BillingTier::FixedSubscription {} => fixed.add(row, messages),
+            BillingTier::InternalFree {} => free.add(row, messages),
+            BillingTier::PaygApi {} => payg.add(row, messages),
+            BillingTier::ExternalKey {} => ext.add(row, messages),
+        }
+    };
+    for row in models.as_array().into_iter().flatten() {
+        fold(row, "", 0);
+    }
+    if mission_id.is_none() {
+        for row in node_by_model.as_array().into_iter().flatten() {
+            fold(
+                row,
+                row["source"].as_str().unwrap_or(""),
+                row["messages"].as_i64().unwrap_or(0),
+            );
+        }
+    }
+    json!({
+        "fixed_subscription": { "tokens": fixed.tokens_json(), "messages": fixed.messages, "retail_equiv_usd": fixed.usd },
+        "internal_free": { "tokens": free.tokens_json(), "messages": free.messages, "usd": 0.0 },
+        "payg_api": { "tokens": payg.tokens_json(), "messages": payg.messages, "estimated_usd": payg.usd },
+        "external_key": { "tokens": ext.tokens_json(), "messages": ext.messages, "retail_equiv_usd": ext.usd },
+        "owner_cash_estimated_usd": payg.usd,
+    })
 }
 
 pub(crate) fn reconciliation_query(
@@ -347,7 +422,8 @@ pub(crate) fn dollars(usd: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{dollars, reconciliation_query, trend_step, window_of};
+    use super::{build_billing_tiers, dollars, reconciliation_query, trend_step, window_of};
+    use serde_json::json;
 
     #[test]
     fn cost_windows_trend_dollars_and_reconciliation_query_contract() {
@@ -387,5 +463,25 @@ mod tests {
                 "{bad}"
             );
         }
+
+        let models = json!([
+            { "model": "claude-opus-4-6", "usd": 10.0, "tokens": { "input": 100, "output": 20, "cache_write": 0, "cache_read": 0 } },
+            { "model": "model_api/seed-serving", "usd": 4.0, "tokens": { "input": 50, "output": 10, "cache_write": 0, "cache_read": 0 } }
+        ]);
+        let node_rows = json!([
+            { "source": "claude", "model": "deepseek/deepseek-flash", "messages": 3, "usd": 0.5, "tokens": { "input": 200, "output": 40, "cache_write": 0, "cache_read": 0 } }
+        ]);
+        let tiers = build_billing_tiers(&models, &node_rows, None);
+        assert_eq!(tiers["fixed_subscription"]["retail_equiv_usd"], 10.0);
+        assert_eq!(tiers["internal_free"]["usd"], 0.0);
+        assert_eq!(tiers["payg_api"]["estimated_usd"], 0.5);
+        assert_eq!(tiers["payg_api"]["messages"], 3);
+        assert_eq!(tiers["owner_cash_estimated_usd"], 0.5);
+
+        let scoped = build_billing_tiers(&models, &node_rows, Some(42));
+        assert_eq!(scoped["fixed_subscription"]["retail_equiv_usd"], 10.0);
+        assert_eq!(scoped["payg_api"]["estimated_usd"], 0.0);
+        assert_eq!(scoped["payg_api"]["messages"], 0);
+        assert_eq!(scoped["owner_cash_estimated_usd"], 0.0);
     }
 }
