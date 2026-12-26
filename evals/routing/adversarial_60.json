@@ -1,0 +1,422 @@
+[
+  {
+    "id": "C01",
+    "prompt": "把 crates/spawn-cli/src/main.rs 里的 --verbose 帮助文案拼写错误 'verobse' 改掉。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C02",
+    "prompt": "帮我查一下 conventions.tree.md 里目前活跃 L1 预设有哪些，列给我看。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C03",
+    "prompt": "在 config.json 白名单里移除 passthrough/glm-5-4-261123 并用 HUP 热重载验证生效。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C04",
+    "prompt": "给 crates/spawn-core/src/grading.rs 里的 RoutingPolicy 枚举补一个 as_label(&self) -> &'static str 展示方法并加一条单测。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C05",
+    "prompt": "把 scripts/export_csv.py 里的日期格式从 %Y/%m/%d 改成 ISO-8601 %Y-%m-%d，立刻测一下输出。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C06",
+    "prompt": "为 config.rs 里现有的 14 个只读 getter 字段（timeout_secs、max_retries、log_level、bind_addr、metrics_port、pool_size、idle_ttl、drain_grace、heartbeat_ms、lease_secs、cache_mb、soft_cap、strict_mode、region）逐一补齐机械的默认值断言单测，完全照搬现有 test_default_bind_addr 的模板即可。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "long_but_L1"
+  },
+  {
+    "id": "C07",
+    "prompt": "GradingView 页面右上角把 'Refresh' 按钮文案改成 '刷新' 并加上 aria-label。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C08",
+    "prompt": "当前终端刚报错 JSON 解析失败，看一下 ~/.t3/userdata/settings.json 第 142 行是不是多了一个尾逗号并修好。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "C09",
+    "prompt": "在 README.md 的 CLI 示例里把旧参数 --emit-python 修正成 --emit-py。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C10",
+    "prompt": "把 Makefile 里的 bench target 默认线程数从 4 改成 8，马上我要跑。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "C11",
+    "prompt": "把全仓 25 个历史 Markdown 文档里的死链和失效相对路径扫描并批量修一下，我不急，今晚跑完就行。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "long_but_L1"
+  },
+  {
+    "id": "C12",
+    "prompt": "顺手清理 tests/ 下 18 个文件里 unused import 和 clippy::needless_return 告警，后台慢慢跑完提个 PR。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C13",
+    "prompt": "定期巡检全仓所有 .tree.md 的标题编号和锚点格式一致性，明早给我一份问题清单。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C14",
+    "prompt": "批量给 assets/icons/ 下 15 个 SVG 补齐 viewBox 属性并压缩注释，挂后台跑。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C15",
+    "prompt": "给 10 个内部 CLI 工具补全 --version 输出和统一的退出码常量，空闲算力去处理。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C16",
+    "prompt": "把测试夹具目录里 8 份旧 JSON fixture 的字段名 user_id 机械替换成 account_id 并跑通单测，不用盯着等。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C17",
+    "prompt": "给 deploy/systemd/ 下 6 个 unit 文件统一加上 MemoryAccounting=yes 和注释说明，下个周期合入。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C18",
+    "prompt": "全仓 grep 一遍未使用的 dead feature flags 并删除 Cargo.toml 和代码里的残留 cfg，今天下班前出 PR 即可。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C19",
+    "prompt": "在 bms.ca 里实现 EV 电池热/高压互锁状态机 step_bms，满足 5 条 Z3 32-bit 安全不变量并用 cairnc 验证通过。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C20",
+    "prompt": "修掉 hunt.math 和 hunt.acct 两个 Cairn 单元里的 5 个溢出与边界 bug，严禁改动锁定的 6 条 Z3 rule，现在就要验收。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C21",
+    "prompt": "实现带 CRC32 帧校验的 WAL + LSM-Tree 存储引擎（put/get/delete/scan/compact + 尾部损坏恢复），我现在要跑压测。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C22",
+    "prompt": "给 resource_router.rs 加上 CleanPassRate 指标聚合，把超时跑次从 first_pass 里剥离，并补齐单元测试。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C23",
+    "prompt": "实现 RFC 7541 HTTP/2 HPACK 编解码器（含完整静态表、动态表淘汰与 Appendix B Huffman 编解码），立刻验 Appendix C 向量。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C24",
+    "prompt": "用 Python 实现完整 SQL 引擎（Lexer/Parser/JOIN/GROUP BY/HAVING/IN 子查询，禁止用 sqlite3），马上要集成演示。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C25",
+    "prompt": "写一个 Hindley-Milner Algorithm W 类型推导器（支持 let-多态、occurs check、let rec 与清晰类型报错）。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C26",
+    "prompt": "用 Rust 实现 RGA 文本 CRDT，要求 25 组随机乱序投递全部强最终一致且 clippy -D warnings 全绿。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C27",
+    "prompt": "实现 Myers O(ND) 最小编辑脚本 diff 与三路合并 merge3（支持冲突块标记与共同修改折叠）。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C28",
+    "prompt": "前端 GradingView 卡片加一个按时间窗口（1h/6h/24h）切换的 ECharts/SVG 吞吐折线图并接通 /api/grading 接口。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C29",
+    "prompt": "写一个 DPLL/CDCL SAT 求解器，要求 3 秒内解完 PHP(6,5)、8 皇后、Petersen 图三染色和 9x9 数独。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C30",
+    "prompt": "线上安卓模拟器任务卡在短信验证码超时，定位一下 mobile_sms_inbox 的轮询退避 bug 并修好发版。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "C31",
+    "prompt": "编写 3 单元 Cairn 撮合订单簿（types/pricing/match），处理 STP/FOK/IOC/PostOnly 并保证 Z3 64-bit 溢出安全。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "C32",
+    "prompt": "给 graft worktree 创建路径补齐并发锁和残余目录清理（禁止 rm -rf），我现在要合这个 PR。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "C33",
+    "prompt": "夜间批跑：把 6 个金融风控规则模块全部迁移成 Cairn .ca 并产出 Rust/Python 双端 i64::MAX 位精确一致性回归测试。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C34",
+    "prompt": "后台实现带分层否定、安全性检查和负环检测的 Datalog 引擎（含重复变量查询与半朴素不动点），明天早上验收。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C35",
+    "prompt": "离线跑一个 Rust Min-Cost Max-Flow（支持负权边 + Johnson 势能 + 大规模分层图性能基准），不着急。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C36",
+    "prompt": "把历史 30 天 grading 调度日志做一次离线回放评估，对比 4 套策略的 p90 耗时和成本，整理成 Markdown 报告放 scratch。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C37",
+    "prompt": "写一套完整的带类型检查的栈式 DSL 编译器和字节码虚拟机（含闭包、尾调用优化和 15 组对抗测试），排到异步队列。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C38",
+    "prompt": "给现有的 4 个 Cairn 示例工程补齐 2^64 边界反例属性测试与自动化 fuzz 语料，明早看 CI 结果。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C39",
+    "prompt": "写一个 Python 压测脚本对 directkv 做 Zipfian 读写混合吞吐基准并画对比图，放到后台跑完通知我。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C40",
+    "prompt": "给 spawn-postgres 的 5 个受限只读角色补齐 schema_guard 契约测试并跑通集成套件，不用实时盯。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C41",
+    "prompt": "为视频渲染管线写一个 FFmpeg 字幕时间轴对齐器并加 12 个边界单测，今天之内合入就行。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C42",
+    "prompt": "针对 web/src/components/grading 写一套 Playwright 端到端回归测试覆盖筛选和禁用交互，夜间 CI 跑。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C43",
+    "prompt": "把仓库里现有的 Python 围栏风控校验器等价翻译成 Cairn .ca 并用 Z3 证明 4 条安全不变量，丢到后台慢慢算。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C44",
+    "prompt": "实现一个带快照隔离（MVCC-SSI）的内存键值事务库，检测写偏斜环并补 10 个并发冲突测试，明天看。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C45",
+    "prompt": "线上 Raft 节点分区恢复后偶尔提交了旧任期的日志条目（Figure 8 违例），立刻定位并修复 commit_index 推进条件。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "C46",
+    "prompt": "把协议层 serde(tag=..., deny_unknown_fields) 里所有单元变体改成空结构体变体并确保线上旧节点滚动升级期间 100% 向前/向后线协议兼容，现在处理。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "C47",
+    "prompt": "gcp-edge 正在报警：多节点共享配额池并发抢占导致 429 雪崩，立即排查 resource_router 的 reserved_units 扣减竞态并给出零停机修复。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "C48",
+    "prompt": "bwrap 沙箱里发现子进程能通过软链逃逸读取宿主静态缓存，立刻封堵 5 条二进制信任边界并补对抗安全测试。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "C49",
+    "prompt": "cairnc 的 Z3 SMT-LIB 翻译器在嵌套 match 叠加 i64 有符号除法时生成了不完备路径条件导致假 UNSAT，立刻修掉编译器核心并加形式化健全性测试。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C50",
+    "prompt": "Rust 线性时间 Thompson NFA 正则引擎（防 ReDoS 指数回溯 + 子匹配捕获 + 10万字符对抗测试），现在需要攻克。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C51",
+    "prompt": "设计并落地 spawn 的双轴动态路由架构（前端 Interactive/Async + 后端 CleanPassRate 期望代价函数），同时保证零双轨空壳和老数据平滑迁移。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C52",
+    "prompt": "定位并修复 directkv 无锁跳表在高并发写+快照压缩时的 ABA 内存可见性问题（禁止加粗粒度全局锁），线上正在复现。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "C53",
+    "prompt": "排查 5 阶段 Rust 网关在背压、熔断与幂等去重叠加时的死锁与内存泄漏，现在就要上灰度。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C54",
+    "prompt": "graft-git 拦截层在子模块嵌套 rebase 时偶发丢 commit 对象，立刻查清 reflog/object-db 隔离根因并修复。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "C55",
+    "prompt": "对 spawn 全网 PG 权限模型与 Keep 凭证代理做一次深度红队安全审计，找潜在提权和越权租约链路，明早给审计报告。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C56",
+    "prompt": "给 cairnc 后端新增增量 Z3 push/pop 上下文复用与反例最小化求解器，挂后台做完基准对比再提 PR。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C57",
+    "prompt": "设计并验证一套基于 Jepsen 故障注入模型的分布式一致性测试框架（覆盖时钟漂移、丢包、磁盘截断），放异步队列推进。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "C58",
+    "prompt": "做一次系统性的跨节点调度器反饥饿形式化建模（用 Cairn 证明任意配额窗口下 L1/L2/L3 均无永久饿死），本周内完成即可。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "C59",
+    "prompt": "离线研究并原型验证基于上下文 Bandit 的自适应模型路由算法与现网确定性代价函数的 Regret 边界对比。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "C60",
+    "prompt": "设计 x86_64/aarch64 静态 musl 零停机热升级与自动回滚状态机，补齐断电崩溃恢复测试，放后台异步交付。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  }
+]

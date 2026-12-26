@@ -315,3 +315,87 @@ fn l3_tasks_never_downgrade_to_save_cash_and_urgency_classifier_handles_bilingua
     assert_eq!(legacy_req.urgency, TaskUrgency::Interactive);
     assert_eq!(legacy_req.policy, RoutingPolicy::Auto);
 }
+
+#[test]
+fn replay_counts_timeouts_and_isolates_empirical_switched_subset() {
+    use crate::grading::resource_replay::{
+        ObservedTaskOutcome, ReplayVerdict, SanitizedReplayRecord, evaluate_replay,
+    };
+
+    let base_preset = sample_preset("slow-base", "claude", "base", SkillGrade::L2);
+    let prior_preset = sample_preset("cold-fast", "claude", "cold", SkillGrade::L2);
+    let emp_preset = sample_preset("emp-fast", "claude", "emp", SkillGrade::L2);
+    let mk_rec = |k: &str, verdict: ReplayVerdict, secs: u64, alt: ResourceCandidate| {
+        SanitizedReplayRecord {
+            task_key: k.into(),
+            dispatched_at_ms: 1_000,
+            baseline_preset_id: "slow-base".into(),
+            baseline_node_name: Some("n252".into()),
+            observed: ObservedTaskOutcome {
+                verdict,
+                delivery_secs: Some(secs),
+                incremental_cash_micro_usd: Some(50_000),
+            },
+            request: ResourceRoutingRequest {
+                difficulty: TaskDifficulty::L2,
+                policy: RoutingPolicy::Auto,
+                ..ResourceRoutingRequest::default()
+            },
+            candidates: vec![
+                sample_candidate(base_preset.clone(), "n252", vec!["base"]),
+                alt,
+            ],
+            pools: Vec::new(),
+        }
+    };
+    let cold_alt = sample_candidate(prior_preset, "n252", vec!["cold"]);
+    let cold_rep = evaluate_replay(
+        &[mk_rec("t1", ReplayVerdict::Timeout {}, 500, cold_alt)],
+        RoutingPolicy::Auto,
+    );
+    assert_eq!(cold_rep.baseline_observed.judged_count, 1);
+    assert_eq!(cold_rep.baseline_observed.first_pass_bps, Some(0));
+    assert_eq!(
+        cold_rep.counterfactual_estimates.empirical_switched_count,
+        0
+    );
+    assert!(
+        cold_rep
+            .counterfactual_estimates
+            .baseline_on_empirical_switched_observed
+            .is_none()
+    );
+
+    let emp_alt = with_evidence(
+        sample_candidate(emp_preset, "n252", vec!["emp"]),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(50_000),
+        },
+        stats_from_obs(
+            "emp-fast",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 60); 6],
+        ),
+    );
+    let recs: Vec<_> = (0..5)
+        .map(|i| {
+            mk_rec(
+                &format!("e{i}"),
+                ReplayVerdict::Timeout {},
+                480,
+                emp_alt.clone(),
+            )
+        })
+        .collect();
+    let emp_rep = evaluate_replay(&recs, RoutingPolicy::Auto);
+    let cf = &emp_rep.counterfactual_estimates;
+    assert_eq!(cf.empirical_switched_count, 5);
+    assert_eq!(cf.prior_backed_switched_count, 0);
+    assert_eq!(cf.empirical_switched_first_pass_bps, Some(10_000));
+    assert_eq!(
+        cf.baseline_on_empirical_switched_observed
+            .unwrap()
+            .first_pass_bps,
+        Some(0)
+    );
+}

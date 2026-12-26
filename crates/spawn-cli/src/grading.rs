@@ -19,6 +19,7 @@ use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
 pub(crate) mod drift_matrix;
+pub(crate) mod eval_router;
 pub(crate) mod evaluator_report;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
@@ -92,7 +93,9 @@ pub(crate) const USAGE: &str = "usage:
        counterfactual estimates)
   spawn grade diagnose [--json]
       (semantic Model x Harness leaderboard, 4-bucket loss attribution, 6-cell scenario matrix,
-       0-100 system score, and machine-readable RSI upgrade diagnostics)";
+       0-100 system score, and machine-readable RSI upgrade diagnostics)
+  spawn grade eval-router [--cases <json>] [--replay-input <json>] [--policy auto|subscription-first|quality-first|speed-first] [--llm-classify] [--skip-replay] [--enforce] [--json]
+      (objective RSI regression gate: adversarial two-axis classifier accuracy + empirical-only matched replay delta)";
 
 /// The one in-process episode replay behind `/api/grading`, `/api/episodes` and routing.
 pub(crate) static GRADING_REPLAY_CACHE: spawn_postgres::MemoryReplayCache =
@@ -185,6 +188,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         "route" => resource_routing::route_command(rest)?,
         "replay" => resource_routing::replay_command(rest)?,
         "diagnose" => evaluator_report::diagnose_command(rest)?,
+        "eval-router" => eval_router::eval_router_command(rest)?,
         "exam" => {
             let flags = Flags::parse(rest)?;
             only(&flags, &["workspaces", "suite"])?;
