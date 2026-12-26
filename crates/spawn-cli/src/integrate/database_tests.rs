@@ -8,13 +8,22 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
+use postgres::GenericClient;
+
 use super::Integrator;
 use crate::sources::test_git as git;
 
 struct Db {
     store: Arc<PostgresStore>,
-    url: String,
-    schema: spawn_postgres::testing::TestSchema,
+    // Kept for its `Drop` cleanup (drops the test schema); the cached admin
+    // connection below already has that schema in its search_path.
+    _schema: spawn_postgres::testing::TestSchema,
+    // One owner connection reused by every raw-SQL assertion and fixture
+    // write in this test: opening and authenticating a fresh connection per
+    // event cost ~9 ms each, and callers that insert hundreds of events pay
+    // that hundreds of times. The schema `SET` is session-scoped, so it
+    // applies to the cached connection for the test's lifetime.
+    admin: std::sync::Mutex<postgres::Client>,
 }
 
 impl Db {
@@ -22,20 +31,21 @@ impl Db {
         let schema = spawn_postgres::testing::TestSchema::new(case);
         let url = schema.url().to_string();
         let store = schema.store();
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).expect("admin connection");
+        admin
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("schema");
         Self {
             store: Arc::new(store),
-            url,
-            schema,
+            _schema: schema,
+            admin: std::sync::Mutex::new(admin),
         }
     }
 
-    fn admin(&self) -> postgres::Client {
-        let mut client =
-            postgres::Client::connect(&self.url, postgres::NoTls).expect("admin connection");
-        client
-            .batch_execute(&format!("set search_path to {}", self.schema))
-            .expect("schema");
-        client
+    fn admin(&self) -> std::sync::MutexGuard<'_, postgres::Client> {
+        self.admin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn gated_mission(&self, source: &str, scenarios: &Path) -> i64 {
@@ -451,24 +461,50 @@ fn a_cap_of_one_gates_one_mission_at_a_time() {
     cleanup_paths(&[&base_a, &base_b, &marks]);
 }
 
-fn session_event(db: &Db, task: &super::Task, at: i64, name: &str, detail: &Value) {
-    db.admin()
-        .execute(
-            "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
+const INSERT_EVENT_SQL: &str = "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms)
              values ($1, $2, 'test', jsonb_build_object('name', $3::text, 'detail', $4::jsonb),
-                     (select coalesce(max(session_seq), 0) + 1 from spawn_events where session_id = $2), $5)",
+                     (select coalesce(max(session_seq), 0) + 1 from spawn_events where session_id = $2), $5)";
+
+fn insert_event<C: GenericClient>(
+    client: &mut C,
+    task: &super::Task,
+    at: i64,
+    name: &str,
+    detail: &Value,
+) {
+    client
+        .execute(
+            INSERT_EVENT_SQL,
             &[&task.agent_id, &task.session_id, &name, detail, &at],
         )
         .expect("write event");
 }
 
+fn session_event(db: &Db, task: &super::Task, at: i64, name: &str, detail: &Value) {
+    let mut client = db.admin();
+    insert_event(&mut *client, task, at, name, detail);
+}
+
 fn tool_work(db: &Db, task: &super::Task, from: i64, to: i64) {
+    // Hundreds of events share one transaction and one connection: each
+    // autocommit INSERT otherwise forces its own WAL flush (~13 ms). The
+    // budget pass only reads the events after this helper returns, so the
+    // atomic batch is observationally identical.
+    let mut client = db.admin();
+    let mut transaction = client.transaction().expect("begin tool events");
     for (call, at) in (from..to).step_by(30_000).enumerate() {
         let id = json!({"tool_use_id": format!("toolu_{}_{call}", task.id)});
-        session_event(db, task, at, "tool.started", &id);
-        session_event(db, task, at + 10_000, "tool.completed", &id);
-        session_event(db, task, at + 20_000, "screen.observed", &json!({}));
+        insert_event(&mut transaction, task, at, "tool.started", &id);
+        insert_event(&mut transaction, task, at + 10_000, "tool.completed", &id);
+        insert_event(
+            &mut transaction,
+            task,
+            at + 20_000,
+            "screen.observed",
+            &json!({}),
+        );
     }
+    transaction.commit().expect("commit tool events");
 }
 
 #[test]

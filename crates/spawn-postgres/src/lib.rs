@@ -671,10 +671,24 @@ impl PostgresStore {
     // Only isolated schemas may reuse database-wide logins. Bootstrap and repair
     // still run under both migration locks on a separate connection.
     fn migrate_isolated(&self) -> Result<(), StoreError> {
-        let mut client = self.lock();
-        if !db_logins_ready(&mut client, !self.password.is_empty())? {
-            drop(client);
+        let ready = {
+            let mut client = self.lock();
+            db_logins_ready(&mut client, !self.password.is_empty())?
+        };
+        if !ready {
             return self.migrate();
+        }
+        self.apply_isolated_schema(None)
+    }
+
+    /// Apply the schema parts and per-schema indexes on the store's own
+    /// connection without the cluster migration locks. `enter` pins the
+    /// connection to a validated schema first (the explicit-scope entry
+    /// point already did so; search-path URLs pass the detected schema).
+    fn apply_isolated_schema(&self, enter: Option<&ValidatedSchemaName>) -> Result<(), StoreError> {
+        let mut client = self.lock();
+        if let Some(schema) = enter {
+            enter_schema(&mut client, schema)?;
         }
         retry_lost_race(|| {
             let mut transaction = client.transaction()?;
@@ -687,12 +701,89 @@ impl PostgresStore {
         .map_err(|error| backend(&error))
     }
 
+    /// Detect an isolated schema carried by the connection's `search_path`
+    /// startup option (the test/e2e `options=-csearch_path=<schema>` seam).
+    /// A single explicit plain identifier other than `public` is isolated;
+    /// the default `"$user", public` path and anything else stay on the
+    /// cluster-wide migration path.
+    fn detect_search_path_schema(&self) -> Result<Option<ValidatedSchemaName>, StoreError> {
+        let mut client = self.lock();
+        let setting: String = client
+            .query_one("show search_path", &[])
+            .map(|row| row.get(0))
+            .map_err(|error| backend(&error))?;
+        Ok(isolated_schema_from_search_path(&setting))
+    }
+
+    /// Migrate a schema-scoped URL (search_path option). Once the database
+    /// logins are provisioned, schema DDL runs on the lock-free isolated path
+    /// so many schemas migrate concurrently. The first migrator bootstraps
+    /// the cluster-wide roles under both locks; waiters re-check readiness
+    /// after acquiring the server lock and then release it before their own
+    /// schema apply.
+    fn migrate_search_path_schema(
+        &self,
+        schema: &ValidatedSchemaName,
+        maintenance_db: &str,
+    ) -> Result<(), StoreError> {
+        let expect_login = !self.password.is_empty();
+        let ready = {
+            let mut client = self.lock();
+            db_logins_ready(&mut client, expect_login)?
+        };
+        if ready {
+            return self.apply_isolated_schema(Some(schema));
+        }
+        let server = server_migration_lock_in(
+            self.url.expose_secret(),
+            maintenance_db,
+            self.options.passfile.as_deref(),
+        )?;
+        let mut database = DatabaseMigrationLock::take(self)?;
+        let ready = db_logins_ready(database.client_mut(), expect_login)?;
+        if ready {
+            // The holder committed the shared logins while we waited. Release
+            // both migration locks before applying this schema so concurrent
+            // schema migrations do not queue on them.
+            let released = database.release();
+            if let ServerMigrationLock::Held(client) = server {
+                let _ = client.close();
+            }
+            released?;
+            return self.apply_isolated_schema(Some(schema));
+        }
+        let entered = enter_schema(database.client_mut(), schema);
+        let migrated = entered
+            .and_then(|()| self.migrate_schema(database.client_mut()))
+            .and_then(|()| Self::node_index(database.client_mut()))
+            .and_then(|()| Self::remote_execution_index(database.client_mut()))
+            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()));
+        let released = database.release();
+        if let ServerMigrationLock::Held(client) = server {
+            let _ = client.close();
+        }
+        migrated.and(released)
+    }
+
     /// Install or refresh the schema and set derived login passwords.
     pub fn migrate(&self) -> Result<(), StoreError> {
         self.migrate_in("postgres")
     }
 
     pub(crate) fn migrate_in(&self, maintenance_db: &str) -> Result<(), StoreError> {
+        // A default-scope store may still be positioned in one explicit
+        // schema via the URL's search_path option. Those migrations are
+        // isolated-schema migrations and take the concurrent fast path once
+        // the database logins exist.
+        if matches!(self.schema, SchemaScope::Default)
+            && let Some(schema) = self.detect_search_path_schema()?
+        {
+            return self.migrate_search_path_schema(&schema, maintenance_db);
+        }
+        self.migrate_locked(maintenance_db)
+    }
+
+    fn migrate_locked(&self, maintenance_db: &str) -> Result<(), StoreError> {
         let server = server_migration_lock_in(
             self.url.expose_secret(),
             maintenance_db,
@@ -1582,6 +1673,26 @@ fn enter_schema(client: &mut Client, schema: &ValidatedSchemaName) -> Result<(),
         .map_err(|error| backend(&error))
 }
 
+/// Parse the `search_path` session setting into an isolated schema name.
+/// Only a single explicit plain identifier other than `public` qualifies;
+/// the default `"$user", public` path, `$user`, and quoted/invalid or
+/// multi-schema paths stay on the cluster-wide migration path.
+fn isolated_schema_from_search_path(setting: &str) -> Option<ValidatedSchemaName> {
+    let mut parts = setting
+        .split(',')
+        .map(|part| part.trim().trim_matches('"').trim())
+        .filter(|part| !part.is_empty());
+    let (Some(only), None) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    if only == "public" || only.starts_with('$') {
+        return None;
+    }
+    ValidatedSchemaName::parse(only)
+        .ok()
+        .filter(|schema| schema.as_str() != "public")
+}
+
 impl PostgresStore {
     fn with_statement<T>(
         &self,
@@ -2026,6 +2137,30 @@ mod tests {
             assert!(ValidatedSchemaName::parse(bad).is_err(), "{bad}");
             assert!(SchemaScope::isolated(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn search_path_parsing_distinguishes_isolated_schema_from_defaults() {
+        let schema = |setting: &str| {
+            super::isolated_schema_from_search_path(setting).map(|s| s.as_str().to_owned())
+        };
+        assert_eq!(
+            schema("spawn_test_1_burst_0"),
+            Some("spawn_test_1_burst_0".into())
+        );
+        assert_eq!(
+            schema("\"spawn_test_upper\""),
+            Some("spawn_test_upper".into())
+        );
+        // The cluster default and multi-schema paths keep the locked migration.
+        assert_eq!(schema("\"$user\", public"), None);
+        assert_eq!(schema("$user"), None);
+        assert_eq!(schema("public"), None);
+        assert_eq!(schema("public, spawn_test_x"), None);
+        assert_eq!(schema(""), None);
+        // A quoted identifier is unquoted before validation; anything that
+        // remains invalid (keywords with punctuation etc.) falls back.
+        assert_eq!(schema("a-b"), None);
     }
 
     #[test]
