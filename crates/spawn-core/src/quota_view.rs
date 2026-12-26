@@ -185,3 +185,201 @@ impl QuotaExtraSnapshot {
             })
     }
 }
+
+/// Deduplicated channel entry returned on `GET /api/subscriptions` (`channels`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnifiedChannel {
+    /// Stable deduplicated channel identifier.
+    pub id: String,
+    /// Two-category UI grouping (`frontier_core` or `other`).
+    pub group: ChannelGroup,
+    /// Four-tier billing classification.
+    pub billing_tier: BillingTier,
+    /// Dispatch state (`active`, `standby_disabled`, or `deprecated`).
+    pub state: ChannelState,
+    /// Provider slug.
+    pub provider: String,
+    /// Model family bucket.
+    pub family: String,
+    /// Pre-masked display label.
+    pub label: String,
+    /// Optional 16-char lowercase hex account fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_fp: Option<String>,
+    /// Fleet nodes or gateways sharing this channel.
+    pub shared_nodes: Vec<String>,
+    /// Always `true` so shared accounts are counted once across nodes.
+    pub counted_once: bool,
+    /// Whether this channel is included in active schedulable averages.
+    pub active_schedulable: bool,
+    /// Remaining weekly (or monthly) percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_pct: Option<u8>,
+    /// Remaining 5-hour burst percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_pct: Option<u8>,
+    /// Unix epoch ms when the weekly (or monthly) window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_at_ms: Option<i64>,
+    /// Unix epoch ms when the 5-hour window resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_reset_at_ms: Option<i64>,
+    /// Latest probe or snapshot timestamp in Unix epoch ms.
+    pub last_probed_ms: i64,
+    /// Optional short non-secret annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Tightest active schedulable subscription bottleneck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaBottleneck {
+    /// Channel identifier of the tightest active subscription.
+    pub id: String,
+    /// Pre-masked display label.
+    pub label: String,
+    /// Remaining percentage on the tightest window (`0..=100`).
+    pub remaining_pct: u8,
+    /// Earliest known reset timestamp in Unix epoch ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+}
+
+/// Top-level 5-second summary returned on `GET /api/subscriptions` (`quota_summary`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaSummary {
+    /// Mean weekly remaining percentage across active schedulable fixed subscriptions.
+    pub active_weekly_pct: Option<f64>,
+    /// Mean weekly remaining percentage across all non-deprecated percentage channels.
+    pub all_weekly_pct: Option<f64>,
+    /// Mean weekly remaining percentage across active frontier core subscriptions.
+    pub frontier_active_weekly_pct: Option<f64>,
+    /// Mean weekly remaining percentage across all live frontier core channels.
+    pub frontier_all_weekly_pct: Option<f64>,
+    /// Mean weekly remaining percentage across standby fixed subscriptions outside frontier core.
+    pub other_standby_weekly_pct: Option<f64>,
+    /// Count of active non-percentage channels (`internal_free` + `payg_api`).
+    pub other_active_non_pct_count: usize,
+    /// Tightest active schedulable subscription bottleneck, if any.
+    pub bottleneck: Option<QuotaBottleneck>,
+    /// Sorted list of stale node or external snapshot source identifiers.
+    pub stale_sources: Vec<String>,
+}
+
+fn mean_pct(iter: impl Iterator<Item = u8>) -> Option<f64> {
+    let (sum, n) = iter.fold((0u64, 0u64), |(s, c), v| (s + u64::from(v), c + 1));
+    #[allow(clippy::cast_precision_loss)]
+    (n > 0).then(|| ((sum * 10 + n / 2) / n) as f64 / 10.0)
+}
+
+/// Compute primary active vs secondary all-subscription summary from deduplicated channels.
+#[must_use]
+pub fn summarize_channels(channels: &[UnifiedChannel], stale_sources: Vec<String>) -> QuotaSummary {
+    let active = |c: &UnifiedChannel| {
+        matches!(c.state, ChannelState::Active {})
+            && c.active_schedulable
+            && matches!(c.billing_tier, BillingTier::FixedSubscription {})
+    };
+    let live = |c: &UnifiedChannel| {
+        !matches!(c.state, ChannelState::Deprecated {})
+            && matches!(
+                c.billing_tier,
+                BillingTier::FixedSubscription {} | BillingTier::ExternalKey {}
+            )
+    };
+    let frontier = |c: &UnifiedChannel| matches!(c.group, ChannelGroup::FrontierCore {});
+    let avg = |f: &dyn Fn(&UnifiedChannel) -> bool| {
+        mean_pct(
+            channels
+                .iter()
+                .filter(|c| f(c))
+                .filter_map(|c| c.weekly_pct),
+        )
+    };
+    let bottleneck = channels
+        .iter()
+        .filter(|c| active(c))
+        .filter_map(|c| c.weekly_pct.map(|pct| (pct, c)))
+        .min_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| a.id.cmp(&b.id)))
+        .map(|(remaining_pct, c)| QuotaBottleneck {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            remaining_pct,
+            reset_at_ms: c.weekly_reset_at_ms.or(c.five_hour_reset_at_ms),
+        });
+    QuotaSummary {
+        active_weekly_pct: avg(&active),
+        all_weekly_pct: avg(&live),
+        frontier_active_weekly_pct: avg(&|c| frontier(c) && active(c)),
+        frontier_all_weekly_pct: avg(&|c| frontier(c) && live(c)),
+        other_standby_weekly_pct: avg(&|c| {
+            !frontier(c)
+                && matches!(c.state, ChannelState::StandbyDisabled {})
+                && matches!(c.billing_tier, BillingTier::FixedSubscription {})
+        }),
+        other_active_non_pct_count: channels
+            .iter()
+            .filter(|c| {
+                !frontier(c)
+                    && matches!(c.state, ChannelState::Active {})
+                    && matches!(
+                        c.billing_tier,
+                        BillingTier::InternalFree {} | BillingTier::PaygApi {}
+                    )
+            })
+            .count(),
+        bottleneck,
+        stale_sources,
+    }
+}
+
+/// Canonical two-category group classification from provider and model family.
+#[must_use]
+pub fn classify_channel_group(provider: &str, family: &str) -> ChannelGroup {
+    let (p, f) = (provider.to_ascii_lowercase(), family.to_ascii_lowercase());
+    let core_p = [
+        "agy",
+        "antigravity",
+        "google",
+        "gemini",
+        "claude",
+        "anthropic",
+        "codex",
+        "openai",
+    ];
+    if core_p.contains(&p.as_str()) || matches!(f.as_str(), "gemini" | "claude_gpt" | "codex") {
+        ChannelGroup::FrontierCore {}
+    } else {
+        ChannelGroup::Other {}
+    }
+}
+
+/// Canonical four-tier billing classification shared by Subscriptions and Cost views.
+#[must_use]
+pub fn classify_billing_tier(provider: &str, model: &str, is_external: bool) -> BillingTier {
+    if is_external {
+        return BillingTier::ExternalKey {};
+    }
+    let (p, m) = (provider.to_ascii_lowercase(), model.to_ascii_lowercase());
+    let free = m.starts_with("model_api/")
+        || m.starts_with("auto_model/")
+        || m == "ark/kuka-t"
+        || matches!(p.as_str(), "super-relay" | "ark-plan" | "ark_plan");
+    if free {
+        return BillingTier::InternalFree {};
+    }
+    let payg = m.starts_with("passthrough/")
+        || m.starts_with("accounts/fireworks/")
+        || ["fireworks", "volc", "deepseek"]
+            .iter()
+            .any(|k| p.contains(k))
+        || p == "ark"
+        || ["deepseek", "glm-", "coze-", "qwen"]
+            .iter()
+            .any(|x| m.starts_with(x));
+    if payg {
+        BillingTier::PaygApi {}
+    } else {
+        BillingTier::FixedSubscription {}
+    }
+}

@@ -1,8 +1,9 @@
 //! Tests for `spawn_core::quota_view` closed ADTs and zero-secret snapshot validation.
 
 use spawn_core::quota_view::{
-    BillingTier, ChannelGroup, ChannelState, QuotaExtraSnapshot, QuotaWindowKind,
-    is_safe_masked_label, is_valid_account_fp,
+    BillingTier, ChannelGroup, ChannelState, QuotaExtraSnapshot, QuotaWindowKind, UnifiedChannel,
+    classify_billing_tier, classify_channel_group, is_safe_masked_label, is_valid_account_fp,
+    summarize_channels,
 };
 
 #[test]
@@ -62,4 +63,119 @@ fn extra_snapshot_denies_unknown_fields() {
         "token": "leak"
     }"#;
     assert!(serde_json::from_str::<QuotaExtraSnapshot>(raw).is_err());
+}
+
+fn mk_channel(
+    id: &str,
+    group: ChannelGroup,
+    billing_tier: BillingTier,
+    state: ChannelState,
+    active_schedulable: bool,
+    weekly_pct: Option<u8>,
+) -> UnifiedChannel {
+    UnifiedChannel {
+        id: id.into(),
+        group,
+        billing_tier,
+        state,
+        provider: "p".into(),
+        family: "f".into(),
+        label: id.into(),
+        account_fp: None,
+        shared_nodes: vec!["n252".into()],
+        counted_once: true,
+        active_schedulable,
+        weekly_pct,
+        five_hour_pct: None,
+        weekly_reset_at_ms: Some(9_000),
+        five_hour_reset_at_ms: None,
+        last_probed_ms: 1_000,
+        note: None,
+    }
+}
+
+#[test]
+fn summarize_isolates_active_remaining_from_standby_and_external() {
+    let list = vec![
+        mk_channel(
+            "agy-q1",
+            ChannelGroup::FrontierCore {},
+            BillingTier::FixedSubscription {},
+            ChannelState::Active {},
+            true,
+            Some(30),
+        ),
+        mk_channel(
+            "agy-an",
+            ChannelGroup::FrontierCore {},
+            BillingTier::FixedSubscription {},
+            ChannelState::Active {},
+            true,
+            Some(84),
+        ),
+        mk_channel(
+            "codex-q1",
+            ChannelGroup::FrontierCore {},
+            BillingTier::FixedSubscription {},
+            ChannelState::Active {},
+            true,
+            Some(17),
+        ),
+        mk_channel(
+            "codex-te",
+            ChannelGroup::FrontierCore {},
+            BillingTier::ExternalKey {},
+            ChannelState::Active {},
+            false,
+            Some(23),
+        ),
+        mk_channel(
+            "xai",
+            ChannelGroup::Other {},
+            BillingTier::FixedSubscription {},
+            ChannelState::StandbyDisabled {},
+            false,
+            Some(89),
+        ),
+        mk_channel(
+            "super-relay",
+            ChannelGroup::Other {},
+            BillingTier::InternalFree {},
+            ChannelState::Active {},
+            true,
+            None,
+        ),
+    ];
+    let s = summarize_channels(&list, vec![]);
+    assert_eq!(s.active_weekly_pct, Some(43.7));
+    assert_eq!(s.frontier_active_weekly_pct, Some(43.7));
+    assert_eq!(s.frontier_all_weekly_pct, Some(38.5));
+    assert_eq!(s.other_standby_weekly_pct, Some(89.0));
+    assert_eq!(s.other_active_non_pct_count, 1);
+    assert_eq!(
+        s.bottleneck
+            .as_ref()
+            .map(|b| (b.id.as_str(), b.remaining_pct)),
+        Some(("codex-q1", 17))
+    );
+    assert_eq!(
+        classify_channel_group("google", "gemini"),
+        ChannelGroup::FrontierCore {}
+    );
+    assert_eq!(
+        classify_channel_group("xai", "grok"),
+        ChannelGroup::Other {}
+    );
+    assert_eq!(
+        classify_billing_tier("claude", "model_api/seed-serving", false),
+        BillingTier::InternalFree {}
+    );
+    assert_eq!(
+        classify_billing_tier("claude", "deepseek/deepseek-flash", false),
+        BillingTier::PaygApi {}
+    );
+    assert_eq!(
+        classify_billing_tier("codex", "gpt-6.3-astra", true),
+        BillingTier::ExternalKey {}
+    );
 }

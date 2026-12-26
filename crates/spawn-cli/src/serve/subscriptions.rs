@@ -9,10 +9,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::grading::GradedPreset;
-use spawn_core::quota_view::QuotaExtraSnapshot;
+use spawn_core::quota_view::{
+    BillingTier, ChannelGroup, ChannelState, QuotaExtraSnapshot, QuotaWindowKind, UnifiedChannel,
+    classify_billing_tier, classify_channel_group, summarize_channels,
+};
 use spawn_postgres::{BudgetAccountSummary, NodeLocalQuota, NodeStatus, NodeV1};
 
-use super::quota_extra::read_extra_quotas_from_env;
+use super::quota_extra::{QUOTA_EXTRA_STALE_MS, read_extra_quotas_from_env};
 
 use crate::scorecard::time::parse_rfc3339 as parse_rfc3339_ms;
 
@@ -744,6 +747,237 @@ fn build_local_quotas(fleet: &FleetSources<'_>, now: i64) -> Vec<Value> {
         .collect()
 }
 
+fn channel_label(
+    provider: &str,
+    family: &str,
+    account_label: Option<&str>,
+    fallback: &str,
+) -> String {
+    let head = match (provider, family) {
+        ("agy" | "google", "gemini") => "Google Gemini",
+        ("agy" | "claude", "claude_gpt") => "AGY Claude/GPT",
+        ("codex", _) => "OpenAI Codex",
+        ("xai", _) => "xAI Grok",
+        ("cursor", _) => "Cursor",
+        ("deepseek", _) => "DeepSeek",
+        ("fireworks", _) => "Fireworks",
+        ("volc" | "ark", _) => "Volcengine Ark",
+        ("super-relay", _) => "Super-Relay",
+        ("ark-plan", _) => "Ark Agent Plan",
+        _ => provider,
+    };
+    let tail = account_label.unwrap_or(fallback);
+    if tail.is_empty() || tail.eq_ignore_ascii_case(head) {
+        head.to_string()
+    } else {
+        format!("{head} · {tail}")
+    }
+}
+
+fn min_opt<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn merge_channel(
+    by_id: &mut BTreeMap<String, UnifiedChannel>,
+    incoming: UnifiedChannel,
+    source_node: &str,
+) {
+    let (wp, fp, wr, fr, lp) = (
+        incoming.weekly_pct,
+        incoming.five_hour_pct,
+        incoming.weekly_reset_at_ms,
+        incoming.five_hour_reset_at_ms,
+        incoming.last_probed_ms,
+    );
+    let entry = by_id.entry(incoming.id.clone()).or_insert(incoming);
+    if !entry.shared_nodes.iter().any(|n| n == source_node) {
+        entry.shared_nodes.push(source_node.to_string());
+        entry.shared_nodes.sort();
+    }
+    entry.weekly_pct = min_opt(entry.weekly_pct, wp);
+    entry.five_hour_pct = min_opt(entry.five_hour_pct, fp);
+    entry.weekly_reset_at_ms = min_opt(entry.weekly_reset_at_ms, wr);
+    entry.five_hour_reset_at_ms = min_opt(entry.five_hour_reset_at_ms, fr);
+    entry.last_probed_ms = entry.last_probed_ms.max(lp);
+}
+
+fn collect_local_quota_channels(
+    by_id: &mut BTreeMap<String, UnifiedChannel>,
+    stale_set: &mut BTreeSet<String>,
+    fleet: &FleetSources<'_>,
+    now: i64,
+) {
+    let lost_ms = fleet.lost_after_ms.max(1);
+    for node in fleet
+        .nodes
+        .iter()
+        .filter(|n| n.status == NodeStatus::Active && !super::v1_node_is_standby(n, now, lost_ms))
+    {
+        if super::v1_node_is_lost(node, now, lost_ms) && !node.local_quotas.is_empty() {
+            stale_set.insert(node.name.clone());
+        }
+        for q in &node.local_quotas {
+            if now.saturating_sub(q.probed_at_ms) > QUOTA_EXTRA_STALE_MS * 2 {
+                stale_set.insert(node.name.clone());
+            }
+            let provider = match (q.engine.as_str(), q.family.as_str()) {
+                ("agy", "claude_gpt") => "claude",
+                ("agy", _) => "google",
+                (e, _) => e,
+            };
+            let id = match q.account_fp.as_deref() {
+                Some(fp) => format!("{provider}:{}:acct:{fp}", q.family),
+                None => format!("{provider}:{}:node:{}:{}", q.family, node.name, q.profile),
+            };
+            let weekly_pct = q.weekly_pct.or(q.remaining_pct);
+            let state = if q.disabled && weekly_pct == Some(0) {
+                ChannelState::Deprecated {}
+            } else {
+                ChannelState::Active {}
+            };
+            merge_channel(
+                by_id,
+                UnifiedChannel {
+                    id,
+                    group: classify_channel_group(provider, &q.family),
+                    billing_tier: BillingTier::FixedSubscription {},
+                    state,
+                    provider: provider.to_string(),
+                    family: q.family.clone(),
+                    label: channel_label(
+                        provider,
+                        &q.family,
+                        q.account_label.as_deref(),
+                        &q.profile,
+                    ),
+                    account_fp: q.account_fp.clone(),
+                    shared_nodes: vec![node.name.clone()],
+                    counted_once: true,
+                    active_schedulable: !matches!(state, ChannelState::Deprecated {}),
+                    weekly_pct,
+                    five_hour_pct: q.five_hour_pct,
+                    weekly_reset_at_ms: q.weekly_reset_at_ms.or(q.reset_at_ms),
+                    five_hour_reset_at_ms: q.five_hour_reset_at_ms,
+                    last_probed_ms: q.probed_at_ms,
+                    note: None,
+                },
+                &node.name,
+            );
+        }
+    }
+}
+
+fn collect_extra_quota_channels(
+    by_id: &mut BTreeMap<String, UnifiedChannel>,
+    fleet: &FleetSources<'_>,
+) {
+    for snap in fleet.extra_quotas {
+        for a in &snap.accounts {
+            let weekly = a.windows.iter().find(|w| {
+                matches!(
+                    w.kind,
+                    QuotaWindowKind::Weekly {} | QuotaWindowKind::Monthly {}
+                )
+            });
+            let five_hour = a
+                .windows
+                .iter()
+                .find(|w| matches!(w.kind, QuotaWindowKind::FiveHour {}));
+            merge_channel(
+                by_id,
+                UnifiedChannel {
+                    id: format!("{}:{}:acct:{}", a.provider, a.family, a.account_fp),
+                    group: a.group,
+                    billing_tier: a.billing_tier,
+                    state: a.state,
+                    provider: a.provider.clone(),
+                    family: a.family.clone(),
+                    label: channel_label(&a.provider, &a.family, Some(&a.account_label), ""),
+                    account_fp: Some(a.account_fp.clone()),
+                    shared_nodes: vec![snap.source.clone()],
+                    counted_once: true,
+                    active_schedulable: a.active_schedulable,
+                    weekly_pct: weekly.map(|w| w.remaining_pct),
+                    five_hour_pct: five_hour.map(|w| w.remaining_pct),
+                    weekly_reset_at_ms: weekly.and_then(|w| w.reset_at_ms),
+                    five_hour_reset_at_ms: five_hour.and_then(|w| w.reset_at_ms),
+                    last_probed_ms: snap.generated_at_ms,
+                    note: a.note.clone(),
+                },
+                &snap.source,
+            );
+        }
+    }
+}
+
+fn collect_preset_non_pct_channels(
+    by_id: &mut BTreeMap<String, UnifiedChannel>,
+    presets: &[GradedPreset],
+    now: i64,
+) {
+    for preset in presets.iter().filter(|p| p.is_routable()) {
+        let tier = classify_billing_tier(&preset.engine_label, &preset.model_label, false);
+        if matches!(tier, BillingTier::FixedSubscription {}) {
+            continue;
+        }
+        let model = preset.model_label.to_ascii_lowercase();
+        let provider = match model.as_str() {
+            m if m.starts_with("model_api/") || m == "ark/kuka-t" => "super-relay",
+            m if m.contains("fireworks") => "fireworks",
+            m if m.starts_with("deepseek/") || m.starts_with("deepseek-") => "deepseek",
+            _ => "volc",
+        };
+        if by_id
+            .values()
+            .any(|c| c.provider == provider && !matches!(c.state, ChannelState::Deprecated {}))
+        {
+            continue;
+        }
+        let id = format!("{provider}:api:preset");
+        by_id.insert(
+            id.clone(),
+            UnifiedChannel {
+                id,
+                group: ChannelGroup::Other {},
+                billing_tier: tier,
+                state: ChannelState::Active {},
+                provider: provider.to_string(),
+                family: "api".to_string(),
+                label: channel_label(provider, "api", None, ""),
+                account_fp: None,
+                shared_nodes: Vec::new(),
+                counted_once: true,
+                active_schedulable: true,
+                weekly_pct: None,
+                five_hour_pct: None,
+                weekly_reset_at_ms: None,
+                five_hour_reset_at_ms: None,
+                last_probed_ms: now,
+                note: Some(preset.model_label.clone()),
+            },
+        );
+    }
+}
+
+fn build_unified_channels(
+    fleet: &FleetSources<'_>,
+    presets: &[GradedPreset],
+    now: i64,
+) -> (Vec<UnifiedChannel>, Vec<String>) {
+    let mut by_id = BTreeMap::new();
+    let mut stale_set: BTreeSet<String> = fleet.stale_extra_sources.iter().cloned().collect();
+    collect_local_quota_channels(&mut by_id, &mut stale_set, fleet, now);
+    collect_extra_quota_channels(&mut by_id, fleet);
+    collect_preset_non_pct_channels(&mut by_id, presets, now);
+    let mut channels: Vec<UnifiedChannel> = by_id.into_values().collect();
+    channels.sort_by_key(|c| (c.group, c.state, c.weekly_pct.unwrap_or(101), c.id.clone()));
+    (channels, stale_set.into_iter().collect())
+}
+
 fn view_with_fleet(
     keep: &KeepRead,
     accounts: &[BudgetAccountSummary],
@@ -756,6 +990,8 @@ fn view_with_fleet(
     let preset_views: Vec<PresetView> = presets.iter().map(|p| PresetView::of(p, now)).collect();
     let pools = build_pools(keep, &observed, &account_views, presets, fleet, now);
     let local_quotas = build_local_quotas(fleet, now);
+    let (channels, stale_sources) = build_unified_channels(fleet, presets, now);
+    let quota_summary = summarize_channels(&channels, stale_sources);
     let available_pools = pools
         .iter()
         .filter(|p| p["available"].as_bool() == Some(true))
@@ -770,11 +1006,12 @@ fn view_with_fleet(
         "generated_at_ms": now, "read_only": true,
         "keep": keep_source(keep, now, &observed),
         "accounts": account_views, "pools": pools, "local_quotas": local_quotas, "presets": preset_views,
-        "extra_quotas": fleet.extra_quotas, "stale_extra_sources": fleet.stale_extra_sources,
+        "quota_summary": quota_summary, "channels": channels,
         "counts": {
             "accounts": account_views.len(), "pools": pools.len(),
             "available_pools": available_pools, "leases_in_use": leases_in_use,
             "presets": preset_views.len(), "routable_presets": routable_presets,
+            "channels": channels.len(),
         },
     })
 }
