@@ -835,21 +835,20 @@ fn parse_route_lock(flags: &Flags) -> Result<Option<ResourceLock>, String> {
 
 fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> {
     let policy = parse_policy_flag(flags)?;
-    let difficulty = if let Some(raw) = flags.get("difficulty") {
-        TaskDifficulty::parse(&raw)
-            .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {raw}"))?
-    } else if let Some(brief) = flags.get("brief") {
-        classify_difficulty(&brief).difficulty
-    } else {
-        TaskDifficulty::L2
+    let brief = flags.get("brief");
+    let difficulty = match flags.get("difficulty") {
+        Some(raw) => TaskDifficulty::parse(&raw)
+            .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {raw}"))?,
+        None => brief
+            .as_deref()
+            .map_or(TaskDifficulty::L2, |b| classify_difficulty(b).difficulty),
     };
-    let urgency = if let Some(raw) = flags.get("urgency") {
-        TaskUrgency::parse(&raw)
-            .ok_or_else(|| format!("--urgency is interactive or async, not {raw}"))?
-    } else if let Some(brief) = flags.get("brief") {
-        classify_urgency(&brief)
-    } else {
-        TaskUrgency::Interactive
+    let urgency = match flags.get("urgency") {
+        Some(raw) => TaskUrgency::parse(&raw)
+            .ok_or_else(|| format!("--urgency is interactive or async, not {raw}"))?,
+        None => brief
+            .as_deref()
+            .map_or(TaskUrgency::Interactive, classify_urgency),
     };
     let data_scope = match flags.get("data-scope") {
         None => DataScope::Internal,

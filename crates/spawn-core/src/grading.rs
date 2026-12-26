@@ -93,22 +93,17 @@ impl_display_as_str!(
     ExecutionProfile
 );
 
-/// Waiting mode of a task: `interactive` (human/caller waiting) vs `async` (background/batch).
+/// Waiting mode of a task: `interactive` (foreground) vs `async` (background/batch).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum TaskUrgency {
-    /// Human or foreground caller is waiting; latency and SLA compliance dominate.
+    /// Foreground caller waiting; latency and SLA compliance dominate.
     #[default]
     Interactive,
-    /// Background, scheduled, or batch task; preserves scarce fast pools for interactive work.
+    /// Deferred/batch task; preserves scarce fast pools for interactive work.
     Async,
-}
-
-impl TaskUrgency {
-    /// Every urgency mode.
-    pub const ALL: [Self; 2] = [Self::Interactive, Self::Async];
 }
 
 impl_str_enum!(TaskUrgency, parse { Interactive => "interactive", Async => "async" });
@@ -1357,16 +1352,11 @@ const ARCHITECTURE_PHRASES: &[&str] = &[
     "健全性",
     "反饥饿",
 ];
-const CONCURRENCY_STEMS: &[&str] = &[
-    "deadlock",
-    "concurren",
-    "transaction",
-    "atomic",
-    "lock-free",
-];
+const CONCURRENCY_STEMS: &[&str] = &["deadlock", "concurren", "transaction", "atomic"];
 const CONCURRENCY_PHRASES: &[&str] = &[
     "race condition",
     "advisory lock",
+    "lock-free",
     "figure 8",
     "并发",
     "死锁",
@@ -1583,67 +1573,23 @@ fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
     markers
 }
 
-const ASYNC_URGENCY_PHRASES: &[&str] = &[
-    "overnight",
-    "nightly",
-    "background",
-    "non-urgent",
-    "scheduled",
-    "batch",
-    "async",
-    "cron",
-    "今晚",
-    "明早",
-    "明天",
-    "后台",
-    "不急",
-    "不着急",
-    "异步",
-    "定期",
-    "巡检",
-    "下班前",
-    "本周",
-    "空闲",
-    "夜间",
-    "离线",
-    "不用盯着",
-    "不用实时",
-    "下个周期",
-    "批跑",
-    "批量",
-    "队列",
-];
-
-const INTERACTIVE_OVERRIDE_PHRASES: &[&str] = &[
-    "incident",
-    "urgent now",
-    "immediately",
-    "right now",
-    "线上报警",
-    "正在报警",
-    "立刻",
-    "马上",
-    "立即",
-    "现在就要",
-];
+const ASYNC_URGENCY_TOKENS: &str = "overnight nightly background non-urgent scheduled batch async cron 今晚 明早 明天 后台 不急 不着急 异步 定期 巡检 下班前 本周 空闲 夜间 离线 不用盯着 不用实时 下个周期 批跑 批量 队列";
+const INTERACTIVE_OVERRIDE: &str =
+    "incident|urgent now|immediately|right now|线上报警|正在报警|立刻|马上|立即|现在就要";
 
 /// Classify whether a task brief is foreground [`TaskUrgency::Interactive`] (default)
-/// or deferred [`TaskUrgency::Async`] based on explicit deferral vs incident cues.
+/// or deferred [`TaskUrgency::Async`].
 pub fn classify_urgency(brief: &str) -> TaskUrgency {
     let text = brief.to_ascii_lowercase();
-    if INTERACTIVE_OVERRIDE_PHRASES
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    {
-        return TaskUrgency::Interactive;
+    let overridden = INTERACTIVE_OVERRIDE.split('|').any(|p| text.contains(p));
+    let deferred = ASYNC_URGENCY_TOKENS
+        .split_whitespace()
+        .any(|p| text.contains(p));
+    if deferred && !overridden {
+        TaskUrgency::Async
+    } else {
+        TaskUrgency::Interactive
     }
-    if ASYNC_URGENCY_PHRASES
-        .iter()
-        .any(|phrase| text.contains(phrase))
-    {
-        return TaskUrgency::Async;
-    }
-    TaskUrgency::Interactive
 }
 
 /// The difficulty a task's brief (and objective, if the caller appends

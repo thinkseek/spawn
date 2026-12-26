@@ -10,10 +10,6 @@ mod effect_scoring;
 mod explain;
 
 use effect_scoring::apply_global_effect_loss;
-pub use effect_scoring::{
-    ASYNC_SLA_CLIFF_SECS, INTERACTIVE_SLA_CLIFF_SECS, INTERACTIVE_SLA_WARN_SECS,
-    UNLIMITED_SHIELD_CLEAN_BPS, UNLIMITED_SHIELD_MAX_QUEUE_SECS,
-};
 use explain::{compare_candidates, explain_not_chosen, explain_winner};
 
 /// Basis-point denominator (`100.00%`).
@@ -663,8 +659,9 @@ impl PeerTaskStats {
 
     /// Empirical clean-exit pass rate (excluding timed-out runs) in basis points (`0..=10_000`).
     pub fn clean_pass_bps(&self) -> Option<u32> {
-        let non_timeout = self.judged_samples.saturating_sub(self.timeout_samples);
-        let clean = self.first_pass_samples.min(non_timeout);
+        let clean = self
+            .first_pass_samples
+            .min(self.judged_samples.saturating_sub(self.timeout_samples));
         rounded_bps(u64::from(clean), u64::from(self.judged_samples))
     }
 
@@ -738,12 +735,15 @@ pub fn aggregate_peer_evidence(
         .map(|(key, mut acc)| {
             let denom = u64::from(acc.judged);
             acc.exec_samples.sort_unstable();
-            let p80_exec_secs = if acc.exec_samples.is_empty() {
-                0
-            } else {
-                let rank = (acc.exec_samples.len() * 80).div_ceil(100);
-                acc.exec_samples[rank.saturating_sub(1).min(acc.exec_samples.len() - 1)]
-            };
+            let p80_exec_secs = acc
+                .exec_samples
+                .get(
+                    (acc.exec_samples.len() * 80)
+                        .div_ceil(100)
+                        .saturating_sub(1),
+                )
+                .copied()
+                .unwrap_or(0);
             let stats = PeerTaskStats {
                 judged_samples: acc.judged,
                 first_pass_samples: acc.first_pass,
