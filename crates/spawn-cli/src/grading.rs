@@ -18,6 +18,7 @@ use spawn_postgres::{ModelPrice, PostgresStore};
 use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
+pub(crate) mod evaluator_report;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 

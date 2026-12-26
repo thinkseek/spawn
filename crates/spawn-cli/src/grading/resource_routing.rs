@@ -116,14 +116,14 @@ pub(crate) fn replay_command(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-struct LiveRoutingInputs {
-    catalog: Vec<GradedPreset>,
-    nodes: Vec<NodeV1>,
-    episodes: Vec<TaskEpisode>,
-    prices: Prices,
+pub(super) struct LiveRoutingInputs {
+    pub(super) catalog: Vec<GradedPreset>,
+    pub(super) nodes: Vec<NodeV1>,
+    pub(super) episodes: Vec<TaskEpisode>,
+    pub(super) prices: Prices,
 }
 
-fn load_live_routing_inputs(
+pub(super) fn load_live_routing_inputs(
     store: &PostgresStore,
     strict_episodes: bool,
 ) -> Result<LiveRoutingInputs, String> {
@@ -463,21 +463,25 @@ fn assemble_candidates(
     candidates
 }
 
-fn observation_from_episode(ep: &TaskEpisode) -> Option<PeerTaskObservation> {
+pub(super) fn observation_from_episode(ep: &TaskEpisode) -> Option<PeerTaskObservation> {
     if ep.outcome == EpisodeOutcome::InFlight {
         return None;
     }
     let preset_id = ep.first_preset_id.as_ref()?.clone();
     let difficulty = TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
     let (queue_secs, exec_secs, verify_secs, rework_secs) = phase_timings_secs(ep);
-    let outcome = match classify_episode_verdict(ep) {
-        ReplayVerdict::FirstPass {} => PeerOutcome::FirstPass {},
-        ReplayVerdict::QualityRework { rework_rounds } => PeerOutcome::QualityRework {
-            rework_rounds,
-            rework_secs,
-        },
-        ReplayVerdict::InfraFault { bucket } => PeerOutcome::InfraFault { bucket },
-        ReplayVerdict::Unjudged {} => return None,
+    let outcome = if ep.outcome == EpisodeOutcome::OverBudget {
+        PeerOutcome::Timeout { exec_secs }
+    } else {
+        match classify_episode_verdict(ep) {
+            ReplayVerdict::FirstPass {} => PeerOutcome::FirstPass {},
+            ReplayVerdict::QualityRework { rework_rounds } => PeerOutcome::QualityRework {
+                rework_rounds,
+                rework_secs,
+            },
+            ReplayVerdict::InfraFault { bucket } => PeerOutcome::InfraFault { bucket },
+            ReplayVerdict::Unjudged {} => return None,
+        }
     };
     Some(PeerTaskObservation {
         preset_id,
