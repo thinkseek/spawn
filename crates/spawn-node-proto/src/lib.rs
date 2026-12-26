@@ -21,6 +21,7 @@ pub mod raw_archive;
 pub mod response;
 pub mod sigv4;
 pub mod terminal_bridge;
+pub mod usage_buckets;
 
 pub use spawn_cas::Digest;
 pub use spawn_core::node_proto::{

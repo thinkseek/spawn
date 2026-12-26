@@ -126,6 +126,11 @@ pub(super) const STATIC_IPC_ROUTES: &[IpcRoute] = &[
     },
     ipc_route! {
         method: "POST",
+        pattern: "/ipc/v1/node/usage",
+        Node, NodeGateway, true
+    },
+    ipc_route! {
+        method: "POST",
         pattern: "/ipc/v1/node/cas",
         Node, None, true
     },

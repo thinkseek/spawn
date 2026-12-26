@@ -198,7 +198,7 @@ pub(super) fn validate_idempotency_key(value: &str) -> Result<String, String> {
 }
 
 fn max_body_bytes_for_path(path: &str) -> usize {
-    if path == "/ipc/v1/node/agent-events" {
+    if matches!(path, "/ipc/v1/node/agent-events" | "/ipc/v1/node/usage") {
         spawn_core::node_proto::Limit::AgentEvents.bytes()
     } else {
         MAX_IPC_BODY_BYTES

@@ -75,6 +75,8 @@ pub enum Verb {
     Spec,
     /// `POST /node/v1/agent-events`.
     AgentEvents,
+    /// `POST /node/v1/usage`.
+    UsageBuckets,
     /// `GET /node/v1/terminal-bridge`.
     TerminalBridge,
     /// `GET /node/v1/artifacts/<algo:hex>`.
@@ -130,6 +132,7 @@ impl Verb {
             "heartbeat" => Self::Heartbeat,
             "spec" => Self::Spec,
             "agent-events" => Self::AgentEvents,
+            "usage" => Self::UsageBuckets,
             "terminal-bridge" if raw_query.is_none() => Self::TerminalBridge,
             "registry-manifest" => Self::RegistryManifest,
             "cas/have" => Self::CasHave,
@@ -195,7 +198,7 @@ impl Verb {
             Self::Enroll => Limit::Enroll,
             Self::Heartbeat => Limit::Beat,
             Self::Spec => Limit::Spec,
-            Self::AgentEvents => Limit::AgentEvents,
+            Self::AgentEvents | Self::UsageBuckets => Limit::AgentEvents,
             Self::CasHave => Limit::CasHave,
             Self::CasBatchGet => Limit::CasBatchGet,
             Self::CasBatchPut { .. } => Limit::CasBatch,

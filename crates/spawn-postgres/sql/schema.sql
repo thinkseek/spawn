@@ -12915,3 +12915,101 @@ begin
     get diagnostics v_count = row_count;
     return v_count;
 end $$;
+
+-- Read-only hourly node-side token usage buckets pushed by active enrolled spawn-node hosts.
+create table if not exists spawn_node_usage_buckets (
+    node               text   not null,
+    source             text   not null check (source in ('claude', 'codex', 'agy', 't3', 'astergate')),
+    model              text   not null check (length(btrim(model)) between 1 and 160),
+    bucket_ms          bigint not null check (bucket_ms > 0 and bucket_ms % 3600000 = 0),
+    messages           bigint not null default 0 check (messages >= 0),
+    input_tokens       bigint not null default 0 check (input_tokens >= 0),
+    output_tokens      bigint not null default 0 check (output_tokens >= 0),
+    cache_write_tokens bigint not null default 0 check (cache_write_tokens >= 0),
+    cache_read_tokens  bigint not null default 0 check (cache_read_tokens >= 0),
+    usd                numeric,
+    rates              jsonb,
+    observed_at_ms     bigint not null,
+    recorded_at_ms     bigint not null,
+    primary key (node, source, model, bucket_ms));
+create index if not exists spawn_node_usage_buckets_time on spawn_node_usage_buckets (bucket_ms);
+
+-- POST /node/v1/usage: idempotent high-water upsert into spawn_node_usage_buckets.
+create or replace function spawn_node_gw_usage(
+    p_node_id text, p_boot_id text, p_rows jsonb, p_prices jsonb default '{}'::jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_auth record;
+    v_node text;
+    v_pub text;
+    v_catalog jsonb;
+    v_row jsonb;
+    v_source text;
+    v_model text;
+    v_bucket bigint;
+    v_msgs bigint;
+    v_in bigint;
+    v_out bigint;
+    v_cw bigint;
+    v_cr bigint;
+    v_obs bigint;
+    v_rates jsonb;
+    v_accepted integer := 0;
+    v_skipped integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_auth from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false);
+    if v_auth.out_err is not null then return v_auth.out_err; end if;
+    v_node := (v_auth.out_node).name;
+    v_pub := v_auth.out_pub;
+    if p_rows is null or jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) > 256 then
+        return spawn_node_gw_err('bad_request', v_now, v_pub);
+    end if;
+    v_catalog := spawn_cost_catalog(coalesce(case when jsonb_typeof(p_prices) = 'object' then p_prices end, '{}'::jsonb));
+    for v_row in select value from jsonb_array_elements(p_rows) loop
+        if jsonb_typeof(v_row) is distinct from 'object' then v_skipped := v_skipped + 1; continue; end if;
+        v_source := v_row ->> 'source';
+        v_model := btrim(coalesce(v_row ->> 'model', ''));
+        if v_source not in ('claude', 'codex', 'agy', 't3', 'astergate')
+           or v_model = '' or char_length(v_model) > 160 or v_model ~ '[\x01-\x1f\x7f-\x9f]'
+           or coalesce(v_row ->> 'bucket_ms', '') !~ '^[0-9]{1,18}$' then
+            v_skipped := v_skipped + 1; continue;
+        end if;
+        v_bucket := (v_row ->> 'bucket_ms')::bigint;
+        if v_bucket <= 0 or v_bucket % 3600000 <> 0
+           or v_bucket < v_now - 7 * 86400000 or v_bucket > v_now + 300000 then
+            v_skipped := v_skipped + 1; continue;
+        end if;
+        v_msgs := greatest(0, coalesce(nullif(v_row ->> 'messages', '')::bigint, 0));
+        v_in := greatest(0, coalesce(nullif(v_row ->> 'input_tokens', '')::bigint, 0));
+        v_out := greatest(0, coalesce(nullif(v_row ->> 'output_tokens', '')::bigint, 0));
+        v_cw := greatest(0, coalesce(nullif(v_row ->> 'cache_write_tokens', '')::bigint, 0));
+        v_cr := greatest(0, coalesce(nullif(v_row ->> 'cache_read_tokens', '')::bigint, 0));
+        v_obs := greatest(v_bucket, coalesce(nullif(v_row ->> 'observed_at_ms', '')::bigint, v_now));
+        v_rates := spawn_cost_price_lookup(v_catalog, v_model);
+        insert into spawn_node_usage_buckets (
+            node, source, model, bucket_ms, messages, input_tokens, output_tokens,
+            cache_write_tokens, cache_read_tokens, usd, rates, observed_at_ms, recorded_at_ms
+        ) values (
+            v_node, v_source, v_model, v_bucket, v_msgs, v_in, v_out,
+            v_cw, v_cr, spawn_cost_usd(v_rates, v_in, v_out, v_cw, v_cr), v_rates, v_obs, v_now
+        ) on conflict (node, source, model, bucket_ms) do update set
+            messages = greatest(spawn_node_usage_buckets.messages, excluded.messages),
+            input_tokens = greatest(spawn_node_usage_buckets.input_tokens, excluded.input_tokens),
+            output_tokens = greatest(spawn_node_usage_buckets.output_tokens, excluded.output_tokens),
+            cache_write_tokens = greatest(spawn_node_usage_buckets.cache_write_tokens, excluded.cache_write_tokens),
+            cache_read_tokens = greatest(spawn_node_usage_buckets.cache_read_tokens, excluded.cache_read_tokens),
+            rates = coalesce(excluded.rates, spawn_node_usage_buckets.rates),
+            usd = spawn_cost_usd(
+                coalesce(excluded.rates, spawn_node_usage_buckets.rates),
+                greatest(spawn_node_usage_buckets.input_tokens, excluded.input_tokens),
+                greatest(spawn_node_usage_buckets.output_tokens, excluded.output_tokens),
+                greatest(spawn_node_usage_buckets.cache_write_tokens, excluded.cache_write_tokens),
+                greatest(spawn_node_usage_buckets.cache_read_tokens, excluded.cache_read_tokens)),
+            observed_at_ms = greatest(spawn_node_usage_buckets.observed_at_ms, excluded.observed_at_ms),
+            recorded_at_ms = v_now;
+        v_accepted := v_accepted + 1;
+    end loop;
+    return jsonb_build_object('ok', true, 'pubkey', v_pub, 'accepted', v_accepted, 'skipped', v_skipped, 'server_time_ms', v_now);
+end $$;

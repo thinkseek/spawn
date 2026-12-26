@@ -1942,6 +1942,10 @@ impl PostgresStore {
         pub fn node_gw_agent_events(&self, node_id: &str, boot_id: &str, terminal: &str, payload: &Value) -> Value {
             "select spawn_node_gw_agent_events($1, $2, $3, $4)", &node_id, &boot_id, &terminal, payload
         }
+        /// `POST /node/v1/usage` (`spawn_node_gw_usage`).
+        pub fn node_gw_usage(&self, node_id: &str, boot_id: &str, rows: &Value, prices: &Value) -> Value {
+            "select spawn_node_gw_usage($1, $2, $3, $4)", &node_id, &boot_id, rows, prices
+        }
         /// CAS sync authorization (`spawn_node_gw_cas_auth`).
         pub fn node_gw_cas_auth(&self, node_id: &str, boot_id: &str, job_id: &str, lease_epoch: i64, write: bool) -> Value {
             "select spawn_node_gw_cas_auth($1, $2, $3, $4, $5)", &node_id, &boot_id, &job_id, &lease_epoch, &write

@@ -16,6 +16,7 @@ use spawn_core::node_proto::agent_events::{
     NodeAgentEventEntry, ledger_payload, validate_node_local_terminal,
 };
 use spawn_core::node_proto::codec::{is_lower_hex, unhex};
+use spawn_node_proto::usage_buckets::{NodeUsageBucket, NodeUsagePush};
 use spawn_postgres::NodeEnroll;
 
 use super::http::{IpcRequest, IpcResponse};
@@ -73,6 +74,14 @@ struct NodeAgentEventsReq {
     boot_id: String,
     terminal: String,
     events: Vec<NodeAgentEventEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeUsageReq {
+    node_id: String,
+    boot_id: String,
+    buckets: Vec<NodeUsageBucket>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +152,7 @@ pub(super) fn handle_node_route(pattern: &str, req: &IpcRequest, state: &IpcStat
         "/ipc/v1/node/spec" => handle_node_spec(&req.body, state),
         "/ipc/v1/node/result" => handle_node_result(&req.body, state),
         "/ipc/v1/node/agent-events" => handle_node_agent_events(&req.body, state),
+        "/ipc/v1/node/usage" => handle_node_usage(&req.body, state),
         "/ipc/v1/node/cas" => state
             .pools
             .node_pool()
@@ -317,6 +327,33 @@ fn handle_node_agent_events(body: &[u8], state: &IpcState) -> Result<IpcResponse
             &payload,
             |ans| ans["ok"] == true,
         )
+    })
+    .map_err(status_err_json)?;
+    Ok(IpcResponse::json(200, &committed.answer))
+}
+
+fn handle_node_usage(body: &[u8], state: &IpcState) -> Result<IpcResponse, IpcResponse> {
+    let limit = Limit::AgentEvents.bytes();
+    if body.len() > limit {
+        return Err(err_json(
+            413,
+            "payload_too_large",
+            format!("node/usage body exceeds {limit} bytes"),
+        ));
+    }
+    let parsed: NodeUsageReq = parse_body(body, "node/usage")?;
+    if !valid_node_boot(&parsed.node_id, &parsed.boot_id) {
+        return Err(bad_req("invalid node_id or boot_id"));
+    }
+    NodeUsagePush::validate_buckets(&parsed.buckets)
+        .map_err(|e| bad_req(format!("node/usage: {e}")))?;
+    let rows = serde_json::to_value(&parsed.buckets)
+        .map_err(|e| bad_req(format!("node/usage encode: {e}")))?;
+    let prices = json!({});
+    let committed = with_write(state.pools.node_pool(), |gw| {
+        gw.node_gw_usage(&parsed.node_id, &parsed.boot_id, &rows, &prices, |ans| {
+            ans["ok"] == true
+        })
     })
     .map_err(status_err_json)?;
     Ok(IpcResponse::json(200, &committed.answer))
