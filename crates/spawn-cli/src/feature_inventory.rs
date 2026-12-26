@@ -701,6 +701,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "priority" => crate::feature_priority::cmd_priority(rest),
         "verify" => crate::feature_verify::cmd_verify(rest),
         "observe" => crate::feature_observe::cmd_observe(rest),
+        "probe" => crate::feature_observe::cmd_probe(rest),
         other => Err(format!(
             "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, landings, or truth"
         )),
