@@ -96,3 +96,26 @@ fn live_node_filter_respects_spec_engine_models() {
         .collect();
     assert_eq!(kept, vec!["agy-l1-helium", "n199-l2-kimi"]);
 }
+
+#[test]
+fn semantic_axis_classifier_parses_json_and_falls_back_to_rules() {
+    use super::super::semantic_classifier::{
+        ClassifierSource, classify_task_axes, parse_axis_json,
+    };
+
+    assert_eq!(
+        parse_axis_json(r#"{"difficulty":"l3","urgency":"interactive"}"#),
+        Some((TaskDifficulty::L3, TaskUrgency::Interactive))
+    );
+    assert_eq!(
+        parse_axis_json("Thinking...\n```json\n{\"difficulty\":\"l1\",\"urgency\":\"async\"}\n```"),
+        Some((TaskDifficulty::L1, TaskUrgency::Async))
+    );
+    assert_eq!(parse_axis_json("not valid json"), None);
+
+    // Without SPAWN_AXIS_CLASSIFIER_* env and force_llm=false, deterministically uses rule-two-axis
+    let cls = classify_task_axes("修复 bwrap 沙箱软链逃逸，今晚后台跑完就行", false);
+    assert_eq!(cls.difficulty, TaskDifficulty::L3);
+    assert_eq!(cls.urgency, TaskUrgency::Async);
+    assert_eq!(cls.source, ClassifierSource::RuleTwoAxis {});
+}

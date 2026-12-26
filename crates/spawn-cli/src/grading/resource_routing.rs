@@ -22,9 +22,10 @@ use spawn_core::grading::resource_router::{
 };
 use spawn_core::grading::{
     AttemptFailureKind, FrictionBucket, GradedPreset, RoutingDecision, TaskDifficulty, TaskUrgency,
-    classify_difficulty, classify_urgency,
 };
 use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeStatus, NodeV1, PostgresStore};
+
+use super::semantic_classifier::classify_task_axes;
 
 use crate::model_prices::Prices;
 use crate::{Flags, open_store};
@@ -65,6 +66,7 @@ pub(crate) fn route_command(rest: &[String]) -> Result<(), String> {
         rest,
         &[
             "json",
+            "llm-classify",
             "subscription-only",
             "require-free-slot",
             "require-fresh-quota",
@@ -836,19 +838,23 @@ fn parse_route_lock(flags: &Flags) -> Result<Option<ResourceLock>, String> {
 fn parse_route_request(flags: &Flags) -> Result<ResourceRoutingRequest, String> {
     let policy = parse_policy_flag(flags)?;
     let brief = flags.get("brief");
+    let inferred = brief
+        .as_deref()
+        .filter(|_| flags.get("difficulty").is_none() || flags.get("urgency").is_none())
+        .map(|b| classify_task_axes(b, flags.switch("llm-classify")));
     let difficulty = match flags.get("difficulty") {
         Some(raw) => TaskDifficulty::parse(&raw)
             .ok_or_else(|| format!("--difficulty is l1, l2 or l3, not {raw}"))?,
-        None => brief
-            .as_deref()
-            .map_or(TaskDifficulty::L2, |b| classify_difficulty(b).difficulty),
+        None => inferred
+            .as_ref()
+            .map_or(TaskDifficulty::L2, |c| c.difficulty),
     };
     let urgency = match flags.get("urgency") {
         Some(raw) => TaskUrgency::parse(&raw)
             .ok_or_else(|| format!("--urgency is interactive or async, not {raw}"))?,
-        None => brief
-            .as_deref()
-            .map_or(TaskUrgency::Interactive, classify_urgency),
+        None => inferred
+            .as_ref()
+            .map_or(TaskUrgency::Interactive, |c| c.urgency),
     };
     let data_scope = match flags.get("data-scope") {
         None => DataScope::Internal,
