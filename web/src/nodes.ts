@@ -26,9 +26,18 @@ export interface NodePower {
   remaining_mins: number | null;
 }
 
+export type GuardianFallbackReason =
+  | "api_error"
+  | "rate_limited"
+  | "quota_exhausted"
+  | "auth_error"
+  | "launch_failed"
+  | "process_crashed";
+
 export interface NodeGuardian {
   enabled: boolean;
   state: string;
+  mode: string | null;
   live: boolean;
   agent_id: string | null;
   session_id: string | null;
@@ -36,6 +45,14 @@ export interface NodeGuardian {
   terminal_local: string | null;
   engine: string | null;
   model: string | null;
+  primary_engine: string | null;
+  primary_model: string | null;
+  fallback: boolean;
+  fallback_reason: GuardianFallbackReason | null;
+  switches: number;
+  pool_size: number | null;
+  healthy_candidates: number | null;
+  candidates: string[] | null;
   pid: number | null;
   restarts: number;
   last_error: string | null;
@@ -44,6 +61,15 @@ export interface NodeGuardian {
   updated_at_ms: number | null;
   source: string | null;
 }
+
+const FALLBACK_REASONS: readonly GuardianFallbackReason[] = [
+  "api_error",
+  "rate_limited",
+  "quota_exhausted",
+  "auth_error",
+  "launch_failed",
+  "process_crashed",
+];
 
 function previewLinesOf(raw: unknown): string[] | null {
   if (!Array.isArray(raw)) return null;
@@ -60,11 +86,21 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
   const live =
     typeof g.live === "boolean"
       ? g.live
-      : effectiveState === "running" || effectiveState === "working" || effectiveState === "idle";
+      : effectiveState === "live" ||
+        effectiveState === "running" ||
+        effectiveState === "working" ||
+        effectiveState === "idle";
   const restarts = number(g.restarts);
+  const switches = number(g.switches);
+  const rawReason = trimmedText(g.fallback_reason);
+  const fallbackReason =
+    rawReason && (FALLBACK_REASONS as readonly string[]).includes(rawReason)
+      ? (rawReason as GuardianFallbackReason)
+      : null;
   return {
     enabled: g.enabled === true || live,
     state: effectiveState,
+    mode: trimmedText(g.mode),
     live,
     agent_id: trimmedText(g.agent_id),
     session_id: trimmedText(g.session_id),
@@ -72,6 +108,14 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
     terminal_local: trimmedText(g.terminal_local),
     engine: trimmedText(g.engine),
     model: trimmedText(g.model),
+    primary_engine: trimmedText(g.primary_engine),
+    primary_model: trimmedText(g.primary_model),
+    fallback: g.fallback === true,
+    fallback_reason: fallbackReason,
+    switches: switches !== null && switches >= 0 ? Math.floor(switches) : 0,
+    pool_size: number(g.pool_size),
+    healthy_candidates: number(g.healthy_candidates),
+    candidates: previewLinesOf(g.candidates),
     pid: number(g.pid),
     restarts: restarts !== null && restarts >= 0 ? Math.floor(restarts) : 0,
     last_error: trimmedText(g.last_error),

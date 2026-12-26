@@ -11,7 +11,7 @@ use crate::keys::decode_signature;
 use crate::response::{RequestId, response_signing_input};
 use crate::{Error, PublicKey, json};
 
-pub use crate::heartbeat::GuardianBeat;
+pub use crate::heartbeat::{GuardianBeat, GuardianFallbackReason};
 
 /// WebSocket subprotocol negotiated on `GET /node/v1/terminal-bridge`.
 pub const BRIDGE_WS_SUBPROTOCOL: &str = "spawn-node-bridge.v1";
@@ -674,8 +674,20 @@ pub enum BridgeRpcResult {
     EnsureGuardian {
         /// Node-local guardian terminal identifier.
         terminal: String,
-        /// Guardian readiness status (`"running"`, `"started"`, ...).
+        /// Guardian readiness status (`"live"`, `"starting"`, `"degraded"`, ...).
         status: String,
+        /// Active guardian engine name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        /// Active guardian model identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Whether the guardian is currently running on a fallback model.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fallback: bool,
+        /// Closed failover reason when `fallback` is true or `status` is `"degraded"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<GuardianFallbackReason>,
     },
     /// Outcome of `terminal.respond`.
     #[serde(rename = "terminal.respond")]
@@ -707,11 +719,28 @@ impl BridgeRpcResult {
                 from.as_deref(),
                 status.as_deref(),
             ]),
-            Self::EnsureGuardian { terminal, status } => {
+            Self::EnsureGuardian {
+                terminal,
+                status,
+                engine,
+                model,
+                fallback,
+                fallback_reason,
+            } => {
                 !is_safe_local_terminal(terminal)
                     || status.is_empty()
                     || status.len() > 64
-                    || any_opt_nul(&[Some(terminal), Some(status)])
+                    || engine.as_deref().is_some_and(|e| e.len() > 64)
+                    || model
+                        .as_deref()
+                        .is_some_and(|m| m.len() > crate::heartbeat::MAX_GUARDIAN_CANDIDATE_LEN)
+                    || (fallback_reason.is_some() && !*fallback && status != "degraded")
+                    || any_opt_nul(&[
+                        Some(terminal),
+                        Some(status),
+                        engine.as_deref(),
+                        model.as_deref(),
+                    ])
             }
             Self::RespondRequest {
                 request_id,

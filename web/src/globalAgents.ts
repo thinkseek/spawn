@@ -272,6 +272,10 @@ export interface NodeGuardianEnsureResponse {
   status: string;
   agent_id: string;
   session_id: string;
+  engine?: string | null;
+  model?: string | null;
+  fallback?: boolean;
+  fallback_reason?: string | null;
 }
 
 const SAFE_NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -341,6 +345,10 @@ export async function postNodeGuardianEnsure(
       status: typeof rec.status === "string" ? rec.status : "running",
       agent_id: typeof rec.agent_id === "string" ? rec.agent_id : `agent_guardian_${trimmed}`,
       session_id: typeof rec.session_id === "string" ? rec.session_id : `session_guardian_${trimmed}`,
+      engine: typeof rec.engine === "string" ? rec.engine : null,
+      model: typeof rec.model === "string" ? rec.model : null,
+      fallback: rec.fallback === true,
+      fallback_reason: typeof rec.fallback_reason === "string" ? rec.fallback_reason : null,
     },
   };
 }

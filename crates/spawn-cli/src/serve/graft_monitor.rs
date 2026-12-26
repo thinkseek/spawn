@@ -127,12 +127,18 @@ pub(super) fn map_guardian_entry(
             .map(redact)
             .unwrap_or_default()
     };
+    let err = g
+        .and_then(|x| x["last_error"].as_str().or_else(|| x["error"].as_str()))
+        .map(redact)
+        .unwrap_or_default();
     json!({
         "node": node, "node_status": status, "last_beat_ms": last_beat_ms, "enabled": enabled,
         "state": g.and_then(|x| x["state"].as_str()).unwrap_or("unknown"),
         "engine": s("engine"), "model": s("model"), "terminal": s("terminal_local"),
+        "fallback": g.is_some_and(|x| x["fallback"] == true),
+        "fallback_reason": s("fallback_reason"),
         "restarts": g.and_then(|x| x["restarts"].as_u64()).unwrap_or(0),
-        "activity": rs("activity"), "error": rs("error"),
+        "activity": rs("activity"), "error": err,
     })
 }
 
@@ -336,7 +342,7 @@ pub(super) fn build_monitor_payload(
             let recently_seen = n
                 .last_beat_ms
                 .is_some_and(|b| at_ms.saturating_sub(b) <= GUARDIAN_RETIRED_MS);
-            if (on || g.is_some()) && n.status.as_str() == "active" && recently_seen {
+            if on && n.status.as_str() == "active" && recently_seen {
                 guardians.push(map_guardian_entry(
                     &n.name,
                     n.status.as_str(),
@@ -372,12 +378,16 @@ pub(super) fn build_monitor_payload(
     let unhealthy = bad_p.max(live["unhealthy_peers"].as_array().map_or(0, Vec::len));
     let open_alerts = alerts.iter().filter(|a| a["state"] == "open").count() + h_alerts;
     let g_live = guardians.iter().filter(|g| g["state"] == "live").count();
+    let g_ready = guardians
+        .iter()
+        .filter(|g| matches!(g["state"].as_str(), Some("live" | "standby")))
+        .count();
     let status = if (live["configured"] == true && live["healthy"] == false)
         || unhealthy > 0
         || open_alerts > 0
     {
         "degraded"
-    } else if stale > 0 || (!guardians.is_empty() && g_live < guardians.len()) {
+    } else if stale > 0 || (!guardians.is_empty() && g_ready < guardians.len()) {
         "attention"
     } else {
         "healthy"

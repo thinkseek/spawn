@@ -61,6 +61,12 @@ pub const ASSET_DIGEST_PREFIX: &str = "sha256:";
 pub const MAX_GUARDIAN_ACTIVITY_CHARS: usize = 120;
 /// Maximum byte length for a guardian beat error diagnostic.
 pub const MAX_GUARDIAN_ERROR_LEN: usize = 256;
+/// Maximum total candidates tracked by a node guardian pool.
+pub const MAX_GUARDIAN_CANDIDATES: usize = 16;
+/// Maximum candidate preview strings carried on one heartbeat.
+pub const MAX_GUARDIAN_BEAT_CANDIDATES: usize = 8;
+/// Maximum byte length of a single guardian candidate string or model identifier.
+pub const MAX_GUARDIAN_CANDIDATE_LEN: usize = 128;
 /// Maximum failed gate toolchain sync attempts accepted in a beat.
 pub const MAX_GATE_TOOLCHAIN_ATTEMPTS: u64 = 10_000;
 /// Maximum byte length for a gate toolchain offer URL.
@@ -312,14 +318,49 @@ impl GateToolchainOffer {
     }
 }
 
+/// Closed 6-value reason for a guardian model failover or degradation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardianFallbackReason {
+    /// Upstream API error (5xx / overloaded / unavailable).
+    ApiError,
+    /// Upstream rate limiting (HTTP 429 / too many requests).
+    RateLimited,
+    /// Local or upstream quota exhausted.
+    QuotaExhausted,
+    /// Authentication or authorization failure (401/403).
+    AuthError,
+    /// Binary missing or `terminal.run` failed at launch.
+    LaunchFailed,
+    /// Guardian process crashed or exited unexpectedly.
+    ProcessCrashed,
+}
+
+impl GuardianFallbackReason {
+    /// Wire snake_case token.
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::ApiError => "api_error",
+            Self::RateLimited => "rate_limited",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::AuthError => "auth_error",
+            Self::LaunchFailed => "launch_failed",
+            Self::ProcessCrashed => "process_crashed",
+        }
+    }
+}
+
 /// Optional per-node guardian status and activity reported in a beat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianBeat {
     /// Whether the per-node guardian is enabled on this node.
     #[serde(default)]
     pub enabled: bool,
-    /// Guardian lifecycle state (`"running"`, `"idle"`, `"starting"`, `"recovering"`, `"stopped"`, `"disabled"`, `"error"`).
+    /// Guardian lifecycle state (`live|starting|restarting|degraded|disabled|standby`, plus legacy tokens).
     pub state: String,
+    /// Optional lifecycle mode (`"resident"` or `"on_demand"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Canonical guardian agent identifier (e.g. `"agent_guardian_<node>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -335,6 +376,30 @@ pub struct GuardianBeat {
     /// Configured model identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Configured primary engine before any failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_engine: Option<String>,
+    /// Configured primary model before any failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_model: Option<String>,
+    /// Whether the active guardian is running on a fallback candidate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+    /// Closed reason for the latest failover or degradation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<GuardianFallbackReason>,
+    /// Monotonic count of model failover switches since daemon start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switches: Option<u32>,
+    /// Total candidates resolved in this node's guardian pool (`<= 16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_size: Option<u16>,
+    /// Candidates currently neither cooling nor quota-exhausted (`<= pool_size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy_candidates: Option<u16>,
+    /// Preview of ordered pool candidates (`<= 8` printable ASCII strings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
     /// Live OS process ID when running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -353,14 +418,29 @@ pub struct GuardianBeat {
 }
 
 impl GuardianBeat {
-    /// Validate guardian beat fields, bounds, and NUL safety.
+    /// Validate guardian beat fields, closed vocabularies, bounds, and NUL safety.
     pub fn validate(&self) -> Result<(), Error> {
-        let state_ok = (1..=64).contains(&self.state.len())
-            && self
-                .state
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        let state_ok = matches!(
+            self.state.as_str(),
+            "live"
+                | "starting"
+                | "restarting"
+                | "degraded"
+                | "disabled"
+                | "standby"
+                | "running"
+                | "idle"
+                | "recovering"
+                | "stopped"
+                | "error"
+        );
         crate::ensure_body(state_ok, "guardian.state")?;
+        crate::ensure_body(
+            self.mode
+                .as_deref()
+                .is_none_or(|m| matches!(m, "resident" | "on_demand")),
+            "guardian.mode",
+        )?;
         crate::ensure_body(
             self.terminal_local
                 .as_deref()
@@ -376,9 +456,31 @@ impl GuardianBeat {
             bounded(&self.agent_id, 128)
                 && bounded(&self.session_id, 128)
                 && bounded(&self.engine, 64)
-                && bounded(&self.model, 128)
+                && bounded(&self.model, MAX_GUARDIAN_CANDIDATE_LEN)
+                && bounded(&self.primary_engine, 64)
+                && bounded(&self.primary_model, MAX_GUARDIAN_CANDIDATE_LEN)
                 && bounded(&self.last_error, MAX_GUARDIAN_ERROR_LEN),
             "guardian.fields",
+        )?;
+        crate::ensure_body(
+            self.fallback_reason.is_none() || self.fallback || self.state == "degraded",
+            "guardian.fallback_reason",
+        )?;
+        let pool_sz = self.pool_size.unwrap_or(0);
+        crate::ensure_body(
+            usize::from(pool_sz) <= MAX_GUARDIAN_CANDIDATES
+                && self
+                    .healthy_candidates
+                    .is_none_or(|h| h <= self.pool_size.unwrap_or(0)),
+            "guardian.pool",
+        )?;
+        crate::ensure_body(
+            self.candidates.len() <= MAX_GUARDIAN_BEAT_CANDIDATES
+                && self.candidates.iter().all(|c| {
+                    (1..=MAX_GUARDIAN_CANDIDATE_LEN).contains(&c.len())
+                        && c.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                }),
+            "guardian.candidates",
         )?;
         crate::ensure_body(
             self.activity.as_deref().is_none_or(|a| {

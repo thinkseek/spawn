@@ -43,6 +43,16 @@ use spawn_node_proto::terminal_bridge::{
 
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnsureGuardianOutcome {
+    pub(crate) local: String,
+    pub(crate) status: String,
+    pub(crate) engine: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) fallback: bool,
+    pub(crate) fallback_reason: Option<String>,
+}
 use super::transport::{UpgradeOutcome, UpgradeRefused};
 use super::{
     AccessDenied, Shared, dec_count, err, give_back_reader, json_response, lock, not_allowed,
@@ -1206,7 +1216,10 @@ impl GatewayBridgeClient {
         Self::decode_rpc_result(node, res)
     }
 
-    pub(crate) fn ensure_guardian(&self, node: &str) -> Result<(String, String), (u16, String)> {
+    pub(crate) fn ensure_guardian(
+        &self,
+        node: &str,
+    ) -> Result<EnsureGuardianOutcome, (u16, String)> {
         if !is_safe_node_name(node) {
             return Err((400, format!("invalid node name: {node}")));
         }
@@ -1229,7 +1242,21 @@ impl GatewayBridgeClient {
         res.validate()
             .map_err(|e| (502, format!("invalid guardian.ensure rpc result: {e}")))?;
         match res {
-            BridgeRpcResult::EnsureGuardian { terminal, status } => Ok((terminal, status)),
+            BridgeRpcResult::EnsureGuardian {
+                terminal,
+                status,
+                engine,
+                model,
+                fallback,
+                fallback_reason,
+            } => Ok(EnsureGuardianOutcome {
+                local: terminal,
+                status,
+                engine,
+                model,
+                fallback,
+                fallback_reason: fallback_reason.map(|r| r.as_wire().to_string()),
+            }),
             _ => Err((
                 502,
                 "unexpected rpc result kind for guardian.ensure".to_string(),

@@ -3006,6 +3006,10 @@ mod tests {
                     result: Some(BridgeRpcResult::EnsureGuardian {
                         terminal: "guardian-n252".into(),
                         status: "running".into(),
+                        engine: None,
+                        model: None,
+                        fallback: false,
+                        fallback_reason: None,
                     }),
                     error: None,
                 }),
@@ -3025,6 +3029,10 @@ mod tests {
             BridgeRpcResult::EnsureGuardian {
                 terminal: "guardian-n252".into(),
                 status: "running".into(),
+                engine: None,
+                model: None,
+                fallback: false,
+                fallback_reason: None,
             }
         );
         n252_t.join().unwrap();

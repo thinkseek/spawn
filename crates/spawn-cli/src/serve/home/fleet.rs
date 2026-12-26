@@ -1466,6 +1466,33 @@ fn orb_resident_ops_guardian(
     }))
 }
 
+fn guardian_runtime_meta(
+    pane: Option<&spawn_core::tui::DiscoveredTerminal>,
+    beat_g: Option<&Value>,
+) -> (Option<String>, Option<String>, bool, Option<String>) {
+    let label = |k: &str| {
+        pane.and_then(|p| p.labels.get(k))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let beat_str = |k: &str| beat_g.and_then(|g| text(g, k)).filter(|s| !s.is_empty());
+    let engine = label("spawn_engine")
+        .or_else(|| beat_str("engine"))
+        .or_else(|| pane.and_then(|p| p.agent.as_deref()))
+        .map(str::to_string);
+    let model = label("spawn_model")
+        .or_else(|| beat_str("model"))
+        .map(str::to_string);
+    let fallback = label("spawn_guardian_fallback").map_or_else(
+        || beat_g.is_some_and(|g| g["fallback"] == true),
+        |v| v == "true",
+    );
+    let reason = label("spawn_guardian_reason")
+        .or_else(|| beat_str("fallback_reason"))
+        .map(str::to_string);
+    (engine, model, fallback, reason)
+}
+
 fn merged_guardian_json(
     node_name: &str,
     node: &Value,
@@ -1475,7 +1502,11 @@ fn merged_guardian_json(
     use spawn_core::port::AgentStatus as WireAgentStatus;
     let node_lost = node["lost"] == true || text(node, "state") == Some("lost");
     let beat_state = beat_g.and_then(|g| text(g, "state"));
-    let state = if let Some(p) = pane {
+    let state = if node_lost && pane.is_none() {
+        "offline"
+    } else if let Some(s @ ("degraded" | "restarting")) = beat_state {
+        s
+    } else if let Some(p) = pane {
         match p.agent_status {
             WireAgentStatus::Working => "working",
             WireAgentStatus::Blocked => "blocked",
@@ -1508,12 +1539,7 @@ fn merged_guardian_json(
         .and_then(pane_session_id)
         .or_else(|| beat_g.and_then(|g| text(g, "session_id")))
         .map_or_else(|| format!("session_guardian_{node_name}"), str::to_string);
-    let engine = pane
-        .and_then(|p| p.agent.as_deref())
-        .or_else(|| beat_g.and_then(|g| text(g, "engine")));
-    let model = beat_g
-        .and_then(|g| text(g, "model"))
-        .or_else(|| pane.and_then(|p| p.labels.get("spawn_model").map(String::as_str)));
+    let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(pane, beat_g);
     let pid = pane
         .and_then(spawn_core::tui::DiscoveredTerminal::pid)
         .map(i64::from)
@@ -1523,12 +1549,14 @@ fn merged_guardian_json(
             .and_then(|g| text(g, "activity"))
             .and_then(super::super::agent_status::sanitize_activity_line)
     });
-    let live = pane.is_some()
-        || (!node_lost && matches!(state, "live" | "running" | "working" | "idle" | "ready"));
+    let live = !matches!(state, "degraded" | "restarting")
+        && (pane.is_some()
+            || (!node_lost && matches!(state, "live" | "running" | "working" | "idle" | "ready")));
     let enabled = pane.is_some() || beat_g.is_some_and(|g| g["enabled"] == true);
     json!({
         "enabled": enabled,
         "state": state,
+        "mode": beat_g.and_then(|g| text(g, "mode")),
         "live": live,
         "agent_id": agent_id,
         "session_id": session_id,
@@ -1536,6 +1564,14 @@ fn merged_guardian_json(
         "terminal_local": terminal_local,
         "engine": engine,
         "model": model,
+        "primary_engine": beat_g.and_then(|g| text(g, "primary_engine")),
+        "primary_model": beat_g.and_then(|g| text(g, "primary_model")),
+        "fallback": fallback,
+        "fallback_reason": fallback_reason,
+        "switches": beat_g.and_then(|g| g["switches"].as_u64()).unwrap_or(0),
+        "pool_size": beat_g.and_then(|g| g["pool_size"].as_u64()),
+        "healthy_candidates": beat_g.and_then(|g| g["healthy_candidates"].as_u64()),
+        "candidates": beat_g.and_then(|g| g["candidates"].as_array()).cloned(),
         "pid": pid,
         "restarts": beat_g.and_then(|g| g["restarts"].as_u64()).unwrap_or(0),
         "last_error": beat_g.and_then(|g| text(g, "last_error")).filter(|s| !s.is_empty()),
@@ -1551,6 +1587,16 @@ fn guardian_roster_status(
     updated_at_ms: Option<i64>,
 ) -> Value {
     use spawn_core::port::AgentStatus as WireAgentStatus;
+    if matches!(
+        beat_g.and_then(|g| text(g, "state")),
+        Some("degraded" | "restarting")
+    ) {
+        return json!({
+            "kind": "needs_owner",
+            "since_ms": updated_at_ms,
+            "ask": {"what": "question", "text": beat_g.and_then(|g| text(g, "last_error"))}
+        });
+    }
     match pane.agent_status {
         WireAgentStatus::Working => json!({"kind": "working", "since_ms": updated_at_ms}),
         WireAgentStatus::Blocked => json!({
@@ -1598,10 +1644,7 @@ fn surface_live_guardians_in_roster(
                 .and_then(|g| text(g, "activity"))
                 .and_then(super::super::agent_status::sanitize_activity_line)
         });
-        let engine = pane
-            .agent
-            .clone()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "engine")));
+        let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(Some(pane), beat_g);
         let preview = pane_screen_preview(pane);
 
         if let Some(existing) = rows.iter_mut().find(|r| {
@@ -1614,6 +1657,13 @@ fn surface_live_guardians_in_roster(
             existing["live"] = json!(true);
             existing["watched"] = json!(true);
             existing["terminal"] = json!(terminal);
+            existing["fallback"] = json!(fallback);
+            if let Some(ref m) = model {
+                existing["model"] = json!(m);
+            }
+            if let Some(ref fr) = fallback_reason {
+                existing["fallback_reason"] = json!(fr);
+            }
             if let Some(ref act) = activity {
                 existing["current_activity"] = json!(act);
             }
@@ -1641,6 +1691,9 @@ fn surface_live_guardians_in_roster(
                 "live": true,
                 "watched": true,
                 "engine": engine,
+                "model": model,
+                "fallback": fallback,
+                "fallback_reason": fallback_reason,
                 "terminal": terminal,
                 "current_activity": activity,
                 "screen_preview": preview,
@@ -1821,142 +1874,5 @@ pub(in crate::serve) fn project_node_guardians(
 }
 
 #[cfg(test)]
-mod guardian_tests {
-    use super::*;
-    use spawn_core::port::AgentStatus as WireAgentStatus;
-    use spawn_core::tui::{DiscoveredTerminal, TerminalLiveState, TerminalOrigin};
-
-    fn live_guardian_pane(node: &str, local: &str, status: WireAgentStatus) -> DiscoveredTerminal {
-        let mut labels = BTreeMap::new();
-        labels.insert("spawn_role".into(), "node_guardian".into());
-        labels.insert("spawn_node".into(), node.into());
-        DiscoveredTerminal {
-            structured_driver: false,
-            driver_kind: None,
-            address: format!("{node}/{local}"),
-            machine: Some(node.into()),
-            name: Some(local.into()),
-            origin: TerminalOrigin::SpawnManaged {
-                owner_session: format!("session_guardian_{node}"),
-                terminal_name: local.into(),
-                workspace: None,
-            },
-            state: TerminalLiveState::Live { pid: Some(9001) },
-            cwd: "/home/tiger".into(),
-            title: "Guardian".into(),
-            argv: vec!["claude".into()],
-            labels,
-            cols: 120,
-            rows: 36,
-            agent: Some("claude".into()),
-            agent_status: status,
-            current_activity: Some("Watching node health".into()),
-            screen_preview: Some(vec![
-                "❯ watching node health".into(),
-                "● all 32 cores nominal".into(),
-            ]),
-            session: None,
-            telemetry: None,
-            turn: 3,
-            keep: true,
-        }
-    }
-
-    #[test]
-    fn projects_guardians_merges_beat_and_pane_and_falls_back_orb_without_duplication() {
-        let mut nodes = json!([
-            {
-                "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
-                "guardian": {
-                    "enabled": true, "state": "idle", "engine": "claude",
-                    "model": "claude-sonnet-4", "restarts": 2, "updated_at_ms": 999
-                }
-            },
-            { "name": "orb", "state": "active", "lost": false, "last_beat_ms": 1000 },
-            { "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100, "guardian": { "enabled": true, "state": "running" } }
-        ]);
-        let mut agents = json!([
-            {
-                "session_id": "session_resident_ops",
-                "agent_id": "agent_resident_ops",
-                "role": "worker",
-                "live": true,
-                "watched": true,
-                "engine": "claude",
-                "terminal": "t3v",
-                "status": {"kind": "working", "since_ms": 500},
-                "activity": {"current_tool": "Bash", "current_tool_summary": "checking fleet"}
-            }
-        ]);
-        let panes = vec![live_guardian_pane(
-            "n252",
-            "guardian-n252",
-            WireAgentStatus::Working,
-        )];
-        project_node_guardians(&mut nodes, &mut agents, &panes);
-
-        // n252 merges beat + live pane.
-        let n252_g = &nodes[0]["guardian"];
-        assert_eq!(n252_g["live"], true);
-        assert_eq!(n252_g["state"], "working");
-        assert_eq!(n252_g["terminal"], "n252/guardian-n252");
-        assert_eq!(n252_g["model"], "claude-sonnet-4");
-        assert_eq!(n252_g["restarts"], 2);
-        assert_eq!(n252_g["activity"], "Watching node health");
-        assert_eq!(
-            n252_g["screen_preview"],
-            json!(["❯ watching node health", "● all 32 cores nominal"])
-        );
-
-        // orb maps agent_resident_ops cleanly with zero duplication in agents.
-        let orb_g = &nodes[1]["guardian"];
-        assert_eq!(orb_g["live"], true);
-        assert_eq!(orb_g["agent_id"], "agent_resident_ops");
-        assert_eq!(orb_g["terminal"], "orb/t3v");
-        assert_eq!(orb_g["state"], "working");
-        assert_eq!(orb_g["activity"], "Bash · checking fleet");
-
-        // Lost node n199 without live pane marks offline.
-        assert_eq!(nodes[2]["guardian"]["state"], "offline");
-        assert_eq!(nodes[2]["guardian"]["live"], false);
-
-        // Unified roster has exactly 2 rows: resident_ops + live n252 guardian (zero ghost rows, zero orb dup).
-        let roster = agents.as_array().unwrap();
-        assert_eq!(roster.len(), 2);
-        let n252_row = roster
-            .iter()
-            .find(|r| r["role"] == "node_guardian")
-            .expect("n252 guardian surfaced");
-        assert_eq!(n252_row["node"], "n252");
-        assert_eq!(n252_row["live"], true);
-        assert_eq!(n252_row["terminal"], "n252/guardian-n252");
-        assert_eq!(n252_row["status"]["kind"], "working");
-        assert_eq!(n252_row["current_activity"], "Watching node health");
-        assert_eq!(
-            n252_row["screen_preview"],
-            json!(["❯ watching node health", "● all 32 cores nominal"])
-        );
-    }
-
-    #[test]
-    fn projects_guardian_beat_live_state_without_pane_unless_node_lost() {
-        let mut nodes = json!([
-            {
-                "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
-                "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n252" }
-            },
-            {
-                "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100,
-                "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n199" }
-            }
-        ]);
-        let mut agents = json!([]);
-        project_node_guardians(&mut nodes, &mut agents, &[]);
-
-        assert_eq!(nodes[0]["guardian"]["state"], "live");
-        assert_eq!(nodes[0]["guardian"]["live"], true);
-        assert_eq!(nodes[0]["guardian"]["terminal"], "n252/guardian-n252");
-        assert_eq!(nodes[1]["guardian"]["state"], "offline");
-        assert_eq!(nodes[1]["guardian"]["live"], false);
-    }
-}
+#[path = "fleet_tests.rs"]
+mod guardian_tests;

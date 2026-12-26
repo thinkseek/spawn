@@ -3090,15 +3090,19 @@ pub(super) fn node_guardian_ensure(
             format!("node {name} is offline: gateway terminal bridge is not configured"),
         ));
     };
-    let (local, status) = bridge.ensure_guardian(&name)?;
+    let out = bridge.ensure_guardian(&name)?;
     Ok((
         200,
         json!({
             "node": name,
-            "address": format!("{name}/{local}"),
-            "status": status,
+            "address": format!("{name}/{}", out.local),
+            "status": out.status,
             "agent_id": format!("agent_guardian_{name}"),
             "session_id": format!("session_guardian_{name}"),
+            "engine": out.engine,
+            "model": out.model,
+            "fallback": out.fallback,
+            "fallback_reason": out.fallback_reason,
         }),
     ))
 }

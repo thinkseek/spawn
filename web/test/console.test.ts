@@ -1313,3 +1313,84 @@ test("sanitizeAgentsListForCache preserves only T3 carrier/source labels and isT
   assert.equal(isT3CodeTerminal({ labels: { "spawn.source": "t3_code" } }), true);
   assert.equal(isT3CodeTerminal(null), false);
 });
+
+test("guardianOf and deriveNodeGuardians preserve standby, degraded live pane, and failover fields", async () => {
+  const { guardianOf } = await import("../src/nodes.ts");
+
+  const live = guardianOf({ enabled: true, state: "live", terminal: "n252/g1", engine: "claude", model: "claude-sonnet-4-6" });
+  assert.equal(live?.live, true);
+  assert.equal(live?.state, "live");
+  assert.equal(live?.fallback, false);
+
+  const standby = guardianOf({ enabled: true, state: "standby", mode: "on_demand", pool_size: 2, healthy_candidates: 2 });
+  assert.equal(standby?.state, "standby");
+  assert.equal(standby?.live, false);
+  assert.equal(standby?.mode, "on_demand");
+
+  const degraded = guardianOf({
+    enabled: true,
+    state: "degraded",
+    terminal: "n252/g2",
+    engine: "codex",
+    model: "gpt-5.4",
+    primary_engine: "claude",
+    primary_model: "claude-opus-4-6",
+    fallback: true,
+    fallback_reason: "rate_limited",
+    switches: 1,
+    pool_size: 3,
+    healthy_candidates: 1,
+    candidates: ["claude/claude-opus-4-6", "codex/gpt-5.4"],
+  });
+  assert.equal(degraded?.state, "degraded");
+  assert.equal(degraded?.fallback, true);
+  assert.equal(degraded?.fallback_reason, "rate_limited");
+  assert.equal(degraded?.pool_size, 3);
+  assert.equal(degraded?.healthy_candidates, 1);
+  assert.deepEqual(degraded?.candidates, ["claude/claude-opus-4-6", "codex/gpt-5.4"]);
+
+  const degradedPane = {
+    address: "n252/g2",
+    machine: "n252",
+    name: "guardian-n252",
+    title: "guardian",
+    argv: ["codex"],
+    cwd: "/work",
+    cols: 200,
+    rows: 50,
+    turn: 1,
+    agent: "codex",
+    agent_status: "idle",
+    labels: {
+      spawn_role: "node_guardian",
+      spawn_node: "n252",
+      spawn_agent_id: "agent_guardian_n252",
+      spawn_model: "gpt-5.4-label",
+      spawn_guardian_fallback: "true",
+      spawn_guardian_reason: "rate_limited",
+    },
+    origin: { kind: "spawn_managed", owner_session: "session_guardian_n252", terminal_name: "g2", workspace: null },
+    state: { state: "live", pid: 77 },
+  } as never;
+  const cards = deriveNodeGuardians(
+    [{ name: "n252", state: "live", cores: 32, sampled_ms: 1000, guardian: degraded }] as never,
+    null,
+    [degradedPane],
+    "zh",
+  );
+  const card = cards.find((c) => c.nodeName === "n252");
+  assert.equal(card?.status, "recovering");
+  assert.equal(card?.fallback, true);
+  assert.equal(card?.fallbackReason, "rate_limited");
+  assert.equal(card?.modelHint, "gpt-5.4-label");
+  assert.equal(card?.poolSize, 3);
+  assert.equal(card?.healthyCandidates, 1);
+
+  const lostAfterDegraded = deriveNodeGuardians(
+    [{ name: "n199", state: "lost", cores: 16, sampled_ms: 1000, guardian: degraded }] as never,
+    null,
+    [],
+    "zh",
+  );
+  assert.equal(lostAfterDegraded.find((c) => c.nodeName === "n199")?.status, "offline");
+});

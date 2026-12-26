@@ -1,0 +1,195 @@
+use super::*;
+use spawn_core::port::AgentStatus as WireAgentStatus;
+use spawn_core::tui::{DiscoveredTerminal, TerminalLiveState, TerminalOrigin};
+
+fn live_guardian_pane(node: &str, local: &str, status: WireAgentStatus) -> DiscoveredTerminal {
+    let mut labels = BTreeMap::new();
+    labels.insert("spawn_role".into(), "node_guardian".into());
+    labels.insert("spawn_node".into(), node.into());
+    DiscoveredTerminal {
+        structured_driver: false,
+        driver_kind: None,
+        address: format!("{node}/{local}"),
+        machine: Some(node.into()),
+        name: Some(local.into()),
+        origin: TerminalOrigin::SpawnManaged {
+            owner_session: format!("session_guardian_{node}"),
+            terminal_name: local.into(),
+            workspace: None,
+        },
+        state: TerminalLiveState::Live { pid: Some(9001) },
+        cwd: "/home/tiger".into(),
+        title: "Guardian".into(),
+        argv: vec!["claude".into()],
+        labels,
+        cols: 120,
+        rows: 36,
+        agent: Some("claude".into()),
+        agent_status: status,
+        current_activity: Some("Watching node health".into()),
+        screen_preview: Some(vec![
+            "❯ watching node health".into(),
+            "● all 32 cores nominal".into(),
+        ]),
+        session: None,
+        telemetry: None,
+        turn: 3,
+        keep: true,
+    }
+}
+
+#[test]
+fn projects_guardians_merges_beat_and_pane_and_falls_back_orb_without_duplication() {
+    let mut nodes = json!([
+        {
+            "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": {
+                "enabled": true, "state": "idle", "engine": "claude",
+                "model": "claude-sonnet-4", "restarts": 2, "updated_at_ms": 999
+            }
+        },
+        { "name": "orb", "state": "active", "lost": false, "last_beat_ms": 1000 },
+        { "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100, "guardian": { "enabled": true, "state": "running" } }
+    ]);
+    let mut agents = json!([
+        {
+            "session_id": "session_resident_ops",
+            "agent_id": "agent_resident_ops",
+            "role": "worker",
+            "live": true,
+            "watched": true,
+            "engine": "claude",
+            "terminal": "t3v",
+            "status": {"kind": "working", "since_ms": 500},
+            "activity": {"current_tool": "Bash", "current_tool_summary": "checking fleet"}
+        }
+    ]);
+    let panes = vec![live_guardian_pane(
+        "n252",
+        "guardian-n252",
+        WireAgentStatus::Working,
+    )];
+    project_node_guardians(&mut nodes, &mut agents, &panes);
+
+    // n252 merges beat + live pane.
+    let n252_g = &nodes[0]["guardian"];
+    assert_eq!(n252_g["live"], true);
+    assert_eq!(n252_g["state"], "working");
+    assert_eq!(n252_g["terminal"], "n252/guardian-n252");
+    assert_eq!(n252_g["model"], "claude-sonnet-4");
+    assert_eq!(n252_g["restarts"], 2);
+    assert_eq!(n252_g["activity"], "Watching node health");
+    assert_eq!(
+        n252_g["screen_preview"],
+        json!(["❯ watching node health", "● all 32 cores nominal"])
+    );
+
+    // orb maps agent_resident_ops cleanly with zero duplication in agents.
+    let orb_g = &nodes[1]["guardian"];
+    assert_eq!(orb_g["live"], true);
+    assert_eq!(orb_g["agent_id"], "agent_resident_ops");
+    assert_eq!(orb_g["terminal"], "orb/t3v");
+    assert_eq!(orb_g["state"], "working");
+    assert_eq!(orb_g["activity"], "Bash · checking fleet");
+
+    // Lost node n199 without live pane marks offline.
+    assert_eq!(nodes[2]["guardian"]["state"], "offline");
+    assert_eq!(nodes[2]["guardian"]["live"], false);
+
+    // Unified roster has exactly 2 rows: resident_ops + live n252 guardian (zero ghost rows, zero orb dup).
+    let roster = agents.as_array().unwrap();
+    assert_eq!(roster.len(), 2);
+    let n252_row = roster
+        .iter()
+        .find(|r| r["role"] == "node_guardian")
+        .expect("n252 guardian surfaced");
+    assert_eq!(n252_row["node"], "n252");
+    assert_eq!(n252_row["live"], true);
+    assert_eq!(n252_row["terminal"], "n252/guardian-n252");
+    assert_eq!(n252_row["status"]["kind"], "working");
+    assert_eq!(n252_row["current_activity"], "Watching node health");
+    assert_eq!(
+        n252_row["screen_preview"],
+        json!(["❯ watching node health", "● all 32 cores nominal"])
+    );
+}
+
+#[test]
+fn projects_guardian_beat_live_state_without_pane_unless_node_lost() {
+    let mut nodes = json!([
+        {
+            "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n252" }
+        },
+        {
+            "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100,
+            "guardian": { "enabled": true, "state": "live", "terminal_local": "guardian-n199" }
+        }
+    ]);
+    let mut agents = json!([]);
+    project_node_guardians(&mut nodes, &mut agents, &[]);
+
+    assert_eq!(nodes[0]["guardian"]["state"], "live");
+    assert_eq!(nodes[0]["guardian"]["live"], true);
+    assert_eq!(nodes[0]["guardian"]["terminal"], "n252/guardian-n252");
+    assert_eq!(nodes[1]["guardian"]["state"], "offline");
+    assert_eq!(nodes[1]["guardian"]["live"], false);
+}
+
+#[test]
+fn projects_degraded_live_pane_standby_and_fallback_labels() {
+    let mut pane = live_guardian_pane("n252", "guardian-n252", WireAgentStatus::Idle);
+    pane.labels.insert("spawn_engine".into(), "agy".into());
+    pane.labels
+        .insert("spawn_model".into(), "gemini-helium-low".into());
+    pane.labels
+        .insert("spawn_guardian_fallback".into(), "true".into());
+    pane.labels
+        .insert("spawn_guardian_reason".into(), "rate_limited".into());
+    let mut nodes = json!([
+        {
+            "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": {
+                "enabled": true, "state": "degraded", "mode": "resident",
+                "engine": "claude", "model": "stale-model",
+                "primary_engine": "claude", "primary_model": "model_a",
+                "fallback": false, "switches": 1, "pool_size": 3, "healthy_candidates": 1,
+                "candidates": ["claude/model_a", "agy/gemini-helium-low"],
+                "last_error": "all backups cooling"
+            }
+        },
+        {
+            "name": "mac24", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": { "enabled": true, "state": "standby", "mode": "on_demand" }
+        }
+    ]);
+    let mut agents = json!([]);
+    project_node_guardians(&mut nodes, &mut agents, &[pane]);
+
+    let g = &nodes[0]["guardian"];
+    assert_eq!(g["state"], "degraded");
+    assert_eq!(g["live"], false);
+    assert_eq!(g["engine"], "agy");
+    assert_eq!(g["model"], "gemini-helium-low");
+    assert_eq!(g["fallback"], true);
+    assert_eq!(g["fallback_reason"], "rate_limited");
+    assert_eq!(g["pool_size"], 3);
+    assert_eq!(g["healthy_candidates"], 1);
+    assert_eq!(agents[0]["status"]["kind"], "needs_owner");
+    assert_eq!(agents[0]["model"], "gemini-helium-low");
+    assert_eq!(agents[0]["fallback"], true);
+    assert_eq!(nodes[1]["guardian"]["state"], "standby");
+    assert_eq!(nodes[1]["guardian"]["live"], false);
+
+    // Lost node with a stale degraded beat and no live pane must report offline.
+    let mut lost_nodes = json!([
+        {
+            "name": "n199", "state": "lost", "lost": true, "last_beat_ms": 100,
+            "guardian": { "enabled": true, "state": "degraded", "last_error": "cooling" }
+        }
+    ]);
+    let mut lost_agents = json!([]);
+    project_node_guardians(&mut lost_nodes, &mut lost_agents, &[]);
+    assert_eq!(lost_nodes[0]["guardian"]["state"], "offline");
+    assert_eq!(lost_nodes[0]["guardian"]["live"], false);
+}
