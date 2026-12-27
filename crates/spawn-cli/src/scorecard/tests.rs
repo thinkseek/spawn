@@ -317,6 +317,63 @@ fn dual_ledger_and_system_friction_matrix() {
 }
 
 #[test]
+fn landing_infra_stale_drift_and_resume_actor_semantics() {
+    let mut sem = Story::default();
+    sem.mission(1, true)
+        .assign(at(0), 10, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 10, "verdict": "rejected", "refusal_kind": "landing_infra", "gate_ms": 0}),
+        )
+        .task(10, "task.landed", at(2))
+        .assign(at(0), 11, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "reason": "verify_chain refused task #11: sig", "gate_ms": 0}),
+        )
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "reason": "graft quarantine rejected: policy", "gate_ms": 0}),
+        )
+        .task(11, "task.landed", at(2))
+        .assign(at(0), 12, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 12, "verdict": "stale", "gate_ms": 15_000}),
+        )
+        .rec(at(1), json!({"type": "task.drifted", "id": 12}))
+        .task(12, "task.landed", at(2))
+        .rec(at(3), json!({"type": "mission.resumed", "id": 1, "by": "owner"}))
+        .rec(at(3), json!({"type": "mission.resumed", "id": 1, "by": "auto-recovery"}))
+        .rec(at(3), json!({"type": "mission.resumed", "id": 1}));
+    let sem_h = sem.history();
+    assert_eq!(
+        ledger_of(&sem_h),
+        vec![
+            (10, "first_pass".into(), vec!["lease_or_patch_cap".into()]),
+            (
+                11,
+                "first_pass".into(),
+                vec!["lease_or_patch_cap".into(), "lease_or_patch_cap".into()]
+            ),
+            (
+                12,
+                "first_pass".into(),
+                vec!["lease_or_patch_cap".into(), "drift_and_stall".into()]
+            ),
+        ]
+    );
+    let sem_d = dimensions(&counts(&sem_h, Scope::Fleet, win(0, 24)), None);
+    assert_eq!(sem_d["first_pass"]["first_pass"], json!(3));
+    assert_eq!(sem_d["rework"]["by_verdict"]["rejected"], json!(0));
+    assert_eq!(
+        sem_d["reliability"]["by_kind"]["gate_infrastructure"],
+        json!(3)
+    );
+    assert_eq!(sem_d["autonomy"]["by_kind"]["resume"], json!(1));
+}
+
+#[test]
 fn time_window_and_math_primitives_matrix() {
     assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(
@@ -479,6 +536,14 @@ fn build_autonomy_reliability_story() -> Story {
         .assign(at(2), 2, 1, Some(7), "spawn-integrate")
         .cancelled(at(3), 2, None)
         .assign(at(4), 3, 1, Some(7), "spawn-integrate")
+        .rec(
+            at(8),
+            json!({"type": "mission.resumed", "id": 1, "by": "human"}),
+        )
+        .rec(
+            at(8),
+            json!({"type": "mission.resumed", "id": 1, "by": "auto-recovery"}),
+        )
         .rec(at(8), json!({"type": "mission.resumed", "id": 1}))
         .cmd(
             "human",

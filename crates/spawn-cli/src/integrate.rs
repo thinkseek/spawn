@@ -3800,6 +3800,7 @@ impl Integrator {
                             store,
                             &json!({
                                 "type": "task.gated", "id": task.id, "verdict": "rejected",
+                                "refusal_kind": "landing_infra", "gate_ms": 0,
                                 "revision": task.revisions, "base": task.base, "candidate": task.candidate,
                                 "note": reason, "reason": reason, "log": "",
                             }),
@@ -6788,7 +6789,16 @@ pub(crate) fn record_id(store: &PostgresStore, value: &Value) -> Result<i64, Str
 pub(crate) fn record_gated(store: &PostgresStore, value: &Value) -> Result<Option<Value>, String> {
     let task = value["id"].as_i64();
     let verdict = value["verdict"].as_str().unwrap_or_default();
-    let reroute = match task.map(|t| crate::grading::gate_reroute(store, t, verdict)) {
+    let refusal_kind = value["refusal_kind"].as_str();
+    let reason = value["reason"].as_str().or_else(|| value["note"].as_str());
+    let is_quality = matches!(
+        spawn_core::grading::AttemptFailureKind::of_gate_event(verdict, refusal_kind, reason),
+        Some(spawn_core::grading::AttemptFailureKind::AgentQuality {})
+    );
+    let reroute = match task
+        .filter(|_| is_quality)
+        .map(|t| crate::grading::gate_reroute(store, t, verdict))
+    {
         Some(Ok(r)) => r,
         Some(Err(e)) => {
             eprintln!("integrate: task {task:?}: agent grading's step-up not read: {e}");

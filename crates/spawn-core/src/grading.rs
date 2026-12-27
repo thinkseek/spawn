@@ -747,38 +747,34 @@ pub fn evaluate_onboarding(results: &[ExamCaseResult]) -> OnboardingVerdict {
 pub enum FrictionBucket {
     /// A remote handoff refused for its draft alone (a `task.reviewed`
     HandoffSchemaReject {},
-    /// A queued remote job no node could admit for the data it names (a
-    DataAffinityMiss {},
-    /// The landing lease or the patch cap, not the work: a gate's
+    /// The landing lease, stale base, landing-infra refusal, or patch cap.
     LeaseOrPatchCap {},
     /// A prompt a safety classifier stopped before it reached the agent (a
     PromptSafetyTrip {},
     /// The controller's own host: a gate's `host_fault`, `no_room` or
     ControllerHostFault {},
-    /// An infrastructure retry or jitter: a delivery, resume or retry spent
-    InfraRetryJitter {},
+    /// A task drifted under an advancing base or stalled while running.
+    DriftAndStall {},
 }
 
 impl FrictionBucket {
     /// Every bucket, in the order the reports list them: the tie-break of
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::HandoffSchemaReject {},
-        Self::DataAffinityMiss {},
         Self::LeaseOrPatchCap {},
         Self::PromptSafetyTrip {},
         Self::ControllerHostFault {},
-        Self::InfraRetryJitter {},
+        Self::DriftAndStall {},
     ];
 
     /// The bucket's wire name (`handoff_schema_reject`, ...): the string
     pub fn as_str(self) -> &'static str {
         match self {
             Self::HandoffSchemaReject {} => "handoff_schema_reject",
-            Self::DataAffinityMiss {} => "data_affinity_miss",
             Self::LeaseOrPatchCap {} => "lease_or_patch_cap",
             Self::PromptSafetyTrip {} => "prompt_safety_trip",
             Self::ControllerHostFault {} => "controller_host_fault",
-            Self::InfraRetryJitter {} => "infra_retry_jitter",
+            Self::DriftAndStall {} => "drift_and_stall",
         }
     }
 }
@@ -801,9 +797,9 @@ impl AttemptFailureKind {
     pub fn of_gate_verdict(verdict: GateVerdict) -> Option<Self> {
         let friction = |bucket| Some(Self::SystemFriction { bucket });
         match verdict {
-            GateVerdict::Accepted | GateVerdict::Stale => None,
+            GateVerdict::Accepted => None,
             GateVerdict::Rejected => Some(Self::AgentQuality {}),
-            GateVerdict::Conflict | GateVerdict::Incompatible => {
+            GateVerdict::Conflict | GateVerdict::Incompatible | GateVerdict::Stale => {
                 friction(FrictionBucket::LeaseOrPatchCap {})
             }
             GateVerdict::Aborted | GateVerdict::NoRoom | GateVerdict::HostFault => {
@@ -812,9 +808,31 @@ impl AttemptFailureKind {
         }
     }
 
+    /// What a `task.gated` event attributes the run to, separating landing-infra refusals from quality.
+    pub fn of_gate_event(
+        verdict: &str,
+        refusal_kind: Option<&str>,
+        reason: Option<&str>,
+    ) -> Option<Self> {
+        let parsed = GateVerdict::parse(verdict)?;
+        if parsed == GateVerdict::Rejected
+            && (refusal_kind == Some("landing_infra")
+                || reason.is_some_and(|r| {
+                    let r = r.trim_start();
+                    r.starts_with("verify_chain refused")
+                        || r.starts_with("graft quarantine rejected")
+                }))
+        {
+            return Some(Self::SystemFriction {
+                bucket: FrictionBucket::LeaseOrPatchCap {},
+            });
+        }
+        Self::of_gate_verdict(parsed)
+    }
+
     /// [`Self::of_gate_verdict`] for a verdict's wire name; `None` for a
     pub fn of_gate_verdict_name(name: &str) -> Option<Self> {
-        GateVerdict::parse(name).and_then(Self::of_gate_verdict)
+        Self::of_gate_event(name, None, None)
     }
 
     /// What a `task.reviewed` send-back attributes. `quality: false` says

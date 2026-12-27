@@ -679,7 +679,8 @@ fn assert_task_gated_partial_indexes(store: &PostgresStore, client: &mut Client,
         .filter_map(|r| r.sample.as_deref())
         .collect();
     assert!(samples.contains(&"verdict-host_fault"), "{samples:?}");
-    for ignored in ["verdict-accepted", "verdict-stale", "verdict-rejected"] {
+    assert!(samples.contains(&"verdict-stale"), "{samples:?}");
+    for ignored in ["verdict-accepted", "verdict-rejected"] {
         assert!(!samples.contains(&ignored), "{samples:?}");
     }
     assert_task_gated_index_plans(client, task);
@@ -912,4 +913,156 @@ fn grading_frictions_use_gate_jobs_not_agent_jobs_and_match_delivery_outcome() {
         .delivery_outcome_report(t0, t0 + 7 * 86_400_000, Some(m))
         .unwrap();
     assert_eq!(report["overall"]["system_wasted_secs"], 600);
+}
+
+#[test]
+fn landing_infra_stale_drift_and_mission_resumed_semantics() {
+    use spawn_core::grading::FrictionBucket;
+
+    let (store, schema) = store("grading_obs_semantics");
+    let mut client = admin(&schema);
+    register(&store, "p", "claude", "m2", "default", 1);
+    onboard(&store, "p", "unexamined", "l2");
+    let m = store.mission_add("ObsSem", &json!([]), "human").unwrap();
+    let t_infra = reported(&store, m, "infra", "default", TaskDifficulty::L2, "p", 1);
+    let t_legacy = reported(&store, m, "legacy", "default", TaskDifficulty::L2, "p", 2);
+    let t_qual = reported(&store, m, "qual", "default", TaskDifficulty::L2, "p", 3);
+    let t_drift = reported(&store, m, "drift", "default", TaskDifficulty::L2, "p", 4);
+    let rec = |c: &mut Client, v: &Value| {
+        c.query_one("select spawn_control_record($1)", &[v])
+            .unwrap();
+    };
+
+    for ev in [
+        json!({"type": "task.gated", "id": t_infra, "revision": 0, "verdict": "rejected",
+               "refusal_kind": "landing_infra", "gate_ms": 0,
+               "reason": "verify_chain refused task: bad signature", "note": "verify_chain refused task: bad signature"}),
+        json!({"type": "task.gated", "id": t_legacy, "verdict": "rejected", "gate_ms": 0,
+               "reason": "verify_chain refused task #9: link_not_done"}),
+        json!({"type": "task.gated", "id": t_legacy, "verdict": "rejected", "gate_ms": 0,
+               "reason": "graft quarantine rejected: policy mismatch"}),
+        json!({"type": "task.gated", "id": t_legacy, "verdict": "stale", "gate_ms": 15_000,
+               "reason": "main moved during gate"}),
+        json!({"type": "task.gated", "id": t_qual, "revision": 0, "verdict": "rejected",
+               "gate_ms": 12_000, "reason": "cargo test failed", "note": "cargo test failed"}),
+    ] {
+        rec(&mut client, &ev);
+    }
+    assert_eq!(
+        store
+            .routed_task(t_infra)
+            .unwrap()
+            .unwrap()
+            .quality_rejections,
+        0
+    );
+    assert_eq!(
+        store
+            .routed_task(t_qual)
+            .unwrap()
+            .unwrap()
+            .quality_rejections,
+        1
+    );
+
+    // task.drifted maps to DriftAndStall with wasted_secs = 0 even with a finished agent job.
+    let now_ms: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    client
+        .execute(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms, leased_at_ms, finished_at_ms) \
+             values ('agent-drift-01', 'agent', 'completed', $1, $2, '{}'::jsonb, $3, $4, $5)",
+            &[&m, &t_drift, &(now_ms - 900_000), &(now_ms - 800_000), &(now_ms - 1_000)],
+        )
+        .unwrap();
+    rec(
+        &mut client,
+        &json!({
+            "type": "task.drifted", "id": t_drift, "contract": "a".repeat(64),
+            "cause": {"type": "main_moved", "from": "0".repeat(40), "to": "1".repeat(40), "event": 1},
+            "action": {"type": "rebase", "paths": ["src/lib.rs"]},
+        }),
+    );
+
+    let frictions = store.grading_frictions(0).unwrap();
+    let by_task = |tid: i64| -> Vec<(FrictionBucket, u64)> {
+        frictions
+            .iter()
+            .filter(|r| r.task_id == tid)
+            .map(|r| (r.incident.bucket, r.incident.wasted_secs))
+            .collect()
+    };
+    assert_eq!(
+        by_task(t_infra),
+        vec![(FrictionBucket::LeaseOrPatchCap {}, 0)]
+    );
+    assert_eq!(
+        by_task(t_legacy),
+        vec![
+            (FrictionBucket::LeaseOrPatchCap {}, 0),
+            (FrictionBucket::LeaseOrPatchCap {}, 0),
+            (FrictionBucket::LeaseOrPatchCap {}, 15),
+        ]
+    );
+    assert!(
+        by_task(t_qual).is_empty(),
+        "quality rejection is not friction"
+    );
+    assert_eq!(
+        by_task(t_drift),
+        vec![(FrictionBucket::DriftAndStall {}, 0)]
+    );
+    assert_resume_and_facts_projection(&store, &mut client, m, t_infra, t_drift, now_ms);
+}
+
+fn assert_resume_and_facts_projection(
+    store: &PostgresStore,
+    client: &mut Client,
+    m: i64,
+    t_infra: i64,
+    t_drift: i64,
+    now_ms: i64,
+) {
+    // 5. spawn_mission_resume writes explicit non-null `by = 'owner'`.
+    client
+        .query_one(
+            "select spawn_control_record($1)",
+            &[&json!({"type": "mission.halted", "id": m, "reason": "test halt"})],
+        )
+        .unwrap();
+    store.mission_resume(m).unwrap();
+    let resumed_by: Option<String> = client
+        .query_one(
+            "select kind -> 'detail' -> 'record' ->> 'by' from spawn_events \
+              where session_id = 'session_control' and event_name = 'control.recorded' \
+                and kind -> 'detail' -> 'record' ->> 'type' = 'mission.resumed' \
+                and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1 \
+              order by id desc limit 1",
+            &[&m],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(resumed_by.as_deref(), Some("owner"));
+
+    // 6. scorecard_facts projects task.gated reason, task.drifted, and mission.resumed.by.
+    let facts = store.scorecard_facts(now_ms + 60_000).unwrap();
+    let ctrl = facts["control"].as_array().unwrap();
+    assert!(
+        ctrl.iter()
+            .any(|r| r["type"] == "task.drifted" && r["id"] == t_drift)
+    );
+    assert!(ctrl.iter().any(|r| {
+        r["type"] == "task.gated"
+            && r["id"] == t_infra
+            && r["refusal_kind"] == "landing_infra"
+            && r["reason"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("verify_chain refused"))
+    }));
+    assert!(
+        ctrl.iter()
+            .any(|r| r["type"] == "mission.resumed" && r["id"] == m && r["by"] == "owner")
+    );
 }

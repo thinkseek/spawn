@@ -6,9 +6,9 @@ use serde::Serialize;
 use serde_json::Value;
 use spawn_core::event::ModelProfile;
 use spawn_core::grading::{
-    AgentTaskVerdict, AttemptFailureKind, CALIBRATION_WINDOW, ExecutionProfile, FrictionIncident,
-    GradedPreset, PresetActivity, PresetState, Pv5SampleSummary, SkillGrade, TaskDifficulty,
-    TaskOutcomeSample,
+    AgentTaskVerdict, AttemptFailureKind, CALIBRATION_WINDOW, ExecutionProfile, FrictionBucket,
+    FrictionIncident, GradedPreset, PresetActivity, PresetState, Pv5SampleSummary, SkillGrade,
+    TaskDifficulty, TaskOutcomeSample,
 };
 use spawn_core::port::StoreError;
 
@@ -58,92 +58,62 @@ const OUTCOMES: &str = concat!(
 const FRICTIONS: &str = r"
 with ev as (
   select e.session_seq, e.recorded_at_ms, e.r
-    from unnest(array['conflict', 'incompatible', 'aborted', 'no_room', 'host_fault']) as v(verdict)
+    from unnest(array['conflict','incompatible','aborted','no_room','host_fault','stale','rejected']) v(verdict)
    cross join lateral (
      select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
        from spawn_events e
       where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-        and e.recorded_at_ms >= $1
-        and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+        and e.recorded_at_ms >= $1 and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
         and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict
-      offset 0
-   ) e
+        and (v.verdict <> 'rejected' or e.kind -> 'detail' -> 'record' ->> 'refusal_kind' = 'landing_infra'
+             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'verify_chain refused%'
+             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'graft quarantine rejected%')
+      offset 0) e
   union all
   select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
     from spawn_events e
-   where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-     and e.recorded_at_ms >= $1
-     and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
-     and (e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
-),
-scoped as (
-  select e.session_seq,
-         (e.r ->> 'id')::bigint as task, k.mission_id as mission,
-         e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
-         (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
-         case
-           when e.r ->> 'type' = 'task.gated' then
-             coalesce(
-               case when jsonb_typeof(e.r -> 'gate_ms') = 'number'
-                     and (e.r ->> 'gate_ms')::numeric >= 0
-                    then (e.r ->> 'gate_ms')::numeric::bigint end,
-               (select (s.m[1])::bigint from regexp_matches(e.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
-                  with ordinality as s(m, i) order by s.i desc limit 1),
-               (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms))
-                  from spawn_remote_jobs j
-                 where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'gate'
-                   and j.finished_at_ms is not null
-                   and j.finished_at_ms <= e.recorded_at_ms
-                   and (prev.prev_gate_ms is null or j.finished_at_ms > prev.prev_gate_ms)
-                 order by j.finished_at_ms desc, j.job_id desc limit 1),
-               0
-             )
-           else
-             coalesce(
-               (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms))
-                  from spawn_remote_jobs j
-                 where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'agent'
-                   and j.finished_at_ms is not null
-                   and j.finished_at_ms <= e.recorded_at_ms
-                   and (prev.prev_review_ms is null or j.finished_at_ms > prev.prev_review_ms)
-                   and (prev.prev_deliver_ms is null
-                        or j.finished_at_ms > prev.prev_deliver_ms
-                        or (j.job_id = prev.prev_deliver_job
-                            and (prev.prev_review_ms is null or prev.prev_deliver_ms > prev.prev_review_ms)))
-                 order by j.finished_at_ms desc, j.job_id desc limit 1),
-               case when prev.prev_review_any_ms is not null
-                    then least(e.recorded_at_ms - prev.prev_review_any_ms, 86400000) end,
-               case when k.created_at_ms is not null and e.recorded_at_ms > k.created_at_ms
-                    then least(e.recorded_at_ms - k.created_at_ms, 86400000) end,
-               0
-             )
-         end as wasted_ms,
-         nullif(left(trim(coalesce(nullif(e.r ->> 'reason', ''), nullif(e.r ->> 'note', ''), nullif(e.r ->> 'evidence', ''), '')), 160), '') as sample,
-         coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted')
-                  or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
-    from ev e
-    left join mission_tasks k
-           on k.id = (case when (e.r ->> 'id') ~ '^[0-9]+$' then (e.r ->> 'id')::bigint end)
-    left join lateral (
-      select max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported')) as prev_gate_ms,
-             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed') as prev_review_ms,
-             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered') as prev_deliver_ms,
-             (array_agg(p.kind -> 'detail' -> 'record' ->> 'remote_job' order by p.session_seq desc)
-                filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered'))[1] as prev_deliver_job,
-             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
-        from spawn_events p
-       where p.session_id = 'session_control' and p.event_name = 'control.recorded'
-         and (p.kind -> 'detail' -> 'record' ->> 'id') = (e.r ->> 'id')
-         and p.session_seq < e.session_seq
-         and p.recorded_at_ms <= e.recorded_at_ms
-    ) prev on true
-   where (e.r ->> 'id') ~ '^[0-9]+$'
-)
-select task, mission, source, verdict, quality, refusal_kind,
-       wasted_ms,
-       sample, judged
-  from scoped
- order by session_seq";
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms >= $1
+     and (((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
+           and (e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb)
+          or (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'))
+select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
+       e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
+       (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
+       case e.r ->> 'type'
+         when 'task.gated' then coalesce(
+           case when jsonb_typeof(e.r -> 'gate_ms') = 'number' and (e.r ->> 'gate_ms')::numeric >= 0 then (e.r ->> 'gate_ms')::numeric::bigint end,
+           (select (s.m[1])::bigint from regexp_matches(e.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn') with ordinality s(m, i) order by s.i desc limit 1),
+           (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms)) from spawn_remote_jobs j
+             where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'gate' and j.finished_at_ms is not null
+               and j.finished_at_ms <= e.recorded_at_ms and (prev.prev_gate_ms is null or j.finished_at_ms > prev.prev_gate_ms)
+             order by j.finished_at_ms desc, j.job_id desc limit 1), 0)
+         when 'task.reviewed' then coalesce(
+           (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms)) from spawn_remote_jobs j
+             where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'agent' and j.finished_at_ms is not null
+               and j.finished_at_ms <= e.recorded_at_ms and (prev.prev_review_ms is null or j.finished_at_ms > prev.prev_review_ms)
+               and (prev.prev_deliver_ms is null or j.finished_at_ms > prev.prev_deliver_ms
+                    or (j.job_id = prev.prev_deliver_job and (prev.prev_review_ms is null or prev.prev_deliver_ms > prev.prev_review_ms)))
+             order by j.finished_at_ms desc, j.job_id desc limit 1),
+           case when prev.prev_review_any_ms is not null then least(e.recorded_at_ms - prev.prev_review_any_ms, 86400000) end,
+           case when k.created_at_ms is not null and e.recorded_at_ms > k.created_at_ms then least(e.recorded_at_ms - k.created_at_ms, 86400000) end, 0)
+         else 0 end as wasted_ms,
+       nullif(left(trim(coalesce(nullif(e.r ->> 'reason', ''), nullif(e.r ->> 'note', ''), nullif(e.r ->> 'evidence', ''), nullif(e.r -> 'action' ->> 'type', ''), '')), 160), '') as sample,
+       coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted') or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
+  from ev e
+  left join mission_tasks k on k.id = (case when (e.r ->> 'id') ~ '^[0-9]+$' then (e.r ->> 'id')::bigint end)
+  left join lateral (
+    select max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported')) as prev_gate_ms,
+           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed') as prev_review_ms,
+           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered') as prev_deliver_ms,
+           (array_agg(p.kind -> 'detail' -> 'record' ->> 'remote_job' order by p.session_seq desc) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered'))[1] as prev_deliver_job,
+           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
+      from spawn_events p
+     where e.r ->> 'type' in ('task.gated', 'task.reviewed')
+       and p.session_id = 'session_control' and p.event_name = 'control.recorded'
+       and (p.kind -> 'detail' -> 'record' ->> 'id') = (e.r ->> 'id')
+       and p.session_seq < e.session_seq and p.recorded_at_ms <= e.recorded_at_ms) prev on true
+ where (e.r ->> 'id') ~ '^[0-9]+$'
+ order by e.session_seq";
 
 const JUDGED_TASKS: &str = "select count(*)::bigint from mission_tasks where created_at_ms >= $1 \
     and (state in ('landed', 'accepted') or (state = 'cancelled' and quality_rejections > 0))";
@@ -316,12 +286,20 @@ impl PostgresStore {
                 let verdict: Option<String> = row.get("verdict");
                 let quality: Option<bool> = row.get("quality");
                 let refusal_kind: Option<String> = row.get("refusal_kind");
+                let sample: Option<String> = row.get("sample");
                 let failure = match source.as_str() {
-                    "task.gated" => verdict
-                        .as_deref()
-                        .and_then(AttemptFailureKind::of_gate_verdict_name),
+                    "task.gated" => verdict.as_deref().and_then(|v| {
+                        AttemptFailureKind::of_gate_event(
+                            v,
+                            refusal_kind.as_deref(),
+                            sample.as_deref(),
+                        )
+                    }),
                     "task.reviewed" => quality.and_then(|q| {
                         AttemptFailureKind::of_review(false, Some(q), refusal_kind.as_deref())
+                    }),
+                    "task.drifted" => Some(AttemptFailureKind::SystemFriction {
+                        bucket: FrictionBucket::DriftAndStall {},
                     }),
                     _ => None,
                 };
@@ -335,7 +313,7 @@ impl PostgresStore {
                                 bucket,
                                 wasted_secs: u64::try_from(wasted_ms.div_euclid(1000)).unwrap_or(0),
                             },
-                            sample: row.get("sample"),
+                            sample,
                             judged: row.get("judged"),
                         })
                     }

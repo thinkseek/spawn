@@ -36,7 +36,9 @@ macro_rules! facts_sql {
                          'candidate', x.r -> 'candidate', 'metric', x.r -> 'metric', \
                          'contract_goal', x.r -> 'contract' -> 'goal', \
                          'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted', \
-                         'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', 'ok', x.r -> 'ok', 'by', x.r -> 'by', \
+                         'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', \
+                         'reason', to_jsonb(left(coalesce(nullif(x.r ->> 'reason', ''), x.r ->> 'note'), 160)), \
+                         'ok', x.r -> 'ok', 'by', x.r -> 'by', \
                          'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'), \
                          'accept', coalesce(x.r -> 'accept', x.r -> 'row' -> 'accept'), \
                          'gate_ms', case when jsonb_typeof(x.r -> 'gate_ms') = 'number' then x.r -> 'gate_ms' end, \
@@ -56,7 +58,7 @@ macro_rules! facts_sql {
             $ctrl_extra,
             "e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms < $1 \
                    and x.r ->> 'type' in ('mission.added', 'mission.configured', 'mission.resumed', 'task.assigned', \
-                     'task.contracted', 'task.delivered', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
+                     'task.contracted', 'task.delivered', 'task.drifted', 'task.gated', 'task.landed', 'task.reviewed', 'task.cancelled', 'task.aborted', \
                      'task.over_budget', 'legacy.imported', 'source.moved', 'source.push_refused', 'task.reported', 'deploy.finished', \
                      'backup.verified', 'backup.drilled.transcripts', 'backup.drilled.missions', 'backup.drilled.controllers', 'backup.drilled.sync') \
                 offset 0) q), \

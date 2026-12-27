@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Deserialize;
 use serde_json::Value;
-use spawn_core::grading::{AttemptFailureKind, FrictionIncident};
+use spawn_core::grading::{AttemptFailureKind, FrictionBucket, FrictionIncident};
 use spawn_core::stage_progress::AbGainRecord;
 
 use super::ab::{AbExperimentEntry, extract_feature_from_goal, push_gated, short_title};
@@ -178,6 +178,7 @@ pub(crate) struct Record {
     pub(crate) accepted: Value,
     pub(crate) quality: Value,
     pub(crate) refusal_kind: Value,
+    pub(crate) reason: Value,
     pub(crate) ok: Value,
     pub(crate) by: Value,
     pub(crate) gate: Value,
@@ -316,7 +317,9 @@ impl Fold {
             }
             "mission.configured" => self.configure_mission(record),
             "mission.resumed" => {
-                if let Some(id) = id {
+                if let Some(id) = id
+                    && matches!(record.by.as_str(), Some("human" | "owner"))
+                {
                     self.mark(record.at, Some(id), Kind::Resume);
                 }
             }
@@ -367,6 +370,16 @@ impl Fold {
             "task.delivered" => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
                     t.delivered_at.get_or_insert(record.at);
+                }
+            }
+            "task.drifted" => {
+                if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
+                    t.record_failure(
+                        Some(AttemptFailureKind::SystemFriction {
+                            bucket: FrictionBucket::DriftAndStall {},
+                        }),
+                        0,
+                    );
                 }
             }
             "task.gated" => self.gated(record, id),
@@ -502,6 +515,11 @@ impl Fold {
     fn gated(&mut self, record: &Record, id: Option<i64>) {
         let mission = self.task_mission(id);
         let verdict = record.verdict.as_str().unwrap_or_default();
+        let failure = AttemptFailureKind::of_gate_event(
+            verdict,
+            record.refusal_kind.as_str(),
+            record.reason.as_str(),
+        );
         let task = id.and_then(|tid| self.history.tasks.get(&tid));
         push_gated(
             record,
@@ -511,10 +529,12 @@ impl Fold {
             &mut self.history.ab_experiments,
         );
         let kind = match verdict {
-            "rejected" => Some(Kind::Rejected),
+            "rejected" if matches!(failure, Some(AttemptFailureKind::AgentQuality {})) => {
+                Some(Kind::Rejected)
+            }
+            "rejected" | "aborted" | "no_room" | "host_fault" => Some(Kind::GateInfrastructure),
             "conflict" => Some(Kind::Conflict),
             "incompatible" => Some(Kind::Incompatible),
-            "aborted" | "no_room" | "host_fault" => Some(Kind::GateInfrastructure),
             _ => None,
         };
         if let Some(kind) = kind {
@@ -537,7 +557,7 @@ impl Fold {
         }
         if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
             let wasted = u64::try_from(gate_ms.unwrap_or(0).div_euclid(1000)).unwrap_or(0);
-            t.record_failure(AttemptFailureKind::of_gate_verdict_name(verdict), wasted);
+            t.record_failure(failure, wasted);
         }
     }
 

@@ -2765,8 +2765,8 @@ begin
                review_note = case when v_verdict in ('rejected', 'conflict', 'incompatible') then p_record ->> 'note'
                                   else review_note end,
                revisions = revisions + case when v_verdict in ('rejected', 'conflict', 'incompatible') then 1 else 0 end,
-               -- Agent grading: only a quality rejection, never a conflict or an incompatible head (docs/agent-grading.md).
-               quality_rejections = quality_rejections + case when v_verdict = 'rejected' then 1 else 0 end,
+               -- Agent grading: only a quality rejection, never a conflict, incompatible head, or landing_infra refusal.
+               quality_rejections = quality_rejections + case when v_verdict = 'rejected' and coalesce(p_record ->> 'refusal_kind', '') <> 'landing_infra' then 1 else 0 end,
                -- The load-sensitive bound.
                gate_load_sensitive_pushed = case
                    when v_verdict in ('no_room', 'stale') then gate_load_sensitive_pushed
@@ -6246,7 +6246,7 @@ begin
     if not exists (select 1 from mission_missions where id = p_mission and halted is not null) then
         raise exception 'mission % is neither halted nor paused', p_mission;
     end if;
-    perform spawn_control_record(jsonb_build_object('type', 'mission.resumed', 'id', p_mission));
+    perform spawn_control_record(jsonb_build_object('type', 'mission.resumed', 'id', p_mission, 'by', spawn_mission_caller()));
 end $$;
 
 -- Repair signals for the integrator's bounded automatic recovery of an abort-streak halt (PR self-heal 2026-12-05, production task #4).

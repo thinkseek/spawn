@@ -1517,3 +1517,97 @@ fn friction_analyst_threshold_and_patrol_wake_cooldown_contract() {
         2
     );
 }
+
+#[test]
+fn friction_buckets_and_of_gate_event_semantics() {
+    use serde_json::json;
+    use spawn_core::control::{ControlRecord, replay_task_episodes};
+    use spawn_core::grading::{AttemptFailureKind, FrictionBucket};
+
+    assert_eq!(
+        FrictionBucket::ALL.map(FrictionBucket::as_str),
+        [
+            "handoff_schema_reject",
+            "lease_or_patch_cap",
+            "prompt_safety_trip",
+            "controller_host_fault",
+            "drift_and_stall",
+        ]
+    );
+    for b in FrictionBucket::ALL {
+        assert!(!b.remediation().is_empty(), "{}", b.as_str());
+    }
+    let lease = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::LeaseOrPatchCap {},
+    });
+    let host = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::ControllerHostFault {},
+    });
+    let qual = Some(AttemptFailureKind::AgentQuality {});
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("rejected", Some("landing_infra"), None),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event(
+            "rejected",
+            None,
+            Some("verify_chain refused task #1: bad sig")
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event(
+            "rejected",
+            None,
+            Some("  graft quarantine rejected: policy")
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("rejected", None, Some("unit test failed")),
+        qual
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("stale", None, None),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("conflict", None, None),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("incompatible", None, None),
+        lease
+    );
+    for v in ["aborted", "no_room", "host_fault"] {
+        assert_eq!(AttemptFailureKind::of_gate_event(v, None, None), host);
+    }
+    assert_eq!(
+        AttemptFailureKind::of_gate_event("accepted", None, None),
+        None
+    );
+
+    // Episode replay parity: landing_infra rejected does not increment quality_rejections.
+    let stream: Vec<(i64, i64, ControlRecord)> = [
+        (
+            1,
+            json!({"type": "mission.added", "id": 1, "text": "m", "origin": "human"}),
+        ),
+        (
+            2,
+            json!({"type": "task.assigned", "id": 10, "mission_id": 1, "kind": "ephemeral", "agent_id": "a", "session_id": "s", "brief": "b"}),
+        ),
+        (
+            3,
+            json!({"type": "task.gated", "id": 10, "verdict": "rejected", "refusal_kind": "landing_infra", "revision": 0, "note": "verify_chain refused"}),
+        ),
+    ]
+    .into_iter()
+    .map(|(seq, v)| (seq, seq * 1000, serde_json::from_value(v).expect("record")))
+    .collect();
+    let episodes = replay_task_episodes(&stream);
+    let ep = episodes.iter().find(|e| e.task_id == 10).expect("episode");
+    assert_eq!(ep.rework, 1);
+    assert_eq!(ep.quality_rejections, 0);
+}

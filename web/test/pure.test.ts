@@ -20,6 +20,7 @@ import { classifyModelTier, compactCount as costCompact, costView, sortNodeUsage
 import { modelCostTitle } from "../src/scorecardFormat.ts";
 import { snapshotFreshness, effectiveSnapshotFreshness, taskTitle, missionName } from "../src/ordering.ts";
 import { spanCounts } from "../src/traceWindow.ts";
+import { FRICTION_BUCKETS, frictionBucketLabel, normalizeSystemFriction } from "../src/systemFriction.ts";
 
 const M = 60_000, H = 60 * M;
 
@@ -351,4 +352,14 @@ test("node usage model tier classification and sorting", () => {
     sorted.map((r) => r.model),
     ["gemini-4-neon-high", "model_api/seed", "ark/kuka-t", "coze-2-2-turbo"],
   );
+});
+
+test("systemFriction exposes 5 live buckets including drift_and_stall and drops retired dead buckets", () => {
+  assert.deepEqual(FRICTION_BUCKETS, ["handoff_schema_reject", "lease_or_patch_cap", "prompt_safety_trip", "controller_host_fault", "drift_and_stall"]);
+  assert.deepEqual([frictionBucketLabel("drift_and_stall", "en"), frictionBucketLabel("drift_and_stall", "zh")], ["Base drift or stall", "基线漂移或任务停滞"]);
+  const n = normalizeSystemFriction({
+    incidents: 3, affected_tasks: 2, judged_affected_tasks: 2, wasted_secs: 15, judged_tasks: 4, tax: 0.5,
+    top: ["drift_and_stall", "data_affinity_miss", "infra_retry_jitter"].map((bucket) => ({ bucket, incidents: 1, affected_tasks: 1, wasted_secs: 5 })),
+  });
+  assert.deepEqual(n.top.map((t) => t.bucket), ["drift_and_stall", "unknown", "unknown"]);
 });
