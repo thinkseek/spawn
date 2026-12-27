@@ -222,8 +222,8 @@ export function layoutMindMap(
   const portraitOverview = usePortrait && canUseLeafGrid(root, tree, effectiveExpanded);
   const compactCard = { width: 224, height: 84 };
   const halfGutter = 16;
-  const portraitSpan = compactCard.width * 2 + halfGutter * 2;
-  const portraitRight = PADDING + portraitSpan;
+  const portraitExpandedSpan = 360;
+  const portraitExpandedRight = PADDING + portraitExpandedSpan;
   const totalTreeHeight = usePortrait ? 0 : measure(tree.rootId);
   const positioned: PositionedMindMapNode[] = [];
   const nodeMap: Record<string, PositionedMindMapNode> = {};
@@ -274,45 +274,19 @@ export function layoutMindMap(
 
   function placePortrait(nodeId: string, x: number, topY: number, width: number): number {
     const isRoot = nodeId === tree.rootId;
-    const h = isRoot ? NODE_DIMENSIONS.mission.height : compactCard.height;
+    const portraitCardH = 74;
+    const portraitRowGap = 10;
+    const h = isRoot ? NODE_DIMENSIONS.mission.height : portraitCardH;
     const { node, expanded } = recordNode(nodeId, x, topY, width, h, !isRoot);
     const bottom = topY + h;
     if (!expanded) return bottom;
 
-    const allChildrenFolded =
-      node.children.length >= 2 &&
-      width >= 380 &&
-      node.children.every((cid) => {
-        const c = tree.nodes[cid];
-        return c !== undefined && (!effectiveExpanded.has(cid) || c.children.length === 0);
-      });
-    if (allChildrenFolded) {
-      const subGutter = 12;
-      const colW = Math.floor((width - subGutter) / 2);
-      const center = x + width / 2;
-      let subBottom = bottom;
-      node.children.forEach((cid, index) => {
-        const rowY = bottom + 16 + Math.floor(index / 2) * (compactCard.height + ROW_GAP);
-        const isRight = index % 2 === 1;
-        const edgeX = isRight ? x + colW + subGutter : x + colW;
-        const cardX = isRight ? edgeX : x;
-        subBottom = Math.max(subBottom, placePortrait(cid, cardX, rowY, colW));
-        hierarchyEdges.push({
-          id: `hier:${nodeId}->${cid}`,
-          sourceId: nodeId,
-          targetId: cid,
-          path: `M ${center} ${bottom} V ${rowY + compactCard.height / 2} H ${edgeX}`,
-        });
-      });
-      return subBottom;
-    }
-
-    const railX = x + 14;
-    const childX = x + 32;
-    const childW = Math.max(compactCard.width, portraitRight - childX);
-    let cursorY = bottom + ROW_GAP;
+    const railX = x + 10;
+    const childX = x + 20;
+    const childW = Math.max(compactCard.width, portraitExpandedRight - childX);
+    let cursorY = bottom + portraitRowGap;
     for (const cid of node.children) {
-      const childMidY = cursorY + compactCard.height / 2;
+      const childMidY = cursorY + portraitCardH / 2;
       const nextBottom = placePortrait(cid, childX, cursorY, childW);
       hierarchyEdges.push({
         id: `hier:${nodeId}->${cid}`,
@@ -320,9 +294,9 @@ export function layoutMindMap(
         targetId: cid,
         path: `M ${railX} ${bottom} V ${childMidY} H ${childX}`,
       });
-      cursorY = nextBottom + ROW_GAP;
+      cursorY = nextBottom + portraitRowGap;
     }
-    return cursorY - ROW_GAP;
+    return cursorY - portraitRowGap;
   }
 
   function place(nodeId: string, x: number, topY: number): void {
@@ -435,7 +409,7 @@ export function layoutMindMap(
   }
 
   if (usePortrait && !portraitOverview) {
-    placePortrait(tree.rootId, PADDING, PADDING, portraitSpan);
+    placePortrait(tree.rootId, PADDING, PADDING, portraitExpandedSpan);
   } else {
     const rootOffset = portraitOverview ? compactCard.width + halfGutter - NODE_DIMENSIONS.mission.width / 2 : 0;
     place(tree.rootId, PADDING + rootOffset, PADDING);

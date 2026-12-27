@@ -242,7 +242,7 @@ export function GradingView({
                           {g.id === "t1" ? (
                             <>
                               {t("未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}
-                              <code className="font-mono select-all">
+                              <code className="mt-1 inline-block max-w-full overflow-x-auto whitespace-nowrap rounded-control border border-surface-border bg-inset px-2 py-0.5 font-mono text-micro text-foreground select-all align-middle">
                                 spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;
                               </code>
                               {t("。启用前 L1 任务由 T2 承接。", ". Until then L1 tasks run on T2.")}
@@ -643,7 +643,11 @@ function EpisodeRow({
             className="min-w-0 max-w-[12rem] truncate underline-offset-2 hover:text-foreground hover:underline"
             title={t(`打开会话 ${episode.session_id}`, `Open session ${episode.session_id}`)}
           >
-            {episode.session_id}
+            {episode.session_id === "session_supervisor"
+              ? t("主控会话", "Master")
+              : episode.session_id.startsWith("session_worker_")
+                ? `${t("工作会话", "Worker")} · ${episode.session_id.slice("session_worker_".length)}`
+                : episode.session_id}
           </a>
         </span>
       </div>

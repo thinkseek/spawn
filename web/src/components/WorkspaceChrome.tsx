@@ -18,7 +18,10 @@ export interface SubnavTab {
 export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; trailing?: ReactNode }) {
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2 sm:px-5">
-      <nav aria-label={p.label} className="flex min-w-0 flex-wrap items-center gap-1">
+      <nav
+        aria-label={p.label}
+        className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
         {p.tabs.map((tab) => (
           <a
             key={tab.id}
@@ -26,7 +29,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
+              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",

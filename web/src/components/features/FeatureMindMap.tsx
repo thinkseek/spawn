@@ -305,6 +305,8 @@ export function FeatureMindMap({
   const { bounds } = layout;
   const layoutSizeRef = useRef(bounds);
   layoutSizeRef.current = showAllRelations ? { ...bounds, width: layout.width - bounds.x } : bounds;
+  const portraitExpandedRef = useRef(false);
+  portraitExpandedRef.current = expandedIds.size > 1;
   const layoutModeKey = `${portrait ? "p" : "l"}:${expandedIds.size <= 1 ? "folded" : "open"}`;
   const fitToView = useCallback(
     (animate = false) => {
@@ -326,7 +328,12 @@ export function FeatureMindMap({
       const scaleY = availH / Math.max(height, 1);
       // On tall expanded portrait trees, avoid shrinking cards to ants: keep a
       // readable minimum scale and top-align so the opened branch stays crisp.
-      const portraitReadableFloor = isPortrait ? Math.min(scaleX, 0.50) : MIND_MAP_MIN_ZOOM;
+      const portraitReadableFloor =
+        isPortrait && portraitExpandedRef.current
+          ? Math.min(scaleX, 0.64)
+          : isPortrait
+            ? Math.min(scaleX, 0.50)
+            : MIND_MAP_MIN_ZOOM;
       const rawScale = Math.min(1.25, scaleX, Math.max(scaleY, portraitReadableFloor));
       const scale = Math.max(MIND_MAP_MIN_ZOOM, rawScale);
       const x = sidePad + Math.max(0, (availW - width * scale) / 2) - left * scale;
@@ -1574,7 +1581,8 @@ function MindMapNodeCard({
         type="button"
         onClick={onSelect}
         className={cx(
-          "flex min-w-0 flex-1 flex-col justify-between py-2 pr-2.5 pl-3 text-left rounded-l-card",
+          "flex min-w-0 flex-1 flex-col justify-between pr-2.5 pl-3 text-left rounded-l-card",
+          positioned.height < 80 ? "py-1.5" : "py-2",
           !positioned.hasChildren && "rounded-r-card",
           FOCUS_RING,
         )}
@@ -1693,7 +1701,11 @@ function MindMapNodeCard({
               <div
                 className={cx(
                   "font-semibold text-foreground",
-                  positioned.compact ? "line-clamp-2 text-label leading-snug" : "truncate text-label",
+                  positioned.compact && positioned.height < 80
+                    ? "truncate text-label leading-snug"
+                    : positioned.compact
+                      ? "line-clamp-2 text-label leading-snug"
+                      : "truncate text-label",
                 )}
                 title={hoverTitle}
               >
@@ -1701,7 +1713,7 @@ function MindMapNodeCard({
               </div>
               {!positioned.compact && (summaryText || fallbackSubtitle) && (
                 <div
-                  className="mt-0.5 line-clamp-2 text-micro leading-[1.35] text-muted-foreground"
+                  className="mt-0.5 line-clamp-2 text-caption leading-[1.35] text-muted-foreground"
                   title={summaryText ?? fallbackSubtitle ?? undefined}
                 >
                   {summaryText ?? fallbackSubtitle}
@@ -1846,7 +1858,7 @@ function MindMapNodeCard({
                 )
           }
           className={cx(
-            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l transition-colors pointer-coarse:w-15",
+            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l transition-colors pointer-coarse:w-[70px]",
             isRoot
               ? "border-primary-foreground/25 hover:bg-primary-foreground/15"
               : "border-surface-border bg-page-canvas/70 text-muted-foreground hover:bg-surface-hover hover:text-foreground",

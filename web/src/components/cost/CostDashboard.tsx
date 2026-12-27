@@ -33,10 +33,11 @@ function Tiles({ view }: { view: Dashboard }) {
   );
 }
 
-function Trend(p: { bars: TrendBar[]; note: string; unpriced: number }) {
-  const { bars, note, unpriced } = p;
+function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; unpriced: number }) {
+  const { bars, peakLabel, note, unpriced } = p;
   const { t } = useLocale();
   const allZero = bars.every((bar) => bar.height === 0);
+  const activeBuckets = bars.filter((bar) => bar.height > 0).length;
   return (
     <Card as="section" className="min-w-0">
       <CardHeader titleAs="h2" title={t("支出趋势", "Spend over the window")} description={note} />
@@ -45,23 +46,37 @@ function Trend(p: { bars: TrendBar[]; note: string; unpriced: number }) {
           <p className="text-caption text-faint-foreground">{t("暂无趋势数据。", "No trend in this answer.")}</p>
         ) : (
           <>
-            <div
-              data-cost-trend
-              className={cx("flex h-24 items-end gap-0.5", allZero && "border-b border-surface-border")}
-              role="img"
-              aria-label={`${t("支出", "Spend")}, ${note}`}
-            >
-              {bars.map((bar, index) => (
-                <div key={index} title={bar.title} className="flex h-full min-w-0 flex-1 flex-col justify-end">
-                  {bar.unpriced && <div data-cost-unpriced-step className="mb-px h-1 rounded-sm bg-warning" />}
-                  {!allZero && (
-                    <div
-                      className={cx("rounded-t-sm", bar.height > 0 ? "bg-info" : "bg-surface-border")}
-                      style={{ height: bar.height > 0 ? `${bar.height}%` : "1px" }}
-                    />
-                  )}
+            <div className="flex items-stretch gap-2">
+              <div
+                data-cost-trend
+                className={cx("relative flex h-32 min-w-0 flex-1 items-end gap-0.5 sm:h-40", allZero && "border-b border-surface-border")}
+                role="img"
+                aria-label={`${t("支出", "Spend")}, ${note}`}
+              >
+                <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 border-t border-surface-border/40" />
+                <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-surface-border/50" />
+                <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 border-b border-surface-border/70" />
+                {bars.map((bar, index) => (
+                  <div key={index} title={bar.title} className="relative z-10 flex h-full min-w-0 flex-1 flex-col justify-end">
+                    {bar.unpriced && <div data-cost-unpriced-step className="mb-px h-1 rounded-sm bg-warning" />}
+                    {!allZero && (
+                      <div
+                        className={cx("rounded-t-sm", bar.height > 0 ? "bg-info" : "bg-surface-border")}
+                        style={{ height: bar.height > 0 ? `${bar.height}%` : "1px" }}
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+              {peakLabel && (
+                <div
+                  aria-hidden="true"
+                  className="tnum flex shrink-0 flex-col justify-between text-right text-micro leading-none text-faint-foreground"
+                >
+                  <span>{peakLabel}</span>
+                  <span>$0</span>
                 </div>
-              ))}
+              )}
             </div>
             <div className="tnum mt-1 flex items-center justify-between gap-2 text-micro text-faint-foreground">
               {[0, Math.floor((bars.length - 1) / 2), bars.length - 1]
@@ -72,6 +87,18 @@ function Trend(p: { bars: TrendBar[]; note: string; unpriced: number }) {
                   </span>
                 ))}
             </div>
+            {(peakLabel || activeBuckets > 0) && (
+              <div className="tnum mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-surface-border pt-2.5 text-micro text-muted-foreground">
+                {peakLabel && (
+                  <span>
+                    {t("单时段峰值", "Peak bucket")} <strong className="font-semibold text-foreground">{peakLabel}</strong>
+                  </span>
+                )}
+                <span>
+                  {t(`活跃时段 ${activeBuckets}/${bars.length}`, `${activeBuckets}/${bars.length} active buckets`)}
+                </span>
+              </div>
+            )}
             {unpriced > 0 && (
               <p className="mt-2 flex items-center gap-1.5 text-micro text-faint-foreground">
                 <span aria-hidden="true" className="inline-block h-1 w-3 rounded-sm bg-warning" />
@@ -196,7 +223,12 @@ export function CostDashboard({ view }: { view: Dashboard }) {
     <div className="flex flex-col gap-4">
       <Tiles view={view} />
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[3fr_2fr] [&>*]:min-w-0">
-        <Trend bars={view.trend} note={view.trend_note} unpriced={view.trend_unpriced} />
+        <Trend
+          bars={view.trend}
+          peakLabel={view.trend_peak_label}
+          note={view.trend_note}
+          unpriced={view.trend_unpriced}
+        />
         <div className="flex min-w-0 flex-col gap-4">
           <TopModels bars={view.models} />
           {view.budgets.length > 0 && <Budgets gauges={view.budgets} />}

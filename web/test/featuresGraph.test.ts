@@ -142,12 +142,12 @@ test("layoutMindMap yields finite coordinates, bounded vertical portrait expansi
   const portraitOverview = layoutMindMap(tree, { portrait: true, expandedIds: new Set([tree.rootId]) });
   assert.equal(portraitOverview.bounds.width, 480);
 
-  // Expanding branches in portrait mode keeps bounded vertical width with zero card overlaps.
+  // Expanding branches in portrait mode keeps bounded single-column vertical width with zero card overlaps.
   const portraitExpanded = layoutMindMap(tree, {
     portrait: true,
     expandedIds: new Set([tree.rootId, "b-0", "c-0"]),
   });
-  assert.equal(portraitExpanded.bounds.width, 480);
+  assert.equal(portraitExpanded.bounds.width, 360);
   assert.ok(portraitExpanded.nodeMap["grandchild-0"]);
   for (let i = 0; i < portraitExpanded.nodes.length; i += 1) {
     for (let j = i + 1; j < portraitExpanded.nodes.length; j += 1) {
