@@ -495,6 +495,65 @@ fn semantic_classifier_cooldown_retrips_and_counts_soft_streak() {
 }
 
 #[test]
+fn semantic_classifier_endpoint_key_strips_secrets_and_handles_edge_cases() {
+    use super::super::semantic_classifier::{AttemptOutcome, CooldownTracker, endpoint_key};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    assert_eq!(
+        endpoint_key(
+            "https://user:secret@api.deepseek.com/anthropic?api_key=leak#frag",
+            "m"
+        ),
+        "https://api.deepseek.com/anthropic|m"
+    );
+    assert_eq!(
+        endpoint_key("https://api.example.com?email=a@b.com", "m"),
+        "https://api.example.com|m"
+    );
+    assert_eq!(
+        endpoint_key("user:secret@proxy.internal:8080/v1?k=v", "m"),
+        "proxy.internal:8080/v1|m"
+    );
+    assert_eq!(
+        endpoint_key("user:secret@proxy.internal:8080/v1", "m"),
+        endpoint_key("proxy.internal:8080/v1", "m")
+    );
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "spawn-axis-del-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let _guard = Cleanup(path.clone());
+    let key = endpoint_key("https://api.example.com", "m");
+    let mut tr = CooldownTracker::new(Some(path.clone()), 3_600);
+
+    // Trip at t=1_000 -> until 4_600; half-open at 4_600 holds 30s lease so 4_605 skips.
+    tr.record(&key, false, AttemptOutcome::HardUnavailable, 1_000);
+    assert_eq!(tr.begin_probe(&key, 4_600), Some(true));
+    assert_eq!(tr.begin_probe(&key, 4_605), None);
+
+    // Single NonRetryable on a half-open probe immediately re-trips for another 3600s.
+    tr.record(&key, true, AttemptOutcome::NonRetryable, 4_600);
+    assert_eq!(tr.begin_probe(&key, 8_199), None);
+
+    // Deleting the persisted state file clears in-memory degraded state on next probe.
+    std::fs::remove_file(&path).expect("remove state file");
+    assert_eq!(tr.begin_probe(&key, 8_199), Some(false));
+}
+
+#[test]
 fn semantic_classifier_token_file_enforces_mode_path_and_single_line() {
     use super::super::semantic_classifier::resolve_endpoint_token;
     use std::os::unix::fs::{PermissionsExt as _, symlink};

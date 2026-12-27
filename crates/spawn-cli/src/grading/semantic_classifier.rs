@@ -1,14 +1,10 @@
-//! `SemanticAxisClassifier`: front-end two-axis (`difficulty` × `urgency`) task classifier.
-//!
-//! Uses ordered LLM endpoints (`llm-two-axis`, default `SSD`) with bounded retries,
-//! per-endpoint 1-hour persistent degradation cooldown (`401`/`402`/`403`/`404`/connect errors
-//! trip immediately; consecutive soft failures trip after 2), and deterministic fallback to
-//! local `rule-two-axis`.
+//! `SemanticAxisClassifier`: two-axis (`difficulty` × `urgency`) task classifier with ordered
+//! LLM fallback, 1h persistent cooldown on hard/repeated errors, and `rule-two-axis` fallback.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -149,49 +145,44 @@ fn create_private(path: &Path, bytes: &[u8]) -> bool {
     }
 }
 
-fn endpoint_key(url: &str, model: &str) -> String {
-    let u = url.trim_end_matches('/');
-    let Some((s, rest)) = u.split_once("://") else {
-        return format!("{u}|{model}");
-    };
+pub(super) fn endpoint_key(url: &str, model: &str) -> String {
+    let u = url.split(['?', '#']).next().unwrap_or(url);
+    let u = u.trim_end_matches('/');
+    let (s, rest) = u.split_once("://").map_or(("", u), |p| p);
     let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-    let sep = if path.is_empty() { "" } else { "/" };
-    format!("{s}://{host}{sep}{path}|{model}")
+    let (p1, p2) = if s.is_empty() { ("", "") } else { (s, "://") };
+    format!(
+        "{p1}{p2}{host}{}{path}|{model}",
+        if path.is_empty() { "" } else { "/" }
+    )
 }
 
 fn load_endpoints(force_llm: bool) -> Vec<EndpointConfig> {
     let model = env_value("SPAWN_AXIS_CLASSIFIER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into());
     let has_primary = env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL").is_some();
-    let mut out: Vec<EndpointConfig> = Vec::new();
-    for pfx in std::iter::once(String::new())
+    let mut cands: Vec<EndpointConfig> = std::iter::once(String::new())
         .chain((1..=MAX_FALLBACK_ENDPOINTS).map(|i| format!("FALLBACK_{i}_")))
-    {
-        let k = |s: &str| format!("SPAWN_AXIS_CLASSIFIER_{pfx}{s}");
-        if let Some(base) = env_value(&k("BASE_URL"))
-            && let Some(token) = resolve_endpoint_token(
+        .filter_map(|pfx| {
+            let k = |s: &str| format!("SPAWN_AXIS_CLASSIFIER_{pfx}{s}");
+            let base = env_value(&k("BASE_URL"))?;
+            let token = resolve_endpoint_token(
                 env_value(&k("TOKEN")),
                 env_value(&k("TOKEN_FILE")).as_deref(),
-            )
-        {
-            let ep = EndpointConfig {
+            )?;
+            Some(EndpointConfig {
                 base_url: base.trim_end_matches('/').into(),
                 model: env_value(&k("MODEL")).unwrap_or_else(|| model.clone()),
                 token,
-            };
-            let key = endpoint_key(&ep.base_url, &ep.model);
-            if !out
-                .iter()
-                .any(|e| endpoint_key(&e.base_url, &e.model) == key)
-            {
-                out.push(ep);
-            }
-        }
-    }
+            })
+        })
+        .collect();
     let settings = env_value("SPAWN_AXIS_CLASSIFIER_SETTINGS").or_else(|| {
-        (out.is_empty() && !has_primary && force_llm).then(|| DEFAULT_SETTINGS_PATH.into())
+        (cands.is_empty() && !has_primary && force_llm).then(|| DEFAULT_SETTINGS_PATH.into())
     });
-    if let Some(ep) = settings.and_then(|p| load_settings_ep(&p, &model)) {
+    cands.extend(settings.and_then(|p| load_settings_ep(&p, &model)));
+    let mut out: Vec<EndpointConfig> = Vec::new();
+    for ep in cands {
         let key = endpoint_key(&ep.base_url, &ep.model);
         if !out
             .iter()
@@ -207,7 +198,7 @@ fn load_endpoints(force_llm: bool) -> Vec<EndpointConfig> {
 pub(super) struct CooldownTracker {
     path: Option<PathBuf>,
     cooldown_secs: u64,
-    mtime: Option<SystemTime>,
+    stamp: Option<(Option<SystemTime>, u64)>,
     degraded: HashMap<String, u64>,
     streaks: HashMap<String, u8>,
 }
@@ -227,16 +218,23 @@ impl CooldownTracker {
         let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
             .bits()
             .cast_signed();
-        let Ok(f) = fs::OpenOptions::new()
+        let f = match fs::OpenOptions::new()
             .read(true)
             .custom_flags(flags)
             .open(p)
-        else {
-            return;
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.stamp.take().is_some() {
+                    self.degraded.clear();
+                }
+                return;
+            }
+            Err(_) => return,
         };
         let Ok(meta) = f.metadata() else { return };
-        let mtime = meta.modified().ok();
-        if !meta.file_type().is_file() || meta.len() > MAX_STATE_BYTES || mtime == self.mtime {
+        let stamp = Some((meta.modified().ok(), meta.ino()));
+        if !meta.file_type().is_file() || meta.len() > MAX_STATE_BYTES || stamp == self.stamp {
             return;
         }
         let mut buf = Vec::new();
@@ -245,7 +243,7 @@ impl CooldownTracker {
             && let Ok(parsed) = serde_json::from_slice(&buf)
         {
             self.degraded = parsed;
-            self.mtime = mtime;
+            self.stamp = stamp;
         }
     }
     fn save(&mut self, now: u64) {
@@ -263,7 +261,9 @@ impl CooldownTracker {
             return;
         }
         if fs::rename(&tmp, p).is_ok() {
-            self.mtime = fs::symlink_metadata(p).ok().and_then(|m| m.modified().ok());
+            self.stamp = fs::symlink_metadata(p)
+                .ok()
+                .map(|m| (m.modified().ok(), m.ino()));
         } else {
             let _ = fs::remove_file(&tmp);
         }
