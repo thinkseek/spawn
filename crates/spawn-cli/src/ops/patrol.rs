@@ -1154,6 +1154,146 @@ fn step_friction_rsi(st: &PostgresStore, state: &mut Map<String, Value>, now: i6
     }
 }
 
+const GRADING_RSI_COOLDOWN_SECS: i64 = 24 * 3_600;
+
+pub(super) fn plan_grading_rsi_wakes(
+    eval: &Value,
+    last_woken_secs: &BTreeMap<String, i64>,
+    now: i64,
+    cooldown_secs: i64,
+) -> Vec<Value> {
+    if eval["system_score"]["overall_score"]
+        .as_u64()
+        .unwrap_or(100)
+        >= 80
+    {
+        return Vec::new();
+    }
+    eval["rsi_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            let id = d["id"].as_str().unwrap_or("");
+            !id.is_empty()
+                && !id.starts_with("friction:")
+                && (d["severity"].as_str() == Some("high") || id == "cold-start:evidence-coverage")
+                && last_woken_secs
+                    .get(id)
+                    .is_none_or(|&at| now.saturating_sub(at) >= cooldown_secs)
+        })
+        .cloned()
+        .collect()
+}
+
+pub(super) fn format_grading_rsi_wake(eval: &Value, wakes: &[Value]) -> String {
+    let sc = &eval["system_score"];
+    let cp = sc["clean_pass_score"]
+        .as_u64()
+        .map_or_else(|| "n/a".into(), |v| format!("{v}%"));
+    let mut out = format!(
+        "[grading-rsi] EffectFirstRouter {}/100 ({}) | clean_pass={cp} sla={}% evidence={}% | \
+         bottleneck={} ({} signal(s)). Diagnose root cause from task/gate evidence before acting \
+         (never blindly disable fast models; use cooldown or scoped Mission #1 repair PR for \
+         reversible/code defects; escalate owner-only catalog disable/unlock/billing via \
+         \"For the owner:\" with evidence):",
+        sc["overall_score"].as_u64().unwrap_or(0),
+        sc["grade"].as_str().unwrap_or("unknown"),
+        sc["interactive_sla_score"].as_u64().unwrap_or(0),
+        sc["evidence_coverage_score"].as_u64().unwrap_or(0),
+        eval["loss_attribution"]["primary_bottleneck"]
+            .as_str()
+            .unwrap_or("none"),
+        wakes.len(),
+    );
+    for d in wakes {
+        let _ = write!(
+            out,
+            "\n- [{}|{}] {} ({}): {} | next: {}",
+            d["severity"].as_str().unwrap_or("info"),
+            d["blame_bucket"].as_str().unwrap_or("unknown"),
+            d["id"].as_str().unwrap_or(""),
+            d["target"].as_str().unwrap_or(""),
+            d["finding"].as_str().unwrap_or(""),
+            d["recommended_action"].as_str().unwrap_or(""),
+        );
+    }
+    out
+}
+
+fn step_grading_rsi(
+    st: &PostgresStore,
+    state: &mut Map<String, Value>,
+    now: i64,
+    snap_only: bool,
+) -> String {
+    let iv = env_i64(
+        "GRADING_RSI_INTERVAL_SECS",
+        "SPAWN_GRADING_RSI_INTERVAL_SECS",
+        3_600,
+    );
+    if iv <= 0 {
+        return "disabled".into();
+    }
+    let last = state
+        .get("grading_rsi_last_scan")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if !snap_only && now.saturating_sub(last) < iv {
+        return "debounced".into();
+    }
+    let Ok(lv) = crate::grading::resource_routing::load_live_routing_inputs(st, false) else {
+        return "query failed".into();
+    };
+    if lv.catalog.is_empty() {
+        return "no catalog".into();
+    }
+    let now_ms = now.saturating_mul(1_000);
+    let Ok(fr) = crate::grading::system_friction_30d(st, &lv.catalog, now_ms) else {
+        return "query failed".into();
+    };
+    let eval = crate::grading::evaluator_report::api_evaluation(
+        &lv.catalog,
+        &lv.nodes,
+        &lv.episodes,
+        &lv.prices,
+        &fr,
+        now_ms,
+    );
+    let overall = eval["system_score"]["overall_score"].as_u64().unwrap_or(0);
+    let mut woken: BTreeMap<String, i64> = state
+        .get("grading_rsi_last_woken")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let wakes = plan_grading_rsi_wakes(&eval, &woken, now, GRADING_RSI_COOLDOWN_SECS);
+    if snap_only {
+        return format!("score={overall}/100 pending={}", wakes.len());
+    }
+    state.insert("grading_rsi_last_scan".into(), json!(now));
+    if wakes.is_empty() {
+        return format!("clear (score={overall}/100)");
+    }
+    let text = format_grading_rsi_wake(&eval, &wakes);
+    let target = ("agent_supervisor", "session_supervisor");
+    match submit_patrol_input(st, target, &format!("grading-rsi-{now}"), text) {
+        Ok(id) => {
+            let ids: Vec<_> = wakes
+                .iter()
+                .filter_map(|w| w["id"].as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            woken.extend(ids.iter().map(|&s| (s.to_string(), now)));
+            state.insert("grading_rsi_last_woken".into(), json!(woken));
+            format!("woke supervisor #{id} ({})", ids.join(","))
+        }
+        Err(err) => {
+            eprintln!("ops-patrol grading-rsi: {err}");
+            "submit failed".into()
+        }
+    }
+}
+
 pub(super) fn run(args: &[String]) -> Result<i32, String> {
     let snap_only = match args {
         [] => false,
@@ -1206,9 +1346,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         (true, Some(st)) => step_friction_rsi(st, &mut state, now),
         _ => "skipped".into(),
     };
+    let grading_rsi_txt = match store.as_ref() {
+        Some(st) => step_grading_rsi(st, &mut state, now, snap_only),
+        None => "no-db".into(),
+    };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n== grading_rsi ==\n{grading_rsi_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

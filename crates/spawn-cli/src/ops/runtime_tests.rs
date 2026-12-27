@@ -18,9 +18,9 @@ use super::patrol::{
     GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
     build_graft_peer_alert, classify_gate_degradation, decide_wake,
     enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
-    evaluate_pending_wake, format_friction_rsi_wake, is_patrol_wake_alert,
-    parse_peer_reconcile_errors, read_graft_log_tail, read_host_load, resolve_graft_log_path,
-    sync_graft_alerts, sync_graft_alerts_with_log, unhealthy_peer_names,
+    evaluate_pending_wake, format_friction_rsi_wake, format_grading_rsi_wake, is_patrol_wake_alert,
+    parse_peer_reconcile_errors, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
+    resolve_graft_log_path, sync_graft_alerts, sync_graft_alerts_with_log, unhealthy_peer_names,
 };
 use super::relay::RelayKind;
 
@@ -288,6 +288,49 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
     assert!(text.contains("--difficulty l2"));
     assert!(text.contains("no node verdict"));
     assert!(!text.contains("sk-ant-secret1234567890abcdef"), "{text}");
+}
+
+#[test]
+fn patrol_grading_rsi_plans_filters_cools_down_and_formats_boundary() {
+    use serde_json::json;
+
+    let eval_healthy = json!({
+        "system_score": {"overall_score": 82, "grade": "healthy", "clean_pass_score": 90, "interactive_sla_score": 100, "evidence_coverage_score": 60},
+        "loss_attribution": {"primary_bottleneck": "none"},
+        "rsi_diagnostics": [
+            {"id": "model-health:bad", "severity": "high", "blame_bucket": "model_capability_or_speed", "target": "bad", "finding": "low", "recommended_action": "cool"}
+        ]
+    });
+    let mut woken = BTreeMap::new();
+    assert!(plan_grading_rsi_wakes(&eval_healthy, &woken, 10_000, 86_400).is_empty());
+
+    let eval_deg = json!({
+        "system_score": {"overall_score": 58, "grade": "degraded", "clean_pass_score": 76, "interactive_sla_score": 33, "evidence_coverage_score": 10},
+        "loss_attribution": {"primary_bottleneck": "router_misclassification"},
+        "rsi_diagnostics": [
+            {"id": "friction:controller_host_fault", "severity": "high", "blame_bucket": "system_friction", "target": "controller_host_fault", "finding": "dup", "recommended_action": "skip"},
+            {"id": "sla-breach:l2:interactive", "severity": "high", "blame_bucket": "router_misclassification", "target": "l2/interactive", "finding": "fell back to l3", "recommended_action": "canary"},
+            {"id": "cold-start:evidence-coverage", "severity": "medium", "blame_bucket": "router_misclassification", "target": "active_pool", "finding": "10% covered", "recommended_action": "enable reprobe"},
+            {"id": "harness-gap:m", "severity": "medium", "blame_bucket": "harness_compat", "target": "m", "finding": "minor gap", "recommended_action": "observe"}
+        ]
+    });
+    let wakes = plan_grading_rsi_wakes(&eval_deg, &woken, 100_000, 86_400);
+    let ids: Vec<_> = wakes.iter().filter_map(|w| w["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["sla-breach:l2:interactive", "cold-start:evidence-coverage"]
+    );
+    let msg = format_grading_rsi_wake(&eval_deg, &wakes);
+    assert!(msg.starts_with("[grading-rsi] EffectFirstRouter 58/100 (degraded)"));
+    assert!(msg.contains("clean_pass=76% sla=33% evidence=10%"));
+    assert!(msg.contains("For the owner:"));
+    assert!(msg.contains("[high|router_misclassification] sla-breach:l2:interactive"));
+
+    woken.insert("sla-breach:l2:interactive".into(), 50_000);
+    woken.insert("cold-start:evidence-coverage".into(), 10_000);
+    let cooled = plan_grading_rsi_wakes(&eval_deg, &woken, 100_000, 86_400);
+    let cooled_ids: Vec<_> = cooled.iter().filter_map(|w| w["id"].as_str()).collect();
+    assert_eq!(cooled_ids, vec!["cold-start:evidence-coverage"]);
 }
 
 #[test]
