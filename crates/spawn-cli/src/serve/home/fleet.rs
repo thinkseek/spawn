@@ -1515,8 +1515,6 @@ fn merged_guardian_json(
                 .filter(|s| !matches!(*s, "stopped" | "offline" | "disabled" | "error"))
                 .unwrap_or("running"),
         }
-    } else if node_lost {
-        "offline"
     } else {
         beat_state.unwrap_or("stopped")
     };
