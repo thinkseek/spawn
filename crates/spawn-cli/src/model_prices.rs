@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 59] = [
+const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
@@ -26,6 +26,10 @@ const BUILT_IN: [(&str, [f64; 4]); 59] = [
     ("deepseek-ai/deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
     ("deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
     ("deepseek-v4-1-flash", [0.15, 0.60, 0.15, 0.003]),
+    (
+        "deepseek-v4-1-flash-economy",
+        [0.1194, 0.4775, 0.1194, 0.0024],
+    ),
     ("deepseek-v4p1-flash", [0.30, 1.20, 0.30, 0.006]),
     ("deepseek-v4p1-flash-1214", [0.15, 0.60, 0.15, 0.003]),
     (
@@ -34,6 +38,7 @@ const BUILT_IN: [(&str, [f64; 4]); 59] = [
     ),
     ("deepseek-flash", [0.15, 0.60, 0.15, 0.003]),
     ("deepseek-v4-pro", [0.66, 1.98, 0.66, 0.022]),
+    ("deepseek-v4-pro-ga", [1.3359, 4.0077, 1.3359, 0.0445]),
     // Google Gemini official API list prices (models.dev).
     ("gemini-4-neon", [3.0, 15.0, 3.0, 0.15]),
     ("gemini-4-carbon", [4.0, 20.0, 4.0, 0.20]),
@@ -57,13 +62,19 @@ const BUILT_IN: [(&str, [f64; 4]); 59] = [
     ("gpt-6.2-astra", [8.0, 40.0, 10.0, 0.40]),
     ("gpt-6.2-sol", [2.0, 10.0, 2.5, 0.10]),
     ("gpt-6-astra", [10.0, 50.0, 12.5, 1.0]),
+    ("gpt-6-luna", [0.10, 0.50, 0.125, 0.01]),
     ("gpt-5.4", [2.5, 15.0, 2.5, 0.25]),
     ("gpt-5.3-codex", [1.75, 14.0, 1.75, 0.175]),
+    ("codex-auto-review", [1.75, 14.0, 1.75, 0.175]),
     ("gpt-5.4-mini", [0.75, 4.5, 0.75, 0.075]),
-    // Zhipu / Fireworks / Alibaba / Volcengine / Moonshot list prices (models.dev).
+    // Zhipu / Fireworks / MiniMax / Alibaba / Volcengine / Moonshot list prices (models.dev).
     ("glm-5-4", [1.20, 4.19, 1.20, 0.30]),
+    ("glm-5p3", [1.40, 4.40, 1.40, 0.26]),
     ("glm-5p3-flash", [0.15, 0.50, 0.15, 0.03]),
+    ("glm-5-3-flash", [0.1188, 0.4156, 0.1188, 0.0341]),
     ("glm-5p3-flash-ultrafast", [0.375, 1.25, 0.375, 0.075]),
+    ("minimax-m4", [0.80, 3.10, 0.80, 0.05]),
+    ("minimax-m4-1209", [0.80, 3.10, 0.80, 0.05]),
     ("qwen4-max", [1.50, 4.50, 1.50, 0.075]),
     // Volcengine Ark list price (CNY 3.00 in / 15.00 out / 0.15 cache read per 1M, USD via models.dev).
     ("coze-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
@@ -76,9 +87,11 @@ const BUILT_IN: [(&str, [f64; 4]); 59] = [
     // Internal zero-marginal-cost pools.
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
     ("model_api/seed-lite", [0.0, 0.0, 0.0, 0.0]),
+    ("model_api/seed-lite-20261124-1", [0.0, 0.0, 0.0, 0.0]),
     ("model_api/experimental_0812_256k", [0.0, 0.0, 0.0, 0.0]),
     ("auto_model/alwaysday1_max", [0.0, 0.0, 0.0, 0.0]),
     ("ark/kuka-t", [0.0, 0.0, 0.0, 0.0]),
+    ("passthrough/auto", [0.0, 0.0, 0.0, 0.0]),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +205,7 @@ impl Prices {
                 "vertex_ai/",
                 "gemini/",
                 "cursor/",
+                "xai/",
             ]
             .into_iter()
             .find_map(|p| name.strip_prefix(p))
@@ -415,5 +429,44 @@ mod tests {
                 .abs()
                 < 1e-12
         );
+    }
+
+    #[test]
+    fn tail_models_and_xai_prefix_match_verified_rates() {
+        let bi = Prices::built_in();
+        for (model, want) in [
+            ("model_api/seed-lite-20261124-1", [0.0, 0.0, 0.0, 0.0]),
+            (
+                "passthrough/accounts/fireworks/models/minimax-m4-1209",
+                [0.80, 3.10, 0.80, 0.05],
+            ),
+            (
+                "deepseek-v4-1-flash-economy-261214",
+                [0.1194, 0.4775, 0.1194, 0.0024],
+            ),
+            ("gpt-6-luna", [0.10, 0.50, 0.125, 0.01]),
+            (
+                "deepseek-v4-pro-ga-260813",
+                [1.3359, 4.0077, 1.3359, 0.0445],
+            ),
+            ("passthrough/auto", [0.0, 0.0, 0.0, 0.0]),
+            ("glm-5p3", [1.40, 4.40, 1.40, 0.26]),
+            ("codex-auto-review", [1.75, 14.0, 1.75, 0.175]),
+            ("glm-5-3-flash-260828", [0.1188, 0.4156, 0.1188, 0.0341]),
+            ("xai/grok-4.7-build", [2.0, 6.0, 2.0, 0.50]),
+        ] {
+            for (idx, rate) in want.into_iter().enumerate() {
+                let mut counts = [0_u64; 4];
+                counts[idx] = 1_000_000;
+                let got = bi
+                    .usd(model, counts)
+                    .unwrap_or_else(|| panic!("{model} must be priced"));
+                assert!(
+                    (got - rate).abs() < 1e-12,
+                    "{model} rate[{idx}]: expected {rate}, got {got}"
+                );
+            }
+        }
+        assert_eq!(bi.usd("auto", [1_000_000, 0, 0, 0]), None);
     }
 }
