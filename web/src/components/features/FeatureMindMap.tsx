@@ -772,7 +772,7 @@ export function FeatureMindMap({
     <div
       data-mindmap-root="true"
       data-mindmap-fullscreen={fullscreen ? "true" : "false"}
-      className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas"
     >
       {/* Interactive full-bleed pan/zoom canvas with translucent floating HUDs
           and an optional floating inspector overlay beside it. */}
@@ -1042,55 +1042,16 @@ export function FeatureMindMap({
           </div>
         </div>
 
-        {/* Bottom floating HUD: clickable status legend (left) + zoom/fit/fullscreen dock (right) */}
+        {/* Bottom floating HUD: zoom/fit/fullscreen dock. The truth legend lives
+            in a non-overlapping bar below the canvas on mobile and floats here
+            on desktop (see the root-level legend after the stage wrapper). */}
         <div
           data-mindmap-bottom-hud="true"
           className={cx(
-            "pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-end justify-between gap-2",
+            "pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-end justify-end gap-2",
             selectedNodeId && "max-md:hidden md:right-[412px]",
           )}
         >
-          {mission.features.length > 0 ? (
-            <div
-              data-mindmap-hud="true"
-              data-mindmap-truth-legend="true"
-              role="group"
-              aria-label={tr(locale, "状态图例筛选", "Truth status highlight")}
-              className={cx(
-                "pointer-events-auto flex min-w-0 flex-wrap items-center gap-1 rounded-card px-2 py-1",
-                glassPill,
-              )}
-            >
-              {FEATURE_TRUTH_KINDS.map((kind) => {
-                const count = mission.graph.single_truth_counts[kind];
-                if (count === 0) return null;
-                const active = truthHighlight === kind;
-                return (
-                  <button
-                    key={kind}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setTruthHighlight((prev) => (prev === kind ? null : kind))}
-                    title={tr(locale, `仅高亮「${featureTruthLabel(kind, locale)}」节点`, `Highlight ${featureTruthLabel(kind, locale)} nodes`)}
-                    className={cx(
-                      "tnum inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro transition-colors",
-                      active
-                        ? "bg-surface-selected font-semibold text-foreground ring-1 ring-info"
-                        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                      FOCUS_RING,
-                    )}
-                  >
-                    <span className={cx("size-2 rounded-full", TRUTH_INFO[kind].dot)} />
-                    <span>{featureTruthLabel(kind, locale)}</span>
-                    <span className="text-faint-foreground">{count}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <span />
-          )}
-
           <div
             data-mindmap-hud="true"
             className={cx(
@@ -1218,6 +1179,50 @@ export function FeatureMindMap({
       )}
       {canvasOverlay}
       </div>
+      {/* Truth legend: in-flow clean bar below the canvas on touch/narrow
+          screens (never covering bottom cards or the zoom dock); on desktop
+          it keeps the floating glass HUD pinned bottom-left. */}
+      {mission.features.length > 0 && (
+        <div
+          data-mindmap-hud="true"
+          data-mindmap-truth-legend="true"
+          role="group"
+          aria-label={tr(locale, "状态图例筛选", "Truth status highlight")}
+          className={cx(
+            "pointer-events-auto flex flex-wrap items-center gap-1",
+            "max-md:relative max-md:border-x-0 max-md:border-b-0 max-md:border-t max-md:border-surface-border max-md:bg-surface max-md:px-2 max-md:py-1.5 max-md:shadow-none",
+            "md:absolute md:bottom-3 md:left-3 md:z-10 md:max-w-[calc(100%-1.5rem)] md:rounded-card md:px-2 md:py-1 md:shadow-card md:backdrop-blur-sm",
+            glassPill,
+            selectedNodeId && "md:right-[412px]",
+          )}
+        >
+          {FEATURE_TRUTH_KINDS.map((kind) => {
+            const count = mission.graph.single_truth_counts[kind];
+            if (count === 0) return null;
+            const active = truthHighlight === kind;
+            return (
+              <button
+                key={kind}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setTruthHighlight((prev) => (prev === kind ? null : kind))}
+                title={tr(locale, `仅高亮「${featureTruthLabel(kind, locale)}」节点`, `Highlight ${featureTruthLabel(kind, locale)} nodes`)}
+                className={cx(
+                  "tnum inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro transition-colors pointer-coarse:min-h-10",
+                  active
+                    ? "bg-surface-selected font-semibold text-foreground ring-1 ring-info"
+                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                <span className={cx("size-2 rounded-full", TRUTH_INFO[kind].dot)} />
+                <span>{featureTruthLabel(kind, locale)}</span>
+                <span className="text-faint-foreground">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

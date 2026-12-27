@@ -473,7 +473,7 @@ export function MissionTimeline(p: {
               label={t("任务状态", "Task state")}
               value={stateFilter}
               onChange={setStateFilter}
-              itemClassName="max-w-56 truncate"
+              itemClassName="max-w-56 truncate pointer-coarse:min-h-11 max-sm:min-h-11"
               options={STATE_FILTERS.map((e) => {
                 const base = locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label;
                 if (e.id !== "review") return { id: e.id, label: base };

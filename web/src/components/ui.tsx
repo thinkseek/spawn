@@ -150,7 +150,7 @@ export function PageHeader(p: {
     >
       <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "sr-only md:not-sr-only md:flex" : "flex")}>
         {typeof p.title === "string" ? (
-          <h1 className="truncate text-body font-semibold text-foreground">{p.title}</h1>
+          <h1 className="truncate text-body font-semibold text-foreground [text-wrap:initial]">{p.title}</h1>
         ) : (
           p.title
         )}

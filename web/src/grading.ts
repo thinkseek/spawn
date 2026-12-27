@@ -417,12 +417,47 @@ function normalizeEvaluation(value: unknown) {
 export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;
 export type RsiDiagnosticItem = EvaluationReport["rsi_diagnostics"][number];
 
+export type UiGateVerdict =
+  | { kind: "Pass" } | { kind: "Warn"; count: number } | { kind: "Veto"; redline: string; view: string };
+export type UiEvalGradeKind = "L0_Broken" | "L1_Functional" | "L2_Clear" | "L3_Crafted" | "L4_Signature";
+export interface UiEvalAxes { hierarchy_signal: number; rhythm_optical: number; feel_ergonomics: number; type_surface: number; mobile_resilience: number; benchmark_fit: number; }
+export interface UiEvalProject {
+  project: string; target_url: string; evaluated_commit: string; views_checked: number;
+  l1_verdict: UiGateVerdict; l1_counts: { veto: number; warn: number; pass: number };
+  score: number; ceiling_cap: number; ceiling_reason: string; grade: UiEvalGradeKind;
+  axes: UiEvalAxes; top_bottleneck: string; next_upgrade: string;
+}
+export interface UiEvalSnapshot { generated_at_ms: number; evaluator_version: string; projects: UiEvalProject[]; }
+const cap100 = (n: unknown) => Math.max(0, Math.min(100, readNum(n)));
+const cap5 = (n: unknown) => Math.max(0, Math.min(5, readNum(n)));
+const GRADE_IDS = ["L0_Broken", "L1_Functional", "L2_Clear", "L3_Crafted", "L4_Signature"];
+
+export function normalizeUiEval(value: unknown): UiEvalSnapshot | null {
+  if (!isObject(value) || !Array.isArray(value.projects)) return null;
+  const txt = (o: unknown, k: string) => optionalText(isObject(o) ? o[k] : null) ?? "";
+  const verdict = (raw: unknown): UiGateVerdict => {
+    const o = isObject(raw) ? raw : {};
+    if (o.kind === "Warn") return { kind: "Warn", count: readNum(o.count) };
+    if (o.kind === "Veto") return { kind: "Veto", redline: txt(o, "redline"), view: txt(o, "view") };
+    return { kind: "Pass" };
+  };
+  const projects = value.projects.map((raw): UiEvalProject | null => {
+    if (!isObject(raw) || !optionalText(raw.project)) return null;
+    const c = isObject(raw.l1_counts) ? raw.l1_counts : {}, a = isObject(raw.axes) ? raw.axes : {};
+    const gradeRaw = isObject(raw.grade) ? raw.grade.kind : raw.grade;
+    const grade = (GRADE_IDS as string[]).includes(gradeRaw as string) ? gradeRaw as UiEvalGradeKind : "L0_Broken";
+    return { project: txt(raw, "project"), target_url: txt(raw, "target_url"), evaluated_commit: txt(raw, "evaluated_commit"), views_checked: readNum(raw.views_checked), l1_verdict: verdict(raw.l1_verdict), l1_counts: { veto: readNum(c.veto), warn: readNum(c.warn), pass: readNum(c.pass) }, score: cap100(raw.score), ceiling_cap: cap100(raw.ceiling_cap), ceiling_reason: txt(raw, "ceiling_reason"), grade, axes: { hierarchy_signal: cap5(a.hierarchy_signal), rhythm_optical: cap5(a.rhythm_optical), feel_ergonomics: cap5(a.feel_ergonomics), type_surface: cap5(a.type_surface), mobile_resilience: cap5(a.mobile_resilience), benchmark_fit: cap5(a.benchmark_fit) }, top_bottleneck: txt(raw, "top_bottleneck"), next_upgrade: txt(raw, "next_upgrade") };
+  }).filter((p): p is UiEvalProject => p !== null);
+  return { generated_at_ms: readNum(value.generated_at_ms), evaluator_version: txt(value, "evaluator_version"), projects };
+}
+
 export interface GradingCatalog {
   presets: GradingPreset[];
   profiles: string[];
   systemFriction: SystemFriction;
   resourceRouting?: ResourceRoutingCatalog;
   evaluation?: EvaluationReport;
+  uiEval: UiEvalSnapshot | null;
 }
 
 export function normalizeGrading(raw: unknown): GradingCatalog {
@@ -446,6 +481,7 @@ export function normalizeGrading(raw: unknown): GradingCatalog {
     systemFriction,
     ...(resourceRouting ? { resourceRouting } : {}),
     ...(evaluation ? { evaluation } : {}),
+    uiEval: normalizeUiEval(obj.ui_eval),
   };
 }
 

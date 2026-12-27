@@ -411,6 +411,18 @@ pub(in crate::serve) fn monitor_answer(query: &str) -> answers::Answer {
     answers::answer("/api/graft/monitor", read, BAD_REQUEST)
 }
 
+/// Authenticated monitor route: POST ingest (session write) or the GET answer.
+pub(super) fn answer(
+    guarded: super::GuardedRequest,
+    query: &str,
+    shared: &super::Shared,
+) -> Result<Option<super::GuardedRequest>, String> {
+    if guarded.request().method() == &tiny_http::Method::Post {
+        return super::finish(guarded, respond_ingest);
+    }
+    super::respond_get_answer(guarded, shared, || monitor_answer(query))
+}
+
 #[cfg(test)]
 #[path = "graft_monitor_tests.rs"]
 mod tests;
