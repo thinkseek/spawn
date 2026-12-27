@@ -1169,3 +1169,88 @@ fn resync_source_main_verb_reanchors_a_diverged_dot_sources_project() {
     let again = super::resync_source_main(&h.store, &root, &h.source).expect("idempotent");
     assert_eq!(again["resynced"], false, "{again}");
 }
+
+#[test]
+fn retired_d6_refs_without_main_cannot_silently_bypass_d6_or_lose_main() {
+    let h = ContractedHarness::new();
+    let (_seed_cand, seed_task) = h.prepare_task(
+        (&h.base_sha, "w-retire-seed"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# retire seed\n",
+        false,
+        Outcome::Done {},
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing"),
+        super::Landing::Landed
+    );
+
+    // Simulate a non-FF source rewrite + partial resync where `retire_project_refs`
+    // committed and the follow-up import failed, leaving `spawn_refs` with no `main`
+    // while `spawn_ref_log` still records that this project uses D6.
+    let new_main = rewrite_source_main_non_ff(&h, &h.base_sha, "partial-resync");
+    let (new_cand, new_task) = h.prepare_task(
+        (&new_main, "w-retire-retry"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# after failed resync\n",
+        false,
+        Outcome::Done {},
+    );
+    let retired = h
+        .store
+        .retire_project_refs(&h.d6_project, super::MAIN_RESYNC_REASON)
+        .expect("simulate retire before failed import");
+    assert!(retired >= 1, "expected at least main ref to be retired");
+
+    // 1. `land_d6_main` must fail closed instead of silently returning Ok(()) when
+    //    D6 has prior ref history but no live `main` ref.
+    let land_err = super::land_d6_main(&h.store, &h.root, &h.mirror, &new_task, &new_cand)
+        .expect_err("land_d6_main must refuse to skip when D6 main was retired");
+    assert!(
+        land_err.contains("no live main ref") || land_err.contains("spawn_ref_log"),
+        "expected fail-closed error, got: {land_err}"
+    );
+
+    // 2. `d6_blocks` must fail closed (never Ok(None)) if recovery import fails.
+    let broken_source = h.dir.0.join("missing-source.git");
+    let blocks_err = super::d6_blocks(
+        &h.store,
+        &h.root,
+        &h.mirror,
+        &broken_source.to_string_lossy(),
+        &new_task,
+        (&new_main, &new_cand),
+    )
+    .expect_err("d6_blocks must fail closed when recovery import fails");
+    assert!(
+        !blocks_err.is_empty(),
+        "expected recovery failure error, got empty string"
+    );
+
+    // 3. Once the source is reachable again, retrying `land` recovers D6 `main`,
+    //    validates ancestry + binding, pushes `new_cand`, and advances D6 `main` to `new_cand`.
+    let landed = h
+        .land(&new_task)
+        .expect("retry after transient resync failure must recover D6 main and land");
+    assert_eq!(landed, super::Landing::Landed);
+    assert_eq!(h.source_main(), new_cand);
+    assert_eq!(
+        h.d6_main_oid(),
+        new_cand,
+        "D6 main must be restored and advanced to the landed candidate"
+    );
+
+    // 4. Atomic `resync_project_main_ref` rolls back `spawn_ref_retire_project` if the new
+    //    `main` snapshot is invalid, so existing live `main` is never left absent.
+    let missing_snap = format!("sha256:{}", "0".repeat(64));
+    h.store
+        .resync_project_main_ref(&h.d6_project, &missing_snap, super::MAIN_RESYNC_REASON)
+        .expect_err("bogus target snapshot must fail atomic resync");
+    assert_eq!(
+        h.d6_main_oid(),
+        new_cand,
+        "failed atomic resync must roll back retire and preserve live D6 main"
+    );
+}
