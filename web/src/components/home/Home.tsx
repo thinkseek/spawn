@@ -173,7 +173,10 @@ export function AttentionEntryBanner(p: {
         {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
       </span>
       {summary && (
-        <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={summary}>
+        <span
+          className="min-w-0 flex-1 truncate text-caption text-muted-foreground"
+          title={summary}
+        >
           {summary}
         </span>
       )}
@@ -404,7 +407,7 @@ export function SystemStatusHero(p: {
             {t(toneMeta.zh, toneMeta.en)}
           </span>
         </div>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="w-full sm:ml-auto sm:w-auto flex flex-wrap items-center gap-2">
           {hostSummary && (
             <a
               href="#/hardware"
@@ -738,7 +741,7 @@ export function QuickRequestBar(p: {
               title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
               aria-label={t("策略与详单", "Options")}
               className={cx(
-                "inline-flex h-8 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11",
+                "inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:min-w-11",
                 FOCUS_RING,
               )}
             >
@@ -1031,6 +1034,7 @@ export function MissionCompletionCard(p: {
     <HomeCard
       icon={<Target size={14} />}
       title={t("进展与交付", "Progress & Deliverables")}
+      className="lg:flex-1"
       meta={
         <Button variant="ghost" size="sm" onClick={onShowMissions} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
           {t("项目板", "Projects")}

@@ -59,7 +59,7 @@ export function UiEvalPanel({ snapshot }: { snapshot: UiEvalSnapshot | null }) {
           <div className="flex flex-col items-center gap-1.5 rounded-card border border-dashed border-surface-border px-4 py-6 text-center">
             <Gauge size={20} className="text-faint-foreground" aria-hidden="true" />
             <p className="text-label font-medium text-foreground">{t("尚无跨项目 UI 评估快照", "No cross-project UI evaluation snapshot yet")}</p>
-            <p className="max-w-[56ch] text-caption text-muted-foreground">{t("零基六轴分与纯 L1 门禁计数；配置 SPAWN_UI_EVAL_REPORT_PATH 或经 POST /api/grading/ui-eval 写入后显示。未评估站点不补造分数。", "Zero-based six-axis scores with pure L1 counts; set SPAWN_UI_EVAL_REPORT_PATH or POST /api/grading/ui-eval. Unassessed sites are never padded.")}</p>
+            <p className="max-w-[56ch] text-caption text-muted-foreground">{t("按 5 站六轴零基标尺与纯 L1 门禁计数展示；完成首次跨站巡检评估并写入快照后自动呈现，未评估站点不补造分数。", "Zero-based six-axis scores with pure L1 counts; populated automatically after the cross-site evaluation snapshot is published. Unassessed sites are never padded.")}</p>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">{snapshot.projects.map((p) => <SiteCard key={p.project} p={p} />)}</div>

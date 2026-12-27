@@ -137,6 +137,7 @@ export function CardHeader(p: {
 export function PageHeader(p: {
   title: ReactNode;
   repeatsNav?: boolean;
+  singleRowMobile?: boolean;
   leading?: ReactNode;
   children?: ReactNode;
 }) {
@@ -144,7 +145,10 @@ export function PageHeader(p: {
   return (
     <header
       className={cx(
-        "min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5",
+        "min-h-10 shrink-0 items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-3 py-1.5 sm:px-5",
+        p.singleRowMobile
+          ? "flex-nowrap overflow-x-auto [scrollbar-width:none] md:flex-wrap md:overflow-visible"
+          : "flex-wrap",
         emptyMobile ? "hidden md:flex" : "flex",
       )}
     >
@@ -156,7 +160,7 @@ export function PageHeader(p: {
         )}
       </div>
       {p.leading}
-      <div className={cx("flex min-w-0 flex-wrap items-center gap-2", p.leading ? "md:ml-auto" : "ml-auto")}>
+      <div className={cx("flex min-w-0 items-center gap-2", p.singleRowMobile ? "shrink-0 flex-nowrap md:ml-auto md:flex-wrap" : cx("flex-wrap", p.leading ? "md:ml-auto" : "ml-auto"))}>
         {p.children}
       </div>
     </header>

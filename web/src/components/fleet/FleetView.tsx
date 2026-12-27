@@ -210,7 +210,7 @@ export function FleetView(p: FleetViewProps) {
               />
             );
             const workGrid = (
-              <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+              <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
                 <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
                   <MissionCompletionCard
                     model={data.missions}

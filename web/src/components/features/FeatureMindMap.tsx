@@ -316,7 +316,7 @@ export function FeatureMindMap({
       setPortrait(isPortrait);
       const { x: left, y: top, width, height } = layoutSizeRef.current;
       const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
-      const bottomHud = el.querySelector("[data-mindmap-bottom-hud]")?.clientHeight ?? 0;
+      const bottomHud = floatingBottomHudHeight(el);
       const topPad = topHud + 12;
       const bottomPad = bottomHud + 20;
       const sidePad = 16;
@@ -404,7 +404,7 @@ export function FeatureMindMap({
     );
     const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
     const bottomCovered = Boolean(overlay && overlay.top < rect.bottom - 10 && overlay.left <= rect.left + 10);
-    const bottomHud = bottomCovered ? 0 : (el.querySelector("[data-mindmap-bottom-hud]")?.clientHeight ?? 0);
+    const bottomHud = bottomCovered ? 0 : floatingBottomHudHeight(el);
     const topPad = topHud + 12;
     const bottomPad = bottomHud + 12;
     return {
@@ -1043,97 +1043,6 @@ export function FeatureMindMap({
           </div>
         </div>
 
-        {/* Bottom floating HUD: zoom/fit/fullscreen dock. The truth legend lives
-            in a non-overlapping bar below the canvas on mobile and floats here
-            on desktop (see the root-level legend after the stage wrapper). */}
-        <div
-          data-mindmap-bottom-hud="true"
-          className={cx(
-            "pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-end justify-end gap-2",
-            selectedNodeId && "max-md:hidden md:right-[412px]",
-          )}
-        >
-          {mission.features.length > 0 && (
-            <button
-              type="button"
-              data-mindmap-hud="true"
-              aria-expanded={legendOpen}
-              onClick={() => setLegendOpen((v) => !v)}
-              className={cx(hudButton, glassPill, "pointer-events-auto rounded-card px-2.5 md:hidden", FOCUS_RING)}
-            >
-              {tr(locale, "图例", "Legend")}
-            </button>
-          )}
-          <div
-            data-mindmap-hud="true"
-            className={cx(
-              "pointer-events-auto ml-auto flex shrink-0 items-center gap-0.5 rounded-card p-0.5",
-              glassPill,
-            )}
-          >
-            <button
-              type="button"
-              onClick={() => zoomBy(1 / 1.2)}
-              title={tr(locale, "缩小", "Zoom out")}
-              aria-label={tr(locale, "缩小", "Zoom out")}
-              className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
-                FOCUS_RING,
-              )}
-            >
-              <Minus size={13} />
-            </button>
-            <span
-              className="tnum w-9 text-center text-micro text-muted-foreground"
-              title={tr(locale, "当前缩放比例", "Current zoom")}
-            >
-              {Math.round(transform.scale * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => zoomBy(1.2)}
-              title={tr(locale, "放大", "Zoom in")}
-              aria-label={tr(locale, "放大", "Zoom in")}
-              className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
-                FOCUS_RING,
-              )}
-            >
-              <Plus size={13} />
-            </button>
-            <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-surface-border" />
-            <button
-              type="button"
-              onClick={handleFitClick}
-              title={tr(locale, "缩放到完整显示导图", "Fit map to viewport")}
-              aria-label={tr(locale, "自适应", "Fit")}
-              className={cx(hudButton, FOCUS_RING)}
-            >
-              <ScanSearch size={13} />
-              <span className="max-sm:sr-only">{tr(locale, "自适应", "Fit")}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onToggleFullscreen}
-              aria-pressed={fullscreen}
-              data-mindmap-fullscreen-toggle="true"
-              title={
-                fullscreen
-                  ? tr(locale, "退出全屏（Esc）", "Exit fullscreen (Esc)")
-                  : tr(locale, "全屏查看导图", "View the map fullscreen")
-              }
-              aria-label={fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}
-              className={cx(
-                hudButton,
-                fullscreen && "bg-info-tint text-info hover:text-info",
-                FOCUS_RING,
-              )}
-            >
-              {fullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              <span className="max-sm:sr-only">{fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}</span>
-            </button>
-          </div>
-        </div>
       </div>
       {linksOpen && presentRelationKinds.length > 0 && (
         <div
@@ -1191,6 +1100,98 @@ export function FeatureMindMap({
       )}
       {canvasOverlay}
       </div>
+      {/* Bottom HUD: non-overlapping footer bar below the canvas on mobile;
+          floating glass dock pinned bottom-right on desktop. */}
+      <div
+        data-mindmap-bottom-hud="true"
+        className={cx(
+          "flex items-center justify-end gap-2",
+          "max-md:relative max-md:z-10 max-md:shrink-0 max-md:border-t max-md:border-surface-border max-md:bg-surface/95 max-md:px-3 max-md:py-1.5",
+          "md:pointer-events-none md:absolute md:inset-x-3 md:bottom-3 md:z-10 md:items-end",
+          selectedNodeId && "max-md:invisible md:right-[412px]",
+        )}
+      >
+        {mission.features.length > 0 && (
+          <button
+            type="button"
+            data-mindmap-hud="true"
+            aria-expanded={legendOpen}
+            onClick={() => setLegendOpen((v) => !v)}
+            className={cx(hudButton, glassPill, "pointer-events-auto rounded-card px-2.5 md:hidden", FOCUS_RING)}
+          >
+            {tr(locale, "图例", "Legend")}
+          </button>
+        )}
+        <div
+          data-mindmap-hud="true"
+          className={cx(
+            "pointer-events-auto ml-auto flex shrink-0 items-center gap-0.5 rounded-card p-0.5",
+            glassPill,
+          )}
+        >
+          <button
+            type="button"
+            onClick={() => zoomBy(1 / 1.2)}
+            title={tr(locale, "缩小", "Zoom out")}
+            aria-label={tr(locale, "缩小", "Zoom out")}
+            className={cx(
+              "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+              FOCUS_RING,
+            )}
+          >
+            <Minus size={13} />
+          </button>
+          <span
+            className="tnum w-9 text-center text-micro text-muted-foreground"
+            title={tr(locale, "当前缩放比例", "Current zoom")}
+          >
+            {Math.round(transform.scale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => zoomBy(1.2)}
+            title={tr(locale, "放大", "Zoom in")}
+            aria-label={tr(locale, "放大", "Zoom in")}
+            className={cx(
+              "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+              FOCUS_RING,
+            )}
+          >
+            <Plus size={13} />
+          </button>
+          <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-surface-border" />
+          <button
+            type="button"
+            onClick={handleFitClick}
+            title={tr(locale, "缩放到完整显示导图", "Fit map to viewport")}
+            aria-label={tr(locale, "自适应", "Fit")}
+            className={cx(hudButton, FOCUS_RING)}
+          >
+            <ScanSearch size={13} />
+            <span className="max-sm:sr-only">{tr(locale, "自适应", "Fit")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            aria-pressed={fullscreen}
+            data-mindmap-fullscreen-toggle="true"
+            title={
+              fullscreen
+                ? tr(locale, "退出全屏（Esc）", "Exit fullscreen (Esc)")
+                : tr(locale, "全屏查看导图", "View the map fullscreen")
+            }
+            aria-label={fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}
+            className={cx(
+              hudButton,
+              fullscreen && "bg-info-tint text-info hover:text-info",
+              FOCUS_RING,
+            )}
+          >
+            {fullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            <span className="max-sm:sr-only">{fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}</span>
+          </button>
+        </div>
+      </div>
       {/* Truth legend: in-flow clean bar below the canvas on touch/narrow
           screens (never covering bottom cards or the zoom dock); on desktop
           it keeps the floating glass HUD pinned bottom-left. */}
@@ -1238,6 +1239,11 @@ export function FeatureMindMap({
       )}
     </div>
   );
+}
+
+function floatingBottomHudHeight(el: HTMLElement): number {
+  const hud = el.closest("[data-mindmap-root]")?.querySelector("[data-mindmap-bottom-hud]");
+  return hud && getComputedStyle(hud).position === "absolute" ? hud.clientHeight : 0;
 }
 
 /** The map's content: hierarchy curves, typed relation arcs, and cards.

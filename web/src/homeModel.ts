@@ -883,6 +883,11 @@ export const MISSION_BADGE: Record<
   idle: { tone: "neutral", zh: "待命", en: "Idle" },
 };
 
+function humanizeAgentLabel(id: string | null | undefined, locale: Locale): string | null {
+  if (!id) return null;
+  return id === "agent_supervisor" ? tr(locale, "主控", "Master") : id;
+}
+
 export function subjectWords(
   item: Pick<HomeActionItem, "subject" | "tone" | "agent_id" | "session_id">,
   locale: Locale,
@@ -954,7 +959,7 @@ export function subjectWords(
       };
     case "prompt":
       return {
-        title: item.agent_id ?? item.session_id ?? labelWords(s.label, locale),
+        title: humanizeAgentLabel(item.agent_id ?? item.session_id, locale) ?? labelWords(s.label, locale),
         detail: s.summary ?? labelWords(s.label, locale),
         full: null,
       };
@@ -969,7 +974,7 @@ export function subjectWords(
                 ? labelWords(s.label, locale)
                 : t("它在等你回复", "It waits for your reply")));
       return {
-        title: item.agent_id ?? item.session_id ?? labelWords(s.label, locale),
+        title: humanizeAgentLabel(item.agent_id ?? item.session_id, locale) ?? labelWords(s.label, locale),
         detail: asked,
         full: null,
       };
