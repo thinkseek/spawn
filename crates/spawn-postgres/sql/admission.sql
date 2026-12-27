@@ -1037,12 +1037,12 @@ begin
     end if;
 
     -- An existing admitted/outbound row keeps its original owner token; a
-    -- concurrent claimant receives it read-only and must present its own
-    -- matching token to cancel or advance the fence.
+    -- concurrent claimant never receives the owner's token and must present
+    -- its own matching token to cancel or advance the fence.
     return jsonb_build_object(
         'admitted', true,
         'idempotent', v_inserted = 0,
-        'claim_token', v_row.claim_token,
+        'claim_token', case when v_inserted > 0 then v_token else null end,
         'state', v_row.state
     );
 end $$;

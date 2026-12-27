@@ -356,8 +356,8 @@ fn fence_claim_ownership_and_only_owner_can_cancel() {
     assert_eq!(fresh["state"], json!("admitted"));
     assert_eq!(fresh["claim_token"], json!("owner-a"));
 
-    // A concurrent attempt reuses the row but is handed the owner token; its
-    // own token never overwrites the row.
+    // A concurrent attempt reuses the row without learning the owner's token;
+    // its own token never overwrites the row.
     let replay = fence_claim(
         &mut db,
         "fence-life-1",
@@ -367,7 +367,14 @@ fn fence_claim_ownership_and_only_owner_can_cancel() {
     );
     assert_eq!(replay["idempotent"], json!(true));
     assert_eq!(replay["state"], json!("admitted"));
-    assert_eq!(replay["claim_token"], json!("owner-a"));
+    assert!(
+        replay["claim_token"].is_null(),
+        "replay must not receive owner token: {replay}"
+    );
+    assert_eq!(
+        fence_mark(&mut db, "fence-life-1", "dry-run-b")["code"],
+        json!("fence_claim_mismatch")
+    );
 
     // Only the owning attempt can release the fence; a same-key dry-run
     // attempt presenting its own token must not cancel A's admission.
@@ -459,7 +466,10 @@ fn fence_rearm_binds_new_owner_and_outbound_is_permanent() {
     );
     assert_eq!(after_cancel["idempotent"], json!(true));
     assert_eq!(after_cancel["state"], json!("outbound"));
-    assert_eq!(after_cancel["claim_token"], json!("owner-c"));
+    assert!(
+        after_cancel["claim_token"].is_null(),
+        "post-outbound replay must not receive owner token: {after_cancel}"
+    );
     let blocked_again = fence_mark(&mut db, "fence-life-1", "later-d");
     assert_eq!(blocked_again["code"], json!("outbound_already_dispatched"));
 
@@ -569,12 +579,13 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
         .map(|i| {
             let s = schema.store();
             let b = bar.clone();
+            let submitted = format!("token-{i}");
             thread::spawn(move || {
                 b.wait();
                 let row = s
                     .dispatch_fence_claim(&DispatchFenceClaimRequest {
                         idempotency_key: "fence-race".into(),
-                        claim_token: format!("token-{i}"),
+                        claim_token: submitted.clone(),
                         billing_kind: "free".into(),
                         account_id: None,
                         mission_id: None,
@@ -583,22 +594,60 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
                     })
                     .unwrap();
                 (
+                    submitted,
                     row["idempotent"].as_bool().unwrap(),
-                    row["claim_token"].as_str().unwrap().to_string(),
+                    row["claim_token"].as_str().map(str::to_string),
                 )
             })
         })
         .collect();
-    let outcomes: Vec<(bool, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(outcomes.iter().filter(|(idem, _)| *idem).count(), 1);
-    // Both claimants converge on the winner's owner token; the loser's own
-    // token must not overwrite the row.
-    let owner = outcomes
+    let outcomes: Vec<(String, bool, Option<String>)> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let (winner_token, _, winner_returned) = outcomes
         .iter()
-        .find(|(idem, _)| *idem)
-        .map(|(_, token)| token.clone())
+        .find(|(_, idem, _)| !idem)
+        .cloned()
+        .expect("one winner");
+    let (loser_token, _, loser_returned) = outcomes
+        .iter()
+        .find(|(_, idem, _)| *idem)
+        .cloned()
+        .expect("one loser");
+    assert_eq!(winner_returned.as_deref(), Some(winner_token.as_str()));
+    assert_eq!(
+        loser_returned, None,
+        "loser must not receive winner's claim_token"
+    );
+
+    let loser_store = schema.store();
+    assert_eq!(
+        loser_store
+            .dispatch_fence_cancel("fence-race", &loser_token)
+            .unwrap()["cancelled"],
+        json!(false)
+    );
+    assert_eq!(
+        loser_store
+            .dispatch_fence_mark_outbound("fence-race", &loser_token)
+            .unwrap()["code"],
+        json!("fence_claim_mismatch")
+    );
+    assert_eq!(
+        loser_store.dispatch_fence_cancel("fence-race", "").unwrap()["cancelled"],
+        json!(false)
+    );
+    assert_eq!(
+        loser_store
+            .dispatch_fence_mark_outbound("fence-race", "")
+            .unwrap()["code"],
+        json!("fence_claim_mismatch")
+    );
+    let winner_store = schema.store();
+    let marked = winner_store
+        .dispatch_fence_mark_outbound("fence-race", &winner_token)
         .unwrap();
-    assert_eq!(outcomes.iter().filter(|(_, t)| t == &owner).count(), 2);
+    assert_eq!(marked["ok"], json!(true));
+    assert_eq!(marked["state"], json!("outbound"));
 
     let mut db = admin(&schema);
     let count: i64 = db
@@ -616,7 +665,7 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
         )
         .unwrap()
         .get(0);
-    assert_eq!(stored_token, owner);
+    assert_eq!(stored_token, winner_token);
 }
 
 fn upsert_paid_account(store: &PostgresStore, account_id: &str) {
