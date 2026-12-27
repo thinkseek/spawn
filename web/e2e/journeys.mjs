@@ -775,10 +775,11 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
 
     test("J-UI-04 Hardware: cached switches paint at once, n252's memory is real, n199 warming renders", async () => {
       await journey("J-UI-04", viewport, "remote-operator", "#/hardware", async (page) => {
+        await waitAttr(page, "main [aria-busy]", "aria-busy", "false", "hardware loaded");
         await page.waitForElement("[role=group] button[aria-pressed]");
-        const card = (name) => page.evaluate((w) => [...document.querySelectorAll("section button[aria-pressed]")].find((b) => b.querySelector("span")?.innerText === w)?.innerText ?? null, name);
+        const card = (name) => page.evaluate((w) => [...document.querySelectorAll('main [aria-busy="false"] section button[aria-pressed]')].find((b) => b.querySelector("span")?.innerText === w)?.innerText ?? null, name);
         const n252 = await page.waitFor(
-          () => [...document.querySelectorAll("section button[aria-pressed]")].find((b) => b.querySelector("span")?.innerText === "n252")?.innerText,
+          () => [...document.querySelectorAll('main [aria-busy="false"] section button[aria-pressed]')].find((b) => b.querySelector("span")?.innerText === "n252")?.innerText,
           { what: "n252 card" },
         );
         assert.match(n252, /211G \/ 512G · 可用 301G · 41\.2%/);
