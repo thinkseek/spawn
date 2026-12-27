@@ -747,7 +747,11 @@ fn mission_row(
     let anchor = live_policy.anchor().copied();
     let id = mission["id"].as_i64().unwrap_or_default();
     let (specs, intent, mapping) = specs_for_with_fallback(mission, fallback);
-    let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file");
+    let truth_supported = mapping.get("kind").and_then(Value::as_str) == Some("file")
+        && (mission["features_file"]
+            .as_str()
+            .is_some_and(|path| !path.trim().is_empty())
+            || mapping.get("fallback").and_then(Value::as_bool) == Some(true));
     let index = MissionIndex::new(mission, deployments);
     let mut features: Vec<Value> = specs
         .iter()
