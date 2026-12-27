@@ -643,7 +643,11 @@ function EpisodeRow({
             className="min-w-0 max-w-[12rem] truncate underline-offset-2 hover:text-foreground hover:underline"
             title={t(`打开会话 ${episode.session_id}`, `Open session ${episode.session_id}`)}
           >
-            {episode.session_id}
+            {episode.session_id === "session_supervisor"
+              ? t("主控会话", "Master")
+              : episode.session_id.startsWith("session_worker_")
+                ? `${t("工作会话", "Worker")} · ${episode.session_id.slice("session_worker_".length)}`
+                : episode.session_id}
           </a>
         </span>
       </div>

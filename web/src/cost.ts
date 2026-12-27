@@ -819,6 +819,10 @@ export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale
     locale,
   );
   const trend = trendBars(answer, locale);
+  const trendTopUsd = (Array.isArray(answer?.trend) ? answer.trend : []).reduce(
+    (m, s) => Math.max(m, finiteOr(s?.usd, 0)),
+    0,
+  );
   const step = finiteOr(answer?.trend_step_ms, HOUR_MS);
   const tiers = fleet ? answer?.billing_tiers : undefined;
   return {
@@ -883,6 +887,7 @@ export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale
       ),
     },
     trend,
+    trend_peak_label: trendTopUsd > 0 ? formatUsd(trendTopUsd) : null,
     trend_note:
       step <= HOUR_MS
         ? tr(locale, "按小时从现在回溯，UTC", "hours back from now, UTC")

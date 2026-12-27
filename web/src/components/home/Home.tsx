@@ -429,7 +429,15 @@ export function SystemStatusHero(p: {
               : [reason],
           ).map((reason, index) => {
             const words = reasonWords(reason, locale);
-            const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn, "pointer-coarse:min-h-11 pointer-coarse:px-2.5");
+            const pill = cx(
+              PILL,
+              reason.kind === "human_action_needed"
+                ? "border border-surface-border bg-inset text-muted-foreground"
+                : reasonTone(reason) === "degraded"
+                  ? TONE_CHIP.fail
+                  : TONE_CHIP.warn,
+              "pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+            );
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
                 {words.href ? (
@@ -941,7 +949,7 @@ export function SupervisorCard(p: {
         <Badge tone={badge.tone} live={state.kind === "active"}>{badge.label}</Badge>
         {state.kind !== "not_started" && (
           <span className="tnum min-w-0 truncate text-micro text-faint-foreground" title={state.session_id}>
-            {state.host} · {state.session_id}
+            {state.host} · {state.session_id === "session_supervisor" ? t("主控会话", "Master session") : state.session_id}
             {lastSeen !== null && ` · ${t("最近活动", "seen")} ${lastSeen}`}
             {stateAge !== null && stateAge !== lastSeen && ` · ${stateAge}`}
           </span>
@@ -1034,7 +1042,6 @@ export function MissionCompletionCard(p: {
     <HomeCard
       icon={<Target size={14} />}
       title={t("进展与交付", "Progress & Deliverables")}
-      className="lg:flex-1"
       meta={
         <Button variant="ghost" size="sm" onClick={onShowMissions} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
           {t("项目板", "Projects")}

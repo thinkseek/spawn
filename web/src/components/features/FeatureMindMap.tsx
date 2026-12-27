@@ -305,6 +305,8 @@ export function FeatureMindMap({
   const { bounds } = layout;
   const layoutSizeRef = useRef(bounds);
   layoutSizeRef.current = showAllRelations ? { ...bounds, width: layout.width - bounds.x } : bounds;
+  const portraitExpandedRef = useRef(false);
+  portraitExpandedRef.current = expandedIds.size > 1;
   const layoutModeKey = `${portrait ? "p" : "l"}:${expandedIds.size <= 1 ? "folded" : "open"}`;
   const fitToView = useCallback(
     (animate = false) => {
@@ -326,7 +328,12 @@ export function FeatureMindMap({
       const scaleY = availH / Math.max(height, 1);
       // On tall expanded portrait trees, avoid shrinking cards to ants: keep a
       // readable minimum scale and top-align so the opened branch stays crisp.
-      const portraitReadableFloor = isPortrait ? Math.min(scaleX, 0.50) : MIND_MAP_MIN_ZOOM;
+      const portraitReadableFloor =
+        isPortrait && portraitExpandedRef.current
+          ? Math.min(scaleX, 0.64)
+          : isPortrait
+            ? Math.min(scaleX, 0.50)
+            : MIND_MAP_MIN_ZOOM;
       const rawScale = Math.min(1.25, scaleX, Math.max(scaleY, portraitReadableFloor));
       const scale = Math.max(MIND_MAP_MIN_ZOOM, rawScale);
       const x = sidePad + Math.max(0, (availW - width * scale) / 2) - left * scale;
