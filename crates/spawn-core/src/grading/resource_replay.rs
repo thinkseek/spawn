@@ -151,13 +151,13 @@ pub struct CounterfactualEstimateSection {
     pub switched_count: u64,
     /// What baseline actually achieved (observed) on those exact switched tasks.
     pub baseline_on_switched_observed: ObservedMetrics,
-    /// Counterfactual estimated first-pass rate on switched tasks, in basis points.
+    /// Counterfactual estimated timeout-aware clean-pass rate on switched tasks, in basis points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_switched_first_pass_bps: Option<u32>,
     /// Count of switched tasks whose target estimate used an uncalibrated cold-start prior.
     #[serde(default)]
     pub prior_backed_switched_count: u64,
-    /// Empirical-only estimated first-pass rate over switched tasks backed by peer evidence.
+    /// Empirical-only estimated timeout-aware clean-pass rate over switched tasks backed by peer evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empirical_switched_first_pass_bps: Option<u32>,
     /// Number of switched tasks backed by empirical peer evidence (cold-start priors excluded).
@@ -320,11 +320,7 @@ fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: Ro
     } else {
         acc.switched_choice_records = acc.switched_choice_records.saturating_add(1);
         acc.switched_baseline_obs.push(record.observed);
-        let est_bps = if selected.summary.estimate.clean_pass_bps > 0 {
-            selected.summary.estimate.clean_pass_bps
-        } else {
-            selected.summary.estimate.first_pass_bps
-        };
+        let est_bps = selected.summary.estimate.clean_pass_bps;
         acc.cf_fp_sum_bps = acc.cf_fp_sum_bps.saturating_add(u64::from(est_bps));
         acc.cf_fp_count = acc.cf_fp_count.saturating_add(1);
         match selected.summary.estimate.evidence {

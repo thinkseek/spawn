@@ -29,6 +29,26 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T, String> {
     serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))
 }
 
+pub(super) fn load_replay_records<F>(
+    skip_replay: bool,
+    replay_input: Option<&str>,
+    load_live: F,
+) -> Result<Option<Vec<SanitizedReplayRecord>>, String>
+where
+    F: FnOnce() -> Result<Vec<SanitizedReplayRecord>, String>,
+{
+    if skip_replay && replay_input.is_some() {
+        return Err("cannot combine --skip-replay and --replay-input".into());
+    }
+    if skip_replay {
+        return Ok(None);
+    }
+    match replay_input {
+        Some(path) => read_json(path).map(Some),
+        None => load_live().map(Some),
+    }
+}
+
 pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
     let sw = &["json", "llm-classify", "enforce", "skip-replay"];
     let flags = Flags::parse_with_switches(rest, sw)?;
@@ -38,25 +58,34 @@ pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
     })?;
     let cases_path = flags.get("cases").unwrap_or_else(|| DEFAULT_CASES.into());
     let cases: Vec<EvalCase> = read_json(&cases_path)?;
-    let force_llm = flags.switch("llm-classify");
-    let cls = eval_classifier(&cases, force_llm);
-    let recs: Option<Vec<SanitizedReplayRecord>> = if flags.switch("skip-replay") {
-        None
-    } else if let Some(p) = flags.get("replay-input") {
-        Some(read_json(&p)?)
-    } else {
-        open_store()
-            .ok()
-            .and_then(|s| load_live_routing_inputs(&s, true).ok())
-            .map(|l| build_sanitized_replay(&l.catalog, &l.nodes, &l.episodes, &l.prices))
-    };
-    let report = build_gate_report(&cls, recs.as_deref(), policy, force_llm);
+    let recs = load_replay_records(
+        flags.switch("skip-replay"),
+        flags.get("replay-input").as_deref(),
+        || {
+            let store = open_store().map_err(|e| {
+                format!(
+                    "eval-router: live store unavailable ({e}); pass --replay-input <json> or --skip-replay"
+                )
+            })?;
+            let live = load_live_routing_inputs(&store, true)
+                .map_err(|e| format!("eval-router: failed to load live routing inputs ({e})"))?;
+            Ok(build_sanitized_replay(
+                &live.catalog,
+                &live.nodes,
+                &live.episodes,
+                &live.prices,
+            ))
+        },
+    )?;
+    let cls = eval_classifier(&cases, flags.switch("llm-classify"));
+    let report = build_gate_report(&cls, recs.as_deref(), policy);
     if flags.switch("json") {
         super::print(&report);
     } else {
         println!(
-            "eval-router verdict={} | diff={}bps urg={}bps joint={}bps l3->l1={}",
+            "eval-router verdict={} | method={} diff={}bps urg={}bps joint={}bps l3->l1={}",
             report["verdict"],
+            cls["method"],
             cls["difficulty_acc_bps"],
             cls["urgency_acc_bps"],
             cls["joint_acc_bps"],
@@ -82,11 +111,13 @@ pub(super) fn eval_classifier_json(cases_json: &str, force_llm: bool) -> Result<
 
 fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
     let (mut d_ok, mut u_ok, mut j_ok, mut fatal) = (0u64, 0u64, 0u64, 0u64);
-    let (mut method, mut miss) = ("rule-two-axis", Vec::new());
+    let (mut llm_cases, mut rule_cases, mut miss) = (0u64, 0u64, Vec::new());
     for c in cases {
         let out = classify_task_axes(&c.prompt, force_llm);
         if matches!(out.source, ClassifierSource::LlmTwoAxis { .. }) {
-            method = "llm-two-axis";
+            llm_cases += 1;
+        } else {
+            rule_cases += 1;
         }
         let (dm, um) = (out.difficulty == c.difficulty, out.urgency == c.urgency);
         d_ok += u64::from(dm);
@@ -99,17 +130,21 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
             miss.push(json!({"id":c.id,"expected":[c.difficulty,c.urgency],"got":[out.difficulty,out.urgency],"trap_type":c.trap_type}));
         }
     }
+    let method = if llm_cases > 0 {
+        "llm-two-axis"
+    } else {
+        "rule-two-axis"
+    };
     let n = (cases.len() as u64).max(1);
-    json!({"total":cases.len(),"method":method,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"mismatches":miss})
+    json!({"total":cases.len(),"method":method,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"mismatches":miss})
 }
 
 pub(super) fn build_gate_report(
     cls: &Value,
     records: Option<&[SanitizedReplayRecord]>,
     policy: RoutingPolicy,
-    force_llm: bool,
 ) -> Value {
-    let (df, uf) = if force_llm {
+    let (df, uf) = if cls["method"].as_str() == Some("llm-two-axis") {
         (8_500, 9_000)
     } else {
         (4_500, 8_000)
@@ -127,10 +162,11 @@ pub(super) fn build_gate_report(
                 "classifier below floor or fatal l3->l1 miss",
             )
         };
-        return json!({"verdict":v,"reason":r,"classifier_gate":cls,"replay_gate":{"status":"skipped_no_store"}});
+        return json!({"verdict":v,"reason":r,"difficulty_floor_bps":df,"urgency_floor_bps":uf,"classifier_gate":cls,"replay_gate":{"status":"skipped_by_flag"}});
     };
     let cf = evaluate_replay(recs, policy).counterfactual_estimates;
     let base = cf.baseline_on_empirical_switched_observed;
+    let base_judged = base.map_or(0, |m| m.judged_count);
     let cp_d = cf
         .empirical_switched_first_pass_bps
         .zip(base.and_then(|m| m.first_pass_bps))
@@ -142,21 +178,23 @@ pub(super) fn build_gate_report(
             i64::try_from(a.p90_secs).unwrap_or(0) - i64::try_from(b.p90_secs).unwrap_or(0)
         });
     let reg = cp_d.is_some_and(|d| d < -200) || p90_d.is_some_and(|d| d > 30);
-    let low = cf.empirical_switched_count < EMP_PROMOTE_MIN;
+    let low = cf.empirical_switched_count < EMP_PROMOTE_MIN
+        || base_judged < EMP_PROMOTE_MIN
+        || cp_d.is_none();
     let (v, r) = if !cls_ok {
         (
             "reject_regression",
             "classifier below floor or fatal l3->l1 miss",
         )
-    } else if reg {
-        ("reject_regression", "empirical switched subset regressed")
     } else if low {
         (
             "hold_insufficient_empirical",
-            "insufficient empirical switched samples",
+            "insufficient judged empirical switched samples",
         )
+    } else if reg {
+        ("reject_regression", "empirical switched subset regressed")
     } else {
         ("promote", "empirical net gain verified")
     };
-    json!({"verdict":v,"reason":r,"classifier_gate":cls,"replay_gate":{"status":"evaluated","policy":policy,"empirical_switched_count":cf.empirical_switched_count,"prior_quarantined_count":cf.prior_backed_switched_count,"empirical_clean_pass_delta_bps":cp_d,"empirical_p90_delta_secs":p90_d,"regressed":reg}})
+    json!({"verdict":v,"reason":r,"difficulty_floor_bps":df,"urgency_floor_bps":uf,"classifier_gate":cls,"replay_gate":{"status":"evaluated","policy":policy,"empirical_switched_count":cf.empirical_switched_count,"baseline_judged_count":base_judged,"prior_quarantined_count":cf.prior_backed_switched_count,"empirical_clean_pass_delta_bps":cp_d,"empirical_p90_delta_secs":p90_d,"regressed":reg}})
 }
