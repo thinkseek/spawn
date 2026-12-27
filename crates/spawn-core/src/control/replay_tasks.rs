@@ -164,7 +164,7 @@ impl ReplayState {
         }
         ep.last_gate_verdict = Some(outcome.verdict());
         ep.updated_at_ms = at_ms;
-        apply_gate_verdict(ep, outcome, accept_mode);
+        apply_gate_verdict(ep, outcome, accept_mode, r.refusal_kind.as_deref());
     }
 
     pub(super) fn on_task_landed(&mut self, seq: i64, at_ms: i64, task_id: i64) {
@@ -210,7 +210,12 @@ impl ReplayState {
     }
 }
 
-fn apply_gate_verdict(ep: &mut TaskEpisode, outcome: GateOutcome<'_>, accept_mode: AcceptMode) {
+fn apply_gate_verdict(
+    ep: &mut TaskEpisode,
+    outcome: GateOutcome<'_>,
+    accept_mode: AcceptMode,
+    refusal_kind: Option<&str>,
+) {
     match outcome {
         GateOutcome::Accepted { candidate, metric } => {
             ep.state = TaskState::Landing;
@@ -226,7 +231,9 @@ fn apply_gate_verdict(ep: &mut TaskEpisode, outcome: GateOutcome<'_>, accept_mod
             ep.candidate = None;
             ep.review_note = note.map(str::to_string);
             ep.rework += 1;
-            if matches!(outcome, GateOutcome::Rejected { .. }) {
+            if matches!(outcome, GateOutcome::Rejected { .. })
+                && refusal_kind != Some("landing_infra")
+            {
                 ep.quality_rejections += 1;
             }
         }

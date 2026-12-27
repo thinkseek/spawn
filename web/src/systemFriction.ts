@@ -5,11 +5,10 @@ import { readEnum, readNonNegInt as wholeCount } from "./wire.ts";
 
 export const FRICTION_BUCKETS = [
   "handoff_schema_reject",
-  "data_affinity_miss",
   "lease_or_patch_cap",
   "prompt_safety_trip",
   "controller_host_fault",
-  "infra_retry_jitter",
+  "drift_and_stall",
 ] as const;
 export type FrictionBucketKey = (typeof FRICTION_BUCKETS)[number];
 export type FrictionBucketId = FrictionBucketKey | "unknown";
@@ -92,11 +91,10 @@ export const hasSystemFriction = (s: SystemFriction): boolean =>
 
 const BUCKET_WORDS: Record<FrictionBucketId, { zh: string; en: string }> = {
   handoff_schema_reject: { zh: "交接格式拒收", en: "Handoff schema reject" },
-  data_affinity_miss: { zh: "数据亲和未命中", en: "Data affinity miss" },
   lease_or_patch_cap: { zh: "合入冲突或补丁上限", en: "Merge conflict or patch cap" },
   prompt_safety_trip: { zh: "提示词安全检查", en: "Prompt safety trip" },
   controller_host_fault: { zh: "控制器主机故障", en: "Controller host fault" },
-  infra_retry_jitter: { zh: "基础设施重试抖动", en: "Infra retry jitter" },
+  drift_and_stall: { zh: "基线漂移或任务停滞", en: "Base drift or stall" },
   unknown: { zh: "其他摩擦", en: "Other friction" },
 };
 

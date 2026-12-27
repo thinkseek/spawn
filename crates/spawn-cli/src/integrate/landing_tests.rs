@@ -882,6 +882,23 @@ fn cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue() {
         note.contains("verify_chain") || note.contains("attestation"),
         "{note}"
     );
+    assert_eq!(
+        h.store
+            .routed_task(task.id)
+            .unwrap()
+            .unwrap()
+            .quality_rejections,
+        0,
+        "cryptographic landing refusal must not pollute quality_rejections"
+    );
+    assert!(
+        h.store.grading_frictions(0).unwrap().iter().any(|r| {
+            r.task_id == task.id
+                && r.incident.bucket == spawn_core::grading::FrictionBucket::LeaseOrPatchCap {}
+                && r.incident.wasted_secs == 0
+        }),
+        "cryptographic landing refusal must be booked under LeaseOrPatchCap with 0s wasted"
+    );
     // Main was never advanced.
     assert_eq!(h.source_main(), h.base_sha);
     assert_ne!(cand_sha, h.source_main());

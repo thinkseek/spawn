@@ -348,77 +348,10 @@ fn parse_spawn_mission_row(
 }
 
 fn parse_epoch_secs(text: &str) -> Option<i64> {
-    let text = text.trim();
-    let b = text.as_bytes();
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b't' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let part = |s: usize, e: usize| text.get(s..e)?.parse::<i64>().ok();
-    let (year, month, day, hour, minute, second) = (
-        part(0, 4)?,
-        part(5, 7)?,
-        part(8, 10)?,
-        part(11, 13)?,
-        part(14, 16)?,
-        part(17, 19)?,
-    );
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let mut rest = &text[19..];
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        rest = &frac[digits..];
-    }
-    let offset_secs = match rest {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = match *rest.as_bytes().first()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
-                return None;
-            }
-            let (oh, om) = (
-                rest.get(1..3)?.parse::<i64>().ok()?,
-                rest.get(4..6)?.parse::<i64>().ok()?,
-            );
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            sign * (oh * 3_600 + om * 60)
-        }
-    };
-    Some(
-        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second.min(59)
-            - offset_secs,
-    )
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let s = text.trim();
+    (s.len() >= 20)
+        .then(|| crate::scorecard::time::parse_rfc3339(s).map(|ms| ms.div_euclid(1000)))
+        .flatten()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -426,6 +359,17 @@ struct Applied {
     opened: u64,
     updated: u64,
     closed: u64,
+}
+
+impl Applied {
+    fn count(&mut self, action: &FrictionAnalystAction) {
+        match action {
+            FrictionAnalystAction::CreateIssue { .. } => self.opened += 1,
+            FrictionAnalystAction::CommentIssue { .. } => self.updated += 1,
+            FrictionAnalystAction::CloseResolved { .. } => self.closed += 1,
+            FrictionAnalystAction::Skip { .. } => {}
+        }
+    }
 }
 
 fn gh_argv(repo: &str, action: &FrictionAnalystAction) -> Option<Vec<String>> {
@@ -457,20 +401,9 @@ fn apply_actions<F>(
 where
     F: FnMut(&[String]) -> Result<(), String>,
 {
-    let mut applied = Applied::default();
-    for action in actions {
-        let Some(argv) = gh_argv(repo, action) else {
-            continue;
-        };
-        run(&argv)?;
-        match action {
-            FrictionAnalystAction::CreateIssue { .. } => applied.opened += 1,
-            FrictionAnalystAction::CommentIssue { .. } => applied.updated += 1,
-            FrictionAnalystAction::CloseResolved { .. } => applied.closed += 1,
-            FrictionAnalystAction::Skip { .. } => {}
-        }
-    }
-    Ok(applied)
+    apply_spawn_actions(actions, |action| {
+        gh_argv(repo, action).map_or(Ok(()), |argv| run(&argv))
+    })
 }
 
 fn apply_spawn_actions<F>(actions: &[FrictionAnalystAction], mut run: F) -> Result<Applied, String>
@@ -482,12 +415,7 @@ where
         if a.mutates() {
             run(a)?;
         }
-        match a {
-            FrictionAnalystAction::CreateIssue { .. } => applied.opened += 1,
-            FrictionAnalystAction::CommentIssue { .. } => applied.updated += 1,
-            FrictionAnalystAction::CloseResolved { .. } => applied.closed += 1,
-            FrictionAnalystAction::Skip { .. } => {}
-        }
+        applied.count(a);
     }
     Ok(applied)
 }
@@ -1145,7 +1073,7 @@ mod tests {
         let board = json!({"missions": [
             {"id": 101, "origin": LABEL, "state": "open", "text": "fault\n\n<!-- spawn-friction:spawn-friction:spawn:controller_host_fault -->\nbody", "updated_at_ms": 1_796_947_200_000i64},
             {"id": 102, "origin": LABEL, "state": "done", "text": "cap\n\n<!-- spawn-friction:spawn-friction:spawn:lease_or_patch_cap -->", "updated_at_ms": 1_796_947_200_000i64},
-            {"id": 103, "origin": LABEL, "state": "active", "text": "jitter\n\n<!-- spawn-friction:spawn-friction:spawn:infra_retry_jitter -->", "created_at_ms": 1_796_947_200_000i64},
+            {"id": 103, "origin": LABEL, "state": "active", "text": "drift\n\n<!-- spawn-friction:spawn-friction:spawn:drift_and_stall -->", "created_at_ms": 1_796_947_200_000i64},
             {"id": 104, "origin": LABEL, "state": "dropped", "text": "trip\n\n<!-- spawn-friction:spawn-friction:spawn:prompt_safety_trip -->", "updated_at_ms": 1_796_947_200_000i64},
             {"id": 105, "origin": LABEL, "state": "open", "text": "no marker", "updated_at_ms": 1_796_947_200_000i64},
             {"id": 106, "origin": "human", "state": "open", "text": "<!-- spawn-friction:spawn-friction:spawn:controller_host_fault -->", "updated_at_ms": 1_796_947_200_000i64}

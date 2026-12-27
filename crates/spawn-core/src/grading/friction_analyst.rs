@@ -190,11 +190,8 @@ impl FrictionBucket {
             Self::HandoffSchemaReject {} => {
                 "Make the handoff draft satisfy the schema before the send-back, so the work reaches judgment."
             }
-            Self::DataAffinityMiss {} => {
-                "Place the task on a node whose labels match the data it names (issue #678 closed the miss; this bucket stays for the record it was measured over)."
-            }
             Self::LeaseOrPatchCap {} => {
-                "Serialize the landing lease or split the patch so it fits the cap; a conflict is the system's, not the work's."
+                "Serialize the landing lease or split the patch so it fits the cap; a conflict or landing refusal is the system's, not the work's."
             }
             Self::PromptSafetyTrip {} => {
                 "Keep prompts on task: a classifier trip is spent on the system's own review, not on the work."
@@ -202,8 +199,8 @@ impl FrictionBucket {
             Self::ControllerHostFault {} => {
                 "Repair the controller's host (disk, memory, process limits); the gate never judged the work."
             }
-            Self::InfraRetryJitter {} => {
-                "Steady the delivery and retry timing, so the system's own jitter stops costing a task."
+            Self::DriftAndStall {} => {
+                "Rebase or narrow long-running tasks so an advancing base does not drift or stall them."
             }
         }
     }
@@ -220,11 +217,8 @@ fn friction_issue_title(
     window_hours: u64,
 ) -> String {
     format!(
-        "spawn-friction {}: {} incidents, {}s wasted in the last {}h",
-        bucket.as_str(),
-        incidents,
-        wasted_secs,
-        window_hours
+        "spawn-friction {}: {incidents} incidents, {wasted_secs}s wasted in the last {window_hours}h",
+        bucket.as_str()
     )
 }
 
@@ -240,12 +234,7 @@ fn friction_issue_body(
     format!(
         "{FRICTION_MARKER_OPEN}{fingerprint} {FRICTION_MARKER_CLOSE}\n\
          The friction analyst files one issue per bucket and updates it while the bucket keeps recurring; it closes the issue when the bucket stops in the window. Written from the record alone (objective 680, slice C).\n\n\
-         - bucket: `{}`\n\
-         - incidents in the last {window_hours}h: {incidents}\n\
-         - affected tasks: {affected_tasks}\n\
-         - wasted: {wasted_secs}s\n\
-         - system-friction tax: {} of judged tasks\n\n\
-         What to do: {}\n",
+         - bucket: `{}`\n- incidents in the last {window_hours}h: {incidents}\n- affected tasks: {affected_tasks}\n- wasted: {wasted_secs}s\n- system-friction tax: {} of judged tasks\n\nWhat to do: {}\n",
         bucket.as_str(),
         tax_percent(tax_milli),
         bucket.remediation()
