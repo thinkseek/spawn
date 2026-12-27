@@ -454,7 +454,7 @@ function cost(now, window, missionRaw = null) {
     trend: Array.from({ length: 24 }, (_, i) => ({ since_ms: now - span + i * step, usd: empty ? 0 : Math.round((1.2 + Math.sin(i / 3)) * 100) / 100 + 0.6, unpriced_tokens: 0 })),
     trend_step_ms: step,
     node_usage: {
-      total: { usd: 4.85, messages: 26, tokens: { input: 24_000, output: 3_600, cache_write: 0, cache_read: 98_000 }, unpriced_tokens: 12_500 },
+      total: { usd: 38.65, messages: 84, tokens: { input: 129_000, output: 17_700, cache_write: 0, cache_read: 415_300 }, unpriced_tokens: 12_500 },
       by_node: [
         { node: "mac24", status: "reported", last_recorded_at_ms: now - 60_000, messages: 18, tokens: { input: 16_000, output: 2_400, cache_write: 0, cache_read: 64_000 }, usd: 3.65, sources: ["agy", "claude"] },
         { node: "n252", status: "stale", last_recorded_at_ms: now - 2 * HOUR, messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 34_000 }, usd: 1.2, sources: ["t3"] },

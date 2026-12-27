@@ -285,9 +285,10 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
             const sortedModels = sortNodeUsageModels(data.node_usage.by_model);
             const tierCounts: Record<ModelTier, number> = { payg_api: 0, fixed_subscription: 0, internal_free: 0 };
             for (const m of sortedModels) tierCounts[classifyModelTier(m.source, m.model)] += 1;
-            const visibleModels = tierFilter === "all"
+            const activeTier = tierFilter !== "all" && tierCounts[tierFilter] > 0 ? tierFilter : "all";
+            const visibleModels = activeTier === "all"
               ? sortedModels
-              : sortedModels.filter((m) => classifyModelTier(m.source, m.model) === tierFilter);
+              : sortedModels.filter((m) => classifyModelTier(m.source, m.model) === activeTier);
             const tierOptions = ([
               ["all", t(`全部 (${sortedModels.length})`, `All (${sortedModels.length})`)],
               ["payg_api", t(`按量 (${tierCounts.payg_api})`, `PAYG (${tierCounts.payg_api})`)],
@@ -350,12 +351,12 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                             key={id}
                             type="button"
                             data-testid={`cost-node-tier-${id}`}
-                            aria-pressed={tierFilter === id}
+                            aria-pressed={activeTier === id}
                             onClick={() => setTierFilter(id)}
                             className={cx(
                               "tnum rounded-chip border px-2 py-0.5 text-micro transition-colors",
                               FOCUS_RING,
-                              tierFilter === id
+                              activeTier === id
                                 ? "border-info/40 bg-info-tint font-medium text-info"
                                 : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover",
                             )}
