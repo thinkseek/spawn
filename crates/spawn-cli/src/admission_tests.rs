@@ -1570,3 +1570,147 @@ fn record_audit_failure_releases_claimed_fence_for_retry() {
     .expect("retry outbound succeeds without fence_claim_mismatch");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn paid_concurrent_replay_audit_failure_and_dry_run_do_not_cancel_owners_reservation() {
+    let schema = TestSchema::new("paid_replay_audit_dryrun");
+    let store = schema.store();
+    let acct = "acct_paid_replay_own";
+    let grant = "grant_paid_replay_own";
+    let mission = setup_env(&store, "/tmp/repo-paid-replay-audit", acct, grant, 5, true);
+    let key = "paid-replay-audit-key";
+    let req = paid_request(
+        mission,
+        705,
+        acct,
+        "claude-sonnet-4-6",
+        Some(grant),
+        DispatchEntry::Initial {},
+        key,
+    );
+
+    let AdmissionGateOutcome::Admitted(owner) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("owner admitted");
+    };
+    let res_id = owner.reservation_id.clone().expect("owner has reservation");
+    assert!(owner.owns_reservation);
+
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    let query_state = |db: &mut postgres::Client| -> (String, i32) {
+        let state: String = db
+            .query_one(
+                "select state from spawn_budget_reservations where reservation_id = $1",
+                &[&res_id],
+            )
+            .unwrap()
+            .get(0);
+        let uses: i32 = db
+            .query_one(
+                "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+                &[&grant],
+            )
+            .unwrap()
+            .get(0);
+        (state, uses)
+    };
+
+    // Sub-case 1: concurrent paid dry-run replay must not cancel owner's reservation.
+    let AdmissionGateOutcome::Admitted(replay_dry) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("concurrent paid dry-run admitted");
+    };
+    assert_eq!(replay_dry.reservation_id.as_deref(), Some(res_id.as_str()));
+    assert!(!replay_dry.owns_reservation);
+    cancel_before_outbound(&store, &replay_dry);
+    assert_eq!(query_state(&mut db), ("reserved".into(), 1));
+
+    // Sub-case 2: concurrent paid replay audit failure must not cancel owner's reservation.
+    db.batch_execute(
+        "create or replace function test_fail_paid_replay_audit() returns trigger language plpgsql as $$
+         begin
+             raise exception 'injected paid replay audit failure';
+         end $$;
+         create trigger trg_test_fail_paid_replay_audit before insert on spawn_dispatch_audit
+             for each row execute function test_fail_paid_replay_audit();",
+    )
+    .unwrap();
+
+    let err = admit_dispatch(&store, &req).unwrap_err();
+    assert!(err.contains("injected paid replay audit failure"), "{err}");
+
+    db.batch_execute(
+        "drop trigger trg_test_fail_paid_replay_audit on spawn_dispatch_audit;
+         drop function test_fail_paid_replay_audit();",
+    )
+    .unwrap();
+    assert_eq!(query_state(&mut db), ("reserved".into(), 1));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &owner, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(OutboundOutcome::Completed {
+            output: (),
+            receipt_id: Some("rcpt-paid-owner".into()),
+            actual_micro_usd: Some(220_000),
+        })
+    })
+    .expect("owner outbound succeeds and settles");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(query_state(&mut db), ("settled".into(), 1));
+}
+
+#[test]
+fn paid_owner_audit_failure_cancels_its_own_reservation() {
+    let schema = TestSchema::new("paid_owner_audit_fail");
+    let store = schema.store();
+    let acct = "acct_paid_owner_fail";
+    let grant = "grant_paid_owner_fail";
+    let mission = setup_env(&store, "/tmp/repo-paid-owner-fail", acct, grant, 5, true);
+    let key = "paid-owner-audit-fail";
+    let req = paid_request(
+        mission,
+        706,
+        acct,
+        "claude-sonnet-4-6",
+        Some(grant),
+        DispatchEntry::Initial {},
+        key,
+    );
+
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    db.batch_execute(
+        "create or replace function test_fail_paid_owner_audit() returns trigger language plpgsql as $$
+         begin
+             raise exception 'injected paid owner audit failure';
+         end $$;
+         create trigger trg_test_fail_paid_owner_audit before insert on spawn_dispatch_audit
+             for each row execute function test_fail_paid_owner_audit();",
+    )
+    .unwrap();
+
+    let err = admit_dispatch(&store, &req).unwrap_err();
+    assert!(err.contains("injected paid owner audit failure"), "{err}");
+
+    db.batch_execute(
+        "drop trigger trg_test_fail_paid_owner_audit on spawn_dispatch_audit;
+         drop function test_fail_paid_owner_audit();",
+    )
+    .unwrap();
+
+    let state: String = db
+        .query_one(
+            "select state from spawn_budget_reservations where idempotency_key = $1",
+            &[&key],
+        )
+        .unwrap()
+        .get(0);
+    let uses: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+            &[&grant],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "cancelled_before_outbound");
+    assert_eq!(uses, 0);
+}
