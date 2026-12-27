@@ -45,11 +45,9 @@ export interface NodeGuardian {
   terminal_local: string | null;
   engine: string | null;
   model: string | null;
-  primary_engine: string | null;
   primary_model: string | null;
   fallback: boolean;
   fallback_reason: GuardianFallbackReason | null;
-  switches: number;
   pool_size: number | null;
   healthy_candidates: number | null;
   candidates: string[] | null;
@@ -91,7 +89,6 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
         effectiveState === "working" ||
         effectiveState === "idle";
   const restarts = number(g.restarts);
-  const switches = number(g.switches);
   const rawReason = trimmedText(g.fallback_reason);
   const fallbackReason =
     rawReason && (FALLBACK_REASONS as readonly string[]).includes(rawReason)
@@ -108,11 +105,9 @@ export function guardianOf(raw: unknown): NodeGuardian | null {
     terminal_local: trimmedText(g.terminal_local),
     engine: trimmedText(g.engine),
     model: trimmedText(g.model),
-    primary_engine: trimmedText(g.primary_engine),
     primary_model: trimmedText(g.primary_model),
     fallback: g.fallback === true,
     fallback_reason: fallbackReason,
-    switches: switches !== null && switches >= 0 ? Math.floor(switches) : 0,
     pool_size: number(g.pool_size),
     healthy_candidates: number(g.healthy_candidates),
     candidates: previewLinesOf(g.candidates),
