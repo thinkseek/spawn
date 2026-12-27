@@ -111,6 +111,10 @@ fn semantic_axis_classifier_parses_json_and_falls_back_to_rules() {
         parse_axis_json("Thinking...\n```json\n{\"difficulty\":\"l1\",\"urgency\":\"async\"}\n```"),
         Some((TaskDifficulty::L1, TaskUrgency::Async))
     );
+    assert_eq!(
+        parse_axis_json(r#"{"difficulty":" L2 ","urgency":"Async"}"#),
+        Some((TaskDifficulty::L2, TaskUrgency::Async))
+    );
     assert_eq!(parse_axis_json("not valid json"), None);
 
     // Without SPAWN_AXIS_CLASSIFIER_* env and force_llm=false, deterministically uses rule-two-axis
@@ -118,6 +122,153 @@ fn semantic_axis_classifier_parses_json_and_falls_back_to_rules() {
     assert_eq!(cls.difficulty, TaskDifficulty::L3);
     assert_eq!(cls.urgency, TaskUrgency::Async);
     assert_eq!(cls.source, ClassifierSource::RuleTwoAxis {});
+}
+
+struct MockResp(u16, Option<(&'static str, &'static str)>, String);
+
+fn serve_responses(responses: Vec<MockResp>) -> (String, std::thread::JoinHandle<usize>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind test server");
+    let url = format!("http://{}", server.server_addr());
+    let handle = std::thread::spawn(move || {
+        let mut handled = 0usize;
+        for MockResp(status, hdr, body) in responses {
+            let Ok(req) = server.recv() else { break };
+            handled += 1;
+            let mut resp = tiny_http::Response::from_string(body).with_status_code(status);
+            if let Some((k, v)) = hdr {
+                resp = resp.with_header(
+                    tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header"),
+                );
+            }
+            req.respond(resp).expect("respond");
+        }
+        handled
+    });
+    (url, handle)
+}
+
+#[test]
+fn semantic_classifier_classifies_outputs_and_bounds_retries() {
+    use super::super::semantic_classifier::{AttemptOutcome, classify_curl_output, run_with_retry};
+    use std::time::Duration;
+
+    let ok_body = format!(
+        "{}\n200",
+        json!({"content":[{"type":"text","text":"{\"difficulty\":\"L3\",\"urgency\":\"Async\"}"}]})
+    );
+    assert_eq!(
+        classify_curl_output(Some(0), ok_body.as_bytes()),
+        AttemptOutcome::Parsed(TaskDifficulty::L3, TaskUrgency::Async)
+    );
+    assert_eq!(
+        classify_curl_output(Some(0), b"{bad json\n200"),
+        AttemptOutcome::NonRetryable
+    );
+    for status in [408, 429, 503] {
+        let payload = format!("{{\"error\":\"tmp\"}}\n{status}");
+        assert_eq!(
+            classify_curl_output(Some(0), payload.as_bytes()),
+            AttemptOutcome::Retryable
+        );
+    }
+    for status in [400, 401] {
+        let payload = format!("{{\"error\":\"fatal\"}}\n{status}");
+        assert_eq!(
+            classify_curl_output(Some(0), payload.as_bytes()),
+            AttemptOutcome::NonRetryable
+        );
+    }
+    assert_eq!(
+        classify_curl_output(Some(28), b""),
+        AttemptOutcome::Retryable
+    );
+    assert_eq!(
+        classify_curl_output(Some(56), b""),
+        AttemptOutcome::Retryable
+    );
+    assert_eq!(
+        classify_curl_output(Some(7), b""),
+        AttemptOutcome::NonRetryable
+    );
+
+    let mut calls = 0usize;
+    let res = run_with_retry(
+        Duration::from_secs(8),
+        &[Duration::from_millis(1), Duration::from_millis(1)],
+        |_| {
+            calls += 1;
+            if calls < 3 {
+                AttemptOutcome::Retryable
+            } else {
+                AttemptOutcome::Parsed(TaskDifficulty::L2, TaskUrgency::Interactive)
+            }
+        },
+    );
+    assert_eq!(res, Some((TaskDifficulty::L2, TaskUrgency::Interactive)));
+    assert_eq!(calls, 3);
+
+    calls = 0;
+    assert_eq!(
+        run_with_retry(Duration::from_secs(8), &[Duration::from_millis(1)], |_| {
+            calls += 1;
+            AttemptOutcome::NonRetryable
+        }),
+        None
+    );
+    assert_eq!(calls, 1);
+
+    calls = 0;
+    assert_eq!(
+        run_with_retry(
+            Duration::from_secs(2),
+            &[Duration::from_millis(1_100)],
+            |_| {
+                calls += 1;
+                AttemptOutcome::Retryable
+            }
+        ),
+        None
+    );
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn semantic_classifier_retries_429_and_5xx_via_http() {
+    use super::super::semantic_classifier::classify_endpoint_for_test;
+    use std::time::Duration;
+
+    let ok_json =
+        json!({"content":[{"type":"text","text":"{\"difficulty\":\"L3\",\"urgency\":\"Async\"}"}]})
+            .to_string();
+    let (url_a, th_a) = serve_responses(vec![
+        MockResp(429, Some(("Retry-After", "1")), "rate limited".into()),
+        MockResp(503, None, "unavailable".into()),
+        MockResp(200, None, ok_json),
+    ]);
+    let got = classify_endpoint_for_test(
+        &url_a,
+        "test-model",
+        "test-token",
+        "fix raft bug",
+        Duration::from_secs(8),
+        &[Duration::from_millis(10), Duration::from_millis(10)],
+    );
+    assert_eq!(got, Some((TaskDifficulty::L3, TaskUrgency::Async)));
+    assert_eq!(th_a.join().expect("server a"), 3);
+
+    let (url_b, th_b) = serve_responses(vec![MockResp(401, None, "unauthorized".into())]);
+    assert_eq!(
+        classify_endpoint_for_test(
+            &url_b,
+            "test-model",
+            "test-token",
+            "fix typo",
+            Duration::from_secs(8),
+            &[Duration::from_millis(10)],
+        ),
+        None
+    );
+    assert_eq!(th_b.join().expect("server b"), 1);
 }
 
 #[test]
