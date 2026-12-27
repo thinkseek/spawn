@@ -631,6 +631,15 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
         )
         .as_ref()
         .clone()
+    } else if req.path == "/api/graft/monitor" {
+        let mon_accepted = serve::graft_monitor::monitor_cache_age(req.header("cache-control"));
+        serve::graft_monitor::cached_monitor_answer(
+            &req.query,
+            mon_accepted,
+            Some(&state.pools.reader),
+        )
+        .as_ref()
+        .clone()
     } else {
         serve::run_with_reader_pool_status(
             &state.pools.reader,
@@ -640,7 +649,6 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
                 "/api/episodes" => serve::episodes_answer(&req.query),
                 "/api/hardware" => serve::hardware::hardware_answer(&req.query),
                 "/api/scorecard/delivery" => serve::delivery_outcome_answer(&req.query),
-                "/api/graft/monitor" => serve::graft_monitor::monitor_answer(&req.query),
                 _ => {
                     let Some(read) =
                         serve::reader(&req.path, &req.query, serve::Freshness::of(accepted))

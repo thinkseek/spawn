@@ -406,6 +406,12 @@ pub(super) fn shared(path: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AnswerStamp([i64; 5]);
 
+impl AnswerStamp {
+    pub(super) const fn from_raw(raw: [i64; 5]) -> Self {
+        Self(raw)
+    }
+}
+
 pub(super) fn valid_for(path: &str) -> Duration {
     match path {
         "/api/home" => Duration::from_secs(15),

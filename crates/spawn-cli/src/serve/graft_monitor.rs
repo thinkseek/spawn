@@ -1,11 +1,13 @@
 //! Long-term Graft monitoring, watchdog ingest, live primary probe & Guardian status
 //! for `GET|HEAD|POST /api/graft/monitor`.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -20,8 +22,42 @@ use crate::integrate::remote::{GRAFT_CONFIG_ENV, load_graft_config, loopback_get
 
 const INGEST_TOKEN_FILE_ENV: &str = "SPAWN_GRAFT_MONITOR_TOKEN_FILE";
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MONITOR_CACHE_TTL: Duration = Duration::from_secs(15);
+const LIVE_PRIMARY_TTL: Duration = Duration::from_secs(15);
+const HOST_CACHE_CAP: usize = 32;
+const EPOCH_CACHE_CAP: usize = 64;
+
+type FileSig = (u128, u64, u64);
+type HostFileCache = HashMap<PathBuf, (FileSig, Arc<Vec<WatchdogSample>>)>;
 
 static WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static DIR_INGEST_EPOCHS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HOST_FILE_CACHE: LazyLock<Mutex<HostFileCache>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIVE_PRIMARY_CACHE: LazyLock<Mutex<Option<(Instant, Value)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn bump_ingest_epoch(dir: &Path) -> u64 {
+    let mut epochs = DIR_INGEST_EPOCHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if epochs.len() >= EPOCH_CACHE_CAP && !epochs.contains_key(dir) {
+        epochs.clear();
+    }
+    let entry = epochs.entry(dir.to_path_buf()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
+fn ingest_epoch_for(dir: &Path) -> u64 {
+    DIR_INGEST_EPOCHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(dir)
+        .copied()
+        .unwrap_or(0)
+}
 
 pub(super) fn parse_window(query: &str) -> Result<(&'static str, i64), String> {
     let name = query
@@ -195,6 +231,7 @@ pub(super) fn ingest_sample_into(
         let _ = fs::remove_file(&tmp);
         format!("rename: {e}")
     })?;
+    bump_ingest_epoch(dir);
     Ok(lines.len())
 }
 
@@ -219,17 +256,47 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
 
 const GUARDIAN_RETIRED_MS: i64 = 86_400_000;
 
-fn build_host_card(path: &Path, cutoff: i64, at_ms: i64) -> Option<Value> {
-    if fs::metadata(path).map_or(true, |m| m.len() > MAX_FILE_BYTES) {
+fn load_host_samples(path: &Path) -> Option<Arc<Vec<WatchdogSample>>> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
         return None;
     }
-    let all: Vec<WatchdogSample> = fs::read_to_string(path)
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let sig: FileSig = (mtime_ns, meta.len(), meta.ino());
+    {
+        let cache = HOST_FILE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_sig, samples)) = cache.get(path)
+            && *cached_sig == sig
+        {
+            return Some(Arc::clone(samples));
+        }
+    }
+    let parsed: Vec<WatchdogSample> = fs::read_to_string(path)
         .ok()?
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
+    let samples = Arc::new(parsed);
+    let mut cache = HOST_FILE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= HOST_CACHE_CAP && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (sig, Arc::clone(&samples)));
+    Some(samples)
+}
+
+fn build_host_card(path: &Path, cutoff: i64, at_ms: i64) -> Option<Value> {
+    let all = load_host_samples(path)?;
     let latest = all.last()?.clone();
-    let in_win: Vec<WatchdogSample> = all.into_iter().filter(|s| s.at_ms >= cutoff).collect();
+    let in_win: Vec<WatchdogSample> = all.iter().filter(|s| s.at_ms >= cutoff).cloned().collect();
     let slice = if in_win.is_empty() {
         std::slice::from_ref(&latest)
     } else {
@@ -276,6 +343,16 @@ fn probe_live_primary() -> Value {
     let Some(cfg_path) = env_nonempty(GRAFT_CONFIG_ENV) else {
         return json!({"configured": false});
     };
+    {
+        let cache = LIVE_PRIMARY_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, val)) = cache.as_ref()
+            && at.elapsed() <= LIVE_PRIMARY_TTL
+        {
+            return val.clone();
+        }
+    }
     let cfg = match load_graft_config(&cfg_path) {
         Ok(c) => c,
         Err(e) => return json!({"configured": true, "healthy": false, "error": redact(&e)}),
@@ -284,26 +361,38 @@ fn probe_live_primary() -> Value {
         let raw = loopback_get_json(&cfg.url, GRAFT_CONFIG_ENV, p, tok)?;
         serde_json::from_slice::<Value>(&raw).map_err(|e| format!("parse {p}: {e}"))
     };
-    match (
-        get("/healthz", None),
-        get("/api/v1/metrics", cfg.token.as_ref().map(|t| t.as_str())),
-    ) {
-        (Ok(h), Ok(m)) => {
+    let payload = match get("/api/v1/metrics", cfg.token.as_ref().map(|t| t.as_str())) {
+        Ok(m) => {
+            let (healthy, commit) = if m["commit"].is_null() {
+                match get("/healthz", None) {
+                    Ok(h) => (h["ok"] == true, h["commit"].clone()),
+                    Err(e) => {
+                        return json!({"configured": true, "healthy": false, "error": redact(&e)});
+                    }
+                }
+            } else {
+                (m["version"].is_string(), m["commit"].clone())
+            };
             let bad = m["unhealthy_peers"].as_array().cloned().unwrap_or_default();
             let repos: Vec<Value> = m["repos"]
                 .as_array()
                 .map_or_else(Vec::new, |a| a.iter().map(map_live_repo).collect());
             json!({
-                "configured": true, "healthy": h["ok"] == true && bad.is_empty(),
-                "commit": h["commit"], "version": m["version"], "uptime_secs": m["uptime_secs"],
+                "configured": true, "healthy": healthy && bad.is_empty(),
+                "commit": commit, "version": m["version"], "uptime_secs": m["uptime_secs"],
                 "unhealthy_peers": bad, "staged_peers": m["staged_peers"],
                 "runtime": m["runtime"], "totals": m["totals"], "repos": repos,
             })
         }
-        (Err(e), _) | (_, Err(e)) => {
-            json!({"configured": true, "healthy": false, "error": redact(&e)})
+        Err(e) => {
+            return json!({"configured": true, "healthy": false, "error": redact(&e)});
         }
-    }
+    };
+    let mut cache = LIVE_PRIMARY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = Some((Instant::now(), payload.clone()));
+    payload
 }
 
 pub(super) fn build_monitor_payload(
@@ -405,13 +494,7 @@ pub(super) fn build_monitor_payload(
     }))
 }
 
-pub(in crate::serve) fn monitor_answer(query: &str) -> answers::Answer {
-    let read = open_optional_store()
-        .and_then(|pg| build_monitor_payload(&monitor_dir(), query, now_ms(), pg.as_deref(), true));
-    answers::answer("/api/graft/monitor", read, BAD_REQUEST)
-}
-
-/// Authenticated monitor route: POST ingest (session write) or the GET answer.
+/// Authenticated monitor route: POST ingest (session write) or cached GET/HEAD answer.
 pub(super) fn answer(
     guarded: super::GuardedRequest,
     query: &str,
@@ -420,7 +503,84 @@ pub(super) fn answer(
     if guarded.request().method() == &tiny_http::Method::Post {
         return super::finish(guarded, respond_ingest);
     }
-    super::respond_get_answer(guarded, shared, || monitor_answer(query))
+    if !super::is_read_method(guarded.request()) {
+        return super::finish(guarded, |req| super::respond_not_allowed(req, "GET"));
+    }
+    let accepted = monitor_cache_age(header(guarded.request(), "Cache-Control"));
+    let answer = cached_monitor_answer(query, accepted, super::reader_pool(shared));
+    super::finish(guarded, |req| super::respond_answer(req, &answer))
+}
+
+pub(in crate::serve) fn cached_monitor_answer(
+    query: &str,
+    accepted: Duration,
+    pool: Option<&Arc<super::ipc::RoleConnPool>>,
+) -> Arc<answers::Answer> {
+    let ttl_ms = i64::try_from(MONITOR_CACHE_TTL.as_millis()).unwrap_or(15_000);
+    cached_monitor_answer_at(
+        &monitor_dir(),
+        query,
+        accepted,
+        pool,
+        true,
+        now_ms() / ttl_ms,
+    )
+}
+
+pub(in crate::serve) fn monitor_cache_age(cache_control: Option<&str>) -> Duration {
+    match cache_control {
+        None => Duration::from_nanos(1),
+        Some(_) => answers::accepted_age(cache_control),
+    }
+}
+
+fn expire_on_server_error(ans: answers::Answer) -> answers::Answer {
+    if ans.status >= 500 {
+        answers::Answer::new_with_deadline(ans.status, ans.body, ans.etag, Some(0))
+    } else {
+        ans
+    }
+}
+
+fn cached_monitor_answer_at(
+    dir: &Path,
+    query: &str,
+    accepted: Duration,
+    pool: Option<&Arc<super::ipc::RoleConnPool>>,
+    include_live: bool,
+    time_bucket: i64,
+) -> Arc<answers::Answer> {
+    let stamp = || {
+        let control = super::serve_watermark(pool).map_or(0, |m| m.control_seq);
+        let epoch = i64::try_from(ingest_epoch_for(dir)).unwrap_or(i64::MAX);
+        Some(answers::AnswerStamp::from_raw([
+            control,
+            epoch,
+            time_bucket,
+            0,
+            0,
+        ]))
+    };
+    let cache_key = if include_live {
+        answers::key("/api/graft/monitor", query)
+    } else {
+        answers::key(&format!("/api/graft/monitor/{}", dir.display()), query)
+    };
+    let compute = || {
+        let ans = super::with_reader(
+            pool,
+            || {
+                let read = open_optional_store().and_then(|pg| {
+                    build_monitor_payload(dir, query, now_ms(), pg.as_deref(), include_live)
+                });
+                answers::answer("/api/graft/monitor", read, BAD_REQUEST)
+            },
+            |a| a.status == 500,
+            super::busy_answer,
+        );
+        expire_on_server_error(ans)
+    };
+    answers::ANSWERS.get_validated(&cache_key, accepted, MONITOR_CACHE_TTL, stamp, compute)
 }
 
 #[cfg(test)]

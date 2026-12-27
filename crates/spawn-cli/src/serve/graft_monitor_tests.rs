@@ -182,3 +182,88 @@ fn graft_monitor_desired_alerts_and_staged_fields() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn graft_monitor_host_cache_and_answer_invalidation() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-gm-cache-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let now = 1_798_200_000_000_i64;
+    let e0 = ingest_epoch_for(&dir);
+
+    ingest_sample_into(&dir, sample("n252", now - 60_000, 30.0), now).unwrap();
+    let e1 = ingest_epoch_for(&dir);
+    assert!(e1 > e0, "per-dir ingest epoch must increment on ingest");
+
+    // Repeated load_host_samples hits HOST_FILE_CACHE (same Arc allocation).
+    let path = dir.join("n252.jsonl");
+    let s1 = load_host_samples(&path).unwrap();
+    let s2 = load_host_samples(&path).unwrap();
+    assert!(Arc::ptr_eq(&s1, &s2), "unchanged file must hit Arc cache");
+    assert_eq!(s1.len(), 1);
+
+    // Appending via ingest_sample_into reloads immediately with fresh Arc.
+    ingest_sample_into(&dir, sample("n252", now - 10_000, 31.5), now).unwrap();
+    let e2 = ingest_epoch_for(&dir);
+    assert!(
+        e2 > e1,
+        "per-dir ingest epoch must advance on second ingest"
+    );
+    let s3 = load_host_samples(&path).unwrap();
+    assert!(!Arc::ptr_eq(&s1, &s3), "updated file must reload Arc");
+    assert_eq!(s3.len(), 2);
+
+    // cached_monitor_answer_at reuses Arc<Answer> within TTL when stamp matches.
+    let cache_age = monitor_cache_age(None);
+    let a1 = cached_monitor_answer_at(&dir, "window=24h", cache_age, None, false, 100);
+    let a2 = cached_monitor_answer_at(&dir, "window=24h", cache_age, None, false, 100);
+    assert!(
+        Arc::ptr_eq(&a1, &a2),
+        "repeat call within TTL must reuse Answer"
+    );
+
+    // Explicit Duration::ZERO bypasses cache.
+    let a3 = cached_monitor_answer_at(&dir, "window=24h", Duration::ZERO, None, false, 100);
+    assert!(
+        !Arc::ptr_eq(&a1, &a3),
+        "Duration::ZERO must recompute Answer"
+    );
+
+    // Ingest bumps per-dir epoch and invalidates cached Answer immediately even within TTL.
+    ingest_sample_into(&dir, sample("n252", now, 32.0), now).unwrap();
+    let a4 = cached_monitor_answer_at(&dir, "window=24h", cache_age, None, false, 100);
+    assert!(
+        !Arc::ptr_eq(&a3, &a4),
+        "ingest must invalidate cached Answer"
+    );
+
+    // 5xx responses expire immediately so ANSWERS never sticky-caches them.
+    let err_key = format!("/api/graft/monitor/err-test-{}", dir.display());
+    let err_stamp = || Some(answers::AnswerStamp::from_raw([1, 1, 100, 0, 0]));
+    let e_first =
+        answers::ANSWERS.get_validated(&err_key, cache_age, MONITOR_CACHE_TTL, err_stamp, || {
+            expire_on_server_error(answers::Answer::new(
+                503,
+                r#"{"error":"busy"}"#.into(),
+                None,
+            ))
+        });
+    assert_eq!(e_first.status, 503);
+    let e_second =
+        answers::ANSWERS.get_validated(&err_key, cache_age, MONITOR_CACHE_TTL, err_stamp, || {
+            expire_on_server_error(answers::Answer::new(200, "{}".into(), None))
+        });
+    assert_eq!(
+        e_second.status, 200,
+        "503 response must never be sticky-cached"
+    );
+
+    // Absent Cache-Control validates against stamp; explicit no-cache forces bypass.
+    assert_eq!(monitor_cache_age(None), Duration::from_nanos(1));
+    assert_eq!(monitor_cache_age(Some("no-cache")), Duration::ZERO);
+
+    let _ = fs::remove_dir_all(&dir);
+}
