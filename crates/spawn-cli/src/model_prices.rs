@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 43] = [
+const BUILT_IN: [(&str, [f64; 4]); 59] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
@@ -21,34 +21,59 @@ const BUILT_IN: [(&str, [f64; 4]); 43] = [
     ("claude-sonnet-4-6", [3.0, 15.0, 3.75, 0.3]),
     ("claude-sonnet-4-5", [3.0, 15.0, 3.75, 0.3]),
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
-    ("claude-opus-5", [4.0, 20.0, 5.0, 0.2]),
-    ("deepseek-ai/DeepSeek-V4.1-Flash", [0.27, 1.10, 0.27, 0.07]),
-    ("deepseek-v4.1-flash", [0.27, 1.10, 0.27, 0.07]),
-    ("deepseek-v4-1-flash", [0.27, 1.10, 0.27, 0.07]),
-    ("deepseek-v4p1-flash", [0.27, 1.10, 0.27, 0.07]),
-    ("deepseek-v4p1-flash-1214", [0.27, 1.10, 0.27, 0.07]),
-    ("deepseek-flash", [0.30, 1.20, 0.30, 0.006]),
-    ("gemini-4-neon", [1.25, 10.0, 1.25, 0.3125]),
-    ("gemini-4-carbon", [2.00, 10.00, 2.00, 0.10]),
-    ("gemini-pro-orchestrator-neon", [1.25, 10.0, 1.25, 0.3125]),
-    ("gemini-4-hydrogen", [0.30, 2.50, 0.30, 0.075]),
-    ("gemini-4-hydrogen-tiered", [0.30, 2.50, 0.30, 0.075]),
-    ("gemini-3.8-flash", [0.75, 3.75, 0.75, 0.075]),
-    ("gemini-helium", [0.15, 1.00, 0.15, 0.0375]),
-    ("gemini-flash-worker-agy", [0.30, 2.50, 0.30, 0.075]),
-    ("grok-4.7-build", [3.0, 15.0, 3.0, 0.75]),
-    ("gpt-6.3-astra", [2.5, 15.0, 2.5, 0.625]),
-    ("gpt-6.2-astra", [2.5, 15.0, 2.5, 0.625]),
-    ("gpt-6.2-sol", [1.25, 10.0, 1.25, 0.3125]),
-    ("gpt-6-astra", [10.0, 50.0, 10.0, 1.0]),
-    ("glm-5-4", [1.40, 4.40, 1.40, 0.14]),
-    ("glm-5p3-flash", [0.20, 0.60, 0.20, 0.02]),
-    ("qwen4-max", [0.40, 1.20, 0.40, 0.04]),
+    ("claude-opus-5", [5.0, 25.0, 6.25, 0.5]),
+    // DeepSeek / Fireworks / Volcengine official list prices (models.dev).
+    ("deepseek-ai/deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("deepseek-v4-1-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("deepseek-v4p1-flash", [0.30, 1.20, 0.30, 0.006]),
+    ("deepseek-v4p1-flash-1214", [0.15, 0.60, 0.15, 0.003]),
+    (
+        "deepseek-v4p1-flash-1214-ultrafast",
+        [0.375, 1.50, 0.375, 0.0075],
+    ),
+    ("deepseek-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("deepseek-v4-pro", [0.66, 1.98, 0.66, 0.022]),
+    // Google Gemini official API list prices (models.dev).
+    ("gemini-4-neon", [3.0, 15.0, 3.0, 0.15]),
+    ("gemini-4-carbon", [4.0, 20.0, 4.0, 0.20]),
+    ("gemini-4-argon", [4.0, 20.0, 4.0, 0.20]),
+    ("gemini-pro-orchestrator-neon", [3.0, 15.0, 3.0, 0.15]),
+    ("gemini-pro-orchestrator", [4.0, 20.0, 4.0, 0.20]),
+    ("gemini-pro-orchestrator-argon", [4.0, 20.0, 4.0, 0.20]),
+    ("gemini-4-hydrogen", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-4-hydrogen-tiered", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-3.8-flash", [1.50, 7.50, 1.50, 0.15]),
+    ("gemini-3.7-flash", [1.50, 7.50, 1.50, 0.15]),
+    ("gemini-3.6-flash", [1.50, 7.50, 1.50, 0.15]),
+    ("gemini-3.1-pro", [2.0, 12.0, 2.0, 0.20]),
+    ("gemini-helium", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-flash-worker-agy", [1.50, 7.50, 1.50, 0.075]),
+    // xAI official API list prices (models.dev).
+    ("grok-4.7-build", [2.0, 6.0, 2.0, 0.50]),
+    ("grok-4.7", [2.0, 6.0, 2.0, 0.50]),
+    // OpenAI official API list prices (models.dev).
+    ("gpt-6.3-astra", [8.0, 40.0, 10.0, 0.40]),
+    ("gpt-6.2-astra", [8.0, 40.0, 10.0, 0.40]),
+    ("gpt-6.2-sol", [2.0, 10.0, 2.5, 0.10]),
+    ("gpt-6-astra", [10.0, 50.0, 12.5, 1.0]),
+    ("gpt-5.4", [2.5, 15.0, 2.5, 0.25]),
+    ("gpt-5.3-codex", [1.75, 14.0, 1.75, 0.175]),
+    ("gpt-5.4-mini", [0.75, 4.5, 0.75, 0.075]),
+    // Zhipu / Fireworks / Alibaba / Volcengine / Moonshot list prices (models.dev).
+    ("glm-5-4", [1.20, 4.19, 1.20, 0.30]),
+    ("glm-5p3-flash", [0.15, 0.50, 0.15, 0.03]),
+    ("glm-5p3-flash-ultrafast", [0.375, 1.25, 0.375, 0.075]),
+    ("qwen4-max", [1.50, 4.50, 1.50, 0.075]),
     // Volcengine Ark list price (CNY 3.00 in / 15.00 out / 0.15 cache read per 1M, USD via models.dev).
     ("coze-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("coze-2.2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
-    ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.184]),
-    ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
+    ("doubao-seed-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
+    ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.20]),
+    ("ark/kimi-k3.1-pro", [1.95, 10.18, 1.95, 0.195]),
+    ("kimi-k3", [3.0, 15.0, 3.0, 0.30]),
+    ("kimi-k2.7-code", [0.95, 4.0, 0.95, 0.19]),
+    // Internal zero-marginal-cost pools.
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),
     ("model_api/seed-lite", [0.0, 0.0, 0.0, 0.0]),
     ("model_api/experimental_0812_256k", [0.0, 0.0, 0.0, 0.0]),
@@ -166,6 +191,7 @@ impl Prices {
                 "openrouter/",
                 "vertex_ai/",
                 "gemini/",
+                "cursor/",
             ]
             .into_iter()
             .find_map(|p| name.strip_prefix(p))
@@ -180,7 +206,10 @@ impl Prices {
                 .into_iter()
                 .find_map(|k| self.0.get(k))
         };
-        let rates = lookup(model).or_else(|| strip_vendor_prefix(model).and_then(lookup))?;
+        let resolve = |m: &str| lookup(m).or_else(|| strip_vendor_prefix(m).and_then(lookup));
+        let lower = model.to_ascii_lowercase();
+        let rates =
+            resolve(model).or_else(|| (lower != model).then(|| resolve(&lower)).flatten())?;
         Some(
             RATES
                 .iter()
@@ -266,27 +295,27 @@ mod tests {
         let bi = Prices::built_in();
         assert_eq!(Prices::parse(&bi.as_value().to_string()).unwrap(), bi);
         assert!(bi.usd("claude-opus-5-5", [1_000_000, 0, 0, 0]).is_some());
-        assert!((bi.usd("gemini-4-neon-high", [1_000_000, 0, 0, 0]).unwrap() - 1.25).abs() < 1e-12);
-        assert!((bi.usd("gemini-helium", [1_000_000, 0, 0, 0]).unwrap() - 0.15).abs() < 1e-12);
-        assert!((bi.usd("gemini-helium-high", [1_000_000, 0, 0, 0]).unwrap() - 0.15).abs() < 1e-12);
+        assert!((bi.usd("gemini-4-neon-high", [1_000_000, 0, 0, 0]).unwrap() - 3.0).abs() < 1e-12);
+        assert!((bi.usd("gemini-helium", [1_000_000, 0, 0, 0]).unwrap() - 1.50).abs() < 1e-12);
+        assert!((bi.usd("gemini-helium-high", [1_000_000, 0, 0, 0]).unwrap() - 1.50).abs() < 1e-12);
         assert!(
             (bi.usd("gemini-helium-medium", [0, 1_000_000, 0, 0])
                 .unwrap()
-                - 1.00)
+                - 7.50)
                 .abs()
                 < 1e-12
         );
         assert!(
             (bi.usd("gemini-flash-worker-agy", [1_000_000, 0, 0, 0])
                 .unwrap()
-                - 0.30)
+                - 1.50)
                 .abs()
                 < 1e-12
         );
         assert!(
             (bi.usd("deepseek-v4-1-flash-261017", [1_000_000, 0, 0, 0])
                 .unwrap()
-                - 0.27)
+                - 0.15)
                 .abs()
                 < 1e-12
         );
@@ -296,29 +325,29 @@ mod tests {
                 [1_000_000, 0, 0, 0]
             )
             .unwrap()
-                - 0.27)
+                - 0.15)
                 .abs()
                 < 1e-12
         );
         assert!(
             (bi.usd("deepseek/deepseek-flash", [1_000_000, 0, 0, 0])
                 .unwrap()
-                - 0.30)
+                - 0.15)
                 .abs()
                 < 1e-12
         );
-        assert!((bi.usd("ark/kimi-k3.1-pro", [1_000_000, 0, 0, 0]).unwrap() - 0.60).abs() < 1e-12);
+        assert!((bi.usd("ark/kimi-k3.1-pro", [1_000_000, 0, 0, 0]).unwrap() - 1.95).abs() < 1e-12);
         assert!(
             (bi.usd("passthrough/glm-5-4-261123", [1_000_000, 0, 0, 0])
                 .unwrap()
-                - 1.40)
+                - 1.20)
                 .abs()
                 < 1e-12
         );
         assert!(
             (bi.usd("google/gemini-4-carbon-high", [1_000_000, 0, 0, 0])
                 .unwrap()
-                - 2.00)
+                - 4.0)
                 .abs()
                 < 1e-12
         );
@@ -333,12 +362,12 @@ mod tests {
         assert_eq!(bi.usd("fleet-model-unknown-261017", [1, 0, 0, 0]), None);
 
         let ov = Prices::parse(
-            r#"{"gemini-4-neon":{"input":1.25,"output":10,"cache_write":1.25,"cache_read":0.3125},
+            r#"{"gemini-4-neon":{"input":3.0,"output":15,"cache_write":3.0,"cache_read":0.15},
                 "gemini-4-neon-high":{"input":9,"output":90,"cache_write":9,"cache_read":0.9}}"#,
         )
         .unwrap();
         assert!((ov.usd("gemini-4-neon-high", [1_000_000, 0, 0, 0]).unwrap() - 9.0).abs() < 1e-12);
-        assert!((ov.usd("gemini-4-neon", [1_000_000, 0, 0, 0]).unwrap() - 1.25).abs() < 1e-12);
+        assert!((ov.usd("gemini-4-neon", [1_000_000, 0, 0, 0]).unwrap() - 3.0).abs() < 1e-12);
     }
 
     #[test]
@@ -346,16 +375,24 @@ mod tests {
         let bi = Prices::built_in();
         for fw_model in [
             "deepseek-v4p1-flash-1214",
-            "deepseek-v4p1-flash-1214-ultrafast",
             "passthrough/deepseek-v4p1-flash-1214",
             "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        ] {
+            assert!(
+                (bi.usd(fw_model, [1_000_000, 0, 0, 0]).unwrap() - 0.15).abs() < 1e-12,
+                "{fw_model} should match deepseek-v4p1-flash-1214 pricing"
+            );
+        }
+        for ufast in [
+            "deepseek-v4p1-flash-1214-ultrafast",
+            "DeepSeek-V4P1-Flash-1214-Ultrafast",
             "passthrough/accounts/fireworks/models/deepseek-v4p1-flash-1214-ultrafast",
             "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
             "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
         ] {
             assert!(
-                (bi.usd(fw_model, [1_000_000, 0, 0, 0]).unwrap() - 0.27).abs() < 1e-12,
-                "{fw_model} should match deepseek-v4p1-flash pricing"
+                (bi.usd(ufast, [1_000_000, 0, 0, 0]).unwrap() - 0.375).abs() < 1e-12,
+                "{ufast} should match deepseek-v4p1-flash-1214-ultrafast pricing"
             );
         }
         assert!(
@@ -364,7 +401,7 @@ mod tests {
                 [1_000_000, 0, 0, 0]
             )
             .unwrap()
-                - 0.20)
+                - 0.15)
                 .abs()
                 < 1e-12
         );
@@ -374,7 +411,7 @@ mod tests {
                 [1_000_000, 0, 0, 0]
             )
             .unwrap()
-                - 0.40)
+                - 1.50)
                 .abs()
                 < 1e-12
         );

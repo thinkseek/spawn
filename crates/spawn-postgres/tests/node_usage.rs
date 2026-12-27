@@ -422,3 +422,79 @@ fn node_usage_backfill_prices_historical_unpriced_buckets() {
     assert!((h_usd - 0.375).abs() < 1e-6, "h_usd={h_usd}");
     assert!((c_usd - 2.6814).abs() < 1e-6, "c_usd={c_usd}");
 }
+
+#[test]
+fn node_usage_backfill_reprices_and_lookup_handles_case_and_cursor() {
+    let (store, schema) = store("node_usage_reprice_case");
+    let mut client = admin(&schema);
+    let node_id = enroll_node(&store, "mac24", 82);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let initial = json!({
+        "gemini-4-hydrogen-tiered": {"input": 0.30, "output": 2.50, "cache_write": 0.30, "cache_read": 0.075}
+    });
+    let batch = json!([{
+        "source": "agy",
+        "model": "gemini-4-hydrogen-tiered-high",
+        "bucket_ms": hour,
+        "messages": 2,
+        "input_tokens": 1_000_000,
+        "output_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 1_000_000,
+        "observed_at_ms": hour + 1000
+    }]);
+    assert_eq!(
+        store
+            .node_gw_usage(&node_id, BOOT_ID, &batch, &initial, |a| a["ok"] == true)
+            .unwrap()
+            .answer["accepted"],
+        1
+    );
+    let before = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    let recorded_before = before["by_node"][0]["last_recorded_at_ms"]
+        .as_i64()
+        .expect("recorded_at_ms");
+
+    let repriced_rates = json!({
+        "gemini-4-hydrogen-tiered": {"input": 1.50, "output": 7.50, "cache_write": 1.50, "cache_read": 0.075}
+    });
+    assert_eq!(store.cost_backfill_unpriced(&repriced_rates).unwrap(), 1);
+    assert_eq!(store.cost_backfill_unpriced(&repriced_rates).unwrap(), 0);
+    let repriced = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    assert_eq!(
+        repriced["by_node"][0]["last_recorded_at_ms"].as_i64(),
+        Some(recorded_before)
+    );
+    let h_new = repriced["by_model"][0]["usd"].as_f64().unwrap();
+    assert!((h_new - 1.575).abs() < 1e-6, "h_new={h_new}");
+
+    // Mixed-case model names and cursor/ prefix must resolve via spawn_cost_price_lookup.
+    let catalog = json!({
+        "deepseek-v4p1-flash-1214-ultrafast": {"input": 0.375, "output": 1.5, "cache_write": 0.375, "cache_read": 0.0075},
+        "claude-opus-5-6": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.2}
+    });
+    let fw_hit: Option<Value> = client
+        .query_one(
+            "select spawn_cost_price_lookup($1::jsonb, $2)",
+            &[&catalog, &"DeepSeek-V4P1-Flash-1214-Ultrafast"],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(fw_hit.unwrap()["input"], 0.375);
+    let cur_hit: Option<Value> = client
+        .query_one(
+            "select spawn_cost_price_lookup($1::jsonb, $2)",
+            &[&catalog, &"cursor/claude-opus-5-6"],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(cur_hit.unwrap()["input"], 4.0);
+}

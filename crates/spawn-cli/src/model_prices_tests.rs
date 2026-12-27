@@ -30,8 +30,16 @@ fn deepseek_v41_spelling_and_date_effort_suffixes_match() {
         "deepseek-v4.1-flash",
         "deepseek-v4.1-flash-261214",
     ] {
-        assert_rates(model, [0.27, 1.10, 0.27, 0.07]);
+        assert_rates(model, [0.15, 0.60, 0.15, 0.003]);
     }
+}
+
+#[test]
+fn official_vendor_rates_and_cursor_prefix_match() {
+    assert_rates("gpt-6.3-astra", [8.0, 40.0, 10.0, 0.40]);
+    assert_rates("gemini-4-argon", [4.0, 20.0, 4.0, 0.20]);
+    assert_rates("cursor/claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]);
+    assert_rates("doubao-seed-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]);
 }
 
 #[test]
@@ -59,7 +67,7 @@ fn gemini_4_hydrogen_tiered_variants_match_hydrogen_rates() {
         "gemini-4-hydrogen-tiered-medium",
         "google/gemini-4-hydrogen-tiered-high",
     ] {
-        assert_rates(model, [0.30, 2.50, 0.30, 0.075]);
+        assert_rates(model, [1.50, 7.50, 1.50, 0.075]);
     }
 }
 

@@ -2137,14 +2137,24 @@ $$;
 
 -- The price of one model name under `p_prices` (`{<model>.
 create or replace function spawn_cost_price_lookup(p_prices jsonb, p_model text) returns jsonb language sql immutable as $$
-    with base(m, bare) as (select p_model, regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', '')),
+    with base(m, bare, lm, lbare) as (
+        select p_model,
+               regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', ''),
+               lower(p_model),
+               regexp_replace(lower(p_model), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')),
          keys(ord, k) as (select v.ord, v.k from base b cross join lateral (values
                 (1, b.m), (2, regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
                 (3, regexp_replace(b.m, '-[0-9]{6,8}$', '')), (4, regexp_replace(regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
                 (5, regexp_replace(regexp_replace(b.m, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
                 (6, b.bare), (7, regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
                 (8, regexp_replace(b.bare, '-[0-9]{6,8}$', '')), (9, regexp_replace(regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
-                (10, regexp_replace(regexp_replace(b.bare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''))) v(ord, k))
+                (10, regexp_replace(regexp_replace(b.bare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (11, b.lm), (12, regexp_replace(b.lm, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (13, regexp_replace(b.lm, '-[0-9]{6,8}$', '')), (14, regexp_replace(regexp_replace(b.lm, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
+                (15, regexp_replace(regexp_replace(b.lm, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (16, b.lbare), (17, regexp_replace(b.lbare, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+                (18, regexp_replace(b.lbare, '-[0-9]{6,8}$', '')), (19, regexp_replace(regexp_replace(b.lbare, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
+                (20, regexp_replace(regexp_replace(b.lbare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''))) v(ord, k))
     select (select p_prices -> k from keys
              where nullif(k, '') is not null and p_prices -> k is not null order by ord limit 1)
       where p_prices is not null and nullif(p_model, '') is not null
@@ -2224,12 +2234,12 @@ begin
     select count(*) into v_sessions from updated;
     with picks as (
         select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
-          from spawn_node_usage_buckets c
-         where c.usd is null and c.rates is null), updated as (
+          from spawn_node_usage_buckets c), updated as (
         update spawn_node_usage_buckets c set rates = p.rates, usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
                                     c.cache_write_tokens, c.cache_read_tokens)
           from picks p
          where c.ctid = p.ctid and p.rates is not null
+           and (c.usd is null or c.rates is distinct from p.rates)
         returning 1)
     select count(*) into v_node_buckets from updated;
     if v_messages + v_sessions + v_node_buckets > 0 then
