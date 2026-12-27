@@ -743,12 +743,24 @@ pub(crate) fn preset_soft_cap() -> usize {
     }
 }
 
-pub(crate) fn classification_record(
+pub(crate) fn classification_record_with_axis(
     classified: &DifficultyClassification,
     decision: &RoutingDecision,
+    axis: Option<&semantic_classifier::AxisClassification>,
 ) -> Value {
     let mut rec = json!(classified);
     rec["rationale"] = json!(classified.rationale());
+    if let Some(a) = axis {
+        rec["urgency"] = json!(a.urgency);
+        rec["classifier"] = json!(a.source);
+        if matches!(
+            a.source,
+            semantic_classifier::ClassifierSource::LlmTwoAxis { .. }
+        ) {
+            rec["rules"] = json!("llm-two-axis");
+            rec["rationale"] = json!(format!("{} / {} (llm-two-axis)", a.difficulty, a.urgency));
+        }
+    }
     if decision.difficulty != classified.difficulty {
         rec["routed_at"] = json!(decision.difficulty);
     }
@@ -1334,7 +1346,7 @@ mod tests {
         let classified = spawn_core::grading::classify_difficulty("Fix the authentication bypass");
         let dec = spawn_core::grading::route_preset(TaskDifficulty::L2, 0, None, &[l2]).unwrap();
         assert_eq!(
-            classification_record(&classified, &dec)["difficulty"],
+            classification_record_with_axis(&classified, &dec, None)["difficulty"],
             json!("l3")
         );
 

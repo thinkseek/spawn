@@ -1230,3 +1230,210 @@ fn calibrate_preset_demotes_on_timeouts_and_p80_tail_breach() {
         }
     ));
 }
+
+#[test]
+fn router_truth_zero_opp_cross_tier_by_difficulty_and_axis_record() {
+    use crate::grading::evaluator_report::api_evaluation;
+    use crate::model_prices::Prices;
+    use spawn_core::grading::FrictionSummary;
+
+    let ssd = test_preset(
+        "seed-serving-dev",
+        "claude",
+        "model_api/seed-serving-dev-test-20261128",
+        SkillGrade::L2,
+    );
+    match billing_for_preset(&ssd, &Prices::built_in(), &BTreeMap::new()) {
+        BillingSpec::Subscription {
+            base_opportunity_micro_usd,
+            ..
+        } => assert_eq!(base_opportunity_micro_usd, 0),
+        other => panic!("expected zero-opp Subscription for $0 preset, got {other:?}"),
+    }
+
+    let mut obs = Vec::new();
+    for _ in 0..5 {
+        obs.push(PeerTaskObservation {
+            preset_id: "agy-helium-xhigh".into(),
+            difficulty: TaskDifficulty::L3,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 5,
+            prep_secs: 15,
+            exec_secs: 280,
+            verify_secs: 60,
+        });
+        obs.push(PeerTaskObservation {
+            preset_id: "seed-serving-dev".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 5,
+            prep_secs: 15,
+            exec_secs: 220,
+            verify_secs: 60,
+        });
+    }
+    let peer_map = aggregate_peer_evidence(&obs);
+    assert!(
+        resolve_peer_evidence(&peer_map, "agy-helium-xhigh", TaskDifficulty::L2).is_sufficient()
+    );
+    assert!(
+        resolve_peer_evidence(&peer_map, "agy-helium-xhigh", TaskDifficulty::L1).is_sufficient()
+    );
+    assert!(
+        !resolve_peer_evidence(&peer_map, "seed-serving-dev", TaskDifficulty::L3).is_sufficient()
+    );
+
+    let mut eps = Vec::new();
+    let now = 1_760_000_000_000i64;
+    for i in 0..5 {
+        eps.push(timed_episode(
+            i + 1,
+            "agy-helium-xhigh",
+            "l1",
+            "landed",
+            100,
+            now - 10_000,
+        ));
+        let mut l3 = timed_episode(
+            i + 10,
+            "agy-helium-xhigh",
+            "l3",
+            "landed",
+            300,
+            now - 10_000,
+        );
+        if i == 0 {
+            l3.quality_rejections = 1;
+        }
+        eps.push(l3);
+    }
+    let p_l3 = test_preset(
+        "agy-helium-xhigh",
+        "agy",
+        "gemini-helium-xhigh",
+        SkillGrade::L3,
+    );
+    let rep = api_evaluation(
+        &[p_l3],
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &FrictionSummary::default(),
+        now,
+    );
+    let row = rep["model_harness_leaderboard"][0].clone();
+    assert_eq!(row["by_difficulty"]["l1"]["judged_samples"], 5);
+    assert_eq!(row["by_difficulty"]["l1"]["clean_pass_bps"], 10_000);
+    assert_eq!(row["by_difficulty"]["l3"]["judged_samples"], 5);
+    assert_eq!(row["by_difficulty"]["l3"]["clean_pass_bps"], 8_000);
+}
+
+#[test]
+fn classification_record_with_axis_tracks_urgency_and_classifier_source() {
+    use crate::grading::classification_record_with_axis;
+    use crate::grading::semantic_classifier::{AxisClassification, ClassifierSource};
+    use spawn_core::grading::{RoutingDecision, classify_difficulty};
+
+    let cls = classify_difficulty("fix typo in README");
+    let dec = RoutingDecision {
+        preset_id: "agy-helium-low".into(),
+        model_profile: spawn_core::event::ModelProfile::Cheap,
+        engine_label: Some("agy".into()),
+        model_label: Some("gemini-helium-low".into()),
+        difficulty: TaskDifficulty::L1,
+        routed_difficulty: TaskDifficulty::L1,
+        required_grade: SkillGrade::L1,
+        preset_grade: SkillGrade::L1,
+        cost_rank: 2,
+        explicit: false,
+        execution_profile: None,
+        reprobe: false,
+    };
+    let llm_axis = AxisClassification {
+        difficulty: TaskDifficulty::L1,
+        urgency: TaskUrgency::Async,
+        source: ClassifierSource::LlmTwoAxis {
+            model: "ds-flash".into(),
+        },
+    };
+    let rec_llm = classification_record_with_axis(&cls, &dec, Some(&llm_axis));
+    assert_eq!(rec_llm["rules"], "llm-two-axis");
+    assert_eq!(rec_llm["urgency"], "async");
+    assert_eq!(rec_llm["classifier"]["method"], "llm-two-axis");
+
+    let rule_axis = AxisClassification {
+        difficulty: TaskDifficulty::L1,
+        urgency: TaskUrgency::Interactive,
+        source: ClassifierSource::RuleTwoAxis {},
+    };
+    let rec_rule = classification_record_with_axis(&cls, &dec, Some(&rule_axis));
+    assert_eq!(rec_rule["rules"], "brief-v3");
+    assert_eq!(rec_rule["urgency"], "interactive");
+    assert_eq!(rec_rule["classifier"]["method"], "rule-two-axis");
+}
+
+#[test]
+fn pg_explicit_difficulty_and_urgency_route_through_effect_first_router() {
+    use crate::Flags;
+    use crate::missions::assign;
+    use spawn_postgres::testing::TestSchema;
+
+    let schema = TestSchema::new("cli_grading_diff_router");
+    let store = schema.store();
+    let mission = store
+        .mission_add("DiffRouter", &json!([]), "human")
+        .unwrap();
+    let m = mission.to_string();
+    store
+        .grading_record(&json!({
+            "type": "preset.registered", "preset_id": "mid-l2", "engine_label": "claude",
+            "model_label": "gemini-helium-high", "model_profile": "default", "cost_rank": 1
+        }))
+        .unwrap();
+    store
+        .grading_record(&json!({
+            "type": "preset.onboarded", "preset_id": "mid-l2", "from_state": "unexamined",
+            "to_state": "active", "to_grade": "l2", "passed": 1, "total": 1,
+            "failed_cases": [], "suite": "s"
+        }))
+        .unwrap();
+    let f = Flags::parse_with_switches(
+        &[
+            "--mission",
+            &m,
+            "--kind",
+            "ephemeral",
+            "--worker",
+            "w1",
+            "--brief",
+            "fix small parser bug",
+            "--difficulty",
+            "l2",
+        ]
+        .map(str::to_string),
+        &["again", "pin"],
+    )
+    .unwrap();
+    let answer = assign(&store, &f).unwrap();
+    assert_eq!(answer["routing_policy"], json!("auto"));
+    assert!(answer["routing_explanation"].is_object());
+
+    let uf = Flags::parse_with_switches(
+        &[
+            "--mission",
+            &m,
+            "--kind",
+            "ephemeral",
+            "--worker",
+            "w2",
+            "--brief",
+            "fix small parser bug",
+            "--urgency",
+            "async",
+        ]
+        .map(str::to_string),
+        &["again", "pin"],
+    )
+    .unwrap();
+    assert_eq!(assign(&store, &uf).unwrap()["preset_id"], json!("mid-l2"));
+}

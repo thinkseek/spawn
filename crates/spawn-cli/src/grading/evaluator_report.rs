@@ -71,11 +71,23 @@ pub(crate) fn api_evaluation(
     now_ms: i64,
 ) -> Value {
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
-    for mut o in episodes.iter().filter_map(observation_from_episode) {
-        o.difficulty = TaskDifficulty::L2;
-        by_preset.entry(o.preset_id.clone()).or_default().push(o);
+    let mut by_preset_diff: BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>> =
+        BTreeMap::new();
+    for o in episodes.iter().filter_map(observation_from_episode) {
+        by_preset_diff
+            .entry(o.preset_id.clone())
+            .or_default()
+            .entry(o.difficulty)
+            .or_default()
+            .push(o.clone());
+        let mut flat = o;
+        flat.difficulty = TaskDifficulty::L2;
+        by_preset
+            .entry(flat.preset_id.clone())
+            .or_default()
+            .push(flat);
     }
-    let board = build_leaderboard(catalog, &by_preset);
+    let board = build_leaderboard(catalog, &by_preset, &by_preset_diff);
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
     let attribution = build_loss_attribution(episodes, friction);
@@ -110,6 +122,7 @@ fn fit_tag(p: &GradedPreset, s: &PeerTaskStats, clean: u32, p80: u64) -> &'stati
 fn build_leaderboard(
     catalog: &[GradedPreset],
     by_preset: &BTreeMap<String, Vec<PeerTaskObservation>>,
+    by_preset_diff: &BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>>,
 ) -> Vec<Value> {
     let mut rows: Vec<_> = catalog
         .iter()
@@ -118,6 +131,23 @@ fn build_leaderboard(
                 .get(&p.preset_id)
                 .and_then(|v| aggregate_peer_evidence(v).into_values().next())
                 .unwrap_or_default();
+            let mut by_diff = serde_json::Map::new();
+            if let Some(tiers) = by_preset_diff.get(&p.preset_id) {
+                for (d, obs) in tiers {
+                    if let Some(ds) = aggregate_peer_evidence(obs).into_values().next()
+                        && ds.judged_samples > 0
+                    {
+                        by_diff.insert(
+                            d.as_str().to_string(),
+                            json!({
+                                "judged_samples": ds.judged_samples,
+                                "clean_pass_bps": ds.clean_pass_bps().unwrap_or(0),
+                                "p80_exec_secs": ds.p80_exec_secs.max(ds.avg_exec_secs),
+                            }),
+                        );
+                    }
+                }
+            }
             let clean = s.clean_pass_bps().unwrap_or(0);
             let p80 = s.p80_exec_secs.max(s.avg_exec_secs);
             let rw = s
@@ -142,6 +172,7 @@ fn build_leaderboard(
                 "p80_exec_secs": (s.judged_samples > 0).then_some(p80),
                 "evidence_sufficient": s.is_sufficient(),
                 "recommended_fit": fit_tag(p, &s, clean, p80),
+                "by_difficulty": by_diff,
             });
             (bucket, u32::MAX - clean, p80, p.preset_id.clone(), row)
         })

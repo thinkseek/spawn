@@ -1688,15 +1688,21 @@ fn assign_contracted_objective(
     })
 }
 
+type ObjectiveRoute = (
+    RoutingDecision,
+    Option<DifficultyClassification>,
+    Option<crate::grading::semantic_classifier::AxisClassification>,
+);
+
 fn log_assignment(
     mission_id: i64,
     task_id: u32,
     assigned: i64,
-    route: Option<&(RoutingDecision, Option<DifficultyClassification>)>,
+    route: Option<&ObjectiveRoute>,
     explicit_model: Option<ModelProfile>,
     continues: Option<&Overrun>,
 ) {
-    if let Some((dec, cls)) = route {
+    if let Some((dec, cls, _)) = route {
         let role = spawn_core::grading::tier_role(Some(dec.preset_grade)).unwrap_or("-");
         let suffix = match (cls, continues) {
             (None, Some(o)) => format!(
@@ -1772,12 +1778,12 @@ fn assign(
     );
     let (route, fallback) = resolve_assignment_route(store, task, continues, explicit_model);
     let (model, difficulty, preset, classification) = match &route {
-        Some((dec, cls)) => (
+        Some((dec, cls, axis)) => (
             dec.model_profile.as_str(),
             i32::from(dec.difficulty.rank()),
             Some(dec.preset_id.as_str()),
             cls.as_ref()
-                .map(|c| crate::grading::classification_record(c, dec)),
+                .map(|c| crate::grading::classification_record_with_axis(c, dec, axis.as_ref())),
         ),
         None => (
             fallback,
@@ -1829,14 +1835,11 @@ fn resolve_assignment_route(
     task: &Task,
     continues: Option<&Overrun>,
     explicit_model: Option<ModelProfile>,
-) -> (
-    Option<(RoutingDecision, Option<DifficultyClassification>)>,
-    &'static str,
-) {
+) -> (Option<ObjectiveRoute>, &'static str) {
     let fresh = || match explicit_model {
         Some(p) => (None, p.as_str()),
         None => (
-            grading_route(store, task).map(|(d, c)| (d, Some(c))),
+            grading_route(store, task).map(|(d, c, a)| (d, Some(c), Some(a))),
             "default",
         ),
     };
@@ -1845,7 +1848,7 @@ fn resolve_assignment_route(
     };
     match crate::missions::continuation_route(store, over.task) {
         Ok(None) => fresh(),
-        Ok(Some(Ok(dec))) if explicit_model.is_none() => (Some((dec, None)), "default"),
+        Ok(Some(Ok(dec))) if explicit_model.is_none() => (Some((dec, None, None)), "default"),
         Ok(Some(Ok(_))) => (None, explicit_model.map_or("default", ModelProfile::as_str)),
         Ok(Some(Err(e))) => {
             eprintln!(
@@ -1871,10 +1874,14 @@ pub(crate) fn grading_text(task: &Task) -> String {
 fn grading_route(
     store: &PostgresStore,
     task: &Task,
-) -> Option<(RoutingDecision, DifficultyClassification)> {
+) -> Option<(
+    RoutingDecision,
+    DifficultyClassification,
+    crate::grading::semantic_classifier::AxisClassification,
+)> {
     match crate::missions::route_unflagged(store, &grading_text(task), "the default model profile")
     {
-        Ok(crate::missions::CatalogRoute::Routed(d, c)) => Some((d, c)),
+        Ok(crate::missions::CatalogRoute::Routed(d, c, a)) => Some((d, c, a)),
         Ok(crate::missions::CatalogRoute::Unrouted { fallback }) => {
             if let Some(why) = fallback {
                 println!("integrate: objective {}: agent grading: {why}", task.id);

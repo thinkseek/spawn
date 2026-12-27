@@ -13,6 +13,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
 
 use crate::Flags;
+use crate::grading::semantic_classifier::{AxisClassification, ClassifierSource};
 use crate::sources::StrErr as _;
 
 use super::configure::preset_holds;
@@ -27,6 +28,7 @@ pub(super) enum Placement {
     Routed(
         RoutingDecision,
         Option<DifficultyClassification>,
+        Option<AxisClassification>,
         Option<Box<spawn_core::grading::resource_router::ResourceSelectionDecision>>,
     ),
 }
@@ -120,13 +122,13 @@ pub(super) fn assign_routed(
     let direct_engine = direct_engine(flags)?;
     let direct_label = direct_model_label(flags, direct_engine.as_deref())?;
     if direct_engine.is_some() || direct_label.is_some() {
-        if ["difficulty", "preset", "policy"]
+        if ["difficulty", "preset", "policy", "urgency"]
             .into_iter()
             .any(|k| flags.get(k).is_some())
         {
             return Err(
                 "--engine / --model-label bypasses the grading catalog: do not combine with \
-                 --difficulty, --preset or --policy"
+                 --difficulty, --preset, --policy or --urgency"
                     .to_string(),
             );
         }
@@ -149,9 +151,9 @@ pub(super) fn assign_routed(
         }
         return Ok(answer);
     }
-    let (decision, classified, explanation) =
+    let (decision, classified, axis, explanation) =
         match placement(store, flags, &brief, reprobe_interval_ms)? {
-            Placement::Routed(d, c, e) => (d, c, e),
+            Placement::Routed(d, c, a, e) => (d, c, a, e),
             Placement::Model { fallback } => {
                 let model = model(flags)?;
                 let (mission, kind, worker) = target()?;
@@ -169,9 +171,7 @@ pub(super) fn assign_routed(
                 return Ok(answer);
             }
         };
-    let classification = classified
-        .as_ref()
-        .map(|c| crate::grading::classification_record(c, &decision));
+    let classification = classification_json(classified.as_ref(), axis.as_ref(), &decision);
     let (mission, kind, worker) = target()?;
     let task = place(&Assignment {
         again: flags.switch("again"),
@@ -201,6 +201,85 @@ pub(super) fn assign_routed(
     Ok(answer)
 }
 
+fn classification_json(
+    classified: Option<&DifficultyClassification>,
+    axis: Option<&AxisClassification>,
+    decision: &RoutingDecision,
+) -> Option<Value> {
+    match (classified, axis) {
+        (Some(c), a) => Some(crate::grading::classification_record_with_axis(
+            c, decision, a,
+        )),
+        (None, Some(a)) => Some(json!({
+            "difficulty": decision.difficulty,
+            "signals": [],
+            "urgency": a.urgency,
+            "classifier": a.source,
+            "rules": if matches!(a.source, ClassifierSource::LlmTwoAxis { .. }) {
+                "llm-two-axis"
+            } else {
+                "brief-v3"
+            },
+        })),
+        (None, None) => None,
+    }
+}
+
+fn route_explicit(
+    store: &PostgresStore,
+    brief: &str,
+    difficulty: Option<TaskDifficulty>,
+    preset: Option<&str>,
+    explicit_urgency: Option<TaskUrgency>,
+    legacy: bool,
+) -> Result<Placement, String> {
+    let now_ms = crate::grading::now_ms();
+    if let Some(d) = difficulty
+        && preset.is_none()
+        && !legacy
+    {
+        let (urgency, axis) = if let Some(u) = explicit_urgency {
+            (u, None)
+        } else {
+            let a = crate::grading::semantic_classifier::classify_for_dispatch(brief);
+            (a.urgency, Some(a))
+        };
+        if let Ok((decision, explanation)) = crate::grading::resource_routing::route_for_assignment(
+            store,
+            d,
+            urgency,
+            spawn_core::grading::resource_router::RoutingPolicy::Auto,
+            None,
+            now_ms,
+        ) {
+            return Ok(Placement::Routed(
+                decision,
+                None,
+                axis,
+                Some(Box::new(explanation)),
+            ));
+        }
+    }
+    let raw_catalog = store.grading_catalog().se()?;
+    let catalog = if preset.is_none() {
+        let nodes = store.nodes_v1().unwrap_or_default();
+        crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms)
+    } else {
+        raw_catalog
+    };
+    let in_flight = store.grading_in_flight().unwrap_or_default();
+    route_preset_balanced_at(
+        difficulty.unwrap_or_default(),
+        0,
+        preset,
+        &catalog,
+        (&in_flight, crate::grading::preset_soft_cap()),
+        now_ms,
+    )
+    .map(|decision| Placement::Routed(decision, None, None, None))
+    .map_err(|e| format!("agent grading: {e}"))
+}
+
 pub(super) fn routed_assign_answer(
     task: i64,
     decision: &RoutingDecision,
@@ -224,8 +303,9 @@ pub(super) fn routed_assign_answer(
     if let Some(val) = &decision.execution_profile {
         answer["execution_profile"] = json!(val);
     }
-    if let (Some(c), Some(record)) = (classified, classification)
-        && c.has_signal()
+    if let Some(record) = classification
+        && (classified.is_some_and(DifficultyClassification::has_signal)
+            || record["rules"] == "llm-two-axis")
     {
         answer["classification"] = record;
     }
@@ -263,32 +343,45 @@ pub(super) fn placement(
             })
         })
         .transpose()?;
+    let explicit_urgency = flags
+        .get("urgency")
+        .map(|u| {
+            TaskUrgency::parse(&u)
+                .ok_or_else(|| format!("--urgency is interactive or async, not {u}\n{USAGE}"))
+        })
+        .transpose()?;
     if flags.get("model").is_some() {
-        if difficulty.is_some() || preset.is_some() || policy.is_some() {
+        if difficulty.is_some()
+            || preset.is_some()
+            || policy.is_some()
+            || explicit_urgency.is_some()
+        {
             return Err(
-                "--model keeps the grading catalog out: give it, or --difficulty/--preset/--policy, \
+                "--model keeps the grading catalog out: give it, or --difficulty/--preset/--policy/--urgency, \
                  not both"
                     .to_string(),
             );
         }
         return Ok(Placement::Model { fallback: None });
     }
+    let legacy = crate::config::env_value("SPAWN_ROUTING_MODE").as_deref() == Some("legacy");
     if let Some(policy) = policy {
-        let axis = crate::grading::semantic_classifier::classify_for_dispatch(brief);
-        let urgency = flags
-            .get("urgency")
-            .map(|u| {
-                TaskUrgency::parse(&u)
-                    .ok_or_else(|| format!("--urgency is interactive or async, not {u}\n{USAGE}"))
-            })
-            .transpose()?
-            .unwrap_or(axis.urgency);
+        let mut axis = (difficulty.is_none() || explicit_urgency.is_none())
+            .then(|| crate::grading::semantic_classifier::classify_for_dispatch(brief));
+        let urgency = explicit_urgency
+            .or_else(|| axis.as_ref().map(|a| a.urgency))
+            .unwrap_or_default();
+        if let Some(a) = &mut axis {
+            a.urgency = urgency;
+        }
         let (target_difficulty, classified) = if let Some(d) = difficulty {
             (d, None)
         } else {
             let mut c = classify_difficulty(brief);
-            c.difficulty = axis.difficulty;
-            (axis.difficulty, Some(c))
+            if let Some(a) = &axis {
+                c.difficulty = a.difficulty;
+            }
+            (c.difficulty, Some(c))
         };
         let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
             store,
@@ -301,6 +394,7 @@ pub(super) fn placement(
         return Ok(Placement::Routed(
             decision,
             classified,
+            axis,
             Some(Box::new(explanation)),
         ));
     }
@@ -309,41 +403,38 @@ pub(super) fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if explicit {
-        let now_ms = crate::grading::now_ms();
-        let raw_catalog = store.grading_catalog().se()?;
-        let catalog = if preset.is_none() {
-            let nodes = store.nodes_v1().unwrap_or_default();
-            crate::grading::resource_routing::filter_catalog_by_live_nodes(
-                raw_catalog,
-                &nodes,
-                now_ms,
-            )
-        } else {
-            raw_catalog
-        };
-        let in_flight = store.grading_in_flight().unwrap_or_default();
-        return route_preset_balanced_at(
-            difficulty.unwrap_or_default(),
-            0,
+        return route_explicit(
+            store,
+            brief,
+            difficulty,
             preset.as_deref(),
-            &catalog,
-            (&in_flight, crate::grading::preset_soft_cap()),
-            now_ms,
-        )
-        .map(|decision| Placement::Routed(decision, None, None))
-        .map_err(|e| format!("agent grading: {e}"));
+            explicit_urgency,
+            legacy,
+        );
     }
     Ok(
-        match route_unflagged_with_reprobe(store, brief, "--model default", reprobe_interval_ms)? {
-            CatalogRoute::Routed(d, c) => Placement::Routed(d, Some(c), None),
+        match route_unflagged_with_reprobe(
+            store,
+            brief,
+            "--model default",
+            reprobe_interval_ms,
+            explicit_urgency,
+        )? {
+            CatalogRoute::Routed(d, c, a) => Placement::Routed(d, Some(c), Some(a), None),
             CatalogRoute::Unrouted { fallback } => Placement::Model { fallback },
         },
     )
 }
 
 pub(crate) enum CatalogRoute {
-    Routed(RoutingDecision, DifficultyClassification),
-    Unrouted { fallback: Option<String> },
+    Routed(
+        RoutingDecision,
+        DifficultyClassification,
+        AxisClassification,
+    ),
+    Unrouted {
+        fallback: Option<String>,
+    },
 }
 
 pub(crate) fn route_unflagged(
@@ -356,6 +447,7 @@ pub(crate) fn route_unflagged(
         text,
         unrouted_as,
         crate::grading::reprobe_interval_ms(),
+        None,
     )
 }
 
@@ -364,6 +456,7 @@ pub(super) fn route_unflagged_with_reprobe(
     text: &str,
     unrouted_as: &str,
     reprobe_interval_ms: i64,
+    explicit_urgency: Option<TaskUrgency>,
 ) -> Result<CatalogRoute, String> {
     let now_ms = crate::grading::now_ms();
     let raw_catalog = store.grading_catalog().se()?;
@@ -373,7 +466,10 @@ pub(super) fn route_unflagged_with_reprobe(
     let nodes = store.nodes_v1().unwrap_or_default();
     let catalog =
         crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms);
-    let axis = crate::grading::semantic_classifier::classify_for_dispatch(text);
+    let mut axis = crate::grading::semantic_classifier::classify_for_dispatch(text);
+    if let Some(u) = explicit_urgency {
+        axis.urgency = u;
+    }
     let mut classified = classify_difficulty(text);
     classified.difficulty = axis.difficulty;
     let Some(target) =
@@ -415,7 +511,7 @@ pub(super) fn route_unflagged_with_reprobe(
             now_ms,
         )
     {
-        return Ok(CatalogRoute::Routed(decision, classified));
+        return Ok(CatalogRoute::Routed(decision, classified, axis));
     }
     let in_flight = store.grading_in_flight().unwrap_or_default();
     route_with_reprobe_balanced(
@@ -426,7 +522,7 @@ pub(super) fn route_unflagged_with_reprobe(
         now_ms,
         reprobe_interval_ms,
     )
-    .map(|decision| CatalogRoute::Routed(decision, classified))
+    .map(|decision| CatalogRoute::Routed(decision, classified, axis))
     .map_err(|e| format!("agent grading: {e}"))
 }
 
