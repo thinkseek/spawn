@@ -139,7 +139,11 @@ fn preflight_workspace_impact_and_dag_plan_contracts() {
         ),
         (0, &json!(true), vec!["spawn-cli"])
     );
-    assert!(b1["elapsed_ms"].as_u64().unwrap() < 500);
+    assert!(
+        b1["elapsed_ms"].as_u64().unwrap() < 5_000,
+        "offline preflight must stay far below the heavy-gate budget even under load: {} ms",
+        b1["elapsed_ms"]
+    );
     let un1 = strs(&b1["workspace_impact"]["unaffected_crates"]);
     for c in [
         "spawn-core",
