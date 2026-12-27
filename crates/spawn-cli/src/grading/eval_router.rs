@@ -84,8 +84,8 @@ pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
     } else {
         println!(
             "eval-router verdict={} | method={} diff={}bps urg={}bps joint={}bps l3->l1={}",
-            report["verdict"],
-            cls["method"],
+            report["verdict"].as_str().unwrap_or("unknown"),
+            cls["method"].as_str().unwrap_or("unknown"),
             cls["difficulty_acc_bps"],
             cls["urgency_acc_bps"],
             cls["joint_acc_bps"],

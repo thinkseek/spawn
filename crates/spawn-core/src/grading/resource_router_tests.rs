@@ -422,6 +422,16 @@ fn replay_preserves_zero_clean_pass_bps() {
             &[(PeerOutcome::Timeout { exec_secs: 600 }, 600); 6],
         ),
     );
+    let mut zero_stats = stats_from_obs(
+        "emp-zero",
+        TaskDifficulty::L2,
+        &[(PeerOutcome::Timeout { exec_secs: 60 }, 60); 6],
+    );
+    // Simulate conflicting first_pass_samples > 0 alongside 100% timeouts to pin
+    // removal of the old `if clean_pass_bps > 0 { ... } else { first_pass_bps }` mask.
+    zero_stats.first_pass_samples = 6;
+    assert_eq!(zero_stats.first_pass_bps(), Some(10_000));
+    assert_eq!(zero_stats.clean_pass_bps(), Some(0));
     let zero_emp = with_evidence(
         sample_candidate(
             sample_preset("emp-zero", "claude", "zero", SkillGrade::L2),
@@ -431,11 +441,7 @@ fn replay_preserves_zero_clean_pass_bps() {
         BillingSpec::PayPerUse {
             per_pass_cash_micro_usd: Some(50_000),
         },
-        stats_from_obs(
-            "emp-zero",
-            TaskDifficulty::L2,
-            &[(PeerOutcome::Timeout { exec_secs: 60 }, 60); 6],
-        ),
+        zero_stats,
     );
     let record = SanitizedReplayRecord {
         task_key: "z0".into(),
