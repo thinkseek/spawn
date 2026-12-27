@@ -1191,9 +1191,9 @@ export function FeatureMindMap({
           className={cx(
             "pointer-events-auto flex flex-wrap items-center gap-1",
             "max-md:relative max-md:border-x-0 max-md:border-b-0 max-md:border-t max-md:border-surface-border max-md:bg-surface max-md:px-2 max-md:py-1.5 max-md:shadow-none",
-            "md:absolute md:bottom-3 md:left-3 md:z-10 md:max-w-[calc(100%-1.5rem)] md:rounded-card md:px-2 md:py-1 md:shadow-card md:backdrop-blur-sm",
+            "md:absolute md:bottom-3 md:left-3 md:z-10 md:w-fit md:rounded-card md:px-2 md:py-1 md:shadow-card md:backdrop-blur-sm",
             glassPill,
-            selectedNodeId && "md:right-[412px]",
+            selectedNodeId ? "md:max-w-[calc(100%-412px-14rem)]" : "md:max-w-[calc(100%-14rem)]",
           )}
         >
           {FEATURE_TRUTH_KINDS.map((kind) => {

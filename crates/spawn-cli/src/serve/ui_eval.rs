@@ -105,40 +105,65 @@ fn redact_value(v: &mut Value) {
     }
 }
 
-/// Anti-inflation ratchet: `score <= ceiling_cap`; veto ⇒ cap ≤49; warn ⇒ ≤69.
+/// Anti-inflation ratchet: `score <= ceiling_cap <= 100`, `score <= 94`,
+/// verdict/count agreement, grade band match, and `http(s)` target URLs.
 pub(super) fn validate(snap: &UiEvalSnapshot) -> Result<(), String> {
     for p in &snap.projects {
-        if p.score > 100 || p.ceiling_cap > 100 || p.score > p.ceiling_cap {
-            return Err(format!(
-                "{BAD_REQUEST}{}: score {} > cap {}",
-                p.project, p.score, p.ceiling_cap
-            ));
-        }
-        if p.l1_counts.veto > 0 && p.ceiling_cap > 49 {
-            return Err(format!(
-                "{BAD_REQUEST}{}: veto caps ceiling at 49",
-                p.project
-            ));
-        }
-        if p.l1_counts.warn > 0 && p.ceiling_cap > 69 {
-            return Err(format!(
-                "{BAD_REQUEST}{}: warn caps ceiling at 69",
-                p.project
-            ));
-        }
+        let bad = |msg: &str| Err(format!("{BAD_REQUEST}{}: {msg}", p.project));
+        let a = &p.axes;
+        let (v, w) = (p.l1_counts.veto, p.l1_counts.warn);
+        let verdict_ok = match &p.l1_verdict {
+            UiGateVerdict::Pass {} => v == 0 && w == 0,
+            UiGateVerdict::Warn { count } => v == 0 && *count > 0 && *count == w,
+            UiGateVerdict::Veto { .. } => v > 0,
+        };
+        let band_ok = matches!(
+            (&p.grade, p.score),
+            (UiEvalGrade::L0_Broken {}, 0..=39)
+                | (UiEvalGrade::L1_Functional {}, 40..=59)
+                | (UiEvalGrade::L2_Clear {}, 60..=74)
+                | (UiEvalGrade::L3_Crafted {}, 75..=84)
+                | (UiEvalGrade::L4_Signature {}, 85..=94)
+        );
+        let url_ok = p.target_url.is_empty()
+            || p.target_url.starts_with("https://")
+            || p.target_url.starts_with("http://");
         let axes = [
-            p.axes.hierarchy_signal,
-            p.axes.rhythm_optical,
-            p.axes.feel_ergonomics,
-            p.axes.type_surface,
-            p.axes.mobile_resilience,
-            p.axes.benchmark_fit,
+            a.hierarchy_signal,
+            a.rhythm_optical,
+            a.feel_ergonomics,
+            a.type_surface,
+            a.mobile_resilience,
+            a.benchmark_fit,
         ];
-        if axes.iter().any(|a| *a > 5) {
-            return Err(format!("{BAD_REQUEST}{}: axes must be 0..=5", p.project));
+        if p.score > 94 || p.ceiling_cap > 100 || p.score > p.ceiling_cap {
+            return bad("invalid score/ceiling_cap");
+        }
+        if !verdict_ok {
+            return bad("l1_verdict disagrees with l1_counts");
+        }
+        if !band_ok {
+            return bad("grade disagrees with score band");
+        }
+        if !url_ok {
+            return bad("target_url must be http(s)");
+        }
+        if (v > 0 && p.ceiling_cap > 49) || (w > 0 && p.ceiling_cap > 69) {
+            return bad("ceiling exceeds L1 defect cap");
+        }
+        if axes.iter().any(|x| *x > 5) {
+            return bad("axes must be 0..=5");
         }
     }
     Ok(())
+}
+
+pub(super) fn report_mtime_ns() -> i64 {
+    fs::metadata(report_path())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
 pub(super) fn report_path() -> PathBuf {
@@ -176,6 +201,7 @@ pub(super) fn ingest_bytes(bytes: &[u8], path: &Path) -> Result<UiEvalSnapshot, 
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     super::hardware::write_atomic_0600(path, &encoded)
         .map_err(|e| format!("write ui-eval report: {e}"))?;
+    super::answers::ANSWERS.forget("/api/grading");
     Ok(snap)
 }
 
@@ -235,28 +261,30 @@ pub(super) fn has_valid_ingest_token(request: &Request) -> bool {
     matches!((expected, given), (Some(e), Some(g)) if constant_time_eq(g.as_bytes(), e.as_bytes()))
 }
 
+pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16, String)> {
+    let mut body = Vec::new();
+    request
+        .as_reader()
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| (400, format!("{BAD_REQUEST}read body: {e}")))?;
+    if body.len() > MAX_FILE_BYTES {
+        return Err((
+            413,
+            format!("{BAD_REQUEST}ui-eval report exceeds {MAX_FILE_BYTES} bytes"),
+        ));
+    }
+    let snap = ingest_bytes(&body, &report_path())
+        .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
+    Ok((
+        200,
+        json!({"ok": true, "projects": snap.projects.len(), "generated_at_ms": snap.generated_at_ms}),
+    ))
+}
+
 pub(super) fn respond_ingest(mut request: Request) -> Result<(), String> {
-    let result = (|| -> Result<Value, (u16, String)> {
-        let mut body = Vec::new();
-        request
-            .as_reader()
-            .take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| (400, format!("{BAD_REQUEST}read body: {e}")))?;
-        if body.len() > MAX_FILE_BYTES {
-            return Err((
-                413,
-                format!("{BAD_REQUEST}ui-eval report exceeds {MAX_FILE_BYTES} bytes"),
-            ));
-        }
-        let snap = ingest_bytes(&body, &report_path())
-            .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
-        Ok(
-            json!({"ok": true, "projects": snap.projects.len(), "generated_at_ms": snap.generated_at_ms}),
-        )
-    })();
-    let (status, value) = match result {
-        Ok(v) => (200, v),
+    let (status, value) = match ingest_request(&mut request) {
+        Ok(pair) => pair,
         Err((code, msg)) => (code, json!({"error": msg})),
     };
     request

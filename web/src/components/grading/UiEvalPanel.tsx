@@ -19,7 +19,9 @@ function SiteCard({ p }: { p: UiEvalProject }) {
       <div className="flex min-w-0 items-start justify-between gap-2">
         <div className="min-w-0">
           <h4 className="truncate text-label font-semibold text-foreground" title={`${p.project}${p.evaluated_commit ? ` · ${p.evaluated_commit.slice(0, 12)}` : ""}`}>{p.project}</h4>
-          {p.target_url && <a href={p.target_url} target="_blank" rel="noreferrer" className="block truncate text-micro text-info hover:underline" title={p.target_url}>{p.target_url.replace(/^https?:\/\//, "")}</a>}
+          {p.target_url && (/^https?:\/\//i.test(p.target_url)
+            ? <a href={p.target_url} target="_blank" rel="noreferrer" className="block truncate text-micro text-info hover:underline" title={p.target_url}>{p.target_url.replace(/^https?:\/\//, "")}</a>
+            : <span className="block truncate text-micro text-muted-foreground" title={p.target_url}>{p.target_url}</span>)}
         </div>
         <Badge tone={GRADE_TONE[p.grade]}>{t(...GRADE_COPY[p.grade])}</Badge>
       </div>

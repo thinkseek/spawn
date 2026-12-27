@@ -2464,10 +2464,10 @@ pub(in crate::serve) fn shared_answer(
     let freshness = Freshness::of(accepted);
     let stamp = || {
         let mark = serve_watermark(pool)?;
-        let anchors = if path == "/api/features" {
-            trust_anchors_mtime_ns()
-        } else {
-            0
+        let anchors = match path {
+            "/api/features" => trust_anchors_mtime_ns(),
+            "/api/grading" => ui_eval::report_mtime_ns(),
+            _ => 0,
         };
         Some(answers::stamp(path, &mark, now_ms(), anchors))
     };
@@ -2639,7 +2639,18 @@ fn dispatch_pattern_route(
                 push::unsubscribe(b, &access.identity_tag(), p)
             })
         }
-        "/api/grading/ui-eval" => finish(guarded, ui_eval_ingest),
+        "/api/grading/ui-eval" => finish(guarded, |r| {
+            respond_post(r, |req| {
+                authorize_mutation_request(req, access, shared, "a ui-eval report")?;
+                if !is_json(header(req, "Content-Type")) {
+                    return Err((
+                        415,
+                        "a ui-eval report requires Content-Type: application/json".into(),
+                    ));
+                }
+                ui_eval::ingest_request(req)
+            })
+        }),
         _ => Ok(Some(guarded)),
     }
 }

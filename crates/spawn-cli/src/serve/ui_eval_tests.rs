@@ -56,18 +56,54 @@ fn ratchet_enforces_score_and_count_caps() {
     let mut s = base();
     s.projects[0].score = 75;
     s.projects[0].ceiling_cap = 74;
+    s.projects[0].grade = UiEvalGrade::L3_Crafted {};
     assert!(validate(&s).is_err());
     s.projects[0].score = 40;
     s.projects[0].ceiling_cap = 49;
+    s.projects[0].grade = UiEvalGrade::L1_Functional {};
     s.projects[0].l1_counts.veto = 1;
+    s.projects[0].l1_verdict = UiGateVerdict::Veto {
+        redline: "contrast".into(),
+        view: "readme".into(),
+    };
     assert!(validate(&s).is_ok());
     s.projects[0].ceiling_cap = 50;
     assert!(validate(&s).is_err());
     s.projects[0].l1_counts.veto = 0;
     s.projects[0].l1_counts.warn = 1;
+    s.projects[0].l1_verdict = UiGateVerdict::Warn { count: 1 };
     s.projects[0].ceiling_cap = 69;
     assert!(validate(&s).is_ok());
     s.projects[0].ceiling_cap = 70;
+    assert!(validate(&s).is_err());
+}
+
+#[test]
+fn ratchet_enforces_verdict_grade_and_url_invariants() {
+    let mut s = base();
+    s.projects[0].l1_counts.veto = 2;
+    assert!(validate(&s).is_err());
+    s = base();
+    s.projects[0].l1_verdict = UiGateVerdict::Veto {
+        redline: "r".into(),
+        view: "v".into(),
+    };
+    assert!(validate(&s).is_err());
+    s = base();
+    s.projects[0].l1_counts.warn = 2;
+    s.projects[0].l1_verdict = UiGateVerdict::Warn { count: 1 };
+    s.projects[0].ceiling_cap = 69;
+    assert!(validate(&s).is_err());
+    s = base();
+    s.projects[0].grade = UiEvalGrade::L4_Signature {};
+    assert!(validate(&s).is_err());
+    s = base();
+    s.projects[0].score = 95;
+    s.projects[0].ceiling_cap = 100;
+    s.projects[0].grade = UiEvalGrade::L4_Signature {};
+    assert!(validate(&s).is_err());
+    s = base();
+    s.projects[0].target_url = "javascript:alert(1)".into();
     assert!(validate(&s).is_err());
 }
 
