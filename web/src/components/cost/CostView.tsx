@@ -3,7 +3,7 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  billingTierBadgeLabel, billingTiersSummary, classifyModelTier, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
+  billingTierBadgeLabel, billingTiersSummary, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
   unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type ModelTier, type Row,
 } from "../../cost.ts";
 import {
@@ -284,11 +284,11 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
           {data.node_usage && (() => {
             const sortedModels = sortNodeUsageModels(data.node_usage.by_model);
             const tierCounts: Record<ModelTier, number> = { payg_api: 0, fixed_subscription: 0, internal_free: 0 };
-            for (const m of sortedModels) tierCounts[classifyModelTier(m.source, m.model)] += 1;
+            for (const m of sortedModels) tierCounts[m.tier ?? "fixed_subscription"] += 1;
             const activeTier = tierFilter !== "all" && tierCounts[tierFilter] > 0 ? tierFilter : "all";
             const visibleModels = activeTier === "all"
               ? sortedModels
-              : sortedModels.filter((m) => classifyModelTier(m.source, m.model) === activeTier);
+              : sortedModels.filter((m) => (m.tier ?? "fixed_subscription") === activeTier);
             const tierOptions = ([
               ["all", t(`全部 (${sortedModels.length})`, `All (${sortedModels.length})`)],
               ["payg_api", t(`按量 (${tierCounts.payg_api})`, `PAYG (${tierCounts.payg_api})`)],
@@ -367,7 +367,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                       </div>
                       <ul className="divide-y divide-border/50 text-caption" data-testid="cost-node-models">
                         {visibleModels.map((m) => {
-                          const tier = classifyModelTier(m.source, m.model);
+                          const tier = m.tier ?? "fixed_subscription";
                           const tok = m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read;
                           return (
                             <li key={`${m.source}:${m.model}`} className="flex min-w-0 items-baseline justify-between gap-2 py-1">
@@ -432,38 +432,6 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
               <Rows title="Agents" rows={figures.agents} more={figures.agents_more} />
             </div>
           </Card>
-          {data.sessions && data.sessions.rows.length > 0 && (
-            <Card className="min-w-0" data-testid="cost-local-sessions">
-              <CardHeader
-                icon={<CircleDollarSign size={14} />}
-                title={`${t("本机外部会话", "Local sessions")} · ${formatUsd(data.sessions.total.usd)}`}
-                meta={
-                  data.sessions.total.unpriced_tokens > 0 ? (
-                    <UnpricedMark
-                      text={unpricedShort(data.sessions.total.unpriced_tokens, locale) ?? ""}
-                    />
-                  ) : (
-                    <span className="text-caption text-faint-foreground">
-                      {t("Claude / T3 / Codex / AGY 本机会话", "Local Claude / T3 / Codex / AGY")}
-                    </span>
-                  )
-                }
-              />
-              <ul className="divide-y divide-border/50 pb-1">
-                {data.sessions.rows.slice(0, 10).map((row) => (
-                  <li key={row.project} className="px-4 py-1.5 text-caption">
-                    <CostRowHeader
-                      keyText={row.project}
-                      label={null}
-                      usd={formatUsd(row.usd)}
-                      share={null}
-                      locale={locale}
-                    />
-                  </li>
-                ))}
-              </ul>
-            </Card>
-          )}
         </div>
       ) : (
         <Loading

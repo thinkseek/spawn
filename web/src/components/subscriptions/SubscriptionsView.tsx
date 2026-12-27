@@ -484,7 +484,7 @@ export function SubscriptionsView() {
                     <p className="px-4 py-3 text-caption text-faint-foreground">
                       {t("正在汇总最近 24 小时 Token 流量…", "Aggregating 24h token traffic…")}
                     </p>
-                  ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 && traffic.node_usage_tokens === 0 ? (
+                  ) : traffic.total_tokens === 0 && traffic.node_usage_tokens === 0 ? (
                     <p className="px-4 py-3 text-caption text-faint-foreground">
                       {t("最近 24 小时暂无已记录的模型 Token 流量。", "No model token traffic recorded in the last 24h.")}
                     </p>
@@ -498,14 +498,8 @@ export function SubscriptionsView() {
                         />
                         <Field label={t("缓存读写", "Cache tokens")} value={formatTokenVolume(traffic.cache_tokens)} />
                         <Field
-                          label={
-                            traffic.node_usage_tokens > 0
-                              ? t("节点采集流量", "Fleet node usage")
-                              : t("本地会话流量", "Local sessions")
-                          }
-                          value={formatTokenVolume(
-                            traffic.node_usage_tokens > 0 ? traffic.node_usage_tokens : traffic.sessions_tokens,
-                          )}
+                          label={t("节点采集流量", "Fleet node usage")}
+                          value={formatTokenVolume(traffic.node_usage_tokens)}
                         />
                       </dl>
                       {traffic.models.length > 0 && (

@@ -88,12 +88,6 @@ interface CostReconciliation {
   }>;
 }
 
-export interface CostSessions {
-  total: CostEntry;
-  rows: Array<{ project: string } & CostEntry>;
-  counted_since_ms: number | null;
-}
-
 export type NodeUsageStatus = "reported" | "stale" | "no_collector" | "unreachable";
 export interface CostNodeUsage {
   total: CostEntry & { messages: number };
@@ -109,6 +103,7 @@ export interface CostNodeUsage {
   by_model: Array<{
     model: string;
     source: string;
+    tier?: ModelTier;
     messages: number;
     tokens: CostTokens;
     usd: number | null;
@@ -140,7 +135,6 @@ export interface CostAnswer extends CostLandings {
   trend?: CostStep[];
   trend_step_ms?: number;
   budgets?: CostBudget[];
-  sessions?: CostSessions;
   node_usage?: CostNodeUsage;
   billing_tiers?: CostBillingTiers;
   coverage?: CostCoverage;
@@ -752,14 +746,68 @@ export function budgetGauges(
     });
 }
 
+function mergeFleetModels(
+  remote: CostModel[] | undefined,
+  nodeModels: CostNodeUsage["by_model"],
+): CostModel[] {
+  const byKey = new Map<string, CostModel>();
+  const add = (model: string, usd: number | null, tokens: CostTokens, unpricedTokens: number) => {
+    const key = model.toLowerCase();
+    const cur = byKey.get(key);
+    if (!cur) {
+      byKey.set(key, {
+        model,
+        usd: typeof usd === "number" && Number.isFinite(usd) ? usd : null,
+        tokens: {
+          input: count(tokens.input),
+          output: count(tokens.output),
+          cache_write: count(tokens.cache_write),
+          cache_read: count(tokens.cache_read),
+        },
+        unpriced_tokens: count(unpricedTokens),
+      });
+      return;
+    }
+    if (typeof usd === "number" && Number.isFinite(usd)) {
+      cur.usd = (cur.usd ?? 0) + usd;
+    }
+    cur.tokens.input += count(tokens.input);
+    cur.tokens.output += count(tokens.output);
+    cur.tokens.cache_write += count(tokens.cache_write);
+    cur.tokens.cache_read += count(tokens.cache_read);
+    cur.unpriced_tokens += count(unpricedTokens);
+  };
+  for (const m of remote ?? []) add(String(m.model), m.usd, m.tokens, m.unpriced_tokens);
+  for (const m of nodeModels) add(String(m.model), m.usd, m.tokens, m.unpriced_tokens);
+  return [...byKey.values()];
+}
+
 export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en") {
-  const total = shown(answer?.total);
+  const fleet = answer?.mission == null && answer?.node_usage != null;
+  const remoteTotal = answer?.total;
+  const nodeTotal = answer?.node_usage?.total;
+  const entry: Partial<CostEntry> | undefined = fleet && nodeTotal
+    ? {
+        usd: count(remoteTotal?.usd) + count(nodeTotal.usd),
+        tokens: {
+          input: count(remoteTotal?.tokens?.input) + count(nodeTotal.tokens?.input),
+          output: count(remoteTotal?.tokens?.output) + count(nodeTotal.tokens?.output),
+          cache_write: count(remoteTotal?.tokens?.cache_write) + count(nodeTotal.tokens?.cache_write),
+          cache_read: count(remoteTotal?.tokens?.cache_read) + count(nodeTotal.tokens?.cache_read),
+        },
+        unpriced_tokens: count(remoteTotal?.unpriced_tokens) + count(nodeTotal.unpriced_tokens),
+      }
+    : remoteTotal;
+  const total = shown(entry);
   const windowUsd = total.order;
-  const { all, input, cache_read } = tokenParts(answer?.total);
-  const unpricedTokens = count(answer?.total?.unpriced_tokens);
+  const { all, input, cache_read } = tokenParts(entry);
+  const unpricedTokens = count(entry?.unpriced_tokens);
   const landed = count(answer?.landed);
+  const sourceModels = fleet && answer?.node_usage
+    ? mergeFleetModels(answer?.models, answer.node_usage.by_model)
+    : answer?.models;
   const models = rows<CostModel>(
-    answer?.models,
+    sourceModels,
     windowUsd,
     (e) => String(e.model),
     () => null,
@@ -768,17 +816,29 @@ export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale
   );
   const trend = trendBars(answer, locale);
   const step = finiteOr(answer?.trend_step_ms, HOUR_MS);
+  const tiers = fleet ? answer?.billing_tiers : undefined;
   return {
     spend: {
       value: total.usd === "unpriced" ? unpricedWord(locale) : total.usd,
-      detail:
-        spendDelta(answer, locale) ??
-        tr(locale, `近 ${lengthWords(answer, locale)}`, `last ${lengthWords(answer)}`),
-      title: tr(
-        locale,
-        "本窗口已定价的美元支出，与紧邻其前、等长的上一窗口相比",
-        "The window's priced dollars, against the window of equal length just before it",
-      ),
+      detail: tiers
+        ? tr(
+            locale,
+            `按量现金 ${formatUsd(tiers.owner_cash_estimated_usd)} · 订阅等值 ${formatUsd(tiers.fixed_subscription.retail_equiv_usd)}`,
+            `cash ${formatUsd(tiers.owner_cash_estimated_usd)} · sub equiv ${formatUsd(tiers.fixed_subscription.retail_equiv_usd)}`,
+          )
+        : (spendDelta(answer, locale) ??
+          tr(locale, `近 ${lengthWords(answer, locale)}`, `last ${lengthWords(answer)}`)),
+      title: fleet
+        ? tr(
+            locale,
+            "全网远程执行与节点本机采集的合并已定价美元（含按量现金与订阅零售等值）",
+            "Combined priced dollars across remote executions and fleet node ingest (PAYG cash plus subscription retail equiv)",
+          )
+        : tr(
+            locale,
+            "本窗口已定价的美元支出，与紧邻其前、等长的上一窗口相比",
+            "The window's priced dollars, against the window of equal length just before it",
+          ),
     },
     tokens: {
       value: compactCount(all),
@@ -794,7 +854,7 @@ export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale
       ),
     },
     cache: {
-      value: cacheShare(answer?.total),
+      value: cacheShare(entry),
       detail: tr(
         locale,
         `${compactCount(cache_read + input)} 中 ${compactCount(cache_read)} 命中缓存`,
@@ -931,32 +991,6 @@ export function nodeUsageStatusLabel(status: NodeUsageStatus, locale: Locale): s
 }
 
 export type ModelTier = "payg_api" | "fixed_subscription" | "internal_free";
-
-export function classifyModelTier(source: string, model: string): ModelTier {
-  const p = source.toLowerCase();
-  const m = model.toLowerCase();
-  if (
-    m.startsWith("model_api/") ||
-    m.startsWith("auto_model/") ||
-    m === "ark/kuka-t" ||
-    p === "super-relay" ||
-    p === "ark-plan" ||
-    p === "ark_plan"
-  ) {
-    return "internal_free";
-  }
-  if (
-    m.startsWith("passthrough/") ||
-    m.startsWith("accounts/fireworks/") ||
-    m.startsWith("ark/") ||
-    ["fireworks", "volc", "deepseek"].some((k) => p.includes(k)) ||
-    p === "ark" ||
-    ["deepseek", "glm-", "coze-", "qwen", "kimi"].some((x) => m.startsWith(x))
-  ) {
-    return "payg_api";
-  }
-  return "fixed_subscription";
-}
 
 export function billingTierBadgeLabel(tier: ModelTier, locale: Locale): string {
   switch (tier) {

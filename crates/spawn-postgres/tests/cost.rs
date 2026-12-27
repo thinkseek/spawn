@@ -22,7 +22,7 @@ use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
     ArchiveCounted, ArchivedMessage, Assignment, ConnectOptions, ModelPrice, PostgresStore,
-    ReconciliationQuery, SessionFile, SessionMessage, role_url_with_passfile,
+    ReconciliationQuery, role_url_with_passfile,
 };
 
 mod common;
@@ -233,49 +233,6 @@ fn assert_sessions_archives_and_backfill(
     w: &Worker,
     now: i64,
 ) {
-    let sfile = SessionFile {
-        file: "-proj/s1.jsonl".into(),
-        inode: 42,
-        offset_bytes: 100,
-        length: 100,
-        modified_ms: 7,
-    };
-    let smsg = [
-        SessionMessage {
-            project: "-proj".into(),
-            session_id: "s1".into(),
-            message_id: "ms1".into(),
-            model: "model-x".into(),
-            at_ms: now,
-            input: 100_000,
-            output: 0,
-            cache_write: 0,
-            cache_read: 0,
-        },
-        SessionMessage {
-            project: "-proj".into(),
-            session_id: "s1".into(),
-            message_id: "m1".into(),
-            model: "model-x".into(),
-            at_ms: now,
-            input: 100_000,
-            output: 0,
-            cache_write: 0,
-            cache_read: 0,
-        },
-    ];
-    let sdone = store
-        .cost_session_record(&prices(3.0), &smsg, &[sfile])
-        .unwrap();
-    assert_eq!((sdone.counted, sdone.engine), (1, 1));
-    assert_eq!(store.cost_session_files().unwrap().len(), 1);
-    assert!(
-        store
-            .cost_sessions(now - DAY_MS, now + 10_000)
-            .unwrap()
-            .is_object()
-    );
-
     let amsg = [
         ArchivedMessage {
             agent_id: w.agent.clone(),

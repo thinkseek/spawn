@@ -200,8 +200,7 @@ pub use coord_read::{
 };
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, BillImportResult,
-    BillRollbackResult, CostWatermark, ReconciliationQuery, SessionCounted, SessionFile,
-    SessionMessage,
+    BillRollbackResult, CostWatermark, ReconciliationQuery,
 };
 pub use d6_refs::{
     DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRecordRow, SnapshotRow, SnapshotState,

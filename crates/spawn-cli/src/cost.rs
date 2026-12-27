@@ -11,7 +11,6 @@ use spawn_postgres::{ModelPrice, PostgresStore, ReconciliationQuery};
 pub(crate) use crate::model_prices::Prices;
 
 pub(crate) mod archive;
-pub(crate) mod sessions;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -258,13 +257,10 @@ pub(crate) fn window(
     let budgets = store
         .cost_budgets_for_mission(day_start, until_ms.saturating_add(1), mid)
         .map_err(|e| e.to_string())?;
-    let sessions = store
-        .cost_sessions(since_ms, until_ms)
-        .map_err(|e| e.to_string())?;
-    let node_usage = store
+    let mut node_usage = store
         .cost_node_usage(since_ms, until_ms, until_ms)
         .map_err(|e| e.to_string())?;
-    let billing_tiers = build_billing_tiers(&answer["models"], &node_usage["by_model"], mid);
+    let billing_tiers = build_billing_tiers(&answer["models"], &mut node_usage["by_model"], mid);
     let coverage = store
         .cost_coverage_for_mission(since_ms, until_ms, mid)
         .map_err(|e| e.to_string())?;
@@ -286,7 +282,6 @@ pub(crate) fn window(
         map.insert("trend_step_ms".into(), json!(step));
         map.insert("trend".into(), trend);
         map.insert("budgets".into(), budgets);
-        map.insert("sessions".into(), sessions);
         map.insert("node_usage".into(), node_usage);
         map.insert("billing_tiers".into(), billing_tiers);
         map.insert("coverage".into(), coverage);
@@ -326,32 +321,48 @@ impl TierAcc {
     }
 }
 
-fn build_billing_tiers(models: &Value, node_by_model: &Value, mission_id: Option<i64>) -> Value {
+fn billing_tier_slug(tier: BillingTier) -> &'static str {
+    match tier {
+        BillingTier::FixedSubscription {} => "fixed_subscription",
+        BillingTier::InternalFree {} => "internal_free",
+        BillingTier::PaygApi {} => "payg_api",
+        BillingTier::ExternalKey {} => "external_key",
+    }
+}
+
+fn build_billing_tiers(
+    models: &Value,
+    node_by_model: &mut Value,
+    mission_id: Option<i64>,
+) -> Value {
     let (mut fixed, mut free, mut payg, mut ext) = (
         TierAcc::default(),
         TierAcc::default(),
         TierAcc::default(),
         TierAcc::default(),
     );
-    let mut fold = |row: &Value, provider: &str, messages: i64| {
-        let model = row["model"].as_str().unwrap_or("");
-        match classify_billing_tier(provider, model, false) {
-            BillingTier::FixedSubscription {} => fixed.add(row, messages),
-            BillingTier::InternalFree {} => free.add(row, messages),
-            BillingTier::PaygApi {} => payg.add(row, messages),
-            BillingTier::ExternalKey {} => ext.add(row, messages),
-        }
+    let mut fold = |row: &Value, tier: BillingTier, messages: i64| match tier {
+        BillingTier::FixedSubscription {} => fixed.add(row, messages),
+        BillingTier::InternalFree {} => free.add(row, messages),
+        BillingTier::PaygApi {} => payg.add(row, messages),
+        BillingTier::ExternalKey {} => ext.add(row, messages),
     };
     for row in models.as_array().into_iter().flatten() {
-        fold(row, "", 0);
+        let model = row["model"].as_str().unwrap_or("");
+        fold(row, classify_billing_tier("", model, false), 0);
     }
-    if mission_id.is_none() {
-        for row in node_by_model.as_array().into_iter().flatten() {
-            fold(
-                row,
-                row["source"].as_str().unwrap_or(""),
-                row["messages"].as_i64().unwrap_or(0),
-            );
+    if let Some(rows) = node_by_model.as_array_mut() {
+        for row in rows {
+            let source = row["source"].as_str().unwrap_or("").to_string();
+            let model = row["model"].as_str().unwrap_or("").to_string();
+            let tier = classify_billing_tier(&source, &model, false);
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("tier".into(), json!(billing_tier_slug(tier)));
+            }
+            if mission_id.is_none() {
+                let messages = row["messages"].as_i64().unwrap_or(0);
+                fold(row, tier, messages);
+            }
         }
     }
     json!({
@@ -468,17 +479,19 @@ mod tests {
             { "model": "claude-opus-4-6", "usd": 10.0, "tokens": { "input": 100, "output": 20, "cache_write": 0, "cache_read": 0 } },
             { "model": "model_api/seed-serving", "usd": 4.0, "tokens": { "input": 50, "output": 10, "cache_write": 0, "cache_read": 0 } }
         ]);
-        let node_rows = json!([
+        let mut node_rows = json!([
             { "source": "claude", "model": "deepseek/deepseek-flash", "messages": 3, "usd": 0.5, "tokens": { "input": 200, "output": 40, "cache_write": 0, "cache_read": 0 } }
         ]);
-        let tiers = build_billing_tiers(&models, &node_rows, None);
+        let tiers = build_billing_tiers(&models, &mut node_rows, None);
+        assert_eq!(node_rows[0]["tier"], "payg_api");
         assert_eq!(tiers["fixed_subscription"]["retail_equiv_usd"], 10.0);
         assert_eq!(tiers["internal_free"]["usd"], 0.0);
         assert_eq!(tiers["payg_api"]["estimated_usd"], 0.5);
         assert_eq!(tiers["payg_api"]["messages"], 3);
         assert_eq!(tiers["owner_cash_estimated_usd"], 0.5);
 
-        let scoped = build_billing_tiers(&models, &node_rows, Some(42));
+        let scoped = build_billing_tiers(&models, &mut node_rows, Some(42));
+        assert_eq!(node_rows[0]["tier"], "payg_api");
         assert_eq!(scoped["fixed_subscription"]["retail_equiv_usd"], 10.0);
         assert_eq!(scoped["payg_api"]["estimated_usd"], 0.0);
         assert_eq!(scoped["payg_api"]["messages"], 0);

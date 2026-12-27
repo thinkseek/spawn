@@ -1070,6 +1070,8 @@ for (const vp of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       await journey("J-UI-13", vp, "remote-operator", "#/cost", async (page) => {
         await page.waitForElement('[data-testid="cost-billing-tiers"]');
         await page.waitForElement('[data-testid="cost-node-usage"]');
+        assert.ok((await page.evaluate(() => document.querySelector('[data-cost-tiles]')?.textContent ?? "")).includes("$79.92"), `${vp.name} #/cost top tiles should combine remote + node_usage ($79.92)`);
+        assert.equal(await page.exists('[data-testid="cost-local-sessions"]'), false, `${vp.name} #/cost legacy cost-local-sessions card must be removed`);
         const costText = await bodyText(page);
         for (const chip of ["reported", "stale", "no_collector", "unreachable"]) {
           assert.ok(await page.exists(`[data-node-status="${chip}"]`), `${vp.name} #/cost missing status chip ${chip}`);

@@ -16,7 +16,7 @@ import { browserStorage, readStoredJson, readStoredText, writeStoredJson, writeS
 import { commandGist, commandSummary, commandWords, foldCommands, inputAt, inputLeads, INPUT_FRESH_MS } from "../src/commands.ts";
 import { KEY_NAMES, armHint, clickArms, keyHint, keyLabel, keyName, panelKey, slashFocusesSearch } from "../src/keys.ts";
 import type { KeyPress } from "../src/keys.ts";
-import { classifyModelTier, compactCount as costCompact, costView, sortNodeUsageModels, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
+import { compactCount as costCompact, costView, dashboard, sortNodeUsageModels, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
 import { modelCostTitle } from "../src/scorecardFormat.ts";
 import { snapshotFreshness, effectiveSnapshotFreshness, taskTitle, missionName } from "../src/ordering.ts";
 import { spanCounts } from "../src/traceWindow.ts";
@@ -330,28 +330,51 @@ test("cost unpriced notes full/compact and titles", () => {
   assert.equal(modelCostTitle("m", 6_100, null), "m: 6,100 tokens");
 });
 
-test("node usage model tier classification and sorting", () => {
-  assert.equal(classifyModelTier("t3", "model_api/seed-serving-dev-test-20261128"), "internal_free");
-  assert.equal(classifyModelTier("t3", "ark/kuka-t"), "internal_free");
-  assert.equal(classifyModelTier("ark-plan", "glm-5-4"), "internal_free");
-  assert.equal(classifyModelTier("claude", "deepseek-v4p1-flash-1214"), "payg_api");
-  assert.equal(classifyModelTier("agy", "ark/kimi-k3.1-pro"), "payg_api");
-  assert.equal(classifyModelTier("claude", "coze-2-2-turbo-261215"), "payg_api");
-  assert.equal(classifyModelTier("claude", "qwen4-max"), "payg_api");
-  assert.equal(classifyModelTier("agy", "gemini-4-neon-high"), "fixed_subscription");
-  assert.equal(classifyModelTier("codex", "gpt-6.3-astra"), "fixed_subscription");
-
+test("node usage sorting and unified fleet dashboard", () => {
   const tok = (n: number) => ({ input: n, output: 0, cache_write: 0, cache_read: 0 });
   const sorted = sortNodeUsageModels([
-    { source: "t3", model: "ark/kuka-t", messages: 1, tokens: tok(100), usd: 0, unpriced_tokens: 0 },
-    { source: "claude", model: "coze-2-2-turbo", messages: 1, tokens: tok(50), usd: null, unpriced_tokens: 50 },
-    { source: "t3", model: "model_api/seed", messages: 1, tokens: tok(500), usd: 0, unpriced_tokens: 0 },
-    { source: "agy", model: "gemini-4-neon-high", messages: 1, tokens: tok(10), usd: 12.5, unpriced_tokens: 0 },
+    { source: "t3", model: "ark/kuka-t", tier: "internal_free", messages: 1, tokens: tok(100), usd: 0, unpriced_tokens: 0 },
+    { source: "claude", model: "coze-2-2-turbo", tier: "payg_api", messages: 1, tokens: tok(50), usd: null, unpriced_tokens: 50 },
+    { source: "t3", model: "model_api/seed", tier: "internal_free", messages: 1, tokens: tok(500), usd: 0, unpriced_tokens: 0 },
+    { source: "agy", model: "gemini-4-neon-high", tier: "fixed_subscription", messages: 1, tokens: tok(10), usd: 12.5, unpriced_tokens: 0 },
   ]);
   assert.deepEqual(
     sorted.map((r) => r.model),
     ["gemini-4-neon-high", "model_api/seed", "ark/kuka-t", "coze-2-2-turbo"],
   );
+
+  const fleetAnswer = {
+    window: "24h",
+    since_ms: 0,
+    until_ms: 86_400_000,
+    total: { usd: 41.27, tokens: tok(1_000), unpriced_tokens: 0 },
+    models: [{ model: "claude-opus-5-5", usd: 41.27, tokens: tok(1_000), unpriced_tokens: 0 }],
+    node_usage: {
+      total: { usd: 38.65, messages: 5, tokens: tok(500), unpriced_tokens: 0 },
+      by_node: [],
+      by_model: [
+        { source: "claude", model: "claude-opus-5-5", tier: "fixed_subscription" as const, messages: 2, tokens: tok(200), usd: 8.65, unpriced_tokens: 0 },
+        { source: "agy", model: "gemini-4-neon-high", tier: "fixed_subscription" as const, messages: 3, tokens: tok(300), usd: 30.0, unpriced_tokens: 0 },
+      ],
+    },
+    billing_tiers: {
+      fixed_subscription: { tokens: tok(1_500), messages: 5, retail_equiv_usd: 75.07 },
+      internal_free: { tokens: tok(0), messages: 0, usd: 0 },
+      payg_api: { tokens: tok(0), messages: 0, estimated_usd: 4.85 },
+      external_key: { tokens: tok(0), messages: 0, retail_equiv_usd: 0 },
+      owner_cash_estimated_usd: 4.85,
+    },
+  };
+  const fleetDash = dashboard(fleetAnswer, "en");
+  assert.equal(fleetDash.spend.value, "$79.92");
+  assert.equal(fleetDash.spend.detail, "cash $4.85 · sub equiv $75.07");
+  assert.equal(fleetDash.models[0]?.key, "claude-opus-5-5");
+  assert.equal(fleetDash.models[0]?.usd, "$49.92");
+  assert.equal(fleetDash.models[1]?.key, "gemini-4-neon-high");
+
+  const scopedDash = dashboard({ ...fleetAnswer, mission: 4 }, "en");
+  assert.equal(scopedDash.spend.value, "$41.27");
+  assert.equal(scopedDash.models.length, 1);
 });
 
 test("systemFriction exposes 5 live buckets including drift_and_stall and drops retired dead buckets", () => {

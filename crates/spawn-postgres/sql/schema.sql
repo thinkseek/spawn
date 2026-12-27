@@ -2137,26 +2137,20 @@ $$;
 
 -- The price of one model name under `p_prices` (`{<model>.
 create or replace function spawn_cost_price_lookup(p_prices jsonb, p_model text) returns jsonb language sql immutable as $$
-    with base(m, bare, lm, lbare) as (
-        select p_model,
-               regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', ''),
-               lower(p_model),
-               regexp_replace(lower(p_model), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')),
-         keys(ord, k) as (select v.ord, v.k from base b cross join lateral (values
-                (1, b.m), (2, regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (3, regexp_replace(b.m, '-[0-9]{6,8}$', '')), (4, regexp_replace(regexp_replace(b.m, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
-                (5, regexp_replace(regexp_replace(b.m, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (6, b.bare), (7, regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (8, regexp_replace(b.bare, '-[0-9]{6,8}$', '')), (9, regexp_replace(regexp_replace(b.bare, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
-                (10, regexp_replace(regexp_replace(b.bare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (11, b.lm), (12, regexp_replace(b.lm, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (13, regexp_replace(b.lm, '-[0-9]{6,8}$', '')), (14, regexp_replace(regexp_replace(b.lm, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
-                (15, regexp_replace(regexp_replace(b.lm, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (16, b.lbare), (17, regexp_replace(b.lbare, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
-                (18, regexp_replace(b.lbare, '-[0-9]{6,8}$', '')), (19, regexp_replace(regexp_replace(b.lbare, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
-                (20, regexp_replace(regexp_replace(b.lbare, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''))) v(ord, k))
+    with forms(v_ord, v) as (
+        values (1, p_model),
+               (2, regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')),
+               (3, lower(p_model)),
+               (4, regexp_replace(lower(p_model), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', ''))),
+         keys(v_ord, s_ord, k) as (
+        select f.v_ord, s.s_ord, s.k from forms f cross join lateral (values
+               (1, f.v),
+               (2, regexp_replace(f.v, '-(low|medium|high|xhigh|max|ultrafast)$', '')),
+               (3, regexp_replace(f.v, '-[0-9]{6,8}$', '')),
+               (4, regexp_replace(regexp_replace(f.v, '-(low|medium|high|xhigh|max|ultrafast)$', ''), '-[0-9]{6,8}$', '')),
+               (5, regexp_replace(regexp_replace(f.v, '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''))) s(s_ord, k))
     select (select p_prices -> k from keys
-             where nullif(k, '') is not null and p_prices -> k is not null order by ord limit 1)
+             where nullif(k, '') is not null and p_prices -> k is not null order by v_ord, s_ord limit 1)
       where p_prices is not null and nullif(p_model, '') is not null
 $$;
 
@@ -2200,7 +2194,6 @@ create table if not exists spawn_cost_session_files (
 create or replace function spawn_cost_backfill_unpriced(p_prices jsonb) returns bigint language plpgsql security definer as $$
 declare
     v_messages bigint;
-    v_sessions bigint;
     v_node_buckets bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
@@ -2224,16 +2217,6 @@ begin
     select count(*) into v_messages from updated;
     with picks as (
         select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
-          from spawn_cost_session_messages c
-         where c.usd is null and c.rates is null), updated as (
-        update spawn_cost_session_messages c set rates = p.rates, usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
-                                    c.cache_write_tokens, c.cache_read_tokens)
-          from picks p
-         where c.ctid = p.ctid and p.rates is not null
-        returning 1)
-    select count(*) into v_sessions from updated;
-    with picks as (
-        select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
           from spawn_node_usage_buckets c), updated as (
         update spawn_node_usage_buckets c set rates = p.rates, usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
                                     c.cache_write_tokens, c.cache_read_tokens)
@@ -2242,11 +2225,11 @@ begin
            and (c.usd is null or c.rates is distinct from p.rates)
         returning 1)
     select count(*) into v_node_buckets from updated;
-    if v_messages + v_sessions + v_node_buckets > 0 then
+    if v_messages + v_node_buckets > 0 then
         perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
                                          where c.oid = 'spawn_cost_messages'::regclass));
     end if;
-    return v_messages + v_sessions + v_node_buckets;
+    return v_messages + v_node_buckets;
 end $$;
 
 -- Who may call the mission functions.
