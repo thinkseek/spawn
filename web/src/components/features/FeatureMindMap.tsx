@@ -857,8 +857,8 @@ export function FeatureMindMap({
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={tr(
                   locale,
-                  "搜索能力、目标、文件…",
-                  "Filter nodes, goals, files…",
+                  "搜索能力、文件…",
+                  "Filter features, files…",
                 )}
                 aria-label={tr(locale, "筛选思维导图", "Filter mind map")}
                 className={cx(

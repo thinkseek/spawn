@@ -270,9 +270,9 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
               <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
                 {billingTiersSummary(data.billing_tiers, locale).map((tier) => (
                   <div key={tier.id} className="min-w-0 rounded-control border border-surface-border bg-surface p-3">
-                    <div className="truncate text-micro text-muted-foreground">{tier.label}</div>
+                    <div className="truncate text-micro text-muted-foreground" title={tier.label}>{tier.label}</div>
                     <div className={cx("tnum mt-1 text-body font-semibold", tier.tone)}>{tier.amount}</div>
-                    <div className="tnum mt-1 text-micro text-faint-foreground">
+                    <div className="tnum mt-1 text-micro text-pretty text-faint-foreground">
                       {tier.tokens} tokens · {tier.note}
                     </div>
                   </div>
@@ -328,7 +328,10 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                   <ul className="divide-y divide-border/50 text-caption">
                     {data.node_usage.by_model.slice(0, 8).map((m) => (
                       <li key={`${m.source}:${m.model}`} className="flex min-w-0 items-baseline justify-between gap-2 py-1">
-                        <span className="min-w-0 truncate font-mono text-muted-foreground">
+                        <span
+                          className="min-w-0 truncate font-mono text-muted-foreground"
+                          title={`${m.source} · ${m.model}`}
+                        >
                           {m.source} · {m.model}
                         </span>
                         <span className="tnum flex shrink-0 items-center gap-1.5 text-micro text-foreground">

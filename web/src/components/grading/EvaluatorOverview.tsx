@@ -105,7 +105,12 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
       <Card>
         <CardHeader
           icon={<Gauge size={14} />}
-          title={<span>{t("系统评估总分 · EffectFirstRouter", "System Evaluation Score · EffectFirstRouter")}</span>}
+          title={
+            <span className="inline-flex flex-wrap items-baseline gap-x-1.5">
+              <span>{t("系统评估总分", "System Evaluation Score")}</span>
+              <span className="font-normal text-muted-foreground">EffectFirstRouter</span>
+            </span>
+          }
           meta={
             <a href="#/scorecard" className={cx("inline-flex items-center gap-1 text-caption text-info hover:underline", FOCUS_RING)}>
               <span>{t("查看系统交付评分卡", "Open System Scorecard")}</span>
@@ -133,10 +138,10 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           </div>
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             {subScores.map(([label, value, hint]) => (
-              <div key={label} className="rounded-md border border-surface-border bg-inset/40 px-3 py-2">
-                <div className="truncate text-micro text-muted-foreground">{label}</div>
+              <div key={label} className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+                <div className="truncate text-micro text-muted-foreground" title={label}>{label}</div>
                 <div className="tnum font-mono text-title font-semibold text-foreground">{value}</div>
-                <div className="truncate text-micro text-faint-foreground">{hint}</div>
+                <div className="truncate text-micro text-faint-foreground" title={hint}>{hint}</div>
               </div>
             ))}
           </div>
@@ -154,12 +159,12 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                   <div
                     key={key}
                     className={cx(
-                      "flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro",
+                      "flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro",
                       isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50",
                     )}
                   >
-                    <span className="truncate text-muted-foreground">{t(zh, en)}</span>
-                    <span className="flex items-center gap-1.5 font-mono font-semibold text-foreground">
+                    <span className="min-w-0 truncate text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
+                    <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground">
                       <span className="tnum">{count}</span>
                       {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
                     </span>
@@ -220,7 +225,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                         <span className="font-mono font-semibold text-foreground">{row.preset_id}</span>
                         <Badge tone="neutral">{row.harness}</Badge>
                       </div>
-                      <div className="truncate font-mono text-micro text-muted-foreground">{row.model}</div>
+                      <div className="max-w-[24rem] truncate font-mono text-micro text-muted-foreground" title={row.model}>{row.model}</div>
                     </td>
                     <td className={TD_CLS}>
                       {row.routing_grade ? <Badge tone={gradeTone(row.routing_grade)}>{row.routing_grade.toUpperCase()}</Badge> : <span className="text-faint-foreground">—</span>}
@@ -251,9 +256,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           />
           <div className="grid grid-cols-1 gap-3 p-4 lg:grid-cols-2">
             {ev.model_harness_matrix.filter((m) => m.harness_count >= 2).map((m) => (
-              <div key={m.model} className="space-y-2 rounded-md border border-surface-border bg-inset/30 p-3">
+              <div key={m.model} className="min-w-0 space-y-2 rounded-md border border-surface-border bg-inset/30 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="truncate font-mono text-label font-semibold text-foreground">{m.model}</span>
+                  <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground" title={m.model}>{m.model}</span>
                   <Badge tone="success">{t(`最佳：${m.best_harness}`, `Best: ${m.best_harness}`)}</Badge>
                 </div>
                 {m.comparison_note && <p className="text-micro text-muted-foreground">{m.comparison_note}</p>}
@@ -262,7 +267,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                     <div
                       key={h.preset_id}
                       className={cx(
-                        "rounded border px-2.5 py-1.5 text-micro",
+                        "min-w-0 rounded border px-2.5 py-1.5 text-micro",
                         h.preset_id === m.best_preset_id ? "border-success/50 bg-success/5" : "border-surface-border bg-surface/60",
                       )}
                     >
@@ -270,9 +275,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                         <span>{h.harness}</span>
                         <span>{formatBpsPercent(h.clean_pass_bps)}</span>
                       </div>
-                      <div className="tnum flex justify-between text-faint-foreground">
-                        <span className="truncate">{h.preset_id}</span>
-                        <span>{h.p80_exec_secs !== null ? `${h.p80_exec_secs}s` : "—"}</span>
+                      <div className="tnum flex justify-between gap-2 text-faint-foreground">
+                        <span className="min-w-0 truncate" title={h.preset_id}>{h.preset_id}</span>
+                        <span className="shrink-0">{h.p80_exec_secs !== null ? `${h.p80_exec_secs}s` : "—"}</span>
                       </div>
                     </div>
                   ))}
@@ -308,8 +313,8 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
               </div>
               {cell.selected_preset_id ? (
                 <>
-                  <div className="truncate font-mono text-body font-semibold text-foreground">{cell.selected_preset_id}</div>
-                  <div className="truncate font-mono text-micro text-muted-foreground">{cell.harness}/{cell.model}</div>
+                  <div className="truncate font-mono text-body font-semibold text-foreground" title={cell.selected_preset_id}>{cell.selected_preset_id}</div>
+                  <div className="truncate font-mono text-micro text-muted-foreground" title={`${cell.harness}/${cell.model}`}>{cell.harness}/{cell.model}</div>
                   <div className="tnum flex flex-wrap gap-x-2 text-micro text-muted-foreground">
                     <span>{t("净通过", "CleanPass")} {formatBpsPercent(cell.clean_pass_bps)}</span>
                     <span>·</span>
@@ -352,9 +357,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       <span className="text-micro text-faint-foreground">{d.category}</span>
                     </div>
                     <p className="text-caption text-foreground/90">{d.finding}</p>
-                    <p className="text-micro text-muted-foreground">
+                    <p className="min-w-0 break-words text-micro text-muted-foreground">
                       {d.recommended_action ? `${t("建议动作：", "Action: ")}${d.recommended_action} · ` : ""}
-                      <code className="font-mono text-foreground/85 select-all">{d.rsi_command}</code>
+                      <code className="font-mono break-all text-foreground/85 select-all">{d.rsi_command}</code>
                     </p>
                   </div>
                   <button

@@ -311,7 +311,10 @@ export function GradingView({
                                     )}
                                   </div>
                                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground">
-                                    <span className="min-w-0 truncate font-mono text-foreground/90">
+                                    <span
+                                      className="min-w-0 truncate font-mono text-foreground/90"
+                                      title={presetEngineModelLabel(p)}
+                                    >
                                       {presetEngineModelLabel(p)}
                                     </span>
                                     <span aria-hidden="true">·</span>

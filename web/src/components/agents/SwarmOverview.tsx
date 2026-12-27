@@ -1212,7 +1212,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                         </span>
                       )}
                       {card.fallback && (
-                        <span className="shrink-0 rounded bg-warning-muted px-1 py-px text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/25">
+                        <span className="shrink-0 rounded bg-wait-tint px-1 py-px text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/25">
                           {t("兜底", "Fallback")}
                         </span>
                       )}

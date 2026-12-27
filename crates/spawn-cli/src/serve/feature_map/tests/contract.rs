@@ -214,6 +214,52 @@ fn features_payload_carries_server_build_head_and_closed_truth_supported() {
 }
 
 #[test]
+fn live_file_mapping_without_features_file_reports_truth_unsupported() {
+    let dir = temp_dir("feature-contract-live-no-reg");
+    let reg_text = std::fs::read_to_string(write_code_registry(&dir)).expect("read registry");
+    let missions = vec![
+        json!({
+            "id": 15, "text": "Media Wave 2", "state": "active", "sources": [], "gate": null,
+            "accept": "review", "halted": null, "baseline": null, "features_file": Value::Null,
+            "feature_map_live": {
+                "registry_path": "docs/feature-map/registry.json",
+                "registry": reg_text,
+                "head_commit": CONTRACT_HEAD,
+            },
+            "backlog": null, "backlog_error": null,
+            "objectives": [{"id": 1, "title": "Wave 2", "status": "open", "landings": [], "solved_on_base": null}],
+            "tasks": []
+        }),
+        json!({
+            "id": 16, "text": "Configured Repo", "state": "active", "sources": [], "gate": null,
+            "accept": "review", "halted": null, "baseline": null,
+            "features_file": "docs/feature-map/registry.json",
+            "feature_map_live": {
+                "registry_path": "docs/feature-map/registry.json",
+                "registry": reg_text,
+                "head_commit": CONTRACT_HEAD,
+            },
+            "backlog": null, "backlog_error": null,
+            "objectives": [{"id": 1, "title": "Configured", "status": "open", "landings": [], "solved_on_base": null}],
+            "tasks": []
+        }),
+    ];
+    let live_anchor = json!({
+        "event": 900_002, "at_ms": 1_765_000_000_000_i64, "ok": true,
+        "head": CONTRACT_HEAD, "by": "release", "reason": ""
+    });
+    let answer = build_contract(&missions, &live_anchor, None);
+
+    let unconfigured = mission(&answer, 15);
+    assert_eq!(unconfigured["mapping"]["kind"], json!("file"));
+    assert_eq!(unconfigured["truth_supported"], json!(false));
+
+    let configured = mission(&answer, 16);
+    assert_eq!(configured["mapping"]["kind"], json!("file"));
+    assert_eq!(configured["truth_supported"], json!(true));
+}
+
+#[test]
 fn checked_in_fixture_locks_the_contract() {
     let path = fixture_path();
     let raw = std::fs::read_to_string(&path)
