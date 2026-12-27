@@ -22,6 +22,11 @@ const CHROME_ARGS = [
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const redactUrl = (raw) => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return String(raw).split(/[?#]/)[0]; } };
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(n) || 0)));
+const CONFIGURED_SECRETS = [
+  process.env.SPAWN_EVAL_TOKEN, process.env.SPAWN_SERVE_TOKEN,
+  process.env.PA_EVAL_TOKEN, process.env.SPAWN_UI_EVAL_TOKEN,
+].map((v) => v?.trim()).filter((v) => v && v.length >= 4);
+const scrubSecrets = (s) => CONFIGURED_SECRETS.reduce((acc, tok) => acc.split(tok).join("[REDACTED]"), String(s ?? ""));
 const HELP = `Usage: node scripts/ui-eval.mjs [options]
   --projects <list>     Comma-separated projects (default: ${ALL_PROJECTS.join(",")})
   --out <path.json>     Write exact UiEvalSnapshot JSON to file
@@ -105,11 +110,45 @@ class CdpConn {
 }
 
 async function launchBrowser() {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-ui-eval-"));
+  const runTmp = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-ui-eval-"));
+  const profile = path.join(runTmp, "profile");
+  fs.mkdirSync(profile, { mode: 0o700 });
+  const detached = process.platform !== "win32";
   const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), ...CHROME_ARGS, `--user-data-dir=${profile}`, "about:blank"];
-  const child = spawn(findChrome(), args, { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(findChrome(), args, {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached,
+    env: { ...process.env, TMPDIR: runTmp, TEMP: runTmp, TMP: runTmp },
+  });
   let stderr = ""; child.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
-  const rmProfile = () => { try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch { /* ignore */ } };
+  const signalGroup = (sig) => {
+    if (!child.pid) return;
+    try { process.kill(detached ? -child.pid : child.pid, sig); } catch { /* gone */ }
+    try { child.kill(sig); } catch { /* gone */ }
+  };
+  const groupAlive = () => {
+    if (!child.pid || !detached) return child.exitCode === null;
+    try { process.kill(-child.pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+  };
+  const killAndRemove = async () => {
+    const exited = child.exitCode !== null ? Promise.resolve() : new Promise((r) => child.once("exit", r));
+    signalGroup("SIGTERM");
+    await Promise.race([exited, sleep(1500)]);
+    if (groupAlive()) {
+      signalGroup("SIGKILL");
+      const deadline = Date.now() + 3000;
+      while (groupAlive() && Date.now() < deadline) await sleep(50);
+    }
+    let lastErr = null;
+    for (let i = 0; i < 20; i += 1) {
+      try {
+        fs.rmSync(runTmp, { recursive: true, force: true });
+        if (!fs.existsSync(runTmp)) return;
+      } catch (e) { lastErr = e; }
+      await sleep(150);
+    }
+    throw new Error(`failed to remove temp browser dir ${runTmp}: ${lastErr?.message ?? "still exists"}`);
+  };
   let conn;
   try {
     const portFile = path.join(profile, "DevToolsActivePort"), until = Date.now() + 20_000;
@@ -121,7 +160,11 @@ async function launchBrowser() {
     }
     if (!info) throw new Error(`no DevToolsActivePort: ${stderr}`);
     conn = await CdpConn.open(`ws://127.0.0.1:${info.port}${info.ws}`);
-  } catch (e) { try { child.kill("SIGKILL"); } catch { /* gone */ } rmProfile(); throw e; }
+  } catch (e) {
+    try { conn?.close(); } catch { /* closed */ }
+    await killAndRemove().catch((ce) => { process.stderr.write(`ui-eval: ${ce.message}\n`); });
+    throw e;
+  }
   return {
     async newPage(vp, initJs = "") {
       const { targetId } = await conn.send("Target.createTarget", { url: "about:blank" });
@@ -129,9 +172,9 @@ async function launchBrowser() {
       const send = (m, p = {}) => conn.send(m, p, sessionId), errors = [], httpErrors = [];
       const off = conn.on((msg) => {
         if (msg.sessionId !== sessionId) return;
-        if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails?.exception?.description ?? msg.params.exceptionDetails?.text ?? "pageerror");
-        else if (msg.method === "Runtime.consoleAPICalled" && (msg.params.type === "error" || msg.params.type === "assert")) errors.push((msg.params.args ?? []).map((a) => a.value ?? a.description ?? a.type).join(" ").slice(0, 160));
-        else if (msg.method === "Network.responseReceived" && (msg.params.response?.status ?? 0) >= 400) httpErrors.push(`${msg.params.response.status} ${redactUrl(msg.params.response.url)}`);
+        if (msg.method === "Runtime.exceptionThrown") errors.push(scrubSecrets(msg.params.exceptionDetails?.exception?.description ?? msg.params.exceptionDetails?.text ?? "pageerror"));
+        else if (msg.method === "Runtime.consoleAPICalled" && (msg.params.type === "error" || msg.params.type === "assert")) errors.push(scrubSecrets((msg.params.args ?? []).map((a) => a.value ?? a.description ?? a.type).join(" ").slice(0, 160)));
+        else if (msg.method === "Network.responseReceived" && (msg.params.response?.status ?? 0) >= 400) httpErrors.push(scrubSecrets(`${msg.params.response.status} ${redactUrl(msg.params.response.url)}`));
       });
       for (const m of ["Page.enable", "Runtime.enable", "Network.enable"]) await send(m);
       const clsInit = `window.__uiEvalCls=0;try{new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.__uiEvalCls+=e.value||0;}).observe({type:"layout-shift",buffered:true});}catch{}`;
@@ -165,11 +208,7 @@ async function launchBrowser() {
     async close() {
       try { await Promise.race([conn.send("Browser.close"), sleep(1500)]); } catch { /* gone */ }
       conn.close();
-      const exited = child.exitCode !== null ? Promise.resolve() : new Promise((r) => child.once("exit", r));
-      if (child.exitCode === null) try { child.kill("SIGTERM"); } catch { /* gone */ }
-      await Promise.race([exited, sleep(1500)]);
-      if (child.exitCode === null) { try { child.kill("SIGKILL"); } catch { /* gone */ } await sleep(200); }
-      rmProfile();
+      await killAndRemove();
     },
   };
 }
@@ -330,7 +369,7 @@ function aggregateProject(project, targetUrl, views, l15) {
   const score = Math.min(Math.round((Object.values(axes).reduce((a, b) => a + b, 0) / 30) * 94), ceiling_cap);
   const grade = score <= 39 ? { kind: "L0_Broken" } : score <= 59 ? { kind: "L1_Functional" } : score <= 74 ? { kind: "L2_Clear" } : score <= 84 ? { kind: "L3_Crafted" } : { kind: "L4_Signature" };
   const top_bottleneck = l1_counts.veto > 0 ? `${allV[0].code} @ ${allV[0].view}: ${allV[0].detail}` : l1_counts.warn > 0 ? `${allW[0].code} @ ${allW[0].view}: ${allW[0].detail}` : l15?.top_bottleneck || `capped by ${ceiling_reason}`;
-  const next_upgrade = l1_counts.veto > 0 ? `fix ${l1_counts.veto} L1 veto(s) starting with ${allV[0].code}` : l1_counts.warn > 0 ? `clear ${l1_counts.warn} L1 warn(s) starting with ${allW[0].code}` : l15?.next_upgrade || (ceiling_reason === "no_l15_benchmark_ab" ? "run cross-family L1.5 blind A/B benchmark" : ceiling_reason === "no_l2_chaos_pass" ? "pass L2 5s comprehension & chaos drills" : "wire L3 live friction telemetry");
+  const next_upgrade = l1_counts.veto > 0 ? `fix ${l1_counts.veto} L1 veto(s) starting with ${allV[0].code}` : l1_counts.warn > 0 ? `clear ${l1_counts.warn} L1 warn(s) starting with ${allW[0].code}` : l15?.next_upgrade || (ceiling_reason === "no_l15_benchmark_ab" ? "run cross-family L1.5 blind A/B benchmark" : ceiling_reason === "no_l2_chaos_pass" ? "pass L2 5s comprehension & chaos drills" : ceiling_reason === "no_l3_telemetry" ? "wire L3 live friction telemetry" : "maintain L4 benchmark craft");
   return { project, target_url: targetUrl, evaluated_commit: resolveCommit(targetUrl), views_checked: views.length, l1_verdict, l1_counts, score, ceiling_cap, ceiling_reason, grade, axes, top_bottleneck, next_upgrade };
 }
 
