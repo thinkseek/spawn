@@ -3,8 +3,8 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  billingTiersSummary, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines,
-  unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type Row,
+  billingTierBadgeLabel, billingTiersSummary, classifyModelTier, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
+  unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type ModelTier, type Row,
 } from "../../cost.ts";
 import {
   CAPS_LABEL, Card, CardHeader, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
@@ -172,6 +172,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
   const { initialMissionId = null, onNavigateHash } = p;
   const { locale, t } = useLocale();
   const [picked, setPicked] = useState<WindowId>("24h");
+  const [tierFilter, setTierFilter] = useState<"all" | ModelTier>("all");
   const [missionId, setMissionId] = useState<number | null>(initialMissionId);
   useEffect(() => {
     setMissionId(initialMissionId);
@@ -280,79 +281,138 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
               </div>
             </Card>
           )}
-          {data.node_usage && (
-            <Card className="min-w-0" data-testid="cost-node-usage">
-              <CardHeader
-                icon={<CircleDollarSign size={14} />}
-                title={`${t("节点本机用量覆盖", "Fleet node usage ingest")} · ${formatTokens(data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read)} tok`}
-                meta={
-                  <span className="tnum flex flex-wrap items-center gap-2 text-caption text-faint-foreground">
-                    {data.node_usage.total.unpriced_tokens > 0 && (
-                      <UnpricedMark
-                        text={unpricedShort(data.node_usage.total.unpriced_tokens, locale) ?? ""}
-                      />
-                    )}
-                    <span>
-                      {t(`${data.node_usage.by_node.length} 台活跃节点`, `${data.node_usage.by_node.length} active nodes`)}
-                    </span>
-                  </span>
-                }
-              />
-              <div className="space-y-3 p-4">
-                {data.node_usage.by_node.length === 0 ? (
-                  <p className="text-caption text-faint-foreground">{t("暂无节点用量上报。", "No node usage rows yet.")}</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {data.node_usage.by_node.map((n) => (
-                      <span
-                        key={n.node}
-                        data-node-status={n.status}
-                        title={`${n.messages} msgs${n.sources.length ? ` · ${n.sources.join(", ")}` : ""}`}
-                        className={cx(
-                          "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
-                          n.status === "reported"
-                            ? "bg-success/10 text-success"
-                            : n.status === "no_collector"
-                              ? "bg-inset text-muted-foreground"
-                              : "bg-wait-tint text-warning",
+          {data.node_usage && (() => {
+            const sortedModels = sortNodeUsageModels(data.node_usage.by_model);
+            const tierCounts: Record<ModelTier, number> = { payg_api: 0, fixed_subscription: 0, internal_free: 0 };
+            for (const m of sortedModels) tierCounts[classifyModelTier(m.source, m.model)] += 1;
+            const visibleModels = tierFilter === "all"
+              ? sortedModels
+              : sortedModels.filter((m) => classifyModelTier(m.source, m.model) === tierFilter);
+            const tierOptions = ([
+              ["all", t(`全部 (${sortedModels.length})`, `All (${sortedModels.length})`)],
+              ["payg_api", t(`按量 (${tierCounts.payg_api})`, `PAYG (${tierCounts.payg_api})`)],
+              ["fixed_subscription", t(`订阅 (${tierCounts.fixed_subscription})`, `Sub (${tierCounts.fixed_subscription})`)],
+              ["internal_free", t(`免费 (${tierCounts.internal_free})`, `Free (${tierCounts.internal_free})`)],
+            ] as const).filter(([id]) => id === "all" || tierCounts[id] > 0);
+            const nodeTotalTok = data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read;
+            return (
+              <Card className="min-w-0" data-testid="cost-node-usage">
+                <CardHeader
+                  icon={<CircleDollarSign size={14} />}
+                  title={`${t("节点本机用量覆盖", "Fleet node usage ingest")} · ${formatUsd(data.node_usage.total.usd)} · ${formatTokens(nodeTotalTok)} tok`}
+                  meta={
+                    <span className="tnum flex flex-wrap items-center gap-2 text-caption text-faint-foreground">
+                      {data.node_usage.total.unpriced_tokens > 0 && (
+                        <UnpricedMark
+                          text={unpricedShort(data.node_usage.total.unpriced_tokens, locale) ?? ""}
+                        />
+                      )}
+                      <span>
+                        {t(
+                          `${data.node_usage.by_node.length} 台活跃节点 · ${sortedModels.length} 个模型`,
+                          `${data.node_usage.by_node.length} active nodes · ${sortedModels.length} models`,
                         )}
-                      >
-                        <strong className="font-mono">{n.node}</strong>
-                        <span>{nodeUsageStatusLabel(n.status, locale)}</span>
-                        <span>· {formatTokens(n.tokens.input + n.tokens.output + n.tokens.cache_write + n.tokens.cache_read)}</span>
                       </span>
-                    ))}
-                  </div>
-                )}
-                {data.node_usage.by_model.length > 0 && (
-                  <ul className="divide-y divide-border/50 text-caption">
-                    {data.node_usage.by_model.slice(0, 8).map((m) => (
-                      <li key={`${m.source}:${m.model}`} className="flex min-w-0 items-baseline justify-between gap-2 py-1">
+                    </span>
+                  }
+                />
+                <div className="space-y-3 p-4">
+                  {data.node_usage.by_node.length === 0 ? (
+                    <p className="text-caption text-faint-foreground">{t("暂无节点用量上报。", "No node usage rows yet.")}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {data.node_usage.by_node.map((n) => (
                         <span
-                          className="min-w-0 truncate font-mono text-muted-foreground"
-                          title={`${m.source} · ${m.model}`}
-                        >
-                          {m.source} · {m.model}
-                        </span>
-                        <span className="tnum flex shrink-0 items-center gap-1.5 text-micro text-foreground">
-                          <span>
-                            {formatTokens(m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read)} tok
-                            {" · "}
-                            {m.usd === null ? unpricedWord(locale) : formatUsd(m.usd)}
-                          </span>
-                          {m.usd !== null && m.unpriced_tokens > 0 && (
-                            <UnpricedMark
-                              text={unpricedShort(m.unpriced_tokens, locale) ?? ""}
-                            />
+                          key={n.node}
+                          data-node-status={n.status}
+                          title={`${n.messages} msgs${n.sources.length ? ` · ${n.sources.join(", ")}` : ""}`}
+                          className={cx(
+                            "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
+                            n.status === "reported"
+                              ? "bg-success/10 text-success"
+                              : n.status === "no_collector"
+                                ? "bg-inset text-muted-foreground"
+                                : "bg-wait-tint text-warning",
                           )}
+                        >
+                          <strong className="font-mono">{n.node}</strong>
+                          <span>{nodeUsageStatusLabel(n.status, locale)}</span>
+                          <span>· {formatTokens(n.tokens.input + n.tokens.output + n.tokens.cache_write + n.tokens.cache_read)}</span>
                         </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </Card>
-          )}
+                      ))}
+                    </div>
+                  )}
+                  {sortedModels.length > 0 && (
+                    <>
+                      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("按计费类别筛选", "Filter by billing tier")}>
+                        {tierOptions.map(([id, text]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            data-testid={`cost-node-tier-${id}`}
+                            aria-pressed={tierFilter === id}
+                            onClick={() => setTierFilter(id)}
+                            className={cx(
+                              "tnum rounded-chip border px-2 py-0.5 text-micro transition-colors",
+                              FOCUS_RING,
+                              tierFilter === id
+                                ? "border-info/40 bg-info-tint font-medium text-info"
+                                : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover",
+                            )}
+                          >
+                            {text}
+                          </button>
+                        ))}
+                      </div>
+                      <ul className="divide-y divide-border/50 text-caption" data-testid="cost-node-models">
+                        {visibleModels.map((m) => {
+                          const tier = classifyModelTier(m.source, m.model);
+                          const tok = m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read;
+                          return (
+                            <li key={`${m.source}:${m.model}`} className="flex min-w-0 items-baseline justify-between gap-2 py-1">
+                              <span
+                                className="flex min-w-0 items-baseline gap-1.5"
+                                title={`${m.source} · ${m.model}`}
+                              >
+                                <span
+                                  className={cx(
+                                    "shrink-0 rounded px-1 py-px text-micro",
+                                    tier === "internal_free"
+                                      ? "bg-success/10 text-success"
+                                      : tier === "payg_api"
+                                        ? "bg-info-tint text-info"
+                                        : "bg-inset text-muted-foreground",
+                                  )}
+                                >
+                                  {billingTierBadgeLabel(tier, locale)}
+                                </span>
+                                <span className="min-w-0 truncate font-mono text-muted-foreground">
+                                  {m.source} · {m.model}
+                                </span>
+                              </span>
+                              <span className="tnum flex shrink-0 items-center gap-1.5 text-micro text-foreground">
+                                <span className="hidden text-faint-foreground sm:inline">{m.messages} msgs</span>
+                                <span>
+                                  {formatTokens(tok)} tok
+                                  {" · "}
+                                  {m.usd === null ? unpricedWord(locale) : formatUsd(m.usd)}
+                                </span>
+                                {m.usd !== null && m.unpriced_tokens > 0 && (
+                                  <UnpricedMark
+                                    text={unpricedShort(m.unpriced_tokens, locale) ?? ""}
+                                  />
+                                )}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </>
+                  )}
+                </div>
+              </Card>
+            );
+          })()}
           <CostCoverage view={coverageView(data, locale)} />
           {recon && <CostReconciliation view={recon} />}
           <Card className="min-w-0">

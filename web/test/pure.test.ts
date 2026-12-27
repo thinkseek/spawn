@@ -16,7 +16,7 @@ import { browserStorage, readStoredJson, readStoredText, writeStoredJson, writeS
 import { commandGist, commandSummary, commandWords, foldCommands, inputAt, inputLeads, INPUT_FRESH_MS } from "../src/commands.ts";
 import { KEY_NAMES, armHint, clickArms, keyHint, keyLabel, keyName, panelKey, slashFocusesSearch } from "../src/keys.ts";
 import type { KeyPress } from "../src/keys.ts";
-import { compactCount as costCompact, costView, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
+import { classifyModelTier, compactCount as costCompact, costView, sortNodeUsageModels, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
 import { modelCostTitle } from "../src/scorecardFormat.ts";
 import { snapshotFreshness, effectiveSnapshotFreshness, taskTitle, missionName } from "../src/ordering.ts";
 import { spanCounts } from "../src/traceWindow.ts";
@@ -327,4 +327,28 @@ test("cost unpriced notes full/compact and titles", () => {
   assert.equal(modelCostTitle("m", 1_463_163_060, 209_023_294), "m: 1,463,163,060 tokens, 209,023,294 per landing");
   assert.equal(modelCostTitle("m", 6_100, 2_033.333), "m: 6,100 tokens, 2,033.333 per landing");
   assert.equal(modelCostTitle("m", 6_100, null), "m: 6,100 tokens");
+});
+
+test("node usage model tier classification and sorting", () => {
+  assert.equal(classifyModelTier("t3", "model_api/seed-serving-dev-test-20261128"), "internal_free");
+  assert.equal(classifyModelTier("t3", "ark/kuka-t"), "internal_free");
+  assert.equal(classifyModelTier("ark-plan", "glm-5-4"), "internal_free");
+  assert.equal(classifyModelTier("claude", "deepseek-v4p1-flash-1214"), "payg_api");
+  assert.equal(classifyModelTier("agy", "ark/kimi-k3.1-pro"), "payg_api");
+  assert.equal(classifyModelTier("claude", "coze-2-2-turbo-261215"), "payg_api");
+  assert.equal(classifyModelTier("claude", "qwen4-max"), "payg_api");
+  assert.equal(classifyModelTier("agy", "gemini-4-neon-high"), "fixed_subscription");
+  assert.equal(classifyModelTier("codex", "gpt-6.3-astra"), "fixed_subscription");
+
+  const tok = (n: number) => ({ input: n, output: 0, cache_write: 0, cache_read: 0 });
+  const sorted = sortNodeUsageModels([
+    { source: "t3", model: "ark/kuka-t", messages: 1, tokens: tok(100), usd: 0, unpriced_tokens: 0 },
+    { source: "claude", model: "coze-2-2-turbo", messages: 1, tokens: tok(50), usd: null, unpriced_tokens: 50 },
+    { source: "t3", model: "model_api/seed", messages: 1, tokens: tok(500), usd: 0, unpriced_tokens: 0 },
+    { source: "agy", model: "gemini-4-neon-high", messages: 1, tokens: tok(10), usd: 12.5, unpriced_tokens: 0 },
+  ]);
+  assert.deepEqual(
+    sorted.map((r) => r.model),
+    ["gemini-4-neon-high", "model_api/seed", "ark/kuka-t", "coze-2-2-turbo"],
+  );
 });

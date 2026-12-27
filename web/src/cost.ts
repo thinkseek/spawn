@@ -930,6 +930,58 @@ export function nodeUsageStatusLabel(status: NodeUsageStatus, locale: Locale): s
   }
 }
 
+export type ModelTier = "payg_api" | "fixed_subscription" | "internal_free";
+
+export function classifyModelTier(source: string, model: string): ModelTier {
+  const p = source.toLowerCase();
+  const m = model.toLowerCase();
+  if (
+    m.startsWith("model_api/") ||
+    m.startsWith("auto_model/") ||
+    m === "ark/kuka-t" ||
+    p === "super-relay" ||
+    p === "ark-plan" ||
+    p === "ark_plan"
+  ) {
+    return "internal_free";
+  }
+  if (
+    m.startsWith("passthrough/") ||
+    m.startsWith("accounts/fireworks/") ||
+    m.startsWith("ark/") ||
+    ["fireworks", "volc", "deepseek"].some((k) => p.includes(k)) ||
+    p === "ark" ||
+    ["deepseek", "glm-", "coze-", "qwen", "kimi"].some((x) => m.startsWith(x))
+  ) {
+    return "payg_api";
+  }
+  return "fixed_subscription";
+}
+
+export function billingTierBadgeLabel(tier: ModelTier, locale: Locale): string {
+  switch (tier) {
+    case "payg_api":
+      return tr(locale, "按量", "PAYG");
+    case "fixed_subscription":
+      return tr(locale, "订阅", "Sub");
+    case "internal_free":
+      return tr(locale, "免费", "Free");
+  }
+}
+
+export function sortNodeUsageModels(rows: CostNodeUsage["by_model"]): CostNodeUsage["by_model"] {
+  return [...rows].sort((a, b) => {
+    const au = a.usd === null ? -Infinity : a.usd;
+    const bu = b.usd === null ? -Infinity : b.usd;
+    if (au !== bu) return bu - au;
+    const at = sumTok(a.tokens);
+    const bt = sumTok(b.tokens);
+    if (at !== bt) return bt - at;
+    const mc = a.model.localeCompare(b.model);
+    return mc !== 0 ? mc : a.source.localeCompare(b.source);
+  });
+}
+
 export function billingTiersSummary(tiers: CostBillingTiers, locale: Locale) {
   return [
     {
