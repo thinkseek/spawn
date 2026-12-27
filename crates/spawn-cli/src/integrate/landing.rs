@@ -384,6 +384,13 @@ fn land_d6_main(
         .iter()
         .find(|r| r.name == "main" && r.kind == spawn_host::D6RefKind::Main)
     else {
+        if project_had_d6_refs(store, d6.project_name())? {
+            return Err(format!(
+                "D6 project {} has prior ref history in spawn_ref_log but no live main ref; \
+                 refusing to skip D6 main advancement",
+                d6.project_name()
+            ));
+        }
         return Ok(());
     };
     let expected = main.snapshot.clone();
@@ -483,6 +490,29 @@ fn verify_contracted_landing(
     Ok(())
 }
 
+fn project_had_d6_refs(store: &PostgresStore, project: &str) -> Result<bool, String> {
+    Ok(!store.list_ref_log_for_project(project, 1).se()?.is_empty())
+}
+
+fn recover_retired_d6_main(
+    mirror: &Path,
+    source: &str,
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+) -> Result<spawn_host::LedgerSnapshot, String> {
+    let project = d6.project_name();
+    let now = refresh_source_main(mirror, source)?;
+    let _hold = sources::hold_safe_mirror(mirror).se()?;
+    Judge::import_bare_d6(d6, mirror, MAIN_RESYNC_REASON).ctx(format_args!(
+        "recover retired D6 main ref ({now}) for project {project}"
+    ))?;
+    d6.main_snapshot().se()?.ok_or_else(|| {
+        format!(
+            "D6 project {project} has prior ref history in spawn_ref_log but still has no live \
+             main ref after recovery import from {source}"
+        )
+    })
+}
+
 fn d6_blocks(
     store: &Arc<PostgresStore>,
     root: &Path,
@@ -493,8 +523,12 @@ fn d6_blocks(
 ) -> Result<Option<String>, String> {
     let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
     let d6 = workspace.d6_workspace();
-    let Some(main) = d6.main_snapshot().se()? else {
-        return Ok(None);
+    let main = match d6.main_snapshot().se()? {
+        Some(snap) => snap,
+        None if project_had_d6_refs(store, d6.project_name())? => {
+            recover_retired_d6_main(mirror, source, d6)?
+        }
+        None => return Ok(None),
     };
     let main = main.git_oid.to_hex();
     let mirror_path = mirror.to_string_lossy();
@@ -507,7 +541,7 @@ fn d6_blocks(
         // A gate accepted on the new line is the human-reviewed authorization to
         // re-anchor D6's main to that line; do it once instead of looping forever.
         drop(hold);
-        match resync_d6_main(mirror, source, d6, &main, candidate)? {
+        match resync_d6_main(store, mirror, source, d6, &main, candidate)? {
             MainResync::Resynced { to, .. } => {
                 println!(
                     "integrate: task {}: D6 project {} main re-synced to {} onto the source's \
@@ -558,6 +592,7 @@ fn d6_blocks(
 /// the absent `main` is bootstrapped at the mirror's current `refs/heads/main` with
 /// [`MAIN_RESYNC_REASON`], and every other mirror ref is republished.
 fn resync_d6_main(
+    store: &PostgresStore,
     mirror: &Path,
     source: &str,
     d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
@@ -573,7 +608,7 @@ fn resync_d6_main(
     if !git_has_commit(&mirror_path, old_main) {
         return Ok(MainResync::LocalOnlyCommit { now });
     }
-    apply_main_resync(mirror, d6, old_main, &now)?;
+    apply_main_resync(store, mirror, d6, old_main, &now)?;
     Ok(MainResync::Resynced { to: now })
 }
 
@@ -584,9 +619,50 @@ fn refresh_source_main(mirror: &Path, source: &str) -> Result<String, String> {
     git_in(&mirror.to_string_lossy(), &["rev-parse", "refs/heads/main"])
 }
 
-/// Archive the stranded D6 main line, retire the project's refs, and re-import so
-/// `main` bootstraps at `now` with reason [`MAIN_RESYNC_REASON`].
+/// Atomically retire live refs for `d6`'s project and bootstrap `main` at `target_oid_hex`
+/// (whose snapshot must already exist in `spawn_snapshots`), then append `refs.journal`.
+pub(super) fn resync_d6_main_atomic(
+    store: &PostgresStore,
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+    target_oid_hex: &str,
+    reason: &str,
+) -> Result<i32, String> {
+    let project = d6.project_name();
+    let oid = spawn_cas::GitOid::parse_hex(target_oid_hex)
+        .map_err(|e| format!("D6 resync target main {target_oid_hex}: {e}"))?;
+    let snap = d6.ledger().get_snapshot_by_oid(&oid).se()?.ok_or_else(|| {
+        format!(
+            "rewritten source main {target_oid_hex} has no snapshot row in D6 project \
+                 {project} after pre-resync import"
+        )
+    })?;
+    let _journal_lock = d6.store().lock_refs_journal().se()?;
+    let (retired_refs, seq) = store
+        .resync_project_main_ref(project, &snap.id.to_string(), reason)
+        .ctx(format_args!(
+            "atomically retire and re-anchor D6 main ref for project {project} at {target_oid_hex}"
+        ))?;
+    let seq = u64::try_from(seq).map_err(|_| format!("negative spawn_ref_log seq: {seq}"))?;
+    d6.store()
+        .cas()
+        .append_ref_journal(&spawn_cas::JournalEntry {
+            seq,
+            project: project.to_string(),
+            name: "main".to_string(),
+            kind: "main".to_string(),
+            old_snapshot: None,
+            new_snapshot: snap.id,
+            git_oid: oid,
+            at_ms: super::now_ms(),
+        })
+        .se()?;
+    Ok(retired_refs)
+}
+
+/// Archive the stranded D6 main line, atomically re-anchor `main` at `now`, and
+/// republish the remaining mirror refs with reason [`MAIN_RESYNC_REASON`].
 fn apply_main_resync(
+    store: &PostgresStore,
     mirror: &Path,
     d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
     old_main: &str,
@@ -595,20 +671,13 @@ fn apply_main_resync(
     let project = d6.project_name().to_string();
     let mirror_path = mirror.to_string_lossy().to_string();
     let archive = archive_diverged_main(&mirror_path, old_main)?;
-    // Import the new line and all its snapshots before touching the refs.
+    // Import the new line and all its snapshots before touching live refs.
     Judge::import_bare_d6(d6, mirror, MAIN_RESYNC_REASON).ctx(format_args!(
         "import the rewritten source main {now} into D6 project {project} for the main resync"
     ))?;
-    let retired_refs = d6
-        .ledger()
-        .retire_project_refs(&project, MAIN_RESYNC_REASON)
-        .ctx(format_args!(
-            "retire stranded D6 refs for project {project}"
-        ))?;
-    // Re-import with no live refs: `main` is bootstrapped at `now` with the resync
-    // reason and the remaining mirror refs are republished. The distinct ref-log
-    // reason is the durable audit record of this event (the integrator control-event
-    // allowlist is unchanged), alongside the refs.journal entries and this log line.
+    let retired_refs = resync_d6_main_atomic(store, d6, now, MAIN_RESYNC_REASON)?;
+    // Republish remaining mirror refs (branches/tags). `main` is already live at `now`,
+    // so even if this follow-up import fails transiently, D6 `main` is never lost.
     Judge::import_bare_d6(d6, mirror, MAIN_RESYNC_REASON).ctx(format_args!(
         "re-import D6 refs for project {project} after the main resync"
     ))?;
@@ -637,6 +706,13 @@ pub(crate) fn resync_source_main(
     let d6 = workspace.d6_workspace();
     let project = d6.project_name().to_string();
     let Some(main_snap) = d6.main_snapshot().se()? else {
+        if project_had_d6_refs(store, &project)? {
+            let restored = recover_retired_d6_main(&mirror, source, d6)?;
+            return Ok(json!({
+                "resynced": true, "project": project, "source": source,
+                "to": restored.git_oid.to_hex(), "reason": MAIN_RESYNC_REASON,
+            }));
+        }
         return Ok(json!({
             "resynced": false, "project": project, "source": source,
             "reason": "D6 has no main ref yet; the next import/hydrate bootstraps it",
@@ -666,7 +742,7 @@ pub(crate) fn resync_source_main(
              line to {source} first; refusing to reset it"
         ));
     }
-    apply_main_resync(&mirror, d6, &old_main, &now)?;
+    apply_main_resync(store, &mirror, d6, &old_main, &now)?;
     Ok(json!({
         "resynced": true, "project": project, "source": source,
         "from": old_main, "to": now, "reason": MAIN_RESYNC_REASON,

@@ -7040,15 +7040,15 @@ begin
     return v_recorded;
 end $$;
 
--- The integrator's hold on one landing (owner only).
-create or replace function spawn_landing_hold(p_task bigint) returns boolean language plpgsql security definer as $$
+-- Inner body of `spawn_landing_hold` (owner only): keeps L0 (`spawn_lock_migrate_shared`)
+-- outside the caller's `EXCEPTION` subtransaction so `lock_order_guard` verifies unconditional L0.
+create or replace function spawn_landing_hold_body(p_task bigint) returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not land work', session_user using errcode = '42501';
     end if;
-    perform pg_advisory_lock(1399957337);
     perform spawn_lock_migrate_shared();
     if exists (select 1 from mission_tasks k where k.id = p_task and k.state = 'landing')
        and spawn_task_may_move(p_task, 'landing') then
@@ -7060,8 +7060,32 @@ begin
        and not spawn_task_may_move(p_task, 'landing') then
         perform spawn_control_record(jsonb_build_object('type', 'task.cancelled', 'id', p_task, 'by', 'spawn-integrate'));
     end if;
-    perform pg_advisory_unlock(1399957337);
     return false;
+end $$;
+
+-- The integrator's hold on one landing (owner only).
+create or replace function spawn_landing_hold(p_task bigint) returns boolean language plpgsql security definer as $$
+declare
+    v_held boolean;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not land work', session_user using errcode = '42501';
+    end if;
+    perform pg_advisory_lock(1399957337);
+    begin
+        v_held := spawn_landing_hold_body(p_task);
+    exception
+        when query_canceled or assert_failure then
+            perform pg_advisory_unlock(1399957337);
+            raise;
+        when others then
+            perform pg_advisory_unlock(1399957337);
+            raise;
+    end;
+    if not v_held then
+        perform pg_advisory_unlock(1399957337);
+    end if;
+    return v_held;
 end $$;
 
 create or replace function spawn_landing_release() returns void language plpgsql security definer as $$

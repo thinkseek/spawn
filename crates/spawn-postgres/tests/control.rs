@@ -501,3 +501,106 @@ fn landing_late_gated_without_l1_cannot_escape_or_enable_cancel() {
     assert_eq!(task_state(&mut client, t), "cancelled");
     fold_stable(&mut client, "after landing late gated race");
 }
+
+#[test]
+fn landing_hold_releases_l1_when_sql_fails_after_acquire() {
+    // Dedicated database so database-scoped L1 (1399957337) never contends with sibling tests.
+    let db = spawn_postgres::testing::TestDatabase::new("l1_leak");
+    let store = db.store();
+    let connect_client = || postgres::Client::connect(db.url(), postgres::NoTls).unwrap();
+    let mut inspect = connect_client();
+    let mut blocker = connect_client();
+    let mut lock_client = connect_client();
+
+    let m = gate_mission(&store, "l1_leak", "/srv/l1_leak.git", "gate");
+    let t_reported = deliver_and_report(&store, m, "w_reported");
+    let t_landing = deliver_and_report(&store, m, "w_landing");
+    accept_gated(&store, t_landing, 0, "c1", 1);
+    assert_eq!(task_state(&mut inspect, t_landing), "landing");
+
+    let l1_holders = |c: &mut Client| -> i64 {
+        c.query_one(
+            "select count(*) from pg_locks \
+             where database = (select oid from pg_database where datname = current_database()) \
+               and locktype = 'advisory' and granted \
+               and classid = 0 and objid = 1399957337 and objsubid = 1",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    };
+
+    // Hold the mission's L2 lock on `blocker` so `spawn_landing_hold(t_reported)` acquires L1
+    // first and then fails inside the false-branch `pg_advisory_xact_lock(1399957402, ...)`.
+    blocker.batch_execute("begin").unwrap();
+    blocker
+        .execute(
+            "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
+            &[&m],
+        )
+        .unwrap();
+
+    // Case 1: SQLSTATE 55P03 (lock_timeout) inside `spawn_landing_hold` after acquiring L1.
+    lock_client
+        .batch_execute("set lock_timeout = '80ms'")
+        .unwrap();
+    let err = lock_client
+        .query_one("select spawn_landing_hold($1)", &[&t_reported])
+        .expect_err("lock_timeout must fail spawn_landing_hold");
+    assert_eq!(
+        err.code().map(postgres::error::SqlState::code),
+        Some("55P03"),
+        "expected 55P03 lock_timeout, got {err}"
+    );
+    assert_eq!(
+        l1_holders(&mut inspect),
+        0,
+        "L1 advisory lock must not leak after 55P03 inside spawn_landing_hold"
+    );
+
+    // Case 2: SQLSTATE 57014 (statement_timeout / query_canceled) through `PostgresStore::landing_hold`.
+    let lander = PostgresStore::connect_with_options(
+        db.url(),
+        &spawn_postgres::ConnectOptions {
+            statement_timeout: Some(std::time::Duration::from_millis(80)),
+            ..spawn_postgres::testing::test_connect_options()
+        },
+    )
+    .unwrap();
+    let store_err = lander
+        .landing_hold(t_reported)
+        .expect_err("statement_timeout must fail landing_hold");
+    assert!(
+        store_err.to_string().contains("statement timeout")
+            || store_err.to_string().contains("57014"),
+        "expected statement_timeout error, got {store_err}"
+    );
+    assert_eq!(
+        l1_holders(&mut inspect),
+        0,
+        "L1 advisory lock must not leak after statement_timeout inside landing_hold"
+    );
+
+    blocker.batch_execute("rollback").unwrap();
+
+    // Another connection must immediately acquire L1 without hitting 55P03.
+    let other = PostgresStore::connect_with_options(
+        db.url(),
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .unwrap();
+    let hold = other
+        .landing_hold(t_landing)
+        .unwrap()
+        .expect("other connection must acquire L1 immediately after failed hold");
+    assert_eq!(l1_holders(&mut inspect), 1);
+    drop(hold);
+    assert_eq!(l1_holders(&mut inspect), 0);
+
+    // `task_abort_landing` (which uses non-blocking `pg_try_advisory_xact_lock(1399957337)`)
+    // also succeeds immediately once L1 is free.
+    store
+        .task_abort_landing(t_landing, Some("op"))
+        .expect("abort-landing must not fail with 55P03 when L1 is free");
+    assert_eq!(task_state(&mut inspect, t_landing), "cancelled");
+}

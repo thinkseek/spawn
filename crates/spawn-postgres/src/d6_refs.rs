@@ -248,6 +248,33 @@ impl PostgresStore {
         }
     }
 
+    /// Atomically retire live `spawn_refs` for `project` and bootstrap `main` at
+    /// `new_snapshot` in one transaction so `main` is never left absent on failure.
+    pub fn resync_project_main_ref(
+        &self,
+        project: &str,
+        new_snapshot: &str,
+        reason: &str,
+    ) -> Result<(i32, i64), StoreError> {
+        self.in_tx(|tx| {
+            let retired: i32 = tx
+                .query_one(
+                    "select spawn_ref_retire_project($1, $2)",
+                    &[&project, &reason],
+                )
+                .map_err(|e| crate::backend(&e))?
+                .get(0);
+            let seq: i64 = tx
+                .query_one(
+                    "select spawn_ref_land_main($1, 'main', null, $2, null, $3)",
+                    &[&project, &new_snapshot, &reason],
+                )
+                .map_err(|e| crate::backend(&e))?
+                .get(0);
+            Ok((retired, seq))
+        })
+    }
+
     /// Fetch a snapshot row by its canonical digest.
     pub fn get_snapshot(&self, id: &str) -> Result<Option<SnapshotRow>, StoreError> {
         self.query_opt(
