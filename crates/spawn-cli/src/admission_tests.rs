@@ -1466,3 +1466,107 @@ fn cross_account_same_key_admission_denied_with_idempotency_conflict() {
     assert_eq!(account, acct_a);
     assert_eq!(reservation, winner.reservation_id.clone().unwrap());
 }
+
+#[test]
+fn cmd_dispatch_validates_timeout_before_claiming_fence() {
+    let schema = TestSchema::new("bad_timeout_fence");
+    let store = schema.store();
+    let acct = "acct_bad_timeout";
+    let mission = setup_env(
+        &store,
+        "/tmp/repo-timeout",
+        acct,
+        "grant_timeout_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-timeout");
+    let key = "bad-timeout-key";
+
+    let err = super::cmd_dispatch(&[
+        "--billing".into(),
+        "subscription".into(),
+        "--idempotency-key".into(),
+        key.into(),
+        "--timeout-ms".into(),
+        "bad".into(),
+        "--outbound-url".into(),
+        "http://127.0.0.1:9/unused".into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("--timeout-ms must be an integer"), "{err}");
+
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    let count: i64 = db
+        .query_one(
+            "select count(*) from spawn_dispatch_idempotency where idempotency_key = $1",
+            &[&key],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0, "invalid timeout must not claim a fence row");
+
+    let req = subscription_request(mission, 703, acct, key);
+    let AdmissionGateOutcome::Admitted(adm) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("valid dispatch admitted after rejected timeout");
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &adm, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("subsequent valid dispatch succeeds");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn record_audit_failure_releases_claimed_fence_for_retry() {
+    let schema = TestSchema::new("audit_fail_release");
+    let store = schema.store();
+    let acct = "acct_audit_fail";
+    let mission = setup_env(
+        &store,
+        "/tmp/repo-audit-fail",
+        acct,
+        "grant_audit_fail_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-audit-fail");
+    let key = "audit-fail-key";
+    let req = subscription_request(mission, 704, acct, key);
+
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    db.batch_execute(
+        "create or replace function test_fail_audit_insert() returns trigger language plpgsql as $$
+         begin
+             raise exception 'injected audit failure';
+         end $$;
+         create trigger trg_test_fail_audit before insert on spawn_dispatch_audit
+             for each row execute function test_fail_audit_insert();",
+    )
+    .unwrap();
+
+    let err = admit_dispatch(&store, &req).unwrap_err();
+    assert!(err.contains("injected audit failure"), "{err}");
+    assert_eq!(fence_state(&schema, key), "cancelled_before_outbound");
+
+    db.batch_execute(
+        "drop trigger trg_test_fail_audit on spawn_dispatch_audit;
+         drop function test_fail_audit_insert();",
+    )
+    .unwrap();
+
+    let AdmissionGateOutcome::Admitted(adm) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("retry admitted after audit failure released fence");
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &adm, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("retry outbound succeeds without fence_claim_mismatch");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

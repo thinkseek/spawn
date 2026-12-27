@@ -705,7 +705,14 @@ fn finish_admitted(
         effective_policy: Value::Null,
         evidence,
     };
-    let audit_id = record_audit(store, req, &ctx, &effective_policy, meta)?;
+    let audit_id = record_audit(store, req, &ctx, &effective_policy, meta).inspect_err(|_| {
+        release_pre_outbound(
+            store,
+            reservation_id.as_deref(),
+            &req.idempotency_key,
+            fence_claim_token.as_deref(),
+        );
+    })?;
     let resolved_req = DispatchRequest {
         account_id: ctx.account_id,
         model: ctx.model,
@@ -727,13 +734,26 @@ fn finish_admitted(
     })))
 }
 
-pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedDispatch) {
-    if let Some(res_id) = admitted.reservation_id.as_deref() {
-        let _ = store.budget_cancel_before_outbound(res_id);
+fn release_pre_outbound(
+    store: &PostgresStore,
+    res_id: Option<&str>,
+    key: &str,
+    token: Option<&str>,
+) {
+    if let Some(id) = res_id {
+        let _ = store.budget_cancel_before_outbound(id);
     } else {
-        let token = admitted.fence_claim_token.as_deref().unwrap_or("");
-        let _ = store.dispatch_fence_cancel(&admitted.req.idempotency_key, token);
+        let _ = store.dispatch_fence_cancel(key, token.unwrap_or(""));
     }
+}
+
+pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedDispatch) {
+    release_pre_outbound(
+        store,
+        admitted.reservation_id.as_deref(),
+        &admitted.req.idempotency_key,
+        admitted.fence_claim_token.as_deref(),
+    );
 }
 
 fn record_pre_outbound_block(
@@ -1366,6 +1386,10 @@ fn build_cli_dispatch_request(flags: &Flags) -> Result<DispatchRequest, String> 
 
 fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
     let flags = Flags::parse_with_switches(rest, &["external-relay", "unavailable"])?;
+    let timeout_ms = parse_optional_i64(&flags, "timeout-ms")?
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(5_000);
+    let url = flags.get("outbound-url");
     let store = open_store()?;
     let req = build_cli_dispatch_request(&flags)?;
     let admitted = match admit_dispatch(&store, &req)? {
@@ -1391,7 +1415,7 @@ fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
             ));
         }
     };
-    let Some(url) = flags.get("outbound-url") else {
+    let Some(url) = url else {
         cancel_before_outbound(&store, &admitted);
         return Ok((
             0,
@@ -1404,9 +1428,6 @@ fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
             }),
         ));
     };
-    let timeout_ms = parse_optional_i64(&flags, "timeout-ms")?
-        .and_then(|v| u64::try_from(v).ok())
-        .unwrap_or(5_000);
     let payload = json!({
         "audit_id": admitted.audit_id, "reservation_id": admitted.reservation_id,
         "grant_id": admitted.grant_id, "mission_id": admitted.req.mission_id,

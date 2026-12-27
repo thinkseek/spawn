@@ -957,6 +957,10 @@ begin
     );
 end $$;
 
+drop function if exists spawn_dispatch_fence_claim(text, text, text, bigint, bigint, text);
+drop function if exists spawn_dispatch_fence_mark_outbound(text);
+drop function if exists spawn_dispatch_fence_cancel(text);
+
 create or replace function spawn_dispatch_fence_claim(
     p_idempotency_key text,
     p_claim_token text,

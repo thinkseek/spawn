@@ -969,27 +969,41 @@ fn budget_reserve_cross_grant_same_key_concurrent_conflicts() {
     );
 
     let mut db = admin(&schema);
-    let rows: i64 = db
-        .query_one(
-            "select count(*) from spawn_budget_reservations where idempotency_key = 'cross-grant-race-key'",
+    let rows: Vec<(i64, Option<String>)> = db
+        .query(
+            "select 1::bigint, grant_id from spawn_budget_reservations where idempotency_key = 'cross-grant-race-key'",
             &[],
         )
         .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let winner_grant = rows[0]
+        .1
+        .clone()
+        .expect("winner reservation records grant_id");
+    let loser_grant = if winner_grant == "grant-race-a" {
+        "grant-race-b"
+    } else {
+        "grant-race-a"
+    };
+    let winner_used: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+            &[&winner_grant],
+        )
+        .unwrap()
         .get(0);
-    assert_eq!(rows, 1);
-    for grant in ["grant-race-a", "grant-race-b"] {
-        let used: i32 = db
-            .query_one(
-                "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
-                &[&grant],
-            )
-            .unwrap()
-            .get(0);
-        assert!(
-            used <= 1,
-            "at most one grant use per grant, got {used} for {grant}"
-        );
-    }
+    let loser_used: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+            &[&loser_grant],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(winner_used, 1, "winning grant {winner_grant} consumed once");
+    assert_eq!(loser_used, 0, "losing grant {loser_grant} untouched");
 }
 
 #[test]
@@ -1142,4 +1156,46 @@ fn budget_reserve_rejects_whitespace_and_blank_idempotency_keys() {
         .unwrap();
     assert!(matches!(admitted, BudgetReserveOutcome::Admitted { .. }));
     drop(schema);
+}
+
+#[test]
+fn migration_drops_legacy_dispatch_fence_overloads() {
+    let (store, schema) = store("admission_drop_legacy_fence");
+    let mut db = admin(&schema);
+    db.batch_execute(
+        "create or replace function spawn_dispatch_fence_claim(text, text, text, bigint, bigint, text)
+         returns jsonb language sql as $$ select '{}'::jsonb $$;
+         create or replace function spawn_dispatch_fence_mark_outbound(text)
+         returns jsonb language sql as $$ select '{}'::jsonb $$;
+         create or replace function spawn_dispatch_fence_cancel(text)
+         returns jsonb language sql as $$ select '{}'::jsonb $$;",
+    )
+    .unwrap();
+
+    store.migrate().unwrap();
+
+    for (name, expected_args) in [
+        ("spawn_dispatch_fence_claim", 7_i16),
+        ("spawn_dispatch_fence_mark_outbound", 2_i16),
+        ("spawn_dispatch_fence_cancel", 2_i16),
+    ] {
+        let nargs: Vec<i16> = db
+            .query(
+                "select p.pronargs
+                   from pg_proc p
+                   join pg_namespace n on n.oid = p.pronamespace
+                  where n.nspname = current_schema()
+                    and p.proname = $1",
+                &[&name],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(
+            nargs,
+            vec![expected_args],
+            "expected only {expected_args}-arg overload for {name}, got {nargs:?}"
+        );
+    }
 }
