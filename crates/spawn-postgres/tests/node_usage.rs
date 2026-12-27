@@ -547,4 +547,247 @@ fn node_usage_backfill_reprices_and_lookup_handles_case_and_cursor() {
         .unwrap()
         .get(0);
     assert_eq!(cur_hit.unwrap()["input"], 4.0);
+    let xai_hit: Option<Value> = client
+        .query_one(
+            "select spawn_cost_price_lookup($1::jsonb, $2)",
+            &[
+                &json!({"grok-4.7-build": {"input": 2.0, "output": 6.0, "cache_write": 2.0, "cache_read": 0.5}}),
+                &"xai/grok-4.7-build",
+            ],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(xai_hit.unwrap()["input"], 2.0);
+}
+
+fn usage_bucket(
+    source: &str,
+    model: &str,
+    bucket_ms: i64,
+    messages: i64,
+    input_tokens: i64,
+    obs_delta: i64,
+) -> Value {
+    json!({
+        "source": source, "model": model, "bucket_ms": bucket_ms, "messages": messages,
+        "input_tokens": input_tokens, "output_tokens": 0, "cache_write_tokens": 0,
+        "cache_read_tokens": 0, "observed_at_ms": bucket_ms + obs_delta
+    })
+}
+
+#[test]
+fn proxy_usage_ingest_is_owner_only_and_overwrites_authoritatively() {
+    let (store, schema) = store("proxy_usage_ingest");
+    let mut client = admin(&schema);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let prices = json!({"grok-4.7-build": {"input": 2.0, "output": 6.0, "cache_write": 2.0, "cache_read": 0.5}});
+    for role in ["spawn_reader", "spawn_node_gateway"] {
+        let url = role_url_with_passfile(&common::schema_url(&schema), role, None).expect("url");
+        let mut c = Client::connect(&url, NoTls).unwrap();
+        assert!(
+            c.query_one(
+                "select spawn_cost_proxy_usage_ingest('vultr-astergate', '[]'::jsonb, '{}'::jsonb)",
+                &[]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        store
+            .cost_proxy_usage_ingest("Bad/Node", &json!([]), &prices)
+            .is_err()
+    );
+    let first = json!([
+        usage_bucket("astergate", "xai/grok-4.7-build", hour, 5, 100_000, 1000),
+        {"source": "claude", "model": "gpt-6.3-astra", "bucket_ms": hour, "messages": 1, "input_tokens": 10},
+        {"source": "astergate", "model": "gpt-6.3-astra", "bucket_ms": hour + 123, "messages": 1, "input_tokens": 10},
+        {"source": "astergate", "model": "gpt-6.3-astra", "bucket_ms": hour, "messages": -1, "input_tokens": 10},
+        {"source": null, "model": "gpt-6.3-astra", "bucket_ms": hour, "messages": 1, "input_tokens": 10}
+    ]);
+    let res1 = store
+        .cost_proxy_usage_ingest("vultr-astergate", &first, &prices)
+        .unwrap();
+    assert_eq!(
+        (
+            res1["ok"].as_bool(),
+            res1["accepted"].as_i64(),
+            res1["skipped"].as_i64()
+        ),
+        (Some(true), Some(1), Some(4))
+    );
+    let second = json!([usage_bucket(
+        "astergate",
+        "xai/grok-4.7-build",
+        hour,
+        2,
+        40_000,
+        500
+    )]);
+    assert_eq!(
+        store
+            .cost_proxy_usage_ingest("vultr-astergate", &second, &prices)
+            .unwrap()["accepted"],
+        1
+    );
+    let row = client.query_one(
+        "select messages, input_tokens, usd::float8, observed_at_ms from spawn_node_usage_buckets where node = 'vultr-astergate'",
+        &[],
+    ).unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(3)
+        ),
+        (2, 40_000, hour + 1000)
+    );
+    assert!((row.get::<_, f64>(2) - 0.08).abs() < 1e-6);
+}
+
+fn seed_proxy_dedup_fixture(store: &PostgresStore, client: &mut Client) -> (i64, i64, i64) {
+    let (mac, n252) = (
+        enroll_node(store, "mac24", 95),
+        enroll_node(store, "n252", 96),
+    );
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let (h3, h2, h1) = (
+        now - (now % HOUR_MS),
+        now - (now % HOUR_MS) - HOUR_MS,
+        now - (now % HOUR_MS) - 2 * HOUR_MS,
+    );
+    let prices = json!({
+        "gpt-6.3-astra": {"input": 8.0, "output": 40.0, "cache_write": 10.0, "cache_read": 0.4},
+        "deepseek-v4p1-flash-1214": {"input": 0.15, "output": 0.60, "cache_write": 0.15, "cache_read": 0.003},
+        "grok-4.7-build": {"input": 2.0, "output": 6.0, "cache_write": 2.0, "cache_read": 0.5}
+    });
+    for (nid, row) in [
+        (
+            &mac,
+            usage_bucket("codex", "gpt-6.3-astra", h1, 4, 100_000, 1000),
+        ),
+        (
+            &n252,
+            usage_bucket("claude", "deepseek-v4p1-flash-1214", h2, 1, 20_000, 1000),
+        ),
+    ] {
+        assert_eq!(
+            store
+                .node_gw_usage(nid, BOOT_ID, &json!([row]), &prices, |a| a["ok"] == true)
+                .unwrap()
+                .answer["accepted"],
+            1
+        );
+    }
+    client.execute(
+        "insert into spawn_cost_messages (usage_source, message_id, execution_id, agent_id, session_id, task_id, mission_id,
+            model, at_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usd, rates, event_id, event_at_ms, recorded_at_ms, first_event_id)
+         values ('claude', 'm-dedup-h2', 'exec_dedup_h2', 'agent_dedup', 'session_dedup', null, null,
+            'deepseek-v4p1-flash-1214', $1, 30000, 0, 0, 0, 0.0045,
+            '{\"input\":0.15,\"output\":0.6,\"cache_write\":0.15,\"cache_read\":0.003}'::jsonb, 1, $1, $1, 1)",
+        &[&(h2 + 60_000)],
+    ).unwrap();
+    let proxy = json!([
+        usage_bucket("astergate", "gpt-6.3-astra", h1, 3, 90_000, 2000),
+        usage_bucket(
+            "astergate",
+            "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214",
+            h2,
+            10,
+            200_000,
+            2000
+        ),
+        usage_bucket("astergate", "xai/grok-4.7-build", h3, 2, 40_000, 2000),
+        usage_bucket("astergate_ext", "gpt-6.3-astra", h3, 4, 50_000, 2000),
+    ]);
+    assert_eq!(
+        store
+            .cost_proxy_usage_ingest("vultr-astergate", &proxy, &prices)
+            .unwrap()["accepted"],
+        4
+    );
+    (now, h1, h3)
+}
+
+#[test]
+fn proxy_usage_dedups_against_fleet_and_remote_with_trend_parity() {
+    let (store, schema) = store("proxy_usage_dedup");
+    let mut client = admin(&schema);
+    let (now, h1, h3) = seed_proxy_dedup_fixture(&store, &mut client);
+
+    let nu = store.cost_node_usage(h1, h3 + HOUR_MS, now).unwrap();
+    assert_eq!(nu["total"]["deduped_tokens"], 140_000);
+    let nu_usd = nu["total"]["usd"].as_f64().unwrap();
+    assert!(
+        (nu_usd - (0.80 + 0.003 + 0.0225 + 0.08)).abs() < 1e-9,
+        "nu_usd={nu_usd}"
+    );
+    let proxy_node = nu["by_node"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node"] == "vultr-astergate")
+        .unwrap();
+    assert_eq!(
+        (
+            proxy_node["status"].as_str(),
+            proxy_node["deduped_tokens"].as_i64()
+        ),
+        (Some("reported"), Some(140_000))
+    );
+    assert_eq!(proxy_node["sources"], json!(["astergate", "astergate_ext"]));
+
+    let models = nu["by_model"].as_array().unwrap();
+    assert!(
+        !models
+            .iter()
+            .any(|m| m["source"] == "astergate" && m["model"] == "gpt-6.3-astra")
+    );
+    let find = |s: &str, mdl: &str| {
+        models
+            .iter()
+            .find(|m| m["source"] == s && m["model"] == mdl)
+            .unwrap()
+    };
+    let (h2m, h3g, ext) = (
+        find("astergate", "deepseek-v4p1-flash-1214"),
+        find("astergate", "grok-4.7-build"),
+        find("astergate_ext", "gpt-6.3-astra"),
+    );
+    assert_eq!(
+        (h2m["tokens"]["input"].as_i64(), h2m["messages"].as_i64()),
+        (Some(150_000), Some(8))
+    );
+    assert!((h2m["usd"].as_f64().unwrap() - 0.0225).abs() < 1e-9);
+    assert_eq!(
+        (h3g["tokens"]["input"].as_i64(), h3g["messages"].as_i64()),
+        (Some(40_000), Some(2))
+    );
+    assert_eq!(
+        (ext["tokens"]["input"].as_i64(), ext["messages"].as_i64()),
+        (Some(50_000), Some(4))
+    );
+    assert!((ext["usd"].as_f64().unwrap() - 0.40).abs() < 1e-9);
+
+    let win = store.cost_window(h1, h3 + HOUR_MS).unwrap();
+    let trend = store
+        .cost_trend_for_mission(h1, h3 + HOUR_MS, HOUR_MS, None)
+        .unwrap();
+    let trend_usd: f64 = trend
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["usd"].as_f64().unwrap_or(0.0))
+        .sum();
+    let combined = win["total"]["usd"].as_f64().unwrap() + nu_usd;
+    assert!(
+        (trend_usd - combined).abs() < 1e-9,
+        "trend_usd={trend_usd} combined={combined}"
+    );
 }

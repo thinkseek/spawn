@@ -105,6 +105,7 @@ begin
         'spawn_verification_record(jsonb)', 'spawn_objective_retire(jsonb)',
         'spawn_cost_usd(jsonb, bigint, bigint, bigint, bigint)', 'spawn_cost_catalog(jsonb)',
         'spawn_cost_price_lookup(jsonb, text)', 'spawn_cost_backfill_unpriced(jsonb)',
+        'spawn_cost_proxy_usage_ingest(text, jsonb, jsonb)',
         'spawn_objective_assign(bigint, integer, text, text, bigint, text, integer, text, jsonb)',
         'spawn_task_stages(bigint)', 'spawn_landing_hold_body(bigint)', 'spawn_landing_hold(bigint)', 'spawn_landing_release()',
         'spawn_source_holdable(text)', 'spawn_source_hold_lock(text)', 'spawn_source_hold(text, text, integer, text)',

@@ -1077,11 +1077,15 @@ for (const vp of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           assert.ok(await page.exists(`[data-node-status="${chip}"]`), `${vp.name} #/cost missing status chip ${chip}`);
         }
         assert.ok(await page.exists('[data-testid="cost-node-usage"] [data-cost-unpriced]'), `${vp.name} #/cost missing unpriced mark on node_usage`);
+        assert.ok(await page.exists('[data-testid="cost-node-deduped"]'), `${vp.name} #/cost missing deduped badge`);
+        assert.ok(costText.includes("vultr-astergate"), `${vp.name} #/cost missing vultr-astergate proxy node`);
         assert.ok(costText.includes("deepseek-v4p1-flash-1214-ultrafast"), `${vp.name} #/cost missing normalized model`);
         assert.ok(costText.includes("ark/kuka-t"), `${vp.name} #/cost truncated free model past 8 rows`);
-        assert.equal(await page.evaluate(() => document.querySelectorAll('[data-testid="cost-node-models"] li').length), 10, `${vp.name} #/cost should show all 10 node_usage models`);
+        assert.equal(await page.evaluate(() => document.querySelectorAll('[data-testid="cost-node-models"] li').length), 11, `${vp.name} #/cost should show all 11 node_usage models`);
         await page.click('[data-testid="cost-node-tier-internal_free"]');
         assert.equal(await page.evaluate(() => document.querySelectorAll('[data-testid="cost-node-models"] li').length), 2, `${vp.name} #/cost internal_free filter should show 2 models`);
+        await page.click('[data-testid="cost-node-tier-external_key"]');
+        assert.equal(await page.evaluate(() => document.querySelectorAll('[data-testid="cost-node-models"] li').length), 1, `${vp.name} #/cost external_key filter should show 1 model`);
         await page.click('[data-testid="cost-node-tier-all"]');
         assert.ok(costText.includes("Owner"), `${vp.name} #/cost missing owner cash estimate`);
         await assertNoOverflow(page, `${vp.name} #/cost`);

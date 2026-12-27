@@ -166,28 +166,51 @@ fn summarize_isolates_active_remaining_from_standby_and_external() {
         classify_channel_group("xai", "grok"),
         ChannelGroup::Other {}
     );
-    assert_eq!(
-        classify_billing_tier("claude", "model_api/seed-serving", false),
-        BillingTier::InternalFree {}
-    );
-    assert_eq!(
-        classify_billing_tier("claude", "deepseek/deepseek-flash", false),
-        BillingTier::PaygApi {}
-    );
-    assert_eq!(
-        classify_billing_tier("claude", "kimi-k3-1-pro-261024", false),
-        BillingTier::PaygApi {}
-    );
-    assert_eq!(
-        classify_billing_tier("", "ark/kimi-k3.1-pro", false),
-        BillingTier::PaygApi {}
-    );
-    assert_eq!(
-        classify_billing_tier("", "ark/kuka-t", false),
-        BillingTier::InternalFree {}
-    );
-    assert_eq!(
-        classify_billing_tier("codex", "gpt-6.3-astra", true),
-        BillingTier::ExternalKey {}
-    );
+}
+
+#[test]
+fn classify_billing_tier_covers_payg_free_and_external() {
+    for (p, m, ext, want) in [
+        (
+            "claude",
+            "model_api/seed-serving",
+            false,
+            BillingTier::InternalFree {},
+        ),
+        (
+            "claude",
+            "deepseek/deepseek-flash",
+            false,
+            BillingTier::PaygApi {},
+        ),
+        (
+            "claude",
+            "kimi-k3-1-pro-261024",
+            false,
+            BillingTier::PaygApi {},
+        ),
+        ("", "ark/kimi-k3.1-pro", false, BillingTier::PaygApi {}),
+        ("", "ark/kuka-t", false, BillingTier::InternalFree {}),
+        ("codex", "gpt-6.3-astra", true, BillingTier::ExternalKey {}),
+        (
+            "astergate",
+            "grok-4.7-build",
+            false,
+            BillingTier::PaygApi {},
+        ),
+        (
+            "astergate",
+            "doubao-seed-2-2-turbo",
+            false,
+            BillingTier::PaygApi {},
+        ),
+        (
+            "astergate_ext",
+            "gpt-6.3-astra",
+            true,
+            BillingTier::ExternalKey {},
+        ),
+    ] {
+        assert_eq!(classify_billing_tier(p, m, ext), want, "{p} / {m}");
+    }
 }

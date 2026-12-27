@@ -454,12 +454,13 @@ function cost(now, window, missionRaw = null) {
     trend: Array.from({ length: 24 }, (_, i) => ({ since_ms: now - span + i * step, usd: empty ? 0 : Math.round((1.2 + Math.sin(i / 3)) * 100) / 100 + 0.6, unpriced_tokens: 0 })),
     trend_step_ms: step,
     node_usage: {
-      total: { usd: 38.65, messages: 84, tokens: { input: 129_000, output: 17_700, cache_write: 0, cache_read: 415_300 }, unpriced_tokens: 12_500 },
+      total: { usd: 38.65, messages: 84, tokens: { input: 129_000, output: 17_700, cache_write: 0, cache_read: 415_300 }, unpriced_tokens: 12_500, deduped_tokens: 180_000 },
       by_node: [
-        { node: "mac24", status: "reported", last_recorded_at_ms: now - 60_000, messages: 18, tokens: { input: 16_000, output: 2_400, cache_write: 0, cache_read: 64_000 }, usd: 3.65, sources: ["agy", "claude"] },
-        { node: "n252", status: "stale", last_recorded_at_ms: now - 2 * HOUR, messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 34_000 }, usd: 1.2, sources: ["t3"] },
-        { node: "n199", status: "no_collector", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, sources: [] },
-        { node: "desktop", status: "unreachable", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, sources: [] },
+        { node: "mac24", status: "reported", last_recorded_at_ms: now - 60_000, messages: 18, tokens: { input: 16_000, output: 2_400, cache_write: 0, cache_read: 64_000 }, usd: 3.65, deduped_tokens: 0, sources: ["agy", "claude"] },
+        { node: "n252", status: "stale", last_recorded_at_ms: now - 2 * HOUR, messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 34_000 }, usd: 1.2, deduped_tokens: 0, sources: ["t3"] },
+        { node: "n199", status: "no_collector", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, deduped_tokens: 0, sources: [] },
+        { node: "desktop", status: "unreachable", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, deduped_tokens: 0, sources: [] },
+        { node: "vultr-astergate", status: "reported", last_recorded_at_ms: now - 60_000, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, deduped_tokens: 180_000, sources: ["astergate", "astergate_ext"] },
       ],
       by_model: [
         { source: "agy", model: "gemini-4-neon-high", tier: "fixed_subscription", messages: 10, tokens: { input: 20_000, output: 3_000, cache_write: 0, cache_read: 80_000 }, usd: 14.2, unpriced_tokens: 0 },
@@ -472,13 +473,14 @@ function cost(now, window, missionRaw = null) {
         { source: "t3", model: "model_api/seed-serving-dev-test-20261128", tier: "internal_free", messages: 14, tokens: { input: 30_000, output: 4_000, cache_write: 0, cache_read: 120_000 }, usd: 0, unpriced_tokens: 0 },
         { source: "t3", model: "ark/kuka-t", tier: "internal_free", messages: 7, tokens: { input: 14_000, output: 1_000, cache_write: 0, cache_read: 40_000 }, usd: 0, unpriced_tokens: 0 },
         { source: "claude", model: "coze-2-2-turbo-261215", tier: "payg_api", messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 3_300 }, usd: null, unpriced_tokens: 12_500 },
+        { source: "astergate_ext", model: "gpt-6.3-astra", tier: "external_key", messages: 4, tokens: { input: 40_000, output: 5_000, cache_write: 0, cache_read: 100_000 }, usd: 6.2, unpriced_tokens: 0 },
       ],
     },
     billing_tiers: {
       fixed_subscription: { tokens: { input: empty ? 0 : 2_400_000, output: empty ? 0 : 260_000, cache_write: 0, cache_read: 0 }, messages: 0, retail_equiv_usd: empty ? 0 : 33.9 },
       internal_free: { tokens: { input: mid === null ? 50_000 : 0, output: mid === null ? 4_000 : 0, cache_write: 0, cache_read: 0 }, messages: mid === null ? 8 : 0, usd: 0 },
       payg_api: { tokens: { input: mid === null ? 16_000 : 0, output: mid === null ? 2_400 : 0, cache_write: 0, cache_read: mid === null ? 64_000 : 0 }, messages: mid === null ? 18 : 0, estimated_usd: mid === null ? 4.85 : 0 },
-      external_key: { tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, messages: 0, retail_equiv_usd: 0 },
+      external_key: { tokens: { input: mid === null ? 40_000 : 0, output: mid === null ? 5_000 : 0, cache_write: 0, cache_read: mid === null ? 100_000 : 0 }, messages: mid === null ? 4 : 0, retail_equiv_usd: mid === null ? 6.2 : 0 },
       owner_cash_estimated_usd: mid === null ? 4.85 : 0,
     },
   };
