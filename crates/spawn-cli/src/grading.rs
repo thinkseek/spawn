@@ -306,13 +306,10 @@ pub(crate) fn friction_since_ms(catalog: &[GradedPreset]) -> Option<i64> {
         .min()
 }
 
-pub(crate) fn system_friction(
+pub(crate) fn system_friction_since(
     store: &PostgresStore,
-    catalog: &[GradedPreset],
+    since: i64,
 ) -> Result<FrictionSummary, String> {
-    let Some(since) = friction_since_ms(catalog) else {
-        return Ok(FrictionSummary::default());
-    };
     let frictions = store.grading_frictions(since).map_err(err_str)?;
     let judged = store.grading_judged_tasks(since).map_err(err_str)?;
     Ok(FrictionSummary::from_incidents(
@@ -320,6 +317,30 @@ pub(crate) fn system_friction(
         judged,
         FRICTION_TOP_N,
     ))
+}
+
+pub(crate) fn system_friction(
+    store: &PostgresStore,
+    catalog: &[GradedPreset],
+) -> Result<FrictionSummary, String> {
+    match friction_since_ms(catalog) {
+        Some(since) => system_friction_since(store, since),
+        None => Ok(FrictionSummary::default()),
+    }
+}
+
+pub(crate) fn system_friction_30d(
+    store: &PostgresStore,
+    catalog: &[GradedPreset],
+    now_ms: i64,
+) -> Result<FrictionSummary, String> {
+    match friction_since_ms(catalog) {
+        Some(since) => system_friction_since(
+            store,
+            since.max(now_ms.saturating_sub(30 * drift_matrix::DAY_MS)),
+        ),
+        None => Ok(FrictionSummary::default()),
+    }
 }
 
 fn validate_init_topdown_flags(rest: &[String]) -> Result<(bool, Option<String>), String> {

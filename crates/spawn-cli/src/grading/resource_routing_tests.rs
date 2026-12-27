@@ -1437,3 +1437,173 @@ fn pg_explicit_difficulty_and_urgency_route_through_effect_first_router() {
     .unwrap();
     assert_eq!(assign(&store, &uf).unwrap()["preset_id"], json!("mid-l2"));
 }
+
+#[test]
+fn evaluator_uses_30d_attribution_and_honest_sla_blame() {
+    use super::super::evaluator_report::api_evaluation;
+
+    let day = 86_400_000i64;
+    let now = 60 * day;
+    let mut old_step = test_ep(1, "p-l2", TaskDifficulty::L2, now - 40 * day);
+    old_step.first_preset_id = Some("p-l1".into());
+    old_step.preset_id = Some("p-l2".into());
+    old_step.rework = 1;
+    old_step.reroutes = 1;
+    old_step.outcome = EpisodeOutcome::Landed;
+    let mut old_step2 = old_step.clone();
+    old_step2.task_id = 2;
+    let mut recent_step = old_step.clone();
+    recent_step.task_id = 3;
+    recent_step.assigned_at_ms = now - 5 * day;
+    recent_step.delivered_at_ms = Some(now - 5 * day);
+    recent_step.closed_at_ms = Some(now - 5 * day + 60_000);
+    recent_step.updated_at_ms = now - 5 * day + 60_000;
+
+    // L3 preset with >=5 samples: fast exec (220s) but long queue+verify (> exec), forcing L1/L2 fallback.
+    let mut l3_eps = Vec::new();
+    for id in 10..15 {
+        let mut ep = test_ep(id, "fast-l3", TaskDifficulty::L3, now - 2 * day);
+        ep.delivered_at_ms = Some(now - 2 * day + 400_000);
+        ep.closed_at_ms = Some(now - 2 * day + 620_000);
+        ep.updated_at_ms = now - 2 * day + 620_000;
+        ep.outcome = EpisodeOutcome::Landed;
+        ep.stages = vec![
+            spawn_core::control::EpisodeStage {
+                event_seq: id * 10 + 1,
+                at_ms: now - 2 * day + 620_000,
+                kind: spawn_core::control::ControlRecordKind::TaskReported,
+            },
+            spawn_core::control::EpisodeStage {
+                event_seq: id * 10 + 2,
+                at_ms: now - 2 * day + 920_000,
+                kind: spawn_core::control::ControlRecordKind::TaskGated,
+            },
+        ];
+        l3_eps.push(ep);
+    }
+    let mut episodes = vec![old_step, old_step2, recent_step];
+    episodes.extend(l3_eps);
+    let catalog = vec![test_preset(
+        "fast-l3",
+        "agy",
+        "gemini-helium-xhigh",
+        SkillGrade::L3,
+    )];
+    let mut node = test_node("n252", "agy", &json!(["gemini-helium-xhigh"]));
+    node.last_beat_ms = Some(now);
+    let rep = api_evaluation(
+        &catalog,
+        &[node],
+        &episodes,
+        &Prices::built_in(),
+        &spawn_core::grading::FrictionSummary::default(),
+        now,
+    );
+    // Only the 1 recent step-up counts inside 30d (ancient 2 excluded).
+    assert_eq!(
+        rep["loss_attribution"]["router_misclassification"],
+        json!(1)
+    );
+    let diags = rep["rsi_diagnostics"].as_array().unwrap();
+    let l2_sla = diags
+        .iter()
+        .find(|d| d["id"] == "sla-breach:l2:interactive")
+        .expect("l2 interactive fell back to l3");
+    assert_eq!(l2_sla["blame_bucket"], json!("router_misclassification"));
+    let l3_sla = diags
+        .iter()
+        .find(|d| d["id"] == "sla-breach:l3:interactive")
+        .expect("l3 queue+verify dominated exec");
+    assert_eq!(l3_sla["blame_bucket"], json!("system_friction"));
+    let cov = diags
+        .iter()
+        .find(|d| d["id"] == "cold-start:evidence-coverage");
+    assert!(cov.is_none());
+}
+
+#[test]
+fn evaluator_sla_handles_none_and_empirical_same_tier_peer() {
+    use super::super::evaluator_report::api_evaluation;
+
+    let (day, now) = (86_400_000i64, 60 * 86_400_000i64);
+    let empty = api_evaluation(
+        &[],
+        &[],
+        &[],
+        &Prices::built_in(),
+        &spawn_core::grading::FrictionSummary::default(),
+        now,
+    );
+    let l2_none = empty["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "sla-breach:l2:interactive")
+        .expect("empty catalog must report no eligible candidate");
+    let finding = l2_none["finding"].as_str().unwrap();
+    assert_eq!(l2_none["blame_bucket"], json!("router_misclassification"));
+    assert!(finding.contains("no eligible candidate"));
+    assert!(!finding.contains("none (0s"));
+    assert!(
+        !l2_none["recommended_action"]
+            .as_str()
+            .unwrap()
+            .contains("disable preset")
+    );
+
+    let mut episodes = Vec::new();
+    for id in 1..=5 {
+        let mut ep = test_ep(id, "emp-l2", TaskDifficulty::L2, now - 2 * day);
+        ep.quality_rejections = u32::from(id <= 3);
+        ep.rework = u32::from(id <= 3);
+        episodes.push(ep);
+    }
+    for id in 10..15 {
+        let mut ep = test_ep(id, "slow-l3", TaskDifficulty::L3, now - 2 * day);
+        ep.closed_at_ms = Some(now - 2 * day + 500_000);
+        ep.updated_at_ms = now - 2 * day + 500_000;
+        episodes.push(ep);
+    }
+    let catalog = vec![
+        test_preset("emp-l2", "claude", "m-l2", SkillGrade::L2),
+        test_preset("slow-l3", "agy", "gemini-helium-xhigh", SkillGrade::L3),
+    ];
+    let mut n1 = test_node("n-c", "claude", &json!(["m-l2"]));
+    let mut n2 = test_node("n-a", "agy", &json!(["gemini-helium-xhigh"]));
+    n1.last_beat_ms = Some(now);
+    n2.last_beat_ms = Some(now);
+    let rep = api_evaluation(
+        &catalog,
+        &[n1, n2],
+        &episodes,
+        &Prices::built_in(),
+        &spawn_core::grading::FrictionSummary::default(),
+        now,
+    );
+    let l2 = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "sla-breach:l2:interactive")
+        .expect("slow l3 beats weak empirical l2");
+    assert_eq!(l2["blame_bucket"], json!("model_capability_or_speed"));
+    let l2_finding = l2["finding"].as_str().unwrap();
+    assert!(!l2_finding.contains("no empirical"));
+    assert!(l2_finding.contains("over l2 peers"));
+}
+
+fn test_ep(id: i64, preset: &str, diff: TaskDifficulty, ts: i64) -> TaskEpisode {
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": diff.as_str(), "preset_id": preset, "first_preset_id": preset,
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 0, "quality_rejections": 0, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": ts, "delivered_at_ms": ts,
+        "closed_at_ms": ts + 120_000, "updated_at_ms": ts + 120_000,
+        "stages": []
+    }))
+    .expect("valid test episode")
+}
