@@ -821,3 +821,95 @@ fn quota_cooldown_is_monotonic_and_survives_state_toggle() {
     store.grading_refold().unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), None);
 }
+
+fn record_control_at(client: &mut Client, rec: &Value, at_ms: i64) {
+    let event_id: i64 = client
+        .query_one("select spawn_control_record($1)", &[rec])
+        .unwrap()
+        .get(0);
+    let updated = client
+        .execute(
+            "update spawn_events set recorded_at_ms = $1 where id = $2",
+            &[&at_ms, &event_id],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+}
+
+#[test]
+fn grading_frictions_use_gate_jobs_not_agent_jobs_and_match_delivery_outcome() {
+    let (store, schema) = store("grading_gate_job_parity");
+    let mut client = admin(&schema);
+    let t0 = 1_797_500_000_000_i64;
+    let m = store
+        .mission_add("GateParity", &json!(["/tmp/repo.git"]), "human")
+        .unwrap();
+    let task = store
+        .task_assign_as(&Assignment {
+            difficulty: i32::from(TaskDifficulty::L2.rank()),
+            ..Assignment::new(m, "ephemeral", "w", "task 1796 parity", "default")
+        })
+        .unwrap();
+    client
+        .execute(
+            "update mission_tasks set created_at_ms = $1 where id = $2",
+            &[&(t0 + 1_000), &task],
+        )
+        .unwrap();
+
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.delivered", "id": task, "remote_job": "agent-parity-01"}),
+        t0 + 2_000,
+    );
+    client
+        .execute(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms, leased_at_ms, finished_at_ms) \
+             values ('agent-parity-01', 'agent', 'completed', $1, $2, '{}'::jsonb, $3, $4, $5)",
+            &[&m, &task, &(t0 + 2_000), &(t0 + 5_000), &(t0 + 5_000 + 2_700_000)],
+        )
+        .unwrap();
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reported", "id": task, "report": "ready"}),
+        t0 + 2_710_000,
+    );
+    for i in 0..10_i64 {
+        record_control_at(
+            &mut client,
+            &json!({
+                "type": "task.gated", "id": task, "verdict": "aborted",
+                "reason": "not queued for a node: controller pack carries no gate binary"
+            }),
+            t0 + 2_740_000 + i * 30_000,
+        );
+    }
+    client
+        .execute(
+            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms, leased_at_ms, finished_at_ms) \
+             values ('gate-parity-01', 'gate', 'completed', $1, $2, '{}'::jsonb, $3, $4, $5)",
+            &[&m, &task, &(t0 + 3_011_000), &(t0 + 3_012_000), &(t0 + 3_612_000)],
+        )
+        .unwrap();
+    record_control_at(
+        &mut client,
+        &json!({
+            "type": "task.gated", "id": task, "verdict": "host_fault",
+            "reason": "remote gate fault"
+        }),
+        t0 + 3_613_000,
+    );
+
+    let frictions: Vec<u64> = store
+        .grading_frictions(t0)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.task_id == task)
+        .map(|r| r.incident.wasted_secs)
+        .collect();
+    assert_eq!(frictions, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 600]);
+    let report = store
+        .delivery_outcome_report(t0, t0 + 7 * 86_400_000, Some(m))
+        .unwrap();
+    assert_eq!(report["overall"]["system_wasted_secs"], 600);
+}

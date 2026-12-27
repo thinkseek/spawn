@@ -81,14 +81,43 @@ scoped as (
          (e.r ->> 'id')::bigint as task, k.mission_id as mission,
          e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
          (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
-         coalesce(
-           case when jsonb_typeof(e.r -> 'gate_ms') = 'number'
-                then greatest(0, (e.r ->> 'gate_ms')::bigint) end,
-           (select (s.m[1])::bigint from regexp_matches(e.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
-              with ordinality as s(m, i) order by s.i desc limit 1)
-         ) as gate_ms,
-         j.job_id as agent_job_id,
-         j.agent_ms,
+         case
+           when e.r ->> 'type' = 'task.gated' then
+             coalesce(
+               case when jsonb_typeof(e.r -> 'gate_ms') = 'number'
+                     and (e.r ->> 'gate_ms')::numeric >= 0
+                    then (e.r ->> 'gate_ms')::numeric::bigint end,
+               (select (s.m[1])::bigint from regexp_matches(e.r ->> 'log', '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn')
+                  with ordinality as s(m, i) order by s.i desc limit 1),
+               (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms))
+                  from spawn_remote_jobs j
+                 where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'gate'
+                   and j.finished_at_ms is not null
+                   and j.finished_at_ms <= e.recorded_at_ms
+                   and (prev.prev_gate_ms is null or j.finished_at_ms > prev.prev_gate_ms)
+                 order by j.finished_at_ms desc, j.job_id desc limit 1),
+               0
+             )
+           else
+             coalesce(
+               (select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms))
+                  from spawn_remote_jobs j
+                 where j.task_id = (e.r ->> 'id')::bigint and j.kind = 'agent'
+                   and j.finished_at_ms is not null
+                   and j.finished_at_ms <= e.recorded_at_ms
+                   and (prev.prev_review_ms is null or j.finished_at_ms > prev.prev_review_ms)
+                   and (prev.prev_deliver_ms is null
+                        or j.finished_at_ms > prev.prev_deliver_ms
+                        or (j.job_id = prev.prev_deliver_job
+                            and (prev.prev_review_ms is null or prev.prev_deliver_ms > prev.prev_review_ms)))
+                 order by j.finished_at_ms desc, j.job_id desc limit 1),
+               case when prev.prev_review_any_ms is not null
+                    then least(e.recorded_at_ms - prev.prev_review_any_ms, 86400000) end,
+               case when k.created_at_ms is not null and e.recorded_at_ms > k.created_at_ms
+                    then least(e.recorded_at_ms - k.created_at_ms, 86400000) end,
+               0
+             )
+         end as wasted_ms,
          nullif(left(trim(coalesce(nullif(e.r ->> 'reason', ''), nullif(e.r ->> 'note', ''), nullif(e.r ->> 'evidence', ''), '')), 160), '') as sample,
          coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted')
                   or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
@@ -96,24 +125,22 @@ scoped as (
     left join mission_tasks k
            on k.id = (case when (e.r ->> 'id') ~ '^[0-9]+$' then (e.r ->> 'id')::bigint end)
     left join lateral (
-      select j.job_id,
-             greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms)) as agent_ms
-        from spawn_remote_jobs j
-       where (e.r ->> 'type' = 'task.reviewed' or e.r ->> 'verdict' in ('conflict', 'incompatible'))
-         and j.task_id = k.id and j.kind = 'agent' and j.finished_at_ms is not null
-         and j.finished_at_ms <= e.recorded_at_ms
-       order by j.finished_at_ms desc, j.job_id desc limit 1
-    ) j on true
+      select max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported')) as prev_gate_ms,
+             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed') as prev_review_ms,
+             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered') as prev_deliver_ms,
+             (array_agg(p.kind -> 'detail' -> 'record' ->> 'remote_job' order by p.session_seq desc)
+                filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered'))[1] as prev_deliver_job,
+             max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
+        from spawn_events p
+       where p.session_id = 'session_control' and p.event_name = 'control.recorded'
+         and (p.kind -> 'detail' -> 'record' ->> 'id') = (e.r ->> 'id')
+         and p.session_seq < e.session_seq
+         and p.recorded_at_ms <= e.recorded_at_ms
+    ) prev on true
    where (e.r ->> 'id') ~ '^[0-9]+$'
 )
 select task, mission, source, verdict, quality, refusal_kind,
-       coalesce(
-         gate_ms,
-         case when agent_job_id is not null
-               and row_number() over (partition by (gate_ms is null), agent_job_id order by session_seq) = 1
-              then agent_ms end,
-         0
-       ) as wasted_ms,
+       wasted_ms,
        sample, judged
   from scoped
  order by session_seq";
