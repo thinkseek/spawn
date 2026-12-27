@@ -484,6 +484,103 @@ fn drift_guard_disjoint_windows_mix_shift_live_downweight_and_harness_matrix() {
 }
 
 #[test]
+fn production_audit_fixes_scenario_evidence_recovery_diag_and_llm_missing_fail_closed() {
+    use super::super::drift_matrix::DAY_MS;
+    use super::super::eval_router::build_gate_report;
+    use super::super::evaluator_report::api_evaluation;
+    use spawn_core::grading::FrictionSummary;
+    use spawn_core::grading::resource_router::RoutingPolicy;
+
+    let now = 40 * DAY_MS;
+    let catalog = vec![
+        test_preset(
+            "recovered-cc",
+            "claude",
+            "passthrough/deepseek-v4-1-flash-261214",
+            SkillGrade::L2,
+        ),
+        test_preset(
+            "broken-l3",
+            "agy",
+            "gemini-pro-orchestrator-neon",
+            SkillGrade::L3,
+        ),
+        test_preset("cold-l3", "agy", "gemini-helium-xhigh", SkillGrade::L3),
+    ];
+    let mut eps = Vec::new();
+    let mut id = 1;
+    let mut push_ep = |p: &str, diff: &str, out: &str, rw: u32, qr: u32, days: &[i64]| {
+        for d in days {
+            let mut ep = timed_episode(id, p, diff, out, 120, now - d * DAY_MS);
+            ep.rework = rw;
+            ep.quality_rejections = qr;
+            eps.push(ep);
+            id += 1;
+        }
+    };
+    push_ep("recovered-cc", "l2", "landed", 0, 0, &[10, 11, 12, 13]);
+    push_ep(
+        "recovered-cc",
+        "l2",
+        "landed",
+        1,
+        1,
+        &[14, 15, 16, 17, 18, 19],
+    );
+    push_ep(
+        "recovered-cc",
+        "l2",
+        "landed",
+        0,
+        0,
+        &[1, 2, 2, 3, 3, 4, 4, 5, 5],
+    );
+    push_ep("recovered-cc", "l2", "landed", 1, 1, &[6]);
+    push_ep("broken-l3", "l3", "landed", 0, 0, &[1, 2, 3]);
+    push_ep("broken-l3", "l3", "landed", 1, 1, &[1, 2, 3, 4, 5, 5, 6]);
+
+    let rep = api_evaluation(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &FrictionSummary::default(),
+        now,
+    );
+    let diags = rep["rsi_diagnostics"].as_array().unwrap();
+    assert!(!diags.iter().any(|d| d["id"] == "model-health:recovered-cc"));
+    assert!(diags.iter().any(|d| d["id"] == "model-health:broken-l3"));
+
+    let l3_cell = rep["scenario_matrix"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["difficulty"] == "l3" && c["urgency"] == "interactive")
+        .unwrap();
+    assert_eq!(l3_cell["selected_preset_id"], "cold-l3");
+    assert_eq!(l3_cell["evidence_mode"], "cold_start");
+
+    let missing_llm = json!({
+        "method": "rule-two-axis",
+        "requested_llm": true,
+        "llm_cases": 0,
+        "difficulty_acc_bps": 5000,
+        "urgency_acc_bps": 9666,
+        "fatal_l3_to_l1_misses": 0,
+    });
+    let gate = build_gate_report(&missing_llm, None, RoutingPolicy::Auto);
+    assert_eq!(gate["verdict"], "reject_regression");
+    assert_eq!(gate["difficulty_floor_bps"], 8_500);
+    assert_eq!(gate["urgency_floor_bps"], 9_000);
+    assert!(
+        gate["reason"]
+            .as_str()
+            .unwrap()
+            .contains("0 cases used llm-two-axis")
+    );
+}
+
+#[test]
 fn eval_router_checks_adversarial_60_and_quarantines_cold_start_priors() {
     use super::super::eval_router::{build_gate_report, eval_classifier_json};
     use spawn_core::grading::resource_replay::{

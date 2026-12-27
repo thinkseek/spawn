@@ -469,3 +469,142 @@ fn replay_preserves_zero_clean_pass_bps() {
         Some(0)
     );
 }
+
+fn stats_mix(
+    id: &str,
+    diff: TaskDifficulty,
+    ok: usize,
+    fail: usize,
+    q: u64,
+    e: u64,
+    v: u64,
+) -> PeerTaskStats {
+    let mut obs = vec![
+        PeerTaskObservation {
+            preset_id: id.into(),
+            difficulty: diff,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: q,
+            prep_secs: 10,
+            exec_secs: e,
+            verify_secs: v,
+        };
+        ok
+    ];
+    obs.extend(vec![
+        PeerTaskObservation {
+            preset_id: id.into(),
+            difficulty: diff,
+            outcome: PeerOutcome::QualityRework {
+                rework_rounds: 1,
+                rework_secs: 200,
+            },
+            queue_secs: q,
+            prep_secs: 10,
+            exec_secs: e,
+            verify_secs: v,
+        };
+        fail
+    ]);
+    aggregate_peer_evidence(&obs)
+        .remove(&(id.into(), diff))
+        .unwrap_or_default()
+}
+
+#[test]
+fn prior_uncertainty_penalty_prevents_cold_prior_hijack_but_escapes_broken_preset() {
+    use crate::grading::resource_replay::{
+        ObservedTaskOutcome, ReplayVerdict, SanitizedReplayRecord, evaluate_replay,
+    };
+
+    let free = BillingSpec::PayPerUse {
+        per_pass_cash_micro_usd: Some(0),
+    };
+    let helium_l3 = with_evidence(
+        sample_candidate(
+            sample_preset("agy-helium-xhigh", "agy", "helium", SkillGrade::L3),
+            "n252",
+            vec!["helium"],
+        ),
+        free.clone(),
+        stats_mix("agy-helium-xhigh", TaskDifficulty::L3, 9, 1, 300, 220, 230),
+    );
+    let cold_opus = sample_candidate(
+        sample_preset("agy-claude-opus-5-5", "agy", "opus", SkillGrade::L3),
+        "n252",
+        vec!["opus"],
+    );
+    let neon_broken = with_evidence(
+        sample_candidate(
+            sample_preset("agy-l3-neon", "agy", "neon", SkillGrade::L3),
+            "n252",
+            vec!["neon"],
+        ),
+        free.clone(),
+        stats_mix("agy-l3-neon", TaskDifficulty::L3, 3, 7, 100, 300, 120),
+    );
+
+    let l3_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L3,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Interactive,
+        ..ResourceRoutingRequest::default()
+    };
+    let d1 = select_resource(&l3_req, &[cold_opus.clone(), helium_l3.clone()], &[], 1_000);
+    assert_eq!(
+        d1.selected.expect("l3 winner").summary.preset_id,
+        "agy-helium-xhigh"
+    );
+
+    let recs: Vec<_> = (0..5)
+        .map(|i| SanitizedReplayRecord {
+            task_key: format!("r{i}"),
+            dispatched_at_ms: 1_000,
+            baseline_preset_id: "agy-l3-neon".into(),
+            baseline_node_name: Some("n252".into()),
+            observed: ObservedTaskOutcome {
+                verdict: ReplayVerdict::QualityRework { rework_rounds: 1 },
+                delivery_secs: Some(600),
+                incremental_cash_micro_usd: Some(50_000),
+            },
+            request: l3_req.clone(),
+            candidates: vec![neon_broken.clone(), helium_l3.clone(), cold_opus.clone()],
+            pools: Vec::new(),
+        })
+        .collect();
+    let cf = evaluate_replay(&recs, RoutingPolicy::Auto).counterfactual_estimates;
+    assert_eq!(cf.empirical_switched_count, 5);
+    assert_eq!(cf.prior_backed_switched_count, 0);
+
+    let seed_l2 = with_evidence(
+        sample_candidate(
+            sample_preset("seed-serving-dev", "claude", "ssd", SkillGrade::L2),
+            "n252",
+            vec!["ssd"],
+        ),
+        free,
+        stats_mix("seed-serving-dev", TaskDifficulty::L2, 7, 3, 0, 300, 60),
+    );
+    let cold_helium_l3 = sample_candidate(
+        sample_preset("agy-helium-xhigh", "agy", "helium", SkillGrade::L3),
+        "n252",
+        vec!["helium"],
+    );
+    let l2_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Interactive,
+        ..ResourceRoutingRequest::default()
+    };
+    let d2 = select_resource(&l2_req, &[cold_helium_l3, seed_l2], &[], 1_000);
+    assert_eq!(
+        d2.selected.expect("l2 winner").summary.preset_id,
+        "seed-serving-dev"
+    );
+
+    let d3 = select_resource(&l3_req, &[neon_broken, cold_opus], &[], 1_000);
+    assert_eq!(
+        d3.selected.expect("escape winner").summary.preset_id,
+        "agy-claude-opus-5-5"
+    );
+}

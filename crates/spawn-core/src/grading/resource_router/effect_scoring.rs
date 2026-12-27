@@ -6,6 +6,9 @@
 use super::super::{SkillGrade, TaskDifficulty, TaskUrgency};
 use super::{BPS_SCALE, EvaluatedCandidate, QuotaFreshness, ResourceRoutingRequest};
 
+/// LCB risk discount against unproven `< 5`-sample priors competing with empirical peers.
+const PRIOR_UNCERTAINTY_PENALTY: u64 = 4_200_000;
+
 fn is_zero_cash(c: &EvaluatedCandidate<'_>) -> bool {
     c.estimate.cost.incremental_cash_micro_usd == 0
         && c.estimate.cost.subscription_opportunity_micro_usd == 0
@@ -35,11 +38,15 @@ pub(super) fn apply_global_effect_loss(
     eligible: &mut [EvaluatedCandidate<'_>],
 ) {
     let has_hq_unlim = eligible.iter().any(|c| {
-        is_zero_cash(c) && c.estimate.clean_pass_bps >= 8_500 && c.estimate.time.queue_secs <= 600
+        c.candidate.peer_evidence.is_sufficient()
+            && is_zero_cash(c)
+            && c.estimate.clean_pass_bps >= 8_500
+            && c.estimate.time.queue_secs <= 600
     });
     let has_ok = |g: SkillGrade, max_s: u64| {
         eligible.iter().any(|c| {
-            c.grade == g
+            c.candidate.peer_evidence.is_sufficient()
+                && c.grade == g
                 && c.estimate.clean_pass_bps >= 8_500
                 && c.estimate.time.total_expected_secs <= max_s
         })
@@ -76,9 +83,15 @@ pub(super) fn apply_global_effect_loss(
                 shield += 80_000;
             }
         }
+        let prior_pen = if stats.is_sufficient() {
+            0
+        } else {
+            PRIOR_UNCERTAINTY_PENALTY
+        };
         cand.estimate.cost.effect_loss = fail_loss
             .saturating_add(latency_loss(request.urgency, tail_total))
             .saturating_add(shield)
+            .saturating_add(prior_pen)
             .saturating_add(cand.estimate.cost.incremental_cash_micro_usd / 20_000);
     }
 }
