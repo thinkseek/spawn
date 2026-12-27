@@ -68,7 +68,7 @@ a recursive email/secret redactor runs over the whole scorecard.
 | ID | Scenario | Real product paths exercised |
 | --- | --- | --- |
 | S1 | 接入即用 | `policy account/grant/dispatch`, task creation, `/api/subscriptions`, `/api/tasks`, `/api/home`, revocation |
-| S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key replay blocked at the reservation boundary (`vendor_calls == 1`); masked audit |
+| S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key paid replay blocked at the reservation boundary and subscription replay blocked by the dedicated `spawn_dispatch_idempotency` fence (`vendor_calls == 1`); masked audit |
 | S3 | 所有订阅耗尽 | subscription denial, `paid_not_authorized` with the isolated vendor URL configured, zero outbound calls, durable recovery event, serve restart |
 | S4 | 节点中断 | checkpoint API **body** digest/field assertions, remote-agent enqueue/recover, lease fencing, stale result rejection, recovery onto a distinct replacement node `w5-node-s4-b`; failed recovery is a hard FAIL |
 | S5 | 模型交接 | cross-project 403 refusal, approved handoff, persisted `spec->'handoff'` goal/constraints/progress/attribution fields, CLI recovery, target-model persistence, asserted `grade route` JSON |
@@ -76,11 +76,12 @@ a recursive email/secret redactor runs over the whole scorecard.
 | S7 | 单次对账 | 17-execution coverage matrix, model mismatch, bill import/idempotency, pool-level bill allocation vs missing per-execution receipt linkage, EUR FX unreconciled state, timeout duplicate-charge flag with `auto_reversed is false` |
 | S8 | Live 可追溯 | signed feature baseline, trust-anchor reuse, tampered-proof reuse rejection, deploy facts, live anchor, runtime probe |
 
-S2's once-only replay proof runs on Spawn's real reservation-backed metered
-admission path: that is the product boundary with a unique idempotency key.
-Subscription admission does not create a budget reservation, so the harness
-does not claim outbound replay dedupe for subscription billing; that gap is
-listed as a live-only checkbox.
+S2 proves once-only replay on both real product boundaries: metered paid
+admission via its unique budget reservation, and subscription admission via
+the dedicated `spawn_dispatch_idempotency` outbound fence (the replay is
+refused with `outbound_already_dispatched` and the fence stays `outbound`).
+Production vendor quota timing, Keep leases, and signed receipts remain
+live-only boundaries; the harness makes no real production-host claim.
 
 ## Status meanings
 

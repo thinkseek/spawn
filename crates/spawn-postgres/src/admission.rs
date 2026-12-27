@@ -308,6 +308,34 @@ impl PostgresStore {
         pub fn budget_cancel_before_outbound(&self, reservation_id: &str) -> Result<Value, StoreError> {
             query_json("select spawn_budget_cancel_before_outbound($1)", &reservation_id)
         }
+        /// Claim the subscription/free outbound idempotency fence at admission time.
+        pub fn dispatch_fence_claim(
+            &self,
+            idempotency_key: &str,
+            billing_kind: &str,
+            account_id: Option<&str>,
+            mission_id: Option<i64>,
+            task_id: Option<i64>,
+            grant_id: Option<&str>,
+        ) -> Result<Value, StoreError> {
+            query_json(
+                "select spawn_dispatch_fence_claim($1, $2, $3, $4, $5, $6)",
+                &idempotency_key,
+                &billing_kind,
+                &account_id,
+                &mission_id,
+                &task_id,
+                &grant_id,
+            )
+        }
+        /// Mark a subscription/free fence outbound; replays get `ok=false` + `outbound_already_dispatched`.
+        pub fn dispatch_fence_mark_outbound(&self, idempotency_key: &str) -> Result<Value, StoreError> {
+            query_json("select spawn_dispatch_fence_mark_outbound($1)", &idempotency_key)
+        }
+        /// Release an admitted (never dispatched) fence so a pre-outbound abort can be retried.
+        pub fn dispatch_fence_cancel(&self, idempotency_key: &str) -> Result<Value, StoreError> {
+            query_json("select spawn_dispatch_fence_cancel($1)", &idempotency_key)
+        }
         /// Reconcile active and timed-out budget reservations against executions and TTLs.
         pub fn budget_reconcile(&self) -> Result<Value, StoreError> {
             query_json("select spawn_budget_reconcile()")

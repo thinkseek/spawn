@@ -647,8 +647,8 @@ fn finish_admitted(
     reason: &str,
     (max_spend, grant_id, effective_policy): (Option<i64>, Option<String>, EffectivePolicy),
 ) -> Result<AdmissionGateOutcome, String> {
-    let (reservation_id, evidence) = match max_spend {
-        Some(max) => match reserve_paid_budget(
+    let (reservation_id, evidence) = if let Some(max) = max_spend {
+        match reserve_paid_budget(
             store,
             req,
             &ctx,
@@ -658,11 +658,34 @@ fn finish_admitted(
         )? {
             Ok((res_id, ev)) => (Some(res_id), ev),
             Err(denied) => return Ok(denied),
-        },
-        None => (
+        }
+    } else {
+        // Subscription/free admission creates no metered reservation;
+        // claim the dedicated outbound fence so same-key replays cannot
+        // execute a second vendor call.
+        let fence = store
+            .dispatch_fence_claim(
+                &req.idempotency_key,
+                ctx.billing_kind.as_str(),
+                ctx.account_id.as_deref(),
+                req.mission_id,
+                req.task_id,
+                grant_id.as_deref(),
+            )
+            .map_err(|e| format!("claim dispatch idempotency fence: {e}"))?;
+        let idempotent = fence
+            .get("idempotent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        (
             None,
-            json!({ "pricing": ctx.pricing, "budget": ctx.budget }),
-        ),
+            json!({
+                "pricing": ctx.pricing,
+                "budget": ctx.budget,
+                "idempotent": idempotent,
+                "fence_state": fence.get("state").cloned().unwrap_or(Value::Null),
+            }),
+        )
     };
     let meta = AuditMeta {
         decision: "allow",
@@ -698,6 +721,8 @@ fn finish_admitted(
 pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedDispatch) {
     if let Some(res_id) = admitted.reservation_id.as_deref() {
         let _ = store.budget_cancel_before_outbound(res_id);
+    } else {
+        let _ = store.dispatch_fence_cancel(&admitted.req.idempotency_key);
     }
 }
 
@@ -784,22 +809,51 @@ where
     F: FnOnce(&AdmittedDispatch) -> Result<OutboundOutcome<T>, String>,
 {
     revalidate_before_outbound(store, admitted)?;
-    if let Some(res_id) = admitted.reservation_id.as_deref()
-        && let OutboundMarkOutcome::Blocked { code, reason, .. } = store
+    if let Some(res_id) = admitted.reservation_id.as_deref() {
+        if let OutboundMarkOutcome::Blocked { code, reason, .. } = store
             .budget_mark_outbound(res_id)
             .map_err(|e| format!("mark outbound {res_id}: {e}"))?
-    {
-        let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
-        record_pre_outbound_block(
-            store,
-            admitted,
-            "deny",
-            &code,
-            &reason,
-            policy_json,
-            "mark_outbound",
-        );
-        return Err(format!("outbound blocked ({code}): {reason}"));
+        {
+            let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
+            record_pre_outbound_block(
+                store,
+                admitted,
+                "deny",
+                &code,
+                &reason,
+                policy_json,
+                "mark_outbound",
+            );
+            return Err(format!("outbound blocked ({code}): {reason}"));
+        }
+    } else {
+        let fence = store
+            .dispatch_fence_mark_outbound(&admitted.req.idempotency_key)
+            .map_err(|e| format!("mark dispatch fence outbound: {e}"))?;
+        if !fence.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let code = fence
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("fence_not_active")
+                .to_string();
+            let reason = sanitize_text(
+                fence
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("outbound blocked"),
+            );
+            let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
+            record_pre_outbound_block(
+                store,
+                admitted,
+                "deny",
+                &code,
+                &reason,
+                policy_json,
+                "mark_outbound",
+            );
+            return Err(format!("outbound blocked ({code}): {reason}"));
+        }
     }
     let mark_timeout = || {
         if let Some(res_id) = admitted.reservation_id.as_deref() {

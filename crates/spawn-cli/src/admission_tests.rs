@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use spawn_postgres::{
 use super::{
     AdmissionGateOutcome, DEFAULT_RESERVATION_TTL_MS, DispatchRequest, OutboundOutcome,
     RemoteDispatchContext, admit_automation_assignment, admit_dispatch, admit_remote_dispatch,
-    execute_outbound_guarded,
+    cancel_before_outbound, execute_outbound_guarded,
 };
 
 fn schema_url(schema: &TestSchema) -> String {
@@ -708,4 +708,470 @@ fn revival_enforces_project_policy_and_pre_outbound_checks_cumulative_daily_cap(
         err.contains("exceeds_project_daily_cap") && called.load(Ordering::SeqCst) == 0,
         "{err}"
     );
+}
+
+fn subscription_request(
+    mission_id: i64,
+    task_id: i64,
+    account_id: &str,
+    key: &str,
+) -> DispatchRequest {
+    let mut req = paid_request(
+        mission_id,
+        task_id,
+        account_id,
+        "claude-sonnet-4-6",
+        None,
+        DispatchEntry::Initial {},
+        key,
+    );
+    req.billing_kind_override = Some(BillingKind::Subscription { pool_id: None });
+    req.required_permissions = BTreeSet::new();
+    req.requested_max_spend_micro_usd = None;
+    req
+}
+
+fn free_request(mission_id: i64, task_id: i64, key: &str) -> DispatchRequest {
+    let mut req = subscription_request(mission_id, task_id, "", key);
+    req.account_id = None;
+    req.billing_kind_override = Some(BillingKind::Free {});
+    req
+}
+
+fn upsert_subscription_account(store: &PostgresStore, account_id: &str, pool: &str) {
+    store
+        .budget_account_upsert(&BudgetAccountUpsert {
+            account_id,
+            provider: "anthropic",
+            billing_kind: "subscription",
+            status: "active",
+            status_reason: None,
+            budget_micro_usd: None,
+            budget_verified: false,
+            pool_id: Some(pool),
+        })
+        .unwrap();
+}
+
+fn fence_state(schema: &TestSchema, key: &str) -> String {
+    let mut client =
+        postgres::Client::connect(&schema_url(schema), postgres::NoTls).expect("admin connect");
+    client
+        .query_one(
+            "select state from spawn_dispatch_idempotency where idempotency_key = $1",
+            &[&key],
+        )
+        .expect("fence row")
+        .get(0)
+}
+
+fn fence_state_for_mission(schema: &TestSchema, mission_id: i64) -> String {
+    let mut client =
+        postgres::Client::connect(&schema_url(schema), postgres::NoTls).expect("admin connect");
+    client
+        .query_one(
+            "select state from spawn_dispatch_idempotency \
+              where mission_id = $1 order by created_at_ms desc, idempotency_key desc limit 1",
+            &[&mission_id],
+        )
+        .expect("fence row for mission")
+        .get(0)
+}
+
+fn outbound_completed() -> OutboundOutcome<()> {
+    OutboundOutcome::Completed {
+        output: (),
+        receipt_id: Some("rcpt-fence".into()),
+        actual_micro_usd: None,
+    }
+}
+
+#[test]
+fn subscription_fence_serial_replay_blocks_second_vendor_call() {
+    let schema = TestSchema::new("admission_fence_sub_serial");
+    let store = schema.store();
+    let acct = "acct_sub_serial";
+    let mission = setup_env(&store, "/tmp/repo-fence", acct, "grant_sub_unused", 1, true);
+    upsert_subscription_account(&store, "acct_sub_serial", "anthropic:keep:sim-sub");
+    let key = "sub-once-serial";
+    let req = subscription_request(mission, 501, acct, key);
+
+    let AdmissionGateOutcome::Admitted(admitted) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("subscription dispatch admitted");
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first_calls = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &admitted, move |_| {
+        first_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("first outbound succeeds");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fence_state(&schema, key), "outbound");
+
+    // Replay the same key after a completed outbound: blocked before the call.
+    let AdmissionGateOutcome::Admitted(replay) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("replay still admits at the policy layer; the fence blocks outbound");
+    };
+    let replay_calls = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &replay, move |_| {
+        replay_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("outbound_already_dispatched"),
+        "replay not fenced: {err}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "second vendor call executed"
+    );
+}
+
+/// Run two threads through admission + guarded outbound for the same key.
+/// The winning outbound callback blocks until the loser has completed its
+/// mark attempt, so the race is exercised while the first call is in flight.
+/// Returns the number of outbound callback invocations and each outcome.
+fn run_same_key_race(
+    schema: &TestSchema,
+    requests: [DispatchRequest; 2],
+    success: &OutboundOutcome<()>,
+) -> (usize, Vec<String>) {
+    let start = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let results: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let handles: Vec<_> = requests
+        .into_iter()
+        .map(|req| {
+            let ws = PostgresStore::connect_with_options(
+                &schema_url(schema),
+                &ConnectOptions::default(),
+            )
+            .unwrap();
+            let start = Arc::clone(&start);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let results = Arc::clone(&results);
+            let success = success.clone();
+            thread::spawn(move || {
+                start.wait();
+                let admitted = match admit_dispatch(&ws, &req).unwrap() {
+                    AdmissionGateOutcome::Admitted(a) => *a,
+                    other => {
+                        results
+                            .lock()
+                            .unwrap()
+                            .push(format!("denied-at-admission:{other:?}"));
+                        return;
+                    }
+                };
+                let outcome = execute_outbound_guarded(&ws, &admitted, move |_| {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !release.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "winner callback was not released"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(success)
+                });
+                match outcome {
+                    Ok(()) => results.lock().unwrap().push("ok".into()),
+                    Err(err) => results.lock().unwrap().push(err),
+                }
+            })
+        })
+        .collect();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "winner never entered call"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let done_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while results.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < done_deadline,
+            "loser never returned"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    release.store(true, Ordering::SeqCst);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let calls = entered.load(Ordering::SeqCst);
+    let outcomes = results.lock().unwrap().clone();
+    (calls, outcomes)
+}
+
+#[test]
+fn subscription_fence_concurrent_same_key_allows_exactly_one_call() {
+    let schema = TestSchema::new("admission_fence_sub_concurrent");
+    let store = schema.store();
+    let acct = "acct_sub_conc";
+    let mission = setup_env(&store, "/tmp/repo-fence", acct, "grant_sub_conc", 1, true);
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-sub-conc");
+    let key = "sub-once-concurrent";
+    let requests = [
+        subscription_request(mission, 502, acct, key),
+        subscription_request(mission, 503, acct, key),
+    ];
+
+    let (calls, results) = run_same_key_race(&schema, requests, &outbound_completed());
+
+    assert_eq!(calls, 1, "exactly one outbound call");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.iter().filter(|r| r.as_str() == "ok").count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.contains("outbound_already_dispatched")),
+        "concurrent replay blocked: {results:?}"
+    );
+}
+
+#[test]
+fn free_billing_fence_replay_is_blocked() {
+    let schema = TestSchema::new("admission_fence_free");
+    let store = schema.store();
+    let mission = store
+        .mission_add("free fence", &json!(["/tmp/repo-free"]), "human")
+        .unwrap();
+    let key = "free-once";
+    let req = free_request(mission, 503, key);
+
+    let AdmissionGateOutcome::Admitted(admitted) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("free dispatch admitted");
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &admitted, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap();
+
+    let AdmissionGateOutcome::Admitted(replay) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("free replay admitted");
+    };
+    let c2 = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &replay, move |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(err.contains("outbound_already_dispatched"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dry_run_cancel_rearms_fence_but_cancel_after_outbound_never_unlocks() {
+    let schema = TestSchema::new("admission_fence_dryrun");
+    let store = schema.store();
+    let acct = "acct_dry";
+    let mission = setup_env(&store, "/tmp/repo-fence", acct, "grant_dry_unused", 1, true);
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-dry");
+    let key = "dry-run-key";
+    let req = subscription_request(mission, 504, acct, key);
+
+    // Dry-run: admission claims, then the CLI cancels before any outbound.
+    let AdmissionGateOutcome::Admitted(dry) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("dry run admitted");
+    };
+    cancel_before_outbound(&store, &dry);
+    assert_eq!(fence_state(&schema, key), "cancelled_before_outbound");
+
+    // A real dispatch with the same key re-arms and executes once.
+    let AdmissionGateOutcome::Admitted(real) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("re-arm admitted");
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &real, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap();
+    assert_eq!(fence_state(&schema, key), "outbound");
+
+    // A later dry-run-style cancel must not downgrade the outbound fence.
+    cancel_before_outbound(&store, &real);
+    assert_eq!(fence_state(&schema, key), "outbound");
+
+    let AdmissionGateOutcome::Admitted(replay) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("replay admitted at policy layer");
+    };
+    let c2 = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &replay, move |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(err.contains("outbound_already_dispatched"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn automation_assignment_cancels_and_releases_its_fence() {
+    let schema = TestSchema::new("admission_fence_automation");
+    let store = schema.store();
+    let mission = store
+        .mission_add("auto fence", &json!(["/tmp/repo-auto"]), "human")
+        .unwrap();
+    admit_automation_assignment(
+        &store,
+        mission,
+        Some("/tmp/repo-auto"),
+        "claude",
+        Some("sim-model"),
+    )
+    .expect("automation assignment admitted and released");
+    assert_eq!(
+        fence_state_for_mission(&schema, mission),
+        "cancelled_before_outbound"
+    );
+}
+
+#[test]
+fn pre_outbound_revalidation_failure_cancels_fence_and_key_rearms() {
+    let schema = TestSchema::new("admission_fence_revalidate");
+    let store = schema.store();
+    let acct = "acct_reval";
+    let mission = setup_env(
+        &store,
+        "/tmp/repo-fence",
+        acct,
+        "grant_reval_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-reval");
+    let key = "revalidate-key";
+    let req = subscription_request(mission, 505, acct, key);
+
+    let AdmissionGateOutcome::Admitted(admitted) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("admitted before revalidation tightening");
+    };
+
+    // Tighten the project data-zone boundary after admission: revalidation denies.
+    store
+        .dispatch_policy_set(
+            "project",
+            &mission.to_string(),
+            &PolicyLayer {
+                allowed_data_zones: Some(BTreeSet::from(["local".into()])),
+                ..PolicyLayer::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &admitted, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(err.contains("data_zone_denied"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fence_state(&schema, key), "cancelled_before_outbound");
+
+    // Restore the boundary: the same key is reusable for a real dispatch.
+    store
+        .dispatch_policy_set(
+            "project",
+            &mission.to_string(),
+            &PolicyLayer {
+                allowed_data_zones: Some(BTreeSet::from(["cn-internal".into()])),
+                ..PolicyLayer::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    let AdmissionGateOutcome::Admitted(rearmed) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("key re-armed after cancelled revalidation");
+    };
+    let c2 = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &rearmed, move |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("re-armed dispatch executes");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn paid_in_flight_concurrent_replay_blocked_before_settlement() {
+    let schema = TestSchema::new("admission_paid_inflight_race");
+    let store = schema.store();
+    let acct_id = "acct_paid_inflight";
+    let grant_id = "grant_paid_inflight";
+    let mission = setup_env(&store, "/tmp/repo-paid-race", acct_id, grant_id, 5, true);
+    let key = "paid-inflight-same-key";
+    let requests = [
+        paid_request(
+            mission,
+            600,
+            acct_id,
+            "claude-sonnet-4-6",
+            Some(grant_id),
+            DispatchEntry::Initial {},
+            key,
+        ),
+        paid_request(
+            mission,
+            601,
+            acct_id,
+            "claude-sonnet-4-6",
+            Some(grant_id),
+            DispatchEntry::Initial {},
+            key,
+        ),
+    ];
+    let success = OutboundOutcome::Completed {
+        output: (),
+        receipt_id: Some("rcpt-inflight".into()),
+        actual_micro_usd: Some(220_000),
+    };
+
+    let (calls, results) = run_same_key_race(&schema, requests, &success);
+
+    assert_eq!(calls, 1, "exactly one paid outbound call");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.iter().filter(|r| r.as_str() == "ok").count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|r| r.contains("outbound_already_dispatched")),
+        "concurrent paid replay was not fenced before settlement: {results:?}"
+    );
+
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    let used: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+            &[&grant_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(used, 1, "one grant use for the shared idempotency key");
+    let receipts: i64 = db
+        .query_one(
+            "select count(*) from spawn_budget_receipts r \
+              join spawn_budget_reservations b on b.reservation_id = r.reservation_id \
+              where b.idempotency_key = $1",
+            &[&key],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(receipts, 1, "only the winning dispatch settles");
 }

@@ -1196,9 +1196,80 @@ def scenario_s2(env: Environment) -> dict[str, Any]:
             'idempotency_key', idempotency_key))
             from spawn_budget_reservations where task_id={tid}"""
     )
+
+    # Direct subscription-path once-only proof: subscription admission creates
+    # no metered reservation, so its dedicated spawn_dispatch_idempotency fence
+    # must block the same-key replay at the outbound boundary.
+    sub_account = "sim-sub-once@example.invalid"
+    sub_pool = "anthropic:keep:sim-sub-once"
+    env.keep.set_leases(
+        [env.keep.lease("sim-primary", primary), env.keep.lease("sim-fallback", fallback)]
+    )
+    env.policy_account(sub_account, "anthropic", "subscription", sub_pool)
+    sub_key = "s2-subscription-once"
+    sub_before = len(env.vendor.calls)
+    rc_sub, sub_allowed, sub_err = env.policy_dispatch(
+        mission_id=mid,
+        task_id=tid,
+        account=sub_account,
+        billing="subscription",
+        idempotency_key=sub_key,
+        outbound=True,
+    )
+    assert_true(
+        rc_sub == 0 and sub_allowed.get("decision") == "allow",
+        f"subscription first dispatch denied: {sub_err} {sub_allowed}",
+    )
+    assert_true(
+        len(env.vendor.calls) == sub_before + 1,
+        f"subscription first dispatch vendor calls != 1: {len(env.vendor.calls) - sub_before}",
+    )
+    assert_true(
+        sub_allowed.get("reservation_id") is None,
+        f"subscription dispatch must not create a metered reservation: {sub_allowed}",
+    )
+    sub_rc_replay, sub_replay, sub_replay_err = env.policy_dispatch(
+        mission_id=mid,
+        task_id=tid,
+        account=sub_account,
+        billing="subscription",
+        idempotency_key=sub_key,
+        outbound=True,
+    )
+    assert_true(
+        len(env.vendor.calls) == sub_before + 1,
+        f"subscription replay produced a second vendor call: rc={sub_rc_replay} {sub_replay_err}",
+    )
+    assert_true(
+        sub_rc_replay == 2
+        and "outbound_already_dispatched" in str((sub_replay or {}).get("reason") or ""),
+        f"subscription replay not fenced outbound: rc={sub_rc_replay} {sub_replay} {sub_replay_err}",
+    )
+    sub_fence = env.sql_json(
+        f"""select jsonb_build_object('state', state, 'billing_kind', billing_kind,
+            'account_id', account_id) from spawn_dispatch_idempotency
+            where idempotency_key='{sub_key}'"""
+    )
+    assert_true(
+        isinstance(sub_fence, dict) and sub_fence.get("state") == "outbound",
+        f"subscription fence not permanently outbound: {sub_fence}",
+    )
+    # The audit table does not store the key; scope via this task's
+    # subscription audit rows (reservation_id is null for the non-metered path).
+    sub_evidence = env.sql_json(
+        f"""select jsonb_agg(evidence -> 'idempotent' order by id)
+            from spawn_dispatch_audit
+            where task_id={tid} and billing_kind='subscription' and reservation_id is null
+              and evidence ? 'idempotent'"""
+    )
+    assert_true(
+        sub_evidence == [False, True],
+        f"subscription audit idempotency evidence mismatch: {sub_evidence}",
+    )
+
     return {
         "status": "PARTIAL_ISOLATED",
-        "expected": "Lock waits for the primary account and refuses fallback while locked; after clearing, an explicitly authorized independent pool is used exactly once, same-key replay is blocked at the reservation boundary without a second vendor call, and every attempt is audited with masked accounts.",
+        "expected": "Lock waits for the primary account and refuses fallback while locked; after clearing, an explicitly authorized independent pool is used exactly once, same-key paid replay is blocked at the reservation boundary without a second vendor call, and subscription admission is proven once-only through its dedicated idempotency fence (the replay is refused with outbound_already_dispatched and the fence stays outbound); every attempt is audited with masked accounts.",
         "observed": {
             "mission_id": mid,
             "task_id": tid,
@@ -1213,20 +1284,29 @@ def scenario_s2(env: Environment) -> dict[str, Any]:
             "replay_reason": (replay or {}).get("reason") if isinstance(replay, dict) else None,
             "replay_error": replay_err[:500],
             "reservations": reservations,
+            "subscription": {
+                "first_rc": rc_sub,
+                "first_decision": sub_allowed.get("decision"),
+                "replay_rc": sub_rc_replay,
+                "replay_reason": (sub_replay or {}).get("reason"),
+                "vendor_calls_total": len(env.vendor.calls) - sub_before,
+                "fence": sub_fence,
+                "audit_idempotent": sub_evidence,
+            },
         },
         "live_only_boundary": (
             "The vendor/model endpoint, Keep lease peer, and quota windows are isolated simulations. "
-            "The once-only replay proof runs on Spawn's real reservation-backed metered admission "
-            "path, which is the product boundary with a unique idempotency key; subscription "
-            "admission does not create a reservation and therefore has no outbound replay dedupe "
-            "of its own. Real vendor quota recovery timing, production Keep leases, and a signed "
-            "provider receipt remain live-only; no real credential was copied or sent."
+            "Once-only replay is proven on Spawn's real product boundaries: metered paid admission via "
+            "its unique reservation, and subscription admission via the dedicated "
+            "spawn_dispatch_idempotency outbound fence (same-key replay refused with "
+            "outbound_already_dispatched). Real vendor quota recovery timing, production Keep leases, "
+            "production-host deployment, and a signed provider receipt/invoice remain live-only; no "
+            "real credential was copied or sent."
         ),
         "live_only_checkboxes": [
             "real vendor quota exhaustion window and timed account recovery",
             "real Keep-agent lease and production account-pool discovery",
             "real provider receipt signature and settlement invoice",
-            "production subscription dispatch idempotency without a metered reservation",
         ],
         "reproducible_cmd": DEFAULT_REPRO,
     }
@@ -2522,7 +2602,6 @@ def main() -> int:
         "real spawn-node binary disconnect/replacement and cross-host CAS transfer",
         "real model-provider call and native session compatibility",
         "production overnight supervisor wake consumption",
-        "production subscription dispatch idempotency without a metered reservation",
     ]
     scenario_checkboxes = [
         item
