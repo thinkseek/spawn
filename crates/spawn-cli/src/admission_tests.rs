@@ -14,6 +14,7 @@ use spawn_core::admission::{
     AdmissionReasonCode, BillingKind, BillingPermission, CandidateAvailability, DispatchEntry,
     ExternalRelayPolicy, GrantRelaxation, GrantScope, MICRO_USD_PER_USD, PolicyLayer,
 };
+use spawn_core::command::CommandAction;
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{
     BudgetAccountUpsert, ConnectOptions, GrantIssueParams, ModelPrice, PostgresStore,
@@ -21,8 +22,8 @@ use spawn_postgres::{
 
 use super::{
     AdmissionGateOutcome, DEFAULT_RESERVATION_TTL_MS, DispatchRequest, OutboundOutcome,
-    RemoteDispatchContext, admit_automation_assignment, admit_dispatch, admit_remote_dispatch,
-    cancel_before_outbound, execute_outbound_guarded,
+    RemoteDispatchContext, admit_automation_assignment, admit_dispatch, admit_local_order,
+    admit_remote_dispatch, cancel_before_outbound, execute_outbound_guarded,
 };
 
 fn schema_url(schema: &TestSchema) -> String {
@@ -753,6 +754,21 @@ fn upsert_subscription_account(store: &PostgresStore, account_id: &str, pool: &s
         .unwrap();
 }
 
+fn upsert_paid_cli_account(store: &PostgresStore, account_id: &str) {
+    store
+        .budget_account_upsert(&BudgetAccountUpsert {
+            account_id,
+            provider: "anthropic",
+            billing_kind: "paid",
+            status: "active",
+            status_reason: None,
+            budget_micro_usd: Some(MICRO_USD_PER_USD),
+            budget_verified: true,
+            pool_id: None,
+        })
+        .unwrap();
+}
+
 fn fence_state(schema: &TestSchema, key: &str) -> String {
     let mut client =
         postgres::Client::connect(&schema_url(schema), postgres::NoTls).expect("admin connect");
@@ -932,10 +948,10 @@ fn subscription_fence_concurrent_same_key_allows_exactly_one_call() {
     assert_eq!(results.len(), 2);
     assert_eq!(results.iter().filter(|r| r.as_str() == "ok").count(), 1);
     assert!(
-        results
-            .iter()
-            .any(|r| r.contains("outbound_already_dispatched")),
-        "concurrent replay blocked: {results:?}"
+        results.iter().any(
+            |r| r.contains("outbound_already_dispatched") || r.contains("fence_claim_mismatch")
+        ),
+        "concurrent replay blocked by state or ownership: {results:?}"
     );
 }
 
@@ -1174,4 +1190,279 @@ fn paid_in_flight_concurrent_replay_blocked_before_settlement() {
         .unwrap()
         .get(0);
     assert_eq!(receipts, 1, "only the winning dispatch settles");
+}
+
+// --- P1 #1: per-attempt local order fence keys ---------------------------
+
+fn local_order(key: &str, task_id: i64) -> crate::dispatch::Order {
+    crate::dispatch::Order {
+        agent_id: "agent_worker_local_1".into(),
+        session_id: "session_worker_local_1".into(),
+        key: key.into(),
+        action: CommandAction::Start {
+            engine: "claude".into(),
+            prompt: "start".into(),
+            parent_session_id: None,
+            from: None,
+            model: None,
+            charter: None,
+            model_label: None,
+        },
+        task: Some(task_id),
+    }
+}
+
+#[test]
+fn local_order_not_queued_can_retry_same_order_key_without_fence_deadlock() {
+    let schema = TestSchema::new("local_retry");
+    let store = schema.store();
+    let work = crate::deliver::Work::default();
+    let order = local_order("deliver-700-1", 700);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let first = admit_local_order(&store, &work, &order)
+        .unwrap()
+        .expect("local order admitted");
+    let c = Arc::clone(&calls);
+    let sent_first = execute_outbound_guarded(&store, &first, |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        // Mirrors dispatch::run_orders when submit() returns Ok(false): the
+        // remote session lock was held / generation drifted and no
+        // agent_commands row was written.
+        Ok(OutboundOutcome::fence_completed(false, false, &order.key))
+    })
+    .expect("first attempt finishes cleanly when submit returns false");
+    assert!(!sent_first);
+
+    // The next dispatch tick re-emits the SAME order.key; the per-attempt
+    // fence key must not deadlock it. Durable exact-once dedup remains on
+    // agent_commands.idempotency_key = order.key inside submit().
+    let second = admit_local_order(&store, &work, &order)
+        .unwrap()
+        .expect("same order.key retried after not queued");
+    let c2 = Arc::clone(&calls);
+    let sent_second = execute_outbound_guarded(&store, &second, |_| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        Ok(OutboundOutcome::fence_completed(false, false, &order.key))
+    })
+    .expect("retry must not fail with outbound_already_dispatched");
+    assert!(!sent_second);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+// --- P1 #2: per-attempt fence claim ownership ------------------------------
+
+#[test]
+fn same_key_dry_run_cannot_cancel_owners_admission_and_owner_executes() {
+    let schema = TestSchema::new("owner_cancel");
+    let store = schema.store();
+    let acct = "acct_owner_cancel";
+    let mission = setup_env(
+        &store,
+        "/tmp/repo-owner",
+        acct,
+        "grant_owner_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-owner");
+    let key = "owner-cancel-key";
+    let req = subscription_request(mission, 508, acct, key);
+
+    let AdmissionGateOutcome::Admitted(owner) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("owner A admitted");
+    };
+    let AdmissionGateOutcome::Admitted(dry_run) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("dry-run B admitted at policy layer");
+    };
+
+    // B reuses the row but presents its own token; it must not cancel A.
+    cancel_before_outbound(&store, &dry_run);
+    assert_eq!(fence_state(&schema, key), "admitted");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &owner, move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("owner A outbound succeeds");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fence_state(&schema, key), "outbound");
+
+    // B's own attempt is blocked (state outbound or ownership mismatch).
+    let b_calls = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &dry_run, move |_| {
+        b_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("outbound_already_dispatched") || err.contains("fence_claim_mismatch"),
+        "dry-run B should be blocked, got: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no second vendor call");
+}
+
+#[test]
+fn stale_owner_mark_rejected_after_cancel_and_rearm_by_new_attempt() {
+    let schema = TestSchema::new("rearm_owner");
+    let store = schema.store();
+    let acct = "acct_rearm_owner";
+    let mission = setup_env(
+        &store,
+        "/tmp/repo-rearm",
+        acct,
+        "grant_rearm_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&store, acct, "anthropic:keep:sim-rearm");
+    let key = "rearm-owner-key";
+    let req = subscription_request(mission, 509, acct, key);
+
+    let AdmissionGateOutcome::Admitted(a) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("A admitted");
+    };
+    cancel_before_outbound(&store, &a);
+    assert_eq!(fence_state(&schema, key), "cancelled_before_outbound");
+
+    // C re-arms the same key with a fresh claim token.
+    let AdmissionGateOutcome::Admitted(c) = admit_dispatch(&store, &req).unwrap() else {
+        panic!("C re-armed");
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let a_calls = Arc::clone(&calls);
+    let err = execute_outbound_guarded(&store, &a, move |_| {
+        a_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    assert!(err.contains("fence_claim_mismatch"), "stale A: {err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let c_calls = Arc::clone(&calls);
+    execute_outbound_guarded(&store, &c, move |_| {
+        c_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("new owner C executes");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fence_state(&schema, key), "outbound");
+}
+
+#[test]
+fn free_billing_concurrent_same_key_barrier_allows_exactly_one_call() {
+    let schema = TestSchema::new("free_concurrent");
+    let store = schema.store();
+    let mission = store
+        .mission_add(
+            "free concurrent fence",
+            &json!(["/tmp/repo-free-c"]),
+            "human",
+        )
+        .unwrap();
+    let key = "free-once-concurrent";
+    let requests = [
+        free_request(mission, 510, key),
+        free_request(mission, 511, key),
+    ];
+
+    let (calls, results) = run_same_key_race(&schema, requests, &outbound_completed());
+
+    assert_eq!(calls, 1, "exactly one free-path outbound call");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results.iter().filter(|r| r.as_str() == "ok").count(), 1);
+    assert!(
+        results.iter().any(
+            |r| r.contains("outbound_already_dispatched") || r.contains("fence_claim_mismatch")
+        ),
+        "free-path loser must be blocked by state or ownership: {results:?}"
+    );
+}
+
+// --- P1 #3: cross-account same-key conflict maps cleanly ------------------
+
+#[test]
+fn cross_account_same_key_admission_denied_with_idempotency_conflict() {
+    let schema = TestSchema::new("x_acct_conflict");
+    let store = schema.store();
+    let acct_a = "acct_cli_a";
+    let acct_b = "acct_cli_b";
+    let mission = setup_env(&store, "/tmp/repo-conflict", acct_a, "grant_cli_a", 5, true);
+    upsert_paid_cli_account(&store, acct_b);
+    let now = store.db_now_ms().unwrap();
+    store
+        .dispatch_grant_issue(&GrantIssueParams {
+            grant_id: "grant_cli_b",
+            issued_by: "owner",
+            reason: "second account grant for idempotency conflict test",
+            scope: &GrantScope {
+                mission_id: Some(mission),
+                account_id: Some(acct_b.into()),
+                model: Some("claude-sonnet-4-6".into()),
+                entry_points: Some(BTreeSet::from(["initial".into()])),
+                ..GrantScope::default()
+            },
+            relaxation: &GrantRelaxation {
+                billing: Some(BillingPermission::PaidAllowed {}),
+                max_run_micro_usd: Some(300_000),
+                ..GrantRelaxation::default()
+            },
+            max_uses: 5,
+            expires_at_ms: now + 3_600_000,
+        })
+        .unwrap();
+
+    let key = "cli-cross-acct-key";
+    let req_a = paid_request(
+        mission,
+        701,
+        acct_a,
+        "claude-sonnet-4-6",
+        Some("grant_cli_a"),
+        DispatchEntry::Initial {},
+        key,
+    );
+    let req_b = paid_request(
+        mission,
+        702,
+        acct_b,
+        "claude-sonnet-4-6",
+        Some("grant_cli_b"),
+        DispatchEntry::Initial {},
+        key,
+    );
+
+    let AdmissionGateOutcome::Admitted(winner) = admit_dispatch(&store, &req_a).unwrap() else {
+        panic!("account A admitted");
+    };
+    assert!(winner.reservation_id.is_some());
+
+    // B is denied at admission and never reaches execute_outbound_guarded, so
+    // it cannot run outbound against acct_b. The Deny outcome carries no
+    // reservation_id field, structurally withholding A's reservation.
+    match admit_dispatch(&store, &req_b).unwrap() {
+        AdmissionGateOutcome::Deny {
+            code: AdmissionReasonCode::IdempotencyKeyConflict {},
+            reason,
+            ..
+        } => assert!(reason.contains("another account or grant"), "{reason}"),
+        other => panic!("cross-account caller must be denied idempotency_key_conflict: {other:?}"),
+    }
+
+    // A's reservation remains bound to acct_a and usable only by A.
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+    let row = db
+        .query_one(
+            "select account_id, reservation_id from spawn_budget_reservations \
+              where idempotency_key = $1",
+            &[&key],
+        )
+        .unwrap();
+    let account: String = row.get(0);
+    let reservation: String = row.get(1);
+    assert_eq!(account, acct_a);
+    assert_eq!(reservation, winner.reservation_id.clone().unwrap());
 }

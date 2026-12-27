@@ -68,7 +68,7 @@ a recursive email/secret redactor runs over the whole scorecard.
 | ID | Scenario | Real product paths exercised |
 | --- | --- | --- |
 | S1 | 接入即用 | `policy account/grant/dispatch`, task creation, `/api/subscriptions`, `/api/tasks`, `/api/home`, revocation |
-| S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key paid replay blocked at the reservation boundary and subscription replay blocked by the dedicated `spawn_dispatch_idempotency` fence (`vendor_calls == 1`); masked audit |
+| S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key paid replay blocked at the reservation boundary and subscription replay blocked by the dedicated `spawn_dispatch_idempotency` fence. S2 executes **2 total isolated vendor calls — 1 metered paid fallback + 1 subscription** — and both are strictly once-only on replay (`vendor_calls == 2` for the scenario, `1` per boundary); masked audit |
 | S3 | 所有订阅耗尽 | subscription denial, `paid_not_authorized` with the isolated vendor URL configured, zero outbound calls, durable recovery event, serve restart |
 | S4 | 节点中断 | checkpoint API **body** digest/field assertions, remote-agent enqueue/recover, lease fencing, stale result rejection, recovery onto a distinct replacement node `w5-node-s4-b`; failed recovery is a hard FAIL |
 | S5 | 模型交接 | cross-project 403 refusal, approved handoff, persisted `spec->'handoff'` goal/constraints/progress/attribution fields, CLI recovery, target-model persistence, asserted `grade route` JSON |
@@ -80,8 +80,13 @@ S2 proves once-only replay on both real product boundaries: metered paid
 admission via its unique budget reservation, and subscription admission via
 the dedicated `spawn_dispatch_idempotency` outbound fence (the replay is
 refused with `outbound_already_dispatched` and the fence stays `outbound`).
-Production vendor quota timing, Keep leases, and signed receipts remain
-live-only boundaries; the harness makes no real production-host claim.
+Across the whole scenario the isolated vendor endpoint receives exactly
+**2** calls in total — one for the metered paid fallback and one for the
+subscription dispatch — and each is strictly once-only when its
+idempotency key is replayed (the locked-account wait and the lock-refused
+fallback make zero calls). Production vendor quota timing, Keep leases, and
+signed receipts remain live-only boundaries; the harness makes no real
+production-host claim.
 
 ## Status meanings
 

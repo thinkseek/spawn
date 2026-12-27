@@ -16,7 +16,8 @@ use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
     BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest, ConnectOptions,
-    GrantIssueParams, OutboundMarkOutcome, PostgresStore, role_url_with_passfile,
+    DispatchFenceClaimRequest, GrantIssueParams, OutboundMarkOutcome, PostgresStore,
+    role_url_with_passfile,
 };
 
 mod common;
@@ -295,131 +296,182 @@ fn judgings_merges_and_objective_verification_with_brief_133() {
     assert!(sup.verification_record(&json!({"type": "objective.verified", "mission": 10, "objective": 133, "by": "sup", "how": "x", "result": "pass"})).is_err());
 }
 
-fn fence_claim(
-    db: &mut Client,
-    key: &str,
-    kind: &str,
-    account: Option<&str>,
+#[derive(Default)]
+struct FenceMeta {
+    account: Option<&'static str>,
     mission: Option<i64>,
     task: Option<i64>,
-    grant: Option<&str>,
-) -> Value {
+    grant: Option<&'static str>,
+}
+
+fn fence_claim(db: &mut Client, key: &str, token: &str, kind: &str, meta: &FenceMeta) -> Value {
     db.query_one(
-        "select spawn_dispatch_fence_claim($1, $2, $3, $4, $5, $6)",
-        &[&key, &kind, &account, &mission, &task, &grant],
+        "select spawn_dispatch_fence_claim($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &key,
+            &token,
+            &kind,
+            &meta.account,
+            &meta.mission,
+            &meta.task,
+            &meta.grant,
+        ],
     )
     .unwrap()
     .get(0)
 }
 
-fn fence_mark(db: &mut Client, key: &str) -> Value {
-    db.query_one("select spawn_dispatch_fence_mark_outbound($1)", &[&key])
-        .unwrap()
-        .get(0)
+fn fence_mark(db: &mut Client, key: &str, token: &str) -> Value {
+    db.query_one(
+        "select spawn_dispatch_fence_mark_outbound($1, $2)",
+        &[&key, &token],
+    )
+    .unwrap()
+    .get(0)
 }
 
-fn fence_cancel(db: &mut Client, key: &str) -> Value {
-    db.query_one("select spawn_dispatch_fence_cancel($1)", &[&key])
-        .unwrap()
-        .get(0)
+fn fence_cancel(db: &mut Client, key: &str, token: &str) -> Value {
+    db.query_one(
+        "select spawn_dispatch_fence_cancel($1, $2)",
+        &[&key, &token],
+    )
+    .unwrap()
+    .get(0)
 }
 
 #[test]
-fn dispatch_fence_lifecycle_rearms_only_before_outbound_and_never_downgrades() {
-    let (_store, schema) = store("admission_fence_lifecycle");
+fn fence_claim_ownership_and_only_owner_can_cancel() {
+    let (_store, schema) = store("fence_owner");
     let mut db = admin(&schema);
 
     let fresh = fence_claim(
         &mut db,
         "fence-life-1",
+        "owner-a",
         "subscription",
-        None,
-        None,
-        None,
-        None,
+        &FenceMeta::default(),
     );
     assert_eq!(fresh["admitted"], json!(true));
     assert_eq!(fresh["idempotent"], json!(false));
     assert_eq!(fresh["state"], json!("admitted"));
+    assert_eq!(fresh["claim_token"], json!("owner-a"));
 
+    // A concurrent attempt reuses the row but is handed the owner token; its
+    // own token never overwrites the row.
     let replay = fence_claim(
         &mut db,
         "fence-life-1",
+        "dry-run-b",
         "subscription",
-        None,
-        None,
-        None,
-        None,
+        &FenceMeta::default(),
     );
     assert_eq!(replay["idempotent"], json!(true));
     assert_eq!(replay["state"], json!("admitted"));
+    assert_eq!(replay["claim_token"], json!("owner-a"));
 
-    // Pre-outbound cancellation releases the key for a real execution.
+    // Only the owning attempt can release the fence; a same-key dry-run
+    // attempt presenting its own token must not cancel A's admission.
     assert_eq!(
-        fence_cancel(&mut db, "fence-life-1")["cancelled"],
+        fence_cancel(&mut db, "fence-life-1", "dry-run-b")["cancelled"],
+        json!(false)
+    );
+    let state: String = db
+        .query_one(
+            "select state from spawn_dispatch_idempotency where idempotency_key = 'fence-life-1'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "admitted");
+    assert_eq!(
+        fence_cancel(&mut db, "fence-life-1", "owner-a")["cancelled"],
         json!(true)
     );
+    assert_eq!(
+        fence_cancel(&mut db, "fence-life-1", "owner-a")["cancelled"],
+        json!(false),
+        "second cancel is a no-op once released"
+    );
+}
+
+#[test]
+fn fence_rearm_binds_new_owner_and_outbound_is_permanent() {
+    let (_store, schema) = store("fence_outbound");
+    let mut db = admin(&schema);
+
+    let first = fence_claim(
+        &mut db,
+        "fence-life-1",
+        "owner-a",
+        "subscription",
+        &FenceMeta::default(),
+    );
+    assert_eq!(first["claim_token"], json!("owner-a"));
+    assert_eq!(
+        fence_cancel(&mut db, "fence-life-1", "owner-a")["cancelled"],
+        json!(true)
+    );
+
+    // A new attempt C re-arms and owns the row under a fresh token.
     let rearmed = fence_claim(
         &mut db,
         "fence-life-1",
+        "owner-c",
         "subscription",
-        Some("acct-sub"),
-        Some(7),
-        Some(8),
-        None,
+        &FenceMeta {
+            account: Some("acct-sub"),
+            mission: Some(7),
+            task: Some(8),
+            grant: None,
+        },
     );
     assert_eq!(rearmed["idempotent"], json!(false));
     assert_eq!(rearmed["state"], json!("admitted"));
+    assert_eq!(rearmed["claim_token"], json!("owner-c"));
 
-    let marked = fence_mark(&mut db, "fence-life-1");
+    // Stale owner A cannot advance C's re-armed fence.
+    let stale_mark = fence_mark(&mut db, "fence-life-1", "owner-a");
+    assert_eq!(stale_mark["ok"], json!(false));
+    assert_eq!(stale_mark["code"], json!("fence_claim_mismatch"));
+    assert!(
+        stale_mark["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("another admitted attempt"),
+        "reason should name ownership: {stale_mark}"
+    );
+    let marked = fence_mark(&mut db, "fence-life-1", "owner-c");
     assert_eq!(marked["ok"], json!(true));
-    let blocked = fence_mark(&mut db, "fence-life-1");
-    assert_eq!(blocked["ok"], json!(false));
+    let blocked = fence_mark(&mut db, "fence-life-1", "owner-c");
     assert_eq!(blocked["code"], json!("outbound_already_dispatched"));
 
-    // Cancel after outbound never downgrades the fail-closed row.
+    // Cancel after outbound never downgrades the fail-closed row, even by owner.
     assert_eq!(
-        fence_cancel(&mut db, "fence-life-1")["cancelled"],
+        fence_cancel(&mut db, "fence-life-1", "owner-c")["cancelled"],
         json!(false)
     );
     let after_cancel = fence_claim(
         &mut db,
         "fence-life-1",
+        "later-d",
         "subscription",
-        None,
-        None,
-        None,
-        None,
+        &FenceMeta::default(),
     );
     assert_eq!(after_cancel["idempotent"], json!(true));
     assert_eq!(after_cancel["state"], json!("outbound"));
-    let blocked_again = fence_mark(&mut db, "fence-life-1");
+    assert_eq!(after_cancel["claim_token"], json!("owner-c"));
+    let blocked_again = fence_mark(&mut db, "fence-life-1", "later-d");
     assert_eq!(blocked_again["code"], json!("outbound_already_dispatched"));
 
     // Unknown key: mark is a stable not-found refusal, claim can create it.
-    let missing = fence_mark(&mut db, "fence-absent");
+    let missing = fence_mark(&mut db, "fence-absent", "any-token");
     assert_eq!(missing["ok"], json!(false));
     assert_eq!(missing["code"], json!("fence_not_found"));
 
-    // Free billing uses the same fence; cancel -> mark inactive -> re-arm.
-    let free = fence_claim(&mut db, "fence-free-1", "free", None, None, None, None);
-    assert_eq!(free["state"], json!("admitted"));
-    assert_eq!(
-        fence_cancel(&mut db, "fence-free-1")["cancelled"],
-        json!(true)
-    );
-    let inactive = fence_mark(&mut db, "fence-free-1");
-    assert_eq!(inactive["code"], json!("fence_not_active"));
-    let free_rearm = fence_claim(&mut db, "fence-free-1", "free", None, None, None, None);
-    assert_eq!(free_rearm["idempotent"], json!(false));
-    assert_eq!(fence_mark(&mut db, "fence-free-1")["ok"], json!(true));
-
-    // Metadata persisted (including nullable account_id) and billing constrained.
+    // Metadata persisted (including nullable account_id).
     let row: Value = db
         .query_one(
-            "select jsonb_build_object('account_id', account_id, 'mission_id', mission_id, \
-             'task_id', task_id, 'billing_kind', billing_kind, 'state', state) \
-               from spawn_dispatch_idempotency where idempotency_key = 'fence-life-1'",
+            "select jsonb_build_object('account_id', account_id, 'mission_id', mission_id,              'task_id', task_id, 'billing_kind', billing_kind, 'state', state,              'claim_token', claim_token)                from spawn_dispatch_idempotency where idempotency_key = 'fence-life-1'",
             &[],
         )
         .unwrap()
@@ -429,10 +481,77 @@ fn dispatch_fence_lifecycle_rearms_only_before_outbound_and_never_downgrades() {
     assert_eq!(row["task_id"], json!(8));
     assert_eq!(row["billing_kind"], json!("subscription"));
     assert_eq!(row["state"], json!("outbound"));
+    assert_eq!(row["claim_token"], json!("owner-c"));
+}
 
+#[test]
+fn fence_validation_rejects_bad_tokens_keys_and_free_lifecycle() {
+    let (_store, schema) = store("fence_validation");
+    let mut db = admin(&schema);
+
+    // Empty/whitespace claim tokens are rejected before any write.
+    let bad_token = db
+        .query_one(
+            "select spawn_dispatch_fence_claim('fence-bad-token', '   ', 'free', null, null, null, null)",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(
+        bad_token.code(),
+        Some(&postgres::error::SqlState::INVALID_PARAMETER_VALUE)
+    );
+
+    // Whitespace in the idempotency key is rejected in claim, mark and cancel.
+    for fn_name in [
+        "spawn_dispatch_fence_claim",
+        "spawn_dispatch_fence_mark_outbound",
+        "spawn_dispatch_fence_cancel",
+    ] {
+        let sql = if fn_name == "spawn_dispatch_fence_claim" {
+            format!("select {fn_name}('has space', 'tok', 'free', null, null, null, null)")
+        } else {
+            format!("select {fn_name}('has space', 'tok')")
+        };
+        let err = db.query_one(&sql, &[]).unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::INVALID_PARAMETER_VALUE),
+            "{fn_name} should reject whitespace key"
+        );
+    }
+
+    // Free billing uses the same fence; cancel -> mark inactive -> re-arm.
+    let free = fence_claim(
+        &mut db,
+        "fence-free-1",
+        "free-owner",
+        "free",
+        &FenceMeta::default(),
+    );
+    assert_eq!(free["state"], json!("admitted"));
+    assert_eq!(
+        fence_cancel(&mut db, "fence-free-1", "free-owner")["cancelled"],
+        json!(true)
+    );
+    let inactive = fence_mark(&mut db, "fence-free-1", "free-owner");
+    assert_eq!(inactive["code"], json!("fence_not_active"));
+    let free_rearm = fence_claim(
+        &mut db,
+        "fence-free-1",
+        "free-owner-2",
+        "free",
+        &FenceMeta::default(),
+    );
+    assert_eq!(free_rearm["idempotent"], json!(false));
+    assert_eq!(
+        fence_mark(&mut db, "fence-free-1", "free-owner-2")["ok"],
+        json!(true)
+    );
+
+    // Billing kind constrained.
     let bad = db
         .query_one(
-            "select spawn_dispatch_fence_claim('bad-kind', 'paid', null, null, null, null)",
+            "select spawn_dispatch_fence_claim('bad-kind', 'tok', 'paid', null, null, null, null)",
             &[],
         )
         .unwrap_err();
@@ -447,20 +566,39 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
     let (_store, schema) = store("admission_fence_race");
     let bar = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
-        .map(|_| {
+        .map(|i| {
             let s = schema.store();
             let b = bar.clone();
             thread::spawn(move || {
                 b.wait();
-                s.dispatch_fence_claim("fence-race", "free", None, None, None, None)
-                    .unwrap()["idempotent"]
-                    .as_bool()
-                    .unwrap()
+                let row = s
+                    .dispatch_fence_claim(&DispatchFenceClaimRequest {
+                        idempotency_key: "fence-race".into(),
+                        claim_token: format!("token-{i}"),
+                        billing_kind: "free".into(),
+                        account_id: None,
+                        mission_id: None,
+                        task_id: None,
+                        grant_id: None,
+                    })
+                    .unwrap();
+                (
+                    row["idempotent"].as_bool().unwrap(),
+                    row["claim_token"].as_str().unwrap().to_string(),
+                )
             })
         })
         .collect();
-    let outcomes: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(outcomes.iter().filter(|idempotent| **idempotent).count(), 1);
+    let outcomes: Vec<(bool, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|(idem, _)| *idem).count(), 1);
+    // Both claimants converge on the winner's owner token; the loser's own
+    // token must not overwrite the row.
+    let owner = outcomes
+        .iter()
+        .find(|(idem, _)| *idem)
+        .map(|(_, token)| token.clone())
+        .unwrap();
+    assert_eq!(outcomes.iter().filter(|(_, t)| t == &owner).count(), 2);
 
     let mut db = admin(&schema);
     let count: i64 = db
@@ -471,6 +609,14 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
         .unwrap()
         .get(0);
     assert_eq!(count, 1);
+    let stored_token: String = db
+        .query_one(
+            "select claim_token from spawn_dispatch_idempotency where idempotency_key = 'fence-race'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored_token, owner);
 }
 
 fn upsert_paid_account(store: &PostgresStore, account_id: &str) {
@@ -511,10 +657,9 @@ fn reserve_request(
 }
 
 #[test]
-fn budget_reserve_same_key_concurrent_first_inserts_converge_without_23505() {
-    let (store, schema) = store("admission_reserve_insert_race");
+fn budget_reserve_same_account_same_key_concurrent_first_inserts_converge() {
+    let (store, schema) = store("same_acct_race");
     upsert_paid_account(&store, "acct-race-a");
-    upsert_paid_account(&store, "acct-race-b");
     let bar = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
         .map(|i| {
@@ -524,7 +669,7 @@ fn budget_reserve_same_key_concurrent_first_inserts_converge_without_23505() {
                 b.wait();
                 s.budget_reserve(&reserve_request(
                     "same-key-race",
-                    if i == 0 { "acct-race-a" } else { "acct-race-b" },
+                    "acct-race-a",
                     &format!("res-race-{i}"),
                     None,
                 ))
@@ -539,7 +684,7 @@ fn budget_reserve_same_key_concurrent_first_inserts_converge_without_23505() {
         .iter()
         .map(|outcome| match outcome {
             BudgetReserveOutcome::Admitted { reservation_id, .. } => reservation_id.clone(),
-            BudgetReserveOutcome::Denied { .. } => panic!("same-key reserve denied"),
+            BudgetReserveOutcome::Denied { .. } => panic!("same-account same-key reserve denied"),
         })
         .collect();
     assert_eq!(
@@ -556,6 +701,295 @@ fn budget_reserve_same_key_concurrent_first_inserts_converge_without_23505() {
         .unwrap()
         .get(0);
     assert_eq!(rows, 1);
+}
+
+#[test]
+fn budget_reserve_cross_account_same_key_serial_conflicts_and_never_returns_winner_id() {
+    let (store, schema) = store("x_acct_serial");
+    upsert_paid_account(&store, "acct-winner");
+    upsert_paid_account(&store, "acct-loser");
+
+    let winner = store
+        .budget_reserve(&reserve_request(
+            "cross-acct-key",
+            "acct-winner",
+            "res-winner",
+            None,
+        ))
+        .unwrap();
+    let winner_id = match winner {
+        BudgetReserveOutcome::Admitted { reservation_id, .. } => reservation_id,
+        BudgetReserveOutcome::Denied { code, .. } => panic!("winner should admit: {code}"),
+    };
+
+    let loser = store
+        .budget_reserve(&reserve_request(
+            "cross-acct-key",
+            "acct-loser",
+            "res-loser",
+            None,
+        ))
+        .unwrap();
+    match loser {
+        BudgetReserveOutcome::Denied {
+            code,
+            reason,
+            accounting,
+        } => {
+            assert_eq!(code, "idempotency_key_conflict");
+            assert!(
+                reason.contains("another account or grant"),
+                "unexpected reason: {reason}"
+            );
+            // The loser gets its OWN accounting snapshot, never the winner's.
+            let acct = accounting.expect("accounting snapshot");
+            assert_eq!(acct.account_id, "acct-loser");
+        }
+        BudgetReserveOutcome::Admitted { .. } => {
+            panic!("cross-account replay must be denied")
+        }
+    }
+
+    let mut db = admin(&schema);
+    let row = db
+        .query_one(
+            "select count(*), max(account_id), max(reservation_id) \
+               from spawn_budget_reservations where idempotency_key = 'cross-acct-key'",
+            &[],
+        )
+        .unwrap();
+    let rows: i64 = row.get(0);
+    let bound_acct: String = row.get(1);
+    let bound_res: String = row.get(2);
+    assert_eq!(rows, 1);
+    assert_eq!(bound_acct, "acct-winner");
+    assert_eq!(bound_res, winner_id);
+}
+
+#[test]
+fn budget_reserve_cross_account_same_key_concurrent_conflicts_without_23505() {
+    let (store, schema) = store("x_acct_race");
+    upsert_paid_account(&store, "acct-race-w");
+    upsert_paid_account(&store, "acct-race-l");
+    let bar = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let s = schema.store();
+            let b = bar.clone();
+            thread::spawn(move || {
+                b.wait();
+                s.budget_reserve(&reserve_request(
+                    "cross-acct-race",
+                    if i == 0 { "acct-race-w" } else { "acct-race-l" },
+                    &format!("res-cross-{i}"),
+                    None,
+                ))
+                .unwrap()
+            })
+        })
+        .collect();
+    let outcomes: Vec<BudgetReserveOutcome> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let admitted = outcomes
+        .iter()
+        .filter(|o| matches!(o, BudgetReserveOutcome::Admitted { .. }))
+        .count();
+    let denied = outcomes
+        .iter()
+        .filter(|o| matches!(o, BudgetReserveOutcome::Denied { code, .. } if code == "idempotency_key_conflict"))
+        .count();
+    assert_eq!(admitted, 1, "exactly one cross-account caller wins");
+    assert_eq!(
+        denied, 1,
+        "the other caller receives idempotency_key_conflict"
+    );
+
+    // The Denied outcome structurally carries no reservation_id, so the loser
+    // can never learn or execute against the winner's reservation.
+    let winner_id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            BudgetReserveOutcome::Admitted { reservation_id, .. } => Some(reservation_id.clone()),
+            BudgetReserveOutcome::Denied { .. } => None,
+        })
+        .expect("one admitted winner");
+
+    let mut db = admin(&schema);
+    let row = db
+        .query_one(
+            "select count(*), max(reservation_id), max(account_id) \
+               from spawn_budget_reservations where idempotency_key = 'cross-acct-race'",
+            &[],
+        )
+        .unwrap();
+    let rows: i64 = row.get(0);
+    let bound_res: String = row.get(1);
+    let bound_acct: String = row.get(2);
+    assert_eq!(rows, 1, "no second row and no unique-violation leak");
+    assert_eq!(bound_res, winner_id);
+    assert!(
+        bound_acct == "acct-race-w" || bound_acct == "acct-race-l",
+        "bound account must be one of the two callers: {bound_acct}"
+    );
+}
+
+#[test]
+fn budget_reserve_cross_grant_same_key_serial_conflicts() {
+    let (store, schema) = store("x_grant_serial");
+    upsert_paid_account(&store, "acct-grant-bound");
+    let now = store.db_now_ms().unwrap();
+    for grant in ["grant-bound-a", "grant-bound-b"] {
+        store
+            .dispatch_grant_issue(&GrantIssueParams {
+                grant_id: grant,
+                issued_by: "owner",
+                reason: "cross-grant binding test",
+                scope: &GrantScope::default(),
+                relaxation: &GrantRelaxation {
+                    billing: Some(BillingPermission::PaidAllowed {}),
+                    ..GrantRelaxation::default()
+                },
+                max_uses: 5,
+                expires_at_ms: now + 3_600_000,
+            })
+            .unwrap();
+    }
+
+    let winner = store
+        .budget_reserve(&reserve_request(
+            "cross-grant-key",
+            "acct-grant-bound",
+            "res-grant-w",
+            Some("grant-bound-a"),
+        ))
+        .unwrap();
+    assert!(matches!(winner, BudgetReserveOutcome::Admitted { .. }));
+
+    let loser = store
+        .budget_reserve(&reserve_request(
+            "cross-grant-key",
+            "acct-grant-bound",
+            "res-grant-l",
+            Some("grant-bound-b"),
+        ))
+        .unwrap();
+    match loser {
+        BudgetReserveOutcome::Denied { code, reason, .. } => {
+            assert_eq!(code, "idempotency_key_conflict");
+            assert!(reason.contains("another account or grant"));
+        }
+        BudgetReserveOutcome::Admitted { .. } => {
+            panic!("cross-grant replay must be denied")
+        }
+    }
+
+    let mut db = admin(&schema);
+    let used: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = 'grant-bound-b'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(used, 0, "conflicting grant must not consume a use");
+    let winner_used: i32 = db
+        .query_one(
+            "select uses_consumed from spawn_dispatch_grants where grant_id = 'grant-bound-a'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(winner_used, 1);
+}
+
+#[test]
+fn budget_reserve_cross_grant_same_key_concurrent_conflicts() {
+    let (store, schema) = store("x_grant_race");
+    upsert_paid_account(&store, "acct-grant-race-bound");
+    let now = store.db_now_ms().unwrap();
+    for grant in ["grant-race-a", "grant-race-b"] {
+        store
+            .dispatch_grant_issue(&GrantIssueParams {
+                grant_id: grant,
+                issued_by: "owner",
+                reason: "cross-grant race",
+                scope: &GrantScope::default(),
+                relaxation: &GrantRelaxation {
+                    billing: Some(BillingPermission::PaidAllowed {}),
+                    ..GrantRelaxation::default()
+                },
+                max_uses: 5,
+                expires_at_ms: now + 3_600_000,
+            })
+            .unwrap();
+    }
+
+    let bar = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let s = schema.store();
+            let b = bar.clone();
+            thread::spawn(move || {
+                b.wait();
+                s.budget_reserve(&reserve_request(
+                    "cross-grant-race-key",
+                    "acct-grant-race-bound",
+                    &format!("res-cg-{i}"),
+                    Some(if i == 0 {
+                        "grant-race-a"
+                    } else {
+                        "grant-race-b"
+                    }),
+                ))
+                .unwrap()
+            })
+        })
+        .collect();
+    let outcomes: Vec<BudgetReserveOutcome> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, BudgetReserveOutcome::Admitted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(
+                o,
+                BudgetReserveOutcome::Denied { code, .. }
+                    if code == "idempotency_key_conflict"
+            ))
+            .count(),
+        1
+    );
+
+    let mut db = admin(&schema);
+    let rows: i64 = db
+        .query_one(
+            "select count(*) from spawn_budget_reservations where idempotency_key = 'cross-grant-race-key'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1);
+    for grant in ["grant-race-a", "grant-race-b"] {
+        let used: i32 = db
+            .query_one(
+                "select uses_consumed from spawn_dispatch_grants where grant_id = $1",
+                &[&grant],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            used <= 1,
+            "at most one grant use per grant, got {used} for {grant}"
+        );
+    }
 }
 
 #[test]
@@ -679,4 +1113,33 @@ fn budget_mark_outbound_concurrent_replays_blocked_before_settlement() {
         .unwrap()
         .get(0);
     assert_eq!(receipts, 0);
+}
+
+#[test]
+fn budget_reserve_rejects_whitespace_and_blank_idempotency_keys() {
+    let (store, schema) = store("x_ws_key");
+    upsert_paid_account(&store, "acct-ws");
+
+    for bad_key in [
+        "has space",
+        " leading",
+        "trailing ",
+        "tab\there",
+        "\nnewline",
+    ] {
+        let err = store
+            .budget_reserve(&reserve_request(bad_key, "acct-ws", "res-ws", None))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("whitespace") || err.to_string().contains("idempotency"),
+            "expected validation error for {bad_key:?}, got {err}"
+        );
+    }
+
+    // The schema itself is still usable after the rejected calls.
+    let admitted = store
+        .budget_reserve(&reserve_request("clean-key", "acct-ws", "res-clean", None))
+        .unwrap();
+    assert!(matches!(admitted, BudgetReserveOutcome::Admitted { .. }));
+    drop(schema);
 }

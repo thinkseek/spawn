@@ -528,6 +528,8 @@ pub enum AdmissionReasonCode {
     GrantExhausted {},
     /// Grant scope does not match this dispatch request.
     GrantScopeMismatch {},
+    /// Idempotency key is already bound to another account or grant.
+    IdempotencyKeyConflict {},
 }
 
 impl_str_enum!(AdmissionReasonCode, braced_as_str {
@@ -559,6 +561,7 @@ impl_str_enum!(AdmissionReasonCode, braced_as_str {
     GrantExpired => "grant_expired",
     GrantExhausted => "grant_exhausted",
     GrantScopeMismatch => "grant_scope_mismatch",
+    IdempotencyKeyConflict => "idempotency_key_conflict",
 });
 
 /// Outcome returned by [`evaluate_admission`].

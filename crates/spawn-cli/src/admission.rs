@@ -17,7 +17,8 @@ use spawn_core::command::CommandAction;
 use spawn_core::time::{Clock, SystemClock};
 use spawn_postgres::{
     BudgetAccountSummary, BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest,
-    DispatchAuditRecord, GrantIssueParams, OutboundMarkOutcome, PostgresStore,
+    DispatchAuditRecord, DispatchFenceClaimRequest, GrantIssueParams, OutboundMarkOutcome,
+    PostgresStore,
 };
 
 use crate::{Flags, open_store};
@@ -112,6 +113,9 @@ pub(crate) struct AdmittedDispatch {
     pub(crate) effective_max_spend_micro_usd: Option<i64>,
     pub(crate) effective_policy: EffectivePolicy,
     pub(crate) billing_kind: BillingKind,
+    /// Per-attempt ownership token for the subscription/free outbound fence.
+    /// `None` for metered paid admissions, which own a reservation instead.
+    pub(crate) fence_claim_token: Option<String>,
     req: DispatchRequest,
 }
 
@@ -426,6 +430,7 @@ fn map_reserve_deny_code(code: &str) -> AdmissionReasonCode {
         "account_unavailable" => AdmissionReasonCode::AccountUnavailable {},
         "unverifiable_budget" => AdmissionReasonCode::UnverifiableBudget {},
         "exceeds_project_daily_cap" => AdmissionReasonCode::ExceedsProjectDailyCap {},
+        "idempotency_key_conflict" => AdmissionReasonCode::IdempotencyKeyConflict {},
         _ => AdmissionReasonCode::InsufficientBudget {},
     }
 }
@@ -647,7 +652,10 @@ fn finish_admitted(
     reason: &str,
     (max_spend, grant_id, effective_policy): (Option<i64>, Option<String>, EffectivePolicy),
 ) -> Result<AdmissionGateOutcome, String> {
-    let (reservation_id, evidence) = if let Some(max) = max_spend {
+    // Per-attempt fence ownership token. A fresh token is generated before
+    // the claim so a concurrent same-key claimant can never cancel or advance
+    // this attempt's fence; the database row stays bound to the first owner.
+    let (reservation_id, evidence, fence_claim_token) = if let Some(max) = max_spend {
         match reserve_paid_budget(
             store,
             req,
@@ -656,22 +664,21 @@ fn finish_admitted(
             grant_id.as_deref(),
             max,
         )? {
-            Ok((res_id, ev)) => (Some(res_id), ev),
+            Ok((res_id, ev)) => (Some(res_id), ev, None),
             Err(denied) => return Ok(denied),
         }
     } else {
-        // Subscription/free admission creates no metered reservation;
-        // claim the dedicated outbound fence so same-key replays cannot
-        // execute a second vendor call.
+        let fence_token = fresh_id("fence");
         let fence = store
-            .dispatch_fence_claim(
-                &req.idempotency_key,
-                ctx.billing_kind.as_str(),
-                ctx.account_id.as_deref(),
-                req.mission_id,
-                req.task_id,
-                grant_id.as_deref(),
-            )
+            .dispatch_fence_claim(&DispatchFenceClaimRequest {
+                idempotency_key: req.idempotency_key.clone(),
+                claim_token: fence_token.clone(),
+                billing_kind: ctx.billing_kind.as_str().to_string(),
+                account_id: ctx.account_id.clone(),
+                mission_id: req.mission_id,
+                task_id: req.task_id,
+                grant_id: grant_id.clone(),
+            })
             .map_err(|e| format!("claim dispatch idempotency fence: {e}"))?;
         let idempotent = fence
             .get("idempotent")
@@ -685,6 +692,7 @@ fn finish_admitted(
                 "idempotent": idempotent,
                 "fence_state": fence.get("state").cloned().unwrap_or(Value::Null),
             }),
+            Some(fence_token),
         )
     };
     let meta = AuditMeta {
@@ -714,6 +722,7 @@ fn finish_admitted(
         effective_max_spend_micro_usd: max_spend,
         effective_policy,
         billing_kind: ctx.billing_kind,
+        fence_claim_token,
         req: resolved_req,
     })))
 }
@@ -722,7 +731,8 @@ pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedD
     if let Some(res_id) = admitted.reservation_id.as_deref() {
         let _ = store.budget_cancel_before_outbound(res_id);
     } else {
-        let _ = store.dispatch_fence_cancel(&admitted.req.idempotency_key);
+        let token = admitted.fence_claim_token.as_deref().unwrap_or("");
+        let _ = store.dispatch_fence_cancel(&admitted.req.idempotency_key, token);
     }
 }
 
@@ -827,8 +837,9 @@ where
             return Err(format!("outbound blocked ({code}): {reason}"));
         }
     } else {
+        let token = admitted.fence_claim_token.as_deref().unwrap_or("");
         let fence = store
-            .dispatch_fence_mark_outbound(&admitted.req.idempotency_key)
+            .dispatch_fence_mark_outbound(&admitted.req.idempotency_key, token)
             .map_err(|e| format!("mark dispatch fence outbound: {e}"))?;
         if !fence.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             let code = fence
@@ -986,7 +997,15 @@ pub(crate) fn admit_local_order(
             entry,
             "spawn-dispatch",
             engine,
-            format!("local:{}", order.key),
+            // Per-attempt fence key: the durable exact-once dedup for a local
+            // order is agent_commands.idempotency_key = order.key (see
+            // `submit` via spawn_session_local_submit /
+            // spawn_task_delivery_submit). A deterministic fence key would
+            // permanently wedge the order when submit() returns Ok(false)
+            // without writing a command row (remote lock held, generation
+            // drift, transient DB error), since the fence is advanced to
+            // 'outbound' before submit runs.
+            fresh_id("local"),
         )
     };
     require_admitted(store, &req, "admission blocked").map(Some)
