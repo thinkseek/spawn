@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 40] = [
+const BUILT_IN: [(&str, [f64; 4]); 43] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
@@ -32,6 +32,7 @@ const BUILT_IN: [(&str, [f64; 4]); 40] = [
     ("gemini-4-carbon", [2.00, 10.00, 2.00, 0.10]),
     ("gemini-pro-orchestrator-neon", [1.25, 10.0, 1.25, 0.3125]),
     ("gemini-4-hydrogen", [0.30, 2.50, 0.30, 0.075]),
+    ("gemini-4-hydrogen-tiered", [0.30, 2.50, 0.30, 0.075]),
     ("gemini-3.8-flash", [0.75, 3.75, 0.75, 0.075]),
     ("gemini-helium", [0.15, 1.00, 0.15, 0.0375]),
     ("gemini-flash-worker-agy", [0.30, 2.50, 0.30, 0.075]),
@@ -43,6 +44,9 @@ const BUILT_IN: [(&str, [f64; 4]); 40] = [
     ("glm-5-4", [1.40, 4.40, 1.40, 0.14]),
     ("glm-5p3-flash", [0.20, 0.60, 0.20, 0.02]),
     ("qwen4-max", [0.40, 1.20, 0.40, 0.04]),
+    // Volcengine Ark list price (CNY 3.00 in / 15.00 out / 0.15 cache read per 1M, USD via models.dev).
+    ("coze-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
+    ("coze-2.2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.184]),
     ("ark/kimi-k3.1-pro", [0.60, 2.50, 0.60, 0.15]),
     ("model_api/seed-serving-dev-test", [0.0, 0.0, 0.0, 0.0]),

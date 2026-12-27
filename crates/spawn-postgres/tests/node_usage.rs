@@ -338,3 +338,87 @@ fn cost_node_usage_normalizes_vendor_prefixes_without_duplicate_keys() {
     assert_eq!(find("claude", "ark/kuka-t")["messages"], 1);
     assert_eq!(find("claude", "passthrough/claude-opus-5-5")["messages"], 1);
 }
+
+#[test]
+fn node_usage_backfill_prices_historical_unpriced_buckets() {
+    let (store, schema) = store("node_usage_backfill");
+    let mut client = admin(&schema);
+    let node_id = enroll_node(&store, "mac24", 81);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let batch = json!([
+        {
+            "source": "agy",
+            "model": "gemini-4-hydrogen-tiered-high",
+            "bucket_ms": hour,
+            "messages": 2,
+            "input_tokens": 1_000_000,
+            "output_tokens": 0,
+            "cache_write_tokens": 0,
+            "cache_read_tokens": 1_000_000,
+            "observed_at_ms": hour + 1000
+        },
+        {
+            "source": "claude",
+            "model": "coze-2-2-turbo-261215",
+            "bucket_ms": hour,
+            "messages": 3,
+            "input_tokens": 1_000_000,
+            "output_tokens": 1_000_000,
+            "cache_write_tokens": 0,
+            "cache_read_tokens": 0,
+            "observed_at_ms": hour + 2000
+        }
+    ]);
+    let res = store
+        .node_gw_usage(&node_id, BOOT_ID, &batch, &json!({}), |a| a["ok"] == true)
+        .unwrap();
+    assert_eq!(res.answer["accepted"], 2);
+
+    let before = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    assert_eq!(before["total"]["unpriced_tokens"], 4_000_000);
+    let recorded_before = before["by_node"][0]["last_recorded_at_ms"]
+        .as_i64()
+        .expect("recorded_at_ms");
+    let before_models = before["by_model"].as_array().unwrap();
+    for m in before_models {
+        assert_eq!(m["usd"], Value::Null, "expected null usd before backfill");
+    }
+
+    let prices = json!({
+        "gemini-4-hydrogen-tiered": {"input": 0.30, "output": 2.50, "cache_write": 0.30, "cache_read": 0.075},
+        "coze-2-2-turbo": {"input": 0.4469, "output": 2.2345, "cache_write": 0.4469, "cache_read": 0.0223}
+    });
+    assert_eq!(store.cost_backfill_unpriced(&prices).unwrap(), 2);
+    assert_eq!(store.cost_backfill_unpriced(&prices).unwrap(), 0);
+
+    let after = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    assert_eq!(after["total"]["unpriced_tokens"], 0);
+    assert_eq!(after["by_node"][0]["status"], "reported");
+    assert_eq!(
+        after["by_node"][0]["last_recorded_at_ms"].as_i64(),
+        Some(recorded_before)
+    );
+    let after_models = after["by_model"].as_array().unwrap();
+    let find = |src: &str, mdl: &str| {
+        after_models
+            .iter()
+            .find(|m| m["source"] == src && m["model"] == mdl)
+            .unwrap_or_else(|| panic!("missing ({src}, {mdl}) in {after_models:?}"))
+    };
+    let h_usd = find("agy", "gemini-4-hydrogen-tiered-high")["usd"]
+        .as_f64()
+        .expect("hydrogen usd");
+    let c_usd = find("claude", "coze-2-2-turbo-261215")["usd"]
+        .as_f64()
+        .expect("coze usd");
+    assert!((h_usd - 0.375).abs() < 1e-6, "h_usd={h_usd}");
+    assert!((c_usd - 2.6814).abs() < 1e-6, "c_usd={c_usd}");
+}
