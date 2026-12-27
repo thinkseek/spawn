@@ -1607,3 +1607,64 @@ fn test_ep(id: i64, preset: &str, diff: TaskDifficulty, ts: i64) -> TaskEpisode 
     }))
     .expect("valid test episode")
 }
+
+#[test]
+fn async_canary_respects_all_guardrails_and_hard_eligibility() {
+    let (day, iv) = (86_400_000i64, 3_600_000i64);
+    let now = 40 * day;
+    let canary_ep = |id: i64, preset: &str, ts: i64| -> TaskEpisode {
+        serde_json::from_value(json!({
+            "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+            "session_id": format!("s{id}"), "brief": "task", "model": "default",
+            "difficulty": "l2", "preset_id": preset, "first_preset_id": preset,
+            "pinned": false, "state": "landed", "outcome": "landed",
+            "rework": 0, "quality_rejections": 0, "reroutes": 0,
+            "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+            "review_sync_points": [], "gate_verdicts": [],
+            "assigned_seq": id, "assigned_at_ms": ts, "delivered_at_ms": ts,
+            "closed_at_ms": ts + 120_000, "updated_at_ms": ts + 120_000,
+            "stages": []
+        }))
+        .expect("valid canary test episode")
+    };
+    let mut cooling = test_preset("locked-l2-cool", "claude", "m-d", SkillGrade::L2);
+    cooling.cooling_until_ms = Some(now + 60_000);
+    let catalog = vec![
+        test_preset("locked-l2-old", "claude", "m-a", SkillGrade::L2),
+        test_preset("locked-l2-new", "claude", "m-b", SkillGrade::L2),
+        test_preset("locked-l2-busy", "claude", "m-c", SkillGrade::L2),
+        cooling,
+        test_preset("locked-l2-emp", "claude", "m-e", SkillGrade::L2),
+        test_preset("locked-l2-exhausted", "agy", "m-f", SkillGrade::L2),
+        test_preset("locked-l3", "agy", "m-g", SkillGrade::L3),
+    ];
+    let episodes: Vec<_> = (1..=5)
+        .map(|id| canary_ep(id, "locked-l2-emp", now - 2 * day))
+        .collect();
+    let act = |id: &str, ms| PresetActivity {
+        preset_id: id.into(),
+        difficulty: TaskDifficulty::L2,
+        last_assigned_ms: ms,
+    };
+    let activity = vec![
+        act("locked-l2-old", now - 5 * day),
+        act("locked-l2-new", now - 30 * 60_000),
+        act("locked-l2-exhausted", now - 10 * day),
+    ];
+    let in_flight = BTreeMap::from([("locked-l2-busy".into(), 1usize)]);
+    let eligible = |id: &str| id != "locked-l2-exhausted";
+    let inputs = AsyncCanaryInputs {
+        catalog: &catalog,
+        episodes: &episodes,
+        activity: &activity,
+        in_flight: &in_flight,
+    };
+    let pick = |d, u, every| select_async_canary_preset(d, u, &inputs, (now, every), eligible);
+    assert!(pick(TaskDifficulty::L2, TaskUrgency::Async, i64::MAX).is_none());
+    assert!(pick(TaskDifficulty::L2, TaskUrgency::Interactive, iv).is_none());
+    assert!(pick(TaskDifficulty::L3, TaskUrgency::Async, iv).is_none());
+    let chosen = pick(TaskDifficulty::L2, TaskUrgency::Async, iv)
+        .expect("must pick oldest eligible under-evidenced preset");
+    assert_eq!(chosen.preset_id, "locked-l2-old");
+    assert!(chosen.reprobe);
+}

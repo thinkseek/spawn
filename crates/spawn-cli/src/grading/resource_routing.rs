@@ -21,7 +21,8 @@ use spawn_core::grading::resource_router::{
     select_resource,
 };
 use spawn_core::grading::{
-    AttemptFailureKind, FrictionBucket, GradedPreset, RoutingDecision, TaskDifficulty, TaskUrgency,
+    AttemptFailureKind, FrictionBucket, GradedPreset, PresetActivity, RoutingDecision,
+    TaskDifficulty, TaskUrgency,
 };
 use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeStatus, NodeV1, PostgresStore};
 
@@ -116,14 +117,14 @@ pub(crate) fn replay_command(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) struct LiveRoutingInputs {
-    pub(super) catalog: Vec<GradedPreset>,
-    pub(super) nodes: Vec<NodeV1>,
-    pub(super) episodes: Vec<TaskEpisode>,
-    pub(super) prices: Prices,
+pub(crate) struct LiveRoutingInputs {
+    pub(crate) catalog: Vec<GradedPreset>,
+    pub(crate) nodes: Vec<NodeV1>,
+    pub(crate) episodes: Vec<TaskEpisode>,
+    pub(crate) prices: Prices,
 }
 
-pub(super) fn load_live_routing_inputs(
+pub(crate) fn load_live_routing_inputs(
     store: &PostgresStore,
     strict_episodes: bool,
 ) -> Result<LiveRoutingInputs, String> {
@@ -215,6 +216,143 @@ pub(crate) fn route_for_assignment(
         reprobe: false,
     };
     Ok((decision, selection))
+}
+
+fn canary_allowed(target: TaskDifficulty, urgency: TaskUrgency, interval_ms: i64) -> bool {
+    urgency == TaskUrgency::Async
+        && matches!(target, TaskDifficulty::L1 | TaskDifficulty::L2)
+        && interval_ms > 0
+        && interval_ms < i64::MAX
+}
+
+pub(crate) struct AsyncCanaryInputs<'a> {
+    pub(crate) catalog: &'a [GradedPreset],
+    pub(crate) episodes: &'a [TaskEpisode],
+    pub(crate) activity: &'a [PresetActivity],
+    pub(crate) in_flight: &'a BTreeMap<String, usize>,
+}
+
+pub(crate) fn select_async_canary_preset(
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    inputs: &AsyncCanaryInputs<'_>,
+    (now_ms, reprobe_interval_ms): (i64, i64),
+    is_hard_eligible: impl Fn(&str) -> bool,
+) -> Option<RoutingDecision> {
+    if !canary_allowed(target, urgency, reprobe_interval_ms) {
+        return None;
+    }
+    let obs: Vec<_> = inputs
+        .episodes
+        .iter()
+        .filter_map(observation_from_episode)
+        .collect();
+    let peer_map = aggregate_peer_evidence(&obs);
+    let required = target.required_grade();
+    let last_for = |p: &GradedPreset| {
+        inputs
+            .activity
+            .iter()
+            .filter(|a| a.preset_id == p.preset_id && a.difficulty == target)
+            .map(|a| a.last_assigned_ms)
+            .max()
+            .unwrap_or(i64::MIN)
+            .max(p.window_start_ms)
+    };
+    let mut ranked: Vec<_> = inputs
+        .catalog
+        .iter()
+        .filter(|p| {
+            p.state.is_routable()
+                && !p.is_cooling_at(now_ms)
+                && p.routing_grade() == Some(required)
+                && inputs.in_flight.get(&p.preset_id).copied().unwrap_or(0) == 0
+                && !peer_map
+                    .get(&(p.preset_id.clone(), target))
+                    .is_some_and(PeerTaskStats::is_sufficient)
+                && now_ms.saturating_sub(last_for(p)) >= reprobe_interval_ms
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        last_for(a)
+            .cmp(&last_for(b))
+            .then(a.cost_rank.cmp(&b.cost_rank))
+            .then_with(|| a.preset_id.cmp(&b.preset_id))
+    });
+    let p = ranked
+        .into_iter()
+        .find(|p| is_hard_eligible(&p.preset_id))?;
+    Some(RoutingDecision {
+        preset_id: p.preset_id.clone(),
+        model_profile: p.model_profile,
+        engine_label: (!p.engine_label.is_empty()).then(|| p.engine_label.clone()),
+        model_label: (!p.model_label.is_empty()).then(|| p.model_label.clone()),
+        difficulty: target,
+        routed_difficulty: target,
+        required_grade: required,
+        preset_grade: required,
+        cost_rank: p.cost_rank,
+        explicit: false,
+        execution_profile: p.execution_profile.clone(),
+        reprobe: true,
+    })
+}
+
+/// Fail-closed bounded async canary selection; `in_flight == 0` is a best-effort snapshot check (consistent with `preset_soft_cap()`).
+pub(crate) fn async_canary_for_assignment(
+    store: &PostgresStore,
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    activity: Option<&[PresetActivity]>,
+    (now_ms, reprobe_interval_ms): (i64, i64),
+) -> Option<RoutingDecision> {
+    if !canary_allowed(target, urgency, reprobe_interval_ms) {
+        return None;
+    }
+    let nodes = store.nodes_v1().ok()?;
+    let catalog = filter_catalog_by_live_nodes(store.grading_catalog().ok()?, &nodes, now_ms);
+    let (episodes, _) = store
+        .replay_episodes_in_memory(None, false, &super::GRADING_REPLAY_CACHE)
+        .ok()?;
+    let (prices, in_flight) = (
+        Prices::with_store(store).ok()?,
+        store.grading_in_flight().ok()?,
+    );
+    let owned_act;
+    let activity = if let Some(a) = activity {
+        a
+    } else {
+        owned_act = store.grading_activity().ok()?;
+        &owned_act
+    };
+    let (candidates, pools) =
+        build_live_candidates(&catalog, &nodes, &episodes, &prices, target, now_ms);
+    let inputs = AsyncCanaryInputs {
+        catalog: &catalog,
+        episodes: &episodes,
+        activity,
+        in_flight: &in_flight,
+    };
+    select_async_canary_preset(
+        target,
+        urgency,
+        &inputs,
+        (now_ms, reprobe_interval_ms),
+        |preset_id| {
+            let req = ResourceRoutingRequest {
+                difficulty: target,
+                urgency,
+                policy: RoutingPolicy::Auto,
+                lock: Some(ResourceLock::Preset {
+                    preset_id: preset_id.to_string(),
+                }),
+                ..Default::default()
+            };
+            select_resource(&req, &candidates, &pools, now_ms)
+                .selected
+                .is_some()
+        },
+    )
 }
 
 pub(crate) fn api_resource_routing(
