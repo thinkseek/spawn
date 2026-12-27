@@ -178,30 +178,34 @@ fn semantic_classifier_classifies_outputs_and_bounds_retries() {
             AttemptOutcome::Retryable
         );
     }
-    for status in [400, 401] {
-        let payload = format!("{{\"error\":\"fatal\"}}\n{status}");
+    for status in [401, 402, 403, 404] {
+        let payload = format!("{{\"error\":\"hard\"}}\n{status}");
         assert_eq!(
             classify_curl_output(Some(0), payload.as_bytes()),
-            AttemptOutcome::NonRetryable
+            AttemptOutcome::HardUnavailable
         );
     }
     assert_eq!(
-        classify_curl_output(Some(28), b""),
-        AttemptOutcome::Retryable
-    );
-    assert_eq!(
-        classify_curl_output(Some(56), b""),
-        AttemptOutcome::Retryable
-    );
-    assert_eq!(
-        classify_curl_output(Some(7), b""),
+        classify_curl_output(Some(0), b"{\"error\":\"bad\"}\n400"),
         AttemptOutcome::NonRetryable
     );
+    for code in [28, 56] {
+        assert_eq!(
+            classify_curl_output(Some(code), b""),
+            AttemptOutcome::Retryable
+        );
+    }
+    for code in [6, 7, 60] {
+        assert_eq!(
+            classify_curl_output(Some(code), b""),
+            AttemptOutcome::HardUnavailable
+        );
+    }
 
     let mut calls = 0usize;
     let res = run_with_retry(
         Duration::from_secs(8),
-        &[Duration::from_millis(1), Duration::from_millis(1)],
+        &[Duration::from_millis(1); 2],
         |_| {
             calls += 1;
             if calls < 3 {
@@ -211,37 +215,69 @@ fn semantic_classifier_classifies_outputs_and_bounds_retries() {
             }
         },
     );
-    assert_eq!(res, Some((TaskDifficulty::L2, TaskUrgency::Interactive)));
+    assert_eq!(
+        res,
+        AttemptOutcome::Parsed(TaskDifficulty::L2, TaskUrgency::Interactive)
+    );
     assert_eq!(calls, 3);
 
-    calls = 0;
-    assert_eq!(
-        run_with_retry(Duration::from_secs(8), &[Duration::from_millis(1)], |_| {
-            calls += 1;
-            AttemptOutcome::NonRetryable
-        }),
-        None
-    );
-    assert_eq!(calls, 1);
-
-    calls = 0;
-    assert_eq!(
-        run_with_retry(
-            Duration::from_secs(2),
-            &[Duration::from_millis(1_100)],
+    for (budget, delay, sent, exp) in [
+        (
+            8,
+            1,
+            AttemptOutcome::HardUnavailable,
+            AttemptOutcome::HardUnavailable,
+        ),
+        (
+            8,
+            1,
+            AttemptOutcome::NonRetryable,
+            AttemptOutcome::NonRetryable,
+        ),
+        (
+            2,
+            1_100,
+            AttemptOutcome::Retryable,
+            AttemptOutcome::NonRetryable,
+        ),
+    ] {
+        calls = 0;
+        let out = run_with_retry(
+            Duration::from_secs(budget),
+            &[Duration::from_millis(delay)],
             |_| {
                 calls += 1;
-                AttemptOutcome::Retryable
-            }
-        ),
-        None
-    );
-    assert_eq!(calls, 1);
+                sent
+            },
+        );
+        assert_eq!((out, calls), (exp, 1));
+    }
+}
+
+fn call_ep_for_test(
+    base_url: &str,
+    model: &str,
+    token: &str,
+    brief: &str,
+    max_budget: std::time::Duration,
+    backoffs: &[std::time::Duration],
+) -> Option<(TaskDifficulty, TaskUrgency)> {
+    use super::super::semantic_classifier::{
+        AttemptOutcome, EndpointConfig, call_llm_classifier_with_policy,
+    };
+    let ep = EndpointConfig {
+        base_url: base_url.trim_end_matches('/').into(),
+        model: model.into(),
+        token: zeroize::Zeroizing::new(token.into()),
+    };
+    match call_llm_classifier_with_policy(&ep, brief, max_budget, backoffs) {
+        AttemptOutcome::Parsed(d, u) => Some((d, u)),
+        _ => None,
+    }
 }
 
 #[test]
 fn semantic_classifier_retries_429_and_5xx_via_http() {
-    use super::super::semantic_classifier::classify_endpoint_for_test;
     use std::time::Duration;
 
     let ok_json =
@@ -252,7 +288,7 @@ fn semantic_classifier_retries_429_and_5xx_via_http() {
         MockResp(503, None, "unavailable".into()),
         MockResp(200, None, ok_json),
     ]);
-    let got = classify_endpoint_for_test(
+    let got = call_ep_for_test(
         &url_a,
         "test-model",
         "test-token",
@@ -265,7 +301,7 @@ fn semantic_classifier_retries_429_and_5xx_via_http() {
 
     let (url_b, th_b) = serve_responses(vec![MockResp(401, None, "unauthorized".into())]);
     assert_eq!(
-        classify_endpoint_for_test(
+        call_ep_for_test(
             &url_b,
             "test-model",
             "test-token",
@@ -279,8 +315,188 @@ fn semantic_classifier_retries_429_and_5xx_via_http() {
 }
 
 #[test]
+fn semantic_classifier_auto_degrades_for_one_hour_and_falls_back_in_order() {
+    use super::super::semantic_classifier::{
+        CooldownTracker, EndpointConfig, call_llm_classifier_with_policy, run_endpoint_chain,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let mk = |u: &str, m: &str, t: &str| EndpointConfig {
+        base_url: u.trim_end_matches('/').into(),
+        model: m.into(),
+        token: zeroize::Zeroizing::new(t.into()),
+    };
+    let run_http =
+        |eps: &[EndpointConfig], tr: &std::sync::Mutex<CooldownTracker>, now: u64, brief: &str| {
+            let backoffs = [Duration::from_millis(10)];
+            run_endpoint_chain(eps, tr, now, |ep, b| {
+                call_llm_classifier_with_policy(ep, brief, b, &backoffs)
+            })
+        };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let state_path =
+        std::env::temp_dir().join(format!("spawn-axis-cd-{}-{nanos}.json", std::process::id()));
+    let _guard = Cleanup(state_path.clone());
+
+    let fb_ok =
+        json!({"content":[{"type":"text","text":"{\"difficulty\":\"L3\",\"urgency\":\"Async\"}"}]})
+            .to_string();
+    let pri_ok = json!({"content":[{"type":"text","text":"{\"difficulty\":\"L2\",\"urgency\":\"Interactive\"}"}]}).to_string();
+    let (pri_url, pri_th) = serve_responses(vec![
+        MockResp(402, None, r#"{"error":{"type":"billing_error"}}"#.into()),
+        MockResp(200, None, pri_ok.clone()),
+        MockResp(200, None, pri_ok),
+    ]);
+    let (fb_url, fb_th) = serve_responses(vec![
+        MockResp(200, None, fb_ok.clone()),
+        MockResp(200, None, fb_ok.clone()),
+        MockResp(200, None, fb_ok),
+    ]);
+    let pri_secret = "secret-primary-tok-0123456789";
+    let fb_secret = "secret-fallback-tok-0123456789";
+    let eps = [
+        mk(&pri_url, "model_pri", pri_secret),
+        mk(&fb_url, "model_fb1", fb_secret),
+    ];
+
+    let tracker = std::sync::Mutex::new(CooldownTracker::new(Some(state_path.clone()), 3_600));
+    // 1. Primary 402 -> zero retry, trips 3600s, falls back immediately to fb1.
+    assert_eq!(
+        run_http(&eps, &tracker, 10_000, "brief 1"),
+        Some((TaskDifficulty::L3, TaskUrgency::Async, "model_fb1".into()))
+    );
+    let persisted = std::fs::read_to_string(&state_path).expect("state file written");
+    assert!(!persisted.contains(pri_secret));
+    assert!(!persisted.contains(fb_secret));
+    assert_eq!(
+        std::fs::metadata(&state_path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 2. 60s later: Primary skipped (0 requests), hits fb1 directly.
+    assert_eq!(
+        run_http(&eps, &tracker, 10_060, "brief 2"),
+        Some((TaskDifficulty::L3, TaskUrgency::Async, "model_fb1".into()))
+    );
+
+    // 3. t=13_599 on brand-new tracker (sibling process/restart): still skipped.
+    let tracker2 = std::sync::Mutex::new(CooldownTracker::new(Some(state_path.clone()), 3_600));
+    assert_eq!(
+        run_http(&eps, &tracker2, 13_599, "brief 3"),
+        Some((TaskDifficulty::L3, TaskUrgency::Async, "model_fb1".into()))
+    );
+
+    // 4. t=13_600 (exactly 1h later): single half-open probe recovers Primary.
+    assert_eq!(
+        run_http(&eps, &tracker2, 13_600, "brief 4"),
+        Some((
+            TaskDifficulty::L2,
+            TaskUrgency::Interactive,
+            "model_pri".into()
+        ))
+    );
+
+    // 5. t=13_605: recovered Primary serves directly.
+    assert_eq!(
+        run_http(&eps, &tracker, 13_605, "brief 5"),
+        Some((
+            TaskDifficulty::L2,
+            TaskUrgency::Interactive,
+            "model_pri".into()
+        ))
+    );
+    assert_eq!(pri_th.join().expect("pri server"), 3);
+    assert_eq!(fb_th.join().expect("fb server"), 3);
+}
+
+#[test]
+fn semantic_classifier_cooldown_retrips_and_counts_soft_streak() {
+    use super::super::semantic_classifier::{
+        AttemptOutcome, CooldownTracker, EndpointConfig, run_endpoint_chain,
+    };
+    let mk = |u: &str, m: &str, t: &str| EndpointConfig {
+        base_url: u.trim_end_matches('/').into(),
+        model: m.into(),
+        token: zeroize::Zeroizing::new(t.into()),
+    };
+    let run_mock = |eps: &[EndpointConfig],
+                    tr: &std::sync::Mutex<CooldownTracker>,
+                    now: u64,
+                    f: &mut dyn FnMut(&str) -> AttemptOutcome| {
+        run_endpoint_chain(eps, tr, now, |ep, _| f(&ep.model))
+    };
+    // Half-open still 402 re-trips for another full 3600s; all degraded => None with 0 calls.
+    let mem = std::sync::Mutex::new(CooldownTracker::new(None, 3_600));
+    let unit_eps = [
+        mk("http://127.0.0.1:1", "m1", "t"),
+        mk("http://127.0.0.1:2", "m2", "t"),
+    ];
+    let mut hits = Vec::new();
+    let _ = run_mock(&unit_eps, &mem, 1_000, &mut |m| {
+        hits.push(m.to_string());
+        AttemptOutcome::HardUnavailable
+    });
+    assert_eq!(hits, vec!["m1", "m2"]);
+    hits.clear();
+    assert!(
+        run_mock(&unit_eps, &mem, 2_000, &mut |m| {
+            hits.push(m.to_string());
+            AttemptOutcome::HardUnavailable
+        })
+        .is_none()
+    );
+    assert!(hits.is_empty());
+    let _ = run_mock(&unit_eps[..1], &mem, 4_600, &mut |m| {
+        hits.push(m.to_string());
+        AttemptOutcome::HardUnavailable
+    });
+    assert_eq!(hits, vec!["m1"]);
+    hits.clear();
+    assert!(
+        run_mock(&unit_eps[..1], &mem, 8_199, &mut |m| {
+            hits.push(m.to_string());
+            AttemptOutcome::Parsed(TaskDifficulty::L1, TaskUrgency::Async)
+        })
+        .is_none()
+    );
+    assert!(hits.is_empty());
+
+    // Single isolated NonRetryable does NOT trip 1h cooldown; 2 consecutive DO trip it.
+    let tr = std::sync::Mutex::new(CooldownTracker::new(None, 3_600));
+    let one = [mk("http://127.0.0.1:3", "mt", "t")];
+    hits.clear();
+    for t in [100, 101] {
+        let _ = run_mock(&one, &tr, t, &mut |m| {
+            hits.push(m.to_string());
+            AttemptOutcome::NonRetryable
+        });
+    }
+    let _ = run_mock(&one, &tr, 102, &mut |m| {
+        hits.push(m.to_string());
+        AttemptOutcome::Parsed(TaskDifficulty::L1, TaskUrgency::Async)
+    });
+    assert_eq!(hits, vec!["mt", "mt"]);
+}
+
+#[test]
 fn semantic_classifier_token_file_enforces_mode_path_and_single_line() {
-    use super::super::semantic_classifier::{classify_endpoint_for_test, resolve_endpoint_token};
+    use super::super::semantic_classifier::resolve_endpoint_token;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -343,7 +559,7 @@ fn semantic_classifier_token_file_enforces_mode_path_and_single_line() {
     assert!(resolve_endpoint_token(None, multiline.to_str()).is_none());
     assert!(resolve_endpoint_token(None, link.to_str()).is_none());
     assert!(
-        classify_endpoint_for_test(
+        call_ep_for_test(
             "http://127.0.0.1:9",
             "m",
             "bad\nurl=http://evil",
