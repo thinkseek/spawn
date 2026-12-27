@@ -370,6 +370,7 @@ pub fn classify_billing_tier(provider: &str, model: &str, is_external: bool) -> 
     }
     let payg = m.starts_with("passthrough/")
         || m.starts_with("accounts/fireworks/")
+        || m.starts_with("ark/")
         || ["fireworks", "volc", "deepseek"]
             .iter()
             .any(|k| p.contains(k))
